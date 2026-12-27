@@ -201,7 +201,7 @@ pub struct FilterSpec {
     #[serde(default)]
     pub year_max: Option<u32>,
     /// Conditions on the caller's own fields. [`DocMapper::read_filter`] makes them.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "crate::own::inner")]
     pub own: Vec<OwnFilter>,
 }
 
@@ -999,6 +999,27 @@ mod tests {
         let tag = |n| SearchRequest { highlight_pre: Some("x".repeat(n)), ..Default::default() };
         assert!(tag(1024).check_size().is_ok());
         assert!(tag(1025).check_size().is_err());
+    }
+
+    /// Conditions on own fields are made from the names of a caller, who cannot write their inner form.
+    #[test]
+    fn the_inner_form_of_own_filters_is_refused_from_outside() {
+        let read = |json: &str| serde_json::from_str::<FilterSpec>(json).map_err(|e| e.to_string());
+        let schema = r#"{"filters": {"price": "number"}}"#;
+        let mapper = DocMapper::new(&serde_json::from_str(schema).unwrap());
+        let filter = mapper.read_filter(serde_json::json!({ "price": 1 })).unwrap();
+        for json in [
+            r#"{"own":[]}"#.to_owned(),
+            r#"{"own":{}}"#.to_owned(),
+            r#"{"own":{"made_by":1,"conditions":[]}}"#.to_owned(),
+            format!(r#"{{"own":{}}}"#, serde_json::to_string(&filter.own).unwrap()),
+        ] {
+            let error = read(&json).unwrap_err();
+            assert!(error.contains("unknown field `own`"), "{json}: {error}");
+        }
+        // Within a program it goes from one step to the next.
+        assert_eq!(read(&serde_json::to_string(&filter).unwrap()), Ok(filter));
+        assert_eq!(read("{}"), Ok(FilterSpec::default()));
     }
 
     #[test]

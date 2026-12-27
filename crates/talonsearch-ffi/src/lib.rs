@@ -1132,6 +1132,23 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn a_plain_index_refuses_the_inner_form_of_own_filters() {
+        let dir = std::env::temp_dir().join(format!("talon_ffi_own_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+        for command in [
+            r#"{"op":"search_parsed","query":"*","filter":{"own":[]}}"#,
+            r#"{"op":"complete","q":"a","filter":{"own":[]}}"#,
+            r#"{"op":"sync_begin","filter":{"own":[]}}"#,
+        ] {
+            let said = exec_json_str(&engine, command);
+            assert!(said.contains(r#""ok":false"#) && said.contains("`own`"), "{said}");
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The clients build this JSON from objects, but a program in C writes it itself.
     #[test]
     fn a_command_that_repeats_a_field_is_refused() {

@@ -3259,6 +3259,26 @@ mod tests {
     }
 
     #[test]
+    fn a_plain_index_refuses_the_inner_form_of_own_filters() {
+        let mapper = DocMapper::new(&IndexSchema::default());
+        let filter = r#""filter":{"own":[]}"#;
+        let search = format!(r#"{{"q":"*",{filter}}}"#);
+        let batch = format!(r#"{{"requests":[{search}]}}"#);
+        for error in [
+            parse_http_search_body(search.as_bytes(), &mapper).unwrap_err(),
+            parse_complete_body(format!(r#"{{"q":"a",{filter}}}"#).as_bytes(), &mapper)
+                .unwrap_err(),
+            parse_search_json::<MultiSearchBody>(batch.as_bytes(), &mapper, |v| {
+                rewrite_msearch(&mapper, v)
+            })
+            .err()
+            .unwrap(),
+        ] {
+            assert!(error.contains("`own`"), "{error}");
+        }
+    }
+
+    #[test]
     fn an_answer_of_any_size_arrives_whole() {
         for size in [0, 1, JOINED_BODY_MAX, JOINED_BODY_MAX + 1, 100_000] {
             let body: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();

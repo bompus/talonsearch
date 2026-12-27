@@ -7,7 +7,7 @@ use crate::analyzer::damerau_levenshtein_bounded;
 use crate::doc::{missing_tenant, DocInput, FilterSpec, SearchHit, SearchResponse};
 use crate::html;
 use crate::json::{read_json, read_json_object};
-use crate::own::{self, OwnFields};
+use crate::own::{self, OwnFields, OwnFilter};
 use crate::schema::{IdType, IndexSchema, UnknownFields};
 use crate::text_query::{BuiltIn, FieldNames};
 use rayon::prelude::*;
@@ -1031,11 +1031,13 @@ impl DocMapper {
                 kind_of(&v)
             ));
         };
-        let mut out = Map::new();
+        let (mut out, mut own) = (Map::new(), Vec::new());
         for (k, v) in src {
-            self.filter_entry(&mut out, &k, v)?;
+            self.filter_entry(&mut out, &mut own, &k, v)?;
         }
-        serde_json::from_value(Value::Object(out)).map_err(|e| format!("invalid filter: {e}"))
+        let built_in = serde_json::from_value(Value::Object(out));
+        let built_in: FilterSpec = built_in.map_err(|e| format!("invalid filter: {e}"))?;
+        Ok(FilterSpec { own, ..built_in })
     }
 
     /// The field that the filter key `k` stands for. An engine key wins only when the caller has not
@@ -1054,7 +1056,14 @@ impl DocMapper {
         self.filter_slot(k).map_or(k == "tenant_ids", |m| m.slot == Slot::Tenant)
     }
 
-    fn filter_entry(&self, out: &mut Map<String, Value>, k: &str, v: Value) -> Result<(), String> {
+    /// Conditions on own fields go to `own`, the others to `out`.
+    fn filter_entry(
+        &self,
+        out: &mut Map<String, Value>,
+        own: &mut Vec<OwnFilter>,
+        k: &str,
+        v: Value,
+    ) -> Result<(), String> {
         // A blank tenant or year would read as 0, which is a real tenant and no year limit at all.
         let blank = |v: &Value| match v {
             _ if self.is_tenant_filter(k)
@@ -1073,11 +1082,7 @@ impl DocMapper {
             None => Ok(()),
         };
         if let Some(found) = own::read_filter(&self.own, k, &v, self.js_numbers) {
-            let found = serde_json::to_value(found?).map_err(|e| e.to_string())?;
-            let all = out.entry("own").or_insert_with(|| Value::Array(Vec::new()));
-            if let (Value::Array(all), Value::Array(mut found)) = (all, found) {
-                all.append(&mut found);
-            }
+            own.append(&mut found?);
             return Ok(());
         }
         let Some(m) = self.filter_slot(k) else {

@@ -7,6 +7,7 @@
 
 pub(crate) mod file;
 mod filter;
+pub(crate) mod inner;
 pub(crate) mod segment;
 mod table;
 mod values;
