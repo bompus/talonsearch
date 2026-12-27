@@ -117,9 +117,23 @@ fn leader_url(given: &str) -> Result<String, String> {
     if host.is_empty() || !host.bytes().all(is_plain) {
         return Err(format!("the address of the leader is more than a host and a port: {EXAMPLE}"));
     }
-    let has_port = host.rsplit_once(':').is_some_and(|(_, p)| p.parse::<u16>().is_ok())
-        && (!host.starts_with('[') || host.contains("]:"));
-    Ok(format!("http://{host}{}", if has_port { "" } else { ":80" }))
+    // An IPv6 address has colons of its own, and stands in brackets.
+    let (name, rest) = match host.find(']') {
+        Some(end) if host.starts_with('[') => host.split_at(end + 1),
+        _ => host.split_at(host.find(':').unwrap_or(host.len())),
+    };
+    let port = match rest.strip_prefix(':') {
+        Some(port) => port.parse::<u16>().ok().filter(|port| *port > 0),
+        None if rest.is_empty() => Some(80),
+        None => None,
+    };
+    let is_name = !name.is_empty() && name.starts_with('[') == name.ends_with(']');
+    let Some(port) = port.filter(|_| is_name) else {
+        return Err(format!(
+            "the address of the leader has no port from 1 to 65535 after its last colon: {EXAMPLE}, and an IPv6 address like http://[fd00::1]:7700"
+        ));
+    };
+    Ok(format!("http://{name}:{port}"))
 }
 
 /// This server's part in a cluster.
@@ -424,6 +438,16 @@ mod tests {
         assert_eq!(url("http://a.example/").unwrap(), "http://a.example:80");
         assert_eq!(url("http://[::1]").unwrap(), "http://[::1]:80");
         assert_eq!(url("http://[::1]:7700").unwrap(), "http://[::1]:7700");
+        assert_eq!(url("http://a.example:65535").unwrap(), "http://a.example:65535");
+        for bad in
+            ["a:65536", "a:", "a:0", "a:http", "a:7700:80", "[::1]:", "[::1]:65536", "[::1]7700"]
+        {
+            let e = leader_url(&format!("http://{bad}")).unwrap_err();
+            assert!(e.contains("no port from 1 to 65535"), "{bad}: {e}");
+        }
+        for bad in ["::1", ":7700", "[::1", "a]"] {
+            leader_url(&format!("http://{bad}")).unwrap_err();
+        }
         for bad in [
             "",
             "a:7700",
