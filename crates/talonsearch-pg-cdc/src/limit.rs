@@ -22,7 +22,9 @@
 //!   when a server is lost before such a record has left it, just after rows were read, they are read again.
 //!
 //! After a while without changes, and when following ends, the limit is brought back to what the indexes
-//! have. Only a kill during changes and a failover before the next start together cost a needless read.
+//! have. Only a kill during changes and a failover before the next start together cost a needless read. A start
+//! at a standby keeps the limit that it finds, also one that a kill has left too far ahead, since a standby
+//! can be behind what the indexes have from another server. So there, a later failover can cost one too.
 
 use std::cell::Cell;
 use std::io;

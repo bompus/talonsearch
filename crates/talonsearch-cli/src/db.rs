@@ -24,7 +24,7 @@ use talonsearch_core::{
 use talonsearch_mysql_cdc::wire::{self as mysql, MysqlReplConfig, SslMode};
 use talonsearch_mysql_cdc::{MysqlCdcProcessor, BINLOG_BEGAN_AGAIN, READ_AGAIN, SCHEMA_DRIFT};
 use talonsearch_pg_cdc::pgoutput::{format_lsn, parse_lsn};
-use talonsearch_pg_cdc::wire::{self as pg, PgReplConfig};
+use talonsearch_pg_cdc::wire::{self as pg, PgReplConfig, ServerIdentity};
 use talonsearch_pg_cdc::{CdcProcessor, READ_AGAIN as PG_READ_AGAIN, START_OVER};
 
 const SYNC_BATCH: usize = 50_000;
@@ -183,7 +183,7 @@ impl Database {
     /// Why the slot of a source cannot be used for it, if something else on the server has that name.
     pub(crate) fn wrong_slot(&self, src: &Source) -> io::Result<Option<String>> {
         let Self::Pg(c) = self else { return Ok(None) };
-        let slot = self.slot(src);
+        let slot = if c.slot.is_empty() { self.slot(src) } else { c.slot.clone() };
         let found = self.rows(&format!(
             "SELECT database, plugin, database IS NOT DISTINCT FROM current_database() FROM pg_replication_slots WHERE slot_name = {}",
             quote_literal(&slot)
@@ -892,6 +892,17 @@ fn follow(
             };
             cfg.expect_server = Some(server.clone());
             pg::check_kept_session(cfg)?;
+            // A standby has copies of its primary's slots, under the same names, that cannot be used. When it
+            // takes over, following goes on with the slot that it was followed with.
+            let own = format!("{}_standby", cfg.slot);
+            if server.is_standby
+                || pg::slot_position(cfg)?.is_none()
+                    && pg::slot_position(&PgReplConfig { slot: own.clone(), ..cfg.clone() })?
+                        .is_some()
+            {
+                pg::validate_pg_ident(&own, "slot")?;
+                cfg.slot = own;
+            }
             let asked = Database::Pg(cfg.clone());
             let ask = &*cfg;
             let cfg = &PgReplConfig { kept: None, ..ask.clone() };
@@ -900,12 +911,19 @@ fn follow(
                 return Err(fail(why));
             }
             let whole = published.as_whole;
-            prepare_publication(&asked, &cfg.publication, &tables, whole, &|i| {
-                if has_left(i, &published.oids(&tables)) {
-                    forget_group(data_dir, group)?;
-                }
-                Ok(())
-            })?;
+            prepare_publication(
+                &asked,
+                server.is_standby,
+                &cfg.publication,
+                &tables,
+                whole,
+                &|i| {
+                    if has_left(i, &published.oids(&tables)) {
+                        forget_group(data_dir, group)?;
+                    }
+                    Ok(())
+                },
+            )?;
             // Another group or server may have made the publication since the first look, in its own way.
             let published = look(&asked)?;
             published.require_right()?;
@@ -943,12 +961,15 @@ fn follow(
                 }
                 Some(_) => {}
             }
+            if server.is_standby && saved.is_some() && pg::slot_position(ask)?.is_none() {
+                wait_for_primary(cfg, &server)?;
+            }
             let resume = saved.is_some() && lost.is_none();
             if let (Some(why), Some(_)) = (lost, saved) {
                 talonsearch_core::log!("talonsearch: reading the tables again, because {why}");
             }
             if !resume {
-                create_slot(&db, &cfg.slot)?;
+                create_slot(&db, &cfg.slot, server.is_standby)?;
             }
             // Taken before the rows are read, so changes made meanwhile are replayed.
             let start = if resume { None } else { pg::slot_position(cfg)? };
@@ -959,6 +980,10 @@ fn follow(
                     }
                 }
             }
+            // Rows from before the position would take the place of newer ones, and no change comes for them.
+            if server.is_standby {
+                pg::wait_for_replay(cfg, &server, saved.filter(|_| resume).unwrap_or(0))?;
+            }
             let (to_fill, others): (Vec<_>, Vec<_>) = live
                 .iter()
                 .map(|l| (l, oid_of(l)))
@@ -967,12 +992,15 @@ fn follow(
             for (l, oid) in others.into_iter().filter(|(l, _)| l.source.follow.is_none()) {
                 save_position(data_dir, group, l, oid)?;
             }
-            if to_fill.is_empty() {
-                // After a kill, the limit may still be further than the server's log.
+            if !resume {
+                read_to = 0;
+            } else if !server.is_standby {
+                // After a kill, the limit may still be further than the server's log. That of a standby can end
+                // before what the indexes have from another server, which it may never get.
                 read_to = read_to.min(pg::log_end(ask)?);
-                ask.end_kept_session();
-            } else {
-                ask.end_kept_session();
+            }
+            ask.end_kept_session();
+            if !to_fill.is_empty() {
                 // Until the end is known, any failover means reading the tables again.
                 if resume {
                     remember(u64::MAX)?;
@@ -982,7 +1010,7 @@ fn follow(
                 for (l, oid) in to_fill {
                     fill(&db, group, l, data_dir, oid)?;
                 }
-                read_to = pg::log_end(cfg)?;
+                read_to = read_to.max(pg::log_end(cfg)?);
             }
             let mut p = CdcProcessor::new_multi(entries, Some(ckpt))?;
             for ((schema, table), oid) in tables.iter().zip(&oids) {
@@ -994,12 +1022,16 @@ fn follow(
                 p.record_checkpoint(lsn)?;
             }
             p.set_limit(server_file, format!("{} {}", server.system, server.timeline), read_to)?;
+            let followed = cfg.clone();
             for l in &queries {
                 p.follow_query(followed_query(&db, l, data_dir, group, oid_of(l))?);
             }
             let (now, publication, names) = (db.clone(), cfg.publication.clone(), tables.clone());
             let filled = oids.clone();
             p.set_look(Arc::new(move || {
+                if server.is_standby {
+                    pg::wait_for_replay(&followed, &server, 0)?;
+                }
                 let mut published = now.publishes(&publication, &names, &[])?;
                 let oids = published.oids(&names);
                 for ((name, had), oid) in names.iter().zip(&filled).zip(&oids) {
@@ -1106,11 +1138,33 @@ fn follow(
     }
 }
 
+/// Waits a minute at a standby where following would begin anew, as the address of a primary can lead to the next
+/// one a moment before that takes over. Fails when it has, and following then goes on there.
+fn wait_for_primary(cfg: &PgReplConfig, server: &ServerIdentity) -> io::Result<()> {
+    talonsearch_core::log!(
+        "talonsearch: the address leads to a standby now; if that does not take over within a minute, the tables are read again there"
+    );
+    for _ in 0..60 {
+        thread::sleep(Duration::from_secs(1));
+        pg::wait_for_replay(cfg, server, 0)?;
+    }
+    Ok(())
+}
+
 /// Makes the slot, in place of one that has older changes. From PostgreSQL 17 on it can move to a standby that takes over.
-fn create_slot(db: &Database, slot: &str) -> io::Result<()> {
+fn create_slot(db: &Database, slot: &str, is_standby: bool) -> io::Result<()> {
     let version = db.rows("SELECT current_setting('server_version_num')")?;
     let version = version.first().and_then(|r| r.first()?.as_deref()?.parse::<u32>().ok());
-    let failover = if version.is_some_and(|v| v >= 170_000) { ", failover => true" } else { "" };
+    if is_standby {
+        if version.is_some_and(|v| v < 160_000) {
+            return Err(fail("a standby can be followed from PostgreSQL 16 on; use the address of the primary, or set `every` on the source to poll instead"));
+        }
+        talonsearch_core::log!(
+            "talonsearch: making a slot on the standby, which waits for a snapshot that the primary writes every 15s when it has changes; this on the primary ends the wait: SELECT pg_log_standby_snapshot()"
+        );
+    }
+    let can_move = !is_standby && version.is_some_and(|v| v >= 170_000);
+    let failover = if can_move { ", failover => true" } else { "" };
     db.setup(&format!(
         "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = {}",
         quote_literal(slot)
@@ -1180,6 +1234,7 @@ impl Database {
 /// each that it does not.
 fn prepare_publication(
     db: &Database,
+    is_standby: bool,
     publication: &str,
     tables: &[(String, String)],
     as_whole: bool,
@@ -1195,6 +1250,9 @@ fn prepare_publication(
     let Some(sql) = needed()? else {
         return Ok(());
     };
+    if is_standby {
+        return Err(fail(format!("run this on the primary as the table owner, then start again once the standby has it: {sql}")));
+    }
     if db.setup(&sql).is_ok() {
         return Ok(());
     }

@@ -131,6 +131,13 @@ pub fn parse_db_url(
         }
     }
 
+    let is_kind = |pair: &str| pair.starts_with("target_session_attrs=");
+    if hostport.contains(',') || query.is_some_and(|q| q.split('&').any(is_kind)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a database url names one server, without target_session_attrs. For several, put a proxy such as HAProxy in front, which always leads to the right one",
+        ));
+    }
     if !hostport.is_empty() {
         if let Some(bracket_end) = hostport.strip_prefix('[').and_then(|s| s.find(']')) {
             parsed.host = Some(hostport[1..=bracket_end].to_owned());

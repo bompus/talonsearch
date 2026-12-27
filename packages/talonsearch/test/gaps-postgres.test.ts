@@ -768,35 +768,6 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
     }
   }, 60_000);
 
-  test("a missing right is named, with the statement that gives it", async () => {
-    db.exec("CREATE DATABASE strict");
-    const url = db.url.replace(/postgres$/, "strict");
-    const exec = (sql: string) => pgRun("psql", [url, "-qAtv", "ON_ERROR_STOP=1", "-c", sql]);
-    exec("CREATE TABLE guarded (id int PRIMARY KEY, title text)");
-    exec("INSERT INTO guarded VALUES (1, 'Row')");
-    exec('CREATE ROLE "search-reader" LOGIN REPLICATION');
-    exec('GRANT SELECT ON guarded TO "search-reader"');
-    exec("CREATE PUBLICATION guarded FOR TABLE guarded");
-    exec("REVOKE EXECUTE ON FUNCTION pg_control_system() FROM PUBLIC");
-    exec("REVOKE EXECUTE ON FUNCTION pg_walfile_name(pg_lsn) FROM PUBLIC");
-    const dir = served("guarded", "guarded");
-    const reader = url.replace("//app", "//search-reader");
-    let p = start("talonsearch", ["serve"], dir, reader);
-    try {
-      for (const name of ["pg_control_system", "pg_walfile_name"]) {
-        await until(p.log, async () => p.process.exitCode !== null);
-        const [grant] = /GRANT EXECUTE ON FUNCTION .* TO "search-reader"/.exec(p.log()) ?? [];
-        expect(grant).toContain(name);
-        exec(grant ?? "");
-        p = start("talonsearch", ["serve"], dir, reader);
-      }
-      await p.says("following changes");
-      expect(titles(dir, "guarded")).toEqual(["Row"]);
-    } finally {
-      await p.stop();
-    }
-  }, 30_000);
-
   test("misses nothing when its slot is moved while a later table is still read", async () => {
     const own = await server("moved-slot");
     own.exec("CREATE TABLE early (id int PRIMARY KEY, title text)");

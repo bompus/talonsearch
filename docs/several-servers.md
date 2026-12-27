@@ -23,3 +23,24 @@ WHERE pg_is_in_recovery() AND slot_type = 'logical' AND failover AND NOT synced 
 ```
 
 MySQL and MariaDB give each server its own change log positions, so `serve` always reads the tables again after a failover there.
+
+## Taking the load off the primary
+
+From PostgreSQL 16 on, `url` can be the address of a standby. `serve` then reads the tables and follows the changes there, and never connects to the primary. It needs:
+
+- `wal_level = logical` on both servers, and `hot_standby_feedback = on` on the standby. Without the second one, the primary can remove what the slot still needs, and the tables are read again.
+- A publication, made on the primary by the owner of the tables: `CREATE PUBLICATION talonsearch FOR TABLE products`. When one is missing or not right, `serve` ends and says which statement to run there.
+- The same rights as on a primary. The slot is made on the standby, with `_standby` after its name.
+
+**The first start can take a while:** a new slot on a standby waits for a snapshot that the primary writes every 15 seconds, and only when something has changed. `SELECT pg_log_standby_snapshot()` on the primary, once or a few times, ends the wait.
+
+**One address is one server.** A proxy may lead to another server when the first one is gone, but must not spread connections over several standbys: `serve` follows the slot of one, and would start again each time. A list of hosts and `target_session_attrs` are refused.
+
+**When the standby takes over, or the address leads elsewhere,** the rules are those from above: `serve` continues where the new server has its slot and all that the index has, and otherwise reads the tables again while it keeps answering. After a failover amid changes, expect it to read them again. When that server fails over in turn, the tables are read again too, as PostgreSQL copies no slot that was made on a standby. When the address of a primary leads to a standby, `serve` first waits a minute for that one to take over.
+
+**A slot stays behind** on a server that the address no longer leads to, and has that server keep its change log until the disk is full. Drop it there, or set a limit with `max_slot_wal_keep_size`:
+
+```sql
+SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots
+WHERE slot_name LIKE 'talonsearch%' AND NOT active;
+```
