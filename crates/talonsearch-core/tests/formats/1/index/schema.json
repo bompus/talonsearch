@@ -1,0 +1,31 @@
+{
+  "stemmer": "french",
+  "weight_title": 3.0,
+  "weight_code": 2.5,
+  "weight_body": 1.0,
+  "docstore_block_size": 8,
+  "synonyms": [
+    [
+      "tasse",
+      "mug"
+    ]
+  ],
+  "fields": {
+    "id": "sku",
+    "title": "name",
+    "body": [
+      "summary",
+      "notes"
+    ],
+    "tenant_id": "account",
+    "category": "kind",
+    "status": "state",
+    "year": "made"
+  },
+  "stored": [
+    "price",
+    "tags",
+    "summary"
+  ],
+  "id_type": "string"
+}

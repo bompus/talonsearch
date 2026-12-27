@@ -37,6 +37,7 @@ mod checked;
 pub mod codec;
 pub mod dict;
 pub mod doc;
+mod export;
 mod fold;
 pub mod freeze;
 mod html;
@@ -108,6 +109,7 @@ pub use crate::doc::{
     FilterSpec, NoHits, ParsedSearchRequest, QueryKind, ScoreExplain, SearchHit, SearchProfile,
     SearchRequest, SearchResponse, SegmentProfile, SortBy, TermExplain, WordCount,
 };
+pub use crate::export::StoredDocs;
 pub use crate::ids_request::IdsRequest;
 pub use crate::ingest::{ArrivingBatch, SyncReport, UpdateReport};
 pub use crate::json::{read_json, read_json_object, UniqueFields};
@@ -686,7 +688,7 @@ impl TalonEngine {
             .iter()
             .map(|n| MmapSegment::open(&root_dir.join(n)))
             .collect::<std::io::Result<_>>()?;
-        opened.iter().try_for_each(MmapSegment::check_ids)?;
+        opened.iter().try_for_each(|seg| seg.check_ids())?;
         let mut manifest_segs = Vec::with_capacity(names.len());
         for (i, name) in names.iter().enumerate() {
             let older = &opened[i];
@@ -876,15 +878,7 @@ impl EngineCore {
             base_ts.into_iter().map(SegmentTombstones::from_bitmap).collect();
         let init_meta = aggregate_meta(&segments, &init_ts);
 
-        let wal_upto = match access {
-            // Bytes past the published offset can belong to a write that is about to fail.
-            Access::Read(g, offset)
-                if g == generation && !Self::has_more_than(root_dir, offset) =>
-            {
-                offset
-            }
-            _ => u64::MAX,
-        };
+        let wal_upto = Self::wal_end(root_dir, generation, access);
         #[cfg(test)]
         if matches!(access, Access::Read(..)) {
             maintenance::tests::before_reading_wal();
@@ -911,6 +905,19 @@ impl EngineCore {
         })
     }
 
+    /// How far to read the WAL that goes with the manifest of `generation`.
+    fn wal_end(root_dir: &Path, generation: u64, access: Access) -> u64 {
+        match access {
+            // Bytes past the published offset can belong to a write that is about to fail.
+            Access::Read(g, offset)
+                if g == generation && !Self::has_more_than(root_dir, offset) =>
+            {
+                offset
+            }
+            _ => u64::MAX,
+        }
+    }
+
     /// Loads a snapshot for a live reader, or `None` when the writer replaced the segments
     /// meanwhile.
     ///
@@ -924,13 +931,30 @@ impl EngineCore {
         shm: &ShmReader,
         prev: Option<(&[ManifestSegment], &[Arc<MmapSegment>])>,
     ) -> std::io::Result<Option<EngineSnapshot>> {
-        let (generation, wal_offset) = shm.snapshot_versions();
-        let access = Access::Read(generation, wal_offset);
-        let mut s = match Self::load_snapshot_from_manifest(root_dir, schema, access, prev) {
+        let loaded = Self::load_at_one_moment(root_dir, shm, |access| {
+            let s = Self::load_snapshot_from_manifest(root_dir, schema, access, prev)?;
+            Ok((s.generation, s))
+        })?;
+        Ok(loaded.map(|((generation, wal_offset), s)| EngineSnapshot {
+            generation,
+            wal_offset,
+            ..s
+        }))
+    }
+
+    /// What `load` reads of the files of one generation, which it gives too, and the versions that were
+    /// published before. `None` when it read files of several moments.
+    fn load_at_one_moment<T>(
+        root_dir: &Path,
+        shm: &ShmReader,
+        load: impl FnOnce(Access) -> std::io::Result<(u64, T)>,
+    ) -> std::io::Result<Option<((u64, u64), T)>> {
+        let versions = shm.snapshot_versions();
+        let (generation, loaded) = match load(Access::Read(versions.0, versions.1)) {
             // The writer has deleted a segment meanwhile, and had published another state before.
             Err(e)
                 if is_damaged(&e)
-                    && (shm.snapshot_versions().0 != generation
+                    && (shm.snapshot_versions().0 != versions.0
                         || !shm.is_still(&root_dir.join("state.shm"))
                         || !root_dir.join("manifest.json").exists()) =>
             {
@@ -938,20 +962,12 @@ impl EngineCore {
             }
             loaded => loaded?,
         };
-        if Self::read_manifest(root_dir)?.generation != s.generation {
-            return Ok(None);
-        }
         // An unpublished generation's WAL is read to its end, which is only right while the writer
         // has not moved on.
-        if s.generation != generation && shm.snapshot_versions() != (generation, wal_offset) {
-            return Ok(None);
-        }
-        if !shm.is_still(&root_dir.join("state.shm")) {
-            return Ok(None);
-        }
-        s.generation = generation;
-        s.wal_offset = wal_offset;
-        Ok(Some(s))
+        let same = Self::read_manifest(root_dir)?.generation == generation
+            && (generation == versions.0 || shm.snapshot_versions() == versions)
+            && shm.is_still(&root_dir.join("state.shm"));
+        Ok(same.then_some((versions, loaded)))
     }
 
     fn open_reader_snapshot(
@@ -959,15 +975,21 @@ impl EngineCore {
         schema: &IndexSchema,
         shm: &ShmReader,
     ) -> std::io::Result<EngineSnapshot> {
+        Self::until_one_moment(|| Self::load_reader_snapshot(root_dir, schema, shm, None))
+    }
+
+    /// The first thing that `load` gives, or its error when that does not pass.
+    fn until_one_moment<T>(
+        mut load: impl FnMut() -> std::io::Result<Option<T>>,
+    ) -> std::io::Result<T> {
         for _ in 0..100 {
             // An error here can mean the writer has just deleted a file it no longer needs.
-            if let Ok(Some(s)) = Self::load_reader_snapshot(root_dir, schema, shm, None) {
-                return Ok(s);
+            if let Ok(Some(loaded)) = load() {
+                return Ok(loaded);
             }
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        Self::load_reader_snapshot(root_dir, schema, shm, None)?
-            .ok_or_else(|| std::io::Error::other("the index kept changing while it was opened"))
+        load()?.ok_or_else(|| std::io::Error::other("the index kept changing while it was opened"))
     }
 
     /// Whether the WAL goes on past the published `offset` with no writer that could still take

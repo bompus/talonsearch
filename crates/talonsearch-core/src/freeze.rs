@@ -5,7 +5,7 @@ use crate::memtable::whole_writes;
 use crate::schema::IndexSchema;
 use crate::segment::SEGMENT_FILES;
 use crate::shm::{ShmReader, ShmWriter};
-use crate::{EngineCore, EngineManifest, TalonEngine};
+use crate::{EngineCore, EngineManifest, StoredDocs, TalonEngine};
 use std::fs;
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -149,10 +149,12 @@ pub struct Contents {
     pub generation: u64,
     pub documents: usize,
     pub schema: IndexSchema,
+    /// It has an earlier format, so this version can only get its documents out, with `StoredDocs`.
+    pub is_outdated: bool,
 }
 
 /// Opens every segment and reads the log, all of which must be whole. Leaves a `state.shm`, which
-/// readers need.
+/// readers need. Of an index with an earlier format, opens only what has its documents.
 pub fn inspect(frozen: &Path) -> io::Result<Contents> {
     let generation = EngineCore::read_manifest(frozen)?.generation;
     let log = fs::read(frozen.join("l0.wal"))?;
@@ -162,11 +164,19 @@ pub fn inspect(frozen: &Path) -> io::Result<Contents> {
     }
     drop(log);
     drop(ShmWriter::open_or_create(&frozen.join("state.shm"), generation, length)?);
-    let opened = TalonEngine::open_read_only_live(frozen)?;
+    let opened = match TalonEngine::open_read_only_live(frozen) {
+        Ok(opened) => opened,
+        Err(e) => {
+            let stored = StoredDocs::open(frozen).ok();
+            let stored = stored.filter(|s| s.is_outdated() && s.problems().is_empty()).ok_or(e)?;
+            let (documents, schema) = (stored.len(), stored.schema().clone());
+            return Ok(Contents { generation, documents, schema, is_outdated: true });
+        }
+    };
     // One that is cut or missing does not keep an index from being opened.
     opened.snap.load().segments.iter().try_for_each(|seg| seg.check_found())?;
     let (documents, schema) = (opened.sizes().documents, opened.schema().clone());
-    Ok(Contents { generation, documents, schema })
+    Ok(Contents { generation, documents, schema, is_outdated: false })
 }
 
 /// An error if `file`, one of those in [`Frozen`], is a file of a segment that has changed since it was

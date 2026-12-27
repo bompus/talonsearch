@@ -1,2 +1,4 @@
 # Store text files with LF and check them out with LF on every platform.
 * text=auto eol=lf
+# Indexes that earlier versions made, byte for byte.
+crates/talonsearch-core/tests/formats/*/index/** -text

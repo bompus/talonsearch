@@ -52,6 +52,11 @@ pub(crate) fn to_text(html: &str) -> Cow<'_, str> {
     Cow::Owned(page.out)
 }
 
+/// HTML that `to_text` turns into `text`.
+pub(crate) fn from_text(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;")
+}
+
 struct Page<'a> {
     html: &'a str,
     out: String,

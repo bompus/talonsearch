@@ -20,7 +20,7 @@ use std::fmt;
 use std::fs::{self, File};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::io::{self, BufWriter, Write};
-use std::ops::Range;
+use std::ops::{Deref, Range};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -2506,7 +2506,7 @@ fn read_col_strings(raw: &[u8], c: &mut usize, live: &[bool]) -> Option<Vec<Stri
 fn decode_docs_from_raw(
     raw: &[u8],
     base_doc: u32,
-    seg: &MmapSegment,
+    seg: &StoredSegment,
     live: impl Fn(usize) -> bool,
 ) -> Option<Vec<DocInput>> {
     if raw.len() < 5 || (raw[0] & 0x80) == 0 {
@@ -3002,22 +3002,11 @@ fn canonicalize_filter_key(filter: &FilterSpec) -> Cow<'_, FilterSpec> {
 
 /// Immutable memory-mapped TalonSearch segment (Segment Format v2.2).
 pub struct MmapSegment {
-    seg_id: u64,
-    /// The name of its folder.
-    name: String,
-    pub meta: SegmentMeta,
+    stored: StoredSegment,
     pub(crate) postings: Checked,
     pub(crate) positions: Checked,
     pub(crate) title_postings: Checked,
     pub(crate) title_positions: Checked,
-    docstore: Checked,
-    docids: Checked,
-    docids_mode: u8,
-    docids_monotonic: bool,
-    /// Where the documents are listed in the order of their IDs, when that is another order.
-    docids_perm_offset: usize,
-    pub min_ext_id: u64,
-    pub max_ext_id: u64,
     /// These two are errors if their first part is damaged.
     dict: Result<TermDict, Damaged>,
     infix: Result<InfixDict, Damaged>,
@@ -3028,14 +3017,46 @@ pub struct MmapSegment {
     sort_runs: OnceLock<Option<SortRuns>>,
     /// How many sort keys came from stored documents while `sort_runs` was not made.
     keys_unpacked: AtomicU32,
+    filter_cache: RwLock<FilterMapCache>,
+}
+
+/// The documents of a segment and their IDs, without the words that a search needs. `export` reads
+/// them in formats that a search cannot use, so they can be opened by themselves.
+pub struct StoredSegment {
+    seg_id: u64,
+    /// The name of its folder.
+    name: String,
+    pub meta: SegmentMeta,
+    docstore: Checked,
+    docids: Checked,
+    docids_mode: u8,
+    docids_monotonic: bool,
+    /// Where the documents are listed in the order of their IDs, when that is another order.
+    docids_perm_offset: usize,
+    pub min_ext_id: u64,
+    pub max_ext_id: u64,
     docstore_idx: MmapDocstoreIndex,
     docstore_dict_file: Option<Checked>,
     docstore_ddict_lazy: OnceLock<Option<UnpackDict>>,
-    filter_cache: RwLock<FilterMapCache>,
     /// Set once a damaged part was read.
     damaged: Arc<OnceLock<Damaged>>,
     /// Segments of earlier versions have no checksums.
     has_sums: bool,
+}
+
+impl Deref for MmapSegment {
+    type Target = StoredSegment;
+
+    #[inline]
+    fn deref(&self) -> &StoredSegment {
+        &self.stored
+    }
+}
+
+impl fmt::Debug for StoredSegment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredSegment").field("meta", &self.meta).finish_non_exhaustive()
+    }
 }
 
 impl fmt::Debug for MmapSegment {
@@ -3046,54 +3067,24 @@ impl fmt::Debug for MmapSegment {
 
 impl MmapSegment {
     pub fn open(index_dir: &Path) -> io::Result<Self> {
-        let sums = SegmentSums::open(index_dir)?;
-        let meta_file = sums.file(index_dir, "meta.json")?;
-        let meta: SegmentMeta =
-            serde_json::from_slice(meta_file.all()?).map_err(|e| meta_file.why(e))?;
-        if meta.word_rules != WORD_RULES {
+        let sums = StoredSegment::open_sums(index_dir)?;
+        let stored = StoredSegment::open_with(index_dir, &sums)?;
+        let format = stored.meta.word_rules;
+        if format != WORD_RULES {
+            // `StoredSegment::open` has refused a newer one.
+            let index = index_dir.parent().unwrap_or(index_dir).display();
             let why = format!(
-                "the index has format {}, and this version of TalonSearch reads only format {WORD_RULES}; build the index again from its documents",
-                meta.word_rules
+                "the index has format {format}, and this version of TalonSearch reads only format {WORD_RULES}; build the index again from its documents. If you do not have them any more, `talonsearch export '{index}' documents.jsonl.zst` gets them out of it"
             );
             return Err(io::Error::new(io::ErrorKind::InvalidData, why));
         }
-        if meta.has_sums && !sums.are_there() {
-            return Err(sums.missing().into());
-        }
-
         let open = |name| sums.file(index_dir, name);
         let (postings, positions) = (open("postings.bin")?, open("positions.bin")?);
         let title_postings = open("title_postings.bin")?;
         let title_positions = open("title_positions.bin")?;
-        let (docstore, docids) = (open("docstore.bin")?, open("docids.bin")?);
         #[cfg(unix)]
-        for file in [&postings, &positions, &title_postings, &title_positions, &docstore, &docids] {
+        for file in [&postings, &positions, &title_postings, &title_positions] {
             file.advise_random();
-        }
-
-        let docids_mmap = docids.raw();
-        docids.try_slice(0, DOCID_FILE_HDR)?;
-        if docids_mmap.len() < DOCID_FILE_HDR
-            || u32::from_le_bytes(docids_mmap[0..4].try_into().unwrap()) != DOCID_MAGIC
-        {
-            return Err(docids.why("bad docids.bin magic").into());
-        }
-        let docids_count = u32::from_le_bytes(docids_mmap[4..8].try_into().unwrap()) as usize;
-        let docids_mode = docids_mmap[8];
-        let docids_monotonic = docids_mmap[9] != 0;
-        let min_ext_id = u64::from_le_bytes(docids_mmap[12..20].try_into().unwrap());
-        let max_ext_id = u64::from_le_bytes(docids_mmap[20..28].try_into().unwrap());
-        let needed_docids_len = match docids_mode {
-            DOCID_MODE_CONSECUTIVE => DOCID_FILE_HDR,
-            DOCID_MODE_U32_OFFSET => DOCID_FILE_HDR + docids_count * 4,
-            DOCID_MODE_RAW_U64 => DOCID_FILE_HDR + docids_count * 8,
-            _ => return Err(docids.why("bad docids.bin mode").into()),
-        };
-        let order_len = if docids_monotonic { 0 } else { docids_count * 4 };
-        if docids_mmap.len() < needed_docids_len + order_len
-            || docids_count != meta.doc_count as usize
-        {
-            return Err(docids.why("truncated docids.bin").into());
         }
 
         // Keep open fds / mmaps for lazy files so live readers survive compaction unlinking old dirs.
@@ -3102,28 +3093,13 @@ impl MmapSegment {
         let dict = TermDict::open(dict_file).map_err(|e| sums.told("dict.zst", &e));
         let infix = InfixDict::open(infix_file).map_err(|e| sums.told("infix.zst", &e));
         let roaring_file = open("roaring.bin")?;
-        let docstore_dict_file = match open("docstore.dict") {
-            Ok(file) => (!file.is_empty()).then_some(file),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
-        };
-        let docstore_idx = MmapDocstoreIndex::open(open("docstore.idx")?)?;
 
         Ok(Self {
-            name: index_dir.file_name().unwrap_or_default().to_string_lossy().into_owned(),
-            seg_id: NEXT_SEGMENT_ID.fetch_add(1, Ordering::Relaxed),
-            meta,
+            stored,
             postings,
             positions,
             title_postings,
             title_positions,
-            docstore,
-            docids,
-            docids_mode,
-            docids_monotonic,
-            docids_perm_offset: needed_docids_len,
-            min_ext_id,
-            max_ext_id,
             dict,
             infix,
             roaring_file,
@@ -3131,16 +3107,11 @@ impl MmapSegment {
             roaring_damage: OnceLock::new(),
             sort_runs: OnceLock::new(),
             keys_unpacked: AtomicU32::new(0),
-            docstore_idx,
-            docstore_dict_file,
-            docstore_ddict_lazy: OnceLock::new(),
             filter_cache: RwLock::new(FilterMapCache {
                 map: FxHashMap::default(),
                 order: VecDeque::with_capacity(FILTER_CACHE_CAP),
                 total_bytes: 0,
             }),
-            damaged: sums.damaged(),
-            has_sums: sums.are_there(),
         })
     }
 
@@ -3148,11 +3119,6 @@ impl MmapSegment {
     #[inline]
     pub fn dict(&self) -> &TermDict {
         self.dict.as_ref().unwrap_or_else(|why| why.clone().stop())
-    }
-
-    /// An error if a file was found to be damaged, at the latest when the segment was opened.
-    pub(crate) fn check_found(&self) -> io::Result<()> {
-        self.damaged.get().map_or(Ok(()), |why| Err(why.clone().into()))
     }
 
     /// Whether a merge would make files again that are damaged, or that nothing can check. Reads all of
@@ -3170,16 +3136,6 @@ impl MmapSegment {
             || self.dict.as_ref().map_or(true, |d| !d.is_whole())
             || self.infix.as_ref().map_or(true, |i| !i.is_whole())
             || lists.into_iter().any(|file| file.all().is_err())
-    }
-
-    /// Whether there is a dictionary that documents can be packed with.
-    pub(crate) fn has_right_docstore_dict(&self) -> bool {
-        self.docstore_dict_file.as_ref().is_some_and(|file| file.all().is_ok())
-    }
-
-    /// Checks the IDs of all documents, for whatever cannot stop in the middle.
-    pub(crate) fn check_ids(&self) -> io::Result<()> {
-        Ok(self.docids.all().map(drop)?)
     }
 
     /// Lazily decodes `roaring.bin` on first filtered, faceted, or year-sorted query (0 ms / 0 B
@@ -3255,17 +3211,6 @@ impl MmapSegment {
         )
     }
 
-    #[inline]
-    fn docstore_ddict(&self) -> Option<&UnpackDict> {
-        self.docstore_ddict_lazy
-            .get_or_init(|| {
-                // Without the right one, no document can be unpacked.
-                let bytes = |file: &Checked| file.all().map_or_else(|_| Vec::new(), <[u8]>::to_vec);
-                self.docstore_dict_file.as_ref().map(|f| UnpackDict::new(&bytes(f)))
-            })
-            .as_ref()
-    }
-
     /// Looks up a previously resolved filter in this segment's O(1) read-shared bounded cache.
     #[inline]
     pub fn get_cached_filter(&self, filter: &FilterSpec) -> Option<CachedFilter> {
@@ -3305,6 +3250,149 @@ impl MmapSegment {
         guard.map.insert(key, (entry, approx_bytes));
     }
 
+    /// The spellings. Ends the request when they cannot be read.
+    pub fn infix(&self) -> &InfixDict {
+        self.infix.as_ref().unwrap_or_else(|why| why.clone().stop())
+    }
+
+    /// Resolves the compact title-only `TermMeta` for `(tid, full_meta)`, returning `None` if the
+    /// term never occurs in `title`.
+    #[inline]
+    pub fn resolve_title_meta(&self, tid: u32, full_meta: TermMeta) -> Option<TermMeta> {
+        if full_meta.is_pulsed() {
+            ((full_meta.pulsed_tf() & 2) != 0).then_some(full_meta)
+        } else {
+            self.dict().lookup_title_meta(tid)
+        }
+    }
+}
+
+/// Whether the segment says that its format came after this program.
+pub(crate) fn is_of_later_version(index_dir: &Path) -> bool {
+    #[derive(Deserialize)]
+    struct Format {
+        #[serde(default)]
+        word_rules: u32,
+    }
+    let format = fs::read(index_dir.join("meta.json")).ok();
+    let format = format.and_then(|meta| serde_json::from_slice::<Format>(&meta).ok());
+    format.is_some_and(|format| format.word_rules > WORD_RULES)
+}
+
+impl StoredSegment {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Opens a segment of this format or an older one.
+    pub fn open(index_dir: &Path) -> io::Result<Self> {
+        Self::open_with(index_dir, &Self::open_sums(index_dir)?)
+    }
+
+    /// The checksums of a segment that this version can read, as a later one may have them in another form.
+    fn open_sums(index_dir: &Path) -> io::Result<SegmentSums> {
+        if is_of_later_version(index_dir) {
+            let why = format!(
+                "the index was made by a later version of TalonSearch, and this one reads no format after {WORD_RULES}; use the version that made it, or a later one"
+            );
+            return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+        }
+        SegmentSums::open(index_dir)
+    }
+
+    fn open_with(index_dir: &Path, sums: &SegmentSums) -> io::Result<Self> {
+        let meta_file = sums.file(index_dir, "meta.json")?;
+        let meta: SegmentMeta =
+            serde_json::from_slice(meta_file.all()?).map_err(|e| meta_file.why(e))?;
+        if meta.has_sums && !sums.are_there() {
+            return Err(sums.missing().into());
+        }
+
+        // Open files stay readable for a reader after a merge has deleted them.
+        let open = |name| sums.file(index_dir, name);
+        let (docstore, docids) = (open("docstore.bin")?, open("docids.bin")?);
+        #[cfg(unix)]
+        for file in [&docstore, &docids] {
+            file.advise_random();
+        }
+
+        let docids_mmap = docids.raw();
+        docids.try_slice(0, DOCID_FILE_HDR)?;
+        if docids_mmap.len() < DOCID_FILE_HDR
+            || u32::from_le_bytes(docids_mmap[0..4].try_into().unwrap()) != DOCID_MAGIC
+        {
+            return Err(docids.why("bad docids.bin magic").into());
+        }
+        let docids_count = u32::from_le_bytes(docids_mmap[4..8].try_into().unwrap()) as usize;
+        let docids_mode = docids_mmap[8];
+        let docids_monotonic = docids_mmap[9] != 0;
+        let min_ext_id = u64::from_le_bytes(docids_mmap[12..20].try_into().unwrap());
+        let max_ext_id = u64::from_le_bytes(docids_mmap[20..28].try_into().unwrap());
+        let needed_docids_len = match docids_mode {
+            DOCID_MODE_CONSECUTIVE => DOCID_FILE_HDR,
+            DOCID_MODE_U32_OFFSET => DOCID_FILE_HDR + docids_count * 4,
+            DOCID_MODE_RAW_U64 => DOCID_FILE_HDR + docids_count * 8,
+            _ => return Err(docids.why("bad docids.bin mode").into()),
+        };
+        let order_len = if docids_monotonic { 0 } else { docids_count * 4 };
+        if docids_mmap.len() < needed_docids_len + order_len
+            || docids_count != meta.doc_count as usize
+        {
+            return Err(docids.why("truncated docids.bin").into());
+        }
+
+        let docstore_dict_file = match open("docstore.dict") {
+            Ok(file) => (!file.is_empty()).then_some(file),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        let docstore_idx = MmapDocstoreIndex::open(open("docstore.idx")?)?;
+
+        Ok(Self {
+            seg_id: NEXT_SEGMENT_ID.fetch_add(1, Ordering::Relaxed),
+            name: index_dir.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            meta,
+            docstore,
+            docids,
+            docids_mode,
+            docids_monotonic,
+            docids_perm_offset: needed_docids_len,
+            min_ext_id,
+            max_ext_id,
+            docstore_idx,
+            docstore_dict_file,
+            docstore_ddict_lazy: OnceLock::new(),
+            damaged: sums.damaged(),
+            has_sums: sums.are_there(),
+        })
+    }
+
+    #[inline]
+    fn docstore_ddict(&self) -> Option<&UnpackDict> {
+        self.docstore_ddict_lazy
+            .get_or_init(|| {
+                // Without the right one, no document can be unpacked.
+                let bytes = |file: &Checked| file.all().map_or_else(|_| Vec::new(), <[u8]>::to_vec);
+                self.docstore_dict_file.as_ref().map(|f| UnpackDict::new(&bytes(f)))
+            })
+            .as_ref()
+    }
+
+    /// An error if a file was found to be damaged, at the latest when the segment was opened.
+    pub(crate) fn check_found(&self) -> io::Result<()> {
+        self.damaged.get().map_or(Ok(()), |why| Err(why.clone().into()))
+    }
+
+    /// Whether there is a dictionary that documents can be packed with.
+    pub(crate) fn has_right_docstore_dict(&self) -> bool {
+        self.docstore_dict_file.as_ref().is_some_and(|file| file.all().is_ok())
+    }
+
+    /// Checks the IDs of all documents, for whatever cannot stop in the middle.
+    pub(crate) fn check_ids(&self) -> io::Result<()> {
+        Ok(self.docids.all().map(drop)?)
+    }
+
     #[inline]
     pub const fn docids_monotonic(&self) -> bool {
         self.docids_monotonic
@@ -3320,11 +3408,6 @@ impl MmapSegment {
     #[inline]
     pub fn may_contain_ext_id(&self, id: u64) -> bool {
         self.meta.doc_count > 0 && id >= self.min_ext_id && id <= self.max_ext_id
-    }
-
-    /// The spellings. Ends the request when they cannot be read.
-    pub fn infix(&self) -> &InfixDict {
-        self.infix.as_ref().unwrap_or_else(|why| why.clone().stop())
     }
 
     /// O(1) (~1 ns) external ID lookup directly from mmap with zero decompression.
@@ -3425,17 +3508,6 @@ impl MmapSegment {
         }
     }
 
-    /// Resolves the compact title-only `TermMeta` for `(tid, full_meta)`, returning `None` if the
-    /// term never occurs in `title`.
-    #[inline]
-    pub fn resolve_title_meta(&self, tid: u32, full_meta: TermMeta) -> Option<TermMeta> {
-        if full_meta.is_pulsed() {
-            ((full_meta.pulsed_tf() & 2) != 0).then_some(full_meta)
-        } else {
-            self.dict().lookup_title_meta(tid)
-        }
-    }
-
     /// Fetches a stored document in L1 by internal doc ordinal (decoding only the target slot).
     pub fn get_doc_by_internal_id(&self, internal_doc: u32) -> io::Result<DocInput> {
         let bs = self.docstore_block_size();
@@ -3461,7 +3533,7 @@ impl MmapSegment {
         size.min((self.meta.doc_count as usize).saturating_sub(block_idx * size))
     }
 
-    fn packed_block(&self, block_idx: usize) -> Option<&[u8]> {
+    pub(crate) fn packed_block(&self, block_idx: usize) -> Option<&[u8]> {
         let (off, len) = self.docstore_idx.get(block_idx)?;
         let block = self.docstore.raw().get(usize::try_from(off).ok()?..)?.get(..len as usize)?;
         self.docstore.is_right_block(block_idx, summed(block)).then_some(block)
@@ -3521,7 +3593,7 @@ impl MmapSegment {
     }
 
     /// The documents of a block whose place in it is `live`.
-    fn decode_stored_block(
+    pub(crate) fn decode_stored_block(
         &self,
         block_idx: usize,
         live: impl Fn(usize) -> bool,
@@ -3908,7 +3980,8 @@ mod tests {
             std::fs::write(dir.join("meta.json"), meta.replace(&ours, other)).unwrap();
             let refused = MmapSegment::open(&dir).unwrap_err();
             assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData);
-            assert!(refused.to_string().contains("build the index again"), "{refused}");
+            let way = if other == newer { "or a later one" } else { "`talonsearch export '" };
+            assert!(refused.to_string().contains(way), "{refused}");
         }
     }
 

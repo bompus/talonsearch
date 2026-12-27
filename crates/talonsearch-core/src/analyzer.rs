@@ -14,6 +14,11 @@ thread_local! {
 
 /// Which rules made the words of a segment. One with another number is not opened, because a search
 /// would miss words in it. Raise it with every change of the words or stems that a text gives.
+///
+/// `StoredDocs` still reads the documents of every earlier number, because an index can be the only place
+/// that has them. So a change of `docstore.*`, `docids.bin`, `tomb_*.roar` or `l0.wal` raises the number
+/// too, and the reader for the files from before it stays. `tests/formats` has an index of each number;
+/// add one of the old number with the change.
 pub(crate) const WORD_RULES: u32 = 2;
 
 /// Longest word that `RecentStems` keeps, in bytes.

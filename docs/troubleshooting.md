@@ -50,7 +50,19 @@ You changed a setting in `talonsearch.json` after the index was made, and the me
 
 ### `the index has format ..., and this version of TalonSearch reads only format ...`
 
-The index was made by an older or a newer version of TalonSearch, which divides texts into words in another way. Searches would miss documents, so it is not opened. Build it again from its documents. With a `source`, run `talonsearch sync --rebuild <index>`. Without one, delete the folder of the index in `data_dir`, or the one that your program opens, and import or write the documents again.
+The index was made by an earlier version of TalonSearch, which divides texts into words in another way. Searches would miss documents, so it is not opened. Build it again from its documents. With a `source`, run `talonsearch sync --rebuild <index>`. Without one, the index still has them:
+
+```bash
+talonsearch export products products.jsonl.zst     # or the folder of an index that your program opens
+mv talonsearch-data/products products-old          # delete it when the new one is right
+talonsearch import products products.jsonl.zst
+```
+
+For an index that only your own program uses, the output of `export` has its `settings`, which the new one needs too. In Rust, `StoredDocs::open` reads such a folder without the command.
+
+### `the index was made by a later version of TalonSearch ...`
+
+This version cannot read it, not even to export its documents. Use the version that made it, or a later one.
 
 ### `the sync received no documents and would delete all ...`
 

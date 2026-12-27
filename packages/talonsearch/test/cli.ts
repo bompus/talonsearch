@@ -32,7 +32,7 @@ export function run(cwd: string, args: string[], env: Record<string, string> = {
     code: r.status,
     err: r.stderr,
     out: r.stdout,
-    json: r.stdout.startsWith("{") ? JSON.parse(r.stdout) : undefined,
+    json: r.stdout.startsWith("{\n") ? JSON.parse(r.stdout) : undefined,
   };
 }
 

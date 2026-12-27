@@ -829,6 +829,81 @@ fn frames_of_writes(raw: &[u8]) -> (Vec<(u8, &[u8])>, usize) {
     (frames, whole.1)
 }
 
+/// What a WAL says of the documents that it names, for `StoredDocs`.
+#[derive(Default)]
+pub(crate) struct Logged {
+    /// The last version of each, or `None` for a deleted one.
+    pub(crate) docs: FxHashMap<u64, Option<DocInput>>,
+    /// What cannot be read.
+    pub(crate) problems: Vec<String>,
+}
+
+/// Reads all whole writes in `raw`, also those behind a damaged one, where a search stops. Of the first
+/// `sure` bytes, nothing may be missing.
+pub(crate) fn read_logged(raw: &[u8], sure: u64) -> Logged {
+    let mut out = Logged::default();
+    let (mut at, mut write) = (0, Vec::new());
+    while at < raw.len() {
+        let next = raw[at..].first_chunk::<4>().map_or(usize::MAX, |len| {
+            (at + WAL_FRAME_HEAD).saturating_add(u32::from_le_bytes(*len) as usize)
+        });
+        let change = first_frame(&raw[at..]).and_then(|(tag, payload)| {
+            let change = match tag & !WAL_MORE {
+                WAL_TAG_DELETE => (u64::from_le_bytes(payload.try_into().ok()?), None),
+                kind @ (WAL_TAG_UPSERT | WAL_TAG_UPSERT_EXT) => {
+                    let doc = decode_wal_doc(kind, payload)?;
+                    (doc.id, Some(doc))
+                }
+                _ => return None,
+            };
+            Some((change, tag & WAL_MORE == 0))
+        });
+        if let Some((change, is_last)) = change {
+            write.push(change);
+            if is_last {
+                out.docs.extend(write.drain(..));
+            }
+        } else {
+            let goes_on = raw.get(next..).is_some_and(|rest| first_frame(rest).is_some());
+            // A write that was stopped halfway is no loss, as nobody was told that it was there.
+            if !goes_on && at as u64 >= sure {
+                break;
+            }
+            // What came before it was there, also of the same write.
+            out.docs.extend(write.drain(..));
+            let of = raw.get(at + WAL_FRAME_HEAD..next.min(raw.len())).and_then(id_in);
+            let of = of.map_or(String::new(), |id| format!(", probably of document {id},"));
+            let rest = if goes_on { "" } else { ", and so are all after it" };
+            out.problems.push(format!(
+                "the change at byte {at} of l0.wal{of} is damaged{rest}; a document that it wrote is missing here, or is the version before"
+            ));
+            if !goes_on {
+                return out;
+            }
+        }
+        at = next;
+    }
+    if (raw.len() as u64) < sure {
+        out.docs.extend(write);
+        out.problems.push(format!(
+            "the end of l0.wal is gone, which had {sure} bytes and has {}; so documents are missing here, or are the version before",
+            raw.len()
+        ));
+    }
+    out
+}
+
+/// The ID in what is left of a document in the WAL.
+fn id_in(payload: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(payload);
+    if let Some((_, key)) = text.rsplit_once("\"key\":\"") {
+        return key.split_once('"').map(|(key, _)| format!("\"{key}\""));
+    }
+    let (_, id) = text.split_once("\"id\":")?;
+    let id: String = id.chars().take_while(char::is_ascii_digit).collect();
+    (!id.is_empty()).then_some(id)
+}
+
 /// How many bytes the whole, undamaged writes at the start of a WAL take.
 pub(crate) fn whole_writes(raw: &[u8]) -> usize {
     frames_of_writes(raw).1

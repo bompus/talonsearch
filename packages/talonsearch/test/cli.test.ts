@@ -7,7 +7,7 @@ import path from "node:path";
 import { TalonHttpClient } from "../src/http.ts";
 import { TalonNativeIndex } from "../src/native-bun.ts";
 import { addressOf } from "./address.ts";
-import { BIN, exe, project, run } from "./cli.ts";
+import { BIN, exe, project, run, until } from "./cli.ts";
 
 describe("backup and restore", () => {
   const config = {
@@ -738,6 +738,7 @@ describe("talonsearch command", () => {
       init: ["--url", "--force"],
       check: [],
       import: ["--replace", "--allow-empty"],
+      export: ["--force"],
       sync: ["--rebuild", "--allow-empty"],
       serve: [],
       search: ["--limit", "--request"],
@@ -784,6 +785,118 @@ describe("talonsearch command", () => {
       expect(results["search"]).toMatchObject({ hits: [{ id: 1 }], total_hits: 1 });
       expect(results["ids"]).toBe("1\n2\n");
     }
+  });
+});
+
+describe("export", () => {
+  const lines = (text: string): string[] => text.trim().split("\n").toSorted();
+
+  test("gives a served index to a new one, in a file, a packed file or a pipe", async () => {
+    const config = {
+      data_dir: "data",
+      http: "none",
+      http_unix: "s.sock",
+      indexes: {
+        notes: { fields: { id: "key", body: ["text", "tags"] }, id_type: "string", stored: ["n"] },
+        copy: { fields: { id: "key", body: ["text", "tags"] }, id_type: "string", stored: ["n"] },
+      },
+    };
+    const dir = project("export", config);
+    const docs = Array.from({ length: 5_000 }, (_, i) => ({
+      key: `é-${i}`,
+      text: `line ${i}\nand "more"`,
+      tags: ["a", "b"],
+      n: i / 7,
+    }));
+    fs.writeFileSync(path.join(dir, "a.jsonl"), docs.map((d) => JSON.stringify(d)).join("\n"));
+    expect(run(dir, ["import", "notes", "a.jsonl"]).code).toBe(0);
+    const server = spawn(BIN, ["serve"], { cwd: dir, stdio: "ignore" });
+    try {
+      const client = new TalonHttpClient({
+        baseUrl: "http://localhost",
+        unix: path.join(dir, "s.sock"),
+      });
+      await until("the server", () => client.health());
+      await client.delete("notes", ["é-1"]);
+      const piped = run(dir, ["export", "notes"]);
+      expect([piped.code, piped.err]).toEqual([0, "talonsearch: 4999 documents\n"]);
+      const plain = run(dir, ["export", "notes", "all.jsonl"]);
+      expect(plain.json).toMatchObject({ documents: 4_999, settings: { id_type: "string" } });
+      expect(run(dir, ["export", "data/notes", "all.jsonl.zst"]).code).toBe(0);
+      const all = fs.readFileSync(path.join(dir, "all.jsonl"), "utf8");
+      expect(all).toBe(piped.out);
+      const packed = Bun.zstdDecompressSync(fs.readFileSync(path.join(dir, "all.jsonl.zst")));
+      expect(packed.toString()).toBe(all);
+      expect(JSON.parse(all.slice(0, all.indexOf("\n")))).toEqual({
+        key: expect.any(String),
+        n: expect.any(Number),
+        text: expect.stringContaining('and "more"\na b'),
+      });
+    } finally {
+      const gone = new Promise((done) => server.once("exit", done));
+      server.kill();
+      await gone;
+    }
+    expect(run(dir, ["import", "copy", "all.jsonl.zst"]).json).toMatchObject({ written: 4_999 });
+    const [one, two] = ["notes", "copy"].map((name) => run(dir, ["export", name]).out);
+    expect(lines(two!)).toEqual(lines(one!));
+
+    const again = run(dir, ["export", "notes", "all.jsonl"]);
+    expect([again.code, again.err]).toEqual([1, expect.stringContaining("--force")]);
+    expect(run(dir, ["export", "copy", "all.jsonl", "--force"]).code).toBe(0);
+    expect(fs.readdirSync(dir).filter((name) => name.endsWith(".part"))).toEqual([]);
+  }, 60_000);
+
+  test("an index of an earlier version names the way, and comes out without a config", () => {
+    const dir = project("export-old");
+    const old = path.resolve(
+      import.meta.dir,
+      "../../../crates/talonsearch-core/tests/formats/1/index",
+    );
+    fs.cpSync(old, path.join(dir, "data/desserts"), { recursive: true });
+    const { settings, ...rest } = run(dir, ["export", "data/desserts", "d.jsonl.zst"]).json;
+    expect(rest).toEqual({ documents: 71, file: "d.jsonl.zst" });
+
+    const config = { data_dir: "data", indexes: { desserts: settings } };
+    fs.writeFileSync(path.join(dir, "talonsearch.json"), JSON.stringify(config));
+    const refused = run(dir, ["import", "desserts", "d.jsonl.zst"]);
+    expect(refused.code).toBe(1);
+    const way = /`talonsearch export '(.*)' (\S+)`/.exec(refused.err)!;
+    expect(run(dir, ["export", way[1]!, way[2]!]).json.documents).toBe(71);
+    expect(run(dir, ["export", "desserts"]).code).toBe(0);
+
+    // A backup of that version is no dead end either, and never takes the place of an index.
+    expect(run(dir, ["backup", "saved"]).json.backups[0].documents).toBe(71);
+    const kept = run(dir, ["restore", "desserts", "saved", "--force"]);
+    expect([kept.code, kept.err]).toEqual([1, expect.stringContaining("is left as it is")]);
+    fs.rmSync(path.join(dir, "data/desserts"), { recursive: true });
+    const back = run(dir, ["restore", "desserts", "saved"]);
+    expect([back.code, back.err]).toEqual([0, expect.stringContaining("talonsearch export")]);
+    expect(run(dir, ["export", "desserts", "b.jsonl"]).json.documents).toBe(71);
+
+    fs.rmSync(path.join(dir, "data/desserts"), { recursive: true });
+    expect(run(dir, ["import", "desserts", "d.jsonl.zst"]).json.written).toBe(71);
+    expect(run(dir, ["search", "desserts", "creme jose"]).json.total_hits).toBe(70);
+  });
+
+  test("names what is damaged, writes the rest, and fails", () => {
+    const dir = project("export-damaged", { data_dir: "data", indexes: { notes: {} } });
+    const docs = Array.from({ length: 30_000 }, (_, i) => ({ id: i + 1, body: `text ${i * 77}` }));
+    fs.writeFileSync(path.join(dir, "a.jsonl"), docs.map((d) => JSON.stringify(d)).join("\n"));
+    expect(run(dir, ["import", "notes", "a.jsonl"]).code).toBe(0);
+    const root = path.join(dir, "data/notes");
+    const files = fs.readdirSync(root).map((name) => path.join(root, name, "docstore.bin"));
+    const file = files.find((f) => fs.existsSync(f) && fs.statSync(f).size > 1_000)!;
+    const bytes = fs.readFileSync(file);
+    bytes.fill(0xff, 500, 520);
+    fs.writeFileSync(file, bytes);
+    const r = run(dir, ["export", "notes", "all.jsonl"]);
+    const lost = r.err.match(/^talonsearch: document \d+ cannot be read/gm)!.length;
+    expect([r.code, lost]).toEqual([1, expect.any(Number)]);
+    expect(lost).toBeWithin(1, 17);
+    expect(r.json.documents).toBe(30_000 - lost);
+    expect(lines(fs.readFileSync(path.join(dir, "all.jsonl"), "utf8"))).toHaveLength(30_000 - lost);
+    expect(run(dir, ["export", "nothing"]).err).toContain("no index `nothing` in the config");
   });
 });
 

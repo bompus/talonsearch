@@ -29,12 +29,13 @@ One file describes every index, and each client can open it too.
 | `talonsearch init [table...]`        | Drafts the file, from the database in `--url` or `$DATABASE_URL` when there is one   |
 | `talonsearch check [index...]`       | Shows three rows from each source as they would be indexed. Writes nothing           |
 | `talonsearch import <index> <file>`  | Loads `.jsonl`, `.json` or `.csv`. `--replace` also deletes documents the file lacks |
+| `talonsearch export <index> [file]`  | Writes every document as JSONL, also of an index that an earlier version made        |
 | `talonsearch sync [index...]`        | Makes indexes match their sources once. `--rebuild` applies changed settings         |
 | `talonsearch serve`                  | Creates the indexes, keeps sources in sync, and serves HTTP                          |
 | `talonsearch search <index> <query>` | Runs one search. `--request <file>` takes a whole one as JSON                        |
 | `talonsearch ids <index> <query>`    | Prints the IDs of all matching documents, one on each line                           |
 
-Results are JSON on stdout and messages go to stderr. The exceptions are `ids` and `serve`, which prints the line `READY` on stdout once it answers, or, [without a listener](#following-without-a-server), once every index is filled. A command that fails exits with status 1. So does one with an option that it does not use. `talonsearch <command> --help` explains one command, with an example.
+Results are JSON on stdout and messages go to stderr. The exceptions are `ids`, `export` without a file, and `serve`, which prints the line `READY` on stdout once it answers, or, [without a listener](#following-without-a-server), once every index is filled. A command that fails exits with status 1. So does one with an option that it does not use. `talonsearch <command> --help` explains one command, with an example.
 
 **Search with filters, facets and the rest:** `--request` reads the body of `POST /indexes/<index>/search` from a file, or from standard input with `-`. Names, defaults, results and errors are those of the server, but no server has to run. It takes the place of the query and of `--limit`; giving both is an error.
 
@@ -43,6 +44,8 @@ echo '{"q":"mug","filter":{"status":"active"},"limit":5}' | talonsearch search p
 ```
 
 **Packed files:** `talonsearch import products products.jsonl.zst` reads a file that is packed with zstd, without unpacking it to disk first. So does building an index from a file in the clients (`buildAndOpen`).
+
+**Getting documents out:** `talonsearch export products products.jsonl.zst` writes all of them with your field names, from which `import` makes the same index again. Without a file they go to stdout. It saves one moment, also while the index is being served, and takes the folder of an index in place of a name, so it needs no `talonsearch.json`. An index has what you mapped or listed in `stored`: other fields were never in it, and a field in `html` comes back as the text that a reader sees. If a document is damaged, it is named, the others are still written, and the exit code is 1.
 
 **CSV:** the first line names the fields, and an empty cell means no value. CSV has no types, so a stored field comes back as text: `12.34` becomes `"12.34"`. Use JSONL to keep numbers, booleans and lists. IDs and mapped fields such as `year` are read as numbers where they need to be.
 

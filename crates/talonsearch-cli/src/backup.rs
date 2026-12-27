@@ -752,7 +752,16 @@ pub(crate) fn restore(
     if next.exists() {
         fs::remove_dir_all(&next)?;
     }
-    fill(&next, store, &backup, idx).inspect_err(|_| {
+    let filled = fill(&next, store, &backup, idx).and_then(|is_outdated| {
+        if is_outdated && old.is_some() {
+            return Err(fail(format!(
+                "the backup is of an earlier version of TalonSearch, and this one could only export its documents, so {} is left as it is; to get at the backup, move that folder to another place first",
+                dir.display()
+            )));
+        }
+        Ok(is_outdated)
+    });
+    let is_outdated = filled.inspect_err(|_| {
         let _ = fs::remove_dir_all(&next);
     })?;
     forget_position(&cfg.data_dir, &idx.name)?;
@@ -761,6 +770,13 @@ pub(crate) fn restore(
     if others {
         talonsearch_core::log!(
             "talonsearch: only you can read the restored `{}` now; other users could read the one before. To let them in, change the access rights of {}",
+            idx.name,
+            dir.display()
+        );
+    }
+    if is_outdated {
+        talonsearch_core::log!(
+            "talonsearch: the backup is of an earlier version, and this one cannot search it. Its documents are safe: run `talonsearch export {0} {0}.jsonl.zst`, delete {1}, and import the file",
             idx.name,
             dir.display()
         );
@@ -810,8 +826,9 @@ fn copy(to: &Path, name: &str, file: &StoredFile, root: &Path) -> io::Result<()>
     out.sync_all()
 }
 
-/// Fills a directory that only this user can enter, and that stays so.
-fn fill(next: &Path, store: &Store, backup: &Backup, idx: &IndexConfig) -> io::Result<()> {
+/// Fills a directory that only this user can enter, and that stays so. Returns whether the index has an
+/// earlier format.
+fn fill(next: &Path, store: &Store, backup: &Backup, idx: &IndexConfig) -> io::Result<bool> {
     create_private_dir(next)?;
     let mut dirs = HashSet::from([next.to_path_buf()]);
     for name in backup.files.keys() {
@@ -840,7 +857,8 @@ fn fill(next: &Path, store: &Store, backup: &Backup, idx: &IndexConfig) -> io::R
             changed.join(", ")
         )));
     }
-    dirs.iter().try_for_each(|d| sync_dir(d))
+    dirs.iter().try_for_each(|d| sync_dir(d))?;
+    Ok(found.is_outdated)
 }
 
 #[cfg(test)]

@@ -1,0 +1,22 @@
+{
+  "generation": 4,
+  "segments": [
+    {
+      "name": "seg_2",
+      "tombstone_file": "tomb_4_seg_2.roar"
+    },
+    {
+      "name": "seg_3",
+      "tombstone_file": "tomb_4_seg_3.roar"
+    },
+    {
+      "name": "seg_4"
+    }
+  ],
+  "next_seg_id": 5,
+  "wal_avgdl": [
+    3.0,
+    0.0,
+    10.987013
+  ]
+}

@@ -27,3 +27,15 @@ rclone sync /backups/files remote:my-bucket/search/files       # and last, delet
 In this order, a run that is stopped halfway leaves no backup in the bucket without its files, and the next run finishes it. To restore, copy it back with `rclone copy remote:my-bucket/search /restored` and run `talonsearch restore products /restored`.
 
 An interrupted backup is not listed, and the next run continues with what it had copied. Times are in UTC. A later version of TalonSearch can read these backups; an earlier one refuses those it does not know.
+
+## Moving to a new version
+
+Most versions open the indexes of the one before. When one does not, because it divides texts into words in another way, it says so and changes nothing. An index with a `source` is then built again with `talonsearch sync --rebuild <index>`. For any other, get the documents out with the new version, and import them:
+
+```bash
+talonsearch export products products.jsonl.zst
+mv talonsearch-data/products products-old
+talonsearch import products products.jsonl.zst
+```
+
+`export` reads the indexes of every earlier version. `restore` puts a backup of one in place too, but only where no index is, as nothing can search it before these three steps.

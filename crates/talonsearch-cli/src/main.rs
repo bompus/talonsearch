@@ -23,8 +23,8 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 use talonsearch_core::{
-    default_threads, DocInput, DocMapper, DocRef, IdsRequest, Mapped, ParsedSearchRequest,
-    SyncReport, TalonEngine,
+    default_threads, DocInput, DocMapper, DocRef, FramePacker, IdsRequest, Mapped,
+    ParsedSearchRequest, StoredDocs, SyncReport, TalonEngine,
 };
 use talonsearchd::{ManagedIndex, ServerOptions};
 
@@ -46,6 +46,9 @@ COMMANDS:
   import <index> <file>      Add documents from .jsonl, .json or .csv, plain or packed
                              with zstd (.jsonl.zst). '-' reads JSONL from stdin.
                              CSV has no types, so stored values come back as text
+  export <index> [file]      Write every document as a line of JSON to stdout or a new file, packed with
+                             zstd if its name ends with .zst. `import` makes the same index from it.
+                             Takes the folder of an index too, also one that an earlier version made
   sync [index...]            Make indexes match their database source once
   serve                      Create the indexes, keep sources in sync, and serve HTTP
   search <index> <query>     Run one search and print the result
@@ -61,6 +64,7 @@ OPTIONS:
   --url <url>                init: database to read tables from
   --force                    init: replace an existing config file
                              restore: replace an existing index
+                             export: replace an existing file
   --keep <n>                 backup: of each index, delete those older than the newest n
   --at <time>                restore: the newest backup up to this time in UTC, such as 2026-12-22
                              or 2026-12-22T17:00
@@ -82,6 +86,7 @@ const EXAMPLES: &[(&str, &str)] = &[
     ("init", "talonsearch init"),
     ("check", "talonsearch check products"),
     ("import", "talonsearch import products products.jsonl"),
+    ("export", "talonsearch export products products.jsonl.zst"),
     ("sync", "talonsearch sync products"),
     ("serve", "talonsearch serve"),
     (
@@ -97,7 +102,7 @@ const EXAMPLES: &[(&str, &str)] = &[
 /// The commands that use each option. The others refuse it.
 const USED_BY: &[(&str, &[&str])] = &[
     ("--url", &["init"]),
-    ("--force", &["init", "restore"]),
+    ("--force", &["init", "restore", "export"]),
     ("--keep", &["backup"]),
     ("--at", &["restore"]),
     ("--replace", &["import"]),
@@ -277,6 +282,7 @@ fn main() -> ExitCode {
             Some("init") => cmd_init(&args, &path, rest),
             Some("check") => cmd_check(&Config::load(&path)?, rest),
             Some("import") => cmd_import(&args, &Config::load(&path)?, rest),
+            Some("export") => cmd_export(&args, &path, rest),
             Some("sync") => cmd_sync(&args, &Config::load(&path)?, rest),
             Some("serve") => cmd_serve(&Config::load(&path)?),
             Some("search") => cmd_search(&args, &Config::load(&path)?, rest),
@@ -495,6 +501,102 @@ fn cmd_import(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
     eng.sync_wal()?;
     print_json(&json!({"index": idx.name, "written": n}));
     Ok(())
+}
+
+/// The folder of the index that `name` stands for: one in the config, or else a folder itself.
+fn index_dir(args: &Args, config: &Path, name: &str) -> io::Result<PathBuf> {
+    let folder = PathBuf::from(name);
+    let is_folder = folder.join("manifest.json").exists();
+    if is_folder && args.config.is_none() && !config.exists() {
+        return Ok(folder);
+    }
+    let cfg = match Config::load(config) {
+        Err(_) if is_folder && args.config.is_none() => return Ok(folder),
+        cfg => cfg?,
+    };
+    let idx = match cfg.index(name) {
+        Err(_) if is_folder => return Ok(folder),
+        idx => idx?,
+    };
+    cfg.built(idx)
+        .map_err(|e| at(idx, &e))?
+        .ok_or_else(|| fail(format!("index `{name}` has not been built, so it has no documents")))
+}
+
+fn cmd_export(args: &Args, config: &Path, words: &[String]) -> io::Result<()> {
+    let (name, file) = match words {
+        [name] => (name, "-"),
+        [name, file] => (name, file.as_str()),
+        _ => return Err(fail("usage: talonsearch export <index> [file]")),
+    };
+    let to = Path::new(file);
+    if file != "-" && to.exists() && !args.force {
+        return Err(fail(format!("{file} already exists; use --force to replace it")));
+    }
+    let docs = StoredDocs::open(&index_dir(args, config, name)?)?;
+    let mut lost = 0;
+    for problem in docs.problems() {
+        talonsearch_core::log!("talonsearch: {problem}");
+    }
+    let mut write = |out: &mut dyn Write| {
+        docs.write_jsonl(out, |e| {
+            lost += 1;
+            talonsearch_core::log!("talonsearch: {e}");
+        })
+    };
+    let written = if file == "-" {
+        let mut out = io::stdout().lock();
+        let written = write(&mut out)?;
+        out.flush()?;
+        talonsearch_core::log!("talonsearch: {written} documents");
+        written
+    } else {
+        // Under another name until it is whole and on the disk, since the index may be deleted next.
+        let mut part = to.as_os_str().to_owned();
+        part.push(".part");
+        let part = PathBuf::from(part);
+        let cannot = |e: io::Error| io::Error::new(e.kind(), format!("cannot write {file}: {e}"));
+        let mut out = fs::File::create(&part).map_err(cannot)?;
+        let written = if to.extension().is_some_and(|e| e.eq_ignore_ascii_case("zst")) {
+            packed(&mut out, &mut write)
+        } else {
+            write(&mut out)
+        };
+        let written = written.and_then(|n| out.sync_all().map(|()| n)).and_then(|n| {
+            drop(out);
+            fs::rename(&part, to)?;
+            let dir = to.parent().filter(|dir| !dir.as_os_str().is_empty());
+            talonsearch_core::sync_dir(dir.unwrap_or(Path::new("."))).map(|()| n)
+        });
+        let written = written.map_err(cannot).inspect_err(|_| {
+            let _ = fs::remove_file(&part);
+        })?;
+        print_json(&json!({"documents": written, "file": file, "settings": docs.schema()}));
+        written
+    };
+    if lost == 0 && docs.problems().is_empty() {
+        return Ok(());
+    }
+    Err(fail(format!(
+        "not everything could be read, as said above: {written} documents were written, and {lost} are damaged. A backup may have the rest"
+    )))
+}
+
+/// Packs what `write` writes with zstd.
+fn packed(
+    to: &mut fs::File,
+    write: &mut (dyn FnMut(&mut dyn Write) -> io::Result<u64> + Send),
+) -> io::Result<u64> {
+    let (mut from, mut lines) = io::pipe()?;
+    thread::scope(|s| {
+        // The packer ends when this thread has dropped its end of the pipe, whatever the reason.
+        let written = s.spawn(move || write(&mut lines));
+        let mut packer = FramePacker::new((default_threads() / 2).max(1));
+        let packed = packer.pack(&mut from, to, &mut |_| ());
+        drop(from);
+        let written = written.join().map_err(|_| io::Error::other("reading the index failed"))?;
+        packed.and(written)
+    })
 }
 
 fn cmd_sync(args: &Args, cfg: &Config, names: &[String]) -> io::Result<()> {
