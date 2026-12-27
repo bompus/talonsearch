@@ -160,7 +160,7 @@ String syntax (`q`):
 - Without `AND` / `OR`, phrases and `*parts*` are required, and the words beside them only raise a document: `"paid leave" california`. Several phrases or `*parts*` are all required
 - Field scope: `@title ...`, `@code ...`, `@body ...`, `@(title,code) ...` holds until the next `@field` or the closing parenthesis: `@title handbook AND @body california`. Excluded parts are looked for in every field
 - Match-all (filter / facet / sort only): an empty text or `*`
-- Limits per search, refused with an error beyond them: `1,024` words or substrings (excluded words count), `256` words in a phrase, `64` substrings required together (`*ab* *cd*`), and with several parts `32` parts, groups `8` deep (beside other parts, a cut end of a phrase counts as one, with 2–3 letters as 4, with one letter as 8) and `256` words in all phrases
+- Limits per search, refused with an error beyond them: `1,024` words or substrings (excluded words count), 256 KiB of text, `8,192` words and signs together, `256` words in a phrase, `64` substrings required together (`*ab* *cd*`), and with several parts `32` parts, groups `8` deep (beside other parts, a cut end of a phrase counts as one, with 2–3 letters as 4, with one letter as 8) and `256` words in all phrases
 
 Structured `QueryKind` (`kind` is lowercase, NOT `type`):
 - `{ "kind": "terms", "terms": ["family", "leave"], "require_all": false, "field_mask": "all" | "title_and_code" | "title" | "code" | "body", "highlight": false }`

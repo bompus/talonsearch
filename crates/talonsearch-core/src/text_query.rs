@@ -5,7 +5,7 @@
 
 use crate::analyzer::{as_typed, lowercase, words};
 use crate::combined::{combine, too_deep, Lists};
-use crate::doc::{FieldMask, QueryKind};
+use crate::doc::{FieldMask, QueryKind, MAX_QUERY_BYTES, MAX_QUERY_WORDS};
 use crate::fold::in_word;
 use crate::mapping::closest;
 use rustc_hash::FxHashSet;
@@ -16,6 +16,8 @@ const OR_EXCLUDED: &str =
     "OR does not join an excluded word, which is left out of all results; put it at the end";
 /// Brackets inside each other, of which most do nothing when there are so many.
 const MOST_BRACKETS: usize = 32;
+/// Words and signs in a text. No search that makes sense has nearly as many signs around its words.
+const MOST_PIECES: usize = 8 * MAX_QUERY_WORDS;
 
 /// The fields that a name in a text stands for.
 pub(crate) trait FieldNames {
@@ -55,6 +57,22 @@ pub(crate) struct Read<'q> {
     pub(crate) words: Vec<&'q str>,
     /// The fields that a word at the end of the text is looked for in.
     pub(crate) last_fields: FieldMask,
+    /// Why the text is too large to be a search.
+    pub(crate) refused: Option<String>,
+}
+
+impl Read<'_> {
+    /// A text that is not searched for.
+    fn without(tree: QueryKind, refused: Option<String>) -> Self {
+        let (exclude_terms, words, last_fields) = (Vec::new(), Vec::new(), FieldMask::All);
+        Self { tree, exclude_terms, note: None, words, last_fields, refused }
+    }
+
+    fn refused(why: String) -> Self {
+        let (terms, field_mask) = (Vec::new(), FieldMask::All);
+        let nothing = QueryKind::Terms { terms, require_all: false, field_mask, highlight: false };
+        Self::without(nothing, Some(why))
+    }
 }
 
 impl Note<'_> {
@@ -233,7 +251,9 @@ struct Lexer<'q, 'f> {
     text: &'q str,
     at: usize,
     names: &'f dyn FieldNames,
+    /// `MOST_PIECES` at most.
     pieces: Vec<Piece<'q>>,
+    has_more: bool,
     first_note: Option<Note<'q>>,
     /// Brackets, and quotes after the first phrase, are signs.
     grouped: bool,
@@ -245,7 +265,11 @@ impl<'q> Lexer<'q, '_> {
     }
 
     fn push(&mut self, sign: Sign<'q>, len: usize) {
-        self.pieces.push(Piece { sign, text: &self.text[self.at..self.at + len] });
+        if self.pieces.len() == MOST_PIECES {
+            self.has_more = true;
+        } else {
+            self.pieces.push(Piece { sign, text: &self.text[self.at..self.at + len] });
+        }
         self.at += len;
     }
 
@@ -259,7 +283,7 @@ impl<'q> Lexer<'q, '_> {
     }
 
     fn run(&mut self) {
-        while let Some(c) = self.text[self.at..].chars().next() {
+        while let Some(c) = self.text[self.at..].chars().next().filter(|_| !self.has_more) {
             let rest = &self.text[self.at..];
             let next = rest[c.len_utf8()..].chars().next();
             match c {
@@ -881,8 +905,21 @@ fn finish(mut list: List<'_>) -> Option<QueryKind> {
 }
 
 pub(crate) fn read<'q>(text: &'q str, names: &dyn FieldNames) -> Read<'q> {
-    let mut lexer =
-        Lexer { text, at: 0, names, pieces: Vec::new(), first_note: None, grouped: false };
+    if text.len() > MAX_QUERY_BYTES {
+        return Read::refused(format!(
+            "invalid search: its text has {} bytes; the most is {MAX_QUERY_BYTES}",
+            text.len()
+        ));
+    }
+    let mut lexer = Lexer {
+        text,
+        at: 0,
+        names,
+        pieces: Vec::new(),
+        has_more: false,
+        first_note: None,
+        grouped: false,
+    };
     let start_of = |at: usize| text.len() - text[at..].trim_start().len();
     lexer.at = start_of(0);
     if text[lexer.at..].starts_with('@') && lexer.fields(&text[lexer.at..]) {
@@ -903,6 +940,11 @@ pub(crate) fn read<'q>(text: &'q str, names: &dyn FieldNames) -> Read<'q> {
     } else if brackets == Brackets::Excluded {
         keep_excluded(&mut lexer.pieces);
     }
+    if lexer.has_more {
+        return Read::refused(format!(
+            "invalid search: its text has more than {MOST_PIECES} words and signs"
+        ));
+    }
     lexer.first_note = note.or(lexer.first_note);
     let Lexer { mut pieces, mut first_note, .. } = lexer;
 
@@ -912,9 +954,7 @@ pub(crate) fn read<'q>(text: &'q str, names: &dyn FieldNames) -> Read<'q> {
     let whole = List::new(FieldMask::All, text, false);
     let mut reader = Reader { lists: vec![whole], first_note, words: Vec::new() };
     if is_too_deep {
-        let tree = too_deep();
-        let (exclude_terms, words) = (Vec::new(), Vec::new());
-        return Read { tree, exclude_terms, note: None, words, last_fields: FieldMask::All };
+        return Read::without(too_deep(), None);
     }
     for piece in &pieces {
         reader.take(piece);
@@ -940,7 +980,7 @@ pub(crate) fn read<'q>(text: &'q str, names: &dyn FieldNames) -> Read<'q> {
         QueryKind::Terms { terms, require_all, field_mask, highlight: false }
     });
     let Reader { first_note: note, words, .. } = reader;
-    Read { tree, exclude_terms, note, words, last_fields: field_mask }
+    Read { tree, exclude_terms, note, words, last_fields: field_mask, refused: None }
 }
 
 /// Takes out the brackets without a partner, and says how deep the others go.
@@ -1434,14 +1474,15 @@ mod tests {
             ("", "*", ""),
             ("a", "|", "b"),
         ] {
-            let text = format!("{start}{}{end}", piece.repeat(1_000_000 / piece.len()));
+            let times = (MAX_QUERY_BYTES - start.len() - end.len()) / piece.len();
+            let text = format!("{start}{}{end}", piece.repeat(times));
             let started = Instant::now();
             read(&text, &BuiltIn);
             let took = started.elapsed();
             assert!(took < Duration::from_secs(5), "{piece:?}: {took:?}");
         }
         for (open, close) in [("(", ")"), ("(a* OR ", ")"), ("-(a* AND ", " b*)")] {
-            let text = format!("x* {}y*{}", open.repeat(100_000), close.repeat(100_000));
+            let text = format!("x* {}y*{}", open.repeat(1000), close.repeat(1000));
             let started = Instant::now();
             let read = read(&text, &BuiltIn);
             assert!(started.elapsed() < Duration::from_secs(5), "{open:?}");

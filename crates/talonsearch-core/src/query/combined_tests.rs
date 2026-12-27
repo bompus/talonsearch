@@ -1372,9 +1372,27 @@ fn text_with_too_many_parentheses_does_not_find_everything() {
     let (dir, engine) = engine_with("combined_deep", &docs, true);
     for deep in [9, 33, 5_000] {
         let text = format!("{}absent* AND b{}", "(a* OR ".repeat(deep), ")".repeat(deep));
-        assert!(engine.search_parsed(&text, 10).unwrap().hits.is_empty(), "{deep}");
+        assert_eq!(engine.search_parsed(&text, 10).is_err(), deep > 32, "{deep}");
+        assert!(engine.search(&parse_query(&text, 10)).unwrap().hits.is_empty(), "{deep}");
         let text = format!("{}absent*{}", "(".repeat(deep), ")".repeat(deep));
-        assert!(engine.search_parsed(&text, 10).unwrap().hits.is_empty(), "{deep}");
+        assert_eq!(engine.search_parsed(&text, 10).is_err(), deep > 32, "{deep}");
+        assert!(engine.search(&parse_query(&text, 10)).unwrap().hits.is_empty(), "{deep}");
+    }
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_text_that_is_too_large_finds_nothing_and_completes_nothing() {
+    let docs = [DocInput { id: 1, body: "handbook".into(), ..DocInput::default() }];
+    let (dir, engine) = engine_with("combined_large", &docs, true);
+    for (spaces, fits) in [(256 * 1024 - 5, true), (256 * 1024 - 4, false)] {
+        let text = format!("{}handb", " ".repeat(spaces));
+        let words = engine.complete(&CompleteRequest::new(&text)).unwrap().completions;
+        assert_eq!(!words.is_empty(), fits);
+        assert_eq!(engine.search_parsed(&text, 10).is_ok(), fits);
+        let whole = format!("{}handbook", &text[..text.len() - 8]);
+        assert_eq!(engine.search(&parse_query(&whole, 10)).unwrap().hits.len(), usize::from(fits));
     }
     drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1474,7 +1492,10 @@ fn groups_that_are_too_deep_leave_out_no_part_of_the_search() {
     let mut refused = 0;
     for deep in 1..12 {
         for query in [format!("absent AND {}", nested(deep)), format!("hit -{}", nested(deep))] {
-            assert!(engine.search_parsed(&query, 10).unwrap().hits.is_empty(), "{query}");
+            let found = engine.search(&parse_query(&query, 10)).unwrap();
+            assert!(found.hits.is_empty(), "{query}");
+            let checked = engine.search_parsed(&query, 10);
+            assert!(checked.is_err() || checked.unwrap().hits.is_empty(), "{query}");
             let typed = ParsedSearchRequest { query, ..ParsedSearchRequest::default() };
             refused += usize::from(typed.into_search_request(engine.mapper()).is_err());
         }

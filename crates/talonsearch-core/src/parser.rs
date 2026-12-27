@@ -13,7 +13,8 @@ use crate::text_query::{read, BuiltIn, Read};
 /// - `@title mug @body red`, `@(title,code) mug`: a field, until the next one
 /// - an empty text or `*`: everything
 ///
-/// Signs that make no sense are left out, and the words are searched.
+/// Signs that make no sense are left out, and the words are searched. A text of more than
+/// `MAX_QUERY_BYTES` finds nothing, and `SearchRequest::check_size` refuses it.
 pub fn parse_query(input: &str, limit: usize) -> SearchRequest {
     request_of(read(input, &BuiltIn), limit)
 }
@@ -24,7 +25,7 @@ pub fn parse_query_for(input: &str, limit: usize, mapper: &DocMapper) -> SearchR
 }
 
 pub(crate) fn request_of(read: Read<'_>, limit: usize) -> SearchRequest {
-    let Read { tree: query, exclude_terms, .. } = read;
+    let Read { tree: query, exclude_terms, refused, .. } = read;
     SearchRequest {
         enable_proximity_boost: matches!(
             query,
@@ -33,6 +34,7 @@ pub(crate) fn request_of(read: Read<'_>, limit: usize) -> SearchRequest {
         query,
         exclude_terms,
         limit: limit.clamp(1, MAX_SEARCH_LIMIT),
+        refused,
         ..SearchRequest::default()
     }
 }

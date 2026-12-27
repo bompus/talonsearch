@@ -1713,6 +1713,8 @@ impl EngineCore {
 
     pub fn search_parsed(&self, query_str: &str, limit: usize) -> std::io::Result<SearchResponse> {
         let req = parse_query_for(query_str, limit, &self.mapper);
+        req.check_size()
+            .map_err(|why| std::io::Error::new(std::io::ErrorKind::InvalidInput, why))?;
         self.search(&req)
     }
 }

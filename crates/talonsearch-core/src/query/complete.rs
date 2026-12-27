@@ -11,7 +11,7 @@ use crate::analyzer::{
     irregular_singulars, is_irregular_plural, lowercase, with_lower, words, Analyzer,
 };
 use crate::dict::{TermMeta, TermStringCache};
-use crate::doc::{DocInput, FieldMask, FilterSpec};
+use crate::doc::{DocInput, FieldMask, FilterSpec, MAX_QUERY_BYTES};
 use crate::fold::{in_word, is_mark, shown, with_ending};
 use crate::mapping::DocMapper;
 use crate::memtable::L0Memtable;
@@ -333,7 +333,7 @@ pub(crate) fn complete<'a>(
     let before = q.trim_end_matches(in_word);
     let written = &q[before.len()..];
     // A letter with its marks can take several times the bytes of the plain one.
-    if written.len() > 16 * MAX_TYPED {
+    if written.len() > 16 * MAX_TYPED || q.len() > MAX_QUERY_BYTES {
         return Ok(Vec::new());
     }
     let typed = lowercase(written);

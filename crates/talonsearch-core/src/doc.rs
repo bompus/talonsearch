@@ -14,6 +14,8 @@ pub const MAX_SEARCH_OFFSET: usize = 10_000;
 pub const MAX_COMPLETIONS: usize = 20;
 /// Words or substrings in one search, excluded words included.
 pub const MAX_QUERY_WORDS: usize = 1024;
+/// Bytes in the text of a search: enough for `MAX_QUERY_WORDS` words of 255 bytes with spaces between.
+pub const MAX_QUERY_BYTES: usize = 256 * MAX_QUERY_WORDS;
 /// Words in one phrase. Each is checked in every document that has all of them.
 pub const MAX_PHRASE_WORDS: usize = 256;
 /// Substrings that one search can require together. The documents of each are read in full.
@@ -494,6 +496,10 @@ pub struct SearchRequest {
     /// With `include_docs`, reads only this hit's document. For programs that embed the engine.
     #[serde(skip)]
     pub only_doc: Option<u64>,
+    /// Why the text that it was read from is too large to be a search. It finds nothing, and
+    /// `check_size` gives this error.
+    #[serde(skip)]
+    pub refused: Option<String>,
 }
 
 impl Default for SearchRequest {
@@ -524,6 +530,7 @@ impl Default for SearchRequest {
             suggest_spelling: false,
             typed: None,
             only_doc: None,
+            refused: None,
         }
     }
 }
@@ -543,6 +550,9 @@ impl SearchRequest {
     /// and one whose options contradict each other.
     /// Call it on a request that comes from outside the program, before `search`.
     pub fn check_size(&self) -> Result<(), String> {
+        if let Some(why) = &self.refused {
+            return Err(why.clone());
+        }
         if self.correct_typos && self.suggest_spelling {
             return Err("invalid search: it has both `correct_typos` and `suggest_spelling`; choose one, to search for the corrected words or only to suggest them".to_owned());
         }
@@ -927,6 +937,30 @@ mod tests {
         ] {
             let start: String = query.chars().take(12).collect();
             assert_eq!(check(query, exclude).is_ok(), ok, "{start} with {exclude} excluded");
+        }
+        // Signs alone take memory too: 4 million `|` would take hundreds of MB.
+        let last = format!("mug{}", " ".repeat(256 * 1024 - 3));
+        assert!(check(last.clone(), 0).is_ok());
+        for (text, why) in [
+            (last + " ", "invalid search: its text has 262145 bytes; the most is 262144"),
+            (
+                "|".repeat(4_000_000),
+                "invalid search: its text has 4000000 bytes; the most is 262144",
+            ),
+            ("| mug ".repeat(5000), "invalid search: its text has more than 8192 words and signs"),
+            (
+                "a* ) ) )".repeat(5000),
+                "invalid search: its text has more than 8192 words and signs",
+            ),
+        ] {
+            for strict_syntax in [false, true] {
+                let query = text.clone();
+                let typed =
+                    ParsedSearchRequest { query, strict_syntax, ..ParsedSearchRequest::default() };
+                let mapper = DocMapper::new(&crate::IndexSchema::default());
+                assert_eq!(typed.into_search_request(&mapper).unwrap_err(), why);
+            }
+            assert_eq!(crate::parser::parse_query(&text, 5).check_size().unwrap_err(), why);
         }
         // Asking for the same thing again is not asking for more.
         assert!(check(["*ab* *cd*"; 100].join(" "), 0).is_ok());

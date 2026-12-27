@@ -1470,7 +1470,11 @@ fn a_phrase_in_a_title_does_not_displace_an_equal_earlier_doc() {
 /// Scores of required substrings and synonyms at the ends of what field weights allow.
 #[test]
 fn extreme_weights_keep_the_order_of_required_groups() {
-    use talonsearch_core::{doc::FieldWeights, parser::parse_query};
+    use talonsearch_core::{
+        doc::{FieldWeights, QueryKind},
+        parser::parse_query,
+        SearchRequest,
+    };
     let dir = TempDir::new("extreme");
     let schema = IndexSchema {
         synonyms: vec![vec!["apex".into(), "alias".into()]],
@@ -1485,17 +1489,20 @@ fn extreme_weights_keep_the_order_of_required_groups() {
     ];
     docs.extend((10..2_000).map(|id| row(id, 0, "", "", "z")));
     eng.upsert(docs).unwrap();
-    let many = format!("apex AND {}", "apex ".repeat(400_000));
-    let ids = |q: &str, title: f32, body: f32| -> Vec<u64> {
-        let mut req = parse_query(q, 2);
+    // More words than the text of a search can have.
+    let mut many = parse_query("apex AND apex", 2);
+    if let QueryKind::Terms { terms, .. } = &mut many.query {
+        terms.resize(400_001, "apex".to_owned());
+    }
+    let ids = |mut req: SearchRequest, title: f32, body: f32| -> Vec<u64> {
         req.field_weights = Some(FieldWeights { title, code: 1.0, body });
         let hits = eng.search(&req).unwrap().hits;
         assert!(hits.iter().all(|h| h.score > 0.0 && h.score.is_finite()), "{hits:?}");
         hits.iter().map(|h| h.id).collect()
     };
     for _ in 0..2 {
-        assert_eq!(ids("*alp* AND *bra*", 1.0, 1e-14), [2, 1]);
-        assert_eq!(ids(&many, 1e6, 1.0), [3, 4]);
+        assert_eq!(ids(parse_query("*alp* AND *bra*", 2), 1.0, 1e-14), [2, 1]);
+        assert_eq!(ids(many.clone(), 1e6, 1.0), [3, 4]);
         eng.flush_l0(2).unwrap();
     }
 }

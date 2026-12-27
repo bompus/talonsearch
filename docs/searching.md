@@ -185,7 +185,7 @@ Add `explain: true`. When nothing is found, the response has `no_hits`:
 
 ## Limits
 
-One search can have up to `1,024` words or substrings, excluded words included. These limits also hold without `strict_syntax`. A phrase can have up to `256` words, and up to `64` substrings can be required together. A search of several parts, typed or as a `combined` query, can have up to `32` of them, `256` words in all its phrases together, and groups `8` deep. A phrase, a pattern, a substring or a list of words is one part. A larger search is refused with an error that names the limit: HTTP answers `400` with the code `invalid_query`. A highlight tag can have up to `1,024` bytes.
+One search can have up to `1,024` words or substrings, excluded words included. Its text can have up to 256 KiB (262,144 bytes), and up to `8,192` words and signs together. These limits also hold without `strict_syntax`. A phrase can have up to `256` words, and up to `64` substrings can be required together. A search of several parts, typed or as a `combined` query, can have up to `32` of them, `256` words in all its phrases together, and groups `8` deep. A phrase, a pattern, a substring or a list of words is one part. A larger search is refused with an error that names the limit: HTTP answers `400` with the code `invalid_query`. A highlight tag can have up to `1,024` bytes.
 
 ## Correcting misspelled words
 
