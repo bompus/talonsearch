@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::io;
 use std::sync::Arc;
-use talonsearch_core::{changed_number, DocInput, DocMapper, DocPatch, DocRef};
+use talonsearch_core::{changed_number, with_all_digits, DocInput, DocMapper, DocPatch, DocRef};
 
 /// One followed table (`schema.table`).
 #[derive(Debug, Clone, Default)]
@@ -35,9 +35,11 @@ impl ColumnKind {
                 _ => None,
             },
             Self::Number => serde_json::from_str(text).ok().filter(Value::is_number),
-            Self::Json => serde_json::from_str(text).ok(),
+            // A database keeps more digits than a number here. As text they stay.
+            Self::Json => {
+                return serde_json::from_str(&with_all_digits(text)).unwrap_or_else(|_| text.into())
+            }
         };
-        // A database keeps more digits than a number here. As text they stay.
         let is_kept = |_: &Value| changed_number(text.as_bytes()).is_none();
         parsed.filter(is_kept).unwrap_or_else(|| Value::String(text.to_owned()))
     }
@@ -222,6 +224,7 @@ impl RowReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn numbers_with_more_digits_than_a_float_stay_as_they_are() {
@@ -231,7 +234,12 @@ mod tests {
             assert_eq!(kind.value("18446744073709551616"), Value::from(2f64.powi(64)));
             assert_eq!(kind.value("18446744073709551615"), Value::from(u64::MAX));
         }
-        let list = format!("[{long}]");
-        assert_eq!(ColumnKind::Json.value(&list), Value::from(list.as_str()));
+        // Only the number itself becomes a text.
+        let read = |json: &str| ColumnKind::Json.value(json);
+        assert_eq!(read(&format!("[\"sale\", {long}, 1]")), json!(["sale", long, 1]));
+        let nested = format!(r#"{{"a \" {long}": {{"b": [-{long}, null]}}, "c": "{long}"}}"#);
+        let name = format!("a \" {long}");
+        assert_eq!(read(&nested), json!({ name: { "b": [format!("-{long}"), null] }, "c": long }));
+        assert_eq!(read("not JSON"), json!("not JSON"));
     }
 }
