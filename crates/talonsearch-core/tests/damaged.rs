@@ -241,3 +241,49 @@ fn the_reason_for_no_hits_needs_no_document() {
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
+
+/// A block says in one byte how many documents it has. A wrong number must not lose some in a merge, nor
+/// read those of the next block.
+#[test]
+fn a_large_block_with_a_wrong_number_of_documents_is_refused() {
+    let root = std::env::temp_dir().join(format!("talon_number_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let engine = TalonEngine::create_empty(&root, IndexSchema::default()).unwrap();
+    let doc = |id: u64| {
+        let body = if id == 3 || id == 10 { "- ".repeat(800_000) } else { "small".to_owned() };
+        DocInput { id, title: "mug".into(), body, ..DocInput::default() }
+    };
+    // The second block ends the segment with four documents.
+    engine.upsert((1..=12).map(doc).collect()).unwrap();
+    engine.flush_l0(1).unwrap();
+    drop(engine);
+    let segment = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().path());
+    let segment = segment.filter(|p| p.join("docstore.bin").exists()).last().unwrap();
+    let index = std::fs::read(segment.join("docstore.idx")).unwrap();
+    let start = |n: usize| u32::from_le_bytes(index[8 + 4 * n..][..4].try_into().unwrap()) as usize;
+    let right = std::fs::read(segment.join("docstore.bin")).unwrap();
+    for (block, first, slots) in [(0, 1, 8), (1, 9, 4)] {
+        assert_eq!(right[start(block) + 4], slots);
+        for number in [0, 1, slots - 1, slots + 1, 136, 255] {
+            let mut wrong = right.clone();
+            wrong[start(block) + 4] = number;
+            std::fs::write(segment.join("docstore.bin"), wrong).unwrap();
+            let engine = TalonEngine::open(&root).unwrap();
+            let refused = |got: std::io::Error| {
+                assert!(got.to_string().contains(&format!("block {block} of ")), "{number}: {got}");
+            };
+            refused(engine.get_doc(first).unwrap_err());
+            // Something to merge with.
+            engine.upsert(vec![doc(13)]).unwrap();
+            refused(engine.compact(1).unwrap_err());
+            assert_eq!(engine.sizes().documents, 13, "{number}");
+            drop(engine);
+        }
+    }
+    std::fs::write(segment.join("docstore.bin"), right).unwrap();
+    let engine = TalonEngine::open(&root).unwrap();
+    engine.compact(1).unwrap();
+    assert_eq!(engine.get_docs(&[1, 3, 10, 12]).unwrap(), [1, 3, 10, 12].map(|id| Some(doc(id))));
+    drop(engine);
+    std::fs::remove_dir_all(&root).unwrap();
+}

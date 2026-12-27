@@ -1418,14 +1418,14 @@ fn read_merge_keys(
     let of_block = |block: usize| {
         let base = (block * seg.docstore_block_size()) as u32;
         let is_live = |slot: usize| dead.is_none_or(|ts| !ts.contains(base + slot as u32));
-        let slots = seg.docstore_block_size().min(seg.meta.doc_count.saturating_sub(base) as usize);
+        let slots = seg.slots(block);
         // Nothing is read of a block without live documents, so a damaged one does not matter.
         if !(0..slots).any(is_live) {
             return Ok(Vec::new());
         }
         let docs = seg.decode_stored_block(block, is_live)?;
-        let places: Vec<_> = (0..seg.docstore_block_size()).filter(|&slot| is_live(slot)).collect();
-        if docs.len() > places.len() {
+        let places: Vec<_> = (0..slots).filter(|&slot| is_live(slot)).collect();
+        if docs.len() != places.len() {
             return Err(corrupt_block(block));
         }
         let key = |(d, slot): (DocInput, usize)| MergeKey {
@@ -2409,11 +2409,13 @@ fn encode_doc_block_borrowed_into(
     Ok(())
 }
 
-/// The packed lengths of the documents in a block, if they are packed one by one, and the documents.
-fn one_by_one(block: &[u8]) -> Option<(&[[u8; 4]], &[u8])> {
-    let (&count, rest) = block.strip_prefix(&ONE_BY_ONE_MAGIC)?.split_first()?;
-    let (lens, docs) = rest.split_at_checked(4 * usize::from(count))?;
-    Some((lens.as_chunks().0, docs))
+/// The packed lengths of the `slots` documents in a block, if they are packed one by one, and the
+/// documents. No lengths when the block has another number of them.
+fn one_by_one(block: &[u8], slots: usize) -> Option<(&[[u8; 4]], &[u8])> {
+    let rest = block.strip_prefix(&ONE_BY_ONE_MAGIC)?;
+    let parts = rest.split_first().filter(|(count, _)| usize::from(**count) == slots);
+    let parts = parts.and_then(|(_, rest)| rest.split_at_checked(4 * slots));
+    Some(parts.map_or((&[], &[]), |(lens, docs)| (lens.as_chunks().0, docs)))
 }
 
 /// One column of a block, empty in the slots that are not in `live`.
@@ -3363,6 +3365,12 @@ impl MmapSegment {
         self.with_docstore_block_raw(doc_idx / bs, doc_idx % bs, key_from_raw)
     }
 
+    /// How many documents a block has. Only the last one can have fewer than the others.
+    fn slots(&self, block_idx: usize) -> usize {
+        let size = self.docstore_block_size();
+        size.min((self.meta.doc_count as usize).saturating_sub(block_idx * size))
+    }
+
     fn packed_block(&self, block_idx: usize) -> Option<&[u8]> {
         let (off, len) = self.docstore_idx.get(block_idx)?;
         self.docstore_mmap.get(usize::try_from(off).ok()?..)?.get(..len as usize)
@@ -3395,7 +3403,7 @@ impl MmapSegment {
     ) -> Option<R> {
         let mut comp = self.packed_block(block_idx)?;
         let (mut alone, mut at) = (None, slot);
-        if let Some((lens, docs)) = one_by_one(comp) {
+        if let Some((lens, docs)) = one_by_one(comp, self.slots(block_idx)) {
             let mut lens = lens.iter().map(|&len| u32::from_le_bytes(len) as usize);
             let start = lens.by_ref().take(slot).sum();
             comp = docs.get(start..)?.get(..lens.next()?)?;
@@ -3425,8 +3433,9 @@ impl MmapSegment {
         live: impl Fn(usize) -> bool,
     ) -> io::Result<Vec<DocInput>> {
         let base_doc = (block_idx * self.docstore_block_size()) as u32;
-        if let Some((lens, _)) = self.packed_block(block_idx).and_then(one_by_one) {
-            let live = (0..lens.len()).filter(|&slot| live(slot));
+        let slots = self.slots(block_idx);
+        if self.packed_block(block_idx).is_some_and(|b| one_by_one(b, slots).is_some()) {
+            let live = (0..slots).filter(|&slot| live(slot));
             return live.map(|slot| self.get_doc_by_internal_id(base_doc + slot as u32)).collect();
         }
         self.with_docstore_block_raw(block_idx, 0, |raw, _| {
@@ -3892,7 +3901,7 @@ mod tests {
         let segment = MmapSegment::open(&dir).unwrap();
         let blocks: Vec<_> = (0..3).map(|b| segment.packed_block(b).unwrap()).collect();
         assert_eq!(
-            blocks.iter().map(|b| one_by_one(b).is_some()).collect::<Vec<_>>(),
+            blocks.iter().map(|b| one_by_one(b, 8).is_some()).collect::<Vec<_>>(),
             [true, false, false]
         );
         for id in [1, 3, 2, 8, 9, 3, 19, 17] {
