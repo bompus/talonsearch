@@ -43,8 +43,14 @@ test.skipIf(process.platform === "win32")(
         expect(fs.existsSync(dir), signal).toBe(false);
         if (process.platform === "linux") {
           // Nobody may have waited for it yet, so it can still have its number.
-          const state = spawnSync("ps", ["-o", "stat=", "-p", `${pid}`], { encoding: "utf8" });
-          expect(state.stdout.trim(), signal).toMatch(/^(Z.*)?$/);
+          const state = () =>
+            spawnSync("ps", ["-o", "stat=", "-p", `${pid}`], { encoding: "utf8" }).stdout.trim();
+          // On a busy machine it takes a moment until a killed program is gone.
+          const until = Date.now() + 5_000;
+          while (!/^(Z.*)?$/.test(state()) && Date.now() < until) {
+            await Bun.sleep(20);
+          }
+          expect(state(), signal).toMatch(/^(Z.*)?$/);
         } else {
           process.kill(pid);
         }
