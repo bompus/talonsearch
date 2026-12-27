@@ -10,7 +10,7 @@ New to TalonSearch? Do these two in order:
 - [Your fields](fields.md): map your own field names, keep extra fields, filter, and set the language.
 - [Adding and changing documents](documents.md): write, update, delete and sync, in every language.
 - [`talonsearch.json` and the `talonsearch` command](config.md): describe your indexes in one file, and fill them from PostgreSQL, MySQL or MariaDB.
-- [Documents from several tables](several-tables.md): a WordPress site, a WooCommerce shop or your own, step by step.
+- [Search a WordPress site or a shop](several-tables.md): one view over several tables, step by step.
 - [Separate programs that follow a database](database-programs.md): when copying from the database has to run in a process of its own.
 
 ## Search

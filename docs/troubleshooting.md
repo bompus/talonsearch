@@ -94,7 +94,15 @@ PostgreSQL only sends its changes when it is set up for that. [What each databas
 
 ### `MySQL must run with GTIDs`, `REPLICA IDENTITY FULL`, or another problem with `follow`
 
-`talonsearch check` lists all that is missing, each with the setting or the statement for it. [Documents from several tables](several-tables.md) has the steps in order.
+`talonsearch check` lists all that is missing, each with the setting or the statement for it. [Within a second](several-tables.md#within-a-second) has the settings.
+
+### `... returns the ID ... more than once`
+
+A join without `GROUP BY` gives a row for each variant or field. Put the rows of an ID together, or use a subquery for each field, as in [these views](several-tables.md). With `follow`, the document stays as it was until then, and `GET /health` lists the index under `stale`.
+
+### `this server's binlog has only what is written here`
+
+The database is a replica, or a node of a Galera cluster. Set `log_slave_updates = ON` in its configuration file and start it again, or connect to the server that takes the writes.
 
 ### `the replication slot ... belongs to the database ...`
 
