@@ -387,10 +387,12 @@ enum Lists<'a, L> {
     },
     Stretches(Stretches<'a>),
     Cut(CutPhrase<'a, L>),
-    /// Every word must be there. `order` has the rarest first.
+    /// Every word must be there. `order` has the rarest first, and a word of a phrase that is there twice
+    /// only once. `same` has for each word the one that is read for it.
     Every {
         lists: Vec<L>,
         order: Vec<usize>,
+        same: Vec<usize>,
         slop: Option<u32>,
         near: Option<f32>,
         places: Vec<Vec<u32>>,
@@ -657,11 +659,14 @@ impl Reader<'_> {
                     }
                 });
             }
-            Node::Part { lists: Lists::Every { lists, order, slop, near, places }, weigh } => {
+            Node::Part {
+                lists: Lists::Every { lists, order, same, slop, near, places },
+                weigh,
+            } => {
                 let mut hit = |lists: &mut [L], slot| {
                     let score = match slop {
                         None => self.words(lists, *weigh, *near, places, cut),
-                        Some(slop) => phrase(lists, order, *slop, places, *weigh, cut),
+                        Some(slop) => phrase(lists, (order, same), *slop, places, *weigh, cut),
                     };
                     if let Some(score) = score {
                         out.give(slot, whole_score(score));
@@ -950,14 +955,15 @@ fn each_with_all<L: List>(
 /// The score of a document that has every word of a phrase, if they stand together there.
 fn phrase<L: List>(
     lists: &mut [L],
-    order: &[usize],
+    (order, same): (&[usize], &[usize]),
     slop: u32,
     places: &mut [Vec<u32>],
     weigh: Weigh,
     cut: f64,
 ) -> Option<f32> {
     let (mut score, mut flags) = (0.0f32, 3u32);
-    for list in lists.iter_mut() {
+    for &i in same {
+        let list = &mut lists[i];
         let tf = list.tf();
         score += bm25f_score_from_qtf(list.idf(), tf);
         flags &= tf;
@@ -974,7 +980,8 @@ fn phrase<L: List>(
     }
     let mut weighted = 0.0f32;
     if let Some(weights) = weigh.weights {
-        for list in lists.iter_mut() {
+        for &i in same {
+            let list = &mut lists[i];
             // Words outside the wanted fields count too.
             list.places(&mut places[0]);
             let (title, code, body) = count_field_tfs(&places[0]);
@@ -990,7 +997,7 @@ fn phrase<L: List>(
         if places[i].is_empty() {
             return None;
         }
-        if n == 1 && slop == 0 && order.len() > 2 {
+        if n == 1 && slop == 0 && same.len() > 2 {
             let (a, b) = (order[0], order[1]);
             if !has_pair_at_delta(&places[a], &places[b], b as i32 - a as i32) {
                 return None;
@@ -999,11 +1006,11 @@ fn phrase<L: List>(
     }
     let mut few = [&[][..]; 16];
     let many: Vec<&[u32]>;
-    let found = if let Some(few) = few.get_mut(..places.len()) {
-        few.iter_mut().zip(&*places).for_each(|(to, list)| *to = list);
+    let found = if let Some(few) = few.get_mut(..same.len()) {
+        few.iter_mut().zip(same).for_each(|(to, &i)| *to = &places[i]);
         &*few
     } else {
-        many = places.iter().map(Vec::as_slice).collect();
+        many = same.iter().map(|&i| places[i].as_slice()).collect();
         &many
     };
     let (in_title, _) =
@@ -1039,6 +1046,12 @@ fn open_cut_phrase<'a, L: List, W: Eq + Hash>(
     (Node::Part { lists: Lists::Cut(CutPhrase::new(slots, order, same, slop)), weigh }, cost)
 }
 
+/// For each stem the place of the first that is the same.
+fn first_of_same(stems: &[String]) -> Vec<usize> {
+    let mut first: FxHashMap<&String, usize> = FxHashMap::default();
+    stems.iter().enumerate().map(|(i, stem)| *first.entry(stem).or_insert(i)).collect()
+}
+
 /// Opens the lists of a part in one segment.
 fn open_on_disk<'a>(
     seg: &'a MmapSegment,
@@ -1071,14 +1084,15 @@ fn open_on_disk<'a>(
     };
     let (lists, cost) = match part.look {
         Look::Every | Look::Phrase { .. } => {
-            let mut order: Vec<usize> = (0..metas.len()).collect();
+            let same = first_of_same(&part.stems);
+            let mut order: Vec<usize> = (0..metas.len()).filter(|&i| same[i] == i).collect();
             order.sort_by_key(|&i| metas[i].meta.df);
             let slop = if let Look::Phrase { slop } = part.look { Some(slop) } else { None };
             // Reading places takes longer than reading documents.
             let least = cost.min().unwrap_or(0) * if slop.is_some() { 8 } else { 1 };
             let places = vec![Vec::new(); if slop.is_some() { metas.len() } else { 0 }];
             let lists = metas.iter().map(open).collect();
-            (Lists::Every { lists, order, slop, near: part.near, places }, least)
+            (Lists::Every { lists, order, same, slop, near: part.near, places }, least)
         }
         look if metas.len() <= MOST_OPEN || part.near.is_some() => {
             let lists = metas.iter().map(open).collect();
@@ -1152,12 +1166,16 @@ fn open_in_memory<'a>(table: &'a L0Part<'a>, part: &'a Part) -> Opened<'a, InMem
         let lists = Lists::Open { lists, best: part.look == Look::Best, near };
         return (Node::Part { lists, weigh }, cost);
     }
-    let mut order: Vec<usize> = (0..lists.len()).collect();
+    let same = first_of_same(&part.stems);
+    let mut order: Vec<usize> = (0..lists.len()).filter(|&i| same[i] == i).collect();
     order.sort_by_key(|&i| lists[i].rest.len());
     let slop = if let Look::Phrase { slop } = part.look { Some(slop) } else { None };
     let places = vec![Vec::new(); if slop.is_some() { lists.len() } else { 0 }];
     (
-        Node::Part { lists: Lists::Every { lists, order, slop, near: part.near, places }, weigh },
+        Node::Part {
+            lists: Lists::Every { lists, order, same, slop, near: part.near, places },
+            weigh,
+        },
         least,
     )
 }

@@ -99,7 +99,7 @@ impl Random {
                 let slop = self.one(&[0, 0, 1, 3]);
                 let (mut terms, cut) = (self.words(3), self.below(2) == 0);
                 let (open_start, open_end) = (cut && self.below(3) > 0, cut && self.below(3) > 0);
-                if cut && self.below(4) == 0 {
+                if self.below(4) == 0 {
                     let word = self.word();
                     terms = vec![word; 2 + self.below(3)];
                 }
