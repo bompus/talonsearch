@@ -162,8 +162,12 @@ pub(crate) fn shown(word: &str) -> String {
 
 /// Adds `letter` with its `marks` to `out`.
 fn add_whole(out: &mut String, letter: char, marks: &str) {
+    if marks.is_empty() {
+        out.push(letter);
+        return;
+    }
     // The letter can have some of its marks already.
-    let own = WHOLE.find(&format!("={letter} ")).filter(|_| !marks.is_empty()).map(|at| {
+    let own = WHOLE.find(&format!("={letter} ")).map(|at| {
         let start = WHOLE[..at].rfind(' ').map_or(0, |space| space + 1);
         &WHOLE[start..at]
     });
@@ -179,7 +183,7 @@ fn add_whole(out: &mut String, letter: char, marks: &str) {
         _ => 3,
     });
     let key = format!(" {}=", parts.iter().collect::<String>());
-    if let Some(at) = WHOLE.find(&key).filter(|_| parts.len() > 1) {
+    if let Some(at) = WHOLE.find(&key) {
         out.extend(WHOLE[at + key.len()..].chars().next());
         return;
     }

@@ -330,8 +330,12 @@ pub(crate) fn complete<'a>(
         parts.iter().flat_map(|p| p.segments).try_for_each(|s| s.check_roaring())?;
     }
     let before = q.trim_end_matches(in_word);
-    let typed = lowercase(&q[before.len()..]);
-    let accents = Accents { plain: &typed, typed: shown(&q[before.len()..]) };
+    let written = &q[before.len()..];
+    // A letter with its marks can take several times the bytes of the plain one.
+    if written.len() > 16 * MAX_TYPED {
+        return Ok(Vec::new());
+    }
+    let typed = lowercase(written);
     // A word can be missing in the field that `@title` asks for.
     if typed.chars().nth(1).is_none()
         || typed.len() > MAX_TYPED
@@ -339,6 +343,7 @@ pub(crate) fn complete<'a>(
     {
         return Ok(Vec::new());
     }
+    let accents = Accents { plain: &typed, typed: shown(written) };
     let analyzer = Analyzer::new(schema.stemmer);
     let english = schema.stemmer == StemmerMode::English;
     // Only the word `men` itself has the stem of `man`, and not a longer one like `mental`.
