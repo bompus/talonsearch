@@ -122,6 +122,10 @@ fn build_again(root_dir: &Path, manifest: EngineManifest, stored: &StoredDocs) -
     let len = whole_writes(&read_wal(&log, 0, u64::MAX)?) as u64;
     WalLog::open(&log, len)?.sync()?;
     at_step("ready", root_dir);
+    // Opened again, so that all that is copied is checked again: a part is checked only once, and what the
+    // disk damages after that would get a right checksum.
+    let stored = StoredDocs::open(root_dir)?;
+    refuse(stored.problems().to_vec())?;
     let segments: Vec<&StoredSegment> = stored.segments().iter().map(|(s, _)| s).collect();
     let dead: Vec<SegmentTombstones> =
         stored.segments().iter().map(|(_, d)| SegmentTombstones::from_bitmap(d.clone())).collect();
@@ -129,7 +133,6 @@ fn build_again(root_dir: &Path, manifest: EngineManifest, stored: &StoredDocs) -
         segments.iter().zip(&dead).map(|(s, d)| s.meta.doc_count as usize - d.len() as usize).sum();
     let next_seg_id = AtomicU64::new(manifest.effective_next_seg_id());
     let (schema, threads) = (stored.schema(), default_threads());
-    // All of it was right a moment ago, but the disk can fail now.
     let names = whole(|| {
         rebuild_segments_into_waves(&segments, &dead, root_dir, &next_seg_id, schema, threads)
     })
@@ -255,11 +258,16 @@ fn refuse_damage(stored: &StoredDocs) -> io::Result<()> {
         }
         Ok(())
     })?;
-    if damage.is_empty() {
-        return Ok(());
-    }
     if more > 0 {
         damage.push(format!("and {more} more"));
+    }
+    refuse(damage)
+}
+
+/// An error that names the damage, if there is any.
+fn refuse(damage: Vec<String>) -> io::Result<()> {
+    if damage.is_empty() {
+        return Ok(());
     }
     let why = format!(
         "the index is damaged, or may be, so it was not built again and stays as it is:\n  {}\nRestore a backup, or get the documents that are whole with `talonsearch export` and make a new index of them",
@@ -548,6 +556,43 @@ mod tests {
         }
         assert!(tried > 8, "{tried}");
         assert_eq!(TalonEngine::upgrade(&dir.0).unwrap().documents, 500);
+    }
+
+    /// Damage that the disk makes after the check must not get a right checksum in the new index.
+    #[cfg(unix)]
+    #[test]
+    fn what_is_copied_is_checked_again() {
+        use std::os::unix::fs::FileExt;
+        for name in ["docstore.bin", "docids.bin"] {
+            let dir = TempDir::new("again");
+            let eng = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+            let doc =
+                |id: u64| DocInput { id: id * 7, title: format!("t{id}"), ..DocInput::default() };
+            eng.upsert((1..=900).map(doc).collect()).unwrap();
+            eng.flush_l0(1).unwrap();
+            drop(eng);
+            make_old(&dir.0);
+            let file = dir.0.join(&files(&dir.0)[0]).join(name);
+            let flip = move || {
+                let file = fs::File::options().read(true).write(true).open(&file).unwrap();
+                let mut byte = [0];
+                file.read_exact_at(&mut byte, 60).unwrap();
+                file.write_all_at(&[byte[0] ^ 1], 60).unwrap();
+            };
+            let again = flip.clone();
+            AT_STEP.set(Box::new(move |step, _| {
+                if step == "ready" {
+                    flip();
+                }
+            }));
+            let had = files(&dir.0);
+            let error = TalonEngine::upgrade(&dir.0).unwrap_err().to_string();
+            AT_STEP.set(Box::new(|_, _| ()));
+            assert!(error.contains(name) && error.contains("stays"), "{name}: {error}");
+            assert_eq!(files(&dir.0), had, "{name}");
+            again();
+            assert_eq!(TalonEngine::upgrade(&dir.0).unwrap().documents, 900, "{name}");
+        }
     }
 
     /// The text of a field with HTML is what a reader saw, and can look like HTML itself.

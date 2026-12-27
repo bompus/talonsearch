@@ -38,7 +38,7 @@ Most versions open the indexes of the one before. When one divides texts into wo
 | ------------------- | --------------------- | ------------------- | ---------------------- |
 | Size of the index   | 181 MB                | 209 MB              | 1.4 GB                 |
 | Time, on 24 threads | 1.6 seconds           | 1.4 to 3.3 seconds  | 20 seconds             |
-| Memory              | 0.4 GB                | 0.6 GB              | 1.5 GB                 |
+| Memory              | 0.5 GB                | 0.6 GB              | 1.5 GB                 |
 
 - **To do it yourself,** before you start the server or without one, run `talonsearch upgrade` for all indexes in `talonsearch.json`, or name some of them. It also takes the folder of an index that only your program uses.
 - **Disk:** the old index stays until the new one is whole. There has to be room for a second one, a quarter more and 64 MB. When there is not, it says how much is missing before it begins.
