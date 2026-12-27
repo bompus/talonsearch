@@ -592,6 +592,45 @@ export function databaseSuite(
       }
     }, 90_000);
 
+    test("without a server, ends at a timed source that waiting cannot help", async () => {
+      db.exec("CREATE TABLE timed (id int PRIMARY KEY, title varchar(50))");
+      const timed = (name: string, table: string): string =>
+        project(`timed-${name}-${label}`, {
+          http: "none",
+          indexes: { timed: { source: { url: "$DATABASE_URL", table, every: "1s" } } },
+        });
+      const stranger = new URL(db.url);
+      stranger.username = "stranger";
+      stranger.password = "wrong";
+      for (const [dir, url, why] of [
+        [timed("login", "timed"), stranger.href, "stranger"],
+        [timed("missing", "nowhere"), db.url, "nowhere"],
+      ] as const) {
+        const p = startProgram("talonsearch", ["serve"], dir, url);
+        try {
+          await until(p.log, async () => p.process.exitCode !== null);
+          expect(p.process.exitCode).toBe(1);
+          expect(p.log()).toContain(why);
+          expect(p.log()).not.toContain("READY");
+        } finally {
+          await p.stop();
+        }
+      }
+
+      // Once it was ready, the last good copy stays.
+      const p = startProgram("talonsearch", ["serve"], timed("later", "timed"), db.url);
+      try {
+        await p.says("READY");
+        db.exec("ALTER TABLE timed RENAME TO timed_away");
+        await p.says("could not sync");
+        db.exec("ALTER TABLE timed_away RENAME TO timed");
+        db.exec("INSERT INTO timed VALUES (1, 'One')");
+        await p.says("1 written");
+      } finally {
+        await p.stop();
+      }
+    }, 60_000);
+
     test("refuses a query that returns an ID twice", () => {
       const env = { DATABASE_URL: db.url };
       db.exec("CREATE TABLE posts (id varchar(9) PRIMARY KEY, title varchar(50))");

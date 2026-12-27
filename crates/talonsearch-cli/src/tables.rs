@@ -505,7 +505,8 @@ fn compare(
 }
 
 impl Database {
-    fn is_retryable(&self, e: &io::Error) -> bool {
+    /// Whether the database is only away, which waiting can fix.
+    pub(crate) fn is_retryable(&self, e: &io::Error) -> bool {
         match self {
             Self::Pg(_) => pg::is_retryable_stream_error(e),
             Self::Mysql(_) => is_connection_error(e),

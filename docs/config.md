@@ -81,7 +81,7 @@ When the columns of a followed MySQL or MariaDB table change, `serve` notices a 
 With `"http": "none"` and no `http_unix`, `talonsearch serve` listens nowhere and only keeps the indexes equal to their sources. Use it when your program opens them itself, read-only ([below](#opening-an-index-from-the-file-in-your-process)).
 
 - `READY` means that every index with a `source` holds all of it and is being followed, or has been read once if it has a timer. So start what searches after that line.
-- At the first start too it waits for a database that it cannot reach. It still exits when waiting cannot help, such as a wrong password or a missing table.
+- At the first start too it waits for a database that it cannot reach. It still exits when waiting cannot help, such as a wrong password or a missing table. After `READY`, a source with a timer keeps its last copy at any error and tries again in its next round.
 - It leaves an index without a `source` alone, and another process may write to it.
 - There is no `GET /health`. The log says when the database is lost and followed again.
 

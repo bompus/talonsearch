@@ -851,6 +851,7 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
     }
     for (item, db, every) in polled {
         let mut filled = Some(filled.clone());
+        let stop = stop.clone();
         thread::spawn(move || loop {
             // Nothing can be found before the first round, so that one is tried again sooner.
             let mut wait = every;
@@ -862,6 +863,10 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
                 wait = every.min(Duration::from_secs(5));
             }
             match res {
+                Err(e) if only_follows && filled.is_some() && !db.is_retryable(&e) => {
+                    let _ = stop.send(io::Error::new(e.kind(), format!("`{}`: {e}", item.name)));
+                    return;
+                }
                 Ok(r) if r.written + r.deleted > 0 => talonsearch_core::log!(
                     "talonsearch: `{}` synced: {} written, {} unchanged, {} deleted",
                     item.name,
