@@ -29,9 +29,10 @@ fn in_order(tables: &[FollowedTable]) -> Vec<(String, String)> {
 pub(crate) struct Publishes {
     /// Changes of a partition have to come under the name of the whole table.
     pub as_whole: bool,
-    /// The positions of the tables with changes that it leaves out now, or sends under another name. They
-    /// are read again once that is put right.
-    pub in_vain: Vec<usize>,
+    /// It leaves out kinds of changes or rows, of which PostgreSQL sends no sign.
+    pub leaves_out: bool,
+    /// A table is not in it.
+    pub lacks: bool,
     pub problems: Vec<String>,
 }
 
@@ -286,81 +287,70 @@ impl Database {
     ) -> io::Result<Publishes> {
         let mut out = Publishes::default();
         let Self::Pg(_) = self else { return Ok(out) };
-        let position = |schema: &String, table: &String| {
-            tables.iter().position(|(s, t)| s == schema && t == table)
-        };
-        let name = db::quote_literal(publication);
-        let some = format!(
-            "SELECT 1 FROM pg_publication WHERE pubname = {name} AND NOT (pubinsert AND pubupdate AND pubdelete AND pubtruncate)"
-        );
-        if !self.rows(&some)?.is_empty() {
-            out.in_vain.extend(0..tables.len());
-            out.problems.push(format!(
-                "the publication {publication} leaves out some kinds of changes. Run as its owner: ALTER PUBLICATION {} SET (publish = 'insert, update, delete, truncate')",
-                self.quote(publication)
-            ));
-        }
-        // PostgreSQL before 15 has no such column.
-        let filtered = self.rows(&format!(
-            "SELECT n.nspname, c.relname FROM pg_publication_rel r JOIN pg_publication p ON p.oid = r.prpubid \
-             JOIN pg_class c ON c.oid = r.prrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
-             WHERE p.pubname = {name} AND to_jsonb(r) ->> 'prqual' IS NOT NULL"
-        ))?;
-        for row in filtered {
-            let [Some(schema), Some(table)] = &row[..] else { continue };
-            if let Some(at) = position(schema, table) {
-                out.in_vain.push(at);
-                out.problems.push(format!(
-                    "the publication {publication} has only some rows of {schema}.{table}. Take the table out of it and put it back without WHERE"
-                ));
-            }
-        }
-        // Under which names it has to send the changes, and whether it does.
         let list: Vec<String> = tables
             .iter()
             .chain(beside)
             .map(|(s, t)| format!("({}, {})", db::quote_literal(s), db::quote_literal(t)))
             .collect();
-        // Table, whether it has partitions, the table above it that is published or followed too, and
-        // whether the publication, if there is one, uses the name of the whole table. PostgreSQL before
-        // 13 has no such setting, and publishes no table with partitions.
+        // Table, whether it has partitions, the table above it that is published or followed too, and of the
+        // publication, if there is one: whether it uses the name of the whole table, leaves out kinds of
+        // changes or rows of this table, or this table. PostgreSQL before 13 publishes no table with
+        // partitions, and before 15 no part of the rows.
         let rows = self.rows(&format!(
             "WITH RECURSIVE t AS (SELECT c.oid, n.nspname, c.relname, c.relkind = 'p' AS is_whole, c.relispartition \
              FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE (n.nspname, c.relname) IN ({list})), \
              up AS (SELECT t.oid, i.inhparent FROM t JOIN pg_inherits i ON i.inhrelid = t.oid WHERE t.relispartition \
              UNION ALL SELECT up.oid, i.inhparent FROM up JOIN pg_inherits i ON i.inhrelid = up.inhparent), \
-             p AS (SELECT p.oid, p.puballtables, to_jsonb(p) ->> 'pubviaroot' = 'true' AS as_whole FROM pg_publication p WHERE p.pubname = {name}) \
+             p AS (SELECT p.*, to_jsonb(p) ->> 'pubviaroot' = 'true' AS as_whole FROM pg_publication p WHERE p.pubname = {name}), \
+             has AS (SELECT r.prrelid AS oid, to_jsonb(r) ->> 'prqual' IS NOT NULL AS in_part FROM p JOIN pg_publication_rel r ON r.prpubid = p.oid \
+             UNION ALL SELECT c.oid, false FROM pg_publication_tables l JOIN pg_namespace n ON n.nspname = l.schemaname \
+             JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = l.tablename WHERE l.pubname = {name}) \
              SELECT t.nspname, t.relname, t.is_whole, (SELECT max(n.nspname || '.' || w.relname) FROM up \
              JOIN pg_class w ON w.oid = up.inhparent JOIN pg_namespace n ON n.oid = w.relnamespace WHERE up.oid = t.oid \
-             AND (w.oid IN (SELECT oid FROM t) OR EXISTS (SELECT 1 FROM p WHERE p.puballtables) \
-             OR EXISTS (SELECT 1 FROM p JOIN pg_publication_rel r ON r.prpubid = p.oid WHERE r.prrelid = w.oid) \
-             OR EXISTS (SELECT 1 FROM pg_publication_tables l WHERE l.pubname = {name} AND l.schemaname = n.nspname AND l.tablename = w.relname))), \
-             (SELECT as_whole FROM p) FROM t",
+             AND (p.puballtables OR w.oid IN (SELECT oid FROM t UNION ALL SELECT oid FROM has))), \
+             p.as_whole, NOT (p.pubinsert AND p.pubupdate AND p.pubdelete AND p.pubtruncate), \
+             EXISTS (SELECT 1 FROM has WHERE has.oid = t.oid AND has.in_part), \
+             NOT p.puballtables AND t.oid NOT IN (SELECT oid FROM has) FROM t LEFT JOIN p ON true",
             list = list.join(", "),
             name = db::quote_literal(publication)
         ))?;
         let (mut whole, mut part) = (None, None);
-        let (mut is_ours, mut is_wrong) = (false, false);
+        let (mut is_ours, mut is_wrong, mut is_partial) = (false, false, false);
         for row in rows {
-            let [Some(schema), Some(table), Some(is_whole), above, as_whole] = &row[..] else {
+            let [Some(schema), Some(table), is_whole, above, as_whole, some_kinds, some_rows, lacks] =
+                &row[..]
+            else {
                 continue;
             };
-            let is_whole = is_whole == "t";
-            let is_vain = match as_whole.as_deref() {
-                Some("t") => above.is_some(),
-                Some(_) => is_whole,
-                None => false,
-            };
-            let at = position(schema, table);
-            out.in_vain.extend(at.filter(|_| is_vain));
-            is_wrong |= is_vain;
-            is_ours |= at.is_some() && (is_whole || above.is_some());
+            let [is_whole, some_kinds, some_rows, lacks] =
+                [is_whole, some_kinds, some_rows, lacks].map(|v| v.as_deref() == Some("t"));
+            let is_own = tables.iter().any(|(s, t)| s == schema && t == table);
+            is_partial |= some_kinds;
+            out.lacks |= is_own && lacks;
+            if is_own && some_rows {
+                out.leaves_out = true;
+                out.problems.push(format!(
+                    "the publication {publication} has only some rows of {schema}.{table}. Take the table out of it and put it back without WHERE"
+                ));
+            }
+            is_wrong |=
+                as_whole
+                    .as_ref()
+                    .is_some_and(|v| if v == "t" { above.is_some() } else { is_whole });
+            is_ours |= is_own && (is_whole || above.is_some());
             if is_whole {
                 whole = Some(format!("{schema}.{table}"));
             }
             if let Some(above) = above {
                 part = Some((format!("{schema}.{table}"), above.clone()));
             }
+        }
+        if is_partial {
+            out.leaves_out = true;
+            out.problems.push(format!(
+                "the publication {publication} leaves out some kinds of changes. Run as its owner: ALTER PUBLICATION {} SET (publish = 'insert, update, delete, truncate')",
+                self.quote(publication)
+            ));
         }
         out.as_whole = whole.is_some();
         let set = |table: &str| {

@@ -34,6 +34,9 @@ pub type FetchOid = Arc<dyn Fn(&TableMapping, u32) -> io::Result<Option<u32>> + 
 
 /// How the error starts when the name of a table belongs to another one, whose rows were not all sent.
 pub const READ_AGAIN: &str = "a table must be read again:";
+/// Begins the error that changes may be missing. What was read since then and what is still to come do not
+/// fit together, so all tables of the slot are read again, with a new one.
+pub const START_OVER: &str = "all tables must be read again:";
 
 /// A mapped relation: where its rows go and how to read them.
 #[derive(Debug, Clone)]
@@ -97,11 +100,11 @@ pub struct CdcProcessor {
     fetch_row: Option<FetchRow>,
     fetch_oid: Option<FetchOid>,
     fetch_tree: Option<FetchTree>,
-    /// By relation. Each is asked about once.
-    foreign: FxHashMap<u32, ForeignRelation>,
-    /// The position from which on changes are missing from what was read of a table, by `schema.table`.
-    read_at: FxHashMap<String, u64>,
-    in_vain: Vec<String>,
+    /// The relations whose name is none of ours, each asked about once: what is wrong with a change of it,
+    /// if anything.
+    foreign: FxHashMap<u32, Option<String>>,
+    look: Option<Look>,
+    looked_at: Instant,
     /// The number of the open transaction.
     xid: u32,
     /// The OIDs of the tables whose rows the indexes have, by `schema.table`.
@@ -136,14 +139,11 @@ impl std::fmt::Debug for CdcProcessor {
 /// Gives the tables above and below a relation in a tree of partitions, as `schema.table`.
 pub type FetchTree = Arc<dyn Fn(u32) -> io::Result<Vec<String>> + Send + Sync>;
 
-/// A relation under whose name nobody looks for changes.
-#[derive(Debug)]
-struct ForeignRelation {
-    name: String,
-    /// The tables of ours whose changes come under this name when it is used: one is a partition of the
-    /// other, and PostgreSQL sends a change under one name only.
-    ours: Vec<String>,
-}
+/// Looks at the publication. An error that `START_OVER` begins says that it leaves something out.
+pub type Look = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
+
+/// How often to look. What is left out in between and put back is not noticed.
+const LOOK_EVERY: Duration = Duration::from_secs(60);
 
 impl CdcProcessor {
     /// Creates a processor where each table goes to its own index, or to one that it shares with
@@ -181,8 +181,8 @@ impl CdcProcessor {
             fetch_oid: None,
             fetch_tree: None,
             foreign: FxHashMap::default(),
-            read_at: FxHashMap::default(),
-            in_vain: Vec::new(),
+            look: None,
+            looked_at: Instant::now(),
             xid: 0,
             oids: FxHashMap::default(),
             assumed: FxHashSet::default(),
@@ -205,46 +205,43 @@ impl CdcProcessor {
         self.fetch_tree = Some(f);
     }
 
-    /// Says that the indexes of a table have all its changes from before `lsn`, also those that came under
-    /// another name.
-    pub fn set_read_at(&mut self, schema: &str, table: &str, lsn: u64) {
-        self.read_at.insert(format!("{schema}.{table}"), lsn);
+    pub fn set_look(&mut self, f: Look) {
+        self.look = Some(f);
     }
 
-    /// The tables of ours that must be read again, after an error that a change came under another name.
-    pub fn in_vain(&self) -> &[String] {
-        &self.in_vain
+    /// How long until `look_again`.
+    pub(crate) fn looks_in(&self) -> Option<Duration> {
+        self.look.as_ref().map(|_| LOOK_EVERY.saturating_sub(self.looked_at.elapsed()))
     }
 
-    /// Asks once about a relation whose name is none of ours.
-    fn meet(&mut self, rel_id: u32, name: String) -> io::Result<()> {
-        if let (Some(fetch), false) = (&self.fetch_tree, self.foreign.contains_key(&rel_id)) {
-            let mut ours = fetch(rel_id)?;
-            ours.retain(|key| self.targets.is_followed(key));
-            self.foreign.insert(rel_id, ForeignRelation { name, ours });
-        }
+    pub(crate) fn look_again(&mut self) -> io::Result<()> {
+        self.looked_at = Instant::now();
+        self.look.as_ref().map_or(Ok(()), |look| look())
+    }
+
+    /// Asks about a relation whose name is none of ours. When it is above or below one of ours in a tree of
+    /// partitions, a change of it is ours too, as PostgreSQL sends each under one name only. How the
+    /// publication is set now does not tell, as somebody may have set it back.
+    fn meet(&mut self, rel_id: u32, name: &str) -> io::Result<()> {
+        let Some(fetch) = self.fetch_tree.as_ref().filter(|_| !self.foreign.contains_key(&rel_id))
+        else {
+            return Ok(());
+        };
+        let tree = fetch(rel_id)?;
+        let ours = tree.iter().find(|key| self.targets.is_followed(key));
+        self.foreign.insert(rel_id, ours.map(|ours| format!(
+            "{START_OVER} changes of {ours} came under the name {name} (for talonsearch-pg-cdc, set publish_via_partition_root of the publication right, delete the index, the checkpoint and the slot, and start with --backfill)"
+        )));
         Ok(())
     }
 
-    /// Fails when a change of a relation is one of our tables under another name. How the publication is set
-    /// now does not tell, as somebody may have set it back.
-    fn require_own_name(&mut self, rel_id: u32) -> io::Result<()> {
-        let Some(ForeignRelation { name, ours }) = self.foreign.get(&rel_id) else {
-            return Ok(());
-        };
-        let is_missing =
-            |key: &&String| self.read_at.get(*key).is_none_or(|at| self.commit_lsn >= *at);
-        self.in_vain = ours.iter().filter(is_missing).cloned().collect();
-        if self.in_vain.is_empty() {
-            return Ok(());
+    /// Fails at a change of ours under another name. Its relation alone says nothing: PostgreSQL announces
+    /// the partition too when it sends the change as one of the whole table.
+    fn require_own_name(&self, rel_id: u32) -> io::Result<()> {
+        match self.foreign.get(&rel_id) {
+            Some(Some(why)) => Err(io::Error::new(io::ErrorKind::InvalidData, why.clone())),
+            _ => Ok(()),
         }
-        Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "{READ_AGAIN} changes of {} came under the name {name} (for talonsearch-pg-cdc, set publish_via_partition_root of the publication right, delete its index and checkpoint and start with --backfill)",
-                self.in_vain.join(", ")
-            ),
-        ))
     }
 
     /// Says which table the rows of an index are from. Without it, that is the first one to change.
@@ -453,7 +450,7 @@ impl CdcProcessor {
                 let mut mappings = self.targets.mappings().iter();
                 let mapping = mappings.position(|m| m.schema == namespace && m.table == name);
                 let Some(mapping) = mapping else {
-                    return self.meet(rel_id, key);
+                    return self.meet(rel_id, &key);
                 };
                 self.foreign.remove(&rel_id);
                 if !self.is_current(&key, mapping, rel_id)? {
@@ -1120,19 +1117,12 @@ mod tests {
         proc.end_session().unwrap();
         assert_eq!(proc.last_lsn(), 1000);
 
-        // What was read after a change has it, whatever name it came under.
-        proc.set_read_at("s", "part", 2000);
-        proc.apply_message(begin(1990)).unwrap();
-        proc.apply_message(relation(99, "whole")).unwrap();
-        proc.apply_message(insert(99)).unwrap();
-        proc.apply_message(commit(1990)).unwrap();
-        // The relation is not announced again, and its next change is missing.
         proc.apply_message(begin(2000)).unwrap();
+        proc.apply_message(relation(99, "whole")).unwrap();
         let e = proc.apply_message(insert(99)).unwrap_err().to_string();
-        assert!(e.contains(READ_AGAIN) && e.contains("s.part came under the name s.whole"), "{e}");
-        assert_eq!(proc.in_vain(), ["s.part"]);
+        assert!(e.contains(START_OVER) && e.contains("s.part came under the name s.whole"), "{e}");
         proc.end_session().unwrap();
-        assert_eq!(proc.last_lsn(), 1990);
+        assert_eq!(proc.last_lsn(), 1000);
         drop((proc, engine));
         let _ = fs::remove_dir_all(&dir);
     }

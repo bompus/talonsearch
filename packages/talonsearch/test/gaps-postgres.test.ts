@@ -72,11 +72,13 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
       await has("First", "Moved", "Third");
       db.exec("DELETE FROM parts_1");
       await has("Moved", "Third");
+      expect(p.log()).not.toContain("must be read again");
       await p.stop();
       p = start("talonsearch", ["serve"], dir, db.url);
       await p.says("following changes");
       db.exec("INSERT INTO parts VALUES (3, 'Again')");
       await has("Again", "Moved", "Third");
+      expect(p.log()).not.toContain("must be read again");
       await p.stop();
       // The whole and a part of it cannot have their own names at the same time, which is said before
       // anything is made. Nor can a part that has parts of its own, beside the whole.

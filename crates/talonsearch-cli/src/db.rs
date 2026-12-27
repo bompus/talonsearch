@@ -25,7 +25,7 @@ use talonsearch_mysql_cdc::wire::{self as mysql, MysqlReplConfig, SslMode};
 use talonsearch_mysql_cdc::{MysqlCdcProcessor, READ_AGAIN, SCHEMA_DRIFT};
 use talonsearch_pg_cdc::pgoutput::{format_lsn, parse_lsn};
 use talonsearch_pg_cdc::wire::{self as pg, PgReplConfig};
-use talonsearch_pg_cdc::{CdcProcessor, READ_AGAIN as PG_READ_AGAIN};
+use talonsearch_pg_cdc::{CdcProcessor, READ_AGAIN as PG_READ_AGAIN, START_OVER};
 
 const SYNC_BATCH: usize = 50_000;
 /// MySQL error text when the server has deleted the binlog a checkpoint points into.
@@ -582,15 +582,36 @@ fn saved_oid(file: &[u8]) -> Option<u32> {
 }
 
 fn needs_fill(data_dir: &Path, group: &str, l: &LiveIndex, oid: Option<u32>) -> bool {
-    let is_up_to_date = |p: Vec<u8>| {
+    // An empty one costs nothing to read again, and may be a copy from before the saved position.
+    is_empty(&l.engine) || !has_copy(l) || !is_up_to_date(data_dir, group, l, oid)
+}
+
+/// Whether an index is up to the saved position of its group, by its file.
+fn is_up_to_date(data_dir: &Path, group: &str, l: &LiveIndex, oid: Option<u32>) -> bool {
+    fs::read(fill_file(data_dir, &l.name)).is_ok_and(|p| {
         p.starts_with(position(group, l).as_bytes())
             // One without it is from before this was saved.
             && saved_oid(&p).is_none_or(|saved| Some(saved) == oid)
-    };
-    // An empty one costs nothing to read again, and may be a copy from before the saved position.
-    is_empty(&l.engine)
-        || !has_copy(l)
-        || !fs::read(fill_file(data_dir, &l.name)).is_ok_and(is_up_to_date)
+    })
+}
+
+fn key_of(group: &str) -> String {
+    format!("{:016x}", xxh64(group.as_bytes()))
+}
+
+/// The position of a group in PostgreSQL. Named after the server too, since databases on several servers can
+/// have the same name.
+fn position_file(data_dir: &Path, group: &str) -> PathBuf {
+    data_dir.join(format!(".pg-{}.checkpoint", key_of(group)))
+}
+
+/// Has a group start over: without a position, `serve` reads all its tables again and makes a new slot.
+/// PostgreSQL would send older changes again over what a table has now, and nothing of what was left out.
+pub(crate) fn forget_group(data_dir: &Path, group: &str) -> io::Result<()> {
+    match fs::remove_file(position_file(data_dir, group)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        done => done.and_then(|()| sync_dir(data_dir)),
+    }
 }
 
 /// Whether the index can answer searches, if perhaps with old results.
@@ -791,12 +812,12 @@ fn follow(
             add(&t.schema, &t.table, *l);
         }
     }
-    // What it leaves out or sends under another name is missing, so those tables are read again once that is
-    // put right.
+    // Without a position, all is read again and followed with a new slot. So nothing is left of the time in
+    // which a change may have been missed, also when this is killed.
     let look = |db: &Database| {
         let published = db.publishes(&first.publication, &tables, &[])?;
-        for &table in &published.in_vain {
-            users[table].iter().try_for_each(|l| forget_position(data_dir, &l.name))?;
+        if !published.problems.is_empty() {
+            forget_group(data_dir, group)?;
         }
         io::Result::Ok(published)
     };
@@ -814,11 +835,10 @@ fn follow(
         pg::validate_pg_ident(&cfg.slot, "slot")?;
         pg::validate_pg_ident(&cfg.publication, "publication")?;
     }
-    let key = format!("{:016x}", xxh64(group.as_bytes()));
+    let key = key_of(group);
     match &mut db {
         Database::Pg(cfg) => {
-            // Named after the server too, since databases on several servers can have the same name.
-            let ckpt = data_dir.join(format!(".pg-{key}.checkpoint"));
+            let ckpt = position_file(data_dir, group);
             let server_file = data_dir.join(format!(".pg-{key}.server"));
             let server = pg::server_identity(cfg)?;
             let known = fs::read_to_string(&server_file).ok().and_then(|t| {
@@ -839,13 +859,6 @@ fn follow(
             if let Some(why) = db.wrong_slot(&first.source)? {
                 return Err(fail(why));
             }
-            // A table that has left the publication, as by being made again, had changes that were
-            // not sent. It is read again, also when this ends before that.
-            prepare_publication(&db, &cfg.publication, &tables, published.as_whole, &|table| {
-                users[table].iter().try_for_each(|l| forget_position(data_dir, &l.name))
-            })?;
-            // Another group or server may have made the publication since the first look, in its own way.
-            look(&db)?.require_right()?;
             let oids = tables
                 .iter()
                 .map(|(schema, table)| pg::table_oid(cfg, schema, table))
@@ -860,6 +873,17 @@ fn follow(
                     _ => Some(xxh64(json!(all).to_string().as_bytes()) as u32),
                 }
             };
+            // A table that left it and is still the same had changes that were not sent. One that was made
+            // again, or is new here, is read alone.
+            prepare_publication(&db, &cfg.publication, &tables, published.as_whole, &|table| {
+                let left = |l: &&LiveIndex| is_up_to_date(data_dir, group, l, oid_of(l));
+                if users[table].iter().any(left) {
+                    forget_group(data_dir, group)?;
+                }
+                Ok(())
+            })?;
+            // Another group or server may have made the publication since the first look, in its own way.
+            look(&db)?.require_right()?;
             let mut saved = fs::read_to_string(&ckpt).ok().and_then(|t| parse_lsn(&t).ok());
             // Why the saved position cannot be used, if there is one.
             let mut lost = None;
@@ -884,10 +908,7 @@ fn follow(
                 }
             }
             match pg::slot_position(cfg)? {
-                None => {
-                    create_slot(&db, &cfg.slot)?;
-                    lost = Some("the replication slot is gone");
-                }
+                None => lost = Some("the replication slot is gone"),
                 // The server is only ever told of positions already saved here. A slot further
                 // ahead is a new one under the old name, and changes before it are lost.
                 Some(slot) if saved.is_some_and(|saved| slot > saved) => {
@@ -898,6 +919,9 @@ fn follow(
             let resume = saved.is_some() && lost.is_none();
             if let (Some(why), Some(_)) = (lost, saved) {
                 talonsearch_core::log!("talonsearch: reading the tables again, because {why}");
+            }
+            if !resume {
+                create_slot(&db, &cfg.slot)?;
             }
             // Taken before the rows are read, so changes made meanwhile are replayed.
             let start = if resume { None } else { pg::slot_position(cfg)? };
@@ -916,9 +940,6 @@ fn follow(
             for (l, oid) in others.into_iter().filter(|(l, _)| l.source.follow.is_none()) {
                 save_position(data_dir, group, l, oid)?;
             }
-            // From here on, a table that is read whole now has only what is sent of it.
-            let filled: Vec<&str> = to_fill.iter().map(|(l, _)| l.name.as_str()).collect();
-            let mut read_at = 0;
             if to_fill.is_empty() {
                 // After a kill, the limit may still be further than the server's log.
                 read_to = read_to.min(pg::log_end(cfg)?);
@@ -927,7 +948,6 @@ fn follow(
                 if resume {
                     remember(u64::MAX)?;
                 }
-                read_at = pg::log_end(cfg)?;
                 // Changes before the position of the slot are not sent again.
                 pg::wait_for_commits(cfg)?;
                 for (l, oid) in to_fill {
@@ -941,11 +961,6 @@ fn follow(
                     p.set_oid(schema, table, oid);
                 }
             }
-            for ((schema, table), users) in tables.iter().zip(&users) {
-                if users.iter().all(|l| filled.contains(&l.name.as_str())) {
-                    p.set_read_at(schema, table, read_at);
-                }
-            }
             if let Some(lsn) = start {
                 p.record_checkpoint(lsn)?;
             }
@@ -953,19 +968,30 @@ fn follow(
             for l in &queries {
                 p.follow_query(followed_query(&db, l, data_dir, group, oid_of(l))?);
             }
-            let ended = pg::run_replication_stream(cfg, &mut p, &mut ready);
-            for ((schema, table), users) in tables.iter().zip(&users) {
-                if p.in_vain().contains(&format!("{schema}.{table}")) {
-                    users.iter().try_for_each(|l| forget_position(data_dir, &l.name))?;
+            let (now, publication, names) = (db.clone(), cfg.publication.clone(), tables.clone());
+            p.set_look(Arc::new(move || {
+                let published = now.publishes(&publication, &names, &[])?;
+                if !published.problems.is_empty() {
+                    return Err(fail(format!("{START_OVER} {}", published.problems.join("; "))));
                 }
-            }
-            // If the publication is still set like that, the next round refuses it.
-            ended.map_err(|e| {
-                if pg::is_slot_lost(&e) || e.to_string().contains(PG_READ_AGAIN) {
-                    io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string())
-                } else {
-                    e
+                if published.lacks {
+                    return Err(fail(format!(
+                        "{PG_READ_AGAIN} it is not in {publication} any more"
+                    )));
                 }
+                Ok(())
+            }));
+            pg::run_replication_stream(cfg, &mut p, &mut ready).map_err(|e| {
+                let text = e.to_string();
+                if text.contains(START_OVER) {
+                    if let Err(e) = forget_group(data_dir, group) {
+                        return e;
+                    }
+                } else if !pg::is_slot_lost(&e) && !text.contains(PG_READ_AGAIN) {
+                    return e;
+                }
+                // The next round refuses a publication that is still wrong.
+                io::Error::new(io::ErrorKind::ConnectionAborted, text)
             })
         }
         Database::Mysql(cfg) => {
@@ -1040,14 +1066,13 @@ fn follow(
     }
 }
 
-/// Creates the slot. From PostgreSQL 17 on it can move to a standby that takes over.
+/// Makes the slot, in place of one that has older changes. From PostgreSQL 17 on it can move to a standby that takes over.
 fn create_slot(db: &Database, slot: &str) -> io::Result<()> {
     let version = db.rows("SELECT current_setting('server_version_num')")?;
     let version = version.first().and_then(|r| r.first()?.as_deref()?.parse::<u32>().ok());
     let failover = if version.is_some_and(|v| v >= 170_000) { ", failover => true" } else { "" };
-    // A slot that fell too far behind stays in the list but can never be used again.
     db.setup(&format!(
-        "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = {} AND wal_status = 'lost'",
+        "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = {}",
         quote_literal(slot)
     ))?;
     let sql = format!(

@@ -1648,7 +1648,7 @@ fn run_replication_session(
     };
 
     loop {
-        // Between two messages there are four things to do, each at its own time. Each round does all that
+        // Between two messages there are five things to do, each at its own time. Each round does all that
         // are due, the long one last, and then waits for the next one or a message. So none waits for
         // the time of another, and messages have their turn between two readings.
         let mut quiet = Duration::ZERO;
@@ -1665,6 +1665,9 @@ fn run_replication_session(
                 told_at = Some(Instant::now());
                 tell(&mut stream, told)?;
             }
+            if is_due(processor.looks_in()) {
+                processor.look_again()?;
+            }
             if is_due(processor.targets.read_in()) {
                 processor.read_followed(rows)?;
             }
@@ -1672,6 +1675,7 @@ fn run_replication_session(
                 processor.saves_in(quiet),
                 processor.settles_in(),
                 tells_in(processor.last_lsn(), told, told_at),
+                processor.looks_in(),
                 processor.targets.read_in(),
             ];
             // The read below waits no longer than its timeout, and then all this comes again.

@@ -377,7 +377,10 @@ fn cmd_check(cfg: &Config, names: &[String]) -> io::Result<()> {
                     beside.extend(needs[other.name.as_str()].iter().cloned());
                 }
             }
-            let published = db.publishes(db.publication(src), &db.needs(src)?, &beside)?;
+            let mut published = db.publishes(db.publication(src), &db.needs(src)?, &beside)?;
+            if published.leaves_out {
+                published.problems.push("changes may be missing already, so run `talonsearch sync` after that and before `talonsearch serve`".to_owned());
+            }
             if src.follow.is_none() {
                 if let Some(why) = db.wrong_slot(src)? {
                     return Err(fail(why));
@@ -695,9 +698,13 @@ fn cmd_sync(args: &Args, cfg: &Config, names: &[String]) -> io::Result<()> {
         })?;
         let db = Database::connect_info(&src.resolved_url()?)?;
         // Once no server has the index open. The rows read here can be newer than the position that
-        // `serve` saved, and a failover could lose them after it, so `serve` reads the table again.
+        // `serve` saved, and a failover could lose them after it, so `serve` reads the table again. With
+        // PostgreSQL it reads all of its group, or it could get changes from before these rows.
         let sync = |eng: &TalonEngine| {
             db::forget_position(&cfg.data_dir, &idx.name)?;
+            if let Some(group) = db::group_key(src)? {
+                db::forget_group(&cfg.data_dir, &group)?;
+            }
             db::sync_index(&db, src, eng, args.allow_empty)
         };
         let r = if args.rebuild {
