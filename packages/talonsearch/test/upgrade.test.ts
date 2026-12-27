@@ -454,6 +454,36 @@ test("a backup that an earlier version made is built again when it is restored",
   expect(run(dir, ["search", "one", "creme jose"]).json.total_hits).toBe(70);
 });
 
+test("the end of a log that a power loss has spoiled is left out, and said", () => {
+  // The last change is there in full length, but not as it was written.
+  const spoil = (index: string): void => {
+    const log = fs.readFileSync(path.join(index, "l0.wal"));
+    let last = 0;
+    for (let at = 0; at < log.length; at += 9 + log.readUInt32LE(at)) {
+      last = at;
+    }
+    log.writeUInt8(log.readUInt8(log.length - 5) ^ 1, log.length - 5);
+    fs.writeFileSync(path.join(index, "l0.wal"), log);
+    const state = fs.readFileSync(path.join(index, "state.shm"));
+    state.writeBigUInt64LE(BigInt(last), 16);
+    fs.writeFileSync(path.join(index, "state.shm"), state);
+  };
+  const dir = old("up-spoiled", "one");
+  spoil(path.join(dir, "data/one"));
+  const upgraded = run(dir, ["upgrade", "one"]);
+  expect([upgraded.code, upgraded.json.indexes[0].documents]).toEqual([0, 70]);
+  expect(upgraded.err).toMatch(/the last \d+ bytes of \S*l0\.wal are left out/);
+  // As when an index of this version is opened.
+  const now = project("up-spoiled-now", { data_dir: "data", indexes: { notes: {} } });
+  for (const id of [1, 2, 3]) {
+    fs.writeFileSync(path.join(now, "a.jsonl"), JSON.stringify({ id, title: "mug" }));
+    expect(run(now, ["import", "notes", "a.jsonl"]).code).toBe(0);
+  }
+  spoil(path.join(now, "data/notes"));
+  const opened = run(now, ["import", "notes", "a.jsonl"]);
+  expect(opened.err).toMatch(/the last \d+ bytes of \S*l0\.wal are left out/);
+});
+
 test("a program gets an error with the name of the function, which does it", () => {
   const dir = path.join(old("up-library", "one"), "data/one");
   expect(() => TalonNativeIndex.open(dir)).toThrow(/has format 1.*`upgrade` in the library/);

@@ -10,7 +10,8 @@
 //! 1. Deletes segments, deletions and logs that the manifest does not name, of an attempt that was stopped.
 //!    Every document and all of the log could be read, so nothing in them can be missed.
 //! 2. Writes the log to a new file, and renames it over the old one. What is written was checked in memory.
-//!    It lacks only the end of a write that was stopped, which nobody was told of. A break before that, or
+//!    It lacks only what comes after the last whole write, which opening an index leaves out too: a write that
+//!    was stopped, or that a power loss has spoiled. A break in what others were told of, before good writes, or
 //!    where it cannot be told, was refused.
 //! 3. Writes new segments in new folders. The room was there. They are deleted again after an error.
 //! 4. Renames a new manifest over the old one. The new segments are whole, on the disk, and have as many
@@ -21,7 +22,7 @@
 use crate::analyzer::WORD_RULES;
 use crate::checked::whole;
 use crate::maintenance::{is_named, remove_unused, Built};
-use crate::memtable::{read_logged, read_wal, whole_writes, LOG_AGAIN};
+use crate::memtable::{read_logged, read_wal, say_cut, whole_writes, LOG_AGAIN};
 use crate::segment::{format_of, rebuild_segments_into_waves, SegmentTombstones, StoredSegment};
 use crate::shm::ShmReader;
 use crate::{
@@ -208,9 +209,12 @@ fn save_log(root_dir: &Path, generation: u64) -> io::Result<()> {
     if raw.is_empty() {
         return Ok(());
     }
+    // As when an index is opened, which keeps no more.
+    let len = whole_writes(&raw);
+    say_cut(&place, (raw.len() - len) as u64);
     let written = (|| {
         let mut file = File::create(&new)?;
-        file.write_all(&raw[..whole_writes(&raw)])?;
+        file.write_all(&raw[..len])?;
         file.sync_all()?;
         drop(file);
         at_step("log", root_dir);

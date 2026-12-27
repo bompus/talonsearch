@@ -503,6 +503,7 @@ impl WalLog {
     /// The log of an index. It goes on after the first `len` bytes of `path`, and drops what follows them.
     /// Nothing tells whether those are on disk, as a disk that failed may have taken no note of it either.
     pub(crate) fn open(path: &Path, len: u64) -> std::io::Result<Self> {
+        say_cut(path, std::fs::metadata(path).map_or(0, |file| file.len().saturating_sub(len)));
         let mut log = Self::create(path, len)?;
         log.synced.get_mut().needs_new_file = len > 0;
         log.wal.get_mut().iter_mut().for_each(|w| w.place = Place::Current(path.to_owned()));
@@ -663,6 +664,16 @@ impl WalLog {
             new.place = Place::Current(place.to_owned());
         }
         Ok(())
+    }
+}
+
+/// Says that a log is used without its last `bytes`, if there are any.
+pub(crate) fn say_cut(log: &Path, bytes: u64) {
+    if bytes > 0 {
+        crate::log!(
+            "talonsearch: the last {bytes} bytes of {} are left out: a write that was not finished, or not on the disk yet, when the program or the computer stopped",
+            log.display()
+        );
     }
 }
 
