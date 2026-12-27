@@ -79,7 +79,7 @@ A search never fails on its signs, because people type all kinds of things: a si
 invalid search: `titel` at character 2: no field to search in has this name; did you mean `@title`?
 ```
 
-- **Every sign and field has to do something.** So these are refused: fields that do not exist or have no word of their own, `@title -draft`, `title:mug`, `AND`, `OR`, `|`, `NOT` or `-` without a word, quotes and parentheses without a partner or a word in them, a sign right behind a phrase or a parenthesis, signs in excluded parentheses, `word~3`, `*a*`, `*mug`, `*` beside words, `*` in quotes anywhere but at the start of the first word or the end of the last, and a text of only punctuation.
+- **Every sign and field has to do something.** So these are refused: fields that do not exist or have no word of their own, `@title -draft`, `title:mug`, `AND`, `OR`, `|`, `NOT` or `-` without a word, quotes and parentheses without a partner or a word in them, a sign right behind a phrase or a parenthesis, signs in excluded parentheses, `word~3`, `*a*`, `*mug`, `*` beside words, `*` in quotes anywhere but at the start of the first word or the end of the last, a typo in quotes (`"foo~1 bar"`), and a text of only punctuation.
 - **What is easy to misread is refused too:** an excluded word right after `OR` or before it, and one in a list with both `AND` and `OR`, as in `a OR b AND NOT c`, which leaves `c` out of all results. Put what belongs together in parentheses.
 - **Where:** in every client and over HTTP, for searches as text. Over HTTP the answer is `400` with the code `invalid_query`. A search route does not take it, as people type there. A structured search has no syntax to check, and is refused with the option.
 

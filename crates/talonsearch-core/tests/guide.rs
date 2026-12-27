@@ -438,6 +438,15 @@ impl Reader<'_> {
                 "`*` in quotes anywhere but at the start of the first word or the end of the last",
             );
         }
+        // "`atendance~1`, `atendance~2`, `~atendance`"
+        let is_typo = |word: &str| {
+            let (word, most) = word.split_once('~').unwrap_or_default();
+            let word = word.trim_start_matches(|c: char| !c.is_alphanumeric());
+            !word.is_empty() && word.chars().all(char::is_alphanumeric) && matches!(most, "1" | "2")
+        };
+        if left.split_whitespace().any(is_typo) {
+            return Err("a typo in quotes");
+        }
         let words: Vec<String> = words_of(left);
         if words.is_empty() {
             return Err("quotes with no word");

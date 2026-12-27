@@ -216,6 +216,19 @@ impl<'q> Lexer<'q, '_> {
             let why = "in quotes, `*` works at the start of the first word and at the end of the last, as in `\"*foo bar*\"`";
             self.note(&rest[..len], why);
         }
+        // `word~1`, `word~` and `~word` look for typos outside of quotes.
+        let is_typo = |w: &&str| {
+            let is_number = |n: &str| n.bytes().all(|b| b.is_ascii_digit());
+            w.split_once('~').is_some_and(|(word, n)| {
+                (word.is_empty() && is_word(n) && !is_number(n)) || (is_word(word) && is_number(n))
+            })
+        };
+        let bare = |w: &'q str| w.trim_matches(|c: char| c != '~' && !in_word(c));
+        if let Some(word) = words.split_whitespace().map(bare).find(is_typo) {
+            let why = "in quotes, `~` looks for no typos; `\"foo bar\"~3` allows up to 3 words in between";
+            let at = rest.find(word).unwrap_or(0);
+            self.note(&rest[at..at + word.len()], why);
+        }
         if open == [true, true] && is_word(words) && lowercase(words).len() == 1 {
             self.note(&rest[..len], "a part of a word needs two letters or more");
             open = [false, false];
@@ -1284,6 +1297,10 @@ mod tests {
             ("mug -\"old* draft\"", "\"old* draft\"", 6, "in quotes, `*` works"),
             ("\"**foo bar\"", "\"**foo bar\"", 1, "in quotes, `*` works"),
             ("\"foo bar *\"", "\"foo bar *\"", 1, "in quotes, `*` works"),
+            ("\"foo~1 bar\"", "foo~1", 2, "in quotes, `~` looks for no typos"),
+            ("mug -\"old draft~2.\"", "draft~2", 11, "`\"foo bar\"~3`"),
+            ("\"red ~mgu\" pot", "~mgu", 6, "looks for no typos"),
+            ("\"*foo ba~\"", "ba~", 7, "looks for no typos"),
             ("\"*a*\"", "\"*a*\"", 1, "two letters or more"),
             ("\"red mug\"~40", "~40", 10, "up to 32"),
             ("\"red mug\" NOT", "NOT", 11, "a word after it"),
