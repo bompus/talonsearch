@@ -25,7 +25,8 @@ use crate::memtable::{read_logged, read_wal, whole_writes, LOG_AGAIN};
 use crate::segment::{format_of, rebuild_segments_into_waves, SegmentTombstones, StoredSegment};
 use crate::shm::ShmReader;
 use crate::{
-    default_threads, sync_dir, EngineCore, EngineManifest, ManifestSegment, StoredDocs, TalonEngine,
+    default_threads, sync_dir, EngineCore, EngineManifest, IndexSchema, ManifestSegment,
+    StoredDocs, TalonEngine,
 };
 use parking_lot::Mutex;
 use std::fs::{self, File};
@@ -72,6 +73,11 @@ impl TalonEngine {
     pub fn is_outdated(root_dir: &Path) -> io::Result<bool> {
         let manifest = EngineCore::read_manifest(root_dir)?;
         Ok(oldest_format(root_dir, &manifest) < WORD_RULES)
+    }
+
+    /// The settings that an index was made with, also of an earlier format. Reads nothing else of it.
+    pub fn settings_of(root_dir: &Path) -> io::Result<IndexSchema> {
+        EngineCore::read_schema(root_dir)
     }
 
     /// `upgrade`, and `open` in the same step. Calls `begins` before it builds the index again.
@@ -342,7 +348,7 @@ fn at_step(step: &str, root_dir: &Path) {
 mod tests {
     use super::*;
     use crate::segment::sums_of_blocks;
-    use crate::{DocInput, IndexSchema};
+    use crate::DocInput;
     use std::cell::RefCell;
     use std::path::PathBuf;
     use std::rc::Rc;

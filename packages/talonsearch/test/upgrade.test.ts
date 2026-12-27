@@ -312,6 +312,36 @@ test.skipIf(!PG_BIN)(
   90_000,
 );
 
+test("an old index whose log cannot be read keeps `serve` from none of the others", async () => {
+  const dir = old("up-unreadable", "hurt", "whole");
+  const log = path.join(dir, "data/hurt/l0.wal");
+  fs.rmSync(log);
+  fs.mkdirSync(log);
+  const file = path.join(dir, "talonsearch.json");
+  const port = await freePort();
+  const settings = JSON.parse(fs.readFileSync(file, "utf8"));
+  fs.writeFileSync(file, JSON.stringify({ ...settings, http: `127.0.0.1:${port}` }));
+  let said = "";
+  const server = spawn(BIN, ["serve"], { cwd: dir, stdio: ["ignore", "ignore", "pipe"] });
+  server.stderr.on("data", (data: Buffer) => (said += String(data)));
+  try {
+    const client = new TalonHttpClient({ baseUrl: `http://127.0.0.1:${port}` });
+    await until(
+      () => `whole: ${said}`,
+      async () => (await answer(client, "whole")) === "70",
+    );
+    await until(
+      () => `hurt: ${said}`,
+      async () => (await answer(client, "hurt")) === "503 index_outdated",
+    );
+    expect(said).toContain("index 'hurt' cannot be searched");
+  } finally {
+    const gone = new Promise((done) => server.once("exit", done));
+    server.kill();
+    await gone;
+  }
+});
+
 test("`upgrade` does it by hand, for all indexes, some, or a folder", () => {
   const dir = old("up-command", "one", "two");
   const done = { documents: 71, from_format: 1, format: expect.any(Number), upgraded: true };

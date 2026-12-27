@@ -9,9 +9,7 @@ use std::fs::{self, File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use talonsearch_core::{
-    delete_index, read_json_object, sync_dir, IndexSchema, StoredDocs, TalonEngine,
-};
+use talonsearch_core::{delete_index, read_json_object, sync_dir, IndexSchema, TalonEngine};
 
 /// How often a query is read, or compared with what was followed.
 const DEFAULT_EVERY: Duration = Duration::from_mins(15);
@@ -481,7 +479,7 @@ impl Config {
         if !dir.join("manifest.json").exists() || !TalonEngine::is_outdated(&dir)? {
             return Ok(false);
         }
-        self.refuse_changed_settings(idx, StoredDocs::open(&dir)?.schema())?;
+        self.refuse_changed_settings(idx, &TalonEngine::settings_of(&dir)?)?;
         Ok(true)
     }
 
