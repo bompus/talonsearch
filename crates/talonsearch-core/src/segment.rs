@@ -8,7 +8,6 @@ use crate::infix::InfixDict;
 use crate::memtable::{canonical_key, CanonicalKey};
 use crate::schema::IndexSchema;
 use crate::source::Waves;
-#[cfg(unix)]
 use parking_lot::{Mutex, RwLock};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;

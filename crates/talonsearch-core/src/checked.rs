@@ -13,7 +13,9 @@
 
 use crate::mapping::xxh64;
 use crate::segment::SEGMENT_FILES;
-use memmap2::{Advice, Mmap};
+#[cfg(unix)]
+use memmap2::Advice;
+use memmap2::Mmap;
 use rayon::prelude::*;
 use std::fmt;
 use std::fs::{self, File};
