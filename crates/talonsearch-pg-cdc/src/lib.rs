@@ -273,7 +273,7 @@ impl CdcProcessor {
             return None;
         }
         if self.applied > self.stats.last_lsn {
-            // The server may have a client wait for the changes of an index, but others can wait.
+            // A restart repeats what is not saved, which shows only in the indexes.
             let since = self.last_save.map_or(SAVE_EVERY, |at| at.elapsed());
             let rest = SAVE_EVERY.saturating_sub(since).max(QUIET);
             return Some(if self.targets.is_dirty() { QUIET } else { rest });

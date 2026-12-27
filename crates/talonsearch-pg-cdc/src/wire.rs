@@ -135,14 +135,10 @@ fn pg_now_micros() -> i64 {
     unix_i64.saturating_sub(PG_EPOCH_UNIX_SECS.saturating_mul(1_000_000))
 }
 
-fn send_standby_ack(stream: &mut PgStream, written_lsn: u64, flushed_lsn: u64) -> io::Result<()> {
-    let ack = encode_standby_status_update(
-        written_lsn.max(flushed_lsn),
-        flushed_lsn,
-        flushed_lsn,
-        pg_now_micros(),
-        false,
-    );
+/// Tells the server that all before `lsn` is saved, and nothing of what came after: a commit can wait for
+/// the position that a standby has received too.
+fn send_standby_ack(stream: &mut PgStream, lsn: u64) -> io::Result<()> {
+    let ack = encode_standby_status_update(lsn, lsn, lsn, pg_now_micros(), false);
     stream.write_all(&ack)?;
     stream.flush()
 }
@@ -798,11 +794,12 @@ pub fn is_own_standby(err: &io::Error) -> bool {
 /// it, which waits for these to become visible, and would count it as a copy of the data. The server
 /// compares the names with that of the connection, and every role may see both.
 fn check_not_standby(stream: &mut PgStream) -> io::Result<()> {
-    let mut setting = |name: &str| {
-        Ok::<_, io::Error>(column(stream, &format!("SHOW {name}"))?.pop().unwrap_or_default())
-    };
-    let names = setting("synchronous_standby_names")?;
-    if names.is_empty() || !includes_standby(&names, &setting("application_name")?) {
+    let both =
+        "SELECT current_setting('synchronous_standby_names'), current_setting('application_name')";
+    let row = walsender_rows(stream, both)?.pop().unwrap_or_default();
+    let cell = |i: usize| row.get(i).and_then(|v| v.as_deref()).unwrap_or_default();
+    let names = cell(0);
+    if names.is_empty() || !includes_standby(names, cell(1)) {
         return Ok(());
     }
     Err(io::Error::new(
@@ -1497,6 +1494,9 @@ pub fn slot_position(cfg: &PgReplConfig) -> io::Result<Option<u64>> {
     Ok(out)
 }
 
+/// How often the server is told what is saved, by which it deletes old parts of its log.
+const TELL_EVERY: Duration = Duration::from_secs(1);
+
 fn run_replication_session(
     cfg: &PgReplConfig,
     processor: &mut CdcProcessor,
@@ -1601,9 +1601,21 @@ fn run_replication_session(
         let _ = io::stdout().flush();
     }
 
+    // The setting that makes this a standby can change at any time, and the server releases the commits
+    // that wait for one by the same position that keeps the slot. So each time, in this order: save, look,
+    // tell what was saved before the look. A commit made after the change is never among that, as it was
+    // saved after the look that found the change.
+    let tell = |stream: &mut PgStream, saved: u64| {
+        rows.ask(check_not_standby)?;
+        send_standby_ack(stream, saved)
+    };
+
     // 3. Consume CopyData ('d') XLogData + PrimaryKeepalive loop
-    let mut written_lsn = processor.last_lsn();
-    let mut told = written_lsn;
+    let mut told = processor.last_lsn();
+    let mut told_at = None;
+    let tells_in = |at: Option<Instant>| {
+        at.map_or(Duration::ZERO, |at| TELL_EVERY.saturating_sub(at.elapsed()))
+    };
 
     loop {
         if processor.targets.read_in().is_some_and(|wait| wait.is_zero()) {
@@ -1611,17 +1623,18 @@ fn run_replication_session(
         }
         let read_in = processor.targets.read_in().filter(|wait| *wait < READ_TIMEOUT);
         let save_in = processor.saves_in();
+        let to_tell = (processor.last_lsn() > told).then(|| tells_in(told_at));
         let mut is_time = false;
-        if let Some(wait) = save_in.into_iter().chain(read_in).min() {
+        if let Some(wait) = save_in.into_iter().chain(read_in).chain(to_tell).min() {
             is_time = wait.is_zero() || !stream.is_ready_within(wait, READ_TIMEOUT)?;
             if is_time && save_in == Some(wait) {
                 processor.save_waiting()?;
             }
         }
-        // At once. The settings can change so that commits wait for this one.
-        if processor.last_lsn() > told {
+        if processor.last_lsn() > told && tells_in(told_at).is_zero() {
             told = processor.last_lsn();
-            send_standby_ack(&mut stream, written_lsn.max(told), told)?;
+            told_at = Some(Instant::now());
+            tell(&mut stream, told)?;
         }
         // Not on to a read without an end while documents are still to be read.
         if is_time && read_in.is_some() {
@@ -1629,7 +1642,7 @@ fn run_replication_session(
         }
         let Some((tag, payload)) = read_pg_frame_opt(&mut stream, true)? else {
             rows.close_idle();
-            send_standby_ack(&mut stream, written_lsn, processor.last_lsn())?;
+            send_standby_ack(&mut stream, told)?;
             continue;
         };
 
@@ -1646,11 +1659,6 @@ fn run_replication_session(
                                 "truncated XLogData payload",
                             ));
                         }
-                        let wal_start =
-                            u64::from_be_bytes(payload[1..9].try_into().expect("8-byte slice"));
-                        let wal_end =
-                            u64::from_be_bytes(payload[9..17].try_into().expect("8-byte slice"));
-                        written_lsn = written_lsn.max(wal_start).max(wal_end);
                         let prev_commits = processor.stats.commits;
                         processor.apply_raw_message(&payload[25..])?;
                         if processor.stats.commits > prev_commits {
@@ -1663,11 +1671,7 @@ fn run_replication_session(
                             if let Some(max_c) = cfg.max_commits {
                                 if *commits_total >= max_c {
                                     processor.end_session()?;
-                                    send_standby_ack(
-                                        &mut stream,
-                                        written_lsn,
-                                        processor.last_lsn(),
-                                    )?;
+                                    tell(&mut stream, processor.last_lsn())?;
                                     stream.write_all(&[b'c', 0, 0, 0, 4, b'X', 0, 0, 0, 4])?;
                                     stream.flush()?;
                                     return Ok(());
@@ -1691,9 +1695,8 @@ fn run_replication_session(
                         if processor.targets.is_idle() {
                             processor.arrived(wal_end)?;
                         }
-                        written_lsn = written_lsn.max(processor.last_lsn());
                         if payload[17] != 0 {
-                            send_standby_ack(&mut stream, written_lsn, processor.last_lsn())?;
+                            send_standby_ack(&mut stream, told)?;
                         }
                     }
                     _ => {}

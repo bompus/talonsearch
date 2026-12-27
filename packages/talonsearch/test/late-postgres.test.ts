@@ -215,7 +215,7 @@ describe.skipIf(!PG_BIN)("PostgreSQL, a commit that is not visible yet", () => {
     }
   }, 60_000);
 
-  test("holds no commit up when it becomes a standby, and says so", async () => {
+  test("counts as no copy of the data when it becomes a standby, and says so", async () => {
     exec("CREATE TABLE turned (id int PRIMARY KEY, title text, intro text, body text)");
     exec("CREATE TABLE unfollowed (n int)");
     exec("ALTER TABLE turned ALTER body SET STORAGE EXTERNAL");
@@ -224,34 +224,50 @@ describe.skipIf(!PG_BIN)("PostgreSQL, a commit that is not visible yet", () => {
       fields: { title: "title", body: ["intro", "body"] },
     });
     const p = start("talonsearch", ["serve"], at, url);
-    const sql = new Bun.SQL(url, { max: 1 });
-    const soon = (what: Promise<unknown>, ms = 5000) =>
-      Promise.race([what.then(() => "done"), Bun.sleep(ms).then(() => "waits")]);
+    const times = (text: string): number => p.log().split(text).length - 1;
     try {
-      await p.says("following changes");
-      exec("INSERT INTO turned VALUES (2, 'Two', '', '')");
-      await until(p.log, async () => titles(at, "turned").includes("Two"));
-      await standbys("*");
-      const commits = async (): Promise<void> => {
-        for (let i = 3; i < 8; i++) {
-          await sql.unsafe("INSERT INTO unfollowed VALUES (1)");
-          await sql.unsafe(`INSERT INTO turned VALUES (${i}, 'More', '', '')`);
+      let round = 0;
+      for (const [index, change] of [
+        // The server releases these by three different positions of a standby.
+        ["Two", "INSERT INTO turned VALUES (2, 'Two', '', '')"],
+        [undefined, "INSERT INTO unfollowed VALUES (1)"],
+        [
+          "Three",
+          "SET synchronous_commit = remote_write; INSERT INTO turned VALUES (3, 'Three', '', '')",
+        ],
+        [
+          "Four",
+          "SET synchronous_commit = remote_apply; INSERT INTO turned VALUES (4, 'Four', '', '')",
+        ],
+        // This one needs the row itself, which nobody sees before the commit has ended.
+        [undefined, "UPDATE turned SET intro = 'after' WHERE id = 1"],
+      ] as const) {
+        round++;
+        await until(p.log, async () => times("following changes") === round);
+        // So that it has told the server a position, which makes it a standby that counts.
+        exec(`INSERT INTO turned VALUES (${100 + round}, 'Before ${round}', '', '')`);
+        const confirmed = `SELECT confirmed_flush_lsn > '${exec("SELECT pg_current_wal_lsn()")}'::pg_lsn - 200 FROM pg_replication_slots WHERE slot_name = 'late_turned'`;
+        await until("the position", async () => exec(confirmed) === "t");
+        await standbys("*");
+        const sql = new Bun.SQL(url, { max: 1 });
+        let isDone = false;
+        const commit = sql.unsafe(change).then(() => (isDone = true));
+        await until(p.log, async () => times(refused) >= round);
+        await Bun.sleep(1500);
+        expect([change, isDone]).toEqual([change, false]);
+        expect(p.process.exitCode).toBeNull();
+        await standbys("");
+        await commit;
+        await sql.close();
+        if (index) {
+          await until(p.log, async () => titles(at, "turned").includes(index));
         }
-      };
-      expect(await soon(commits())).toBe("done");
-      // This one needs the row itself, which nobody sees before the commit has ended.
-      const update = sql.unsafe("UPDATE turned SET intro = 'after' WHERE id = 1");
-      const ended = soon(update, 30_000);
-      await p.says(refused);
-      expect(p.process.exitCode).toBeNull();
-      await standbys("");
-      expect(await ended).toBe("done");
+      }
       const body = () => documents(path.join(at, "talonsearch-data/turned"))["1"]?.["body"];
       await until(p.log, async () => String(body()).startsWith("after"));
     } finally {
       await standbys("");
       await p.stop();
-      await sql.close({ timeout: 0 });
     }
-  }, 90_000);
+  }, 120_000);
 });
