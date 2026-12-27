@@ -37,7 +37,7 @@ impl Matched {
 /// The searches to run for one that counts own fields: the one for the hits, and one for the documents to
 /// count when they are not those of the first.
 pub(super) fn searches(req: &SearchRequest) -> (Cow<'_, SearchRequest>, Option<SearchRequest>) {
-    let is_counted = |filter: &OwnFilter| req.facets.iter().any(|c| c.name == filter.field().0);
+    let is_counted = |filter: &OwnFilter| req.facets.iter().any(|c| c.field() == filter.field());
     if !req.filter.own.iter().any(is_counted) {
         return (Cow::Borrowed(req), None);
     }
@@ -139,12 +139,12 @@ pub(super) fn count(
     if req.facets.is_empty() {
         return None;
     }
-    let is_counted = |filter: &&OwnFilter| req.facets.iter().any(|c| c.name == filter.field().0);
+    let is_counted = |filter: &&OwnFilter| req.facets.iter().any(|c| c.field() == filter.field());
     let filtered: Vec<&OwnFilter> = req.filter.own.iter().filter(is_counted).collect();
     // The same documents for every field that no other one narrows.
     let all = sources(parts, found, &FilterSpec::default());
     let of_field = |wanted: &OwnCount| {
-        let others = filtered.iter().filter(|filter| filter.field().0 != wanted.name);
+        let others = filtered.iter().filter(|filter| filter.field() != wanted.field());
         let own: Few<OwnFilter> = others.map(|&filter| filter.clone()).collect();
         let narrowed;
         let sources = if own.is_empty() {

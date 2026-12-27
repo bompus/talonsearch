@@ -1115,6 +1115,28 @@ fn a_count_that_was_read_for_another_index_looks_at_its_own_field() {
     }
 }
 
+/// A filter on numbers finds nothing in a field of texts with the same name, so nothing is counted either.
+#[test]
+fn a_count_ignores_no_filter_that_was_read_for_another_kind() {
+    let dir = TempDir::new("other_filter");
+    let open = |name: &str, kind: &str| {
+        let schema = format!(r#"{{"filters": {{"price": "{kind}"}}}}"#);
+        TalonEngine::create_empty(&dir.at(name), serde_json::from_str(&schema).unwrap()).unwrap()
+    };
+    let (other, engine) = (open("other", "number"), open("index", "text"));
+    let docs =
+        json!([{ "id": 1, "title": "x", "price": 5 }, { "id": 2, "title": "x", "price": 6 }]);
+    engine.upsert(engine.mapper().parse_docs(docs.to_string().as_bytes()).unwrap()).unwrap();
+    let mut req = request_of(&engine, json!({ "query": "*", "facets": ["price"] }));
+    req.filter = other.mapper().read_filter(json!({ "price": 5 })).unwrap();
+    for place in ["in memory", "in a segment"] {
+        let found = engine.search(&req).unwrap();
+        assert_eq!(found.total_hits, 0, "{place}");
+        assert_eq!(found.counts.unwrap()["price"].values.as_deref(), Some(&[][..]), "{place}");
+        engine.flush_l0(1).unwrap();
+    }
+}
+
 /// So many digits that a number and its hundredfold are rounded in different ways.
 #[test]
 fn large_numbers_with_decimals_are_counted_as_in_memory() {
