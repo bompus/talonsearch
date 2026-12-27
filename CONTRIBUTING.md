@@ -31,7 +31,7 @@ bun run check
 8. `scripts/check-clients.sh` (PHP, Python and Go clients, SQLite extension and Node-API package)
 9. `bench/check-benchmarked.mjs --docs` (figures in the README and docs match the recorded benchmark)
 10. `bench/render-charts.ts --check` (charts match it too)
-11. `bun test --parallel packages/talonsearch/test/ conformance/` (TypeScript client, hybrid sync, and conformance tests)
+11. `bun test --timeout 30000 --parallel packages/talonsearch/test/ conformance/` (TypeScript client, hybrid sync, and conformance tests)
 
 These run separately:
 
