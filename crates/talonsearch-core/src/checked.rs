@@ -167,7 +167,7 @@ impl SegmentSums {
     }
 
     /// Opens a file of the segment. One with a wrong length opens too if a merge makes it again without
-    /// reading it, and then every read of it fails.
+    /// reading it, and then every read of it fails. So does `docstore.bin`, whose blocks fail one by one.
     pub(crate) fn file(&self, dir: &Path, name: &'static str) -> io::Result<Checked> {
         let at = SEGMENT_FILES.iter().position(|&n| n == name);
         let known = self.files.as_ref().and_then(|files| files.get(at?));
@@ -192,10 +192,13 @@ impl SegmentSums {
         };
         if known.is_some_and(|known| known.len != file.mmap.len() as u64) {
             let why = file.why("it has another length than was written");
-            if !comes_from_documents(name) {
-                return Err(why.into());
+            // Each block of documents is found and checked by itself.
+            if name != DOCUMENTS {
+                if !comes_from_documents(name) {
+                    return Err(why.into());
+                }
+                file.broken = Some(why);
             }
-            file.broken = Some(why);
         }
         Ok(file)
     }

@@ -409,6 +409,30 @@ fn ask_as(engine: &TalonEngine, req: serde_json::Value) -> SearchRequest {
     req.into_search_request(engine.mapper()).unwrap()
 }
 
+/// A closed index of two blocks of documents, and the directory of its segment.
+fn undamaged(name: &str) -> (PathBuf, PathBuf, Vec<DocInput>) {
+    let root = std::env::temp_dir().join(format!("talon_damaged_{name}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let engine = TalonEngine::create_empty(&root, IndexSchema::default()).unwrap();
+    let docs = docs(&engine, false);
+    engine.upsert(docs.clone()).unwrap();
+    engine.flush_l0(1).unwrap();
+    drop(engine);
+    let segment = newest_segment(&root);
+    (root, segment, docs)
+}
+
+fn newest_segment(root: &Path) -> PathBuf {
+    let all = std::fs::read_dir(root).unwrap().map(|e| e.unwrap().path());
+    all.filter(|p| p.join("meta.json").exists()).max().unwrap()
+}
+
+fn damage<T: std::fmt::Debug>(got: std::io::Result<T>, what: &str) -> String {
+    let e = got.map(|_| "an answer").expect_err(what);
+    assert!(talonsearch_core::is_damaged(&e), "{what}: {e}");
+    e.to_string()
+}
+
 /// One wrong byte anywhere in a file never gives a wrong answer: a request has the answer of the right
 /// index, or an error that names the file. The same is true after a merge.
 #[test]
@@ -523,4 +547,25 @@ fn damage_everywhere(
         }
     }
     assert!(noticed > 0, "{}", file.display());
+}
+
+/// The documents before the cut can be read, and those after it written again.
+#[test]
+fn a_cut_file_of_documents_takes_only_its_last_block_along() {
+    let (root, segment, docs) = undamaged("cut");
+    let file = std::fs::OpenOptions::new().write(true).open(segment.join("docstore.bin")).unwrap();
+    file.set_len(file.metadata().unwrap().len() - 1).unwrap();
+    let engine = TalonEngine::open(&root).unwrap();
+    assert_eq!(engine.get_doc(3).unwrap().unwrap().title, "mug 3");
+    assert_eq!(engine.search(&ask(&engine, json!({ "q": "cup" }))).unwrap().total_hits, 8);
+    damage(engine.get_doc(12), "a document of the last block");
+    engine.upsert(docs[8..].to_vec()).unwrap();
+    engine.compact(1).unwrap();
+    drop(engine);
+    let engine = TalonEngine::open(&root).unwrap();
+    for doc in docs {
+        assert_eq!(engine.get_doc(doc.id).unwrap().unwrap().title, doc.title);
+    }
+    drop(engine);
+    std::fs::remove_dir_all(&root).unwrap();
 }
