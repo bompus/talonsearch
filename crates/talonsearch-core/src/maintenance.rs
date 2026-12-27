@@ -918,7 +918,9 @@ pub(crate) mod tests {
     use crate::shm::ShmWriter;
     use crate::{IndexSchema, TalonEngine};
     use std::fs::File;
-    use std::io::{Seek, SeekFrom, Write};
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::io::{Seek, SeekFrom};
     use std::path::Path;
 
     thread_local! {

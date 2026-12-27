@@ -16,9 +16,20 @@ if [[ -z "$CARGO_BIN" ]]; then
   fi
 fi
 
+# `rustc` may be next to cargo only.
+PATH="$(dirname "$CARGO_BIN"):$PATH"
+
 # Not `--all`, which would also check the format of crates/bun-malloc. Those files are Bun's.
 "$CARGO_BIN" fmt -- --check
 "$CARGO_BIN" clippy --workspace --all-targets --locked -- -D warnings
+# Compiles for Windows too, on any system. `true` stands in for the C compiler, as nothing is linked.
+windows=x86_64-pc-windows-gnu
+if [[ -d "$(rustc --print target-libdir --target "$windows" 2>/dev/null)" ]]; then
+  env "CC_${windows//-/_}=true" "CXX_${windows//-/_}=true" "AR_${windows//-/_}=true" \
+    "$CARGO_BIN" check --workspace --all-targets --locked --target "$windows"
+else
+  echo "SKIPPED: the code for Windows (\`rustup target add $windows\` installs what it needs)" >&2
+fi
 "$CARGO_BIN" test --workspace --locked
 # Elsewhere the servers use the system's allocator.
 case "$(uname -m)" in

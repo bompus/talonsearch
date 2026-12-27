@@ -1153,7 +1153,7 @@ impl L0Memtable {
     }
 
     /// As if no sync of the log had worked yet.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn forget_syncs(&self) {
         self.wal.synced.lock().bytes = 0;
     }
