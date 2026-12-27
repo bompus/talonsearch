@@ -314,10 +314,15 @@ pub fn spelling_hint(error: &str) -> Option<String> {
 }
 
 pub(crate) fn parse_extra(extra: &str) -> Map<String, Value> {
+    try_parse_extra(extra).unwrap_or_default()
+}
+
+/// `None` when it cannot be read, such as with a number that is too large.
+pub(crate) fn try_parse_extra(extra: &str) -> Option<Map<String, Value>> {
     if extra.is_empty() {
-        return Map::new();
+        return Some(Map::new());
     }
-    serde_json::from_str(extra).unwrap_or_default()
+    serde_json::from_str(extra).ok()
 }
 
 fn extra_string(extra: &Map<String, Value>) -> String {

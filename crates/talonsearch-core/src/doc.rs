@@ -1,6 +1,6 @@
 use crate::analyzer::lowercase;
 use crate::combined;
-use crate::mapping::{parse_extra, DocMapper};
+use crate::mapping::{try_parse_extra, DocMapper};
 use crate::own::OwnFilter;
 use crate::parser::request_of;
 use crate::text_query;
@@ -258,13 +258,13 @@ impl FilterSpec {
             && self.year_max.is_none()
     }
 
-    /// Evaluates every predicate in this `FilterSpec` against a single document.
+    /// Evaluates every predicate in this `FilterSpec` against a single document. One with extra fields that
+    /// cannot be read passes no condition on own fields, also not an exclusion.
     pub fn matches_doc(&self, doc: &DocInput) -> bool {
         self.matches_built_in(doc)
-            && (self.own.is_empty() || {
-                let extra = parse_extra(&doc.extra);
-                self.own.iter().all(|own| own.passes(&extra))
-            })
+            && (self.own.is_empty()
+                || try_parse_extra(&doc.extra)
+                    .is_some_and(|extra| self.own.iter().all(|own| own.passes(&extra))))
     }
 
     /// The same without the conditions on own fields.
