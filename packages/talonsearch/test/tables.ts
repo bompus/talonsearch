@@ -774,7 +774,7 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
       /** The blocks below a heading, by their file name or the start of their text. */
       const blocks = (heading: string): { file: string; code: string }[] => {
         const part = page.split(/^## /m).find((p) => p.startsWith(heading)) ?? "";
-        return [...part.matchAll(/^```\w+(?: (\S+))?\n([\s\S]*?)^```$/gm)].map((m) => ({
+        return [...part.matchAll(/^ *```\w+(?: (\S+))?\n([\s\S]*?)^ *```$/gm)].map((m) => ({
           file: m[1] ?? "",
           code: m[2] ?? "",
         }));
@@ -789,12 +789,25 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
         url: string,
         exec: (change: string) => unknown,
         changes: [string, string, string][],
+        hides: { ids: string[]; shown: string; changes: string[]; members?: boolean } = {
+          ids: ["1"],
+          shown: "1",
+          changes: [],
+        },
       ): Promise<void> => {
-        const dir = project(`tables-${label}-docs-${heading.length}`);
+        const dir = project(`tables-${label}-docs-${heading.length}-${hides.members === true}`);
+        // What the page adds to them for posts that only members may read.
+        const [rule, tables] = hides.members
+          ? ["AND NOT EXISTS", '"wp_pmpro'].map(
+              (start) => blocks(heading).find((b) => b.code.trim().startsWith(start))?.code ?? "",
+            )
+          : ["", ""];
         for (const { file, code } of blocks(heading).filter((b) => b.file !== "")) {
           const text = file.endsWith(".json")
-            ? code.replace("{", '{ "http": "none", "http_unix": "s.sock",')
-            : code;
+            ? code
+                .replace("{", '{ "http": "none", "http_unix": "s.sock",')
+                .replace('"follow": {', `"follow": {${tables ? `${tables},` : ""}`)
+            : code + rule;
           fs.writeFileSync(path.join(dir, file), text);
         }
         const env = { DATABASE_URL: url };
@@ -802,7 +815,8 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
         expect(checked.json?.ok, checked.out + checked.err).toBe(true);
         const name = checked.json.indexes[0].index;
         const p = start("talonsearch", ["serve"], dir, url);
-        const now = () => JSON.stringify(documents(path.join(dir, "talonsearch-data", name))["1"]);
+        const all = () => documents(path.join(dir, "talonsearch-data", name));
+        const now = () => JSON.stringify(all()["1"]);
         try {
           await p.says("following changes");
           for (const [change, before, after] of changes) {
@@ -812,6 +826,20 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
               () => `${after} in ${now()}: ${p.log()}`,
               async () => now().includes(after) && !now().includes(before),
             );
+          }
+          expect(Object.keys(all()).toSorted()).toEqual(hides.ids);
+          for (const change of hides.changes) {
+            await exec(`START TRANSACTION; ${change}; COMMIT`);
+            await until(
+              () => `${hides.shown} to go after ${change}: ${p.log()}`,
+              async () => !(hides.shown in all()),
+            );
+            await exec(
+              "UPDATE wordpress.wp_posts SET post_password = '', post_status = 'publish' WHERE ID IN (15, 16)",
+            );
+            await exec("DELETE FROM wordpress.wp_term_relationships WHERE object_id IN (15, 16)");
+            await exec("DELETE FROM wordpress.wp_pmpro_memberships_pages WHERE page_id = 15");
+            await until(p.log, async () => hides.shown in all());
           }
         } finally {
           await p.stop();
@@ -847,46 +875,89 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
       // The columns that the queries use, of the tables that WordPress makes.
       db.exec(`USE wordpress;
         CREATE TABLE wp_posts (ID bigint unsigned AUTO_INCREMENT PRIMARY KEY, post_date datetime, post_content longtext, post_title text,
-          post_excerpt text, post_status varchar(20), post_parent bigint unsigned DEFAULT 0, post_type varchar(20), KEY post_parent (post_parent));
+          post_excerpt text, post_status varchar(20), post_password varchar(255) DEFAULT '', post_parent bigint unsigned DEFAULT 0, post_type varchar(20), KEY post_parent (post_parent));
         CREATE TABLE wp_postmeta (meta_id bigint unsigned AUTO_INCREMENT PRIMARY KEY, post_id bigint unsigned, meta_key varchar(255), meta_value longtext, KEY post_id (post_id));
-        CREATE TABLE wp_terms (term_id bigint unsigned AUTO_INCREMENT PRIMARY KEY, name varchar(200));
+        CREATE TABLE wp_terms (term_id bigint unsigned AUTO_INCREMENT PRIMARY KEY, name varchar(200), slug varchar(200));
         CREATE TABLE wp_term_taxonomy (term_taxonomy_id bigint unsigned AUTO_INCREMENT PRIMARY KEY, term_id bigint unsigned, taxonomy varchar(32), KEY term_id (term_id));
         CREATE TABLE wp_term_relationships (object_id bigint unsigned, term_taxonomy_id bigint unsigned, PRIMARY KEY (object_id, term_taxonomy_id), KEY tt (term_taxonomy_id));
-        INSERT INTO wp_posts VALUES (1, '2026-12-01', 'Text', 'Hello', 'Short', 'publish', 0, 'post');
+        INSERT INTO wp_posts VALUES (1, '2026-12-01', 'Text', 'Hello', 'Short', 'publish', '', 0, 'post'),
+          (10, '2026-12-01', 'Locked', 'Locked', '', 'publish', 'pw', 0, 'post'), (11, '2026-12-01', 'Private', 'Private', '', 'private', '', 0, 'post'),
+          (12, '2026-12-01', 'Members', 'Members', '', 'publish', '', 0, 'post'), (13, '2026-12-01', 'Club', 'Club', '', 'publish', '', 0, 'post'),
+          (14, '2026-12-01', 'Hidden', 'Hidden', '', 'publish', '', 0, 'product'), (15, '2026-12-01', 'Open', 'Open', '', 'publish', '', 0, 'post'),
+          (16, '2026-12-01', 'Listed', 'Listed', '', 'publish', '', 0, 'product'), (17, '2026-12-01', 'Locked', 'Locked', '', 'publish', 'pw', 0, 'product');
         INSERT INTO wp_postmeta VALUES (1, 1, 'subtitle', 'below'), (2, 1, '_price', '12.50'), (3, 1, '_sku', 'MUG');
-        INSERT INTO wp_terms VALUES (5, 'News'), (6, 'Mugs');
-        INSERT INTO wp_term_taxonomy VALUES (8, 5, 'category'), (9, 6, 'product_cat');
-        INSERT INTO wp_term_relationships VALUES (1, 8), (1, 9)`);
+        INSERT INTO wp_terms VALUES (5, 'News', 'news'), (6, 'Mugs', 'mugs'), (7, 'exclude-from-search', 'exclude-from-search'), (4, 'Club', 'club');
+        INSERT INTO wp_term_taxonomy VALUES (8, 5, 'category'), (9, 6, 'product_cat'), (10, 7, 'product_visibility'), (11, 4, 'category');
+        INSERT INTO wp_term_relationships VALUES (1, 8), (1, 9), (13, 11), (14, 10);
+        CREATE TABLE wp_pmpro_memberships_pages (membership_id int unsigned, page_id bigint unsigned, UNIQUE KEY (page_id, membership_id));
+        CREATE TABLE wp_pmpro_memberships_categories (membership_id int unsigned, category_id int unsigned, UNIQUE KEY (membership_id, category_id));
+        INSERT INTO wp_pmpro_memberships_pages VALUES (1, 12); INSERT INTO wp_pmpro_memberships_categories VALUES (1, 4)`);
       statements("WordPress").forEach((text) => db.exec(text));
       const at = `mariadb://search:choose-one@127.0.0.1:${server}/wordpress?sslmode=no-verify`;
-      await steps("WordPress", at, (change) => db.exec(change), [
+      await steps(
+        "WordPress",
+        at,
+        (change) => db.exec(change),
         [
-          "UPDATE wordpress.wp_postmeta SET meta_value = 'under' WHERE meta_id = 1",
-          "below",
-          "under",
+          [
+            "UPDATE wordpress.wp_postmeta SET meta_value = 'under' WHERE meta_id = 1",
+            "below",
+            "under",
+          ],
+          ["UPDATE wordpress.wp_terms SET name = 'Events' WHERE term_id = 5", "News", "Events"],
         ],
-        ["UPDATE wordpress.wp_terms SET name = 'Events' WHERE term_id = 5", "News", "Events"],
-      ]);
-      db.exec("UPDATE wordpress.wp_posts SET post_type = 'product'");
-      await steps("WooCommerce", at, (change) => db.exec(change), [
-        [
-          "UPDATE wordpress.wp_postmeta SET meta_value = '9' WHERE meta_id = 2",
-          "12.5",
-          '"price":9',
+        {
+          // Members are a matter of the plugin's own tables, so this query has their posts too.
+          ids: ["1", "12", "13", "15"],
+          shown: "15",
+          changes: [
+            "UPDATE wordpress.wp_posts SET post_password = 'pw' WHERE ID = 15",
+            "UPDATE wordpress.wp_posts SET post_status = 'private' WHERE ID = 15",
+          ],
+        },
+      );
+      await steps("WordPress", at, (change) => db.exec(change), [], {
+        ids: ["1", "15"],
+        shown: "15",
+        changes: [
+          "INSERT INTO wordpress.wp_pmpro_memberships_pages VALUES (1, 15)",
+          "INSERT INTO wordpress.wp_term_relationships VALUES (15, 11)",
         ],
+        members: true,
+      });
+      db.exec("UPDATE wordpress.wp_posts SET post_type = 'product' WHERE ID = 1");
+      await steps(
+        "WooCommerce",
+        at,
+        (change) => db.exec(change),
         [
-          `INSERT INTO wordpress.wp_posts VALUES (2, NOW(), '', 'Red', '', 'publish', 1, 'product_variation');
+          [
+            "UPDATE wordpress.wp_postmeta SET meta_value = '9' WHERE meta_id = 2",
+            "12.5",
+            '"price":9',
+          ],
+          [
+            `INSERT INTO wordpress.wp_posts VALUES (2, NOW(), '', 'Red', '', 'publish', '', 1, 'product_variation');
            INSERT INTO wordpress.wp_postmeta VALUES (4, 2, '_sku', 'MUG-R')`,
-          '"code":"MUG"',
-          "MUG-R",
+            '"code":"MUG"',
+            "MUG-R",
+          ],
+          [
+            "UPDATE wordpress.wp_postmeta SET meta_value = 'CUP-R' WHERE meta_id = 4",
+            "MUG-R",
+            "CUP-R",
+          ],
+          ["UPDATE wordpress.wp_terms SET name = 'Cups' WHERE term_id = 6", "Mugs", "Cups"],
         ],
-        [
-          "UPDATE wordpress.wp_postmeta SET meta_value = 'CUP-R' WHERE meta_id = 4",
-          "MUG-R",
-          "CUP-R",
-        ],
-        ["UPDATE wordpress.wp_terms SET name = 'Cups' WHERE term_id = 6", "Mugs", "Cups"],
-      ]);
-    }, 90_000);
+        {
+          ids: ["1", "16"],
+          shown: "16",
+          changes: [
+            "UPDATE wordpress.wp_posts SET post_password = 'pw' WHERE ID = 16",
+            "INSERT INTO wordpress.wp_term_relationships VALUES (16, 10)",
+          ],
+        },
+      );
+    }, 120_000);
   });
 }

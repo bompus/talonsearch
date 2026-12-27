@@ -59,10 +59,10 @@ SELECT p.ID AS id, p.post_title AS title, p.post_content AS body, p.post_type AS
     JOIN wp_terms t ON t.term_id = x.term_id
     WHERE r.object_id = p.ID AND x.taxonomy IN ('category', 'post_tag')) AS tags
 FROM wp_posts p
-WHERE p.post_status = 'publish' AND p.post_type IN ('post', 'page')
+WHERE p.post_status = 'publish' AND p.post_password = '' AND p.post_type IN ('post', 'page')
 ```
 
-It returns one row for each post, and must have a column `id`. Put the names of your custom fields in place of `subtitle` and `speaker`. To see which there are: `SELECT DISTINCT meta_key FROM wp_postmeta`. Only what the last line allows can be found, so drafts and private posts stay out.
+It returns one row for each post, and must have a column `id`. Put the names of your custom fields in place of `subtitle` and `speaker`. To see which there are: `SELECT DISTINCT meta_key FROM wp_postmeta`. Everyone who may search can find all that the query returns. The last line leaves out drafts, private posts and posts with a password. Read [what else visitors may not see](#what-visitors-may-not-see) before you put the search on your site.
 
 ### 3. Describe the index
 
@@ -125,6 +125,38 @@ curl 'http://127.0.0.1:7700/indexes/posts/search?q=hello&include_docs=true'
 
 Now change a title in WordPress and search for it. Keep `serve` running under a supervisor such as systemd. After a stop it goes on where it was.
 
+### What visitors may not see
+
+WordPress says in `post_status` and `post_password` who may read a post. Plugins keep their own rules elsewhere, and the query above does not know them. Look for these on your site:
+
+- **Posts for members only.** Such a post has the status `publish` like any other, and the plugin hides its text when the page is shown. Add its rule to the query. For Paid Memberships Pro, which restricts single posts, categories and tags, put this at the end of `posts.sql`:
+
+  ```sql
+  AND NOT EXISTS (SELECT 1 FROM wp_pmpro_memberships_pages g WHERE g.page_id = p.ID)
+  AND NOT EXISTS (SELECT 1 FROM wp_pmpro_memberships_categories g
+    JOIN wp_term_taxonomy x ON x.term_id = g.category_id
+    JOIN wp_term_relationships r ON r.term_taxonomy_id = x.term_taxonomy_id
+    WHERE r.object_id = p.ID)
+  ```
+
+  and this into `follow`:
+
+  ```json
+  "wp_pmpro_memberships_pages": "page_id",
+  "wp_pmpro_memberships_categories": {
+    "column": "category_id",
+    "find": "SELECT r.object_id FROM wp_term_relationships r JOIN wp_term_taxonomy x ON x.term_taxonomy_id = r.term_taxonomy_id WHERE x.term_id IN ({ids})"
+  }
+  ```
+
+  Others keep their rules in `wp_postmeta`, in `wp_options` or in tables of their own. If a rule cannot be written in SQL, leave out the whole post type or category.
+
+- **Parts of a post.** A shortcode or block can show a paragraph to members only, or by date. Its text is in `post_content`, so it is found. Leave such posts out, or take `p.post_content` out of the query.
+- **Custom fields.** Name only fields that the site shows to everyone. Prices for dealers, addresses and notes are often fields too.
+- **Posts that a plugin keeps out of search,** such as those marked "noindex" for Google. They are public, but you may not want them found.
+
+Then search for a word that only a hidden post has. There must be no result.
+
 ## WooCommerce
 
 Do steps 1, 4 and 5 as for WordPress. This query finds a product by its name, description, SKU, categories, tags and brand, and by the SKUs and attributes of its variations. Save it as `products.sql`:
@@ -145,7 +177,11 @@ SELECT p.ID AS id, p.post_title AS title, p.post_content AS description, p.post_
     JOIN wp_terms t ON t.term_id = x.term_id
     WHERE r.object_id = p.ID AND x.taxonomy IN ('product_cat', 'product_tag', 'product_brand')) AS terms
 FROM wp_posts p
-WHERE p.post_status = 'publish' AND p.post_type = 'product'
+WHERE p.post_status = 'publish' AND p.post_password = '' AND p.post_type = 'product'
+  AND NOT EXISTS (SELECT 1 FROM wp_term_relationships r
+    JOIN wp_term_taxonomy x ON x.term_taxonomy_id = r.term_taxonomy_id
+    JOIN wp_terms t ON t.term_id = x.term_id
+    WHERE r.object_id = p.ID AND x.taxonomy = 'product_visibility' AND t.slug = 'exclude-from-search')
 ```
 
 And this as `talonsearch.json`:
@@ -181,6 +217,8 @@ And this as `talonsearch.json`:
   }
 }
 ```
+
+The last lines leave out products with a password, and those whose catalogue visibility is "Shop only" or "Hidden". To leave out what is sold out too, as the WooCommerce setting for that does, write `t.slug IN ('exclude-from-search', 'outofstock')`. Plugins that sell to members or dealers only, or hide prices, have [rules of their own](#what-visitors-may-not-see) here too.
 
 A variation is a row of `wp_posts` of its own, with its product in `post_parent`. So `wp_posts` names two columns, and `find` for `wp_postmeta` gets both the post that a field belongs to and the product above it.
 
