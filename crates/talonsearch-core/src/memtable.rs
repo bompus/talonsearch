@@ -1903,6 +1903,16 @@ fn own_order(parts: &L0Parts<'_>, a: (u32, &CanonicalKey), b: (u32, &CanonicalKe
     order_with_own(a.1, b.1, || own(a.0).cmp(&own(b.0)))
 }
 
+/// Puts hits in order by relevance with `disk_order`.
+#[cold]
+#[inline(never)]
+fn sort_with_own(parts: &L0Parts<'_>, hits: &mut [(L0Hit, CanonicalKey)]) {
+    hits.sort_by(|(a, a_key), (b, b_key)| {
+        let by_score = b.score.total_cmp(&a.score);
+        by_score.then_with(|| own_order(parts, (a.slot, a_key), (b.slot, b_key)))
+    });
+}
+
 /// `Page::is_after` among equal scores, with own fields.
 #[cold]
 #[inline(never)]
@@ -1928,17 +1938,16 @@ pub(crate) struct Page<'a> {
 
 impl<'a> Page<'a> {
     pub(crate) fn new(parts: &'a L0Parts<'a>, sort_by: SortBy, limit: usize) -> Self {
-        let own = parts.iter().any(|part| part.own.is_ordered()).then_some(parts);
+        let is_own = sort_by == SortBy::Relevance && parts.iter().any(|p| p.own.is_ordered());
+        let own = is_own.then_some(parts);
         Self { own, sort_by, limit, hits: Vec::new(), last: None }
     }
 
+    /// Without own fields, as `own` has functions apart.
     fn order(&self, a: &(L0Hit, CanonicalKey), b: &(L0Hit, CanonicalKey)) -> Order {
         let ((a, a_key), (b, b_key)) = (a, b);
         match self.sort_by {
-            SortBy::Relevance => b.score.total_cmp(&a.score).then_with(|| match self.own {
-                None => a_key.cmp(b_key),
-                Some(parts) => own_order(parts, (a.slot, a_key), (b.slot, b_key)),
-            }),
+            SortBy::Relevance => b.score.total_cmp(&a.score).then_with(|| a_key.cmp(b_key)),
             SortBy::YearDesc => b.year.cmp(&a.year).then_with(|| a.id.cmp(&b.id)),
             SortBy::YearAsc => a.year.cmp(&b.year).then_with(|| a.id.cmp(&b.id)),
             SortBy::IdAsc => a.id.cmp(&b.id),
@@ -2003,13 +2012,19 @@ impl<'a> Page<'a> {
         self.hits.push(hit);
         if self.hits.len() >= self.limit.saturating_mul(2).max(64) {
             self.cut();
-            self.last = self.hits.iter().copied().max_by(|a, b| self.order(a, b));
+            self.last = match self.own {
+                None => self.hits.iter().copied().max_by(|a, b| self.order(a, b)),
+                Some(_) => self.hits.last().copied(),
+            };
         }
     }
 
-    /// Leaves the best `limit` hits, in any order.
+    /// Leaves the best `limit` hits. They are in order when own fields order them, else in any.
     fn cut(&mut self) {
-        if self.hits.len() > self.limit {
+        if let Some(parts) = self.own {
+            sort_with_own(parts, &mut self.hits);
+            self.hits.truncate(self.limit);
+        } else if self.hits.len() > self.limit {
             let mut hits = std::mem::take(&mut self.hits);
             hits.select_nth_unstable_by(self.limit, |a, b| self.order(a, b));
             hits.truncate(self.limit);
@@ -2020,7 +2035,9 @@ impl<'a> Page<'a> {
     pub(crate) fn finish(mut self) -> Vec<L0Hit> {
         self.cut();
         let mut hits = std::mem::take(&mut self.hits);
-        hits.sort_by(|a, b| self.order(a, b));
+        if self.own.is_none() {
+            hits.sort_by(|a, b| self.order(a, b));
+        }
         hits.into_iter().map(|(hit, _)| hit).collect()
     }
 }
