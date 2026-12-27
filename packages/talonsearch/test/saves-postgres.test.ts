@@ -196,6 +196,50 @@ describe.skipIf(!PG_BIN)("PostgreSQL, saves of the position", () => {
     }, 120_000);
   }
 
+  test.concurrent("a failover that loses only changes of other tables reads nothing again", async () => {
+    const a = await primary("others");
+    const b = await standby(a);
+    const front = await freePort();
+    let target = a.port;
+    const link = await openLink(front, () => target);
+    const url = `postgres://app@127.0.0.1:${front}/postgres?sslmode=disable`;
+    const dir = served("others");
+    const data = path.join(dir, "talonsearch-data");
+    let p = start("talonsearch", ["serve"], dir, url);
+    try {
+      await p.says("following changes");
+      a.exec("INSERT INTO t VALUES (1, 'second')");
+      await until(p.log, async () => "1" in rowsIn(dir));
+      await until("the slot", b.hasSlot, 60);
+      pgCtl(b.dir, "-m", "fast", "stop");
+      a.exec("INSERT INTO other SELECT g FROM generate_series(1, 1000) g");
+      const at = a.exec("SELECT pg_current_wal_lsn()");
+      const file = fs.readdirSync(data).find((f) => f.endsWith(".checkpoint")) ?? "";
+      const saved = (): string => fs.readFileSync(path.join(data, file), "utf8");
+      const isPast = async () =>
+        a.exec(`SELECT '${saved()}'::pg_lsn > '${at}'::pg_lsn - 500`) === "t";
+      await until("the position", isPast);
+      pgCtl(a.dir, "-m", "immediate", "stop");
+      // The connection ends, and the limit is that of the indexes.
+      await p.says("lost the database");
+      await kill(p);
+      pgCtl(b.dir, "start");
+      pgCtl(b.dir, "promote");
+      target = b.port;
+      // These take the positions of the lost ones.
+      b.exec("INSERT INTO t SELECT g, 'new' FROM generate_series(5000, 5100) g");
+      p = start("talonsearch", ["serve"], dir, url);
+      await p.says("following changes");
+      await until(p.log, async () => "5100" in rowsIn(dir));
+      expect(rowsIn(dir)).toEqual(rowsOf(b));
+      expect(p.log()).not.toContain("again");
+      expect(p.log()).not.toContain("filled from");
+    } finally {
+      await p.stop();
+      link.close();
+    }
+  }, 120_000);
+
   test.concurrent("reading, saving, telling the server and settling do not wait for each other", async () => {
     const db = await primary("four");
     db.exec("CREATE TABLE names (id int PRIMARY KEY, t_id int, name text)");

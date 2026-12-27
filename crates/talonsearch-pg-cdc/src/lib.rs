@@ -281,11 +281,11 @@ impl CdcProcessor {
 
     /// How long until `settle`, if the limit is ahead of the indexes.
     pub(crate) fn settles_in(&self) -> Option<Duration> {
-        self.limit.as_ref().filter(|_| self.targets.is_idle())?.settles_in(self.applied)
+        self.limit.as_ref().filter(|_| self.targets.is_idle())?.settles_in()
     }
 
     pub(crate) fn settle(&mut self) -> io::Result<()> {
-        self.limit.as_mut().map_or(Ok(()), |l| l.settle(self.applied))
+        self.limit.as_mut().map_or(Ok(()), Limit::settle)
     }
 
     /// Saves all there is when a session ends.
@@ -1113,7 +1113,8 @@ mod tests {
         proc.apply_message(PgOutputMsg::Truncate { rel_ids: vec![1] }).unwrap();
         proc.apply_message(commit(1000)).unwrap();
         proc.end_session().unwrap();
-        assert_eq!((limit(), proc.last_lsn()), (1000, 1000));
+        // Past where its record begins, which is lost as a whole or not at all.
+        assert_eq!((limit(), proc.last_lsn()), (991, 1000));
         assert_eq!(fs::read_to_string(&position).unwrap(), format_lsn(1000));
         drop((proc, engine));
         let _ = fs::remove_dir_all(&dir);

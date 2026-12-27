@@ -23,7 +23,7 @@ use talonsearch_core::mapping::xxh64;
 use talonsearch_core::{sync_dir, DocInput, DocMapper, FilterSpec, SyncReport, TalonEngine};
 use talonsearch_mysql_cdc::wire::{self as mysql, MysqlReplConfig, SslMode};
 use talonsearch_mysql_cdc::{MysqlCdcProcessor, READ_AGAIN, SCHEMA_DRIFT};
-use talonsearch_pg_cdc::pgoutput::parse_lsn;
+use talonsearch_pg_cdc::pgoutput::{format_lsn, parse_lsn};
 use talonsearch_pg_cdc::wire::{self as pg, PgReplConfig};
 use talonsearch_pg_cdc::{CdcProcessor, READ_AGAIN as PG_READ_AGAIN};
 
@@ -714,20 +714,26 @@ fn follow(
                     _ => Some(xxh64(json!(all).to_string().as_bytes()) as u32),
                 }
             };
-            let saved = fs::read_to_string(&ckpt).ok().and_then(|t| parse_lsn(&t).ok());
+            let mut saved = fs::read_to_string(&ckpt).ok().and_then(|t| parse_lsn(&t).ok());
             // Why the saved position cannot be used, if there is one.
             let mut lost = None;
             if saved.is_some() && known.is_none() {
                 lost = Some("the position was saved without naming its server");
-            } else if let (Some(saved), Some((system, timeline, _))) = (saved, &known) {
+            } else if let (Some(had), Some((system, timeline, _))) = (saved, &known) {
                 if *system != server.system {
                     lost = Some("this is a different database server");
                 } else if *timeline != server.timeline {
                     // Changes this index took after the point where the new primary branched off
                     // were lost in the failover, and new ones reuse their positions.
                     let end = pg::timeline_end(cfg, &server, *timeline)?;
-                    if end.is_none_or(|end| saved.max(read_to) > end) {
-                        lost = Some("the failover lost changes this index already had");
+                    match end.filter(|end| read_to <= *end) {
+                        None => lost = Some("the failover lost changes this index already had"),
+                        // Between that point and the position, only other tables had changed.
+                        Some(end) if had > end => {
+                            write_atomic_file(&ckpt, format_lsn(end).as_bytes())?;
+                            saved = Some(end);
+                        }
+                        Some(_) => {}
                     }
                 }
             }

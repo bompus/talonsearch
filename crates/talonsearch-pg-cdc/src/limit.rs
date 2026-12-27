@@ -8,13 +8,13 @@
 //!    was read from a table to make them so. The server is told of the position only then, and keeps what
 //!    comes after.
 //!
-//! So always: position <= what the indexes have <= limit. While only tables that nobody follows change, the
-//! position passes the limit without a change in between, so the later of the two is the one that counts.
+//! So always: the indexes have at least all before the position, and nothing from after the limit. While only
+//! tables that nobody follows change, the position passes the limit, without a change in between.
 //! - A kill or a power cut loses at most writes from after the position. The server sends all of these
 //!   changes again, and each one sets a row to what it then was, so the end is the same.
 //! - After a failover, the new server has the changes up to the point where it took over, and new ones
 //!   take the place of the rest. With a limit before that point, the indexes have nothing that was lost,
-//!   and go on from the position. With a later one they may have, and the tables are read again. That is
+//!   and go on from the position, or from that point if it comes first. With a later one they may have, and the tables are read again. That is
 //!   sometimes not needed, but a lost change is never kept.
 //!
 //! After a while without changes, and when following ends, the limit is brought back to what the indexes
@@ -104,15 +104,14 @@ impl Limit {
         Ok(())
     }
 
-    /// How long until the limit is to come back to `applied`, if it is ahead.
-    pub(crate) fn settles_in(&self, applied: u64) -> Option<Duration> {
+    /// How long until the limit is to come back to what the indexes have, if it is ahead.
+    pub(crate) fn settles_in(&self) -> Option<Duration> {
         let since = self.last_write.map_or(SETTLE, |at| at.elapsed());
-        (!self.is_open && self.on_disk > applied.max(self.read_to.get()))
-            .then(|| SETTLE.saturating_sub(since))
+        (!self.is_open && self.on_disk > self.read_to.get()).then(|| SETTLE.saturating_sub(since))
     }
 
-    pub(crate) fn settle(&mut self, applied: u64) -> io::Result<()> {
-        let have = applied.max(self.read_to.get());
+    pub(crate) fn settle(&mut self) -> io::Result<()> {
+        let have = self.read_to.get();
         if !self.is_open && self.on_disk > have {
             self.save(have)?;
         }
