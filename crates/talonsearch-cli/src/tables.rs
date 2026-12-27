@@ -268,19 +268,45 @@ impl Database {
                 ));
             }
         }
-        // PostgreSQL before 13 has no such column.
-        let partitions = self.rows(&format!(
-            "SELECT n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-             WHERE c.relispartition AND EXISTS (SELECT 1 FROM pg_publication p WHERE p.pubname = {name} AND to_jsonb(p) ->> 'pubviaroot' = 'true')"
+        let names: Vec<_> = tables.iter().map(|t| (t.schema.clone(), t.table.clone())).collect();
+        out.extend(self.sent_as_another(publication, &names)?.into_iter().map(|(_, why)| why));
+        Ok(out)
+    }
+
+    /// The position of each table whose changes a publication sends under the name of another one, and why.
+    /// `publish_via_partition_root` says whether a change has the name of the whole table or that of the
+    /// partition.
+    pub(crate) fn sent_as_another(
+        &self,
+        publication: &str,
+        tables: &[(String, String)],
+    ) -> io::Result<Vec<(usize, String)>> {
+        let Self::Pg(_) = self else { return Ok(Vec::new()) };
+        // PostgreSQL before 13 has no such column, and publishes no whole table.
+        let found = self.rows(&format!(
+            "WITH p AS (SELECT to_jsonb(p) ->> 'pubviaroot' = 'true' AS as_whole FROM pg_publication p WHERE p.pubname = {0}) \
+             SELECT n.nspname, c.relname, p.as_whole FROM p, pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE (c.relkind = 'p' AND NOT p.as_whole) OR (c.relispartition AND p.as_whole AND EXISTS ( \
+             WITH RECURSIVE up AS (SELECT inhparent FROM pg_inherits WHERE inhrelid = c.oid \
+             UNION ALL SELECT i.inhparent FROM pg_inherits i JOIN up ON i.inhrelid = up.inhparent) \
+             SELECT 1 FROM up JOIN pg_class w ON w.oid = up.inhparent JOIN pg_namespace m ON m.oid = w.relnamespace \
+             JOIN pg_publication_tables t ON t.schemaname = m.nspname AND t.tablename = w.relname WHERE t.pubname = {0}))",
+            db::quote_literal(publication)
         ))?;
-        for row in partitions {
-            let [Some(schema), Some(table)] = &row[..] else { continue };
-            if tables.iter().any(|t| t.schema == *schema && t.table == *table) {
-                out.push(format!(
-                    "{schema}.{table} is a partition, whose changes the publication {publication} sends under the name of the whole table. Run as its owner: ALTER PUBLICATION {} SET (publish_via_partition_root = false)",
-                    self.quote(publication)
-                ));
-            }
+        let mut out = Vec::new();
+        for row in found {
+            let [Some(schema), Some(table), Some(as_whole)] = &row[..] else { continue };
+            let is_it = |(s, t): &(String, String)| s == schema && t == table;
+            let Some(at) = tables.iter().position(is_it) else { continue };
+            let (what, name, fix) = if as_whole == "t" {
+                ("a partition", "the whole table", "false")
+            } else {
+                ("a partitioned table", "each partition", "true")
+            };
+            out.push((at, format!(
+                "{schema}.{table} is {what}, whose changes the publication {publication} sends under the name of {name}. Run as its owner: ALTER PUBLICATION {} SET (publish_via_partition_root = {fix})",
+                self.quote(publication)
+            )));
         }
         Ok(out)
     }

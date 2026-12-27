@@ -359,7 +359,13 @@ fn cmd_check(cfg: &Config, names: &[String]) -> io::Result<()> {
             })?;
             if src.follow.is_none() {
                 mode = db.with_timer(src)?.mode()?;
-                let wrong = if mode == Mode::Live { db.wrong_slot(src)? } else { None };
+                let mut wrong = None;
+                if let (Mode::Live, Some(table)) = (&mode, &src.table) {
+                    let sent =
+                        db.sent_as_another(db.publication(src), &[db.table_parts(table)?])?;
+                    wrong =
+                        db.wrong_slot(src)?.or_else(|| sent.into_iter().map(|(_, why)| why).next());
+                }
                 return wrong.map_or(Ok(Value::Null), |why| Err(fail(why)));
             }
             let took = began.elapsed();

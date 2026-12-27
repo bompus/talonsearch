@@ -26,6 +26,11 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
   }, 60_000);
   afterAll(() => started.forEach((dir) => pgCtl(dir, "-m", "immediate", "stop")));
 
+  /** For others, as the server has room for ten. */
+  const dropSlot = (name: string) =>
+    db.exec(
+      `SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '${name}'`,
+    );
   /** `serve` for tables that share a slot of their own. */
   const served = (slot: string, ...tables: string[]): string =>
     project(`gaps-${slot}`, {
@@ -41,6 +46,82 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
     Object.values(documents(path.join(dir, "talonsearch-data", index)))
       .map((d) => d["title"])
       .toSorted();
+
+  test("a partitioned table is followed as a whole", async () => {
+    db.exec(`CREATE TABLE parts (id int PRIMARY KEY, title text) PARTITION BY RANGE (id);
+      CREATE TABLE parts_1 PARTITION OF parts FOR VALUES FROM (0) TO (100);
+      CREATE TABLE parts_2 PARTITION OF parts FOR VALUES FROM (100) TO (200);
+      INSERT INTO parts VALUES (1, 'First')`);
+    const dir = served("whole", "parts");
+    let p = start("talonsearch", ["serve"], dir, db.url);
+    const has = async (...wanted: string[]): Promise<void> => {
+      await until(
+        () => `${wanted.join()} in ${titles(dir, "parts").join()}: ${p.log()}`,
+        async () => titles(dir, "parts").join() === wanted.join(),
+      );
+    };
+    try {
+      await p.says("following changes");
+      db.exec("INSERT INTO parts VALUES (2, 'Second'), (101, 'Third')");
+      await has("First", "Second", "Third");
+      // To another partition.
+      db.exec("UPDATE parts SET id = 102, title = 'Moved' WHERE id = 2");
+      await has("First", "Moved", "Third");
+      db.exec("DELETE FROM parts_1");
+      await has("Moved", "Third");
+      await p.stop();
+      p = start("talonsearch", ["serve"], dir, db.url);
+      await p.says("following changes");
+      db.exec("INSERT INTO parts VALUES (3, 'Again')");
+      await has("Again", "Moved", "Third");
+      await p.stop();
+      // The whole and a part of it cannot have their own names at the same time.
+      const both = run(served("whole", "parts", "parts_1"), ["serve"], { DATABASE_URL: db.url });
+      expect([both.code, both.err]).toEqual([1, expect.stringContaining("parts_1 is a partition")]);
+    } finally {
+      await p.stop();
+      dropSlot("whole");
+    }
+  }, 60_000);
+
+  test("a publication that sends the changes of a partition under another name is refused", async () => {
+    db.exec(`CREATE TABLE named (id int PRIMARY KEY, title text) PARTITION BY RANGE (id);
+      CREATE TABLE named_1 PARTITION OF named FOR VALUES FROM (0) TO (100);
+      INSERT INTO named VALUES (1, 'First')`);
+    for (const [slot, table, viaRoot] of [
+      ["root", "named", true],
+      ["leaf", "named_1", false],
+    ] as const) {
+      const set = (on: boolean) => `(publish_via_partition_root = ${on})`;
+      db.exec(`CREATE PUBLICATION ${slot} FOR TABLE named WITH ${set(viaRoot)}`);
+      const dir = served(slot, table);
+      const change = `ALTER PUBLICATION "${slot}" SET ${set(!viaRoot)}`;
+      let p = start("talonsearch", ["serve"], dir, db.url);
+      try {
+        await p.says("following changes");
+        await p.stop();
+        // Someone changes it while the index is not looked after.
+        db.exec(change);
+        db.exec(`UPDATE named SET title = 'Under another name, ${slot}' WHERE id = 1`);
+        for (const command of ["check", "serve"]) {
+          const r = run(dir, [command], { DATABASE_URL: db.url });
+          const fix = `ALTER PUBLICATION \\"${slot}\\" SET ${set(viaRoot)}`;
+          const said = command === "check" ? fix : fix.replaceAll("\\", "");
+          expect([r.code, r.out + r.err]).toEqual([1, expect.stringContaining(said)]);
+        }
+        // What was sent in vain is read again.
+        db.exec(change.replace(set(!viaRoot), set(viaRoot)));
+        p = start("talonsearch", ["serve"], dir, db.url);
+        await p.says("following changes");
+        await until(p.log, async () => titles(dir, table).join() === `Under another name, ${slot}`);
+        db.exec("UPDATE named SET title = 'Arrived' WHERE id = 1");
+        await until(p.log, async () => titles(dir, table).join() === "Arrived");
+      } finally {
+        await p.stop();
+        dropSlot(slot);
+      }
+    }
+  }, 60_000);
 
   test("a renamed table no longer writes to the index of its old name", async () => {
     db.exec("CREATE TABLE live (id int PRIMARY KEY, title text)");
@@ -169,12 +250,12 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
       s.exec("GRANT SELECT ON placed TO reader");
     }
     const front = await freePort();
-    // The address leads to the other server for a moment, when the rows are read. Before that are six
+    // The address leads to the other server for a moment, when the rows are read. Before that are eight
     // queries, for the kind of table, the publication and the slot.
     let queries = 0;
     const link = await openLink(
       front,
-      (first) => (first?.includes("replication") || ++queries <= 6 ? db.port : other.port),
+      (first) => (first?.includes("replication") || ++queries <= 8 ? db.port : other.port),
       true,
     );
     const dir = served("placed", "placed");
@@ -182,7 +263,7 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
     let p = start("talonsearch", ["serve"], dir, url);
     try {
       await until(p.log, async () => /following changes|another server/.test(p.log()));
-      expect(queries).toBeGreaterThan(6);
+      expect(queries).toBeGreaterThan(8);
       link.to = () => db.port;
       await p.stop();
       p = start("talonsearch", ["serve"], dir, url);
