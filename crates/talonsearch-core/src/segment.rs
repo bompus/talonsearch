@@ -1,7 +1,9 @@
 use crate::analyzer::{Analyzer, WORD_RULES};
 use crate::block_zstd::{Buffer, PackDict, Packer, UnpackDict, KEPT_ROOM};
 use crate::checked::{is_damaged, whole, write_sums, Checked, Damaged, SegmentSums};
-use crate::codec::{pack_bm25f_tf, read_varint, write_varint, zstd_decompress_into, ListEncoder};
+use crate::codec::{
+    pack_bm25f_tf, read_varint, unpack_part, write_varint, zstd_decompress_into, ListEncoder,
+};
 use crate::dict::{build_dicts, TermDict, TermMeta};
 use crate::doc::{deserialize_null_default, DocInput, FilterSpec};
 use crate::infix::InfixDict;
@@ -2831,7 +2833,7 @@ fn write_roaring_binary(
     write_roaring_map(&mut raw, statuses)?;
     write_roaring_map(&mut raw, categories)?;
     write_roaring_map(&mut raw, years)?;
-    let comp = zstd::encode_all(raw.as_slice(), 3)?;
+    let comp = zstd::bulk::compress(&raw, 3)?;
     let mut out = Vec::with_capacity(4 + comp.len());
     out.extend_from_slice(&ROARING_ZSTD_MAGIC.to_le_bytes());
     out.extend_from_slice(&comp);
@@ -2857,7 +2859,7 @@ fn decode_roaring_slice(file_bytes: &[u8]) -> io::Result<RoaringMaps> {
     {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "bad roaring.bin magic"));
     }
-    let raw = zstd::decode_all(&file_bytes[4..])?;
+    let raw = unpack_part(&file_bytes[4..])?;
     let mut c = 0usize;
     let tenants = read_roaring_map(&raw, &mut c)?;
     let statuses = read_roaring_map(&raw, &mut c)?;

@@ -7,7 +7,7 @@
 //! and `Grams` which blocks have three given letters.
 
 use crate::checked::Checked;
-use crate::codec::{read_varint, write_varint, MOST_PER_PACKED_BYTE};
+use crate::codec::{read_varint, unpack_part, write_varint, MOST_PER_PACKED_BYTE};
 use crate::dict::{pack_checked, pack_prefix_u64, CheckedPacker, FrontCodedStrings, FC_BLOCK};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -150,7 +150,7 @@ impl InfixDict {
 
     fn keys(&self) -> &BlockKeys {
         let read = || {
-            let raw = zstd::decode_all(self.section(1)?)?;
+            let raw = unpack_part(self.section(1)?)?;
             let blocks = self.block_count();
             if raw.len() != blocks * 10 {
                 return Err(damaged("the list of its blocks has a wrong length"));
@@ -283,7 +283,7 @@ impl InfixDict {
 
     fn grams(&self, table: usize) -> &Grams {
         let read = || {
-            let raw = zstd::decode_all(self.section(3 + 2 * table)?)?;
+            let raw = unpack_part(self.section(3 + 2 * table)?)?;
             // The lists themselves are not packed.
             let sum = crc32fast::hash(self.section(4 + 2 * table)?).to_le_bytes();
             if raw.get(..4).is_some_and(|wanted| wanted != sum) {

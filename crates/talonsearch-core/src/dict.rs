@@ -1,5 +1,5 @@
 use crate::checked::Checked;
-use crate::codec::{read_varint, write_varint, BLOCK_LEN, TF_SAT_LUT};
+use crate::codec::{read_varint, unpack_part, write_varint, BLOCK_LEN, TF_SAT_LUT};
 use crate::infix::{NewInfixDict, Spelling};
 use rayon::prelude::*;
 use std::cmp::Ordering;
@@ -607,7 +607,7 @@ struct DictChunk {
 
 impl DictChunk {
     fn decode_zstd(comp: &[u8]) -> io::Result<Self> {
-        let raw = zstd::decode_all(comp)?;
+        let raw = unpack_part(comp)?;
         let mut r = Cursor::new(raw.as_slice());
         let terms = read_fc_stream(&mut r)?;
         let cnt = terms.len();
@@ -782,7 +782,7 @@ pub struct NewTermDict {
 }
 
 fn decode_title_metas_zstd(comp: &[u8]) -> io::Result<Vec<(u32, TermMeta)>> {
-    let raw = zstd::decode_all(comp)?;
+    let raw = unpack_part(comp)?;
     let mut r = Cursor::new(raw.as_slice());
     let title_len = read_u32_stream(&mut r)? as usize;
     let mut title_metas = Vec::with_capacity(title_len);

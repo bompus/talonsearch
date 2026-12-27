@@ -86,6 +86,16 @@ pub(crate) fn zstd_decompress_into(
     }
 }
 
+/// Unpacks a part of a file at once into room of the right size, when the part says what that is.
+pub(crate) fn unpack_part(packed: &[u8]) -> std::io::Result<Vec<u8>> {
+    let size = zstd::zstd_safe::get_frame_content_size(packed).ok().flatten();
+    let size = size.and_then(|size| usize::try_from(size).ok());
+    match size.filter(|&size| size <= packed.len().saturating_mul(MOST_PER_PACKED_BYTE)) {
+        Some(size) => zstd::bulk::decompress(packed, size),
+        None => zstd::decode_all(packed),
+    }
+}
+
 /// Precomputed BM25F TF-saturation table for 6-bit log-quantized pseudo-TF (indices 0..64).
 pub const TF_SAT_LUT: [f32; 64] = build_tf_lut();
 
