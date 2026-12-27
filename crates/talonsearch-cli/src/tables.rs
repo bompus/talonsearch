@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use talonsearch_cdc_common::followed::{
-    inner_query, lookup_for, rows_with_ids, Compare, Dialect, FollowedQuery, FollowedTable,
+    inner_query, lookup_for, names, rows_with_ids, Compare, Dialect, FollowedQuery, FollowedTable,
 };
 use talonsearch_cdc_common::is_connection_error;
 use talonsearch_core::{DocMapper, DocRef};
@@ -265,8 +265,7 @@ impl Database {
         problems.extend(self.missing_rights(&tables)?);
         let mut hints = Vec::new();
         let query = inner_query(src.query.as_deref().unwrap_or_default(), self.dialect());
-        let words = |c: char| !(c.is_alphanumeric() || c == '_' || c == '$');
-        let named: Vec<String> = query.split(words).map(str::to_lowercase).collect();
+        let named: Vec<String> = names(query).collect();
         for (schema, table) in self.list_tables()?.into_keys() {
             let is_followed = tables.iter().any(|t| t.schema == schema && t.table == table);
             if !is_followed && named.contains(&table.to_lowercase()) {
@@ -363,6 +362,12 @@ impl Database {
         hints: &mut Vec<String>,
     ) -> io::Result<()> {
         for t in tables {
+            if t.asks_itself() {
+                hints.push(format!(
+                    "`find` of {}.{} reads that table itself, which does not tell what a row belonged to before a change. So everything is compared after each change or deletion there. If a column has the ID of the document, name it in place of `find`",
+                    t.schema, t.table
+                ));
+            }
             let (Some(lookup), Some(column)) = (&t.lookup, t.columns.first()) else { continue };
             let one = self.rows(&format!("{} LIMIT 1", self.values(t, column)))?;
             // Without a row, whether the database takes the query at all.

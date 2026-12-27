@@ -591,6 +591,26 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
       }
     }, 60_000);
 
+    test("a document gets free of a row that `find` no longer leads to", async () => {
+      fill();
+      // The row itself says which document it belongs to, and `find` asks when that is over.
+      const find = "SELECT post_id FROM meta WHERE meta_id IN ({ids})";
+      const dir = served("owner", { follow: { ...follow, meta: { column: "meta_id", find } } });
+      const hints = run(dir, ["check"], { DATABASE_URL: db.url }).json.indexes[0].follow.hints;
+      const p = start("talonsearch", ["serve"], dir, db.url);
+      try {
+        await p.says("following changes");
+        db.exec("UPDATE meta SET post_id = 1 WHERE meta_value = 'Bolt'");
+        await arrives(p, dir, "2", "Pot: \nGarden".replace(" \n", " "));
+        await arrives(p, dir, "1", "Mug: Acme blue red Bolt\nGarden Kitchen");
+        db.exec("DELETE FROM meta WHERE meta_value = 'Bolt'");
+        await arrives(p, dir, "1", "Mug: Acme blue red\nGarden Kitchen");
+        expect(hints.join()).toContain("reads that table itself");
+      } finally {
+        await p.stop();
+      }
+    }, 60_000);
+
     test("`check` tells beforehand what is missing", () => {
       fill();
       const check = (source: object): Record<string, any> => {

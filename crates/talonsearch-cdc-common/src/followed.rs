@@ -42,6 +42,21 @@ pub struct FollowedTable {
     pub lookup: Option<String>,
 }
 
+impl FollowedTable {
+    /// Whether `lookup` seems to read this table.
+    pub fn asks_itself(&self) -> bool {
+        self.lookup.as_ref().is_some_and(|q| names(q).any(|name| name == self.table.to_lowercase()))
+    }
+}
+
+/// The words of a query, in small letters. A name of a table that it reads is among them.
+pub fn names(query: &str) -> impl Iterator<Item = String> + '_ {
+    query
+        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$'))
+        .filter(|word| !word.is_empty())
+        .map(str::to_lowercase)
+}
+
 /// What a column of a table is for: the number of the query that follows the table, that of the table for
 /// it, and the position of the column. A change from before the table had the column comes without it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -120,6 +135,9 @@ pub(crate) struct Followed {
     pub(crate) engine_idx: usize,
     of: FollowedQuery,
     reader: RowReader,
+    /// Of each table, whether its `lookup` reads the table itself, which cannot tell what a row belonged to
+    /// before a change.
+    asks_itself: Vec<bool>,
     /// By the open transaction, and by those before it.
     open: Changed,
     changed: Changed,
@@ -142,6 +160,7 @@ impl Followed {
             open: Changed::default(),
             changed: Changed::default(),
             found: Changed::default(),
+            asks_itself: of.tables.iter().map(FollowedTable::asks_itself).collect(),
             compare_at: Instant::now() + of.compare_in,
             of,
         }
@@ -170,6 +189,11 @@ impl Followed {
 
     pub(crate) fn note_all(&mut self) {
         self.open.all = true;
+    }
+
+    /// Notes that a row of a table was there before the change.
+    pub(crate) fn note_past(&mut self, table: usize) {
+        self.open.all |= self.asks_itself[table];
     }
 
     pub(crate) fn has_open(&self) -> bool {
@@ -555,7 +579,7 @@ mod tests {
         let halves = targets.followed_columns("s.halves", &columns, true);
         assert_eq!(meta[0].at, Some(1));
         let note = |t: &mut Targets, column: &[FollowedColumn], id: Option<&str>| {
-            t.note_row(column, |_| id.map(|id| Cow::Owned(id.to_owned())));
+            t.note_row(column, false, |_| id.map(|id| Cow::Owned(id.to_owned())));
         };
         let title = |id| engine.get_doc(id).unwrap().map(|d| d.title);
 

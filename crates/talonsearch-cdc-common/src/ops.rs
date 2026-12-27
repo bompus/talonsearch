@@ -150,14 +150,19 @@ impl Targets {
         self.tables.contains_key(key) || self.followed.iter().any(|f| f.table(key).is_some())
     }
 
-    /// Notes a changed row. `cell` has the value at a position, or `None` for NULL.
+    /// Notes a changed row. `cell` has the value at a position, or `None` for NULL. `has_past` when the row
+    /// was there before, and may have belonged to another document.
     pub fn note_row<'a>(
         &mut self,
         columns: &[FollowedColumn],
+        has_past: bool,
         cell: impl Fn(usize) -> Option<Cow<'a, str>>,
     ) {
         for column in columns {
             let query = &mut self.followed[column.query];
+            if has_past {
+                query.note_past(column.table);
+            }
             match column.at.map(&cell) {
                 Some(Some(value)) => query.note(column.table, &value),
                 Some(None) => {}

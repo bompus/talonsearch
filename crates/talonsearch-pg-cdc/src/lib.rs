@@ -335,7 +335,7 @@ impl CdcProcessor {
     fn note_row(&mut self, rel_id: u32, sent: &[&[TupleValue]], has_past: bool) {
         let Some(f) = self.followed.get_mut(&rel_id) else { return };
         for row in sent {
-            self.targets.note_row(&f.all, |i| cell(row, i));
+            self.targets.note_row(&f.all, has_past, |i| cell(row, i));
         }
         if has_past && !f.blind.is_empty() {
             for &query in &f.blind {

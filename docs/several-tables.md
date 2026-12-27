@@ -270,6 +270,7 @@ Then check and start it as in steps 4 and 5 for WordPress, with `DATABASE_URL='p
 
 In `find`, `{ids}` stands for the values of `column` in the rows that changed.
 
+- **`find` for a table reads other tables, not that one.** After a change the database no longer has what a row said before. When `find` reads the changed table itself, everything is compared after each change or deletion there.
 - **Every table counts.** `serve` does not notice a change in a table that `follow` does not name.
 - **Once a day everything is compared,** which finds what was not noticed. `"every": "6h"` beside `follow` does it more often. During that time changes wait, for as long as the whole query takes.
 - **Changes that the database makes by itself.** When a foreign key deletes or changes rows (`ON DELETE CASCADE`), MariaDB does not say so, nor does MySQL before 9.6. A deleted document is found all the same, if `follow` names its table. Anything else is found by the daily comparison.
