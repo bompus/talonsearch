@@ -1627,6 +1627,17 @@ fn whatever_needs_a_damaged_field_fails_and_the_rest_goes_on() {
         refused(engine.sync_commit(&sync, true).err(), &what);
         engine.sync_abort(&sync).unwrap();
     }
+    for more in
+        [json!({ "facets": ["price", "in_stock"] }), json!({ "sort": ["price", "-in_stock"] })]
+    {
+        let mut asked = more.clone();
+        asked["query"] = json!("thing");
+        let req = read(&engine, asked);
+        refused(engine.search(&req).err(), &more.to_string());
+        refused(engine.first_hits(req, None).err(), &more.to_string());
+    }
+    let others = json!({ "query": "thing", "facets": ["price"], "sort": ["-price"], "limit": 1 });
+    assert_eq!(engine.search(&read(&engine, others)).unwrap().hits[0].id, 29_999);
     assert_eq!(count(&engine, json!({ "price": { "max": 1 }, "brand": { "not": "x" } })), 5);
     // Another file has the documents, so a merge makes the field whole again.
     write(&engine, 30_000..30_001);
