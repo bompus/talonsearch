@@ -745,6 +745,7 @@ fn rebuild(
     if next.exists() {
         fs::remove_dir_all(&next)?;
     }
+    talonsearch_core::rights::create_dir_for(&next, &dir)?;
     let eng = TalonEngine::create_empty(&next, idx.schema.clone())?;
     let filled = fill(&eng).and_then(|r| {
         if had != Some(0) && r.written == 0 && !allow_empty {
@@ -760,6 +761,7 @@ fn rebuild(
     let report = filled.inspect_err(|_| {
         let _ = fs::remove_dir_all(&next);
     })?;
+    talonsearch_core::rights::take_rights(&next, &dir)?;
     cfg.swap_in(idx, &next, old)?;
     Ok(report)
 }

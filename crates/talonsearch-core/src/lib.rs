@@ -51,6 +51,7 @@ pub mod mapping;
 pub mod memtable;
 pub mod parser;
 pub mod query;
+pub mod rights;
 pub mod schema;
 pub mod segment;
 mod several;

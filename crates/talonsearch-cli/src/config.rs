@@ -679,6 +679,58 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Whoever could not read the old index can read neither the new one nor what a rebuild has made of it.
+    #[cfg(unix)]
+    #[test]
+    fn a_rebuilt_index_is_as_closed_as_the_one_before() {
+        use std::os::unix::fs::{chown, MetadataExt};
+        let root = std::env::temp_dir().join(format!("talon_closed_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let cfg = parse(&format!(r#"{{"data_dir": {root:?}, "indexes": {{"a": {{}}}}}}"#)).unwrap();
+        let idx = &cfg.indexes[0];
+        let dir = cfg.dir_of(idx);
+        let rights = |dir: &Path| fs::metadata(dir).map(|m| (m.gid(), m.mode() & 0o7777)).unwrap();
+        let rebuild = || {
+            let doc = |id| DocInput { id, title: "mug".into(), ..DocInput::default() };
+            let mut meanwhile = None;
+            crate::rebuild(&cfg, idx, false, |eng| {
+                meanwhile = Some(rights(&root.join(".a.rebuild")));
+                eng.upsert(vec![doc(1)]).map(|_| SyncReport { written: 1, ..SyncReport::default() })
+            })
+            .unwrap();
+            meanwhile.unwrap().1 & 0o777
+        };
+        // The first one is as open as the system makes a folder.
+        rebuild();
+        let (ours, open) = rights(&dir);
+        fs::create_dir(root.join("plain")).unwrap();
+        assert_eq!(rights(&root.join("plain")), (ours, open));
+
+        let groups = std::process::Command::new("id").arg("-G").output().unwrap().stdout;
+        let groups = String::from_utf8(groups).unwrap();
+        let groups: Vec<u32> = groups.split_whitespace().map(|g| g.parse().unwrap()).collect();
+        // With one group only, there is nothing to see of a second.
+        let other = groups.into_iter().find(|g| *g != ours).unwrap_or(ours);
+        for (group, mode) in [(ours, 0o700), (other, 0o750), (other, 0o2750), (ours, 0o755)] {
+            for is_empty in [false, true] {
+                // One that somebody has made for the index counts too.
+                if is_empty {
+                    fs::remove_dir_all(&dir).unwrap();
+                    fs::create_dir(&dir).unwrap();
+                }
+                chown(&dir, None, Some(group)).unwrap();
+                fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(mode))
+                    .unwrap();
+                let case = format!("{group} {mode:o}, empty: {is_empty}");
+                assert_eq!(rebuild(), 0o700, "{case}");
+                assert_eq!(rights(&dir), (group, mode), "{case}");
+                assert_eq!(cfg.open(idx).unwrap().sizes().documents, 1, "{case}");
+            }
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     /// There is no index when a rebuild or restore begins, and another program creates one before the
     /// swap or in the middle of it.
     #[test]
