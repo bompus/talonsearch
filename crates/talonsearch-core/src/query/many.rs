@@ -465,7 +465,7 @@ pub(super) fn search(
             |req| rank(p, schema, req, Some(&weights), 0, fetch_limit, recorder.as_ref()),
             |req| rank(p, schema, req, Some(&weights), 0, 1, None),
         );
-        ranked.matched = matched;
+        ranked.matched = Some(Box::new(matched));
         (ranked, recorder.map(|r| r.finish(p.l0.len())))
     });
     let searched = ms();
@@ -490,7 +490,8 @@ pub(super) fn search(
     }
 
     let (mut total_hits, mut facets, mut own) = (0, None::<FacetCounts>, Vec::new());
-    let matched: Vec<_> = ranked.iter_mut().map(|(r, _)| std::mem::take(&mut r.matched)).collect();
+    let matched: Vec<_> =
+        ranked.iter_mut().map(|(r, _)| *r.matched.take().unwrap_or_default()).collect();
     let counts = super::counts::count(parts, &matched, req);
     let mut profiles = Vec::new();
     for (index, (ranked, profile)) in ranked.into_iter().enumerate() {

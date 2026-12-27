@@ -69,12 +69,12 @@ pub(super) fn rank_and_match(
     let (hits, wide) = searches(req);
     let Some(wide) = wide else {
         let mut ranked = first(&hits);
-        let matched = std::mem::take(&mut ranked.matched);
+        let matched = *ranked.matched.take().unwrap_or_default();
         return (ranked, matched);
     };
     let mut matched = Matched::default();
     let ranked = rayon::in_place_scope(|scope| {
-        scope.spawn(|_| matched = second(&wide).matched);
+        scope.spawn(|_| matched = *second(&wide).matched.unwrap_or_default());
         first(&hits)
     });
     (ranked, matched)
@@ -182,7 +182,7 @@ impl Gathered {
     pub(super) fn new(req: &SearchRequest) -> Self {
         Self {
             built_in: req.need_facets.then(FacetCounts::default),
-            matched: (!req.facets.is_empty()).then(Matched::default),
+            matched: (!req.facets.is_empty()).then(Box::default),
         }
     }
 
