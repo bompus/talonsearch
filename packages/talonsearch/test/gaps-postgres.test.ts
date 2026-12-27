@@ -869,6 +869,36 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
     await stopsBecauseReplaced(p);
   }, 60_000);
 
+  test("misses nothing when its slot is moved while a later table is still read", async () => {
+    const own = await server("moved-slot");
+    own.exec("CREATE TABLE early (id int PRIMARY KEY, title text)");
+    own.exec("CREATE TABLE late (id int PRIMARY KEY, title text)");
+    own.exec("INSERT INTO early VALUES (1, 'before'); INSERT INTO late VALUES (1, 'row')");
+    const source = { url: "$DATABASE_URL", slot: "moved", publication: "moved" };
+    const slow = "SELECT late.id, late.title FROM late CROSS JOIN pg_sleep(3)";
+    const dir = project("gaps-moved-slot", {
+      ...{ http: "none", http_unix: "s.sock" },
+      indexes: {
+        a_early: { source: { ...source, table: "early" } },
+        b_late: { source: { ...source, query: slow, follow: { late: "id" } } },
+      },
+    });
+    const p = start("talonsearch", ["serve"], dir, own.url);
+    try {
+      await p.says("`a_early` filled from");
+      own.exec("UPDATE early SET title = 'after' WHERE id = 1");
+      own.exec("SELECT pg_replication_slot_advance('moved', pg_current_wal_insert_lsn())");
+      expect(p.log()).not.toContain("`b_late` filled from");
+      await p.says("following changes");
+      await until(
+        () => `${titles(dir, "a_early").join()}: ${p.log()}`,
+        async () => titles(dir, "a_early").join() === "after",
+      );
+    } finally {
+      await p.stop();
+    }
+  }, 60_000);
+
   test("ends when the server has no TLS and the address asks for it", async () => {
     const own = await server("plain");
     own.exec("CREATE TABLE plain (id int PRIMARY KEY, title text)");

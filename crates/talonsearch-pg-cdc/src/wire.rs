@@ -1355,6 +1355,33 @@ pub fn run_replication_stream(
     )
 }
 
+/// Fails when a slot begins after `saved`, as someone moved it or made it again while tables were read, which
+/// can take hours. PostgreSQL then begins there too, and says nothing about the changes in between. Call when
+/// the server has begun to send, since nobody else can move the slot from then on, and before anything is
+/// acknowledged, which moves it.
+fn check_slot_is_there(rows: &RowSource, saved: u64) -> io::Result<()> {
+    let sql = slot_position_sql(&rows.cfg);
+    let begins = rows.ask(|stream| {
+        write_single_statement(stream, &sql, None)?;
+        let mut at = None;
+        read_rows(stream, |_, row| {
+            at = Some(slot_position_of(row)?);
+            Ok(())
+        })?;
+        Ok(at)
+    })?;
+    if saved == 0 || begins.is_some_and(|at| at <= saved) {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!(
+            "replication slot {} was moved or made again, so changes were missed",
+            rows.cfg.slot
+        ),
+    ))
+}
+
 /// Fails when the slot was dropped or recreated since `saved`, or since this process first saw it
 /// at `seen`, because the changes made in between are lost. The server is only ever told of positions already saved,
 /// so a slot further ahead than those is a new one under the old name.
@@ -1604,6 +1631,7 @@ fn run_replication_session(
             _ => {}
         }
     }
+    check_slot_is_there(rows, processor.last_lsn())?;
 
     talonsearch_core::log!(
         "talonsearch-pg-cdc: streaming {}:{} db={} slot={} pub={} from lsn={start_lsn}",
