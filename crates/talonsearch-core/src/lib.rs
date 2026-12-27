@@ -721,6 +721,8 @@ impl TalonEngine {
     }
 
     fn open_with_held_lock(root_dir: &Path, writer_flock: Option<File>) -> std::io::Result<Self> {
+        // The program can go to another directory, where the same path is another index.
+        let root_dir = &std::path::absolute(root_dir)?;
         let writable = writer_flock.is_some();
         let schema = EngineCore::read_schema(root_dir)?;
         let mapper = DocMapper::new(&schema);
@@ -754,7 +756,7 @@ impl TalonEngine {
         let next_seg_id = manifest.effective_next_seg_id();
 
         let core = Arc::new_cyclic(|me| EngineCore {
-            root_dir: root_dir.to_path_buf(),
+            root_dir: root_dir.clone(),
             mapper: Arc::new(mapper),
             sync: Mutex::new(None),
             schema,
