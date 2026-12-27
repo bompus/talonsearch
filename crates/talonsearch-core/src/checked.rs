@@ -23,7 +23,7 @@ use std::io::{self, Read};
 use std::ops::Range;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 /// Bytes that one checksum is for: four pages of memory. `docstore.bin` has one for each block, so that a
@@ -88,8 +88,6 @@ struct Sums {
     pieces: Range<usize>,
     /// A bit for each piece that is right.
     right: Vec<AtomicU64>,
-    left: AtomicUsize,
-    all_right: AtomicBool,
 }
 
 /// What `sums.bin` says of a file.
@@ -228,8 +226,6 @@ impl SegmentSums {
                     recorded: Arc::clone(recorded),
                     pieces: known.pieces.clone(),
                     right: (0..count.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
-                    left: AtomicUsize::new(count),
-                    all_right: AtomicBool::new(count == 0),
                 }
             }),
             mmap,
@@ -447,31 +443,45 @@ impl Checked {
     #[inline]
     pub(crate) fn try_slice(&self, from: usize, len: usize) -> Result<&[u8], Damaged> {
         let bytes = from.checked_add(len).and_then(|to| self.mmap.get(from..to));
+        match bytes {
+            Some(bytes) if self.was_right(from, len) => Ok(bytes),
+            _ => self.check_slice(from, len),
+        }
+    }
+
+    /// Whether bytes that lie in one piece were checked before.
+    #[inline]
+    fn was_right(&self, from: usize, len: usize) -> bool {
+        let Some(sums) = &self.sums else { return true };
+        let piece = from / PIECE;
+        let word = sums.right.get(piece / 64).map_or(0, |word| word.load(Ordering::Relaxed));
+        // Whoever sees the bit reads bytes that were there before it, so no order is needed.
+        word >> (piece % 64) & 1 == 1 && (from + len).div_ceil(PIECE) <= piece + 1
+    }
+
+    #[inline(never)]
+    fn check_slice(&self, from: usize, len: usize) -> Result<&[u8], Damaged> {
+        let bytes = from.checked_add(len).and_then(|to| self.mmap.get(from..to));
         let Some(bytes) = bytes else {
             return Err(match &self.broken {
                 Some(why) => why.clone(),
                 None => self.why("another file names a place after its end"),
             });
         };
-        if let Some(sums) = &self.sums {
-            if !sums.all_right.load(Ordering::Relaxed) && len > 0 {
-                if let Some(why) = &self.broken {
-                    return Err(why.clone());
-                }
+        if len > 0 {
+            if let Some(why) = &self.broken {
+                return Err(why.clone());
+            }
+            if let Some(sums) = &self.sums {
                 self.check(sums, from / PIECE..(from + len - 1) / PIECE + 1)?;
             }
         }
         Ok(bytes)
     }
 
-    /// The `N` bytes from `from` on, like `slice`. For loops over millions of numbers, once `all` was right.
+    /// The `N` bytes from `from` on, like `slice`.
     #[inline]
     pub(crate) fn number<const N: usize>(&self, from: usize) -> [u8; N] {
-        if self.sums.as_ref().is_none_or(|sums| sums.all_right.load(Ordering::Relaxed)) {
-            if let Some(bytes) = self.mmap.get(from..from + N) {
-                return bytes.try_into().unwrap();
-            }
-        }
         *self.slice(from, N).first_chunk().unwrap()
     }
 
@@ -505,41 +515,26 @@ impl Checked {
         is_right
     }
 
-    #[inline]
     fn check(&self, sums: &Sums, pieces: Range<usize>) -> Result<(), Damaged> {
-        for piece in pieces.clone() {
-            // Whoever sees the bit reads bytes that were there before it, so no order is needed.
-            if sums.right[piece / 64].load(Ordering::Relaxed) >> (piece % 64) & 1 == 0 {
-                return self.check_rest(sums, piece..pieces.end);
-            }
-        }
-        Ok(())
-    }
-
-    #[cold]
-    fn check_rest(&self, sums: &Sums, pieces: Range<usize>) -> Result<(), Damaged> {
+        let is_right =
+            |piece: usize| sums.right[piece / 64].load(Ordering::Relaxed) >> (piece % 64) & 1 == 1;
+        let Some(first) = pieces.clone().find(|&piece| !is_right(piece)) else {
+            return Ok(());
+        };
         #[cfg(unix)]
         {
             // The file is opened for reads in random places, which would wait for each page.
-            let from = pieces.start * PIECE;
+            let from = first * PIECE;
             let to = self.len().min(pieces.end * PIECE);
             let _ = self.mmap.advise_range(Advice::WillNeed, from, to - from);
         }
-        for piece in pieces {
-            let (word, bit) = (&sums.right[piece / 64], 1 << (piece % 64));
-            if word.load(Ordering::Relaxed) & bit != 0 {
-                continue;
-            }
+        for piece in (first..pieces.end).filter(|&piece| !is_right(piece)) {
             let from = piece * PIECE;
             let bytes = &self.mmap[from..self.len().min(from + PIECE)];
             if Some(crc32fast::hash(bytes)) != sums.of_piece(piece) {
                 return Err(self.why(format_args!("bytes {from} to {}", from + bytes.len())));
             }
-            if word.fetch_or(bit, Ordering::Relaxed) & bit == 0
-                && sums.left.fetch_sub(1, Ordering::Relaxed) == 1
-            {
-                sums.all_right.store(true, Ordering::Relaxed);
-            }
+            sums.right[piece / 64].fetch_or(1 << (piece % 64), Ordering::Relaxed);
         }
         Ok(())
     }
