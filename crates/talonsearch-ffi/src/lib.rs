@@ -17,9 +17,9 @@ use talonsearch_core::parser::parse_query_for;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::{
-    default_threads, is_damaged, pack_json, read_json, spelling_hint, CompleteBody, DocMapper,
-    DocPatch, DocRef, IdsRequest, IndexSizes, Mapped, MatchingIds, SearchBody, SeveralIndexes,
-    SyncReport, TalonEngine,
+    default_threads, is_damaged, pack_json, read_json, spelling_hint, write_answer, CompleteBody,
+    DocMapper, DocPatch, DocRef, IdsRequest, IndexSizes, Mapped, MatchingIds, SearchBody,
+    SeveralIndexes, SyncReport, TalonEngine,
 };
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -148,7 +148,8 @@ pub enum FfiCommand {
 #[derive(Debug, Serialize)]
 pub struct FfiResponse {
     pub ok: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// [`to_json`] writes it.
+    #[serde(skip)]
     pub search: Option<Mapped<SearchResponse>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub completions: Option<Vec<String>>,
@@ -463,7 +464,18 @@ fn read_large_upsert(mapper: &DocMapper, raw: &str) -> Option<FfiCommand> {
     Some(FfiCommand::Upsert { doc: None, docs: Some(docs) })
 }
 
-pub(crate) fn exec_json_str(engine: &TalonEngine, raw: &str) -> String {
+/// The answer as JSON.
+fn to_json(answer: FfiResponse) -> Vec<u8> {
+    if let Some(Mapped { mapper, inner }) = answer.search {
+        let mut out = b"{\"ok\":true,\"search\":".to_vec();
+        write_answer(&mut out, &inner, &mapper);
+        out.push(b'}');
+        return out;
+    }
+    serde_json::to_vec(&answer).unwrap_or_else(|_| b"{\"ok\":false}".to_vec())
+}
+
+pub(crate) fn exec_json(engine: &TalonEngine, raw: &str) -> Vec<u8> {
     let mapper = engine.mapper();
     let typed = if mapper.is_plain() {
         read_large_upsert(mapper, raw).or_else(|| serde_json::from_str::<FfiCommand>(raw).ok())
@@ -482,7 +494,7 @@ pub(crate) fn exec_json_str(engine: &TalonEngine, raw: &str) -> String {
         Ok(cmd) => execute_ffi_command(engine, cmd),
         Err(e) => FfiResponse::err_code("invalid_request", spelling_hint(&e).unwrap_or(e)),
     };
-    serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".to_owned())
+    to_json(resp)
 }
 
 /// Answers an [`IdsRequest`] in JSON with [`talonsearch_core::MatchingIds::into_packed`], or with an error
@@ -848,11 +860,11 @@ pub unsafe extern "C" fn talon_search_fast(
 }
 
 /// Runs a command on `count` indexes, which are read from their handles only if a search takes so many.
-pub(crate) fn exec_several_str<'a>(
+pub(crate) fn exec_several<'a>(
     count: usize,
     engines: impl FnOnce() -> Result<Vec<&'a TalonEngine>, String>,
     raw: &str,
-) -> String {
+) -> Vec<u8> {
     let answer = (|| {
         SeveralIndexes::check_count(count)?;
         let engines = engines()?;
@@ -887,7 +899,7 @@ pub(crate) fn exec_several_str<'a>(
     let resp = answer.unwrap_or_else(|e: String| {
         FfiResponse::err_code("invalid_request", spelling_hint(&e).unwrap_or(e))
     });
-    serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".to_owned())
+    to_json(resp)
 }
 
 /// Searches several indexes as if they were one, or completes a word from all of them. `cmd_json` is an
@@ -916,12 +928,12 @@ pub unsafe extern "C" fn talon_exec_json_several(
             engines.ok_or_else(|| "one of the handles is null".to_owned())
         };
         match cstr_strict(cmd_json) {
-            Ok(raw) => exec_several_str(count as usize, engines, raw.unwrap_or("")),
-            Err(e) => serde_json::to_string(&FfiResponse::err(e)).unwrap_or_default(),
+            Ok(raw) => exec_several(count as usize, engines, raw.unwrap_or("")),
+            Err(e) => to_json(FfiResponse::err(e)),
         }
     }));
     let s = answer.unwrap_or_else(|_| {
-        r#"{"ok":false,"error":"internal panic inside talon_exec_json_several"}"#.to_owned()
+        br#"{"ok":false,"error":"internal panic inside talon_exec_json_several"}"#.to_vec()
     });
     CString::new(s).unwrap_or_else(|_| c"{\"ok\":false}".to_owned()).into_raw()
 }
@@ -942,14 +954,12 @@ pub unsafe extern "C" fn talon_exec_json(
         return std::ptr::null_mut();
     }
     let s = match catch_unwind(AssertUnwindSafe(|| match cstr_strict(cmd_json) {
-        Ok(Some(raw)) => exec_json_str(&*handle, raw),
-        Ok(None) => serde_json::to_string(&FfiResponse::err("empty command JSON"))
-            .unwrap_or_else(|_| "{\"ok\":false}".to_owned()),
-        Err(e) => serde_json::to_string(&FfiResponse::err(e))
-            .unwrap_or_else(|_| "{\"ok\":false}".to_owned()),
+        Ok(Some(raw)) => exec_json(&*handle, raw),
+        Ok(None) => to_json(FfiResponse::err("empty command JSON")),
+        Err(e) => to_json(FfiResponse::err(e)),
     })) {
         Ok(s) => s,
-        Err(_) => "{\"ok\":false,\"error\":\"internal panic inside talon_exec_json\"}".to_owned(),
+        Err(_) => br#"{"ok":false,"error":"internal panic inside talon_exec_json"}"#.to_vec(),
     };
     CString::new(s).unwrap_or_else(|_| CString::new("{\"ok\":false}").unwrap()).into_raw()
 }
@@ -1043,7 +1053,7 @@ mod tests {
             let schema = parse_schema_str(Some(schema)).unwrap();
             let engine = TalonEngine::create_empty(&dir.join(name), schema).unwrap();
             let ask = |command: &str| -> Value {
-                serde_json::from_str(&exec_json_str(&engine, command)).unwrap()
+                serde_json::from_slice(&exec_json(&engine, command)).unwrap()
             };
             let docs = r#"{"op":"upsert","docs":[{"id":1,"title":"mug"},{"id":2,"title":"mug"}]}"#;
             assert_eq!(ask(docs)["count"], 2);
@@ -1134,7 +1144,7 @@ mod tests {
             let engine = TalonEngine::create_empty(&dir.join(name), schema).unwrap();
             let doc =
                 format!(r#"{{"op":"upsert","docs":[{{"id":1,"{tenant}":1,"title":"mug"}}]}}"#);
-            assert!(exec_json_str(&engine, &doc).contains(r#""ok":true"#));
+            assert!(exec_json(&engine, &doc).starts_with(br#"{"ok":true"#));
             let twice = format!(r#"{{"{tenant}":1,"{tenant}":2}}"#);
             for (command, field) in [
                 (format!(r#"{{"op":"search_parsed","query":"mug","filter":{twice}}}"#), tenant),
@@ -1178,7 +1188,7 @@ mod tests {
                     tenant,
                 ),
             ] {
-                let said = exec_json_str(&engine, &command);
+                let said = String::from_utf8(exec_json(&engine, &command)).unwrap();
                 assert!(
                     said.contains(&format!("duplicate field `{field}` at line 1")),
                     "{command}: {said}"
@@ -1207,7 +1217,7 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         let engine = TalonEngine::open(&dir).unwrap();
         let ask = |command: &str| -> serde_json::Value {
-            serde_json::from_str(&exec_json_str(&engine, command)).unwrap()
+            serde_json::from_slice(&exec_json(&engine, command)).unwrap()
         };
         assert_eq!(ask(r#"{"op":"upsert","docs":[{"id":2}]}"#)["code"], "index_damaged");
         let id = ask(r#"{"op":"sync_begin"}"#)["sync_id"].as_str().unwrap().to_owned();

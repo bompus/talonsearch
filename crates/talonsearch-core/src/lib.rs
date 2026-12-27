@@ -31,6 +31,7 @@ pub fn write_log(text: std::fmt::Arguments<'_>) {
 }
 
 pub mod analyzer;
+mod answer;
 mod block_zstd;
 mod body;
 mod checked;
@@ -104,6 +105,7 @@ pub const BUILD_INFO_JSON_Z: &str = concat!(
     "\"}\0"
 );
 
+pub use crate::answer::write_answer;
 pub use crate::block_zstd::frames::{unpack_frames, FramePacker};
 pub use crate::body::{CompleteBody, SearchBody};
 pub use crate::checked::is_damaged;

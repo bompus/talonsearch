@@ -16,7 +16,7 @@
 #![expect(clippy::borrow_as_ptr, reason = "Node-API C-ABI out-parameters take raw pointers")]
 
 use crate::{
-    clear_last_error, exec_json_str, exec_several_str, parse_schema_str, run_search_fast,
+    clear_last_error, exec_json, exec_several, parse_schema_str, run_search_fast,
     search_ids_packed, set_last_error, set_memory_sweep, take_last_error_string, FAST_MAX_LIMIT,
 };
 use parking_lot::RwLock;
@@ -606,13 +606,11 @@ unsafe fn read_command<'a>(env: NapiEnv, val: NapiValue, name: &str) -> Result<&
 
 unsafe extern "C" fn cb_exec_json(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
     guard_napi(env, || {
-        with_command(env, info, "execJson", |engine, raw| {
-            text_value(env, &exec_json_str(engine, raw))
-        })
+        with_command(env, info, "execJson", |engine, raw| text_value(env, &exec_json(engine, raw)))
     })
 }
 
-unsafe fn text_value(env: NapiEnv, text: &str) -> NapiValue {
+unsafe fn text_value(env: NapiEnv, text: &[u8]) -> NapiValue {
     let mut out = ptr::null_mut();
     let _ = (fns().create_string_utf8)(env, text.as_ptr().cast::<c_char>(), text.len(), &mut out);
     out
@@ -643,7 +641,7 @@ unsafe extern "C" fn cb_exec_json_several(env: NapiEnv, info: NapiCallbackInfo) 
         let Some(engines) = guards.iter().map(|g| g.as_ref()).collect::<Option<Vec<_>>>() else {
             return throw_msg(env, &format!("{name}: TalonNativeIndex has been closed"));
         };
-        text_value(env, &exec_several_str(count, || Ok(engines), raw))
+        text_value(env, &exec_several(count, || Ok(engines), raw))
     })
 }
 

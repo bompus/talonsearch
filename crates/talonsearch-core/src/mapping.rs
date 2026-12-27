@@ -812,7 +812,7 @@ impl DocMapper {
     }
 
     /// Writes a document in the caller's shape.
-    fn write_doc(&self, doc: &DocInput) -> Map<String, Value> {
+    pub(crate) fn write_doc(&self, doc: &DocInput) -> Map<String, Value> {
         let mut out = Map::new();
         let extra = parse_extra(&doc.extra);
         let id = if self.has_string_ids() { Value::from(doc.key.clone()) } else { doc.id.into() };

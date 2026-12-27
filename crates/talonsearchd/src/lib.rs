@@ -45,8 +45,8 @@ use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::{
     closest, default_threads, delete_index, is_damaged, meant_option, push_number, read_json,
-    read_json_object, spelling_hint, ArrivingBatch, CompleteBody, DocMapper, DocPatch, DocRef,
-    Mapped, SearchBody, SearchResponse, SyncReport, TalonEngine, UniqueFields,
+    read_json_object, spelling_hint, write_answer, ArrivingBatch, CompleteBody, DocMapper,
+    DocPatch, DocRef, Mapped, SearchBody, SearchResponse, SyncReport, TalonEngine, UniqueFields,
 };
 
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -596,11 +596,6 @@ struct MetaResp {
 }
 
 #[derive(Debug, Serialize)]
-struct MultiSearchResp {
-    results: Vec<Mapped<talonsearch_core::SearchResponse>>,
-}
-
-#[derive(Debug, Serialize)]
 struct StatsResp<'a> {
     ok: bool,
     name: &'a str,
@@ -1018,47 +1013,6 @@ fn write_json_err(buf: &mut Vec<u8>, code: &str, msg: &str) {
     buf.extend_from_slice(b",\"error\":");
     let _ = serde_json::to_writer(&mut *buf, msg);
     buf.push(b'}');
-}
-
-/// Fast zero-visitor JSON writer for plain `SearchResponse` (no snippets, docs, or facets —
-/// ~90% of search traffic); falls back to `serde_json::to_writer` when extra fields are present.
-#[inline]
-fn write_search_response_json(
-    out: &mut Vec<u8>,
-    resp: talonsearch_core::SearchResponse,
-    mapper: &Arc<DocMapper>,
-) {
-    if !mapper.is_plain() {
-        let _ =
-            serde_json::to_writer(&mut *out, &Mapped { mapper: Arc::clone(mapper), inner: resp });
-        return;
-    }
-    if resp.facets.is_some()
-        || resp.profile.is_some()
-        || !resp.corrected.is_empty()
-        || resp.did_you_mean.is_some()
-        || resp.no_hits.is_some()
-        || resp.hits.iter().any(|h| {
-            h.index.is_some() || h.snippet.is_some() || h.doc.is_some() || h.explanation.is_some()
-        })
-    {
-        let _ = serde_json::to_writer(&mut *out, &resp);
-        return;
-    }
-    out.extend_from_slice(b"{\"hits\":[");
-    for (i, h) in resp.hits.iter().enumerate() {
-        if i > 0 {
-            out.push(b',');
-        }
-        out.extend_from_slice(b"{\"id\":");
-        push_number(out, h.id);
-        out.extend_from_slice(b",\"score\":");
-        let _ = serde_json::to_writer(&mut *out, &h.score);
-        out.push(b'}');
-    }
-    out.extend_from_slice(b"],\"total_hits\":");
-    push_number(out, resp.total_hits);
-    out.push(b'}');
 }
 
 /// Up to this size, joining an answer to its header costs less than writing two parts.
@@ -2139,7 +2093,7 @@ fn write_found(
 ) -> HttpReply {
     match found {
         Ok(found) => {
-            write_search_response_json(json_buf, found, mapper);
+            write_answer(json_buf, &found, mapper);
             ("200 OK", None)
         }
         Err(e) => write_failed(json_buf, INDEX_DAMAGED, &e),
@@ -2567,10 +2521,7 @@ fn dispatch_http(
                 Ok(search) => search,
                 Err(e) => return write_failed(json_buf, INDEX_DAMAGED, &e),
             };
-            let run = |r: &SearchRequest| {
-                let found = reg.search_with(&search, idx_name, &eng, r)?;
-                Ok(Mapped { mapper: Arc::clone(mapper), inner: found })
-            };
+            let run = |r: &SearchRequest| reg.search_with(&search, idx_name, &eng, r);
             let results: std::io::Result<Vec<_>> = if reqs.len() >= 4 {
                 reqs.par_iter().map(run).collect()
             } else {
@@ -2578,7 +2529,14 @@ fn dispatch_http(
             };
             match results {
                 Ok(results) => {
-                    let _ = serde_json::to_writer(&mut *json_buf, &MultiSearchResp { results });
+                    json_buf.extend_from_slice(b"{\"results\":[");
+                    for (i, found) in results.into_iter().enumerate() {
+                        if i > 0 {
+                            json_buf.push(b',');
+                        }
+                        write_answer(json_buf, &found, mapper);
+                    }
+                    json_buf.extend_from_slice(b"]}");
                     ("200 OK", None)
                 }
                 Err(e) => write_failed(json_buf, INDEX_DAMAGED, &e),
