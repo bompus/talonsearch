@@ -224,15 +224,15 @@ impl Planner<'_> {
                     let (stems, idfs): (Vec<_>, Vec<_>) = in_memory
                         .map(|&n| (found.memory_stems[n].clone(), found.memory_idfs[n]))
                         .unzip();
-                    let words = found.stems.iter().filter(|s| s.patterns >> i & 1 == 1);
-                    let one =
-                        |stem: &String, idf| Searched { stem: stem.clone(), idf, patterns: 1 };
-                    let mut words: Vec<_> = words.map(|s| one(&s.stem, s.idf)).collect();
-                    if let Some(counted) = self.counted.filter(|_| self.keep) {
-                        let of = |&n: &usize| one(&counted.stems.all[n], counted.idfs[n]);
-                        words.extend(counted.stems.of_pattern[*number].iter().map(of));
-                    }
-                    let (stems, idfs, words) = (Arc::new(stems), Arc::new(idfs), Arc::new(words));
+                    let words = if let Some(counted) = self.counted.filter(|_| self.keep) {
+                        counted.words_of(*number)
+                    } else {
+                        let words = found.stems.iter().filter(|s| s.patterns >> i & 1 == 1);
+                        let one =
+                            |s: &Searched| Searched { patterns: 1, stem: s.stem.clone(), ..*s };
+                        Arc::new(words.map(one).collect())
+                    };
+                    let (stems, idfs) = (Arc::new(stems), Arc::new(idfs));
                     out.insert(key.clone(), Meant { segments, stems, idfs, words });
                 }
             }

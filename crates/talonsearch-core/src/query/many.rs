@@ -35,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 /// Below this many documents with a word of the search, waking other threads takes longer.
@@ -62,6 +62,8 @@ struct Counts {
 pub(super) struct Weights {
     pub(super) stems: Stems,
     pub(super) idfs: Vec<f32>,
+    /// The same words for the snippets and explanations of every index.
+    shown: OnceLock<Vec<Arc<Vec<Searched>>>>,
 }
 
 /// Different stems, in order, in one text: a pattern can stand for thousands.
@@ -134,7 +136,7 @@ impl Weights {
     /// The words of a combined search over several indexes, which all count the same.
     pub(super) fn alike(parts: &[Part<'_>], schema: &IndexSchema, query: &QueryKind) -> Self {
         let stems = stems_of_tree(parts, schema, query);
-        Self { idfs: vec![1.0; stems.all.len()], stems }
+        Self { idfs: vec![1.0; stems.all.len()], stems, shown: OnceLock::new() }
     }
 
     fn new(stems: Stems, counts: &Counts) -> Self {
@@ -142,7 +144,19 @@ impl Weights {
         let documents = small(counts.documents).max(1);
         let weight = |&with: &u64| idf(documents, small(with).clamp(1, documents));
         let idfs = counts.with.iter().map(weight).collect();
-        Self { stems, idfs }
+        Self { stems, idfs, shown: OnceLock::new() }
+    }
+
+    /// The words that a pattern stands for.
+    pub(super) fn words_of(&self, pattern: usize) -> Arc<Vec<Searched>> {
+        let one = |&n: &usize| Searched {
+            stem: self.stems.all[n].clone(),
+            idf: self.idfs[n],
+            patterns: 1,
+        };
+        let all = |places: &Vec<usize>| Arc::new(places.iter().map(one).collect());
+        let shown = self.shown.get_or_init(|| self.stems.of_pattern.iter().map(all).collect());
+        Arc::clone(&shown[pattern])
     }
 
     pub(super) fn of(&self, stems: &[String]) -> Vec<f32> {
