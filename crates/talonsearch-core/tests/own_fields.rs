@@ -1166,6 +1166,149 @@ fn a_document_that_a_program_made_is_refused_when_a_number_would_change() {
     }
 }
 
+/// The numbers around the limits of every kind of number, in all their spellings, and what each is
+/// exactly, if a float is that.
+fn around_the_limits() -> Vec<(String, Option<f64>)> {
+    let mut out = Vec::new();
+    for limit in [1u128 << 53, 1 << 63, 1 << 64, 1 << 127] {
+        for whole in [limit - 1, limit, limit + 1] {
+            let digits = whole.to_string();
+            let float = whole as f64;
+            let exact = (format!("{float:.0}") == digits).then_some(float);
+            let exponent = format!("{}.{}e{}", &digits[..1], &digits[1..], digits.len() - 1);
+            for text in [format!("{digits}.0"), format!("{digits}0e-1"), exponent, digits] {
+                out.push((format!("-{text}"), exact.map(|float| -float)));
+                out.push((text, exact));
+            }
+        }
+    }
+    out
+}
+
+/// However a number comes in, it is the one that was written, or refused.
+#[test]
+fn no_way_in_makes_another_number_of_one() {
+    let dir = TempDir::new("limits");
+    let schema = serde_json::from_str(r#"{"filters": {"n": "number"}}"#).unwrap();
+    let engine = TalonEngine::create_empty(&dir.at("index"), schema).unwrap();
+    let mapper = engine.mapper();
+    let numbers = around_the_limits();
+    let mut floats: Vec<f64> = numbers.iter().filter_map(|(_, exact)| *exact).collect();
+    floats.sort_by(f64::total_cmp);
+    floats.dedup();
+    let id_of =
+        |float: f64| floats.iter().position(|f| f.to_bits() == float.to_bits()).unwrap() as u64;
+    let filter = |value: &str| {
+        let read = talonsearch_core::read_json(format!(r#"{{"n":{value}}}"#).as_bytes());
+        read.map_err(|e| e.to_string()).and_then(|filter| mapper.read_filter(filter))
+    };
+    let found = |filter: FilterSpec| -> Vec<u64> {
+        let request = SearchRequest { filter, ..request(&engine, "*", &json!({}), "id_asc") };
+        engine.search(&request).unwrap().hits.iter().map(|hit| hit.id).collect()
+    };
+    let write = |way: &str, text: &str, id: u64| -> Result<(), String> {
+        let sent = format!(r#"[{{"id":{id},"n":{text}}}]"#);
+        let made = |n: &str| {
+            vec![DocInput { id, extra: format!(r#"{{"n":{n}}}"#), ..DocInput::default() }]
+        };
+        let docs = match way {
+            "JSON" => mapper.parse_docs(sent.as_bytes())?,
+            "a text in JSON" => {
+                mapper.parse_docs(sent.replace(text, &format!("\"{text}\"")).as_bytes())?
+            }
+            "a document of a program" => made(text),
+            _ => made(&format!("\"{text}\"")),
+        };
+        engine.upsert(docs).map(drop).map_err(|e| e.to_string())
+    };
+    for way in ["JSON", "a text in JSON", "a document of a program", "a text of a program"] {
+        for (text, exact) in &numbers {
+            let id = exact.map_or(1_000, id_of);
+            let done = write(way, text, id);
+            assert_eq!(done.is_ok(), exact.is_some(), "{way}: {text}: {done:?}");
+        }
+        for round in ["in memory", "in a segment"] {
+            for (text, exact) in &numbers {
+                for value in [text.clone(), format!("\"{text}\""), format!("[1,{text}]")] {
+                    let ids = filter(&value).ok().map(found);
+                    assert_eq!(
+                        ids,
+                        exact.map(|float| vec![id_of(float)]),
+                        "{way}, {round}: {value}"
+                    );
+                }
+            }
+            engine.flush_l0(1).unwrap();
+        }
+    }
+}
+
+/// What is finer than a millisecond is cut off in every way in, or the number is refused.
+#[test]
+fn no_way_in_moves_a_moment_over_midnight() {
+    let dir = TempDir::new("midnight");
+    let schema = serde_json::from_str(r#"{"filters": {"at": "date"}}"#).unwrap();
+    let engine = TalonEngine::create_empty(&dir.at("index"), schema).unwrap();
+    let mapper = engine.mapper();
+    let day = |id| {
+        let found = |day: &str| {
+            let filter = mapper.read_filter(json!({ "at": day })).unwrap();
+            filter.matches_doc(&engine.get_doc(id).unwrap().unwrap())
+        };
+        (found("2023-12-31"), found("2024-01-01"))
+    };
+    let mut accepted = 0;
+    for text in [
+        "1704067199.999",
+        "1704067199.9994",
+        "1704067199.9995",
+        "1704067199.9996",
+        "1704067199.999999",
+        "1704067199.9999999",
+        "1704067199.999999999999",
+        "1704067199999",
+        "1704067199999.4",
+        "1704067199999.5",
+        "1704067199999.9999",
+        "1704067199999.99999999",
+        "1.7040671999995e9",
+        "1.704067199999999999e9",
+        "17040671999995e-4",
+    ] {
+        for (id, docs) in [
+            (1, mapper.parse_docs(format!(r#"[{{"id":1,"at":{text}}}]"#).as_bytes())),
+            (2, mapper.parse_docs(format!(r#"[{{"id":2,"at":"{text}"}}]"#).as_bytes())),
+            (
+                3,
+                Ok(vec![DocInput {
+                    id: 3,
+                    extra: format!(r#"{{"at":{text}}}"#),
+                    ..DocInput::default()
+                }]),
+            ),
+        ] {
+            let done = docs.map(|docs| engine.upsert(docs).map(drop));
+            if matches!(done, Ok(Ok(()))) {
+                accepted += 1;
+                assert_eq!(day(id), (true, false), "{text}");
+            } else {
+                assert_ne!(id, 2, "a text keeps all its digits: {text}");
+            }
+        }
+        for value in [text.to_owned(), format!("\"{text}\"")] {
+            let Ok(filter) =
+                talonsearch_core::read_json(format!(r#"{{"at":{{"max":{value}}}}}"#).as_bytes())
+            else {
+                continue;
+            };
+            let filter = mapper.read_filter(filter).unwrap();
+            let midnight = mapper.parse_docs(br#"[{"id":4,"at":"2024-01-01"}]"#).unwrap();
+            assert!(!filter.matches_doc(&midnight[0]), "{value}");
+        }
+    }
+    assert!(accepted > 30, "{accepted}");
+}
+
 /// JSON gives the fields of an object no order. The one that matters is that of `disk_order`.
 #[test]
 fn the_order_of_the_names_in_filters_is_no_difference() {

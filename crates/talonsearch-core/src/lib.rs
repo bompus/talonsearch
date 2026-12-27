@@ -51,6 +51,7 @@ mod json;
 mod maintenance;
 pub mod mapping;
 pub mod memtable;
+mod number;
 pub mod own;
 pub mod parser;
 pub mod query;

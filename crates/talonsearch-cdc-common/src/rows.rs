@@ -226,6 +226,33 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// What a database sends becomes the number that it has, or stays a text for the index to refuse.
+    #[test]
+    fn a_number_of_a_database_never_becomes_another_one() {
+        for limit in [1u128 << 53, 1 << 63, 1 << 64, 1 << 127] {
+            for whole in [limit - 1, limit, limit + 1] {
+                for text in [whole.to_string(), format!("-{whole}"), format!("{whole}.0")] {
+                    for (kind, given) in [
+                        (ColumnKind::Number, text.clone()),
+                        (ColumnKind::Json, text.clone()),
+                        (ColumnKind::Json, format!("[{text}]")),
+                    ] {
+                        let value = kind.value(&given);
+                        let value = value.get(0).unwrap_or(&value);
+                        let is_same = match value {
+                            Value::Number(n) if n.is_f64() => {
+                                format!("{:.0}", n.as_f64().unwrap()) == text.trim_end_matches(".0")
+                            }
+                            Value::Number(n) => n.to_string() == text,
+                            other => other.as_str() == Some(&text),
+                        };
+                        assert!(is_same, "{given}: {value}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn numbers_with_more_digits_than_a_float_stay_as_they_are() {
         let long = "18446744073709551617";

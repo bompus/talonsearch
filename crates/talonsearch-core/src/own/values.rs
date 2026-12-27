@@ -3,21 +3,15 @@
 use super::{
     DiskOrder, FieldKind, OwnFields, MAX_TEXT_VALUE_BYTES, MAX_VALUES_PER_FIELD, SORTED_BY,
 };
-use crate::json::{
-    changed_number, has_doubtful, is_same_whole, whole_and_thousandths, MILLISECONDS_FROM,
-};
+use crate::json::{changed_number, has_doubtful};
 use crate::mapping::{kind_of, MAX_JS_INTEGER};
+use crate::number::{self, Read};
 use crate::segment::pack_status_key;
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::fmt;
 
-/// The first and the last number that can be a date: with the limit above, seconds and milliseconds
-/// reach from March 1973 to 5138. A year, a day as 20260101, a time in microseconds, and 0 or -1 for no
-/// date are all outside.
-const FIRST_DATE: i64 = 100_000_000;
-const LAST_DATE: i64 = 100_000_000_000_000;
 const NO_MOMENT: &str = "a number is a date only as the seconds or milliseconds since 1970 of a day after March 1973; send others as \"1970-01-31\", and null for none";
 
 const DAY: i64 = 86_400_000;
@@ -55,31 +49,19 @@ fn number(value: &Value) -> Moment {
     if written.is_empty() {
         return Ok(None);
     }
-    let is_number =
-        written.bytes().all(|b| matches!(b, b'0'..=b'9' | b'.' | b'-' | b'+' | b'e' | b'E'));
-    let read = written.parse::<f64>().ok().filter(|n| is_number && n.is_finite());
-    let read = read.ok_or_else(wrong)?;
-    // A whole number is refused when others next to it would become the same one.
-    let whole = written.parse::<i128>();
-    let is_whole = whole.is_ok() || whole_digits(&written) > 38;
-    if is_whole && !is_same_whole(&written, read) {
-        return Err(format!(
-            "is {written}, which has more digits than a number keeps exactly; use a field of the kind \"text\""
-        ));
-    }
+    let read = match number::read(&written) {
+        Read::Is(read) => read,
+        Read::NoNumber => return Err(wrong()),
+        // Others next to it would become the same one.
+        Read::Changes => {
+            return Err(format!(
+                "is {written}, which has more digits than a number keeps exactly; use a field of the kind \"text\""
+            ))
+        }
+    };
     // -0 is 0.
     let read = read + 0.0;
     Ok(Some((read, read)))
-}
-
-/// The digits of a whole number that was written out.
-fn whole_digits(written: &str) -> usize {
-    let digits = written.trim_start_matches(['-', '+']);
-    if digits.bytes().all(|b| b.is_ascii_digit()) {
-        digits.len()
-    } else {
-        0
-    }
 }
 
 fn boolean(value: &Value) -> Moment {
@@ -200,22 +182,12 @@ fn date(value: &Value) -> Moment {
     if value.is_string() && text.is_empty() {
         return Ok(None);
     }
-    // By its digits, as a float of more of them can be another millisecond.
     let written = if value.is_number() { value.to_string() } else { text.to_owned() };
-    let is_year = value.is_string() && text.len() == 4;
-    let number = whole_and_thousandths(&written).filter(|_| !is_year);
-    let Some((whole, thousandths)) = number else {
-        return match iso(text) {
-            Some((first, last)) => Ok(Some((seconds(first), seconds(last)))),
-            None if value.is_number() => wrong(NO_MOMENT),
-            None => wrong("send it as \"2026-03-01\" or \"2026-03-01T09:30:00Z\""),
-        };
-    };
-    if !(FIRST_DATE..LAST_DATE).contains(&whole) {
-        return wrong(NO_MOMENT);
+    match number::epoch_ms(&written).map(|ms| (ms, ms)).or_else(|| iso(text)) {
+        Some((first, last)) => Ok(Some((seconds(first), seconds(last)))),
+        None if value.is_number() || matches!(number::read(text), Read::Is(_)) => wrong(NO_MOMENT),
+        None => wrong("send it as \"2026-03-01\" or \"2026-03-01T09:30:00Z\""),
     }
-    let ms = if whole < MILLISECONDS_FROM { whole * 1000 + thousandths } else { whole };
-    Ok(Some((seconds(ms), seconds(ms))))
 }
 
 /// A text value. Numbers and yes or no are taken as they are written.
@@ -547,7 +519,6 @@ mod tests {
             (json!(0.1), 0.1),
             (json!("1e3"), 1000.0),
             (json!(9_007_199_254_740_992_u64), 9_007_199_254_740_992.0),
-            (json!("123456789012345678901234567890e10"), 1.234_567_890_123_456_8e39),
         ] {
             assert_eq!(one(FieldKind::Number, given.clone()), Ok(number), "{given}");
         }
@@ -556,6 +527,7 @@ mod tests {
             json!(9_007_199_254_740_993_u64),
             json!("9007199254740993"),
             json!("1234567890123456789012345678901234567890"),
+            json!("123456789012345678901234567890e10"),
             json!("12,5"),
             json!("inf"),
             json!("NaN"),
