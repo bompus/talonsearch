@@ -675,3 +675,23 @@ fn many_ids_of_which_some_are_damaged(root: &Path) {
     *bytes.last_mut().unwrap() ^= 1;
     std::fs::write(&path, bytes).unwrap();
 }
+
+#[test]
+fn a_live_reader_does_not_count_what_was_there_before_damaged_files() {
+    let (root, before, docs) = undamaged("stats");
+    let live = TalonEngine::open_read_only_live(&root).unwrap();
+    assert_eq!(live.stats().unwrap().1.documents, 16);
+    let writer = TalonEngine::open(&root).unwrap();
+    writer.upsert(vec![DocInput { id: 99, ..docs[0].clone() }]).unwrap();
+    writer.flush_l0(1).unwrap();
+    let segment = newest_segment(&root);
+    assert_ne!(segment, before);
+    let mut meta = std::fs::read(segment.join("meta.json")).unwrap();
+    meta[20] ^= 1;
+    std::fs::write(segment.join("meta.json"), meta).unwrap();
+    for _ in 0..2 {
+        damage(live.stats(), "the numbers of new files that cannot be read");
+    }
+    drop((live, writer));
+    std::fs::remove_dir_all(&root).unwrap();
+}

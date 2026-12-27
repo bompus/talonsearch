@@ -1057,10 +1057,21 @@ impl EngineCore {
         self.snap.load().meta.clone()
     }
 
+    /// `meta` and `sizes` of one moment, or an error where those have what was there before: when a live
+    /// reader cannot read the files that the writer has published since.
+    pub fn stats(&self) -> std::io::Result<(SegmentMeta, IndexSizes)> {
+        whole(|| self.maybe_refresh_reader())?;
+        let s = self.snap.load();
+        Ok((s.meta.clone(), Self::sizes_of(&s)))
+    }
+
     /// How much the index holds, all at one moment.
     pub fn sizes(&self) -> IndexSizes {
         let _ = self.maybe_refresh_reader();
-        let s = self.snap.load();
+        Self::sizes_of(&self.snap.load())
+    }
+
+    fn sizes_of(s: &EngineSnapshot) -> IndexSizes {
         let memory_documents = s.l0.len();
         IndexSizes {
             documents: s.meta.doc_count as usize + memory_documents,

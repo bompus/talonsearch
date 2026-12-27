@@ -393,9 +393,10 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
             Ok(meta) => FfiResponse::ok_meta(meta),
             Err(e) => FfiResponse::failed(&e),
         },
-        FfiCommand::Stats {} => {
-            FfiResponse::ok_stats(engine.schema().clone(), engine.meta(), &engine.sizes())
-        }
+        FfiCommand::Stats {} => match engine.stats() {
+            Ok((meta, sizes)) => FfiResponse::ok_stats(engine.schema().clone(), meta, &sizes),
+            Err(e) => FfiResponse::failed(&e),
+        },
     }
 }
 

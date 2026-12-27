@@ -209,8 +209,11 @@ pub(crate) fn prometheus(reg: &IndexRegistry) -> String {
     let map = reg.indexes.load();
     let mut indexes: Vec<_> = map.iter().collect();
     indexes.sort_unstable_by_key(|(name, _)| *name);
-    let sizes: Vec<_> =
-        indexes.iter().map(|(name, s)| (format!("{{index=\"{name}\"}}"), s.sizes())).collect();
+    // Without those that cannot be read now, whose last numbers would look like new ones.
+    let sizes: Vec<_> = indexes
+        .iter()
+        .filter_map(|(name, s)| Some((format!("{{index=\"{name}\"}}"), s.stats().ok()?.1)))
+        .collect();
     let per_index = |value: &dyn Fn(&IndexSizes) -> usize| -> Vec<(String, f64)> {
         sizes.iter().map(|(labels, s)| (labels.clone(), value(s) as f64)).collect()
     };

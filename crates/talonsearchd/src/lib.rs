@@ -2532,13 +2532,16 @@ fn dispatch_http(
     };
     match (method, s2, s3) {
         ("GET", Some("stats"), None) => {
-            let sizes = eng.sizes();
+            let (meta, sizes) = match eng.stats() {
+                Ok(stats) => stats,
+                Err(e) => return write_failed(json_buf, INDEX_DAMAGED, &e),
+            };
             let resp = StatsResp {
                 ok: true,
                 name: idx_name,
                 schema: eng.schema(),
                 documents: sizes.documents,
-                meta: eng.meta(),
+                meta,
                 l0_docs: sizes.memory_documents,
                 segment_count: sizes.segments,
             };
