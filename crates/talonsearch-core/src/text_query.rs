@@ -283,7 +283,8 @@ impl<'q> Lexer<'q, '_> {
             };
             (&rest[2..close], close + 1)
         } else {
-            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            // Where a word ends as well, or `@a|@b` is read again from each `@`.
+            let end = rest.find(|c: char| c.is_whitespace() || c == '|').unwrap_or(rest.len());
             let end = if self.grouped { rest[..end].trim_end_matches(')').len() } else { end };
             (&rest[1..end], end)
         };
@@ -1359,6 +1360,8 @@ mod tests {
             ("x ", "@( ", ""),
             ("x ", "@nope ", ""),
             ("x ", "@(", ")"),
+            ("", "@a|", "b"),
+            ("a* AND ", "@nope|", "@title b"),
             ("x ", "@(nope ", ")"),
             ("x ", "@(nope,", ") mug"),
             ("x OR ", "(a* OR ", ""),
