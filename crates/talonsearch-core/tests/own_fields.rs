@@ -1195,6 +1195,12 @@ fn a_document_that_a_program_made_is_refused_when_a_number_would_change() {
         r#"{"at": 1704067199.999999999}"#,
         r#"{"n": 18446744073709552000.0}"#,
         r#"{"n": "18446744073709552000.0"}"#,
+        r#"{"n": 1, "at": null, "n": 2}"#,
+        r#"{"n": null, "n": 2}"#,
+        r#"{"n": 1} x"#,
+        r#"{"n": 1}{"n": 2}"#,
+        r#"{"n": 1"#,
+        r#"[{"n": 1}]"#,
     ] {
         let sync = engine.sync_begin(FilterSpec::default()).unwrap();
         for done in [

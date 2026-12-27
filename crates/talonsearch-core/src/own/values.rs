@@ -7,7 +7,7 @@ use crate::json::{changed_number, has_doubtful};
 use crate::mapping::{kind_of, MAX_JS_INTEGER};
 use crate::number::{self, Read};
 use crate::segment::pack_status_key;
-use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
+use serde::de::{DeserializeSeed, Error, IgnoredAny, MapAccess, Visitor};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::fmt;
@@ -313,12 +313,17 @@ pub(crate) fn read_extra(
         }
 
         fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Self::Value, A::Error> {
-            let (mut done, mut is_doubtful) = (Ok(()), false);
+            let (mut done, mut is_doubtful, mut seen) = (Ok(()), false, 0u128);
             while let Some(name) = map.next_key::<Name<'de>>()? {
                 let Some((at, kind)) = self.fields.find(&name.0) else {
                     map.next_value::<IgnoredAny>()?;
                     continue;
                 };
+                // `parse_extra` would show the last value only, and a filter find both.
+                if seen >> at & 1 == 1 {
+                    return Err(A::Error::custom(format!("duplicate field `{}`", name.0)));
+                }
+                seen |= 1 << at;
                 let value = map.next_value()?;
                 is_doubtful |= has_doubtful(&value);
                 match read(kind, &value, false) {
@@ -347,6 +352,7 @@ pub(crate) fn read_extra(
     let mut read = serde_json::Deserializer::from_str(extra);
     Extra { fields, json: extra, each }
         .deserialize(&mut read)
+        .and_then(|done| read.end().map(|()| done))
         .unwrap_or_else(|e| Err(format!("the extra fields of a document cannot be read: {e}")))
 }
 
