@@ -443,6 +443,10 @@ final class TalonNativeIndex
         if ($indexes === []) {
             throw new InvalidArgumentException('a search takes 1 to 64 indexes; this one names 0');
         }
+        // PHP makes numbers of keys such as '2025'.
+        $cmd['indexes'] = array_map(strval(...), array_keys($indexes));
+        // Before the handles are read, because a `JsonSerializable` in the request can close an index.
+        $json = json_encode($cmd, JSON_THROW_ON_ERROR);
         $ffi = $indexes[array_key_first($indexes)]->ffi;
         $handles = $ffi->new('TalonEngine*[' . count($indexes) . ']');
         $at = 0;
@@ -455,9 +459,6 @@ final class TalonNativeIndex
             }
             $handles[$at++] = $index->handle;
         }
-        // PHP makes numbers of keys such as '2025'.
-        $cmd['indexes'] = array_map(strval(...), array_keys($indexes));
-        $json = json_encode($cmd, JSON_THROW_ON_ERROR);
         return self::takeAnswer($ffi, $ffi->talon_exec_json_several($handles, $at, $json));
     }
 

@@ -533,6 +533,22 @@ try {
             // PHP makes a number of this key.
             $found = TalonNativeIndex::searchIndexes(['2025' => $opened['y2025']], 'policy');
             assertTrue($found['hits'][0]['index'] === '2025', 'a name of digits stays a text');
+            // The request is made into JSON before the handles are read.
+            $closing = new class ($opened['y2025']) implements JsonSerializable {
+                public function __construct(private TalonNativeIndex $index) {}
+
+                public function jsonSerialize(): string
+                {
+                    $this->index->close();
+                    return 'mu';
+                }
+            };
+            try {
+                TalonNativeIndex::searchIndexes(['gone' => $opened['y2025']], ['kind' => 'prefix', 'prefix' => $closing]);
+                assertTrue(false, 'an index that the request closes is not searched');
+            } catch (RuntimeException $e) {
+                assertTrue($e->getMessage() === "index 'gone' has been closed", $e->getMessage());
+            }
             array_map(static fn(TalonNativeIndex $index) => $index->close(), $opened);
             $products->close();
 

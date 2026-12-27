@@ -149,3 +149,18 @@ test("a closed index is named", () => {
     "index 'gone' is closed",
   );
 });
+
+test("an index that the request itself closes is not searched", () => {
+  const index = TalonNativeIndex.createEmpty(path.join(dir, "closing"));
+  const query = {
+    kind: "prefix" as const,
+    prefix: "mu",
+    toJSON() {
+      index.close();
+      return { kind: "prefix", prefix: "mu" };
+    },
+  };
+  expect(() => TalonNativeIndex.searchIndexes({ gone: index }, query)).toThrow(
+    "index 'gone' is closed",
+  );
+});

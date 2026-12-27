@@ -345,25 +345,28 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
     indexes: Record<string, TalonNativeIndexBase<D, Id>>,
     command: { op: string; filter?: object | null | undefined },
   ): FfiResponse {
-    const [first, ...others] = Object.values(indexes);
-    if (!first || others.length >= MAX_INDEXES) {
-      const count = Object.keys(indexes).length;
+    const named = Object.entries(indexes);
+    const [first] = named;
+    if (!first || named.length > MAX_INDEXES) {
+      const count = named.length;
       throw new RangeError(`a search takes 1 to ${MAX_INDEXES} indexes; this one names ${count}`);
     }
     // Refuses values that JSON would drop.
     isFastFilter(command.filter);
-    for (const [name, index] of Object.entries(indexes)) {
+    named.forEach(([, index]) => checkTenant(command.filter, index.tenantKeys));
+    const text = cstr(JSON.stringify({ ...command, indexes: named.map(([name]) => name) }));
+    // Last, because the caller's `toJSON` or a getter in the request can close an index.
+    const { backend } = first[1];
+    const handles = named.map(([name, index]) => {
       if (!index.handle) {
         throw new Error(`index '${name}' is closed`);
       }
-      if (index.backend !== first.backend) {
+      if (index.backend !== backend) {
         throw new Error(`index '${name}' was opened with another native library`);
       }
-      checkTenant(command.filter, index.tenantKeys);
-    }
-    const handles = Object.values(indexes).map((index) => index.handle);
-    const named = cstr(JSON.stringify({ ...command, indexes: Object.keys(indexes) }));
-    return readAnswer(first.backend.execJsonSeveral(handles, named));
+      return index.handle;
+    });
+    return readAnswer(backend.execJsonSeveral(handles, text));
   }
 
   private fastResponse(count: number): SearchResponse<D, Id> {
