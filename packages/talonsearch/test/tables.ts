@@ -495,6 +495,40 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
       }
     }, 60_000);
 
+    test.skipIf(pg)(
+      "a column that differs between a copy and a change is refused",
+      () => {
+        db.exec("CREATE TABLE fixed (id binary(4) PRIMARY KEY, title varchar(20))");
+        db.exec("INSERT INTO fixed VALUES ('ab', 'Padded')");
+        for (const how of [
+          "id",
+          { column: "id", find: "SELECT id FROM fixed WHERE id IN ({ids})" },
+        ]) {
+          const dir = project(`tables-${label}-binary-${typeof how}`, {
+            ...{ http: "none", http_unix: "s.sock" },
+            indexes: {
+              f: {
+                id_type: "string",
+                source: {
+                  url: "$DATABASE_URL",
+                  query: "SELECT id, title FROM fixed",
+                  follow: { fixed: how },
+                },
+              },
+            },
+          });
+          for (const command of ["check", "serve"]) {
+            const r = run(dir, [command], { DATABASE_URL: db.url });
+            expect([r.code, r.out + r.err]).toEqual([
+              1,
+              expect.stringContaining("`id` of shop.fixed is binary(4)"),
+            ]);
+          }
+        }
+      },
+      60_000,
+    );
+
     test("`check` tells beforehand what is missing", () => {
       fill();
       const check = (source: object): Record<string, any> => {

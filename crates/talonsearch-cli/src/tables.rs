@@ -50,7 +50,8 @@ impl Database {
         let mut out = Vec::new();
         for FollowedTable { schema, table, columns: wanted, .. } in tables {
             let (s, t) = (db::quote_literal(schema), db::quote_literal(table));
-            // Column, whether a deleted row tells its value, kind of the table, and its name as it is.
+            // Column, whether a deleted row tells its value, kind of the table, its name as it is, and the type
+            // of the column with MySQL.
             let sql = match self {
                 Self::Pg(_) => format!(
                     "SELECT a.attname, c.relreplident = 'f' OR EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid \
@@ -62,7 +63,7 @@ impl Database {
                      WHERE n.nspname = {s} AND c.relname = {t}"
                 ),
                 Self::Mysql(_) => format!(
-                    "SELECT c.COLUMN_NAME, 't', IF(t.TABLE_TYPE = 'BASE TABLE', 'table', 'view'), CONCAT(c.TABLE_SCHEMA, '.', c.TABLE_NAME) \
+                    "SELECT c.COLUMN_NAME, 't', IF(t.TABLE_TYPE = 'BASE TABLE', 'table', 'view'), CONCAT(c.TABLE_SCHEMA, '.', c.TABLE_NAME), c.COLUMN_TYPE \
                      FROM INFORMATION_SCHEMA.COLUMNS c JOIN INFORMATION_SCHEMA.TABLES t \
                      ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME \
                      WHERE c.TABLE_SCHEMA = {s} AND c.TABLE_NAME = {t}"
@@ -101,6 +102,12 @@ impl Database {
                     ));
                     continue;
                 };
+                let of_type = at(found, 4);
+                if of_type.to_ascii_lowercase().starts_with("binary") {
+                    out.push(format!(
+                        "the column `{column}` of {schema}.{table} is {of_type}, whose values differ between a copy and a change; use a column of another type, such as varbinary or varchar"
+                    ));
+                }
                 let no_identity = talonsearch_pg_cdc::no_identity(schema, table);
                 if at(found, 1) != "t" && !out.contains(&no_identity) {
                     out.push(no_identity);
