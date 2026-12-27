@@ -342,11 +342,13 @@ impl IndexRegistry {
         of_kind.map(|(name, _)| name.clone()).collect()
     }
 
-    /// Opens the indexes that an earlier version made, once they are built again here or by their writer.
+    /// Opens the indexes that an earlier version made, once they are built again here or by another program.
+    /// One that this server could not build again is not tried a second time.
     fn bring_in_outdated(&self) {
         let mut waiting: Vec<String> = self.outdated.lock().keys().cloned().collect();
         loop {
             waiting.retain(|name| match self.open_outdated(name) {
+                _ if !self.outdated.lock().contains_key(name) => false,
                 Ok(Some(served)) => {
                     let _guard = self.mutate_lock.lock();
                     let mut next = (**self.indexes.load()).clone();
@@ -359,7 +361,7 @@ impl IndexRegistry {
                 Err(e) => {
                     talonsearch_core::log!("talonsearchd: index '{name}' cannot be searched: {e}");
                     self.outdated.lock().insert(name.clone(), Outdated::Failed);
-                    false
+                    self.is_outdated(name)
                 }
             });
             if waiting.is_empty() {
@@ -369,12 +371,20 @@ impl IndexRegistry {
         }
     }
 
+    fn is_outdated(&self, name: &str) -> bool {
+        TalonEngine::is_outdated(&self.data_dir.join(name)).unwrap_or(true)
+    }
+
     /// Nothing when it has to be tried again.
     fn open_outdated(&self, name: &str) -> std::io::Result<Option<Arc<Served>>> {
         if let Some(managed) = self.managed.iter().find(|m| m.name == name) {
             return Ok(Served::managed(managed));
         }
         let dir = self.data_dir.join(name);
+        let has_failed = self.outdated.lock().get(name) == Some(&Outdated::Failed);
+        if has_failed && self.is_outdated(name) {
+            return Ok(None);
+        }
         let opened = if self.read_only_live {
             if TalonEngine::is_outdated(&dir)? {
                 return Ok(None);
@@ -476,6 +486,9 @@ impl IndexRegistry {
                     ErrorKind::WouldBlock => busy("is open in another program now; close it there"),
                     _ => e,
                 })?);
+            }
+            if outdated.is_some() && !TalonEngine::is_outdated(&dir).unwrap_or(true) {
+                return Err(busy("was built again by another program"));
             }
         }
         let mut next = (**cur).clone();

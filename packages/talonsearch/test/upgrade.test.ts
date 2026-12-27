@@ -164,6 +164,35 @@ test("the server answers for the others meanwhile, and goes on without one that 
   });
 }, 60_000);
 
+test("an index that another program has repaired meanwhile is not deleted, and is served again", async () => {
+  const dir = old("up-repaired", "one", "two");
+  const [one, two] = ["one", "two"].map((name) => path.join(dir, "data", name)) as [string, string];
+  const file = path.join(one, "seg_2/docstore.bin");
+  const whole = fs.readFileSync(file);
+  damage(one);
+  damage(two);
+  await serving(dir, DAEMON, ["--data-dir", "data"], async (client, log) => {
+    await until(log, async () => (await client.health()).outdated?.length === 2);
+    fs.writeFileSync(file, whole);
+    const index = TalonNativeIndex.upgrade<{ sku: string; name: string }, string>(one);
+    try {
+      index.upsert({ sku: "neu", name: "Crème" });
+      const refused = await client.deleteIndex("one").catch((error: unknown) => error);
+      expect(refused).toBeInstanceOf(TalonHttpError);
+      expect(refused).toMatchObject({ status: 503, code: "index_busy" });
+      expect(fs.existsSync(path.join(one, "manifest.json"))).toBe(true);
+      expect(index.getDoc("neu")).toMatchObject({ name: "Crème" });
+    } finally {
+      index.close();
+    }
+    await until(log, async () => (await answer(client, "one")) === "71");
+    // The other one is as it was, and nobody has it open.
+    expect(await answer(client, "two")).toBe("503 index_outdated");
+    await client.deleteIndex("two");
+    expect(fs.existsSync(two)).toBe(false);
+  });
+});
+
 test("`serve` and other commands that write do it too", async () => {
   const dir = old("up-serve", "one");
   const port = await freePort();
