@@ -39,6 +39,18 @@ pub(crate) enum Database {
     Mysql(MysqlReplConfig),
 }
 
+/// `talonsearch_shop` for the database `shop`. The name of a slot can only have small letters, digits and
+/// `_`, and 63 of them, so any other name of a database gets a number that stands for it.
+fn default_slot(database: &str) -> String {
+    let is_fine = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
+    if database.len() <= 51 && database.bytes().all(is_fine) {
+        return format!("talonsearch_{database}");
+    }
+    let plain = |c: char| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' };
+    let start: String = database.chars().map(plain).take(42).collect();
+    format!("talonsearch_{start}_{:08x}", xxh64(database.as_bytes()) as u32)
+}
+
 /// A column found by `list_tables`.
 #[derive(Debug, Clone)]
 pub(crate) struct TableColumn {
@@ -161,6 +173,47 @@ impl Database {
             Self::Pg(_) => src.publication.as_deref().unwrap_or("talonsearch"),
             Self::Mysql(_) => "",
         }
+    }
+
+    /// The replication slot of a source. A slot belongs to one database of the server, but its name is that
+    /// of the whole server, so the default has the name of the database in it. With MySQL, which has no
+    /// slots, sources of one name share a connection.
+    fn slot(&self, src: &Source) -> String {
+        match (&src.slot, self) {
+            (Some(slot), _) => slot.clone(),
+            (None, Self::Pg(c)) => default_slot(&c.database),
+            (None, Self::Mysql(_)) => "talonsearch".to_owned(),
+        }
+    }
+
+    /// Why the slot of a source cannot be used for it, if something else on the server has that name.
+    pub(crate) fn wrong_slot(&self, src: &Source) -> io::Result<Option<String>> {
+        let Self::Pg(c) = self else { return Ok(None) };
+        let slot = self.slot(src);
+        let found = self.rows(&format!(
+            "SELECT database, plugin, database IS NOT DISTINCT FROM current_database() FROM pg_replication_slots WHERE slot_name = {}",
+            quote_literal(&slot)
+        ))?;
+        let Some(row) = found.first() else { return Ok(None) };
+        let cell = |i: usize| row.get(i).and_then(|v| v.as_deref());
+        let taken = match (cell(0), cell(1)) {
+            (Some(_), Some("pgoutput")) if cell(2) == Some("t") => return Ok(None),
+            (Some(other), _) if cell(2) != Some("t") => {
+                format!("belongs to the database `{other}`, and a slot is for one database only")
+            }
+            (_, Some(plugin)) => {
+                format!("was made for another program, with the plugin `{plugin}`")
+            }
+            _ => "belongs to a standby of the server".to_owned(),
+        };
+        let own = default_slot(&c.database);
+        let fix = if slot == own {
+            "set `slot` in the source to a name that the server does not have yet, such as `search`"
+                .to_owned()
+        } else {
+            format!("remove `slot` from the source, which then uses `{own}`, or set it to a name that the server does not have yet")
+        };
+        Ok(Some(format!("the replication slot `{slot}` {taken}; {fix}")))
     }
 
     /// Splits `schema.table`, filling in the connection's default schema.
@@ -667,8 +720,9 @@ fn follow(
             add(&t.schema, &t.table, *l);
         }
     }
+    let slot = db.slot(&first.source);
     if let Database::Pg(cfg) = &mut db {
-        cfg.slot = first.source.slot.clone().unwrap_or_else(|| "talonsearch".to_owned());
+        cfg.slot = slot;
         first.publication.clone_into(&mut cfg.publication);
         pg::validate_pg_ident(&cfg.slot, "slot")?;
         pg::validate_pg_ident(&cfg.publication, "publication")?;
@@ -676,7 +730,7 @@ fn follow(
     let key = format!("{:016x}", xxh64(group.as_bytes()));
     match &mut db {
         Database::Pg(cfg) => {
-            // Named after the server too, since every server's slot has the same default name.
+            // Named after the server too, since databases on several servers can have the same name.
             let ckpt = data_dir.join(format!(".pg-{key}.checkpoint"));
             let server_file = data_dir.join(format!(".pg-{key}.server"));
             let server = pg::server_identity(cfg)?;
@@ -695,6 +749,9 @@ fn follow(
             cfg.expect_server = Some(server.clone());
             let cfg = &*cfg;
             let db = Database::Pg(cfg.clone());
+            if let Some(why) = db.wrong_slot(&first.source)? {
+                return Err(fail(why));
+            }
             // A table that has left the publication, as by being made again, had changes that were
             // not sent. It is read again, also when this ends before that.
             prepare_publication(&db, &cfg.publication, &tables, &|table| {
@@ -961,5 +1018,24 @@ pub(crate) fn group_key(src: &Source) -> io::Result<Option<String>> {
         return Ok(None);
     }
     let db = Database::connect_info(&src.resolved_url()?)?;
-    Ok(Some(format!("{}#{}", db.identity(), src.slot.as_deref().unwrap_or("talonsearch"))))
+    Ok(Some(format!("{}#{}", db.identity(), db.slot(src))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_database_has_a_slot_name_of_its_own_that_postgresql_takes() {
+        assert_eq!(default_slot("shop"), "talonsearch_shop");
+        assert_eq!(default_slot(&"d".repeat(51)).len(), 63);
+        let names =
+            ["Shop", "shop-1", "shop_1", "shop.1", "läden", &"d".repeat(52), &"d".repeat(63)];
+        let slots: Vec<String> = names.iter().map(|n| default_slot(n)).collect();
+        for (i, slot) in slots.iter().enumerate() {
+            pg::validate_pg_ident(slot, "slot").unwrap();
+            assert_eq!(*slot, slot.to_lowercase());
+            assert!(!slots[..i].contains(slot), "{slot}");
+        }
+    }
 }

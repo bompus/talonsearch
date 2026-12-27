@@ -301,6 +301,7 @@ impl Database {
         let tables = self.followed(src)?;
         let mut problems = self.missing_for(&tables)?;
         problems.extend(self.left_out(src, &tables)?);
+        problems.extend(self.wrong_slot(src)?);
         let can_ask = problems.is_empty();
         problems.extend(self.missing_rights(&tables)?);
         let mut hints = Vec::new();

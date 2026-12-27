@@ -416,11 +416,11 @@ export function databaseSuite(
         serve?.kill("SIGTERM");
         await until("second stop", async () => serve?.exitCode !== null || serve.signalCode);
         await until("slot release", async () => {
-          db.exec("SELECT pg_drop_replication_slot('talonsearch')");
+          db.exec("SELECT pg_drop_replication_slot('talonsearch_shop')");
           return true;
         });
         db.exec(`INSERT INTO products (id, name) VALUES ('${uuid(6)}', 'Gap Goblet')`);
-        db.exec("SELECT pg_create_logical_replication_slot('talonsearch', 'pgoutput')");
+        db.exec("SELECT pg_create_logical_replication_slot('talonsearch_shop', 'pgoutput')");
         await startServe();
         expect((await products.getDoc(uuid(6)))?.["name"]).toBe("Gap Goblet");
 
@@ -444,11 +444,11 @@ export function databaseSuite(
         // The same while serving, without a restart.
         await until("slot drop under a live stream", async () => {
           db.exec("SELECT pg_terminate_backend(active_pid) FROM pg_replication_slots");
-          db.exec("SELECT pg_drop_replication_slot('talonsearch')");
+          db.exec("SELECT pg_drop_replication_slot('talonsearch_shop')");
           return true;
         });
         db.exec(`INSERT INTO products (id, name) VALUES ('${uuid(7)}', 'Lost Lantern')`);
-        db.exec("SELECT pg_create_logical_replication_slot('talonsearch', 'pgoutput')");
+        db.exec("SELECT pg_create_logical_replication_slot('talonsearch_shop', 'pgoutput')");
         await until("the missed row", async () => (await products.getDoc(uuid(7))) !== null);
         expect(log).toContain("reading the tables again");
         expect(serve?.exitCode).toBeNull();

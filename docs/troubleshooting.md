@@ -96,6 +96,10 @@ PostgreSQL only sends its changes when it is set up for that. [What each databas
 
 `talonsearch check` lists all that is missing, each with the setting or the statement for it. [Documents from several tables](several-tables.md) has the steps in order.
 
+### `the replication slot ... belongs to the database ...`
+
+PostgreSQL keeps a slot for one database, but its name counts for the whole server. The `slot` in the source is taken by another database, or by another program. Remove `slot`, and the source gets a name of its own, or set one that is free: `SELECT slot_name, database FROM pg_replication_slots` lists those in use.
+
 ### `is filled from its database; change the data there`
 
 An index with a `source` refuses writes over HTTP, with the code `read_only`. Change the row in the database, and the index follows.

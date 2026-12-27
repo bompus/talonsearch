@@ -91,7 +91,8 @@ pub(crate) struct Source {
     pub follow: Option<BTreeMap<String, Follow>>,
     pub every: Option<String>,
     pub soft_delete: Option<String>,
-    /// PostgreSQL replication slot and publication (default `talonsearch`).
+    /// PostgreSQL replication slot (default `talonsearch_` and the name of the database) and publication
+    /// (default `talonsearch`).
     pub slot: Option<String>,
     pub publication: Option<String>,
 }

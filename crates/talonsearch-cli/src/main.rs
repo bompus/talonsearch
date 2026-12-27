@@ -355,7 +355,8 @@ fn cmd_check(cfg: &Config, names: &[String]) -> io::Result<()> {
                 Ok(())
             })?;
             if src.follow.is_none() {
-                return Ok(Value::Null);
+                let wrong = if src.mode()? == Mode::Live { db.wrong_slot(src)? } else { None };
+                return wrong.map_or(Ok(Value::Null), |why| Err(fail(why)));
             }
             let took = began.elapsed();
             let some: Vec<DocRef> =

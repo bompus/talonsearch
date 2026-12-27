@@ -92,6 +92,67 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
     }
   }, 30_000);
 
+  test("databases of one server do not take each other's slot", async () => {
+    const at = (name: string) => db.url.replace(/postgres$/, encodeURIComponent(name));
+    const exec = (name: string, sql: string) =>
+      pgRun("psql", [at(name), "-qAtv", "ON_ERROR_STOP=1", "-c", sql]);
+    const source = (more: object = {}) => ({ url: "$DATABASE_URL", table: "t", ...more });
+    const folder = (name: string, more?: object): string =>
+      project(`gaps-slot-${name}`, {
+        ...{ http: "none", http_unix: "s.sock" },
+        indexes: { t: { source: source(more) } },
+      });
+    // The second one's name cannot be part of that of a slot.
+    const names = ["shop", "My Shop"];
+    const running = [];
+    try {
+      for (const [i, name] of names.entries()) {
+        db.exec(`CREATE DATABASE "${name}"`);
+        exec(name, "CREATE TABLE t (id int PRIMARY KEY, title text)");
+        const p = start("talonsearch", ["serve"], folder(String(i)), at(name));
+        running.push(p);
+        await p.says("following changes");
+      }
+      for (const [i, name] of names.entries()) {
+        exec(name, `INSERT INTO t VALUES (1, 'Of ${name}')`);
+        const dir = folder(String(i));
+        await until(running[i]!.log, async () => titles(dir, "t").includes(`Of ${name}`));
+      }
+      const slots = db.exec("SELECT slot_name FROM pg_replication_slots WHERE database ~* 'shop'");
+      expect(slots.split("\n").toSorted()).toEqual([
+        expect.stringMatching(/^talonsearch_my_shop_[0-9a-f]{8}$/),
+        "talonsearch_shop",
+      ]);
+
+      // A name that was set by hand can still be taken. Both commands say by whom, and what to do.
+      db.exec("SELECT pg_create_physical_replication_slot('standby')");
+      exec("shop", "SELECT pg_create_logical_replication_slot('theirs', 'test_decoding')");
+      const taken: [string, string][] = [
+        ["talonsearch_my_shop", "belongs to the database `My Shop`"],
+        ["standby", "belongs to a standby of the server"],
+        ["theirs", "with the plugin `test_decoding`"],
+      ];
+      for (const [slot, why] of taken) {
+        const name = slots.split("\n").find((s) => s.startsWith(slot)) ?? slot;
+        const follow = { table: undefined, query: "SELECT id, title FROM t", follow: { t: "id" } };
+        for (const more of [{}, follow]) {
+          const dir = folder("taken", { slot: name, ...more });
+          for (const command of ["check", "serve"]) {
+            const r = run(dir, [command], { DATABASE_URL: at("shop") });
+            expect([r.code, r.out + r.err]).toEqual([1, expect.stringContaining(why)]);
+            expect(r.out + r.err).toContain("which then uses `talonsearch_shop`");
+          }
+        }
+      }
+    } finally {
+      await Promise.all(running.map((p) => p.stop()));
+      // A server has room for ten.
+      db.exec(
+        "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name IN ('standby', 'theirs') OR slot_name LIKE 'talonsearch_%shop%'",
+      );
+    }
+  }, 60_000);
+
   test("rows are read only from the server whose changes are followed", async () => {
     const other = await server("other");
     for (const s of [db, other]) {
@@ -108,12 +169,12 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
       s.exec("GRANT SELECT ON placed TO reader");
     }
     const front = await freePort();
-    // The address leads to the other server for a moment, when the rows are read. Before that are four
+    // The address leads to the other server for a moment, when the rows are read. Before that are five
     // queries for the publication and the slot.
     let queries = 0;
     const link = await openLink(
       front,
-      (first) => (first?.includes("replication") || ++queries <= 4 ? db.port : other.port),
+      (first) => (first?.includes("replication") || ++queries <= 5 ? db.port : other.port),
       true,
     );
     const dir = served("placed", "placed");
@@ -121,7 +182,7 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
     let p = start("talonsearch", ["serve"], dir, url);
     try {
       await until(p.log, async () => /following changes|another server/.test(p.log()));
-      expect(queries).toBeGreaterThan(4);
+      expect(queries).toBeGreaterThan(5);
       link.to = () => db.port;
       await p.stop();
       p = start("talonsearch", ["serve"], dir, url);

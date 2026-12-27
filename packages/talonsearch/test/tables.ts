@@ -893,8 +893,6 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
       };
       if (pg) {
         db.exec("CREATE DATABASE shop");
-        // The name of a slot is that of the whole server, and the other tests used it in their database.
-        db.exec("SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots");
         const heading = "Your own shop on PostgreSQL";
         const shop = new Bun.SQL(`postgres://app@127.0.0.1:${server}/shop`, { max: 1 });
         try {
