@@ -33,7 +33,7 @@ use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 use talonsearch_core::doc::{
@@ -127,23 +127,17 @@ impl Served {
         Arc::new(Self { engine, times: SearchTimes::default(), source, written })
     }
 
-    /// Call now and then. Has the documents in memory moved to disk when nothing was written for the time `after`.
-    fn rest(&self, after: Duration) {
+    /// Whether documents should go from memory to disk, as nothing was written for the time `after`. Only sees a
+    /// write when it is called again after it.
+    fn is_due(&self, after: Duration) -> bool {
         let version = self.engine.version();
-        {
-            let mut written = self.written.lock();
-            if written.0 == version && written.1.elapsed() < after {
-                return;
-            }
-            let is_quiet = std::mem::replace(&mut *written, (version, Instant::now())).0 == version;
-            if !is_quiet {
-                return;
-            }
+        let mut written = self.written.lock();
+        if written.0 != version {
+            *written = (version, Instant::now());
         }
-        if self.engine.is_read_only() || self.engine.l0_len() < REST_FROM_DOCS {
-            return;
-        }
-        self.engine.flush_soon();
+        written.1.elapsed() >= after
+            && !self.engine.is_read_only()
+            && self.engine.l0_len() >= REST_FROM_DOCS
     }
 
     /// Whether the index still has to get all that its source has. Until then it may hold part of
@@ -191,17 +185,44 @@ struct IndexRegistry {
     id_answers: Arc<AtomicUsize>,
 }
 
-impl IndexRegistry {
-    /// Looks for indexes that nobody has written to for the time `after`, once a fifth of it has passed since
-    /// `looked`. Returns the time until the next look. The work itself is done in the background.
-    fn rest(&self, after: Duration, looked: &mut Instant) -> Duration {
-        if looked.elapsed() >= after / 5 {
-            *looked = Instant::now();
-            self.indexes.load().values().for_each(|served| served.rest(after));
-        }
-        (after / 5).saturating_sub(looked.elapsed())
+/// Has the documents of quiet indexes moved from memory to disk, one index at a time.
+struct Rests {
+    /// `REST_AFTER`, but for tests.
+    after: Duration,
+    next_look: Instant,
+    /// The index that was last started with, until its work in the background has ended.
+    current: Weak<Served>,
+}
+
+impl Rests {
+    fn new(after: Duration) -> Self {
+        Self { after, next_look: Instant::now() + after / 5, current: Weak::new() }
     }
 
+    /// Call when the time that it returned has passed, or earlier.
+    fn look(&mut self, reg: &IndexRegistry) -> Duration {
+        let now = Instant::now();
+        if now >= self.next_look {
+            let mut is_working = self.current.upgrade().is_some_and(|served| served.is_working());
+            // All are asked, as each has to see its writes.
+            let indexes = reg.indexes.load();
+            let due: Vec<_> = indexes.values().filter(|served| served.is_due(self.after)).collect();
+            if let (false, Some(&first)) = (is_working, due.first()) {
+                // Also when that fails, so that it does not stand in the way of the others.
+                first.written.lock().1 = now;
+                first.flush_soon();
+                self.current = Arc::downgrade(first);
+                is_working = true;
+            }
+            let rarely = self.after / 5;
+            let soon = rarely.min(Duration::from_secs(1));
+            self.next_look = now + if is_working { soon } else { rarely };
+        }
+        self.next_look.saturating_duration_since(Instant::now())
+    }
+}
+
+impl IndexRegistry {
     fn open(
         data_dir: PathBuf,
         allow_local_import: bool,
@@ -1344,9 +1365,9 @@ impl ServerRuntime {
     fn start(reg: Arc<IndexRegistry>) -> std::io::Result<Arc<Self>> {
         let resting = Arc::clone(&reg);
         thread::spawn(move || {
-            let mut looked = Instant::now();
+            let mut rests = Rests::new(REST_AFTER);
             loop {
-                thread::sleep(resting.rest(REST_AFTER, &mut looked));
+                thread::sleep(rests.look(&resting));
             }
         });
         Ok(Arc::new(Self { reg }))
@@ -1572,7 +1593,7 @@ impl ServerRuntime {
             std::collections::HashMap::with_capacity(256);
         let mut events = vec![libc::epoll_event { events: 0, u64: 0 }; 256];
         let mut last_sweep = Instant::now();
-        let mut looked = Instant::now();
+        let mut rests = Rests::new(self.rest_after);
 
         loop {
             {
@@ -1591,7 +1612,7 @@ impl ServerRuntime {
                 }
             }
 
-            let until_look = self.reg.rest(self.rest_after, &mut looked).as_millis() as i32 + 1;
+            let until_look = rests.look(&self.reg).as_millis() as i32 + 1;
             let timeout_ms = if idle.is_empty() { until_look } else { until_look.min(1000) };
             #[expect(unsafe_code, reason = "wait for ready idle sockets via epoll_wait")]
             let n = unsafe {
@@ -1650,7 +1671,7 @@ impl ServerRuntime {
     fn poller_loop_poll(self: &Arc<Self>, wake_rd: RawFd) {
         let mut idle: Vec<ManagedConn> = Vec::with_capacity(256);
         let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(257);
-        let mut looked = Instant::now();
+        let mut rests = Rests::new(self.rest_after);
         loop {
             {
                 let mut incoming = self.park_queue.lock();
@@ -1667,7 +1688,7 @@ impl ServerRuntime {
                     revents: 0,
                 });
             }
-            let until_look = self.reg.rest(self.rest_after, &mut looked).as_millis() as i32 + 1;
+            let until_look = rests.look(&self.reg).as_millis() as i32 + 1;
             let timeout_ms = if idle.is_empty() { until_look } else { until_look.min(1000) };
             let rc = poll_fds_and_drain(&mut pfds, wake_rd, timeout_ms);
             if rc < 0 {
@@ -3618,7 +3639,9 @@ mod tests {
             served.engine.upsert_batch_live(ids.map(doc).collect()).unwrap();
         };
         let left = |after| {
-            served.rest(after);
+            if served.is_due(after) {
+                served.flush_soon();
+            }
             served.engine.wait_for_maintenance();
             served.engine.l0_len()
         };
@@ -3630,16 +3653,13 @@ mod tests {
         assert_eq!([left(Duration::ZERO), left(Duration::ZERO)], [999, 999]);
         assert_eq!(segments(), 1);
         write(1000..=1000);
-        // This look sees the write, and the next one comes too early.
-        assert_eq!([left(Duration::ZERO), left(REST_AFTER)], [1000, 1000]);
+        // The first look sees the write, and both come too early.
+        assert_eq!([left(REST_AFTER), left(REST_AFTER)], [1000, 1000]);
 
         // One that only reads leaves that to the one that writes.
         let live = TalonEngine::open_read_only_live(&dir).unwrap();
         let reader = Served::new(Arc::new(live));
-        for _ in 0..2 {
-            reader.rest(Duration::ZERO);
-        }
-        assert_eq!((reader.engine.l0_len(), served.engine.l0_len()), (1000, 1000));
+        assert_eq!((reader.engine.l0_len(), reader.is_due(Duration::ZERO)), (1000, false));
 
         assert_eq!(left(Duration::ZERO), 0);
         let after = segments();
@@ -3734,6 +3754,34 @@ mod tests {
         served.engine.wait_for_maintenance();
         assert!(served.engine.segment_count() < 6, "{}", served.engine.segment_count());
         assert_eq!(served.engine.sizes().documents, 6000);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn quiet_indexes_go_to_disk_one_after_the_other() {
+        let dir = std::env::temp_dir().join(format!("talond_turns_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let slow = SlowLog::new(None, false);
+        let reg = IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow).unwrap();
+        for n in 0..8 {
+            drop(reg.create_or_build(&n.to_string(), IndexSchema::default(), None, 1).unwrap());
+        }
+        let all: Vec<_> = reg.indexes.load().values().cloned().collect();
+        for served in &all {
+            let doc = |id| talonsearch_core::DocInput { id, ..Default::default() };
+            served.engine.upsert_batch_live((1..=8_192).map(doc).collect()).unwrap();
+        }
+        let mut rests = Rests::new(Duration::from_millis(50));
+        let started = Instant::now();
+        let left = || all.iter().filter(|served| served.engine.l0_len() > 0).count();
+        while left() > 0 {
+            assert!(started.elapsed() < Duration::from_secs(60), "{} left", left());
+            rests.look(&reg);
+            let working = all.iter().filter(|served| served.engine.is_working()).count();
+            assert!(working <= 1, "{working} at once");
+        }
+        assert!(all.iter().all(|served| served.engine.sizes().documents == 8_192));
+        drop((all, reg));
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -786,7 +786,16 @@ impl EngineCore {
         }
     }
 
-    /// Starts a flush in the background of all that is in memory. For when no more writes come.
+    /// Whether a flush or a merge runs in the background. One that failed and waits to try again does not.
+    pub fn is_working(&self) -> bool {
+        [Job::Flush, Job::Merge].into_iter().any(|job| {
+            let w = self.worker(job).state.lock();
+            w.running && !w.waiting
+        })
+    }
+
+    /// Starts a flush in the background of all that is in memory. For when no more writes come, so it takes its
+    /// time with one thread.
     pub fn flush_soon(&self) {
         self.maintenance.is_quiet.store(true, Ordering::Relaxed);
         self.start(Job::Flush);
@@ -888,8 +897,9 @@ impl EngineCore {
         match job {
             Job::Flush => {
                 let is_quiet = &self.maintenance.is_quiet;
-                if is_quiet.load(Ordering::Relaxed) || l0_over(&self.snap.load(), 1) {
-                    let (worked, _) = self.flush(threads)?;
+                let is_full = l0_over(&self.snap.load(), 1);
+                if is_full || is_quiet.load(Ordering::Relaxed) {
+                    let (worked, _) = self.flush(if is_full { threads } else { 1 })?;
                     // Not before, as one that failed is tried again.
                     is_quiet.store(false, Ordering::Relaxed);
                     if worked {
@@ -951,15 +961,8 @@ impl EngineCore {
     /// Waits until no background job is running. One that failed and waits to try again is not.
     #[doc(hidden)]
     pub fn wait_for_maintenance(&self) {
-        for job in [Job::Flush, Job::Merge] {
-            loop {
-                let w = self.worker(job).state.lock();
-                if !w.running || w.waiting {
-                    break;
-                }
-                drop(w);
-                std::thread::sleep(Duration::from_millis(1));
-            }
+        while self.is_working() {
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
