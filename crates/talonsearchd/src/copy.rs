@@ -589,7 +589,7 @@ mod tests {
     use super::*;
     use crate::cluster::Cluster;
     use crate::metrics::SlowLog;
-    use crate::{ConnStream, ServerRuntime};
+    use crate::{dispatch_http, ConnStream, ServerRuntime};
     use std::cell::Cell;
     use std::net::TcpListener;
     use talonsearch_core::{DocInput, IndexSchema};
@@ -695,6 +695,28 @@ mod tests {
             assert_eq!(served.schema().docstore_block_size, block);
             assert_eq!(served.get_doc(1).unwrap().unwrap().title, format!("round{round}"));
             assert_eq!(served.get_doc(2).unwrap().unwrap().title, format!("later{round}"));
+        }
+    }
+
+    /// By the routes of one index and by those of several.
+    #[test]
+    fn an_index_that_is_not_here_yet_is_told_from_one_that_does_not_exist() {
+        let (_leader, copy, _dir) = leader_and_copy("notyet");
+        let cluster = copy.reg.cluster.as_ref().unwrap();
+        cluster.copying.0.lock().insert("coming".to_owned(), Arc::default());
+        for (name, status, code) in [
+            ("coming", "503 Service Unavailable", "index_copying"),
+            ("none", "404 Not Found", "index_not_found"),
+        ] {
+            let one = (format!("/indexes/{name}/search"), r#"{"q":"mug"}"#.to_owned());
+            let several = ("/search".to_owned(), format!(r#"{{"q":"mug","indexes":["{name}"]}}"#));
+            for (path, body) in [one, several] {
+                let mut out = Vec::new();
+                let reply =
+                    dispatch_http("POST", &path, "", body.as_bytes(), false, &copy.reg, &mut out);
+                assert_eq!(reply, (status, None), "{path}");
+                assert!(String::from_utf8(out).unwrap().contains(code), "{path}");
+            }
         }
     }
 }
