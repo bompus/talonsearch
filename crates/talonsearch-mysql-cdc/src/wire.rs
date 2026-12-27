@@ -582,7 +582,11 @@ impl MysqlConn {
             (value("binlog_snapshot_file"), value("binlog_snapshot_position"))
         {
             if let Ok(pos) = pos.parse() {
-                return Ok(BinlogCheckpoint { file: file.clone(), pos, gtid: None });
+                return Ok(BinlogCheckpoint {
+                    file: file.clone(),
+                    pos,
+                    ..BinlogCheckpoint::default()
+                });
             }
         }
         let end = self.show_master_status()?;
@@ -661,7 +665,7 @@ impl MysqlConn {
         let pos =
             row.get(1).and_then(|o| o.as_deref()).and_then(|s| s.parse::<u64>().ok()).unwrap_or(4);
         let gtid = row.get(4).and_then(Clone::clone).filter(|s| !s.is_empty());
-        Ok(BinlogCheckpoint { file, pos, gtid })
+        Ok(BinlogCheckpoint { file, pos, gtid, time: 0 })
     }
 }
 
@@ -838,7 +842,11 @@ fn connect_expected(cfg: &MysqlReplConfig) -> io::Result<MysqlConn> {
 /// A binlog position before which every later query sees all changes. The end of the binlog is not such a
 /// one: a commit is in it before others see it, for as long as the server waits for a standby.
 pub fn visible_position(cfg: &MysqlReplConfig) -> io::Result<BinlogCheckpoint> {
-    connect_expected(cfg)?.visible_position()
+    let mut conn = connect_expected(cfg)?;
+    // Asked for first, so that a binlog that begins again after the position is newer.
+    let (_, rows) = conn.query_text("SELECT UNIX_TIMESTAMP()")?;
+    let now = rows.first().and_then(|r| r.first()?.as_deref()?.parse().ok());
+    Ok(BinlogCheckpoint { time: now.unwrap_or(0), ..conn.visible_position()? })
 }
 
 /// Waits until queries see all changes before a position that was followed to.

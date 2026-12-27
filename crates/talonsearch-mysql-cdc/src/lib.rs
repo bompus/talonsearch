@@ -29,6 +29,9 @@ pub struct BinlogCheckpoint {
     pub pos: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gtid: Option<String>,
+    /// When the server had this file already, in seconds by its clock, or 0. See `BINLOG_BEGAN_AGAIN`.
+    #[serde(default)]
+    pub time: u32,
 }
 
 /// A mapped table: where its rows go and how to read them.
@@ -38,6 +41,10 @@ struct ResolvedTable {
     reader: Arc<RowReader>,
     layout: RowLayout,
 }
+
+/// The error when a file of the binlog is newer than the position in it, as after `RESET MASTER`. The names of
+/// the files begin again then, so the position would be one of other changes.
+pub const BINLOG_BEGAN_AGAIN: &str = "the binlog began again";
 
 /// How the error starts when a change does not fit the columns that the server had at the start.
 pub const SCHEMA_DRIFT: &str = "schema drift detected on";
@@ -148,6 +155,8 @@ pub struct MysqlCdcProcessor {
     is_saved: bool,
     last_save: Option<Instant>,
     current_file: String,
+    /// When the server made it.
+    file_time: u32,
     current_gtid: Option<String>,
     pub stats: CdcStats,
 }
@@ -196,6 +205,7 @@ impl MysqlCdcProcessor {
             is_saved: true,
             last_save: None,
             current_file,
+            file_time: 0,
             current_gtid,
             stats: CdcStats::default(),
         })
@@ -343,7 +353,15 @@ impl MysqlCdcProcessor {
 
     pub fn apply_event(&mut self, header: &EventHeader, ev: BinlogEvent) -> io::Result<()> {
         match ev {
-            BinlogEvent::FormatDescription { .. } | BinlogEvent::Ignored { .. } => {}
+            BinlogEvent::Ignored { .. } => {}
+            // The server sends this first, whatever the position, with the time when it made the file.
+            BinlogEvent::FormatDescription { .. } => {
+                let at = &self.checkpoint;
+                if at.time != 0 && at.file == self.current_file && header.timestamp > at.time {
+                    return Err(io::Error::new(io::ErrorKind::NotFound, BINLOG_BEGAN_AGAIN));
+                }
+                self.file_time = header.timestamp;
+            }
             BinlogEvent::Rotate { next_position, next_file } => {
                 if !next_file.is_empty() {
                     self.current_file.clone_from(&next_file);
@@ -354,6 +372,8 @@ impl MysqlCdcProcessor {
                             file: next_file,
                             pos: next_position,
                             gtid: self.current_gtid.clone(),
+                            // Its own beginning tells.
+                            time: 0,
                         };
                         if self.targets.is_unread() {
                             self.after_reading = Some(ckpt);
@@ -531,6 +551,7 @@ impl MysqlCdcProcessor {
             file: self.current_file.clone(),
             pos: u64::from(next_position),
             gtid: self.current_gtid.clone(),
+            time: self.file_time,
         };
         if self.targets.is_unread() {
             self.after_reading = Some(at);
@@ -1035,7 +1056,7 @@ mod tests {
             Some(dir.join("binlog.checkpoint")),
         )
         .unwrap();
-        let at = |pos| BinlogCheckpoint { file: "bin.1".into(), pos, gtid: None };
+        let at = |pos| BinlogCheckpoint { file: "bin.1".into(), pos, ..Default::default() };
         assert_eq!(proc.copy_from(at(10)).unwrap(), at(10));
         // Nothing was copied, so nothing can be out of date.
         assert_eq!(proc.copy_from(at(20)).unwrap(), at(20));
