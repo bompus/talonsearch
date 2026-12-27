@@ -660,6 +660,47 @@ fn a_list_of_ids_fails_only_when_it_needs_damaged_ids() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// Searches and writes check a part of a file once. A merge would give a new checksum to a wrong byte.
+#[cfg(unix)]
+#[test]
+fn a_merge_checks_again_what_was_right_before() {
+    use std::os::unix::fs::FileExt;
+    let doc = |id, title: &str| DocInput { id, title: title.into(), ..DocInput::default() };
+    for (name, at) in [("docids.bin", 60), ("docstore.bin", 40), ("postings.bin", 40)] {
+        let root = std::env::temp_dir().join(format!("talon_merge_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let engine = TalonEngine::create_empty(&root, IndexSchema::default()).unwrap();
+        let odd = |n: u64| if n.is_multiple_of(3) { "mug red" } else { "mug" };
+        engine.upsert((1..=900).map(|n| doc(n * 7, odd(n))).collect()).unwrap();
+        engine.flush_l0(1).unwrap();
+        let file = newest_segment(&root).join(name);
+        let search = |q: &str| engine.search(&ask(&engine, json!({ "q": q }))).unwrap().total_hits;
+        assert_eq!((search("mug"), search("red")), (900, 300));
+        for n in 1..=900 {
+            assert!(engine.get_doc(n * 7).unwrap().is_some());
+        }
+        engine.upsert(vec![doc(1, "cup")]).unwrap();
+        engine.flush_l0(1).unwrap();
+
+        let file = std::fs::File::options().read(true).write(true).open(file).unwrap();
+        let mut byte = [0];
+        file.read_exact_at(&mut byte, at).unwrap();
+        file.write_all_at(&[byte[0] ^ 1], at).unwrap();
+        let before = std::fs::read(root.join("manifest.json")).unwrap();
+        let merged = engine.compact(1);
+        if name == "postings.bin" {
+            // Made again from the documents.
+            merged.unwrap();
+            assert_eq!((search("mug"), search("red")), (900, 300));
+        } else {
+            damage(merged, name);
+            assert_eq!(std::fs::read(root.join("manifest.json")).unwrap(), before, "{name}");
+        }
+        drop(engine);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_log_that_needs_no_damaged_id_is_read() {

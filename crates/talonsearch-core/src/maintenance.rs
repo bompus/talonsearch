@@ -578,8 +578,12 @@ impl EngineCore {
         threads: usize,
     ) -> io::Result<()> {
         self.ensure_writable()?;
-        let sources: Vec<Arc<MmapSegment>> =
-            picked.iter().map(|&i| Arc::clone(&start.segments[i])).collect();
+        // Opened again, so that all that is read is checked again. Searches check a part only once, and a
+        // merge would give a new checksum to what the disk has damaged since.
+        let open = |&i: &usize| {
+            MmapSegment::open(&self.root_dir.join(&start.manifest_segments[i].name)).map(Arc::new)
+        };
+        let sources = picked.iter().map(open).collect::<io::Result<Vec<_>>>()?;
         sources.iter().try_for_each(|seg| seg.check_ids())?;
         let was: Vec<SegmentTombstones> =
             picked.iter().map(|&i| start.tombstones[i].clone()).collect();
