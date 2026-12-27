@@ -221,13 +221,7 @@ impl MysqlCdcProcessor {
         self.after_reading.take().map_or(Ok(()), |at| self.arrived(at))
     }
 
-    /// `has_past` when the rows were there before the change.
-    fn note_rows<'a>(
-        &mut self,
-        table_id: u64,
-        has_past: bool,
-        rows: impl Iterator<Item = &'a Vec<RowValue>>,
-    ) {
+    fn note_rows<'a>(&mut self, table_id: u64, rows: impl Iterator<Item = &'a Vec<RowValue>>) {
         let Some(columns) = self.followed.get(&table_id) else { return };
         for row in rows {
             for (column, charset) in columns {
@@ -235,7 +229,7 @@ impl MysqlCdcProcessor {
                 if value.is_some_and(|v| is_unsure(&v, charset)) {
                     self.targets.note_all(column.query);
                 } else {
-                    self.targets.note_row(&[*column], has_past, |i| cell(row, i));
+                    self.targets.note_row(&[*column], |i| cell(row, i));
                 }
             }
         }
@@ -411,7 +405,7 @@ impl MysqlCdcProcessor {
                 self.resolve_table_map(&tm)?;
             }
             BinlogEvent::WriteRows { table_id, rows } => {
-                self.note_rows(table_id, false, rows.iter());
+                self.note_rows(table_id, rows.iter());
                 for row in &rows {
                     if let Some((engine_idx, is_del)) = self.check_soft_delete(table_id, row) {
                         if !is_del {
@@ -425,11 +419,7 @@ impl MysqlCdcProcessor {
                 self.reached(header.next_position)?;
             }
             BinlogEvent::UpdateRows { table_id, rows } => {
-                self.note_rows(
-                    table_id,
-                    true,
-                    rows.iter().flat_map(|(before, after)| [before, after]),
-                );
+                self.note_rows(table_id, rows.iter().flat_map(|(before, after)| [before, after]));
                 for (before, after) in &rows {
                     let old_id = self.extract_engine_and_id(table_id, before)?.map(|(_, id)| id);
                     let new_pair = self.extract_engine_and_id(table_id, after)?;
@@ -457,7 +447,7 @@ impl MysqlCdcProcessor {
                 self.reached(header.next_position)?;
             }
             BinlogEvent::DeleteRows { table_id, rows } => {
-                self.note_rows(table_id, true, rows.iter());
+                self.note_rows(table_id, rows.iter());
                 for row in &rows {
                     if let Some((engine_idx, id)) = self.extract_engine_and_id(table_id, row)? {
                         self.targets.write(engine_idx, DocOp::Delete(id))?;

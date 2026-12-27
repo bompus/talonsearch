@@ -964,6 +964,14 @@ impl ReadRows for Rows<'_> {
         self.limit.as_mut().map_or(Ok(()), |l| l.open())
     }
 
+    fn after_compare(&mut self) -> io::Result<()> {
+        self.before_write()?;
+        if let Some(limit) = &mut self.limit {
+            limit.close();
+        }
+        Ok(())
+    }
+
     fn before_write(&mut self) -> io::Result<()> {
         if self.limit.is_none() {
             return Ok(());
@@ -973,10 +981,7 @@ impl ReadRows for Rows<'_> {
             end = slot_position_of(row)?;
             Ok(())
         })?;
-        self.limit.as_mut().map_or(Ok(()), |l| {
-            l.close(end);
-            l.raise(end)
-        })
+        self.limit.as_mut().map_or(Ok(()), |l| l.raise(end))
     }
 }
 

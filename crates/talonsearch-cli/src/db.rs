@@ -39,6 +39,8 @@ pub(crate) enum Database {
     Mysql(MysqlReplConfig),
 }
 
+const READ_A_VIEW_EVERY: &str = "1m";
+
 /// `talonsearch_shop` for the database `shop`. The name of a slot can only have small letters, digits and
 /// `_`, and 63 of them, so any other name of a database gets a number that stands for it.
 fn default_slot(database: &str) -> String {
@@ -238,7 +240,7 @@ impl Database {
     }
 
     /// Whether the name in `table` is that of a view, which may return an ID more than once, as a query may.
-    fn is_view(&self, schema: &str, table: &str) -> io::Result<bool> {
+    pub(crate) fn is_view(&self, schema: &str, table: &str) -> io::Result<bool> {
         let (schema, table) = (quote_literal(schema), quote_literal(table));
         let views = match self {
             Self::Pg(_) => format!(
@@ -251,6 +253,29 @@ impl Database {
             ),
         };
         Ok(!self.rows(&views)?.is_empty())
+    }
+
+    /// A source as `serve` reads it. A database sends no changes under the name of a view, so a view that is
+    /// not followed table by table is read on a timer.
+    pub(crate) fn with_timer(&self, src: &Source) -> io::Result<Source> {
+        let mut src = src.clone();
+        if let (None, None, Some(name)) = (&src.every, &src.follow, &src.table) {
+            let (schema, table) = self.table_parts(name)?;
+            if self.is_view(&schema, &table)? {
+                src.every = Some(READ_A_VIEW_EVERY.to_owned());
+            }
+        }
+        Ok(src)
+    }
+
+    /// The query of a source with `follow`, as it goes inside another one.
+    pub(crate) fn query_of(&self, src: &Source) -> io::Result<String> {
+        let Some(view) = &src.table else {
+            let query = src.query.as_deref().unwrap_or_default();
+            return Ok(inner_query(query, self.dialect()).to_owned());
+        };
+        let (schema, table) = self.table_parts(view)?;
+        Ok(format!("SELECT * FROM {}.{}", self.quote(&schema), self.quote(&table)))
     }
 
     /// Reads documents from a source, stopping after `limit` when given. A query or a view is read to its
@@ -383,6 +408,7 @@ pub(crate) fn sync_index(
     src: &Source,
     eng: &TalonEngine,
     allow_empty: bool,
+    stop: &AtomicBool,
 ) -> io::Result<SyncReport> {
     let rows = db.rows_id(src);
     // The first fill has nothing to protect, so it writes as it reads. Later ones wait until the
@@ -397,6 +423,9 @@ pub(crate) fn sync_index(
     let run = || {
         let mut batch: Vec<DocInput> = Vec::new();
         db.read_docs(src, eng.mapper(), None, |d| {
+            if stop.load(Ordering::Relaxed) {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+            }
             batch.push(d);
             if batch.len() >= SYNC_BATCH {
                 eng.sync_put(&id, std::mem::take(&mut batch))?;
@@ -583,7 +612,7 @@ fn fill(
     }
     write_atomic_file(&state, UNFINISHED)?;
     // An index that has held its whole table also follows it to empty.
-    let r = sync_index(db, &l.source, &l.engine, has_copy(l))
+    let r = sync_index(db, &l.source, &l.engine, has_copy(l), &AtomicBool::new(false))
         .map_err(|e| io::Error::new(e.kind(), format!("index `{}`: {e}", l.name)))?;
     talonsearch_core::log!(
         "talonsearch: `{}` filled from {}: {} written, {} unchanged, {} deleted",
@@ -598,6 +627,50 @@ fn fill(
 
 fn is_empty(e: &TalonEngine) -> bool {
     e.meta().doc_count == 0 && e.l0_len() == 0
+}
+
+/// Whether to wait after an error. Not for an index without a copy to answer from, unless this
+/// `waits_to_fill`.
+fn can_wait(url: &str, live: &[LiveIndex], waits_to_fill: bool, e: &io::Error) -> bool {
+    let is_gone = Database::connect_info(url).is_ok_and(|db| db.is_retryable(e));
+    if live.iter().all(has_copy) {
+        // Answers go on until someone changes the settings of the database.
+        is_gone || pg::is_own_standby(e)
+    } else {
+        is_gone && waits_to_fill
+    }
+}
+
+fn wait_after(live: &[LiveIndex], e: &io::Error, wait: &mut u64) {
+    let meanwhile = if live.iter().all(has_copy) {
+        "answering from the last copy and trying"
+    } else {
+        "trying"
+    };
+    talonsearch_core::log!("talonsearch: lost the database ({e}); {meanwhile} again in {wait}s");
+    thread::sleep(Duration::from_secs(*wait));
+    *wait = (*wait * 2).min(30);
+}
+
+/// Puts the timer in the source of each index that names a view, which only the database can tell. Waits
+/// for the database as `keep_following` does, and leaves it to that to report what waiting cannot fix.
+pub(crate) fn set_timers(live: &mut [LiveIndex], waits_to_fill: bool) -> io::Result<()> {
+    let mut wait = 1;
+    for i in 0..live.len() {
+        let url = live[i].source.resolved_url()?;
+        let db = Database::connect_info(&url)?;
+        live[i].source = loop {
+            match db.with_timer(&live[i].source) {
+                Ok(source) => break source,
+                Err(e) if can_wait(&url, live, waits_to_fill, &e) => {
+                    wait_after(live, &e, &mut wait);
+                }
+                Err(e) if db.is_retryable(&e) => return Err(e),
+                Err(_) => break live[i].source.clone(),
+            }
+        };
+    }
+    Ok(())
 }
 
 /// Follows the database for as long as waiting can fix what goes wrong, answering searches from the
@@ -631,29 +704,13 @@ pub(crate) fn keep_following(
             io::Error::new(io::ErrorKind::UnexpectedEof, "the change stream ended")
         });
         mark(true);
-        let is_gone = Database::connect_info(url).is_ok_and(|db| db.is_retryable(&e));
-        let can_wait = if live.iter().all(has_copy) {
-            // Answers go on until someone changes the settings of the database.
-            is_gone || pg::is_own_standby(&e)
-        } else {
-            is_gone && waits_to_fill
-        };
-        if !can_wait {
+        if !can_wait(url, live, waits_to_fill, &e) {
             return e;
         }
         if followed {
             wait = 1;
         }
-        let meanwhile = if live.iter().all(has_copy) {
-            "answering from the last copy and trying"
-        } else {
-            "trying"
-        };
-        talonsearch_core::log!(
-            "talonsearch: lost the database ({e}); {meanwhile} again in {wait}s"
-        );
-        thread::sleep(Duration::from_secs(wait));
-        wait = (wait * 2).min(30);
+        wait_after(live, &e, &mut wait);
     }
 }
 

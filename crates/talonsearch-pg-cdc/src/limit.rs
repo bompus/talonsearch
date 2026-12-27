@@ -42,8 +42,8 @@ pub(crate) struct Limit {
     /// themselves, which are ahead of the changes that were sent. The limit never goes back past this.
     read_to: Cell<u64>,
     last_write: Option<Instant>,
-    /// Everything is being read, so how far is not known.
-    is_open: bool,
+    /// How many queries are being read whole. Until that ends, how far the indexes may be is not known.
+    open: usize,
 }
 
 impl Limit {
@@ -54,7 +54,7 @@ impl Limit {
             on_disk: 0,
             read_to: Cell::new(read_to),
             last_write: None,
-            is_open: false,
+            open: 0,
         };
         limit.save(read_to)?;
         Ok(limit)
@@ -73,14 +73,13 @@ impl Limit {
 
     /// Call before all rows of a query are read again and written.
     pub(crate) fn open(&mut self) -> io::Result<()> {
-        self.is_open = true;
+        self.open += 1;
         self.save(u64::MAX)
     }
 
-    /// Call when they were, with the end of the server's log after that.
-    pub(crate) fn close(&mut self, lsn: u64) {
-        self.has_read_to(lsn);
-        self.is_open = false;
+    /// Call when they were, and the end of the server's log after that is noted.
+    pub(crate) fn close(&mut self) {
+        self.open -= 1;
     }
 
     /// Call before a position is saved. What was read can also have led to leaving a change out.
@@ -107,12 +106,12 @@ impl Limit {
     /// How long until the limit is to come back to what the indexes have, if it is ahead.
     pub(crate) fn settles_in(&self) -> Option<Duration> {
         let since = self.last_write.map_or(SETTLE, |at| at.elapsed());
-        (!self.is_open && self.on_disk > self.read_to.get()).then(|| SETTLE.saturating_sub(since))
+        (self.open == 0 && self.on_disk > self.read_to.get()).then(|| SETTLE.saturating_sub(since))
     }
 
     pub(crate) fn settle(&mut self) -> io::Result<()> {
         let have = self.read_to.get();
-        if !self.is_open && self.on_disk > have {
+        if self.open == 0 && self.on_disk > have {
             self.save(have)?;
         }
         Ok(())

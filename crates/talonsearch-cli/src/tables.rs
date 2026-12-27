@@ -1,7 +1,7 @@
 //! A source with a `query` that names the tables it reads in `follow`: what it needs of the database, and
 //! how its index is kept equal to it.
 
-use crate::config::{fail, Follow, Source};
+use crate::config::{fail, Source};
 use crate::db::{self, Database, LiveIndex};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -11,7 +11,7 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use talonsearch_cdc_common::followed::{
-    inner_query, lookup_for, names, rows_with_ids, Compare, Dialect, FollowedQuery, FollowedTable,
+    names, rows_with_ids, Compare, Dialect, FollowedQuery, FollowedTable,
 };
 use talonsearch_cdc_common::is_connection_error;
 use talonsearch_core::{DocMapper, DocRef};
@@ -31,17 +31,12 @@ impl Database {
     /// The tables in `follow`.
     pub(crate) fn followed(&self, src: &Source) -> io::Result<Vec<FollowedTable>> {
         let mut out: Vec<FollowedTable> = Vec::new();
-        for (name, how) in src.follow.iter().flatten() {
+        for (name, column) in src.follow.iter().flatten() {
             let (schema, table) = self.table_parts(name)?;
             if out.iter().any(|t| t.schema == schema && t.table == table) {
                 return Err(fail(format!("`follow` names the table {name} twice")));
             }
-            let (columns, lookup) = match how {
-                Follow::Column(column) => (vec![column.clone()], None),
-                Follow::Columns(columns) => (columns.clone(), None),
-                Follow::Find(f) => (vec![f.column.clone()], Some(f.find.clone())),
-            };
-            out.push(FollowedTable { schema, table, columns, lookup });
+            out.push(FollowedTable { schema, table, column: column.clone() });
         }
         Ok(out)
     }
@@ -49,7 +44,7 @@ impl Database {
     /// What must change before the tables of a query can be followed without missing anything.
     pub(crate) fn missing_for(&self, tables: &[FollowedTable]) -> io::Result<Vec<String>> {
         let mut out = Vec::new();
-        for FollowedTable { schema, table, columns: wanted, .. } in tables {
+        for FollowedTable { schema, table, column } in tables {
             let (s, t) = (db::quote_literal(schema), db::quote_literal(table));
             // Column, whether a deleted row tells its value, kind of the table, its name as it is, and the type
             // of the column with MySQL.
@@ -94,25 +89,23 @@ impl Database {
                 Self::Pg(_) => at(r, 0) == *column,
                 Self::Mysql(_) => at(r, 0).eq_ignore_ascii_case(column),
             };
-            for column in wanted {
-                let Some(found) = columns.iter().find(|r| is_it(r, column)) else {
-                    let have: Vec<String> = columns.iter().map(|r| at(r, 0)).collect();
-                    out.push(format!(
-                        "`follow` names the column `{column}` of {schema}.{table}, which has {}",
-                        have.join(", ")
-                    ));
-                    continue;
-                };
-                let of_type = at(found, 4);
-                if of_type.to_ascii_lowercase().starts_with("binary") {
-                    out.push(format!(
+            let Some(found) = columns.iter().find(|r| is_it(r, column)) else {
+                let have: Vec<String> = columns.iter().map(|r| at(r, 0)).collect();
+                out.push(format!(
+                    "`follow` names the column `{column}` of {schema}.{table}, which has {}",
+                    have.join(", ")
+                ));
+                continue;
+            };
+            let of_type = at(found, 4);
+            if of_type.to_ascii_lowercase().starts_with("binary") {
+                out.push(format!(
                         "the column `{column}` of {schema}.{table} is {of_type}, whose values differ between a copy and a change; use a column of another type, such as varbinary or varchar"
                     ));
-                }
-                let no_identity = talonsearch_pg_cdc::no_identity(schema, table);
-                if at(found, 1) != "t" && !out.contains(&no_identity) {
-                    out.push(no_identity);
-                }
+            }
+            let no_identity = talonsearch_pg_cdc::no_identity(schema, table);
+            if at(found, 1) != "t" && !out.contains(&no_identity) {
+                out.push(no_identity);
             }
         }
         let settings = self.settings()?;
@@ -292,11 +285,27 @@ impl Database {
         Ok(out)
     }
 
+    fn missing_for_source(
+        &self,
+        src: &Source,
+        tables: &[FollowedTable],
+    ) -> io::Result<Vec<String>> {
+        let mut missing = self.missing_for(tables)?;
+        missing.extend(self.left_out(src, tables)?);
+        if let Some(name) = &src.table {
+            let (schema, table) = self.table_parts(name)?;
+            if !self.is_view(&schema, &table)? {
+                missing.push(format!(
+                    "`table` names {schema}.{table}, which is no view; a table is followed without `follow`"
+                ));
+            }
+        }
+        Ok(missing)
+    }
+
     /// Fails when a query cannot be followed, with all that must change.
     pub(crate) fn require_for(&self, src: &Source) -> io::Result<()> {
-        let tables = self.followed(src)?;
-        let mut missing = self.missing_for(&tables)?;
-        missing.extend(self.left_out(src, &tables)?);
+        let missing = self.missing_for_source(src, &self.followed(src)?)?;
         if missing.is_empty() {
             return Ok(());
         }
@@ -312,31 +321,30 @@ impl Database {
         some: &[DocRef],
         all_took: Duration,
     ) -> io::Result<Value> {
+        let every = src.compare_every()?;
         let tables = self.followed(src)?;
-        let mut problems = self.missing_for(&tables)?;
-        problems.extend(self.left_out(src, &tables)?);
+        let mut problems = self.missing_for_source(src, &tables)?;
         problems.extend(self.wrong_slot(src)?);
         let can_ask = problems.is_empty();
         problems.extend(self.missing_rights(&tables)?);
         let mut hints = Vec::new();
-        let query = inner_query(src.query.as_deref().unwrap_or_default(), self.dialect());
-        let named: Vec<String> = names(query).collect();
+        let query = self.query_of(src)?;
+        let named: Vec<String> = names(&self.text_of(src)?).collect();
         for (schema, table) in self.list_tables()?.into_keys() {
             let is_followed = tables.iter().any(|t| t.schema == schema && t.table == table);
             if !is_followed && named.contains(&table.to_lowercase()) {
                 hints.push(format!(
-                    "the query seems to read {schema}.{table}, which `follow` does not name. Changes there are found only when everything is compared"
+                    "{} seems to read {schema}.{table}, which `follow` does not name. Changes there are found when everything is compared, every {}s",
+                    src.describe(),
+                    every.as_secs()
                 ));
             }
         }
-        if can_ask {
-            self.check_lookups(&tables, &mut problems, &mut hints)?;
-        }
-        let mut out = json!({ "compared_every_seconds": src.compare_every()?.as_secs() });
+        let mut out = json!({ "compared_every_seconds": every.as_secs() });
         if let Some(one) = some.first().filter(|_| can_ask) {
             let read = |ids: &[DocRef]| {
-                let sql = rows_with_ids(query, mapper.id_name(), ids, self.dialect());
-                let only = Source { query: Some(sql), ..src.clone() };
+                let sql = rows_with_ids(&query, mapper.id_name(), ids, self.dialect());
+                let only = Source { query: Some(sql), table: None, ..src.clone() };
                 let mut found = Vec::new();
                 let began = Instant::now();
                 self.read_docs(&only, mapper, None, |d| {
@@ -383,70 +391,37 @@ impl Database {
         Ok(out)
     }
 
+    /// What tells the tables that a source reads: its query, or that of its view, if the login may see it.
+    fn text_of(&self, src: &Source) -> io::Result<String> {
+        let Some(view) = &src.table else { return self.query_of(src) };
+        let (schema, table) = self.table_parts(view)?;
+        let (s, t) = (db::quote_literal(&schema), db::quote_literal(&table));
+        let sql = match self {
+            Self::Pg(_) => format!(
+                "SELECT pg_get_viewdef(c.oid) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = {s} AND c.relname = {t}"
+            ),
+            Self::Mysql(_) => format!(
+                "SELECT VIEW_DEFINITION FROM INFORMATION_SCHEMA.VIEWS WHERE TABLE_SCHEMA = {s} AND TABLE_NAME = {t}"
+            ),
+        };
+        Ok(self.rows(&sql)?.into_iter().flatten().flatten().next().unwrap_or_default())
+    }
+
     fn has_one_of(&self, tables: &[FollowedTable], ids: &[DocRef]) -> bool {
-        for (t, column) in tables.iter().flat_map(|t| t.columns.iter().map(move |c| (t, c))) {
-            if t.lookup.is_some() {
-                continue;
-            }
-            let all = self.values(t, column);
+        for t in tables {
+            let all = format!(
+                "SELECT {} FROM {}.{}",
+                self.quote(&t.column),
+                self.quote(&t.schema),
+                self.quote(&t.table)
+            );
             // The database refuses to compare some types, which cannot have the ID then.
-            let sql = format!("{} LIMIT 1", rows_with_ids(&all, column, ids, self.dialect()));
+            let sql = format!("{} LIMIT 1", rows_with_ids(&all, &t.column, ids, self.dialect()));
             if self.rows(&sql).is_ok_and(|rows| !rows.is_empty()) {
                 return true;
             }
         }
         false
-    }
-}
-
-impl Database {
-    fn values(&self, t: &FollowedTable, column: &str) -> String {
-        format!(
-            "SELECT {} FROM {}.{}",
-            self.quote(column),
-            self.quote(&t.schema),
-            self.quote(&t.table)
-        )
-    }
-
-    /// Runs each `find` as after a change of one row. Says what is wrong with it, and what is slow.
-    fn check_lookups(
-        &self,
-        tables: &[FollowedTable],
-        problems: &mut Vec<String>,
-        hints: &mut Vec<String>,
-    ) -> io::Result<()> {
-        for t in tables {
-            if t.asks_itself() {
-                hints.push(format!(
-                    "`find` of {}.{} reads that table itself, which does not tell what a row belonged to before a change. So everything is compared after each change or deletion there. If a column has the ID of the document, name it in place of `find`",
-                    t.schema, t.table
-                ));
-            }
-            let (Some(lookup), Some(column)) = (&t.lookup, t.columns.first()) else { continue };
-            let one = self.rows(&format!("{} LIMIT 1", self.values(t, column)))?;
-            // Without a row, whether the database takes the query at all.
-            let key = one.into_iter().flatten().next().flatten().unwrap_or_else(|| "0".to_owned());
-            let began = Instant::now();
-            match self.rows(&lookup_for(lookup, &[&key], self.dialect())) {
-                Err(e) => problems.push(format!("`find` of {}.{} fails: {e}", t.schema, t.table)),
-                Ok(rows) => {
-                    if rows.first().is_some_and(|row| row.len() != 1) {
-                        problems.push(format!(
-                            "`find` of {}.{} must return one column, the IDs of the documents",
-                            t.schema, t.table
-                        ));
-                    }
-                    if began.elapsed() >= SLOW {
-                        hints.push(format!(
-                            "`find` of {}.{} takes {} ms, and runs after each change there; an index on the columns that it compares makes it faster",
-                            t.schema, t.table, began.elapsed().as_millis()
-                        ));
-                    }
-                }
-            }
-        }
-        Ok(())
     }
 }
 
@@ -472,7 +447,7 @@ pub(crate) fn followed_query(
     let age = compared.ok().and_then(|at| SystemTime::now().duration_since(at).ok());
     Ok(FollowedQuery {
         engine: Arc::clone(&l.engine),
-        query: inner_query(l.source.query.as_deref().unwrap_or_default(), db.dialect()).to_owned(),
+        query: db.query_of(&l.source)?,
         dialect: db.dialect(),
         tables: db.followed(&l.source)?,
         compare: compare(db.clone(), l.clone(), data_dir.to_owned(), group.to_owned(), oid),
@@ -488,13 +463,16 @@ fn compare(
     group: String,
     oid: Option<u32>,
 ) -> Compare {
-    Box::new(move || {
+    Arc::new(move |stop| {
         let run = || {
-            let report = db::sync_index(&db, &l.source, &l.engine, true)?;
+            let report = db::sync_index(&db, &l.source, &l.engine, true, stop)?;
             db::save_position(&data_dir, &group, &l, oid)?;
             io::Result::Ok(report)
         };
         let res = run();
+        if stop.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
         // Until it succeeds, the index may lack what only a comparison finds.
         l.stale.store(res.is_err(), Ordering::Relaxed);
         match res {

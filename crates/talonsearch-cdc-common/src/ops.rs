@@ -136,11 +136,9 @@ impl Targets {
     ) -> Vec<FollowedColumn> {
         let mut out = Vec::new();
         for (query, f) in self.followed.iter().enumerate() {
-            let Some((table, followed)) = f.table(key) else { continue };
-            for name in &followed.columns {
-                let is_it = |c: &String| c == name || (ignore_case && c.eq_ignore_ascii_case(name));
-                out.push(FollowedColumn { query, table, at: columns.iter().position(is_it) });
-            }
+            let Some(FollowedTable { column, .. }) = f.table(key) else { continue };
+            let is_it = |c: &String| c == column || (ignore_case && c.eq_ignore_ascii_case(column));
+            out.push(FollowedColumn { query, at: columns.iter().position(is_it) });
         }
         out
     }
@@ -150,21 +148,16 @@ impl Targets {
         self.tables.contains_key(key) || self.followed.iter().any(|f| f.table(key).is_some())
     }
 
-    /// Notes a changed row. `cell` has the value at a position, or `None` for NULL. `has_past` when the row
-    /// was there before, and may have belonged to another document.
+    /// Notes a changed row. `cell` has the value at a position, or `None` for NULL.
     pub fn note_row<'a>(
         &mut self,
         columns: &[FollowedColumn],
-        has_past: bool,
         cell: impl Fn(usize) -> Option<Cow<'a, str>>,
     ) {
         for column in columns {
             let query = &mut self.followed[column.query];
-            if has_past {
-                query.note_past(column.table);
-            }
             match column.at.map(&cell) {
-                Some(Some(value)) => query.note(column.table, &value),
+                Some(Some(value)) => query.note(&value),
                 Some(None) => {}
                 None => query.note_all(),
             }
@@ -218,7 +211,7 @@ impl Targets {
 
     /// Reads the documents that have changed and writes them. After an error, all are still noted.
     pub fn read_followed(&mut self, db: &mut dyn ReadRows) -> io::Result<()> {
-        if self.is_unread() {
+        if self.followed.iter().any(Followed::has_changed) {
             db.wait_until_visible()?;
         }
         for f in &mut self.followed {

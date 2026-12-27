@@ -1,18 +1,18 @@
 //! Reads `talonsearch.json`: the server's settings, every index, and where each gets its data.
 
 use crate::backup::names_in;
-use serde::{Deserialize, Serialize};
+use serde::de::Error as _;
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fs::{self, File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use talonsearch_cdc_common::followed::IDS;
 use talonsearch_core::{delete_index, read_json_object, sync_dir, IndexSchema, TalonEngine};
 
-const DEFAULT_POLL: Duration = Duration::from_mins(15);
-const DEFAULT_COMPARE: Duration = Duration::from_hours(24);
+/// How often a query is read, or compared with what was followed.
+const DEFAULT_EVERY: Duration = Duration::from_mins(15);
 
 /// A bad config or a refused action. The message is the whole report.
 pub(crate) fn fail(msg: impl Into<String>) -> io::Error {
@@ -57,26 +57,20 @@ pub(crate) enum Mode {
     Poll(Duration),
 }
 
-/// How a row of a followed table tells which document it belongs to.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(
-    untagged,
-    expecting = "`follow` needs for each table a column, a list of columns, or {\"column\": ..., \"find\": \"SELECT ... IN ({ids})\"}"
-)]
-pub(crate) enum Follow {
-    /// The column has the ID.
-    Column(String),
-    /// Each of them has one.
-    Columns(Vec<String>),
-    /// A query finds the IDs with the value of the column.
-    Find(Find),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct Find {
-    pub column: String,
-    pub find: String,
+/// Each table with its column that has the ID of the document.
+fn read_follow<'de, D: serde::Deserializer<'de>>(
+    value: D,
+) -> Result<Option<BTreeMap<String, String>>, D::Error> {
+    let tables: BTreeMap<String, Value> = BTreeMap::deserialize(value)?;
+    let column = |(table, column)| {
+        match column {
+        Value::String(column) => Ok((table, column)),
+        _ => Err(D::Error::custom(format!(
+            "`follow` takes one column for each table. Name the column of {table} that has the ID of the document, as in {{\"{table}\": \"post_id\"}}, or leave the table out: what it changes is found each 15 minutes, or as `every` says, when everything is read"
+        ))),
+    }
+    };
+    tables.into_iter().map(column).collect::<Result<_, _>>().map(Some)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -86,9 +80,10 @@ pub(crate) struct Source {
     pub url: String,
     pub table: Option<String>,
     pub query: Option<String>,
-    /// The tables that `query` reads, each with what tells the document of a row. Their changes are
-    /// followed, and `every` says how often everything is compared too.
-    pub follow: Option<BTreeMap<String, Follow>>,
+    /// The tables that `query`, or the view in `table`, reads, each with its column that has the ID of the
+    /// document. Their changes are followed, and `every` says how often everything is compared too.
+    #[serde(default, deserialize_with = "read_follow")]
+    pub follow: Option<BTreeMap<String, String>>,
     pub every: Option<String>,
     pub soft_delete: Option<String>,
     /// PostgreSQL replication slot (default `talonsearch_` and the name of the database) and publication
@@ -102,14 +97,14 @@ impl Source {
         match (&self.every, &self.query) {
             _ if self.follow.is_some() => Ok(Mode::Live),
             (Some(e), _) => parse_duration(e).map(Mode::Poll),
-            (None, Some(_)) => Ok(Mode::Poll(DEFAULT_POLL)),
+            (None, Some(_)) => Ok(Mode::Poll(DEFAULT_EVERY)),
             (None, None) => Ok(Mode::Live),
         }
     }
 
     /// How often a followed query is compared with its index.
     pub(crate) fn compare_every(&self) -> io::Result<Duration> {
-        self.every.as_deref().map_or(Ok(DEFAULT_COMPARE), parse_duration)
+        self.every.as_deref().map_or(Ok(DEFAULT_EVERY), parse_duration)
     }
 
     pub(crate) fn describe(&self) -> String {
@@ -147,23 +142,13 @@ impl Source {
             _ => {}
         }
         if let Some(follow) = &self.follow {
-            if self.query.is_none() {
-                return Err(fail("`follow` works with `query`; a `table` is followed without it"));
+            if self.soft_delete.is_some() {
+                return Err(fail("`soft_delete` does not go with `follow`; leave deleted rows out in the view or the query"));
             }
             if follow.is_empty() {
                 return Err(fail(
-                    "`follow` is empty; name each table that the query reads, with its column that has the ID of the document, as in {\"posts\": \"id\", \"comments\": \"post_id\"}",
+                    "`follow` is empty; name each table that the view or the query reads, with its column that has the ID of the document, as in {\"posts\": \"id\", \"comments\": \"post_id\"}",
                 ));
-            }
-            for (table, how) in follow {
-                if matches!(how, Follow::Columns(all) if all.is_empty()) {
-                    return Err(fail(format!("`follow` names no column of {table}")));
-                }
-                if matches!(how, Follow::Find(f) if !f.find.contains(IDS)) {
-                    return Err(fail(format!(
-                        "`find` of {table} in `follow` needs {IDS} where the values of `column` go, as in IN ({IDS})"
-                    )));
-                }
             }
         }
         self.compare_every()?;

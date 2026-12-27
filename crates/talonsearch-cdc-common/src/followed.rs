@@ -5,10 +5,12 @@
 use crate::{Column, RowLayout, RowReader};
 use serde_json::Value;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 use std::io;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use talonsearch_core::{DocInput, DocRef, TalonEngine};
 
@@ -19,6 +21,8 @@ const WAIT_FOR_MORE: Duration = Duration::from_millis(100);
 const AT_ONCE: usize = 1_000;
 /// When to compare everything again after that has failed.
 const TRY_AGAIN_IN: Duration = Duration::from_secs(60);
+/// How often to look whether everything has been compared.
+const LOOK_EVERY: Duration = Duration::from_millis(100);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dialect {
@@ -26,27 +30,17 @@ pub enum Dialect {
     MySql,
 }
 
-/// Makes an index equal to all rows of its query. `false` when it could not for a reason that may go
-/// away, and has said so. An error ends the session with the database.
-pub type Compare = Box<dyn Fn() -> io::Result<bool> + Send>;
+/// Makes an index equal to all rows of its query, unless the flag says to stop. `false` when it could not
+/// for a reason that may go away, and has said so. An error ends the session with the database.
+pub type Compare = Arc<dyn Fn(&AtomicBool) -> io::Result<bool> + Send + Sync>;
 
 /// A table whose changed rows tell which documents to read again.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FollowedTable {
     pub schema: String,
     pub table: String,
-    /// The columns with the ID of a document that a row belongs to, or with what `lookup` needs.
-    pub columns: Vec<String>,
-    /// A query for the IDs of the documents, when no column has them. `{ids}` in it stands for the values
-    /// of the column in the changed rows.
-    pub lookup: Option<String>,
-}
-
-impl FollowedTable {
-    /// Whether `lookup` seems to read this table.
-    pub fn asks_itself(&self) -> bool {
-        self.lookup.as_ref().is_some_and(|q| names(q).any(|name| name == self.table.to_lowercase()))
-    }
+    /// The column with the ID of the document that a row belongs to.
+    pub column: String,
 }
 
 /// The words of a query, in small letters. A name of a table that it reads is among them.
@@ -57,12 +51,11 @@ pub fn names(query: &str) -> impl Iterator<Item = String> + '_ {
         .map(str::to_lowercase)
 }
 
-/// What a column of a table is for: the number of the query that follows the table, that of the table for
-/// it, and the position of the column. A change from before the table had the column comes without it.
+/// What a column of a table is for: the number of the query that follows the table, and the position of the
+/// column. A change from before the table had the column comes without it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FollowedColumn {
     pub query: usize,
-    pub table: usize,
     pub at: Option<usize>,
 }
 
@@ -92,11 +85,15 @@ pub trait ReadRows {
     /// Waits until queries see every change that was gathered. A server can announce a commit before that.
     fn wait_until_visible(&mut self) -> io::Result<()>;
     fn rows(&mut self, sql: &str, on_row: &mut OnRow<'_>) -> io::Result<()>;
-    /// Comes before everything is compared, which reads and writes over a connection of its own.
+    /// Comes before everything is compared, which reads and writes over a connection of its own, while this
+    /// one goes on.
     fn before_compare(&mut self) -> io::Result<()> {
         Ok(())
     }
-    /// Comes after each query, before its rows go into the index, and when everything was compared.
+    fn after_compare(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    /// Comes after each query, before its rows go into the index.
     fn before_write(&mut self) -> io::Result<()> {
         Ok(())
     }
@@ -109,8 +106,6 @@ type Ids = HashMap<u64, String>;
 #[derive(Debug, Default)]
 struct Changed {
     ids: Ids,
-    /// What to look up, by the number of the table.
-    keys: HashMap<usize, HashSet<String>>,
     /// It is not known which.
     all: bool,
 }
@@ -127,11 +122,25 @@ impl Changed {
     }
 
     fn is_empty(&self) -> bool {
-        !self.all && self.len() == 0
+        !self.all && self.ids.is_empty()
     }
+}
 
-    fn len(&self) -> usize {
-        self.ids.len() + self.keys.values().map(HashSet::len).sum::<usize>()
+/// Everything being compared, beside the changes that come meanwhile. Reading takes seconds in a large
+/// index, for which no single change should wait. The engine keeps the two apart: see `newer_than_sync`.
+struct Comparison {
+    thread: JoinHandle<io::Result<bool>>,
+    stop: Arc<AtomicBool>,
+    /// A change asked for it, whose position may be saved only after it.
+    is_owed: bool,
+    look_at: Instant,
+}
+
+impl Drop for Followed {
+    fn drop(&mut self) {
+        if let Some(c) = &self.comparison {
+            c.stop.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -139,15 +148,11 @@ pub(crate) struct Followed {
     pub(crate) engine_idx: usize,
     of: FollowedQuery,
     reader: RowReader,
-    /// Of each table, whether its `lookup` reads the table itself, which cannot tell what a row belonged to
-    /// before a change.
-    asks_itself: Vec<bool>,
     /// By the open transaction, and by those before it.
     open: Changed,
     changed: Changed,
-    /// By `look_up`.
-    found: Changed,
     compare_at: Instant,
+    comparison: Option<Comparison>,
 }
 
 impl fmt::Debug for Followed {
@@ -163,41 +168,28 @@ impl Followed {
             reader: RowReader::for_index(of.engine.mapper(), None),
             open: Changed::default(),
             changed: Changed::default(),
-            found: Changed::default(),
-            asks_itself: of.tables.iter().map(FollowedTable::asks_itself).collect(),
             compare_at: Instant::now() + of.compare_in,
+            comparison: None,
             of,
         }
     }
 
-    /// The table with the name `key` (`schema.table`), if this follows it, and its number.
-    pub(crate) fn table(&self, key: &str) -> Option<(usize, &FollowedTable)> {
-        let is_it = |(_, t): &(usize, &FollowedTable)| {
+    /// The table with the name `key` (`schema.table`), if this follows it.
+    pub(crate) fn table(&self, key: &str) -> Option<&FollowedTable> {
+        let is_it = |t: &&FollowedTable| {
             key.strip_prefix(t.schema.as_str()).and_then(|k| k.strip_prefix('.')) == Some(&t.table)
         };
-        self.of.tables.iter().enumerate().find(is_it)
+        self.of.tables.iter().find(is_it)
     }
 
     /// Notes the value of a followed column in a changed row. One that no document can have as its ID
     /// belongs to none.
-    pub(crate) fn note(&mut self, table: usize, value: &str) {
-        if self.of.tables[table].lookup.is_some() {
-            let keys = self.open.keys.entry(table).or_default();
-            if !keys.contains(value) {
-                keys.insert(value.to_owned());
-            }
-            return;
-        }
+    pub(crate) fn note(&mut self, value: &str) {
         self.open.note(&self.of.engine, self.of.dialect, value);
     }
 
     pub(crate) fn note_all(&mut self) {
         self.open.all = true;
-    }
-
-    /// Notes that a row of a table was there before the change.
-    pub(crate) fn note_past(&mut self, table: usize) {
-        self.open.all |= self.asks_itself[table];
     }
 
     pub(crate) fn has_open(&self) -> bool {
@@ -219,17 +211,19 @@ impl Followed {
         } else {
             self.changed.ids.extend(open.ids);
         }
-        for (table, keys) in open.keys {
-            self.changed.keys.entry(table).or_default().extend(keys);
-        }
     }
 
+    /// Whether the index lacks a change that came. No position after it may be saved until then.
     pub(crate) fn is_unread(&self) -> bool {
+        self.has_changed() || self.comparison.as_ref().is_some_and(|c| c.is_owed)
+    }
+
+    pub(crate) fn has_changed(&self) -> bool {
         !self.changed.is_empty()
     }
 
     fn wait_for_ids(&self, since: Instant) -> Option<Duration> {
-        match self.changed.len() {
+        match self.changed.ids.len() {
             0 => None,
             AT_ONCE.. => Some(Duration::ZERO),
             _ => Some(WAIT_FOR_MORE.saturating_sub(since.elapsed())),
@@ -238,27 +232,18 @@ impl Followed {
 
     /// How long until `read`, when the first unread change came at `since`.
     pub(crate) fn wait(&self, since: Option<Instant>) -> Duration {
-        let compare = self.compare_at.saturating_duration_since(Instant::now());
+        let at = self.comparison.as_ref().map_or(self.compare_at, |c| c.look_at);
+        let compare = at.saturating_duration_since(Instant::now());
         since.and_then(|at| self.wait_for_ids(at)).map_or(compare, |ids| ids.min(compare))
     }
 
-    /// Reads the changed documents, or all of them, and writes those that differ. After an error the
-    /// changes are still noted. Returns whether the index was written to.
+    /// Reads the changed documents and writes those that differ. When it is time, it has all of them
+    /// compared too. After an error the changes are still noted. Returns whether the index was written to.
     pub(crate) fn read(&mut self, db: &mut dyn ReadRows) -> io::Result<bool> {
-        let mut wrote = false;
-        if self.compare_at <= Instant::now() {
-            db.before_compare()?;
-            let is_equal = (self.of.compare)()?;
-            db.before_write()?;
-            if is_equal {
-                self.changed = Changed::default();
-                self.compare_at = Instant::now() + self.of.compare_every;
-            } else {
-                self.compare_at = Instant::now() + TRY_AGAIN_IN.min(self.of.compare_every);
-            }
-            wrote = true;
+        let mut wrote = self.end_comparison(db)?;
+        if self.comparison.is_none() && self.compare_at <= Instant::now() {
+            self.begin_comparison(db)?;
         }
-        self.look_up(db)?;
         while !self.changed.ids.is_empty() {
             let some: Vec<DocRef> = self
                 .changed
@@ -278,35 +263,47 @@ impl Followed {
         Ok(wrote)
     }
 
+    fn begin_comparison(&mut self, db: &mut dyn ReadRows) -> io::Result<()> {
+        db.before_compare()?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let (compare, stopped) = (Arc::clone(&self.of.compare), Arc::clone(&stop));
+        let thread = std::thread::Builder::new().spawn(move || compare(&stopped))?;
+        let is_owed = std::mem::take(&mut self.changed.all);
+        self.comparison =
+            Some(Comparison { thread, stop, is_owed, look_at: Instant::now() + LOOK_EVERY });
+        Ok(())
+    }
+
+    /// Notes the outcome once everything was compared. Returns whether it was.
+    fn end_comparison(&mut self, db: &mut dyn ReadRows) -> io::Result<bool> {
+        let is_done = |c: &mut Comparison| {
+            c.look_at = Instant::now() + LOOK_EVERY;
+            c.thread.is_finished()
+        };
+        let Some(Comparison { thread, is_owed, .. }) = self.comparison.take_if(is_done) else {
+            return Ok(false);
+        };
+        let is_equal =
+            thread.join().unwrap_or_else(|_| Err(io::Error::other("a comparison crashed")))?;
+        db.after_compare()?;
+        // What came during it is not in it, and may be what puts right one that failed.
+        let is_due = self.changed.all;
+        self.changed.all |= is_owed && !is_equal;
+        self.compare_at = Instant::now()
+            + match (is_equal, is_due) {
+                (_, true) => Duration::ZERO,
+                (true, false) => self.of.compare_every,
+                (false, false) => TRY_AGAIN_IN.min(self.of.compare_every),
+            };
+        Ok(true)
+    }
+
     /// Has everything compared, unless that was tried for the same reason and waits to be tried again.
     fn compare_soon(&mut self) {
         if !self.changed.all {
             self.changed.all = true;
             self.compare_at = Instant::now();
         }
-    }
-
-    /// Finds the documents of the changed rows that do not name them.
-    fn look_up(&mut self, db: &mut dyn ReadRows) -> io::Result<()> {
-        for (table, keys) in &self.changed.keys {
-            let Some(lookup) = &self.of.tables[*table].lookup else { continue };
-            let keys: Vec<&str> = keys.iter().map(String::as_str).collect();
-            for some in keys.chunks(AT_ONCE) {
-                db.rows(&lookup_for(lookup, some, self.of.dialect), &mut |_, row| {
-                    if let Some(id) = row.first().and_then(|v| v.as_deref()) {
-                        self.found.note(&self.of.engine, self.of.dialect, id);
-                    }
-                    Ok(())
-                })?;
-            }
-        }
-        self.changed.keys.clear();
-        let found = std::mem::take(&mut self.found);
-        if found.all {
-            self.compare_soon();
-        }
-        self.changed.ids.extend(found.ids);
-        Ok(())
     }
 
     fn read_some(&mut self, asked: &[DocRef], db: &mut dyn ReadRows) -> io::Result<bool> {
@@ -339,6 +336,8 @@ impl Followed {
         found.retain(|id, _| !twice.contains_key(id));
         db.before_write()?;
         let engine = &self.of.engine;
+        // Before a look at what the index has, which a comparison may be about to change.
+        engine.newer_than_sync(asked.iter().map(|r| r.id).chain(found.keys().copied()));
         let mut gone = Vec::new();
         // Where a document that the index has is damaged, all are written, which makes it whole again.
         let had = engine.get_refs(asked).ok();
@@ -507,16 +506,6 @@ fn dollar_quoted(s: &[u8]) -> usize {
     end.map_or(s.len(), |at| at + 2 * tag.len())
 }
 
-/// Where the IDs go in a `lookup`.
-pub const IDS: &str = "{ids}";
-
-/// The query for the documents that belong to the values `keys` of a followed column.
-pub fn lookup_for(lookup: &str, keys: &[&str], dialect: Dialect) -> String {
-    // Databases make a number of a text that they compare with one.
-    let list: Vec<String> = keys.iter().map(|key| text(key, dialect)).collect();
-    inner_query(lookup, dialect).replace(IDS, &list.join(", "))
-}
-
 fn number(n: u64, dialect: Dialect) -> String {
     match dialect {
         // A text without a type, which takes that of the column.
@@ -576,8 +565,6 @@ mod tests {
             let column = |name: &str| Column { name: name.to_owned(), kind: ColumnKind::Text };
             let columns = ["id", "title"].map(column);
             for id in ids {
-                // A `find` in these tests is for the double.
-                let id = if sql.starts_with("double") { id * 2 } else { id };
                 if let Some(title) = self.titles.get(&id) {
                     on_row(&columns, vec![Some(id.to_string()), Some((*title).to_owned())])?;
                 }
@@ -592,29 +579,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let engine = Arc::new(TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap());
         let mut targets = Targets::new(Vec::new(), "t").unwrap();
-        let table = |table: &str, lookup: Option<&str>| FollowedTable {
-            schema: "s".into(),
-            table: table.into(),
-            columns: vec!["post_id".into()],
-            lookup: lookup.map(str::to_owned),
-        };
+        let meta =
+            FollowedTable { schema: "s".into(), table: "meta".into(), column: "post_id".into() };
         let compare_in = Duration::from_secs(3600);
         targets.follow_query(FollowedQuery {
             engine: Arc::clone(&engine),
             query: "SELECT id, title FROM posts".into(),
             dialect: Dialect::MySql,
-            tables: vec![table("meta", None), table("halves", Some("double IN ({ids})"))],
-            compare: Box::new(|| Ok(true)),
+            tables: vec![meta],
+            compare: Arc::new(|_| Ok(true)),
             compare_every: compare_in,
             compare_in,
         });
         let columns = ["meta_id".to_owned(), "POST_ID".to_owned()];
         assert!(targets.is_followed("s.meta") && !targets.is_followed("s.other"));
         let meta = targets.followed_columns("s.meta", &columns, true);
-        let halves = targets.followed_columns("s.halves", &columns, true);
         assert_eq!(meta[0].at, Some(1));
         let note = |t: &mut Targets, column: &[FollowedColumn], id: Option<&str>| {
-            t.note_row(column, false, |_| id.map(|id| Cow::Owned(id.to_owned())));
+            t.note_row(column, |_| id.map(|id| Cow::Owned(id.to_owned())));
         };
         let title = |id| engine.get_doc(id).unwrap().map(|d| d.title);
 
@@ -653,7 +635,7 @@ mod tests {
         db.titles.remove(&7);
         db.titles.insert(8, "second");
         note(&mut targets, &meta, Some("7"));
-        note(&mut targets, &halves, Some("4"));
+        note(&mut targets, &meta, Some("8"));
         targets.read_followed(&mut db).unwrap();
         assert_eq!((title(7), title(8).as_deref()), (None, Some("second")));
 
@@ -663,7 +645,10 @@ mod tests {
         assert!(targets.is_unread());
         std::thread::sleep(WAIT_FOR_MORE);
         targets.read_followed(&mut db).unwrap();
-        assert!(!targets.is_unread());
+        while targets.is_unread() {
+            std::thread::sleep(targets.read_in().unwrap());
+            targets.read_followed(&mut db).unwrap();
+        }
         drop((targets, engine));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -695,6 +680,98 @@ mod tests {
         ] {
             assert_eq!(inner_query(query, dialect), inner, "{query}");
         }
+    }
+
+    #[test]
+    fn changes_do_not_wait_while_everything_is_compared() {
+        let dir =
+            std::env::temp_dir().join(format!("talon_followed_beside_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = Arc::new(TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap());
+        let (began, begins) = std::sync::mpsc::channel();
+        let (end, ends) = std::sync::mpsc::channel::<bool>();
+        let ends = std::sync::Mutex::new(ends);
+        let mut targets = Targets::new(Vec::new(), "t").unwrap();
+        targets.follow_query(FollowedQuery {
+            engine: Arc::clone(&engine),
+            query: "SELECT id, title FROM posts".into(),
+            dialect: Dialect::MySql,
+            tables: vec![FollowedTable {
+                schema: "s".into(),
+                table: "posts".into(),
+                column: "id".into(),
+            }],
+            compare: Arc::new(move |stop| {
+                began.send(()).unwrap();
+                let is_equal = ends.lock().unwrap().recv().unwrap_or(false);
+                Ok(is_equal && !stop.load(Ordering::Relaxed))
+            }),
+            compare_every: Duration::from_secs(3600),
+            compare_in: Duration::ZERO,
+        });
+        let column = targets.followed_columns("s.posts", &["id".to_owned()], true);
+        let titles = HashMap::from([(1, "one"), (2, "two")]);
+        let mut db = Fake { titles, fails: None, asked: Vec::new() };
+        let mut read = |t: &mut Targets| t.read_followed(&mut db).unwrap();
+        let title = |id| engine.get_doc(id).unwrap().map(|d| d.title);
+
+        // It is time to compare, which holds up neither a change nor its position.
+        read(&mut targets);
+        begins.recv().unwrap();
+        std::thread::sleep(targets.read_in().unwrap());
+        assert_eq!(targets.read_in(), Some(Duration::ZERO));
+        targets.note_row(&column, |_| Some(Cow::Borrowed("1")));
+        read(&mut targets);
+        assert_eq!(title(1).as_deref(), Some("one"));
+        assert!(!targets.is_unread());
+
+        // What comes meanwhile and asks for all is not in the reading that has begun.
+        targets.note_all(0);
+        assert!(targets.is_unread());
+        end.send(true).unwrap();
+        while begins.try_recv().is_err() {
+            std::thread::sleep(targets.read_in().unwrap());
+            read(&mut targets);
+        }
+        // Its position waits for the end of the second one, and other changes do not.
+        targets.note_row(&column, |_| Some(Cow::Borrowed("2")));
+        read(&mut targets);
+        assert!(targets.is_unread() && title(2).as_deref() == Some("two"));
+        end.send(true).unwrap();
+        while targets.is_unread() {
+            std::thread::sleep(targets.read_in().unwrap());
+            read(&mut targets);
+        }
+        assert!(targets.read_in().unwrap() > Duration::from_secs(3000));
+
+        // One that fails is still owed, and tried again later, or at once when more has come.
+        targets.note_all(0);
+        std::thread::sleep(WAIT_FOR_MORE);
+        read(&mut targets);
+        begins.recv().unwrap();
+        targets.note_all(0);
+        end.send(false).unwrap();
+        while begins.try_recv().is_err() {
+            std::thread::sleep(targets.read_in().unwrap().min(LOOK_EVERY));
+            read(&mut targets);
+        }
+        end.send(true).unwrap();
+        while targets.is_unread() {
+            std::thread::sleep(targets.read_in().unwrap());
+            read(&mut targets);
+        }
+        targets.note_all(0);
+        std::thread::sleep(WAIT_FOR_MORE);
+        read(&mut targets);
+        begins.recv().unwrap();
+        end.send(false).unwrap();
+        while targets.read_in().unwrap() <= LOOK_EVERY {
+            std::thread::sleep(targets.read_in().unwrap());
+            read(&mut targets);
+        }
+        assert!(targets.is_unread() && targets.read_in().unwrap() <= TRY_AGAIN_IN);
+        drop((targets, engine));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -732,17 +809,16 @@ mod tests {
                 tables: vec![FollowedTable {
                     schema: "s".into(),
                     table: "posts".into(),
-                    columns: vec!["id".into()],
-                    lookup: None,
+                    column: "id".into(),
                 }],
-                compare: Box::new(|| Ok(true)),
+                compare: Arc::new(|_| Ok(true)),
                 compare_every: Duration::from_secs(3600),
                 compare_in: Duration::from_secs(3600),
             });
             let column = targets.followed_columns("s.posts", &["id".to_owned()], true);
             // The database no longer has 2, and never had 9.
             for n in ["1", "2", "9"] {
-                targets.note_row(&column, false, |_| Some(Cow::Borrowed(n)));
+                targets.note_row(&column, |_| Some(Cow::Borrowed(n)));
             }
             let titles = HashMap::from([(1, "second")]);
             let mut db = Fake { titles, fails: None, asked: Vec::new() };
@@ -770,10 +846,5 @@ mod tests {
         );
         let sql = rows_with_ids("SELECT 1", "my`id", &ids, Dialect::MySql);
         assert!(sql.ends_with("talonsearch_rows.`my``id` IN ('a-1', _utf8mb4 x'69742773205c', 7)"));
-        let find = "SELECT a FROM t WHERE b IN ({ids}) OR c IN ({ids}) ; ";
-        assert_eq!(
-            lookup_for(find, &["1", "x'y"], Dialect::Postgres),
-            "SELECT a FROM t WHERE b IN ('1', 'x''y') OR c IN ('1', 'x''y')"
-        );
     }
 }

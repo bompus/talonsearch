@@ -3,8 +3,8 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import { TalonNativeIndex } from "../src/native.ts";
-import { project, run, until } from "./cli.ts";
-import { documents, start, type Program } from "./link.ts";
+import { freePort, project, run, until } from "./cli.ts";
+import { documents, openLink, start, type Program } from "./link.ts";
 
 export interface Database {
   url: string;
@@ -35,8 +35,6 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
       (SELECT ${join("t.name", "t.id")} FROM links l JOIN terms t ON t.id = l.term_id WHERE l.post_id = p.id) AS tags
     FROM posts p WHERE p.status = 'publish' -- only what readers see`;
   const follow = { posts: "id", meta: "post_id", links: "post_id" };
-  // As a renamed term, whose table does not have the IDs of its documents.
-  const terms = { column: "id", find: "SELECT post_id FROM links WHERE term_id IN ({ids});" };
 
   describe(`${label}, documents from several tables`, () => {
     let db: Database;
@@ -229,53 +227,79 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
       }
     }, 90_000);
 
-    test("a row can name its document in one of several columns, or through a query", async () => {
+    test("a view is read on a timer, and its tables can be followed", async () => {
       fill();
-      // The parts of a set are posts of their own, and their fields belong to the set.
-      db.exec("ALTER TABLE posts ADD COLUMN set_id bigint");
-      const ofSet = `SELECT p.id, p.title, (SELECT ${join("m.meta_value", "m.meta_id")} FROM meta m JOIN posts part ON part.id = m.post_id
-        WHERE p.id IN (part.id, part.set_id)) AS body,
-        (SELECT ${join("t.name", "t.id")} FROM links l JOIN terms t ON t.id = l.term_id WHERE l.post_id = p.id) AS tags
-        FROM posts p WHERE p.set_id IS NULL AND p.status = 'publish'`;
-      const find = "SELECT COALESCE(set_id, id) FROM posts WHERE id IN ({ids})";
-      const dir = served("found", {
-        query: "sets.sql",
-        follow: {
-          posts: ["id", "set_id"],
-          meta: { column: "post_id", find },
-          links: "post_id",
-          terms,
-        },
-      });
-      if (pg) {
-        db.exec("ALTER TABLE posts REPLICA IDENTITY FULL");
-      }
-      // A long query is easier to read in a file of its own.
-      fs.writeFileSync(path.join(dir, "sets.sql"), ofSet);
-      const checked = run(dir, ["check"], { DATABASE_URL: db.url }).json;
-      expect(checked.ok, JSON.stringify(checked)).toBe(true);
-      expect(checked.indexes[0].follow.hints.join()).not.toContain("does not name");
-      const p = start("talonsearch", ["serve"], dir, db.url);
+      db.exec(`CREATE VIEW site_search AS ${query.replace(/ --.*/, "")}`);
+      const env = { DATABASE_URL: db.url };
+      // The database never sends a change under the name of a view.
+      const plain = served("view", { query: undefined, table: "site_search", follow: undefined });
+      expect(run(plain, ["check"], env).json.indexes[0].mode).toBe("every 60s");
+      let p = start("talonsearch", ["serve"], plain, db.url);
       try {
-        await p.says("following changes");
-        db.exec("INSERT INTO posts (id, title, status, set_id) VALUES (20, 'Lid', 'publish', 2)");
-        db.exec("INSERT INTO meta (post_id, meta_key, meta_value) VALUES (20, 'item', 'lid')");
-        await arrives(p, dir, "2", "Pot: Bolt lid\nGarden");
-        db.exec("UPDATE meta SET meta_value = 'cover' WHERE post_id = 20");
-        await arrives(p, dir, "2", "Pot: Bolt cover\nGarden");
-        db.exec("UPDATE posts SET set_id = 1 WHERE id = 20");
-        await arrives(p, dir, "2", "Pot: Bolt\nGarden");
-        await arrives(p, dir, "1", "Mug: Acme blue red 99 cover\nGarden Kitchen");
-        db.exec("UPDATE terms SET name = 'Outdoors' WHERE id = 1");
-        await arrives(p, dir, "1", "Mug: Acme blue red 99 cover\nOutdoors Kitchen");
-        await arrives(p, dir, "2", "Pot: Bolt\nOutdoors");
-        db.exec("DELETE FROM posts WHERE id = 20");
-        await arrives(p, dir, "1", "Mug: Acme blue red 99\nOutdoors Kitchen");
+        await p.says("`posts` is read from table site_search every 60s");
+        await arrives(p, plain, "2", "Pot: Bolt\nGarden");
       } finally {
         await p.stop();
-        db.exec("ALTER TABLE posts DROP COLUMN set_id");
       }
-    }, 60_000);
+      // Also when it starts while the database is away.
+      const address = new URL(db.url);
+      const front = await freePort();
+      const to = Number(address.port);
+      let link = await openLink(front, () => to);
+      const away = served("view-away", {
+        query: undefined,
+        table: "site_search",
+        follow: undefined,
+      });
+      address.port = String(front);
+      try {
+        p = start("talonsearch", ["serve"], away, address.href);
+        await p.says("`posts` synced");
+        await p.stop();
+        link.close();
+        p = start("talonsearch", ["serve"], away, address.href);
+        await p.says("answering from the last copy");
+        const url = "http://localhost/indexes/posts/search?q=bolt";
+        const found = await fetch(url, { unix: path.join(away, "s.sock") });
+        expect(((await found.json()) as { total_hits: number }).total_hits).toBe(1);
+        link = await openLink(front, () => to);
+        await p.says("every 60s");
+      } finally {
+        await p.stop();
+        link.close();
+      }
+      const seen = { query: undefined, table: "site_search" };
+      const timed = served("view-timer", { ...seen, follow: undefined, every: "1s" });
+      p = start("talonsearch", ["serve"], timed, db.url);
+      try {
+        await arrives(p, timed, "2", "Pot: Bolt\nGarden");
+        db.exec("UPDATE meta SET meta_value = 'Bold' WHERE meta_value = 'Bolt'");
+        await arrives(p, timed, "2", "Pot: Bold\nGarden");
+      } finally {
+        await p.stop();
+      }
+      const dir = served("view-follow", { ...seen, every: "4s" });
+      const checked = run(dir, ["check"], env).json;
+      expect(checked.ok, JSON.stringify(checked)).toBe(true);
+      expect(checked.indexes[0].follow.hints).toEqual([expect.stringMatching(/terms.*every 4s/)]);
+      p = start("talonsearch", ["serve"], dir, db.url);
+      try {
+        await p.says("`posts` is compared with all of table site_search every 4s");
+        await p.says("following changes");
+        db.exec("UPDATE meta SET post_id = 1 WHERE meta_value = 'Bold'");
+        await arrives(p, dir, "2", "Pot: Garden");
+        await arrives(p, dir, "1", "Mug: Acme blue red Bold\nGarden Kitchen");
+        expect(p.log()).not.toContain("compared with its query");
+        db.exec("UPDATE terms SET name = 'Outdoors' WHERE id = 1");
+        await arrives(p, dir, "2", "Pot: Outdoors");
+      } finally {
+        await p.stop();
+      }
+      db.exec("DROP VIEW site_search");
+      const wrong = served("view-not", { ...seen, table: "posts" }, {});
+      expect(run(wrong, ["check"], env).out).toContain("a table is followed without `follow`");
+      expect(run(wrong, ["serve"], env).err).toContain("a table is followed without `follow`");
+    }, 90_000);
 
     test("everything is compared now and then, which finds changes that were not followed", async () => {
       fill();
@@ -283,9 +307,12 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
       const p = start("talonsearch", ["serve"], dir, db.url);
       try {
         await p.says("following changes");
+        db.exec("UPDATE posts SET title = 'Pit' WHERE id = 2");
+        await arrives(p, dir, "2", "Pit: Bolt\nGarden");
+        await Bun.sleep(500);
         // `follow` does not name this table.
         db.exec("UPDATE terms SET name = 'Outdoors' WHERE id = 1");
-        await arrives(p, dir, "2", "Pot: Bolt\nOutdoors");
+        await arrives(p, dir, "2", "Pit: Bolt\nOutdoors");
         await p.says("compared with its query: 2 written");
         db.exec("UPDATE posts SET title = 'Pan' WHERE id = 2");
         await arrives(p, dir, "2", "Pan: Bolt\nOutdoors");
@@ -338,91 +365,102 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
       }
     }, 90_000);
 
-    test("a kill at any moment loses nothing", async () => {
-      fill();
-      db.exec(
-        `INSERT INTO posts (title, status) VALUES ${Array.from({ length: 300 }, (_, i) => `('Post ${i}', 'publish')`).join(", ")}`,
-      );
-      const dir = served("storm", { follow: { ...follow, terms } });
-      let p = start("talonsearch", ["serve"], dir, db.url);
-      await p.says("following changes");
-      let seed = 11;
-      const below = (n: number): number => {
-        seed = (Math.imul(seed, 1_103_515_245) + 12_345) >>> 0;
-        return (seed >>> 8) % n;
-      };
-      const post = (): number => 1000 + below(300);
-      const change = (): string => {
-        const [a, b, word] = [post(), post(), `w${below(100_000)}`];
-        return [
-          `UPDATE meta SET meta_value = '${word}' WHERE post_id = ${a}`,
-          `INSERT INTO meta (post_id, meta_key, meta_value) VALUES (${a}, 'item', '${word}'), (${b}, 'vendor', '${word}')`,
-          `DELETE FROM meta WHERE post_id = ${a}`,
-          `UPDATE meta SET post_id = ${b} WHERE post_id = ${a}`,
-          `UPDATE posts SET status = '${below(3) ? "publish" : "trash"}', title = '${word}' WHERE id = ${a}`,
-          `DELETE FROM posts WHERE id = ${a}`,
-          `INSERT INTO posts (id, title, status) VALUES (${a}, '${word}', 'publish')`,
-          `INSERT INTO links VALUES (${a}, ${1 + below(2)})`,
-          `DELETE FROM links WHERE post_id = ${a}`,
-          `UPDATE posts SET id = ${b} WHERE id = ${a}`,
-          `UPDATE links SET post_id = ${b} WHERE post_id = ${a}`,
-          `UPDATE meta SET post_id = NULL WHERE post_id = ${a}`,
-          replace("posts", `${a}, '${word}', 'publish'`),
-          `UPDATE terms SET name = '${word}' WHERE id = ${1 + below(2)}`,
-        ][below(14)]!;
-      };
-      try {
-        const end = Date.now() + 6_000;
-        const clients = Array.from({ length: 4 }, async () => {
-          while (Date.now() < end) {
-            // Some fail, as two of them put back the same post.
-            const all = [change(), change()];
-            const undone = below(4) === 0 ? change() : undefined;
-            await sql
-              .begin(async (tx) => {
-                for (const one of all) {
-                  await tx.unsafe(one);
-                }
-                if (undone) {
-                  await tx.unsafe("SAVEPOINT part");
-                  await tx.unsafe(undone).catch(() => {});
-                  await tx.unsafe("ROLLBACK TO SAVEPOINT part");
-                }
-              })
-              .catch(() => {});
-            await Bun.sleep(1);
-          }
-        });
-        for (let i = 0; i < 4; i++) {
-          await Bun.sleep(500);
-          // Not with `db.exec`, during which the others could not end their transactions.
-          await sql.unsafe(
-            [
+    // The second time everything is compared all the while, which must not put an older row in place.
+    test.each(["15m", "1s"])(
+      "a kill at any moment loses nothing, compared every %s",
+      async (every) => {
+        fill();
+        db.exec(
+          `INSERT INTO posts (title, status) VALUES ${Array.from({ length: 300 }, (_, i) => `('Post ${i}', 'publish')`).join(", ")}`,
+        );
+        const dir = served(`storm-${every}`, { every });
+        let p = start("talonsearch", ["serve"], dir, db.url);
+        await p.says("following changes");
+        let seed = 11;
+        const below = (n: number): number => {
+          seed = (Math.imul(seed, 1_103_515_245) + 12_345) >>> 0;
+          return (seed >>> 8) % n;
+        };
+        const post = (): number => 1000 + below(300);
+        const change = (): string => {
+          const [a, b, word] = [post(), post(), `w${below(100_000)}`];
+          return [
+            `UPDATE meta SET meta_value = '${word}' WHERE post_id = ${a}`,
+            `INSERT INTO meta (post_id, meta_key, meta_value) VALUES (${a}, 'item', '${word}'), (${b}, 'vendor', '${word}')`,
+            `DELETE FROM meta WHERE post_id = ${a}`,
+            `UPDATE meta SET post_id = ${b} WHERE post_id = ${a}`,
+            `UPDATE posts SET status = '${below(3) ? "publish" : "trash"}', title = '${word}' WHERE id = ${a}`,
+            `DELETE FROM posts WHERE id = ${a}`,
+            `INSERT INTO posts (id, title, status) VALUES (${a}, '${word}', 'publish')`,
+            `INSERT INTO links VALUES (${a}, ${1 + below(2)})`,
+            `DELETE FROM links WHERE post_id = ${a}`,
+            `UPDATE posts SET id = ${b} WHERE id = ${a}`,
+            `UPDATE links SET post_id = ${b} WHERE post_id = ${a}`,
+            `UPDATE meta SET post_id = NULL WHERE post_id = ${a}`,
+            replace("posts", `${a}, '${word}', 'publish'`),
+          ][below(13)]!;
+        };
+        try {
+          const end = Date.now() + 6_000;
+          const clients = Array.from({ length: 4 }, async () => {
+            while (Date.now() < end) {
+              // Some fail, as two of them put back the same post.
+              const all = [change(), change()];
+              const undone = below(4) === 0 ? change() : undefined;
+              await sql
+                .begin(async (tx) => {
+                  for (const one of all) {
+                    await tx.unsafe(one);
+                  }
+                  if (undone) {
+                    await tx.unsafe("SAVEPOINT part");
+                    await tx.unsafe(undone).catch(() => {});
+                    await tx.unsafe("ROLLBACK TO SAVEPOINT part");
+                  }
+                })
+                .catch(() => {});
+              await Bun.sleep(1);
+            }
+          });
+          for (let i = 0; i < 4; i++) {
+            await Bun.sleep(500);
+            const whole = [
               "TRUNCATE TABLE links",
               "ALTER TABLE meta ADD COLUMN storm int",
               "UPDATE meta SET storm = 1",
               "ALTER TABLE meta DROP COLUMN storm",
-            ][i]!,
-          );
-          await Bun.sleep(500);
-          const gone = new Promise((done) => p.process.once("exit", done));
-          p.process.kill("SIGKILL");
-          await gone;
-          p = start("talonsearch", ["serve"], dir, db.url);
-          await p.says("following changes");
-          // The changes from before a table has another column are of no use to MySQL's followers.
-          if (pg || i === 0) {
-            expect(p.log()).not.toContain("filled from");
+            ][i]!;
+            // Not with `db.exec`, during which the others could not end their transactions. The database
+            // may take it back for one of theirs.
+            await until(whole, async () => {
+              await sql.unsafe(whole);
+              return true;
+            });
+            await Bun.sleep(500);
+            const gone = new Promise((done) => p.process.once("exit", done));
+            p.process.kill("SIGKILL");
+            await gone;
+            p = start("talonsearch", ["serve"], dir, db.url);
+            await p.says("following changes");
+            // The changes from before a table has another column are of no use to MySQL's followers.
+            if (pg || i === 0) {
+              expect(p.log()).not.toContain("filled from");
+            }
           }
+          await Promise.all(clients);
+          db.exec("INSERT INTO posts (id, title, status) VALUES (9999, 'Last', 'publish')");
+          await arrives(p, dir, "9999", "Last: ");
+          const right = await wanted();
+          for (let i = 0; i < 20; i++) {
+            expect(indexed(dir)).toEqual(right);
+            await Bun.sleep(every === "1s" ? 100 : 0);
+          }
+        } finally {
+          await p.stop();
         }
-        await Promise.all(clients);
-        db.exec("INSERT INTO posts (id, title, status) VALUES (9999, 'Last', 'publish')");
-        await arrives(p, dir, "9999", "Last: ");
-        expect(indexed(dir)).toEqual(await wanted());
-      } finally {
-        await p.stop();
-      }
-    }, 90_000);
+      },
+      90_000,
+    );
 
     test("a change that comes just as something is saved is not left waiting", async () => {
       fill();
@@ -546,30 +584,25 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
       () => {
         db.exec("CREATE TABLE fixed (id binary(4) PRIMARY KEY, title varchar(20))");
         db.exec("INSERT INTO fixed VALUES ('ab', 'Padded')");
-        for (const how of [
-          "id",
-          { column: "id", find: "SELECT id FROM fixed WHERE id IN ({ids})" },
-        ]) {
-          const dir = project(`tables-${label}-binary-${typeof how}`, {
-            ...{ http: "none", http_unix: "s.sock" },
-            indexes: {
-              f: {
-                id_type: "string",
-                source: {
-                  url: "$DATABASE_URL",
-                  query: "SELECT id, title FROM fixed",
-                  follow: { fixed: how },
-                },
+        const dir = project(`tables-${label}-binary`, {
+          ...{ http: "none", http_unix: "s.sock" },
+          indexes: {
+            f: {
+              id_type: "string",
+              source: {
+                url: "$DATABASE_URL",
+                query: "SELECT id, title FROM fixed",
+                follow: { fixed: "id" },
               },
             },
-          });
-          for (const command of ["check", "serve"]) {
-            const r = run(dir, [command], { DATABASE_URL: db.url });
-            expect([r.code, r.out + r.err]).toEqual([
-              1,
-              expect.stringContaining("`id` of shop.fixed is binary(4)"),
-            ]);
-          }
+          },
+        });
+        for (const command of ["check", "serve"]) {
+          const r = run(dir, [command], { DATABASE_URL: db.url });
+          expect([r.code, r.out + r.err]).toEqual([
+            1,
+            expect.stringContaining("`id` of shop.fixed is binary(4)"),
+          ]);
         }
       },
       60_000,
@@ -640,26 +673,6 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
         // The others go on.
         db.exec("UPDATE variants SET sku = 'dos' WHERE sku = 'two'");
         await arrives(p, dir, "2", "Pot: dos");
-      } finally {
-        await p.stop();
-      }
-    }, 60_000);
-
-    test("a document gets free of a row that `find` no longer leads to", async () => {
-      fill();
-      // The row itself says which document it belongs to, and `find` asks when that is over.
-      const find = "SELECT post_id FROM meta WHERE meta_id IN ({ids})";
-      const dir = served("owner", { follow: { ...follow, meta: { column: "meta_id", find } } });
-      const hints = run(dir, ["check"], { DATABASE_URL: db.url }).json.indexes[0].follow.hints;
-      const p = start("talonsearch", ["serve"], dir, db.url);
-      try {
-        await p.says("following changes");
-        db.exec("UPDATE meta SET post_id = 1 WHERE meta_value = 'Bolt'");
-        await arrives(p, dir, "2", "Pot: \nGarden".replace(" \n", " "));
-        await arrives(p, dir, "1", "Mug: Acme blue red Bolt\nGarden Kitchen");
-        db.exec("DELETE FROM meta WHERE meta_value = 'Bolt'");
-        await arrives(p, dir, "1", "Mug: Acme blue red\nGarden Kitchen");
-        expect(hints.join()).toContain("reads that table itself");
       } finally {
         await p.stop();
       }
@@ -789,7 +802,7 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
       expect(good["ok"], JSON.stringify(good)).toBe(true);
       expect(good["mode"]).toBe("live");
       expect(good["follow"].problems).toEqual([]);
-      expect(good["follow"].compared_every_seconds).toBe(86_400);
+      expect(good["follow"].compared_every_seconds).toBe(900);
       expect(good["follow"].one_document_ms).toBeGreaterThan(0);
       expect(good["follow"].hints).toEqual([expect.stringContaining("terms")]);
       const problem = (source: object): string => {
@@ -804,8 +817,6 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
       expect(problem({ follow: { meta: "meta_value" } })).toContain(
         "name the columns that hold `id`",
       );
-      const broken = { column: "id", find: "SELECT nothing FROM links WHERE term_id IN ({ids})" };
-      expect(problem({ follow: { ...follow, terms: broken } })).toContain("nothing");
       db.exec("CREATE VIEW seen AS SELECT id FROM posts");
       expect(problem({ follow: { ...follow, seen: "id" } })).toContain("is a view");
       const text = pg ? "'post-' || p.id" : "CONCAT('post-', p.id)";
@@ -823,12 +834,11 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
         }
       }
       for (const [source, why] of [
-        [{ query: undefined, table: "posts" }, "`follow` works with `query`"],
         [{ follow: {} }, "`follow` is empty"],
-        [{ follow: { posts: [] } }, "names no column of posts"],
-        [{ follow: { terms: { column: "id", find: "SELECT 1" } } }, "needs {ids}"],
+        [{ follow: { posts: ["id", "parent"] } }, "Name the column of posts that has the ID"],
+        [{ follow: { terms: { column: "id", find: "SELECT 1" } } }, "or leave the table out"],
         [{ query: "missing.sql" }, "cannot read the query in"],
-        [{ follow: { terms: 7 } }, "`follow` needs for each table"],
+        [{ follow: { terms: 7 } }, "`follow` takes one column for each table"],
       ] as const) {
         expect(run(served("wrong", source), ["check"], { DATABASE_URL: db.url }).err).toContain(
           why,
@@ -841,106 +851,99 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
         path.join(import.meta.dir, "../../../docs/several-tables.md"),
         "utf8",
       );
-      /** The blocks below a heading, by their file name or the start of their text. */
-      const blocks = (heading: string): { file: string; code: string }[] => {
-        const part = page.split(/^## /m).find((p) => p.startsWith(heading)) ?? "";
-        return [...part.matchAll(/^ *```\w+(?: (\S+))?\n([\s\S]*?)^ *```$/gm)].map((m) => ({
-          file: m[1] ?? "",
-          code: m[2] ?? "",
-        }));
-      };
-      const statements = (heading: string): string[] =>
-        blocks(heading)
-          .filter((b) => b.file === "" && /^(CREATE|ALTER TABLE|GRANT)/.test(b.code))
-          .map((b) => b.code);
+      const part = (heading: string): string =>
+        page.split(/^## /m).find((p) => p.startsWith(heading)) ?? "";
+      const code = (text: string, kind: string): string[] =>
+        [...text.matchAll(new RegExp(`^\`\`\`${kind}\\n([\\s\\S]*?)^\`\`\`$`, "gm"))].map(
+          (m) => m[1]!,
+        );
+      const config = code(page, "json talonsearch.json")[0]!;
+      const follow = code(part("Within a second"), "json")[0]!;
       const server = /:(\d+)\//.exec(db.url)?.[1];
+      /** Makes the view, and has a login read it that may read nothing else, unless it follows the tables. */
       const steps = async (
-        heading: string,
-        url: string,
-        exec: (change: string) => unknown,
-        changes: [string, string, string][],
-        hides: { ids: string[]; shown: string; changes: string[]; members?: boolean } = {
-          ids: ["1"],
-          shown: "1",
-          changes: [],
-        },
+        name: string,
+        view: string,
+        conf: string,
+        found: [string, string][],
+        followed: [string, string, string][] = [],
       ): Promise<void> => {
-        const dir = project(`tables-${label}-docs-${heading.length}-${hides.members === true}`);
-        // What the page adds to them for posts that only members may read.
-        const [rule, tables] = hides.members
-          ? ["AND NOT EXISTS", '"wp_pmpro'].map(
-              (start) => blocks(heading).find((b) => b.code.trim().startsWith(start))?.code ?? "",
-            )
-          : ["", ""];
-        for (const { file, code } of blocks(heading).filter((b) => b.file !== "")) {
-          const text = file.endsWith(".json")
-            ? code
-                .replace("{", '{ "http": "none", "http_unix": "s.sock",')
-                .replace('"follow": {', `"follow": {${tables ? `${tables},` : ""}`)
-            : code + rule;
-          fs.writeFileSync(path.join(dir, file), text);
+        const of = pg ? "shop" : "wordpress";
+        const url = pg
+          ? `postgres://reader@127.0.0.1:${server}/${of}`
+          : `mariadb://${followed.length > 0 ? "search" : "reader"}:pw@127.0.0.1:${server}/${of}?sslmode=no-verify`;
+        const sql = new Bun.SQL(
+          pg
+            ? `postgres://app@127.0.0.1:${server}/${of}`
+            : `mysql://app:pw@127.0.0.1:${server}/${of}`,
+          { max: 1, ...{ allowPublicKeyRetrieval: true } },
+        );
+        await sql.unsafe("DROP VIEW IF EXISTS site_search");
+        await sql.unsafe(view);
+        if (pg) {
+          await sql.unsafe("GRANT SELECT ON site_search TO reader");
+        } else {
+          db.exec("GRANT SELECT ON wordpress.site_search TO reader@'127.0.0.1'");
         }
-        const env = { DATABASE_URL: url };
-        const checked = run(dir, ["check"], env);
+        const dir = project(`tables-${label}-docs-${name}`);
+        fs.writeFileSync(
+          path.join(dir, "talonsearch.json"),
+          conf.replace("{", '{ "http": "none", "http_unix": "s.sock",'),
+        );
+        const checked = run(dir, ["check"], { DATABASE_URL: url });
         expect(checked.json?.ok, checked.out + checked.err).toBe(true);
-        const name = checked.json.indexes[0].index;
+        const all = () => documents(path.join(dir, "talonsearch-data/site"));
         const p = start("talonsearch", ["serve"], dir, url);
-        const all = () => documents(path.join(dir, "talonsearch-data", name));
-        const now = () => JSON.stringify(all()["1"]);
         try {
-          await p.says("following changes");
-          for (const [change, before, after] of changes) {
-            expect(now()).toContain(before);
-            await exec(change);
-            await until(
-              () => `${after} in ${now()}: ${p.log()}`,
-              async () => now().includes(after) && !now().includes(before),
-            );
+          await p.says(followed.length > 0 ? "following changes" : "every 60s");
+          await until(p.log, async () => Object.keys(all()).length === found.length);
+          for (const [key, text] of found) {
+            expect(JSON.stringify(all()[key])).toContain(text);
           }
-          expect(Object.keys(all()).toSorted()).toEqual(hides.ids);
-          for (const change of hides.changes) {
-            await exec(`START TRANSACTION; ${change}; COMMIT`);
+          for (const [change, key, text] of followed) {
+            await sql.unsafe(change);
             await until(
-              () => `${hides.shown} to go after ${change}: ${p.log()}`,
-              async () => !(hides.shown in all()),
+              () => `${text} in ${JSON.stringify(all())}: ${p.log()}`,
+              async () => JSON.stringify(all()[key] ?? "").includes(text),
             );
-            await exec(
-              "UPDATE wordpress.wp_posts SET post_password = '', post_status = 'publish' WHERE ID IN (15, 16)",
-            );
-            await exec("DELETE FROM wordpress.wp_term_relationships WHERE object_id IN (15, 16)");
-            await exec("DELETE FROM wordpress.wp_pmpro_memberships_pages WHERE page_id = 15");
-            await until(p.log, async () => hides.shown in all());
           }
         } finally {
           await p.stop();
+          await sql.close();
         }
       };
       if (pg) {
         db.exec("CREATE DATABASE shop");
-        const heading = "Your own shop on PostgreSQL";
+        db.exec("CREATE ROLE reader LOGIN");
         const shop = new Bun.SQL(`postgres://app@127.0.0.1:${server}/shop`, { max: 1 });
-        try {
-          for (const text of statements(heading)) {
-            await shop.unsafe(text).simple();
-          }
-          await shop
-            .unsafe(`INSERT INTO products VALUES (1, 'Mug', 'Holds tea', 12.5, true);
-              INSERT INTO variants VALUES (1, 1, 'MUG-R', 'red'); INSERT INTO tags VALUES (1, 'kitchen');
-              INSERT INTO product_tags VALUES (1, 1)`)
-            .simple();
-          const at = `postgres://search@127.0.0.1:${server}/shop`;
-          await steps(heading, at, (change) => shop.unsafe(change), [
-            ["UPDATE variants SET sku = 'MUG-S'", "MUG-R", "MUG-S"],
-            ["UPDATE tags SET name = 'garden'", "kitchen", "garden"],
-            ["DELETE FROM variants", "MUG-S", "garden"],
-          ]);
-        } finally {
-          await shop.close();
-        }
+        await shop
+          .unsafe(`CREATE TABLE products (id bigint PRIMARY KEY, name text, description text, active boolean);
+            CREATE TABLE variants (id bigint PRIMARY KEY, product_id bigint, sku text, color text);
+            CREATE TABLE tags (id bigint PRIMARY KEY, name text);
+            CREATE TABLE product_tags (product_id bigint, tag_id bigint, PRIMARY KEY (product_id, tag_id));
+            INSERT INTO products VALUES (1, 'Mug', 'Holds tea', true), (2, 'Old', 'Gone', false);
+            INSERT INTO variants VALUES (1, 1, 'MUG-R', 'red'); INSERT INTO tags VALUES (1, 'kitchen');
+            INSERT INTO product_tags VALUES (1, 1)`)
+          .simple();
+        await shop.close();
+        const view = code(part("Your own shop"), "sql")[0]!;
+        await steps("shop", view, config, [["1", "MUG-R red"]]);
+        // The way around a view that holds on to its columns.
+        const dir = project(`tables-${label}-docs-file`);
+        const [asView, asQuery] = [
+          '"table": "site_search"',
+          '"query": "site_search.sql", "every": "1m"',
+        ];
+        expect(part("Your own shop")).toContain(asQuery);
+        fs.writeFileSync(path.join(dir, "talonsearch.json"), config.replace(asView, asQuery));
+        fs.writeFileSync(path.join(dir, "site_search.sql"), view.replace(/^CREATE VIEW.*\n/, ""));
+        const url = `postgres://app@127.0.0.1:${server}/shop`;
+        const { json } = run(dir, ["check"], { DATABASE_URL: url });
+        expect(json.indexes[0].indexed[0].code).toBe("MUG-R red");
         return;
       }
       db.exec("CREATE DATABASE wordpress");
-      // The columns that the queries use, of the tables that WordPress makes.
+      // The columns that the views use, of the tables that WordPress makes.
       db.exec(`USE wordpress;
         CREATE TABLE wp_posts (ID bigint unsigned AUTO_INCREMENT PRIMARY KEY, post_date datetime, post_content longtext, post_title text,
           post_excerpt text, post_status varchar(20), post_password varchar(255) DEFAULT '', post_parent bigint unsigned DEFAULT 0, post_type varchar(20), KEY post_parent (post_parent));
@@ -950,82 +953,58 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
         CREATE TABLE wp_term_relationships (object_id bigint unsigned, term_taxonomy_id bigint unsigned, PRIMARY KEY (object_id, term_taxonomy_id), KEY tt (term_taxonomy_id));
         INSERT INTO wp_posts VALUES (1, '2026-12-01', 'Text', 'Hello', 'Short', 'publish', '', 0, 'post'),
           (10, '2026-12-01', 'Locked', 'Locked', '', 'publish', 'pw', 0, 'post'), (11, '2026-12-01', 'Private', 'Private', '', 'private', '', 0, 'post'),
-          (12, '2026-12-01', 'Members', 'Members', '', 'publish', '', 0, 'post'), (13, '2026-12-01', 'Club', 'Club', '', 'publish', '', 0, 'post'),
+          
           (14, '2026-12-01', 'Hidden', 'Hidden', '', 'publish', '', 0, 'product'), (15, '2026-12-01', 'Open', 'Open', '', 'publish', '', 0, 'post'),
           (16, '2026-12-01', 'Listed', 'Listed', '', 'publish', '', 0, 'product'), (17, '2026-12-01', 'Locked', 'Locked', '', 'publish', 'pw', 0, 'product');
         INSERT INTO wp_postmeta VALUES (1, 1, 'subtitle', 'below'), (2, 1, '_price', '12.50'), (3, 1, '_sku', 'MUG');
-        INSERT INTO wp_terms VALUES (5, 'News', 'news'), (6, 'Mugs', 'mugs'), (7, 'exclude-from-search', 'exclude-from-search'), (4, 'Club', 'club');
-        INSERT INTO wp_term_taxonomy VALUES (8, 5, 'category'), (9, 6, 'product_cat'), (10, 7, 'product_visibility'), (11, 4, 'category');
-        INSERT INTO wp_term_relationships VALUES (1, 8), (1, 9), (13, 11), (14, 10);
-        CREATE TABLE wp_pmpro_memberships_pages (membership_id int unsigned, page_id bigint unsigned, UNIQUE KEY (page_id, membership_id));
-        CREATE TABLE wp_pmpro_memberships_categories (membership_id int unsigned, category_id int unsigned, UNIQUE KEY (membership_id, category_id));
-        INSERT INTO wp_pmpro_memberships_pages VALUES (1, 12); INSERT INTO wp_pmpro_memberships_categories VALUES (1, 4)`);
-      statements("WordPress").forEach((text) => db.exec(text));
-      const at = `mariadb://search:choose-one@127.0.0.1:${server}/wordpress?sslmode=no-verify`;
+        INSERT INTO wp_terms VALUES (5, 'News', 'news'), (6, 'Mugs', 'mugs'), (7, 'exclude-from-search', 'exclude-from-search');
+        INSERT INTO wp_term_taxonomy VALUES (8, 5, 'category'), (9, 6, 'product_cat'), (10, 7, 'product_visibility');
+        INSERT INTO wp_term_relationships VALUES (1, 8), (1, 9), (14, 10)`);
+      for (const [user, right] of [
+        ["reader"],
+        ["search", "REPLICATION SLAVE, REPLICATION CLIENT"],
+      ]) {
+        db.exec(`CREATE USER ${user}@'127.0.0.1' IDENTIFIED BY 'pw'`);
+        if (right) {
+          db.exec(
+            `GRANT ${right} ON *.* TO ${user}@'127.0.0.1'; GRANT SELECT ON wordpress.* TO ${user}@'127.0.0.1'`,
+          );
+        }
+      }
+      const [posts, fields] = code(part("WordPress"), "sql") as [string, string];
+      await steps("posts", posts, config, [
+        ["1", "News"],
+        ["15", "Open"],
+      ]);
+      const more = posts.replace("AS more\n", () => `AS more,\n${fields}`);
+      const both = config.replace('"more"]', '"more", "fields"]');
+      await steps("fields", more, both, [
+        ["1", "below"],
+        ["15", "Open"],
+      ]);
+      const table = '"table": "site_search"';
+      const source = config.replace(table, () => `${table}, ${follow}`);
       await steps(
-        "WordPress",
-        at,
-        (change) => db.exec(change),
+        "follow",
+        more,
+        source.replace('"more"]', '"more", "fields"]'),
         [
-          [
-            "UPDATE wordpress.wp_postmeta SET meta_value = 'under' WHERE meta_id = 1",
-            "below",
-            "under",
-          ],
-          ["UPDATE wordpress.wp_terms SET name = 'Events' WHERE term_id = 5", "News", "Events"],
+          ["1", "below"],
+          ["15", "Open"],
         ],
-        {
-          // Members are a matter of the plugin's own tables, so this query has their posts too.
-          ids: ["1", "12", "13", "15"],
-          shown: "15",
-          changes: [
-            "UPDATE wordpress.wp_posts SET post_password = 'pw' WHERE ID = 15",
-            "UPDATE wordpress.wp_posts SET post_status = 'private' WHERE ID = 15",
-          ],
-        },
-      );
-      await steps("WordPress", at, (change) => db.exec(change), [], {
-        ids: ["1", "15"],
-        shown: "15",
-        changes: [
-          "INSERT INTO wordpress.wp_pmpro_memberships_pages VALUES (1, 15)",
-          "INSERT INTO wordpress.wp_term_relationships VALUES (15, 11)",
-        ],
-        members: true,
-      });
-      db.exec("UPDATE wordpress.wp_posts SET post_type = 'product' WHERE ID = 1");
-      await steps(
-        "WooCommerce",
-        at,
-        (change) => db.exec(change),
         [
-          [
-            "UPDATE wordpress.wp_postmeta SET meta_value = '9' WHERE meta_id = 2",
-            "12.5",
-            '"price":9',
-          ],
-          [
-            `INSERT INTO wordpress.wp_posts VALUES (2, NOW(), '', 'Red', '', 'publish', '', 1, 'product_variation');
-           INSERT INTO wordpress.wp_postmeta VALUES (4, 2, '_sku', 'MUG-R')`,
-            '"code":"MUG"',
-            "MUG-R",
-          ],
-          [
-            "UPDATE wordpress.wp_postmeta SET meta_value = 'CUP-R' WHERE meta_id = 4",
-            "MUG-R",
-            "CUP-R",
-          ],
-          ["UPDATE wordpress.wp_terms SET name = 'Cups' WHERE term_id = 6", "Mugs", "Cups"],
+          ["UPDATE wp_postmeta SET meta_value = 'under' WHERE meta_id = 1", "1", "under"],
+          ["UPDATE wp_posts SET post_title = 'Shut' WHERE ID = 15", "15", "Shut"],
+          ["UPDATE wp_posts SET post_password = '' WHERE ID = 10", "10", "Locked"],
         ],
-        {
-          ids: ["1", "16"],
-          shown: "16",
-          changes: [
-            "UPDATE wordpress.wp_posts SET post_password = 'pw' WHERE ID = 16",
-            "INSERT INTO wordpress.wp_term_relationships VALUES (16, 10)",
-          ],
-        },
       );
+      db.exec(`USE wordpress; UPDATE wp_posts SET post_type = 'product' WHERE ID = 1;
+        INSERT INTO wp_posts VALUES (2, NOW(), '', 'Red', '', 'publish', '', 1, 'product_variation');
+        INSERT INTO wp_postmeta VALUES (4, 2, '_sku', 'MUG-R')`);
+      await steps("products", code(part("WooCommerce"), "sql")[0]!, config, [
+        ["1", "MUG MUG-R"],
+        ["16", "Listed"],
+      ]);
     }, 120_000);
   });
 }

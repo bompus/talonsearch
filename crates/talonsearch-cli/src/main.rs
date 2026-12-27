@@ -341,10 +341,7 @@ fn cmd_check(cfg: &Config, names: &[String]) -> io::Result<()> {
             out.push(json!({"index": idx.name, "source": null, "fields": mapper.known_fields()}));
             continue;
         };
-        let mode = match src.mode()? {
-            Mode::Live => "live".to_owned(),
-            Mode::Poll(d) => format!("every {}s", d.as_secs()),
-        };
+        let mut mode = src.mode()?;
         let mut sample: Vec<DocInput> = Vec::new();
         let began = Instant::now();
         let read = src.resolved_url().and_then(|u| Database::connect_info(&u)).and_then(|db| {
@@ -355,7 +352,8 @@ fn cmd_check(cfg: &Config, names: &[String]) -> io::Result<()> {
                 Ok(())
             })?;
             if src.follow.is_none() {
-                let wrong = if src.mode()? == Mode::Live { db.wrong_slot(src)? } else { None };
+                mode = db.with_timer(src)?.mode()?;
+                let wrong = if mode == Mode::Live { db.wrong_slot(src)? } else { None };
                 return wrong.map_or(Ok(Value::Null), |why| Err(fail(why)));
             }
             let took = began.elapsed();
@@ -363,6 +361,10 @@ fn cmd_check(cfg: &Config, names: &[String]) -> io::Result<()> {
                 sample.iter().map(|d| DocRef { id: d.id, key: d.key.clone() }).collect();
             db.check_follow(src, &mapper, &some, took)
         });
+        let mode = match mode {
+            Mode::Live => "live".to_owned(),
+            Mode::Poll(d) => format!("every {}s", d.as_secs()),
+        };
         let mut entry = json!({"index": idx.name, "source": src.describe(), "mode": mode});
         match read {
             Ok(follow) => {
@@ -513,7 +515,7 @@ fn cmd_sync(args: &Args, cfg: &Config, names: &[String]) -> io::Result<()> {
         // `serve` saved, and a failover could lose them after it, so `serve` reads the table again.
         let sync = |eng: &TalonEngine| {
             db::forget_position(&cfg.data_dir, &idx.name)?;
-            db::sync_index(&db, src, eng, args.allow_empty)
+            db::sync_index(&db, src, eng, args.allow_empty, &AtomicBool::new(false))
         };
         let r = if args.rebuild {
             rebuild(cfg, idx, args.allow_empty, sync)
@@ -823,7 +825,17 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
             stale,
         };
         match (db::group_key(src).map_err(|e| at(idx, &e))?, src.mode()?) {
-            (Some(key), _) => live.entry(key).or_default().push(item),
+            (Some(key), _) => {
+                if src.follow.is_some() {
+                    talonsearch_core::log!(
+                        "talonsearch: `{}` is compared with all of {} every {}s",
+                        item.name,
+                        src.describe(),
+                        src.compare_every()?.as_secs()
+                    );
+                }
+                live.entry(key).or_default().push(item);
+            }
             (None, Mode::Poll(every)) => polled.push((item, db, every)),
             (None, Mode::Live) => {}
         }
@@ -831,64 +843,29 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
 
     db::forget_old_positions(&cfg.data_dir, &live)?;
 
-    let sources = live.len() + polled.len();
+    // Each index with a source says once that it is filled.
+    let sources = live.values().map(Vec::len).sum::<usize>() + polled.len();
     let (filled, is_filled) = mpsc::channel::<()>();
 
     // Any source thread that cannot continue ends the process, so stale results are never served
     // quietly. A supervisor can then restart it.
     let (stop, stopped) = mpsc::channel::<io::Error>();
+    let tell = Tell { only_follows, filled, stop };
     for (key, group) in live {
-        let url = group[0].source.resolved_url()?;
         let dir = cfg.data_dir.clone();
-        let stop = stop.clone();
-        let filled = filled.clone();
+        let tell = tell.clone();
         thread::spawn(move || {
-            let mut filled = Some(filled);
-            let names: Vec<String> = group.iter().map(|l| l.name.clone()).collect();
-            let names = names.join(", ");
-            let e = db::keep_following(&url, &key, &group, &dir, only_follows, || {
-                talonsearch_core::log!("talonsearch: following changes for {names}");
-                let _ = filled.take().map(|f| f.send(()));
-            });
-            let _ = stop.send(io::Error::new(e.kind(), format!("live sync for {names}: {e}")));
+            let names = names_of(&group);
+            if let Err(e) = keep_in_step(&key, group, &dir, &tell) {
+                let e = io::Error::new(e.kind(), format!("live sync for {names}: {e}"));
+                let _ = tell.stop.send(e);
+            }
         });
     }
     for (item, db, every) in polled {
-        let mut filled = Some(filled.clone());
-        let stop = stop.clone();
-        thread::spawn(move || loop {
-            // Nothing can be found before the first round, so that one is tried again sooner.
-            let mut wait = every;
-            let res = db::sync_index(&db, &item.source, &item.engine, false);
-            item.stale.store(res.is_err(), Ordering::Relaxed);
-            if res.is_ok() {
-                let _ = filled.take().map(|f| f.send(()));
-            } else if only_follows && filled.is_some() {
-                wait = every.min(Duration::from_secs(5));
-            }
-            match res {
-                Err(e) if only_follows && filled.is_some() && !db.is_retryable(&e) => {
-                    let _ = stop.send(io::Error::new(e.kind(), format!("`{}`: {e}", item.name)));
-                    return;
-                }
-                Ok(r) if r.written + r.deleted > 0 => talonsearch_core::log!(
-                    "talonsearch: `{}` synced: {} written, {} unchanged, {} deleted",
-                    item.name,
-                    r.written,
-                    r.unchanged,
-                    r.deleted
-                ),
-                Ok(_) => {}
-                // The last good copy stays in place and the next round tries again.
-                Err(e) => talonsearch_core::log!(
-                    "talonsearch: `{}` could not sync: {e}; trying again in {}s",
-                    item.name,
-                    wait.as_secs()
-                ),
-            }
-            thread::sleep(wait);
-        });
+        read_on_a_timer(item, db, every, tell.clone());
     }
+    let Tell { stop, .. } = tell;
 
     if only_follows {
         drop(locks);
@@ -916,6 +893,87 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
         let _ = stop.send(e.unwrap_or_else(|| io::Error::other("the server stopped")));
     });
     Err(stopped.recv().unwrap_or_else(|_| io::Error::other("the server stopped")))
+}
+
+/// What the threads that fill indexes go by, and whom they tell.
+#[derive(Clone)]
+struct Tell {
+    /// Nothing listens, so there is nothing to answer from before all is filled.
+    only_follows: bool,
+    filled: mpsc::Sender<()>,
+    stop: mpsc::Sender<io::Error>,
+}
+
+fn names_of(group: &[LiveIndex]) -> String {
+    group.iter().map(|l| l.name.as_str()).collect::<Vec<_>>().join(", ")
+}
+
+/// Follows the tables of a group until waiting cannot help, and has its views read on a timer.
+fn keep_in_step(key: &str, mut group: Vec<LiveIndex>, dir: &Path, tell: &Tell) -> io::Result<()> {
+    db::set_timers(&mut group, tell.only_follows)?;
+    let mut tables = Vec::with_capacity(group.len());
+    for l in group {
+        if let Mode::Poll(every) = l.source.mode()? {
+            // Should the name become that of a table again.
+            db::forget_position(dir, &l.name)?;
+            let db = Database::connect_info(&l.source.resolved_url()?)?;
+            read_on_a_timer(l, db, every, tell.clone());
+        } else {
+            tables.push(l);
+        }
+    }
+    let Some(first) = tables.first() else { return Ok(()) };
+    let url = first.source.resolved_url()?;
+    let mut unfilled = tables.len();
+    Err(db::keep_following(&url, key, &tables, dir, tell.only_follows, || {
+        talonsearch_core::log!("talonsearch: following changes for {}", names_of(&tables));
+        for _ in 0..std::mem::take(&mut unfilled) {
+            let _ = tell.filled.send(());
+        }
+    }))
+}
+
+/// Makes an index equal to its source every so often, in a thread of its own.
+fn read_on_a_timer(item: LiveIndex, db: Database, every: Duration, tell: Tell) {
+    talonsearch_core::log!(
+        "talonsearch: `{}` is read from {} every {}s",
+        item.name,
+        item.source.describe(),
+        every.as_secs()
+    );
+    let mut is_filled = false;
+    thread::spawn(move || loop {
+        let res = db::sync_index(&db, &item.source, &item.engine, false, &AtomicBool::new(false));
+        item.stale.store(res.is_err(), Ordering::Relaxed);
+        if res.is_ok() && !std::mem::replace(&mut is_filled, true) {
+            let _ = tell.filled.send(());
+        }
+        // Nothing can be found before the first round, so that one is tried again sooner.
+        let is_awaited = tell.only_follows && !is_filled;
+        let wait = if is_awaited { every.min(Duration::from_secs(5)) } else { every };
+        match res {
+            Err(e) if is_awaited && !db.is_retryable(&e) => {
+                let e = io::Error::new(e.kind(), format!("`{}`: {e}", item.name));
+                let _ = tell.stop.send(e);
+                return;
+            }
+            Ok(r) if r.written + r.deleted > 0 => talonsearch_core::log!(
+                "talonsearch: `{}` synced: {} written, {} unchanged, {} deleted",
+                item.name,
+                r.written,
+                r.unchanged,
+                r.deleted
+            ),
+            Ok(_) => {}
+            // The last good copy stays in place and the next round tries again.
+            Err(e) => talonsearch_core::log!(
+                "talonsearch: `{}` could not sync: {e}; trying again in {}s",
+                item.name,
+                wait.as_secs()
+            ),
+        }
+        thread::sleep(wait);
+    });
 }
 
 #[cfg(test)]

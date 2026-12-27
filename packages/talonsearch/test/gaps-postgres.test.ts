@@ -169,12 +169,12 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
       s.exec("GRANT SELECT ON placed TO reader");
     }
     const front = await freePort();
-    // The address leads to the other server for a moment, when the rows are read. Before that are five
-    // queries for the publication and the slot.
+    // The address leads to the other server for a moment, when the rows are read. Before that are six
+    // queries, for the kind of table, the publication and the slot.
     let queries = 0;
     const link = await openLink(
       front,
-      (first) => (first?.includes("replication") || ++queries <= 5 ? db.port : other.port),
+      (first) => (first?.includes("replication") || ++queries <= 6 ? db.port : other.port),
       true,
     );
     const dir = served("placed", "placed");
@@ -182,7 +182,7 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
     let p = start("talonsearch", ["serve"], dir, url);
     try {
       await until(p.log, async () => /following changes|another server/.test(p.log()));
-      expect(queries).toBeGreaterThan(5);
+      expect(queries).toBeGreaterThan(6);
       link.to = () => db.port;
       await p.stop();
       p = start("talonsearch", ["serve"], dir, url);

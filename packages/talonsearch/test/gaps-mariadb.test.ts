@@ -205,9 +205,10 @@ describe.skipIf(!MARIADB_DIR)("MariaDB, rare cases", () => {
     const otherPort = await freePort();
     const other = await startMariaDb(path.join(tmpDir, "gaps-other"), otherPort, 2);
     const front = await freePort();
-    // The address leads to the other server for a moment, after the first one has said who it is.
+    // The address leads to the other server for a moment, after the first one has said that it
+    // has the table, and who it is.
     let connections = 0;
-    const link = await openLink(front, () => (++connections === 1 ? port : otherPort));
+    const link = await openLink(front, () => (++connections <= 2 ? port : otherPort));
     const dir = served("placed", []);
     const url = db.url.replace(`:${port}`, `:${front}`);
     let p: ReturnType<typeof start> | undefined;
