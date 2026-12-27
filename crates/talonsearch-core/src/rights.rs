@@ -39,7 +39,7 @@ pub fn take_rights(new: &Path, old: &Path) -> io::Result<()> {
 mod unix {
     use std::fs;
     use std::io;
-    use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{chown, lchown, MetadataExt, PermissionsExt};
     use std::path::Path;
 
     /// With this bit, what is made in a folder gets the group of the folder.
@@ -69,29 +69,51 @@ mod unix {
         fs::set_permissions(new, fs::Permissions::from_mode(0o700 | passed_on))
     }
 
-    /// Whether other users than those of the mode can enter the folder. On Linux they are on its access list,
-    /// which a new folder can get from the one around it. A mode of 0700 keeps them out as well.
+    /// Whether other users than those of the mode can enter the folder, or what is made in it gets other rights
+    /// than elsewhere. On Linux both are lists, which a new folder can get from the one around it. A mode of
+    /// 0700 keeps all of them out as well.
     #[cfg(target_os = "linux")]
     fn has_access_list(dir: &Path) -> io::Result<bool> {
         use std::os::unix::ffi::OsStrExt;
+        // Some file systems tell the mode as a list of its three parts, which lets nobody else in.
+        const ONLY_THE_MODE: isize = 4 + 3 * 8;
         let dir = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
-        let kind = c"system.posix_acl_access";
-        #[expect(unsafe_code, reason = "the standard library cannot read an attribute")]
-        // SAFETY: both texts end with a zero. Without room for the attribute, its length is told.
-        let len = unsafe { libc::getxattr(dir.as_ptr(), kind.as_ptr(), std::ptr::null_mut(), 0) };
-        if len >= 0 {
-            return Ok(true);
-        }
-        let e = io::Error::last_os_error();
-        match e.raw_os_error() {
+        for (kind, harmless) in
+            [(c"system.posix_acl_access", ONLY_THE_MODE), (c"system.posix_acl_default", -1)]
+        {
+            #[expect(unsafe_code, reason = "the standard library cannot read an attribute")]
+            // SAFETY: both texts end with a zero. Without room for the attribute, its length is told.
+            let len =
+                unsafe { libc::getxattr(dir.as_ptr(), kind.as_ptr(), std::ptr::null_mut(), 0) };
+            if len > harmless {
+                return Ok(true);
+            }
+            let e = io::Error::last_os_error();
             // It has none, or the file system has no such lists.
-            Some(libc::ENODATA | libc::EOPNOTSUPP) => Ok(false),
-            _ => Err(e),
+            if len < 0 && !matches!(e.raw_os_error(), Some(libc::ENODATA | libc::EOPNOTSUPP)) {
+                return Err(e);
+            }
         }
+        Ok(false)
+    }
+
+    /// Gives the folder and all in it to `owner`, which only the administrator can do.
+    fn give(path: &Path, owner: u32) -> io::Result<()> {
+        if fs::symlink_metadata(path)?.is_dir() {
+            for file in fs::read_dir(path)? {
+                give(&file?.path(), owner)?;
+            }
+        }
+        lchown(path, Some(owner), None)
     }
 
     /// Why nobody but this user may enter the new folder, if so.
     fn why_closed(new: &Path, old: &Path, was: &fs::Metadata) -> Option<String> {
+        if old.is_symlink() {
+            return Some(
+                "the old folder was a link, and those around its target may be closed".into(),
+            );
+        }
         #[cfg(target_os = "linux")]
         for (dir, which) in [(old, "old"), (new, "new")] {
             match has_access_list(dir) {
@@ -104,22 +126,39 @@ mod unix {
                 }
             }
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = old;
         let e = take_group(new, was).err()?;
+        // The group makes no difference when it may do what all others may.
+        let mode = was.permissions().mode();
+        if (mode >> 3) & 7 == mode & 7 && mode & PASSES_ITS_GROUP_ON == 0 {
+            return None;
+        }
         Some(format!("the new folder could not get the group {} of the old one: {e}", was.gid()))
     }
 
     pub(super) fn take_rights(new: &Path, old: &Path) -> io::Result<()> {
         let was = fs::metadata(old)?;
+        // Or the program that searches it, under a user of its own, could not enter it after a rebuild by the
+        // administrator. Another user cannot give it away, and keeps it.
+        if fs::metadata(new)?.uid() == 0 && was.uid() != 0 {
+            give(new, was.uid())?;
+        }
         if let Some(why) = why_closed(new, old, &was) {
             crate::log!(
-                "talonsearch: only the user of this program can open {} now, as {why}. Let others in by hand",
+                "talonsearch: only its own user can open {} now, as {why}. Let others in by hand",
                 old.display()
             );
-            return fs::set_permissions(new, fs::Permissions::from_mode(0o700));
+            return set_mode(new, 0o700);
         }
-        fs::set_permissions(new, was.permissions())
+        // The new folder is this user's, also when the old one was of another who could do less.
+        set_mode(new, (was.permissions().mode() & 0o7777) | 0o700)
+    }
+
+    /// Not every file system can change a mode, and there is nothing to change when it is right.
+    fn set_mode(dir: &Path, mode: u32) -> io::Result<()> {
+        if fs::metadata(dir)?.permissions().mode() & 0o7777 == mode {
+            return Ok(());
+        }
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode))
     }
 }
 
@@ -161,29 +200,69 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_folder_stays_closed_when_it_or_the_old_one_has_an_access_list() {
+        const LIST: &std::ffi::CStr = c"system.posix_acl_access";
+        const FOR_NEW: &std::ffi::CStr = c"system.posix_acl_default";
         let root = std::env::temp_dir().join(format!("talon_lists_{}", std::process::id()));
-        for (of_old, inherited) in [(false, false), (true, false), (false, true)] {
+        for (of_old, inherited) in
+            [(None, false), (Some(LIST), false), (Some(FOR_NEW), false), (None, true)]
+        {
             let _ = fs::remove_dir_all(&root);
             fs::create_dir_all(&root).unwrap();
             let (old, new) = (root.join("old"), root.join("new"));
             fs::create_dir(&old).unwrap();
             fs::set_permissions(&old, fs::Permissions::from_mode(0o750)).unwrap();
-            if of_old {
-                if let Err(e) = set_list(&old, c"system.posix_acl_access") {
+            if let Some(kind) = of_old {
+                if let Err(e) = set_list(&old, kind) {
                     return println!("this file system has no access lists: {e}");
                 }
             }
             if inherited {
-                set_list(&root, c"system.posix_acl_default").unwrap();
+                set_list(&root, FOR_NEW).unwrap();
             }
             create_dir_for(&new, &old).unwrap();
             assert_eq!(fs::metadata(&new).unwrap().mode() & 0o777, 0o700);
             take_rights(&new, &old).unwrap();
-            let is_open = !of_old && !inherited;
+            let is_open = of_old.is_none() && !inherited;
             let wanted = if is_open { 0o750 } else { 0o700 };
             let mode = fs::metadata(&new).unwrap().mode() & 0o777;
-            assert_eq!(mode, wanted, "old {of_old}, inherited {inherited}");
+            assert_eq!(mode, wanted, "old {of_old:?}, inherited {inherited}");
         }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Only the administrator can see it, as nobody else can give a folder away.
+    #[test]
+    fn the_user_of_an_index_keeps_it_when_the_administrator_rebuilds_it() {
+        const NOBODY: u32 = 65_534;
+        let root = std::env::temp_dir().join(format!("talon_owner_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let (old, new) = (root.join("old"), root.join("new"));
+        fs::create_dir(&old).unwrap();
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o700)).unwrap();
+        if std::os::unix::fs::chown(&old, Some(NOBODY), None).is_ok() {
+            create_dir_for(&new, &old).unwrap();
+            fs::create_dir(new.join("seg_1")).unwrap();
+            fs::write(new.join("seg_1/meta.json"), "").unwrap();
+            take_rights(&new, &old).unwrap();
+            assert_eq!(fs::metadata(&new).unwrap().mode() & 0o777, 0o700);
+            for path in [new.clone(), new.join("seg_1"), new.join("seg_1/meta.json")] {
+                assert_eq!(fs::metadata(&path).unwrap().uid(), NOBODY, "{}", path.display());
+            }
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_folder_in_the_place_of_a_link_stays_closed() {
+        let root = std::env::temp_dir().join(format!("talon_link_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("far")).unwrap();
+        let (old, new) = (root.join("old"), root.join("new"));
+        std::os::unix::fs::symlink("far", &old).unwrap();
+        create_dir_for(&new, &old).unwrap();
+        take_rights(&new, &old).unwrap();
+        assert_eq!(fs::metadata(&new).unwrap().mode() & 0o777, 0o700);
         fs::remove_dir_all(&root).unwrap();
     }
 
@@ -206,9 +285,17 @@ mod tests {
             unix::NO_CHOWN.set(true);
             create_dir_for(&new, &old).unwrap();
             take_rights(&new, &old).unwrap();
-            unix::NO_CHOWN.set(false);
             let m = fs::metadata(&new).unwrap();
             assert_eq!((m.gid(), m.mode() & 0o777), (ours, 0o700));
+            // Whoever is in neither group can enter this one, so the group does not matter.
+            fs::set_permissions(&old, fs::Permissions::from_mode(0o755)).unwrap();
+            take_rights(&new, &old).unwrap();
+            unix::NO_CHOWN.set(false);
+            assert_eq!(fs::metadata(&new).unwrap().mode() & 0o777, 0o755);
+            // This user keeps the folder, whatever the owner of the old one could do.
+            fs::set_permissions(&old, fs::Permissions::from_mode(0o570)).unwrap();
+            take_rights(&new, &old).unwrap();
+            assert_eq!(fs::metadata(&new).unwrap().mode() & 0o777, 0o770);
         }
         fs::remove_dir_all(&root).unwrap();
     }
