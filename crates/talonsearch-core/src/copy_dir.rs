@@ -13,7 +13,8 @@
 //! its generation is in the name of the log (`log_path`), so one rename replaces all of them. Stopping
 //! at any point leaves the state before or after it.
 
-use crate::copies::{file_sum, segment_sums, CopyFile, CopyState, Frames};
+use crate::checked::{whole_files, Damaged};
+use crate::copies::{file_sum, segment_sums, CopyFile, CopySegment, CopyState, Frames};
 use crate::freeze::create_private_dir;
 use crate::memtable::{sync_log, whole_writes};
 use crate::segment::{looks_like_segment_dir, remove_segment_dir, reserve_segment, MmapSegment};
@@ -78,6 +79,18 @@ fn sync_files(dir: &Path, files: &[CopyFile]) -> io::Result<()> {
         })
     })?;
     sync_dir(dir)
+}
+
+/// Refuses a segment with a file that was damaged at the leader: its checksum is right for what was sent, but
+/// not for what was once written. Segments of earlier versions do not say what that was.
+fn is_as_written(dir: &Path, sent: &CopySegment) -> io::Result<()> {
+    for (name, size, sum) in whole_files(dir)?.into_iter().flatten() {
+        if !sent.files.iter().any(|f| f.name == name && (f.size, f.sum) == (size, sum)) {
+            let why = format!("{}/{name} is damaged at the leader", sent.name);
+            return Err(Damaged::new(why).into());
+        }
+    }
+    Ok(())
 }
 
 fn remove_if_there(path: &Path) -> io::Result<()> {
@@ -513,6 +526,7 @@ impl CopyDir {
             let dir = self.root.join(&entry.name);
             if !self.is_used(&entry.name) {
                 sync_files(&dir, &sent.files).inspect_err(|_| remove_segment_dir(&dir))?;
+                is_as_written(&dir, sent)?;
                 MmapSegment::open(&dir).map_err(|e| {
                     let why = "a segment arrived whole but cannot be read, so the leader may run another version";
                     io::Error::new(e.kind(), format!("{why}: {e}"))
@@ -695,7 +709,8 @@ mod tests {
     use super::*;
     use crate::maintenance::tests::fail_sync_after;
     use crate::parser::parse_query;
-    use crate::{CopySegment, DocInput, TalonEngine, KEEP_FOR};
+    use crate::segment::SEGMENT_FILES;
+    use crate::{DocInput, TalonEngine, KEEP_FOR};
     use std::time::Duration;
 
     const COPY: u64 = 7;
@@ -1174,7 +1189,8 @@ mod tests {
         assert_eq!(reader.get_doc(1).unwrap().unwrap().title, "cup");
     }
 
-    /// The checksums are right, so the leader has them like this.
+    /// The checksums are right, so the leader has them like this. Not even one of its searches may have
+    /// found out.
     #[test]
     fn a_state_that_does_not_open_never_replaces_one_that_does() {
         let dir = scratch("not_open");
@@ -1190,10 +1206,14 @@ mod tests {
         let entries = EngineCore::read_manifest(&at).unwrap().segments;
         let last = at.join(&entries.last().unwrap().name);
         let tomb = at.join(entries[0].tombstone_file.as_ref().unwrap());
-        for file in [last.join("docids.bin"), last.join("roaring.bin"), last.join("dict.zst"), tomb]
-        {
+        let mut files: Vec<_> = SEGMENT_FILES.iter().map(|f| last.join(f)).collect();
+        files.retain(|f| fs::metadata(f).is_ok_and(|m| m.len() > 0));
+        assert!(files.len() > 8);
+        for file in files.into_iter().chain([tomb]) {
             let right = fs::read(&file).unwrap();
-            fs::write(&file, vec![b'x'; right.len()]).unwrap();
+            let mut wrong = right.clone();
+            wrong[right.len() / 2] ^= 1;
+            fs::write(&file, wrong).unwrap();
             // Another process of the leader, which reads its files anew.
             leader.copies_forget_sums();
             pull(&leader, &mut copy, &mut { usize::MAX }).unwrap_err();

@@ -256,7 +256,6 @@ fn whole_sum(blocks: impl Iterator<Item = u64>) -> u64 {
 type WholeFile = (&'static str, u64, u64);
 
 /// Every file of a segment, `sums.bin` too. Reads only that. `None` for a segment of an earlier version, which has none.
-#[cfg_attr(not(test), expect(dead_code, reason = "for copies of an index on other servers"))]
 pub(crate) fn whole_files(dir: &Path) -> io::Result<Option<Vec<WholeFile>>> {
     let Some(files) = SegmentSums::open(dir)?.files else {
         return Ok(None);
