@@ -18,7 +18,7 @@ pub(super) fn explain(
 ) -> io::Result<NoHits> {
     // To mark matches takes the stored documents, and nobody sees them here.
     let ask = |query: QueryKind| SearchRequest {
-        query: query.without_marks(),
+        query: query.with_marks(false),
         filter: req.filter.clone(),
         field_weights: req.field_weights,
         need_exact_total: true,

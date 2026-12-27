@@ -64,6 +64,38 @@
       "corrected": [{ "word": "holidya", "taken_for": "holiday" }],
       "hits": [["y2026", 3]]
     },
+    {
+      "indexes": ["y2025", "y2026"],
+      "query": { "kind": "prefix", "prefix": "holi", "highlight": true },
+      "options": { "highlight": false },
+      "title": "<mark>holiday</mark> plan",
+      "hits": [["y2026", 3]]
+    },
+    {
+      "indexes": ["y2025", "y2026"],
+      "query": { "kind": "match_all" },
+      "options": { "highlight": true, "sort_by": "id_desc", "limit": 2 },
+      "total": 4,
+      "hits": [
+        ["y2026", 3],
+        ["y2025", 2]
+      ]
+    },
+    {
+      "indexes": ["y2026"],
+      "query": { "kind": "match_all" },
+      "options": { "highlight": false, "strict_syntax": false, "sort_by": "id_desc" },
+      "hits": [
+        ["y2026", 3],
+        ["y2026", 1]
+      ]
+    },
+    {
+      "indexes": ["y2026"],
+      "query": { "kind": "prefix", "prefix": "holi" },
+      "options": { "strict_syntax": true },
+      "error": "`strict_syntax` is for a search as text"
+    },
     { "indexes": [], "q": "overtime", "error": "a search takes 1 to 64 indexes" },
     { "indexes": ["y2025", "gone"], "q": "overtime", "error": "index 'gone' not found" },
     {

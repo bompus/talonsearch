@@ -370,15 +370,15 @@ impl QueryKind {
         }
     }
 
-    /// The same search without snippets.
-    pub(crate) const fn without_marks(mut self) -> Self {
+    /// The same search with or without snippets.
+    pub(crate) fn with_marks(mut self, on: bool) -> Self {
         match &mut self {
             Self::Terms { highlight: marks, .. }
             | Self::Phrase { highlight: marks, .. }
             | Self::Prefix { highlight: marks, .. }
             | Self::Infix { highlight: marks, .. }
             | Self::InfixTerms { highlight: marks, .. }
-            | Self::Fuzzy { highlight: marks, .. } => *marks = false,
+            | Self::Fuzzy { highlight: marks, .. } => *marks = on,
             Self::MatchAll => {}
         }
         self
@@ -684,27 +684,17 @@ impl ParsedSearchRequest {
         req.suggest_spelling = self.suggest_spelling;
         req.typed = self.suggest_spelling.then_some(self.query);
         if self.highlight {
-            match &mut req.query {
-                QueryKind::Terms { highlight, .. }
-                | QueryKind::Phrase { highlight, .. }
-                | QueryKind::Prefix { highlight, .. }
-                | QueryKind::Infix { highlight, .. }
-                | QueryKind::InfixTerms { highlight, .. }
-                | QueryKind::Fuzzy { highlight, .. } => {
-                    *highlight = true;
-                }
-                QueryKind::MatchAll => {}
-            }
+            req.query = req.query.with_marks(true);
         }
         req.check_size()?;
         Ok(req)
     }
 }
 
-const fn default_limit() -> usize {
+pub(crate) const fn default_limit() -> usize {
     20
 }
-const fn default_proximity_boost() -> bool {
+pub(crate) const fn default_proximity_boost() -> bool {
     true
 }
 

@@ -32,6 +32,7 @@ pub fn write_log(text: std::fmt::Arguments<'_>) {
 
 pub mod analyzer;
 mod block_zstd;
+mod body;
 mod checked;
 pub mod codec;
 pub mod dict;
@@ -100,6 +101,7 @@ pub const BUILD_INFO_JSON_Z: &str = concat!(
 );
 
 pub use crate::block_zstd::frames::{unpack_frames, FramePacker};
+pub use crate::body::{CompleteBody, SearchBody};
 pub use crate::checked::is_damaged;
 pub use crate::doc::{
     CompleteRequest, Completions, Correction, DocInput, FacetCounts, FieldMask, FieldWeights,

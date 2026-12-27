@@ -17,9 +17,7 @@ use parking_lot::Condvar;
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use serde::de::value::MapAccessDeserializer;
-use serde::de::{MapAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 #[cfg(unix)]
 use std::collections::VecDeque;
@@ -38,16 +36,16 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use talonsearch_core::doc::{
-    missing_tenant, CompleteRequest, FieldWeights, FilterSpec, ParsedSearchRequest, QueryKind,
-    SearchRequest, SortBy, MAX_SEARCH_LIMIT, MAX_SEARCH_OFFSET,
+    missing_tenant, CompleteRequest, FieldWeights, FilterSpec, ParsedSearchRequest, SearchRequest,
+    SortBy, MAX_SEARCH_LIMIT, MAX_SEARCH_OFFSET,
 };
 use talonsearch_core::freeze::lock_out_writers;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::{
     closest, default_threads, delete_index, is_damaged, push_number, read_json, read_json_object,
-    ArrivingBatch, DocMapper, DocPatch, DocRef, Mapped, SearchResponse, SyncReport, TalonEngine,
-    UniqueFields,
+    ArrivingBatch, CompleteBody, DocMapper, DocPatch, DocRef, Mapped, SearchBody, SearchResponse,
+    SyncReport, TalonEngine, UniqueFields,
 };
 
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -483,187 +481,11 @@ struct StatsResp<'a> {
     segment_count: usize,
 }
 
-/// Fast single-pass search body parser with actionable schema errors.
-#[derive(Debug)]
-enum RawQueryField {
-    Text(String),
-    Structured(QueryKind),
-}
-
-/// Written out because `#[serde(untagged)]` hides what is wrong inside a structured query.
-impl<'de> Deserialize<'de> for RawQueryField {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct TextOrStructured;
-        impl<'de> Visitor<'de> for TextOrStructured {
-            type Value = RawQueryField;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a string or a structured query")
-            }
-
-            fn visit_str<E: serde::de::Error>(self, text: &str) -> Result<RawQueryField, E> {
-                Ok(RawQueryField::Text(text.to_owned()))
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<RawQueryField, A::Error> {
-                QueryKind::deserialize(MapAccessDeserializer::new(map))
-                    .map(RawQueryField::Structured)
-            }
-        }
-        d.deserialize_any(TextOrStructured)
-    }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FlatSearchBody {
-    #[serde(default)]
-    q: Option<String>,
-    #[serde(default)]
-    query: Option<RawQueryField>,
-    #[serde(default = "default_limit")]
-    limit: usize,
-    #[serde(default)]
-    offset: usize,
-    #[serde(default)]
-    filter: FilterSpec,
-    /// Filter keys that the caller named without a value. JavaScript leaves such keys out of JSON,
-    /// and only the server knows which of them is the tenant.
-    #[serde(default)]
-    unset_filters: Vec<String>,
-    #[serde(default)]
-    exclude_terms: Vec<String>,
-    #[serde(default)]
-    field_weights: Option<FieldWeights>,
-    #[serde(default)]
-    sort_by: SortBy,
-    #[serde(default)]
-    need_exact_total: bool,
-    #[serde(default)]
-    need_facets: bool,
-    #[serde(default = "default_proximity")]
-    enable_proximity_boost: bool,
-    #[serde(default)]
-    highlight: bool,
-    #[serde(default)]
-    include_docs: bool,
-    #[serde(default)]
-    highlight_pre: Option<String>,
-    #[serde(default)]
-    highlight_post: Option<String>,
-    #[serde(default)]
-    snippet_chars: Option<usize>,
-    #[serde(default)]
-    explain: bool,
-    #[serde(default)]
-    profile: bool,
-    #[serde(default)]
-    correct_typos: bool,
-    #[serde(default)]
-    suggest_spelling: bool,
-    /// Only for `q`: a structured search has no syntax that could be wrong.
-    #[serde(default)]
-    strict_syntax: bool,
-}
-
 #[derive(Debug, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 enum MultiSearchBody {
-    Wrapped { requests: Vec<FlatSearchBody> },
-    Bare(Vec<FlatSearchBody>),
-}
-
-const fn default_limit() -> usize {
-    20
-}
-const fn default_proximity() -> bool {
-    true
-}
-
-impl FlatSearchBody {
-    fn into_search_request(self, mapper: &DocMapper) -> Result<SearchRequest, String> {
-        if let Some(k) = self.unset_filters.iter().find(|k| mapper.is_tenant_filter(k)) {
-            return Err(missing_tenant(k));
-        }
-        if let Some(ref fw) = self.field_weights {
-            fw.validate().map_err(str::to_owned)?;
-        }
-        let limit = self.limit.clamp(1, MAX_SEARCH_LIMIT);
-        let offset = self.offset.min(MAX_SEARCH_OFFSET);
-        let text_q = match (self.q, self.query) {
-            (Some(q), _) | (None, Some(RawQueryField::Text(q))) => Some(q),
-            (None, Some(RawQueryField::Structured(mut kind))) => {
-                if self.highlight {
-                    match &mut kind {
-                        QueryKind::Terms { highlight, .. }
-                        | QueryKind::Phrase { highlight, .. }
-                        | QueryKind::Prefix { highlight, .. }
-                        | QueryKind::Infix { highlight, .. }
-                        | QueryKind::InfixTerms { highlight, .. }
-                        | QueryKind::Fuzzy { highlight, .. } => *highlight = true,
-                        QueryKind::MatchAll => {}
-                    }
-                }
-                if self.strict_syntax {
-                    return Err("`strict_syntax` is for a search as text, in `q`; a structured one has no syntax to check".to_owned());
-                }
-                let req = SearchRequest {
-                    query: kind,
-                    filter: self.filter,
-                    exclude_terms: self.exclude_terms,
-                    field_weights: self.field_weights,
-                    sort_by: self.sort_by,
-                    limit,
-                    offset,
-                    need_exact_total: self.need_exact_total,
-                    need_facets: self.need_facets,
-                    enable_proximity_boost: self.enable_proximity_boost,
-                    include_docs: self.include_docs,
-                    highlight_pre: self.highlight_pre,
-                    highlight_post: self.highlight_post,
-                    snippet_chars: self.snippet_chars,
-                    explain: self.explain,
-                    profile: self.profile,
-                    correct_typos: self.correct_typos,
-                    suggest_spelling: self.suggest_spelling,
-                    typed: None,
-                    only_doc: None,
-                };
-                req.check_size()?;
-                return Ok(req);
-            }
-            (None, None) => None,
-        };
-        let Some(q) = text_q else {
-            return Err(
-                "search body must include `\"q\": \"<query>\"` or `\"query\": { \"kind\": \"terms\"|\"phrase\"|\"prefix\"|\"infix\"|\"infix_terms\"|\"fuzzy\"|\"match_all\", ... }`"
-                    .to_owned(),
-            );
-        };
-        ParsedSearchRequest {
-            query: q,
-            limit,
-            offset,
-            filter: self.filter,
-            exclude_terms: self.exclude_terms,
-            field_weights: self.field_weights,
-            sort_by: self.sort_by,
-            need_exact_total: self.need_exact_total,
-            need_facets: self.need_facets,
-            enable_proximity_boost: self.enable_proximity_boost,
-            highlight: self.highlight,
-            include_docs: self.include_docs,
-            highlight_pre: self.highlight_pre,
-            highlight_post: self.highlight_post,
-            snippet_chars: self.snippet_chars,
-            explain: self.explain,
-            profile: self.profile,
-            correct_typos: self.correct_typos,
-            suggest_spelling: self.suggest_spelling,
-            strict_syntax: self.strict_syntax,
-        }
-        .into_search_request(mapper)
-    }
+    Wrapped { requests: Vec<SearchBody> },
+    Bare(Vec<SearchBody>),
 }
 
 /// Parses a JSON body with the typed reader, falling back to one that translates the caller's
@@ -703,9 +525,9 @@ fn wrong_msearch_request(body: &[u8], mapper: &DocMapper) -> Option<String> {
     let mut v = read_json(body).ok()?;
     let mut items = msearch_items(&mut v).take(MAX_MSEARCH_BATCH);
     items.find_map(|(i, item)| {
-        let read = mapper.rewrite_search(item).and_then(|()| {
-            FlatSearchBody::deserialize(&*item).map(drop).map_err(|e| e.to_string())
-        });
+        let read = mapper
+            .rewrite_search(item)
+            .and_then(|()| SearchBody::deserialize(&*item).map(drop).map_err(|e| e.to_string()));
         Some(format!("msearch requests[{i}]: {}", bad_search(&read.err()?)))
     })
 }
@@ -738,22 +560,9 @@ pub fn parse_http_search_body(body: &[u8], mapper: &DocMapper) -> Result<SearchR
     if let Some(list) = lists::too_long(body) {
         return Err(list.to_string());
     }
-    let flat: FlatSearchBody = parse_search_json(body, mapper, |v| mapper.rewrite_search(v))
+    let flat: SearchBody = parse_search_json(body, mapper, |v| mapper.rewrite_search(v))
         .map_err(|e| bad_search(&e))?;
     flat.into_search_request(mapper)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct CompleteBody {
-    q: String,
-    #[serde(default)]
-    limit: Option<usize>,
-    #[serde(default)]
-    filter: FilterSpec,
-    /// As for a search.
-    #[serde(default)]
-    unset_filters: Vec<String>,
 }
 
 fn complete_request(q: &str, filter: FilterSpec, limit: Option<usize>) -> CompleteRequest {
@@ -769,10 +578,7 @@ fn parse_complete_body(body: &[u8], mapper: &DocMapper) -> Result<CompleteReques
                 .unwrap_or_else(|| format!("{e}. Expected {{\"q\":\"...\",\"limit\":5}}"));
             format!("invalid completion JSON: {what}")
         })?;
-    if let Some(k) = body.unset_filters.iter().find(|k| mapper.is_tenant_filter(k)) {
-        return Err(missing_tenant(k));
-    }
-    Ok(complete_request(&body.q, body.filter, body.limit))
+    body.into_complete_request(mapper)
 }
 
 /// Refuses the options of a search that are not in `options`.

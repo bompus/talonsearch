@@ -79,7 +79,13 @@ func exerciseSeveral(t *testing.T, table *severalTable, calls severalCalls, isHT
 		case i >= len(table.Searches):
 			completions, err = calls.complete(c.Indexes, c.Q, &CompleteOptions{Filter: opts.Filter})
 		case c.Query != nil:
-			request := map[string]any{"query": c.Query, "highlight": opts.Highlight}
+			request := map[string]any{}
+			if c.Options != nil {
+				if err := json.Unmarshal(c.Options, &request); err != nil {
+					t.Fatal(err)
+				}
+			}
+			request["query"] = c.Query
 			found, err = calls.structured(c.Indexes, request)
 		default:
 			found, err = calls.search(c.Indexes, c.Q, &opts)

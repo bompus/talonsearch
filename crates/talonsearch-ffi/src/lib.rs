@@ -17,8 +17,9 @@ use talonsearch_core::parser::parse_query;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::{
-    default_threads, is_damaged, pack_json, read_json, DocMapper, DocPatch, DocRef, IdsRequest,
-    IndexSizes, Mapped, MatchingIds, SeveralIndexes, SyncReport, TalonEngine,
+    default_threads, is_damaged, pack_json, read_json, CompleteBody, DocMapper, DocPatch, DocRef,
+    IdsRequest, IndexSizes, Mapped, MatchingIds, SearchBody, SeveralIndexes, SyncReport,
+    TalonEngine,
 };
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -780,44 +781,35 @@ pub unsafe extern "C" fn talon_search_fast(
     }
 }
 
-/// Reads a search or completion of several indexes. Its body is that of `POST /search` or `/complete`, with
-/// `op` to say which.
-fn read_several(mut v: Value) -> Result<(Vec<String>, Value), String> {
-    let o = v.as_object_mut().ok_or("the command must be an object")?;
-    let names = o.remove("indexes").ok_or("missing `indexes`")?;
-    let names = serde_json::from_value(names).map_err(|e| format!("`indexes`: {e}"))?;
-    if o.get("op").is_some_and(|op| op == "search") {
-        if o.contains_key("q") {
-            o.insert("op".into(), "search_parsed".into());
-        } else {
-            o.remove("op");
-            if let (Some(highlight), Some(Value::Object(query))) =
-                (o.remove("highlight"), o.get_mut("query"))
-            {
-                query.insert("highlight".into(), highlight);
-            }
-            v = serde_json::json!({ "op": "search", "request": v });
-        }
-    }
-    Ok((names, v))
-}
-
 pub(crate) fn exec_several_str(engines: Vec<&TalonEngine>, raw: &str) -> String {
     let answer = (|| {
-        let (names, command) = read_several(read_json(raw.as_bytes()).map_err(|e| e.to_string())?)?;
+        let mut command = read_json(raw.as_bytes()).map_err(|e| e.to_string())?;
+        let o = command.as_object_mut().ok_or("the command must be an object")?;
+        let op = o.remove("op");
+        let names = o.remove("indexes").ok_or("missing `indexes`")?;
+        let names: Vec<String> =
+            serde_json::from_value(names).map_err(|e| format!("`indexes`: {e}"))?;
         if names.len() != engines.len() {
             return Err(format!("{} names for {} indexes", names.len(), engines.len()));
         }
         let named = names.iter().map(String::as_str).zip(engines).collect();
         let indexes = SeveralIndexes::new(named)?;
+        // The rest is the body of the server's route.
         let mapper = indexes.mapper();
-        let request = match read_mapped_command(mapper, command)? {
-            FfiCommand::Search { request } => Ok(request),
-            FfiCommand::SearchParsed(req) => req.into_search_request(mapper),
-            FfiCommand::Complete(req) => return Ok(answer_complete(indexes.complete(&req))),
-            _ => return Err("several indexes take only `search` and `complete`".to_owned()),
-        };
-        Ok(answer_search(mapper, request, |r| indexes.search(r)))
+        mapper.rewrite_search(&mut command)?;
+        let wrong = |e: serde_json::Error| e.to_string();
+        match op.as_ref().and_then(Value::as_str) {
+            Some("search") => {
+                let body: SearchBody = serde_json::from_value(command).map_err(wrong)?;
+                let request = body.into_search_request(mapper);
+                Ok(answer_search(mapper, request, |r| indexes.search(r)))
+            }
+            Some("complete") => {
+                let body: CompleteBody = serde_json::from_value(command).map_err(wrong)?;
+                Ok(answer_complete(indexes.complete(&body.into_complete_request(mapper)?)))
+            }
+            _ => Err("several indexes take only `search` and `complete`".to_owned()),
+        }
     })();
     let resp = answer.unwrap_or_else(|e: String| FfiResponse::err_code("invalid_request", e));
     serde_json::to_string(&resp).unwrap_or_else(|_| "{\"ok\":false}".to_owned())
