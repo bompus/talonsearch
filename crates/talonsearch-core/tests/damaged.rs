@@ -689,9 +689,25 @@ fn a_merge_checks_again_what_was_right_before() {
         let before = std::fs::read(root.join("manifest.json")).unwrap();
         let merged = engine.compact(1);
         if name == "postings.bin" {
-            // Made again from the documents.
+            // Made again from the documents, also when there is only one segment left.
             merged.unwrap();
             assert_eq!((search("mug"), search("red")), (900, 300));
+            engine.compact(1).unwrap();
+            let file = newest_segment(&root).join(name);
+            let file = std::fs::File::options().read(true).write(true).open(file).unwrap();
+            file.read_exact_at(&mut byte, at).unwrap();
+            file.write_all_at(&[byte[0] ^ 1], at).unwrap();
+            engine.compact(1).unwrap();
+            let copy = root.with_extension("copy");
+            let _ = std::fs::remove_dir_all(&copy);
+            talonsearch_core::freeze::freeze(&root, &copy).unwrap();
+            let again = TalonEngine::open(&copy).unwrap();
+            for (q, hits) in [("mug", 900), ("red", 300)] {
+                let found = again.search(&ask(&again, json!({ "q": q }))).unwrap();
+                assert_eq!(found.total_hits, hits, "{q}");
+            }
+            drop(again);
+            std::fs::remove_dir_all(&copy).unwrap();
         } else {
             damage(merged, name);
             assert_eq!(std::fs::read(root.join("manifest.json")).unwrap(), before, "{name}");

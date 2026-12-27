@@ -696,9 +696,13 @@ impl EngineCore {
         let _m = self.maintenance.merge_lock.lock();
         self.flush_l0(num_threads)?;
         let cur = self.snap.load_full();
+        // Opened again for the reason that `merge` has. If that fails, `merge` says why.
+        let wants_merge = |entry: &ManifestSegment| {
+            MmapSegment::open(&self.root_dir.join(&entry.name)).map_or(true, |s| s.wants_merge())
+        };
         if cur.segments.len() > 1
             || !cur.tombstones.iter().all(SegmentTombstones::is_empty)
-            || cur.segments.iter().any(|seg| seg.wants_merge())
+            || cur.manifest_segments.iter().any(wants_merge)
         {
             let all: Vec<usize> = (0..cur.segments.len()).collect();
             self.merge(cur, &all, num_threads)?;

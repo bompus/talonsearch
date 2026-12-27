@@ -140,7 +140,7 @@ Your `authorize` function threw an error, returned nothing, or returned a filter
 
 ### `... is damaged`, or `the stored text of document ... cannot be read`
 
-A file of the index is not as it was written, for example because of a failing disk. Each file has checksums, which are compared when a part of it is first read. A request that needs a damaged part gets this error, over HTTP as `500` with the code `index_damaged`, and never an answer that leaves something out. Other requests go on as before. The message says what to do:
+A file of the index is not as it was written, for example because of a failing disk. Each file has checksums, which are compared when a part of it is first read, and again by `compact` and by a program that opens the index later. A part that the disk damages while an index is open, after it was read, is noticed only then. A request that needs a damaged part gets this error, over HTTP as `500` with the code `index_damaged`, and never an answer that leaves something out. Other requests go on as before. The message says what to do:
 
 - **Lists of words, or `roaring.bin` for filters:** run `POST /indexes/:name/compact`, or `compact()` in a program. It makes the files again from the documents.
 - **Stored documents:** write them again, or run the sync again if the index is filled by one without a filter. The message names one document, and up to seven others that are stored with it can be damaged too. With text IDs, the number in the message is not the ID, so sync or restore the whole index.
