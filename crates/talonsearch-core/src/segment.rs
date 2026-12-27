@@ -3592,6 +3592,21 @@ impl StoredSegment {
         })
     }
 
+    /// The documents of a block that can only be unpacked together, by their places in it, and how many
+    /// bytes they take then. One that does not say how many is taken for a large one.
+    pub(crate) fn unpacked_sizes(&self, block_idx: usize) -> Vec<(Range<usize>, usize)> {
+        let size = |packed: &[u8]| {
+            let size = zstd::zstd_safe::get_frame_content_size(packed).ok().flatten();
+            size.and_then(|size| usize::try_from(size).ok()).unwrap_or(LARGE_BLOCK)
+        };
+        let (slots, block) = (self.slots(block_idx), self.packed_block(block_idx).unwrap_or(&[]));
+        let Some(docs) = OneByOne::of(block, Some(slots)) else {
+            return vec![(0..slots, size(block))];
+        };
+        let of_doc = |slot| (slot..slot + 1, docs.doc(slot).map_or(LARGE_BLOCK, size));
+        (0..slots).map(of_doc).collect()
+    }
+
     /// The documents of a block whose place in it is `live`.
     pub(crate) fn decode_stored_block(
         &self,

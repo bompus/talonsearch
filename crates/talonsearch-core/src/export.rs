@@ -8,14 +8,17 @@ use crate::{load_tombstone_file, Access, DocInput, DocMapper, EngineCore, IndexS
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use std::io::{self, ErrorKind, Write};
+use std::ops::Range;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::Arc;
 
-/// How many packed bytes, blocks or documents one thread takes at once.
-const PIECE_BYTES: usize = 256 * 1024;
-const PIECE_BLOCKS: usize = 256;
-const PIECE_DOCS: usize = 1024;
+/// How many bytes of documents one thread takes at once, and all together. They need a few times that, as
+/// text and as lines. More only for a document that is larger by itself.
+const PIECE_BYTES: usize = 1 << 20;
+const WAVE_BYTES: usize = 32 << 20;
+/// Of documents without texts, so many.
+const PIECE_DOCS: usize = 8192;
 
 /// The documents of an index at one moment, of this format or an older one. It writes nothing, and a
 /// program can go on writing to the index.
@@ -54,10 +57,29 @@ impl std::fmt::Debug for StoredDocs {
     }
 }
 
-/// Some blocks of a segment, or some documents of the log.
+/// Documents that one thread reads.
 enum Piece<'a> {
-    Blocks(&'a StoredSegment, &'a RoaringBitmap, std::ops::Range<usize>),
+    /// By their numbers in the segment. Each block is in one piece, unless its documents are packed one by
+    /// one.
+    Stored(&'a StoredSegment, &'a RoaringBitmap, Range<u32>),
     Logged(&'a [DocInput]),
+}
+
+/// Joins documents that follow each other, which come with their sizes, into ranges for one piece each.
+fn in_pieces(
+    docs: impl Iterator<Item = (Range<u32>, usize)>,
+) -> impl Iterator<Item = (Range<u32>, usize)> {
+    let mut docs = docs.peekable();
+    std::iter::from_fn(move || {
+        let (mut piece, mut bytes) = docs.next()?;
+        while let Some((next, more)) = docs.next_if(|(next, more)| {
+            bytes + more <= PIECE_BYTES && (next.end - piece.start) as usize <= PIECE_DOCS
+        }) {
+            piece.end = next.end;
+            bytes += more;
+        }
+        Some((piece, bytes))
+    })
 }
 
 impl StoredDocs {
@@ -229,49 +251,56 @@ impl StoredDocs {
     ) -> io::Result<()> {
         let mut pieces = self.pieces().peekable();
         while pieces.peek().is_some() {
-            let wave: Vec<Piece<'_>> =
-                pieces.by_ref().take(2 * rayon::current_num_threads()).collect();
+            let (mut wave, mut bytes) = (Vec::new(), 0);
+            while let Some((piece, more)) =
+                pieces.next_if(|(_, more)| wave.is_empty() || bytes + more <= WAVE_BYTES)
+            {
+                wave.push(piece);
+                bytes += more;
+            }
             let done: Vec<T> = wave.par_iter().map(|piece| map(self.read(piece))).collect();
             done.into_iter().try_for_each(&mut take)?;
         }
         Ok(())
     }
 
-    fn pieces(&self) -> impl Iterator<Item = Piece<'_>> {
+    /// With the bytes of each.
+    fn pieces(&self) -> impl Iterator<Item = (Piece<'_>, usize)> {
         let stored = self.segments.iter().flat_map(|(segment, dead)| {
-            let docs = segment.meta.doc_count as usize;
-            let blocks = docs.div_ceil(segment.docstore_block_size());
-            let mut from = 0;
-            std::iter::from_fn(move || {
-                let start = from;
-                let mut bytes = 0;
-                while from < blocks && from - start < PIECE_BLOCKS && bytes < PIECE_BYTES {
-                    bytes += segment.packed_block(from).map_or(0, <[u8]>::len);
-                    from += 1;
-                }
-                (start < from).then_some(Piece::Blocks(segment, dead, start..from))
-            })
+            let size = segment.docstore_block_size();
+            let blocks = 0..(segment.meta.doc_count as usize).div_ceil(size);
+            let docs = blocks.flat_map(move |block| {
+                let at = move |slot: usize| (block * size + slot) as u32;
+                let sizes = segment.unpacked_sizes(block).into_iter();
+                sizes.map(move |(slots, bytes)| (at(slots.start)..at(slots.end), bytes))
+            });
+            in_pieces(docs).map(move |(docs, bytes)| (Piece::Stored(segment, dead, docs), bytes))
         });
-        stored.chain(self.logged.chunks(PIECE_DOCS).map(Piece::Logged))
+        let bytes =
+            |doc: &DocInput| doc.title.len() + doc.code.len() + doc.body.len() + doc.extra.len();
+        let logged = self.logged.iter().zip(0..).map(move |(doc, at)| (at..at + 1, bytes(doc)));
+        stored.chain(in_pieces(logged).map(|(docs, bytes)| {
+            (Piece::Logged(&self.logged[docs.start as usize..docs.end as usize]), bytes)
+        }))
     }
 
     fn read(&self, piece: &Piece<'_>) -> Vec<io::Result<DocInput>> {
-        let (segment, dead, blocks) = match piece {
-            Piece::Blocks(segment, dead, blocks) => (segment, dead, blocks.clone()),
+        let (segment, dead, docs) = match piece {
+            Piece::Stored(segment, dead, docs) => (segment, dead, docs.clone()),
             Piece::Logged(docs) => return docs.iter().cloned().map(Ok).collect(),
         };
-        let size = segment.docstore_block_size();
+        let size = segment.docstore_block_size() as u32;
         let mut out = Vec::new();
-        for block in blocks {
-            let first = (block * size) as u32;
-            let docs = first..(first + size as u32).min(segment.meta.doc_count);
-            let live: Vec<u32> = docs.filter(|&doc| !dead.contains(doc)).collect();
+        for block in docs.start / size..docs.end.div_ceil(size) {
+            let first = block * size;
+            let is_live = |doc: u32| docs.contains(&doc) && !dead.contains(doc);
+            let live: Vec<u32> = (first..first + size).filter(|&doc| is_live(doc)).collect();
             if live.is_empty() {
                 continue;
             }
             // Damage can end in a panic, as zstd does not notice all of it.
             let read = catch_unwind(AssertUnwindSafe(|| {
-                segment.decode_stored_block(block, |slot| !dead.contains(first + slot as u32))
+                segment.decode_stored_block(block as usize, |slot| is_live(first + slot as u32))
             }));
             if let Ok(Ok(docs)) = read {
                 if docs.len() == live.len() && docs.iter().all(|doc| self.is_whole(doc)) {
