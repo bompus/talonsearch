@@ -96,6 +96,12 @@ pub struct CdcProcessor {
     pending_idx: FxHashMap<(usize, u64), usize>,
     fetch_row: Option<FetchRow>,
     fetch_oid: Option<FetchOid>,
+    fetch_tree: Option<FetchTree>,
+    /// By relation. Each is asked about once.
+    foreign: FxHashMap<u32, ForeignRelation>,
+    /// The position from which on changes are missing from what was read of a table, by `schema.table`.
+    read_at: FxHashMap<String, u64>,
+    in_vain: Vec<String>,
     /// The number of the open transaction.
     xid: u32,
     /// The OIDs of the tables whose rows the indexes have, by `schema.table`.
@@ -125,6 +131,18 @@ impl std::fmt::Debug for CdcProcessor {
             .field("stats", &self.stats)
             .finish_non_exhaustive()
     }
+}
+
+/// Gives the tables above and below a relation in a tree of partitions, as `schema.table`.
+pub type FetchTree = Arc<dyn Fn(u32) -> io::Result<Vec<String>> + Send + Sync>;
+
+/// A relation under whose name nobody looks for changes.
+#[derive(Debug)]
+struct ForeignRelation {
+    name: String,
+    /// The tables of ours whose changes come under this name when it is used: one is a partition of the
+    /// other, and PostgreSQL sends a change under one name only.
+    ours: Vec<String>,
 }
 
 impl CdcProcessor {
@@ -161,6 +179,10 @@ impl CdcProcessor {
             pending_idx: FxHashMap::default(),
             fetch_row: None,
             fetch_oid: None,
+            fetch_tree: None,
+            foreign: FxHashMap::default(),
+            read_at: FxHashMap::default(),
+            in_vain: Vec::new(),
             xid: 0,
             oids: FxHashMap::default(),
             assumed: FxHashSet::default(),
@@ -176,6 +198,53 @@ impl CdcProcessor {
     /// Sets how to tell a change of a former table from one of a new table with its name.
     pub fn set_fetch_oid(&mut self, f: FetchOid) {
         self.fetch_oid = Some(f);
+    }
+
+    /// Sets how to tell that a change under a foreign name is one of our tables.
+    pub fn set_fetch_tree(&mut self, f: FetchTree) {
+        self.fetch_tree = Some(f);
+    }
+
+    /// Says that the indexes of a table have all its changes from before `lsn`, also those that came under
+    /// another name.
+    pub fn set_read_at(&mut self, schema: &str, table: &str, lsn: u64) {
+        self.read_at.insert(format!("{schema}.{table}"), lsn);
+    }
+
+    /// The tables of ours that must be read again, after an error that a change came under another name.
+    pub fn in_vain(&self) -> &[String] {
+        &self.in_vain
+    }
+
+    /// Asks once about a relation whose name is none of ours.
+    fn meet(&mut self, rel_id: u32, name: String) -> io::Result<()> {
+        if let (Some(fetch), false) = (&self.fetch_tree, self.foreign.contains_key(&rel_id)) {
+            let mut ours = fetch(rel_id)?;
+            ours.retain(|key| self.targets.is_followed(key));
+            self.foreign.insert(rel_id, ForeignRelation { name, ours });
+        }
+        Ok(())
+    }
+
+    /// Fails when a change of a relation is one of our tables under another name. How the publication is set
+    /// now does not tell, as somebody may have set it back.
+    fn require_own_name(&mut self, rel_id: u32) -> io::Result<()> {
+        let Some(ForeignRelation { name, ours }) = self.foreign.get(&rel_id) else {
+            return Ok(());
+        };
+        let is_missing =
+            |key: &&String| self.read_at.get(*key).is_none_or(|at| self.commit_lsn >= *at);
+        self.in_vain = ours.iter().filter(is_missing).cloned().collect();
+        if self.in_vain.is_empty() {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{READ_AGAIN} changes of {} came under the name {name} (for talonsearch-pg-cdc, set publish_via_partition_root of the publication right, delete its index and checkpoint and start with --backfill)",
+                self.in_vain.join(", ")
+            ),
+        ))
     }
 
     /// Says which table the rows of an index are from. Without it, that is the first one to change.
@@ -384,8 +453,9 @@ impl CdcProcessor {
                 let mut mappings = self.targets.mappings().iter();
                 let mapping = mappings.position(|m| m.schema == namespace && m.table == name);
                 let Some(mapping) = mapping else {
-                    return Ok(());
+                    return self.meet(rel_id, key);
                 };
+                self.foreign.remove(&rel_id);
                 if !self.is_current(&key, mapping, rel_id)? {
                     return Ok(());
                 }
@@ -417,6 +487,7 @@ impl CdcProcessor {
                 }
             }
             PgOutputMsg::Insert { rel_id, tuple } => {
+                self.require_own_name(rel_id)?;
                 self.note_row(rel_id, &[&tuple], false);
                 if let Some((engine_idx, id, is_deleted)) =
                     self.check_soft_delete(rel_id, &tuple, None)?
@@ -430,6 +501,7 @@ impl CdcProcessor {
                 }
             }
             PgOutputMsg::Update { rel_id, old_tuple, new_tuple } => {
+                self.require_own_name(rel_id)?;
                 match &old_tuple {
                     Some(old) => self.note_row(rel_id, &[old, &new_tuple], true),
                     None => self.note_row(rel_id, &[&new_tuple], true),
@@ -474,6 +546,7 @@ impl CdcProcessor {
                 }
             }
             PgOutputMsg::Delete { rel_id, key_tuple } => {
+                self.require_own_name(rel_id)?;
                 self.note_row(rel_id, &[&key_tuple], true);
                 if let Some((engine_idx, id)) = self.extract_engine_and_id(rel_id, &key_tuple)? {
                     self.write(engine_idx, DocOp::Delete(id))?;
@@ -495,6 +568,7 @@ impl CdcProcessor {
             PgOutputMsg::Truncate { rel_ids } => {
                 self.stats.truncates += 1;
                 for rel_id in rel_ids {
+                    self.require_own_name(rel_id)?;
                     for column in self.followed.get(&rel_id).iter().flat_map(|f| &f.all) {
                         self.targets.note_all(column.query);
                     }
@@ -1000,6 +1074,66 @@ mod tests {
         assert!(pages_reader.search_parsed("campus", 5).unwrap().hits.is_empty());
         assert_eq!(users_reader.search_parsed("vanderbilt", 5).unwrap().hits.len(), 1);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_change_under_another_name_ends_it_and_each_name_is_asked_about_once() {
+        let dir = std::env::temp_dir().join(format!("talon_pg_names_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let engine = Arc::new(
+            TalonEngine::create_empty(&dir.join("index"), IndexSchema::default()).unwrap(),
+        );
+        let mapping =
+            TableMapping { schema: "s".into(), table: "part".into(), ..TableMapping::default() };
+        let position = dir.join("position");
+        let entries = vec![(mapping, Arc::clone(&engine))];
+        let mut proc = CdcProcessor::new_multi(entries, Some(position)).unwrap();
+        let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let asks = Arc::clone(&asked);
+        proc.set_fetch_tree(Arc::new(move |rel_id| {
+            asks.lock().unwrap().push(rel_id);
+            // Those of a table that another group follows are of no interest.
+            Ok(if rel_id == 99 { vec!["s.part".into(), "s.other".into()] } else { Vec::new() })
+        }));
+        let relation = |rel_id, name: &str| PgOutputMsg::Relation {
+            rel_id,
+            namespace: "s".into(),
+            name: name.into(),
+            replica_identity: b'd',
+            columns: Vec::new(),
+        };
+        let begin = |lsn| PgOutputMsg::Begin { final_lsn: lsn, commit_ts_us: 0, xid: 1 };
+        let commit =
+            |lsn| PgOutputMsg::Commit { flags: 0, commit_lsn: lsn, end_lsn: lsn, commit_ts_us: 0 };
+        let insert = |rel_id| PgOutputMsg::Insert { rel_id, tuple: Vec::new() };
+        for lsn in 1..=100 {
+            proc.apply_message(begin(lsn * 10)).unwrap();
+            for rel_id in 1..=20 {
+                proc.apply_message(relation(rel_id, &format!("foreign_{rel_id}"))).unwrap();
+                proc.apply_message(insert(rel_id)).unwrap();
+            }
+            proc.apply_message(commit(lsn * 10)).unwrap();
+        }
+        assert_eq!(*asked.lock().unwrap(), (1..=20).collect::<Vec<u32>>());
+        proc.end_session().unwrap();
+        assert_eq!(proc.last_lsn(), 1000);
+
+        // What was read after a change has it, whatever name it came under.
+        proc.set_read_at("s", "part", 2000);
+        proc.apply_message(begin(1990)).unwrap();
+        proc.apply_message(relation(99, "whole")).unwrap();
+        proc.apply_message(insert(99)).unwrap();
+        proc.apply_message(commit(1990)).unwrap();
+        // The relation is not announced again, and its next change is missing.
+        proc.apply_message(begin(2000)).unwrap();
+        let e = proc.apply_message(insert(99)).unwrap_err().to_string();
+        assert!(e.contains(READ_AGAIN) && e.contains("s.part came under the name s.whole"), "{e}");
+        assert_eq!(proc.in_vain(), ["s.part"]);
+        proc.end_session().unwrap();
+        assert_eq!(proc.last_lsn(), 1990);
+        drop((proc, engine));
         let _ = fs::remove_dir_all(&dir);
     }
 

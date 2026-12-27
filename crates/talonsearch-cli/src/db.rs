@@ -791,22 +791,22 @@ fn follow(
             add(&t.schema, &t.table, *l);
         }
     }
-    // What came under another name came in vain, so those tables are read again once that is put right.
+    // What it leaves out or sends under another name is missing, so those tables are read again once that is
+    // put right.
     let look = |db: &Database| {
-        let names = db.names_sent(&first.publication, &tables)?;
-        for &table in &names.in_vain {
+        let published = db.publishes(&first.publication, &tables, &[])?;
+        for &table in &published.in_vain {
             users[table].iter().try_for_each(|l| forget_position(data_dir, &l.name))?;
         }
-        io::Result::Ok(names)
+        io::Result::Ok(published)
     };
     // Before anything else can end this.
-    let names = look(&db)?;
+    let published = look(&db)?;
     for l in &queries {
         db.require_for(&l.source)
             .map_err(|e| io::Error::new(e.kind(), format!("index `{}`: {e}", l.name)))?;
     }
-    let as_whole = names.as_whole;
-    names.require_right()?;
+    published.require_right()?;
     let slot = db.slot(&first.source);
     if let Database::Pg(cfg) = &mut db {
         cfg.slot = slot;
@@ -841,7 +841,7 @@ fn follow(
             }
             // A table that has left the publication, as by being made again, had changes that were
             // not sent. It is read again, also when this ends before that.
-            prepare_publication(&db, &cfg.publication, &tables, as_whole, &|table| {
+            prepare_publication(&db, &cfg.publication, &tables, published.as_whole, &|table| {
                 users[table].iter().try_for_each(|l| forget_position(data_dir, &l.name))
             })?;
             // Another group or server may have made the publication since the first look, in its own way.
@@ -916,6 +916,9 @@ fn follow(
             for (l, oid) in others.into_iter().filter(|(l, _)| l.source.follow.is_none()) {
                 save_position(data_dir, group, l, oid)?;
             }
+            // From here on, a table that is read whole now has only what is sent of it.
+            let filled: Vec<&str> = to_fill.iter().map(|(l, _)| l.name.as_str()).collect();
+            let mut read_at = 0;
             if to_fill.is_empty() {
                 // After a kill, the limit may still be further than the server's log.
                 read_to = read_to.min(pg::log_end(cfg)?);
@@ -924,6 +927,7 @@ fn follow(
                 if resume {
                     remember(u64::MAX)?;
                 }
+                read_at = pg::log_end(cfg)?;
                 // Changes before the position of the slot are not sent again.
                 pg::wait_for_commits(cfg)?;
                 for (l, oid) in to_fill {
@@ -937,6 +941,11 @@ fn follow(
                     p.set_oid(schema, table, oid);
                 }
             }
+            for ((schema, table), users) in tables.iter().zip(&users) {
+                if users.iter().all(|l| filled.contains(&l.name.as_str())) {
+                    p.set_read_at(schema, table, read_at);
+                }
+            }
             if let Some(lsn) = start {
                 p.record_checkpoint(lsn)?;
             }
@@ -944,7 +953,14 @@ fn follow(
             for l in &queries {
                 p.follow_query(followed_query(&db, l, data_dir, group, oid_of(l))?);
             }
-            pg::run_replication_stream(cfg, &mut p, &mut ready).map_err(|e| {
+            let ended = pg::run_replication_stream(cfg, &mut p, &mut ready);
+            for ((schema, table), users) in tables.iter().zip(&users) {
+                if p.in_vain().contains(&format!("{schema}.{table}")) {
+                    users.iter().try_for_each(|l| forget_position(data_dir, &l.name))?;
+                }
+            }
+            // If the publication is still set like that, the next round refuses it.
+            ended.map_err(|e| {
                 if pg::is_slot_lost(&e) || e.to_string().contains(PG_READ_AGAIN) {
                     io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string())
                 } else {

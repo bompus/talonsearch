@@ -1019,6 +1019,27 @@ impl RowSource {
         })
     }
 
+    /// The tables above and below a relation in its tree of partitions.
+    fn tree(&self, rel_id: u32) -> io::Result<Vec<String>> {
+        let sql = format!(
+            "WITH RECURSIVE up AS (SELECT {rel_id}::oid AS oid UNION ALL SELECT i.inhparent FROM up \
+             JOIN pg_class c ON c.oid = up.oid AND c.relispartition JOIN pg_inherits i ON i.inhrelid = up.oid), \
+             down AS (SELECT {rel_id}::oid AS oid UNION ALL SELECT i.inhrelid FROM down \
+             JOIN pg_inherits i ON i.inhparent = down.oid JOIN pg_class c ON c.oid = i.inhrelid AND c.relispartition) \
+             SELECT n.nspname || '.' || c.relname FROM (SELECT oid FROM up UNION SELECT oid FROM down) t \
+             JOIN pg_class c ON c.oid = t.oid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE t.oid <> {rel_id}"
+        );
+        self.ask(|stream| {
+            write_single_statement(stream, &sql, None)?;
+            let mut names = Vec::new();
+            read_rows(stream, |_, row| {
+                names.extend(row.into_iter().flatten());
+                Ok(())
+            })?;
+            Ok(names)
+        })
+    }
+
     /// Reads once the changes of the transaction `xid` are visible.
     fn read<T>(&self, xid: u32, ask: impl Fn(&mut PgStream) -> io::Result<T>) -> io::Result<T> {
         self.ask(|stream| {
@@ -1307,6 +1328,8 @@ pub fn run_replication_stream(
     processor.set_fetch_row(Arc::new(move |m, reader, id, xid| source.fetch(m, reader, id, xid)));
     let source = Arc::clone(&rows);
     processor.set_fetch_oid(Arc::new(move |m, xid| source.oid(m, xid)));
+    let source = Arc::clone(&rows);
+    processor.set_fetch_tree(Arc::new(move |rel_id| source.tree(rel_id)));
 
     let mut backfill_done = processor.last_lsn() > 0;
     let mut commits_total = 0u64;

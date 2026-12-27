@@ -1,7 +1,7 @@
 //! A source with a `query` that names the tables it reads in `follow`: what it needs of the database, and
 //! how its index is kept equal to it.
 
-use crate::config::{fail, Source};
+use crate::config::{fail, Mode, Source};
 use crate::db::{self, Database, LiveIndex};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -24,19 +24,23 @@ fn in_order(tables: &[FollowedTable]) -> Vec<(String, String)> {
     tables.iter().map(|t| (t.schema.clone(), t.table.clone())).collect()
 }
 
-/// See `Database::names_sent`.
+/// See `Database::publishes`.
 #[derive(Debug, Default)]
-pub(crate) struct NamesSent {
+pub(crate) struct Publishes {
     /// Changes of a partition have to come under the name of the whole table.
     pub as_whole: bool,
-    /// The positions of the tables whose changes come under another name now, where nobody looks for them.
+    /// The positions of the tables with changes that it leaves out now, or sends under another name. They
+    /// are read again once that is put right.
     pub in_vain: Vec<usize>,
-    pub problem: Option<String>,
+    pub problems: Vec<String>,
 }
 
-impl NamesSent {
-    pub(crate) fn require_right(self) -> io::Result<()> {
-        self.problem.map_or(Ok(()), |why| Err(fail(why)))
+impl Publishes {
+    pub(crate) fn require_right(&self) -> io::Result<()> {
+        if self.problems.is_empty() {
+            return Ok(());
+        }
+        Err(fail(self.problems.join("; ")))
     }
 }
 
@@ -200,7 +204,12 @@ impl Database {
     }
 
     /// Rights that the login seems to lack. A right can come in ways that this does not see.
-    fn missing_rights(&self, src: &Source, tables: &[FollowedTable]) -> io::Result<Vec<String>> {
+    fn missing_rights(
+        &self,
+        src: &Source,
+        tables: &[FollowedTable],
+        published: &Publishes,
+    ) -> io::Result<Vec<String>> {
         let mut out = Vec::new();
         match self {
             Self::Pg(c) => {
@@ -215,12 +224,11 @@ impl Database {
                     out.push(format!("the login may not follow changes. Run as an administrator: ALTER ROLE {user} REPLICATION"));
                 }
                 let names = in_order(tables);
-                let sent = self.names_sent(self.publication(src), &names)?;
                 // One piece of advice at a time: a wrong setting comes first.
-                let change = if sent.problem.is_some() {
-                    None
+                let change = if published.problems.is_empty() {
+                    self.publication_change(self.publication(src), &names, published.as_whole)?
                 } else {
-                    self.publication_change(self.publication(src), &names, sent.as_whole)?
+                    None
                 };
                 if let Some(change) = change {
                     let list: Vec<String> = change
@@ -268,17 +276,26 @@ impl Database {
         Ok(out)
     }
 
-    /// What a publication that someone made leaves out of the changes in `tables`.
-    fn left_out(&self, src: &Source, tables: &[FollowedTable]) -> io::Result<Vec<String>> {
-        let mut out = Vec::new();
+    /// What is wrong with a publication for following `tables`, beside those that others follow with it.
+    /// Looks only, so all is decided before anything is changed.
+    pub(crate) fn publishes(
+        &self,
+        publication: &str,
+        tables: &[(String, String)],
+        beside: &[(String, String)],
+    ) -> io::Result<Publishes> {
+        let mut out = Publishes::default();
         let Self::Pg(_) = self else { return Ok(out) };
-        let publication = self.publication(src);
+        let position = |schema: &String, table: &String| {
+            tables.iter().position(|(s, t)| s == schema && t == table)
+        };
         let name = db::quote_literal(publication);
         let some = format!(
             "SELECT 1 FROM pg_publication WHERE pubname = {name} AND NOT (pubinsert AND pubupdate AND pubdelete AND pubtruncate)"
         );
         if !self.rows(&some)?.is_empty() {
-            out.push(format!(
+            out.in_vain.extend(0..tables.len());
+            out.problems.push(format!(
                 "the publication {publication} leaves out some kinds of changes. Run as its owner: ALTER PUBLICATION {} SET (publish = 'insert, update, delete, truncate')",
                 self.quote(publication)
             ));
@@ -291,27 +308,17 @@ impl Database {
         ))?;
         for row in filtered {
             let [Some(schema), Some(table)] = &row[..] else { continue };
-            if tables.iter().any(|t| t.schema == *schema && t.table == *table) {
-                out.push(format!(
+            if let Some(at) = position(schema, table) {
+                out.in_vain.push(at);
+                out.problems.push(format!(
                     "the publication {publication} has only some rows of {schema}.{table}. Take the table out of it and put it back without WHERE"
                 ));
             }
         }
-        out.extend(self.names_sent(publication, &in_order(tables))?.problem);
-        Ok(out)
-    }
-
-    /// Under which names a publication has to send the changes of `tables`, and whether it does. Looks only,
-    /// so all is decided before anything is changed.
-    pub(crate) fn names_sent(
-        &self,
-        publication: &str,
-        tables: &[(String, String)],
-    ) -> io::Result<NamesSent> {
-        let mut out = NamesSent::default();
-        let Self::Pg(_) = self else { return Ok(out) };
+        // Under which names it has to send the changes, and whether it does.
         let list: Vec<String> = tables
             .iter()
+            .chain(beside)
             .map(|(s, t)| format!("({}, {})", db::quote_literal(s), db::quote_literal(t)))
             .collect();
         // Table, whether it has partitions, the table above it that is published or followed too, and
@@ -333,6 +340,7 @@ impl Database {
             name = db::quote_literal(publication)
         ))?;
         let (mut whole, mut part) = (None, None);
+        let (mut is_ours, mut is_wrong) = (false, false);
         for row in rows {
             let [Some(schema), Some(table), Some(is_whole), above, as_whole] = &row[..] else {
                 continue;
@@ -343,8 +351,10 @@ impl Database {
                 Some(_) => is_whole,
                 None => false,
             };
-            let is_it = |(s, t): &(String, String)| s == schema && t == table;
-            out.in_vain.extend(tables.iter().position(is_it).filter(|_| is_vain));
+            let at = position(schema, table);
+            out.in_vain.extend(at.filter(|_| is_vain));
+            is_wrong |= is_vain;
+            is_ours |= at.is_some() && (is_whole || above.is_some());
             if is_whole {
                 whole = Some(format!("{schema}.{table}"));
             }
@@ -360,11 +370,12 @@ impl Database {
                 out.as_whole
             )
         };
-        out.problem = match (whole, part) {
+        let problem = match (whole, part) {
+            _ if !is_ours => None,
             (Some(whole), Some((part, above))) => Some(format!(
                 "the publication {publication} can send changes either as those of a whole table, which {whole} needs, or as those of a partition, which {part} needs beside {above}. Give {part} its own `publication` and `slot`"
             )),
-            _ if out.in_vain.is_empty() => None,
+            _ if !is_wrong => None,
             (Some(whole), None) => Some(format!(
                 "the publication {publication} sends the changes of {whole} under the names of its partitions. {}", set(&whole)
             )),
@@ -373,6 +384,7 @@ impl Database {
             )),
             (None, None) => None,
         };
+        out.problems.extend(problem);
         Ok(out)
     }
 
@@ -397,13 +409,23 @@ impl Database {
         Ok(rows.into_iter().filter_map(why).collect())
     }
 
+    /// The tables whose changes a source needs.
+    pub(crate) fn needs(&self, src: &Source) -> io::Result<Vec<(String, String)>> {
+        if src.follow.is_some() {
+            return Ok(in_order(&self.followed(src)?));
+        }
+        match (self.with_timer(src)?.mode()?, &src.table) {
+            (Mode::Live, Some(table)) => Ok(vec![self.table_parts(table)?]),
+            _ => Ok(Vec::new()),
+        }
+    }
+
     fn missing_for_source(
         &self,
         src: &Source,
         tables: &[FollowedTable],
     ) -> io::Result<Vec<String>> {
         let mut missing = self.missing_for(tables)?;
-        missing.extend(self.left_out(src, tables)?);
         if let Some(name) = &src.table {
             let (schema, table) = self.table_parts(name)?;
             if !self.is_view(&schema, &table)? {
@@ -432,13 +454,15 @@ impl Database {
         mapper: &Arc<DocMapper>,
         some: &[DocRef],
         all_took: Duration,
+        published: &Publishes,
     ) -> io::Result<Value> {
         let every = src.compare_every()?;
         let tables = self.followed(src)?;
         let mut problems = self.missing_for_source(src, &tables)?;
+        problems.extend(published.problems.iter().cloned());
         problems.extend(self.wrong_slot(src)?);
         let can_ask = problems.is_empty();
-        problems.extend(self.missing_rights(src, &tables)?);
+        problems.extend(self.missing_rights(src, &tables, published)?);
         let mut hints = Vec::new();
         let query = self.query_of(src)?;
         let named: Vec<String> = names(&self.text_of(src)?).collect();

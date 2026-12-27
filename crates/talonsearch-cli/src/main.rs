@@ -341,6 +341,7 @@ fn cmd_check(cfg: &Config, names: &[String]) -> io::Result<()> {
         if names.is_empty() { cfg.indexes.iter().collect() } else { selected(cfg, names)? };
     let mut out = Vec::with_capacity(list.len());
     let mut failed = 0usize;
+    let mut needs: BTreeMap<&str, Vec<(String, String)>> = BTreeMap::new();
     for idx in list {
         let mapper = Arc::new(DocMapper::new(&idx.schema));
         let Some(src) = &idx.source else {
@@ -357,19 +358,35 @@ fn cmd_check(cfg: &Config, names: &[String]) -> io::Result<()> {
                 }
                 Ok(())
             })?;
-            if src.follow.is_none() {
-                mode = db.with_timer(src)?.mode()?;
-                let mut wrong = None;
-                if let (Mode::Live, Some(table)) = (&mode, &src.table) {
-                    let names = db.names_sent(db.publication(src), &[db.table_parts(table)?])?;
-                    wrong = db.wrong_slot(src)?.or(names.problem);
-                }
-                return wrong.map_or(Ok(Value::Null), |why| Err(fail(why)));
-            }
             let took = began.elapsed();
+            mode = db.with_timer(src)?.mode()?;
+            if mode != Mode::Live {
+                return Ok(Value::Null);
+            }
+            // Others that follow with the same publication need the same of it.
+            let mut beside = Vec::new();
+            for other in cfg.indexes.iter().filter(|other| other.name != idx.name) {
+                let Some(of) = &other.source else { continue };
+                let place = of.resolved_url().and_then(|u| Database::connect_info(&u));
+                if place.is_ok_and(|p| p.identity() == db.identity())
+                    && db.publication(of) == db.publication(src)
+                {
+                    if !needs.contains_key(other.name.as_str()) {
+                        needs.insert(&other.name, db.needs(of)?);
+                    }
+                    beside.extend(needs[other.name.as_str()].iter().cloned());
+                }
+            }
+            let published = db.publishes(db.publication(src), &db.needs(src)?, &beside)?;
+            if src.follow.is_none() {
+                if let Some(why) = db.wrong_slot(src)? {
+                    return Err(fail(why));
+                }
+                return published.require_right().map(|()| Value::Null);
+            }
             let some: Vec<DocRef> =
                 sample.iter().map(|d| DocRef { id: d.id, key: d.key.clone() }).collect();
-            db.check_follow(src, &mapper, &some, took)
+            db.check_follow(src, &mapper, &some, took, &published)
         });
         let mode = match mode {
             Mode::Live => "live".to_owned(),

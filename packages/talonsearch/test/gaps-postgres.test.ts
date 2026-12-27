@@ -242,6 +242,119 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
     }
   }, 60_000);
 
+  test("a change that comes under another name is noticed, whenever that began", async () => {
+    db.exec(`CREATE TABLE tree (id int PRIMARY KEY, title text) PARTITION BY RANGE (id);
+      CREATE TABLE tree_1 PARTITION OF tree FOR VALUES FROM (0) TO (100);
+      INSERT INTO tree VALUES (1, 'First')`);
+    const set = (on: boolean): void =>
+      void db.exec(`ALTER PUBLICATION tree SET (publish_via_partition_root = ${on})`);
+    for (const [table, right] of [
+      ["tree_1", false],
+      ["tree", true],
+    ] as const) {
+      db.exec(
+        `CREATE PUBLICATION tree FOR TABLE tree WITH (publish_via_partition_root = ${right})`,
+      );
+      const dir = served("tree", table);
+      const env = { DATABASE_URL: db.url };
+      let p = start("talonsearch", ["serve"], dir, db.url);
+      const has = (title: string) =>
+        until(
+          () => `${title} in ${titles(dir, table).join()}: ${p.log()}`,
+          async () => titles(dir, table).join() === title,
+        );
+      const change = (title: string): void =>
+        void db.exec(`UPDATE tree SET title = '${title}' WHERE id = 1`);
+      try {
+        await p.says("following changes");
+        change("Before");
+        await has("Before");
+        // Somebody sets it, and sets it back before anyone could look.
+        db.exec(`ALTER PUBLICATION tree SET (publish_via_partition_root = ${!right});
+          UPDATE tree SET title = 'x' WHERE id = 1`);
+        set(!right);
+        change("Between");
+        set(right);
+        await has("Between");
+        expect(p.log()).toContain(`changes of public.${table} came under the name`);
+        change("After");
+        await has("After");
+
+        // The same while nobody looks.
+        await p.stop();
+        set(!right);
+        change("Asleep");
+        set(right);
+        p = start("talonsearch", ["serve"], dir, db.url);
+        await has("Asleep");
+
+        // While it stays set like that, this ends, and what `check` says is all there is to do.
+        await p.says("following changes");
+        set(!right);
+        change("Wrong");
+        await until(p.log, async () => p.process.exitCode !== null);
+        const fix = `ALTER PUBLICATION "tree" SET (publish_via_partition_root = ${right})`;
+        expect([p.process.exitCode, p.log()]).toEqual([1, expect.stringContaining(fix)]);
+        const { error } = run(dir, ["check"], env).json.indexes[0];
+        expect(error).toContain(fix);
+        db.exec(fix);
+        p = start("talonsearch", ["serve"], dir, db.url);
+        await has("Wrong");
+      } finally {
+        await p.stop();
+        await dropSlot("tree");
+        db.exec("DROP PUBLICATION tree");
+      }
+    }
+  }, 90_000);
+
+  test("a partition is not lost when another group follows the whole table later", async () => {
+    db.exec(`CREATE TABLE later (id int PRIMARY KEY, title text) PARTITION BY RANGE (id);
+      CREATE TABLE later_1 PARTITION OF later FOR VALUES FROM (0) TO (100);
+      CREATE TABLE later_plain (id int PRIMARY KEY, title text);
+      CREATE PUBLICATION later FOR TABLE later_1 WITH (publish_via_partition_root = true)`);
+    const of = (name: string, table: string): string =>
+      project(`gaps-later-${name}`, {
+        ...{ http: "none", http_unix: "s.sock" },
+        indexes: {
+          [table]: {
+            source: { url: "$DATABASE_URL", table, slot: `later_${name}`, publication: "later" },
+          },
+        },
+      });
+    const [leafDir, rootDir] = [of("leaf", "later_1"), of("root", "later")];
+    const leaf = start("talonsearch", ["serve"], leafDir, db.url);
+    let root: ReturnType<typeof start> | undefined;
+    try {
+      await leaf.says("following changes");
+      db.exec("INSERT INTO later VALUES (1, 'One')");
+      await until(leaf.log, async () => titles(leafDir, "later_1").join() === "One");
+      root = start("talonsearch", ["serve"], rootDir, db.url);
+      await root.says("following changes");
+      db.exec("INSERT INTO later VALUES (2, 'Two')");
+      await until(root.log, async () => titles(rootDir, "later").join() === "One,Two");
+      await until(leaf.log, async () => leaf.process.exitCode !== null);
+      expect(leaf.log()).toContain("give public.later_1 its own `publication` and `slot`");
+    } finally {
+      await leaf.stop();
+      await root?.stop();
+      await dropSlot("later_leaf");
+      await dropSlot("later_root");
+    }
+    // `check` sees it beforehand, also with a publication that is not there yet.
+    const both = project("gaps-later-both", {
+      indexes: Object.fromEntries(
+        ["later_1", "later", "later_plain"].map((table) => [
+          table,
+          { source: { url: "$DATABASE_URL", table, slot: table, publication: "later_new" } },
+        ]),
+      ),
+    });
+    const { indexes } = run(both, ["check"], { DATABASE_URL: db.url }).json;
+    const own = expect.stringContaining("Give public.later_1 its own `publication` and `slot`");
+    expect(indexes.map((i: { error?: string }) => i.error)).toEqual([own, own, undefined]);
+  }, 60_000);
+
   test("two groups that start on a new publication never lose changes silently", async () => {
     db.exec(`CREATE TABLE single (id int PRIMARY KEY, title text);
       CREATE TABLE multi (id int PRIMARY KEY, title text) PARTITION BY RANGE (id);
