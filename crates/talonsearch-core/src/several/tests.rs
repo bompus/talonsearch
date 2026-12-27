@@ -342,9 +342,8 @@ impl Same {
                     json!([{ "field": "color", "limit": 1 }, { "field": "price", "limit": 2 }]),
                     json!([{ "field": "price", "buckets": [0.5, 1] }]),
                 ];
-                let mut asked = json!({ "facets": facets[rng.below(3)] });
-                all.mapper().rewrite_search(&mut asked).unwrap();
-                req.facets = serde_json::from_value(asked["facets"].take()).unwrap();
+                req.facets =
+                    all.mapper().read_search(json!({ "facets": facets[rng.below(3)] })).facets;
             }
             let context = || format!("{state}: {}", serde_json::to_string(&req).unwrap());
             let got = all.search(&req).unwrap();

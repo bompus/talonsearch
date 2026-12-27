@@ -991,7 +991,7 @@ fn parse_get_search_query(
         sort_by,
         need_exact_total,
         need_facets,
-        facets: Vec::new(),
+        facets: Vec::new().into(),
         enable_proximity_boost,
         highlight,
         include_docs,

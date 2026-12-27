@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use talonsearch_core::{
     freeze, CompleteRequest, DocInput, DocMapper, FieldKind, FilterSpec, IndexSchema,
-    SearchRequest, SeveralIndexes, TalonEngine,
+    ParsedSearchRequest, SearchRequest, SeveralIndexes, TalonEngine,
 };
 
 struct TempDir(PathBuf);
@@ -1113,6 +1113,16 @@ fn a_count_that_was_read_for_another_index_looks_at_its_own_field() {
             engine.flush_l0(1).unwrap();
         }
     }
+}
+
+/// The inner form of a count is no form for a caller, on any index.
+#[test]
+fn a_caller_cannot_write_what_the_mapper_makes() {
+    let read = |json: &str| serde_json::from_str::<ParsedSearchRequest>(json);
+    let inner = r#"{"name": "brand", "kind": "text", "limit": 3, "by": "value"}"#;
+    let error = read(&format!(r#"{{"query": "x", "facets": [{inner}]}}"#)).unwrap_err();
+    assert!(error.to_string().contains("`facets`"), "{error}");
+    assert!(read(r#"{"query": "x"}"#).is_ok());
 }
 
 /// Documents that a sync refused were not received, so a commit after them does not empty the index.

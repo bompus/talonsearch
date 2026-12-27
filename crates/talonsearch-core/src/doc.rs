@@ -487,8 +487,8 @@ pub struct SearchRequest {
     #[serde(default)]
     pub need_facets: bool,
     /// Own fields whose values are counted. [`DocMapper::rewrite_search`] makes them.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub facets: Vec<OwnCount>,
+    #[serde(default, skip_serializing_if = "Few::is_empty", with = "crate::own::inner")]
+    pub facets: Few<OwnCount>,
     #[serde(default = "default_proximity_boost")]
     pub enable_proximity_boost: bool,
     #[serde(default)]
@@ -542,7 +542,7 @@ impl Default for SearchRequest {
             offset: 0,
             need_exact_total: false,
             need_facets: false,
-            facets: Vec::new(),
+            facets: Few::NONE,
             enable_proximity_boost: default_proximity_boost(),
             include_docs: false,
             highlight_pre: None,
@@ -673,8 +673,8 @@ pub struct ParsedSearchRequest {
     #[serde(default)]
     pub need_facets: bool,
     /// Own fields whose values are counted. [`DocMapper::rewrite_search`] makes them.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub facets: Vec<OwnCount>,
+    #[serde(default, skip_serializing_if = "Few::is_empty", with = "crate::own::inner")]
+    pub facets: Few<OwnCount>,
     #[serde(default = "default_proximity_boost")]
     pub enable_proximity_boost: bool,
     #[serde(default)]
@@ -717,7 +717,7 @@ impl Default for ParsedSearchRequest {
             sort_by: SortBy::Relevance,
             need_exact_total: false,
             need_facets: false,
-            facets: Vec::new(),
+            facets: Few::NONE,
             enable_proximity_boost: default_proximity_boost(),
             highlight: false,
             include_docs: false,

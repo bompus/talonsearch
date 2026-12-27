@@ -53,7 +53,7 @@ pub(super) fn searches(req: &SearchRequest) -> (Cow<'_, SearchRequest>, Option<S
         explain: false,
         ..req.clone()
     };
-    (Cow::Owned(SearchRequest { facets: Vec::new(), ..req.clone() }), Some(wide))
+    (Cow::Owned(SearchRequest { facets: Few::NONE, ..req.clone() }), Some(wide))
 }
 
 /// Runs the searches for one index: `first` finds the hits, and `second`, if it is needed, only the

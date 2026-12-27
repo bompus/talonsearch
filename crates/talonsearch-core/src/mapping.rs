@@ -1207,6 +1207,14 @@ impl DocMapper {
         }
     }
 
+    /// As every way to search does, for a request without a text.
+    #[cfg(test)]
+    pub(crate) fn read_search(&self, mut req: Value) -> crate::doc::ParsedSearchRequest {
+        req["query"] = "x".into();
+        self.rewrite_search(&mut req).unwrap();
+        serde_json::from_value(req).unwrap()
+    }
+
     /// Rewrites a JSON search request in place: `filter`, `facets` and `field_weights`.
     pub fn rewrite_search(&self, req: &mut Value) -> Result<(), String> {
         let Value::Object(o) = req else {
@@ -1218,7 +1226,8 @@ impl DocMapper {
         }
         if let Some(facets) = o.get_mut("facets") {
             let counts = own::read_counts(&self.own, facets, self.js_numbers)?;
-            *facets = serde_json::to_value(counts).map_err(|e| e.to_string())?;
+            *facets = own::inner::serialize(&counts, serde_json::value::Serializer)
+                .map_err(|e| e.to_string())?;
         }
         if let Some(Value::Object(w)) = o.get_mut("field_weights") {
             let mut out = Map::new();
