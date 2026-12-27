@@ -20,6 +20,10 @@ use talonsearch_pg_cdc::wire as pg;
 /// From here on, a search server feels slow to follow, and the database has work with each change.
 const SLOW: Duration = Duration::from_millis(50);
 
+fn in_order(tables: &[FollowedTable]) -> Vec<(String, String)> {
+    tables.iter().map(|t| (t.schema.clone(), t.table.clone())).collect()
+}
+
 /// See `Database::names_sent`.
 #[derive(Debug, Default)]
 pub(crate) struct NamesSent {
@@ -28,6 +32,12 @@ pub(crate) struct NamesSent {
     /// The positions of the tables whose changes come under another name now, where nobody looks for them.
     pub in_vain: Vec<usize>,
     pub problem: Option<String>,
+}
+
+impl NamesSent {
+    pub(crate) fn require_right(self) -> io::Result<()> {
+        self.problem.map_or(Ok(()), |why| Err(fail(why)))
+    }
 }
 
 impl Database {
@@ -190,7 +200,7 @@ impl Database {
     }
 
     /// Rights that the login seems to lack. A right can come in ways that this does not see.
-    fn missing_rights(&self, tables: &[FollowedTable]) -> io::Result<Vec<String>> {
+    fn missing_rights(&self, src: &Source, tables: &[FollowedTable]) -> io::Result<Vec<String>> {
         let mut out = Vec::new();
         match self {
             Self::Pg(c) => {
@@ -204,19 +214,33 @@ impl Database {
                 if !may.first().is_some_and(is_yes) {
                     out.push(format!("the login may not follow changes. Run as an administrator: ALTER ROLE {user} REPLICATION"));
                 }
-                for FollowedTable { schema, table, .. } in tables {
-                    let of = format!(
-                        "WHERE schemaname = {} AND tablename = {}",
-                        db::quote_literal(schema),
-                        db::quote_literal(table)
-                    );
-                    let known = self.rows(&format!(
-                        "SELECT pg_has_role(tableowner, 'member') OR EXISTS (SELECT 1 FROM pg_publication_tables {of}) FROM pg_tables {of}"
+                let names = in_order(tables);
+                let sent = self.names_sent(self.publication(src), &names)?;
+                // One piece of advice at a time: a wrong setting comes first.
+                let change = if sent.problem.is_some() {
+                    None
+                } else {
+                    self.publication_change(self.publication(src), &names, sent.as_whole)?
+                };
+                if let Some(change) = change {
+                    let list: Vec<String> = change
+                        .tables
+                        .iter()
+                        .map(|&i| {
+                            let (s, t) = &names[i];
+                            format!("({}, {})", db::quote_literal(s), db::quote_literal(t))
+                        })
+                        .collect();
+                    let others = self.rows(&format!(
+                        "SELECT string_agg(schemaname || '.' || tablename, ', ' ORDER BY 1) FROM pg_tables \
+                         WHERE (schemaname, tablename) IN ({}) AND NOT pg_has_role(tableowner, 'member')",
+                        list.join(", ")
                     ))?;
-                    if known.first().is_some_and(|row| !is_yes(row)) {
-                        let name =
-                            format!("{}.{}", pg::quote_pg_ident(schema), pg::quote_pg_ident(table));
-                        out.push(format!("the login does not own {name}, so it cannot publish its changes. Run as the owner: CREATE PUBLICATION talonsearch FOR TABLE {name}; add the others to it with ALTER PUBLICATION talonsearch ADD TABLE"));
+                    if let Some(others) = others.into_iter().flatten().flatten().next() {
+                        out.push(format!(
+                            "the login does not own {others}, so it cannot publish the changes. Run as the owner: {}",
+                            change.sql
+                        ));
                     }
                 }
             }
@@ -273,8 +297,7 @@ impl Database {
                 ));
             }
         }
-        let names: Vec<_> = tables.iter().map(|t| (t.schema.clone(), t.table.clone())).collect();
-        out.extend(self.names_sent(publication, &names)?.problem);
+        out.extend(self.names_sent(publication, &in_order(tables))?.problem);
         Ok(out)
     }
 
@@ -330,21 +353,23 @@ impl Database {
             }
         }
         out.as_whole = whole.is_some();
-        let set = format!(
-            "Run as its owner: ALTER PUBLICATION {} SET (publish_via_partition_root = {})",
-            self.quote(publication),
-            out.as_whole
-        );
+        let set = |table: &str| {
+            format!(
+                "Run as its owner: ALTER PUBLICATION {} SET (publish_via_partition_root = {}). Or, if others need it as it is, give {table} its own `publication` and `slot`",
+                self.quote(publication),
+                out.as_whole
+            )
+        };
         out.problem = match (whole, part) {
             (Some(whole), Some((part, above))) => Some(format!(
                 "the publication {publication} can send changes either as those of a whole table, which {whole} needs, or as those of a partition, which {part} needs beside {above}. Give {part} its own `publication` and `slot`"
             )),
             _ if out.in_vain.is_empty() => None,
             (Some(whole), None) => Some(format!(
-                "the publication {publication} sends the changes of {whole} under the names of its partitions. {set}"
+                "the publication {publication} sends the changes of {whole} under the names of its partitions. {}", set(&whole)
             )),
             (None, Some((part, above))) => Some(format!(
-                "the publication {publication} sends the changes of {part}, a partition, under the name of {above}. {set}"
+                "the publication {publication} sends the changes of {part}, a partition, under the name of {above}. {}", set(&part)
             )),
             (None, None) => None,
         };
@@ -413,7 +438,7 @@ impl Database {
         let mut problems = self.missing_for_source(src, &tables)?;
         problems.extend(self.wrong_slot(src)?);
         let can_ask = problems.is_empty();
-        problems.extend(self.missing_rights(&tables)?);
+        problems.extend(self.missing_rights(src, &tables)?);
         let mut hints = Vec::new();
         let query = self.query_of(src)?;
         let named: Vec<String> = names(&self.text_of(src)?).collect();

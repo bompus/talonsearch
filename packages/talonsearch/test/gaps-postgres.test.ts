@@ -132,7 +132,7 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
     db.exec("CREATE PUBLICATION lines FOR TABLE orders, lines");
     const { problems } = run(dir, ["check"], { DATABASE_URL: db.url }).json.indexes[0].follow;
     expect(problems).toEqual([expect.stringContaining("publish_via_partition_root = true")]);
-    db.exec(problems[0].split("Run as its owner: ")[1]);
+    db.exec(problems[0].split("Run as its owner: ")[1].split(". Or")[0]);
     const p = start("talonsearch", ["serve"], dir, db.url);
     const has = (...wanted: string[]) =>
       until(
@@ -157,6 +157,122 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
     } finally {
       await p.stop();
       await dropSlot("lines");
+    }
+  }, 60_000);
+
+  test("an owner's statement from `check` is all that is missing", async () => {
+    db.exec(`CREATE TABLE theirs (id int PRIMARY KEY, title text) PARTITION BY RANGE (id);
+      CREATE TABLE theirs_1 PARTITION OF theirs FOR VALUES FROM (0) TO (100);
+      CREATE TABLE more (id int PRIMARY KEY, title text);
+      INSERT INTO theirs VALUES (1, 'First'); CREATE ROLE guest LOGIN REPLICATION;
+      GRANT SELECT ON theirs, theirs_1, more TO guest`);
+    const follow = { theirs: "id", more: "id" };
+    const query = "SELECT id, title FROM theirs";
+    const dir = project("gaps-theirs", {
+      indexes: {
+        t: { source: { url: "$DATABASE_URL", query, follow, slot: "t", publication: "of_t" } },
+      },
+    });
+    const env = { DATABASE_URL: db.url.replace("app@", "guest@") };
+    const problems = (): string[] => run(dir, ["check"], env).json.indexes[0].follow.problems;
+    const [create, ...none] = problems();
+    expect([create, none]).toEqual([
+      expect.stringContaining("does not own public.more, public.theirs,"),
+      [],
+    ]);
+    db.exec(create!.split("Run as the owner: ")[1]!);
+    expect(problems()).toEqual([]);
+    // With the table in it, but the other way round, there is one thing to do.
+    db.exec(`DROP PUBLICATION of_t; CREATE PUBLICATION of_t FOR TABLE theirs, more`);
+    const wrong = problems();
+    expect(wrong).toEqual([
+      expect.stringContaining('ALTER PUBLICATION "of_t" SET (publish_via_partition_root = true)'),
+    ]);
+    // With another table only, the rest is added to it.
+    db.exec("DROP PUBLICATION of_t; CREATE PUBLICATION of_t FOR TABLE more");
+    db.exec("ALTER PUBLICATION of_t SET (publish_via_partition_root = true)");
+    const [add] = problems();
+    expect(add).toContain('ALTER PUBLICATION "of_t" ADD TABLE "public"."theirs"');
+    db.exec(add!.split("Run as the owner: ")[1]!);
+    expect(problems()).toEqual([]);
+  });
+
+  test("a publication that others make at the same moment is looked at again", async () => {
+    db.exec(`CREATE TABLE items (id int PRIMARY KEY, title text);
+      CREATE TABLE split (id int PRIMARY KEY, title text) PARTITION BY RANGE (id);
+      CREATE TABLE split_1 PARTITION OF split FOR VALUES FROM (0) TO (100)`);
+    for (const [name, made, table, refused] of [
+      ["race_a", "items", "split", "sends the changes of public.split under the names"],
+      [
+        "race_b",
+        "split WITH (publish_via_partition_root = true)",
+        "split_1",
+        "split_1, a partition",
+      ],
+      ["race_c", "split WITH (publish_via_partition_root = true)", "items", undefined],
+    ] as const) {
+      // The other one has made it and not yet committed, so `serve` cannot see it and tries the same.
+      const other = new Bun.SQL(db.url, { max: 1 });
+      const dir = served(name, table);
+      let p: ReturnType<typeof start> | undefined;
+      try {
+        await other.begin(async (tx) => {
+          await tx.unsafe(`CREATE PUBLICATION ${name} FOR TABLE ${made}`);
+          const serve = start("talonsearch", ["serve"], dir, db.url);
+          p = serve;
+          const waits = `SELECT count(*) FROM pg_stat_activity
+            WHERE wait_event_type = 'Lock' AND query LIKE 'CREATE PUBLICATION "${name}"%'`;
+          await until(serve.log, async () => db.exec(waits).trim() !== "0");
+        });
+        if (refused) {
+          await until(p!.log, async () => p!.process.exitCode !== null);
+          expect([p!.process.exitCode, p!.log()]).toEqual([1, expect.stringContaining(refused)]);
+          expect(p!.log()).toContain(`give public.${table} its own \`publication\` and \`slot\``);
+          expect(p!.log()).not.toContain("following changes");
+        } else {
+          await p!.says("following changes");
+          db.exec("INSERT INTO items VALUES (1, 'Arrived')");
+          await until(p!.log, async () => titles(dir, table).join() === "Arrived");
+        }
+      } finally {
+        await p?.stop();
+        await other.close();
+        await dropSlot(name);
+      }
+    }
+  }, 60_000);
+
+  test("two groups that start on a new publication never lose changes silently", async () => {
+    db.exec(`CREATE TABLE single (id int PRIMARY KEY, title text);
+      CREATE TABLE multi (id int PRIMARY KEY, title text) PARTITION BY RANGE (id);
+      CREATE TABLE multi_1 PARTITION OF multi FOR VALUES FROM (0) TO (100)`);
+    const publication = "both";
+    const dir = project("gaps-both", {
+      ...{ http: "none", http_unix: "s.sock" },
+      indexes: {
+        single: { source: { url: "$DATABASE_URL", table: "single", slot: "both_a", publication } },
+        multi: { source: { url: "$DATABASE_URL", table: "multi", slot: "both_b", publication } },
+      },
+    });
+    const p = start("talonsearch", ["serve"], dir, db.url);
+    try {
+      const says = (table: string) => p.log().includes(`following changes for ${table}`);
+      await until(
+        p.log,
+        async () => p.process.exitCode !== null || (says("single") && says("multi")),
+      );
+      if (p.process.exitCode === null) {
+        db.exec("INSERT INTO single VALUES (1, 'One'); INSERT INTO multi VALUES (1, 'One')");
+        for (const table of ["single", "multi"]) {
+          await until(p.log, async () => titles(dir, table).join() === "One");
+        }
+      } else {
+        expect(p.log()).toContain("publish_via_partition_root = true");
+      }
+    } finally {
+      await p.stop();
+      await dropSlot("both_a");
+      await dropSlot("both_b");
     }
   }, 60_000);
 

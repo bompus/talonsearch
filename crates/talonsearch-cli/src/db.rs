@@ -792,18 +792,21 @@ fn follow(
         }
     }
     // What came under another name came in vain, so those tables are read again once that is put right.
+    let look = |db: &Database| {
+        let names = db.names_sent(&first.publication, &tables)?;
+        for &table in &names.in_vain {
+            users[table].iter().try_for_each(|l| forget_position(data_dir, &l.name))?;
+        }
+        io::Result::Ok(names)
+    };
     // Before anything else can end this.
-    let names = db.names_sent(&first.publication, &tables)?;
-    for &table in &names.in_vain {
-        users[table].iter().try_for_each(|l| forget_position(data_dir, &l.name))?;
-    }
+    let names = look(&db)?;
     for l in &queries {
         db.require_for(&l.source)
             .map_err(|e| io::Error::new(e.kind(), format!("index `{}`: {e}", l.name)))?;
     }
-    if let Some(why) = names.problem {
-        return Err(fail(why));
-    }
+    let as_whole = names.as_whole;
+    names.require_right()?;
     let slot = db.slot(&first.source);
     if let Database::Pg(cfg) = &mut db {
         cfg.slot = slot;
@@ -838,9 +841,11 @@ fn follow(
             }
             // A table that has left the publication, as by being made again, had changes that were
             // not sent. It is read again, also when this ends before that.
-            prepare_publication(&db, &cfg.publication, &tables, names.as_whole, &|table| {
+            prepare_publication(&db, &cfg.publication, &tables, as_whole, &|table| {
                 users[table].iter().try_for_each(|l| forget_position(data_dir, &l.name))
             })?;
+            // Another group or server may have made the publication since the first look, in its own way.
+            look(&db)?.require_right()?;
             let oids = tables
                 .iter()
                 .map(|(schema, table)| pg::table_oid(cfg, schema, table))
@@ -1043,6 +1048,53 @@ fn create_slot(db: &Database, slot: &str) -> io::Result<()> {
     })
 }
 
+/// The statement that a publication still needs, for the tables at these positions.
+pub(crate) struct PublicationChange {
+    pub tables: Vec<usize>,
+    pub sql: String,
+}
+
+impl Database {
+    pub(crate) fn publication_change(
+        &self,
+        publication: &str,
+        tables: &[(String, String)],
+        as_whole: bool,
+    ) -> io::Result<Option<PublicationChange>> {
+        let name = quote_literal(publication);
+        let exists =
+            !self.rows(&format!("SELECT 1 FROM pg_publication WHERE pubname = {name}"))?.is_empty();
+        // One of the two does not list a whole table, and the other not what comes with a schema.
+        let covered: Vec<Row> = self.rows(&format!(
+            "SELECT schemaname, tablename FROM pg_publication_tables WHERE pubname = {name} \
+             UNION SELECT n.nspname, c.relname FROM pg_publication p JOIN pg_publication_rel r ON r.prpubid = p.oid \
+             JOIN pg_class c ON c.oid = r.prrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE p.pubname = {name}"
+        ))?;
+        let is_missing = |i: &usize| {
+            let (s, t) = &tables[*i];
+            !covered.contains(&vec![Some(s.clone()), Some(t.clone())])
+        };
+        let missing: Vec<usize> = (0..tables.len()).filter(is_missing).collect();
+        if missing.is_empty() {
+            return Ok(None);
+        }
+        let list: Vec<String> = missing
+            .iter()
+            .map(|&i| format!("{}.{}", self.quote(&tables[i].0), self.quote(&tables[i].1)))
+            .collect();
+        let (verb, clause) = if exists { ("ALTER", "ADD") } else { ("CREATE", "FOR") };
+        let mut sql = format!(
+            "{verb} PUBLICATION {} {clause} TABLE {}",
+            self.quote(publication),
+            list.join(", ")
+        );
+        if !exists && as_whole {
+            sql += " WITH (publish_via_partition_root = true)";
+        }
+        Ok(Some(PublicationChange { tables: missing, sql }))
+    }
+}
+
 /// Makes sure the publication exists and covers every table. Calls `before_adding` with the position of
 /// each that it does not.
 fn prepare_publication(
@@ -1052,39 +1104,12 @@ fn prepare_publication(
     as_whole: bool,
     before_adding: &dyn Fn(usize) -> io::Result<()>,
 ) -> io::Result<()> {
-    let name = quote_literal(publication);
-    // The statement that is still needed, if any.
     let needed = || -> io::Result<Option<String>> {
-        let exists =
-            !db.rows(&format!("SELECT 1 FROM pg_publication WHERE pubname = {name}"))?.is_empty();
-        let covered: Vec<Row> = db.rows(&format!(
-            "SELECT schemaname, tablename FROM pg_publication_tables WHERE pubname = {name}"
-        ))?;
-        let mut missing: Vec<String> = Vec::new();
-        for (i, (s, t)) in tables.iter().enumerate() {
-            let is_covered = covered.iter().any(|r| {
-                r.first().and_then(|v| v.as_deref()) == Some(s)
-                    && r.get(1).and_then(|v| v.as_deref()) == Some(t)
-            });
-            if !is_covered {
-                before_adding(i)?;
-                missing.push(format!("{}.{}", db.quote(s), db.quote(t)));
-            }
-        }
-        let verb = if exists { "ALTER" } else { "CREATE" };
-        let clause = if exists { "ADD" } else { "FOR" };
-        if missing.is_empty() {
+        let Some(change) = db.publication_change(publication, tables, as_whole)? else {
             return Ok(None);
-        }
-        let mut sql = format!(
-            "{verb} PUBLICATION {} {clause} TABLE {}",
-            db.quote(publication),
-            missing.join(", ")
-        );
-        if !exists && as_whole {
-            sql += " WITH (publish_via_partition_root = true)";
-        }
-        Ok(Some(sql))
+        };
+        change.tables.into_iter().try_for_each(before_adding)?;
+        Ok(Some(change.sql))
     };
     let Some(sql) = needed()? else {
         return Ok(());
