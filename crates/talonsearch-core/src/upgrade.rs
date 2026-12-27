@@ -278,6 +278,7 @@ fn at_step(step: &str, root_dir: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::segment::sums_of_blocks;
     use crate::{DocInput, IndexSchema};
     use std::cell::RefCell;
     use std::path::PathBuf;
@@ -498,6 +499,55 @@ mod tests {
         }
     }
 
+    /// Makes an index of this version one of format 1, with checksums, as a later version will find this one.
+    fn make_old(root_dir: &Path) {
+        for name in files(root_dir).into_iter().filter(|name| name.starts_with("seg_")) {
+            let dir = root_dir.join(name);
+            let text = fs::read_to_string(dir.join("meta.json")).unwrap();
+            let ours = format!("\"word_rules\": {WORD_RULES}");
+            assert!(text.contains(&ours));
+            fs::write(dir.join("meta.json"), text.replace(&ours, "\"word_rules\": 1")).unwrap();
+            crate::checked::write_sums(&dir, &sums_of_blocks(&dir).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_wrong_byte_in_any_file_of_a_segment_refuses_the_upgrade() {
+        let dir = TempDir::new("sums");
+        let eng = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+        let doc = |id| DocInput {
+            id,
+            title: format!("title {id}"),
+            body: format!("all of them have this and {}", id * 7919),
+            ..DocInput::default()
+        };
+        eng.upsert((1..=500).map(doc).collect()).unwrap();
+        eng.flush_l0(2).unwrap();
+        drop(eng);
+        make_old(&dir.0);
+        let segment = dir.0.join(&files(&dir.0)[0]);
+        let mut tried = 0;
+        for file in fs::read_dir(&segment).unwrap().map(|e| e.unwrap().path()) {
+            let whole = fs::read(&file).unwrap();
+            if whole.is_empty() {
+                continue;
+            }
+            let mut wrong = whole.clone();
+            wrong[whole.len() / 2] ^= 1;
+            fs::write(&file, wrong).unwrap();
+            let error = TalonEngine::upgrade(&dir.0).unwrap_err().to_string();
+            let name = file.file_name().unwrap().to_str().unwrap();
+            // Without these two, nobody knows that the index is old, and opening it says why.
+            let is_known = !["meta.json", "sums.bin"].contains(&name);
+            assert!(error.contains(name), "{name}: {error}");
+            assert_eq!(error.contains("stays"), is_known, "{name}: {error}");
+            fs::write(&file, whole).unwrap();
+            tried += 1;
+        }
+        assert!(tried > 8, "{tried}");
+        assert_eq!(TalonEngine::upgrade(&dir.0).unwrap().documents, 500);
+    }
+
     /// The text of a field with HTML is what a reader saw, and can look like HTML itself.
     #[test]
     fn a_text_that_looks_like_html_is_not_cleaned_again() {
@@ -510,12 +560,7 @@ mod tests {
         drop(eng);
         let want = documents(&dir.0);
         assert_eq!(want[0].body, "write <b>bold</b> &amp; go");
-        for name in files(&dir.0) {
-            let meta = dir.0.join(name).join("meta.json");
-            let text = fs::read_to_string(&meta).unwrap();
-            let ours = format!("\"word_rules\": {WORD_RULES}");
-            fs::write(meta, text.replace(&ours, "\"word_rules\": 1")).unwrap();
-        }
+        make_old(&dir.0);
         assert!(TalonEngine::upgrade(&dir.0).unwrap().was_needed());
         assert_eq!(documents(&dir.0), want);
     }

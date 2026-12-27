@@ -34,7 +34,10 @@ function makeOld(dir: string): void {
     const meta = path.join(dir, name, "meta.json");
     if (fs.existsSync(meta)) {
       const text = fs.readFileSync(meta, "utf8");
-      fs.writeFileSync(meta, text.replace(/"word_rules": \d+/, '"word_rules": 1'));
+      const old = text.replace(/"word_rules": \d+/, '"word_rules": 1');
+      // Which had no checksums. A segment that a killed upgrade has left is old already.
+      fs.writeFileSync(meta, old.replace(/,\s*"has_sums": true/, ""));
+      fs.rmSync(path.join(dir, name, "sums.bin"), { force: true });
     }
   }
 }

@@ -2506,7 +2506,7 @@ fn summed(block: &[u8]) -> &[u8] {
 }
 
 /// The checksums of the blocks in a finished `docstore.bin`.
-fn sums_of_blocks(index_dir: &Path) -> io::Result<Vec<u32>> {
+pub(crate) fn sums_of_blocks(index_dir: &Path) -> io::Result<Vec<u32>> {
     let files = SegmentSums::none();
     let index = MmapDocstoreIndex::open(files.file(index_dir, "docstore.idx")?)?;
     let blocks = files.file(index_dir, "docstore.bin")?;
@@ -3302,20 +3302,24 @@ impl MmapSegment {
     }
 }
 
-/// The format of a segment, if it can be read.
+#[derive(Deserialize)]
+struct Format {
+    #[serde(default)]
+    word_rules: u32,
+}
+
+/// The format of a segment, unless its `meta.json` is damaged.
 pub(crate) fn format_of(index_dir: &Path) -> Option<u32> {
-    #[derive(Deserialize)]
-    struct Format {
-        #[serde(default)]
-        word_rules: u32,
-    }
-    let format = fs::read(index_dir.join("meta.json")).ok();
-    format.and_then(|meta| serde_json::from_slice::<Format>(&meta).ok()).map(|f| f.word_rules)
+    let meta = SegmentSums::open(index_dir).ok()?.file(index_dir, "meta.json").ok()?;
+    serde_json::from_slice::<Format>(meta.all().ok()?).ok().map(|format| format.word_rules)
 }
 
 /// Whether the segment says that its format came after this program.
 pub(crate) fn is_of_later_version(index_dir: &Path) -> bool {
-    format_of(index_dir).is_some_and(|format| format > WORD_RULES)
+    // Not compared with checksums, which a later version may have in another form.
+    let meta = fs::read(index_dir.join("meta.json")).ok();
+    let format = meta.and_then(|meta| serde_json::from_slice::<Format>(&meta).ok());
+    format.is_some_and(|format| format.word_rules > WORD_RULES)
 }
 
 impl StoredSegment {
