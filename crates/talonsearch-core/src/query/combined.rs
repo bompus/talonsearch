@@ -1115,7 +1115,7 @@ fn open_on_disk<'a>(
 fn open_in_memory<'a>(table: &'a L0Part<'a>, part: &'a Part) -> Opened<'a, InMemory<'a>> {
     if let Look::CutPhrase { slop } = part.look {
         let words = part.slots.iter().map(|slot| {
-            let here = slot.stems.iter().zip(&slot.idfs);
+            let here = slot.stems.iter().zip(&*slot.idfs);
             let here =
                 here.filter_map(|(stem, &idf)| Some((stem, (&table.postings.get(stem)?[..], idf))));
             let (stems, lists): (Vec<&String>, Vec<(&'a [L0Posting], f32)>) = here.unzip();
@@ -1134,7 +1134,7 @@ fn open_in_memory<'a>(table: &'a L0Part<'a>, part: &'a Part) -> Opened<'a, InMem
         let rest = table.postings.get(stem)?.as_slice();
         Some(InMemory { part: table, rest, idf })
     };
-    let lists = part.stems.iter().zip(&part.idfs).map(open);
+    let lists = part.stems.iter().zip(&*part.idfs).map(open);
     let each = matches!(part.look, Look::Every | Look::Phrase { .. });
     let lists: Vec<InMemory<'a>> = if each {
         lists.collect::<Option<_>>().unwrap_or_default()

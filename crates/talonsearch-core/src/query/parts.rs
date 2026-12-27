@@ -24,8 +24,8 @@ pub(super) enum Mark {
     /// Every word that has this in it.
     Inside(String),
     Phrase {
-        /// For each place of the phrase the stems that fit there.
-        words: Vec<Vec<String>>,
+        /// For each place of the phrase the words that fit there.
+        words: Vec<Arc<Vec<Searched>>>,
         slop: u32,
     },
 }
@@ -35,7 +35,18 @@ pub(super) struct Shown {
     pub(super) text: String,
     pub(super) fields: FieldMask,
     pub(super) mark: Mark,
-    pub(super) words: Vec<Searched>,
+    /// None for a phrase, which has them in `mark`. A pattern can stand for a million, so parts share them.
+    pub(super) words: Arc<Vec<Searched>>,
+}
+
+impl Shown {
+    /// The words of each place of a phrase, and otherwise all together.
+    fn places(&self) -> &[Arc<Vec<Searched>>] {
+        match &self.mark {
+            Mark::Phrase { words, .. } => words,
+            _ => std::slice::from_ref(&self.words),
+        }
+    }
 }
 
 /// The plan of a search and its parts, for the hits of a page.
@@ -72,8 +83,9 @@ impl<'a> Marker<'a> {
         let weights = req.field_weights.map(FieldWeights::sanitized);
         let mut stems: FxHashMap<&str, Vec<_>> = FxHashMap::default();
         let mut in_phrases: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
-        // The same word in two places is looked for once.
+        // The same word in two places is looked for once, and so are the words of the same pattern.
         let mut single: FxHashMap<&str, usize> = FxHashMap::default();
+        let mut several: FxHashMap<*const Vec<Searched>, usize> = FxHashMap::default();
         let (mut numbers, mut places) = (vec![Vec::new(); shown.len()], 0);
         // Each part has the number of its place, and each further word of a list one of its own.
         let mut count = shown.len();
@@ -89,24 +101,27 @@ impl<'a> Marker<'a> {
                 }
                 Mark::Phrase { words, .. } => {
                     for words in words {
-                        let known =
-                            if let [one] = &words[..] { single.get(one.as_str()) } else { None };
-                        let number = known.copied().unwrap_or(places);
+                        let number = match &words[..] {
+                            [one] => *single.entry(&one.stem).or_insert(places),
+                            _ => *several.entry(Arc::as_ptr(words)).or_insert(places),
+                        };
                         numbers[part].push(number);
                         if number == places {
                             places += 1;
-                            if let [one] = &words[..] {
-                                single.insert(one, number);
-                            }
-                            for stem in words {
-                                in_phrases.entry(stem).or_default().push(number);
+                            for word in &**words {
+                                in_phrases.entry(&word.stem).or_default().push(number);
                             }
                         }
                     }
                 }
                 // They stand for every form of the words that fit.
                 Mark::Start(_) | Mark::Inside(_) => {
-                    for word in &s.words {
+                    let is_same =
+                        |o: &Shown| Arc::ptr_eq(&o.words, &s.words) && o.fields == s.fields;
+                    if shown[..part].iter().any(is_same) {
+                        continue;
+                    }
+                    for word in &*s.words {
                         stems.entry(&word.stem).or_default().push((part, s.fields));
                     }
                 }
@@ -219,7 +234,7 @@ impl Combined {
     /// Every word of the parts once. A document is only explained with those that it has.
     pub(super) fn words(&self) -> Vec<Searched> {
         let mut seen = FxHashSet::default();
-        let words = self.shown.iter().flat_map(|s| &s.words);
+        let words = self.shown.iter().flat_map(Shown::places).flat_map(|words| &**words);
         let words = words.filter(|w| seen.insert(w.stem.as_str()));
         words.map(|w| Searched { stem: w.stem.clone(), idf: w.idf, patterns: 1 }).collect()
     }
@@ -228,7 +243,7 @@ impl Combined {
     pub(super) fn fields_of(&self, parts: &[PartExplain]) -> FxHashMap<&str, [bool; 3]> {
         let mut fields: FxHashMap<&str, [bool; 3]> = FxHashMap::default();
         for (shown, _) in self.shown.iter().zip(parts).filter(|(_, p)| p.score > 0.0) {
-            for word in &shown.words {
+            for word in shown.places().iter().flat_map(|words| &**words) {
                 let of = fields.entry(&word.stem).or_default();
                 of.iter_mut().zip(0..).for_each(|(has, f)| *has |= shown.fields.has(f));
             }

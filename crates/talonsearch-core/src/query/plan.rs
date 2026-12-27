@@ -49,8 +49,8 @@ pub(super) struct Part {
     /// For each segment the words that it has. Empty when the part matches nothing there.
     pub(super) segments: Arc<Vec<Vec<ScoredMeta>>>,
     /// The words and how much each counts, to look them up in memory.
-    pub(super) stems: Vec<String>,
-    pub(super) idfs: Vec<f32>,
+    pub(super) stems: Arc<Vec<String>>,
+    pub(super) idfs: Arc<Vec<f32>>,
 }
 
 /// The tree of a search, ready to be read in any segment.
@@ -103,10 +103,10 @@ impl Asked {
 pub(super) struct Meant {
     pub(super) segments: Arc<Vec<Vec<ScoredMeta>>>,
     /// Those in memory, and how much they count.
-    pub(super) stems: Vec<String>,
-    pub(super) idfs: Vec<f32>,
+    pub(super) stems: Arc<Vec<String>>,
+    pub(super) idfs: Arc<Vec<f32>>,
     /// All of them, if they are kept.
-    words: Vec<(String, f32)>,
+    words: Arc<Vec<Searched>>,
 }
 
 /// The patterns of a search, each in its fields.
@@ -221,15 +221,18 @@ impl Planner<'_> {
                     let segments = found.segments.iter_mut().map(|s| here(s).unwrap_or_default());
                     let segments = Arc::new(segments.collect());
                     let in_memory = found.in_memory.get(i).into_iter().flatten();
-                    let (stems, idfs) = in_memory
+                    let (stems, idfs): (Vec<_>, Vec<_>) = in_memory
                         .map(|&n| (found.memory_stems[n].clone(), found.memory_idfs[n]))
                         .unzip();
                     let words = found.stems.iter().filter(|s| s.patterns >> i & 1 == 1);
-                    let mut words: Vec<_> = words.map(|s| (s.stem.clone(), s.idf)).collect();
+                    let one =
+                        |stem: &String, idf| Searched { stem: stem.clone(), idf, patterns: 1 };
+                    let mut words: Vec<_> = words.map(|s| one(&s.stem, s.idf)).collect();
                     if let Some(counted) = self.counted.filter(|_| self.keep) {
-                        let of = |&n: &usize| (counted.stems.all[n].clone(), counted.idfs[n]);
+                        let of = |&n: &usize| one(&counted.stems.all[n], counted.idfs[n]);
                         words.extend(counted.stems.of_pattern[*number].iter().map(of));
                     }
+                    let (stems, idfs, words) = (Arc::new(stems), Arc::new(idfs), Arc::new(words));
                     out.insert(key.clone(), Meant { segments, stems, idfs, words });
                 }
             }
@@ -246,8 +249,8 @@ impl Planner<'_> {
             near: None,
             slots: Vec::new(),
             segments: Arc::default(),
-            stems: Vec::new(),
-            idfs: Vec::new(),
+            stems: Arc::default(),
+            idfs: Arc::default(),
         }
     }
 
@@ -264,11 +267,12 @@ impl Planner<'_> {
         }
         if self.keep && part.scored {
             let words = stems.iter().cloned().zip(idfs.iter().copied());
-            let words = words.map(|(stem, idf)| Searched { stem, idf, patterns: 0 }).collect();
-            let mark = if let Look::Phrase { slop } = part.look {
-                Mark::Phrase { words: stems.iter().map(|s| vec![s.clone()]).collect(), slop }
+            let words = words.map(|(stem, idf)| Searched { stem, idf, patterns: 0 });
+            let (mark, words) = if let Look::Phrase { slop } = part.look {
+                let words = words.map(|word| Arc::new(vec![word])).collect();
+                (Mark::Phrase { words, slop }, Arc::default())
             } else {
-                Mark::Stems
+                (Mark::Stems, Arc::new(words.collect()))
             };
             out.push(Shown { text, fields: part.fields, mark, words });
         }
@@ -284,7 +288,8 @@ impl Planner<'_> {
                 metas.flatten().collect()
             }
         });
-        Plan::Part(Part { near, segments: Arc::new(segments.collect()), stems, idfs, ..part })
+        let segments = Arc::new(segments.collect());
+        Plan::Part(Part { near, segments, stems: Arc::new(stems), idfs: Arc::new(idfs), ..part })
     }
 
     fn pattern(
@@ -307,8 +312,7 @@ impl Planner<'_> {
                 // Only a phrase asks for an end.
                 Asked::Typo(..) | Asked::End(_) => Mark::Stems,
             };
-            let words = words.into_iter().map(|(stem, idf)| Searched { stem, idf, patterns: 1 });
-            out.push(Shown { text: text_of(query), fields, mark, words: words.collect() });
+            out.push(Shown { text: text_of(query), fields, mark, words });
         }
         Plan::Part(Part { segments, stems, idfs, ..self.part(Look::Best, fields, scored) })
     }
@@ -339,7 +343,9 @@ impl Planner<'_> {
                 let Plan::Part(Part { segments, stems, idfs, .. }) = words else {
                     return Plan::Nothing;
                 };
-                let words = stems.iter().cloned().zip(idfs.iter().copied()).collect();
+                let words = stems.iter().cloned().zip(idfs.iter().copied());
+                let words = words.map(|(stem, idf)| Searched { stem, idf, patterns: 1 });
+                let words = Arc::new(words.collect());
                 slots.push(Meant { segments, stems, idfs, words });
                 continue;
             };
@@ -349,11 +355,10 @@ impl Planner<'_> {
             return Plan::Nothing;
         }
         if self.keep && scored {
-            let words = slots.iter().map(|s| s.words.iter().map(|w| w.0.clone()).collect());
-            let mark = Mark::Phrase { words: words.collect(), slop: *slop };
-            let words = slots.iter_mut().flat_map(|s| take(&mut s.words));
-            let words = words.map(|(stem, idf)| Searched { stem, idf, patterns: 1 }).collect();
-            out.push(Shown { text: text_of(query), fields: *field_mask, mark, words });
+            let words = slots.iter().map(|s| Arc::clone(&s.words)).collect();
+            let mark = Mark::Phrase { words, slop: *slop };
+            let (text, words) = (text_of(query), Arc::default());
+            out.push(Shown { text, fields: *field_mask, mark, words });
         }
         let look = Look::CutPhrase { slop: *slop };
         Plan::Part(Part { slots, ..self.part(look, *field_mask, scored) })
