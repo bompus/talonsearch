@@ -1315,22 +1315,13 @@ fn rank(
                     }
                 }
             }
-            SortBy::YearDesc => {
-                all_hits.sort_by(|a, b| {
-                    b.sort_year.cmp(&a.sort_year).then_with(|| a.ext_id.cmp(&b.ext_id))
-                });
-            }
-            SortBy::YearAsc => {
-                all_hits.sort_by(|a, b| {
-                    a.sort_year.cmp(&b.sort_year).then_with(|| a.ext_id.cmp(&b.ext_id))
-                });
-            }
-            SortBy::IdAsc => {
-                all_hits.sort_by_key(|a| a.ext_id);
-            }
-            SortBy::IdDesc => {
-                all_hits.sort_by_key(|a| std::cmp::Reverse(a.ext_id));
-            }
+            // One call, as the code of a sort is compiled again for each.
+            by => all_hits.sort_by_key(|h| match by {
+                SortBy::YearDesc => (u32::MAX - h.sort_year, h.ext_id),
+                SortBy::YearAsc => (h.sort_year, h.ext_id),
+                SortBy::IdDesc => (0, u64::MAX - h.ext_id),
+                _ => (0, h.ext_id),
+            }),
         }
     }
     if !l0_empty && all_hits.len() > 1 {

@@ -416,7 +416,11 @@ pub(crate) struct Parts<'a> {
 
 impl<'a> Parts<'a> {
     pub(crate) fn new(parts: impl Iterator<Item = (usize, &'a str)>) -> Self {
-        let mut of: Vec<_> = parts.map(|(number, part)| (number, part.as_bytes())).collect();
+        Self::from_list(parts.map(|(number, part)| (number, part.as_bytes())).collect())
+    }
+
+    /// Apart from `new`, which is compiled again for each kind of iterator.
+    fn from_list(mut of: Vec<(usize, &'a [u8])>) -> Self {
         of.sort_by_key(|(_, part)| std::cmp::Reverse(part.len()));
         let mut starts = [false; 256];
         for first in of.iter().filter_map(|(_, part)| part.first()) {
