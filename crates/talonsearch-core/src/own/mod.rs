@@ -108,7 +108,10 @@ impl OwnFields {
                 self.len()
             ));
         }
-        for (name, _) in self.iter() {
+        for (at, (name, _)) in self.iter().enumerate() {
+            if self.0[..at].iter().any(|(before, _)| before == name) {
+                return Err(format!("`filters` has `{name}` twice"));
+            }
             if name.is_empty() {
                 return Err("field names in `filters` cannot be empty".to_owned());
             }

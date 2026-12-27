@@ -673,6 +673,19 @@ fn documents_and_filters_that_do_not_fit_are_refused_by_name() {
     assert_eq!((engine.sizes().documents, count(&engine, json!({"price": 0.75}))), (before, 1));
 }
 
+/// A program in Rust can name a field twice, which JSON cannot say.
+#[test]
+fn a_field_that_is_named_twice_leaves_no_index_behind() {
+    let dir = TempDir::new("twice");
+    let create = |fields: [(&str, FieldKind); 2]| {
+        let schema = IndexSchema { filters: fields.into(), ..IndexSchema::default() };
+        TalonEngine::create_empty(&dir.at("index"), schema).map(drop)
+    };
+    let twice = create([("price", FieldKind::Number), ("price", FieldKind::Text)]).unwrap_err();
+    assert!(twice.to_string().contains("`filters` has `price` twice"), "{twice}");
+    create([("price", FieldKind::Number), ("brand", FieldKind::Text)]).unwrap();
+}
+
 #[test]
 fn an_index_opens_only_with_the_same_own_fields_and_order() {
     let dir = TempDir::new("reopen");
