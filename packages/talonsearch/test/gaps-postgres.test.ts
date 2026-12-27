@@ -26,11 +26,14 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
   }, 60_000);
   afterAll(() => started.forEach((dir) => pgCtl(dir, "-m", "immediate", "stop")));
 
-  /** For others, as the server has room for ten. */
-  const dropSlot = (name: string) =>
-    db.exec(
-      `SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '${name}'`,
-    );
+  /** For others, as the server has room for ten. A program that has just ended may still hold it. */
+  const dropSlot = (name: string): Promise<boolean> =>
+    until(`the slot ${name} to be free`, async () => {
+      db.exec(
+        `SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '${name}'`,
+      );
+      return true;
+    });
   /** `serve` for tables that share a slot of their own. */
   const served = (slot: string, ...tables: string[]): string =>
     project(`gaps-${slot}`, {
@@ -75,12 +78,85 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
       db.exec("INSERT INTO parts VALUES (3, 'Again')");
       await has("Again", "Moved", "Third");
       await p.stop();
-      // The whole and a part of it cannot have their own names at the same time.
-      const both = run(served("whole", "parts", "parts_1"), ["serve"], { DATABASE_URL: db.url });
-      expect([both.code, both.err]).toEqual([1, expect.stringContaining("parts_1 is a partition")]);
+      // The whole and a part of it cannot have their own names at the same time, which is said before
+      // anything is made. Nor can a part that has parts of its own, beside the whole.
+      db.exec(`CREATE TABLE parts_3 PARTITION OF parts FOR VALUES FROM (200) TO (300) PARTITION BY RANGE (id);
+        CREATE TABLE parts_3a PARTITION OF parts_3 FOR VALUES FROM (200) TO (250)`);
+      const own = (part: string) => `Give public.${part} its own \`publication\` and \`slot\``;
+      for (const slot of ["whole", "fresh"]) {
+        for (const part of ["parts_1", "parts_3"]) {
+          const both = run(served(slot, "parts", part), ["serve"], { DATABASE_URL: db.url });
+          expect([both.code, both.err]).toEqual([1, expect.stringContaining(own(part))]);
+          expect(both.err).not.toContain("ALTER PUBLICATION");
+        }
+      }
+      expect(db.exec("SELECT count(*) FROM pg_publication WHERE pubname = 'fresh'")).toBe("0");
+      expect(db.exec("SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'fresh'")).toBe(
+        "0",
+      );
+      const alone = run(served("whole", "parts_3"), ["check"], { DATABASE_URL: db.url });
+      expect(alone.out).toContain(own("parts_3"));
     } finally {
       await p.stop();
-      dropSlot("whole");
+      await dropSlot("whole");
+    }
+  }, 60_000);
+
+  test("a query follows a partitioned table as a whole", async () => {
+    db.exec(`CREATE TABLE orders (id int PRIMARY KEY, title text);
+      CREATE TABLE lines (id int, day int, order_id int, sku text, PRIMARY KEY (id, day)) PARTITION BY RANGE (day);
+      CREATE TABLE lines_1 PARTITION OF lines FOR VALUES FROM (0) TO (100);
+      CREATE TABLE lines_2 PARTITION OF lines FOR VALUES FROM (100) TO (200);
+      INSERT INTO orders VALUES (1, 'One'), (2, 'Two'); INSERT INTO lines VALUES (1, 1, 1, 'a')`);
+    const dir = project("gaps-lines", {
+      ...{ http: "none", http_unix: "s.sock" },
+      indexes: {
+        orders: {
+          source: {
+            ...{ url: "$DATABASE_URL", slot: "lines", publication: "lines" },
+            query:
+              "SELECT id, title || (SELECT coalesce(string_agg(' ' || sku, '' ORDER BY id), '') FROM lines l WHERE l.order_id = o.id) AS title FROM orders o",
+            follow: { orders: "id", lines: "order_id" },
+          },
+        },
+      },
+    });
+    // A partition tells by itself what a deleted row had.
+    db.exec("ALTER TABLE lines REPLICA IDENTITY FULL; ALTER TABLE lines_1 REPLICA IDENTITY FULL");
+    const refused = run(dir, ["check"], { DATABASE_URL: db.url }).json.indexes[0].follow.problems;
+    expect(refused).toEqual([
+      expect.stringContaining('ALTER TABLE "public"."lines_2" REPLICA IDENTITY FULL'),
+    ]);
+    db.exec("ALTER TABLE lines_2 REPLICA IDENTITY FULL");
+    // One piece of advice, and it helps.
+    db.exec("CREATE PUBLICATION lines FOR TABLE orders, lines");
+    const { problems } = run(dir, ["check"], { DATABASE_URL: db.url }).json.indexes[0].follow;
+    expect(problems).toEqual([expect.stringContaining("publish_via_partition_root = true")]);
+    db.exec(problems[0].split("Run as its owner: ")[1]);
+    const p = start("talonsearch", ["serve"], dir, db.url);
+    const has = (...wanted: string[]) =>
+      until(
+        () => `${wanted.join()} in ${titles(dir, "orders").join()}: ${p.log()}`,
+        async () => titles(dir, "orders").join() === wanted.join(),
+      );
+    try {
+      await p.says("following changes");
+      await has("One a", "Two");
+      db.exec("INSERT INTO lines VALUES (2, 101, 1, 'b')");
+      await has("One a b", "Two");
+      db.exec("UPDATE lines SET order_id = 2 WHERE id = 1");
+      await has("One b", "Two a");
+      // To another partition, and to another order.
+      db.exec("UPDATE lines SET day = 5, order_id = 2 WHERE id = 2");
+      await has("One", "Two a b");
+      db.exec("DELETE FROM lines WHERE id = 1");
+      await has("One", "Two b");
+      db.exec("TRUNCATE lines");
+      await has("One", "Two");
+      expect(p.log()).not.toContain("comparing everything");
+    } finally {
+      await p.stop();
+      await dropSlot("lines");
     }
   }, 60_000);
 
@@ -89,13 +165,23 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
       CREATE TABLE named_1 PARTITION OF named FOR VALUES FROM (0) TO (100);
       INSERT INTO named VALUES (1, 'First')`);
     for (const [slot, table, viaRoot] of [
-      ["root", "named", true],
       ["leaf", "named_1", false],
+      ["root", "named", true],
     ] as const) {
       const set = (on: boolean) => `(publish_via_partition_root = ${on})`;
       db.exec(`CREATE PUBLICATION ${slot} FOR TABLE named WITH ${set(viaRoot)}`);
       const dir = served(slot, table);
       const change = `ALTER PUBLICATION "${slot}" SET ${set(!viaRoot)}`;
+      // Another index of the group, which only looks again after 15 minutes.
+      const file = path.join(dir, "talonsearch.json");
+      const config = JSON.parse(fs.readFileSync(file, "utf8"));
+      config.indexes.joined = {
+        source: {
+          ...{ url: "$DATABASE_URL", slot, publication: slot },
+          ...{ query: `SELECT id, title FROM ${table}`, follow: { [table]: "id" } },
+        },
+      };
+      fs.writeFileSync(file, JSON.stringify(config));
       let p = start("talonsearch", ["serve"], dir, db.url);
       try {
         await p.says("following changes");
@@ -113,12 +199,19 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
         db.exec(change.replace(set(!viaRoot), set(viaRoot)));
         p = start("talonsearch", ["serve"], dir, db.url);
         await p.says("following changes");
-        await until(p.log, async () => titles(dir, table).join() === `Under another name, ${slot}`);
+        for (const index of [table, "joined"]) {
+          await until(
+            p.log,
+            async () => titles(dir, index).join() === `Under another name, ${slot}`,
+          );
+        }
         db.exec("UPDATE named SET title = 'Arrived' WHERE id = 1");
-        await until(p.log, async () => titles(dir, table).join() === "Arrived");
+        for (const index of [table, "joined"]) {
+          await until(p.log, async () => titles(dir, index).join() === "Arrived");
+        }
       } finally {
         await p.stop();
-        dropSlot(slot);
+        await dropSlot(slot);
       }
     }
   }, 60_000);

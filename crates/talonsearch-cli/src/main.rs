@@ -361,10 +361,8 @@ fn cmd_check(cfg: &Config, names: &[String]) -> io::Result<()> {
                 mode = db.with_timer(src)?.mode()?;
                 let mut wrong = None;
                 if let (Mode::Live, Some(table)) = (&mode, &src.table) {
-                    let sent =
-                        db.sent_as_another(db.publication(src), &[db.table_parts(table)?])?;
-                    wrong =
-                        db.wrong_slot(src)?.or_else(|| sent.into_iter().map(|(_, why)| why).next());
+                    let names = db.names_sent(db.publication(src), &[db.table_parts(table)?])?;
+                    wrong = db.wrong_slot(src)?.or(names.problem);
                 }
                 return wrong.map_or(Ok(Value::Null), |why| Err(fail(why)));
             }

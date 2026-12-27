@@ -66,7 +66,7 @@ if (PG_BIN) {
         // PostgreSQL then sends the changes of `p_1` as those of `p`.
         [
           "TABLE p WHERE (id > 5) WITH (publish_via_partition_root = true)",
-          "public.p_1 is a partition",
+          "changes of public.p_1, a partition",
           partition,
         ],
       ] as const) {

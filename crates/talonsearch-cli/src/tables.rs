@@ -20,6 +20,16 @@ use talonsearch_pg_cdc::wire as pg;
 /// From here on, a search server feels slow to follow, and the database has work with each change.
 const SLOW: Duration = Duration::from_millis(50);
 
+/// See `Database::names_sent`.
+#[derive(Debug, Default)]
+pub(crate) struct NamesSent {
+    /// Changes of a partition have to come under the name of the whole table.
+    pub as_whole: bool,
+    /// The positions of the tables whose changes come under another name now, where nobody looks for them.
+    pub in_vain: Vec<usize>,
+    pub problem: Option<String>,
+}
+
 impl Database {
     pub(crate) const fn dialect(&self) -> Dialect {
         match self {
@@ -44,22 +54,20 @@ impl Database {
     /// What must change before the tables of a query can be followed without missing anything.
     pub(crate) fn missing_for(&self, tables: &[FollowedTable]) -> io::Result<Vec<String>> {
         let mut out = Vec::new();
-        for FollowedTable { schema, table, column } in tables {
+        for followed @ FollowedTable { schema, table, column } in tables {
             let (s, t) = (db::quote_literal(schema), db::quote_literal(table));
-            // Column, whether a deleted row tells its value, kind of the table, its name as it is, and the type
-            // of the column with MySQL.
+            // Column, kind of the table, its name as it is, and the type of the column with MySQL.
             let sql = match self {
                 Self::Pg(_) => format!(
-                    "SELECT a.attname, c.relreplident = 'f' OR EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid \
-                     AND a.attnum = ANY(i.indkey) AND ((c.relreplident = 'd' AND i.indisprimary) OR (c.relreplident = 'i' AND i.indisreplident))), \
-                     CASE c.relkind WHEN 'r' THEN 'table' WHEN 'p' THEN 'partitioned table' WHEN 'f' THEN 'foreign table' ELSE 'view' END, \
+                    "SELECT a.attname, \
+                     CASE c.relkind WHEN 'r' THEN 'table' WHEN 'p' THEN 'table' WHEN 'f' THEN 'foreign table' ELSE 'view' END, \
                      n.nspname || '.' || c.relname \
                      FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
                      JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped \
                      WHERE n.nspname = {s} AND c.relname = {t}"
                 ),
                 Self::Mysql(_) => format!(
-                    "SELECT c.COLUMN_NAME, 't', IF(t.TABLE_TYPE = 'BASE TABLE', 'table', 'view'), CONCAT(c.TABLE_SCHEMA, '.', c.TABLE_NAME), c.COLUMN_TYPE \
+                    "SELECT c.COLUMN_NAME, IF(t.TABLE_TYPE = 'BASE TABLE', 'table', 'view'), CONCAT(c.TABLE_SCHEMA, '.', c.TABLE_NAME), c.COLUMN_TYPE \
                      FROM INFORMATION_SCHEMA.COLUMNS c JOIN INFORMATION_SCHEMA.TABLES t \
                      ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME \
                      WHERE c.TABLE_SCHEMA = {s} AND c.TABLE_NAME = {t}"
@@ -73,7 +81,7 @@ impl Database {
                 ));
                 continue;
             };
-            let (kind, name) = (at(first, 2), at(first, 3));
+            let (kind, name) = (at(first, 1), at(first, 2));
             if kind != "table" {
                 out.push(format!(
                     "{schema}.{table} is a {kind}, whose changes the database does not send under that name; name the tables behind it in `follow`"
@@ -97,16 +105,13 @@ impl Database {
                 ));
                 continue;
             };
-            let of_type = at(found, 4);
+            let of_type = at(found, 3);
             if of_type.to_ascii_lowercase().starts_with("binary") {
                 out.push(format!(
                         "the column `{column}` of {schema}.{table} is {of_type}, whose values differ between a copy and a change; use a column of another type, such as varbinary or varchar"
                     ));
             }
-            let no_identity = talonsearch_pg_cdc::no_identity(schema, table);
-            if at(found, 1) != "t" && !out.contains(&no_identity) {
-                out.push(no_identity);
-            }
+            out.extend(self.without_identity(followed)?);
         }
         let settings = self.settings()?;
         let is = |name: &str, value: &str| {
@@ -269,46 +274,102 @@ impl Database {
             }
         }
         let names: Vec<_> = tables.iter().map(|t| (t.schema.clone(), t.table.clone())).collect();
-        out.extend(self.sent_as_another(publication, &names)?.into_iter().map(|(_, why)| why));
+        out.extend(self.names_sent(publication, &names)?.problem);
         Ok(out)
     }
 
-    /// The position of each table whose changes a publication sends under the name of another one, and why.
-    /// `publish_via_partition_root` says whether a change has the name of the whole table or that of the
-    /// partition.
-    pub(crate) fn sent_as_another(
+    /// Under which names a publication has to send the changes of `tables`, and whether it does. Looks only,
+    /// so all is decided before anything is changed.
+    pub(crate) fn names_sent(
         &self,
         publication: &str,
         tables: &[(String, String)],
-    ) -> io::Result<Vec<(usize, String)>> {
-        let Self::Pg(_) = self else { return Ok(Vec::new()) };
-        // PostgreSQL before 13 has no such column, and publishes no whole table.
-        let found = self.rows(&format!(
-            "WITH p AS (SELECT to_jsonb(p) ->> 'pubviaroot' = 'true' AS as_whole FROM pg_publication p WHERE p.pubname = {0}) \
-             SELECT n.nspname, c.relname, p.as_whole FROM p, pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-             WHERE (c.relkind = 'p' AND NOT p.as_whole) OR (c.relispartition AND p.as_whole AND EXISTS ( \
-             WITH RECURSIVE up AS (SELECT inhparent FROM pg_inherits WHERE inhrelid = c.oid \
-             UNION ALL SELECT i.inhparent FROM pg_inherits i JOIN up ON i.inhrelid = up.inhparent) \
-             SELECT 1 FROM up JOIN pg_class w ON w.oid = up.inhparent JOIN pg_namespace m ON m.oid = w.relnamespace \
-             JOIN pg_publication_tables t ON t.schemaname = m.nspname AND t.tablename = w.relname WHERE t.pubname = {0}))",
-            db::quote_literal(publication)
+    ) -> io::Result<NamesSent> {
+        let mut out = NamesSent::default();
+        let Self::Pg(_) = self else { return Ok(out) };
+        let list: Vec<String> = tables
+            .iter()
+            .map(|(s, t)| format!("({}, {})", db::quote_literal(s), db::quote_literal(t)))
+            .collect();
+        // Table, whether it has partitions, the table above it that is published or followed too, and
+        // whether the publication, if there is one, uses the name of the whole table. PostgreSQL before
+        // 13 has no such setting, and publishes no table with partitions.
+        let rows = self.rows(&format!(
+            "WITH RECURSIVE t AS (SELECT c.oid, n.nspname, c.relname, c.relkind = 'p' AS is_whole, c.relispartition \
+             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE (n.nspname, c.relname) IN ({list})), \
+             up AS (SELECT t.oid, i.inhparent FROM t JOIN pg_inherits i ON i.inhrelid = t.oid WHERE t.relispartition \
+             UNION ALL SELECT up.oid, i.inhparent FROM up JOIN pg_inherits i ON i.inhrelid = up.inhparent), \
+             p AS (SELECT p.oid, p.puballtables, to_jsonb(p) ->> 'pubviaroot' = 'true' AS as_whole FROM pg_publication p WHERE p.pubname = {name}) \
+             SELECT t.nspname, t.relname, t.is_whole, (SELECT max(n.nspname || '.' || w.relname) FROM up \
+             JOIN pg_class w ON w.oid = up.inhparent JOIN pg_namespace n ON n.oid = w.relnamespace WHERE up.oid = t.oid \
+             AND (w.oid IN (SELECT oid FROM t) OR EXISTS (SELECT 1 FROM p WHERE p.puballtables) \
+             OR EXISTS (SELECT 1 FROM p JOIN pg_publication_rel r ON r.prpubid = p.oid WHERE r.prrelid = w.oid) \
+             OR EXISTS (SELECT 1 FROM pg_publication_tables l WHERE l.pubname = {name} AND l.schemaname = n.nspname AND l.tablename = w.relname))), \
+             (SELECT as_whole FROM p) FROM t",
+            list = list.join(", "),
+            name = db::quote_literal(publication)
         ))?;
-        let mut out = Vec::new();
-        for row in found {
-            let [Some(schema), Some(table), Some(as_whole)] = &row[..] else { continue };
-            let is_it = |(s, t): &(String, String)| s == schema && t == table;
-            let Some(at) = tables.iter().position(is_it) else { continue };
-            let (what, name, fix) = if as_whole == "t" {
-                ("a partition", "the whole table", "false")
-            } else {
-                ("a partitioned table", "each partition", "true")
+        let (mut whole, mut part) = (None, None);
+        for row in rows {
+            let [Some(schema), Some(table), Some(is_whole), above, as_whole] = &row[..] else {
+                continue;
             };
-            out.push((at, format!(
-                "{schema}.{table} is {what}, whose changes the publication {publication} sends under the name of {name}. Run as its owner: ALTER PUBLICATION {} SET (publish_via_partition_root = {fix})",
-                self.quote(publication)
-            )));
+            let is_whole = is_whole == "t";
+            let is_vain = match as_whole.as_deref() {
+                Some("t") => above.is_some(),
+                Some(_) => is_whole,
+                None => false,
+            };
+            let is_it = |(s, t): &(String, String)| s == schema && t == table;
+            out.in_vain.extend(tables.iter().position(is_it).filter(|_| is_vain));
+            if is_whole {
+                whole = Some(format!("{schema}.{table}"));
+            }
+            if let Some(above) = above {
+                part = Some((format!("{schema}.{table}"), above.clone()));
+            }
         }
+        out.as_whole = whole.is_some();
+        let set = format!(
+            "Run as its owner: ALTER PUBLICATION {} SET (publish_via_partition_root = {})",
+            self.quote(publication),
+            out.as_whole
+        );
+        out.problem = match (whole, part) {
+            (Some(whole), Some((part, above))) => Some(format!(
+                "the publication {publication} can send changes either as those of a whole table, which {whole} needs, or as those of a partition, which {part} needs beside {above}. Give {part} its own `publication` and `slot`"
+            )),
+            _ if out.in_vain.is_empty() => None,
+            (Some(whole), None) => Some(format!(
+                "the publication {publication} sends the changes of {whole} under the names of its partitions. {set}"
+            )),
+            (None, Some((part, above))) => Some(format!(
+                "the publication {publication} sends the changes of {part}, a partition, under the name of {above}. {set}"
+            )),
+            (None, None) => None,
+        };
         Ok(out)
+    }
+
+    /// The table, and each of its partitions, whose deleted rows do not tell what they had in a column.
+    fn without_identity(&self, t: &FollowedTable) -> io::Result<Vec<String>> {
+        let Self::Pg(_) = self else { return Ok(Vec::new()) };
+        let rows = self.rows(&format!(
+            "WITH RECURSIVE t AS (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = {} AND c.relname = {} \
+             UNION ALL SELECT i.inhrelid FROM t JOIN pg_inherits i ON i.inhparent = t.oid JOIN pg_class c ON c.oid = i.inhrelid AND c.relispartition) \
+             SELECT n.nspname, c.relname FROM t JOIN pg_class c ON c.oid = t.oid JOIN pg_namespace n ON n.oid = c.relnamespace \
+             JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = {} \
+             WHERE c.relreplident <> 'f' AND NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND a.attnum = ANY(i.indkey) \
+             AND ((c.relreplident = 'd' AND i.indisprimary) OR (c.relreplident = 'i' AND i.indisreplident))) ORDER BY 1, 2",
+            db::quote_literal(&t.schema),
+            db::quote_literal(&t.table),
+            db::quote_literal(&t.column)
+        ))?;
+        let why = |row: db::Row| {
+            let mut row = row.into_iter().flatten();
+            Some(talonsearch_pg_cdc::no_identity(&row.next()?, &row.next()?))
+        };
+        Ok(rows.into_iter().filter_map(why).collect())
     }
 
     fn missing_for_source(

@@ -787,11 +787,22 @@ fn follow(
         add(&m.schema, &m.table, *l);
     }
     for l in &queries {
-        db.require_for(&l.source)
-            .map_err(|e| io::Error::new(e.kind(), format!("index `{}`: {e}", l.name)))?;
         for t in db.followed(&l.source)? {
             add(&t.schema, &t.table, *l);
         }
+    }
+    // What came under another name came in vain, so those tables are read again once that is put right.
+    // Before anything else can end this.
+    let names = db.names_sent(&first.publication, &tables)?;
+    for &table in &names.in_vain {
+        users[table].iter().try_for_each(|l| forget_position(data_dir, &l.name))?;
+    }
+    for l in &queries {
+        db.require_for(&l.source)
+            .map_err(|e| io::Error::new(e.kind(), format!("index `{}`: {e}", l.name)))?;
+    }
+    if let Some(why) = names.problem {
+        return Err(fail(why));
     }
     let slot = db.slot(&first.source);
     if let Database::Pg(cfg) = &mut db {
@@ -825,22 +836,11 @@ fn follow(
             if let Some(why) = db.wrong_slot(&first.source)? {
                 return Err(fail(why));
             }
-            // What was sent under another name came in vain, so the table is read again once that is put right.
-            let require_own_names = || {
-                let elsewhere = db.sent_as_another(&cfg.publication, &tables)?;
-                for (table, _) in &elsewhere {
-                    users[*table].iter().try_for_each(|l| forget_position(data_dir, &l.name))?;
-                }
-                elsewhere.into_iter().next().map_or(Ok(()), |(_, why)| Err(fail(why)))
-            };
-            // Also once it has all tables: a whole one and its partition cannot be in it together.
-            require_own_names()?;
             // A table that has left the publication, as by being made again, had changes that were
             // not sent. It is read again, also when this ends before that.
-            prepare_publication(&db, &cfg.publication, &tables, &|table| {
+            prepare_publication(&db, &cfg.publication, &tables, names.as_whole, &|table| {
                 users[table].iter().try_for_each(|l| forget_position(data_dir, &l.name))
             })?;
-            require_own_names()?;
             let oids = tables
                 .iter()
                 .map(|(schema, table)| pg::table_oid(cfg, schema, table))
@@ -1049,15 +1049,10 @@ fn prepare_publication(
     db: &Database,
     publication: &str,
     tables: &[(String, String)],
+    as_whole: bool,
     before_adding: &dyn Fn(usize) -> io::Result<()>,
 ) -> io::Result<()> {
     let name = quote_literal(publication);
-    let has_whole_table = || -> io::Result<bool> {
-        let all = db.rows(
-            "SELECT n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'p'",
-        )?;
-        Ok(tables.iter().any(|(s, t)| all.contains(&vec![Some(s.clone()), Some(t.clone())])))
-    };
     // The statement that is still needed, if any.
     let needed = || -> io::Result<Option<String>> {
         let exists =
@@ -1086,7 +1081,7 @@ fn prepare_publication(
             db.quote(publication),
             missing.join(", ")
         );
-        if !exists && has_whole_table()? {
+        if !exists && as_whole {
             sql += " WITH (publish_via_partition_root = true)";
         }
         Ok(Some(sql))
