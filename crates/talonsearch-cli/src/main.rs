@@ -21,7 +21,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use talonsearch_core::{
     default_threads, DocInput, DocMapper, DocRef, IdsRequest, Mapped, ParsedSearchRequest,
     SyncReport, TalonEngine,
@@ -820,6 +820,16 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
 
     db::forget_old_positions(&cfg.data_dir, &live)?;
 
+    // Without a listener this only follows, and is ready when the indexes are.
+    let only_follows = cfg.http.is_none() && cfg.http_unix.is_none();
+    let sources = live.len() + polled.len();
+    if only_follows && sources == 0 {
+        return Err(fail(
+            "nothing to do: no index has a `source` to follow, and there is no `http` or `http_unix` to listen on",
+        ));
+    }
+    let (filled, is_filled) = mpsc::channel::<()>();
+
     // Any source thread that cannot continue ends the process, so stale results are never served
     // quietly. A supervisor can then restart it.
     let (stop, stopped) = mpsc::channel::<io::Error>();
@@ -827,19 +837,30 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
         let url = group[0].source.resolved_url()?;
         let dir = cfg.data_dir.clone();
         let stop = stop.clone();
+        let filled = filled.clone();
         thread::spawn(move || {
+            let mut filled = Some(filled);
             let names: Vec<String> = group.iter().map(|l| l.name.clone()).collect();
             let names = names.join(", ");
-            let e = db::keep_following(&url, &key, &group, &dir, || {
+            let e = db::keep_following(&url, &key, &group, &dir, only_follows, || {
                 talonsearch_core::log!("talonsearch: following changes for {names}");
+                let _ = filled.take().map(|f| f.send(()));
             });
             let _ = stop.send(io::Error::new(e.kind(), format!("live sync for {names}: {e}")));
         });
     }
     for (item, db, every) in polled {
+        let mut filled = Some(filled.clone());
         thread::spawn(move || loop {
+            // Nothing can be found before the first round, so that one is tried again sooner.
+            let mut wait = every;
             let res = db::sync_index(&db, &item.source, &item.engine, false);
             item.stale.store(res.is_err(), Ordering::Relaxed);
+            if res.is_ok() {
+                let _ = filled.take().map(|f| f.send(()));
+            } else if only_follows && filled.is_some() {
+                wait = every.min(Duration::from_secs(5));
+            }
             match res {
                 Ok(r) if r.written + r.deleted > 0 => talonsearch_core::log!(
                     "talonsearch: `{}` synced: {} written, {} unchanged, {} deleted",
@@ -853,11 +874,22 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
                 Err(e) => talonsearch_core::log!(
                     "talonsearch: `{}` could not sync: {e}; trying again in {}s",
                     item.name,
-                    every.as_secs()
+                    wait.as_secs()
                 ),
             }
-            thread::sleep(every);
+            thread::sleep(wait);
         });
+    }
+
+    if only_follows {
+        // Other processes may write to an index that has no source.
+        drop(locks);
+        thread::spawn(move || {
+            if (0..sources).all(|_| is_filled.recv().is_ok()) {
+                let _ = writeln!(io::stdout(), "READY");
+            }
+        });
+        return Err(stopped.recv().unwrap_or_else(|_| io::Error::other("nothing is followed")));
     }
 
     let opts = ServerOptions {

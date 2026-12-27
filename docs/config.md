@@ -34,7 +34,7 @@ One file describes every index, and each client can open it too.
 | `talonsearch search <index> <query>` | Runs one search. `--request <file>` takes a whole one as JSON                        |
 | `talonsearch ids <index> <query>`    | Prints the IDs of all matching documents, one on each line                           |
 
-Results are JSON on stdout and messages go to stderr. The exceptions are `ids` and `serve`, which prints the line `READY` on stdout once it answers. A command that fails exits with status 1. So does one with an option that it does not use. `talonsearch <command> --help` explains one command, with an example.
+Results are JSON on stdout and messages go to stderr. The exceptions are `ids` and `serve`, which prints the line `READY` on stdout once it answers, or, [without a listener](#following-without-a-server), once every index is filled. A command that fails exits with status 1. So does one with an option that it does not use. `talonsearch <command> --help` explains one command, with an example.
 
 **Search with filters, facets and the rest:** `--request` reads the body of `POST /indexes/<index>/search` from a file, or from standard input with `-`. Names, defaults, results and errors are those of the server, but no server has to run. It takes the place of the query and of `--limit`; giving both is an error.
 
@@ -46,7 +46,7 @@ echo '{"q":"mug","filter":{"status":"active"},"limit":5}' | talonsearch search p
 
 **CSV:** the first line names the fields, and an empty cell means no value. CSV has no types, so a stored field comes back as text: `12.34` becomes `"12.34"`. Use JSONL to keep numbers, booleans and lists. IDs and mapped fields such as `year` are read as numbers where they need to be.
 
-**Settings:** `data_dir` (relative to the file; names in it that begin with a dot, such as `.products.rebuild`, belong to the command, which may delete them), `http` (`"none"` for no TCP), `http_unix`, `cors_origin`, `slow_ms` and `slow_words` ([slow searches](slow-searches.md)), and `indexes`. Each index takes any [schema setting](fields.md#index-settings-schemajson) and an optional `source`. A text setting or a source `url` starting with `$` is read from the environment, so passwords stay out of the file.
+**Settings:** `data_dir` (relative to the file; names in it that begin with a dot, such as `.products.rebuild`, belong to the command, which may delete them), `http` (`"none"` for no TCP), `http_unix` ([neither](#following-without-a-server) only follows), `cors_origin`, `slow_ms` and `slow_words` ([slow searches](slow-searches.md)), and `indexes`. Each index takes any [schema setting](fields.md#index-settings-schemajson) and an optional `source`. A text setting or a source `url` starting with `$` is read from the environment, so passwords stay out of the file.
 
 **Memory:** a server keeps freed memory for a second, so that writes that follow each other are fast. To give it back sooner, start it with `MIMALLOC_PURGE_DELAY=100` (milliseconds) in its environment.
 
@@ -75,6 +75,15 @@ A replica, and a node of a Galera cluster, has the changes of other servers in i
 When the columns of a followed MySQL or MariaDB table change, `serve` notices a row that no longer fits them and reads the tables of its group again. It cannot notice every change, such as one column in the place of another of the same type, and `ALTER TABLE` does not send the rows it changes. So when you replace, rename or move a column that is indexed: stop `serve`, change the table, delete the `.mysql-*.checkpoint` files in `data_dir`, and start `serve`, which then reads the tables again.
 
 `serve` refuses HTTP writes to an index that has a `source`, because the database would overwrite them. While the database is unreachable, `serve` keeps answering from its last copy, retries at least every 30 seconds, and lists the index under `stale` in `GET /health`. It exits only when waiting cannot help, such as a missing table, or when an index has never held its whole table, which `serve` or `talonsearch sync` must have read once; run it under a supervisor that restarts it. Until an index has once held everything its source has, searches of it over HTTP get `503` with the code `index_filling`; that also goes for the time after the config names another table, query, database, login or server address. A timed source that fails partway changes nothing and tries again. (An index's first fill, and a round that changes more than 512 MB of documents, write as they read.) Database sessions that read a source are read-only.
+
+## Following without a server
+
+With `"http": "none"` and no `http_unix`, `talonsearch serve` listens nowhere and only keeps the indexes equal to their sources. Use it when your program opens them itself, read-only ([below](#opening-an-index-from-the-file-in-your-process)).
+
+- `READY` means that every index with a `source` holds all of it and is being followed, or has been read once if it has a timer. So start what searches after that line.
+- At the first start too it waits for a database that it cannot reach. It still exits when waiting cannot help, such as a wrong password or a missing table.
+- It leaves an index without a `source` alone, and another process may write to it.
+- There is no `GET /health`. The log says when the database is lost and followed again.
 
 ## Opening an index from the file in your process
 

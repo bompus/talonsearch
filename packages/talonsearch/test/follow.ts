@@ -6,6 +6,7 @@ import net from "node:net";
 import path from "node:path";
 import { TalonHttpClient } from "../src/http.ts";
 import { BIN, freePort, project, run, tmpDir, until } from "./cli.ts";
+import { documents, openLink, start as startProgram, type Link } from "./link.ts";
 
 export interface Sql {
   url: string;
@@ -549,6 +550,46 @@ export function databaseSuite(
       config.indexes.makers.source.url = env.DATABASE_URL.replace("//app", "//intern");
       fs.writeFileSync(file, JSON.stringify(config));
       expect(run(dir, ["serve"], env).err).toContain("need the same `url`");
+    }, 90_000);
+
+    test("follows without a server, and is ready when every index is filled", async () => {
+      db.exec("CREATE TABLE quiet (id int PRIMARY KEY, title varchar(50))");
+      db.exec("INSERT INTO quiet VALUES (1, 'One'), (2, 'Two')");
+      // Nothing listens at the address yet.
+      const front = await freePort();
+      const target = Number(new URL(db.url).port);
+      const url = db.url.replace(`:${target}/`, `:${front}/`);
+      const names = pg ? { slot: "quiet", publication: "quiet" } : {};
+      const dir = project(`quiet-${label}`, {
+        http: "none",
+        indexes: {
+          followed: { source: { url: "$DATABASE_URL", table: "quiet", ...names } },
+          timed: { source: { url: "$DATABASE_URL", query: "SELECT * FROM quiet", every: "1h" } },
+          own: {},
+        },
+      });
+      const p = startProgram("talonsearch", ["serve"], dir, url);
+      const isReady = (): boolean => /^READY$/m.test(p.log());
+      const count = (index: string): number =>
+        Object.keys(documents(path.join(dir, "talonsearch-data", index))).length;
+      let opened: Link | undefined;
+      try {
+        await p.says("again in 2s");
+        expect([p.process.exitCode, isReady()]).toEqual([null, false]);
+        // It does not hold the index that has no source.
+        const file = path.join(dir, "own.jsonl");
+        fs.writeFileSync(file, '{"id": 7, "title": "Mine"}\n');
+        expect(run(dir, ["import", "own", file], { DATABASE_URL: url }).json).toBeTruthy();
+        opened = await openLink(front, () => target);
+        await until(p.log, async () => isReady(), 45);
+        expect([count("followed"), count("timed"), count("own")]).toEqual([2, 2, 1]);
+        db.exec("INSERT INTO quiet VALUES (3, 'Three')");
+        await until(p.log, async () => count("followed") === 3);
+        expect(p.log()).not.toContain("listening on");
+      } finally {
+        await p.stop();
+        opened?.close();
+      }
     }, 90_000);
 
     test("refuses a query that returns an ID twice", () => {

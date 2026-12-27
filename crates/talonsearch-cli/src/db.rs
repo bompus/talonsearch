@@ -549,14 +549,15 @@ fn is_empty(e: &TalonEngine) -> bool {
 }
 
 /// Follows the database for as long as waiting can fix what goes wrong, answering searches from the
-/// last copy meanwhile. Returns the error when it cannot, or when an index has never held its whole
-/// table.
+/// last copy meanwhile. Returns the error when it cannot, or, unless it `waits_to_fill`, when an index has
+/// never held its whole table.
 pub(crate) fn keep_following(
     url: &str,
     group: &str,
     live: &[LiveIndex],
     data_dir: &Path,
-    ready: impl Fn(),
+    waits_to_fill: bool,
+    mut ready: impl FnMut(),
 ) -> io::Error {
     let mark = |stale: bool| {
         for l in live {
@@ -578,20 +579,30 @@ pub(crate) fn keep_following(
             io::Error::new(io::ErrorKind::UnexpectedEof, "the change stream ended")
         });
         mark(true);
-        let can_wait = if url.starts_with("postgres") {
-            // Answers go on until someone changes the settings of the database.
-            pg::is_retryable_stream_error(&e) || pg::is_own_standby(&e)
+        let is_gone = if url.starts_with("postgres") {
+            pg::is_retryable_stream_error(&e)
         } else {
             is_connection_error(&e)
         };
-        if !can_wait || !live.iter().all(has_copy) {
+        let can_wait = if live.iter().all(has_copy) {
+            // Answers go on until someone changes the settings of the database.
+            is_gone || pg::is_own_standby(&e)
+        } else {
+            is_gone && waits_to_fill
+        };
+        if !can_wait {
             return e;
         }
         if followed {
             wait = 1;
         }
+        let meanwhile = if live.iter().all(has_copy) {
+            "answering from the last copy and trying"
+        } else {
+            "trying"
+        };
         talonsearch_core::log!(
-            "talonsearch: lost the database ({e}); answering from the last copy and trying again in {wait}s"
+            "talonsearch: lost the database ({e}); {meanwhile} again in {wait}s"
         );
         thread::sleep(Duration::from_secs(wait));
         wait = (wait * 2).min(30);
