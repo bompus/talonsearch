@@ -984,6 +984,29 @@ describe("export", () => {
       expect(fs.readlinkSync(path.join(dir, "link.jsonl"))).toBe("new.jsonl");
     },
   );
+
+  test("the command that restore prints takes the restored index, whatever the config", () => {
+    const dir = project("export-names", { data_dir: "data", indexes: { desserts: {} } });
+    fs.writeFileSync(path.join(dir, "a.jsonl"), JSON.stringify({ id: 1, title: "another" }));
+    expect(run(dir, ["import", "desserts", "a.jsonl"]).code).toBe(0);
+    const old = path.resolve(
+      import.meta.dir,
+      "../../../crates/talonsearch-core/tests/formats/1/index",
+    );
+    fs.cpSync(old, path.join(dir, "it's old/desserts"), { recursive: true });
+    const schema = JSON.parse(fs.readFileSync(path.join(old, "schema.json"), "utf8"));
+    const archive = { data_dir: "it's old", indexes: { desserts: schema } };
+    fs.writeFileSync(path.join(dir, "archive.json"), JSON.stringify(archive));
+    const withArchive = ["--config", "archive.json"];
+    expect(run(dir, ["backup", "saved", ...withArchive]).code).toBe(0);
+    fs.rmSync(path.join(dir, "it's old"), { recursive: true });
+    const restored = run(dir, ["restore", "desserts", "saved", ...withArchive]);
+    const [, ...words] = /`talonsearch (export .*?)`/.exec(restored.err)!;
+    if (process.platform !== "win32") {
+      const r = spawnSync("sh", ["-c", `"$0" ${words[0]}`, BIN], { cwd: dir, encoding: "utf8" });
+      expect([r.status, JSON.parse(r.stdout).documents]).toEqual([0, 71]);
+    }
+  });
 });
 
 test("an ID with a line break is refused, as two lines would look like two IDs", () => {

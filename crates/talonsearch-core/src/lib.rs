@@ -211,6 +211,13 @@ fn write_atomic_durable(dir: &Path, file_name: &str, bytes: &[u8]) -> std::io::R
     sync_dir(dir)
 }
 
+/// The whole path of `dir` as a word for a shell, for a command that a message names. No index has such a
+/// name, so the command means this folder, in every folder and with every config.
+pub fn quoted(dir: &Path) -> String {
+    let dir = std::path::absolute(dir).unwrap_or_else(|_| dir.to_owned());
+    format!("'{}'", dir.display().to_string().replace('\'', r"'\''"))
+}
+
 /// Makes renames in `dir` survive a power loss. Does nothing on systems that cannot sync a
 /// directory.
 pub fn sync_dir(dir: &Path) -> std::io::Result<()> {

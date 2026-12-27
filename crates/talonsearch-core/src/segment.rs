@@ -3072,9 +3072,9 @@ impl MmapSegment {
         let format = stored.meta.word_rules;
         if format != WORD_RULES {
             // `StoredSegment::open` has refused a newer one.
-            let index = index_dir.parent().unwrap_or(index_dir).display();
+            let index = crate::quoted(index_dir.parent().unwrap_or(index_dir));
             let why = format!(
-                "the index has format {format}, and this version of TalonSearch reads only format {WORD_RULES}; build the index again from its documents. If you do not have them any more, `talonsearch export '{index}' documents.jsonl.zst` gets them out of it"
+                "the index has format {format}, and this version of TalonSearch reads only format {WORD_RULES}; build the index again from its documents. If you do not have them any more, `talonsearch export {index} documents.jsonl.zst` gets them out of it"
             );
             return Err(io::Error::new(io::ErrorKind::InvalidData, why));
         }

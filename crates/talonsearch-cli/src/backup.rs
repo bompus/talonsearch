@@ -776,9 +776,9 @@ pub(crate) fn restore(
     }
     if is_outdated {
         talonsearch_core::log!(
-            "talonsearch: the backup is of an earlier version, and this one cannot search it. Its documents are safe: run `talonsearch export {0} {0}.jsonl.zst`, delete {1}, and import the file",
+            "talonsearch: the backup is of an earlier version, and this one cannot search it. Its documents are safe: run `talonsearch export {1} {0}.jsonl.zst`, delete that folder, and import the file with the config that you used here",
             idx.name,
-            dir.display()
+            talonsearch_core::quoted(&dir)
         );
     }
     Ok(backup)
