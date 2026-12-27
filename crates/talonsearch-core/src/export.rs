@@ -1,6 +1,5 @@
 //! Gets the documents out of an index, also of one whose words this version cannot search.
 
-use crate::analyzer::WORD_RULES;
 use crate::checked::{whole, Checked};
 use crate::memtable::{read_logged, read_wal, Logged};
 use crate::segment::{is_of_later_version, StoredSegment};
@@ -217,12 +216,6 @@ impl StoredDocs {
     /// The settings that the index was made with.
     pub const fn schema(&self) -> &IndexSchema {
         &self.schema
-    }
-
-    /// Whether the index has an earlier format, so that this version can search it only once it is built
-    /// again.
-    pub fn is_outdated(&self) -> bool {
-        self.segments.iter().any(|(segment, _)| segment.meta.word_rules < WORD_RULES)
     }
 
     /// The segments with their deleted documents, among which are those that are in the log.

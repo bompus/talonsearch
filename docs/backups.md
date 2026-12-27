@@ -30,7 +30,7 @@ An interrupted backup is not listed, and the next run continues with what it had
 
 ## Moving to a new version
 
-Make a backup first: an earlier version cannot open an index any more that a later one has written to. Then install the new version and start it.
+Make a backup first, with the version that you have: an earlier version cannot open an index any more that a later one has written to. Then install the new version and start it.
 
 Most versions open the indexes of the one before. When one divides texts into words in another way, `talonsearch serve` and `talonsearchd` build those indexes again when they start, from the texts that are in them, and say so on stderr. Until an index is done, searches of it get `503` with the code `index_upgrading`, and `GET /health` lists it under `upgrading`. The other indexes answer meanwhile.
 
@@ -48,4 +48,4 @@ Most versions open the indexes of the one before. When one divides texts into wo
 - **In your own program,** `open` fails and names the function that does it: `TalonNativeIndex.upgrade(dir)` in place of `open(dir)`, `UpgradeNative` in Go and `TalonEngine::upgrade` in Rust. It opens the index too, except in Rust.
 - **Programs that only read,** such as `talonsearchd --read-only-live`, never do it. That server lists the index under `outdated` in `/health` and opens it once the program that writes it has built it again.
 
-`restore` builds a backup of an earlier version again too.
+`backup` refuses an index of an earlier version until it is built again. `restore` builds a backup that an earlier version made again by itself.

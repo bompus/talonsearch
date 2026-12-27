@@ -825,10 +825,18 @@ fn fill(next: &Path, store: &Store, backup: &Backup, idx: &IndexConfig) -> io::R
     copy_all(next, store, backup)?;
     // Also one that was damaged before it was saved.
     backup.files.keys().try_for_each(|name| check_file(next, Path::new(name)))?;
+    dirs.iter().try_for_each(|d| sync_dir(d))?;
+    // An earlier version made the backup.
+    let is_outdated = talonsearch_core::TalonEngine::is_outdated(next)?;
+    if is_outdated {
+        let who = format!("talonsearch: the backup of `{}`", idx.name);
+        talonsearch_core::open_upgraded_aloud(next, &who)?;
+    }
     let found = inspect(next)?;
     // Which `inspect` made.
     File::options().write(true).open(next.join("state.shm"))?.sync_all()?;
-    if (found.documents, found.generation) != (backup.documents, backup.generation) {
+    let is_same = is_outdated || found.generation == backup.generation;
+    if found.documents != backup.documents || !is_same {
         return Err(fail(format!(
             "the restored index has {} documents and the backup had {}",
             found.documents, backup.documents
@@ -841,12 +849,7 @@ fn fill(next: &Path, store: &Store, backup: &Backup, idx: &IndexConfig) -> io::R
             changed.join(", ")
         )));
     }
-    dirs.iter().try_for_each(|d| sync_dir(d))?;
-    if found.is_outdated {
-        let who = format!("talonsearch: the backup of `{}`", idx.name);
-        talonsearch_core::open_upgraded_aloud(next, &who)?;
-    }
-    Ok(())
+    sync_dir(next)
 }
 
 #[cfg(test)]

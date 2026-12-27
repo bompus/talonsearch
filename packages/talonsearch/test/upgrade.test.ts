@@ -422,12 +422,33 @@ test("a damaged list for searches is named, and stops neither export nor upgrade
   expect(exported.err).toContain(named);
 });
 
-test("a backup of an earlier version is built again when it is restored", () => {
+test("a backup that an earlier version made is built again when it is restored", () => {
   const dir = old("up-restore", "one");
-  expect(run(dir, ["backup", "saved"]).json.backups[0].documents).toBe(71);
+  const refused = run(dir, ["backup", "saved"]);
+  expect([refused.code, refused.err]).toEqual([
+    1,
+    expect.stringMatching(/`talonsearch upgrade '\S*data\/one'` builds it again/),
+  ]);
   expect(run(dir, ["upgrade"]).code).toBe(0);
-  fs.writeFileSync(path.join(dir, "a.jsonl"), JSON.stringify({ sku: "neu", name: "Crème" }));
-  expect(run(dir, ["import", "one", "a.jsonl"]).code).toBe(0);
+  expect(run(dir, ["backup", "saved"]).json.backups[0].documents).toBe(71);
+  // In the form in which that version has saved its own index.
+  const sha256 = (data: string | Uint8Array) =>
+    new Bun.CryptoHasher("sha256").update(data).digest("hex");
+  const files: Record<string, { size: number; sha256: string }> = {};
+  for (const name of (fs.readdirSync(FORMAT_1, { recursive: true }) as string[]).toSorted()) {
+    const file = path.join(FORMAT_1, name);
+    if (fs.statSync(file).isFile() && !["state.shm", "writer.lock"].includes(name)) {
+      const bytes = fs.readFileSync(file);
+      files[name] = { size: bytes.length, sha256: sha256(bytes) };
+      const place = path.join(dir, "saved/files", sha256(bytes).slice(0, 2));
+      fs.mkdirSync(place, { recursive: true });
+      fs.writeFileSync(path.join(place, sha256(bytes)), bytes);
+    }
+  }
+  const at = "2099-01-01T00-00-00.000Z";
+  const backup = { index: "one", at, documents: 71, generation: 4, version: "0", files };
+  const list = { format: 1, sha256: sha256(JSON.stringify(backup)), backup };
+  fs.writeFileSync(path.join(dir, `saved/indexes/one/${at}.json`), JSON.stringify(list));
   const back = run(dir, ["restore", "one", "saved", "--force"]);
   expect([back.code, back.err]).toEqual([0, expect.stringContaining("was built again in")]);
   expect(run(dir, ["search", "one", "creme jose"]).json.total_hits).toBe(70);
