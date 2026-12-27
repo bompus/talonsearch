@@ -102,17 +102,49 @@ struct Served {
     times: SearchTimes,
     /// `ManagedIndex::source`.
     source: Option<String>,
+    /// What `TalonEngine::version` was, and since when.
+    written: Mutex<((u64, u64), Instant)>,
 }
+
+/// After this time without a write, documents that are still in memory go to disk, where they need little of it.
+/// Not sooner, as each time makes a small segment, which is merged later.
+const REST_AFTER: Duration = Duration::from_secs(300);
+/// Fewer are not worth it.
+const REST_FROM_DOCS: usize = 1_000;
 
 impl Served {
     fn new(engine: Arc<TalonEngine>) -> Arc<Self> {
-        Arc::new(Self { engine, times: SearchTimes::default(), source: None })
+        Self::with(engine, None)
     }
 
     /// Nothing while the index is built again.
     fn managed(m: &ManagedIndex) -> Option<Arc<Self>> {
-        let (engine, source) = (Arc::clone(m.engine.get()?), Some(m.source.clone()));
-        Some(Arc::new(Self { engine, times: SearchTimes::default(), source }))
+        Some(Self::with(Arc::clone(m.engine.get()?), Some(m.source.clone())))
+    }
+
+    fn with(engine: Arc<TalonEngine>, source: Option<String>) -> Arc<Self> {
+        let written = Mutex::new((engine.version(), Instant::now()));
+        Arc::new(Self { engine, times: SearchTimes::default(), source, written })
+    }
+
+    /// Call now and then. Moves the documents in memory to disk when nothing was written for the time `after`.
+    fn rest(&self, after: Duration) -> std::io::Result<()> {
+        let version = self.engine.version();
+        {
+            let mut written = self.written.lock();
+            if written.0 == version && written.1.elapsed() < after {
+                return Ok(());
+            }
+            // Also after an error, so that it is not tried again at once.
+            let is_quiet = std::mem::replace(&mut *written, (version, Instant::now())).0 == version;
+            if !is_quiet {
+                return Ok(());
+            }
+        }
+        if self.engine.is_read_only() || self.engine.l0_len() < REST_FROM_DOCS {
+            return Ok(());
+        }
+        self.engine.flush_l0((default_threads() / 2).max(1)).map(|_| ())
     }
 
     /// Whether the index still has to get all that its source has. Until then it may hold part of
@@ -161,6 +193,16 @@ struct IndexRegistry {
 }
 
 impl IndexRegistry {
+    fn rest(&self) {
+        for (name, served) in self.indexes.load().iter() {
+            if let Err(e) = served.rest(REST_AFTER) {
+                talonsearch_core::log!(
+                    "talonsearchd: `{name}` could not move documents to disk: {e}"
+                );
+            }
+        }
+    }
+
     fn open(
         data_dir: PathBuf,
         allow_local_import: bool,
@@ -1297,6 +1339,11 @@ fn poll_fds_and_drain(fds: &mut [libc::pollfd], wake_rd: RawFd, timeout_ms: i32)
 #[cfg(not(unix))]
 impl ServerRuntime {
     fn start(reg: Arc<IndexRegistry>) -> std::io::Result<Arc<Self>> {
+        let resting = Arc::clone(&reg);
+        thread::spawn(move || loop {
+            thread::sleep(REST_AFTER);
+            resting.rest();
+        });
         Ok(Arc::new(Self { reg }))
     }
 
@@ -1411,9 +1458,13 @@ impl ServerRuntime {
                     work.waiting += 1;
                     let waited = self.work_cv.wait_for(&mut work, WORKER_WAITS);
                     work.waiting -= 1;
-                    if waited.timed_out() && work.conns.is_empty() && work.workers > WORKERS_KEPT {
-                        work.workers -= 1;
-                        return;
+                    if waited.timed_out() && work.conns.is_empty() {
+                        if work.workers > WORKERS_KEPT {
+                            work.workers -= 1;
+                            return;
+                        }
+                        // Another one starts if a request comes meanwhile.
+                        parking_lot::MutexGuard::unlocked(&mut work, || self.reg.rest());
                     }
                 }
             };
@@ -3538,6 +3589,53 @@ mod tests {
 
     /// A server that is killed, or an error, can leave some of the files. They must not become an index
     /// again, whose settings may be gone already.
+    #[test]
+    fn documents_go_to_disk_when_nothing_is_written() {
+        let dir = std::env::temp_dir().join(format!("talond_rest_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let engine = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+        let served = Served::new(Arc::new(engine));
+        let write = |ids: std::ops::RangeInclusive<u64>| {
+            let doc = |id| talonsearch_core::DocInput {
+                id,
+                title: "a title".to_owned(),
+                ..Default::default()
+            };
+            served.engine.upsert_batch_live(ids.map(doc).collect()).unwrap();
+        };
+        let left = |after| {
+            served.rest(after).unwrap();
+            served.engine.l0_len()
+        };
+        let segments = || served.engine.segment_count();
+        // A few hundred at a time, each followed by a quiet time.
+        write(1..=300);
+        assert_eq!([left(Duration::ZERO), left(Duration::ZERO)], [300, 300]);
+        write(301..=999);
+        assert_eq!([left(Duration::ZERO), left(Duration::ZERO)], [999, 999]);
+        assert_eq!(segments(), 1);
+        write(1000..=1000);
+        // This look sees the write, and the next one comes too early.
+        assert_eq!([left(Duration::ZERO), left(REST_AFTER)], [1000, 1000]);
+
+        // One that only reads leaves that to the one that writes.
+        let live = TalonEngine::open_read_only_live(&dir).unwrap();
+        let reader = Served::new(Arc::new(live));
+        for _ in 0..2 {
+            reader.rest(Duration::ZERO).unwrap();
+        }
+        assert_eq!((reader.engine.l0_len(), served.engine.l0_len()), (1000, 1000));
+
+        assert_eq!(left(Duration::ZERO), 0);
+        let after = segments();
+        // And then there is nothing to do, however long nothing comes.
+        assert_eq!([left(Duration::ZERO), left(Duration::ZERO)], [0, 0]);
+        assert_eq!(segments(), after);
+        assert_eq!(served.engine.sizes().documents, 1000);
+        drop((reader, served));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn what_is_left_of_a_deleted_index_is_no_index() {

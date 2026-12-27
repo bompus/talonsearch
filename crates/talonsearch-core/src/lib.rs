@@ -1139,6 +1139,12 @@ impl EngineCore {
         self.snap.load().segments.len()
     }
 
+    /// Differs after every write.
+    pub fn version(&self) -> (u64, u64) {
+        let s = self.snap.load();
+        (s.generation, s.wal_offset)
+    }
+
     pub fn l0_len(&self) -> usize {
         let _ = self.maybe_refresh_reader();
         self.snap.load().l0.len()
