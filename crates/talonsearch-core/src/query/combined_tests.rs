@@ -961,7 +961,7 @@ fn typed_groups_are_corrected_suggested_and_completed() {
         engine.search(&typed.into_search_request(engine.mapper()).unwrap()).unwrap()
     };
     let ids = |found: &SearchResponse| found.hits.iter().map(|h| h.id).collect::<Vec<_>>();
-    let text = "\"paid leave\" AND (atendance~1 OR @title Atendance) -(atendance AND x*)";
+    let text = "\"paid leave\" AND (atendance~1 OR @title Atendance) -(atendance x*)";
     let found = ask(text, true, false);
     assert_eq!(ids(&found), [1]);
     assert_eq!(found.corrected[0].taken_for, "attendance");

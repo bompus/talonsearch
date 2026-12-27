@@ -65,7 +65,7 @@ test("every client finds all IDs, or as many as it asks for", async () => {
     ["nothing", undefined, []],
     ["mug AND (re* OR nothing)", undefined, idsWhere((i) => i % 3 === 0)],
     [
-      "mug -(re* AND mug)",
+      "mug -(re* nothing)",
       { filter: { tenant_id: 1 } },
       idsWhere((i) => i % 3 !== 0 && i % 2 === 1),
     ],

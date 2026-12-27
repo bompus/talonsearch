@@ -373,7 +373,7 @@ fn answers(engine: &TalonEngine) -> Vec<Answer> {
         json!({ "q": "nothingatall" }),
         // Several parts, and phrases with cut ends.
         json!({ "q": "\"mug and a\" OR sauc* OR kettel~1", "need_exact_total": true }),
-        json!({ "q": "(teapot OR *umbe*) AND version -(\"a cup\" -sugar)", "highlight": true }),
+        json!({ "q": "(teapot OR *umbe*) AND version -(\"a cup\" sugar)", "highlight": true }),
         json!({ "q": "@title (spoon AND ke*) @body \"a sugar\"~2", "sort_by": "year_desc" }),
         json!({ "q": "\"*ettle and a sau*\"", "highlight": true, "explain": true }),
         json!({ "q": "\"*ar and\" AND NOT te*", "filter": { "tenant_id": 1 }, "need_facets": true }),

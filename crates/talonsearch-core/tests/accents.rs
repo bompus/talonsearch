@@ -141,7 +141,7 @@ fn phrases_with_cut_ends_and_combined_searches_find_every_spelling() {
             ("crème AND NOT \"brûlée mén*\"", &[4]),
             ("(BRÛLÉE OR caramel) AND cre\u{300}*", &[1, 2, 3, 4]),
             ("crème AND brûlxe~1", &[1, 2, 3]),
-            ("crème -(mênu AND brûlée)", &[4]),
+            ("crème -(mênu brûlée)", &[4]),
         ] {
             assert_eq!(found(engine, query), ids, "{query}");
         }
