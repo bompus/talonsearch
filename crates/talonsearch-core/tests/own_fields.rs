@@ -1111,3 +1111,17 @@ fn the_order_of_the_names_in_filters_is_no_difference() {
     assert!(open(r#"{"brand": "text", "price": "date"}"#, order).is_err());
     assert!(open(turned, r#"["brand", "price"]"#).is_err());
 }
+
+#[test]
+fn an_order_on_disk_without_filters_is_refused_for_an_index_that_is_there_too() {
+    let dir = TempDir::new("order_alone");
+    let open = |schema: &str| {
+        let schema = serde_json::from_str(schema).unwrap();
+        TalonEngine::open_or_create(&dir.at("index"), schema).map(drop)
+    };
+    for _ in 0..2 {
+        let refused = open(r#"{"disk_order": ["price"]}"#).unwrap_err().to_string();
+        assert!(refused.contains("the index has no `filters`"), "{refused}");
+        open("{}").unwrap();
+    }
+}

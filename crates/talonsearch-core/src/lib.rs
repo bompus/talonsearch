@@ -657,6 +657,7 @@ impl TalonEngine {
     /// Open an existing index in read-write mode, or create a new empty one if absent. Fails when
     /// `schema` maps documents differently from the existing index.
     pub fn open_or_create(root_dir: &Path, schema: IndexSchema) -> std::io::Result<Self> {
+        schema.validate().map_err(invalid_input)?;
         if root_dir.join("manifest.json").exists() {
             let eng = Self::open(root_dir)?;
             if !schema.is_plain() && !schema.same_document_shape(&eng.schema) {
