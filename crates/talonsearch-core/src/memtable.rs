@@ -839,8 +839,9 @@ pub(crate) struct Logged {
 }
 
 /// Reads all whole writes in `raw`, also those behind a damaged one, where a search stops. Of the first
-/// `sure` bytes, nothing may be missing.
-pub(crate) fn read_logged(raw: &[u8], sure: u64) -> Logged {
+/// `sure` bytes, nothing may be missing. Without that number, a broken end is a problem too: it is a write
+/// that was stopped halfway, which is no loss, or it was whole once.
+pub(crate) fn read_logged(raw: &[u8], sure: Option<u64>) -> Logged {
     let mut out = Logged::default();
     let (mut at, mut write) = (0, Vec::new());
     while at < raw.len() {
@@ -866,7 +867,7 @@ pub(crate) fn read_logged(raw: &[u8], sure: u64) -> Logged {
         } else {
             let goes_on = raw.get(next..).is_some_and(|rest| first_frame(rest).is_some());
             // A write that was stopped halfway is no loss, as nobody was told that it was there.
-            if !goes_on && at as u64 >= sure {
+            if !goes_on && sure.is_none_or(|sure| at as u64 >= sure) {
                 break;
             }
             // What came before it was there, also of the same write.
@@ -883,6 +884,16 @@ pub(crate) fn read_logged(raw: &[u8], sure: u64) -> Logged {
         }
         at = next;
     }
+    let Some(sure) = sure else {
+        if at < raw.len() || !write.is_empty() {
+            out.docs.extend(write);
+            out.problems.push(format!(
+                "l0.wal ends at byte {} in the middle of a write or is damaged there, and it cannot be told which, as `state.shm` does not say how much of it was there; it is no loss if the program was stopped while it wrote, and otherwise the last documents are missing here, or are the version before",
+                at.min(raw.len())
+            ));
+        }
+        return out;
+    };
     if (raw.len() as u64) < sure {
         out.docs.extend(write);
         out.problems.push(format!(

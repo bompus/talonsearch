@@ -84,7 +84,8 @@ fn in_pieces(
 
 impl StoredDocs {
     /// Fails when there is no index in `root_dir`, or one of a later version. A damaged part of it is
-    /// one of the `problems`.
+    /// one of the `problems`. A copy without `state.shm` does not say how long its log was, so one that was
+    /// cut off just between two writes looks whole.
     pub fn open(root_dir: &Path) -> io::Result<Self> {
         if !root_dir.join("manifest.json").exists() {
             let why = format!("there is no index in '{}'", root_dir.display());
@@ -136,11 +137,15 @@ impl StoredDocs {
         let end = EngineCore::wal_end(root_dir, manifest.generation, access);
         let raw = read_wal(&root_dir.join("l0.wal"), 0, end)?;
         let sure = match access {
-            Access::Read(generation, offset) if generation == manifest.generation => offset,
-            _ => 0,
+            Access::Read(generation, offset) if generation == manifest.generation => Some(offset),
+            _ => None,
         };
         let Logged { docs, problems: more } = read_logged(&raw, sure);
         problems.extend(more);
+        // With that number, `read_logged` knows.
+        if sure.is_none() && !root_dir.join("l0.wal").exists() {
+            problems.push("there is no l0.wal, which every index has; if it had documents, they are missing here, or are the version before".to_owned());
+        }
         for (segment, dead) in &mut segments {
             dead.extend(docs.keys().filter_map(|&id| segment.find_internal_id_by_ext_id(id)));
         }

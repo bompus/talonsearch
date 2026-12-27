@@ -598,7 +598,7 @@ fn cmd_export(args: &Args, config: &Path, words: &[String]) -> io::Result<()> {
         return Ok(());
     }
     Err(fail(format!(
-        "the export is not complete, as said above: {written} documents were written, and {lost} are damaged or cannot be written as they are. A backup may have the rest"
+        "the export is not complete, or may not be, as said above: {written} documents were written, and {lost} are damaged or cannot be written as they are. A backup may have the rest"
     )))
 }
 

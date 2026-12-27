@@ -339,6 +339,68 @@ fn the_end_of_the_log_is_missed_when_it_is_damaged_or_gone() {
     }
 }
 
+/// How much of the log was there for others stands in `state.shm`. Without that, a broken end is a write that
+/// was stopped, which is no loss, or damage, which is one.
+#[test]
+fn a_broken_end_of_the_log_is_named_when_nobody_knows_whether_it_is_a_loss() {
+    let dir = TempDir::new("unsure");
+    let index = dir.0.join("index");
+    let eng = TalonEngine::create_empty(&index, IndexSchema::default()).unwrap();
+    let doc = |id| DocInput { id, title: format!("title {id}"), ..DocInput::default() };
+    eng.upsert(vec![doc(1)]).unwrap();
+    eng.upsert(vec![doc(2), doc(3)]).unwrap();
+    drop(eng);
+    let whole = fs::read(index.join("l0.wal")).unwrap();
+    let place =
+        |text: &str| whole.windows(text.len()).position(|part| part == text.as_bytes()).unwrap();
+    let changed = |at: usize, byte: u8| {
+        let mut log = whole.clone();
+        log[at] = byte;
+        log
+    };
+    let third = place("{\"id\":3") - 9;
+    let logs = [
+        ("whole", whole.clone(), 3),
+        ("a wrong letter", changed(place("title 3"), b'T'), 2),
+        ("a wrong length", changed(third + 2, 9), 2),
+        ("cut in a document", whole[..place("title 3")].to_vec(), 2),
+        ("cut between the documents of a write", whole[..third].to_vec(), 2),
+        (
+            "a write that was stopped",
+            [&whole[..], &[200, 0, 0, 0, 1, 2, 3, 4, 1, b'{']].concat(),
+            3,
+        ),
+    ];
+    let state = fs::read(index.join("state.shm")).unwrap();
+    // Of a manifest that was put in place just before the program was stopped.
+    let of_other_generation = [&state[..8], &99_u64.to_le_bytes(), &state[16..]].concat();
+    for state in [None, Some(vec![]), Some(vec![0; 64]), Some(of_other_generation)] {
+        // Every program that writes to an index makes one.
+        let _ = fs::remove_file(index.join("l0.wal"));
+        match &state {
+            Some(state) => fs::write(index.join("state.shm"), state).unwrap(),
+            None => drop(fs::remove_file(index.join("state.shm"))),
+        }
+        let (docs, errors) = read(&index);
+        assert_eq!(docs, []);
+        assert!(errors.len() == 1 && errors[0].contains("there is no l0.wal"), "{errors:?}");
+        for (what, log, left) in &logs {
+            let what = format!("{what}, state {:?}", state.as_ref().map(Vec::len));
+            fs::write(index.join("l0.wal"), log).unwrap();
+            let (docs, errors) = read(&index);
+            assert_eq!(docs, (1..=*left).map(doc).collect::<Vec<_>>(), "{what}");
+            if what.starts_with("whole") {
+                assert_eq!(errors, [""; 0]);
+                continue;
+            }
+            assert!(
+                errors.len() == 1 && errors[0].contains("cannot be told"),
+                "{what}: {errors:?}"
+            );
+        }
+    }
+}
+
 /// `name` feeds both, so no field can give two texts.
 #[test]
 fn a_document_that_the_settings_cannot_give_is_written_and_named() {
