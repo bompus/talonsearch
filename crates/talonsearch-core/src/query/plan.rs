@@ -274,7 +274,8 @@ impl Planner<'_> {
             } else {
                 (Mark::Stems, Arc::new(words.collect()))
             };
-            out.push(Shown { text, fields: part.fields, mark, words });
+            let best = part.look == Look::Best;
+            out.push(Shown { text, fields: part.fields, mark, words, best });
         }
         let near = part.near.map(|share| share * idfs.iter().sum::<f32>());
         let needs_each = matches!(part.look, Look::Every | Look::Phrase { .. });
@@ -312,7 +313,7 @@ impl Planner<'_> {
                 // Only a phrase asks for an end.
                 Asked::Typo(..) | Asked::End(_) => Mark::Stems,
             };
-            out.push(Shown { text: text_of(query), fields, mark, words });
+            out.push(Shown { text: text_of(query), fields, mark, words, best: true });
         }
         Plan::Part(Part { segments, stems, idfs, ..self.part(Look::Best, fields, scored) })
     }
@@ -358,7 +359,7 @@ impl Planner<'_> {
             let words = slots.iter().map(|s| Arc::clone(&s.words)).collect();
             let mark = Mark::Phrase { words, slop: *slop };
             let (text, words) = (text_of(query), Arc::default());
-            out.push(Shown { text, fields: *field_mask, mark, words });
+            out.push(Shown { text, fields: *field_mask, mark, words, best: true });
         }
         let look = Look::CutPhrase { slop: *slop };
         Plan::Part(Part { slots, ..self.part(look, *field_mask, scored) })

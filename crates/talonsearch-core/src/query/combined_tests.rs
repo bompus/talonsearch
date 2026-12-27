@@ -597,6 +597,10 @@ impl World {
             if req.sort_by == SortBy::Relevance {
                 assert_eq!(explained.total_score.to_bits(), hit.score.to_bits(), "{}", text());
             }
+            if req.sort_by == SortBy::Relevance && super::plan::has_score(&req.query) {
+                let (base, total) = (explained.base_score, explained.total_score);
+                assert!(base <= total * 1.000_1, "{explained:?} {}", text());
+            }
             if explained.parts.iter().all(|p| p.score == 0.0) {
                 assert!(explained.terms.is_empty(), "{explained:?} {}", text());
                 assert!(explained.matched_fields.is_empty(), "{explained:?} {}", text());
@@ -1564,6 +1568,29 @@ fn an_empty_prefix_marks_nothing() {
             combined([mug, vec![], vec![], vec![empty(FieldMask::All), empty(FieldMask::Body)]]);
         let hit = engine.search(&req).unwrap().hits.remove(0);
         assert_eq!(hit.snippet.as_deref(), Some("red <mark>mug</mark>"));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn an_explanation_has_only_the_words_that_made_the_score() {
+    let docs = [DocInput { id: 1, body: "cat car dog leave".into(), ..DocInput::default() }];
+    for flush in [false, true] {
+        let (dir, engine) = engine_with("combined_base", &docs, flush);
+        let start = |prefix: &str| QueryKind::Prefix {
+            prefix: prefix.into(),
+            field_mask: FieldMask::All,
+            highlight: false,
+        };
+        let two = parse_query("ca* AND dog AND *ea*", 10);
+        for (req, words) in [(combined([vec![start("ca")], vec![], vec![], vec![]]), 1), (two, 3)] {
+            let found = engine.search(&SearchRequest { explain: true, ..req }).unwrap();
+            let explained = found.hits[0].explanation.as_ref().unwrap();
+            assert_eq!(explained.terms.len(), words, "{explained:?}");
+            assert!((explained.base_score - explained.total_score).abs() < 1e-5, "{explained:?}");
+            assert!(explained.proximity_or_phrase_boost < 1e-5, "{explained:?}");
+        }
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }

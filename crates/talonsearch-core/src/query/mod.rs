@@ -47,7 +47,7 @@ use crate::codec::{bm25f_score_from_qtf, from_whole_score, idf, pack_bm25f_tf, w
 use crate::combined::{change_words, simplified};
 use crate::dict::TermMeta;
 use crate::doc::{
-    Correction, DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, QueryKind,
+    Correction, DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, PartExplain, QueryKind,
     ScoreExplain, SearchHit, SearchRequest, SearchResponse, SortBy, TermExplain, MAX_SEARCH_LIMIT,
 };
 use crate::memtable::{bm25f_weighted_score, CanonicalKey, L0Exclude, L0Hit, L0Memtable};
@@ -1488,8 +1488,6 @@ fn read_hits(
                 Marked::default()
             };
             let explanation = req.explain.then(|| {
-                let of_words = combined.as_ref().map(|c| c.fields_of(&of_parts[i]));
-                let everywhere = [0, 1, 2].map(|f| req.query.field_mask().has(f));
                 // In another order than by score, a hit does not have its score.
                 let is_scored = effective_sort(req) == SortBy::Relevance
                     || combined.is_none()
@@ -1504,10 +1502,8 @@ fn read_hits(
                     total_score,
                     explained,
                     &explained_at,
-                    |stem| match &of_words {
-                        Some(fields) => fields.get(stem).copied().unwrap_or_default(),
-                        None => everywhere,
-                    },
+                    req.query.field_mask(),
+                    combined.as_ref().map(|c| (&**c, &of_parts[i][..])),
                     schema,
                     req.field_weights,
                     averages,
@@ -1554,7 +1550,8 @@ fn build_hit_explanation(
     total_score: f32,
     searched: &[Searched],
     searched_at: &FxHashMap<&str, usize>,
-    fields_of: impl Fn(&str) -> [bool; 3],
+    field_mask: FieldMask,
+    combined: Option<(&parts::Combined, &[PartExplain])>,
     schema: &IndexSchema,
     field_weights: Option<FieldWeights>,
     [avgdl_title, avgdl_code, avgdl_body]: [f32; 3],
@@ -1570,11 +1567,10 @@ fn build_hit_explanation(
             }
         });
     }
-    let explain_one = |s: &Searched| {
+    let explain_in = |s: &Searched, wanted: [bool; 3]| {
         let [tf_title, tf_code, tf_body] = counts[searched_at[s.stem.as_str()]];
         let tfs = [tf_title, tf_code, tf_body];
         // A word counts with all its places, once one of them is in a field that is searched.
-        let wanted = fields_of(&s.stem);
         let score = if !(0..3).any(|f| tfs[f] > 0 && wanted[f]) {
             0.0
         } else if let Some(custom_fw) = field_weights {
@@ -1596,6 +1592,24 @@ fn build_hit_explanation(
         };
         TermExplain { term: s.stem.clone(), idf: s.idf, tf_title, tf_code, tf_body, score }
     };
+    if let Some((combined, parts)) = combined {
+        let has = |s: &Searched| counts[searched_at[s.stem.as_str()]] != [0; 3];
+        let explain = |s: &Searched, fields| {
+            Some(s).filter(|s| has(s)).map(|s| explain_in(s, fields)).filter(|t| t.score > 0.0)
+        };
+        let (terms, base_score, found) = combined.contributions(parts, explain);
+        let names = ["title", "code", "body"].into_iter().zip(found);
+        return ScoreExplain {
+            total_score,
+            base_score,
+            proximity_or_phrase_boost: (total_score - base_score).max(0.0),
+            matched_fields: names.filter(|n| n.1).map(|n| n.0.to_owned()).collect(),
+            terms,
+            parts: Vec::new(),
+        };
+    }
+    let wanted = [0, 1, 2].map(|f| field_mask.has(f));
+    let explain_one = |s: &Searched| explain_in(s, wanted);
     let patterns = searched.iter().fold(0, |all, s| all | s.patterns);
     // A pattern can stand for thousands of words, of which the document has a few.
     let found = || searched.iter().zip(&counts).filter(|(_, c)| **c != [0; 3]).map(|(s, _)| s);
@@ -1618,7 +1632,7 @@ fn build_hit_explanation(
         .zip(0..)
         .filter(|&(_, f)| {
             let has = |t: &TermExplain| [t.tf_title, t.tf_code, t.tf_body][f] > 0;
-            terms.iter().any(|t| has(t) && fields_of(&t.term)[f])
+            wanted[f] && terms.iter().any(has)
         })
         .map(|(name, _)| name.to_owned())
         .collect();

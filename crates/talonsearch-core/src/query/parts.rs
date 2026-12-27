@@ -7,7 +7,7 @@ use super::marks::{is_marked_whole, marked};
 use super::plan::Plan;
 use super::Marked;
 use crate::analyzer::{for_each_token_span, with_lower, Analyzer};
-use crate::doc::{FieldMask, FieldWeights, PartExplain, SearchRequest};
+use crate::doc::{FieldMask, FieldWeights, PartExplain, SearchRequest, TermExplain};
 use crate::memtable::L0Memtable;
 use crate::schema::StemmerMode;
 use crate::segment::MmapSegment;
@@ -37,6 +37,8 @@ pub(super) struct Shown {
     pub(super) mark: Mark,
     /// None for a phrase, which has them in `mark`. A pattern can stand for a million, so parts share them.
     pub(super) words: Arc<Vec<Searched>>,
+    /// Only the best word counts, in a phrase the best for each place.
+    pub(super) best: bool,
 }
 
 impl Shown {
@@ -239,16 +241,39 @@ impl Combined {
         words.map(|w| Searched { stem: w.stem.clone(), idf: w.idf, patterns: 1 }).collect()
     }
 
-    /// For each stem the fields where a part looked for it that adds to the score of a hit.
-    pub(super) fn fields_of(&self, parts: &[PartExplain]) -> FxHashMap<&str, [bool; 3]> {
-        let mut fields: FxHashMap<&str, [bool; 3]> = FxHashMap::default();
+    /// The words that make the score of a hit, for which its parts gave `parts`. `explain` says what a word
+    /// has in the fields of a part. With them comes the sum of what they gave to all parts, and the fields
+    /// they were found in.
+    pub(super) fn contributions(
+        &self,
+        parts: &[PartExplain],
+        explain: impl Fn(&Searched, [bool; 3]) -> Option<TermExplain>,
+    ) -> (Vec<TermExplain>, f32, [bool; 3]) {
+        let (mut terms, mut sum, mut found) = (Vec::new(), 0.0, [false; 3]);
+        let mut seen = FxHashSet::default();
+        let better = |a: &TermExplain, b: &TermExplain| a.score.total_cmp(&b.score);
         for (shown, _) in self.shown.iter().zip(parts).filter(|(_, p)| p.score > 0.0) {
-            for word in shown.places().iter().flat_map(|words| &**words) {
-                let of = fields.entry(&word.stem).or_default();
-                of.iter_mut().zip(0..).for_each(|(has, f)| *has |= shown.fields.has(f));
+            let fields = [0, 1, 2].map(|f| shown.fields.has(f));
+            for words in shown.places() {
+                let words = words.iter().filter_map(|word| explain(word, fields));
+                let counted: Vec<TermExplain> = if shown.best {
+                    words.max_by(better).into_iter().collect()
+                } else {
+                    words.collect()
+                };
+                for term in counted {
+                    sum += term.score;
+                    let here = [term.tf_title, term.tf_code, term.tf_body];
+                    for f in 0..3 {
+                        found[f] |= fields[f] && here[f] > 0;
+                    }
+                    if seen.insert(term.term.clone()) {
+                        terms.push(term);
+                    }
+                }
             }
         }
-        fields
+        (terms, sum, found)
     }
 
     /// What each part gave to each hit of a page.
