@@ -1309,6 +1309,21 @@ fn no_way_in_moves_a_moment_over_midnight() {
     assert!(accepted > 30, "{accepted}");
 }
 
+/// Second 60 would be the first of the next minute, and of a year with five digits.
+#[test]
+fn a_leap_second_is_refused_in_every_zone() {
+    let schema: IndexSchema = serde_json::from_str(r#"{"filters": {"at": "date"}}"#).unwrap();
+    let mapper = DocMapper::new(&schema);
+    for zone in ["", "Z", "+00:00", "-07:00"] {
+        for (second, is_right) in [("59", true), ("59.999", true), ("60", false)] {
+            for day in ["2016-12-31", "9999-12-30"] {
+                let at = format!("{day}T23:59:{second}{zone}");
+                assert_eq!(mapper.read_filter(json!({ "at": at })).is_ok(), is_right, "{at}");
+            }
+        }
+    }
+}
+
 /// JSON gives the fields of an object no order. The one that matters is that of `disk_order`.
 #[test]
 fn the_order_of_the_names_in_filters_is_no_difference() {

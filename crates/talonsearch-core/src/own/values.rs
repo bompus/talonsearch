@@ -149,8 +149,7 @@ fn iso(text: &str) -> Option<(i64, i64)> {
             }
         }
     }
-    // A leap second is the 60th.
-    if hour > 23 || minute > 59 || second > 60 {
+    if hour > 23 || minute > 59 || second > 59 {
         return None;
     }
     let mut at = start + ((hour * 60 + minute) * 60 + second) * 1000 + thousandths;
