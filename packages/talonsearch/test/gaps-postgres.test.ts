@@ -846,6 +846,31 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
     }
   }, 60_000);
 
+  test("a start needs no connection for each table", async () => {
+    const own = await server("asks", "log_connections=on\n");
+    const tables = ["one", "two", "three", "four", "five"];
+    for (const table of tables) {
+      own.exec(`CREATE TABLE ${table} (id int PRIMARY KEY, title text)`);
+      own.exec(`INSERT INTO ${table} VALUES (1, 'Row')`);
+    }
+    const dir = served("asks", ...tables);
+    let p = start("talonsearch", ["serve"], dir, own.url);
+    try {
+      await p.says("following changes");
+      await p.stop();
+      const connections = (): number =>
+        fs.readFileSync(`${own.dir}.log`, "utf8").match(/connection authorized/g)?.length ?? 0;
+      const before = connections();
+      p = start("talonsearch", ["serve"], dir, own.url);
+      await p.says("following changes");
+      // For whether they are views, which server it is, all other questions, the changes, and where the slot
+      // begins once they come.
+      expect(connections() - before).toBe(5);
+    } finally {
+      await p.stop();
+    }
+  }, 60_000);
+
   test("signs in with a password", async () => {
     const own = await server("password");
     own.exec("CREATE TABLE secret (id int PRIMARY KEY, title text)");

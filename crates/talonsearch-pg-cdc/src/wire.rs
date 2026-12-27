@@ -45,6 +45,41 @@ pub struct PgReplConfig {
     /// Read and stream only from this server state, as `server_identity` returned it. A different one ends the
     /// session as a dropped connection does.
     pub expect_server: Option<ServerIdentity>,
+    /// For questions that follow each other at once. `None` opens a session for each.
+    pub kept: Option<Arc<KeptSession>>,
+}
+
+/// A read-only session that is open for the next question. A session is with one server all the time, which
+/// was checked when it was opened.
+#[derive(Debug, Default)]
+pub struct KeptSession(Mutex<Option<PgStream>>);
+
+impl KeptSession {
+    fn end(&self) {
+        if let Some(mut stream) = self.0.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            end_session(&mut stream);
+        }
+    }
+}
+
+impl Drop for KeptSession {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+/// Without this, the server logs that it lost its client.
+fn end_session(stream: &mut PgStream) {
+    let _ = stream.write_all(&[b'X', 0, 0, 0, 4]);
+}
+
+impl PgReplConfig {
+    /// Call before anything long, during which the server may close it.
+    pub fn end_kept_session(&self) {
+        if let Some(kept) = &self.kept {
+            kept.end();
+        }
+    }
 }
 
 /// Which database cluster a server belongs to, and which timeline it is on. Every promotion of a
@@ -523,16 +558,36 @@ pub fn query_rows(
     writable: bool,
     on_row: impl FnMut(&[Column], Vec<Option<String>>) -> io::Result<()>,
 ) -> io::Result<()> {
-    let mut stream = open_session(cfg, writable)?;
-    if writable {
-        write_simple_query(&mut stream, sql)?;
-    } else {
-        write_single_statement(&mut stream, sql, None)?;
+    if !writable {
+        return ask(cfg, |stream| {
+            write_single_statement(stream, sql, None)?;
+            read_rows(stream, on_row)
+        });
     }
+    let mut stream = open_session(cfg, true)?;
+    write_simple_query(&mut stream, sql)?;
     read_rows(&mut stream, on_row)?;
-    let _ = stream.write_all(&[b'X', 0, 0, 0, 4]);
-    let _ = stream.flush();
+    end_session(&mut stream);
     Ok(())
+}
+
+/// Asks something over the kept session, or a new one.
+fn ask<T>(
+    cfg: &PgReplConfig,
+    question: impl FnOnce(&mut PgStream) -> io::Result<T>,
+) -> io::Result<T> {
+    let kept = || cfg.kept.as_ref().map(|k| k.0.lock().unwrap_or_else(PoisonError::into_inner));
+    let mut stream = match kept().and_then(|mut k| k.take()) {
+        Some(stream) => stream,
+        None => open_session(cfg, false)?,
+    };
+    // After an error, the session may still have an answer to send.
+    let answer = question(&mut stream)?;
+    match kept() {
+        Some(mut kept) => *kept = Some(stream),
+        None => end_session(&mut stream),
+    }
+    Ok(answer)
 }
 
 fn open_session(cfg: &PgReplConfig, writable: bool) -> io::Result<PgStream> {
@@ -1111,6 +1166,13 @@ fn expect_server(stream: &mut PgStream, sql: &str, want: &ServerIdentity) -> io:
     Err(io::Error::new(io::ErrorKind::ConnectionAborted, "another server took over"))
 }
 
+/// Fails when the kept session is with another server than the one that is expected now.
+pub fn check_kept_session(cfg: &PgReplConfig) -> io::Result<()> {
+    let Some(want) = &cfg.expect_server else { return Ok(()) };
+    ask(cfg, |stream| expect_server(stream, IDENTIFY_BY_QUERY, want))
+        .map_err(|e| missing_right(cfg, e))
+}
+
 /// Identifies the primary. A standby is an error that waiting can fix. Fails too when the primary would
 /// take the follower for a standby.
 pub fn server_identity(cfg: &PgReplConfig) -> io::Result<ServerIdentity> {
@@ -1151,12 +1213,12 @@ const LOG_END: &str = "SELECT pg_current_wal_insert_lsn()::text";
 
 /// The end of the server's change log. Everything a query could have read lies before it.
 pub fn log_end(cfg: &PgReplConfig) -> io::Result<u64> {
-    let mut stream = connect_pg(cfg, true)?;
-    if let Some(want) = &cfg.expect_server {
-        expect_server(&mut stream, IDENTIFY, want)?;
-    }
-    let rows = walsender_rows(&mut stream, LOG_END)?;
-    slot_position_of(rows.into_iter().next().unwrap_or_default())
+    let mut end = 0;
+    query_rows(cfg, LOG_END, false, |_, row| {
+        end = slot_position_of(row)?;
+        Ok(())
+    })?;
+    Ok(end)
 }
 
 /// `true` when the slot was dropped, recreated or invalidated, so the tables must be read again.

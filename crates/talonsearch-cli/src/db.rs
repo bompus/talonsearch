@@ -82,6 +82,7 @@ impl Database {
                 ssl_mode: u.ssl_mode.unwrap_or(SslMode::Prefer),
                 ssl_root_cert: u.ssl_root_cert,
                 expect_server: None,
+                kept: None,
             }));
         }
         if url.starts_with("mysql://") || url.starts_with("mariadb://") {
@@ -121,6 +122,15 @@ impl Database {
             Ok(())
         })?;
         Ok(out)
+    }
+
+    /// For questions that follow each other at once: over one session, which ends with this. MySQL has a new
+    /// one for each, which costs little.
+    fn with_kept_session(&self) -> Self {
+        match self {
+            Self::Pg(cfg) => Self::Pg(PgReplConfig { kept: Some(Arc::default()), ..cfg.clone() }),
+            Self::Mysql(cfg) => Self::Mysql(cfg.clone()),
+        }
     }
 
     /// Runs a statement that changes the database's replication setup.
@@ -625,8 +635,11 @@ pub(crate) fn save_position(
     oid: Option<u32>,
 ) -> io::Result<()> {
     let oid = oid.map_or(String::new(), |oid| format!(" {oid}"));
-    let text = position(group, l) + &oid;
-    write_atomic_file(&fill_file(data_dir, &l.name), text.as_bytes())
+    let (file, text) = (fill_file(data_dir, &l.name), position(group, l) + &oid);
+    if l.source.follow.is_none() && fs::read(&file).is_ok_and(|had| had == text.as_bytes()) {
+        return Ok(());
+    }
+    write_atomic_file(&file, text.as_bytes())
 }
 
 /// `oid` is from before the rows are read, so that a table that is replaced meanwhile is read again.
@@ -691,9 +704,15 @@ fn wait_after(live: &[LiveIndex], e: &io::Error, wait: &mut u64) {
 /// for the database as `keep_following` does, and leaves it to that to report what waiting cannot fix.
 pub(crate) fn set_timers(live: &mut [LiveIndex], waits_to_fill: bool) -> io::Result<()> {
     let mut wait = 1;
+    let mut last: Option<(String, Database)> = None;
     for i in 0..live.len() {
         let url = live[i].source.resolved_url()?;
-        let db = Database::connect_info(&url)?;
+        let (url, db) = if let Some(same) = last.take().filter(|(of, _)| *of == url) {
+            same
+        } else {
+            let db = Database::connect_info(&url)?.with_kept_session();
+            (url, db)
+        };
         live[i].source = loop {
             match db.with_timer(&live[i].source) {
                 Ok(source) => break source,
@@ -704,6 +723,7 @@ pub(crate) fn set_timers(live: &mut [LiveIndex], waits_to_fill: bool) -> io::Res
                 Err(_) => break live[i].source.clone(),
             }
         };
+        last = Some((url, db));
     }
     Ok(())
 }
@@ -808,6 +828,8 @@ fn follow(
     for (l, (m, _)) in mapped.iter().zip(&entries) {
         add(&m.schema, &m.table, *l);
     }
+    // One session answers all that is asked until something long begins.
+    db = db.with_kept_session();
     for l in &queries {
         for t in db.followed(&l.source)? {
             add(&t.schema, &t.table, *l);
@@ -877,20 +899,23 @@ fn follow(
                 write_atomic_file(&server_file, text.as_bytes())
             };
             cfg.expect_server = Some(server.clone());
-            let cfg = &*cfg;
+            pg::check_kept_session(cfg)?;
+            let asked = Database::Pg(cfg.clone());
+            let ask = &*cfg;
+            let cfg = &PgReplConfig { kept: None, ..ask.clone() };
             let db = Database::Pg(cfg.clone());
-            if let Some(why) = db.wrong_slot(&first.source)? {
+            if let Some(why) = asked.wrong_slot(&first.source)? {
                 return Err(fail(why));
             }
             let whole = published.as_whole;
-            prepare_publication(&db, &cfg.publication, &tables, whole, &|i| {
+            prepare_publication(&asked, &cfg.publication, &tables, whole, &|i| {
                 if has_left(i, &published.oids(&tables)) {
                     forget_group(data_dir, group)?;
                 }
                 Ok(())
             })?;
             // Another group or server may have made the publication since the first look, in its own way.
-            let published = look(&db)?;
+            let published = look(&asked)?;
             published.require_right()?;
             let oids = published.oids(&tables);
             let oid_of = |l: &LiveIndex| oid_of(l, &oids);
@@ -917,7 +942,7 @@ fn follow(
                     }
                 }
             }
-            match pg::slot_position(cfg)? {
+            match pg::slot_position(ask)? {
                 None => lost = Some("the replication slot is gone"),
                 // The server is only ever told of positions already saved here. A slot further
                 // ahead is a new one under the old name, and changes before it are lost.
@@ -952,8 +977,10 @@ fn follow(
             }
             if to_fill.is_empty() {
                 // After a kill, the limit may still be further than the server's log.
-                read_to = read_to.min(pg::log_end(cfg)?);
+                read_to = read_to.min(pg::log_end(ask)?);
+                ask.end_kept_session();
             } else {
+                ask.end_kept_session();
                 // Until the end is known, any failover means reading the tables again.
                 if resume {
                     remember(u64::MAX)?;
@@ -1044,7 +1071,9 @@ fn follow(
             for l in to_fill {
                 fill(&db, group, l, data_dir, None)?;
             }
-            write_atomic_file(&server_file, server.as_bytes())?;
+            if !fs::read(&server_file).is_ok_and(|had| had == server.as_bytes()) {
+                write_atomic_file(&server_file, server.as_bytes())?;
+            }
             if let Some(pos) = start {
                 talonsearch_mysql_cdc::write_checkpoint_atomic(&ckpt, &pos)?;
             }
