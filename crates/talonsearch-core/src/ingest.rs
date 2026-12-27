@@ -661,6 +661,20 @@ impl EngineCore {
         Ok(())
     }
 
+    /// Says that the caller has just read these documents from where they come from, or that they are gone
+    /// there. An open sync may have read older ones, so it leaves them as the caller does. What the caller
+    /// writes is known already; this is for those that it finds unchanged.
+    pub fn newer_than_sync(&self, ids: impl IntoIterator<Item = u64>) {
+        let _w = self.write_lock.lock();
+        if let Some(s) = self.sync.lock().as_mut().filter(|s| !s.applied) {
+            for id in ids {
+                s.keep.insert(id);
+                s.touched.insert(id);
+                s.unwritten.remove(&id);
+            }
+        }
+    }
+
     pub(crate) fn sync_note_written<'a>(&self, ids: impl IntoIterator<Item = &'a u64>) {
         if let Some(s) = self.sync.lock().as_mut().filter(|s| !s.writing && !s.applied) {
             for id in ids {

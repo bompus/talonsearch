@@ -640,6 +640,23 @@ fn a_sync_never_overwrites_someone_elses_newer_write() {
 }
 
 #[test]
+fn a_sync_leaves_documents_that_were_read_later_and_found_unchanged() {
+    let dir = TempDir::new("newer");
+    let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
+    eng.upsert(vec![doc(1, 1, "now"), doc(2, 1, "now"), doc(3, 1, "old")]).unwrap();
+    let t = eng.sync_begin_held(FilterSpec::default()).unwrap();
+    // It reads 1 while that is another text, 2 while that is away, and 4 before it is deleted.
+    eng.sync_put(&t, vec![doc(1, 1, "between"), doc(3, 1, "new"), doc(4, 1, "gone")]).unwrap();
+    eng.newer_than_sync([1, 2, 4]);
+    eng.sync_commit(&t, false).unwrap();
+    let title = |id| eng.get_doc(id).unwrap().map(|d| d.title);
+    assert_eq!(title(1).as_deref(), Some("now"));
+    assert_eq!(title(2).as_deref(), Some("now"));
+    assert_eq!(title(3).as_deref(), Some("new"));
+    assert_eq!(title(4), None);
+}
+
+#[test]
 fn a_held_sync_changes_nothing_until_commit() {
     let dir = TempDir::new("held");
     let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
