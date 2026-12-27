@@ -64,6 +64,8 @@ impl TalonEngine {
         root_dir: &Path,
         begins: impl FnOnce(&Upgrade),
     ) -> io::Result<(Self, Upgrade)> {
+        // The caller can go to another directory in `begins`, where the same path is another index.
+        let root_dir = &std::path::absolute(root_dir)?;
         if !root_dir.join("manifest.json").exists() {
             let why = format!("there is no index in '{}'", root_dir.display());
             return Err(io::Error::new(ErrorKind::NotFound, why));
