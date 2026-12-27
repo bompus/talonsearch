@@ -5,6 +5,7 @@
 //! segment (`file`). There every value is a number: a text is its place in a list of texts, a date its
 //! seconds since 1970, and yes and no are 1 and 0. So all filters end as ranges of numbers (`filter`).
 
+mod few;
 pub(crate) mod file;
 mod filter;
 pub(crate) mod inner;
@@ -12,6 +13,7 @@ pub(crate) mod segment;
 mod table;
 mod values;
 
+pub use few::Few;
 pub use filter::OwnFilter;
 pub(crate) use filter::{read_filter, Check};
 pub(crate) use table::Table;

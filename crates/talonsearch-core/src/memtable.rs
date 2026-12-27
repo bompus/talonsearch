@@ -176,7 +176,8 @@ pub(crate) struct TableFilter<'a> {
 
 impl<'a> TableFilter<'a> {
     pub(crate) fn new(table: &L0Inner, filter: &'a FilterSpec) -> Self {
-        Self { filter: (!filter.is_empty()).then_some(filter), own: table.own.checks(filter) }
+        let own = if filter.own.is_empty() { Vec::new() } else { table.own.checks(filter) };
+        Self { filter: (!filter.is_empty()).then_some(filter), own }
     }
 
     /// Whether it allows the document at a place in the table it was made for.
@@ -2264,7 +2265,19 @@ impl<'a> Group<'a> {
 
     /// Leaves out own fields that cannot be read, and says so.
     fn add(&mut self, doc: DocInput) -> std::io::Result<()> {
-        let own = self.own.push(self.schema, [&doc.title, &doc.code, &doc.body], &doc.extra);
+        let has_own = !self.schema.filters.is_empty();
+        let own = if has_own {
+            self.own.push(self.schema, [&doc.title, &doc.code, &doc.body], &doc.extra)
+        } else {
+            Ok(())
+        };
+        self.add_text(doc);
+        own
+    }
+
+    /// Apart from `add`: with own fields in the same function, the loop over the words is slower.
+    #[inline(never)]
+    fn add_text(&mut self, doc: DocInput) {
         let Self { analyzer, word_numbers, stem_numbers, found, .. } = self;
         let Words { text, surfaces, stems, postings, positions } = &mut self.words;
         found.clear();
@@ -2334,7 +2347,6 @@ impl<'a> Group<'a> {
         }
         self.docs += 1;
         self.changes.push(Change::Upsert(Arc::new(doc), field_lens));
-        own
     }
 
     fn finish(mut self) -> Prepared {

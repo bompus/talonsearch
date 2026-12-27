@@ -526,7 +526,8 @@ struct ChunkDocs {
     statuses: FxHashMap<String, Vec<u32>>,
     categories: FxHashMap<String, Vec<u32>>,
     years: FxHashMap<u32, Vec<u32>>,
-    own: Table,
+    /// The own fields, if the index has some.
+    own: Option<Box<Table>>,
 }
 
 /// The words of a chunk of documents, or of a segment that is merged.
@@ -1160,7 +1161,8 @@ fn write_segment(
     let block_size = schema.normalized_docstore_block_size();
     let mut io_res: io::Result<()> = Ok(());
     let mut own_res: io::Result<()> = Ok(());
-    let own: Vec<Table> = chunks.iter_mut().map(|ch| std::mem::take(&mut ch.own)).collect();
+    let own: Vec<Table> =
+        chunks.iter_mut().filter_map(|ch| ch.own.take()).map(|own| *own).collect();
     let mut terms_res: io::Result<EncodedTermsResult<'_>> = Ok((Vec::new(), Vec::new()));
     let mut sorted_surfaces = SortedSpellings::new();
 
@@ -2206,6 +2208,7 @@ fn process_chunk_sorted_lines(
 /// Packs the documents of a chunk for `docstore.bin`, in order.
 struct DocPacker<'c, 'a> {
     docs: ChunkDocs,
+    schema: &'c IndexSchema,
     count: usize,
     block_size: usize,
     packer: Packer<'c>,
@@ -2216,7 +2219,7 @@ struct DocPacker<'c, 'a> {
 
 impl<'c, 'a> DocPacker<'c, 'a> {
     /// For `count` documents.
-    fn new(count: usize, schema: &IndexSchema, dict: Option<&'c PackDict>) -> Self {
+    fn new(count: usize, schema: &'c IndexSchema, dict: Option<&'c PackDict>) -> Self {
         let block_size = schema.normalized_docstore_block_size();
         let docs = ChunkDocs {
             doc_ids: Vec::with_capacity(count),
@@ -2226,10 +2229,11 @@ impl<'c, 'a> DocPacker<'c, 'a> {
             statuses: FxHashMap::default(),
             categories: FxHashMap::default(),
             years: FxHashMap::default(),
-            own: Table::default(),
+            own: (!schema.filters.is_empty()).then(Box::default),
         };
         Self {
             docs,
+            schema,
             count,
             block_size,
             packer: Packer::new(dict),
@@ -2239,9 +2243,11 @@ impl<'c, 'a> DocPacker<'c, 'a> {
         }
     }
 
-    fn add(&mut self, doc: DocInputBorrowed<'a>, schema: &IndexSchema) -> io::Result<()> {
+    fn add(&mut self, doc: DocInputBorrowed<'a>) -> io::Result<()> {
         let docs = &mut self.docs;
-        docs.own.push(schema, [&doc.title, &doc.code, &doc.body], &doc.extra)?;
+        if let Some(own) = &mut docs.own {
+            own.push(self.schema, [&doc.title, &doc.code, &doc.body], &doc.extra)?;
+        }
         let local_doc = docs.doc_ids.len() as u32;
         docs.doc_ids.push(doc.id);
         docs.tenants.entry(doc.tenant_id).or_default().push(local_doc);
@@ -2344,7 +2350,7 @@ where
             postings.push((entries[0] >> 32) as usize, local_doc, entries)?;
         }
 
-        packer.add(doc, schema)?;
+        packer.add(doc)?;
     }
 
     let (term_bytes, term_spans) = term_map.into_flat();
@@ -3151,7 +3157,7 @@ pub struct MmapSegment {
     keys_unpacked: AtomicU32,
     filter_cache: RwLock<FilterMapCache>,
     /// The own fields, if the index has some, or why they cannot be read.
-    own: Option<Result<OwnFile, Damaged>>,
+    own: Option<Box<Result<OwnFile, Damaged>>>,
 }
 
 /// The documents of a segment and their IDs, without the words that a search needs. `export` reads
@@ -3230,7 +3236,7 @@ impl MmapSegment {
         let roaring_file = open("roaring.bin")?;
         let (own_fields, docs) = (stored.meta.own_fields as usize, stored.meta.doc_count);
         let fields = (own_fields > 0).then(|| open(own::file::FILE)).transpose()?;
-        let own = fields.map(|file| OwnFile::open(file, own_fields, docs));
+        let own = fields.map(|file| Box::new(OwnFile::open(file, own_fields, docs)));
 
         Ok(Self {
             stored,
@@ -3280,13 +3286,13 @@ impl MmapSegment {
 
     /// The values of the own fields, if the index has some. Ends the request when they cannot be read.
     pub(crate) fn own(&self) -> Option<&OwnFile> {
-        let own = self.own.as_ref()?;
+        let own = self.own.as_deref()?;
         Some(own.as_ref().unwrap_or_else(|why| why.clone().stop()))
     }
 
     /// Reads all values of own fields.
     pub(crate) fn check_own(&self) -> Result<(), Damaged> {
-        match &self.own {
+        match self.own.as_deref() {
             Some(Ok(own)) => own.check(),
             Some(Err(why)) => Err(why.clone()),
             None => Ok(()),

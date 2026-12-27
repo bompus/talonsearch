@@ -149,6 +149,7 @@ fn run_segments_scored<F>(
         ) -> (Vec<ScoredDoc>, u64)
         + Sync,
 {
+    let allows_all = filter.is_empty();
     let search_one = |seg_idx: usize,
                       seg: &MmapSegment,
                       ts: &SegmentTombstones,
@@ -157,7 +158,7 @@ fn run_segments_scored<F>(
         if seg.meta.doc_count == 0 {
             return (Vec::new(), 0, None);
         }
-        let resolved = resolve_filter_cached(seg, filter);
+        let resolved = if allows_all { None } else { resolve_filter_cached(seg, filter) };
         if matches!(resolved, Some(CachedFilter::Empty)) {
             return (Vec::new(), 0, None);
         }
@@ -397,6 +398,9 @@ impl<'a> Part<'a> {
     /// An error when the search needs the bitmaps or own fields of a segment and they cannot be read.
     fn check_filter(&self, req: &SearchRequest) -> io::Result<()> {
         let by_year = matches!(req.sort_by, SortBy::YearDesc | SortBy::YearAsc);
+        if req.filter.is_empty() && !req.need_facets && !by_year {
+            return Ok(());
+        }
         self.segments.iter().try_for_each(|s| {
             if req.need_facets || by_year {
                 s.check_roaring()?;

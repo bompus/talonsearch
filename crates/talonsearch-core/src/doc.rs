@@ -1,7 +1,7 @@
 use crate::analyzer::lowercase;
 use crate::combined;
 use crate::mapping::{try_parse_extra, DocMapper};
-use crate::own::OwnFilter;
+use crate::own::{Few, OwnFilter};
 use crate::parser::request_of;
 use crate::text_query;
 use rustc_hash::FxHashSet;
@@ -201,8 +201,8 @@ pub struct FilterSpec {
     #[serde(default)]
     pub year_max: Option<u32>,
     /// Conditions on the caller's own fields. [`DocMapper::read_filter`] makes them.
-    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "crate::own::inner")]
-    pub own: Vec<OwnFilter>,
+    #[serde(default, skip_serializing_if = "Few::is_empty", with = "crate::own::inner")]
+    pub own: Few<OwnFilter>,
 }
 
 impl Serialize for FilterSpec {
@@ -1016,7 +1016,7 @@ mod tests {
             r#"{"own":[]}"#.to_owned(),
             r#"{"own":{}}"#.to_owned(),
             r#"{"own":{"made_by":1,"conditions":[]}}"#.to_owned(),
-            format!(r#"{{"own":{}}}"#, serde_json::to_string(&filter.own).unwrap()),
+            format!(r#"{{"own":{}}}"#, serde_json::to_string(&*filter.own).unwrap()),
         ] {
             let error = read(&json).unwrap_err();
             assert!(error.contains("unknown field `own`"), "{json}: {error}");

@@ -1056,7 +1056,7 @@ impl DocMapper {
         }
         let built_in = serde_json::from_value(Value::Object(out));
         let built_in: FilterSpec = built_in.map_err(|e| format!("invalid filter: {e}"))?;
-        Ok(FilterSpec { own, ..built_in })
+        Ok(FilterSpec { own: own.into(), ..built_in })
     }
 
     /// The field that the filter key `k` stands for. An engine key wins only when the caller has not

@@ -39,7 +39,14 @@ pub(crate) fn narrow(
         checks.push(found);
     }
     // The cheap ones first, and those that leave out before those that let through nearly all.
-    checks.sort_by_key(|(column, check)| (check.is_exclusion(), !column.has_sets()));
+    for is_first in [
+        |(column, _): &(OwnColumn<'_>, Check)| column.has_sets(),
+        |(_, check): &(OwnColumn<'_>, Check)| !check.is_exclusion(),
+    ] {
+        let (first, others): (Vec<_>, Vec<_>) = checks.into_iter().partition(is_first);
+        checks = first;
+        checks.extend(others);
+    }
     let mut left = among;
     for (column, check) in checks {
         let span = left.as_ref().map_or(0..docs, |left| match (left.min(), left.max()) {

@@ -62,6 +62,9 @@ impl Table {
 
     /// Adds a document with this title, code and body and these extra fields. After an error it has what could
     /// be read.
+    ///
+    /// Apart from the loops over documents and their words, which are slower with it inside.
+    #[inline(never)]
     pub(crate) fn push(
         &mut self,
         schema: &IndexSchema,
@@ -69,9 +72,6 @@ impl Table {
         extra: &str,
     ) -> io::Result<()> {
         let fields = &schema.filters;
-        if fields.is_empty() {
-            return Ok(());
-        }
         if self.fields.is_empty() {
             self.begin(fields.iter(), schema.disk_places());
             self.texts_in = schema.texts_in_filters();
