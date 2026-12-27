@@ -263,8 +263,8 @@ pub(crate) struct OwnFile {
     names: Vec<String>,
     /// The parts of each field, by what they are.
     parts: Vec<[Option<Part>; PARTS]>,
-    /// Whether the bytes of each field are as they were written. Found out when it is first used.
-    is_whole: Vec<OnceLock<bool>>,
+    /// Why the bytes of each field are not as they were written. Found out when it is first used.
+    damage: Vec<OnceLock<Option<String>>>,
 }
 
 impl OwnFile {
@@ -320,12 +320,12 @@ impl OwnFile {
         if at != map.len() {
             return Err(damaged("it is too long"));
         }
-        let is_whole = kinds.iter().map(|_| OnceLock::new()).collect();
+        let damage = kinds.iter().map(|_| OnceLock::new()).collect();
         let order = [16, 18].map(|at| {
             let at = u16::from_le_bytes([head[at], head[at + 1]]);
             (at != NO_FIELD).then_some(usize::from(at))
         });
-        Ok(Self { map, docs, order, kinds, names, parts, is_whole })
+        Ok(Self { map, docs, order, kinds, names, parts, damage })
     }
 
     /// Reads all of it, to know whether it is as it was written.
@@ -333,20 +333,40 @@ impl OwnFile {
         (0..self.kinds.len()).try_for_each(|field| self.checked(field).map(drop))
     }
 
-    /// A field, or `None` when its bytes have changed. The first call reads all of them.
-    pub(crate) fn field(&self, at: usize) -> Option<OwnColumn<'_>> {
-        let is_whole = || {
-            let checked = self.checked(at);
-            checked.inspect_err(|e| crate::log!("talonsearch: field {}: {e}", at + 1)).is_ok()
+    /// Why a field cannot be used. The first call reads all of its bytes.
+    fn damage(&self, at: usize) -> Option<&str> {
+        let why = || {
+            let e = self.checked(at).err()?;
+            let why = format!("field `{}`: {e}", self.names[at]);
+            crate::log!("talonsearch: {why}");
+            Some(why)
         };
-        self.is_whole.get(at)?.get_or_init(is_whole).then(|| self.view(at))?
+        self.damage.get(at)?.get_or_init(why).as_deref()
+    }
+
+    /// A field, or `None` when its bytes have changed.
+    pub(crate) fn field(&self, at: usize) -> Option<OwnColumn<'_>> {
+        if self.damage(at).is_some() {
+            return None;
+        }
+        self.view(at)
+    }
+
+    fn place_of(&self, (name, kind): (&str, FieldKind)) -> Option<usize> {
+        let mut fields = self.names.iter().zip(&self.kinds);
+        fields.position(|(own, of)| own == name && *of == kind as u8)
+    }
+
+    /// For whatever needs the values of a field: without them, a filter would find nothing. An index
+    /// without such a field has nothing to read.
+    pub(crate) fn check_field(&self, field: (&str, FieldKind)) -> io::Result<()> {
+        let damage = self.place_of(field).and_then(|at| self.damage(at));
+        damage.map_or(Ok(()), |why| Err(io::Error::new(io::ErrorKind::InvalidData, why)))
     }
 
     /// The field of a condition, by its name and kind.
     pub(super) fn column_of(&self, filter: &OwnFilter) -> Option<OwnColumn<'_>> {
-        let (name, kind) = filter.field();
-        let mut fields = self.names.iter().zip(&self.kinds);
-        self.field(fields.position(|(own, of)| own == name && *of == kind as u8)?)
+        self.field(self.place_of(filter.field())?)
     }
 
     fn part(&self, field: usize, is: Is) -> Option<&[u8]> {

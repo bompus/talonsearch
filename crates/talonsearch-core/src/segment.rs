@@ -3297,6 +3297,24 @@ impl MmapSegment {
         }
     }
 
+    /// An error when a filter needs values of this segment that cannot be read.
+    pub(crate) fn check_filter(&self, filter: &FilterSpec) -> io::Result<()> {
+        if filter.is_empty() {
+            return Ok(());
+        }
+        self.check_roaring()?;
+        self.check_own(filter.own.iter().map(own::OwnFilter::field))
+    }
+
+    /// The same for some of the own fields.
+    pub(crate) fn check_own<'a>(
+        &self,
+        mut fields: impl Iterator<Item = (&'a str, own::FieldKind)>,
+    ) -> io::Result<()> {
+        let Some(own) = &self.own else { return Ok(()) };
+        fields.try_for_each(|field| own.check_field(field))
+    }
+
     /// The year of a document, for a search that sorts by it and so needs the bitmaps anyway.
     pub(crate) fn year(&self, internal_doc: u32) -> u32 {
         let maps = self.roaring();

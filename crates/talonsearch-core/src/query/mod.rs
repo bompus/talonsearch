@@ -394,13 +394,15 @@ impl<'a> Part<'a> {
         saved.saturating_add(self.l0.len() as u32)
     }
 
-    /// An error when the search needs the bitmaps of a segment and they cannot be read.
+    /// An error when the search needs the bitmaps or own fields of a segment and they cannot be read.
     fn check_filter(&self, req: &SearchRequest) -> io::Result<()> {
         let by_year = matches!(req.sort_by, SortBy::YearDesc | SortBy::YearAsc);
-        if req.filter.is_empty() && !req.need_facets && !by_year {
-            return Ok(());
-        }
-        self.segments.iter().try_for_each(|s| s.check_roaring())
+        self.segments.iter().try_for_each(|s| {
+            if req.need_facets || by_year {
+                s.check_roaring()?;
+            }
+            s.check_filter(&req.filter)
+        })
     }
 
     /// Where a hit goes among those with equal scores. The documents of its segment from there up to the

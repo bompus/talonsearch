@@ -328,9 +328,7 @@ pub(crate) fn complete<'a>(
     filter: &FilterSpec,
     limit: usize,
 ) -> io::Result<Vec<String>> {
-    if !filter.is_empty() {
-        parts.iter().flat_map(|p| p.segments).try_for_each(|s| s.check_roaring())?;
-    }
+    parts.iter().flat_map(|p| p.segments).try_for_each(|s| s.check_filter(filter))?;
     let before = q.trim_end_matches(in_word);
     let written = &q[before.len()..];
     // A letter with its marks can take several times the bytes of the plain one.

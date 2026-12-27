@@ -5,7 +5,8 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use talonsearch_core::{
-    freeze, DocInput, DocMapper, FieldKind, FilterSpec, IndexSchema, SearchRequest, TalonEngine,
+    freeze, CompleteRequest, DocInput, DocMapper, FieldKind, FilterSpec, IndexSchema,
+    SearchRequest, SeveralIndexes, TalonEngine,
 };
 
 struct TempDir(PathBuf);
@@ -844,6 +845,53 @@ fn a_refused_batch_does_not_count_as_received() {
     }
 }
 
+/// Without them a filter would find nothing, and a sync would not delete what is gone.
+#[test]
+fn whatever_needs_a_damaged_field_fails_and_the_rest_goes_on() {
+    let dir = TempDir::new("damaged_field");
+    let root = dir.at("index");
+    drop({
+        let engine = products(&root, 300);
+        engine.flush_l0(1).unwrap();
+        engine
+    });
+    let path = file_of(&root, "fields.bin");
+    let mut bytes = std::fs::read(&path).unwrap();
+    // The last bytes are those of the last field, `in_stock`.
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    let engine = TalonEngine::open(&root).unwrap();
+    let refused = |error: Option<std::io::Error>, what: &str| {
+        let error = error.unwrap_or_else(|| panic!("{what} has an answer"));
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{what}");
+        let said = error.to_string();
+        assert!(said.starts_with("field `in_stock`: fields.bin is damaged"), "{what}: {said}");
+    };
+    for filter in [json!({ "in_stock": true }), json!({ "in_stock": { "not": true }, "price": 1 })]
+    {
+        let what = filter.to_string();
+        let req = || request(&engine, "thing", &filter, "relevance");
+        refused(engine.search(&req()).err(), &what);
+        refused(engine.first_hits(req(), None).err(), &what);
+        refused(engine.search_ids(&req(), None).err(), &what);
+        refused(engine.search_now()(&req()).err(), &what);
+        let several = SeveralIndexes::new(vec![("a", &engine), ("b", &engine)]).unwrap();
+        refused(several.search(&req()).err(), &what);
+        let scope = engine.mapper().read_filter(filter.clone()).unwrap();
+        let asked = CompleteRequest { filter: scope.clone(), ..CompleteRequest::new("thi") };
+        refused(engine.complete(&asked).err(), &what);
+        let sync = engine.sync_begin(scope).unwrap();
+        refused(engine.sync_commit(&sync, true).err(), &what);
+        engine.sync_abort(&sync).unwrap();
+    }
+    assert_eq!(count(&engine, json!({ "price": { "max": 1 }, "brand": { "not": "x" } })), 5);
+    // Another file has the documents, so a merge makes the field whole again.
+    write(&engine, 300..301);
+    engine.compact(1).unwrap();
+    assert_eq!(count(&engine, json!({ "in_stock": true })), 151);
+}
+
 /// Documents with the same score come in the order of the disk, wherever they are.
 #[test]
 fn equal_documents_keep_their_order_in_memory_and_in_segments() {
@@ -957,10 +1005,11 @@ fn damage_is_noticed_and_a_merge_repairs_it() {
         let at = if round < 4 { round * 40 } else { rng.below(bytes.len()) };
         wrong[at] ^= 1 << rng.below(8);
         std::fs::write(&path, &wrong).unwrap();
-        // A segment that opens has a right head. Then no document passes a condition on the damaged
-        // field, not even one that leaves out others.
+        // A segment that opens has a right head. Then every search that needs the field fails.
         if let Ok(engine) = TalonEngine::open_read_only_live(&root) {
-            assert_eq!(count(&engine, all.clone()), 0, "at {at}");
+            let found = engine.search(&request(&engine, "*", &all, "relevance"));
+            let error = found.expect_err(&format!("byte {at}")).to_string();
+            assert!(error.contains("fields.bin is damaged"), "{error}");
         }
         freeze::inspect(&root).unwrap_err();
     }

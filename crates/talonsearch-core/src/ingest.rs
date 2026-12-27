@@ -707,9 +707,7 @@ impl EngineCore {
         let s: &EngineSnapshot = &snap;
         let mut out: Vec<u64> = s.l0.live_ids(scope);
         for (seg, dead) in s.segments.iter().zip(&s.tombstones) {
-            if !scope.is_empty() {
-                seg.check_roaring()?;
-            }
+            seg.check_filter(scope)?;
             add_live_ids(seg, dead, scope, &mut out);
         }
         Ok(out)
