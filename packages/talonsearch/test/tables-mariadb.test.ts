@@ -1,6 +1,7 @@
 // See tables.ts.
+import { expect, test } from "bun:test";
 import path from "node:path";
-import { freePort, tmpDir } from "./cli.ts";
+import { freePort, project, run, tmpDir, until } from "./cli.ts";
 import { holdCommits, MARIADB_DIR, startMariaDb, type MariaDb } from "./mariadb.ts";
 import { tablesSuite } from "./tables.ts";
 
@@ -15,4 +16,45 @@ if (MARIADB_DIR) {
     },
     () => db?.process.kill("SIGKILL"),
   );
+
+  test("a replica whose binlog lacks the changes is refused, whatever the login may see", async () => {
+    const ports = [await freePort(), await freePort()];
+    const servers = await Promise.all(
+      ports.map((port, i) => startMariaDb(path.join(tmpDir, `tables-pair-${i}`), port, i + 1)),
+    );
+    const [source, replica] = servers as [MariaDb, MariaDb];
+    try {
+      source.exec(`CREATE TABLE t (id int PRIMARY KEY, title text); INSERT INTO t VALUES (1, 'One');
+        CREATE USER search@'127.0.0.1' IDENTIFIED BY 'pw'; GRANT SELECT ON shop.* TO search@'127.0.0.1';
+        GRANT REPLICATION SLAVE, REPLICATION CLIENT ON *.* TO search@'127.0.0.1'`);
+      const query = "SELECT id, title FROM t";
+      const dir = project("tables-pair-index", {
+        indexes: { t: { source: { url: "$DATABASE_URL", query, follow: { t: "id" } } } },
+      });
+      const check = (db: MariaDb) =>
+        run(dir, ["check"], { DATABASE_URL: db.url.replace("app:", "search:") });
+      const plain = check(source);
+      expect(plain.code, plain.out + plain.err).toBe(0);
+
+      replica.exec(`CHANGE MASTER TO MASTER_HOST='127.0.0.1', MASTER_PORT=${ports[0]}, MASTER_USER='app',
+        MASTER_PASSWORD='pw', MASTER_SSL=0, MASTER_USE_GTID=slave_pos; START SLAVE`);
+      await until("the replica", async () => {
+        replica.exec("SELECT 1 / 0 FROM t; SHOW GRANTS FOR search@'127.0.0.1'");
+        return true;
+      });
+      const only = "binlog has only what is written here";
+      for (const change of ["DO 1", "STOP SLAVE"]) {
+        replica.exec(change);
+        const r = check(replica);
+        expect([r.code, r.out + r.err]).toEqual([1, expect.stringContaining(only)]);
+        expect(r.out + r.err).toContain("GRANT SLAVE MONITOR");
+      }
+      // One that became the server for the writes says so once the login may ask.
+      replica.exec("RESET SLAVE ALL; GRANT SLAVE MONITOR ON *.* TO search@'127.0.0.1'");
+      const alone = check(replica);
+      expect(alone.code, alone.out + alone.err).toBe(0);
+    } finally {
+      servers.forEach((s) => s.process.kill("SIGKILL"));
+    }
+  }, 120_000);
 }

@@ -157,9 +157,22 @@ impl Database {
             settings.get(name).is_some_and(|v| v.eq_ignore_ascii_case(value))
         };
         let own_only = is("log_slave_updates", "OFF") || is("log_replica_updates", "OFF");
-        (own_only && (is("wsrep_on", "ON") || self.is_standby())).then(|| {
-            "this server's binlog has only what is written here, not the changes that it gets from other servers: set log_slave_updates = ON in its configuration file and start it again, or follow the server that takes the writes".to_owned()
-        })
+        if !own_only {
+            return None;
+        }
+        let why = "this server's binlog has only what is written here, not the changes that it gets from other servers: set log_slave_updates = ON in its configuration file and start it again, or follow the server that takes the writes";
+        if is("wsrep_on", "ON") {
+            return Some(why.to_owned());
+        }
+        let ask = |sql| self.rows(sql);
+        if let Ok(rows) = ask("SHOW REPLICA STATUS").or_else(|_| ask("SHOW SLAVE STATUS")) {
+            return (!rows.is_empty()).then(|| why.to_owned());
+        }
+        // MariaDB wants a right for this that following does not need. What anyone may see tells of a
+        // server that runs as a replica, or did.
+        let is_or_was = ask("SELECT 1 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'SLAVE_RUNNING' AND VARIABLE_VALUE = 'ON' UNION SELECT 1 FROM DUAL WHERE @@global.gtid_slave_pos <> ''")
+            .is_ok_and(|rows| !rows.is_empty());
+        is_or_was.then(|| format!("{why}. If it no longer gets any, let the login see that: GRANT SLAVE MONITOR ON *.* TO the login of `url`"))
     }
 
     /// The settings of the server that following depends on, by name.
@@ -176,14 +189,6 @@ impl Database {
             Some((row.next()?.to_ascii_lowercase(), row.next()?))
         };
         Ok(self.rows(sql)?.into_iter().filter_map(pair).collect())
-    }
-
-    /// Whether the server gets changes from another one. No, when the login may not ask.
-    fn is_standby(&self) -> bool {
-        let ask = |sql| self.rows(sql);
-        ask("SHOW REPLICA STATUS")
-            .or_else(|_| ask("SHOW SLAVE STATUS"))
-            .is_ok_and(|rows| !rows.is_empty())
     }
 
     /// Rights that the login seems to lack. A right can come in ways that this does not see.
