@@ -12,7 +12,7 @@
 //! 2. Writes the log to a new file, and renames it over the old one. What is written was checked in memory.
 //!    It lacks only what comes after the last whole write, which opening an index leaves out too: a write that
 //!    was stopped, or that a power loss has spoiled. A break in what others were told of, before good writes, or
-//!    where it cannot be told, was refused.
+//!    where it cannot be told, was refused. Then others are told how long it is.
 //! 3. Writes new segments in new folders. The room was there. They are deleted again after an error.
 //! 4. Renames a new manifest over the old one. The new segments are whole, on the disk, and have as many
 //!    documents as the old ones, whose texts were checked once more while they were copied. The log, which
@@ -24,7 +24,7 @@ use crate::checked::whole;
 use crate::maintenance::{is_named, remove_unused, Built};
 use crate::memtable::{read_logged, read_wal, say_cut, whole_writes, LOG_AGAIN};
 use crate::segment::{format_of, rebuild_segments_into_waves, SegmentTombstones, StoredSegment};
-use crate::shm::ShmReader;
+use crate::shm::{ShmReader, ShmWriter};
 use crate::{
     default_threads, sync_dir, EngineCore, EngineManifest, IndexSchema, ManifestSegment,
     StoredDocs, TalonEngine,
@@ -99,8 +99,7 @@ impl TalonEngine {
         if upgrade.was_needed() {
             let stored = StoredDocs::open_locked(root_dir)?;
             upgrade.documents = stored.len();
-            begins(&upgrade);
-            build_again(root_dir, manifest, &stored)?;
+            build_again(root_dir, manifest, &stored, || begins(&upgrade))?;
         }
         let engine = Self::open_with_held_lock(root_dir, Some(lock))?;
         upgrade.documents = engine.sizes().documents;
@@ -135,8 +134,13 @@ pub fn open_upgraded_aloud(root_dir: &Path, who: &str) -> io::Result<TalonEngine
     Ok(engine)
 }
 
-/// The caller holds the lock of the index.
-fn build_again(root_dir: &Path, manifest: EngineManifest, stored: &StoredDocs) -> io::Result<()> {
+/// The caller holds the lock of the index. Calls `begins` once nothing is missing, before the long part.
+fn build_again(
+    root_dir: &Path,
+    manifest: EngineManifest,
+    stored: &StoredDocs,
+    begins: impl FnOnce(),
+) -> io::Result<()> {
     refuse_damage(stored)?;
     // Of an attempt that was stopped, which can take as much room as the index.
     remove_unused(root_dir, |name| is_named(&manifest.segments, name));
@@ -148,6 +152,7 @@ fn build_again(root_dir: &Path, manifest: EngineManifest, stored: &StoredDocs) -
     // log has to be on the disk before those segments go.
     save_log(root_dir, manifest.generation)?;
     at_step("ready", root_dir);
+    begins();
     // Opened again, so that all that is copied is checked again: a part is checked only once, and what the
     // disk damages after that would get a right checksum.
     let stored = StoredDocs::open_locked(root_dir)?;
@@ -223,7 +228,11 @@ fn save_log(root_dir: &Path, generation: u64) -> io::Result<()> {
     written.inspect_err(|_| {
         let _ = fs::remove_file(&new);
     })?;
-    sync_dir(root_dir)
+    sync_dir(root_dir)?;
+    // A power loss can have taken what others know of its length. An export while the index is built would
+    // miss the last documents, as it cannot tell them from a write that goes on.
+    drop(ShmWriter::open_or_create(&root_dir.join("state.shm"), generation, len as u64)?);
+    Ok(())
 }
 
 /// The new segments take about as much room as the old ones, which stay until those are whole.
@@ -544,6 +553,23 @@ mod tests {
             let error = error.unwrap_err().to_string();
             assert!(error.contains("l0.wal") && error.contains("stays"), "{error}");
             assert!(fs::read(&place).unwrap() == log);
+        }
+    }
+
+    #[test]
+    fn an_export_meanwhile_has_every_document_after_a_power_loss() {
+        for format in formats() {
+            let dir = TempDir::new("export");
+            copy(&format.join("index"), &dir.0);
+            let want = documents(&dir.0);
+            let log = fs::read(dir.0.join("l0.wal")).unwrap();
+            let ends = frames(&log);
+            publish(&dir.0, ends[ends.len() - 2]);
+            let (place, seen) = (dir.0.clone(), Rc::new(RefCell::new(None)));
+            let to = Rc::clone(&seen);
+            let begins = move |_: &Upgrade| *to.borrow_mut() = Some(documents(&place));
+            TalonEngine::open_upgraded(&dir.0, begins).unwrap();
+            assert_eq!(seen.take().unwrap(), want);
         }
     }
 
