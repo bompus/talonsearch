@@ -41,6 +41,7 @@ use talonsearch_core::doc::{
     missing_tenant, CompleteRequest, FieldWeights, FilterSpec, ParsedSearchRequest, QueryKind,
     SearchRequest, SortBy, MAX_SEARCH_LIMIT, MAX_SEARCH_OFFSET,
 };
+use talonsearch_core::freeze::lock_out_writers;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::{
@@ -369,8 +370,22 @@ impl IndexRegistry {
         }
         let _guard = self.mutate_lock.lock();
         let cur = self.indexes.load();
-        if !self.damaged.lock().contains_key(name) && !cur.contains_key(name) {
-            return Ok(false);
+        let dir = self.data_dir.join(name);
+        let mut lock = None;
+        if !cur.contains_key(name) {
+            if !self.damaged.lock().contains_key(name) {
+                return Ok(false);
+            }
+            // Another program may have repaired it since, and write to it now.
+            if dir.exists() {
+                lock = Some(lock_out_writers(&dir).map_err(|e| match e.kind() {
+                    ErrorKind::WouldBlock => std::io::Error::new(
+                        ErrorKind::ResourceBusy,
+                        format!("index '{name}' is open in another program now; close it there"),
+                    ),
+                    _ => e,
+                })?);
+            }
         }
         let mut next = (**cur).clone();
         let old = next.remove(name);
@@ -379,10 +394,10 @@ impl IndexRegistry {
         if let Some(eng) = old {
             eng.close();
         }
-        let dir = self.data_dir.join(name);
         if dir.exists() {
             delete_index(&dir)?;
         }
+        drop(lock);
         // Only now, so that it can be deleted again after an error.
         self.damaged.lock().remove(name);
         Ok(true)
@@ -2209,6 +2224,7 @@ fn write_failed(json_buf: &mut Vec<u8>, code: &str, e: &std::io::Error) -> HttpR
         ErrorKind::NotFound => ("404 Not Found", "sync_not_found"),
         // Without a number it is the engine that refuses, not the system.
         ErrorKind::PermissionDenied if e.raw_os_error().is_none() => ("403 Forbidden", "read_only"),
+        ErrorKind::ResourceBusy => ("503 Service Unavailable", "index_busy"),
         _ => ("500 Internal Server Error", code),
     };
     write_json_err(json_buf, code, &e.to_string());

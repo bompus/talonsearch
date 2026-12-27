@@ -48,6 +48,7 @@ beforeAll(async () => {
   damagedIndex("words", false, "dict.zst");
   damagedIndex("closed", false, "meta.json");
   damagedIndex("ids", false, "docids.bin");
+  damagedIndex("repaired", false, "meta.json");
   const bin = path.resolve(import.meta.dir, "../../../target/release/talonsearchd");
   const args = ["--data-dir", dir, "--http", "127.0.0.1:0"];
   daemon = spawn(bin, args, { stdio: ["ignore", "ignore", "pipe"] });
@@ -167,6 +168,29 @@ test("an index that cannot be opened is damaged, not missing", async () => {
   expect(await send("DELETE", "/indexes/closed")).toEqual([200, { ok: true }]);
   expect(await send("POST", "/indexes/closed/search", search)).toMatchObject([404, {}]);
   expect(await send("POST", "/indexes/closed")).toMatchObject([201, {}]);
+});
+
+test("a damaged index that another program has repaired and opened is not deleted", async () => {
+  const send = async () => {
+    const res = await fetch(`${base}/indexes/repaired`, { method: "DELETE" });
+    return [res.status, await res.json()];
+  };
+  const root = path.join(dir, "repaired");
+  const segment = fs.readdirSync(root).find((f) => fs.existsSync(path.join(root, f, "meta.json")));
+  const place = path.join(root, segment!, "meta.json");
+  const right = fs.readFileSync(place);
+  right[right.length >> 1]! ^= 1;
+  fs.writeFileSync(place, right);
+  const index = TalonNativeIndex.open(root);
+  try {
+    expect(await send()).toMatchObject([503, { code: "index_busy" }]);
+    expect(index.getDoc(3)).toMatchObject({ title: "mug" });
+    expect(fs.existsSync(path.join(root, "manifest.json"))).toBe(true);
+  } finally {
+    index.close();
+  }
+  expect(await send()).toEqual([200, { ok: true }]);
+  expect(fs.existsSync(root)).toBe(false);
 });
 
 test("the client in the process throws, until the documents are written again", () => {
