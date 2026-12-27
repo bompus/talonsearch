@@ -246,9 +246,43 @@ impl Database {
         Ok(out)
     }
 
+    /// What a publication that someone made leaves out of the changes in `tables`.
+    fn left_out(&self, src: &Source, tables: &[FollowedTable]) -> io::Result<Vec<String>> {
+        let mut out = Vec::new();
+        let Self::Pg(_) = self else { return Ok(out) };
+        let publication = self.publication(src);
+        let name = db::quote_literal(publication);
+        let some = format!(
+            "SELECT 1 FROM pg_publication WHERE pubname = {name} AND NOT (pubinsert AND pubupdate AND pubdelete AND pubtruncate)"
+        );
+        if !self.rows(&some)?.is_empty() {
+            out.push(format!(
+                "the publication {publication} leaves out some kinds of changes. Run as its owner: ALTER PUBLICATION {} SET (publish = 'insert, update, delete, truncate')",
+                self.quote(publication)
+            ));
+        }
+        // PostgreSQL before 15 has no such column.
+        let filtered = self.rows(&format!(
+            "SELECT n.nspname, c.relname FROM pg_publication_rel r JOIN pg_publication p ON p.oid = r.prpubid \
+             JOIN pg_class c ON c.oid = r.prrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE p.pubname = {name} AND to_jsonb(r) ->> 'prqual' IS NOT NULL"
+        ))?;
+        for row in filtered {
+            let [Some(schema), Some(table)] = &row[..] else { continue };
+            if tables.iter().any(|t| t.schema == *schema && t.table == *table) {
+                out.push(format!(
+                    "the publication {publication} has only some rows of {schema}.{table}. Take the table out of it and put it back without WHERE"
+                ));
+            }
+        }
+        Ok(out)
+    }
+
     /// Fails when a query cannot be followed, with all that must change.
     pub(crate) fn require_for(&self, src: &Source) -> io::Result<()> {
-        let missing = self.missing_for(&self.followed(src)?)?;
+        let tables = self.followed(src)?;
+        let mut missing = self.missing_for(&tables)?;
+        missing.extend(self.left_out(src, &tables)?);
         if missing.is_empty() {
             return Ok(());
         }
@@ -266,6 +300,7 @@ impl Database {
     ) -> io::Result<Value> {
         let tables = self.followed(src)?;
         let mut problems = self.missing_for(&tables)?;
+        problems.extend(self.left_out(src, &tables)?);
         let can_ask = problems.is_empty();
         problems.extend(self.missing_rights(&tables)?);
         let mut hints = Vec::new();
