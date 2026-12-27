@@ -131,6 +131,13 @@ describe("fields of one's own", () => {
     expect((await search("mug", { filter: { brand: String(rounded) } })).total_hits).toBe(0);
   });
 
+  test("a rounded number is refused on an index without settings too", () => {
+    const plain = TalonNativeIndex.createEmpty(path.join(dir, "plain"));
+    const after = [Number.MAX_SAFE_INTEGER + 1];
+    expect(() => plain.search("*", { sort: ["id"], after })).toThrow("rounded");
+    plain.close();
+  });
+
   test("a visitor gets only what the application allows", async () => {
     type Answer = SearchResponse<AnyDoc> & { error?: string };
     const ask = async (handler: (req: Request) => Promise<Response>, request: string | object) => {
