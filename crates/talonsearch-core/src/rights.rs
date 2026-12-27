@@ -97,14 +97,14 @@ mod unix {
         Ok(false)
     }
 
-    /// Gives the folder and all in it to `owner`, which only the administrator can do.
-    fn give(path: &Path, owner: u32) -> io::Result<()> {
+    /// Gives the folder and all in it to the user and the group of `was`, which only the administrator can do.
+    fn give(path: &Path, was: &fs::Metadata) -> io::Result<()> {
         if fs::symlink_metadata(path)?.is_dir() {
             for file in fs::read_dir(path)? {
-                give(&file?.path(), owner)?;
+                give(&file?.path(), was)?;
             }
         }
-        lchown(path, Some(owner), None)
+        lchown(path, Some(was.uid()), Some(was.gid()))
     }
 
     /// Why nobody but this user may enter the new folder, if so.
@@ -140,7 +140,7 @@ mod unix {
         // Or the program that searches it, under a user of its own, could not enter it after a rebuild by the
         // administrator. Another user cannot give it away, and keeps it.
         if fs::metadata(new)?.uid() == 0 && was.uid() != 0 {
-            give(new, was.uid())?;
+            give(new, &was)?;
         }
         if let Some(why) = why_closed(new, old, &was) {
             crate::log!(
@@ -239,15 +239,16 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         let (old, new) = (root.join("old"), root.join("new"));
         fs::create_dir(&old).unwrap();
-        fs::set_permissions(&old, fs::Permissions::from_mode(0o700)).unwrap();
-        if std::os::unix::fs::chown(&old, Some(NOBODY), None).is_ok() {
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o750)).unwrap();
+        if std::os::unix::fs::chown(&old, Some(NOBODY), Some(NOBODY)).is_ok() {
             create_dir_for(&new, &old).unwrap();
             fs::create_dir(new.join("seg_1")).unwrap();
             fs::write(new.join("seg_1/meta.json"), "").unwrap();
             take_rights(&new, &old).unwrap();
-            assert_eq!(fs::metadata(&new).unwrap().mode() & 0o777, 0o700);
+            assert_eq!(fs::metadata(&new).unwrap().mode() & 0o777, 0o750);
             for path in [new.clone(), new.join("seg_1"), new.join("seg_1/meta.json")] {
-                assert_eq!(fs::metadata(&path).unwrap().uid(), NOBODY, "{}", path.display());
+                let m = fs::metadata(&path).unwrap();
+                assert_eq!((m.uid(), m.gid()), (NOBODY, NOBODY), "{}", path.display());
             }
         }
         fs::remove_dir_all(&root).unwrap();
