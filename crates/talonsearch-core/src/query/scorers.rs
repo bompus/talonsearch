@@ -8,6 +8,7 @@ use super::filter::{
     top_k_by_ext_id, DocCollector,
 };
 use super::profile::count_doc_block;
+use crate::checked::Checked;
 use crate::codec::{
     bm25f_score_from_qtf, decode_block_docs, decode_block_tfs, from_whole_score, idf,
     skip_entries_count, skip_table_bytes, whole_score, BlockHeader, DecodedPosBlock, BLOCK_LEN,
@@ -223,7 +224,7 @@ pub(super) fn search_l1_terms_general(
         };
         return search_single_term(
             seg,
-            &seg.title_postings_mmap,
+            &seg.title_postings,
             bp,
             ScoredMeta::with_global_idf(sm.tid, tm, sm.term_idf),
             FieldMask::All,
@@ -246,7 +247,7 @@ pub(super) fn search_l1_terms_general(
         || (body_weight_zero && field_mask != FieldMask::Body);
 
     let eval_term_doc = |cursor: &mut PostingCursor<'_>,
-                         positions_ref: &[u8],
+                         positions_ref: &Checked,
                          pos_cache: &mut DecodedPosBlock,
                          pos_vec: &mut Vec<u32>|
      -> Option<f32> {
@@ -348,7 +349,7 @@ pub(super) fn search_l1_terms_general(
     };
     let max_term_ub = |sm: ScoredMeta| -> f32 {
         if let Some(fw) = field_weights {
-            exact_fw_ub(sm.term_idf, seg.dict.max_field_tfs(sm.tid), fw)
+            exact_fw_ub(sm.term_idf, seg.dict().max_field_tfs(sm.tid), fw)
         } else {
             sm.max_score
         }
@@ -372,8 +373,8 @@ pub(super) fn search_l1_terms_general(
             if let (Some(tm0), Some(tm1)) =
                 (seg.resolve_title_meta(m0.tid, m0.meta), seg.resolve_title_meta(m1.tid, m1.meta))
             {
-                let mft0 = seg.dict.max_field_tfs(m0.tid);
-                let mft1 = seg.dict.max_field_tfs(m1.tid);
+                let mft0 = seg.dict().max_field_tfs(m0.tid);
+                let mft1 = seg.dict().max_field_tfs(m1.tid);
                 let idf_sum = m0.term_idf + m1.term_idf;
                 let prox_unit = 0.85 * idf_sum;
                 let max_base_sum =
@@ -397,10 +398,10 @@ pub(super) fn search_l1_terms_general(
                         m0,
                     )
                 };
-                let mut tc0 = PostingCursor::new(&seg.title_postings_mmap, t_first);
-                let mut tc1 = PostingCursor::new(&seg.title_postings_mmap, t_second);
-                let mut fc0 = PostingCursor::new(&seg.postings_mmap, f_first);
-                let mut fc1 = PostingCursor::new(&seg.postings_mmap, f_second);
+                let mut tc0 = PostingCursor::new(&seg.title_postings, t_first);
+                let mut tc1 = PostingCursor::new(&seg.title_postings, t_second);
+                let mut fc0 = PostingCursor::new(&seg.postings, f_first);
+                let mut fc1 = PostingCursor::new(&seg.postings, f_second);
                 if let Some((lo, _)) = bounds {
                     tc0.advance_to(bp, lo);
                     tc1.advance_to(bp, lo);
@@ -437,8 +438,8 @@ pub(super) fn search_l1_terms_general(
                         has_tombstones,
                         tombstones,
                     ) {
-                        tc0.current_positions(bp, &seg.title_positions_mmap, &mut tp0, &mut s0);
-                        tc1.current_positions(bp, &seg.title_positions_mmap, &mut tp1, &mut s1);
+                        tc0.current_positions(bp, &seg.title_positions, &mut tp0, &mut s0);
+                        tc1.current_positions(bp, &seg.title_positions, &mut tp1, &mut s1);
                         if let Some(wf) =
                             best_weighted_proximity_masked(&[s0.as_slice(), s1.as_slice()], 0b001)
                         {
@@ -450,18 +451,8 @@ pub(super) fn search_l1_terms_general(
                                     && fc1.advance_to(bp, target) == target
                                 {
                                     if let (Some(sc0), Some(sc1)) = (
-                                        eval_term_doc(
-                                            &mut fc0,
-                                            &seg.positions_mmap,
-                                            &mut fp0,
-                                            &mut s0,
-                                        ),
-                                        eval_term_doc(
-                                            &mut fc1,
-                                            &seg.positions_mmap,
-                                            &mut fp1,
-                                            &mut s1,
-                                        ),
+                                        eval_term_doc(&mut fc0, &seg.positions, &mut fp0, &mut s0),
+                                        eval_term_doc(&mut fc1, &seg.positions, &mut fp1, &mut s1),
                                     ) {
                                         p_eval += 1;
                                         push_top_k(
@@ -498,7 +489,7 @@ pub(super) fn search_l1_terms_general(
     // Rare-first AND conjunction pushdown: intersects cursors with `advance_to` and decodes
     // positions ONLY for docs that survive all terms + filter + tombstones + upper-bound pruning.
     if require_all && need_cnt >= 2 {
-        let mut resolved_metas: Vec<(&[u8], &[u8], ScoredMeta, usize)> =
+        let mut resolved_metas: Vec<(&Checked, &Checked, ScoredMeta, usize)> =
             Vec::with_capacity(need_cnt);
         for (i, &sm) in metas.iter().enumerate() {
             if use_title_index {
@@ -506,13 +497,13 @@ pub(super) fn search_l1_terms_general(
                     return (Vec::new(), 0);
                 };
                 resolved_metas.push((
-                    &seg.title_postings_mmap[..],
-                    &seg.title_positions_mmap[..],
+                    &seg.title_postings,
+                    &seg.title_positions,
                     ScoredMeta::with_global_idf(sm.tid, tm, sm.term_idf),
                     i,
                 ));
             } else {
-                resolved_metas.push((&seg.postings_mmap[..], &seg.positions_mmap[..], sm, i));
+                resolved_metas.push((&seg.postings, &seg.positions, sm, i));
             }
         }
         resolved_metas.sort_by_key(|(_, _, sm, _)| sm.meta.df);
@@ -612,12 +603,12 @@ pub(super) fn search_l1_terms_general(
             let (postings_ref, positions_ref, active_sm) = if use_title_index {
                 let tm = seg.resolve_title_meta(sm.tid, sm.meta)?;
                 (
-                    &seg.title_postings_mmap[..],
-                    &seg.title_positions_mmap[..],
+                    &seg.title_postings,
+                    &seg.title_positions,
                     ScoredMeta::with_global_idf(sm.tid, tm, sm.term_idf),
                 )
             } else {
-                (&seg.postings_mmap[..], &seg.positions_mmap[..], sm)
+                (&seg.postings, &seg.positions, sm)
             };
             let mut cursor = PostingCursor::new(postings_ref, active_sm);
             if let Some((lo, _)) = bounds {
@@ -783,7 +774,7 @@ fn group_word_score(
     if fw.is_none() && !matches!(field_mask, FieldMask::Code | FieldMask::Body) {
         return Some(bm25f_score_from_qtf(cursor.term_idf, qtf));
     }
-    cursor.current_positions(bp, &seg.positions_mmap, pos_cache, pos_vec);
+    cursor.current_positions(bp, &seg.positions, pos_cache, pos_vec);
     let (tf_t, tf_c, tf_b) = count_field_tfs(pos_vec);
     let mask_ok = match field_mask {
         FieldMask::All => true,
@@ -836,9 +827,9 @@ pub(super) fn search_l1_groups_and(
         if in_titles.iter().any(Vec::is_empty) {
             return (Vec::new(), 0);
         }
-        (in_titles.as_slice(), &seg.title_postings_mmap)
+        (in_titles.as_slice(), &seg.title_postings)
     } else {
-        (groups, &seg.postings_mmap)
+        (groups, &seg.postings)
     };
     let fw_sanitized = field_weights.map(FieldWeights::sanitized);
     let has_tombstones = !tombstones.is_empty();
@@ -1016,7 +1007,7 @@ pub(super) fn search_l1_synonym_and(
     for g in groups {
         let mut gms = Vec::with_capacity(g.len());
         for st in g {
-            let Some((tid, meta)) = seg.dict.lookup_term(st) else {
+            let Some((tid, meta)) = seg.dict().lookup_term(st) else {
                 continue;
             };
             let gidf = flat_stems
@@ -1073,7 +1064,7 @@ fn search_and_boosted(
     // Every doc with all the words: its plain score, which fields hold them all, and the most the
     // bonus could make of it.
     let mut cursors: Vec<PostingCursor<'_>> =
-        rarest_first.iter().map(|&sm| PostingCursor::new(&seg.postings_mmap, sm)).collect();
+        rarest_first.iter().map(|&sm| PostingCursor::new(&seg.postings, sm)).collect();
     let mut found: Vec<(u32, f32, u32)> = Vec::new();
     let mut seen = 0u64;
     let mut target = bounds.map_or(0, |(lo, _)| lo);
@@ -1159,7 +1150,7 @@ impl Bonus<'_> {
         for docs in [first, rest] {
             docs.sort_unstable_by_key(|&(doc, ..)| doc);
             let mut cursors: Vec<PostingCursor<'_>> =
-                metas.iter().map(|&sm| PostingCursor::new(&seg.postings_mmap, sm)).collect();
+                metas.iter().map(|&sm| PostingCursor::new(&seg.postings, sm)).collect();
             caches.fill_with(DecodedPosBlock::default);
             for &(doc, score, flags) in &*docs {
                 threshold = threshold.max(start.now());
@@ -1169,7 +1160,7 @@ impl Bonus<'_> {
                 let mut slices = [&[][..]; MAX_BOOSTED_TERMS];
                 for ((c, cache), list) in cursors.iter_mut().zip(&mut caches).zip(&mut positions) {
                     c.advance_to(bp, doc);
-                    c.current_positions(bp, &seg.positions_mmap, cache, list);
+                    c.current_positions(bp, &seg.positions, cache, list);
                 }
                 for (slot, list) in slices.iter_mut().zip(&positions) {
                     *slot = list;
@@ -1273,7 +1264,7 @@ pub(super) fn search_l1_metas_scored(
     let (base, total) = if metas.len() == 1 {
         search_single_term(
             seg,
-            &seg.postings_mmap,
+            &seg.postings,
             bp,
             metas[0],
             field_mask,
@@ -1371,7 +1362,7 @@ pub(super) fn search_l1_metas_scored(
 #[expect(clippy::too_many_arguments, reason = "internal single-term scorer")]
 pub(super) fn search_single_term(
     seg: &MmapSegment,
-    postings: &[u8],
+    postings: &Checked,
     bp: BitPacker4x,
     sm: ScoredMeta,
     field_mask: FieldMask,
@@ -1441,8 +1432,7 @@ pub(super) fn search_single_term(
     }
 
     let bcnt = meta.block_count();
-    let full_slice = &postings[meta.postings_offset as usize
-        ..meta.postings_offset as usize + meta.postings_len() as usize];
+    let full_slice = postings.slice(meta.postings_offset as usize, meta.postings_len() as usize);
     let sbytes = skip_table_bytes(bcnt);
     let split = full_slice.len().saturating_sub(sbytes);
     let slice = &full_slice[..split];
@@ -2023,8 +2013,8 @@ pub(super) fn run_title_pair_pass1(
     let (rare, common) = if sm0.meta.df <= sm1.meta.df { (sm0, sm1) } else { (sm1, sm0) };
     let bounds = filter_doc_bounds(filter_bm, filter_range);
     let hi_bound = bounds.map_or(u32::MAX, |(_, hi)| hi);
-    let mut c0 = PostingCursor::new(&seg.title_postings_mmap, rare);
-    let mut c1 = PostingCursor::new(&seg.title_postings_mmap, common);
+    let mut c0 = PostingCursor::new(&seg.title_postings, rare);
+    let mut c1 = PostingCursor::new(&seg.title_postings, common);
     if let Some((lo, _)) = bounds {
         c0.advance_to(bp, lo);
         c1.advance_to(bp, lo);
@@ -2105,8 +2095,8 @@ pub(super) fn run_title_pair_pass1(
                 bm25f_score_from_qtf(c0.term_idf, q0) + bm25f_score_from_qtf(c1.term_idf, q1);
             *eval_count += 1;
             if !has_cutoff || base_sc + max_prox_3 > *threshold {
-                c0.current_positions(bp, &seg.title_positions_mmap, p0, s0);
-                c1.current_positions(bp, &seg.title_positions_mmap, p1, s1);
+                c0.current_positions(bp, &seg.title_positions, p0, s0);
+                c1.current_positions(bp, &seg.title_positions, p1, s1);
                 match best_weighted_proximity_masked(&[s0.as_slice(), s1.as_slice()], 0b001) {
                     Some(wf) if wf >= 2.0 => {
                         let sc = base_sc + prox_unit * wf;
@@ -2198,8 +2188,8 @@ pub(super) fn search_or_bmw_2(
             }
         }
 
-        let mut c0 = PostingCursor::new(&seg.postings_mmap, m0);
-        let mut c1 = PostingCursor::new(&seg.postings_mmap, m1);
+        let mut c0 = PostingCursor::new(&seg.postings, m0);
+        let mut c1 = PostingCursor::new(&seg.postings, m1);
         let hi_bound = if let Some((lo, hi)) = filter_doc_bounds(filter_bm, filter_range) {
             c0.advance_to(bp, lo);
             c1.advance_to(bp, lo);
@@ -2281,8 +2271,8 @@ pub(super) fn search_or_bmw_2(
                             if !has_cutoff || base_sc + doc_max_prox > cut(threshold) {
                                 let allowed_fields =
                                     u8::from(both_title) | (u8::from(both_tc) << 1) | 0b100;
-                                a.current_positions(bp, &seg.positions_mmap, pa, sa);
-                                b.current_positions(bp, &seg.positions_mmap, pb, sb);
+                                a.current_positions(bp, &seg.positions, pa, sa);
+                                b.current_positions(bp, &seg.positions, pb, sb);
                                 let sc = if let Some(wf) = best_weighted_proximity_masked(
                                     &[sa.as_slice(), sb.as_slice()],
                                     allowed_fields,
@@ -2364,7 +2354,7 @@ pub(super) fn search_or_bmw(
     let mut cursors: Vec<PostingCursor<'_>> = metas
         .iter()
         .map(|&sm| {
-            let mut c = PostingCursor::new(&seg.postings_mmap, sm);
+            let mut c = PostingCursor::new(&seg.postings, sm);
             if let Some((lo, _)) = bounds {
                 c.advance_to(bp, lo);
             }
@@ -2667,7 +2657,7 @@ fn score_small_or(
     let mut lists: Vec<(std::ops::Range<usize>, f32)> = Vec::with_capacity(metas.len());
     for &sm in metas {
         let start = postings.len();
-        PostingCursor::new(&seg.postings_mmap, sm).drain_into(
+        PostingCursor::new(&seg.postings, sm).drain_into(
             bp,
             field_mask == FieldMask::TitleAndCode,
             &mut postings,
@@ -2754,7 +2744,7 @@ pub(super) fn search_or_exact(
         }
     }
     let open = |&sm| {
-        let mut c = PostingCursor::new(&seg.postings_mmap, sm);
+        let mut c = PostingCursor::new(&seg.postings, sm);
         if let Some((lo, _)) = bounds {
             c.advance_to(bp, lo);
         }
@@ -2896,8 +2886,8 @@ pub(super) fn search_and_2(
         let (rare, common) = if m0.meta.df <= m1.meta.df { (m0, m1) } else { (m1, m0) };
         let bounds = filter_doc_bounds(filter_bm, filter_range);
         let hi_bound = bounds.map_or(u32::MAX, |(_, hi)| hi);
-        let mut c0 = PostingCursor::new(&seg.postings_mmap, rare);
-        let mut c1 = PostingCursor::new(&seg.postings_mmap, common);
+        let mut c0 = PostingCursor::new(&seg.postings, rare);
+        let mut c1 = PostingCursor::new(&seg.postings, common);
         if let Some((lo, _)) = bounds {
             c0.advance_to(bp, lo);
             c1.advance_to(bp, lo);
@@ -2993,8 +2983,8 @@ pub(super) fn search_and_2(
                         if !has_cutoff || base_sc + doc_max_prox > cut(threshold) {
                             let allowed_fields =
                                 u8::from(both_title) | (u8::from(both_tc) << 1) | 0b100;
-                            c0.current_positions(bp, &seg.positions_mmap, p0, s0);
-                            c1.current_positions(bp, &seg.positions_mmap, p1, s1);
+                            c0.current_positions(bp, &seg.positions, p0, s0);
+                            c1.current_positions(bp, &seg.positions, p1, s1);
                             let sc = if let Some(wf) = best_weighted_proximity_masked(
                                 &[s0.as_slice(), s1.as_slice()],
                                 allowed_fields,
@@ -3049,7 +3039,7 @@ pub(super) fn search_and(
     let mut cursors: Vec<PostingCursor<'_>> = order
         .iter()
         .map(|&i| {
-            let mut c = PostingCursor::new(&seg.postings_mmap, metas[i]);
+            let mut c = PostingCursor::new(&seg.postings, metas[i]);
             if let Some((lo, _)) = bounds {
                 c.advance_to(bp, lo);
             }

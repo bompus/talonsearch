@@ -288,7 +288,7 @@ fn lookup_terms_across_segments(
     for st in stems {
         let mut gdf = l0.term_df(st);
         for (si, seg) in segments.iter().enumerate() {
-            let found = seg.dict.lookup_term(st);
+            let found = seg.dict().lookup_term(st);
             if let Some((_, m)) = found {
                 gdf = gdf.saturating_add(m.df);
             }
@@ -321,7 +321,7 @@ impl<'a> CustomerRange<'a> {
         }
         let bp = BitPacker4x::new();
         let sm = ScoredMeta::with_global_idf(tid, meta, 1.0);
-        let mut list = PostingCursor::new(&self.seg.postings_mmap, sm);
+        let mut list = PostingCursor::new(&self.seg.postings, sm);
         let before = list.docs_before(bp, self.first, meta.df);
         list.docs_before(bp, self.end, meta.df) - before
     }
@@ -728,7 +728,7 @@ fn rank(
                             local_idfs = flat_stems
                                 .iter()
                                 .map(|st| {
-                                    let df = seg.dict.lookup_term(st).map_or(1, |(_, m)| m.df);
+                                    let df = seg.dict().lookup_term(st).map_or(1, |(_, m)| m.df);
                                     idf(seg.meta.doc_count.max(1), df)
                                 })
                                 .collect();
@@ -755,7 +755,7 @@ fn rank(
                         let mut metas = Vec::with_capacity(flat_stems.len());
                         for (idx, st) in flat_stems.iter().enumerate() {
                             let found = if single_clean {
-                                seg.dict.lookup_term(st)
+                                seg.dict().lookup_term(st)
                             } else {
                                 cached_seg_metas[seg_idx][idx]
                             };
@@ -1567,7 +1567,7 @@ fn execute_single_term_fast(
         Cow::Owned(lowercase(raw_term))
     };
     let (hits, total_hits) = if let Some((tid, meta)) =
-        analyzer.with_stem_lower(&lower, |stem| seg.dict.lookup_term(stem))
+        analyzer.with_stem_lower(&lower, |stem| seg.dict().lookup_term(stem))
     {
         let sm = match req.filter.one_customer() {
             // Only this segment is searched here, so only it is counted.
@@ -1708,7 +1708,7 @@ fn execute_expanded_multi(
                 local_metas = tids
                     .iter()
                     .map(|&tid| {
-                        let m = seg.dict.term_meta(tid);
+                        let m = seg.dict().term_meta(tid);
                         let gidf = idf(n, m.df.max(1));
                         ScoredMeta::with_global_idf(tid, m, gidf)
                     })
@@ -1859,7 +1859,7 @@ fn execute_infix_and_multi(
                     built.push(
                         tids.into_iter()
                             .map(|tid| {
-                                let m = seg.dict.term_meta(tid);
+                                let m = seg.dict().term_meta(tid);
                                 ScoredMeta::with_global_idf(tid, m, idf(n, m.df.max(1)))
                             })
                             .collect(),

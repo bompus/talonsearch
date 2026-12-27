@@ -503,6 +503,7 @@ impl EngineCore {
     /// holds `write_lock`.
     pub(crate) fn before_write(&self) -> io::Result<()> {
         self.ensure_writable()?;
+        self.snap.load().check_ids()?;
         let complete = self.complete.lock().clone();
         if complete.is_some() && complete != *self.writes_from.lock() {
             self.record_complete(None)?;

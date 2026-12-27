@@ -32,6 +32,7 @@ pub fn write_log(text: std::fmt::Arguments<'_>) {
 
 pub mod analyzer;
 mod block_zstd;
+mod checked;
 pub mod codec;
 pub mod dict;
 pub mod doc;
@@ -99,6 +100,7 @@ pub const BUILD_INFO_JSON_Z: &str = concat!(
 );
 
 pub use crate::block_zstd::frames::{unpack_frames, FramePacker};
+pub use crate::checked::is_damaged;
 pub use crate::doc::{
     CompleteRequest, Completions, Correction, DocInput, FacetCounts, FieldMask, FieldWeights,
     FilterSpec, NoHits, ParsedSearchRequest, QueryKind, ScoreExplain, SearchHit, SearchProfile,
@@ -114,6 +116,7 @@ pub use crate::segment::SegmentMeta;
 pub use crate::several::{SeveralIndexes, MAX_INDEXES};
 pub use crate::source::{open_unpacked, unpacked};
 
+use crate::checked::{whole, Damaged};
 use crate::maintenance::{Built, Maintenance, NextSegments, Tail};
 use crate::memtable::{read_wal, L0Memtable};
 use crate::parser::parse_query;
@@ -339,13 +342,27 @@ fn is_segment_name(name: &str) -> bool {
     name.strip_prefix("seg_").is_some_and(digits)
 }
 
+/// Comes after the documents in a file of deleted ones, before their checksum. One without it is of an
+/// earlier version.
+const TOMBSTONE_SUM: [u8; 4] = *b"TSUM";
+
 fn load_tombstone_file(root_dir: &Path, rel: Option<&str>) -> std::io::Result<RoaringBitmap> {
     let Some(name) = rel else {
         return Ok(RoaringBitmap::new());
     };
     let bytes = fs::read(root_dir.join(name))?;
-    RoaringBitmap::deserialize_from(Cursor::new(&bytes))
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    let wrong = |e: &dyn std::fmt::Display| {
+        Damaged::new(format!(
+            "{name} is damaged ({e}), so deleted documents would be found again; restore the index from a backup, or build it again"
+        ))
+    };
+    if let Some((rest, sum)) = bytes.split_last_chunk::<4>() {
+        let docs = rest.strip_suffix(&TOMBSTONE_SUM);
+        if docs.is_some_and(|docs| crc32fast::hash(docs).to_le_bytes() != *sum) {
+            return Err(wrong(&"it is not what was written").into());
+        }
+    }
+    RoaringBitmap::deserialize_from(Cursor::new(&bytes)).map_err(|e| wrong(&e).into())
 }
 
 fn write_tombstone_file(
@@ -353,8 +370,11 @@ fn write_tombstone_file(
     file_name: &str,
     bm: &RoaringBitmap,
 ) -> std::io::Result<()> {
-    let mut buf = Vec::with_capacity(bm.serialized_size());
+    let mut buf = Vec::with_capacity(bm.serialized_size() + 8);
     bm.serialize_into(&mut buf)?;
+    let sum = crc32fast::hash(&buf);
+    buf.extend(TOMBSTONE_SUM);
+    buf.extend(sum.to_le_bytes());
     write_atomic_durable(root_dir, file_name, &buf)
 }
 
@@ -651,6 +671,7 @@ impl TalonEngine {
             .iter()
             .map(|n| MmapSegment::open(&root_dir.join(n)))
             .collect::<std::io::Result<_>>()?;
+        opened.iter().try_for_each(MmapSegment::check_ids)?;
         let mut manifest_segs = Vec::with_capacity(names.len());
         for (i, name) in names.iter().enumerate() {
             let older = &opened[i];
@@ -790,6 +811,13 @@ impl TalonEngine {
     }
 }
 
+impl EngineSnapshot {
+    /// Checks the IDs of all documents on disk. Comes before every write, which must not stop halfway.
+    fn check_ids(&self) -> std::io::Result<()> {
+        self.segments.iter().try_for_each(|seg| seg.check_ids())
+    }
+}
+
 impl EngineCore {
     fn load_manifest_segments(
         root_dir: &Path,
@@ -854,6 +882,9 @@ impl EngineCore {
             schema,
             manifest.wal_avgdl.unwrap_or_else(|| init_meta.avgdl()),
         )?;
+        if !ext_tombstones.is_empty() {
+            segments.iter().try_for_each(|seg| seg.check_ids())?;
+        }
         let tombstones = apply_ext_tombstones(&segments, init_ts, &ext_tombstones);
         let meta = aggregate_meta(&segments, &tombstones);
         Ok(EngineSnapshot {
@@ -998,13 +1029,13 @@ impl EngineCore {
     }
 
     pub fn meta(&self) -> SegmentMeta {
-        self.maybe_refresh_reader();
+        let _ = self.maybe_refresh_reader();
         self.snap.load().meta.clone()
     }
 
     /// How much the index holds, all at one moment.
     pub fn sizes(&self) -> IndexSizes {
-        self.maybe_refresh_reader();
+        let _ = self.maybe_refresh_reader();
         let s = self.snap.load();
         let memory_documents = s.l0.len();
         IndexSizes {
@@ -1015,21 +1046,23 @@ impl EngineCore {
     }
 
     pub fn segment_count(&self) -> usize {
-        self.maybe_refresh_reader();
+        let _ = self.maybe_refresh_reader();
         self.snap.load().segments.len()
     }
 
     pub fn l0_len(&self) -> usize {
-        self.maybe_refresh_reader();
+        let _ = self.maybe_refresh_reader();
         self.snap.load().l0.len()
     }
 
     /// Fetch a stored document by external `u64` ID (checking L0 first, then newest -> oldest L1).
     /// An error when it is there and cannot be read, as with all that reads documents.
     pub fn get_doc(&self, id: u64) -> std::io::Result<Option<DocInput>> {
-        self.maybe_refresh_reader();
-        let s = self.snap.load();
-        Self::get_doc_in_snap(&s, id)
+        whole(|| {
+            self.maybe_refresh_reader()?;
+            let s = self.snap.load();
+            Self::get_doc_in_snap(&s, id)
+        })
     }
 
     /// Fetch multiple stored documents by external `u64` IDs under one snapshot load.
@@ -1049,29 +1082,31 @@ impl EngineCore {
         ids: &[u64],
         mut take: impl FnMut(usize, Option<DocInput>) -> bool,
     ) -> std::io::Result<()> {
-        self.maybe_refresh_reader();
-        let s = self.snap.load();
-        let mut stored = Vec::new();
-        for (place, &id) in ids.iter().enumerate() {
-            let doc = s.l0.get_doc(id);
-            if doc.is_none() {
-                if let Some((segment, internal)) = Self::find_in_segments(&s, id) {
-                    stored.push((segment, internal, place));
-                    continue;
+        whole(|| {
+            self.maybe_refresh_reader()?;
+            let s = self.snap.load();
+            let mut stored = Vec::new();
+            for (place, &id) in ids.iter().enumerate() {
+                let doc = s.l0.get_doc(id);
+                if doc.is_none() {
+                    if let Some((segment, internal)) = Self::find_in_segments(&s, id) {
+                        stored.push((segment, internal, place));
+                        continue;
+                    }
+                }
+                if !take(place, doc) {
+                    return Ok(());
                 }
             }
-            if !take(place, doc) {
-                return Ok(());
+            // In the order of the stored blocks, so that each is unpacked once.
+            stored.sort_unstable();
+            for (segment, internal, place) in stored {
+                if !take(place, Some(s.segments[segment].get_doc_by_internal_id(internal)?)) {
+                    return Ok(());
+                }
             }
-        }
-        // In the order of the stored blocks, so that each is unpacked once.
-        stored.sort_unstable();
-        for (segment, internal, place) in stored {
-            if !take(place, Some(s.segments[segment].get_doc_by_internal_id(internal)?)) {
-                return Ok(());
-            }
-        }
-        Ok(())
+            Ok(())
+        })
     }
 
     fn get_doc_in_snap(s: &EngineSnapshot, id: u64) -> std::io::Result<Option<DocInput>> {
@@ -1095,45 +1130,52 @@ impl EngineCore {
     }
 
     /// Fast ~1 ns check for `read_only_live` readers against `state.shm`.
-    fn maybe_refresh_reader(&self) {
+    fn maybe_refresh_reader(&self) -> std::io::Result<()> {
         let Some(ref shm) = self.shm_reader else {
-            return;
+            return Ok(());
         };
         let (shm_gen, shm_wal) = shm.snapshot_versions();
         let cur = self.snap.load();
         if cur.generation == shm_gen && cur.wal_offset == shm_wal {
-            return;
+            return Ok(());
         }
         // Another index is in its place now. What was read last is whole, and nothing follows it.
         if shm.is_replaced() {
-            return;
+            return Ok(());
         }
         let _guard = self.write_lock.lock();
         let cur = self.snap.load();
         let (shm_gen, shm_wal) = shm.snapshot_versions();
         if cur.generation == shm_gen && cur.wal_offset == shm_wal {
-            return;
+            return Ok(());
         }
 
         if shm_gen == cur.generation && shm_wal > cur.wal_offset {
             if let Some(raw) = self.read_published_wal(cur.wal_offset, shm_wal, shm_gen) {
+                // Before anything changes, because the documents that go are found by their IDs.
+                cur.check_ids()?;
                 let mut ids = Vec::new();
                 let used = cur.l0.apply_frames(&raw, &self.schema, &mut ids);
                 if used == raw.len() {
                     self.store_wal_snapshot(&cur, shm_wal, &ids);
-                    return;
+                    return Ok(());
                 }
             }
         }
         for _ in 0..3 {
             let prev = Some((&*cur.manifest_segments, &*cur.segments));
-            if let Ok(Some(next)) =
-                Self::load_reader_snapshot(&self.root_dir, &self.schema, shm, prev)
-            {
-                self.snap.store(Arc::new(next));
-                return;
+            match Self::load_reader_snapshot(&self.root_dir, &self.schema, shm, prev) {
+                Ok(Some(next)) => {
+                    self.snap.store(Arc::new(next));
+                    return Ok(());
+                }
+                // Without the new files, the answers would stay those of before, and nobody would know.
+                Err(e) if is_damaged(&e) => return Err(e),
+                // The writer has gone on meanwhile.
+                _ => {}
             }
         }
+        Ok(())
     }
 
     /// WAL bytes `from..upto`, or `None` when they are not there or the WAL no longer belongs to
@@ -1351,7 +1393,8 @@ impl EngineCore {
                 continue;
             }
             let p = self.root_dir.join(&entry.name).join("docstore.dict");
-            if fs::metadata(&p).is_ok_and(|m| m.len() > 0) {
+            // A new segment would keep a damaged one as if it were right.
+            if seg.has_right_docstore_dict() {
                 if is_full {
                     return Some((p, true));
                 }
@@ -1426,6 +1469,7 @@ impl EngineCore {
         let drop_empty_only = cur.segments.len() == 1 && cur.segments[0].meta.doc_count == 0;
         let mut next = NextSegments::with_capacity(cur.segments.len() + 1);
 
+        cur.check_ids()?;
         let ids = crate::ingest::sorted_ids(docs);
         let replaced: Vec<Vec<u32>> = cur
             .segments
@@ -1486,35 +1530,44 @@ impl EngineCore {
     /// An error when it needs a stored document that cannot be read: for a snippet, `include_docs` or a
     /// text ID. Other searches are not affected.
     pub fn search(&self, req: &SearchRequest) -> std::io::Result<SearchResponse> {
-        self.maybe_refresh_reader();
-        let s = self.snap.load();
-        let keys = self.mapper.has_string_ids();
-        execute_search_multi(&s.segments, &s.tombstones, &s.l0, &self.schema, req, keys)
+        whole(|| {
+            self.maybe_refresh_reader()?;
+            let s = self.snap.load();
+            let keys = self.mapper.has_string_ids();
+            execute_search_multi(&s.segments, &s.tombstones, &s.l0, &self.schema, req, keys)
+        })
     }
 
     /// Searches the index as it is now, any number of times, also from several threads. All answers come
     /// from one moment, and a live reader looks for new documents once, not for each search.
     pub fn search_now(
         &self,
-    ) -> impl Fn(&SearchRequest) -> std::io::Result<SearchResponse> + Sync + '_ {
-        self.maybe_refresh_reader();
+    ) -> std::io::Result<impl Fn(&SearchRequest) -> std::io::Result<SearchResponse> + Sync + '_>
+    {
+        whole(|| self.maybe_refresh_reader())?;
         let s = self.snap.load_full();
         let keys = self.mapper.has_string_ids();
-        move |req| execute_search_multi(&s.segments, &s.tombstones, &s.l0, &self.schema, req, keys)
+        Ok(move |req: &SearchRequest| {
+            whole(|| {
+                execute_search_multi(&s.segments, &s.tombstones, &s.l0, &self.schema, req, keys)
+            })
+        })
     }
 
     /// Search without clamping `limit`/`offset` to HTTP/API DoS caps.
     pub fn search_unclamped(&self, req: &SearchRequest) -> std::io::Result<SearchResponse> {
-        self.maybe_refresh_reader();
-        let s = self.snap.load();
-        crate::query::execute_search_multi_unclamped(
-            &s.segments,
-            &s.tombstones,
-            &s.l0,
-            &self.schema,
-            req,
-            self.mapper.has_string_ids(),
-        )
+        whole(|| {
+            self.maybe_refresh_reader()?;
+            let s = self.snap.load();
+            crate::query::execute_search_multi_unclamped(
+                &s.segments,
+                &s.tombstones,
+                &s.l0,
+                &self.schema,
+                req,
+                self.mapper.has_string_ids(),
+            )
+        })
     }
 
     /// Starts to read the hits of a search page by page, `limit` of them or all, without the limits of
@@ -1528,8 +1581,10 @@ impl EngineCore {
         req: SearchRequest,
         limit: Option<usize>,
     ) -> std::io::Result<(Vec<SearchHit>, Option<HitPages>)> {
-        self.maybe_refresh_reader();
-        HitPages::first(self, req, limit)
+        whole(|| {
+            self.maybe_refresh_reader()?;
+            HitPages::first(self, req, limit)
+        })
     }
 
     /// Finds the IDs of all documents that `req` matches, `limit` of them at most when there is one. They
@@ -1540,8 +1595,10 @@ impl EngineCore {
         req: &SearchRequest,
         limit: Option<u64>,
     ) -> std::io::Result<MatchingIds> {
-        self.maybe_refresh_reader();
-        MatchingIds::find(self, req, limit)
+        whole(|| {
+            self.maybe_refresh_reader()?;
+            MatchingIds::find(self, req, limit)
+        })
     }
 
     /// The hits after the last page, and how to read those after them, if there are more.
@@ -1549,7 +1606,7 @@ impl EngineCore {
         &self,
         pages: HitPages,
     ) -> std::io::Result<(Vec<SearchHit>, Option<HitPages>)> {
-        pages.next(&self.schema)
+        whole(|| pages.next(&self.schema))
     }
 
     /// Completes the last word of a search while someone types it: `annual le` to `annual leave`.
@@ -1558,17 +1615,19 @@ impl EngineCore {
     /// first. The words before stay as typed and decide nothing. Nothing for fewer than two
     /// letters, after a space, and for a search that starts with `@field`.
     pub fn complete(&self, req: &CompleteRequest) -> std::io::Result<Completions> {
-        self.maybe_refresh_reader();
-        let s = self.snap.load();
-        let (schema, limit) = (&self.schema, req.limit.clamp(1, doc::MAX_COMPLETIONS));
-        Ok(Completions {
-            completions: query::complete(
-                &[query::Part::new(None, &s.segments, &s.tombstones, &s.l0)],
-                schema,
-                &req.q,
-                &req.filter,
-                limit,
-            )?,
+        whole(|| {
+            self.maybe_refresh_reader()?;
+            let s = self.snap.load();
+            let (schema, limit) = (&self.schema, req.limit.clamp(1, doc::MAX_COMPLETIONS));
+            Ok(Completions {
+                completions: query::complete(
+                    &[query::Part::new(None, &s.segments, &s.tombstones, &s.l0)],
+                    schema,
+                    &req.q,
+                    &req.filter,
+                    limit,
+                )?,
+            })
         })
     }
 

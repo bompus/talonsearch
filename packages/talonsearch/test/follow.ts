@@ -136,13 +136,13 @@ export function databaseSuite(
       expect(run(dir, ["sync", "makers", "--rebuild"], env).json.indexes[0].written).toBe(1);
       expect(run(dir, ["search", "makers", "pottery"]).json.total_hits).toBe(1);
 
-      // So does an index that this version cannot read.
+      // So does an index that cannot be read.
       const old = path.join(dir, "talonsearch-data", "makers");
       const segment = fs.readdirSync(old).find((name) => name.startsWith("seg_"))!;
-      const words = fs.openSync(path.join(old, segment, "infix.zst"), "r+");
-      fs.writeSync(words, "old!", 0);
-      fs.closeSync(words);
-      expect(run(dir, ["search", "makers", "pottery"]).err).toContain("build the index again");
+      const meta = fs.openSync(path.join(old, segment, "meta.json"), "r+");
+      fs.writeSync(meta, "old!", 0);
+      fs.closeSync(meta);
+      expect(run(dir, ["search", "makers", "pottery"]).err).toContain("build it again");
       expect(run(dir, ["sync", "makers", "--rebuild"], env).err).toContain("cannot be read");
       expect(run(dir, ["search", "makers", "pottery"]).json.total_hits).toBe(1);
 

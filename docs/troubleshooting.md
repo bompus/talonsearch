@@ -138,15 +138,15 @@ Add `include_docs: true` to the search.
 
 Your `authorize` function threw an error, returned nothing, or returned a filter without a value or with a name that the index does not have. The visitor does not see the reason; it is in the log of your server. See [filtering](fields.md#filtering).
 
-### `the stored text of document ... cannot be read`
+### `... is damaged`, or `the stored text of document ... cannot be read`
 
-A file of the index is damaged, for example by a failing disk. A search, a completion or a request for documents that needs that text gets this error, over HTTP as `500` with the code `index_damaged`, and never an answer that leaves the document out. Others go on as before.
+A file of the index is not as it was written, for example because of a failing disk. Each file has checksums, which are compared when a part of it is first read. A request that needs a damaged part gets this error, over HTTP as `500` with the code `index_damaged`, and never an answer that leaves something out. Other requests go on as before. The message says what to do:
 
-Write the document again, or run the sync again if the index is filled by one without a filter. The message names one document, and up to seven others next to it can be damaged too. If you cannot write them again, [restore a backup](backups.md). With text IDs, the number in the message is not the ID, so sync or restore the whole index.
+- **Lists of words, or `roaring.bin` for filters:** run `POST /indexes/:name/compact`, or `compact()` in a program. It makes the files again from the documents.
+- **Stored documents:** write them again, or run the sync again if the index is filled by one without a filter. The message names one document, and up to seven others that are stored with it can be damaged too. With text IDs, the number in the message is not the ID, so sync or restore the whole index.
+- **Anything else:** the index may not open at all. [Restore a backup](backups.md), or delete the index and build it again.
 
-### `roaring.bin is damaged`
-
-The file that filters, counts of values and the order by year read is damaged, so whatever uses one of them gets this error, with the code `index_damaged`. [Restore a backup](backups.md), or build the index again.
+Check the disk too, before it damages more.
 
 ### A search is slow
 

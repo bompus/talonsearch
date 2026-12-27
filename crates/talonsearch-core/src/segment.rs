@@ -1,5 +1,6 @@
 use crate::analyzer::{Analyzer, WORD_RULES};
 use crate::block_zstd::{Buffer, PackDict, Packer, UnpackDict, KEPT_ROOM};
+use crate::checked::{write_sums, Checked, Damaged, SegmentSums};
 use crate::codec::{pack_bm25f_tf, read_varint, write_varint, zstd_decompress_into, ListEncoder};
 use crate::dict::{build_dicts, TermDict, TermMeta};
 use crate::doc::{deserialize_null_default, DocInput, FilterSpec};
@@ -8,8 +9,6 @@ use crate::memtable::{canonical_key, CanonicalKey};
 use crate::schema::IndexSchema;
 use crate::source::Waves;
 #[cfg(unix)]
-use memmap2::Advice;
-use memmap2::Mmap;
 use parking_lot::{Mutex, RwLock};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -39,8 +38,11 @@ pub const DOC_STORE_BLOCK_SIZE: usize = 8;
 /// without its large neighbours.
 const LARGE_BLOCK: usize = 1 << 20;
 /// Starts a block of documents that are packed one by one, where another has the magic number of zstd.
-/// Then come their number in one byte, the packed length of each in four, and the documents.
-const ONE_BY_ONE_MAGIC: [u8; 4] = *b"TDS1";
+/// Then come their number in one byte, the packed length of each and its checksum in four bytes each, and
+/// the documents.
+const ONE_BY_ONE_MAGIC: [u8; 4] = *b"TDS2";
+/// The same without the checksums.
+const ONE_BY_ONE_WITHOUT_SUMS: [u8; 4] = *b"TDS1";
 
 /// Maximum live docs packed into one compacted segment wave (~256 MiB raw / ~400K docs).
 /// Keeps compaction peak RAM strictly bounded at O(1 wave) even on 10M+ document indexes,
@@ -782,6 +784,8 @@ pub(crate) const SEGMENT_FILES: &[&str] = &[
     "dict.zst",
     "infix.zst",
     "meta.json",
+    // Of the files above, so it comes last.
+    "sums.bin",
 ];
 
 /// Creates a new directory for a segment and returns its name. Skips names that are taken.
@@ -874,6 +878,7 @@ pub fn build_empty_segment(index_dir: &Path, schema: &IndexSchema) -> io::Result
         index_dir.join("meta.json"),
         serde_json::to_vec_pretty(&meta).map_err(io::Error::other)?,
     )?;
+    write_sums(index_dir, &[])?;
     sync_segment_dir(index_dir, None)?;
     Ok(meta)
 }
@@ -1237,6 +1242,7 @@ fn write_segment(
         index_dir.join("meta.json"),
         serde_json::to_vec_pretty(&meta).map_err(io::Error::other)?,
     )?;
+    pool.install(|| write_sums(index_dir, &sums_of_blocks(index_dir)?))?;
     sync_segment_dir(index_dir, Some(pool))?;
 
     Ok(meta)
@@ -2398,24 +2404,81 @@ fn encode_doc_block_borrowed_into(
     out.extend(ONE_BY_ONE_MAGIC);
     out.push(slice.len() as u8);
     let lens = out.len();
-    out.resize(lens + 4 * slice.len(), 0);
+    out.resize(lens + 8 * slice.len(), 0);
     for (i, doc) in slice.iter().enumerate() {
         let start = out.len();
         pack_doc_block_borrowed(std::slice::from_ref(doc), raw_buf);
         compress_raw_block_into(packer, raw_buf, comp_scratch, out);
         let len = u32::try_from(out.len() - start).map_err(|_| too_much_text())?;
-        out[lens + 4 * i..][..4].copy_from_slice(&len.to_le_bytes());
+        let sum = crc32fast::hash(&out[start..]);
+        out[lens + 8 * i..][..4].copy_from_slice(&len.to_le_bytes());
+        out[lens + 8 * i + 4..][..4].copy_from_slice(&sum.to_le_bytes());
     }
     Ok(())
 }
 
-/// The packed lengths of the `slots` documents in a block, if they are packed one by one, and the
-/// documents. No lengths when the block has another number of them.
-fn one_by_one(block: &[u8], slots: usize) -> Option<(&[[u8; 4]], &[u8])> {
-    let rest = block.strip_prefix(&ONE_BY_ONE_MAGIC)?;
-    let parts = rest.split_first().filter(|(count, _)| usize::from(**count) == slots);
-    let parts = parts.and_then(|(_, rest)| rest.split_at_checked(4 * slots));
-    Some(parts.map_or((&[], &[]), |(lens, docs)| (lens.as_chunks().0, docs)))
+/// A block of documents that are packed one by one.
+#[derive(Default)]
+struct OneByOne<'a> {
+    /// Everything before the documents.
+    head: &'a [u8],
+    docs: &'a [u8],
+    has_sums: bool,
+}
+
+impl<'a> OneByOne<'a> {
+    /// `None` for a block of another kind. One that says another number of documents than `slots`, if that is
+    /// known, has none.
+    fn of(block: &'a [u8], slots: Option<usize>) -> Option<Self> {
+        let has_sums = block.starts_with(&ONE_BY_ONE_MAGIC);
+        if !has_sums && !block.starts_with(&ONE_BY_ONE_WITHOUT_SUMS) {
+            return None;
+        }
+        let count = block.get(4).map(|&n| usize::from(n));
+        let count = count.filter(|&n| slots.is_none_or(|slots| slots == n)).unwrap_or(0);
+        let width = if has_sums { 8 } else { 4 };
+        let parts = block.split_at_checked(5 + count * width);
+        Some(parts.map_or_else(Self::default, |(head, docs)| Self { head, docs, has_sums }))
+    }
+
+    /// The packed document in this slot, if it is as it was written.
+    fn doc(&self, slot: usize) -> Option<&'a [u8]> {
+        let width = if self.has_sums { 8 } else { 4 };
+        let number = |bytes: &[u8]| Some(u32::from_le_bytes(*bytes.first_chunk()?));
+        let mut start = 0;
+        for (at, entry) in self.head.get(5..)?.chunks_exact(width).enumerate() {
+            let len = number(entry)? as usize;
+            if at == slot {
+                let doc = self.docs.get(start..)?.get(..len)?;
+                let is_right = !self.has_sums || number(&entry[4..])? == crc32fast::hash(doc);
+                return is_right.then_some(doc);
+            }
+            start += len;
+        }
+        None
+    }
+}
+
+/// What the checksum of a block is of. Documents that are packed one by one have their own, as one is
+/// read without the others.
+fn summed(block: &[u8]) -> &[u8] {
+    OneByOne::of(block, None).filter(|docs| docs.has_sums).map_or(block, |docs| docs.head)
+}
+
+/// The checksums of the blocks in a finished `docstore.bin`.
+fn sums_of_blocks(index_dir: &Path) -> io::Result<Vec<u32>> {
+    let files = SegmentSums::none();
+    let index = MmapDocstoreIndex::open(files.file(index_dir, "docstore.idx")?)?;
+    let blocks = files.file(index_dir, "docstore.bin")?;
+    let sum = |at: usize| {
+        let place = index.get(at);
+        let block = place.and_then(|(from, len)| {
+            blocks.raw().get(usize::try_from(from).ok()?..)?.get(..len as usize)
+        });
+        let block = block.ok_or_else(|| io::Error::other("docstore.idx names no block"))?;
+        Ok(crc32fast::hash(summed(block)))
+    };
+    (0..index.count).into_par_iter().with_min_len(256).map(sum).collect()
 }
 
 /// One column of a block, empty in the slots that are not in `live`.
@@ -2744,6 +2807,10 @@ pub struct RoaringMaps {
     pub years: FxHashMap<u32, RoaringBitmap>,
 }
 
+fn read_roaring(file: &Checked) -> io::Result<RoaringMaps> {
+    decode_roaring_slice(file.all()?)
+}
+
 fn decode_roaring_slice(file_bytes: &[u8]) -> io::Result<RoaringMaps> {
     if file_bytes.len() < 4
         || u32::from_le_bytes(file_bytes[0..4].try_into().unwrap()) != ROARING_ZSTD_MAGIC
@@ -2818,15 +2885,17 @@ impl SortRuns {
 }
 
 struct MmapDocstoreIndex {
-    mmap: Mmap,
+    file: Checked,
     is_u64: bool,
     count: usize,
 }
 
 impl MmapDocstoreIndex {
-    fn from_mmap(mmap: Mmap) -> io::Result<Self> {
+    fn open(file: Checked) -> io::Result<Self> {
+        file.try_slice(0, 8)?;
+        let mmap = file.raw();
         if mmap.len() < 8 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated docstore.idx"));
+            return Err(file.why("truncated docstore.idx").into());
         }
         let magic = u32::from_le_bytes(mmap[0..4].try_into().unwrap());
         let count = u32::from_le_bytes(mmap[4..8].try_into().unwrap()) as usize;
@@ -2834,24 +2903,18 @@ impl MmapDocstoreIndex {
             DOCSTORE_IDX_V2_MAGIC => {
                 let expected = 8 + (count + 1) * 4;
                 if mmap.len() < expected {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "truncated docstore.idx v2",
-                    ));
+                    return Err(file.why("truncated docstore.idx v2").into());
                 }
-                Ok(Self { mmap, is_u64: false, count })
+                Ok(Self { file, is_u64: false, count })
             }
             DOCSTORE_IDX_V2_U64_MAGIC => {
                 let expected = 8 + (count + 1) * 8;
                 if mmap.len() < expected {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "truncated docstore.idx v3",
-                    ));
+                    return Err(file.why("truncated docstore.idx v3").into());
                 }
-                Ok(Self { mmap, is_u64: true, count })
+                Ok(Self { file, is_u64: true, count })
             }
-            _ => Err(io::Error::new(io::ErrorKind::InvalidData, "bad docstore.idx magic")),
+            _ => Err(file.why("bad docstore.idx magic").into()),
         }
     }
 
@@ -2860,17 +2923,16 @@ impl MmapDocstoreIndex {
         if block_idx >= self.count {
             return None;
         }
-        if self.is_u64 {
-            let p = 8 + block_idx * 8;
-            let s = u64::from_le_bytes(self.mmap[p..p + 8].try_into().unwrap());
-            let e = u64::from_le_bytes(self.mmap[p + 8..p + 16].try_into().unwrap());
-            Some((s, (e - s) as u32))
+        let width = if self.is_u64 { 8 } else { 4 };
+        let ends = self.file.try_slice(8 + block_idx * width, 2 * width).ok()?;
+        let (from, to) = ends.split_at(width);
+        let (from, to) = if self.is_u64 {
+            (u64::from_le_bytes(from.try_into().ok()?), u64::from_le_bytes(to.try_into().ok()?))
         } else {
-            let p = 8 + block_idx * 4;
-            let s = u32::from_le_bytes(self.mmap[p..p + 4].try_into().unwrap());
-            let e = u32::from_le_bytes(self.mmap[p + 4..p + 8].try_into().unwrap());
-            Some((u64::from(s), e - s))
-        }
+            let end = |b: &[u8]| Some(u64::from(u32::from_le_bytes(b.try_into().ok()?)));
+            (end(from)?, end(to)?)
+        };
+        Some((from, u32::try_from(to.checked_sub(from)?).ok()?))
     }
 }
 
@@ -2938,31 +3000,36 @@ pub struct MmapSegment {
     /// The name of its folder.
     name: String,
     pub meta: SegmentMeta,
-    pub postings_mmap: Mmap,
-    pub positions_mmap: Mmap,
-    pub title_postings_mmap: Mmap,
-    pub title_positions_mmap: Mmap,
-    pub docstore_mmap: Mmap,
-    pub docids_mmap: Mmap,
+    pub(crate) postings: Checked,
+    pub(crate) positions: Checked,
+    pub(crate) title_postings: Checked,
+    pub(crate) title_positions: Checked,
+    docstore: Checked,
+    docids: Checked,
     docids_mode: u8,
     docids_monotonic: bool,
     /// Where the documents are listed in the order of their IDs, when that is another order.
     docids_perm_offset: usize,
     pub min_ext_id: u64,
     pub max_ext_id: u64,
-    pub dict: TermDict,
-    infix: InfixDict,
-    roaring_mmap: Mmap,
+    /// These two are errors if their first part is damaged.
+    dict: Result<TermDict, Damaged>,
+    infix: Result<InfixDict, Damaged>,
+    roaring_file: Checked,
     roaring_lazy: OnceLock<RoaringMaps>,
     /// Why `roaring_lazy` is empty, if the file cannot be read.
-    roaring_damage: OnceLock<String>,
+    roaring_damage: OnceLock<Damaged>,
     sort_runs: OnceLock<Option<SortRuns>>,
     /// How many sort keys came from stored documents while `sort_runs` was not made.
     keys_unpacked: AtomicU32,
     docstore_idx: MmapDocstoreIndex,
-    docstore_dict_mmap: Option<Mmap>,
+    docstore_dict_file: Option<Checked>,
     docstore_ddict_lazy: OnceLock<Option<UnpackDict>>,
     filter_cache: RwLock<FilterMapCache>,
+    /// Set once a damaged part was read.
+    damaged: Arc<AtomicBool>,
+    /// Segments of earlier versions have no checksums.
+    has_sums: bool,
 }
 
 impl fmt::Debug for MmapSegment {
@@ -2973,8 +3040,10 @@ impl fmt::Debug for MmapSegment {
 
 impl MmapSegment {
     pub fn open(index_dir: &Path) -> io::Result<Self> {
-        let meta: SegmentMeta = serde_json::from_slice(&fs::read(index_dir.join("meta.json"))?)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let sums = SegmentSums::open(index_dir)?;
+        let meta_file = sums.file(index_dir, "meta.json")?;
+        let meta: SegmentMeta =
+            serde_json::from_slice(meta_file.all()?).map_err(|e| meta_file.why(e))?;
         if meta.word_rules != WORD_RULES {
             let why = format!(
                 "the index has format {}, and this version of TalonSearch reads only format {WORD_RULES}; build the index again from its documents",
@@ -2983,38 +3052,22 @@ impl MmapSegment {
             return Err(io::Error::new(io::ErrorKind::InvalidData, why));
         }
 
-        #[expect(unsafe_code, reason = "read-only mmap of immutable segment files")]
-        let (
-            postings_mmap,
-            positions_mmap,
-            title_postings_mmap,
-            title_positions_mmap,
-            docstore_mmap,
-            docids_mmap,
-        ) = unsafe {
-            (
-                Mmap::map(&File::open(index_dir.join("postings.bin"))?)?,
-                Mmap::map(&File::open(index_dir.join("positions.bin"))?)?,
-                Mmap::map(&File::open(index_dir.join("title_postings.bin"))?)?,
-                Mmap::map(&File::open(index_dir.join("title_positions.bin"))?)?,
-                Mmap::map(&File::open(index_dir.join("docstore.bin"))?)?,
-                Mmap::map(&File::open(index_dir.join("docids.bin"))?)?,
-            )
-        };
+        let open = |name| sums.file(index_dir, name);
+        let (postings, positions) = (open("postings.bin")?, open("positions.bin")?);
+        let title_postings = open("title_postings.bin")?;
+        let title_positions = open("title_positions.bin")?;
+        let (docstore, docids) = (open("docstore.bin")?, open("docids.bin")?);
         #[cfg(unix)]
-        {
-            let _ = postings_mmap.advise(Advice::Random);
-            let _ = positions_mmap.advise(Advice::Random);
-            let _ = title_postings_mmap.advise(Advice::Random);
-            let _ = title_positions_mmap.advise(Advice::Random);
-            let _ = docstore_mmap.advise(Advice::Random);
-            let _ = docids_mmap.advise(Advice::Random);
+        for file in [&postings, &positions, &title_postings, &title_positions, &docstore, &docids] {
+            file.advise_random();
         }
 
+        let docids_mmap = docids.raw();
+        docids.try_slice(0, DOCID_FILE_HDR)?;
         if docids_mmap.len() < DOCID_FILE_HDR
             || u32::from_le_bytes(docids_mmap[0..4].try_into().unwrap()) != DOCID_MAGIC
         {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad docids.bin magic"));
+            return Err(docids.why("bad docids.bin magic").into());
         }
         let docids_count = u32::from_le_bytes(docids_mmap[4..8].try_into().unwrap()) as usize;
         let docids_mode = docids_mmap[8];
@@ -3025,47 +3078,43 @@ impl MmapSegment {
             DOCID_MODE_CONSECUTIVE => DOCID_FILE_HDR,
             DOCID_MODE_U32_OFFSET => DOCID_FILE_HDR + docids_count * 4,
             DOCID_MODE_RAW_U64 => DOCID_FILE_HDR + docids_count * 8,
-            _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "bad docids.bin mode")),
+            _ => return Err(docids.why("bad docids.bin mode").into()),
         };
         let order_len = if docids_monotonic { 0 } else { docids_count * 4 };
         if docids_mmap.len() < needed_docids_len + order_len
             || docids_count != meta.doc_count as usize
         {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated docids.bin"));
+            return Err(docids.why("truncated docids.bin").into());
         }
 
-        let dict = TermDict::open_file(&File::open(index_dir.join("dict.zst"))?)?;
         // Keep open fds / mmaps for lazy files so live readers survive compaction unlinking old dirs.
-        let infix = InfixDict::open_file(&File::open(index_dir.join("infix.zst"))?)?;
-        #[expect(unsafe_code, reason = "read-only mmap of immutable segment metadata files")]
-        let (roaring_mmap, docstore_idx_mmap, docstore_dict_mmap) = unsafe {
-            let rm = Mmap::map(&File::open(index_dir.join("roaring.bin"))?)?;
-            let dim = Mmap::map(&File::open(index_dir.join("docstore.idx"))?)?;
-            let ddm = match File::open(index_dir.join("docstore.dict")) {
-                Ok(f) if f.metadata().is_ok_and(|m| m.len() > 0) => Some(Mmap::map(&f)?),
-                Ok(_) => None,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-                Err(e) => return Err(e),
-            };
-            (rm, dim, ddm)
+        let (dict_file, infix_file) = (open("dict.zst")?, open("infix.zst")?);
+        // Searches that need no words go on without them, and so does a merge.
+        let dict = TermDict::open(dict_file).map_err(|e| sums.told("dict.zst", &e));
+        let infix = InfixDict::open(infix_file).map_err(|e| sums.told("infix.zst", &e));
+        let roaring_file = open("roaring.bin")?;
+        let docstore_dict_file = match open("docstore.dict") {
+            Ok(file) => (!file.is_empty()).then_some(file),
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && sums.has("docstore.dict") != Some(true) =>
+            {
+                None
+            }
+            Err(e) => return Err(e),
         };
-        if roaring_mmap.len() < 4
-            || u32::from_le_bytes(roaring_mmap[0..4].try_into().unwrap()) != ROARING_ZSTD_MAGIC
-        {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "bad roaring.bin magic"));
-        }
-        let docstore_idx = MmapDocstoreIndex::from_mmap(docstore_idx_mmap)?;
+        let docstore_idx = MmapDocstoreIndex::open(open("docstore.idx")?)?;
 
         Ok(Self {
             name: index_dir.file_name().unwrap_or_default().to_string_lossy().into_owned(),
             seg_id: NEXT_SEGMENT_ID.fetch_add(1, Ordering::Relaxed),
             meta,
-            postings_mmap,
-            positions_mmap,
-            title_postings_mmap,
-            title_positions_mmap,
-            docstore_mmap,
-            docids_mmap,
+            postings,
+            positions,
+            title_postings,
+            title_positions,
+            docstore,
+            docids,
             docids_mode,
             docids_monotonic,
             docids_perm_offset: needed_docids_len,
@@ -3073,20 +3122,55 @@ impl MmapSegment {
             max_ext_id,
             dict,
             infix,
-            roaring_mmap,
+            roaring_file,
             roaring_lazy: OnceLock::new(),
             roaring_damage: OnceLock::new(),
             sort_runs: OnceLock::new(),
             keys_unpacked: AtomicU32::new(0),
             docstore_idx,
-            docstore_dict_mmap,
+            docstore_dict_file,
             docstore_ddict_lazy: OnceLock::new(),
             filter_cache: RwLock::new(FilterMapCache {
                 map: FxHashMap::default(),
                 order: VecDeque::with_capacity(FILTER_CACHE_CAP),
                 total_bytes: 0,
             }),
+            damaged: sums.damaged(),
+            has_sums: sums.are_there(),
         })
+    }
+
+    /// The words of the documents. Ends the request when they cannot be read.
+    #[inline]
+    pub fn dict(&self) -> &TermDict {
+        self.dict.as_ref().unwrap_or_else(|why| why.clone().stop())
+    }
+
+    /// Whether a merge would make files again that are damaged, or that nothing can check. Reads all of
+    /// those which it can make.
+    pub(crate) fn wants_merge(&self) -> bool {
+        let lists = [
+            &self.postings,
+            &self.positions,
+            &self.title_postings,
+            &self.title_positions,
+            &self.roaring_file,
+        ];
+        !self.has_sums
+            || self.damaged.load(Ordering::Relaxed)
+            || self.dict.as_ref().map_or(true, |d| !d.is_whole())
+            || self.infix.as_ref().map_or(true, |i| !i.is_whole())
+            || lists.into_iter().any(|file| file.all().is_err())
+    }
+
+    /// Whether there is a dictionary that documents can be packed with.
+    pub(crate) fn has_right_docstore_dict(&self) -> bool {
+        self.docstore_dict_file.as_ref().is_some_and(|file| file.all().is_ok())
+    }
+
+    /// Checks the IDs of all documents, for whatever cannot stop in the middle.
+    pub(crate) fn check_ids(&self) -> io::Result<()> {
+        Ok(self.docids.all().map(drop)?)
     }
 
     /// Lazily decodes `roaring.bin` on first filtered, faceted, or year-sorted query (0 ms / 0 B
@@ -3094,13 +3178,8 @@ impl MmapSegment {
     #[inline]
     pub fn roaring(&self) -> &RoaringMaps {
         self.roaring_lazy.get_or_init(|| {
-            decode_roaring_slice(&self.roaring_mmap).unwrap_or_else(|err| {
-                let why = format!(
-                    "{}/roaring.bin is damaged ({err}), so no filter, count of values or order by year can be right; restore the index from a backup, or build it again",
-                    self.name
-                );
-                crate::log!("talonsearch: {why}");
-                let _ = self.roaring_damage.set(why);
+            read_roaring(&self.roaring_file).unwrap_or_else(|err| {
+                let _ = self.roaring_damage.set(self.roaring_file.told(&err));
                 RoaringMaps::default()
             })
         })
@@ -3110,7 +3189,7 @@ impl MmapSegment {
     pub(crate) fn check_roaring(&self) -> io::Result<()> {
         self.roaring();
         match self.roaring_damage.get() {
-            Some(why) => Err(io::Error::new(io::ErrorKind::InvalidData, why.clone())),
+            Some(why) => Err(why.clone().into()),
             None => Ok(()),
         }
     }
@@ -3138,9 +3217,7 @@ impl MmapSegment {
             // The runs do not need the bitmaps to stay in memory.
             (None, None) => self
                 .sort_runs
-                .get_or_init(|| {
-                    SortRuns::new(&decode_roaring_slice(&self.roaring_mmap).ok()?, docs)
-                })
+                .get_or_init(|| SortRuns::new(&read_roaring(&self.roaring_file).ok()?, docs))
                 .as_ref(),
         };
         let ext_id = self.external_id(internal_doc);
@@ -3172,7 +3249,11 @@ impl MmapSegment {
     #[inline]
     fn docstore_ddict(&self) -> Option<&UnpackDict> {
         self.docstore_ddict_lazy
-            .get_or_init(|| self.docstore_dict_mmap.as_ref().map(|m| UnpackDict::new(&m[..])))
+            .get_or_init(|| {
+                // Without the right one, no document can be unpacked.
+                let bytes = |file: &Checked| file.all().map_or_else(|_| Vec::new(), <[u8]>::to_vec);
+                self.docstore_dict_file.as_ref().map(|f| UnpackDict::new(&bytes(f)))
+            })
             .as_ref()
     }
 
@@ -3223,9 +3304,8 @@ impl MmapSegment {
     /// The document with the `rank`-th smallest ID. Only for a segment that is not `docids_monotonic`.
     #[inline]
     pub fn doc_at_id_rank(&self, rank: usize) -> u32 {
-        let base = self.docids_perm_offset;
-        let p = base + rank * 4;
-        u32::from_le_bytes(self.docids_mmap[p..p + 4].try_into().unwrap())
+        let p = self.docids_perm_offset + rank * 4;
+        u32::from_le_bytes(self.docids.number(p))
     }
 
     #[inline]
@@ -3233,8 +3313,9 @@ impl MmapSegment {
         self.meta.doc_count > 0 && id >= self.min_ext_id && id <= self.max_ext_id
     }
 
-    pub const fn infix(&self) -> &InfixDict {
-        &self.infix
+    /// The spellings. Ends the request when they cannot be read.
+    pub fn infix(&self) -> &InfixDict {
+        self.infix.as_ref().unwrap_or_else(|why| why.clone().stop())
     }
 
     /// O(1) (~1 ns) external ID lookup directly from mmap with zero decompression.
@@ -3244,12 +3325,12 @@ impl MmapSegment {
             DOCID_MODE_CONSECUTIVE => self.min_ext_id.wrapping_add(u64::from(internal_doc)),
             DOCID_MODE_U32_OFFSET => {
                 let p = DOCID_FILE_HDR + (internal_doc as usize) * 4;
-                let rel = u32::from_le_bytes(self.docids_mmap[p..p + 4].try_into().unwrap());
+                let rel = u32::from_le_bytes(self.docids.number(p));
                 self.min_ext_id + u64::from(rel)
             }
             _ => {
                 let p = DOCID_FILE_HDR + (internal_doc as usize) * 8;
-                u64::from_le_bytes(self.docids_mmap[p..p + 8].try_into().unwrap())
+                u64::from_le_bytes(self.docids.number(p))
             }
         }
     }
@@ -3342,7 +3423,7 @@ impl MmapSegment {
         if full_meta.is_pulsed() {
             ((full_meta.pulsed_tf() & 2) != 0).then_some(full_meta)
         } else {
-            self.dict.lookup_title_meta(tid)
+            self.dict().lookup_title_meta(tid)
         }
     }
 
@@ -3373,7 +3454,8 @@ impl MmapSegment {
 
     fn packed_block(&self, block_idx: usize) -> Option<&[u8]> {
         let (off, len) = self.docstore_idx.get(block_idx)?;
-        self.docstore_mmap.get(usize::try_from(off).ok()?..)?.get(..len as usize)
+        let block = self.docstore.raw().get(usize::try_from(off).ok()?..)?.get(..len as usize)?;
+        self.docstore.is_right_block(block_idx, summed(block)).then_some(block)
     }
 
     /// Calls `f` with the unpacked block that has the document in `slot`, and with its place there. An
@@ -3385,13 +3467,18 @@ impl MmapSegment {
         f: impl FnOnce(&[u8], usize) -> Option<R>,
     ) -> io::Result<R> {
         self.unpack_docstore_block(block_idx, slot, f).ok_or_else(|| {
+            // All of these files are small, and without one of them no block can be read.
+            let others = [self.docstore_dict_file.as_ref(), Some(&self.docstore_idx.file)];
+            if let Some(why) = others.into_iter().flatten().find_map(|file| file.all().err()) {
+                return why.into();
+            }
             let doc = (block_idx * self.docstore_block_size() + slot) as u32;
             let id = if doc < self.meta.doc_count { self.external_id(doc) } else { 0 };
             let name = &self.name;
             let why = format!(
                 "the stored text of document {id} cannot be read: block {block_idx} of {name}/docstore.bin is damaged; write the document again, or restore the index from a backup"
             );
-            io::Error::new(io::ErrorKind::InvalidData, why)
+            Damaged::new(why).into()
         })
     }
 
@@ -3403,10 +3490,8 @@ impl MmapSegment {
     ) -> Option<R> {
         let mut comp = self.packed_block(block_idx)?;
         let (mut alone, mut at) = (None, slot);
-        if let Some((lens, docs)) = one_by_one(comp, self.slots(block_idx)) {
-            let mut lens = lens.iter().map(|&len| u32::from_le_bytes(len) as usize);
-            let start = lens.by_ref().take(slot).sum();
-            comp = docs.get(start..)?.get(..lens.next()?)?;
+        if let Some(docs) = OneByOne::of(comp, Some(self.slots(block_idx))) {
+            comp = docs.doc(slot)?;
             (alone, at) = (Some(slot), 0);
         }
         let seg_id = self.seg_id;
@@ -3434,7 +3519,7 @@ impl MmapSegment {
     ) -> io::Result<Vec<DocInput>> {
         let base_doc = (block_idx * self.docstore_block_size()) as u32;
         let slots = self.slots(block_idx);
-        if self.packed_block(block_idx).is_some_and(|b| one_by_one(b, slots).is_some()) {
+        if self.packed_block(block_idx).is_some_and(|b| OneByOne::of(b, Some(slots)).is_some()) {
             let live = (0..slots).filter(|&slot| live(slot));
             return live.map(|slot| self.get_doc_by_internal_id(base_doc + slot as u32)).collect();
         }
@@ -3461,9 +3546,10 @@ impl MmapSegment {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_segment_from_docs, compact_segments_into_waves, merge_lists, one_by_one,
-        read_merge_keys, MergeKey, MmapSegment, SegmentTombstones, DOC_DECODE_CACHE, KEPT_ROOM,
+        build_segment_from_docs, compact_segments_into_waves, merge_lists, read_merge_keys,
+        MergeKey, MmapSegment, OneByOne, SegmentTombstones, DOC_DECODE_CACHE, KEPT_ROOM,
     };
+    use crate::checked::whole;
     use crate::{DocInput, IndexSchema};
     use roaring::RoaringBitmap;
     use std::collections::{BTreeMap, HashMap};
@@ -3803,6 +3889,7 @@ mod tests {
     fn a_segment_with_the_words_of_another_version_is_refused() {
         let (sources, _) = sources_with("rules", 0..10);
         let dir = sources.dir.join("seg_0");
+        std::fs::remove_file(dir.join("sums.bin")).unwrap();
         let meta = std::fs::read_to_string(dir.join("meta.json")).unwrap();
         let ours = format!("\"word_rules\": {}", super::WORD_RULES);
         let newer = format!("\"word_rules\": {}", super::WORD_RULES + 1);
@@ -3882,8 +3969,10 @@ mod tests {
         let start = 40 + 4 * parts_of(&right);
         broken[start..].fill(0xff);
         overwrite(&broken);
-        assert!(words_of(&seg, None).is_empty() && words_of(&seg, Some(b'c')).is_empty());
-        assert_eq!(seg.infix().blocks_with(b"abc", false).len(), 0);
+        for letter in [None, Some(b'c')] {
+            assert!(whole(|| Ok(words_of(&seg, letter))).is_err());
+        }
+        assert!(whole(|| Ok(seg.infix().blocks_with(b"abc", false))).is_err());
         overwrite(&right);
         assert!(words_of(&seg, None).len() > 20_000 && words_of(&seg, Some(b'c')).len() > 500);
         assert_ne!(seg.infix().blocks_with(b"abc", false).len(), 0);
@@ -3901,7 +3990,7 @@ mod tests {
         let segment = MmapSegment::open(&dir).unwrap();
         let blocks: Vec<_> = (0..3).map(|b| segment.packed_block(b).unwrap()).collect();
         assert_eq!(
-            blocks.iter().map(|b| one_by_one(b, 8).is_some()).collect::<Vec<_>>(),
+            blocks.iter().map(|b| OneByOne::of(b, None).is_some()).collect::<Vec<_>>(),
             [true, false, false]
         );
         for id in [1, 3, 2, 8, 9, 3, 19, 17] {

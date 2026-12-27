@@ -71,8 +71,7 @@ fn allowed(seg: &MmapSegment, filter: &FilterSpec, deleted: &SegmentTombstones) 
 /// In about how many of the documents `allowed` a word is, and the first of them.
 fn count(seg: &MmapSegment, allowed: &RoaringBitmap, word: TermMeta) -> (f64, Vec<u32>) {
     let bp = BitPacker4x::new();
-    let mut cursor =
-        PostingCursor::new(&seg.postings_mmap, ScoredMeta::with_global_idf(0, word, 1.0));
+    let mut cursor = PostingCursor::new(&seg.postings, ScoredMeta::with_global_idf(0, word, 1.0));
     let (mut doc, mut n, mut places) = (0, 0.0, Vec::new());
     for _ in 0..STEPS {
         let at = cursor.advance_to(bp, doc);
@@ -119,13 +118,13 @@ impl<'a> Words<'a> {
     ) -> Self {
         let mut all = Vec::new();
         if !allowed.is_empty() {
-            let short = short.iter().filter_map(|stem| seg.dict.lookup_term(stem));
+            let short = short.iter().filter_map(|stem| seg.dict().lookup_term(stem));
             all.extend(short.map(|(tid, m)| (m.df, tid)));
             for start in starts {
-                let first = seg.dict.lower_bound(start.as_bytes());
-                let end = seg.dict.lower_bound(&[start.as_bytes(), &[0xff]].concat());
+                let first = seg.dict().lower_bound(start.as_bytes());
+                let end = seg.dict().lower_bound(&[start.as_bytes(), &[0xff]].concat());
                 let end = end.min(first.saturating_add(MAX_WORDS));
-                all.extend((first..end).map(|tid| (seg.dict.term_meta(tid).df, tid)));
+                all.extend((first..end).map(|tid| (seg.dict().term_meta(tid).df, tid)));
             }
             all.sort_unstable_by(|a, b| b.cmp(a));
         }
@@ -155,7 +154,7 @@ impl<'a> Words<'a> {
                 break;
             }
             self.next += 1;
-            let (n, places) = count(self.seg, &self.allowed, self.seg.dict.term_meta(tid));
+            let (n, places) = count(self.seg, &self.allowed, self.seg.dict().term_meta(tid));
             if n > 0.0 {
                 least = add(n);
                 self.counted.push((n, tid, places));
@@ -172,7 +171,7 @@ impl<'a> Words<'a> {
         self.named = new.end;
         let mut cache = TermStringCache::default();
         let named = self.counted[new].iter().map(|(n, tid, places)| {
-            (self.seg.dict.get_term_cached(*tid, &mut cache).to_owned(), *n, self.places(places))
+            (self.seg.dict().get_term_cached(*tid, &mut cache).to_owned(), *n, self.places(places))
         });
         named.collect()
     }
@@ -189,7 +188,7 @@ impl<'a> Words<'a> {
 
     /// Counts a word that was not named.
     fn count(&self, stem: &str) -> (f64, Vec<Place>) {
-        self.seg.dict.lookup_term(stem).map_or_else(Default::default, |(_, word)| {
+        self.seg.dict().lookup_term(stem).map_or_else(Default::default, |(_, word)| {
             let (n, places) = count(self.seg, &self.allowed, word);
             (n, self.places(&places))
         })

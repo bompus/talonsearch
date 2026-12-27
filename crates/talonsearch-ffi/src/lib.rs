@@ -17,8 +17,8 @@ use talonsearch_core::parser::parse_query;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::{
-    default_threads, pack_json, read_json, DocMapper, DocPatch, DocRef, IdsRequest, IndexSizes,
-    Mapped, MatchingIds, SyncReport, TalonEngine,
+    default_threads, is_damaged, pack_json, read_json, DocMapper, DocPatch, DocRef, IdsRequest,
+    IndexSizes, Mapped, MatchingIds, SyncReport, TalonEngine,
 };
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -222,6 +222,9 @@ impl FfiResponse {
     pub(crate) fn err(msg: impl ToString) -> Self {
         Self { ok: false, code: Some("error"), error: Some(msg.to_string()), ..Self::empty_ok() }
     }
+    fn failed(e: &std::io::Error) -> Self {
+        Self::err_code(if is_damaged(e) { "index_damaged" } else { "error" }, e)
+    }
     pub(crate) fn err_code(code: &'static str, msg: impl ToString) -> Self {
         Self { ok: false, code: Some(code), error: Some(msg.to_string()), ..Self::empty_ok() }
     }
@@ -333,7 +336,7 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
             };
             match engine.upsert(docs) {
                 Ok(n) => FfiResponse::ok_count(n),
-                Err(e) => FfiResponse::err(e),
+                Err(e) => FfiResponse::failed(&e),
             }
         }
         FfiCommand::Update { patches } => match engine.update(&patches) {
@@ -346,11 +349,11 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
                     .collect();
                 FfiResponse { missing: Some(missing), ..FfiResponse::ok_count(r.updated) }
             }
-            Err(e) => FfiResponse::err(e),
+            Err(e) => FfiResponse::failed(&e),
         },
         FfiCommand::SyncBegin { scope } => match engine.sync_begin(scope) {
             Ok(id) => FfiResponse { sync_id: Some(id), ..FfiResponse::empty_ok() },
-            Err(e) => FfiResponse::err(e),
+            Err(e) => FfiResponse::failed(&e),
         },
         FfiCommand::SyncPut { sync_id, docs } => {
             engine.sync_put(&sync_id, docs).map_or_else(FfiResponse::err, ok_sync)
@@ -360,7 +363,7 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
         }
         FfiCommand::SyncAbort { sync_id } => match engine.sync_abort(&sync_id) {
             Ok(()) => FfiResponse::empty_ok(),
-            Err(e) => FfiResponse::err(e),
+            Err(e) => FfiResponse::failed(&e),
         },
         FfiCommand::Delete { id, ids } => {
             let Some(ids) = ids.or_else(|| id.map(|i| vec![i])) else {
@@ -368,7 +371,7 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
             };
             match engine.delete_refs(&ids) {
                 Ok(n) => FfiResponse::ok_count(n),
-                Err(e) => FfiResponse::err(e),
+                Err(e) => FfiResponse::failed(&e),
             }
         }
         FfiCommand::GetDoc { id } => {
@@ -380,15 +383,15 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
         }
         FfiCommand::Persist {} => match engine.sync_wal() {
             Ok(()) => FfiResponse::empty_ok(),
-            Err(e) => FfiResponse::err(e),
+            Err(e) => FfiResponse::failed(&e),
         },
         FfiCommand::FlushL0 { threads } => match engine.flush_l0(threads.max(1)) {
             Ok(_) => FfiResponse::ok_meta(engine.meta()),
-            Err(e) => FfiResponse::err(e),
+            Err(e) => FfiResponse::failed(&e),
         },
         FfiCommand::Compact { threads } => match engine.compact(threads.max(1)) {
             Ok(meta) => FfiResponse::ok_meta(meta),
-            Err(e) => FfiResponse::err(e),
+            Err(e) => FfiResponse::failed(&e),
         },
         FfiCommand::Stats {} => {
             FfiResponse::ok_stats(engine.schema().clone(), engine.meta(), &engine.sizes())

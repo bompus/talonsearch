@@ -1,7 +1,8 @@
 use super::profile::count_doc_block;
+use crate::checked::Checked;
 use crate::codec::{
     bm25f_score_from_qtf, decode_block_docs, decode_block_tfs, extract_doc_positions, idf,
-    prepare_block_positions, skip_entries_count, skip_table_bytes, BlockHeader, DecodedPosBlock,
+    prepare_checked_positions, skip_entries_count, skip_table_bytes, BlockHeader, DecodedPosBlock,
     BLOCK_LEN, POS_LEN_MASK, POS_TAG_BODY_SINGLE, POS_TAG_MIXED_SINGLE, SKIP_ENTRY_BYTES,
     SKIP_STRIDE, STRIDE_HAS_TITLE, STRIDE_MAX_QTF_MASK, TF_SAT_LUT,
 };
@@ -158,7 +159,7 @@ pub(super) fn skip_fdoc_at(skip_table: &[u8], num_skips: usize, blk_idx: u32) ->
 }
 
 impl<'a> PostingCursor<'a> {
-    pub(super) fn new(postings_mmap: &'a [u8], sm: ScoredMeta) -> Self {
+    pub(super) fn new(postings: &'a Checked, sm: ScoredMeta) -> Self {
         let meta = sm.meta;
         let (
             postings_slice,
@@ -191,8 +192,7 @@ impl<'a> PostingCursor<'a> {
         } else {
             let plen = meta.postings_len() as usize;
             let bcnt = meta.block_count();
-            let full =
-                &postings_mmap[meta.postings_offset as usize..meta.postings_offset as usize + plen];
+            let full = postings.slice(meta.postings_offset as usize, plen);
             let sbytes = skip_table_bytes(bcnt);
             let split = full.len().saturating_sub(sbytes);
             let slice = &full[..split];
@@ -354,7 +354,7 @@ impl<'a> PostingCursor<'a> {
     #[inline]
     pub(super) fn current_pos_count(
         &mut self,
-        positions_mmap: &[u8],
+        positions: &Checked,
         pos_cache: &mut DecodedPosBlock,
     ) -> u32 {
         if self.pulsed {
@@ -365,8 +365,8 @@ impl<'a> PostingCursor<'a> {
             return 1;
         }
         if self.cached_pos_block != self.block_idx {
-            prepare_block_positions(
-                positions_mmap,
+            prepare_checked_positions(
+                positions,
                 self.pos_offset,
                 self.hdr.pos_byte_len,
                 self.hdr.count(),
@@ -381,7 +381,7 @@ impl<'a> PostingCursor<'a> {
     pub(super) fn current_positions(
         &mut self,
         bp: BitPacker4x,
-        positions_mmap: &[u8],
+        positions: &Checked,
         pos_cache: &mut DecodedPosBlock,
         out: &mut Vec<u32>,
     ) {
@@ -391,8 +391,8 @@ impl<'a> PostingCursor<'a> {
             return;
         }
         if self.cached_pos_block != self.block_idx {
-            prepare_block_positions(
-                positions_mmap,
+            prepare_checked_positions(
+                positions,
                 self.pos_offset,
                 self.hdr.pos_byte_len,
                 self.hdr.count(),
@@ -400,7 +400,7 @@ impl<'a> PostingCursor<'a> {
             );
             self.cached_pos_block = self.block_idx;
         }
-        extract_doc_positions(bp, positions_mmap, pos_cache, self.pos_in_block, out);
+        extract_doc_positions(bp, positions.raw(), pos_cache, self.pos_in_block, out);
     }
 
     #[inline]
@@ -745,13 +745,13 @@ pub(super) enum CursorBuf<'a> {
 
 impl<'a> CursorBuf<'a> {
     pub(super) fn from_metas(
-        postings_mmap: &'a [u8],
+        postings: &'a Checked,
         metas: &[ScoredMeta],
         bounds: Option<(u32, u32)>,
         bp: BitPacker4x,
     ) -> Self {
         let mk = |sm: ScoredMeta| {
-            let mut c = PostingCursor::new(postings_mmap, sm);
+            let mut c = PostingCursor::new(postings, sm);
             if let Some((lo, _)) = bounds {
                 c.advance_to(bp, lo);
             }

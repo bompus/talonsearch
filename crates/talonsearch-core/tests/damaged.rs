@@ -2,6 +2,7 @@
 
 use serde_json::json;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use talonsearch_core::{
     CompleteRequest, DocInput, DocRef, FilterSpec, IdsRequest, IndexSchema, ParsedSearchRequest,
     SearchRequest, SeveralIndexes, TalonEngine,
@@ -13,7 +14,15 @@ fn docs(engine: &TalonEngine, texts: bool) -> Vec<DocInput> {
         let id = if texts { json!(format!("k{n:02}")) } else { json!(n) };
         // Stored in the order of the tenants.
         let word = if n <= 8 { "mug" } else { "cup" };
-        json!({ "id": id, "tenant_id": n, "title": format!("{word} {n}"), "body": "all saucers" })
+        // Text that does not pack well, so that no part of the file has documents of both blocks.
+        let mut seed = n;
+        let mut next = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_889);
+            format!("x{:x}", seed >> 16)
+        };
+        let filler = (0..200).map(|_| next()).collect::<Vec<_>>().join(" ");
+        let body = format!("all saucers {filler}");
+        json!({ "id": id, "tenant_id": n, "title": format!("{word} {n}"), "body": body })
     };
     let all: Vec<_> = (1..=16).map(doc).collect();
     engine.mapper().parse_docs(json!(all).to_string().as_bytes()).unwrap()
@@ -286,4 +295,232 @@ fn a_large_block_with_a_wrong_number_of_documents_is_refused() {
     assert_eq!(engine.get_docs(&[1, 3, 10, 12]).unwrap(), [1, 3, 10, 12].map(|id| Some(doc(id))));
     drop(engine);
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+fn copy_all(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap().map(Result::unwrap) {
+        if entry.path().is_dir() {
+            copy_all(&entry.path(), &to.join(entry.file_name()));
+        } else {
+            std::fs::copy(entry.path(), to.join(entry.file_name())).unwrap();
+        }
+    }
+}
+
+/// Two segments with deleted documents, and some more in memory.
+fn busy_index(root: &Path, texts: bool) {
+    let _ = std::fs::remove_dir_all(root);
+    let kind = if texts { "string" } else { "integer" };
+    let schema = json!({ "id_type": kind, "stored": ["price"] });
+    let engine = TalonEngine::create_empty(root, serde_json::from_value(schema).unwrap()).unwrap();
+    let doc = |n: u64, version: u64| {
+        let words = ["mug", "cup", "saucer", "teapot", "kettle", "sugar", "spoon"];
+        let word = |at: u64| words[(at % 7) as usize];
+        let (id, status) = (n * 977 % 1009, ["new", "old", "draft"][(n % 3) as usize]);
+        json!({
+            "id": if texts { json!(format!("k{id}")) } else { json!(id) },
+            "tenant_id": n % 4, "year": 2000 + n % 9, "status": status,
+            "category": format!("c{}", n % 5), "title": format!("{} {}", word(n), word(n / 7)),
+            "body": format!("a {} and a {} of version {version} with number{n}", word(n / 2), word(n / 3)),
+            "price": n,
+        })
+    };
+    let write = |from: u64, to: u64, version: u64| {
+        let docs: Vec<_> = (from..to).map(|n| doc(n, version)).collect();
+        let docs = engine.mapper().parse_docs(json!(docs).to_string().as_bytes()).unwrap();
+        engine.upsert(docs).unwrap();
+    };
+    write(0, 500, 1);
+    engine.flush_l0(1).unwrap();
+    write(450, 800, 2);
+    engine.flush_l0(1).unwrap();
+    // Replaces some of both, which the flush after it saves as deleted.
+    write(440, 460, 3);
+    write(790, 795, 3);
+    engine.flush_l0(1).unwrap();
+    write(100, 104, 4);
+}
+
+/// A request, and its answer or error.
+type Answer = (String, Result<String, String>);
+
+/// The answers to requests of all kinds.
+fn answers(engine: &TalonEngine) -> Vec<Answer> {
+    let mut out = Vec::new();
+    let mut add = |what: String, got: std::io::Result<String>| {
+        let got = got.map_err(|e| {
+            assert!(talonsearch_core::is_damaged(&e), "{what}: {e}");
+            e.to_string()
+        });
+        out.push((what, got));
+    };
+    let json = |v: serde_json::Result<String>| v.unwrap();
+    for req in [
+        json!({ "q": "mug" }),
+        json!({ "q": "mug saucer", "need_exact_total": true, "offset": 7 }),
+        json!({ "q": "\"mug and a\"" }),
+        json!({ "q": "@title teapot kettle" }),
+        json!({ "q": "sauc*", "highlight": true }),
+        json!({ "q": "*umbe*" }),
+        json!({ "q": "kettel~1" }),
+        json!({ "q": "kettel spoon", "correct_typos": true }),
+        json!({ "q": "*", "sort_by": "id_desc", "include_docs": true }),
+        json!({ "q": "version", "sort_by": "year_asc", "need_facets": true }),
+        json!({ "q": "cup", "filter": { "tenant_id": 2, "exclude_statuses": ["draft"] } }),
+        json!({ "q": "spoon", "exclude_terms": ["mug"], "field_weights": { "title": 3, "code": 0, "body": 1 } }),
+        json!({ "q": "number123", "explain": true, "include_docs": true }),
+        json!({ "q": "nothingatall" }),
+    ] {
+        let mut asked = req.clone();
+        asked["limit"] = json!(30);
+        let found = engine.search(&ask_as(engine, asked));
+        add(req.to_string(), found.map(|r| json(serde_json::to_string(&r))));
+    }
+    let typed = |q: &str| engine.complete(&CompleteRequest::new(q));
+    for q in ["sp", "number1", "version t"] {
+        add(format!("complete {q}"), typed(q).map(|r| json(serde_json::to_string(&r))));
+    }
+    for q in ["and", "mug", "\"a cup\"", "nu*"] {
+        let asked = IdsRequest { q: Some(q.into()), ..IdsRequest::default() };
+        let (req, limit) = asked.into_search(engine.mapper()).unwrap();
+        let found = engine.search_ids(&req, limit).and_then(|found| {
+            let mut out = Vec::new();
+            let mut found = found;
+            while found.write_json(&mut out, 1 << 20)? {}
+            // Text IDs come in no order that means anything.
+            let mut answer: serde_json::Value = serde_json::from_slice(&out)?;
+            answer["ids"].as_array_mut().unwrap().sort_by_key(ToString::to_string);
+            Ok(answer.to_string())
+        });
+        add(format!("ids {q}"), found);
+    }
+    for n in [0u64, 7, 440, 455, 500, 793, 799, 5000] {
+        let id = n * 977 % 1009;
+        let id = if engine.mapper().has_string_ids() { json!(format!("k{id}")) } else { json!(id) };
+        let id = engine.mapper().parse_ref(&id).unwrap();
+        add(format!("document {n}"), engine.get_refs(&[id]).map(|d| format!("{d:?}")));
+    }
+    out
+}
+
+fn ask_as(engine: &TalonEngine, req: serde_json::Value) -> SearchRequest {
+    let req: ParsedSearchRequest = serde_json::from_value(req).unwrap();
+    req.into_search_request(engine.mapper()).unwrap()
+}
+
+/// One wrong byte anywhere in a file never gives a wrong answer: a request has the answer of the right
+/// index, or an error that names the file. The same is true after a merge.
+#[test]
+fn a_wrong_byte_in_any_file_gives_an_error_or_changes_nothing() {
+    for texts in [false, true] {
+        let base = std::env::temp_dir().join(format!("talon_bytes_{texts}_{}", std::process::id()));
+        let right = base.join("right");
+        busy_index(&right, texts);
+        let of = |engine: &TalonEngine| {
+            let all = answers(engine);
+            assert!(all.iter().all(|(_, answer)| answer.is_ok()));
+            all
+        };
+        copy_all(&right, &base.join("merged"));
+        let engine = TalonEngine::open(&base.join("merged")).unwrap();
+        let expected = of(&engine);
+        // A merge changes the average length of a document, and so the scores.
+        engine.compact(1).unwrap();
+        let merged = of(&engine);
+        drop(engine);
+
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(&right).unwrap().map(|e| e.unwrap().path()) {
+            if entry.is_dir() {
+                files.extend(std::fs::read_dir(&entry).unwrap().map(|e| e.unwrap().path()));
+            } else if entry.file_name().unwrap().to_str().unwrap().starts_with("tomb_") {
+                files.push(entry);
+            }
+        }
+        files.sort();
+        assert!(files.iter().any(|f| f.to_str().unwrap().contains("tomb_")), "{files:?}");
+        // Each thread damages files of an index of its own.
+        let next = AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            for thread in 0..8 {
+                let (base, right, files) = (&base, &right, &files);
+                let (next, expected, merged) = (&next, &expected, &merged);
+                s.spawn(move || {
+                    let root = base.join(format!("index{thread}"));
+                    while let Some(file) = files.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        copy_all(right, &root);
+                        let name = file.strip_prefix(right).unwrap();
+                        damage_everywhere(name, right, &root, expected, merged);
+                        std::fs::remove_dir_all(&root).unwrap();
+                    }
+                });
+            }
+        });
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+}
+
+/// `file` with one other bit in many places, then too short, empty or too long.
+fn wrong_versions(bytes: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let step = bytes.len() / 9 + 1;
+    let flipped = (bytes.len() % step..bytes.len()).step_by(step).chain(0..bytes.len().min(1));
+    let mut wrong: Vec<(String, Vec<u8>)> = flipped
+        .map(|at| {
+            let mut bytes = bytes.to_vec();
+            bytes[at] ^= 1 << (at % 8);
+            (format!("byte {at}"), bytes)
+        })
+        .collect();
+    if !bytes.is_empty() {
+        wrong.push(("without its end".into(), bytes[..bytes.len() - 1].to_vec()));
+        wrong.push(("without anything".into(), Vec::new()));
+    }
+    wrong.push(("with more".into(), [bytes, b"x"].concat()));
+    wrong
+}
+
+fn damage_everywhere(
+    file: &Path,
+    right: &Path,
+    root: &Path,
+    expected: &[Answer],
+    merged: &[Answer],
+) {
+    let bytes = std::fs::read(right.join(file)).unwrap();
+    let mut noticed = 0;
+    for (at, (what, wrong)) in wrong_versions(&bytes).into_iter().enumerate() {
+        let what = format!("{} {what}", file.display());
+        std::fs::write(root.join(file), wrong).unwrap();
+        let engine = match TalonEngine::open(root) {
+            Ok(engine) => engine,
+            Err(e) => {
+                assert!(talonsearch_core::is_damaged(&e), "{what}: {e}");
+                noticed += 1;
+                continue;
+            }
+        };
+        let errors = |right: &[Answer]| {
+            let mut errors = 0;
+            for ((asked, right), (_, got)) in right.iter().zip(answers(&engine)) {
+                match got {
+                    Ok(got) => assert_eq!(&Ok(got), right, "{what}: {asked}"),
+                    Err(_) => errors += 1,
+                }
+            }
+            errors
+        };
+        noticed += usize::from(errors(expected) > 0);
+        if at % 4 == 0 {
+            // It has the same documents, or says why not.
+            match engine.compact(1) {
+                Ok(_) => assert_eq!(errors(merged), 0, "{what}, merged"),
+                Err(e) => assert!(talonsearch_core::is_damaged(&e), "{what}: {e}"),
+            }
+            drop(engine);
+            std::fs::remove_dir_all(root).unwrap();
+            copy_all(right, root);
+        }
+    }
+    assert!(noticed > 0, "{}", file.display());
 }

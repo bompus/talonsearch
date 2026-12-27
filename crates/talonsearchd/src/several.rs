@@ -153,8 +153,7 @@ pub(crate) fn dispatch(
     let mut found = Vec::with_capacity(names.len());
     for name in &names {
         let Some(index) = map.get(name) else {
-            write_json_err(out, "index_not_found", &format!("index '{name}' not found"));
-            return ("404 Not Found", None);
+            return reg.write_missing(out, name, "");
         };
         if index.is_filling() {
             let msg = format!(

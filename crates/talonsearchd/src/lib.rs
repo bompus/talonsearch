@@ -44,7 +44,7 @@ use talonsearch_core::doc::{
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::{
-    closest, default_threads, delete_index, push_number, read_json, read_json_object,
+    closest, default_threads, delete_index, is_damaged, push_number, read_json, read_json_object,
     ArrivingBatch, DocMapper, DocPatch, DocRef, Mapped, SearchResponse, SyncReport, TalonEngine,
     UniqueFields,
 };
@@ -146,6 +146,8 @@ struct IndexRegistry {
     managed: Vec<ManagedIndex>,
     cors_origin: Option<String>,
     indexes: ArcSwap<FxHashMap<String, Arc<Served>>>,
+    /// Why some of the indexes are not served: a file that opening them needs is damaged.
+    damaged: Mutex<FxHashMap<String, String>>,
     /// Of searches over several indexes together.
     several: SearchTimes,
     slow: SlowLog,
@@ -167,6 +169,7 @@ impl IndexRegistry {
     ) -> std::io::Result<Self> {
         fs::create_dir_all(&data_dir)?;
         let mut map: FxHashMap<String, Arc<Served>> = FxHashMap::default();
+        let mut damaged = FxHashMap::default();
         for m in &managed {
             let served = Served::managed(m);
             if !is_valid_index_name(&m.name) || map.insert(m.name.clone(), served).is_some() {
@@ -195,6 +198,9 @@ impl IndexRegistry {
                         }
                         Err(e) => {
                             talonsearch_core::log!("talonsearchd: skipping index '{name}': {e}");
+                            if is_damaged(&e) {
+                                damaged.insert(name.to_owned(), e.to_string());
+                            }
                         }
                     }
                 }
@@ -207,6 +213,7 @@ impl IndexRegistry {
             managed,
             cors_origin,
             indexes: ArcSwap::from_pointee(map),
+            damaged: Mutex::new(damaged),
             several: SearchTimes::default(),
             slow,
             refused: AtomicU64::new(0),
@@ -283,6 +290,20 @@ impl IndexRegistry {
         self.indexes.load().get(name).cloned()
     }
 
+    /// The answer for an index that is not served.
+    fn write_missing(&self, json_buf: &mut Vec<u8>, name: &str, hint: &str) -> HttpReply {
+        if let Some(why) = self.damaged.lock().get(name) {
+            write_json_err(
+                json_buf,
+                INDEX_DAMAGED,
+                &format!("index '{name}' cannot be opened: {why}"),
+            );
+            return ("500 Internal Server Error", None);
+        }
+        write_json_err(json_buf, "index_not_found", &format!("index '{name}' not found{hint}"));
+        ("404 Not Found", None)
+    }
+
     fn create_or_build(
         &self,
         name: &str,
@@ -348,7 +369,7 @@ impl IndexRegistry {
         }
         let _guard = self.mutate_lock.lock();
         let cur = self.indexes.load();
-        if !cur.contains_key(name) {
+        if self.damaged.lock().remove(name).is_none() && !cur.contains_key(name) {
             return Ok(false);
         }
         let mut next = (**cur).clone();
@@ -2181,6 +2202,7 @@ fn write_found(
 
 fn write_failed(json_buf: &mut Vec<u8>, code: &str, e: &std::io::Error) -> HttpReply {
     let (status, code) = match e.kind() {
+        _ if is_damaged(e) => ("500 Internal Server Error", INDEX_DAMAGED),
         ErrorKind::InvalidInput => ("400 Bad Request", "invalid_document"),
         ErrorKind::NotFound => ("404 Not Found", "sync_not_found"),
         // Without a number it is the engine that refuses, not the system.
@@ -2472,12 +2494,8 @@ fn dispatch_http(
     }
 
     let Some(eng) = reg.get(idx_name) else {
-        write_json_err(
-            json_buf,
-            "index_not_found",
-            &format!("index '{idx_name}' not found; create it via POST /indexes/{idx_name}"),
-        );
-        return ("404 Not Found", None);
+        let hint = format!("; create it via POST /indexes/{idx_name}");
+        return reg.write_missing(json_buf, idx_name, &hint);
     };
 
     let writes = match s2 {
@@ -2593,7 +2611,10 @@ fn dispatch_http(
                     }
                 }
             }
-            let search = eng.search_now();
+            let search = match eng.search_now() {
+                Ok(search) => search,
+                Err(e) => return write_failed(json_buf, INDEX_DAMAGED, &e),
+            };
             let run = |r: &SearchRequest| {
                 let found = reg.search_with(&search, idx_name, &eng, r)?;
                 Ok(Mapped { mapper: Arc::clone(mapper), inner: found })

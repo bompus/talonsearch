@@ -11,7 +11,7 @@ let daemon: ChildProcess | undefined;
 let base = "";
 
 /** Eight documents with `mug` in a block that is damaged, and eight with `cup` in a whole one. */
-function damagedIndex(name: string, texts: boolean) {
+function damagedIndex(name: string, texts: boolean, other?: string) {
   const root = path.join(dir, name);
   const index = TalonNativeIndex.createEmpty<{ id: number | string }>(root, {
     schema: { id_type: texts ? "string" : "integer" },
@@ -28,6 +28,13 @@ function damagedIndex(name: string, texts: boolean) {
   const segment = fs
     .readdirSync(root)
     .find((f) => fs.existsSync(path.join(root, f, "docstore.bin")));
+  if (other) {
+    const place = path.join(root, segment!, other);
+    const wrong = fs.readFileSync(place);
+    wrong[wrong.length >> 1]! ^= 1;
+    fs.writeFileSync(place, wrong);
+    return;
+  }
   const file = path.join(root, segment!, "docstore.bin");
   const start = fs.readFileSync(path.join(root, segment!, "docstore.idx"));
   const bytes = fs.readFileSync(file);
@@ -38,6 +45,8 @@ function damagedIndex(name: string, texts: boolean) {
 beforeAll(async () => {
   damagedIndex("numbers", false);
   damagedIndex("texts", true);
+  damagedIndex("words", false, "dict.zst");
+  damagedIndex("closed", false, "meta.json");
   const bin = path.resolve(import.meta.dir, "../../../target/release/talonsearchd");
   const args = ["--data-dir", dir, "--http", "127.0.0.1:0"];
   daemon = spawn(bin, args, { stdio: ["ignore", "ignore", "pipe"] });
@@ -99,6 +108,52 @@ test("every route says that a document cannot be read", async () => {
     const { status, text } = await send(route, body);
     expect([status, JSON.parse(text)], route).toMatchObject([200, { total_hits: 8 }]);
   }
+});
+
+test("damaged words stop only what needs them, until the index is compacted", async () => {
+  const send = async (method: string, route: string, body?: unknown) => {
+    const res = await fetch(`${base}/indexes/words${route}`, {
+      method,
+      body: JSON.stringify(body),
+    });
+    return [res.status, await res.json()];
+  };
+  const search = { q: "mug", need_exact_total: true };
+  for (const [route, body] of [
+    ["/search", search],
+    ["/msearch", [search]],
+    ["/ids", { q: "mug" }],
+    ["/complete", { q: "mu" }],
+  ] as const) {
+    expect(await send("POST", route, body), route).toMatchObject([
+      500,
+      { code: "index_damaged", error: expect.stringContaining("dict.zst is damaged") },
+    ]);
+  }
+  expect(await send("GET", "/documents/3")).toMatchObject([200, { title: "mug" }]);
+  expect(await send("POST", "/search", { q: "*" })).toMatchObject([200, { total_hits: 16 }]);
+  expect(await send("POST", "/compact")).toMatchObject([200, { ok: true }]);
+  expect(await send("POST", "/search", search)).toMatchObject([200, { total_hits: 8 }]);
+});
+
+test("an index that cannot be opened is damaged, not missing", async () => {
+  const send = async (method: string, route: string, body?: unknown) => {
+    const res = await fetch(`${base}${route}`, { method, body: JSON.stringify(body) });
+    return [res.status, await res.json()];
+  };
+  const refused = [
+    500,
+    { code: "index_damaged", error: expect.stringContaining("meta.json is damaged") },
+  ];
+  const search = { q: "mug" };
+  expect(await send("POST", "/indexes/closed/search", search)).toMatchObject(refused);
+  expect(await send("GET", "/indexes/closed/stats")).toMatchObject(refused);
+  const both = { indexes: ["words", "closed"], ...search };
+  expect(await send("POST", "/search", both)).toMatchObject(refused);
+  // To build it again, it has to go first.
+  expect(await send("DELETE", "/indexes/closed")).toEqual([200, { ok: true }]);
+  expect(await send("POST", "/indexes/closed/search", search)).toMatchObject([404, {}]);
+  expect(await send("POST", "/indexes/closed")).toMatchObject([201, {}]);
 });
 
 test("the client in the process throws, until the documents are written again", () => {

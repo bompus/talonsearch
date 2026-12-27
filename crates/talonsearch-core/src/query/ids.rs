@@ -85,6 +85,8 @@ impl MatchingIds {
         let snap = engine.snap.load_full();
         let (segments, dead, l0) = (&snap.segments, &snap.tombstones, &snap.l0);
         all_of(&snap).check_filter(req)?;
+        // So that nothing but a text ID can be wrong once a part of the list is sent.
+        snap.check_ids()?;
         let mut req = std::borrow::Cow::Borrowed(req);
         let mut corrected = Vec::new();
         if req.correct_typos {
@@ -569,7 +571,7 @@ fn matching_docs(
         }
         Wanted::Words(groups) => {
             let find = |stem: &String| {
-                let (tid, meta) = seg.dict.lookup_term(stem)?;
+                let (tid, meta) = seg.dict().lookup_term(stem)?;
                 Some(ScoredMeta::with_global_idf(tid, meta, 1.0))
             };
             let groups: Vec<Vec<ScoredMeta>> =
@@ -634,7 +636,7 @@ impl Fields {
         let counts = if packed & 1 == 0 {
             [0, 0, 1]
         } else {
-            list.current_positions(bp, &seg.positions_mmap, block, positions);
+            list.current_positions(bp, &seg.positions, block, positions);
             count_field_tfs(positions).into()
         };
         let any = |has: &dyn Fn(u32) -> bool| (0..3).any(|f| counts[f as usize] > 0 && has(f));
@@ -653,7 +655,7 @@ fn docs_with_word(
     let bp = BitPacker4x::new();
     let plain = fields.weights.is_none();
     let by_title = plain && fields.mask == FieldMask::Title;
-    let postings: &[u8] = if by_title { &seg.title_postings_mmap } else { &seg.postings_mmap };
+    let postings = if by_title { &seg.title_postings } else { &seg.postings };
     let every = plain && matches!(fields.mask, FieldMask::All | FieldMask::Title);
     let possible = allowed.map_or(u64::MAX, RoaringBitmap::len);
     let bounds = filter_doc_bounds(allowed, range).unwrap_or((0, u32::MAX));

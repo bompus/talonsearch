@@ -243,7 +243,7 @@ pub(super) fn parts_of_stems(
     // Where each stem is in the dictionary of each segment, in order. No huge word is marked by its stem.
     let known = searched.iter().enumerate().filter(|(_, s)| s.stem.len() <= STRETCH);
     let places = |seg: &Arc<MmapSegment>| -> Vec<(u32, usize)> {
-        let find = |(at, s): (usize, &Searched)| Some((seg.dict.lookup_term(&s.stem)?.0, at));
+        let find = |(at, s): (usize, &Searched)| Some((seg.dict().lookup_term(&s.stem)?.0, at));
         known.clone().filter_map(find).collect()
     };
     let places: Vec<Vec<_>> = parts.iter().flat_map(|p| p.segments).map(places).collect();
@@ -276,7 +276,7 @@ fn count(part: Part<'_>, customer: Option<u32>, stems: &[String]) -> Counts {
     let Part { segments, l0, .. } = part;
     let Some(customer) = customer else {
         let with = |stem: &String| {
-            let saved = segments.iter().filter_map(|s| s.dict.lookup_term(stem));
+            let saved = segments.iter().filter_map(|s| s.dict().lookup_term(stem));
             saved.map(|(_, meta)| u64::from(meta.df)).sum::<u64>() + u64::from(l0.term_df(stem))
         };
         let documents = u64::from(part.live_docs());
@@ -289,7 +289,7 @@ fn count(part: Part<'_>, customer: Option<u32>, stems: &[String]) -> Counts {
         let Some((range, docs)) = CustomerRange::of(seg, customer) else { continue };
         counts.documents += u64::from(docs);
         for (n, stem) in counts.with.iter_mut().zip(stems) {
-            let found = seg.dict.lookup_term(stem);
+            let found = seg.dict().lookup_term(stem);
             *n += found.map_or(0, |(tid, meta)| u64::from(range.df(tid, meta)));
         }
     }

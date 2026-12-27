@@ -1,9 +1,8 @@
+use crate::checked::Checked;
 use crate::codec::{read_varint, write_varint, BLOCK_LEN, TF_SAT_LUT};
 use crate::infix::{NewInfixDict, Spelling};
-use memmap2::Mmap;
 use rayon::prelude::*;
 use std::cmp::Ordering;
-use std::fs::File;
 use std::io::{self, Cursor, Read};
 use std::sync::OnceLock;
 use zstd::bulk::Compressor;
@@ -607,14 +606,6 @@ struct DictChunk {
 }
 
 impl DictChunk {
-    fn empty() -> Self {
-        Self {
-            terms: FrontCodedStrings::from_raw(0, vec![0], Vec::new()),
-            term_metas: Vec::new(),
-            term_max_field_tfs: Vec::new(),
-        }
-    }
-
     fn decode_zstd(comp: &[u8]) -> io::Result<Self> {
         let raw = zstd::decode_all(comp)?;
         let mut r = Cursor::new(raw.as_slice());
@@ -641,7 +632,7 @@ impl DictChunk {
 /// unpacked by the first search that needs it.
 #[derive(Debug)]
 pub struct TermDict {
-    mmap: Mmap,
+    file: Checked,
     num_chunks: u32,
     chunk_terms: u32,
     chunk_offsets_start: usize,
@@ -655,9 +646,8 @@ pub struct TermDict {
 }
 
 impl TermDict {
-    pub fn open_file(file: &File) -> io::Result<Self> {
-        #[expect(unsafe_code, reason = "read-only mmap of immutable dict.zst segment file")]
-        let mmap = unsafe { Mmap::map(file)? };
+    pub(crate) fn open(file: Checked) -> io::Result<Self> {
+        let mmap = file.raw();
         if mmap.len() < TERM_DICT_HDR {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated dict.zst header"));
         }
@@ -707,10 +697,12 @@ impl TermDict {
         if chunks_end > mmap.len() || title_end > mmap.len() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated dict.zst payload"));
         }
+        // Everything that was read here, and the first word of each chunk.
+        file.try_slice(0, chunks_data_start)?;
         let mut chunks = Vec::with_capacity(num_chunks as usize);
         chunks.resize_with(num_chunks as usize, OnceLock::new);
         Ok(Self {
-            mmap,
+            file,
             num_chunks,
             chunk_terms,
             chunk_offsets_start,
@@ -726,29 +718,34 @@ impl TermDict {
 
     #[inline]
     fn chunk_first_key(&self, chunk_idx: usize) -> &[u8] {
-        let p = self.first_key_offsets_start + chunk_idx * 4;
-        let s = u32::from_le_bytes(self.mmap[p..p + 4].try_into().unwrap()) as usize;
-        let e = u32::from_le_bytes(self.mmap[p + 4..p + 8].try_into().unwrap()) as usize;
-        &self.mmap[self.first_keys_start + s..self.first_keys_start + e]
+        let (file, p) = (self.file.raw(), self.first_key_offsets_start + chunk_idx * 4);
+        let s = u32::from_le_bytes(file[p..p + 4].try_into().unwrap()) as usize;
+        let e = u32::from_le_bytes(file[p + 4..p + 8].try_into().unwrap()) as usize;
+        &file[self.first_keys_start + s..self.first_keys_start + e]
     }
 
     fn read_chunk(&self, chunk_idx: usize) -> io::Result<DictChunk> {
-        let p = self.chunk_offsets_start + chunk_idx * 4;
-        let s = u32::from_le_bytes(self.mmap[p..p + 4].try_into().unwrap()) as usize;
-        let e = u32::from_le_bytes(self.mmap[p + 4..p + 8].try_into().unwrap()) as usize;
-        DictChunk::decode_zstd(&self.mmap[self.chunks_data_start + s..self.chunks_data_start + e])
+        let (file, p) = (self.file.raw(), self.chunk_offsets_start + chunk_idx * 4);
+        let s = u32::from_le_bytes(file[p..p + 4].try_into().unwrap()) as usize;
+        let e = u32::from_le_bytes(file[p + 4..p + 8].try_into().unwrap()) as usize;
+        let packed = self.file.try_slice(self.chunks_data_start + s, e.saturating_sub(s))?;
+        DictChunk::decode_zstd(packed).map_err(|e| self.file.why(e).into())
     }
 
+    /// Ends the request when the chunk is damaged. Without it, its words would look as if no document
+    /// had them.
     #[inline]
     fn get_chunk(&self, chunk_idx: usize) -> &DictChunk {
-        self.chunks[chunk_idx]
-            .get_or_init(|| {
-                Box::new(self.read_chunk(chunk_idx).unwrap_or_else(|err| {
-                    crate::log!("talonsearch: failed to decode dict.zst chunk {chunk_idx}: {err}");
-                    DictChunk::empty()
-                }))
-            })
-            .as_ref()
+        let read = || {
+            let chunk = self.read_chunk(chunk_idx);
+            Box::new(chunk.unwrap_or_else(|e| self.file.stop(&e)))
+        };
+        self.chunks[chunk_idx].get_or_init(read).as_ref()
+    }
+
+    /// Reads the whole file.
+    pub(crate) fn is_whole(&self) -> bool {
+        self.file.all().is_ok()
     }
 
     /// Unpacks all terms, in order and in parts, without keeping them.
@@ -769,12 +766,8 @@ impl TermDict {
             if self.title_section_len == 0 {
                 return Vec::new();
             }
-            let comp = &self.mmap
-                [self.title_section_offset..self.title_section_offset + self.title_section_len];
-            decode_title_metas_zstd(comp).unwrap_or_else(|err| {
-                crate::log!("talonsearch: failed to decode dict.zst title_metas: {err}");
-                Vec::new()
-            })
+            let comp = self.file.slice(self.title_section_offset, self.title_section_len);
+            decode_title_metas_zstd(comp).unwrap_or_else(|e| self.file.why(e).stop())
         })
     }
 }
@@ -1105,7 +1098,7 @@ mod tests {
         let tmp = std::env::temp_dir().join(format!("talon_dict_{}.zst", std::process::id()));
         std::fs::write(&tmp, &bytes).unwrap();
 
-        let opened = TermDict::open_file(&File::open(&tmp).unwrap()).unwrap();
+        let opened = TermDict::open(Checked::unchecked(&tmp).unwrap()).unwrap();
         assert_eq!(opened.decoded_chunk_count(), 0, "cold open must decode 0 chunks");
 
         // Key smaller than first term returns None with 0 chunks decoded.

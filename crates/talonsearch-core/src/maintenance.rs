@@ -580,6 +580,7 @@ impl EngineCore {
         self.ensure_writable()?;
         let sources: Vec<Arc<MmapSegment>> =
             picked.iter().map(|&i| Arc::clone(&start.segments[i])).collect();
+        sources.iter().try_for_each(|seg| seg.check_ids())?;
         let was: Vec<SegmentTombstones> =
             picked.iter().map(|&i| start.tombstones[i].clone()).collect();
         let source_names: Vec<String> =
@@ -684,13 +685,17 @@ impl EngineCore {
         Ok(Some(self.snap.load().meta.clone()))
     }
 
-    /// Merges everything written before the call into as few segments as possible.
+    /// Merges everything written before the call into as few segments as possible. Lists of words that
+    /// are damaged are made again from the documents, also when there is only one segment.
     pub fn compact(&self, num_threads: usize) -> io::Result<SegmentMeta> {
         self.ensure_writable()?;
         let _m = self.maintenance.merge_lock.lock();
         self.flush_l0(num_threads)?;
         let cur = self.snap.load_full();
-        if cur.segments.len() > 1 || !cur.tombstones.iter().all(SegmentTombstones::is_empty) {
+        if cur.segments.len() > 1
+            || !cur.tombstones.iter().all(SegmentTombstones::is_empty)
+            || cur.segments.iter().any(|seg| seg.wants_merge())
+        {
             let all: Vec<usize> = (0..cur.segments.len()).collect();
             self.merge(cur, &all, num_threads)?;
         }
@@ -714,6 +719,7 @@ impl EngineCore {
         #[cfg(test)]
         tests::fail_this_write()?;
         let s = self.snap.load();
+        s.check_ids()?;
         let full = l0_over(&s, FULL_FACTOR);
         let many = s.segments.len() >= MAX_DUE_SEGMENTS
             && merge_candidates(&s, 1).len() >= MAX_DUE_SEGMENTS;
@@ -1878,6 +1884,7 @@ pub(crate) mod tests {
             assert!(v["raw_bytes"].as_u64().unwrap() > 0);
             v["raw_bytes"] = (200u64 << 20).into();
             fs::write(&meta, v.to_string()).unwrap();
+            fs::remove_file(meta.with_file_name("sums.bin")).unwrap();
         }
         let eng = TalonEngine::open(&dir.0).unwrap();
         assert_eq!(merge_candidates(&eng.snap.load(), 1).len(), 0);

@@ -12,7 +12,7 @@ use super::{
 use crate::analyzer::Analyzer;
 use crate::block_zstd::PackDict;
 use crate::codec::{
-    decode_block_docs, extract_doc_positions, prepare_block_positions, BlockHeader,
+    decode_block_docs, extract_doc_positions, prepare_checked_positions, BlockHeader,
     DecodedPosBlock, BLOCK_LEN,
 };
 use crate::dict::TermMeta;
@@ -193,7 +193,7 @@ fn read_words(source: &MmapSegment) -> io::Result<(WordTable, Vec<TermMeta>)> {
     };
     let read_terms = || {
         let (mut bytes, mut spans, mut metas) = (Vec::new(), Vec::new(), Vec::new());
-        source.dict.for_each_chunk(|terms, of_terms| {
+        source.dict().for_each_chunk(|terms, of_terms| {
             terms.for_each_bytes_in_blocks(0, usize::MAX, 0, usize::MAX, |_, word| {
                 let (start, end) = add(&mut bytes, word);
                 spans.push((start, end, ()));
@@ -291,15 +291,15 @@ impl ListReader {
             self.len = 1;
             return true;
         }
-        let block = &source.postings_mmap[self.at..];
+        let block = &source.postings.raw()[self.at..];
         let header = BlockHeader::read_from(block, self.last_doc, self.is_first);
         let payload = &block[header.header_bytes()..];
         self.len = 0;
         if header.last_doc >= first {
             decode_block_docs(BitPacker4x::new(), &header, payload, &mut self.docs);
             self.len = header.count();
-            prepare_block_positions(
-                &source.positions_mmap,
+            prepare_checked_positions(
+                &source.positions,
                 self.positions_at,
                 header.pos_byte_len,
                 self.len,
@@ -338,7 +338,7 @@ impl ListReader {
             out.clear();
             out.push(position);
         } else {
-            let file = &source.positions_mmap;
+            let file = source.positions.raw();
             extract_doc_positions(BitPacker4x::new(), file, &mut self.positions, self.slot, out);
         }
     }
@@ -400,7 +400,13 @@ impl SegmentLists<'_> {
         for w in of_term {
             let source = usize::from(w.chunk);
             let reader = &mut room.readers[source];
-            reader.begin(self.metas[source][w.at as usize]);
+            let meta = self.metas[source][w.at as usize];
+            if !meta.is_pulsed() {
+                let file = &self.parts[source].segment.postings;
+                // Checked here for all blocks, which `next_block` reads one by one.
+                file.slice(meta.postings_offset as usize, meta.postings_len() as usize);
+            }
+            reader.begin(meta);
             (reader.term, reader.found) = (w.at, 0);
             let place = reader.find(&self.parts[source]);
             if place != GONE {

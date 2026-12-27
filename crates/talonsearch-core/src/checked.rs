@@ -1,0 +1,510 @@
+//! The files of a segment, with checksums that are compared when a part is first read.
+//!
+//! One wrong byte in a list or in an ID gives a wrong answer that looks right. So `sums.bin` has a
+//! checksum for every few KiB of each other file. Opening a segment reads almost nothing of
+//! them: each piece is checked once, by the first request that needs it.
+//!
+//! It also has a sum of each whole file, for copies on other servers. It is that of the file as it was
+//! written, so a copy never takes a file that was damaged later for the right one.
+//!
+//! The form of `sums.bin`, with all numbers low byte first: `TSM1`; the CRC-32 of all that follows; then,
+//! for each name in `SEGMENT_FILES` but its own, the length of the file in 8 bytes (all ones without
+//! the file), its [`whole_sum`] in 8, how many pieces it has in 4, and the CRC-32 of each piece in 4.
+
+use crate::mapping::xxh64;
+use crate::segment::SEGMENT_FILES;
+use memmap2::{Advice, Mmap};
+use rayon::prelude::*;
+use std::fmt;
+use std::fs::{self, File};
+use std::io;
+use std::ops::Range;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
+
+/// Bytes that one checksum is for: four pages of memory. `docstore.bin` has one for each block, so that a
+/// wrong one does not take the documents beside it along.
+const PIECE: usize = 16 * 1024;
+const SUMS: &str = "sums.bin";
+const MAGIC: [u8; 4] = *b"TSM1";
+const DOCUMENTS: &str = "docstore.bin";
+/// Bytes of a file that are summed at once for the sum of all of it.
+const BLOCK: usize = 1 << 20;
+/// The length of a file that the segment does not have.
+const NO_FILE: u64 = u64::MAX;
+
+/// Says that a file of the index is damaged, inside an [`io::Error`].
+#[derive(Debug, Clone)]
+pub(crate) struct Damaged(String);
+
+impl fmt::Display for Damaged {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Damaged {}
+
+impl From<Damaged> for io::Error {
+    fn from(why: Damaged) -> Self {
+        Self::new(io::ErrorKind::InvalidData, why)
+    }
+}
+
+impl Damaged {
+    pub(crate) const fn new(why: String) -> Self {
+        Self(why)
+    }
+
+    /// Ends the request, up to [`whole`]. Reading goes on inside loops over millions of documents and
+    /// on several threads, where a check of every result would take time that right files do not need.
+    pub(crate) fn stop(self) -> ! {
+        resume_unwind(Box::new(self))
+    }
+}
+
+/// Whether a request failed because a file of the index is damaged.
+pub fn is_damaged(e: &io::Error) -> bool {
+    known(e).is_some()
+}
+
+/// Runs a request that only reads. It has an answer, or the error of a damaged part that it needed.
+pub(crate) fn whole<T>(run: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    // What a request keeps for later ones is written only when it is complete.
+    catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|panic| match panic.downcast::<Damaged>() {
+        Ok(why) => Err((*why).into()),
+        Err(other) => resume_unwind(other),
+    })
+}
+
+/// The checksums of one file.
+struct Sums {
+    of_piece: Vec<u32>,
+    /// A bit for each piece that is right.
+    right: Vec<AtomicU64>,
+    left: AtomicUsize,
+    all_right: AtomicBool,
+}
+
+/// What `sums.bin` says of a file.
+struct Recorded {
+    /// `NO_FILE` without the file.
+    len: u64,
+    whole: u64,
+    pieces: Vec<u32>,
+}
+
+/// The checksums of all files of a segment, as `sums.bin` has them.
+pub(crate) struct SegmentSums {
+    /// `None` in a segment of an earlier version, which has no checksums.
+    files: Option<Vec<Recorded>>,
+    segment: String,
+    damaged: Arc<AtomicBool>,
+}
+
+/// Whether a merge can make the file again when it is damaged.
+fn comes_from_documents(file: &str) -> bool {
+    let documents =
+        ["docstore.bin", "docstore.idx", "docstore.dict", "docids.bin", "meta.json", SUMS];
+    !documents.contains(&file)
+}
+
+/// How a damaged file gets right again.
+fn remedy(file: &str) -> &'static str {
+    if file == DOCUMENTS {
+        "write the documents in it again, or restore the index from a backup"
+    } else if comes_from_documents(file) {
+        "compact the index, which makes the file again from the documents, or restore a backup"
+    } else {
+        "restore the index from a backup, or build it again"
+    }
+}
+
+fn known(e: &io::Error) -> Option<Damaged> {
+    e.get_ref()?.downcast_ref::<Damaged>().cloned()
+}
+
+fn said(segment: &str, file: &str, damaged: &AtomicBool, what: impl fmt::Display) -> Damaged {
+    let why = format!("{segment}/{file} is damaged ({what}); {}", remedy(file));
+    // Once, as every request that needs it gets the error.
+    if !damaged.swap(true, Ordering::Relaxed) {
+        crate::log!("talonsearch: {why}");
+    }
+    Damaged(why)
+}
+
+impl SegmentSums {
+    /// For files that are not checked.
+    pub(crate) fn none() -> Self {
+        Self { files: None, segment: String::new(), damaged: Arc::default() }
+    }
+
+    pub(crate) fn open(dir: &Path) -> io::Result<Self> {
+        let segment = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let files = match fs::read(dir.join(SUMS)) {
+            Ok(bytes) => {
+                let wrong = || Damaged(format!("{segment}/{SUMS} is damaged; {}", remedy(SUMS)));
+                Some(parse(&bytes).ok_or_else(wrong)?)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        Ok(Self { files, segment, damaged: Arc::default() })
+    }
+
+    /// The error of a file that cannot be read, with its name and what to do.
+    pub(crate) fn told(&self, name: &str, e: &io::Error) -> Damaged {
+        known(e).unwrap_or_else(|| said(&self.segment, name, &self.damaged, e))
+    }
+
+    /// Set once a file of the segment was found to be damaged.
+    pub(crate) fn damaged(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.damaged)
+    }
+
+    /// Opens a file of the segment. One with a wrong length opens too if a merge makes it again without
+    /// reading it, and then every read of it fails.
+    pub(crate) fn file(&self, dir: &Path, name: &'static str) -> io::Result<Checked> {
+        let at = SEGMENT_FILES.iter().position(|&n| n == name);
+        let known = self.files.as_ref().and_then(|files| files.get(at?));
+        let path = dir.join(name);
+        let mmap = match File::open(&path) {
+            #[expect(unsafe_code, reason = "read-only mmap of an immutable segment file")]
+            Ok(file) => unsafe { Mmap::map(&file)? },
+            Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+        };
+        let mut file = Checked {
+            sums: known.map(|Recorded { pieces: sums, .. }| Sums {
+                of_piece: sums.clone(),
+                right: (0..sums.len().div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+                left: AtomicUsize::new(sums.len()),
+                all_right: AtomicBool::new(sums.is_empty()),
+            }),
+            mmap,
+            segment: self.segment.clone(),
+            name,
+            damaged: Arc::clone(&self.damaged),
+            broken: None,
+        };
+        if known.is_some_and(|known| known.len != file.mmap.len() as u64) {
+            let why = file.why("it has another length than was written");
+            if !comes_from_documents(name) {
+                return Err(why.into());
+            }
+            file.broken = Some(why);
+        }
+        Ok(file)
+    }
+
+    /// Whether there are checksums. Segments of earlier versions have none.
+    pub(crate) const fn are_there(&self) -> bool {
+        self.files.is_some()
+    }
+
+    /// Whether the segment has this file, as far as its checksums say.
+    pub(crate) fn has(&self, name: &str) -> Option<bool> {
+        let at = SEGMENT_FILES.iter().position(|&n| n == name)?;
+        self.files.as_ref()?.get(at).map(|file| file.len != NO_FILE)
+    }
+}
+
+/// The XXH64 of the XXH64s of the blocks of a file, each low byte first. Copies know a file by it and its
+/// length.
+fn whole_sum(blocks: impl Iterator<Item = u64>) -> u64 {
+    xxh64(&blocks.flat_map(u64::to_le_bytes).collect::<Vec<_>>())
+}
+
+/// A file of a segment as it was written: its name, length and [`whole_sum`].
+type WholeFile = (&'static str, u64, u64);
+
+/// Every file of a segment, `sums.bin` too. Reads only that. `None` for a segment of an earlier version, which has none.
+#[cfg_attr(not(test), expect(dead_code, reason = "for copies of an index on other servers"))]
+pub(crate) fn whole_files(dir: &Path) -> io::Result<Option<Vec<WholeFile>>> {
+    let Some(files) = SegmentSums::open(dir)?.files else {
+        return Ok(None);
+    };
+    let names = SEGMENT_FILES.iter().filter(|&&name| name != SUMS);
+    let files = names.zip(files).filter(|(_, file)| file.len != NO_FILE);
+    let mut all: Vec<_> = files.map(|(&name, file)| (name, file.len, file.whole)).collect();
+    let own = fs::read(dir.join(SUMS))?;
+    all.push((SUMS, own.len() as u64, whole_sum(own.chunks(BLOCK).map(xxh64))));
+    Ok(Some(all))
+}
+
+/// What is recorded of each file, in the order of `SEGMENT_FILES`.
+fn parse(bytes: &[u8]) -> Option<Vec<Recorded>> {
+    let rest = bytes.strip_prefix(&MAGIC)?;
+    let (sum, rest) = rest.split_first_chunk::<4>()?;
+    if u32::from_le_bytes(*sum) != crc32fast::hash(rest) {
+        return None;
+    }
+    let mut files = Vec::new();
+    let mut rest = rest;
+    for name in SEGMENT_FILES.iter().filter(|&&name| name != SUMS) {
+        let (len, more) = rest.split_first_chunk::<8>()?;
+        let len = u64::from_le_bytes(*len);
+        let (whole, more) = more.split_first_chunk::<8>()?;
+        let (count, more) = more.split_first_chunk::<4>()?;
+        let count = u32::from_le_bytes(*count) as usize;
+        let bytes = if len == NO_FILE { 0 } else { len };
+        if *name != DOCUMENTS && count as u64 != bytes.div_ceil(PIECE as u64) {
+            return None;
+        }
+        let (sums, more) = more.split_at_checked(4 * count)?;
+        let pieces = sums.as_chunks().0.iter().map(|s| u32::from_le_bytes(*s)).collect();
+        files.push(Recorded { len, whole: u64::from_le_bytes(*whole), pieces });
+        rest = more;
+    }
+    rest.is_empty().then_some(files)
+}
+
+/// Writes `sums.bin` for the other files of a segment, which are complete. `blocks` are the checksums of
+/// those in `docstore.bin`.
+pub(crate) fn write_sums(dir: &Path, blocks: &[u32]) -> io::Result<()> {
+    let of_file = |name: &&str| -> io::Result<Option<Vec<u8>>> {
+        if **name == *SUMS {
+            return Ok(None);
+        }
+        let file = match File::open(dir.join(name)) {
+            Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(Some([&NO_FILE.to_le_bytes()[..], &[0; 12]].concat()));
+            }
+            Err(e) => return Err(e),
+        };
+        #[expect(unsafe_code, reason = "read-only mmap of a finished segment file")]
+        let bytes = unsafe { Mmap::map(&file)? };
+        // Both in one pass, while a block is in the cache of the processor.
+        let of_block = |block: &[u8]| {
+            let pieces = if *name == DOCUMENTS { &[][..] } else { block };
+            (xxh64(block), pieces.chunks(PIECE).map(crc32fast::hash).collect::<Vec<_>>())
+        };
+        let of_blocks: Vec<_> = bytes.par_chunks(BLOCK).map(of_block).collect();
+        let whole = whole_sum(of_blocks.iter().map(|(sum, _)| *sum));
+        let mut sums = of_blocks.into_iter().flat_map(|(_, sums)| sums).collect::<Vec<_>>();
+        if *name == DOCUMENTS {
+            sums = blocks.to_vec();
+        }
+        let mut out = (bytes.len() as u64).to_le_bytes().to_vec();
+        out.extend(whole.to_le_bytes());
+        out.extend((sums.len() as u32).to_le_bytes());
+        out.extend(sums.iter().flat_map(|s| s.to_le_bytes()));
+        Ok(Some(out))
+    };
+    let files: Vec<_> = SEGMENT_FILES.par_iter().map(of_file).collect::<io::Result<_>>()?;
+    let rest = files.into_iter().flatten().collect::<Vec<_>>().concat();
+    let mut out = MAGIC.to_vec();
+    out.extend(crc32fast::hash(&rest).to_le_bytes());
+    out.extend(rest);
+    fs::write(dir.join(SUMS), out)
+}
+
+/// A file of a segment in memory. Every read checks the pieces that no read before it has checked.
+pub(crate) struct Checked {
+    mmap: Mmap,
+    sums: Option<Sums>,
+    segment: String,
+    name: &'static str,
+    damaged: Arc<AtomicBool>,
+    /// Why nothing of it can be read.
+    broken: Option<Damaged>,
+}
+
+impl fmt::Debug for Checked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{} ({} bytes)", self.segment, self.name, self.mmap.len())
+    }
+}
+
+impl Checked {
+    /// A file without checksums.
+    #[cfg(test)]
+    pub(crate) fn unchecked(path: &Path) -> io::Result<Self> {
+        #[expect(unsafe_code, reason = "read-only mmap of a file of a test")]
+        let mmap = unsafe { Mmap::map(&File::open(path)?)? };
+        let (segment, damaged) = ("a test".to_owned(), Arc::default());
+        Ok(Self { mmap, sums: None, segment, name: "its file", damaged, broken: None })
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.mmap.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.mmap.is_empty()
+    }
+
+    #[cfg(unix)]
+    pub(crate) fn advise_random(&self) {
+        let _ = self.mmap.advise(Advice::Random);
+    }
+
+    /// Why nothing can be read from this file, or from a part of it.
+    pub(crate) fn why(&self, what: impl fmt::Display) -> Damaged {
+        said(&self.segment, self.name, &self.damaged, what)
+    }
+
+    /// Ends the request with an error that came up while something of this file was unpacked.
+    #[cold]
+    pub(crate) fn stop(&self, e: &io::Error) -> ! {
+        self.told(e).stop()
+    }
+
+    /// The error, with the name of the file and what to do if it has none.
+    pub(crate) fn told(&self, e: &io::Error) -> Damaged {
+        known(e).unwrap_or_else(|| self.why(e))
+    }
+
+    /// Bytes `from..from + len`, which are as they were written. Ends the request when they are not.
+    #[inline]
+    pub(crate) fn slice(&self, from: usize, len: usize) -> &[u8] {
+        self.try_slice(from, len).unwrap_or_else(|why| why.stop())
+    }
+
+    #[inline]
+    pub(crate) fn try_slice(&self, from: usize, len: usize) -> Result<&[u8], Damaged> {
+        let bytes = from.checked_add(len).and_then(|to| self.mmap.get(from..to));
+        let Some(bytes) = bytes else {
+            return Err(match &self.broken {
+                Some(why) => why.clone(),
+                None => self.why("another file names a place after its end"),
+            });
+        };
+        if let Some(sums) = &self.sums {
+            if !sums.all_right.load(Ordering::Relaxed) && len > 0 {
+                if let Some(why) = &self.broken {
+                    return Err(why.clone());
+                }
+                self.check(sums, from / PIECE..(from + len - 1) / PIECE + 1)?;
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// The `N` bytes from `from` on, like `slice`. For loops over millions of numbers, once `all` was right.
+    #[inline]
+    pub(crate) fn number<const N: usize>(&self, from: usize) -> [u8; N] {
+        if self.sums.as_ref().is_none_or(|sums| sums.all_right.load(Ordering::Relaxed)) {
+            if let Some(bytes) = self.mmap.get(from..from + N) {
+                return bytes.try_into().unwrap();
+            }
+        }
+        *self.slice(from, N).first_chunk().unwrap()
+    }
+
+    /// The whole file.
+    pub(crate) fn all(&self) -> Result<&[u8], Damaged> {
+        self.try_slice(0, self.len())
+    }
+
+    /// All bytes, of which only those are checked that a `slice` had before.
+    #[inline]
+    pub(crate) fn raw(&self) -> &[u8] {
+        &self.mmap
+    }
+
+    /// Whether the `nth` block of `docstore.bin` is as it was written. `bytes` are what its checksum is of.
+    pub(crate) fn is_right_block(&self, nth: usize, bytes: &[u8]) -> bool {
+        let Some(sums) = &self.sums else { return true };
+        let Some((sum, word)) = sums.of_piece.get(nth).zip(sums.right.get(nth / 64)) else {
+            return false;
+        };
+        if word.load(Ordering::Relaxed) >> (nth % 64) & 1 == 1 {
+            return true;
+        }
+        let is_right = crc32fast::hash(bytes) == *sum;
+        if is_right {
+            word.fetch_or(1 << (nth % 64), Ordering::Relaxed);
+        }
+        is_right
+    }
+
+    #[inline]
+    fn check(&self, sums: &Sums, pieces: Range<usize>) -> Result<(), Damaged> {
+        for piece in pieces.clone() {
+            // Whoever sees the bit reads bytes that were there before it, so no order is needed.
+            if sums.right[piece / 64].load(Ordering::Relaxed) >> (piece % 64) & 1 == 0 {
+                return self.check_rest(sums, piece..pieces.end);
+            }
+        }
+        Ok(())
+    }
+
+    #[cold]
+    fn check_rest(&self, sums: &Sums, pieces: Range<usize>) -> Result<(), Damaged> {
+        #[cfg(unix)]
+        {
+            // The file is opened for reads in random places, which would wait for each page.
+            let from = pieces.start * PIECE;
+            let to = self.len().min(pieces.end * PIECE);
+            let _ = self.mmap.advise_range(Advice::WillNeed, from, to - from);
+        }
+        for piece in pieces {
+            let (word, bit) = (&sums.right[piece / 64], 1 << (piece % 64));
+            if word.load(Ordering::Relaxed) & bit != 0 {
+                continue;
+            }
+            let from = piece * PIECE;
+            let bytes = &self.mmap[from..self.len().min(from + PIECE)];
+            if crc32fast::hash(bytes) != sums.of_piece[piece] {
+                return Err(self.why(format_args!("bytes {from} to {}", from + bytes.len())));
+            }
+            if word.fetch_or(bit, Ordering::Relaxed) & bit == 0
+                && sums.left.fetch_sub(1, Ordering::Relaxed) == 1
+            {
+                sums.all_right.store(true, Ordering::Relaxed);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::segment::build_segment_from_docs;
+    use crate::{DocInput, IndexSchema};
+
+    /// The sum of a file as a copy works it out from what it has fetched.
+    fn sum_of(path: &Path) -> (u64, u64) {
+        let bytes = fs::read(path).unwrap();
+        let sums: Vec<u8> = bytes.chunks(1 << 20).flat_map(|b| xxh64(b).to_le_bytes()).collect();
+        (bytes.len() as u64, xxh64(&sums))
+    }
+
+    #[test]
+    fn the_sums_of_whole_files_are_those_of_the_files_as_they_were_written() {
+        let dir = std::env::temp_dir().join(format!("talon_whole_sums_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // Texts that do not pack well, for files of more than one block.
+        let mut seed = 1u64;
+        let mut word = || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_889);
+            format!("{:x} ", seed >> 20)
+        };
+        let doc =
+            |id| DocInput { id, body: (0..1500).map(|_| word()).collect(), ..DocInput::default() };
+        let docs: Vec<_> = (1..=200).map(doc).collect();
+        build_segment_from_docs(&docs, &dir, &IndexSchema::default(), 2).unwrap();
+        let written = whole_files(&dir).unwrap().unwrap();
+        let there = fs::read_dir(&dir).unwrap().count();
+        assert_eq!(written.len(), there);
+        assert!(written.iter().any(|&(_, len, _)| len > 2 << 20), "{written:?}");
+        for &(name, len, sum) in &written {
+            assert_eq!(sum_of(&dir.join(name)), (len, sum), "{name}");
+        }
+        // Damage changes the file and not what is recorded of it.
+        let path = dir.join("dict.zst");
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[77] ^= 1;
+        fs::write(&path, bytes).unwrap();
+        assert_eq!(whole_files(&dir).unwrap().unwrap(), written);
+        let before = written.iter().find(|file| file.0 == "dict.zst").unwrap();
+        assert_ne!(sum_of(&path).1, before.2);
+        fs::remove_file(dir.join(SUMS)).unwrap();
+        assert_eq!(whole_files(&dir).unwrap(), None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}

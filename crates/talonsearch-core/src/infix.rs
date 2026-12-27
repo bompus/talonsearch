@@ -6,16 +6,14 @@
 //! blocks that can match: `BlockKeys` says how the words of each block begin and how long they are,
 //! and `Grams` which blocks have three given letters.
 
-use crate::codec::MOST_PER_PACKED_BYTE;
-use crate::codec::{read_varint, write_varint};
+use crate::checked::Checked;
+use crate::codec::{read_varint, write_varint, MOST_PER_PACKED_BYTE};
 use crate::dict::{pack_checked, pack_prefix_u64, CheckedPacker, FrontCodedStrings, FC_BLOCK};
-use memmap2::Mmap;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
-use std::fs::File;
 use std::io;
 use std::ops::Range;
-use std::sync::{LazyLock, OnceLock};
+use std::sync::OnceLock;
 use zstd::bulk::Decompressor;
 
 const MAGIC: u32 = 0x544C_4936;
@@ -77,7 +75,7 @@ fn damaged(what: &str) -> io::Error {
 /// The spellings of an open segment.
 #[derive(Debug)]
 pub struct InfixDict {
-    mmap: Mmap,
+    file: Checked,
     count: usize,
     /// Where the sections are: the ends of the parts, the keys of the blocks, the parts, and twice
     /// the keys of grams and their lists.
@@ -87,33 +85,19 @@ pub struct InfixDict {
     grams: [OnceLock<Grams>; 2],
 }
 
-/// Stands in for a section that cannot be read. It is not kept, so the next search tries again.
-static NO_KEYS: LazyLock<BlockKeys> = LazyLock::new(BlockKeys::default);
-static NO_GRAMS: LazyLock<Grams> = LazyLock::new(Grams::default);
-
+/// What `read` gives, which is kept. An error ends the request and is not kept, so the next one tries
+/// again.
 fn kept<'a, T>(
+    file: &Checked,
     kept: &'a OnceLock<T>,
     read: impl FnOnce() -> io::Result<T>,
-    instead: Option<&'a T>,
-) -> Option<&'a T> {
-    if kept.get().is_none() {
-        match read() {
-            Ok(value) => {
-                let _ = kept.set(value);
-            }
-            Err(e) => {
-                crate::log!("talonsearch: cannot read the spellings of a segment: {e}");
-                return instead;
-            }
-        }
-    }
-    kept.get()
+) -> &'a T {
+    kept.get_or_init(|| read().unwrap_or_else(|e| file.stop(&e)))
 }
 
 impl InfixDict {
-    pub fn open_file(file: &File) -> io::Result<Self> {
-        #[expect(unsafe_code, reason = "read-only mmap of an immutable segment file")]
-        let mmap = unsafe { Mmap::map(file)? };
+    pub(crate) fn open(file: Checked) -> io::Result<Self> {
+        let mmap = file.raw();
         let number = |at: usize| {
             let bytes = mmap.get(at * 4..at * 4 + 4).ok_or_else(|| damaged("it is too short"))?;
             io::Result::Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
@@ -137,12 +121,19 @@ impl InfixDict {
         if number(1)? != crc32fast::hash(&mmap[8..sections[0].end]) {
             return Err(damaged("its header is not what was written"));
         }
+        file.try_slice(0, sections[0].end)?;
         let parts = std::iter::repeat_with(OnceLock::new).take(parts).collect();
-        Ok(Self { mmap, count, sections, keys: OnceLock::new(), parts, grams: Default::default() })
+        Ok(Self { file, count, sections, keys: OnceLock::new(), parts, grams: Default::default() })
     }
 
-    fn section(&self, at: usize) -> &[u8] {
-        &self.mmap[self.sections[at].clone()]
+    /// Reads the whole file.
+    pub(crate) fn is_whole(&self) -> bool {
+        self.file.all().is_ok()
+    }
+
+    fn section(&self, at: usize) -> io::Result<&[u8]> {
+        let Range { start, end } = self.sections[at].clone();
+        Ok(self.file.try_slice(start, end - start)?)
     }
 
     pub const fn block_count(&self) -> usize {
@@ -159,7 +150,7 @@ impl InfixDict {
 
     fn keys(&self) -> &BlockKeys {
         let read = || {
-            let raw = zstd::decode_all(self.section(1))?;
+            let raw = zstd::decode_all(self.section(1)?)?;
             let blocks = self.block_count();
             if raw.len() != blocks * 10 {
                 return Err(damaged("the list of its blocks has a wrong length"));
@@ -173,15 +164,18 @@ impl InfixDict {
                 longest: longest.to_vec(),
             })
         };
-        kept(&self.keys, read, Some(&NO_KEYS)).unwrap_or(&NO_KEYS)
+        kept(&self.file, &self.keys, read)
     }
 
     fn read_part(&self, unpacker: &mut Decompressor<'_>, at: usize) -> io::Result<Part> {
-        let ends = self.section(0);
+        let ends = self.section(0)?;
         let end = |at: usize| u32::from_le_bytes(ends[at * 4..at * 4 + 4].try_into().unwrap());
         let start = if at == 0 { 0 } else { end(at - 1) as usize };
-        let packed = self.section(2).get(start..end(at) as usize);
-        let packed = packed.ok_or_else(|| damaged("a part is missing"))?;
+        let end = end(at) as usize;
+        if start > end || end > self.sections[2].len() {
+            return Err(damaged("a part is missing"));
+        }
+        let packed = self.file.try_slice(self.sections[2].start + start, end - start)?;
         let size = zstd::zstd_safe::get_frame_content_size(packed).ok().flatten();
         let most = packed.len() as u64 * MOST_PER_PACKED_BYTE as u64;
         let size = size.filter(|&size| size <= most);
@@ -206,9 +200,9 @@ impl InfixDict {
         Ok(Part { words: FrontCodedStrings::from_raw(count as u32, block_ends, words), of_words })
     }
 
-    fn part(&self, at: usize) -> Option<&Part> {
+    fn part(&self, at: usize) -> &Part {
         let read = || self.read_part(&mut Decompressor::new()?, at).map(Box::new);
-        kept(&self.parts[at], read, None).map(|part| &**part)
+        kept(&self.file, &self.parts[at], read).as_ref()
     }
 
     /// Calls `each` for the words of a block that have a length in `lengths`, in order.
@@ -219,11 +213,10 @@ impl InfixDict {
         lengths: Range<usize>,
         mut each: impl FnMut(&[u8], Spelling),
     ) {
-        if let Some(part) = self.part(block / PART_BLOCKS) {
-            let (block, longest) = (block % PART_BLOCKS, lengths.end.saturating_sub(1));
-            let each = |at: u32, word: &[u8]| each(word, part.of_words[at as usize]);
-            part.words.for_each_bytes_in_blocks(block, block + 1, lengths.start, longest, each);
-        }
+        let part = self.part(block / PART_BLOCKS);
+        let (block, longest) = (block % PART_BLOCKS, lengths.end.saturating_sub(1));
+        let each = |at: u32, word: &[u8]| each(word, part.of_words[at as usize]);
+        part.words.for_each_bytes_in_blocks(block, block + 1, lengths.start, longest, each);
     }
 
     /// All spellings in order, without keeping them unpacked.
@@ -290,9 +283,9 @@ impl InfixDict {
 
     fn grams(&self, table: usize) -> &Grams {
         let read = || {
-            let raw = zstd::decode_all(self.section(3 + 2 * table))?;
+            let raw = zstd::decode_all(self.section(3 + 2 * table)?)?;
             // The lists themselves are not packed.
-            let sum = crc32fast::hash(self.section(4 + 2 * table)).to_le_bytes();
+            let sum = crc32fast::hash(self.section(4 + 2 * table)?).to_le_bytes();
             if raw.get(..4).is_some_and(|wanted| wanted != sum) {
                 return Err(damaged("the lists of its letters are not what was written"));
             }
@@ -309,7 +302,7 @@ impl InfixDict {
             }
             Ok(grams)
         };
-        kept(&self.grams[table], read, Some(&NO_GRAMS)).unwrap_or(&NO_GRAMS)
+        kept(&self.file, &self.grams[table], read)
     }
 
     /// The blocks that can have a word with `part`, which has two bytes or more, in order. With
@@ -317,7 +310,8 @@ impl InfixDict {
     pub fn blocks_with(&self, part: &[u8], title_code: bool) -> Vec<u32> {
         // Without a table of their own, words in a title or code are most of the words.
         let table = usize::from(title_code && !self.sections[5].is_empty());
-        let (grams, lists) = (self.grams(table), self.section(4 + 2 * table));
+        let lists = self.section(4 + 2 * table).unwrap_or_else(|e| self.file.stop(&e));
+        let grams = self.grams(table);
         let list = |at: usize| {
             let start = if at == 0 { 0 } else { grams.ends[at - 1] };
             &lists[start as usize..grams.ends[at] as usize]
@@ -573,8 +567,8 @@ struct Gram {
 #[cfg(test)]
 mod tests {
     use super::{InfixDict, NewInfixDict, Spelling};
+    use crate::checked::{whole, Checked};
     use std::collections::BTreeMap;
-    use std::fs::File;
 
     /// Words of few letters, so that many share their start or a part, some of them long.
     fn words(count: u64, seed: u64) -> BTreeMap<Vec<u8>, Spelling> {
@@ -600,7 +594,7 @@ mod tests {
     fn open(words: &BTreeMap<Vec<u8>, Spelling>, name: &str) -> InfixDict {
         let path = std::env::temp_dir().join(format!("talon_{name}_{}", std::process::id()));
         std::fs::write(&path, bytes_of(words)).unwrap();
-        let infix = InfixDict::open_file(&File::open(&path).unwrap()).unwrap();
+        let infix = InfixDict::open(Checked::unchecked(&path).unwrap()).unwrap();
         std::fs::remove_file(&path).unwrap();
         infix
     }
@@ -663,7 +657,7 @@ mod tests {
             let mut bytes = right.clone();
             bytes[at] ^= 1;
             std::fs::write(&path, bytes).unwrap();
-            let Ok(infix) = InfixDict::open_file(&File::open(&path).unwrap()) else {
+            let Ok(infix) = InfixDict::open(Checked::unchecked(&path).unwrap()) else {
                 continue;
             };
             let mut seen = 0;
@@ -680,8 +674,8 @@ mod tests {
                 });
                 has
             };
-            let blocks = infix.blocks_with(b"ab", false);
-            assert!(blocks.is_empty() || read.is_err() || blocks.iter().all(has), "byte {at}");
+            let is_right = whole(|| Ok(infix.blocks_with(b"ab", false).iter().all(has)));
+            assert!(read.is_err() || is_right.unwrap_or(true), "byte {at}");
         }
         std::fs::remove_file(&path).unwrap();
     }

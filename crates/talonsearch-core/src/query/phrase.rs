@@ -4,6 +4,7 @@ use super::cursor::{
 };
 use super::filter::{doc_passes_filter, filter_doc_bounds, select_sorted_docs};
 use super::scorers::TitlePass1Outcome;
+use crate::checked::Checked;
 use crate::codec::{bm25f_score_from_qtf, DecodedPosBlock};
 use crate::dict::TermMeta;
 use crate::doc::{FieldMask, FieldWeights, SortBy};
@@ -43,7 +44,7 @@ pub(super) fn search_l1_phrase_scored(
     for (i, st) in stems.iter().enumerate() {
         let found = match cached_metas {
             Some(cm) => cm[i],
-            None => seg.dict.lookup_term(st),
+            None => seg.dict().lookup_term(st),
         };
         match found {
             Some((tid, m)) => {
@@ -110,7 +111,7 @@ pub(super) fn search_l1_phrase_scored(
                                pos_scratch: &mut [Vec<u32>]|
      -> TitlePass1Outcome {
         let mut title_metas_vec: Vec<ScoredMeta> = Vec::new();
-        let (postings_ref, positions_ref, active_metas): (&[u8], &[u8], &[ScoredMeta]) =
+        let (postings_ref, positions_ref, active_metas): (&Checked, &Checked, &[ScoredMeta]) =
             if title_only {
                 title_metas_vec.reserve(metas.len());
                 for sm in &metas {
@@ -119,9 +120,9 @@ pub(super) fn search_l1_phrase_scored(
                     };
                     title_metas_vec.push(ScoredMeta::with_global_idf(sm.tid, tm, sm.term_idf));
                 }
-                (&seg.title_postings_mmap, &seg.title_positions_mmap, &title_metas_vec)
+                (&seg.title_postings, &seg.title_positions, &title_metas_vec)
             } else {
-                (&seg.postings_mmap, &seg.positions_mmap, &metas)
+                (&seg.postings, &seg.positions, &metas)
             };
 
         let mut pass_order_arr = [0usize; 16];

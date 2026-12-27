@@ -67,7 +67,7 @@ pub(super) fn corrections(
         let word = lowercase(typed);
         let stem = analyzer.stem_owned(&word);
         let in_segments =
-            parts.iter().flat_map(|p| p.segments).filter_map(|s| s.dict.lookup_term(&stem));
+            parts.iter().flat_map(|p| p.segments).filter_map(|s| s.dict().lookup_term(&stem));
         let in_memory = parts.iter().map(|p| p.l0.term_df(&stem));
         let docs = in_segments.map(|(_, m)| m.df).chain(in_memory).fold(0, u32::saturating_add);
         if docs > 0 {

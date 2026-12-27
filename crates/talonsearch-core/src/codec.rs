@@ -1,4 +1,5 @@
 use crate::block_zstd::{fill, make_room, unpack, Buffer, UnpackDict};
+use crate::checked::Checked;
 use crate::dict::TermMeta;
 use crate::query::profile::count_position_block;
 use crate::schema::IndexSchema;
@@ -1084,6 +1085,19 @@ impl Default for DecodedPosBlock {
             deltas: Vec::new(),
         }
     }
+}
+
+/// `prepare_block_positions` for a file with checksums. After it, the file can be read without them up to
+/// the end of the block.
+pub(crate) fn prepare_checked_positions(
+    positions: &Checked,
+    pos_offset: u64,
+    pos_byte_len: u32,
+    doc_count: usize,
+    cache: &mut DecodedPosBlock,
+) {
+    positions.slice(pos_offset as usize, (pos_byte_len & POS_LEN_MASK) as usize);
+    prepare_block_positions(positions.raw(), pos_offset, pos_byte_len, doc_count, cache);
 }
 
 /// Parses Segment v2.1 position block metadata in O(1) for `all_single` blocks (or from adaptive

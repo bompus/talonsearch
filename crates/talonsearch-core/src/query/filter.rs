@@ -1,5 +1,6 @@
 use super::cursor::{drain_heap_sorted, push_top_k, PostingCursor, ScoredDoc, ScoredMeta};
 use super::profile::count_doc_block;
+use crate::checked::Checked;
 use crate::codec::{decode_block_docs, for_each_run, BLOCK_LEN};
 use crate::doc::{FacetCounts, FilterSpec, SortBy};
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
@@ -262,7 +263,7 @@ impl DocCollector {
     /// `postings`. Leaves out most of those that are not in `filter_bm`.
     pub(super) fn insert_term(
         &mut self,
-        postings: &[u8],
+        postings: &Checked,
         bp: BitPacker4x,
         sm: ScoredMeta,
         filter_bm: Option<&RoaringBitmap>,
@@ -323,7 +324,7 @@ pub(super) fn docs_with_any(
     let bounds = filter_doc_bounds(filter_bm, filter_range).unwrap_or((0, u32::MAX));
     let mut docs = DocCollector::new(seg, metas.iter().map(|m| u64::from(m.meta.df)).sum());
     for &sm in metas {
-        docs.insert_term(&seg.postings_mmap, bp, sm, filter_bm, bounds);
+        docs.insert_term(&seg.postings, bp, sm, filter_bm, bounds);
     }
     let mut docs = docs.into_bitmap();
     if let Some(bm) = filter_bm {
@@ -346,7 +347,7 @@ pub(super) fn build_excluded_bitmap(
 ) -> RoaringBitmap {
     let metas: Vec<ScoredMeta> = exclude_stems
         .iter()
-        .filter_map(|st| seg.dict.lookup_term(st))
+        .filter_map(|st| seg.dict().lookup_term(st))
         .map(|(tid, meta)| ScoredMeta::with_global_idf(tid, meta, 1.0))
         .collect();
     let none = SegmentTombstones::empty();

@@ -150,7 +150,7 @@ type Found = (u32, u32);
 
 /// Whether some document in `seg` has the stem in the fields searched.
 fn in_fields(seg: &MmapSegment, tid: u32, field_mask: FieldMask) -> bool {
-    let [title, code, body] = seg.dict.max_field_tfs(tid);
+    let [title, code, body] = seg.dict().max_field_tfs(tid);
     match field_mask {
         FieldMask::All => true,
         FieldMask::TitleAndCode => title > 0 || code > 0,
@@ -203,7 +203,7 @@ pub(super) fn expand_everywhere(
             let mut text = String::new();
             let mut cache = TermStringCache::default();
             let found = tids.into_iter().map(|tid| {
-                let stem = seg.dict.get_term_cached(tid, &mut cache);
+                let stem = seg.dict().get_term_cached(tid, &mut cache);
                 text.push_str(stem);
                 (tid, stem.len() as u32)
             });
@@ -252,7 +252,7 @@ pub(super) fn expand_everywhere(
             }
             let unknown = (0..count).filter(|&number| !known[number]);
             let found = unknown.filter_map(|number| {
-                let (tid, _) = seg.dict.lookup_term(stems.texts[number])?;
+                let (tid, _) = seg.dict().lookup_term(stems.texts[number])?;
                 Some((number as u32, tid))
             });
             found.collect::<Vec<_>>()
@@ -267,7 +267,7 @@ pub(super) fn expand_everywhere(
     for (seg, here) in segments.iter().zip(&in_segments) {
         for &(number, tid) in here {
             let df = &mut stems.dfs[number as usize];
-            *df = df.saturating_add(seg.dict.term_meta(tid).df);
+            *df = df.saturating_add(seg.dict().term_meta(tid).df);
         }
     }
 
@@ -288,7 +288,7 @@ pub(super) fn expand_everywhere(
         let words: usize = in_segments.iter().map(Vec::len).sum();
         let counts = for_each_segment(segments, many && words > PARALLEL_COUNTS, |i, seg| {
             let (range, docs) = CustomerRange::of(seg, customer)?;
-            let df = |&(_, tid): &(u32, u32)| range.df(tid, seg.dict.term_meta(tid));
+            let df = |&(_, tid): &(u32, u32)| range.df(tid, seg.dict().term_meta(tid));
             Some((docs, in_segments[i].iter().map(df).collect::<Vec<_>>()))
         });
         for (here, found) in in_segments.iter().zip(counts) {
@@ -324,7 +324,7 @@ pub(super) fn expand_everywhere(
                     .map(|&(number, tid)| (number as usize, tid))
                     .filter(|&(number, _)| stems.is_of(number, pattern))
                     .map(|(number, tid)| {
-                        ScoredMeta::with_global_idf(tid, seg.dict.term_meta(tid), idfs[number])
+                        ScoredMeta::with_global_idf(tid, seg.dict().term_meta(tid), idfs[number])
                     })
                     .collect()
             };
@@ -361,7 +361,7 @@ pub(super) fn stems_of(
             let mut cache = TermStringCache::default();
             let mut list = StemList::default();
             for &tid in &tids[i] {
-                list.push(seg.dict.get_term_cached(tid, &mut cache));
+                list.push(seg.dict().get_term_cached(tid, &mut cache));
             }
             list
         });
@@ -389,7 +389,7 @@ pub(super) fn expand_weighed(
     let segments = for_each_segment(segments, many, |_, seg| {
         // Only what is here, because the other indexes can have many more.
         let find = |(number, text): (usize, &String)| {
-            let (tid, meta) = seg.dict.lookup_term(text)?;
+            let (tid, meta) = seg.dict().lookup_term(text)?;
             let counts = in_fields(seg, tid, field_mask);
             counts.then(|| (number, ScoredMeta::with_global_idf(tid, meta, weights.idfs[number])))
         };
@@ -530,7 +530,7 @@ fn resolve_fuzzy_tids(
     let mut tids: Vec<u32> = Vec::new();
 
     analyzer.with_stem_lower(lower, |stem| {
-        if let Some((tid, _)) = seg.dict.lookup_term(stem) {
+        if let Some((tid, _)) = seg.dict().lookup_term(stem) {
             tids.push(tid);
         }
     });

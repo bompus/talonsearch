@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod tests;
 
+use crate::checked::whole;
 use crate::doc::{CompleteRequest, Completions, SearchRequest, SearchResponse, MAX_COMPLETIONS};
 use crate::mapping::DocMapper;
 use crate::query::{complete, execute_corrected, Part};
@@ -59,10 +60,10 @@ impl<'a> SeveralIndexes<'a> {
     }
 
     /// What each index has now.
-    fn now(&self) -> Vec<Arc<EngineSnapshot>> {
+    fn now(&self) -> io::Result<Vec<Arc<EngineSnapshot>>> {
         let now = |engine: &&TalonEngine| {
-            engine.maybe_refresh_reader();
-            engine.snap.load_full()
+            engine.maybe_refresh_reader()?;
+            Ok(engine.snap.load_full())
         };
         self.engines.iter().map(now).collect()
     }
@@ -70,18 +71,22 @@ impl<'a> SeveralIndexes<'a> {
     /// Like [`crate::EngineCore::search`]. Each hit names its index. Equal scores come in the order of a single
     /// index, and what is still equal in the order of the indexes.
     pub fn search(&self, req: &SearchRequest) -> io::Result<SearchResponse> {
-        let now = self.now();
-        let keys = self.mapper().has_string_ids();
-        execute_corrected(&self.parts(&now), self.schema(), req, keys, false)
+        whole(|| {
+            let now = self.now()?;
+            let keys = self.mapper().has_string_ids();
+            execute_corrected(&self.parts(&now), self.schema(), req, keys, false)
+        })
     }
 
     /// Like [`crate::EngineCore::complete`].
     pub fn complete(&self, req: &CompleteRequest) -> io::Result<Completions> {
-        let now = self.now();
-        let limit = req.limit.clamp(1, MAX_COMPLETIONS);
-        let parts = self.parts(&now);
-        let completions = complete(&parts, self.schema(), &req.q, &req.filter, limit)?;
-        Ok(Completions { completions })
+        whole(|| {
+            let now = self.now()?;
+            let limit = req.limit.clamp(1, MAX_COMPLETIONS);
+            let parts = self.parts(&now);
+            let completions = complete(&parts, self.schema(), &req.q, &req.filter, limit)?;
+            Ok(Completions { completions })
+        })
     }
 
     fn parts<'b>(&'b self, now: &'b [Arc<EngineSnapshot>]) -> Vec<Part<'b>> {
