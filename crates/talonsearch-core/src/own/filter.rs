@@ -46,6 +46,11 @@ impl OwnFilter {
         matches!(self.how, How::None)
     }
 
+    /// The name of the field that it is about.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     /// The field that it is about. Its place differs between indexes, so everything looks for these.
     pub(crate) fn field(&self) -> (&str, FieldKind) {
         (&self.name, self.kind)

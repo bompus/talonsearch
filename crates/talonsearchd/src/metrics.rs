@@ -7,6 +7,7 @@ use std::collections::VecDeque;
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use talonsearch_core::own::OwnFilter;
 use talonsearch_core::{FieldMask, FilterSpec, IndexSizes, QueryKind, SearchRequest, SortBy};
 
 const KINDS: [&str; 8] =
@@ -68,7 +69,7 @@ struct SlowSearch {
     query: Option<String>,
     fields: FieldMask,
     /// The filters that were set, without their values.
-    filters: Vec<&'static str>,
+    filters: Vec<String>,
     excluded_words: usize,
     sort_by: SortBy,
     limit: usize,
@@ -100,7 +101,7 @@ fn query_text(q: &QueryKind) -> String {
     text
 }
 
-fn filters_of(f: &FilterSpec) -> Vec<&'static str> {
+fn filters_of(f: &FilterSpec) -> Vec<String> {
     let set = [
         ("tenant_id", f.tenant_id.is_some()),
         ("tenant_ids", f.tenant_ids.is_some()),
@@ -113,7 +114,12 @@ fn filters_of(f: &FilterSpec) -> Vec<&'static str> {
         ("year_min", f.year_min.is_some()),
         ("year_max", f.year_max.is_some()),
     ];
-    set.into_iter().filter_map(|(name, on)| on.then_some(name)).collect()
+    let built_in = set.into_iter().filter(|(_, on)| *on).map(|(name, _)| name);
+    let mut names: Vec<String> =
+        built_in.chain(f.own.iter().map(OwnFilter::name)).map(str::to_owned).collect();
+    // A range with something left out is two conditions on one field.
+    names.dedup();
+    names
 }
 
 impl SlowLog {
@@ -320,6 +326,16 @@ mod tests {
             log.add("a", &req("secret"), Duration::from_secs(1), 0);
         }
         assert_eq!(read(&log)["searches"].as_array().unwrap().len(), SLOW_KEPT);
+
+        // Own fields too, each once and without what is wanted of them.
+        let schema = serde_json::from_str(r#"{"filters":{"brand":"text","price":"number"}}"#);
+        let mapper = talonsearch_core::DocMapper::new(&schema.unwrap());
+        let filter = serde_json::json!({ "price": { "min": 1, "not": 7 }, "brand": "private" });
+        let filter = mapper.read_filter(filter).unwrap();
+        let own = SearchRequest { filter, ..SearchRequest::default() };
+        log.add("a", &own, Duration::from_secs(1), 0);
+        assert_eq!(read(&log)["searches"][0]["filters"], serde_json::json!(["brand", "price"]));
+        assert!(!read(&log).to_string().contains("private"));
 
         let log = SlowLog::new(Some(Duration::ZERO), true);
         log.add("a", &req("shown"), Duration::ZERO, 0);
