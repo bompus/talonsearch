@@ -529,7 +529,9 @@ impl Copy {
             self.serve()?;
         }
         self.at = Some(at);
-        *self.progress.current.lock() = Some(asked);
+        // The log may have been followed since, while the files came.
+        let mut current = self.progress.current.lock();
+        *current = (*current).max(Some(asked));
         Ok(())
     }
 
@@ -921,5 +923,21 @@ mod tests {
         connected(&mut copy, Copy::round).unwrap();
         assert!(copy.reg.get("docs").unwrap().get_doc(2).unwrap().is_some());
         assert!(TalonEngine::open_read_only_live(&root).unwrap().get_doc(2).unwrap().is_some());
+    }
+
+    /// Files can take long to arrive, and the log is followed meanwhile.
+    #[test]
+    fn new_files_do_not_make_a_copy_look_further_behind() {
+        let (leader, mut copy, _dir) = leader_and_copy("behind");
+        let docs = leader.create_or_build("docs", IndexSchema::default(), None, 1).unwrap();
+        docs.upsert_live(doc(1, "one")).unwrap();
+        connected(&mut copy, Copy::round).unwrap();
+        // As if the log had been followed after the state was asked for.
+        let later = Some(Instant::now() + Duration::from_secs(60));
+        *copy.progress.current.lock() = later;
+        docs.upsert_live(doc(2, "two")).unwrap();
+        docs.compact(1).unwrap();
+        connected(&mut copy, Copy::take_state).unwrap();
+        assert_eq!(*copy.progress.current.lock(), later);
     }
 }
