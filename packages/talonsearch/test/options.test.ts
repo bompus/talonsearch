@@ -145,6 +145,13 @@ test("an option that is null counts as left out", () => {
   expect(hits).toEqual(index.search("backpack", opts).hits);
 });
 
+test("a filter that is not enumerable is not left out", () => {
+  for (const include_docs of [false, true]) {
+    const opts = Object.defineProperty({ include_docs }, "filter", { value: { tenant_id: 7 } });
+    expect(index.search("backpack OR mug", opts).hits.map((h) => h.id)).toEqual([1]);
+  }
+});
+
 test("a structured search for part of a word returns snippets", () => {
   const queries: QueryKind[] = [
     { kind: "infix", needle: "ackpac", highlight: true },

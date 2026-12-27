@@ -84,6 +84,7 @@ const SEARCH = namesOf<SimpleSearchOptions>({
   ...SHARED,
   strict_syntax: true,
 });
+export const SEARCH_OPTIONS = Object.keys(SEARCH) as (keyof SimpleSearchOptions)[];
 const COMPLETE = namesOf<CompleteOptions>({ limit: true, filter: true });
 const IDS = namesOf<IdsOptions>({
   filter: true,
