@@ -851,10 +851,12 @@ impl<'q> Reader<'q> {
             self.note(list.open, "there is nothing in the parentheses");
         }
         let excluded = list.excluded;
-        let joined = list.runs.len() > 1;
-        // What is excluded as a list without `AND` is excluded one by one. A second `-` in it
-        // changes nothing, as in `--draft`.
-        if excluded && !list.runs.iter().any(|r| r.and) && (list.none.is_empty() || !joined) {
+        // What is excluded as a list without `AND` is excluded one by one. One with an exclusion of its
+        // own is excluded as a whole: `-(draft -final)` leaves out drafts that are not final. A second
+        // sign alone changes nothing, as in `--draft`.
+        let only_excludes = list.star.is_none() && list.runs.iter().all(|r| r.items.is_empty());
+        let is_simple = list.none.is_empty() || only_excludes;
+        if excluded && !list.runs.iter().any(|r| r.and) && is_simple {
             let items = list.runs.into_iter().flat_map(|r| r.items).chain(list.none);
             return self.list().none.extend(items);
         }
@@ -1547,6 +1549,9 @@ mod tests {
         let is = |q: &QueryKind| finds(q, has);
         match query {
             QueryKind::MatchAll => true,
+            QueryKind::Terms { terms, field_mask: FieldMask::Title, .. } => {
+                terms.iter().all(|t| t == "tin") && has("title tin")
+            }
             QueryKind::Terms { terms, require_all: true, .. } => {
                 !terms.is_empty() && terms.iter().all(|t| has(t))
             }
@@ -1563,7 +1568,7 @@ mod tests {
     /// Which of all such documents a text finds.
     fn found(text: &str) -> Vec<usize> {
         let read = read(text, &BuiltIn);
-        let words = ["red", "mug", "blue", "tin", "red mug"];
+        let words = ["red", "mug", "blue", "tin", "red mug", "title tin"];
         let is_found = |doc: &usize| {
             let has =
                 |w: &str| words.iter().zip(0..).any(|(have, i)| *have == w && doc >> i & 1 == 1);
@@ -1619,5 +1624,293 @@ mod tests {
             }
         }
         assert!(compared > 20_000, "{compared}");
+    }
+
+    /// What a person means by a text, for comparison with how it is read.
+    #[derive(Clone, Debug)]
+    enum Meant {
+        /// One of `LEAVES`.
+        Leaf(usize),
+        Group(Box<Listed>),
+    }
+
+    /// Lists joined by `OR`, each with whether `AND` joins it, and what is excluded behind them.
+    #[derive(Clone, Debug, Default)]
+    struct Listed {
+        runs: Vec<(bool, Vec<Meant>)>,
+        none: Vec<Meant>,
+    }
+
+    /// How each is typed, by which of the words of `found` it finds documents, and whether it is required
+    /// where neither `AND` nor `OR` joins it.
+    const LEAVES: [(&str, usize, bool); 6] = [
+        ("red", 0, false),
+        ("mu*", 1, false),
+        ("*lu*", 2, true),
+        ("tin", 3, false),
+        ("\"red mug\"", 4, true),
+        ("(@title tin)", 5, false),
+    ];
+
+    impl Meant {
+        fn is_required(&self) -> bool {
+            match self {
+                Self::Leaf(leaf) => LEAVES[*leaf].2,
+                Self::Group(list) => list.is_required(),
+            }
+        }
+
+        fn finds(&self, doc: usize) -> bool {
+            match self {
+                Self::Leaf(leaf) => doc >> LEAVES[*leaf].1 & 1 == 1,
+                Self::Group(list) => list.finds(doc),
+            }
+        }
+
+        /// Whether it leaves out a document when it is excluded.
+        fn leaves_out(&self, doc: usize) -> bool {
+            let Self::Group(list) = self else { return self.finds(doc) };
+            let mut items = list.runs.iter().flat_map(|(_, items)| items);
+            if list.runs.iter().all(|(_, items)| items.is_empty()) {
+                // A second sign changes nothing.
+                list.none.iter().any(|x| x.leaves_out(doc))
+            } else if list.none.is_empty() && !list.runs.iter().any(|(and, _)| *and) {
+                // Either of the others.
+                items.any(|x| x.finds(doc))
+            } else {
+                list.finds(doc)
+            }
+        }
+
+        fn text(&self, gap: &mut dyn FnMut() -> bool) -> String {
+            match self {
+                Self::Leaf(leaf) => LEAVES[*leaf].0.to_owned(),
+                Self::Group(list) => {
+                    let space = |yes: bool| if yes { " " } else { "" };
+                    let (first, last) = (space(gap()), space(gap()));
+                    format!("({first}{}{last})", list.text(gap))
+                }
+            }
+        }
+    }
+
+    /// What an excluded part leaves out, one by one.
+    fn excluded(x: &Meant, out: &mut Vec<Meant>) {
+        match x {
+            Meant::Group(list) if list.runs.iter().all(|(_, items)| items.is_empty()) => {
+                list.none.iter().for_each(|x| excluded(x, out));
+            }
+            Meant::Group(list)
+                if list.none.is_empty() && !list.runs.iter().any(|(and, _)| *and) =>
+            {
+                out.extend(list.runs.iter().flat_map(|(_, items)| items).cloned());
+            }
+            _ => out.push(x.clone()),
+        }
+    }
+
+    impl Listed {
+        fn is_required(&self) -> bool {
+            self.runs.iter().flat_map(|(_, items)| items).any(Meant::is_required)
+        }
+
+        fn finds(&self, doc: usize) -> bool {
+            if self.none.iter().any(|x| x.leaves_out(doc)) {
+                return false;
+            }
+            let any = |items: &[Meant]| items.iter().any(|x| x.finds(doc));
+            let all = |items: &[Meant]| items.iter().all(|x| x.finds(doc));
+            match &self.runs[..] {
+                [] => true,
+                [(_, items)] if items.is_empty() => true,
+                [(true, items)] => all(items),
+                [(false, items)] if self.is_required() => {
+                    items.iter().filter(|x| x.is_required()).all(|x| x.finds(doc))
+                }
+                runs => runs.iter().any(|(and, items)| if *and { all(items) } else { any(items) }),
+            }
+        }
+
+        /// Each sign in one of the ways that it can be typed.
+        fn text(&self, gap: &mut dyn FnMut() -> bool) -> String {
+            let mut out = String::new();
+            for (n, (and, items)) in self.runs.iter().enumerate() {
+                if n > 0 {
+                    let (sign, before, after) = (gap(), gap(), gap());
+                    let space = |yes: bool| if yes { " " } else { "" };
+                    let joined = [space(before), "|", space(after)].concat();
+                    out += if sign { " OR " } else { &joined };
+                }
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out += if *and { " AND " } else { " " };
+                    }
+                    out += &item.text(gap);
+                }
+            }
+            for x in &self.none {
+                // `AND NOT` makes the list one that `AND` joins, so it stands only behind such a list.
+                if !out.is_empty() {
+                    let is_all = matches!(&self.runs[..], [(true, _)]);
+                    out += if is_all && gap() { " AND " } else { " " };
+                }
+                out = out + if gap() { "-" } else { "NOT " } + &x.text(gap);
+            }
+            out
+        }
+
+        /// In a search of only words, brackets are punctuation, but for those around what is excluded.
+        fn of_only_words(self) -> Self {
+            let mut plain = Self::default();
+            let mut words = Vec::new();
+            for item in self.runs.into_iter().flat_map(|(_, items)| items) {
+                if let Meant::Group(list) = item {
+                    let list = list.of_only_words();
+                    words.extend(list.runs.into_iter().flat_map(|(_, items)| items));
+                    plain.none.extend(list.none);
+                } else {
+                    words.push(item);
+                }
+            }
+            for item in self.none {
+                plain.none.push(match item {
+                    Meant::Group(list) => Meant::Group(Box::new(list.of_only_words())),
+                    leaf @ Meant::Leaf(_) => leaf,
+                });
+            }
+            if !words.is_empty() {
+                plain.runs.push((false, words));
+            }
+            plain
+        }
+
+        /// The same in a structured search.
+        fn structured(&self) -> QueryKind {
+            let of = |x: &Meant| match x {
+                Meant::Leaf(leaf) => {
+                    let (typed, ..) = LEAVES[*leaf];
+                    read(typed, &BuiltIn).tree
+                }
+                Meant::Group(list) => list.structured(),
+            };
+            let mut left_out = Vec::new();
+            self.none.iter().for_each(|x| excluded(x, &mut left_out));
+            let mut lists = Lists { none: left_out.iter().map(of).collect(), ..Lists::default() };
+            match &self.runs[..] {
+                [(true, items)] => lists.all = items.iter().map(of).collect(),
+                [(false, items)] if self.is_required() => {
+                    let (required, others): (Vec<&Meant>, Vec<&Meant>) =
+                        items.iter().partition(|x| x.is_required());
+                    lists.all = required.into_iter().map(of).collect();
+                    lists.prefer = others.into_iter().map(of).collect();
+                }
+                runs => {
+                    for (and, items) in runs {
+                        let items: Vec<QueryKind> = items.iter().map(of).collect();
+                        if *and {
+                            let all = Lists { all: items, ..Lists::default() };
+                            lists.any.push(all.into_query(false));
+                        } else {
+                            lists.any.extend(items);
+                        }
+                    }
+                }
+            }
+            lists.into_query(false)
+        }
+    }
+
+    /// Lists of one to three with each sign between them and each behind them, and with one of `inside` in
+    /// every place.
+    fn lists_with(inside: &[Meant], leaf: &mut impl FnMut() -> Meant) -> Vec<Listed> {
+        let mut out = Vec::new();
+        for shape in 0..6 {
+            for excluded in 0..3 {
+                if shape == 0 && excluded == 0 {
+                    continue;
+                }
+                let mut leaves = |n: usize| (0..n).map(|_| leaf()).collect::<Vec<_>>();
+                let runs = match shape {
+                    0 => vec![],
+                    1 => vec![(false, leaves(1))],
+                    2 => vec![(false, leaves(2))],
+                    3 => vec![(true, leaves(2))],
+                    4 => vec![(false, leaves(1)), (false, leaves(1))],
+                    _ => vec![(true, leaves(2)), (false, leaves(1))],
+                };
+                let plain = Listed { runs, none: leaves(excluded) };
+                let places = plain.runs.iter().map(|(_, items)| items.len()).sum::<usize>();
+                for x in inside {
+                    for place in 0..places + excluded {
+                        let mut list = plain.clone();
+                        let items = list.runs.iter_mut().flat_map(|(_, items)| items);
+                        let at = items.chain(&mut list.none).nth(place);
+                        *at.unwrap() = x.clone();
+                        out.push(list);
+                    }
+                }
+                out.push(plain);
+            }
+        }
+        out
+    }
+
+    /// Every sign inside every other, two deep, as it is read and as a structured search, against what the
+    /// guide says that it means.
+    #[test]
+    fn a_text_means_what_the_guide_says_however_its_signs_are_nested() {
+        let mapper = DocMapper::new(&IndexSchema::default());
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut random = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 8) as usize % n
+        };
+        let mut leaf = {
+            let mut random = random;
+            move || Meant::Leaf(random(LEAVES.len()))
+        };
+        let groups = |lists: Vec<Listed>| -> Vec<Meant> {
+            lists.into_iter().map(|list| Meant::Group(Box::new(list))).collect()
+        };
+        let inner = groups(lists_with(&[], &mut leaf));
+        let middle = groups(lists_with(&inner, &mut leaf));
+        let (mut compared, mut wrong) = (0, Vec::new());
+        for list in lists_with(&middle, &mut leaf) {
+            let text = list.text(&mut || random(2) == 0);
+            let has_any = |signs: &[&str]| signs.iter().any(|sign| text.contains(sign));
+            let list = if has_any(&["mu*", "@", " AND ", " OR ", "|"]) {
+                list
+            } else if !has_any(&["*", "\""]) {
+                list.of_only_words()
+            } else {
+                // Only a phrase or `*parts*`, each with brackets of its own meaning.
+                continue;
+            };
+            let want: Vec<usize> = (0..64).filter(|&doc| list.finds(doc)).collect();
+            let query = list.structured();
+            let has = |doc: usize| {
+                move |word: &str| {
+                    let words = ["red", "mug", "blue", "tin", "red mug", "title tin"];
+                    words.iter().zip(0..).any(|(w, i)| *w == word && doc >> i & 1 == 1)
+                }
+            };
+            let structured: Vec<usize> = (0..64).filter(|&doc| finds(&query, &has(doc))).collect();
+            assert_eq!(structured, want, "{text} {query:?}");
+            let _ = check(&text, &mapper);
+            compared += 1;
+            if found(&text) != want {
+                wrong.push(text);
+            }
+        }
+        wrong.sort_by_key(String::len);
+        assert!(
+            wrong.is_empty(),
+            "{} of {compared}: {:#?}",
+            wrong.len(),
+            &wrong[..wrong.len().min(25)]
+        );
+        assert!(compared > 10_000, "{compared}");
     }
 }

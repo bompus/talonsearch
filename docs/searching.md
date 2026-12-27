@@ -44,7 +44,7 @@ All of these go together:
 - **Only `AND`, `OR` and `NOT` in capitals are signs.** `this and that` has three words.
 - **A space means `AND` beside an `AND`, and `OR` beside an `OR`.** `overtime AND california policy` needs all three.
 - **With neither of them,** phrases and parts of words must be there. Words, `start*` and `typo~1` need not be, but they raise a document; without a phrase or a part beside them, one is enough. So `"paid leave" "sick leave"` needs both phrases. A group in parentheses is like a phrase if it has one, and like a word if not.
-- **What is excluded is left out of the whole list it stands in.** For one side of an `OR`, use parentheses: `nurse OR (doctor -intern)`.
+- **What is excluded is left out of the whole list it stands in.** For one side of an `OR`, use parentheses: `nurse OR (doctor -intern)`. A group with an exclusion of its own is left out as a whole: `handbook -(draft -final)` leaves out drafts, but not those that are final.
 - **`@field` holds until the next `@field` or the closing parenthesis.** `@(title,code,body)` goes back to all fields. Excluded parts are looked for in every field; `-(@title draft)` looks only in the title.
 - **Punctuation inside a word splits it.** `e-mail AND policy` needs `e`, `mail` and `policy`.
 - **In a search of only words,** parentheses are punctuation too, except around what is excluded: `shoes (red blue)` is three words, and `handbook -(memo form)` finds `handbook` without either of the others.
