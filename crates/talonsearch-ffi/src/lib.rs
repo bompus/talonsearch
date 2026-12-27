@@ -356,10 +356,11 @@ pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse
             Err(e) => FfiResponse::failed(&e),
         },
         FfiCommand::SyncPut { sync_id, docs } => {
-            engine.sync_put(&sync_id, docs).map_or_else(FfiResponse::err, ok_sync)
+            engine.sync_put(&sync_id, docs).map_or_else(|e| FfiResponse::failed(&e), ok_sync)
         }
         FfiCommand::SyncCommit { sync_id, allow_empty } => {
-            engine.sync_commit(&sync_id, allow_empty).map_or_else(FfiResponse::err, ok_sync)
+            let done = engine.sync_commit(&sync_id, allow_empty);
+            done.map_or_else(|e| FfiResponse::failed(&e), ok_sync)
         }
         FfiCommand::SyncAbort { sync_id } => match engine.sync_abort(&sync_id) {
             Ok(()) => FfiResponse::empty_ok(),
@@ -947,6 +948,34 @@ mod tests {
             let schema = parse_schema_str(Some(r#"{"fields":{"tenant_id":"a","tenant_id":"b"}}"#));
             assert!(schema.unwrap_err().contains("duplicate field `tenant_id`"));
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_sync_says_that_the_index_is_damaged_as_other_writes_do() {
+        let dir = std::env::temp_dir().join(format!("talon_ffi_sync_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+        let docs = (1..=6000).map(|n| DocInput { id: n * 1000, ..DocInput::default() }).collect();
+        engine.upsert(docs).unwrap();
+        engine.flush_l0(1).unwrap();
+        drop(engine);
+        let segments = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path());
+        let path = segments.map(|s| s.join("docids.bin")).filter(|p| p.exists()).max().unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        let engine = TalonEngine::open(&dir).unwrap();
+        let ask = |command: &str| -> serde_json::Value {
+            serde_json::from_str(&exec_json_str(&engine, command)).unwrap()
+        };
+        assert_eq!(ask(r#"{"op":"upsert","docs":[{"id":2}]}"#)["code"], "index_damaged");
+        let id = ask(r#"{"op":"sync_begin"}"#)["sync_id"].as_str().unwrap().to_owned();
+        for rest in [r#"put","docs":[{"id":2}]"#, r#"commit""#] {
+            let said = ask(&format!(r#"{{"op":"sync_{rest},"sync_id":"{id}"}}"#));
+            assert_eq!(said["code"], "index_damaged", "{rest}: {said}");
+        }
+        drop(engine);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
