@@ -991,6 +991,8 @@ pub(crate) mod tests {
     thread_local! {
         /// How many of this thread's next syncs of a log fail.
         static FSYNCS_FAIL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        /// How many work before that.
+        static FSYNCS_WORK: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         /// The logs that a sync failed for, by the number of the file, and how many bytes of each were on
         /// disk before. As Linux does, a later sync of such a file succeeds, and what was lost stays lost.
         /// They stay open, so that no other file gets the number of one.
@@ -1000,12 +1002,30 @@ pub(crate) mod tests {
         static ON_DISK: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
+    /// Lets the sync of a file after the next `n` on this thread fail, or none. Returns whether one was still
+    /// going to.
+    #[cfg(unix)]
+    pub(crate) fn fail_fsync_after(n: Option<u32>) -> bool {
+        FSYNCS_WORK.set(n.unwrap_or(0));
+        FSYNCS_FAIL.replace(u32::from(n.is_some())) > 0
+    }
+
+    /// Whether a sync of this file has failed.
+    #[cfg(unix)]
+    pub(crate) fn has_lost(path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let id = fs::metadata(path).unwrap().ino();
+        LOST.with_borrow(|all| all.iter().any(|f| f.0 == id))
+    }
+
     /// A disk that fails to write what a log has in memory.
     #[cfg(unix)]
     pub(crate) fn fail_this_fsync(file: &File) -> io::Result<()> {
         use std::os::unix::fs::MetadataExt;
         let (id, len) = file.metadata().map(|m| (m.ino(), m.len()))?;
-        if FSYNCS_FAIL.get() > 0 {
+        let fails = FSYNCS_WORK.get() == 0 && FSYNCS_FAIL.get() > 0;
+        FSYNCS_WORK.set(FSYNCS_WORK.get().saturating_sub(1));
+        if fails {
             FSYNCS_FAIL.set(FSYNCS_FAIL.get() - 1);
             let of_file =
                 |all: &Vec<(u64, u64)>| all.iter().rfind(|(i, _)| *i == id).map_or(0, |f| f.1);

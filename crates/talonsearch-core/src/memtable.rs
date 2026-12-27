@@ -681,7 +681,7 @@ pub(crate) fn say_cut(log: &Path, bytes: u64) {
 }
 
 /// Waits until the log is on disk.
-fn sync_log(file: &File) -> std::io::Result<()> {
+pub(crate) fn sync_log(file: &File) -> std::io::Result<()> {
     #[cfg(test)]
     crate::maintenance::tests::fail_this_fsync(file)?;
     file.sync_data()

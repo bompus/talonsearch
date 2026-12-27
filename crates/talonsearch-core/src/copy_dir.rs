@@ -15,7 +15,7 @@
 
 use crate::copies::{file_sum, segment_sums, CopyFile, CopyState, Frames};
 use crate::freeze::create_private_dir;
-use crate::memtable::whole_writes;
+use crate::memtable::{sync_log, whole_writes};
 use crate::segment::{looks_like_segment_dir, remove_segment_dir, reserve_segment, MmapSegment};
 use crate::shm::ShmWriter;
 use crate::{
@@ -63,6 +63,8 @@ pub(crate) fn remove_logs_of_copies(root: &Path, keep: &Path) -> io::Result<()> 
 
 /// Waits until the files of a segment are on disk. All at once, as the disk then waits once for many.
 fn sync_files(dir: &Path, files: &[CopyFile]) -> io::Result<()> {
+    #[cfg(all(test, unix))]
+    crate::maintenance::tests::fail_this_fsync(&File::open(dir.join("meta.json"))?)?;
     let sync = |f: &CopyFile| File::options().write(true).open(dir.join(&f.name))?.sync_data();
     std::thread::scope(|s| {
         let start = |f| std::thread::Builder::new().spawn_scoped(s, move || sync(f));
@@ -501,13 +503,16 @@ impl CopyDir {
     }
 
     /// Puts the new state in place, once everything that was missing is here.
+    ///
+    /// A file whose sync fails is not used again. The system may have dropped what it could not write, and
+    /// would say of the next sync that it worked.
     pub fn finish(&mut self, mut plan: CopyPlan) -> io::Result<()> {
         let generation = self.generation + 1;
         // Read as a reader will, so that a bad file is found while the old state is still there.
         for (entry, sent) in plan.entries.iter().zip(&plan.state.segments) {
             let dir = self.root.join(&entry.name);
             if !self.is_used(&entry.name) {
-                sync_files(&dir, &sent.files)?;
+                sync_files(&dir, &sent.files).inspect_err(|_| remove_segment_dir(&dir))?;
                 MmapSegment::open(&dir).map_err(|e| {
                     let why = "a segment arrived whole but cannot be read, so the leader may run another version";
                     io::Error::new(e.kind(), format!("{why}: {e}"))
@@ -516,14 +521,20 @@ impl CopyDir {
             }
             if let Some(name) = &entry.tombstone_file {
                 load_tombstone_file(&self.root, Some(name))?;
-                File::options().write(true).open(self.root.join(name))?.sync_data()?;
+                let path = self.root.join(name);
+                let is_used = self.entries.iter().any(|e| e.tombstone_file.as_ref() == Some(name));
+                if !is_used {
+                    sync_log(&File::options().write(true).open(&path)?).inspect_err(|_| {
+                        let _ = fs::remove_file(&path);
+                    })?;
+                }
             }
         }
         let path = own_log(&self.root, generation);
         let mut new_log = plan.log.take();
         let len = if let Some(log) = &mut new_log {
             log.is_whole(plan.state.log_len)?;
-            log.file.sync_data()?;
+            sync_log(&log.file)?;
             log.len
         } else {
             // The log goes on, and both states share it. The deletions of the new one can be those of
@@ -532,7 +543,10 @@ impl CopyDir {
                 return Err(io::Error::other("the log is not as far as the new state"));
             }
             // It has the new version of documents that the new state deletes.
-            self.log.as_ref().map_or(Ok(()), |log| log.file.sync_data())?;
+            if let Err(e) = self.log.as_ref().map_or(Ok(()), |log| sync_log(&log.file)) {
+                self.forget_log();
+                return Err(e);
+            }
             if let Some(log) = self.log.as_mut().filter(|l| l.received() > self.published) {
                 log.len = self.published;
                 log.undo()?;
@@ -541,7 +555,7 @@ impl CopyDir {
             remove_if_there(&path)?;
             if fs::hard_link(&old, &path).is_err() {
                 fs::copy(&old, &path)?;
-                File::options().write(true).open(&path)?.sync_data()?;
+                sync_log(&File::options().write(true).open(&path)?)?;
                 let id = Some(plan.state.log);
                 new_log = Some(CopyLog::open(&path, id, self.published)?);
             }
@@ -1452,6 +1466,68 @@ mod tests {
             // One that was promised nothing has to ask for a state.
             let (len, _) = leader.copy_log(3, long.log, 0, 1 << 20, &mut Vec::new()).unwrap();
             assert_eq!(len, None);
+        }
+    }
+
+    /// Linux may say of the next sync that it worked, although what the failed one had to write is lost.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_whose_sync_failed_is_made_again() {
+        use crate::maintenance::tests::{fail_fsync_after, has_lost};
+        for merged in [false, true] {
+            for n in 0.. {
+                let dir = scratch(&format!("fsync_{merged}"));
+                let (at, to) = (dir.0.join("leader"), dir.0.join("copy"));
+                let leader = TalonEngine::create_empty(&at, IndexSchema::default()).unwrap();
+                leader.ingest_segment_from_docs(&docs(0..30, 1), 1).unwrap();
+                leader.upsert_batch_live(docs(20..40, 2)).unwrap();
+                let mut copy = CopyDir::open(&to).unwrap();
+                pull(&leader, &mut copy, &mut { usize::MAX }).unwrap();
+                leader.upsert_batch_live(docs(10..25, 3)).unwrap();
+                if merged {
+                    leader.compact(1).unwrap();
+                    leader.upsert_batch_live(docs(5..15, 4)).unwrap();
+                } else {
+                    leader.ingest_segment_from_docs(&docs(35..45, 4), 1).unwrap();
+                }
+                fail_fsync_after(Some(n));
+                let first = pull(&leader, &mut copy, &mut { usize::MAX });
+                if fail_fsync_after(None) {
+                    first.unwrap();
+                    assert!(n > 1, "no sync failed");
+                    break;
+                }
+                first.unwrap_err();
+                // It is stopped, and the server takes the writes.
+                let promoted = dir.0.join("promoted");
+                drop(copy);
+                fs::rename(&to, &promoted).unwrap();
+                copy_all(&promoted, &to);
+                let new = TalonEngine::open(&promoted).unwrap();
+                new.upsert_live(doc(1, 5)).unwrap();
+                new.sync_wal().unwrap();
+                assert!(!has_lost(&promoted.join("l0.wal")), "sync {n}");
+                drop(new);
+                // It goes on in the same process.
+                fs::remove_dir_all(&to).unwrap();
+                let mut copy = CopyDir::open(&to).unwrap();
+                pull(&leader, &mut copy, &mut { usize::MAX }).unwrap();
+                leader.upsert_batch_live(docs(0..8, 6)).unwrap();
+                fail_fsync_after(Some(n));
+                let _ = pull(&leader, &mut copy, &mut { usize::MAX });
+                fail_fsync_after(None);
+                pull(&leader, &mut copy, &mut { usize::MAX }).unwrap();
+                let mut files = vec![log_path(&to, copy.generation)];
+                for e in &copy.entries {
+                    files.push(to.join(&e.name).join("meta.json"));
+                    files.extend(e.tombstone_file.iter().map(|t| to.join(t)));
+                }
+                for f in files {
+                    assert!(!has_lost(&f), "{} after sync {n}", f.display());
+                }
+                let shown = TalonEngine::open_read_only_live(&to).unwrap();
+                assert_eq!(content(&shown), content(&leader));
+            }
         }
     }
 
