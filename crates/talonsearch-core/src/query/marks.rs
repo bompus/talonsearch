@@ -1,11 +1,13 @@
 //! Finds what a search matched in the title, code and body of a hit, to mark it.
 
 use super::expand::Searched;
-use super::{HighlightMode, Marked};
-use crate::analyzer::{for_each_token_span, with_lower, Analyzer};
+use super::HighlightMode;
+use crate::analyzer::{for_each_token_span, lowercase_up_to, with_lower, Analyzer};
 use crate::doc::{FieldMask, FieldWeights, QueryKind, SearchRequest};
 use crate::schema::StemmerMode;
-use crate::snippet::{is_word_alone, mark_all, opening, BestPiece, Found, Letters, SnippetOpts};
+use crate::snippet::{
+    is_word_alone, mark_all, opening, BestPiece, Found, Marked, Parts, SnippetOpts, STRETCH,
+};
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -13,8 +15,12 @@ use std::collections::VecDeque;
 /// The most words that a loose phrase can have between its own, as in `match_phrase_with_slop`.
 const MAX_SLOP: u32 = 32;
 
-/// The most words that a page remembers.
+/// The most words that a page remembers, and the most bytes of one.
 const MAX_KNOWN: usize = 1 << 16;
+const MAX_KNOWN_BYTES: usize = 64;
+
+/// The most bytes that a stem is shorter than its word.
+const MAX_ENDING: usize = 256;
 
 /// What to mark in the hits of one search, and how.
 pub(super) struct Marks<'a> {
@@ -34,6 +40,8 @@ pub(super) struct Marks<'a> {
     /// The first letters of the stems and of a prefix, a bit for each from a to z and 0 to 9. A word that
     /// starts with another one needs no closer look.
     first_letters: u64,
+    /// Bytes of the longest of `words`.
+    longest: usize,
     /// The words of a page that no pattern fits as they are written, and the pattern of their stem.
     /// Long texts repeat them.
     known: RefCell<FxHashMap<Box<str>, Option<usize>>>,
@@ -80,6 +88,7 @@ impl<'a> Marks<'a> {
             parts_of_stems,
             mode,
             first_letters,
+            longest: words.iter().map(String::len).max().unwrap_or(0),
             known: RefCell::default(),
             slop: slop.min(MAX_SLOP),
             fields: req.query.field_mask(),
@@ -93,9 +102,11 @@ impl<'a> Marks<'a> {
     /// where a phrase starts, if that is known.
     ///
     /// Without a match in the body, the piece is its beginning, or the code when only that matches.
-    pub(super) fn of(&self, title: &str, code: &str, body: &str, at: Option<u32>) -> Marked {
-        let mut in_title = Vec::new();
-        self.find(title, 0, None, usize::MAX, &mut |found| in_title.push(found));
+    pub(super) fn of(&self, title: &str, code: &str, body: &str, at: Option<u32>) -> super::Marked {
+        let mut in_title = Marked::new(self.opts);
+        self.find(title, 0, None, usize::MAX, &mut |(start, end, _)| {
+            in_title.add(title, start, end);
+        });
         let marked = (!title.is_empty()).then(|| mark_all(title, &in_title, self.opts));
         let mut piece = self.piece(body, 2, at);
         if piece.is_none() && in_title.is_empty() {
@@ -170,8 +181,7 @@ impl<'a> Marks<'a> {
             if self.first_letters & letter_bit(text.as_bytes()[start]) == 0 {
                 return true;
             }
-            let known =
-                with_lower(&text[start..end], |lower| self.analyzer.with_stem_lower(lower, &kind));
+            let known = self.with_stem(&text[start..end], &kind);
             if let Some(kind) = known {
                 out((start, end, kind));
             }
@@ -179,9 +189,21 @@ impl<'a> Marks<'a> {
         });
     }
 
+    /// Calls `f` with the stem of `word`. A word that is too long to have one of those searched for gets
+    /// one that no word has, so that this takes no memory for it.
+    fn with_stem<R>(&self, word: &str, f: impl FnOnce(&str) -> R) -> R {
+        if word.len() <= STRETCH {
+            return with_lower(word, |lower| self.analyzer.with_stem_lower(lower, f));
+        }
+        match lowercase_up_to(word, self.longest + MAX_ENDING) {
+            Some(lower) => self.analyzer.with_stem_lower(&lower, f),
+            None => f("\0"),
+        }
+    }
+
     /// Every form of a word that fits one of the patterns. In a script without spaces, where a word goes
     /// on up to the next sign, only the letters of the pattern, and so in a word longer than `max`
-    /// characters.
+    /// characters. A word of more than `STRETCH` bytes is marked only where it fits as it is written.
     fn letters(
         &self,
         text: &str,
@@ -190,43 +212,36 @@ impl<'a> Marks<'a> {
         out: &mut impl FnMut(Found),
     ) {
         let only_start = self.mode == HighlightMode::Prefix;
+        let looked_for = self.words.iter().map(String::as_str).enumerate();
+        let parts = Parts::new(looked_for.filter(|(_, part)| fits(part, part)));
         for_each_token_span(text, |_, start, end| {
             if self.first_letters & letter_bit(text.as_bytes()[start]) == 0 {
                 return true;
             }
             let word = &text[start..end];
-            with_lower(word, |lower| {
-                let Some(kind) = self.words.iter().position(|letters| fits(lower, letters)) else {
-                    if let Some(kind) = self.pattern_of(lower) {
-                        out((start, end, kind));
-                    }
-                    return;
-                };
-                let alone = !word.is_ascii() && word.chars().any(is_word_alone);
-                if !alone && (word.len() <= max || word.chars().count() <= max) {
+            let is_long = word.len() > STRETCH;
+            if !is_long {
+                let known = with_lower(word, |lower| {
+                    let fitting = self.words.iter().position(|letters| fits(lower, letters));
+                    fitting
+                        .map(|kind| (kind, true))
+                        .or_else(|| Some((self.pattern_of(lower)?, false)))
+                });
+                let Some((kind, fits)) = known else { return true };
+                if !fits || is_marked_whole(word, max) {
                     out((start, end, kind));
-                    return;
+                    return true;
                 }
-                let written = Letters::of(word);
-                let mut found: Vec<Found> = Vec::new();
-                for (kind, letters) in self.words.iter().enumerate() {
-                    if !fits(lower, letters) {
-                        continue;
-                    }
-                    let mut from = 0;
-                    while let Some(next) = lower[from..].find(letters.as_str()) {
-                        let at = from + next;
-                        let place = written.as_written(&(at..at + letters.len()));
-                        found.push((start + place.start, start + place.end, kind));
-                        if only_start {
-                            break;
-                        }
-                        // The next place can start in this one.
-                        from = at + letters.chars().next().map_or(1, char::len_utf8);
-                    }
+            } else if is_marked_whole(word, max) {
+                let mut first = None;
+                parts.find_in(word, only_start, |found| first = first.or(Some(found.2)));
+                if let Some(kind) = first {
+                    out((start, end, kind));
                 }
-                found.sort_unstable();
-                found.into_iter().for_each(&mut *out);
+                return true;
+            }
+            parts.find_in(word, only_start, |(from, to, kind)| {
+                out((start + from, start + to, kind));
             });
             true
         });
@@ -244,7 +259,7 @@ impl<'a> Marks<'a> {
             Some(number % self.words.len())
         });
         let mut known = self.known.borrow_mut();
-        if known.len() < MAX_KNOWN {
+        if known.len() < MAX_KNOWN && lower.len() <= MAX_KNOWN_BYTES {
             known.insert(lower.into(), kind);
         }
         kind
@@ -266,9 +281,7 @@ impl<'a> Marks<'a> {
             if by_letter && letter.is_ascii() && !phrase.keep_while_next(fits) {
                 return true;
             }
-            let from = with_lower(word, |lower| {
-                self.analyzer.with_stem_lower(lower, |stem| phrase.push(stem))
-            });
+            let from = self.with_stem(word, |stem| phrase.push(stem));
             if let Some(from) = from {
                 out((from, end, 0));
             }
@@ -302,9 +315,7 @@ impl<'a> Marks<'a> {
         };
         for_each_token_span(text, |at, start, end| {
             if at >= from && self.first_letters & letter_bit(text.as_bytes()[start]) != 0 {
-                let known = with_lower(&text[start..end], |lower| {
-                    self.analyzer.with_stem_lower(lower, number)
-                });
+                let known = self.with_stem(&text[start..end], number);
                 if let Some(kind) = known {
                     while words.front().is_some_and(|first| first.0 + most < at) {
                         check_first(&mut words);
@@ -318,6 +329,12 @@ impl<'a> Marks<'a> {
             check_first(&mut words);
         }
     }
+}
+
+/// Whether a match in `word` marks all of it, and not only the letters that match.
+fn is_marked_whole(word: &str, max: usize) -> bool {
+    let alone = !word.is_ascii() && word.chars().any(is_word_alone);
+    !alone && (word.len() <= max || word.chars().count() <= max)
 }
 
 /// Finds a phrase in a text that is read one word at a time.

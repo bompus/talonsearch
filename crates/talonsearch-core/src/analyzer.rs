@@ -120,6 +120,19 @@ fn without_accents(text: &str) -> String {
     out
 }
 
+/// `lowercase` of `word`, or `None` when that has more than `most` bytes. It takes no more memory than that.
+pub(crate) fn lowercase_up_to(word: &str, most: usize) -> Option<String> {
+    let mut out = String::new();
+    for c in word.chars() {
+        push_indexed(&mut out, c);
+        // A mark after the last letter can still change it, but not make it longer.
+        if out.len() > most {
+            return None;
+        }
+    }
+    Some(out)
+}
+
 /// `text` in lower case and otherwise as written.
 #[inline]
 pub(crate) fn as_typed(text: &str) -> String {

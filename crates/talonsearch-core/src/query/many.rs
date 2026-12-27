@@ -21,18 +21,20 @@ use super::{
 };
 use crate::analyzer::{lowercase, Analyzer};
 use crate::codec::idf;
-use crate::dict::TermStringCache;
 use crate::doc::{
     FacetCounts, QueryKind, SearchHit, SearchProfile, SearchRequest, SearchResponse, SortBy,
 };
 use crate::memtable::CanonicalKey;
 use crate::schema::IndexSchema;
+use crate::segment::MmapSegment;
+use crate::snippet::STRETCH;
 use rayon::prelude::*;
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::io;
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Below this many documents with a word of the search, waking other threads takes longer.
@@ -238,25 +240,32 @@ pub(super) fn parts_of_stems(
     if needles.len() < 2 || searched.is_empty() {
         return Vec::new();
     }
+    // Where each stem is in the dictionary of each segment, in order. No huge word is marked by its stem.
+    let known = searched.iter().enumerate().filter(|(_, s)| s.stem.len() <= STRETCH);
+    let places = |seg: &Arc<MmapSegment>| -> Vec<(u32, usize)> {
+        let find = |(at, s): (usize, &Searched)| Some((seg.dict.lookup_term(&s.stem)?.0, at));
+        known.clone().filter_map(find).collect()
+    };
+    let places: Vec<Vec<_>> = parts.iter().flat_map(|p| p.segments).map(places).collect();
     let mut of = vec![usize::MAX; searched.len()];
     // One after another, because each can stand for very many stems.
     for (number, needle) in needles.iter().enumerate() {
-        let mut add = |stem: &str| {
-            if let Ok(at) = searched.binary_search_by(|s| s.stem.as_str().cmp(stem)) {
-                of[at] = of[at].min(number);
-            }
-        };
+        let mut places = places.iter();
+        let mut add = |at: usize| of[at] = of[at].min(number);
         for part in parts {
             let pattern = Pattern::Parts(std::slice::from_ref(needle));
             let (tids, in_memory) = pattern.matches(part.segments, part.l0, field_mask);
-            for (seg, tids) in part.segments.iter().zip(tids) {
-                let mut cache = TermStringCache::default();
+            for (tids, places) in tids.into_iter().zip(&mut places) {
                 for tid in tids {
-                    add(seg.dict.get_term_cached(tid, &mut cache));
+                    if let Ok(i) = places.binary_search_by_key(&tid, |place| place.0) {
+                        add(places[i].1);
+                    }
                 }
             }
             for stem in &in_memory {
-                add(stem);
+                if let Ok(at) = searched.binary_search_by(|s| s.stem.as_str().cmp(stem)) {
+                    add(at);
+                }
             }
         }
     }

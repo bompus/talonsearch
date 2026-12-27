@@ -3,7 +3,6 @@
 use crate::analyzer::push_indexed;
 use crate::fold::is_mark;
 use std::collections::VecDeque;
-use std::ops::Range;
 
 /// The longest and shortest snippet that can be asked for, in characters.
 const MAX_CHARS: usize = 4096;
@@ -11,6 +10,11 @@ const MIN_CHARS: usize = 24;
 /// Bytes of marks in one title or snippet. What is found behind them has none. `<mark>` fits 2,520 times,
 /// more often than there can be words in the longest snippet.
 const MAX_MARK_BYTES: usize = 32 * 1024;
+
+/// Bytes of a word that are looked at together, on top of those of the longest part searched for.
+pub(crate) const STRETCH: usize = 4096;
+/// Bytes that one letter can have with its marks before it counts as several.
+const MAX_LETTER: usize = 256;
 
 /// What is written around a match, and how long a snippet can be.
 #[derive(Debug, Clone, Copy)]
@@ -40,9 +44,37 @@ impl<'a> SnippetOpts<'a> {
 /// Lists of them are in the order of the text. Where some overlap, they get one mark.
 pub(crate) type Found = (usize, usize, usize);
 
+/// What is marked of a text, in order. Matches that overlap have one mark together, and there is a limit,
+/// so that this does not grow with the text.
+pub(crate) struct Marked {
+    places: Vec<(usize, usize)>,
+    most: usize,
+}
+
+impl Marked {
+    pub(crate) fn new(opts: SnippetOpts<'_>) -> Self {
+        let most = MAX_MARK_BYTES / (opts.pre.len() + opts.post.len()).max(1);
+        Self { places: Vec::new(), most }
+    }
+
+    /// Takes the next match in `text`, which starts no earlier than the one before.
+    pub(crate) fn add(&mut self, text: &str, start: usize, end: usize) {
+        let end = past_marks(text, end);
+        if let Some(last) = self.places.last_mut().filter(|last| start < last.1) {
+            last.1 = last.1.max(end);
+        } else if self.places.len() < self.most && start < end {
+            self.places.push((start, end));
+        }
+    }
+
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.places.is_empty()
+    }
+}
+
 /// All of `text` with its marks.
-pub(crate) fn mark_all(text: &str, found: &[Found], opts: SnippetOpts<'_>) -> String {
-    render(text, 0, text.len(), found, opts)
+pub(crate) fn mark_all(text: &str, marked: &Marked, opts: SnippetOpts<'_>) -> String {
+    render(text, 0, text.len(), marked, opts)
 }
 
 /// Finds the piece of a text with the most different things that were searched for, and among those
@@ -147,7 +179,11 @@ impl<'a> BestPiece<'a> {
         let Best { first: (start, least, _), end, beside, .. } = self.best?;
         let least = past_marks(self.text, least);
         let (from, to) = around(self.text, start, least, end.0.max(least), self.opts.max_chars);
-        Some(render(self.text, from, to, &beside, self.opts))
+        let mut marked = Marked::new(self.opts);
+        for (start, end, _) in beside.into_iter().filter(|found| found.0 < to) {
+            marked.add(self.text, start.max(from), end);
+        }
+        Some(render(self.text, from, to, &marked, self.opts))
     }
 }
 
@@ -156,33 +192,18 @@ pub(crate) fn opening(text: &str, opts: SnippetOpts<'_>) -> Option<String> {
     let from = text.len() - text.trim_start().len();
     let first = text[from..].chars().next()?;
     let to = last_cut(text, from + first.len_utf8(), forward(text, from, opts.max_chars));
-    Some(render(text, from, to, &[], opts))
+    Some(render(text, from, to, &Marked::new(opts), opts))
 }
 
-fn render(text: &str, from: usize, to: usize, found: &[Found], opts: SnippetOpts<'_>) -> String {
-    // What is marked of the piece. Matches that overlap have one mark together.
-    let mut marked: Vec<(usize, usize)> = Vec::new();
-    let mark = opts.pre.len() + opts.post.len();
-    let most = MAX_MARK_BYTES / mark.max(1);
-    for &(start, end, _) in found.iter().take_while(|&&(start, ..)| start < to) {
-        let (start, end) = (start.max(from), past_marks(text, end).min(to));
-        if start >= end {
-            continue;
-        }
-        if let Some(last) = marked.last_mut().filter(|last| start < last.1) {
-            last.1 = last.1.max(end);
-        } else if marked.len() < most {
-            marked.push((start, end));
-        } else {
-            break;
-        }
-    }
-    let mut out = String::with_capacity(to - from + marked.len() * mark + 6);
+fn render(text: &str, from: usize, to: usize, marked: &Marked, opts: SnippetOpts<'_>) -> String {
+    let marks = marked.places.len() * (opts.pre.len() + opts.post.len());
+    let mut out = String::with_capacity(to - from + marks + 6);
     if !text[..from].trim_start().is_empty() {
         out.push_str("...");
     }
     let mut at = from;
-    for (start, end) in marked {
+    for &(start, end) in &marked.places {
+        let end = end.min(to);
         out.push_str(&text[at..start]);
         out.push_str(opts.pre);
         out.push_str(&text[start..end]);
@@ -322,34 +343,107 @@ fn goes_on(c: char) -> bool {
     }
 }
 
-/// Where each letter of a word starts, as written and in the form that is indexed. That form lacks
-/// accents, so it can be shorter or longer. A letter has all its marks with it.
-pub(crate) struct Letters {
-    starts: Vec<(usize, usize)>,
-    len: usize,
+/// A stretch of a word in the form that is indexed, and where each letter starts in it and as written.
+/// That form lacks accents, so it can be shorter or longer. A letter has all its marks with it.
+#[derive(Default)]
+struct Stretch {
+    indexed: String,
+    /// Where each letter starts in `indexed`, and in the word.
+    letters: Vec<(usize, usize)>,
 }
 
-impl Letters {
-    pub(crate) fn of(word: &str) -> Self {
-        let mut starts = Vec::new();
-        let mut indexed = String::with_capacity(word.len());
-        let mut before = None;
-        for (at, c) in word.char_indices() {
-            if before.is_none_or(|before| cut_between(before, c) != Cut::Never) {
-                starts.push((at, indexed.len()));
+impl Stretch {
+    /// Calls `out` for each place from `from` to `last` where one of the `parts` starts, with where it is
+    /// in the word. The letters end at `end` there. Returns where to go on.
+    fn search(
+        &self,
+        parts: &Parts<'_>,
+        mut from: usize,
+        last: usize,
+        end: usize,
+        out: &mut impl FnMut(Found),
+    ) -> usize {
+        let bytes = self.indexed.as_bytes();
+        while from <= last && from < bytes.len() {
+            // The longest one has the others in it. One for each place is enough to choose a piece, and
+            // does not grow with the number of parts.
+            let here = parts.of.iter().filter(|_| parts.starts[usize::from(bytes[from])]);
+            let here = here.copied().find(|(_, part)| bytes[from..].starts_with(part));
+            if let Some((kind, part)) = here {
+                let first = self.letters.partition_point(|&(at, _)| at <= from);
+                let next = self.letters.partition_point(|&(at, _)| at < from + part.len());
+                let ends = self.letters.get(next).map_or(end, |letter| letter.1);
+                out((self.letters[first.saturating_sub(1)].1, ends, kind));
             }
-            push_indexed(&mut indexed, c);
-            before = Some(c);
+            from += 1;
         }
-        Self { starts, len: word.len() }
+        from
     }
 
-    /// The bytes of the word as written that have the letters of `place`, which is one in the form that
-    /// is indexed.
-    pub(crate) fn as_written(&self, place: &Range<usize>) -> Range<usize> {
-        let first = self.starts.partition_point(|&(_, start)| start <= place.start);
-        let end = self.starts.partition_point(|&(_, start)| start < place.end);
-        self.starts[first.saturating_sub(1)].0..self.starts.get(end).map_or(self.len, |s| s.0)
+    /// Forgets the letters before the one that has `from` in it, and returns where that is then.
+    fn forget(&mut self, from: usize) -> usize {
+        let first = self.letters.partition_point(|&(at, _)| at <= from).saturating_sub(1);
+        let gone = self.letters[first].0;
+        self.indexed.drain(..gone);
+        self.letters.drain(..first);
+        for letter in &mut self.letters {
+            letter.0 -= gone;
+        }
+        from - gone
+    }
+}
+
+/// Parts of words to look for, as they are indexed.
+pub(crate) struct Parts<'a> {
+    /// Each with its number, the longest first.
+    of: Vec<(usize, &'a [u8])>,
+    /// Whether one of them starts with a byte.
+    starts: [bool; 256],
+}
+
+impl<'a> Parts<'a> {
+    pub(crate) fn new(parts: impl Iterator<Item = (usize, &'a str)>) -> Self {
+        let mut of: Vec<_> = parts.map(|(number, part)| (number, part.as_bytes())).collect();
+        of.sort_by_key(|(_, part)| std::cmp::Reverse(part.len()));
+        let mut starts = [false; 256];
+        for first in of.iter().filter_map(|(_, part)| part.first()) {
+            starts[usize::from(*first)] = true;
+        }
+        Self { of, starts }
+    }
+
+    /// Calls `out` for every place in `word` where one of them starts, or only for its start, with the
+    /// letters as they are written. A text without spaces can be one word, so it is read in stretches.
+    pub(crate) fn find_in(&self, word: &str, only_start: bool, mut out: impl FnMut(Found)) {
+        let longest = self.of.first().map_or(0, |(_, part)| part.len());
+        let mut here = Stretch::default();
+        let (mut from, mut before) = (0, None);
+        for (at, c) in word.char_indices() {
+            let len = here.indexed.len();
+            let started = here.letters.last().map_or(0, |letter| letter.0);
+            let is_new = before.is_none_or(|before| cut_between(before, c) != Cut::Never);
+            // A letter can have any number of marks. After very many, the next one starts another letter.
+            if is_new || len - started > MAX_LETTER {
+                if len > from + longest + STRETCH {
+                    if only_start {
+                        break;
+                    }
+                    from = here.search(self, from, len - longest, at, &mut out);
+                    from = here.forget(from);
+                }
+                let len = here.indexed.len();
+                push_indexed(&mut here.indexed, c);
+                // A mark can change the character before it.
+                if here.indexed.len() >= len && here.indexed.is_char_boundary(len) {
+                    here.letters.push((len, at));
+                }
+            } else {
+                push_indexed(&mut here.indexed, c);
+            }
+            before = Some(c);
+        }
+        let last = if only_start { 0 } else { here.indexed.len() };
+        here.search(self, from, last, word.len(), &mut out);
     }
 }
 
@@ -369,7 +463,9 @@ fn past_marks(text: &str, end: usize) -> usize {
     if text.as_bytes().get(end).is_none_or(u8::is_ascii) {
         return end;
     }
-    text[end..].char_indices().find(|&(_, c)| !goes_on(c)).map_or(text.len(), |(i, _)| end + i)
+    // Only the first ones of very many.
+    let marks = text[end..].chars().take(MAX_LETTER).take_while(|&c| goes_on(c));
+    end + marks.map(char::len_utf8).sum::<usize>()
 }
 
 /// Whether a word starts at `at`.
@@ -560,7 +656,11 @@ mod tests {
             cut += usize::from(from > 0 && to < text.len());
             sentences += usize::from(text[..from].ends_with(". "));
             if !found.is_empty() {
-                let whole = mark_all(&text, &found, opts(max));
+                let mut all = Marked::new(opts(max));
+                for f in &found {
+                    all.add(&text, f.0, f.1);
+                }
+                let whole = mark_all(&text, &all, opts(max));
                 assert_eq!(check(&text, &whole, text.len()), (0, text.len()));
                 assert_eq!(whole.matches('⟦').count(), found.len());
             }
@@ -649,5 +749,58 @@ mod tests {
             opening(&long[..300], opts(24)).unwrap(),
             format!("{}...", "e\u{301}".repeat(12))
         );
+    }
+
+    /// Words of several stretches, letter by letter, against a plain look at each place.
+    #[test]
+    fn parts_are_found_everywhere_in_a_huge_word() {
+        // As written, and as indexed.
+        const LETTERS: [(&str, &str); 6] = [
+            ("a", "a"),
+            ("É", "e"),
+            ("e\u{301}", "e"),
+            ("東", "東"),
+            ("か\u{3099}", "が"),
+            ("B", "b"),
+        ];
+        let mut dice = Dice(4);
+        let mut found_in_all = 0;
+        for round in 0..60 {
+            let few = 2 + dice.below(5);
+            let letters: Vec<_> =
+                (0..dice.below(3 * STRETCH)).map(|_| LETTERS[dice.below(few)]).collect();
+            let word: String = letters.iter().map(|l| l.0).collect();
+            let long = if round % 4 == 0 { 300 } else { 6 };
+            let parts: Vec<String> = (0..=dice.below(4))
+                .map(|_| {
+                    let from = dice.below(letters.len().max(1));
+                    let len = 1 + dice.below(long);
+                    letters.iter().skip(from).take(len).map(|l| l.1).collect()
+                })
+                .filter(|part: &String| !part.is_empty())
+                .collect();
+            let mut want = Vec::new();
+            let indexed: String = letters.iter().map(|l| l.1).collect();
+            let (mut at, mut here) = (0, 0);
+            for (i, letter) in letters.iter().enumerate() {
+                let fits = |part: &&String| indexed[here..].starts_with(part.as_str());
+                if let Some(part) = parts.iter().filter(fits).max_by_key(|part| part.len()) {
+                    let count = part.chars().count();
+                    let len: usize = letters[i..i + count].iter().map(|l| l.0.len()).sum();
+                    want.push((at, at + len));
+                }
+                at += letter.0.len();
+                here += letter.1.len();
+            }
+            let mut found = Vec::new();
+            let all = Parts::new(parts.iter().map(String::as_str).enumerate());
+            all.find_in(&word, false, |f| found.push((f.0, f.1)));
+            assert!(found == want, "round {round}: {} and {}", found.len(), want.len());
+            found_in_all += found.len();
+            found.clear();
+            all.find_in(&word, true, |f| found.push((f.0, f.1)));
+            assert_eq!(found, want.into_iter().filter(|f| f.0 == 0).collect::<Vec<_>>());
+        }
+        assert!(found_in_all > 10_000, "{found_in_all}");
     }
 }

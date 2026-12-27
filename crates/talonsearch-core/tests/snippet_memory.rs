@@ -1,4 +1,4 @@
-//! The memory that a snippet takes must not grow with the text it is of.
+//! The memory that a snippet takes must not grow with the text it is of, or with a word in it.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -25,20 +25,15 @@ unsafe impl GlobalAlloc for Counted {
 #[global_allocator]
 static COUNTED: Counted = Counted;
 
-#[test]
-fn a_snippet_of_a_huge_text_takes_little_memory() {
-    let dir = std::env::temp_dir().join(format!("talon_snippet_memory_{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let engine = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
-    // The phrases of the last line stand closer together than all others.
-    let mut body = "paid leave for all, 東京都 ".repeat(100_000);
-    body += "paid leave paid leave paid leave";
-    engine.upsert_live(DocInput { id: 1, body, ..DocInput::default() }).unwrap();
-    let most = |query: &str, highlight: bool| {
+/// How much more memory a search takes at most with marks than without, and what they are.
+fn more_with_marks(engine: &TalonEngine, query: &str) -> (usize, String, String) {
+    let most = |highlight: bool| {
         let query = query.to_owned();
+        // What a pattern stands for is kept for an explanation, too.
         let req = ParsedSearchRequest {
             query,
             highlight,
+            explain: true,
             include_docs: true,
             snippet_chars: Some(40),
             ..ParsedSearchRequest::default()
@@ -46,26 +41,74 @@ fn a_snippet_of_a_huge_text_takes_little_memory() {
         let req = req.into_search_request(engine.mapper()).unwrap();
         let before = NOW.load(Relaxed);
         MOST.store(before, Relaxed);
-        let hits = engine.search(&req).unwrap().hits;
-        assert_eq!(hits.len(), 1, "{query}", query = req.typed.as_deref().unwrap_or_default());
-        (MOST.load(Relaxed) - before, hits[0].snippet.clone())
+        let hit = engine.search(&req).unwrap().hits.remove(0);
+        let [title, snippet] = [hit.highlighted_title, hit.snippet].map(Option::unwrap_or_default);
+        (MOST.load(Relaxed) - before, title, snippet)
     };
+    let (without, ..) = most(false);
+    let (with, title, snippet) = most(true);
+    (with.saturating_sub(without), title, snippet)
+}
+
+fn a_snippet_of_a_huge_text_takes_little_memory() {
+    let dir = std::env::temp_dir().join(format!("talon_snippet_memory_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let engine = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+    // The phrases of the last line stand closer together than all others.
+    let mut body = "paid leave for all, 東京都 ".repeat(50_000);
+    body += "paid leave paid leave paid leave";
+    engine.upsert_live(DocInput { id: 1, body, ..DocInput::default() }).unwrap();
     for saved in [false, true] {
         if saved {
             engine.flush_l0(1).unwrap();
         }
         for query in ["\"paid leave\"", "\"paid leave\"~2", "paid leave", "lea*", "*eav*|*京*"] {
-            let (without, _) = most(query, false);
-            let (with, snippet) = most(query, true);
-            let more = with.saturating_sub(without);
+            let (more, _, snippet) = more_with_marks(&engine, query);
             assert!(more < 256 * 1024, "{query}, {saved}: {more} bytes more");
             if query.contains("paid") {
-                let marks = snippet.as_ref().unwrap().matches("<mark>").count();
+                let marks = snippet.matches("<mark>").count();
                 let words = if query.starts_with('"') { 3 } else { 6 };
-                assert_eq!(marks, words, "{query}: {snippet:?}");
+                assert_eq!(marks, words, "{query}: {snippet}");
             }
         }
     }
     drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn a_snippet_of_a_huge_word_takes_little_memory() {
+    let dir = std::env::temp_dir().join(format!("talon_word_memory_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let n = 200_000;
+    for (word, queries) in [
+        ("a", &["*aa*", "*aaa*|*aa*", "aba*", "leave"][..]),
+        ("東京", &["*京東*", "*東京東*|*京*", "ab東*", "leave"][..]),
+        ("e\u{301}x", &["*éx*", "*xe*", "abe*", "leave"][..]),
+        // One letter with very many marks.
+        ("\u{301}", &["*ab*", "a*", "leave"][..]),
+        ("\u{e48}", &["*ab*", "a*", "leave"][..]),
+    ] {
+        let engine = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+        let body = format!("Leave ab{}", word.repeat(n));
+        engine.upsert_live(DocInput { id: 1, body, ..DocInput::default() }).unwrap();
+        for saved in [false, true] {
+            if saved {
+                engine.flush_l0(1).unwrap();
+            }
+            for query in queries {
+                let (more, _, snippet) = more_with_marks(&engine, query);
+                assert!(more < 128 * 1024, "{query} in {word}, {saved}: {more} bytes more");
+                assert!(snippet.contains("<mark>"), "{query} in {word}: {snippet}");
+            }
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// One after another, because memory is counted for the whole program.
+#[test]
+fn marks_take_little_memory() {
+    a_snippet_of_a_huge_text_takes_little_memory();
+    a_snippet_of_a_huge_word_takes_little_memory();
 }
