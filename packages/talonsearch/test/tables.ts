@@ -106,6 +106,10 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
           `${String(d["title"])}: ${String(d["body"] ?? "")}`,
         ]),
       );
+    const stale = async (dir: string): Promise<string[]> => {
+      const r = await fetch("http://localhost/health", { unix: path.join(dir, "s.sock") });
+      return ((await r.json()) as { stale?: string[] }).stale ?? [];
+    };
     const wanted = async (): Promise<Record<string, string>> => {
       const rows: { id: string; title: string; body?: string; tags?: string }[] =
         await sql.unsafe(query);
@@ -528,6 +532,34 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
       },
       60_000,
     );
+
+    test("a comparison that fails shows in the health", async () => {
+      fill();
+      db.exec("DROP TABLE IF EXISTS extras");
+      db.exec("CREATE TABLE extras (post_id bigint, note varchar(40))");
+      db.exec("INSERT INTO extras VALUES (1, 'more')");
+      const dir = served(
+        "health",
+        {
+          query:
+            "SELECT p.id, p.title, (SELECT MAX(e.note) FROM extras e WHERE e.post_id = p.id) AS body FROM posts p",
+          follow: { posts: "id" },
+          every: "3s",
+        },
+        {},
+      );
+      const p = start("talonsearch", ["serve"], dir, db.url);
+      try {
+        await p.says("following changes");
+        await until(p.log, async () => (await stale(dir)).length === 0);
+        db.exec("ALTER TABLE extras RENAME TO extras_away");
+        await until(p.log, async () => (await stale(dir)).includes("posts"));
+        db.exec("ALTER TABLE extras_away RENAME TO extras");
+        await until(p.log, async () => (await stale(dir)).length === 0);
+      } finally {
+        await p.stop();
+      }
+    }, 60_000);
 
     test("`check` tells beforehand what is missing", () => {
       fill();

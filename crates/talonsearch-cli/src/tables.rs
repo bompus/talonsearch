@@ -7,6 +7,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use talonsearch_cdc_common::followed::{
@@ -433,7 +434,10 @@ fn compare(
             db::save_position(&data_dir, &group, &l, oid)?;
             io::Result::Ok(report)
         };
-        match run() {
+        let res = run();
+        // Until it succeeds, the index may lack what only a comparison finds.
+        l.stale.store(res.is_err(), Ordering::Relaxed);
+        match res {
             Ok(r) => {
                 if r.written + r.deleted > 0 {
                     talonsearch_core::log!(
