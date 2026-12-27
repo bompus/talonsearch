@@ -46,7 +46,7 @@ use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::{
     closest, default_threads, delete_index, is_damaged, meant_option, push_number, read_json,
     read_json_object, spelling_hint, write_answer, ArrivingBatch, CompleteBody, DocMapper,
-    DocPatch, DocRef, Mapped, SearchBody, SearchResponse, SyncReport, TalonEngine, UniqueFields,
+    DocPatch, DocRef, Mapped, SearchBody, SearchResponse, SyncReport, TalonEngine,
 };
 
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -547,8 +547,8 @@ struct MaintenanceBody {
     threads: usize,
 }
 
-fn no_filter() -> UniqueFields {
-    UniqueFields(serde_json::json!({}))
+fn no_filter() -> Value {
+    serde_json::json!({})
 }
 
 #[derive(Debug, Deserialize)]
@@ -556,7 +556,7 @@ fn no_filter() -> UniqueFields {
 struct SyncBeginBody {
     /// Limits which documents the sync may delete. Without it, that is all of them.
     #[serde(default = "no_filter")]
-    filter: UniqueFields,
+    filter: Value,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -2665,10 +2665,11 @@ fn dispatch_http(
             let parsed: Result<SyncBeginBody, String> = if body.trim_ascii().is_empty() {
                 Ok(SyncBeginBody { filter: no_filter() })
             } else {
-                serde_json::from_slice(body)
+                read_json(body)
+                    .and_then(serde_json::from_value)
                     .map_err(|e| format!("invalid sync body: {e}. Expected {{\"filter\":{{...}}}}"))
             };
-            let scope = match parsed.and_then(|b| mapper.read_filter(b.filter.0)) {
+            let scope = match parsed.and_then(|b| mapper.read_filter(b.filter)) {
                 Ok(s) => s,
                 Err(e) => {
                     write_json_err(json_buf, "invalid_body", &e);

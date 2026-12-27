@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::io;
 use std::sync::Arc;
-use talonsearch_core::{DocInput, DocMapper, DocPatch, DocRef};
+use talonsearch_core::{changed_number, DocInput, DocMapper, DocPatch, DocRef};
 
 /// One followed table (`schema.table`).
 #[derive(Debug, Clone, Default)]
@@ -37,7 +37,9 @@ impl ColumnKind {
             Self::Number => serde_json::from_str(text).ok().filter(Value::is_number),
             Self::Json => serde_json::from_str(text).ok(),
         };
-        parsed.unwrap_or_else(|| Value::String(text.to_owned()))
+        // A database keeps more digits than a number here. As text they stay.
+        let is_kept = |_: &Value| changed_number(text.as_bytes()).is_none();
+        parsed.filter(is_kept).unwrap_or_else(|| Value::String(text.to_owned()))
     }
 }
 
@@ -214,5 +216,22 @@ impl RowReader {
         doc.id = patch.id;
         doc.key = patch.key;
         Ok(doc)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_with_more_digits_than_a_float_stay_as_they_are() {
+        let long = "18446744073709551617";
+        for kind in [ColumnKind::Number, ColumnKind::Json] {
+            assert_eq!(kind.value(long), Value::from(long));
+            assert_eq!(kind.value("18446744073709551616"), Value::from(2f64.powi(64)));
+            assert_eq!(kind.value("18446744073709551615"), Value::from(u64::MAX));
+        }
+        let list = format!("[{long}]");
+        assert_eq!(ColumnKind::Json.value(&list), Value::from(list.as_str()));
     }
 }

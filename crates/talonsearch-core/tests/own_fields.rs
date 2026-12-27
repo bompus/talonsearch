@@ -1057,3 +1057,30 @@ fn equal_hits_have_no_order_without_the_field_that_decides_it() {
     assert!(talonsearch_core::is_damaged(&error), "{error}");
     assert_eq!(first(&engine, "id_asc").unwrap(), 1);
 }
+
+/// As floats, which JSON readers make of whole numbers above 64 bits, both are the same.
+#[test]
+fn a_sync_for_a_number_that_no_float_has_deletes_nothing() {
+    let dir = TempDir::new("beyond");
+    let schema = serde_json::from_str(r#"{"filters": {"n": "number"}}"#).unwrap();
+    let engine = TalonEngine::create_empty(&dir.at("index"), schema).unwrap();
+    let doc = br#"[{"id": 1, "title": "x", "n": 18446744073709551616}]"#;
+    engine.upsert(engine.mapper().parse_docs(doc).unwrap()).unwrap();
+    for place in ["in memory", "in a segment"] {
+        let filter = |n: &str| {
+            let read = talonsearch_core::read_json(format!(r#"{{"n": {n}}}"#).as_bytes());
+            read.map_err(|e| e.to_string()).and_then(|filter| engine.mapper().read_filter(filter))
+        };
+        for wrong in ["18446744073709551617", "-18446744073709551617", "[1, 18446744073709551617]"]
+        {
+            let why = filter(wrong).unwrap_err();
+            assert!(why.contains("18446744073709551617 has more digits"), "{why}");
+        }
+        let sync = engine.sync_begin(filter("18446744073709551616").unwrap()).unwrap();
+        engine.sync_put(&sync, engine.mapper().parse_docs(doc).unwrap()).unwrap();
+        assert_eq!(engine.sync_commit(&sync, false).unwrap().deleted, 0, "{place}");
+        engine.flush_l0(1).unwrap();
+    }
+    let wrong = br#"[{"id": 1, "n": 18446744073709551617}]"#;
+    assert!(engine.mapper().parse_docs(wrong).unwrap_err().contains("more digits"));
+}

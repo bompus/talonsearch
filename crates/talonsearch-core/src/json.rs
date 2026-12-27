@@ -1,23 +1,66 @@
-//! Reads JSON in which no object names a field twice.
+//! Reads JSON in which no object names a field twice, and no whole number is too long to be kept.
 //!
 //! `serde_json::Value` keeps the last of two values without a word. The text before it could be a
-//! filter, or anything else that the program which sent it relied on.
+//! filter, or anything else that the program which sent it relied on. And it makes a float of a whole
+//! number that 64 bits do not hold, which can be another number: the filter of another customer's sync.
 
 use serde::de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor};
-use serde::{Deserialize, Deserializer};
+use serde::Deserializer;
 use serde_json::{Map, Number, Value};
 use std::fmt;
 
-/// A JSON value. Reading one fails when an object in it, at any depth, repeats a field.
-#[derive(Debug, Default)]
-pub struct UniqueFields(pub Value);
+/// Floats from here on can come from a whole number that 64 bits do not hold.
+const BEYOND: f64 = 9.2e18;
 
-/// Reads the whole text. The error names a repeated field, and says where it is.
+/// Reads the whole text. The error names a repeated field, and says where it is, or a number that would
+/// become another one.
 pub fn read_json(raw: &[u8]) -> serde_json::Result<Value> {
+    read::<false>(raw).or_else(|_| {
+        // Looking at the numbers, or keeping each name at hand for an error, takes time. So only a text that is
+        // wrong, or has very large numbers, is read that way.
+        changed_number(raw).map_or_else(
+            || read::<true>(raw),
+            |number| {
+                Err(Error::custom(format!(
+                    "{number} has more digits than a number keeps exactly; send it as text"
+                )))
+            },
+        )
+    })
+}
+
+fn read<const CAREFUL: bool>(raw: &[u8]) -> serde_json::Result<Value> {
     let mut text = serde_json::Deserializer::from_slice(raw);
-    let read = Any::<false>.deserialize(&mut text).and_then(|v| text.end().map(|()| v));
-    // Keeping each name at hand for an error takes time, so only a wrong text is read that way.
-    read.or_else(|_| serde_json::from_slice(raw).map(|UniqueFields(v)| v))
+    let value = Any::<CAREFUL>.deserialize(&mut text)?;
+    text.end().map(|()| value)
+}
+
+/// The first whole number in a JSON text that is another one once it is read.
+pub fn changed_number(raw: &[u8]) -> Option<&str> {
+    let mut at = 0;
+    while at < raw.len() {
+        if raw[at] == b'"' {
+            at += 1;
+            while raw.get(at).is_some_and(|&b| b != b'"') {
+                at += if raw[at] == b'\\' { 2 } else { 1 };
+            }
+        } else if raw[at] == b'-' || raw[at].is_ascii_digit() {
+            let is_part = |b: &&u8| matches!(b, b'0'..=b'9' | b'.' | b'-' | b'+' | b'e' | b'E');
+            let len = raw[at..].iter().take_while(is_part).count();
+            let number = std::str::from_utf8(&raw[at..at + len]).ok()?;
+            let is_whole = !number.contains(['.', 'e', 'E']);
+            let is_kept = number.parse::<i64>().is_ok() || number.parse::<u64>().is_ok();
+            if is_whole && !is_kept {
+                let float = number.parse::<f64>().ok()?;
+                if number.parse::<i128>() != Ok(float as i128) {
+                    return Some(number);
+                }
+            }
+            at += len;
+        }
+        at += 1;
+    }
+    None
 }
 
 /// The same for an object.
@@ -29,17 +72,12 @@ pub fn read_json_object(raw: &[u8]) -> serde_json::Result<Map<String, Value>> {
     }
 }
 
-impl<'de> Deserialize<'de> for UniqueFields {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Any::<true>.deserialize(d).map(Self)
-    }
-}
-
-/// Reads any value. With `NAMED`, the error for a repeated field names it.
+/// Reads any value. With `CAREFUL`, the error for a repeated field names it. Without, a very large number is
+/// an error too.
 #[derive(Clone, Copy)]
-struct Any<const NAMED: bool>;
+struct Any<const CAREFUL: bool>;
 
-impl<'de, const NAMED: bool> DeserializeSeed<'de> for Any<NAMED> {
+impl<'de, const CAREFUL: bool> DeserializeSeed<'de> for Any<CAREFUL> {
     type Value = Value;
 
     #[inline]
@@ -48,7 +86,7 @@ impl<'de, const NAMED: bool> DeserializeSeed<'de> for Any<NAMED> {
     }
 }
 
-impl<'de, const NAMED: bool> Visitor<'de> for Any<NAMED> {
+impl<'de, const CAREFUL: bool> Visitor<'de> for Any<CAREFUL> {
     type Value = Value;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -71,7 +109,10 @@ impl<'de, const NAMED: bool> Visitor<'de> for Any<NAMED> {
     }
 
     #[inline]
-    fn visit_f64<E>(self, v: f64) -> Result<Value, E> {
+    fn visit_f64<E: Error>(self, v: f64) -> Result<Value, E> {
+        if !CAREFUL && v.abs() > BEYOND {
+            return Err(E::custom("a very large number"));
+        }
         Ok(Number::from_f64(v).map_or(Value::Null, Value::Number))
     }
 
@@ -102,7 +143,7 @@ impl<'de, const NAMED: bool> Visitor<'de> for Any<NAMED> {
     fn visit_map<A: MapAccess<'de>>(self, mut fields: A) -> Result<Value, A::Error> {
         let mut out = Map::new();
         while let Some(name) = fields.next_key::<String>()? {
-            if NAMED && out.contains_key(&name) {
+            if CAREFUL && out.contains_key(&name) {
                 return Err(A::Error::custom(format!("duplicate field `{name}`")));
             }
             if out.insert(name, fields.next_value_seed(self)?).is_some() {
@@ -137,10 +178,19 @@ mod tests {
             r#"{"a":1,}"#,
             "[1e999]",
             &"[".repeat(200),
+            // Large ones that are kept as they are, or are no whole numbers.
+            "[18446744073709551616,-36893488147419103232,1e20,12345678901234567890.5]",
+            r#"["18446744073709551617\"18446744073709551617"]"#,
         ] {
             let same = |r: serde_json::Result<Value>| r.map_err(|e| e.to_string());
             let plain = same(serde_json::from_slice(text.as_bytes()));
             assert_eq!(same(read_json(text.as_bytes())), plain, "{text}");
+        }
+        for wrong in ["18446744073709551617", "-9223372036854775810", &"9".repeat(40)] {
+            for text in [wrong.to_owned(), format!(r#"{{"a":"\"","b":[1,{wrong}]}}"#)] {
+                let why = read_json(text.as_bytes()).unwrap_err().to_string();
+                assert!(why.starts_with(&format!("{wrong} has more digits")), "{why}");
+            }
         }
         assert!(read_json_object(b"[1]").unwrap_err().to_string().contains("expected a map"));
     }

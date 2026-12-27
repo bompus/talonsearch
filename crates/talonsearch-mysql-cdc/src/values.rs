@@ -2,6 +2,7 @@
 //! same whether it was copied or streamed.
 
 use serde_json::{json, Map, Value};
+use talonsearch_core::changed_number;
 
 /// Renders seconds since 1970 as `YYYY-MM-DD HH:MM:SS` in UTC.
 pub(crate) fn utc_datetime(secs: u32) -> String {
@@ -132,7 +133,10 @@ fn json_value(kind: u8, b: &[u8], depth: usize, budget: &mut usize) -> Option<Va
             let raw = b.get(at..at + len)?;
             if b[0] == 246 && len > 2 {
                 let text = decimal(&raw[2..], usize::from(raw[0]), usize::from(raw[1]))?;
-                serde_json::from_str(&text).ok()?
+                match changed_number(text.as_bytes()) {
+                    Some(number) => json!(number),
+                    None => serde_json::from_str(&text).ok()?,
+                }
             } else {
                 Value::Null
             }
