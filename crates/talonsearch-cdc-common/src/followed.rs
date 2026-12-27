@@ -481,13 +481,13 @@ fn comment(s: &[u8], is_mysql: bool) -> Option<usize> {
     Some(i)
 }
 
-/// The length of the text in quotes that `s` begins with. Two quotes in it, which stand for one, count
-/// as the end and a new beginning.
+/// The length of the text in quotes that `s` begins with. Two quotes in it stand for one.
 fn quoted(s: &[u8], quote: u8, has_escapes: bool) -> usize {
     let mut i = 1;
     while i < s.len() {
         match s[i] {
             b'\\' if has_escapes => i += 2,
+            b if b == quote && s.get(i + 1) == Some(&quote) => i += 2,
             b if b == quote => return i + 1,
             _ => i += 1,
         }
@@ -687,6 +687,8 @@ mod tests {
             (r"SELECT '\'; -- ' ;", r"SELECT '\'; -- '", MySql),
             (r"SELECT '\' ; -- '", r"SELECT '\'", Postgres),
             (r"SELECT E'\'; -- ' ;", r"SELECT E'\'; -- '", Postgres),
+            (r"SELECT E'it''s \' ; -- ' ;", r"SELECT E'it''s \' ; -- '", Postgres),
+            (r"SELECT E'it''s \' ;' ;", r"SELECT E'it''s \' ;'", Postgres),
             ("SELECT \"a;--\", `b;#` ;", "SELECT \"a;--\", `b;#`", MySql),
             ("SELECT $é$; -- $é$ , $1 ; --", "SELECT $é$; -- $é$ , $1", Postgres),
             ("SELECT a #> b; -- é", "SELECT a #> b", Postgres),
