@@ -41,6 +41,11 @@ fn can_be_typo(word: &str) -> bool {
     word.len() >= 6 && word.bytes().all(|b| b.is_ascii_lowercase())
 }
 
+/// Whether `typed` is a word that `c` corrects. A long one with the same letters stays as typed.
+pub(super) fn is_of(c: &Correction, typed: &str) -> bool {
+    typed.len() <= MAX_WORD_BYTES && lowercase(typed) == lowercase(&c.word)
+}
+
 /// The corrections for the words of a plain search. All counts are those of searches with the filter
 /// and the excluded words of `req`, so only documents that the search may find decide, and each word
 /// is one that they have.
@@ -172,7 +177,7 @@ pub(super) fn corrections(
         }
     }
     for c in &mut corrected {
-        let typed = terms.iter().find(|t| t.len() <= MAX_WORD_BYTES && lowercase(t) == c.word);
+        let typed = terms.iter().find(|t| is_of(c, t));
         c.word = typed.map_or_else(String::new, |t| t.to_lowercase());
     }
     Ok(corrected)
@@ -345,6 +350,34 @@ mod tests {
         const { assert!(1 + 78 < MAX_COUNTS && 2 + 78 * 2 > MAX_COUNTS) };
         assert_eq!(run(vec!["zzzzzzz".into()]), (1, 79));
         assert_eq!(run(vec!["zzzzzzz".into(), word(1)]), (0, 2));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A word of more than 256 bytes stays as typed, also beside a short one with the same letters.
+    #[test]
+    fn only_the_short_one_of_two_equal_mistakes_is_corrected() {
+        let dir = std::env::temp_dir().join(format!("talon_long_typo_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+        let doc = |id, body: &str| DocInput { id, body: body.into(), ..DocInput::default() };
+        engine.upsert_batch_live(vec![doc(1, "attendance"), doc(2, "attendance list")]).unwrap();
+        let long = format!("a{}tendance", "\u{301}".repeat(125));
+        for terms in [["atendance", &long], [&long, "atendance"]] {
+            let query = QueryKind::Terms {
+                terms: terms.map(str::to_owned).to_vec(),
+                require_all: true,
+                field_mask: crate::FieldMask::All,
+                highlight: false,
+            };
+            let req = SearchRequest { query, ..SearchRequest::default() };
+            let found =
+                engine.search(&SearchRequest { correct_typos: true, ..req.clone() }).unwrap();
+            assert_eq!((found.corrected.len(), found.hits.len()), (1, 0));
+            let found = engine.search(&SearchRequest { suggest_spelling: true, ..req }).unwrap();
+            let want = terms.join(" AND ").replace("atendance", "attendance");
+            assert_eq!(found.did_you_mean, Some(want));
+        }
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }

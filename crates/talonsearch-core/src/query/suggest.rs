@@ -1,6 +1,6 @@
 //! Says how a plain search would be spelled right, and leaves its results as they are.
 
-use super::correct::corrections;
+use super::correct::{corrections, is_of};
 use super::Part;
 use crate::analyzer::lowercase;
 use crate::doc::{FieldMask, QueryKind, SearchRequest};
@@ -40,8 +40,7 @@ pub(super) fn did_you_mean(
     }
     let mut text = typed.clone().into_owned();
     for word in words.into_iter().rev() {
-        let lower = lowercase(word);
-        if let Some(c) = corrected.iter().find(|c| lowercase(&c.word) == lower) {
+        if let Some(c) = corrected.iter().find(|c| is_of(c, word)) {
             // Only the names of fields, at the start, can differ between `typed` and `read`.
             let to_end = read.len() - (word.as_ptr().addr() - read.as_ptr().addr());
             let start = typed.len() - to_end;
