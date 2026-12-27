@@ -532,10 +532,12 @@ pub(super) fn search(
         let Some(mut read) = own[*index].next_if(|h| h.id == hit.ext_id) else { continue };
         // One at a time, because two indexes can have the same ID.
         super::add_sort_values(
+            parts[*index],
+            schema,
             std::slice::from_mut(&mut read),
             sorted.get(at..=at).unwrap_or_default(),
             req,
-        );
+        )?;
         hits.push(read);
     }
     let total = ms();

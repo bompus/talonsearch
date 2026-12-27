@@ -1,6 +1,7 @@
 //! Filters on the caller's own fields find what a plain look at every document finds, however the
 //! documents are spread over segments and memory.
 
+use super::order::READS;
 use crate::{
     freeze, CompleteRequest, DocInput, DocMapper, FieldKind, FilterSpec, IndexSchema,
     ParsedSearchRequest, SearchHit, SearchRequest, SeveralIndexes, TalonEngine,
@@ -702,7 +703,13 @@ fn assert_sorted(
         let mut values: Vec<Value> = by
             .iter()
             .map(|&(field, down)| {
-                value(hit.id, field, down).map_or(Value::Null, |v| shown(field.kind, &v))
+                let shown = value(hit.id, field, down).map(|v| shown(field.kind, &v));
+                // JavaScript would round these.
+                let is_large = |v: &Value| v.as_f64().is_some_and(|n| n.abs() >= 2f64.powi(53));
+                match shown {
+                    Some(value) if is_large(&value) => value.to_string().into(),
+                    shown => shown.unwrap_or(Value::Null),
+                }
             })
             .collect();
         match end {
@@ -746,6 +753,180 @@ fn assert_sorted(
         let right: Vec<u64> = right.iter().filter(is_after).take(1000).copied().collect();
         assert_eq!(ids(&std::mem::take(&mut hits)), right, "{asked} after {after:?}");
     }
+}
+
+/// An index with documents of a brand and a price each, whose first ones are on disk.
+fn brands(dir: &Path, schema: &str, docs: &[Value], on_disk: usize) -> TalonEngine {
+    let engine = TalonEngine::create_empty(dir, serde_json::from_str(schema).unwrap()).unwrap();
+    for (docs, flush) in [(&docs[..on_disk], true), (&docs[on_disk..], false)] {
+        engine.upsert(engine.mapper().docs_from_value(docs.into()).unwrap()).unwrap();
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+    }
+    engine
+}
+
+const BRANDS: &str = r#"{"filters": {"brand": "text", "price": "number"}}"#;
+
+/// Two indexes can have the same ID, and with the same values only the index tells the hits apart.
+#[test]
+fn a_page_after_a_hit_of_several_indexes_has_the_other_one_with_the_same_id() {
+    let dir = TempDir::new("same_ids");
+    let doc = |id: u64| json!({ "id": id, "title": "mug", "price": 10, "brand": "x" });
+    let docs: Vec<Value> = (1..=6).map(doc).collect();
+    let engines = ["a", "b", "c"].map(|name| brands(&dir.at(name), BRANDS, &docs, 3));
+    let several = SeveralIndexes::new(["a", "b", "c"].into_iter().zip(&engines).collect()).unwrap();
+    for sort in
+        [json!(["price", "id"]), json!(["-price", "-id"]), json!(["id"]), json!(["brand", "id"])]
+    {
+        for query in ["*", "mug"] {
+            let search = |more: Value| {
+                let mut asked = json!({ "query": query, "sort": sort });
+                asked.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+                several.search(&request_of(&engines[0], asked)).unwrap().hits
+            };
+            let names = |hits: &[SearchHit]| -> Vec<_> {
+                hits.iter().map(|hit| (hit.id, hit.index.clone().unwrap())).collect()
+            };
+            let right = names(&search(json!({ "limit": 100 })));
+            assert_eq!(right.len(), 18);
+            let (mut all, mut after) = (Vec::new(), Value::Null);
+            while let [hit] = &search(json!({ "limit": 1, "after": after }))[..] {
+                all.extend(names(std::slice::from_ref(hit)));
+                after = json!(hit.sort);
+            }
+            assert_eq!(all, right, "{sort} {query}");
+        }
+    }
+    let ask = |after: Value| {
+        request_of(&engines[0], json!({ "query": "*", "sort": ["price", "id"], "after": after }))
+    };
+    let why = several.search(&ask(json!([10, 1]))).unwrap_err().to_string();
+    assert!(why.contains("`after` has no number of an index at its end"), "{why}");
+    let of_several = ask(json!([10, 1, 0]));
+    for why in [
+        engines[0].search(&of_several).unwrap_err(),
+        engines[0].first_hits(of_several.clone(), None).unwrap_err(),
+    ] {
+        assert!(why.to_string().contains("`after` ends with the number of an index"), "{why}");
+    }
+    let refused = |after: Value| {
+        let mut asked = json!({ "query": "*", "sort": ["price", "id"], "after": after });
+        engines[0].mapper().rewrite_search(&mut asked).unwrap_err()
+    };
+    for wrong in [json!([10, 1, 64]), json!([10, 1, "a"]), json!([10, 1, 0, 0])] {
+        assert!(refused(wrong).contains("takes the 2 values"));
+    }
+}
+
+/// Their order has no scores, so the explained ones are worked out as in a search by relevance.
+#[test]
+fn explained_hits_in_an_order_have_the_scores_of_a_search_by_relevance() {
+    let dir = TempDir::new("explained");
+    let doc = |id: usize| json!({ "id": id, "title": format!("mug {}", "word ".repeat(id)), "price": id / 4 });
+    let docs: Vec<Value> = (0..20).map(doc).collect();
+    let engine = brands(&dir.at("index"), BRANDS, &docs, 12);
+    let several = SeveralIndexes::new(vec![("a", &engine)]).unwrap();
+    let search = |more: Value| {
+        let mut asked = json!({ "query": "mug", "explain": true, "enable_proximity_boost": false });
+        asked.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let asked = request_of(&engine, asked);
+        let hits = engine.search(&asked).unwrap().hits;
+        let of_several = several.search(&asked).unwrap().hits;
+        assert_eq!(
+            hits.iter().map(|hit| (hit.id, hit.score)).collect::<Vec<_>>(),
+            of_several.iter().map(|hit| (hit.id, hit.score)).collect::<Vec<_>>()
+        );
+        hits
+    };
+    let explained = |hit: &SearchHit| (hit.score, json!(hit.explanation));
+    let right: BTreeMap<u64, _> =
+        search(json!({ "limit": 20 })).iter().map(|hit| (hit.id, explained(hit))).collect();
+    for sort in [json!(["price"]), json!(["price", "id"]), json!(["brand"])] {
+        for limit in [1, 2, 4, 6, 20] {
+            for hit in search(json!({ "sort": sort, "limit": limit })) {
+                assert_eq!(explained(&hit), right[&hit.id], "{sort} {limit}: {}", hit.id);
+            }
+        }
+    }
+}
+
+/// A page reads the texts of its own documents, and puts the texts in memory in order as often as any other.
+#[test]
+fn a_long_page_reads_no_texts_but_its_own() {
+    let dir = TempDir::new("texts_read");
+    let doc = |id: u64| json!({ "id": id, "title": "mug", "brand": (id % 2 == 0).then(|| format!("brand {id}")) });
+    let docs: Vec<Value> = (0..3_000).map(doc).collect();
+    let engine =
+        TalonEngine::create_empty(&dir.at("index"), serde_json::from_str(BRANDS).unwrap()).unwrap();
+    for docs in docs.chunks(500) {
+        if engine.sizes().documents > 0 {
+            engine.flush_l0(1).unwrap();
+        }
+        engine.upsert(engine.mapper().docs_from_value(docs.into()).unwrap()).unwrap();
+    }
+    let reads = |offset: usize, limit: usize, sort: Value| {
+        let asked = json!({ "query": "mug", "sort": sort, "offset": offset, "limit": limit });
+        let asked = request_of(&engine, asked);
+        READS.set((0, 0));
+        assert_eq!(engine.search(&asked).unwrap().hits.len(), limit);
+        READS.get()
+    };
+    // Every second document has no brand, so the pages end among equal ones.
+    let (tables, _) = reads(1_500, 1, json!(["brand"]));
+    assert_eq!(reads(1_500, 1_000, json!(["brand"])).0, tables);
+    // One for each segment is read ahead.
+    let (_, documents) = reads(1_000, 1, json!(["brand", "id"]));
+    assert!(documents <= 1_002 + 6, "read the texts of {documents} documents");
+}
+
+/// Hits of pages have the number of a text ID, and still say in `sort` what the ID is.
+#[test]
+fn the_values_of_a_hit_on_a_page_begin_the_next_one_with_text_ids() {
+    let dir = TempDir::new("text_ids");
+    let schema = r#"{"filters": {"price": "number"}, "id_type": "string"}"#;
+    let doc = |id: u64| json!({ "id": format!("doc-{id}"), "title": "mug", "price": id / 5 });
+    let docs: Vec<Value> = (0..900).map(doc).collect();
+    let engine = brands(&dir.at("index"), schema, &docs, 500);
+    let asked = |more: Value| {
+        let mut asked = json!({ "query": "*", "sort": ["price", "id"], "limit": 1000 });
+        asked.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        request_of(&engine, asked)
+    };
+    let right: Vec<u64> =
+        engine.search(&asked(json!({}))).unwrap().hits.iter().map(|hit| hit.id).collect();
+    let (first, pages) = engine.first_hits(asked(json!({})), None).unwrap();
+    let (second, _) = engine.next_hits(pages.unwrap()).unwrap();
+    for hit in [first.last().unwrap(), second.last().unwrap()] {
+        assert!(hit.key.is_none());
+        let after = engine.search(&asked(json!({ "after": hit.sort }))).unwrap().hits;
+        let at = right.iter().position(|id| *id == hit.id).unwrap();
+        assert_eq!(after.iter().map(|hit| hit.id).collect::<Vec<_>>(), right[at + 1..]);
+    }
+}
+
+/// JavaScript would round a number beyond 2^53, so a page after one is asked for with its text.
+#[test]
+fn javascript_can_send_back_the_values_of_every_hit() {
+    let dir = TempDir::new("javascript");
+    let numbers = ["9007199254740992", "-18446744073709551616", "1e300", "0.5"];
+    let doc = |(at, price): (usize, &&str)| json!({ "id": (1u64 << 60) + at as u64, "title": "mug", "price": price });
+    let docs: Vec<Value> = numbers.iter().enumerate().map(doc).collect();
+    let engine = brands(&dir.at("index"), BRANDS, &docs, 2);
+    let mapper = engine.mapper().for_javascript();
+    let (mut found, mut after) = (Vec::new(), Value::Null);
+    loop {
+        let mut asked =
+            json!({ "query": "*", "sort": ["price", "id"], "limit": 1, "after": after });
+        mapper.rewrite_search(&mut asked).unwrap();
+        let asked: ParsedSearchRequest = serde_json::from_value(asked).unwrap();
+        let hits = engine.search(&asked.into_search_request(&mapper).unwrap()).unwrap().hits;
+        let Some(hit) = hits.first() else { break };
+        found.push(hit.id - (1 << 60));
+        after = json!(hit.sort);
+    }
+    assert_eq!(found, [1, 3, 0, 2]);
 }
 
 /// Texts without regard to capitals and accents, of which the documents here have only one.
@@ -2167,7 +2348,7 @@ fn no_way_in_makes_another_number_of_one() {
     let id_of =
         |float: f64| floats.iter().position(|f| f.to_bits() == float.to_bits()).unwrap() as u64;
     let filter = |value: &str| {
-        let read = talonsearch_core::read_json(format!(r#"{{"n":{value}}}"#).as_bytes());
+        let read = crate::read_json(format!(r#"{{"n":{value}}}"#).as_bytes());
         read.map_err(|e| e.to_string()).and_then(|filter| mapper.read_filter(filter))
     };
     let found = |filter: FilterSpec| -> Vec<u64> {
@@ -2267,8 +2448,7 @@ fn no_way_in_moves_a_moment_over_midnight() {
             }
         }
         for value in [text.to_owned(), format!("\"{text}\"")] {
-            let Ok(filter) =
-                talonsearch_core::read_json(format!(r#"{{"at":{{"max":{value}}}}}"#).as_bytes())
+            let Ok(filter) = crate::read_json(format!(r#"{{"at":{{"max":{value}}}}}"#).as_bytes())
             else {
                 continue;
             };

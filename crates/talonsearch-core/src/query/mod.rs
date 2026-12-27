@@ -53,15 +53,16 @@ use crate::doc::{
     ScoreExplain, SearchHit, SearchRequest, SearchResponse, SortBy, TermExplain, MAX_SEARCH_LIMIT,
 };
 use crate::memtable::{bm25f_weighted_score, CanonicalKey, L0Counts, L0Exclude, L0Hit, L0Memtable};
-use crate::own::SortKey;
-use crate::schema::IndexSchema;
+use crate::own::{After, SortKey};
+use crate::schema::{IdType, IndexSchema};
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
 use crate::snippet::SnippetOpts;
-use crate::HUGE_BATCH_DOCS;
+use crate::{invalid_input, HUGE_BATCH_DOCS};
 use bitpacking::{BitPacker, BitPacker4x};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use serde_json::Value;
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -406,8 +407,17 @@ impl<'a> Part<'a> {
         saved.saturating_add(self.l0.len() as u32)
     }
 
-    /// An error when the search needs the bitmaps or own fields of a segment and they cannot be read.
+    /// An error when the search needs the bitmaps or own fields of a segment and they cannot be read, or
+    /// when `after` is from a hit of another kind of search.
     fn check_filter(&self, req: &SearchRequest) -> io::Result<()> {
+        let has_index = matches!(req.after.last(), Some(After::Index(_)));
+        if !req.after.is_empty() && has_index != self.name.is_some() {
+            return Err(invalid_input(if has_index {
+                "`after` ends with the number of an index, which only a search of several indexes takes"
+            } else {
+                "`after` has no number of an index at its end, which a search of several indexes needs, as two can have the same ID; send the whole `sort` of the last hit"
+            }));
+        }
         let by_year = matches!(req.sort_by, SortBy::YearDesc | SortBy::YearAsc);
         if req.filter.is_empty() && !req.need_facets && !by_year {
             return Ok(());
@@ -603,7 +613,7 @@ fn execute_search_multi_inner(
         ranked.hits = sorted.iter().map(|sorted| sorted.hit).collect();
     }
     let mut hits = read_hits(part, schema, req, keys, &ranked.hits, &ranked.words)?;
-    add_sort_values(&mut hits, &sorted, req);
+    add_sort_values(part, schema, &mut hits, &sorted, req)?;
     let profile = recorder.map(|r| Box::new(r.finish(l0.len())));
     let Ranked { total_hits, facets, .. } = ranked;
     Ok(SearchResponse { hits, total_hits, facets, counts, profile, ..SearchResponse::default() })
@@ -628,13 +638,28 @@ fn sort_one(
 }
 
 /// Tells with each hit what it was sorted by. One in memory whose text ID is gone is not there.
-fn add_sort_values(hits: &mut [SearchHit], sorted: &[SortedHit], req: &SearchRequest) {
+fn add_sort_values(
+    part: Part<'_>,
+    schema: &IndexSchema,
+    hits: &mut [SearchHit],
+    sorted: &[SortedHit],
+    req: &SearchRequest,
+) -> io::Result<()> {
     let mut sorted = sorted.iter();
     for hit in hits {
-        let Some(found) = sorted.find(|sorted| sorted.hit.ext_id == hit.id) else { return };
-        let id = hit.key.as_ref().map_or_else(|| hit.id.into(), |key| key.clone().into());
-        hit.sort = Some(found.answer(&req.sort, &id));
+        let Some(found) = sorted.find(|sorted| sorted.hit.ext_id == hit.id) else { break };
+        let InternalHit { seg_idx, internal_doc, .. } = found.hit;
+        // Pages leave out the text ID, whose number begins no other page.
+        let key = match (&hit.key, part.segments.get(seg_idx)) {
+            _ if schema.id_type != IdType::String => None,
+            (Some(key), _) => Some(key.clone()),
+            (None, Some(seg)) => Some(seg.key_by_internal_id(internal_doc)?),
+            (None, None) => part.l0.key_at(internal_doc),
+        };
+        let id = key.map_or_else(|| hit.id.into(), Value::from);
+        hit.sort = Some(found.answer(&req.sort, &id, part.name.is_some()));
     }
+    Ok(())
 }
 
 /// What a search found in one segment, as far as it was wanted.

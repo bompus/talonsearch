@@ -853,7 +853,9 @@ pub struct SearchHit {
     pub doc: Option<DocInput>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub explanation: Option<ScoreExplain>,
-    /// The values of the document that `sort` took, one for each part of it. `after` takes them.
+    /// The values of the document that `sort` took, one for each part of it, and in a search of several
+    /// indexes the number of its index. Numbers beyond 2^53 are texts, as JavaScript would round them.
+    /// `after` takes them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sort: Option<Vec<Value>>,
 }

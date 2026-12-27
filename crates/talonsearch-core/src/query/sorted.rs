@@ -3,24 +3,27 @@
 //! 1. A search without scores finds all documents (`rank`).
 //! 2. Each segment and the documents in memory give their first ones, one more than the page reaches.
 //! 3. These are merged by their values, and equal ones by ID if the order has it or the search is for
-//!    all documents.
+//!    all documents, then by index.
 //! 4. Else equal ones come by relevance. Then a search with scores looks
 //!    at the documents that are equal to another on the page, and at no others.
+//! 5. The values are read for the hits on the page.
 
 use super::cursor::InternalHit;
 use super::plan::has_score;
 use super::{Matched, Part};
 use crate::doc::{SearchRequest, SortBy};
+use crate::mapping::MAX_JS_INTEGER;
 use crate::memtable::L0Exclude;
 use crate::own::order::{Order, SegmentOrder, SortValue};
 use crate::own::tally::Found;
 use crate::own::{to_value, Few, OwnSort, SortBy as By};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 
 const MEMORY: usize = usize::MAX;
 /// Below this many documents, waking other threads takes longer.
@@ -45,21 +48,35 @@ impl Only {
 pub(super) struct SortedHit {
     pub(super) index: usize,
     pub(super) hit: InternalHit,
+    /// Equal hits have the same number.
+    group: usize,
+    /// Those of a hit on disk are read last, once it is on the page for sure.
     values: Vec<SortValue>,
 }
 
 impl SortedHit {
-    /// The values as the answer gives them.
-    pub(super) fn answer(&self, sorts: &[OwnSort], id: &Value) -> Vec<Value> {
+    /// The values as the answer gives them, in a form that `after` takes from every client.
+    pub(super) fn answer(&self, sorts: &[OwnSort], id: &Value, has_several: bool) -> Vec<Value> {
         let mut values = self.values.iter();
         let one = |sort: &OwnSort| match (&sort.by, values.next()) {
-            (By::Id, _) => id.clone(),
-            (By::Field(_, kind), Some(SortValue::Number(number))) => to_value(*kind, *number),
+            (By::Id, _) => for_javascript(id.clone()),
+            (By::Field(_, kind), Some(SortValue::Number(number))) => {
+                for_javascript(to_value(*kind, *number))
+            }
             (_, Some(SortValue::Text(_, text))) => Value::from(text.clone()),
             _ => Value::Null,
         };
-        sorts.iter().map(one).collect()
+        let index = has_several.then(|| Value::from(self.index));
+        sorts.iter().map(one).chain(index).collect()
     }
+}
+
+/// A number that JavaScript would round as a text.
+fn for_javascript(value: Value) -> Value {
+    if value.as_f64().is_some_and(|number| number.abs() > MAX_JS_INTEGER as f64) {
+        return Value::String(value.to_string());
+    }
+    value
 }
 
 /// Runs a search by relevance in all indexes, each with its own `Only`, and gives the first hits.
@@ -79,35 +96,94 @@ pub(super) fn page(
     by_relevance: &ByRelevance<'_>,
 ) -> Vec<SortedHit> {
     let has_scores = has_score(&req.query);
-    let order = Order {
-        sorts: &req.sort,
-        after: (!req.after.is_empty()).then_some(&req.after),
-        has_scores,
-    };
+    let order = Order { sorts: &req.sort, after: &req.after, index: 0, has_scores };
     let end = offset.saturating_add(limit);
     // One more says whether the last ones of the page are equal to some after it.
-    let mut hits = first(parts, found, &order, end.saturating_add(1));
+    let mut hits = first(parts, found, order, end.saturating_add(1));
     if order.by_id().is_none() {
-        order_equal_ones(&mut hits, parts, found, &order, offset..end, by_relevance);
+        order_equal_ones(&mut hits, parts, found, order, offset..end, by_relevance);
     }
     hits.truncate(end);
     hits.drain(..offset.min(hits.len()));
+    read_values(&mut hits, parts, order);
+    if req.explain && has_scores {
+        let scored = by_relevance(&only(parts, &hits), hits.len());
+        let scores: FxHashMap<_, _> =
+            scored.iter().map(|(index, hit)| (place(*index, hit), hit.score)).collect();
+        for SortedHit { index, hit, .. } in &mut hits {
+            hit.score = scores.get(&place(*index, hit)).copied().unwrap_or(hit.score);
+        }
+    }
     hits
 }
 
-fn first(parts: &[Part<'_>], found: &[Matched], order: &Order<'_>, count: usize) -> Vec<SortedHit> {
-    let of_segment = |(index, at, docs): (usize, usize, &RoaringBitmap)| -> Vec<SortedHit> {
-        let seg = &parts[index].segments[at];
-        let Some(in_order) = SegmentOrder::new(seg, order) else {
-            return Vec::new();
+/// The first documents of one segment or of one table in memory. Those of a segment are few numbers, and
+/// their texts are read once it is their turn.
+enum List<'a> {
+    Segment(SegmentOrder<'a>, usize, std::vec::IntoIter<u32>),
+    Memory(std::vec::IntoIter<(u32, u64, Vec<SortValue>)>),
+}
+
+impl List<'_> {
+    fn next(&mut self) -> Option<(InternalHit, Vec<SortValue>)> {
+        match self {
+            Self::Segment(in_order, at, docs) => {
+                let doc = docs.next()?;
+                Some((hit(in_order.seg.external_id(doc), *at, doc), in_order.values(doc)))
+            }
+            Self::Memory(hits) => {
+                hits.next().map(|(slot, id, values)| (hit(id, MEMORY, slot), values))
+            }
+        }
+    }
+}
+
+/// The next hit of a list. The first in the order is the greatest, as a heap gives that one.
+struct Head<'a> {
+    order: Order<'a>,
+    list: usize,
+    index: usize,
+    hit: InternalHit,
+    values: Vec<SortValue>,
+}
+
+impl Ord for Head<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let by_id = match self.order.by_id() {
+            None => Ordering::Equal,
+            Some(false) => self.hit.ext_id.cmp(&other.hit.ext_id),
+            Some(true) => other.hit.ext_id.cmp(&self.hit.ext_id),
         };
+        let by_values = compare(self.order, &self.values, &other.values);
+        by_values
+            .then(by_id)
+            .then((self.index, self.list).cmp(&(other.index, other.list)))
+            .reverse()
+    }
+}
+
+impl PartialOrd for Head<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for Head<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Head<'_> {}
+
+/// The first `count` hits. Of those on disk only the last has values.
+fn first(parts: &[Part<'_>], found: &[Matched], order: Order<'_>, count: usize) -> Vec<SortedHit> {
+    let of_segment = |(index, at, docs): (usize, usize, &RoaringBitmap)| {
+        let seg = &parts[index].segments[at];
+        let in_order = SegmentOrder::new(seg, Order { index, ..order })?;
         let found = Found::new(Cow::Borrowed(docs), seg.meta.doc_count);
         let first = in_order.first(&found, count.min(docs.len() as usize)).into_iter();
-        let one = |doc| {
-            let hit = hit(seg.external_id(doc), at, doc);
-            SortedHit { index, hit, values: in_order.values(doc) }
-        };
-        first.map(one).collect()
+        Some((index, List::Segment(in_order, at, first)))
     };
     let segments: Vec<_> = found
         .iter()
@@ -116,37 +192,50 @@ fn first(parts: &[Part<'_>], found: &[Matched], order: &Order<'_>, count: usize)
         .filter(|(.., docs)| !docs.is_empty())
         .collect();
     let docs: u64 = segments.iter().map(|(.., docs)| docs.len()).sum();
-    let mut lists: Vec<Vec<SortedHit>> = if docs < PARALLEL_DOCS {
-        segments.into_iter().map(of_segment).collect()
+    let mut lists: Vec<(usize, List<'_>)> = if docs < PARALLEL_DOCS {
+        segments.into_iter().filter_map(of_segment).collect()
     } else {
-        segments.into_par_iter().map(of_segment).collect()
+        segments.into_par_iter().filter_map(of_segment).collect()
     };
     for (index, (part, matched)) in parts.iter().zip(found).enumerate() {
-        let one = |(slot, id, values)| SortedHit { index, hit: hit(id, MEMORY, slot), values };
+        let order = Order { index, ..order };
         let of_tables = part.l0.first_in_order(&matched.slots, order, count).into_iter();
-        lists.extend(of_tables.map(|table| table.into_iter().map(one).collect::<Vec<_>>()));
+        lists.extend(of_tables.map(|table| (index, List::Memory(table.into_iter()))));
     }
-    lists.retain(|list| !list.is_empty());
-    if lists.len() == 1 {
-        return lists.pop().unwrap_or_default();
-    }
-    let mut all: Vec<SortedHit> = lists.into_iter().flatten().collect();
-    all.sort_by(|a, b| {
-        let by_id = match order.by_id() {
-            None => Ordering::Equal,
-            Some(false) => a.hit.ext_id.cmp(&b.hit.ext_id),
-            Some(true) => b.hit.ext_id.cmp(&a.hit.ext_id),
+    let head = |list: usize, (index, hits): &mut (usize, List<'_>)| {
+        hits.next().map(|(hit, values)| Head { order, list, index: *index, hit, values })
+    };
+    let mut heads: BinaryHeap<Head<'_>> =
+        lists.iter_mut().enumerate().filter_map(|(at, list)| head(at, list)).collect();
+    let mut out: Vec<SortedHit> = Vec::new();
+    while out.len() < count {
+        let Some(mut next) = heads.peek_mut() else { break };
+        let list = next.list;
+        let Head { index, hit, values, .. } = match head(list, &mut lists[list]) {
+            Some(after) => std::mem::replace(&mut *next, after),
+            None => std::collections::binary_heap::PeekMut::pop(next),
         };
-        compare(order, a, b).then(by_id).then_with(|| a.index.cmp(&b.index))
-    });
-    all.truncate(count);
-    all
+        let group = out.last_mut().map_or(0, |last| {
+            let is_equal = compare(order, &last.values, &values).is_eq();
+            if last.hit.seg_idx != MEMORY {
+                last.values = Vec::new();
+            }
+            last.group + usize::from(!is_equal)
+        });
+        out.push(SortedHit { index, hit, group, values });
+    }
+    out
 }
 
-fn compare(order: &Order<'_>, a: &SortedHit, b: &SortedHit) -> Ordering {
-    let pairs = a.values.iter().zip(&b.values).zip(order.sorts);
+fn compare(order: Order<'_>, a: &[SortValue], b: &[SortValue]) -> Ordering {
+    let pairs = a.iter().zip(b).zip(order.sorts);
     let orders = pairs.map(|((a, b), sort)| a.order(b, sort.descending));
     orders.into_iter().find(|order| order.is_ne()).unwrap_or(Ordering::Equal)
+}
+
+/// What tells a hit from all others.
+const fn place(index: usize, hit: &InternalHit) -> (usize, usize, u32) {
+    (index, hit.seg_idx, hit.internal_doc)
 }
 
 /// Puts hits with the same values in the order of relevance, as far as the page shows them.
@@ -154,13 +243,13 @@ fn order_equal_ones(
     hits: &mut Vec<SortedHit>,
     parts: &[Part<'_>],
     found: &[Matched],
-    order: &Order<'_>,
+    order: Order<'_>,
     page: std::ops::Range<usize>,
     by_relevance: &ByRelevance<'_>,
 ) {
     let mut groups = Vec::new();
     let mut start = 0;
-    for same in hits.chunk_by(|a, b| compare(order, a, b).is_eq()) {
+    for same in hits.chunk_by(|a, b| a.group == b.group) {
         let group = start..start + same.len();
         start = group.end;
         if same.len() > 1 && group.end > page.start && group.start < page.end {
@@ -170,31 +259,24 @@ fn order_equal_ones(
     // More documents than were asked for can be equal to the last one.
     let last = groups.pop_if(|group| group.end == hits.len() && hits.len() > page.end);
     if !groups.is_empty() {
-        let mut only = only_none(parts);
-        for hit in groups.iter().flat_map(|group| &hits[group.clone()]) {
-            if hit.hit.seg_idx == MEMORY {
-                only[hit.index].slots.insert(hit.hit.internal_doc);
-            } else {
-                only[hit.index].segments[hit.hit.seg_idx].insert(hit.hit.internal_doc);
-            }
-        }
+        let wanted = groups.iter().flat_map(|group| &hits[group.clone()]);
         let count = groups.iter().map(std::ops::Range::len).sum();
         // The place of each in the order of relevance.
-        let ranked: rustc_hash::FxHashMap<(usize, usize, u32), usize> = by_relevance(&only, count)
-            .into_iter()
-            .enumerate()
-            .map(|(at, (index, hit))| ((index, hit.seg_idx, hit.internal_doc), at))
-            .collect();
+        let ranked: FxHashMap<(usize, usize, u32), usize> =
+            by_relevance(&only(parts, wanted), count)
+                .iter()
+                .enumerate()
+                .map(|(at, (index, hit))| (place(*index, hit), at))
+                .collect();
         for group in groups {
-            hits[group].sort_by_key(|hit| {
-                ranked.get(&(hit.index, hit.hit.seg_idx, hit.hit.internal_doc)).copied()
-            });
+            hits[group].sort_by_key(|hit| ranked.get(&place(hit.index, &hit.hit)).copied());
         }
     }
     if let Some(last) = last {
-        let values = hits[last.start].values.clone();
+        let Some(SortedHit { group, values, .. }) = hits.pop() else { return };
         let mut only = only_none(parts);
-        for ((part, matched), only) in parts.iter().zip(found).zip(&mut only) {
+        for (index, ((part, matched), only)) in parts.iter().zip(found).zip(&mut only).enumerate() {
+            let order = Order { index, ..order };
             for (at, docs) in &matched.segments {
                 if let Some(in_order) = SegmentOrder::new(&part.segments[*at], order) {
                     only.segments[*at] = in_order.equal(&values, docs);
@@ -202,23 +284,48 @@ fn order_equal_ones(
             }
             only.slots.extend(part.l0.equal_in_order(&matched.slots, order, &values));
         }
-        let best = by_relevance(&only, page.end - last.start);
         hits.truncate(last.start);
-        let sorted = best.into_iter().map(|(index, found)| {
+        let best = by_relevance(&only, page.end - last.start).into_iter();
+        // Equal ones can still differ in their capitals, so each has its own values.
+        hits.extend(best.map(|(index, found)| {
             let hit = hit(found.ext_id, found.seg_idx, found.internal_doc);
-            let part = &parts[index];
-            // Equal ones can still differ in their capitals.
-            let own = if hit.seg_idx == MEMORY {
-                part.l0.values_in_order(hit.internal_doc, order)
-            } else {
-                let in_order = SegmentOrder::new(&part.segments[hit.seg_idx], order);
-                in_order.map(|in_order| in_order.values(hit.internal_doc))
-            };
-            SortedHit { index, hit, values: own.unwrap_or_else(|| values.clone()) }
-        });
-        let sorted: Vec<SortedHit> = sorted.collect();
-        hits.extend(sorted);
+            SortedHit { index, hit, group, values: Vec::new() }
+        }));
     }
+}
+
+/// Reads the values of the hits that have none yet.
+fn read_values(hits: &mut [SortedHit], parts: &[Part<'_>], order: Order<'_>) {
+    for (at, part) in parts.iter().enumerate() {
+        let mut left: Vec<&mut SortedHit> =
+            hits.iter_mut().filter(|hit| hit.index == at && hit.values.is_empty()).collect();
+        let slots: Vec<u32> = left
+            .iter()
+            .filter(|hit| hit.hit.seg_idx == MEMORY)
+            .map(|hit| hit.hit.internal_doc)
+            .collect();
+        let mut in_memory = part.l0.values_in_order(&slots, order);
+        for SortedHit { hit, values, .. } in &mut left {
+            let read = match part.segments.get(hit.seg_idx) {
+                Some(seg) => SegmentOrder::new(seg, order).map(|own| own.values(hit.internal_doc)),
+                None => in_memory.remove(&hit.internal_doc),
+            };
+            *values = read.unwrap_or_default();
+        }
+    }
+}
+
+/// The documents of some hits and no others.
+fn only<'a>(parts: &[Part<'_>], hits: impl IntoIterator<Item = &'a SortedHit>) -> Vec<Only> {
+    let mut only = only_none(parts);
+    for SortedHit { index, hit, .. } in hits {
+        if hit.seg_idx == MEMORY {
+            only[*index].slots.insert(hit.internal_doc);
+        } else {
+            only[*index].segments[hit.seg_idx].insert(hit.internal_doc);
+        }
+    }
+    only
 }
 
 /// For each index, no document at all.

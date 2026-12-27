@@ -59,15 +59,40 @@ impl PartialEq for Entry {
 
 impl Eq for Entry {}
 
+/// Where a page begins.
+#[derive(Clone, Copy)]
+struct Begin {
+    after: Entry,
+    /// Whether an equal entry is on the page, as it is one of another index.
+    with_equal: bool,
+}
+
+impl Begin {
+    #[inline]
+    fn is_before(&self, entry: &Entry) -> bool {
+        self.is_order(self.after.cmp(entry))
+    }
+
+    /// The same for a document that has equal values.
+    #[inline]
+    fn is_before_tie(&self, tie: u64) -> bool {
+        self.is_order(self.after.tie.cmp(&tie))
+    }
+
+    fn is_order(&self, order: Ordering) -> bool {
+        order.is_lt() || (self.with_equal && order.is_eq())
+    }
+}
+
 /// The first entries of many.
 struct Best {
     count: usize,
-    after: Option<Entry>,
+    after: Option<Begin>,
     heap: BinaryHeap<Entry>,
 }
 
 impl Best {
-    fn new(count: usize, after: Option<Entry>) -> Self {
+    fn new(count: usize, after: Option<Begin>) -> Self {
         Self { count, after, heap: BinaryHeap::with_capacity(count.min(4096) + 1) }
     }
 
@@ -82,7 +107,7 @@ impl Best {
 
     #[inline]
     fn offer(&mut self, entry: Entry) {
-        if self.after.is_some_and(|after| entry <= after) {
+        if self.after.is_some_and(|after| !after.is_before(&entry)) {
             return;
         }
         if self.heap.len() < self.count {
@@ -127,15 +152,26 @@ impl SortValue {
         match after {
             After::Number(bits) => Self::Number(f64::from_bits(*bits)),
             After::Text(text) => Self::Text(lowercase(text), text.clone()),
-            After::None | After::Id(_) => Self::None,
+            After::None | After::Id(_) | After::Index(_) => Self::None,
         }
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often `TableOrder::new` put all texts of a table in order, and how often `SegmentOrder::values`
+    /// read those of a document.
+    pub(crate) static READS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+}
+
 /// What a search is sorted by.
+#[derive(Clone, Copy)]
 pub(crate) struct Order<'a> {
     pub(crate) sorts: &'a [OwnSort],
-    pub(crate) after: Option<&'a [After]>,
+    /// The values of the last hit before the page. None for the first page.
+    pub(crate) after: &'a [After],
+    /// The number of the index that is searched.
+    pub(crate) index: usize,
     /// Whether equal documents come by relevance. In a search for all documents they come by ID.
     pub(crate) has_scores: bool,
 }
@@ -165,18 +201,20 @@ impl<'a> Order<'a> {
 
     /// The entry that all wanted ones come after. `key` gives that of a value of the field at a place in
     /// the order.
-    fn after(&self, key: impl Fn(usize, &SortValue) -> f64) -> Option<Entry> {
-        let after = self.after?;
+    fn after(&self, key: impl Fn(usize, &SortValue) -> f64) -> Option<Begin> {
+        let last = self.after.last()?;
         let count = self.fields().count() as u8;
         let mut entry = Entry { keys: [0.0; super::MAX_SORTS], count, tie: 0, doc: 0 };
-        for (at, value) in after.iter().enumerate() {
-            if let After::Id(id) = value {
-                entry.tie = self.tie(*id, 0);
-            } else {
-                entry.keys[at] = key(at, &SortValue::of_after(value));
+        for (at, value) in self.after.iter().enumerate() {
+            match value {
+                After::Id(id) => entry.tie = self.tie(*id, 0),
+                After::Index(_) => {}
+                _ => entry.keys[at] = key(at, &SortValue::of_after(value)),
             }
         }
-        Some(entry)
+        // Equal hits come in the order of their indexes.
+        let with_equal = matches!(last, After::Index(index) if *index < self.index);
+        Some(Begin { after: entry, with_equal })
     }
 }
 
@@ -278,14 +316,14 @@ impl SortColumn<'_> {
 
 /// The order of a search in one segment.
 pub(crate) struct SegmentOrder<'a> {
-    seg: &'a MmapSegment,
-    order: &'a Order<'a>,
+    pub(crate) seg: &'a MmapSegment,
+    order: Order<'a>,
     columns: Vec<SortColumn<'a>>,
 }
 
 impl<'a> SegmentOrder<'a> {
     /// `None` when a field cannot be read.
-    pub(crate) fn new(seg: &'a MmapSegment, order: &'a Order<'a>) -> Option<Self> {
+    pub(crate) fn new(seg: &'a MmapSegment, order: Order<'a>) -> Option<Self> {
         let column = |(field, descending)| {
             Some(SortColumn { column: seg.own()?.column_of(field)?, descending })
         };
@@ -310,7 +348,7 @@ impl<'a> SegmentOrder<'a> {
     pub(crate) fn first(&self, found: &Found<'_>, count: usize) -> Vec<u32> {
         let after = self.order.after(|at, value| self.columns[at].key_of(value));
         let Some(first) = self.columns.first() else {
-            return self.first_by_tie(&found.docs, count, after.map(|after| after.tie));
+            return self.first_by_tie(&found.docs, count, after);
         };
         let is_plain = first.column.ends.is_none() && first.column.ranks().is_none();
         if is_plain && first.column.has_sets() {
@@ -334,11 +372,11 @@ impl<'a> SegmentOrder<'a> {
     }
 
     /// The first `count` of documents that only their IDs or places tell apart, after one of them.
-    fn first_by_tie(&self, docs: &RoaringBitmap, count: usize, after: Option<u64>) -> Vec<u32> {
+    fn first_by_tie(&self, docs: &RoaringBitmap, count: usize, after: Option<Begin>) -> Vec<u32> {
         let Some(descending) = self.order.by_id() else {
             return docs.iter().take(count).collect();
         };
-        let is_after = |&doc: &u32| after.is_none_or(|after| self.tie(doc) > after);
+        let is_after = |&doc: &u32| after.is_none_or(|after| after.is_before_tie(self.tie(doc)));
         let all = self.seg.meta.doc_count as usize;
         if self.seg.docids_monotonic() {
             let docs = docs.iter();
@@ -376,16 +414,16 @@ impl<'a> SegmentOrder<'a> {
         first: &SortColumn<'_>,
         found: &Found<'_>,
         count: usize,
-        after: Option<Entry>,
+        after: Option<Begin>,
     ) -> Vec<u32> {
         let mut out = Vec::new();
-        let begins_at = after.map_or(f64::NEG_INFINITY, |after| after.keys[0]);
+        let begins_at = after.map_or(f64::NEG_INFINITY, |begin| begin.after.keys[0]);
         let mut add = |key: f64, docs: &RoaringBitmap| {
             let left = count - out.len();
             if self.columns.len() == 1 {
                 // Only the documents with the value of the last hit can come before it.
-                let after = after.filter(|after| after.keys[0].to_bits() == key.to_bits());
-                out.extend(self.first_by_tie(docs, left, after.map(|after| after.tie)));
+                let after = after.filter(|begin| begin.after.keys[0].to_bits() == key.to_bits());
+                out.extend(self.first_by_tie(docs, left, after));
             } else {
                 let mut best = Best::new(left, after);
                 docs.iter().for_each(|doc| best.offer(self.entry(doc, &[key])));
@@ -413,7 +451,7 @@ impl<'a> SegmentOrder<'a> {
     /// lowest or highest value.
     fn offer_blocks(&self, first: &SortColumn<'_>, words: &Words, best: &mut Best) {
         let column = &first.column;
-        let begins_at = best.after.map_or(f64::NEG_INFINITY, |after| after.keys[0]);
+        let begins_at = best.after.map_or(f64::NEG_INFINITY, |begin| begin.after.keys[0]);
         let mut values = [0.0; BLOCK];
         let mut without = Vec::new();
         for block in 0..column.values.block_count() {
@@ -455,6 +493,8 @@ impl<'a> SegmentOrder<'a> {
 
     /// The values that a document is sorted by.
     pub(crate) fn values(&self, doc: u32) -> Vec<SortValue> {
+        #[cfg(test)]
+        READS.set((READS.get().0, READS.get().1 + 1));
         let value = |column: &SortColumn<'_>| match column.value(doc) {
             None => SortValue::None,
             Some(value) if column.column.kind() == FieldKind::Text => {
@@ -507,7 +547,7 @@ fn docs_of(best: Best) -> Vec<u32> {
 /// The order of a search in one table in memory.
 pub(crate) struct TableOrder<'a> {
     table: &'a Table,
-    order: &'a Order<'a>,
+    order: Order<'a>,
     /// For each text field of the order, the texts as they are compared, and the place of each in the
     /// alphabet. Equal ones have the same. Nothing for the others.
     ranks: Vec<Vec<f64>>,
@@ -515,7 +555,9 @@ pub(crate) struct TableOrder<'a> {
 }
 
 impl<'a> TableOrder<'a> {
-    pub(crate) fn new(table: &'a Table, order: &'a Order<'a>) -> Self {
+    pub(crate) fn new(table: &'a Table, order: Order<'a>) -> Self {
+        #[cfg(test)]
+        READS.set((READS.get().0 + 1, READS.get().1));
         let (mut ranks, mut lower) = (Vec::new(), Vec::new());
         for (field, _) in order.fields() {
             let texts = table.field(field).filter(|field| field.kind == FieldKind::Text);

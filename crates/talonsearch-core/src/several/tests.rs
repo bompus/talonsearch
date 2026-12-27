@@ -250,7 +250,10 @@ fn answer(req: &SearchRequest, mut found: SearchResponse) -> Value {
         found.total_hits = 0;
     }
     for hit in &mut found.hits {
-        hit.index = None;
+        // One index has no number in `sort`.
+        if hit.index.take().is_some() {
+            hit.sort.as_mut().and_then(Vec::pop);
+        }
     }
     let bits: Vec<u32> = found.hits.iter().map(|h| h.score.to_bits()).collect();
     json!([found, bits])
@@ -361,7 +364,12 @@ impl Same {
                     all.mapper().read_search(json!({ "facets": facets[rng.below(3)] })).facets;
             }
             let context = || format!("{state}: {}", serde_json::to_string(&req).unwrap());
-            let got = all.search(&req).unwrap();
+            // A cursor over several indexes says which one the hit is from.
+            let mut of_all = req.clone();
+            if !of_all.after.is_empty() {
+                of_all.after.push(crate::own::After::Index(self.place(40)));
+            }
+            let got = all.search(&of_all).unwrap();
             for hit in &got.hits {
                 assert_eq!(hit.index.as_deref(), Some(NAMES[self.place(hit.id)]), "{}", context());
                 let doc = self.one.get_doc(hit.id).unwrap().unwrap();

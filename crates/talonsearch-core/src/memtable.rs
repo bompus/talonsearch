@@ -1455,7 +1455,7 @@ impl L0Memtable {
     fn in_order<T>(
         &self,
         slots: &[u32],
-        order: &SortOrder<'_>,
+        order: SortOrder<'_>,
         mut each: impl FnMut(&L0Part<'_>, &TableOrder<'_>, Vec<u32>) -> T,
     ) -> Vec<T> {
         let parts = self.read();
@@ -1475,7 +1475,7 @@ impl L0Memtable {
     pub(crate) fn first_in_order(
         &self,
         slots: &[u32],
-        order: &SortOrder<'_>,
+        order: SortOrder<'_>,
         count: usize,
     ) -> Vec<Vec<(u32, u64, Vec<SortValue>)>> {
         self.in_order(slots, order, |part, in_order, places| {
@@ -1490,7 +1490,7 @@ impl L0Memtable {
     pub(crate) fn equal_in_order(
         &self,
         slots: &[u32],
-        order: &SortOrder<'_>,
+        order: SortOrder<'_>,
         values: &[SortValue],
     ) -> Vec<u32> {
         let lists = self.in_order(slots, order, |part, in_order, places| {
@@ -1500,13 +1500,17 @@ impl L0Memtable {
         lists.concat()
     }
 
-    /// The values that the document in a slot is sorted by.
+    /// The values that the documents in some slots are sorted by.
     pub(crate) fn values_in_order(
         &self,
-        slot: u32,
-        order: &SortOrder<'_>,
-    ) -> Option<Vec<SortValue>> {
-        self.in_order(&[slot], order, |_, in_order, places| in_order.values(places[0])).pop()
+        slots: &[u32],
+        order: SortOrder<'_>,
+    ) -> FxHashMap<u32, Vec<SortValue>> {
+        let lists = self.in_order(slots, order, |part, in_order, places| {
+            let one = |place| (part.base + place, in_order.values(place));
+            places.into_iter().map(one).collect::<Vec<_>>()
+        });
+        lists.into_iter().flatten().collect()
     }
 
     /// Counts an own field in the documents in `slots`, once for each table.

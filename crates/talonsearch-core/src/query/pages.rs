@@ -154,7 +154,7 @@ impl HitPages {
                 _ => &none,
             };
             let mut hits = read_hits(all_of(&self.snap), schema, &self.req, false, &page, words)?;
-            add_sort_values(&mut hits, &sorted, &self.req);
+            add_sort_values(all_of(&self.snap), schema, &mut hits, &sorted, &self.req)?;
             let ended = ended || self.left == Some(0) || self.req.only_doc.is_some();
             return Ok((hits, (!ended).then_some(self)));
         }

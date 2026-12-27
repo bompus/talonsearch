@@ -3,6 +3,7 @@
 use super::values::{span, text_of};
 use super::{FieldKind, OwnFields};
 use crate::mapping::kind_of;
+use crate::several::MAX_INDEXES;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -36,6 +37,8 @@ pub enum After {
     Number(u64),
     Text(String),
     Id(u64),
+    /// The number of the index, after the ID, which two indexes can have.
+    Index(usize),
 }
 
 /// Reads `sort`: `["price", "-created_at", "id"]`. `id_name` is the caller's name of the ID. Nothing for
@@ -104,7 +107,12 @@ pub(crate) fn read_after(
         // Scores change with every write, so a page after one could repeat or miss documents.
         return Err("`after` needs a `sort` that ends with `id` or `-id`".to_owned());
     }
-    let list = given.as_array().filter(|list| list.len() == sorts.len()).ok_or_else(|| {
+    // A hit of several indexes has the number of its index too.
+    let index = |list: &[Value]| list.get(sorts.len()).and_then(Value::as_u64);
+    let is_right = |list: &&Vec<Value>| {
+        list.len() == sorts.len() + usize::from(index(list).is_some_and(|n| n < MAX_INDEXES as u64))
+    };
+    let list = given.as_array().filter(is_right).ok_or_else(|| {
         format!(
             "`after` takes the {} values that the last hit has in `sort`, got {given}",
             sorts.len()
@@ -122,5 +130,6 @@ pub(crate) fn read_after(
             Err(why) => Err(format!("`after`: `{name}` {why}")),
         },
     };
-    sorts.iter().zip(list).map(one).collect()
+    let index = index(list).map(|index| Ok(After::Index(index as usize)));
+    sorts.iter().zip(list).map(one).chain(index).collect()
 }
