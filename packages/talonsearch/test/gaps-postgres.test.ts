@@ -869,6 +869,25 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
     await stopsBecauseReplaced(p);
   }, 60_000);
 
+  test("ends when the server has no TLS and the address asks for it", async () => {
+    const own = await server("plain");
+    own.exec("CREATE TABLE plain (id int PRIMARY KEY, title text)");
+    const dir = served("plain", "plain");
+    let p = start("talonsearch", ["serve"], dir, own.url);
+    try {
+      await p.says("following changes");
+      await p.stop();
+      // Also when it has a copy that it could go on answering from.
+      p = start("talonsearch", ["serve"], dir, `${own.url}?sslmode=require`);
+      await until(p.log, async () => p.process.exitCode !== null);
+      expect(p.process.exitCode).toBe(1);
+      expect(p.log()).toContain("the server has no TLS, which `sslmode` asks for");
+      expect(p.log()).not.toContain("lost the database");
+    } finally {
+      await p.stop();
+    }
+  }, 60_000);
+
   test("signs in with a password", async () => {
     const own = await server("password");
     own.exec("CREATE TABLE secret (id int PRIMARY KEY, title text)");

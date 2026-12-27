@@ -466,8 +466,8 @@ fn connect_pg(cfg: &PgReplConfig, replication: bool) -> io::Result<PgStream> {
             stream = stream.start_tls(&cfg.host, cfg.ssl_mode, cfg.ssl_root_cert.as_deref())?;
         } else if cfg.ssl_mode != SslMode::Prefer {
             return Err(io::Error::new(
-                io::ErrorKind::ConnectionRefused,
-                "PostgreSQL server rejected TLS",
+                io::ErrorKind::PermissionDenied,
+                "the server has no TLS, which `sslmode` asks for",
             ));
         }
     }
