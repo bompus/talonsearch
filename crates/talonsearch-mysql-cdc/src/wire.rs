@@ -582,7 +582,11 @@ impl MysqlConn {
             (value("binlog_snapshot_file"), value("binlog_snapshot_position"))
         {
             if let Ok(pos) = pos.parse() {
-                return Ok(BinlogCheckpoint { file: file.clone(), pos, gtid: None });
+                return Ok(BinlogCheckpoint {
+                    file: file.clone(),
+                    pos,
+                    ..BinlogCheckpoint::default()
+                });
             }
         }
         let end = self.show_master_status()?;
@@ -661,7 +665,7 @@ impl MysqlConn {
         let pos =
             row.get(1).and_then(|o| o.as_deref()).and_then(|s| s.parse::<u64>().ok()).unwrap_or(4);
         let gtid = row.get(4).and_then(Clone::clone).filter(|s| !s.is_empty());
-        Ok(BinlogCheckpoint { file, pos, gtid })
+        Ok(BinlogCheckpoint { file, pos, gtid, time: 0 })
     }
 }
 
@@ -838,7 +842,12 @@ fn connect_expected(cfg: &MysqlReplConfig) -> io::Result<MysqlConn> {
 /// A binlog position before which every later query sees all changes. The end of the binlog is not such a
 /// one: a commit is in it before others see it, for as long as the server waits for a standby.
 pub fn visible_position(cfg: &MysqlReplConfig) -> io::Result<BinlogCheckpoint> {
-    connect_expected(cfg)?.visible_position()
+    let mut conn = connect_expected(cfg)?;
+    // The file must be from before this second, or a binlog that begins again after the position could have the
+    // same time. One that is newer for another reason only has the tables read once more.
+    let (_, rows) = conn.query_text("SELECT UNIX_TIMESTAMP()")?;
+    let now: Option<u32> = rows.first().and_then(|r| r.first()?.as_deref()?.parse().ok());
+    Ok(BinlogCheckpoint { time: now.map_or(0, |now| now - 1), ..conn.visible_position()? })
 }
 
 /// Waits until queries see all changes before a position that was followed to.
@@ -1085,6 +1094,7 @@ fn run_replication_session(
     printed_ready: &mut bool,
     on_stream: &mut dyn FnMut(),
 ) -> io::Result<()> {
+    processor.begin_session();
     let mut conn = connect_expected(cfg)?;
     conn.verify_binlog_settings()?;
     introspect_table_columns(&mut conn, processor)?;
@@ -1113,7 +1123,8 @@ fn run_replication_session(
 
     conn.register_slave(cfg.server_id)?;
     conn.send_binlog_dump(cfg.server_id, &start_file, start_pos)?;
-    // The server answers with an event at once, even when idle, or with the reason it refuses.
+    // The server answers at once, even when idle: with the reason it refuses, or with the name of the file and
+    // then its beginning, which tells whether the position is still one of it.
     let mut accepted = false;
     let mut last_compacted_commit = processor.stats.commits;
     let mut rows = Rows { cfg, seen: None, conn: None };
@@ -1146,7 +1157,8 @@ fn run_replication_session(
         }
         match pkt[0] {
             0x00 => {
-                if !accepted {
+                processor.apply_raw_event(&pkt[1..])?;
+                if !accepted && processor.knows_file() {
                     accepted = true;
                     on_stream();
                     if cfg.print_ready && !*printed_ready {
@@ -1155,7 +1167,6 @@ fn run_replication_session(
                         *printed_ready = true;
                     }
                 }
-                processor.apply_raw_event(&pkt[1..])?;
                 if let Some(every) = cfg.compact_every {
                     if every > 0
                         && processor.stats.commits > last_compacted_commit

@@ -22,7 +22,7 @@ use talonsearch_cdc_common::{
 use talonsearch_core::mapping::xxh64;
 use talonsearch_core::{sync_dir, DocInput, DocMapper, FilterSpec, SyncReport, TalonEngine};
 use talonsearch_mysql_cdc::wire::{self as mysql, MysqlReplConfig, SslMode};
-use talonsearch_mysql_cdc::{MysqlCdcProcessor, READ_AGAIN, SCHEMA_DRIFT};
+use talonsearch_mysql_cdc::{MysqlCdcProcessor, BINLOG_BEGAN_AGAIN, READ_AGAIN, SCHEMA_DRIFT};
 use talonsearch_pg_cdc::pgoutput::{format_lsn, parse_lsn};
 use talonsearch_pg_cdc::wire::{self as pg, PgReplConfig};
 use talonsearch_pg_cdc::{CdcProcessor, READ_AGAIN as PG_READ_AGAIN, START_OVER};
@@ -1070,6 +1070,8 @@ fn follow(
                 let drifted = text.contains(SCHEMA_DRIFT);
                 let why = if text.contains(MYSQL_BINLOG_GONE) {
                     "the server deleted the binlog to resume from"
+                } else if text.contains(BINLOG_BEGAN_AGAIN) {
+                    "the server began its binlog again"
                 } else if drifted {
                     "the columns of one have changed"
                 } else if text.contains(READ_AGAIN) {

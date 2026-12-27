@@ -3,7 +3,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
 import { freePort, project, tmpDir, until } from "./cli.ts";
-import { documents, openLink, start } from "./link.ts";
+import { documents, openLink, start, type Program } from "./link.ts";
 import { MARIADB_DIR, startMariaDb, type MariaDb } from "./mariadb.ts";
 
 describe.skipIf(!MARIADB_DIR)("MariaDB, rare cases", () => {
@@ -366,6 +366,65 @@ describe.skipIf(!MARIADB_DIR)("MariaDB, rare cases", () => {
     expect(p.process.exitCode).not.toBe(0);
     expect(p.log()).toContain("shop.padded: the ID column id is binary(4)");
   }, 30_000);
+
+  // Its files then have their first names again, and an old position can be the start of an event in one.
+  test("a binlog that begins again is noticed, while a table is read and later", async () => {
+    db.exec("CREATE TABLE begun (id int PRIMARY KEY, title text)");
+    db.exec("CREATE TABLE slowed (id int PRIMARY KEY, title text)");
+    db.exec("CREATE TABLE pad (id int PRIMARY KEY)");
+    db.exec("INSERT INTO begun VALUES (1, 'before')");
+    db.exec("INSERT INTO slowed VALUES (1, 'row')");
+    let next = 10;
+    /** So that all of the same number end at the same position. */
+    const begin = (events: number): void => {
+      db.exec("RESET MASTER");
+      for (let i = 0; i < events; i++) {
+        db.exec(`INSERT INTO pad VALUES (${++next})`);
+      }
+    };
+    const url = "$DATABASE_URL";
+    const slow = "SELECT id, title FROM slowed WHERE SLEEP(3) = 0";
+    const dir = project("gaps-reset", {
+      ...{ http: "none", http_unix: "s.sock" },
+      indexes: {
+        a: { source: { url, table: "begun" } },
+        b: { source: { url, query: slow, follow: { slowed: "id" } } },
+      },
+    });
+    const has = async (p: Program, title: string): Promise<void> => {
+      const index = path.join(dir, "talonsearch-data/a");
+      await until(p.log, async () => titles(index).join() === title);
+    };
+    begin(9);
+    // A file that is as new as the position is taken for another one.
+    await Bun.sleep(1100);
+    let p = start("talonsearch", ["serve"], dir, db.url);
+    try {
+      await p.says("`a` filled from");
+      db.exec("UPDATE begun SET title = 'during' WHERE id = 1");
+      begin(9);
+      expect(p.log()).not.toContain("`b` filled from");
+      await p.says("following changes");
+      await has(p, "during");
+      const [first] = p.log().split("reading the tables again");
+      expect(first).not.toBe(p.log());
+      expect(first).not.toContain("following changes");
+
+      begin(5);
+      await p.stop();
+      p = start("talonsearch", ["serve"], dir, db.url);
+      await p.says("following changes");
+      await Bun.sleep(1500);
+      await p.stop();
+      db.exec("UPDATE begun SET title = 'later' WHERE id = 1");
+      begin(5);
+      p = start("talonsearch", ["serve"], dir, db.url);
+      await p.says("following changes");
+      await has(p, "later");
+    } finally {
+      await p.stop();
+    }
+  }, 60_000);
 
   test("the position is saved soon after the last change", async () => {
     db.exec("CREATE TABLE quiet (id int PRIMARY KEY, title text)");
