@@ -1,6 +1,6 @@
 use crate::analyzer::{Analyzer, WORD_RULES};
 use crate::block_zstd::{Buffer, PackDict, Packer, UnpackDict, KEPT_ROOM};
-use crate::checked::{write_sums, Checked, Damaged, SegmentSums};
+use crate::checked::{whole, write_sums, Checked, Damaged, SegmentSums};
 use crate::codec::{pack_bm25f_tf, read_varint, write_varint, zstd_decompress_into, ListEncoder};
 use crate::dict::{build_dicts, TermDict, TermMeta};
 use crate::doc::{deserialize_null_default, DocInput, FilterSpec};
@@ -1523,6 +1523,8 @@ pub fn compact_segments_into_waves(
 ) -> io::Result<Vec<String>> {
     const DECODE_BATCH_BLOCKS: usize = 256;
 
+    // Without the right IDs, no list can be made again from the documents.
+    segments.iter().try_for_each(|segment| segment.check_ids())?;
     let est_total: usize = segments
         .iter()
         .enumerate()
@@ -3440,7 +3442,7 @@ impl MmapSegment {
         let doc_idx = internal_doc as usize;
         let block_idx = doc_idx / bs;
         let slot = doc_idx % bs;
-        let ext_id = self.external_id(internal_doc);
+        let ext_id = whole(|| Ok(self.external_id(internal_doc)))?;
         self.with_docstore_block_raw(block_idx, slot, |raw, at| {
             decode_single_doc_from_raw(raw, at, ext_id)
         })

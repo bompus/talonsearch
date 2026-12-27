@@ -47,6 +47,7 @@ beforeAll(async () => {
   damagedIndex("texts", true);
   damagedIndex("words", false, "dict.zst");
   damagedIndex("closed", false, "meta.json");
+  damagedIndex("ids", false, "docids.bin");
   const bin = path.resolve(import.meta.dir, "../../../target/release/talonsearchd");
   const args = ["--data-dir", dir, "--http", "127.0.0.1:0"];
   daemon = spawn(bin, args, { stdio: ["ignore", "ignore", "pipe"] });
@@ -134,6 +135,18 @@ test("damaged words stop only what needs them, until the index is compacted", as
   expect(await send("POST", "/search", { q: "*" })).toMatchObject([200, { total_hits: 16 }]);
   expect(await send("POST", "/compact")).toMatchObject([200, { ok: true }]);
   expect(await send("POST", "/search", search)).toMatchObject([200, { total_hits: 8 }]);
+});
+
+test("a compaction that needs damaged IDs says so", async () => {
+  const send = async (route: string, body?: unknown) => {
+    const init = { method: "POST", body: JSON.stringify(body) };
+    const res = await fetch(`${base}/indexes/ids${route}`, init);
+    return [res.status, await res.json()];
+  };
+  expect(await send("/compact")).toMatchObject([
+    500,
+    { code: "index_damaged", error: expect.stringContaining("docids.bin is damaged") },
+  ]);
 });
 
 test("an index that cannot be opened is damaged, not missing", async () => {

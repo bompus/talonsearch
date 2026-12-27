@@ -718,3 +718,73 @@ fn an_index_with_a_file_that_is_cut_or_missing_is_not_copied_for_a_backup() {
     std::fs::remove_dir_all(&to).unwrap();
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// The same size, so only its checksum tells. Every file is one that a first backup would take for right.
+#[test]
+fn a_file_with_a_wrong_byte_is_told_from_the_one_that_was_written() {
+    let (root, segment, _) = undamaged("one_byte");
+    let to = root.with_extension("copy");
+    let frozen = talonsearch_core::freeze::freeze(&root, &to).unwrap();
+    let check = || {
+        let check = |file: &PathBuf| talonsearch_core::freeze::check_file(&to, file);
+        frozen.files.iter().try_for_each(check)
+    };
+    check().unwrap();
+    let mut checked = 0;
+    for name in std::fs::read_dir(&segment).unwrap().map(|e| e.unwrap().file_name()) {
+        // The copy has the same file, by a link where the system has them.
+        let path = to.join(segment.file_name().unwrap()).join(&name);
+        let right = std::fs::read(&path).unwrap();
+        if right.is_empty() {
+            continue;
+        }
+        for at in [0, right.len() / 2, right.len() - 1] {
+            let mut wrong = right.clone();
+            wrong[at] ^= 1;
+            std::fs::write(&path, wrong).unwrap();
+            let what = format!("{name:?}, byte {at}");
+            assert!(damage(check(), &what).contains(name.to_str().unwrap()), "{what}");
+        }
+        std::fs::write(&path, right).unwrap();
+        checked += 1;
+    }
+    assert!(checked > 8, "{checked}");
+    check().unwrap();
+    std::fs::remove_dir_all(&to).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Without an engine around them, which gives the same errors.
+#[test]
+fn public_functions_return_the_error_of_a_damaged_file() {
+    use std::sync::{atomic::AtomicBool, atomic::AtomicU64, Arc};
+    use talonsearch_core::memtable::L0Memtable;
+    use talonsearch_core::query::{execute_search_multi, execute_search_multi_unclamped};
+    use talonsearch_core::segment::{compact_segments_into_waves, MmapSegment, SegmentTombstones};
+
+    let (root, segment, _) = undamaged("public");
+    let path = segment.join("dict.zst");
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes.fill(0xff);
+    std::fs::write(&path, bytes).unwrap();
+    let (schema, none) = (IndexSchema::default(), [SegmentTombstones::empty()]);
+    let req = talonsearch_core::parser::parse_query("mug", 10);
+    let (l0, ..) = L0Memtable::open_with_mode(None, false, 0, &schema, [1.0; 3]).unwrap();
+    let segments = [Arc::new(MmapSegment::open(&segment).unwrap())];
+    damage(execute_search_multi(&segments, &none, &l0, &schema, &req, false), "search");
+    let all = execute_search_multi_unclamped(&segments, &none, &l0, &schema, &req, false);
+    damage(all, "search without a limit");
+    std::fs::remove_dir_all(&root).unwrap();
+
+    many_ids_of_which_some_are_damaged(&root);
+    let dirs = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().path());
+    let dirs = dirs.filter(|dir| dir.join("docids.bin").exists());
+    let segments: Vec<_> = dirs.map(|dir| Arc::new(MmapSegment::open(&dir).unwrap())).collect();
+    let large = segments.iter().find(|segment| segment.meta.doc_count == 6000).unwrap();
+    assert_eq!(large.get_doc_by_internal_id(0).unwrap().id, 1000);
+    damage(large.get_doc_by_internal_id(5999), "a document");
+    let (next, stop) = (AtomicU64::new(50), AtomicBool::new(false));
+    let merged = compact_segments_into_waves(&segments, &[], &root, &next, &schema, 1, None, &stop);
+    damage(merged, "a merge");
+    std::fs::remove_dir_all(&root).unwrap();
+}

@@ -2935,7 +2935,7 @@ fn dispatch_http(
                     let _ = serde_json::to_writer(&mut *json_buf, &MetaResp { ok: true, meta });
                     ("200 OK", None)
                 }
-                Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                Err(e) if e.kind() == ErrorKind::PermissionDenied || is_damaged(&e) => {
                     write_failed(json_buf, &format!("{op}_failed"), &e)
                 }
                 Err(e) => {

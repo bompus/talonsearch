@@ -36,6 +36,7 @@ use self::scorers::{
     search_l1_terms_general,
 };
 use crate::analyzer::{lowercase, Analyzer};
+use crate::checked::whole;
 use crate::codec::{bm25f_score_from_qtf, idf, pack_bm25f_tf};
 use crate::dict::TermMeta;
 use crate::doc::{
@@ -425,7 +426,8 @@ pub fn execute_search_multi(
     req: &SearchRequest,
     keys: bool,
 ) -> io::Result<SearchResponse> {
-    execute_corrected(&[Part::new(None, segments, tombstones, l0)], schema, req, keys, false)
+    let part = [Part::new(None, segments, tombstones, l0)];
+    whole(|| execute_corrected(&part, schema, req, keys, false))
 }
 
 /// Runs a search, with its misspelled words corrected or a better spelling suggested when it asks
@@ -492,7 +494,8 @@ pub fn execute_search_multi_unclamped(
     req: &SearchRequest,
     keys: bool,
 ) -> io::Result<SearchResponse> {
-    execute_corrected(&[Part::new(None, segments, tombstones, l0)], schema, req, keys, true)
+    let part = [Part::new(None, segments, tombstones, l0)];
+    whole(|| execute_corrected(&part, schema, req, keys, true))
 }
 
 fn execute_search_multi_inner(
