@@ -302,6 +302,13 @@ mod tests {
             (ColumnKind::TextList, r"{ä,2026-03-01}", r#"["ä","2026-03-01"]"#),
             (ColumnKind::NumberList, r"{1,2.50,NULL}", "[1,2.50,null]"),
             (ColumnKind::BoolList, r"{t,f}", "[true,false]"),
+            // A long number is one of the texts, and by itself becomes one in a list of numbers.
+            (
+                ColumnKind::TextList,
+                "{9400111899223197428490,shipped}",
+                r#"["9400111899223197428490","shipped"]"#,
+            ),
+            (ColumnKind::NumberList, "{1,18446744073709551617}", r#"[1,"18446744073709551617"]"#),
             // What is no list stays a text.
             (ColumnKind::TextList, r"{a", r#""{a""#),
             (ColumnKind::TextList, r"plain", r#""plain""#),
