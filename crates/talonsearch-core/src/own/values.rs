@@ -213,9 +213,15 @@ fn date(value: &Value) -> Moment {
             "a number is a date only as the seconds or milliseconds since 1970 of a day after March 1973; send others as \"1970-01-31\", and null for none",
         );
     }
-    let ms = if number < MILLISECONDS_FROM { number * 1000.0 } else { number };
-    let at = seconds(ms.round() as i64);
-    Ok(Some((at, at)))
+    // What is finer is cut off, as in a text. No number of seconds is exactly a millisecond, so the
+    // nearest one counts when it is the same number.
+    let ms = if number < MILLISECONDS_FROM {
+        let nearest = (number * 1000.0).round() as i64;
+        nearest - i64::from(seconds(nearest) > number)
+    } else {
+        number as i64
+    };
+    Ok(Some((seconds(ms), seconds(ms))))
 }
 
 /// A text value. Numbers and yes or no are taken as they are written.
@@ -472,6 +478,29 @@ mod tests {
             json!({}),
         ] {
             assert!(one(FieldKind::Date, wrong.clone()).is_err(), "{wrong}");
+        }
+    }
+
+    /// The same moment is the same value, however it was sent, also just before midnight.
+    #[test]
+    fn what_is_finer_than_a_millisecond_is_cut_off() {
+        let midnight = 1_704_067_200.0;
+        for same in [
+            json!("2023-12-31T23:59:59.9999Z"),
+            json!("2023-12-31T23:59:59.999Z"),
+            json!(1_704_067_199.999_9),
+            json!("1704067199.9999"),
+            json!(1_704_067_199.999),
+            json!(1_704_067_199_999.9),
+            json!(1_704_067_199_999_u64),
+        ] {
+            assert_eq!(one(FieldKind::Date, same.clone()), Ok(midnight - 0.001), "{same}");
+        }
+        assert_eq!(one(FieldKind::Date, json!("1969-12-31T23:59:59.9999Z")), Ok(-0.001));
+        // Every millisecond is itself in seconds, whose last digits are not exact.
+        for ms in (1_704_067_100_000..1_704_067_200_000_i64).step_by(7) {
+            let seconds = ms as f64 / 1000.0;
+            assert_eq!(one(FieldKind::Date, json!(seconds)), Ok(seconds));
         }
     }
 
