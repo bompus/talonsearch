@@ -804,10 +804,16 @@ pub fn server_identity(cfg: &MysqlReplConfig) -> io::Result<String> {
 }
 
 fn identify(conn: &mut MysqlConn) -> io::Result<String> {
-    // MariaDB has no server_uuid.
-    let (_, rows) = conn
-        .query_text("SELECT @@server_uuid")
-        .or_else(|_| conn.query_text("SELECT CONCAT('id-', @@server_id)"))?;
+    // MariaDB has no server_uuid. The nodes of a Galera cluster can all have the same server_id, but each
+    // writes a binlog of its own.
+    let of_node =
+        "SELECT CONCAT_WS('-', 'id', @@server_id, @@global.wsrep_node_name, @@hostname, @@port) \
+                   FROM DUAL WHERE @@global.wsrep_on";
+    let mut ask = |sql| conn.query_text(sql).ok().filter(|(_, rows)| !rows.is_empty());
+    let (_, rows) = match ask("SELECT @@server_uuid").or_else(|| ask(of_node)) {
+        Some(found) => found,
+        None => conn.query_text("SELECT CONCAT('id-', @@server_id)")?,
+    };
     rows.into_iter().next().and_then(|r| r.into_iter().next().flatten()).ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidData, "the server did not say which one it is")
     })
