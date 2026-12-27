@@ -1125,3 +1125,19 @@ fn an_order_on_disk_without_filters_is_refused_for_an_index_that_is_there_too() 
         open("{}").unwrap();
     }
 }
+
+#[test]
+fn the_number_of_own_fields_stays_in_the_stats() {
+    let dir = TempDir::new("stats");
+    let engine = products(&dir.at("index"), 100);
+    let fields = || engine.meta().own_fields;
+    engine.flush_l0(1).unwrap();
+    assert_eq!(fields(), 5);
+    write(&engine, 100..200);
+    engine.flush_l0(1).unwrap();
+    assert_eq!(fields(), 5, "with two segments");
+    engine.delete_batch_live(&[1]).unwrap();
+    engine.compact(1).unwrap();
+    engine.delete_batch_live(&[2]).unwrap();
+    assert_eq!(fields(), 5, "with a deleted document");
+}
