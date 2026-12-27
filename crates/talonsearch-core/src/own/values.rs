@@ -3,6 +3,9 @@
 use super::{
     DiskOrder, FieldKind, OwnFields, MAX_TEXT_VALUE_BYTES, MAX_VALUES_PER_FIELD, SORTED_BY,
 };
+use crate::json::{
+    changed_number, has_doubtful, is_same_whole, whole_and_thousandths, MILLISECONDS_FROM,
+};
 use crate::mapping::{kind_of, MAX_JS_INTEGER};
 use crate::segment::pack_status_key;
 use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
@@ -10,14 +13,12 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::fmt;
 
-/// Numbers from here on are taken for milliseconds since 1970, and smaller ones for seconds. As
-/// seconds it is the year 5138, as milliseconds March 1973.
-const MILLISECONDS_FROM: f64 = 1e11;
 /// The first and the last number that can be a date: with the limit above, seconds and milliseconds
 /// reach from March 1973 to 5138. A year, a day as 20260101, a time in microseconds, and 0 or -1 for no
 /// date are all outside.
-const FIRST_DATE: f64 = 1e8;
-const LAST_DATE: f64 = 1e14;
+const FIRST_DATE: i64 = 100_000_000;
+const LAST_DATE: i64 = 100_000_000_000_000;
+const NO_MOMENT: &str = "a number is a date only as the seconds or milliseconds since 1970 of a day after March 1973; send others as \"1970-01-31\", and null for none";
 
 const DAY: i64 = 86_400_000;
 
@@ -60,7 +61,8 @@ fn number(value: &Value) -> Moment {
     let read = read.ok_or_else(wrong)?;
     // A whole number is refused when others next to it would become the same one.
     let whole = written.parse::<i128>();
-    if whole.is_ok_and(|whole| read as i128 != whole) || (whole_digits(&written) > 38) {
+    let is_whole = whole.is_ok() || whole_digits(&written) > 38;
+    if is_whole && !is_same_whole(&written, read) {
         return Err(format!(
             "is {written}, which has more digits than a number keeps exactly; use a field of the kind \"text\""
         ));
@@ -198,29 +200,21 @@ fn date(value: &Value) -> Moment {
     if value.is_string() && text.is_empty() {
         return Ok(None);
     }
-    let written = value.as_f64().or_else(|| {
-        let is_number = text.len() != 4 && text.bytes().all(|b| b.is_ascii_digit() || b == b'.');
-        is_number.then(|| text.parse().ok())?
-    });
-    let Some(number) = written else {
+    // By its digits, as a float of more of them can be another millisecond.
+    let written = if value.is_number() { value.to_string() } else { text.to_owned() };
+    let is_year = value.is_string() && text.len() == 4;
+    let number = whole_and_thousandths(&written).filter(|_| !is_year);
+    let Some((whole, thousandths)) = number else {
         return match iso(text) {
             Some((first, last)) => Ok(Some((seconds(first), seconds(last)))),
+            None if value.is_number() => wrong(NO_MOMENT),
             None => wrong("send it as \"2026-03-01\" or \"2026-03-01T09:30:00Z\""),
         };
     };
-    if !(FIRST_DATE..LAST_DATE).contains(&number) {
-        return wrong(
-            "a number is a date only as the seconds or milliseconds since 1970 of a day after March 1973; send others as \"1970-01-31\", and null for none",
-        );
+    if !(FIRST_DATE..LAST_DATE).contains(&whole) {
+        return wrong(NO_MOMENT);
     }
-    // What is finer is cut off, as in a text. No number of seconds is exactly a millisecond, so the
-    // nearest one counts when it is the same number.
-    let ms = if number < MILLISECONDS_FROM {
-        let nearest = (number * 1000.0).round() as i64;
-        nearest - i64::from(seconds(nearest) > number)
-    } else {
-        number as i64
-    };
+    let ms = if whole < MILLISECONDS_FROM { whole * 1000 + thousandths } else { whole };
     Ok(Some((seconds(ms), seconds(ms))))
 }
 
@@ -327,6 +321,7 @@ pub(crate) fn read_extra(
 ) -> Result<(), String> {
     struct Extra<'a, F> {
         fields: &'a OwnFields,
+        json: &'a str,
         each: F,
     }
     impl<'de, F: FnMut(usize, Values<'_>)> DeserializeSeed<'de> for Extra<'_, F> {
@@ -344,16 +339,26 @@ pub(crate) fn read_extra(
         }
 
         fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Self::Value, A::Error> {
-            let mut done = Ok(());
+            let (mut done, mut is_doubtful) = (Ok(()), false);
             while let Some(name) = map.next_key::<Name<'de>>()? {
                 let Some((at, kind)) = self.fields.find(&name.0) else {
                     map.next_value::<IgnoredAny>()?;
                     continue;
                 };
-                match read(kind, &map.next_value()?, false) {
+                let value = map.next_value()?;
+                is_doubtful |= has_doubtful(&value);
+                match read(kind, &value, false) {
                     Ok(values) => (self.each)(at, values),
                     Err(why) if done.is_ok() => done = Err(format!("`{}` {why}", name.0)),
                     Err(_) => {}
+                }
+            }
+            // Of a document that a program made by itself. All others were read with a look at this.
+            if is_doubtful && done.is_ok() {
+                if let Some(number) = changed_number(self.json.as_bytes()) {
+                    done = Err(format!(
+                        "{number} has more digits than a number keeps exactly; send it as text"
+                    ));
                 }
             }
             Ok(done)
@@ -365,9 +370,9 @@ pub(crate) fn read_extra(
     if fields.is_empty() || extra.is_empty() {
         return Ok(());
     }
-    let mut json = serde_json::Deserializer::from_str(extra);
-    Extra { fields, each }
-        .deserialize(&mut json)
+    let mut read = serde_json::Deserializer::from_str(extra);
+    Extra { fields, json: extra, each }
+        .deserialize(&mut read)
         .unwrap_or_else(|e| Err(format!("the extra fields of a document cannot be read: {e}")))
 }
 
@@ -492,6 +497,8 @@ mod tests {
             json!("1704067199.9999"),
             json!(1_704_067_199.999),
             json!(1_704_067_199_999.9),
+            json!("1704067199.999999999"),
+            json!("1704067199999.99999"),
             json!(1_704_067_199_999_u64),
         ] {
             assert_eq!(one(FieldKind::Date, same.clone()), Ok(midnight - 0.001), "{same}");

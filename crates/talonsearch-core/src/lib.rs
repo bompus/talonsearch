@@ -119,7 +119,7 @@ pub use crate::doc::{
 pub use crate::export::StoredDocs;
 pub use crate::ids_request::IdsRequest;
 pub use crate::ingest::{ArrivingBatch, SyncReport, UpdateReport};
-pub use crate::json::{changed_number, read_json, read_json_object};
+pub use crate::json::{changed_number, read_json, read_json_object, with_all_digits};
 pub use crate::maintenance::{set_memory_sweep, JobStats};
 pub use crate::mapping::{
     closest, meant_option, spelling_hint, DocMapper, DocPatch, DocRef, Mapped,

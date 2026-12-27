@@ -1083,6 +1083,43 @@ fn a_sync_for_a_number_that_no_float_has_deletes_nothing() {
     let wrong = br#"[{"id": 1, "n": 18446744073709551617}]"#;
     assert!(engine.mapper().parse_docs(wrong).unwrap_err().contains("more digits"));
 }
+
+/// A program that uses the Rust library makes its documents without the reader of JSON.
+#[test]
+fn a_document_that_a_program_made_is_refused_when_a_number_would_change() {
+    let dir = TempDir::new("made");
+    let schema = serde_json::from_str(r#"{"filters": {"n": "number", "at": "date"}}"#).unwrap();
+    let engine = TalonEngine::create_empty(&dir.at("index"), schema).unwrap();
+    let docs = |id, extra: &str| {
+        vec![DocInput { id, title: "x".into(), extra: extra.into(), ..DocInput::default() }]
+    };
+    for wrong in [
+        r#"{"n": 18446744073709551617}"#,
+        r#"{"n": [1, 170141183460469231731687303715884105727]}"#,
+        r#"{"at": 1704067199.999999999}"#,
+    ] {
+        let sync = engine.sync_begin(FilterSpec::default()).unwrap();
+        for done in [
+            engine.upsert(docs(1, wrong)).map(drop),
+            engine.upsert_batch_live(docs(1, wrong)).map(drop),
+            engine.ingest_segment_from_docs(&docs(1, wrong), 0).map(drop),
+            engine.sync_put(&sync, docs(1, wrong)).map(drop),
+        ] {
+            let why = done.unwrap_err().to_string();
+            assert!(why.contains("has more digits"), "{wrong}: {why}");
+        }
+        engine.sync_abort(&sync).unwrap();
+    }
+    engine.upsert(docs(1, r#"{"n": 18446744073709551616, "at": 1704067199.9999}"#)).unwrap();
+    for (filter, found) in [("2023-12-31", 1), ("2024-01-01", 0)] {
+        for _ in ["in memory", "in a segment"] {
+            let request = request(&engine, "x", &json!({ "at": filter }), "relevance");
+            assert_eq!(engine.search(&request).unwrap().hits.len(), found);
+            engine.flush_l0(1).unwrap();
+        }
+    }
+}
+
 /// JSON gives the fields of an object no order. The one that matters is that of `disk_order`.
 #[test]
 fn the_order_of_the_names_in_filters_is_no_difference() {
