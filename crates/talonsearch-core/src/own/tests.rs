@@ -319,11 +319,17 @@ fn random_options(rng: &mut Rng) -> Map<String, Value> {
 }
 
 /// Whether a document has the words of the search and none that its options leave out.
+/// More than one simpler search can say, so it takes the way of the combined ones.
+const COMBINED: &str = "(rare | \"common\") -other";
+
 fn has_words(doc: &Map<String, Value>, query: &str, options: &Map<String, Value>) -> bool {
     let title = doc["title"].as_str().unwrap();
     let without = options.get("exclude_terms").and_then(Value::as_array).into_iter().flatten();
     let is_out = |word: &Value| title.contains(word.as_str().unwrap());
-    (query == "*" || query.split(" | ").any(|word| title.contains(word)))
+    let (query, no_other) = query.strip_suffix(" -other").map_or((query, false), |q| (q, true));
+    let mut words = query.split(" | ").map(|word| word.trim_matches(['(', ')', '"']));
+    (query == "*" || words.any(|word| title.contains(word)))
+        && !(no_other && title.contains("other"))
         && !without.into_iter().any(is_out)
 }
 
@@ -367,6 +373,8 @@ fn assert_finds(
         ("rare", "relevance"),
         ("*", "id_asc"),
         ("common | rare", "id_desc"),
+        (COMBINED, "relevance"),
+        (COMBINED, "year_desc"),
     ] {
         let options = random_options(rng);
         let mut asked = json!({
@@ -589,7 +597,7 @@ fn assert_counts(
             counted.push(field);
         }
     }
-    let word = ["*", "common", "rare"][rng.below(3)];
+    let word = ["*", "common", "rare", COMBINED][rng.below(4)];
     let mut wanted = json!({ "query": word, "filter": filter, "facets": facets, "limit": 5, "need_facets": rng.one_in(3), "sort_by": (["relevance", "id_asc", "year_desc"][rng.below(3)]) });
     let options = random_options(rng);
     wanted.as_object_mut().unwrap().extend(options.clone());
@@ -639,7 +647,7 @@ fn assert_sorted(
     let end = ["", "relevance", "id", "-id"][rng.below(if by.is_empty() { 1 } else { 4 })];
     let end = if by.is_empty() { ["id", "-id"][rng.below(2)] } else { end };
     sort.extend((!end.is_empty()).then(|| end.to_owned()));
-    let word = ["*", "common", "rare | common"][rng.below(3)];
+    let word = ["*", "common", "rare | common", COMBINED, "-rare"][rng.below(5)];
     let options = Value::Object(random_options(rng));
     let with_options = |mut asked: Value| {
         asked.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
