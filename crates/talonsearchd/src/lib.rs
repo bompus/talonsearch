@@ -44,8 +44,9 @@ use talonsearch_core::doc::{
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::{
-    closest, default_threads, delete_index, push_number, read_json, read_json_object, DocMapper,
-    DocPatch, DocRef, Mapped, SearchResponse, SyncReport, TalonEngine, UniqueFields,
+    closest, default_threads, delete_index, push_number, read_json, read_json_object,
+    ArrivingBatch, DocMapper, DocPatch, DocRef, Mapped, SearchResponse, SyncReport, TalonEngine,
+    UniqueFields,
 };
 
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -2048,6 +2049,8 @@ fn serve_one_http_request(
             }
             return ServeOutcome::Close;
         }
+        // From here on, a commit on another connection knows of the batch.
+        let arriving = arriving_batch(reg, method, path_only);
         if expect_continue
             && content_length > 0
             && reader.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n").is_err()
@@ -2084,6 +2087,8 @@ fn serve_one_http_request(
             &mut s.json_buf,
             &mut s.ids,
         );
+        // Before the client has the answer, after which it may commit.
+        drop(arriving);
         if let Some(ids) = &mut s.ids {
             ids.close = close_conn;
             ids.is_http_10 = version.eq_ignore_ascii_case("HTTP/1.0");
@@ -2109,6 +2114,15 @@ fn serve_one_http_request(
     }
     // Only empty lines.
     ServeOutcome::Close
+}
+
+/// Announces the batch that a request brings to an open sync.
+fn arriving_batch(reg: &IndexRegistry, method: &str, path: &str) -> Option<ArrivingBatch> {
+    let mut parts = path.strip_prefix("/indexes/")?.split('/');
+    let (name, route, id) = (parts.next()?, parts.next()?, parts.next()?);
+    let is_batch = method == "POST" && route == "sync" && parts.next().is_none();
+    // The answer says why there is no such sync.
+    is_batch.then(|| reg.get(name)?.sync_expect(id).ok())?
 }
 
 /// Whether a request writes documents, or makes an index, whose settings can have many synonyms.

@@ -56,9 +56,13 @@ The index was made by an older or a newer version of TalonSearch, which divides 
 
 You asked to replace everything with an empty file or an empty query, which usually means that something went wrong before. Nothing was deleted. If the index should really be empty, add `--allow-empty` ([in your own program](documents.md#making-an-index-match-its-source): `allowEmpty`).
 
-### `... documents of this sync could not be written, or have not been yet`
+### `... documents of this sync could not be written`
 
-A batch of the sync failed on the side of the index, for example because the disk was full, or the commit came before the batch was done. Nothing was deleted. Send that batch again and then commit, or start a new sync. The error of the batch says what went wrong.
+A batch of the sync failed on the side of the index, for example because the disk was full. Nothing was deleted. Send that batch again and then commit, or start a new sync. The error of the batch says what went wrong.
+
+### `a batch of this sync is still on its way`
+
+The commit came before a batch was done, for example after the program gave up waiting for it. Nothing was deleted. Wait for the answer to each batch, and commit then.
 
 ## Following a database
 

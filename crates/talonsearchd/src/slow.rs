@@ -59,6 +59,38 @@ fn search(addr: SocketAddr) -> String {
     answer(s)
 }
 
+/// The client gave up waiting for its batch, and commits on another connection.
+#[test]
+fn a_commit_is_refused_while_a_batch_is_still_coming() {
+    let (addr, _dir) = server("overtaken");
+    let post = |path: &str, body: &str| {
+        let mut s = connect(addr);
+        let len = body.len();
+        let head = format!("POST /indexes/docs{path} HTTP/1.1\r\nConnection: close\r\nContent-Length: {len}\r\n\r\n");
+        s.write_all(head.as_bytes()).unwrap();
+        (s, body.to_owned())
+    };
+    let send = |path: &str, body: &str| {
+        let (mut s, body) = post(path, body);
+        s.write_all(body.as_bytes()).unwrap();
+        answer(s)
+    };
+    let begun = send("/sync", "");
+    let id = begun.split("sync_id\":\"").nth(1).unwrap().split('"').next().unwrap();
+    let session = format!("/sync/{id}");
+    assert!(send(&session, r#"[{"id":2,"title":"cup"}]"#).contains("200 OK"));
+    let (mut batch, body) = post(&session, r#"[{"id":1,"title":"mug"}]"#);
+    batch.write_all(&body.as_bytes()[..5]).unwrap();
+    thread::sleep(Duration::from_millis(200));
+    let refused = send(&format!("{session}/commit"), "");
+    assert!(refused.contains("still on its way"), "{refused}");
+    batch.write_all(&body.as_bytes()[5..]).unwrap();
+    assert!(answer(batch).contains("200 OK"));
+    let done = send(&format!("{session}/commit"), "");
+    assert!(done.contains(r#""deleted":0"#), "{done}");
+    assert!(search(addr).contains(r#""total_hits":1"#));
+}
+
 /// More of each kind than there are threads. Each sends `first`, then `more` now and then.
 #[test]
 fn slow_clients_do_not_keep_searches_waiting() {

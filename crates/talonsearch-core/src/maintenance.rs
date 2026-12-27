@@ -1227,12 +1227,49 @@ pub(crate) mod tests {
             // It waits for the lock. As one that comes later is served first, the commit is too.
             std::thread::sleep(Duration::from_millis(100));
             let commit = eng.sync_apply_locked(&token, false);
-            assert!(commit.unwrap_err().to_string().contains("could not be written"));
+            assert!(commit.unwrap_err().to_string().contains("still on its way"));
             drop(lock);
             batch.join().unwrap().unwrap();
         });
         assert_eq!(eng.sync_commit(&token, false).unwrap().deleted, 0);
         assert_eq!(year(&eng, 1), Some(2));
+    }
+
+    /// A client sends a batch that is refused, and a corrected one before it has the answer.
+    #[test]
+    fn a_refused_batch_does_not_clear_what_another_one_could_not_write() {
+        let (eng, _dir) = setup("overlapping");
+        eng.upsert(vec![doc(2, 1), doc(3, 1)]).unwrap();
+        let scope = crate::FilterSpec { tenant_ids: Some(vec![0]), ..crate::FilterSpec::default() };
+        let token = eng.sync_begin(scope).unwrap();
+        eng.sync_put(&token, vec![doc(1, 2)]).unwrap();
+        let other_scope = DocInput { tenant_id: 9, ..doc(4, 2) };
+        let waits = || std::thread::sleep(Duration::from_millis(100));
+        for is_refused_first in [true, false] {
+            let lock = eng.write_lock.lock();
+            let refused = || {
+                let e = eng.sync_put(&token, vec![doc(2, 2), other_scope.clone()]).unwrap_err();
+                assert!(e.to_string().contains("outside"), "{e}");
+            };
+            let failed = || {
+                WRITES_LEFT.set(Some(1));
+                assert!(eng.sync_put(&token, vec![doc(2, 2)]).is_err());
+            };
+            let order: [&(dyn Fn() + Sync); 2] =
+                if is_refused_first { [&refused, &failed] } else { [&failed, &refused] };
+            std::thread::scope(|sc| {
+                for batch in order {
+                    sc.spawn(batch);
+                    waits();
+                }
+                drop(lock);
+            });
+            let error = eng.sync_commit(&token, false).unwrap_err().to_string();
+            assert!(error.starts_with("1 documents"), "{error}");
+        }
+        eng.sync_put(&token, vec![doc(2, 2)]).unwrap();
+        assert_eq!(eng.sync_commit(&token, false).unwrap().deleted, 1);
+        assert_eq!([1, 2, 3].map(|id| year(&eng, id)), [Some(2), Some(2), None]);
     }
 
     #[test]

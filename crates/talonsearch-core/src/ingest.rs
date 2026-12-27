@@ -81,9 +81,11 @@ pub(crate) struct SyncState {
     keep: FxHashSet<u64>,
     /// IDs someone else wrote or deleted since the sync began. Their version is newer, so it wins.
     touched: FxHashSet<u64>,
-    /// IDs of batches that are being written, or could not be. Until all of them have arrived, a commit
-    /// would delete or miss documents that the source has.
+    /// IDs of batches that could not be written. Until all of them have arrived, a commit would delete or
+    /// miss documents that the source has.
     unwritten: FxHashSet<u64>,
+    /// Has another owner for each batch that is on its way, whose documents the commit would miss too.
+    arriving: Arc<()>,
     /// Set while this sync writes, so its own writes are not taken for someone else's.
     writing: bool,
     /// Changed documents waiting for commit, when the sync was started with `sync_begin_held`.
@@ -93,6 +95,29 @@ pub(crate) struct SyncState {
     report: SyncReport,
     /// Everything is applied, and only the wait for the disk is left.
     applied: bool,
+}
+
+/// A batch of a sync that is on its way. The sync cannot be committed until this is dropped.
+#[derive(Debug)]
+pub struct ArrivingBatch {
+    _owner: Arc<()>,
+}
+
+/// Notes the documents of a batch as unwritten when it is dropped, also by a panic, unless they are taken
+/// out before.
+struct Owed<'a> {
+    engine: &'a EngineCore,
+    token: &'a str,
+    ids: Vec<u64>,
+}
+
+impl Drop for Owed<'_> {
+    fn drop(&mut self) {
+        let ids = std::mem::take(&mut self.ids);
+        if !ids.is_empty() {
+            let _ = self.engine.with_sync(self.token, |s| s.unwritten.extend(ids));
+        }
+    }
 }
 
 /// What a sync changed.
@@ -274,6 +299,7 @@ impl EngineCore {
             keep: FxHashSet::default(),
             touched: FxHashSet::default(),
             unwritten: FxHashSet::default(),
+            arriving: Arc::new(()),
             writing: false,
             held,
             held_bytes: 0,
@@ -291,20 +317,26 @@ impl EngineCore {
         }
     }
 
+    /// Announces a batch before it is there, for a caller that still has to receive or read it. Without
+    /// this, a commit that comes meanwhile knows nothing of it. Keep it until `sync_put` has returned.
+    pub fn sync_expect(&self, token: &str) -> io::Result<ArrivingBatch> {
+        self.with_sync(token, |s| ArrivingBatch { _owner: Arc::clone(&s.arriving) })
+    }
+
     /// Adds documents to an open sync, skipping those already stored with the same content. If they
     /// could not be written, the sync cannot be committed until they are sent again.
     pub fn sync_put(&self, token: &str, docs: Vec<DocInput>) -> io::Result<SyncReport> {
-        let new = self.with_sync(token, |s| {
-            let ids = docs.iter().map(|d| d.id);
-            ids.filter(|&id| s.unwritten.insert(id)).collect::<FxHashSet<u64>>()
-        })?;
+        // Dropped after `owed`, so that a commit always finds one of them.
+        let _arriving = self.sync_expect(token)?;
+        let mut owed =
+            Owed { engine: self, token, ids: docs.iter().map(|d| d.id).collect::<Vec<u64>>() };
         let res = self.sync_take(token, docs);
         // Refused for what they are, such as outside the scope: the caller has to change them, and may
         // leave them out. Every other error is one of this side.
         let is_refused =
             |e: &io::Error| e.kind() == io::ErrorKind::InvalidInput && e.raw_os_error().is_none();
-        if res.as_ref().is_err_and(is_refused) {
-            let _ = self.with_sync(token, |s| s.unwritten.retain(|id| !new.contains(id)));
+        if res.as_ref().map_or_else(is_refused, |_| true) {
+            owed.ids.clear();
         }
         res
     }
@@ -502,9 +534,14 @@ impl EngineCore {
         let scope = self.with_sync(token, |s| s.scope.clone())?;
         let live = self.live_ids(&scope)?;
         let stale = self.with_sync(token, |s| {
+            if Arc::strong_count(&s.arriving) > 1 {
+                return Err(io::Error::other(
+                    "a batch of this sync is still on its way; commit again after its answer",
+                ));
+            }
             if !s.unwritten.is_empty() {
                 return Err(io::Error::other(format!(
-                    "{} documents of this sync could not be written, or have not been yet; send them again and then commit, or start a new sync",
+                    "{} documents of this sync could not be written; send them again and then commit, or start a new sync",
                     s.unwritten.len()
                 )));
             }

@@ -105,7 +105,7 @@ pub use crate::doc::{
     SearchRequest, SearchResponse, SegmentProfile, SortBy, TermExplain, WordCount,
 };
 pub use crate::ids_request::IdsRequest;
-pub use crate::ingest::{SyncReport, UpdateReport};
+pub use crate::ingest::{ArrivingBatch, SyncReport, UpdateReport};
 pub use crate::json::{read_json, read_json_object, UniqueFields};
 pub use crate::maintenance::{set_memory_sweep, JobStats};
 pub use crate::mapping::{closest, DocMapper, DocPatch, DocRef, Mapped};
