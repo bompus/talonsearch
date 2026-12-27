@@ -339,58 +339,39 @@ impl FrontCodedStrings {
         before
     }
 
+    /// Looks for `key` behind the first string of a block, which comes before it. Each string shares as many
+    /// bytes with the one before it as it can, so most are told apart from `key` by that number alone.
     #[inline]
     fn lookup_in_block(&self, blk: usize, key: &[u8]) -> Option<u32> {
+        let alike = |a: &[u8], b: &[u8]| a.iter().zip(b).take_while(|(a, b)| a == b).count();
         let blk_start = blk * FC_BLOCK;
         let blk_cnt = (self.count as usize - blk_start).min(FC_BLOCK);
-
         let mut c = self.block_offsets[blk] as usize;
         let len0 = read_varint(&self.data, &mut c) as usize;
-        let key0 = &self.data[c..c + len0];
-        c += len0;
-
-        let mut stack_buf = [0u8; 256];
-        if len0 <= stack_buf.len() {
-            stack_buf[..len0].copy_from_slice(key0);
-            for slot in 1..blk_cnt {
-                let shared = read_varint(&self.data, &mut c) as usize;
-                let slen = read_varint(&self.data, &mut c) as usize;
-                let suffix = &self.data[c..c + slen];
-                c += slen;
-                if shared + slen > stack_buf.len() {
-                    return self.lookup_block_heap(blk, blk_cnt, key);
-                }
-                stack_buf[shared..shared + slen].copy_from_slice(suffix);
-                let cur_len = shared + slen;
-                match stack_buf[..cur_len].cmp(key) {
-                    Ordering::Equal => return Some((blk_start + slot) as u32),
-                    Ordering::Greater => return None,
-                    Ordering::Less => {}
-                }
-            }
-            return None;
-        }
-        self.lookup_block_heap(blk, blk_cnt, key)
-    }
-
-    #[cold]
-    fn lookup_block_heap(&self, blk: usize, blk_cnt: usize, key: &[u8]) -> Option<u32> {
-        let blk_start = blk * FC_BLOCK;
-        let mut c = self.block_offsets[blk] as usize;
-        let len0 = read_varint(&self.data, &mut c) as usize;
-        let mut buf = Vec::with_capacity(len0.max(256));
-        buf.extend_from_slice(&self.data[c..c + len0]);
+        // How many bytes of `key` the last string starts with.
+        let mut found = alike(&self.data[c..c + len0], key);
         c += len0;
         for slot in 1..blk_cnt {
             let shared = read_varint(&self.data, &mut c) as usize;
             let slen = read_varint(&self.data, &mut c) as usize;
-            buf.truncate(shared);
-            buf.extend_from_slice(&self.data[c..c + slen]);
+            let from = c;
             c += slen;
-            match buf.as_slice().cmp(key) {
-                Ordering::Equal => return Some((blk_start + slot) as u32),
-                Ordering::Greater => return None,
-                Ordering::Less => {}
+            match shared.cmp(&found) {
+                // It has the byte in which the last one is before `key`.
+                Ordering::Greater => {}
+                // It is after the last one in a byte that the last one has in common with `key`.
+                Ordering::Less => return None,
+                Ordering::Equal => {
+                    let (suffix, wanted) = (&self.data[from..c], &key[found..]);
+                    let more = alike(suffix, wanted);
+                    match (suffix.get(more), wanted.get(more)) {
+                        (None, None) => return Some((blk_start + slot) as u32),
+                        (None, Some(_)) => {}
+                        (Some(has), Some(wants)) if has < wants => {}
+                        _ => return None,
+                    }
+                    found += more;
+                }
             }
         }
         None
@@ -1135,5 +1116,48 @@ mod tests {
         assert_eq!(opened.decoded_chunk_count(), 1);
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn every_word_and_no_neighbour_of_one_is_found() {
+        let mut words = std::collections::BTreeSet::new();
+        for long in [0, 1, 7, 8, 9, 127, 128, 255, 256, 300] {
+            let shared = "m".repeat(long);
+            for end in
+                ["", "a", "ab", "abc", "abd", "b", "ba", "bab", "m", "z", "é", "\u{1}", "\u{7f}"]
+            {
+                words.insert(format!("{shared}{end}"));
+                words.insert(format!("{shared}{end}{shared}"));
+            }
+        }
+        words.extend((0..100).map(|n| format!("same beginning {n}")));
+        let words: Vec<String> = words.into_iter().collect();
+        let of = |words: &[String]| {
+            let (count, offsets, data) = FrontCodedStrings::encode_sorted(words, words.len());
+            FrontCodedStrings::from_raw(count, offsets, data)
+        };
+        let mut absent = 0;
+        // So that each word is once at every place of a block.
+        for skipped in 0..FC_BLOCK {
+            let (words, list) = (&words[skipped..], of(&words[skipped..]));
+            let mut check = |key: &[u8]| {
+                let want = words.iter().position(|w| w.as_bytes() == key);
+                assert_eq!(list.lookup(key), want.map(|n| n as u32), "{:?}", key.escape_ascii());
+                absent += usize::from(want.is_none());
+            };
+            for word in words.iter().map(String::as_bytes) {
+                check(word);
+                for more in [0, 1, b'a', b'm', 0xff] {
+                    check(&[word, &[more]].concat());
+                }
+                let Some((&last, shorter)) = word.split_last() else { continue };
+                check(shorter);
+                check(&[shorter, &[last - 1]].concat());
+                check(&[shorter, &[last + 1]].concat());
+                check(&[&[word[0] - 1], &word[1..]].concat());
+                check(&[&[word[0] + 1], &word[1..]].concat());
+            }
+        }
+        assert!(absent > 10_000, "{absent}");
     }
 }
