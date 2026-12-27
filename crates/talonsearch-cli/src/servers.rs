@@ -21,8 +21,8 @@ use std::hash::BuildHasher as _;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::thread;
+use std::sync::{mpsc, Arc};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, UNIX_EPOCH};
 use talonsearch_cdc_common::write_atomic_file;
 use talonsearch_pg_cdc::pgoutput::parse_lsn;
@@ -53,6 +53,11 @@ struct Choice {
 }
 
 impl Seen {
+    /// Timelines tell nothing between the servers of two clusters.
+    fn system(&self) -> &str {
+        self.at.expect_server.as_ref().map_or("", |s| &s.system)
+    }
+
     /// A primary copies its slot to standbys under the same name, where it cannot be used.
     fn slot_name(&self, name: &str) -> String {
         if self.is_standby {
@@ -221,11 +226,12 @@ impl Place {
     ) -> io::Result<Self> {
         let servers = base.servers.unwrap_or_default();
         if base.others.is_empty() && servers == Servers::Primary {
-            let now = pg::server_identity(base)?;
+            let alone = PgReplConfig { servers: None, ..base.clone() };
+            let now = pg::server_identity(&alone)?;
             if now.is_standby {
                 return Err(none_of_kind(1, servers));
             }
-            let at = PgReplConfig { expect_server: Some(now.clone()), ..base.clone() };
+            let at = PgReplConfig { expect_server: Some(now.clone()), ..alone };
             let resume = position.at(&at, &now)?;
             return Ok(Self { resume, primary: Some(at.clone()), at, several: None });
         }
@@ -252,7 +258,16 @@ impl Place {
 
     /// Makes a slot to read all again with, in place of one that is there.
     pub(crate) fn make_slot(&self) -> io::Result<()> {
-        make_slot(&self.at, self.primary.as_ref())
+        make_slot(&self.at, self.primary.as_ref(), &AtomicBool::new(false))
+    }
+
+    /// The limit to go on with. After a kill, the one on disk may be further than the log. Only a primary of the
+    /// same history tells where that ends: a standby can be behind the indexes, and take over before it has
+    /// what they have.
+    pub(crate) fn limit(&self, on_disk: u64) -> u64 {
+        let timeline = |at: &PgReplConfig| at.expect_server.as_ref().map(|s| s.timeline);
+        let primary = self.primary.as_ref().filter(|p| timeline(p) == timeline(&self.at));
+        primary.and_then(|p| pg::log_end(p).ok()).map_or(on_disk, |end| on_disk.min(end))
     }
 
     /// Waits until a standby has replayed all that its primary has now. Returns whether it is one whose primary
@@ -276,9 +291,13 @@ impl Place {
 }
 
 /// Makes a slot, and lets the primary write what a standby needs for it.
-fn make_slot(at: &PgReplConfig, primary: Option<&PgReplConfig>) -> io::Result<()> {
+fn make_slot(
+    at: &PgReplConfig,
+    primary: Option<&PgReplConfig>,
+    is_over: &AtomicBool,
+) -> io::Result<()> {
     if at.expect_server.as_ref().is_none_or(|s| !s.is_standby) {
-        return pg::make_slot(at, false);
+        return pg::make_slot(at, false, is_over);
     }
     talonsearch_core::log!(
         "talonsearch: making a slot on the standby {}:{}, which waits for snapshots that its primary writes every 15s, for up to a minute; this on the primary, a few times, ends the wait: SELECT pg_log_standby_snapshot()",
@@ -296,7 +315,7 @@ fn make_slot(at: &PgReplConfig, primary: Option<&PgReplConfig>) -> io::Result<()
             }
         });
     }
-    let made = pg::make_slot(at, true);
+    let made = pg::make_slot(at, true, is_over);
     is_done.store(true, Ordering::Relaxed);
     made
 }
@@ -307,7 +326,6 @@ pub(crate) struct Position {
     pub saved: Option<u64>,
     system: String,
     timeline: u32,
-    instance: String,
     /// See `limit.rs` of the follower.
     pub limit: u64,
 }
@@ -318,20 +336,17 @@ impl Position {
         let text = fs::read_to_string(server).unwrap_or_default();
         let mut words = text.split_whitespace();
         let system = words.next().unwrap_or_default().to_owned();
-        let mut parts = words.next().unwrap_or_default().split('@');
-        let mut part = || parts.next().unwrap_or_default();
         Self {
             saved,
             system,
-            timeline: part().parse().unwrap_or(0),
-            instance: part().to_owned(),
+            timeline: words.next().and_then(|w| w.parse().ok()).unwrap_or(0),
             limit: words.next().and_then(|w| w.parse().ok()).unwrap_or(0),
         }
     }
 
     /// The beginning of the file that `read` reads, before the limit.
     pub(crate) fn server_text(s: &ServerIdentity) -> String {
-        format!("{} {}@{}", s.system, s.timeline, s.instance)
+        format!("{} {}", s.system, s.timeline)
     }
 
     /// Where following goes on at a server, or why the tables must be read again.
@@ -345,12 +360,12 @@ impl Position {
             Err("the position was saved without naming its server")
         } else if self.system != now.system {
             Err("this is a different database server")
-        } else if self.instance == now.instance || self.timeline == now.timeline {
-            // A server that keeps running loses nothing when it becomes the primary.
+        } else if self.timeline == now.timeline {
             Ok(saved)
         } else {
             // Changes this index took after the point where the new primary branched off were lost in the
-            // failover, and new ones reuse their positions.
+            // failover, and new ones reuse their positions. A standby that was followed can also have taken
+            // over before it had what the index has from another server.
             let end = pg::timeline_end(cfg, now, self.timeline)?;
             // Between that point and the position, only other tables had changed.
             end.filter(|end| self.limit <= *end)
@@ -364,7 +379,7 @@ impl Position {
 fn look(cfg: &PgReplConfig, position: &Position) -> io::Result<Vec<Seen>> {
     let look_at = |at: PgReplConfig| -> io::Result<Seen> {
         let now = pg::server_identity(&at)?;
-        let at = PgReplConfig { expect_server: Some(now.clone()), servers: None, ..at };
+        let at = PgReplConfig { expect_server: Some(now.clone()), ..at };
         Ok(Seen {
             is_standby: now.is_standby,
             timeline: now.timeline,
@@ -383,7 +398,11 @@ fn look(cfg: &PgReplConfig, position: &Position) -> io::Result<Vec<Seen>> {
     for answer in answers {
         match answer {
             // An old primary that is there again. The one that took over may only be away for now.
-            Ok(s) if !cfg.others.is_empty() && s.timeline < position.timeline => {
+            Ok(s)
+                if !cfg.others.is_empty()
+                    && s.system() == position.system
+                    && s.timeline < position.timeline =>
+            {
                 last.get_or_insert_with(|| {
                     io::Error::new(
                         io::ErrorKind::ConnectionAborted,
@@ -401,36 +420,43 @@ fn look(cfg: &PgReplConfig, position: &Position) -> io::Result<Vec<Seen>> {
         }
     }
     // In a split, an old primary and its standbys go on with changes of their own.
-    let new = seen.iter().filter(|s| !s.is_standby).max_by_key(|s| s.timeline).cloned();
-    if let Some(new) = new {
-        let mut left = Vec::new();
-        for s in seen {
-            // A standby can also be late to hear of the new primary.
-            if s.timeline >= new.timeline
-                || s.is_standby && pg::is_before_split(&s.at, &new.at, s.timeline)?
-            {
-                left.push(s);
-            }
+    let mut left = Vec::new();
+    for s in &seen {
+        let primaries = seen.iter().filter(|p| !p.is_standby && p.system() == s.system());
+        let new = primaries.max_by_key(|p| p.timeline).filter(|p| p.timeline > s.timeline);
+        // A standby can also be late to hear of the new primary.
+        let is_left = match new {
+            Some(new) => s.is_standby && pg::is_before_split(&s.at, &new.at, s.timeline)?,
+            None => true,
+        };
+        if is_left {
+            left.push(s.clone());
         }
-        seen = left;
     }
     match last {
-        Some(e) if seen.is_empty() => Err(e),
-        _ => Ok(seen),
+        Some(e) if left.is_empty() => Err(e),
+        _ => Ok(left),
     }
 }
 
 /// Works beside the following of one server: gets ready to go on at a better one, and drops the slots that
-/// are no longer used. Ends with this.
+/// are no longer used. Following only goes on elsewhere once this has ended, so one thread at a time changes
+/// the slots and the file that names them.
 pub(crate) struct Beside {
     is_over: Arc<AtomicBool>,
     /// The position from which another server can be followed, or 0.
     pub leave_at: Arc<AtomicU64>,
+    /// Closing the channel ends the wait between two looks.
+    worker: Option<(JoinHandle<()>, mpsc::Sender<()>)>,
 }
 
 impl Drop for Beside {
     fn drop(&mut self) {
         self.is_over.store(true, Ordering::Relaxed);
+        if let Some((worker, open)) = self.worker.take() {
+            drop(open);
+            let _ = worker.join();
+        }
     }
 }
 
@@ -445,8 +471,10 @@ impl Beside {
     ) -> Self {
         let is_over = Arc::new(AtomicBool::new(false));
         let leave_at = Arc::new(AtomicU64::new(0));
-        let beside = Self { is_over: Arc::clone(&is_over), leave_at: Arc::clone(&leave_at) };
-        thread::spawn(move || {
+        let mut beside =
+            Self { is_over: Arc::clone(&is_over), leave_at: Arc::clone(&leave_at), worker: None };
+        let (open, closed) = mpsc::channel();
+        let worker = thread::spawn(move || {
             let here = Slots::line(&at, &at.slot);
             let timeline = at.expect_server.as_ref().map_or(0, |s| s.timeline);
             // Returns whether nothing is left to do.
@@ -468,14 +496,12 @@ impl Beside {
                     leave_at.store(1, Ordering::Relaxed);
                     return Ok(false);
                 }
-                if is_over.load(Ordering::Relaxed) {
-                    return Ok(true);
-                }
                 slots.note(&to.at, &slot)?;
                 slots.drop_others(&at, &[here.clone(), there])?;
                 if begins(&to.slots, &slot).is_none() {
                     let primary = seen.iter().find(|s| !s.is_standby).map(|s| &s.at);
-                    make_slot(&PgReplConfig { slot: slot.clone(), ..to.at.clone() }, primary)?;
+                    let at = PgReplConfig { slot: slot.clone(), ..to.at.clone() };
+                    make_slot(&at, primary, &is_over)?;
                 }
                 if let Some(from) = begins(&pg::slots(&to.at)?, &slot) {
                     leave_at.store(from.max(1), Ordering::Relaxed);
@@ -486,18 +512,17 @@ impl Beside {
                 match work() {
                     Ok(true) => return,
                     Ok(false) => {}
+                    Err(_) if is_over.load(Ordering::Relaxed) => return,
                     Err(e) => talonsearch_core::log!(
                         "talonsearch: cannot get another database server ready yet: {e}"
                     ),
                 }
-                for _ in 0..LOOK_EVERY.as_secs() {
-                    if is_over.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    thread::sleep(Duration::from_secs(1));
+                if closed.recv_timeout(LOOK_EVERY) != Err(mpsc::RecvTimeoutError::Timeout) {
+                    return;
                 }
             }
         });
+        beside.worker = Some((worker, open));
         beside
     }
 }
@@ -570,6 +595,21 @@ mod tests {
         // Nothing can go on: the slot is lost.
         let lost = [seen(true, 1, 90, &[("s_standby", 80, false)])];
         assert_eq!(pick(&lost, Standby), to(0, "s_standby", None));
+    }
+
+    #[test]
+    fn each_server_of_several_has_a_time_to_answer_in_and_says_what_it_is() {
+        let connect = |url| {
+            let Ok(crate::db::Database::Pg(cfg)) = crate::db::Database::connect_info(url) else {
+                unreachable!()
+            };
+            cfg
+        };
+        for at in connect("postgres://u@a,b/d?target_session_attrs=standby").each() {
+            assert!(at.within().is_some());
+            assert_eq!((at.others.len(), at.servers), (0, None));
+        }
+        assert!(connect("postgres://u@a/d").within().is_none());
     }
 
     #[test]

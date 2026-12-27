@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use std::io::{self, Read, Write};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use talonsearch_cdc_common::followed::{OnRow, ReadRows};
@@ -98,13 +98,24 @@ pub struct PgReplConfig {
 }
 
 impl PgReplConfig {
-    /// One for each server of the address.
+    /// One for each server of the address, whatever its kind.
     pub fn each(&self) -> Vec<Self> {
         let first = std::iter::once((self.host.clone(), self.port));
         first
             .chain(self.others.iter().cloned())
-            .map(|(host, port)| Self { host, port, others: Vec::new(), ..self.clone() })
+            .map(|(host, port)| Self {
+                host,
+                port,
+                others: Vec::new(),
+                servers: None,
+                ..self.clone()
+            })
             .collect()
+    }
+
+    /// How long this server may take to answer. One of several must not keep the others waiting.
+    pub fn within(&self) -> Option<Duration> {
+        self.address.contains(',').then_some(Duration::from_secs(5))
     }
 }
 
@@ -514,9 +525,6 @@ fn scram_sha256_auth(stream: &mut PgStream, password: &str, mechanisms: &[u8]) -
     Ok(())
 }
 
-/// How long a server of several may take to answer before the next one is tried.
-const CONNECT_WITHIN: Duration = Duration::from_secs(5);
-
 fn connect_pg(cfg: &PgReplConfig, replication: bool) -> io::Result<PgStream> {
     let kind = match cfg.servers {
         _ if cfg.expect_server.is_some() => None,
@@ -524,7 +532,7 @@ fn connect_pg(cfg: &PgReplConfig, replication: bool) -> io::Result<PgStream> {
         kind => kind,
     };
     if cfg.others.is_empty() && kind.is_none() {
-        return connect_one(cfg, replication, None);
+        return connect_one(cfg, replication);
     }
     // Of the kind, else any that a preference allows.
     let mut second = None;
@@ -533,7 +541,7 @@ fn connect_pg(cfg: &PgReplConfig, replication: bool) -> io::Result<PgStream> {
         "no server is of the kind that target_session_attrs names",
     );
     for at in cfg.each() {
-        let opened = connect_one(&at, replication, Some(CONNECT_WITHIN)).and_then(|mut stream| {
+        let opened = connect_one(&at, replication).and_then(|mut stream| {
             let is_standby = kind.is_some() && is_in_recovery(&mut stream)?;
             Ok((stream, is_standby))
         });
@@ -558,12 +566,8 @@ fn is_in_recovery(stream: &mut PgStream) -> io::Result<bool> {
     Ok(answer.first().is_some_and(|a| a == "true"))
 }
 
-fn connect_one(
-    cfg: &PgReplConfig,
-    replication: bool,
-    within: Option<Duration>,
-) -> io::Result<PgStream> {
-    let tcp = connect_within(&cfg.host, cfg.port, within)?;
+fn connect_one(cfg: &PgReplConfig, replication: bool) -> io::Result<PgStream> {
+    let tcp = connect_within(&cfg.host, cfg.port, cfg.within())?;
     tcp.set_nodelay(true)?;
     tcp.set_read_timeout(Some(READ_TIMEOUT))?;
 
@@ -744,7 +748,27 @@ pub fn query_rows(
     writable: bool,
     on_row: impl FnMut(&[Column], Vec<Option<String>>) -> io::Result<()>,
 ) -> io::Result<()> {
-    let mut stream = open_session(cfg, writable)?;
+    run_query(open_session(cfg, writable)?, sql, writable, on_row)
+}
+
+/// The same for what a server knows at once, so one that is gone keeps nobody waiting.
+fn ask_catalog(
+    cfg: &PgReplConfig,
+    sql: &str,
+    writable: bool,
+    on_row: impl FnMut(&[Column], Vec<Option<String>>) -> io::Result<()>,
+) -> io::Result<()> {
+    let stream = open_session(cfg, writable)?;
+    stream.set_read_timeout(Some(READ_TIMEOUT))?;
+    run_query(stream, sql, writable, on_row)
+}
+
+fn run_query(
+    mut stream: PgStream,
+    sql: &str,
+    writable: bool,
+    on_row: impl FnMut(&[Column], Vec<Option<String>>) -> io::Result<()>,
+) -> io::Result<()> {
     if writable {
         write_simple_query(&mut stream, sql)?;
     } else {
@@ -758,8 +782,6 @@ pub fn query_rows(
 
 fn open_session(cfg: &PgReplConfig, writable: bool) -> io::Result<PgStream> {
     let mut stream = connect_pg(cfg, false)?;
-    // A query may think for longer than the replication read timeout before its first row.
-    stream.set_read_timeout(None)?;
     if let Some(want) = &cfg.expect_server {
         expect_server(&mut stream, want)?;
     }
@@ -771,6 +793,8 @@ fn open_session(cfg: &PgReplConfig, writable: bool) -> io::Result<PgStream> {
             )));
         }
     }
+    // A query may think for longer than the replication read timeout before its first row.
+    stream.set_read_timeout(None)?;
     Ok(stream)
 }
 
@@ -1514,7 +1538,7 @@ fn check_slot_kept(
 
 fn slot_position_sql(cfg: &PgReplConfig) -> String {
     format!(
-        "SELECT COALESCE(confirmed_flush_lsn, '0/0')::text FROM pg_replication_slots WHERE slot_name = '{}' AND wal_status IS DISTINCT FROM 'lost'",
+        "SELECT confirmed_flush_lsn::text FROM pg_replication_slots WHERE slot_name = '{}' AND confirmed_flush_lsn IS NOT NULL AND wal_status IS DISTINCT FROM 'lost'",
         cfg.slot
     )
 }
@@ -1576,11 +1600,11 @@ pub fn is_moving(err: &io::Error) -> bool {
 pub fn slots(cfg: &PgReplConfig) -> io::Result<Vec<Slot>> {
     // `synced` came with 17.
     let sql = "SELECT slot_name, coalesce(confirmed_flush_lsn, '0/0')::text, \
-               (wal_status IS DISTINCT FROM 'lost' AND NOT (pg_is_in_recovery() \
+               (confirmed_flush_lsn IS NOT NULL AND wal_status IS DISTINCT FROM 'lost' AND NOT (pg_is_in_recovery() \
                AND coalesce((to_jsonb(s)->>'synced')::boolean, false)))::text \
                FROM pg_replication_slots s WHERE slot_type = 'logical' AND database = current_database()";
     let mut out = Vec::new();
-    query_rows(cfg, sql, false, |_, row| {
+    ask_catalog(cfg, sql, false, |_, row| {
         let mut row = row.into_iter();
         let name = row.next().flatten().unwrap_or_default();
         let position = slot_position_of(vec![row.next().flatten()])?;
@@ -1592,13 +1616,12 @@ pub fn slots(cfg: &PgReplConfig) -> io::Result<Vec<Slot>> {
 }
 
 /// Makes the slot, in place of one that is there. From PostgreSQL 17 on it can move to a standby that takes
-/// over.
-pub fn make_slot(cfg: &PgReplConfig, is_standby: bool) -> io::Result<()> {
+/// over. It can wait for long, for transactions of others or for a snapshot, and gives up when `is_over`.
+pub fn make_slot(cfg: &PgReplConfig, is_standby: bool, is_over: &AtomicBool) -> io::Result<()> {
     let name = &cfg.slot;
     validate_pg_ident(name, "slot")?;
-    let run = |sql: &str| query_rows(cfg, sql, true, |_, _| Ok(()));
     let mut version = 0u32;
-    query_rows(cfg, "SELECT current_setting('server_version_num')", false, |_, row| {
+    ask_catalog(cfg, "SELECT current_setting('server_version_num')", false, |_, row| {
         version = row.first().and_then(|v| v.as_deref()?.parse().ok()).unwrap_or(0);
         Ok(())
     })?;
@@ -1609,10 +1632,23 @@ pub fn make_slot(cfg: &PgReplConfig, is_standby: bool) -> io::Result<()> {
         ));
     }
     let failover = if version >= 170_000 && !is_standby { ", failover => true" } else { "" };
-    run(&format!(
+    let drop = format!(
         "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '{name}'"
-    ))?;
-    run(&format!("SELECT pg_create_logical_replication_slot('{name}', 'pgoutput'{failover})")).map_err(|e| {
+    );
+    ask_catalog(cfg, &drop, true, |_, _| Ok(()))?;
+    let mut stream = open_session(cfg, true)?;
+    // So that the server gives the slot up too when this goes away, and its name is free again. It came with
+    // PostgreSQL 14, and not every system has it.
+    write_simple_query(&mut stream, "SET client_connection_check_interval = '1s'")?;
+    wait_for_query_rows(&mut stream)?;
+    let sql = format!("SELECT pg_create_logical_replication_slot('{name}', 'pgoutput'{failover})");
+    write_simple_query(&mut stream, &sql)?;
+    while !stream.is_ready_within(Duration::from_millis(250), READ_TIMEOUT)? {
+        if is_over.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "following has ended"));
+        }
+    }
+    read_rows(&mut stream, |_, _| Ok(())).map_err(|e| {
         io::Error::new(
             e.kind(),
             format!(
@@ -1635,7 +1671,7 @@ pub fn drop_unused_slot(cfg: &PgReplConfig, name: &str) -> io::Result<()> {
         "SELECT (NOT active AND NOT (pg_is_in_recovery() AND coalesce((to_jsonb(s)->>'synced')::boolean, false)))::text \
          FROM pg_replication_slots s WHERE slot_name = '{name}'"
     );
-    query_rows(&at, &sql, false, |_, row| {
+    ask_catalog(&at, &sql, false, |_, row| {
         is_free = row.first().is_some_and(|v| v.as_deref() == Some("true"));
         Ok(())
     })?;
@@ -1644,7 +1680,7 @@ pub fn drop_unused_slot(cfg: &PgReplConfig, name: &str) -> io::Result<()> {
     }
     // This fails too when a program has begun to use it.
     let sql = format!("SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '{name}'");
-    query_rows(&at, &sql, true, |_, _| Ok(()))
+    ask_catalog(&at, &sql, true, |_, _| Ok(()))
 }
 
 /// Whether a standby has nothing yet that its former primary changed after `new` took over from that.

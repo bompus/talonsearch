@@ -18,9 +18,9 @@ export const server = async (dir: string, port: number) => {
     exec: (sql: string) => pgRun("psql", [url, "-qAtv", "ON_ERROR_STOP=1", "-c", sql]),
   };
 };
-export const primary = async (name: string) => {
+export const primary = async (name: string, at?: number) => {
   const dir = path.join(tmpDir, `cluster-${name}`);
-  const port = await freePort();
+  const port = at ?? (await freePort());
   pgInit(dir, port, "hot_standby_feedback=on\nwal_keep_size=256MB\nsync_replication_slots=on\n");
   const a = await server(dir, port);
   a.exec("CREATE TABLE t (id int PRIMARY KEY, title text); CREATE TABLE other (n int)");

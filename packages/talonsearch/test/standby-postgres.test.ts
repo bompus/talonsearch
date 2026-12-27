@@ -275,7 +275,7 @@ describe.skipIf(!PG_BIN)("PostgreSQL, from a standby", () => {
     const a = await primary("moved");
     const b = await standby(a);
     const source = { url: "$DATABASE_URL" };
-    const slow = "SELECT other.n AS id, 'x' AS title FROM other CROSS JOIN pg_sleep(4)";
+    const slow = "SELECT other.n AS id, 'x' AS title FROM other CROSS JOIN pg_sleep(10)";
     const dir = project("standby-moved", {
       http: "none",
       indexes: {
@@ -384,6 +384,49 @@ describe.skipIf(!PG_BIN)("PostgreSQL, from a standby", () => {
     }
   }, 150_000);
 
+  test.concurrent("reads again when a standby takes over before it has what the index has", async () => {
+    const a = await primary("behind");
+    const b = await standby(a);
+    const dir = follower("behind");
+    const at = url("prefer-standby", a, b);
+    let p = start("talonsearch", ["serve"], dir, at);
+    try {
+      await ready(p);
+      await p.stop();
+      // As if the index had more of the primary than the standby ever gets.
+      const data = path.join(dir, "talonsearch-data");
+      const name = fs.readdirSync(data).find((f) => /^\.pg-.*\.server$/.test(f)) ?? "";
+      const text = fs.readFileSync(path.join(data, name), "utf8").split(" ");
+      const limit = String(Number(text.pop()) + 1e9);
+      fs.writeFileSync(path.join(data, name), [...text, limit].join(" "));
+      pgCtl(a.dir, "-m", "immediate", "stop");
+      p = start("talonsearch", ["serve"], dir, at);
+      await ready(p);
+      expect(p.log()).not.toContain("filled from");
+      pgCtl(b.dir, "promote");
+      await p.says("the failover lost changes this index already had");
+      await until(p.log, async () => p.log().split("following changes").length === 3, 60);
+      await isEqual(p, dir, b, 1000);
+    } finally {
+      await p.stop();
+    }
+  }, 150_000);
+
+  test.concurrent("asks the primary for what a standby cannot do, also when only standbys are wanted", async () => {
+    const a = await primary("only");
+    const b = await standby(a);
+    const dir = follower("only");
+    const p = start("talonsearch", ["serve"], dir, url("standby", a, b));
+    try {
+      await ready(p);
+      expect(p.log()).toContain(`taking the standby 127.0.0.1:${b.port}`);
+      expect([slots(a), slots(b)]).toEqual(["none", "talonsearch_standby"]);
+      await isEqual(p, dir, a, 1000);
+    } finally {
+      await p.stop();
+    }
+  }, 120_000);
+
   test.concurrent("takes a publication that a standby does not have yet", async () => {
     const a = await primary("delayed");
     const b = await standby(a, "standby", "recovery_min_apply_delay = 3s\n");
@@ -399,6 +442,72 @@ describe.skipIf(!PG_BIN)("PostgreSQL, from a standby", () => {
       await p.stop();
     }
   }, 120_000);
+
+  test.concurrent("goes on when the primary is lost while a slot is made on the standby", async () => {
+    const a = await primary("making");
+    const b = await standby(a);
+    pgCtl(b.dir, "-m", "fast", "stop");
+    const dir = follower("making");
+    const p = start("talonsearch", ["serve"], dir, url("prefer-standby", a, b));
+    const sql = new Bun.SQL(a.url, { max: 1 });
+    try {
+      await ready(p);
+      // The new slot has to wait for the end of this one.
+      const held = sql.begin(async (tx) => {
+        await tx.unsafe("INSERT INTO other VALUES (5)");
+        await tx.unsafe("SELECT pg_sleep(300)");
+      });
+      held.catch(() => {});
+      pgCtl(b.dir, "start");
+      await until(p.log, async () => p.log().includes("making a slot on the standby"), 45);
+      await Bun.sleep(3000);
+      expect(p.log().split("following changes")).toHaveLength(2);
+      const maker = () =>
+        b.exec("SELECT active_pid FROM pg_replication_slots WHERE slot_name LIKE '%_standby'");
+      const first = maker();
+      expect(first).not.toBe("");
+      pgCtl(a.dir, "-m", "immediate", "stop");
+      await p.says("lost the database");
+      // What was begun for the last server ends, before anything is done at the next one.
+      await until(p.log, async () => maker() !== first, 10);
+      pgCtl(b.dir, "promote");
+      await until(p.log, async () => p.log().split("following changes").length === 3, 60);
+      expect(p.process.exitCode).toBeNull();
+      await isEqual(p, dir, b, 1000);
+      await until(
+        () => `${slots(b)}: ${p.log()}`,
+        async () => slots(b) === "talonsearch",
+        60,
+      );
+    } finally {
+      await p.stop();
+      await sql.close({ timeout: 0 });
+    }
+  }, 180_000);
+
+  test.concurrent("reads all from another cluster at the same addresses, also after a failover", async () => {
+    const a = await primary("replaced");
+    const b = await standby(a);
+    const dir = follower("replaced");
+    const at = url("", a, b);
+    let p = start("talonsearch", ["serve"], dir, at);
+    try {
+      await ready(p);
+      pgCtl(a.dir, "-m", "fast", "stop");
+      pgCtl(b.dir, "promote");
+      await until(p.log, async () => p.log().split("following changes").length === 3, 60);
+      await p.stop();
+      pgCtl(b.dir, "-m", "fast", "stop");
+      const other = await primary("replacing", a.port);
+      other.exec("INSERT INTO t VALUES (3, 'other')");
+      p = start("talonsearch", ["serve"], dir, at);
+      await ready(p);
+      expect(p.log()).toContain("filled from");
+      await isEqual(p, dir, other, 1000);
+    } finally {
+      await p.stop();
+    }
+  }, 150_000);
 
   // Somebody still writes to the old primary after its standby has taken over.
   const old = "INSERT INTO t VALUES (7777, 'of the old one')";

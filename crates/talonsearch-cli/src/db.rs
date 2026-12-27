@@ -914,7 +914,6 @@ fn follow(
             };
             let ckpt = position_file(data_dir, group);
             let server = cfg.expect_server.clone().ok_or_else(|| fail("no server"))?;
-            let mut read_to = position.limit;
             let cfg = &*cfg;
             let db = Database::Pg(cfg.clone());
             if let Some(why) = db.wrong_slot(&first.source)? {
@@ -945,7 +944,7 @@ fn follow(
                 // The server is only ever told of positions already saved here. A slot further
                 // ahead is a new one under the old name, and changes before it are lost.
                 Some(slot) if saved.is_some_and(|saved| slot > saved) => {
-                    lost = Some("the replication slot was recreated");
+                    lost = lost.or(Some("the replication slot was recreated"));
                 }
                 Some(_) => {}
             }
@@ -975,10 +974,9 @@ fn follow(
             for (l, oid) in others.into_iter().filter(|(l, _)| l.source.follow.is_none()) {
                 save_position(data_dir, group, l, oid)?;
             }
-            if to_fill.is_empty() {
-                // After a kill, the limit may still be further than the server's log.
-                read_to = read_to.min(pg::log_end(cfg)?);
-            } else {
+            // Lower only once all was read again, or the indexes may have more than it says.
+            let mut read_to = if resume { place.limit(position.limit) } else { 0 };
+            if !to_fill.is_empty() {
                 // Until the end is known, any failover means reading the tables again.
                 if resume {
                     let text = format!("{server_text} {}", u64::MAX);
@@ -989,7 +987,7 @@ fn follow(
                 for (l, oid) in to_fill {
                     fill(&db, group, l, data_dir, oid)?;
                 }
-                read_to = pg::log_end(cfg)?;
+                read_to = read_to.max(pg::log_end(cfg)?);
             }
             let mut p = CdcProcessor::new_multi(entries, Some(ckpt.clone()))?;
             for ((schema, table), oid) in tables.iter().zip(&oids) {
