@@ -406,9 +406,9 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
     const sort = FAST_SORTS[opts.sort_by ?? "relevance"];
     if (
       !opts.need_facets &&
-      !opts.facets &&
-      !opts.sort &&
-      !opts.after &&
+      opts.facets == null &&
+      opts.sort == null &&
+      opts.after == null &&
       !opts.highlight &&
       !opts.include_docs &&
       !opts.explain &&
@@ -416,9 +416,10 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
       !opts.correct_typos &&
       !opts.suggest_spelling &&
       !opts.strict_syntax &&
-      !opts.field_weights &&
+      opts.field_weights == null &&
       sort !== undefined &&
-      (!opts.exclude_terms || opts.exclude_terms.length === 0) &&
+      (opts.exclude_terms == null ||
+        (Array.isArray(opts.exclude_terms) && opts.exclude_terms.length === 0)) &&
       !opts.highlight_pre &&
       !opts.highlight_post &&
       opts.snippet_chars === undefined &&

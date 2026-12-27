@@ -121,6 +121,13 @@ describe("fields of one's own", () => {
       [{ filter: { price: { min: undefined } } }, "filter `price` takes a value"],
       [{ filter: { price: { min: rounded } } }, "rounded"],
       [{ filter: { brand: rounded } }, "rounded"],
+      [{ sort: ["id"], after: [rounded] }, "rounded"],
+      [{ sort: "" }, "`sort` names ``"],
+      [{ facets: false }, "`facets` must be an array"],
+      [{ after: false }, "`after`"],
+      [{ exclude_terms: "" }, "expected a sequence"],
+      [{ field_weights: false }, "invalid type"],
+      [{ sort_by: "" }, "unknown variant"],
     ] as [SimpleSearchOptions, string][]) {
       expect(() => index.search("mug", opts)).toThrow(wrong);
       await expect(client.search("goods", "mug", opts)).rejects.toThrow(wrong);
