@@ -440,13 +440,13 @@ pub(crate) fn execute_corrected(
     let search = |req: &SearchRequest| search_parts(parts, schema, req, keys, unclamped);
     let explained = |req: &SearchRequest, found: SearchResponse| {
         let nothing = req.explain && found.total_hits == 0;
-        // Cannot fail, as it reads no document.
-        let count = |r| search(&r).map_or(0, |found| found.total_hits);
-        let no_hits = nothing.then(|| Box::new(no_hits::explain(schema, req, count)));
-        SearchResponse { no_hits, ..found }
+        // Without the text IDs, which are in the stored documents.
+        let count = |r| Ok(search_parts(parts, schema, &r, false, false)?.total_hits);
+        let why = nothing.then(|| no_hits::explain(schema, req, count)).transpose()?;
+        Ok(SearchResponse { no_hits: why.map(Box::new), ..found })
     };
     if !req.correct_typos && !req.suggest_spelling {
-        return Ok(explained(req, search(req)?));
+        return explained(req, search(req)?);
     }
     let started = Instant::now();
     let mut req = Cow::Borrowed(req);
@@ -457,7 +457,7 @@ pub(crate) fn execute_corrected(
         did_you_mean = suggest::did_you_mean(parts, schema, &req)?;
     }
     let correcting = started.elapsed().as_secs_f64() * 1e3;
-    let mut found = explained(&req, search(&req)?);
+    let mut found = explained(&req, search(&req)?)?;
     if let Some(profile) = &mut found.profile {
         profile.prepare_ms += correcting;
         profile.total_ms += correcting;

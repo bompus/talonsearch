@@ -4,6 +4,7 @@ use crate::analyzer::lowercase;
 use crate::doc::{FieldMask, FieldWeights, NoHits, QueryKind, SearchRequest, WordCount};
 use crate::schema::IndexSchema;
 use rustc_hash::FxHashSet;
+use std::io;
 
 /// Only the first words of a search are counted on their own.
 const MAX_WORDS: usize = 16;
@@ -13,10 +14,11 @@ const MAX_WORDS: usize = 16;
 pub(super) fn explain(
     schema: &IndexSchema,
     req: &SearchRequest,
-    count: impl Fn(SearchRequest) -> u64,
-) -> NoHits {
+    count: impl Fn(SearchRequest) -> io::Result<u64>,
+) -> io::Result<NoHits> {
+    // To mark matches takes the stored documents, and nobody sees them here.
     let ask = |query: QueryKind| SearchRequest {
-        query,
+        query: query.without_marks(),
         filter: req.filter.clone(),
         field_weights: req.field_weights,
         need_exact_total: true,
@@ -24,17 +26,18 @@ pub(super) fn explain(
         limit: 1,
         ..SearchRequest::default()
     };
-    let documents = count(ask(QueryKind::MatchAll));
+    let documents = count(ask(QueryKind::MatchAll))?;
     let (field_mask, words) = one_by_one(&req.query);
     let mut seen = FxHashSet::default();
     let words: Vec<WordCount> = words
         .into_iter()
         .filter(|(word, _)| seen.insert(lowercase(word)))
         .take(MAX_WORDS)
-        .map(|(word, query)| WordCount { word, documents: count(ask(query)) })
-        .collect();
-    let without_excluded =
-        (!req.exclude_terms.is_empty() && documents > 0).then(|| count(ask(req.query.clone())));
+        .map(|(word, query)| Ok(WordCount { word, documents: count(ask(query))? }))
+        .collect::<io::Result<_>>()?;
+    let without_excluded = (!req.exclude_terms.is_empty() && documents > 0)
+        .then(|| count(ask(req.query.clone())))
+        .transpose()?;
 
     let weights = req.field_weights.map(FieldWeights::sanitized);
     let f = &schema.fields;
@@ -87,7 +90,7 @@ pub(super) fn explain(
     } else {
         format!("no document{allowed} has all the words together")
     };
-    NoHits { reason, documents, words, without_excluded, fields, not_searched }
+    Ok(NoHits { reason, documents, words, without_excluded, fields, not_searched })
 }
 
 /// The fields that `query` searches in, and its words, each as a search of its own.

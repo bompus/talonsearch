@@ -207,3 +207,37 @@ fn writing_the_documents_again_makes_the_index_whole() {
         }
     }
 }
+
+/// Why a search finds nothing is told by counts, which need no text.
+#[test]
+fn the_reason_for_no_hits_needs_no_document() {
+    for texts in [false, true] {
+        let (root, engine, docs) = damaged(&format!("reason_{texts}"), texts);
+        let prefix = json!({
+            "query": { "kind": "prefix", "prefix": "mu", "highlight": true },
+            "exclude_terms": ["mug"], "explain": true,
+        });
+        let mut asked: Vec<SearchRequest> = ["nonexistent", "mug AND nonexistent", "mug -mug"]
+            .map(|q| ask(&engine, json!({ "q": q, "explain": true, "highlight": true })))
+            .into();
+        asked.push(serde_json::from_value(prefix).unwrap());
+        let reasons = || -> Vec<serde_json::Value> {
+            let why = |req| engine.search(req).unwrap().no_hits.unwrap();
+            asked.iter().map(|req| serde_json::to_value(why(req)).unwrap()).collect()
+        };
+        let damaged = reasons();
+        for why in &damaged {
+            assert_eq!(why["documents"], 16, "{why}");
+        }
+        assert_eq!(damaged[1]["words"][0]["documents"], 8, "{}", damaged[1]);
+        for why in &damaged[2..] {
+            assert_eq!(why["without_excluded"], 8, "{why}");
+        }
+        // The same as from an index that is whole.
+        engine.upsert(docs[..8].to_vec()).unwrap();
+        engine.flush_l0(1).unwrap();
+        assert_eq!(reasons(), damaged);
+        drop(engine);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+}

@@ -370,6 +370,20 @@ impl QueryKind {
         }
     }
 
+    /// The same search without snippets.
+    pub(crate) const fn without_marks(mut self) -> Self {
+        match &mut self {
+            Self::Terms { highlight: marks, .. }
+            | Self::Phrase { highlight: marks, .. }
+            | Self::Prefix { highlight: marks, .. }
+            | Self::Infix { highlight: marks, .. }
+            | Self::InfixTerms { highlight: marks, .. }
+            | Self::Fuzzy { highlight: marks, .. } => *marks = false,
+            Self::MatchAll => {}
+        }
+        self
+    }
+
     pub(crate) const fn field_mask(&self) -> FieldMask {
         match self {
             Self::Terms { field_mask, .. }
