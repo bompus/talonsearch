@@ -60,6 +60,8 @@ use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::io;
 use std::sync::Arc;
 use std::time::Instant;
@@ -68,7 +70,7 @@ use std::time::Instant;
 /// in O(log k) per hit instead of re-selecting over all accumulated hits on every segment.
 struct RunningThreshold {
     k: usize,
-    heap: std::collections::BinaryHeap<std::cmp::Reverse<u32>>,
+    heap: BinaryHeap<Reverse<u32>>,
 }
 
 impl RunningThreshold {
@@ -400,11 +402,12 @@ impl<'a> Part<'a> {
         self.segments.iter().try_for_each(|s| s.check_roaring())
     }
 
-    /// Where a hit goes among those with equal scores.
-    fn canonical_key(&self, h: &InternalHit) -> CanonicalKey {
+    /// Where a hit goes among those with equal scores. The documents of its segment from there up to the
+    /// number that comes with it differ only in their ID.
+    fn canonical_key(&self, h: &InternalHit) -> (CanonicalKey, u32) {
         if h.seg_idx == usize::MAX {
             let key = self.l0.canonical_key_at(h.internal_doc);
-            key.unwrap_or((u32::MAX, u64::MAX, u32::MAX, h.ext_id))
+            (key.unwrap_or((u32::MAX, u64::MAX, u32::MAX, h.ext_id)), 0)
         } else {
             self.segments[h.seg_idx].canonical_key(h.internal_doc)
         }
@@ -1234,85 +1237,20 @@ fn rank(
                         .then_with(|| a.internal_doc.cmp(&b.internal_doc))
                         .then_with(|| a.ext_id.cmp(&b.ext_id))
                 });
-                // Everything that ties with the last result of the page can take its place.
-                let mut check_len = all_hits.len().min(fetch_limit);
-                while (1..all_hits.len()).contains(&check_len)
-                    && all_hits[check_len].score.to_bits()
-                        == all_hits[check_len - 1].score.to_bits()
-                {
-                    check_len += 1;
-                }
                 // Docs of one segment are stored in canonical order. Live docs are not.
                 let unordered =
                     |w: &[InternalHit]| w[0].seg_idx != w[1].seg_idx || w[0].seg_idx == usize::MAX;
-                let has_cross_seg_tie = all_hits[..check_len]
-                    .windows(2)
-                    .any(|w| w[0].score.to_bits() == w[1].score.to_bits() && unordered(w));
-                if has_cross_seg_tie {
-                    let cluster_key = |h: &InternalHit| part.canonical_key(h);
-                    let mut i = 0usize;
-                    while i < all_hits.len() && i < fetch_limit {
-                        let bits = all_hits[i].score.to_bits();
-                        let mut j = i + 1;
-                        while j < all_hits.len() && all_hits[j].score.to_bits() == bits {
-                            j += 1;
-                        }
-                        if all_hits[i..j].windows(2).any(unordered) {
-                            // Each L1 segment's contiguous run is already sorted by canonical
-                            // cluster key (internal_doc order). K-way merge only the `need`
-                            // winners inside `fetch_limit`, looking up at most `runs + need - 1`
-                            // keys instead of those of all `j - i` tied candidates.
-                            let need = (fetch_limit - i).min(j - i);
-                            let mut runs: Vec<Vec<InternalHit>> = Vec::new();
-                            let mut pos = i;
-                            while pos < j {
-                                let sidx = all_hits[pos].seg_idx;
-                                let start = pos;
-                                while pos < j && all_hits[pos].seg_idx == sidx {
-                                    pos += 1;
-                                }
-                                let mut run: Vec<InternalHit> = all_hits[start..pos]
-                                    .iter()
-                                    .map(|h| InternalHit { ..*h })
-                                    .collect();
-                                if sidx == usize::MAX && run.len() > 1 {
-                                    let mut keyed: Vec<(CanonicalKey, usize)> = run
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(ri, h)| (cluster_key(h), ri))
-                                        .collect();
-                                    keyed.sort_unstable_by_key(|&(k, _)| k);
-                                    let mut slots: Vec<Option<InternalHit>> =
-                                        run.into_iter().map(Some).collect();
-                                    run = keyed
-                                        .into_iter()
-                                        .map(|(_, ri)| slots[ri].take().unwrap())
-                                        .collect();
-                                }
-                                runs.push(run);
-                            }
-                            let mut heads = Vec::with_capacity(runs.len());
-                            for (ri, run) in runs.iter().enumerate() {
-                                heads.push((cluster_key(&run[0]), ri, 0usize));
-                            }
-                            let mut written = 0usize;
-                            while written < need && !heads.is_empty() {
-                                let best_hi =
-                                    (0..heads.len()).min_by_key(|&hi| heads[hi].0).unwrap();
-                                let (_, ri, off) = heads[best_hi];
-                                all_hits[i + written] = InternalHit { ..runs[ri][off] };
-                                written += 1;
-                                let next_off = off + 1;
-                                if next_off < runs[ri].len() && written < need {
-                                    heads[best_hi] =
-                                        (cluster_key(&runs[ri][next_off]), ri, next_off);
-                                } else {
-                                    heads.swap_remove(best_hi);
-                                }
-                            }
-                        }
-                        i = j;
+                let mut from = 0;
+                while from < all_hits.len().min(fetch_limit) {
+                    let bits = all_hits[from].score.to_bits();
+                    let rest = &mut all_hits[from..];
+                    let count = rest.iter().take_while(|h| h.score.to_bits() == bits).count();
+                    let equal = &mut rest[..count];
+                    // Everything that ties with the last result of the page can take its place.
+                    if equal.windows(2).any(unordered) {
+                        order_equal(part, equal, fetch_limit - from);
                     }
+                    from += count;
                 }
             }
             // One call, as the code of a sort is compiled again for each.
@@ -1356,6 +1294,46 @@ fn rank(
         total_corpus_docs,
     };
     Ranked { hits: page, total_hits, facets, words }
+}
+
+/// Puts the first `need` of hits with equal scores in canonical order. The hits of a segment follow each
+/// other and are in that order already, so this looks up few keys more than it puts in place.
+fn order_equal(part: Part<'_>, hits: &mut [InternalHit], need: usize) {
+    /// What is left of the hits of one segment, or of those in memory.
+    struct Run<'a> {
+        rest: &'a [InternalHit],
+        key: CanonicalKey,
+        /// Documents of the segment before this one differ from `key` only in their ID.
+        alike_to: u32,
+    }
+    let key = |h: &InternalHit| part.canonical_key(h);
+    // Those in memory come last, and in no order. No more of them than `need` are looked at.
+    let live = hits.partition_point(|h| h.seg_idx != usize::MAX);
+    let numbered = hits[live..].iter().enumerate();
+    let mut keys: BinaryHeap<_> = numbered.map(|(i, h)| Reverse((key(h).0, i))).collect();
+    let mut from = hits[..live].to_vec();
+    let next = || keys.pop().map(|Reverse((_, i))| hits[live + i]);
+    from.extend(std::iter::from_fn(next).take(need));
+    let mut runs: Vec<Run<'_>> = from
+        .chunk_by(|a, b| a.seg_idx == b.seg_idx)
+        .map(|rest| {
+            let (key, alike_to) = key(&rest[0]);
+            Run { rest, key, alike_to }
+        })
+        .collect();
+    for hit in hits.iter_mut().take(need) {
+        let Some(first) = (0..runs.len()).min_by_key(|&i| runs[i].key) else { break };
+        let run = &mut runs[first];
+        *hit = run.rest[0];
+        run.rest = &run.rest[1..];
+        match run.rest.first() {
+            Some(next) if next.internal_doc < run.alike_to => run.key.3 = next.ext_id,
+            Some(next) => (run.key, run.alike_to) = key(next),
+            None => {
+                runs.swap_remove(first);
+            }
+        }
+    }
 }
 
 /// The order of the hits. Where no part of a search gives a score, it is that of the IDs.

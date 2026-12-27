@@ -2927,7 +2927,13 @@ impl SortRuns {
     }
 
     fn at<V: Copy>(runs: &[(u32, V)], doc: u32) -> V {
-        runs[runs.partition_point(|&(first, _)| first <= doc) - 1].1
+        Self::run(runs, doc).0
+    }
+
+    /// The value of a document, and the first document after it that starts another run.
+    fn run<V: Copy>(runs: &[(u32, V)], doc: u32) -> (V, u32) {
+        let next = runs.partition_point(|&(first, _)| first <= doc);
+        (runs[next - 1].1, runs.get(next).map_or(u32::MAX, |&(first, _)| first))
     }
 }
 
@@ -3212,8 +3218,9 @@ impl MmapSegment {
         year.map_or(0, |(&y, _)| y)
     }
 
-    /// Where a document goes among those with equal scores.
-    pub(crate) fn canonical_key(&self, internal_doc: u32) -> CanonicalKey {
+    /// Where a document goes among those with equal scores. The documents from there up to the number that
+    /// comes with it differ only in their ID.
+    pub(crate) fn canonical_key(&self, internal_doc: u32) -> (CanonicalKey, u32) {
         let docs = self.meta.doc_count;
         let runs = match (self.sort_runs.get(), self.roaring_lazy.get()) {
             (Some(runs), _) => runs.as_ref(),
@@ -3229,14 +3236,13 @@ impl MmapSegment {
         };
         let ext_id = self.external_id(internal_doc);
         if let Some(runs) = runs {
-            return (
-                SortRuns::at(&runs.tenants, internal_doc),
-                SortRuns::at(&runs.statuses, internal_doc),
-                u32::MAX - SortRuns::at(&runs.years, internal_doc),
-                ext_id,
-            );
+            let (tenant, tenant_to) = SortRuns::run(&runs.tenants, internal_doc);
+            let (status, status_to) = SortRuns::run(&runs.statuses, internal_doc);
+            let (year, year_to) = SortRuns::run(&runs.years, internal_doc);
+            let alike_to = tenant_to.min(status_to).min(year_to);
+            return ((tenant, status, u32::MAX - year, ext_id), alike_to);
         }
-        self.get_doc_by_internal_id(internal_doc).map_or_else(
+        let key = self.get_doc_by_internal_id(internal_doc).map_or_else(
             // The bitmaps say the same of a document that cannot be read.
             |_| {
                 let maps = self.roaring();
@@ -3250,7 +3256,8 @@ impl MmapSegment {
                 )
             },
             |d| canonical_key(&d),
-        )
+        );
+        (key, 0)
     }
 
     /// Looks up a previously resolved filter in this segment's O(1) read-shared bounded cache.

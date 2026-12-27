@@ -373,8 +373,9 @@ fn best(
     offset: usize,
     limit: usize,
 ) -> Vec<(usize, InternalHit)> {
-    let key =
-        |head: &Head<'_>| *head.key.get_or_init(|| parts[head.index].canonical_key(&head.rest[0]));
+    let key = |head: &Head<'_>| {
+        *head.key.get_or_init(|| parts[head.index].canonical_key(&head.rest[0]).0)
+    };
     let order = |x: &Head<'_>, y: &Head<'_>| -> Ordering {
         let (a, b) = (&x.rest[0], &y.rest[0]);
         let first = match sort {
