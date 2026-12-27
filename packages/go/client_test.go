@@ -10,8 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -33,8 +33,7 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 
 	tmpDir := t.TempDir()
 	dataDir := filepath.Join(tmpDir, "data")
-	port := 19300 + (os.Getpid() % 600)
-	args := []string{"--data-dir", dataDir, "--http", "127.0.0.1:" + strconv.Itoa(port)}
+	args := []string{"--data-dir", dataDir, "--http", "127.0.0.1:0"}
 	var unixSock string
 	if runtime.GOOS != "windows" {
 		unixSock = filepath.Join(tmpDir, "http.sock")
@@ -42,7 +41,7 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 	}
 
 	cmd := exec.Command(daemonBin, args...)
-	stdout, err := cmd.StdoutPipe()
+	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,28 +53,30 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 		_ = cmd.Wait()
 	}()
 
-	readyCh := make(chan bool, 1)
+	// The server says which port it got.
+	urlCh := make(chan string, 1)
 	go func() {
-		sc := bufio.NewScanner(stdout)
+		listening := regexp.MustCompile(`listening on (http://127\.0\.0\.1:\d+)`)
+		sc := bufio.NewScanner(stderr)
 		for sc.Scan() {
-			if strings.Contains(sc.Text(), "READY") {
-				readyCh <- true
-				return
+			if found := listening.FindStringSubmatch(sc.Text()); found != nil {
+				urlCh <- found[1]
 			}
 		}
-		readyCh <- false
+		close(urlCh)
 	}()
+	var url string
 	select {
-	case ok := <-readyCh:
-		if !ok {
-			t.Fatal("talonsearchd exited before READY")
+	case url = <-urlCh:
+		if url == "" {
+			t.Fatal("talonsearchd exited before it listened")
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("talonsearchd startup timeout")
 	}
 
 	ctx := context.Background()
-	tcp := NewTalonHttpClient("http://127.0.0.1:" + strconv.Itoa(port))
+	tcp := NewTalonHttpClient(url)
 	defer tcp.Close()
 	uds := tcp
 	if unixSock != "" {

@@ -7,6 +7,7 @@ import { createTalonHandler } from "../src/handler.ts";
 import { TalonHttpClient } from "../src/http.ts";
 import { TalonNativeIndex as BunNativeIndex } from "../src/native-bun.ts";
 import { TalonNativeIndex } from "../src/native.ts";
+import { addressOf } from "./address.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
 const DAEMON_BIN = path.join(REPO_ROOT, "target/release/talonsearchd");
@@ -18,39 +19,15 @@ let httpUnix = "";
 
 async function startDaemon(): Promise<void> {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "talon_ts_test_"));
-  httpPort = 18700 + (process.pid % 1000);
   httpUnix = path.join(tmpDir, "http.sock");
   const dataDir = path.join(tmpDir, "data");
 
   daemon = spawn(
     DAEMON_BIN,
-    [
-      "--data-dir",
-      dataDir,
-      "--http",
-      `127.0.0.1:${httpPort}`,
-      "--http-unix",
-      httpUnix,
-      "--slow-ms=0",
-    ],
-    { stdio: ["ignore", "pipe", "pipe"] },
+    ["--data-dir", dataDir, "--http", "127.0.0.1:0", "--http-unix", httpUnix, "--slow-ms=0"],
+    { stdio: ["ignore", "ignore", "pipe"] },
   );
-
-  await new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("talonsearchd startup timeout")), 5000);
-    let out = "";
-    daemon?.stdout?.on("data", (chunk: Buffer) => {
-      out += chunk.toString("utf8");
-      if (out.includes("READY")) {
-        clearTimeout(timer);
-        resolve();
-      }
-    });
-    daemon?.once("exit", (code) => {
-      clearTimeout(timer);
-      reject(new Error(`talonsearchd exited early with code ${code}`));
-    });
-  });
+  httpPort = Number((await addressOf(daemon)).split(":")[1]);
 }
 
 describe("talonsearch client transports + hybrid state.shm sync", () => {

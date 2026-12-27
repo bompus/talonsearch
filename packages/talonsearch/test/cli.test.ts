@@ -6,7 +6,8 @@ import net from "node:net";
 import path from "node:path";
 import { TalonHttpClient } from "../src/http.ts";
 import { TalonNativeIndex } from "../src/native-bun.ts";
-import { BIN, exe, freePort, project, run, until } from "./cli.ts";
+import { addressOf } from "./address.ts";
+import { BIN, exe, project, run } from "./cli.ts";
 
 describe("backup and restore", () => {
   const config = {
@@ -552,10 +553,9 @@ describe("talonsearch command", () => {
   });
 
   test("a request gives the results and the errors of the server", async () => {
-    const http = `127.0.0.1:${await freePort()}`;
     const dir = project("request", {
       data_dir: "./data",
-      http,
+      http: "127.0.0.1:0",
       indexes: {
         plain: {},
         mapped: {
@@ -599,9 +599,9 @@ describe("talonsearch command", () => {
         '{"q":"mug","filter":{"account":null}}',
       ],
     };
-    const server = spawn(BIN, ["serve"], { cwd: dir, stdio: "ignore" });
+    const server = spawn(BIN, ["serve"], { cwd: dir, stdio: ["ignore", "ignore", "pipe"] });
     try {
-      await until("the server", async () => (await fetch(`http://${http}/health`)).ok);
+      const http = await addressOf(server);
       const seen = new Set<number>();
       for (const [index, list] of Object.entries(bodies)) {
         for (const body of list) {
@@ -850,13 +850,7 @@ test("a server on port 0 says which port it got", async () => {
   const dir = project("port-zero", { http: "127.0.0.1:0", indexes: { a: {} } });
   const p = spawn(BIN, ["serve"], { cwd: dir, stdio: ["ignore", "ignore", "pipe"] });
   try {
-    const said = await new Promise<string>((done) => {
-      let log = "";
-      p.stderr.on("data", (c: Buffer) => /indexes=\d/.test((log += String(c))) && done(log));
-      p.once("exit", () => done(log));
-    });
-    const url = /http:\/\/127\.0\.0\.1:\d+/.exec(said)?.[0];
-    expect((await fetch(`${url}/health`)).status).toBe(200);
+    expect((await fetch(`http://${await addressOf(p)}/health`)).status).toBe(200);
   } finally {
     p.kill();
   }
@@ -866,15 +860,14 @@ test("a read-only server refuses flush, compact and persist with 403", async () 
   const dir = project("read-only", { indexes: { a: {} } });
   fs.writeFileSync(path.join(dir, "a.jsonl"), '{"id":1,"title":"x"}\n');
   expect(run(dir, ["import", "a", "a.jsonl"]).code).toBe(0);
-  const http = `127.0.0.1:${await freePort()}`;
-  const args = ["--data-dir", path.join(dir, "talonsearch-data"), "--http", http];
+  const args = ["--data-dir", path.join(dir, "talonsearch-data"), "--http", "127.0.0.1:0"];
   const p = spawn(
     path.join(path.dirname(BIN), `talonsearchd${exe}`),
     [...args, "--read-only-live"],
-    { env: { ...process.env, TALONSEARCH_HTTP_UNIX: "" }, stdio: ["ignore", "pipe", "ignore"] },
+    { env: { ...process.env, TALONSEARCH_HTTP_UNIX: "" }, stdio: ["ignore", "ignore", "pipe"] },
   );
   try {
-    await new Promise((done) => p.stdout.once("data", done));
+    const http = await addressOf(p);
     for (const op of ["flush", "compact", "persist"]) {
       const r = await fetch(`http://${http}/indexes/a/${op}`, { method: "POST" });
       expect([op, r.status, await r.json()]).toMatchObject([op, 403, { code: "read_only" }]);

@@ -5,10 +5,10 @@
 import { afterAll, expect, test } from "bun:test";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
-import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { nativeLibFilename } from "../src/native-core.ts";
+import { addressOf } from "./address.ts";
 
 const ROOT = path.resolve(import.meta.dir, "../../..");
 const RELEASE = path.join(ROOT, "target/release");
@@ -61,25 +61,14 @@ function emptyProject(): string {
   return dir;
 }
 
-async function freeAddress(): Promise<string> {
-  const server = net.createServer();
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address() as net.AddressInfo;
-  await new Promise((resolve) => server.close(resolve));
-  return `127.0.0.1:${port}`;
-}
-
-async function serve(cwd: string): Promise<void> {
+async function serve(cwd: string): Promise<string> {
   const server: ChildProcess = spawn(CLI, ["serve"], {
     cwd,
     env: ENV,
-    stdio: ["ignore", "pipe", "inherit"],
+    stdio: ["ignore", "ignore", "pipe"],
   });
   cleanups.push(() => server.kill("SIGKILL"));
-  await new Promise<void>((resolve, reject) => {
-    server.stdout?.on("data", (c: Buffer) => String(c).includes("READY") && resolve());
-    server.once("exit", (code) => reject(new Error(`talonsearch serve exited with ${code}`)));
-  });
+  return await addressOf(server);
 }
 
 /** What the comments after the printing lines of an example promise. */
@@ -101,9 +90,7 @@ function nodeMajor(): number {
 /** Runs the examples of `doc`, whose config is served with `rows` in it. */
 async function runExamples(doc: string, runtime: string, rows?: [file: string, text: string]) {
   const dir = emptyProject();
-  const address = await freeAddress();
-  const blocks = blocksOf(doc).map((b) => ({ ...b, code: b.code.replaceAll(ADDRESS, address) }));
-  for (const { file, code } of blocks) {
+  for (const { file, code } of blocksOf(doc)) {
     if (file) {
       fs.writeFileSync(path.join(dir, file), code);
     }
@@ -113,7 +100,7 @@ async function runExamples(doc: string, runtime: string, rows?: [file: string, t
     http?: string;
     indexes: Record<string, { source?: unknown }>;
   };
-  config.http = address;
+  config.http = "127.0.0.1:0";
   // No database here: the documents come from a file, as the text after the example says.
   delete config.indexes["products"]?.source;
   fs.writeFileSync(configFile, JSON.stringify(config));
@@ -123,7 +110,8 @@ async function runExamples(doc: string, runtime: string, rows?: [file: string, t
   const text = fs.readFileSync(path.join(ROOT, doc), "utf8");
   const load = /talonsearch (import products products\.\w+)/.exec(text)?.[1];
   run(CLI, load?.split(" ") ?? [], dir);
-  await serve(dir);
+  const address = await serve(dir);
+  const blocks = blocksOf(doc).map((b) => ({ ...b, code: b.code.replaceAll(ADDRESS, address) }));
 
   const scripts = blocks
     .filter((b) => b.lang === "ts" || (b.lang === "python" && HAS_PYTHON))

@@ -8,7 +8,7 @@ import path from "node:path";
 import { TalonHttpClient } from "../packages/talonsearch/src/http.ts";
 import { TalonNativeIndex } from "../packages/talonsearch/src/native.ts";
 import type { SearchResponse, SimpleSearchOptions } from "../packages/talonsearch/src/types.ts";
-import { freePort } from "../packages/talonsearch/test/cli.ts";
+import { addressOf } from "../packages/talonsearch/test/address.ts";
 
 const ROOT = path.resolve(import.meta.dir, "..");
 const RELEASE = path.join(ROOT, "target/release");
@@ -219,19 +219,13 @@ test("in memory, in segments, merged, and for a live reader", () => {
 });
 
 test("over HTTP", async () => {
-  const http = `127.0.0.1:${await freePort()}`;
   const server: ChildProcess = spawn(
     path.join(RELEASE, "talonsearchd"),
-    ["--data-dir", path.join(tmp, "server"), "--http", http],
-    { stdio: ["ignore", "pipe", "ignore"] },
+    ["--data-dir", path.join(tmp, "server"), "--http", "127.0.0.1:0"],
+    { stdio: ["ignore", "ignore", "pipe"] },
   );
   try {
-    await new Promise<void>((resolve, reject) => {
-      // It writes one line, `READY`.
-      server.stdout?.once("data", () => resolve());
-      server.once("exit", (code) => reject(new Error(`the server ended with ${code}`)));
-    });
-    const url = `http://${http}`;
+    const url = `http://${await addressOf(server)}`;
     const client = new TalonHttpClient({ baseUrl: url });
     await client.createIndex("docs", { schema: SCHEMA });
     await client.upsert("docs", DOCS);

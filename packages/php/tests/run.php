@@ -106,10 +106,9 @@ $daemonBin = $repoRoot . '/target/release/talonsearchd' . (PHP_OS_FAMILY === 'Wi
 $tmpDir = sys_get_temp_dir() . '/talon_php_test_' . getmypid() . '_' . bin2hex(random_bytes(4));
 mkdir($tmpDir, 0777, true);
 $dataDir = $tmpDir . '/data';
-$port = 19100 + (getmypid() % 900);
 $unixSock = PHP_OS_FAMILY === 'Windows' ? null : $tmpDir . '/http.sock';
 
-$cmd = [$daemonBin, '--data-dir', $dataDir, '--http', "127.0.0.1:{$port}"];
+$cmd = [$daemonBin, '--data-dir', $dataDir, '--http', '127.0.0.1:0'];
 if ($unixSock !== null) {
     $cmd[] = '--http-unix';
     $cmd[] = $unixSock;
@@ -156,9 +155,15 @@ try {
         usleep(5000);
     }
     assertTrue(str_contains($out, 'READY'), 'talonsearchd printed READY');
+    // Before that, it said which port it got.
+    $url = null;
+    while ($url === null && ($line = fgets($pipes[2])) !== false) {
+        $url = preg_match('~listening on (http://127\.0\.0\.1:\d+)~', $line, $found) === 1 ? $found[1] : null;
+    }
+    assertTrue($url !== null, 'talonsearchd said its address');
 
     // 1. HTTP TCP + Unix socket clients (ext-curl)
-    $http = new TalonHttpClient("http://127.0.0.1:{$port}");
+    $http = new TalonHttpClient($url);
     $uds = $unixSock !== null ? new TalonHttpClient('http://localhost', $unixSock) : $http;
 
     $health = $http->health();

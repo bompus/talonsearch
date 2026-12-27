@@ -8,13 +8,14 @@ import { createTalonHandler } from "../src/handler.ts";
 import { TalonHttpClient } from "../src/http.ts";
 import { TalonNativeIndex } from "../src/native-bun.ts";
 import type { IdsOptions, IdsQuery } from "../src/types.ts";
+import { addressOf } from "./address.ts";
 
 const BIN = path.resolve(import.meta.dir, "../../../target/release/talonsearchd");
-const PORT = 19_700 + (process.pid % 1000);
-const URL = `http://127.0.0.1:${PORT}`;
 const DOCS = 60_000;
 
 let dir = "";
+let address = "";
+let base = "";
 let daemon: ChildProcess;
 let http: TalonHttpClient;
 let unix: TalonHttpClient;
@@ -23,13 +24,11 @@ let native: TalonNativeIndex;
 beforeAll(async () => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "talon_ids_"));
   const sock = path.join(dir, "s.sock");
-  const args = ["--data-dir", path.join(dir, "data"), "--http", `127.0.0.1:${PORT}`];
-  daemon = spawn(BIN, [...args, "--http-unix", sock], { stdio: ["ignore", "pipe", "inherit"] });
-  await new Promise<void>((resolve, reject) => {
-    daemon.stdout?.on("data", (c: Buffer) => String(c).includes("READY") && resolve());
-    daemon.once("exit", (code) => reject(new Error(`talonsearchd exited with ${code}`)));
-  });
-  http = new TalonHttpClient({ baseUrl: URL });
+  const args = ["--data-dir", path.join(dir, "data"), "--http", "127.0.0.1:0"];
+  daemon = spawn(BIN, [...args, "--http-unix", sock], { stdio: ["ignore", "ignore", "pipe"] });
+  address = await addressOf(daemon);
+  base = `http://${address}`;
+  http = new TalonHttpClient({ baseUrl: base });
   unix = new TalonHttpClient({ unix: sock });
   await http.createIndex("a");
   const doc = (i: number) => ({
@@ -83,7 +82,7 @@ test("every client finds all IDs, or as many as it asks for", async () => {
 });
 
 test("without a client the answer is JSON", async () => {
-  const get = async (query: string) => await fetch(`${URL}/indexes/a/ids?${query}`);
+  const get = async (query: string) => await fetch(`${base}/indexes/a/ids?${query}`);
   const all = (await (await get("q=red&tenant_id=1")).json()) as { ids: number[] };
   expect(all.ids).toEqual(idsWhere((i) => i % 3 === 0 && i % 2 === 1));
   expect(await (await get("q=mug&limit=2")).json()).toEqual({
@@ -100,7 +99,7 @@ test("without a client the answer is JSON", async () => {
     expect(refused.status).toBe(400);
     expect(await refused.text()).toContain(said!);
   }
-  const post = await fetch(`${URL}/indexes/a/ids`, {
+  const post = await fetch(`${base}/indexes/a/ids`, {
     method: "POST",
     body: JSON.stringify({ q: "mug", offset: 3 }),
   });
@@ -109,7 +108,7 @@ test("without a client the answer is JSON", async () => {
 
 test("a client with an `Accept` of its own gets the same", async () => {
   for (const name of ["Accept", "accept"]) {
-    const own = new TalonHttpClient({ baseUrl: URL, headers: { [name]: "application/json" } });
+    const own = new TalonHttpClient({ baseUrl: base, headers: { [name]: "application/json" } });
     expect((await own.searchIds("a", "mug", { limit: 2 })).ids).toEqual(
       Float64Array.of(0, 100_003),
     );
@@ -151,7 +150,7 @@ test("a limit that is not a number is refused, as JSON would make it no limit", 
 
 /** Asks for all IDs and reads nothing of the answer. */
 async function askWithoutReading(): Promise<net.Socket> {
-  const socket = net.connect(PORT, "127.0.0.1");
+  const socket = net.connect(Number(address.split(":")[1]), "127.0.0.1");
   socket.pause();
   await new Promise<void>((resolve) => socket.once("connect", resolve));
   socket.write("GET /indexes/big/ids?q=* HTTP/1.1\r\nHost: a\r\n\r\n");
@@ -216,7 +215,9 @@ test("only reads are sent again over a Unix socket", async () => {
 test("an answer that breaks off is an error", async () => {
   const raw = Buffer.from(
     await (
-      await fetch(`${URL}/indexes/a/ids?q=mug`, { headers: { accept: "application/octet-stream" } })
+      await fetch(`${base}/indexes/a/ids?q=mug`, {
+        headers: { accept: "application/octet-stream" },
+      })
     ).arrayBuffer(),
   );
   const server = net.createServer((socket) => {

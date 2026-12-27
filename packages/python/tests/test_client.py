@@ -315,9 +315,8 @@ class TalonPythonClientTest(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory(prefix="talon_py_test_") as tmp:
             data_dir = Path(tmp) / "data"
-            port = 19200 + (os.getpid() % 800)
             unix_sock = None if sys.platform == "win32" else str(Path(tmp) / "http.sock")
-            cmd = [str(daemon_bin), "--data-dir", str(data_dir), "--http", f"127.0.0.1:{port}"]
+            cmd = [str(daemon_bin), "--data-dir", str(data_dir), "--http", "127.0.0.1:0"]
             if unix_sock:
                 cmd += ["--http-unix", unix_sock]
 
@@ -336,13 +335,17 @@ class TalonPythonClientTest(unittest.TestCase):
                     if proc.poll() is not None:
                         break
                 self.assertTrue(ready, "talonsearchd printed READY")
+                # Before that, it said which port it got.
+                assert proc.stderr is not None
+                said = (re.search(r"listening on (http://127\.0\.0\.1:\d+)", s) for s in proc.stderr)
+                url = next(found[1] for found in said if found)
 
                 with (
-                    TalonHttpClient(f"http://127.0.0.1:{port}") as http,
+                    TalonHttpClient(url) as http,
                     (
                         TalonHttpClient("http://localhost", unix_socket=unix_sock)
                         if unix_sock
-                        else TalonHttpClient(f"http://127.0.0.1:{port}")
+                        else TalonHttpClient(url)
                     ) as uds,
                 ):
                     health = http.health()

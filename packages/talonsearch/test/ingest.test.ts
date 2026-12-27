@@ -9,9 +9,9 @@ import { TalonHttpClient, type TalonIndex } from "../src/http.ts";
 import { resolveNativeLibraryPath as resolveForCompiled } from "../src/native-bun.ts";
 import { resolveNativeLibraryPath, TalonNativeIndex } from "../src/native.ts";
 import type { AnyDoc, IndexSchema } from "../src/types.ts";
+import { addressOf } from "./address.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
-const PORT = 19700 + (process.pid % 1000);
 
 interface Product {
   uuid: string;
@@ -53,20 +53,18 @@ const PLATE: Product = {
 let tmpDir = "";
 let daemon: ChildProcess | null = null;
 let http: TalonHttpClient;
+let base = "";
 
 beforeAll(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "talon_ingest_test_"));
   const sock = path.join(tmpDir, "s.sock");
   daemon = spawn(
     path.join(REPO_ROOT, "target/release/talonsearchd"),
-    ["--data-dir", path.join(tmpDir, "data"), "--http", `127.0.0.1:${PORT}`, "--http-unix", sock],
-    { stdio: ["ignore", "pipe", "inherit"] },
+    ["--data-dir", path.join(tmpDir, "data"), "--http", "127.0.0.1:0", "--http-unix", sock],
+    { stdio: ["ignore", "ignore", "pipe"] },
   );
-  await new Promise<void>((resolve, reject) => {
-    daemon?.stdout?.on("data", (c: Buffer) => String(c).includes("READY") && resolve());
-    daemon?.once("exit", (code) => reject(new Error(`talonsearchd exited with ${code}`)));
-  });
-  http = new TalonHttpClient({ baseUrl: `http://127.0.0.1:${PORT}` });
+  base = `http://${await addressOf(daemon)}`;
+  http = new TalonHttpClient({ baseUrl: base });
 });
 
 afterAll(() => {
@@ -289,7 +287,7 @@ describe("mapped documents, update and sync", () => {
       ["big_plain", "id"],
     ] as const) {
       const send = async (type: string, method: string, route: string, body: string) => {
-        const url = `http://127.0.0.1:${PORT}/indexes/${index}/documents${route}`;
+        const url = `${base}/indexes/${index}/documents${route}`;
         const r = await fetch(url, { method, body, headers: { "content-type": type } });
         return [r.status, await r.text()] as const;
       };
@@ -352,16 +350,14 @@ describe("mapped documents, update and sync", () => {
     await odd.upsert({ id: "get", title: "Mug", made: "2024-05-01" });
     expect((await odd.getDoc("get"))?.title).toBe("Mug");
     expect((await odd.update("get", { title: "Cup" })).count).toBe(1);
-    const r = await fetch(
-      `http://127.0.0.1:${PORT}/indexes/odd/search?q=cup&year_min=2024&year_max=2024`,
-    );
+    const r = await fetch(`${base}/indexes/odd/search?q=cup&year_min=2024&year_max=2024`);
     expect(((await r.json()) as { total_hits: number }).total_hits).toBe(1);
   });
 
   test("raw HTTP: PUT replaces, PATCH updates, GET filters by mapped name", async () => {
-    const base = `http://127.0.0.1:${PORT}/indexes/raw`;
+    const raw = `${base}/indexes/raw`;
     const call = async (method: string, route: string, body?: unknown) => {
-      const r = await fetch(`${base}${route}`, {
+      const r = await fetch(`${raw}${route}`, {
         method,
         body: body === undefined ? undefined : JSON.stringify(body),
       });
