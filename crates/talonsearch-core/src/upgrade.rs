@@ -5,13 +5,15 @@
 //! what else is known of the index stay as they are.
 
 use crate::analyzer::WORD_RULES;
+use crate::checked::whole;
 use crate::maintenance::{is_named, remove_unused, Built};
+use crate::memtable::{read_wal, whole_writes, WalLog};
 use crate::segment::{format_of, rebuild_segments_into_waves, SegmentTombstones, StoredSegment};
 use crate::{
     default_threads, EngineCore, EngineManifest, ManifestSegment, StoredDocs, TalonEngine,
 };
 use parking_lot::Mutex;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, ErrorKind};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -116,11 +118,9 @@ fn build_again(root_dir: &Path, manifest: EngineManifest, stored: &StoredDocs) -
     refuse_damage(stored)?;
     // Some old segments have an earlier version of what is in the log. They are not taken over, so the
     // log has to be on the disk before those segments go.
-    // Windows does this only for a file that is open for writing.
-    match File::options().write(true).open(root_dir.join("l0.wal")) {
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
-        log => log?.sync_all()?,
-    }
+    let log = root_dir.join("l0.wal");
+    let len = whole_writes(&read_wal(&log, 0, u64::MAX)?) as u64;
+    WalLog::open(&log, len)?.sync()?;
     at_step("ready", root_dir);
     let segments: Vec<&StoredSegment> = stored.segments().iter().map(|(s, _)| s).collect();
     let dead: Vec<SegmentTombstones> =
@@ -129,12 +129,14 @@ fn build_again(root_dir: &Path, manifest: EngineManifest, stored: &StoredDocs) -
         segments.iter().zip(&dead).map(|(s, d)| s.meta.doc_count as usize - d.len() as usize).sum();
     let next_seg_id = AtomicU64::new(manifest.effective_next_seg_id());
     let (schema, threads) = (stored.schema(), default_threads());
-    let names =
+    // All of it was right a moment ago, but the disk can fail now.
+    let names = whole(|| {
         rebuild_segments_into_waves(&segments, &dead, root_dir, &next_seg_id, schema, threads)
-            .map_err(|e| {
-                let why = format!("the index could not be built again and stays as it is: {e}");
-                io::Error::new(e.kind(), why)
-            })?;
+    })
+    .map_err(|e| {
+        let why = format!("the index could not be built again and stays as it is: {e}");
+        io::Error::new(e.kind(), why)
+    })?;
     let mut built = Built::open(root_dir, names)?;
     let has: usize = built.segments.iter().map(|(_, s)| s.meta.doc_count as usize).sum();
     if has != live {
