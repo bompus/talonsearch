@@ -641,6 +641,9 @@ pub struct TermDict {
     chunks_data_start: usize,
     title_section_offset: usize,
     title_section_len: usize,
+    /// The first bytes of the first word of each chunk. They tell most words apart without a look at the
+    /// words themselves.
+    first_key_u64: Vec<u64>,
     chunks: Vec<OnceLock<Box<DictChunk>>>,
     title_metas: OnceLock<Vec<(u32, TermMeta)>>,
 }
@@ -701,7 +704,7 @@ impl TermDict {
         file.try_slice(0, chunks_data_start)?;
         let mut chunks = Vec::with_capacity(num_chunks as usize);
         chunks.resize_with(num_chunks as usize, OnceLock::new);
-        Ok(Self {
+        let mut dict = Self {
             file,
             num_chunks,
             chunk_terms,
@@ -711,9 +714,19 @@ impl TermDict {
             chunks_data_start,
             title_section_offset,
             title_section_len,
+            first_key_u64: Vec::new(),
             chunks,
             title_metas: OnceLock::new(),
-        })
+        };
+        // Every offset is at most the last one, which was looked at above.
+        let offsets = &dict.file.raw()[first_key_offsets_start..first_keys_start];
+        let at = |c: usize| u32::from_le_bytes(offsets[c * 4..c * 4 + 4].try_into().unwrap());
+        if (0..num_chunks as usize).any(|c| at(c) > at(c + 1)) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "dict.zst keys out of order"));
+        }
+        dict.first_key_u64 =
+            (0..num_chunks as usize).map(|c| pack_prefix_u64(dict.chunk_first_key(c))).collect();
+        Ok(dict)
     }
 
     #[inline]
@@ -876,16 +889,21 @@ impl TermDict {
     #[inline]
     pub fn lookup_term(&self, key: &str) -> Option<(u32, TermMeta)> {
         let kb = key.as_bytes();
-        let (mut lo, mut hi) = (0, self.num_chunks as usize);
-        while lo < hi {
-            let mid = lo + ((hi - lo) >> 1);
-            if self.chunk_first_key(mid) <= kb {
-                lo = mid + 1;
-            } else {
-                hi = mid;
+        let key_u64 = pack_prefix_u64(kb);
+        let firsts = &self.first_key_u64;
+        let mut before = firsts.partition_point(|&first| first <= key_u64);
+        if before > 0 && firsts[before - 1] == key_u64 {
+            let mut lo = firsts.partition_point(|&first| first < key_u64);
+            while lo < before {
+                let mid = lo + ((before - lo) >> 1);
+                if self.chunk_first_key(mid) <= kb {
+                    lo = mid + 1;
+                } else {
+                    before = mid;
+                }
             }
         }
-        let ci = lo.checked_sub(1)?;
+        let ci = before.checked_sub(1)?;
         let chunk = self.get_chunk(ci);
         let local_tid = chunk.terms.lookup(kb)?;
         Some((ci as u32 * self.chunk_terms + local_tid, chunk.term_metas[local_tid as usize]))
