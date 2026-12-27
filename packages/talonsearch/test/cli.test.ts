@@ -791,6 +791,20 @@ describe("talonsearch command", () => {
 describe("export", () => {
   const lines = (text: string): string[] => text.trim().split("\n").toSorted();
 
+  test("an index without documents makes files that are read again", () => {
+    const dir = project("export-empty", { data_dir: "data", indexes: { one: {}, two: {} } });
+    fs.writeFileSync(path.join(dir, "none.jsonl"), "");
+    expect(run(dir, ["import", "one", "none.jsonl"]).code).toBe(0);
+    for (const file of ["a.jsonl", "a.jsonl.zst"]) {
+      expect(run(dir, ["export", "one", file]).json.documents).toBe(0);
+      const back = run(dir, ["import", "two", file]);
+      expect([back.code, back.err], file).toEqual([0, ""]);
+      expect(back.json.written).toBe(0);
+    }
+    const packed = fs.readFileSync(path.join(dir, "a.jsonl.zst"));
+    expect(Bun.zstdDecompressSync(packed).length).toBe(0);
+  });
+
   test("gives a served index to a new one, in a file, a packed file or a pipe", async () => {
     const config = {
       data_dir: "data",

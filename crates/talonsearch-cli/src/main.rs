@@ -595,7 +595,13 @@ fn packed(
         let packed = packer.pack(&mut from, to, &mut |_| ());
         drop(from);
         let written = written.join().map_err(|_| io::Error::other("reading the index failed"))?;
-        packed.and(written)
+        packed?;
+        let written = written?;
+        if written == 0 {
+            // A frame without content, as an empty file is not one that zstd reads.
+            to.write_all(&[0x28, 0xB5, 0x2F, 0xFD, 0x20, 0, 1, 0, 0])?;
+        }
+        Ok(written)
     })
 }
 
