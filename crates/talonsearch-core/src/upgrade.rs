@@ -5,14 +5,16 @@
 //! has and what else is known of the index stay as they are.
 //!
 //! All that it changes on the disk, in this order, and what is certain before. The lock of the writer is
-//! held from the start, and the path is absolute.
+//! held from the start, and the path is absolute. Before all of it, `state.shm` tells others how long the log
+//! is, if it told them less. All of that was read and synced. A disk that failed can still lose the end of it,
+//! which then is refused as damage and not overlooked.
 //!
-//! 1. Writes the log to a new file, and renames it over the old one. What is written was checked in memory.
+//! 1. Deletes segments, deletions and logs that the manifest does not name, of an attempt that was stopped.
+//!    Every document and all of the log could be read, so nothing in them can be missed.
+//! 2. Writes the log to a new file, and renames it over the old one. What is written was checked in memory.
 //!    It lacks only what comes after the last whole write, which opening an index leaves out too: a write that
 //!    was stopped, or that a power loss has spoiled. A break in what others were told of, before good writes, or
-//!    where it cannot be told, was refused. Then others are told how long it is.
-//! 2. Deletes segments, deletions and logs that the manifest does not name, of an attempt that was stopped.
-//!    Every document and all of the log could be read, so nothing in them can be missed.
+//!    where it cannot be told, was refused.
 //! 3. Writes new segments in new folders. The room was there. They are deleted again after an error.
 //! 4. Renames a new manifest over the old one. The new segments are whole, on the disk, and have as many
 //!    documents as the old ones, whose texts were checked once more while they were copied. The log, which
@@ -97,13 +99,12 @@ impl TalonEngine {
         let from = oldest_format(root_dir, &manifest);
         let mut upgrade = Upgrade { from: from.min(WORD_RULES), to: WORD_RULES, documents: 0 };
         if upgrade.was_needed() {
-            // Some old segments have an earlier version of what is in the log. They are not taken over, so the
-            // log has to be on the disk before those segments go. This comes first for those that export meanwhile.
-            save_log(root_dir, manifest.generation)?;
-            at_step("saved", root_dir);
+            tell_length(root_dir, manifest.generation)?;
+            at_step("told", root_dir);
             let stored = StoredDocs::open_locked(root_dir)?;
             upgrade.documents = stored.len();
-            build_again(root_dir, manifest, &stored, || begins(&upgrade))?;
+            begins(&upgrade);
+            build_again(root_dir, manifest, &stored)?;
         }
         let engine = Self::open_with_held_lock(root_dir, Some(lock))?;
         upgrade.documents = engine.sizes().documents;
@@ -138,13 +139,8 @@ pub fn open_upgraded_aloud(root_dir: &Path, who: &str) -> io::Result<TalonEngine
     Ok(engine)
 }
 
-/// The caller holds the lock of the index. Calls `begins` once nothing is missing, before the long part.
-fn build_again(
-    root_dir: &Path,
-    manifest: EngineManifest,
-    stored: &StoredDocs,
-    begins: impl FnOnce(),
-) -> io::Result<()> {
+/// The caller holds the lock of the index.
+fn build_again(root_dir: &Path, manifest: EngineManifest, stored: &StoredDocs) -> io::Result<()> {
     refuse_damage(stored)?;
     // Of an attempt that was stopped, which can take as much room as the index.
     remove_unused(root_dir, |name| is_named(&manifest.segments, name));
@@ -152,8 +148,10 @@ fn build_again(
     for damaged in stored.damaged_lists() {
         crate::log!("talonsearch: {damaged}; the upgrade makes them again from the texts");
     }
+    // Some old segments have an earlier version of what is in the log. They are not taken over, so the
+    // log has to be on the disk before those segments go.
+    save_log(root_dir, manifest.generation)?;
     at_step("ready", root_dir);
-    begins();
     // Opened again, so that all that is copied is checked again: a part is checked only once, and what the
     // disk damages after that would get a right checksum.
     let stored = StoredDocs::open_locked(root_dir)?;
@@ -203,15 +201,34 @@ fn build_again(
     Ok(())
 }
 
+/// What the log has, and how much of that others know of. Fails if any of it is damaged.
+fn read_whole_log(root_dir: &Path, generation: u64) -> io::Result<(Vec<u8>, Option<u64>)> {
+    let shm = ShmReader::open(&root_dir.join("state.shm")).ok().map(|shm| shm.snapshot_versions());
+    let sure = shm.and_then(|(of, offset)| (of == generation).then_some(offset));
+    let raw = read_wal(&root_dir.join("l0.wal"), 0, u64::MAX)?;
+    refuse(read_logged(&raw, sure).problems)?;
+    Ok((raw, sure))
+}
+
+/// Tells others how long the log is, if a power loss has taken some of that. An export would miss the last
+/// documents until the index is built, as it cannot tell them from a write that goes on.
+fn tell_length(root_dir: &Path, generation: u64) -> io::Result<()> {
+    let (raw, sure) = read_whole_log(root_dir, generation)?;
+    let len = whole_writes(&raw) as u64;
+    if sure.is_some_and(|sure| sure < len) {
+        // Another power loss must not leave others with a length that the log does not have.
+        File::options().write(true).open(root_dir.join("l0.wal"))?.sync_all()?;
+        ShmWriter::open_or_create(&root_dir.join("state.shm"), generation, len)?;
+    }
+    Ok(())
+}
+
 /// Writes the log to a new file and puts that in its place. A disk that failed before can say that a sync of
 /// the old one worked although a part is lost.
 fn save_log(root_dir: &Path, generation: u64) -> io::Result<()> {
     let (place, new) = (root_dir.join("l0.wal"), root_dir.join(LOG_AGAIN));
-    let shm = ShmReader::open(&root_dir.join("state.shm")).ok().map(|shm| shm.snapshot_versions());
-    let sure = shm.and_then(|(of, offset)| (of == generation).then_some(offset));
-    let raw = read_wal(&place, 0, u64::MAX)?;
     // The bytes that are written, and not those that were read before.
-    refuse(read_logged(&raw, sure).problems)?;
+    let (raw, _) = read_whole_log(root_dir, generation)?;
     if raw.is_empty() {
         return Ok(());
     }
@@ -229,11 +246,7 @@ fn save_log(root_dir: &Path, generation: u64) -> io::Result<()> {
     written.inspect_err(|_| {
         let _ = fs::remove_file(&new);
     })?;
-    sync_dir(root_dir)?;
-    // A power loss can have taken what others know of its length. An export while the index is built would
-    // miss the last documents, as it cannot tell them from a write that goes on.
-    drop(ShmWriter::open_or_create(&root_dir.join("state.shm"), generation, len as u64)?);
-    Ok(())
+    sync_dir(root_dir)
 }
 
 /// The new segments take about as much room as the old ones, which stay until those are whole.
@@ -568,13 +581,11 @@ mod tests {
             let seen = Rc::new(RefCell::new(Vec::new()));
             let to = Rc::clone(&seen);
             AT_STEP.set(Box::new(move |step, root| {
-                if step != "log" {
-                    to.borrow_mut().push((step.to_owned(), documents(root)));
-                }
+                to.borrow_mut().push((step.to_owned(), documents(root)));
             }));
             TalonEngine::upgrade(&dir.0).unwrap();
             AT_STEP.set(Box::new(|_, _| ()));
-            assert_eq!(seen.borrow()[0].0, "saved");
+            assert_eq!(seen.borrow()[0].0, "told");
             for (step, docs) in seen.take() {
                 assert_eq!(docs, want, "{step}");
             }
