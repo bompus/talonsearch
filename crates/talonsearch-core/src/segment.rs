@@ -2887,8 +2887,9 @@ struct SortRuns {
 }
 
 impl SortRuns {
-    /// `None` when there are so many runs that they would take over half a byte per document, or
-    /// when a document has no value or more than one.
+    /// `None` when there are so many runs that they would take over half a byte per document and a few
+    /// KiB, or when a document has no value or more than one. In a small segment nearly every document
+    /// starts a run.
     fn new(maps: &RoaringMaps, docs: u32) -> Option<Self> {
         Some(Self {
             tenants: Self::runs(&maps.tenants, docs, |&t| t)?,
@@ -2902,7 +2903,7 @@ impl SortRuns {
         docs: u32,
         value: impl Fn(&K) -> V,
     ) -> Option<Vec<(u32, V)>> {
-        let most = docs as usize / 64 + 64;
+        let most = docs as usize / 64 + 1024;
         let mut found = Vec::new();
         for (k, bm) in map {
             let mut docs_of_k = bm.iter();

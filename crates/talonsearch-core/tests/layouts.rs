@@ -807,7 +807,9 @@ fn check_ties(seed: u64, docs: usize, tenants: usize, parts: usize, live: usize,
             };
             eng.search(&req).unwrap().hits.iter().map(|h| (h.id, h.score.to_bits())).collect()
         };
-        let mut want = page(1000, 0);
+        // A page has at most 1,000.
+        let mut want: Vec<_> =
+            (0..=docs.len()).step_by(1000).flat_map(|from| page(1000, from)).collect();
         assert_eq!(want.len(), now.len());
         assert_eq!(want.iter().map(|h| h.1).collect::<BTreeSet<_>>().len(), 2);
         want.sort_by_key(|&(id, score)| {
@@ -817,7 +819,7 @@ fn check_ties(seed: u64, docs: usize, tenants: usize, parts: usize, live: usize,
         });
         for limit in (1..=want.len() + 1).step_by(every) {
             for offset in (0..=want.len()).step_by(every) {
-                let end = want.len().min(offset + limit);
+                let end = want.len().min(offset + limit.min(1000));
                 let context = || format!("seed {seed}, {place}: {limit} from {offset}");
                 assert_eq!(page(limit, offset), want[offset..end], "{}", context());
             }
@@ -834,10 +836,12 @@ fn equal_scores_come_in_the_order_of_the_documents() {
     }
 }
 
-/// With nearly every document alone in its tenant, a segment has too many runs to list.
+/// With nearly every document alone in its tenant, a segment has too many runs to list. With one tenant,
+/// many documents that follow each other have the same status and year.
 #[test]
-fn equal_scores_of_many_tenants_come_in_the_order_of_the_documents() {
-    check_ties(9, 900, 100_000, 3, 100, 41);
+fn equal_scores_of_many_tenants_and_of_one_come_in_the_order_of_the_documents() {
+    check_ties(9, 4000, 100_000, 2, 100, 397);
+    check_ties(10, 900, 1, 3, 100, 41);
 }
 
 fn complete(eng: &TalonEngine, q: &str, filter: &FilterSpec, limit: usize) -> Vec<String> {

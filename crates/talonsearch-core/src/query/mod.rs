@@ -58,7 +58,7 @@ use crate::HUGE_BATCH_DOCS;
 use bitpacking::{BitPacker, BitPacker4x};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -1263,7 +1263,7 @@ fn rank(
         }
     }
     if !l0_empty && all_hits.len() > 1 {
-        let mut seen = FxHashSet::default();
+        let mut seen = FxHashSet::with_capacity_and_hasher(all_hits.len(), FxBuildHasher);
         all_hits.retain(|h| seen.insert(h.ext_id));
         if total_hits < all_hits.len() as u64 {
             total_hits = all_hits.len() as u64;
