@@ -902,7 +902,8 @@ impl Target<'_> {
         let (dir, _lock) = match self {
             Self::Index(cfg, idx) => {
                 let lock = cfg.lock(idx)?;
-                cfg.recover(idx)?;
+                // Compares the settings, which cannot be changed any more after this.
+                cfg.is_outdated(idx, &lock)?;
                 (cfg.dir_of(idx), Some(lock))
             }
             Self::Folder(dir) => (dir.clone(), None),
@@ -938,7 +939,14 @@ fn cmd_upgrade(args: &Args, config: &Path, words: &[String]) -> io::Result<()> {
             })),
             Ok(None) => {}
             // The others can still be upgraded.
-            Err(e) => failed.push(format!("index `{name}`: {e}")),
+            Err(e) => {
+                let (named, said) = (format!("index `{name}`"), e.to_string());
+                failed.push(if said.starts_with(&named) {
+                    said
+                } else {
+                    format!("{named}: {said}")
+                });
+            }
         }
     }
     print_json(&json!({"indexes": out}));

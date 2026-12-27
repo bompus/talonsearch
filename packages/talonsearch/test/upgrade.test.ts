@@ -368,6 +368,23 @@ test("a server that only reads tries again until it can open the index", async (
   });
 });
 
+test("`upgrade` compares the settings as `serve` does", () => {
+  const dir = old("up-settings", "one");
+  const file = path.join(dir, "talonsearch.json");
+  const settings = JSON.parse(fs.readFileSync(file, "utf8"));
+  settings.indexes.one.stemmer = "german";
+  fs.writeFileSync(file, JSON.stringify(settings));
+  const manifest = fs.readFileSync(path.join(dir, "data/one/manifest.json"));
+  const refused = run(dir, ["upgrade", "one"]);
+  expect([refused.code, refused.err]).toEqual([
+    1,
+    expect.stringContaining("talonsearch: index `one` was built with a different stemmer"),
+  ]);
+  expect(fs.readFileSync(path.join(dir, "data/one/manifest.json"))).toEqual(manifest);
+  // A folder has no config to compare with.
+  expect(run(dir, ["upgrade", "data/one"]).json.indexes[0].upgraded).toBe(true);
+});
+
 test("`upgrade` does it by hand, for all indexes, some, or a folder", () => {
   const dir = old("up-command", "one", "two");
   const done = { documents: 71, from_format: 1, format: expect.any(Number), upgraded: true };
