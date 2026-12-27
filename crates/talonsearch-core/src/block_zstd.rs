@@ -11,9 +11,9 @@ mod bun;
 pub(crate) mod frames;
 
 #[cfg(bun_zstd)]
-pub(crate) use bun::{make_room, unpack, Buffer, PackDict, Packer, UnpackDict};
+pub(crate) use bun::{fill_with as fill, make_room, unpack, Buffer, PackDict, Packer, UnpackDict};
 #[cfg(not(bun_zstd))]
-pub(crate) use c::{make_room, unpack, Buffer, PackDict, Packer, UnpackDict};
+pub(crate) use c::{fill, make_room, unpack, Buffer, PackDict, Packer, UnpackDict};
 
 /// A `Buffer` with more room is freed after its use, so that no thread keeps the room of a rare large block.
 pub(crate) const KEPT_ROOM: usize = 4 << 20;

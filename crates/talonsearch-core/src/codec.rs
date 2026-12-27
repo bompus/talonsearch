@@ -1,4 +1,4 @@
-use crate::block_zstd::{make_room, unpack, Buffer, UnpackDict};
+use crate::block_zstd::{fill, make_room, unpack, Buffer, UnpackDict};
 use crate::dict::TermMeta;
 use crate::query::profile::count_position_block;
 use crate::schema::IndexSchema;
@@ -69,24 +69,20 @@ pub(crate) fn zstd_decompress_into(
     out: &mut Buffer,
 ) -> bool {
     out.clear();
-    let most = src.len().saturating_mul(MOST_PER_PACKED_BYTE);
-    if let Ok(Some(size)) = zstd::zstd_safe::get_frame_content_size(src) {
-        let size = usize::try_from(size).unwrap_or(usize::MAX);
-        return size <= most && make_room(out, size) && unpack(src, dict, out);
-    }
-    // A block that records no size.
-    let mut room = src.len().saturating_mul(6).clamp(4096, 512 * 1024);
-    while make_room(out, room) {
-        if unpack(src, dict, out) {
-            return true;
+    match zstd::zstd_safe::get_frame_content_size(src) {
+        Ok(Some(size)) => {
+            let most = src.len().saturating_mul(MOST_PER_PACKED_BYTE);
+            let size = usize::try_from(size).unwrap_or(usize::MAX);
+            size <= most && make_room(out, size) && unpack(src, dict, out)
         }
-        if room >= most {
-            break;
-        }
-        out.clear();
-        room = room.saturating_mul(4).min(most);
+        // Only a block that is packed without a dictionary can lack it. Unpacked piece by piece, so that
+        // a damaged one takes no more room than what comes before the damage.
+        Ok(None) => match zstd::decode_all(src) {
+            Ok(raw) => fill(out, &raw),
+            Err(_) => false,
+        },
+        Err(_) => false,
     }
-    false
 }
 
 /// Precomputed BM25F TF-saturation table for 6-bit log-quantized pseudo-TF (indices 0..64).
@@ -1472,6 +1468,13 @@ mod tests {
                 assert!(out[..] == raw[..], "{times}");
                 assert!(!zstd_decompress_into(&packed[..packed.len() - 1], None, &mut out));
             }
+        }
+        // Damaged at the start or later, a block is refused without room for what it could be.
+        let whole = zstd::encode_all(&b"some words, ".repeat(1 << 20)[..], 3).unwrap();
+        for damaged in [&vec![0xff; 64 << 10][..], &whole[..whole.len() / 2], &whole[4..], b""] {
+            let mut out = Buffer::default();
+            assert!(!zstd_decompress_into(damaged, None, &mut out));
+            assert_eq!(out.capacity(), 0, "{} bytes", damaged.len());
         }
         // One packed byte, and a size of 1 GiB or of 2^60 in 8 bytes.
         for size in [1u64 << 30, 1 << 60] {

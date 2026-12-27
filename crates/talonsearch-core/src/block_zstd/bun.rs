@@ -213,6 +213,17 @@ pub(crate) struct Buffer {
     len: usize,
 }
 
+/// Puts bytes that are unpacked already into a buffer.
+pub(crate) fn fill_with(out: &mut Buffer, raw: &[u8]) -> bool {
+    out.clear();
+    if !make_room(out, raw.len()) {
+        return false;
+    }
+    out.room_mut()[..raw.len()].copy_from_slice(raw);
+    out.len = raw.len();
+    true
+}
+
 /// For an empty buffer. Fails when there is no memory for it.
 pub(crate) fn make_room(out: &mut Buffer, room: usize) -> bool {
     if out.capacity() >= room {
