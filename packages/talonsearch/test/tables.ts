@@ -65,6 +65,12 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
       close();
     });
 
+    /** Puts a row in the place of another, in the way of the database. */
+    const replace = (table: string, values: string): string =>
+      pg
+        ? `INSERT INTO ${table} (id, title, status) VALUES (${values})
+            ON CONFLICT (id) DO UPDATE SET title = EXCLUDED.title, status = EXCLUDED.status`
+        : `REPLACE INTO ${table} (id, title, status) VALUES (${values})`;
     const fill = (): void => {
       for (const table of ["posts", "meta", "links", "terms"]) {
         db.exec(`TRUNCATE TABLE ${table}`);
@@ -164,6 +170,18 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
           ["UPDATE posts SET status = 'publish' WHERE id = 3", "3", "Plan: Later"],
           ["UPDATE posts SET status = 'trash' WHERE id = 2", "2", undefined],
           ["DELETE FROM posts WHERE id = 3", "3", undefined],
+          // One that gets another ID, and rows that come to belong to it, or to nothing.
+          ["UPDATE posts SET id = 5 WHERE id = 1", "1", undefined],
+          ["SELECT 1", "5", "Cup: "],
+          ["UPDATE meta SET post_id = 5 WHERE post_id = 1", "5", "Cup: Apex red big"],
+          ["UPDATE links SET post_id = 5 WHERE post_id = 1", "5", "Cup: Apex red big\nKitchen"],
+          [
+            "UPDATE meta SET post_id = NULL WHERE meta_value = 'red'",
+            "5",
+            "Cup: Apex big\nKitchen",
+          ],
+          [replace("posts", "5, 'Jug', 'publish'"), "5", "Jug: Apex big\nKitchen"],
+          ["UPDATE posts SET id = 1 WHERE id = 5", "1", "Jug: "],
         ];
         for (const [change, key, text] of steps) {
           db.exec(change);
@@ -325,7 +343,7 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
       db.exec(
         `INSERT INTO posts (title, status) VALUES ${Array.from({ length: 300 }, (_, i) => `('Post ${i}', 'publish')`).join(", ")}`,
       );
-      const dir = served("storm");
+      const dir = served("storm", { follow: { ...follow, terms } });
       let p = start("talonsearch", ["serve"], dir, db.url);
       await p.says("following changes");
       let seed = 11;
@@ -346,7 +364,12 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
           `INSERT INTO posts (id, title, status) VALUES (${a}, '${word}', 'publish')`,
           `INSERT INTO links VALUES (${a}, ${1 + below(2)})`,
           `DELETE FROM links WHERE post_id = ${a}`,
-        ][below(9)]!;
+          `UPDATE posts SET id = ${b} WHERE id = ${a}`,
+          `UPDATE links SET post_id = ${b} WHERE post_id = ${a}`,
+          `UPDATE meta SET post_id = NULL WHERE post_id = ${a}`,
+          replace("posts", `${a}, '${word}', 'publish'`),
+          `UPDATE terms SET name = '${word}' WHERE id = ${1 + below(2)}`,
+        ][below(14)]!;
       };
       try {
         const end = Date.now() + 6_000;
@@ -354,10 +377,16 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
           while (Date.now() < end) {
             // Some fail, as two of them put back the same post.
             const all = [change(), change()];
+            const undone = below(4) === 0 ? change() : undefined;
             await sql
               .begin(async (tx) => {
                 for (const one of all) {
                   await tx.unsafe(one);
+                }
+                if (undone) {
+                  await tx.unsafe("SAVEPOINT part");
+                  await tx.unsafe(undone).catch(() => {});
+                  await tx.unsafe("ROLLBACK TO SAVEPOINT part");
                 }
               })
               .catch(() => {});
@@ -365,13 +394,26 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
           }
         });
         for (let i = 0; i < 4; i++) {
-          await Bun.sleep(1_000);
+          await Bun.sleep(500);
+          // Not with `db.exec`, during which the others could not end their transactions.
+          await sql.unsafe(
+            [
+              "TRUNCATE TABLE links",
+              "ALTER TABLE meta ADD COLUMN storm int",
+              "UPDATE meta SET storm = 1",
+              "ALTER TABLE meta DROP COLUMN storm",
+            ][i]!,
+          );
+          await Bun.sleep(500);
           const gone = new Promise((done) => p.process.once("exit", done));
           p.process.kill("SIGKILL");
           await gone;
           p = start("talonsearch", ["serve"], dir, db.url);
           await p.says("following changes");
-          expect(p.log()).not.toContain("filled from");
+          // The changes from before a table has another column are of no use to MySQL's followers.
+          if (pg || i === 0) {
+            expect(p.log()).not.toContain("filled from");
+          }
         }
         await Promise.all(clients);
         db.exec("INSERT INTO posts (id, title, status) VALUES (9999, 'Last', 'publish')");
@@ -551,7 +593,11 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
       const p = start("talonsearch", ["serve"], dir, db.url);
       try {
         await p.says("following changes");
-        await until(p.log, async () => (await stale(dir)).length === 0);
+        // The changes from before are all read, which would need the table too.
+        db.exec("UPDATE posts SET title = 'Read' WHERE id = 2");
+        await arrives(p, dir, "2", "Read: ");
+        await Bun.sleep(1_000);
+        expect(await stale(dir)).toEqual([]);
         db.exec("ALTER TABLE extras RENAME TO extras_away");
         await until(p.log, async () => (await stale(dir)).includes("posts"));
         db.exec("ALTER TABLE extras_away RENAME TO extras");
