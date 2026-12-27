@@ -21,6 +21,8 @@ pub(super) struct Marks<'a> {
     words: &'a [String],
     /// The stems that a prefix or a part stands for, in order. They find every form of a word.
     pattern_stems: &'a [Searched],
+    /// Which of `words` each of them is of, where one pattern has several.
+    parts_of_stems: &'a [u64],
     mode: HighlightMode,
     slop: u32,
     /// Only fields that were searched have marks.
@@ -52,6 +54,7 @@ impl<'a> Marks<'a> {
     pub(super) fn new(
         words: &'a [String],
         pattern_stems: &'a [Searched],
+        parts_of_stems: &'a [u64],
         mode: HighlightMode,
         req: &SearchRequest,
         stemmer: StemmerMode,
@@ -73,6 +76,7 @@ impl<'a> Marks<'a> {
         Self {
             words,
             pattern_stems,
+            parts_of_stems,
             mode,
             first_letters,
             known: RefCell::default(),
@@ -210,7 +214,9 @@ impl<'a> Marks<'a> {
         }
         let kind = self.analyzer.with_stem_lower(lower, |stem| {
             let at = self.pattern_stems.binary_search_by(|s| s.stem.as_str().cmp(stem)).ok()?;
-            Some(self.pattern_stems[at].patterns.trailing_zeros() as usize % self.words.len())
+            let of = self.parts_of_stems.get(at).copied();
+            let of = of.unwrap_or(self.pattern_stems[at].patterns);
+            Some(of.trailing_zeros() as usize % self.words.len())
         });
         let mut known = self.known.borrow_mut();
         if known.len() < MAX_KNOWN {

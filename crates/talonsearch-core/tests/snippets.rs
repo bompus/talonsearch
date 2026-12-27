@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use talonsearch_core::analyzer::{lowercase, words, Analyzer};
 use talonsearch_core::{
     DocInput, FieldMask, FieldWeights, IndexSchema, Mapped, ParsedSearchRequest, QueryKind,
-    SearchHit, SearchRequest, StemmerMode, TalonEngine,
+    SearchHit, SearchRequest, SeveralIndexes, StemmerMode, TalonEngine,
 };
 
 struct TempDir(PathBuf);
@@ -814,5 +814,38 @@ fn places_of_one_part_that_overlap_are_all_marked() {
         assert_eq!(found, [("<mark>人人人</mark>".into(), Some(snippet.into()))]);
         let found = shown(engine, typed("*ฮาฮา*"), SearchRequest::default());
         assert_eq!(found, [("<mark>ฮาฮาฮา</mark>".into(), None)]);
+    });
+}
+
+#[test]
+fn a_form_found_by_another_part_counts_as_that_part() {
+    let far = "nothing of note here ".repeat(20);
+    let docs = [doc(1, "", "", &format!("lamp lamp lamp {far} lamp leave {far}"))];
+    let other = doc(2, "Leaving", "", "");
+    let snippet = |engine: &dyn Fn(&SearchRequest) -> Vec<SearchHit>| {
+        for (query, want) in [
+            ("*lamp*|*eaving*", "<mark>lamp</mark> <mark>leave</mark>"),
+            ("*eaving*|*lamp*", "<mark>lamp</mark> <mark>leave</mark>"),
+            ("*zebra*|*lamp*|*eaving*", "<mark>lamp</mark> <mark>leave</mark>"),
+        ] {
+            let req = SearchRequest { query: typed(query), ..SearchRequest::default() };
+            let req = SearchRequest { snippet_chars: Some(30), explain: true, ..req };
+            let hits = engine(&req);
+            let hit = hits.into_iter().find(|h| h.highlighted_title.is_none()).unwrap();
+            let text = hit.snippet.unwrap();
+            assert!(text.contains(want), "{query}: {text}");
+            // Each word still counts for the score, as only one part is needed.
+            assert_eq!(hit.explanation.unwrap().terms.len(), 2, "{query}");
+        }
+    };
+    in_memory_and_saved("other_part", &[docs[0].clone(), other.clone()], |engine| {
+        snippet(&|req| engine.search(req).unwrap().hits);
+    });
+    // Also when only another index has the word that fits.
+    in_memory_and_saved("other_index_a", &docs, |a| {
+        in_memory_and_saved("other_index_b", std::slice::from_ref(&other), |b| {
+            let all = SeveralIndexes::new(vec![("a", a), ("b", b)]).unwrap();
+            snippet(&|req| all.search(req).unwrap().hits);
+        });
     });
 }

@@ -567,6 +567,8 @@ struct SearchedWords {
     want_highlight: bool,
     /// The words that a prefix, a part or a typo stands for.
     pattern_stems: Vec<Searched>,
+    /// See `many::parts_of_stems`.
+    parts_of_stems: Vec<u64>,
     /// The weights of `highlight_stems`, when they do not follow from this index alone.
     idfs: Option<Vec<f32>>,
     total_corpus_docs: u32,
@@ -579,6 +581,7 @@ impl SearchedWords {
             highlight_mode: HighlightMode::Terms,
             want_highlight: false,
             pattern_stems: Vec::new(),
+            parts_of_stems: Vec::new(),
             idfs: None,
             total_corpus_docs: 0,
         }
@@ -1258,12 +1261,19 @@ fn rank(
         all_hits.into_iter().skip(offset).take(limit).collect()
     };
     let facets = req.need_facets.then(|| merged_facets.unwrap_or_default());
+    // For several indexes, `many` finds them once for all.
+    let parts_of_stems = if weights.is_some() || page.is_empty() {
+        Vec::new()
+    } else {
+        many::parts_of_stems(&[part], req, &highlight_stems, &pattern_stems)
+    };
     let words = SearchedWords {
         idfs: weights.filter(|_| req.explain).map(|w| w.of(&highlight_stems)),
         highlight_stems,
         highlight_mode,
         want_highlight,
         pattern_stems,
+        parts_of_stems,
         total_corpus_docs,
     };
     Ranked { hits: page, total_hits, facets, words }
@@ -1311,6 +1321,7 @@ fn read_hits(
     let marks = Marks::new(
         highlight_stems,
         pattern_stems,
+        &words.parts_of_stems,
         highlight_mode,
         req,
         schema.stemmer,

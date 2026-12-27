@@ -222,6 +222,34 @@ fn stems_of_patterns(parts: &[Part<'_>], schema: &IndexSchema, query: &QueryKind
     Stems::join(&found, patterns.len())
 }
 
+/// For a search for any one of several parts of words, a bit for each part that a stem of `searched` is
+/// of, or nothing for other searches. The search itself takes the parts as one pattern.
+pub(super) fn parts_of_stems(
+    parts: &[Part<'_>],
+    req: &SearchRequest,
+    needles: &[String],
+    searched: &[Searched],
+) -> Vec<u64> {
+    let QueryKind::InfixTerms { require_all: false, highlight: true, field_mask, .. } = req.query
+    else {
+        return Vec::new();
+    };
+    if !(2..=64).contains(&needles.len()) || searched.is_empty() {
+        return Vec::new();
+    }
+    let each: Vec<_> = needles.iter().map(|n| Pattern::Parts(std::slice::from_ref(n))).collect();
+    let found = in_each(parts, true, |p| stems_of(p.segments, p.l0, &each, field_mask));
+    let mut of = vec![0u64; searched.len()];
+    for (needle, list) in found.iter().flat_map(|lists| lists.iter().enumerate()) {
+        for stem in list.iter() {
+            if let Ok(at) = searched.binary_search_by(|s| s.stem.as_str().cmp(stem)) {
+                of[at] |= 1 << needle;
+            }
+        }
+    }
+    of
+}
+
 fn count(part: Part<'_>, customer: Option<u32>, stems: &[String]) -> Counts {
     let Part { segments, l0, .. } = part;
     let Some(customer) = customer else {
@@ -355,6 +383,8 @@ pub(super) fn search(
         if is_typo {
             words.highlight_stems = words.pattern_stems.iter().map(|s| s.stem.clone()).collect();
         }
+        words.parts_of_stems =
+            parts_of_stems(parts, req, &words.highlight_stems, &words.pattern_stems);
     }
 
     let (mut total_hits, mut facets, mut own) = (0, None::<FacetCounts>, Vec::new());
