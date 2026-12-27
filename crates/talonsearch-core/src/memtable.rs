@@ -399,6 +399,8 @@ impl Wal {
                 "an earlier write to the write-ahead log failed and could not be undone; reopen the index",
             ));
         }
+        #[cfg(test)]
+        crate::maintenance::tests::fail_this_write()?;
         if let Err(e) = self.file.write_all(frames) {
             let undone = self
                 .file

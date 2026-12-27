@@ -715,6 +715,8 @@ impl EngineCore {
     /// Slows writes down to the speed of the disk: does the overdue work here when the background
     /// jobs have fallen far behind or failed. Call before taking the write lock.
     pub(crate) fn make_room(&self) -> io::Result<()> {
+        #[cfg(test)]
+        tests::fail_this_write()?;
         let s = self.snap.load();
         let full = l0_over(&s, FULL_FACTOR);
         let many = s.segments.len() >= MAX_DUE_SEGMENTS
@@ -937,6 +939,21 @@ pub(crate) mod tests {
         left == Some(0)
     }
 
+    thread_local! {
+        /// Writes on this thread until one fails, or `None`. Making room before one counts too.
+        static WRITES_LEFT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    }
+
+    /// A full disk.
+    pub(crate) fn fail_this_write() -> io::Result<()> {
+        let left = WRITES_LEFT.get();
+        WRITES_LEFT.set(left.and_then(|n| n.checked_sub(1)));
+        if left == Some(0) {
+            return Err(io::Error::from_raw_os_error(28));
+        }
+        Ok(())
+    }
+
     struct Dir(PathBuf);
 
     impl Drop for Dir {
@@ -1121,6 +1138,116 @@ pub(crate) mod tests {
         same(&TalonEngine::open_read_only_live(&dir.0).unwrap());
         drop(eng);
         same(&TalonEngine::open(&dir.0).unwrap());
+    }
+
+    /// Each fails before the batch is written or while it is.
+    #[test]
+    fn a_batch_that_could_not_be_written_holds_up_the_commit_until_it_is_sent_again() {
+        for writes in [0, 1] {
+            let (eng, _dir) = setup("failed_batch");
+            eng.upsert(vec![doc(2, 1), doc(3, 1)]).unwrap();
+            let put = |token: &str, docs: Vec<DocInput>, is_written: bool| {
+                WRITES_LEFT.set((!is_written).then_some(writes));
+                let res = eng.sync_put(token, docs);
+                WRITES_LEFT.set(None);
+                assert_eq!(res.is_ok(), is_written, "{res:?}");
+            };
+            let refused = |token: &str| {
+                for allow_empty in [false, true] {
+                    let error = eng.sync_commit(token, allow_empty).unwrap_err().to_string();
+                    assert!(error.contains("could not be written"), "{error}");
+                    let years = [1, 2, 3].map(|id| year(&eng, id).is_some());
+                    assert_eq!(years, [true; 3], "after {writes} writes");
+                }
+            };
+            // The only batch, and none of its documents is stored.
+            let token = eng.sync_begin(crate::FilterSpec::default()).unwrap();
+            put(&token, vec![doc(10, 1)], false);
+            refused(&token);
+
+            // One of several, with a document that is stored.
+            let token = eng.sync_begin(crate::FilterSpec::default()).unwrap();
+            put(&token, vec![doc(1, 2)], true);
+            put(&token, vec![doc(2, 2), doc(11, 2)], false);
+            refused(&token);
+            put(&token, vec![doc(11, 2)], true);
+            refused(&token);
+            put(&token, vec![doc(2, 2), doc(11, 2)], true);
+            let report = eng.sync_commit(&token, false).unwrap();
+            assert_eq!((report.written, report.unchanged, report.deleted), (3, 1, 1));
+            assert_eq!([1, 2, 3, 11].map(|id| year(&eng, id)), [Some(2), Some(2), None, Some(2)]);
+
+            // What someone else has written or deleted since needs no second try.
+            let token = eng.sync_begin(crate::FilterSpec::default()).unwrap();
+            put(&token, vec![doc(1, 2)], true);
+            put(&token, vec![doc(2, 3), doc(11, 3)], false);
+            eng.upsert_live(doc(2, 4)).unwrap();
+            eng.delete_live(11).unwrap();
+            assert_eq!(eng.sync_commit(&token, false).unwrap().deleted, 0);
+            assert_eq!([1, 2, 11].map(|id| year(&eng, id)), [Some(2), Some(4), None]);
+        }
+    }
+
+    /// The commit can arrive first, from a client that did not wait for its batch.
+    #[test]
+    fn a_commit_during_a_batch_deletes_nothing() {
+        let (eng, _dir) = setup("commit_during_batch");
+        let token = eng.sync_begin(crate::FilterSpec::default()).unwrap();
+        eng.sync_put(&token, vec![doc(5, 1)]).unwrap();
+        let lock = eng.write_lock.lock();
+        std::thread::scope(|sc| {
+            let batch = sc.spawn(|| eng.sync_put(&token, vec![doc(1, 2)]));
+            // It waits for the lock. As one that comes later is served first, the commit is too.
+            std::thread::sleep(Duration::from_millis(100));
+            let commit = eng.sync_apply_locked(&token, false);
+            assert!(commit.unwrap_err().to_string().contains("could not be written"));
+            drop(lock);
+            batch.join().unwrap().unwrap();
+        });
+        assert_eq!(eng.sync_commit(&token, false).unwrap().deleted, 0);
+        assert_eq!(year(&eng, 1), Some(2));
+    }
+
+    #[test]
+    fn a_held_sync_that_got_too_large_and_could_not_write_is_over() {
+        let (eng, _dir) = setup("held_large");
+        let large = |id| DocInput { body: "long ".repeat(60_000), ..doc(id, 1) };
+        let token = eng.sync_begin_held(crate::FilterSpec::default()).unwrap();
+        for id in 10..13 {
+            eng.sync_put(&token, vec![large(id)]).unwrap();
+        }
+        // After the room for it is made.
+        WRITES_LEFT.set(Some(1));
+        assert!(eng.sync_put(&token, vec![large(13)]).is_err());
+        WRITES_LEFT.set(None);
+        // Also after the last batch is sent again: the ones before it are gone too.
+        let _ = eng.sync_put(&token, vec![large(13)]);
+        assert!(eng.sync_commit(&token, true).is_err());
+        assert_eq!((year(&eng, 1), year(&eng, 10)), (Some(1), None));
+    }
+
+    #[test]
+    fn a_commit_that_failed_halfway_goes_on_and_reports_all_of_it() {
+        let (eng, _dir) = setup("half_commit");
+        eng.upsert((10..2_510).map(|id| doc(id, 1)).collect()).unwrap();
+        for held in [false, true] {
+            let all = crate::FilterSpec::default();
+            let begun = if held { eng.sync_begin_held(all) } else { eng.sync_begin(all) };
+            let token = begun.unwrap();
+            let year_now = if held { 3 } else { 2 };
+            eng.sync_put(&token, vec![doc(1, year_now)]).unwrap();
+            // Room, the held document, and one part of what has to go.
+            WRITES_LEFT.set(Some(if held { 3 } else { 2 }));
+            assert!(eng.sync_commit(&token, false).is_err());
+            WRITES_LEFT.set(None);
+            assert_eq!(eng.sizes().documents, 1_501);
+            eng.upsert_live(doc(9_999, 1)).unwrap();
+            let report = eng.sync_commit(&token, false).unwrap();
+            assert_eq!((report.written, report.deleted), (1, 2_500), "held: {held}");
+            assert_eq!((year(&eng, 1), year(&eng, 9_999)), (Some(year_now), Some(1)));
+            eng.delete_live(9_999).unwrap();
+            eng.upsert((10..2_510).map(|id| doc(id, 1)).collect()).unwrap();
+        }
     }
 
     #[test]

@@ -683,7 +683,8 @@ func (idx *TalonNativeIndex) BeginSync(filter *FilterSpec) (*NativeSyncSession, 
 	return &NativeSyncSession{idx: idx, id: resp.SyncID}, nil
 }
 
-// Put adds documents to the sync.
+// Put adds documents to the sync. After an error, send the same documents again or call Abort:
+// Commit deletes what it did not receive.
 func (s *NativeSyncSession) Put(docs any) error {
 	return eachBatch(docs, func(batch json.RawMessage) error {
 		_, err := s.idx.execJSON(map[string]any{"op": "sync_put", "sync_id": s.id, "docs": batch})

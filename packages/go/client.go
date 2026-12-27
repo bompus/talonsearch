@@ -771,7 +771,8 @@ func (c *TalonHttpClient) BeginSync(ctx context.Context, index string, filter *F
 	return &SyncSession{client: c, route: indexRoute(index, "sync/"+out.SyncID)}, nil
 }
 
-// Put adds documents to the sync.
+// Put adds documents to the sync. After an error, send the same documents again or call Abort:
+// Commit deletes what it did not receive.
 func (s *SyncSession) Put(ctx context.Context, docs any) error {
 	return eachBatch(docs, func(batch json.RawMessage) error {
 		return s.client.doJSON(ctx, http.MethodPost, s.route, batch, nil)

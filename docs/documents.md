@@ -53,4 +53,4 @@ The same from a file or a database, or over HTTP:
 - If something else writes or deletes a document during a sync, that newer version wins.
 - A sync limited by `filter` cannot replace a document that belongs outside it.
 
-Over plain HTTP, small sets fit in one `PUT` (up to 64 MiB). For more, open a session: `POST /indexes/:name/sync`, then `POST /indexes/:name/sync/:id` for each batch, then `POST /indexes/:name/sync/:id/commit`. An index has one open session; starting another replaces it.
+Over plain HTTP, small sets fit in one `PUT` (up to 64 MiB). For more, open a session: `POST /indexes/:name/sync`, then `POST /indexes/:name/sync/:id` for each batch, then `POST /indexes/:name/sync/:id/commit`. If a batch gets an error, send it again before you commit, or its documents count as missing. After a batch that could not be written, for example because the disk was full, the commit is refused and deletes nothing until that batch has arrived. An index has one open session; starting another replaces it.

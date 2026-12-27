@@ -24,9 +24,9 @@ const IMPORT_BATCH_BYTES: usize = 128 * 1024 * 1024;
 const IMPORT_READ_BYTES: usize = 8 * 1024 * 1024;
 /// Lines one thread parses at a time.
 const IMPORT_PARSE_LINES: usize = 64;
-const DELETE_CHUNK: usize = 50_000;
+const DELETE_CHUNK: usize = if cfg!(test) { 1_000 } else { 50_000 };
 /// Changes a held sync keeps in memory before it starts writing them.
-const HELD_MAX_BYTES: usize = 512 * 1024 * 1024;
+const HELD_MAX_BYTES: usize = if cfg!(test) { 1 << 20 } else { 512 << 20 };
 
 static NEXT_SYNC: AtomicU64 = AtomicU64::new(1);
 
@@ -81,6 +81,9 @@ pub(crate) struct SyncState {
     keep: FxHashSet<u64>,
     /// IDs someone else wrote or deleted since the sync began. Their version is newer, so it wins.
     touched: FxHashSet<u64>,
+    /// IDs of batches that are being written, or could not be. Until all of them have arrived, a commit
+    /// would delete or miss documents that the source has.
+    unwritten: FxHashSet<u64>,
     /// Set while this sync writes, so its own writes are not taken for someone else's.
     writing: bool,
     /// Changed documents waiting for commit, when the sync was started with `sync_begin_held`.
@@ -270,6 +273,7 @@ impl EngineCore {
             scope,
             keep: FxHashSet::default(),
             touched: FxHashSet::default(),
+            unwritten: FxHashSet::default(),
             writing: false,
             held,
             held_bytes: 0,
@@ -287,8 +291,25 @@ impl EngineCore {
         }
     }
 
-    /// Adds documents to an open sync, skipping those already stored with the same content.
+    /// Adds documents to an open sync, skipping those already stored with the same content. If they
+    /// could not be written, the sync cannot be committed until they are sent again.
     pub fn sync_put(&self, token: &str, docs: Vec<DocInput>) -> io::Result<SyncReport> {
+        let new = self.with_sync(token, |s| {
+            let ids = docs.iter().map(|d| d.id);
+            ids.filter(|&id| s.unwritten.insert(id)).collect::<FxHashSet<u64>>()
+        })?;
+        let res = self.sync_take(token, docs);
+        // Refused for what they are, such as outside the scope: the caller has to change them, and may
+        // leave them out. Every other error is one of this side.
+        let is_refused =
+            |e: &io::Error| e.kind() == io::ErrorKind::InvalidInput && e.raw_os_error().is_none();
+        if res.as_ref().is_err_and(is_refused) {
+            let _ = self.with_sync(token, |s| s.unwritten.retain(|id| !new.contains(id)));
+        }
+        res
+    }
+
+    fn sync_take(&self, token: &str, docs: Vec<DocInput>) -> io::Result<SyncReport> {
         self.ensure_writable()?;
         self.make_room()?;
         let _w = self.write_lock.lock();
@@ -339,13 +360,17 @@ impl EngineCore {
                 _ => Some(Ok(d)),
             }
         };
-        let changed: Vec<DocInput> = if total >= 256 {
+        let mut changed: Vec<DocInput> = if total >= 256 {
             last.into_par_iter().filter_map(compare).collect::<io::Result<_>>()?
         } else {
             last.into_iter().filter_map(compare).collect::<io::Result<_>>()?
         };
         drop(snap);
         let written = changed.len();
+        if !self.with_sync(token, |s| s.held.is_some())? {
+            // Only what is written counts as received.
+            self.sync_write(token, std::mem::take(&mut changed))?;
+        }
         let ready = self.with_sync(token, |s| {
             s.received += ids.len();
             // A repeated ID replaces the copy held from an earlier batch, even with a document that
@@ -358,11 +383,14 @@ impl EngineCore {
                     }
                 }
             }
+            for id in &ids {
+                s.unwritten.remove(id);
+            }
             s.keep.extend(ids);
             s.report.written += written;
             s.report.unchanged += total - written;
             let Some(held) = s.held.as_mut() else {
-                return changed;
+                return Vec::new();
             };
             s.held_bytes += changed.iter().map(held_size).sum::<usize>();
             held.extend(changed.into_iter().map(|d| (d.id, d)));
@@ -372,7 +400,7 @@ impl EngineCore {
                 Vec::new()
             }
         })?;
-        self.sync_write(token, ready)?;
+        self.sync_write_held(token, ready)?;
         self.with_sync(token, |s| s.report)
     }
 
@@ -389,9 +417,16 @@ impl EngineCore {
         res.map(|_| ())
     }
 
+    /// Writes what a sync held. If that fails, the sync is over: its documents are gone, also those of
+    /// earlier batches, so no later commit may report success.
+    fn sync_write_held(&self, token: &str, docs: Vec<DocInput>) -> io::Result<()> {
+        self.sync_write(token, docs).inspect_err(|_| *self.sync.lock() = None)
+    }
+
     /// Finishes a sync by deleting documents in scope that were not sent. An empty sync is refused
-    /// unless `allow_empty`, because it usually means the source query failed. If only the wait for
-    /// the disk fails, calling it again waits again.
+    /// unless `allow_empty`, because it usually means the source query failed. So is one with a batch that
+    /// could not be written. If it fails halfway, or only the wait for the disk fails, calling it again
+    /// goes on.
     pub fn sync_commit(&self, token: &str, allow_empty: bool) -> io::Result<SyncReport> {
         self.ensure_writable()?;
         let applied =
@@ -456,37 +491,45 @@ impl EngineCore {
     fn sync_apply(&self, token: &str, allow_empty: bool) -> io::Result<SyncReport> {
         self.make_room()?;
         let _w = self.write_lock.lock();
+        self.sync_apply_locked(token, allow_empty)
+    }
+
+    pub(crate) fn sync_apply_locked(
+        &self,
+        token: &str,
+        allow_empty: bool,
+    ) -> io::Result<SyncReport> {
         let scope = self.with_sync(token, |s| s.scope.clone())?;
         let live = self.live_ids(&scope)?;
-        let (stale, mut report) = self.with_sync(token, |s| {
+        let stale = self.with_sync(token, |s| {
+            if !s.unwritten.is_empty() {
+                return Err(io::Error::other(format!(
+                    "{} documents of this sync could not be written, or have not been yet; send them again and then commit, or start a new sync",
+                    s.unwritten.len()
+                )));
+            }
             if s.received == 0 && !live.is_empty() && !allow_empty {
                 return Err(invalid_input(format!(
                     "the sync received no documents and would delete all {}; pass `allow_empty` if that is intended",
                     live.len()
                 )));
             }
-            let stale: Vec<u64> = live.iter().copied().filter(|id| !s.keep.contains(id)).collect();
-            Ok((stale, s.report))
+            Ok(live.into_iter().filter(|id| !s.keep.contains(id)).collect::<Vec<u64>>())
         })??;
         if let Some(held) = self.with_sync(token, |s| s.held.take())? {
-            if let Err(e) = self.sync_write(token, held.into_values().collect()) {
-                // Its documents are gone, so another commit must not report success.
-                *self.sync.lock() = None;
-                return Err(e);
-            }
+            self.sync_write_held(token, held.into_values().collect())?;
         }
         for chunk in stale.chunks(DELETE_CHUNK) {
             self.delete_batch_locked(chunk)?;
+            self.with_sync(token, |s| s.report.deleted += chunk.len())?;
         }
-        report.deleted = stale.len();
         self.with_sync(token, |s| {
-            s.report = report;
             s.applied = true;
             // Only the report is needed from here on.
             s.keep = FxHashSet::default();
             s.touched = FxHashSet::default();
-        })?;
-        Ok(report)
+            s.report
+        })
     }
 
     /// Fetches documents by reference, checking the original ID on string-ID indexes.
@@ -585,6 +628,7 @@ impl EngineCore {
             for id in ids {
                 s.keep.insert(*id);
                 s.touched.insert(*id);
+                s.unwritten.remove(id);
             }
         }
     }
@@ -594,6 +638,7 @@ impl EngineCore {
             for id in ids {
                 s.keep.remove(id);
                 s.touched.insert(*id);
+                s.unwritten.remove(id);
             }
         }
     }

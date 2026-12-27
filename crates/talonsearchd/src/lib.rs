@@ -3202,6 +3202,48 @@ mod tests {
         assert_eq!((0..400).map(connect).collect::<Vec<_>>().len(), 400);
     }
 
+    /// A client that sends its batch again, and one that commits all the same.
+    #[test]
+    fn a_session_whose_batch_could_not_be_written_deletes_nothing() {
+        let dir = std::env::temp_dir().join(format!("talon_failed_batch_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let index = TalonEngine::create_empty(&dir.join("a"), IndexSchema::default()).unwrap();
+        index.upsert(index.mapper().parse_docs(br#"[{"id":1}]"#).unwrap()).unwrap();
+        drop(index);
+        let slow = SlowLog::new(None, false);
+        let reg = IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow).unwrap();
+        let reg = Arc::new(reg);
+        let ask = |path: &str, body: &[u8]| -> (String, Value) {
+            let (mut out, plain) = (Vec::new(), (false, ids::Accepted::default()));
+            let path = format!("/indexes/a{path}");
+            let (status, _) =
+                dispatch_http("POST", &path, "", body, plain, &reg, &mut out, &mut None);
+            (status[..3].to_owned(), serde_json::from_slice(&out).unwrap())
+        };
+        let count =
+            || ask("/search", br#"{"q":"*","need_exact_total":true}"#).1["total_hits"].clone();
+        let session = format!("/sync/{}", ask("/sync", b"").1["sync_id"].as_str().unwrap());
+        // So many become a segment of their own, which cannot be published now.
+        let docs: Vec<Value> = (10..5_010).map(|id| serde_json::json!({ "id": id })).collect();
+        let docs = serde_json::to_vec(&docs).unwrap();
+        let blocker = dir.join("a/manifest.json.tmp");
+        fs::create_dir(&blocker).unwrap();
+        assert_eq!(ask(&session, &docs).0, "500");
+        fs::remove_dir(&blocker).unwrap();
+        for options in ["", r#"{"allow_empty":true}"#] {
+            let (status, said) = ask(&format!("{session}/commit"), options.as_bytes());
+            assert!(status == "500" && said["code"] == "sync_failed", "{status} {said}");
+            assert!(said["error"].as_str().unwrap().starts_with("5000 documents"), "{said}");
+            assert_eq!(count(), 1);
+        }
+        assert_eq!(ask(&session, &docs).0, "200");
+        let done = ask(&format!("{session}/commit"), b"").1;
+        assert_eq!((&done["written"], &done["deleted"]), (&5_000.into(), &1.into()), "{done}");
+        assert_eq!(count(), 5_000);
+        drop(reg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn an_answer_of_any_size_arrives_whole() {
         for size in [0, 1, JOINED_BODY_MAX, JOINED_BODY_MAX + 1, 100_000] {

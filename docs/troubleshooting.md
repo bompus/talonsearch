@@ -56,6 +56,10 @@ The index was made by an older or a newer version of TalonSearch, which divides 
 
 You asked to replace everything with an empty file or an empty query, which usually means that something went wrong before. Nothing was deleted. If the index should really be empty, add `--allow-empty` ([in your own program](documents.md#making-an-index-match-its-source): `allowEmpty`).
 
+### `... documents of this sync could not be written, or have not been yet`
+
+A batch of the sync failed on the side of the index, for example because the disk was full, or the commit came before the batch was done. Nothing was deleted. Send that batch again and then commit, or start a new sync. The error of the batch says what went wrong.
+
 ## Following a database
 
 Run `talonsearch check` first. It reads three rows from each source, changes nothing, and shows an `error` for each source that cannot be read. Of a `query` or a view it reads all rows, to find an ID that comes twice.
