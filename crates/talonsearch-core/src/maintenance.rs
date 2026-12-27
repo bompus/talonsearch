@@ -1006,6 +1006,51 @@ pub(crate) mod tests {
         assert_eq!(year(&new, 1), Some(7));
     }
 
+    /// Before anything is written, as a frozen copy shares the files of all segments.
+    #[test]
+    fn a_new_index_writes_to_no_file_of_a_deleted_one() {
+        let (old, dir) = setup("shared");
+        for id in 2..5 {
+            old.ingest_segment_from_docs(&[doc(id, 1)], 1).unwrap();
+        }
+        old.close();
+        drop(old);
+        fs::remove_file(dir.0.join("manifest.json")).unwrap();
+        assert!(segment_dirs(&dir.0) > 1);
+        drop(TalonEngine::claim_new(&dir.0).unwrap());
+        assert_eq!(segment_dirs(&dir.0), 0);
+
+        // What cannot be deleted stops it: a file of someone else, and the state that readers look at.
+        fs::create_dir(dir.0.join("seg_7")).unwrap();
+        fs::write(dir.0.join("seg_7/notes.txt"), "mine").unwrap();
+        let create = || TalonEngine::create_empty(&dir.0, IndexSchema::default());
+        assert!(create().unwrap_err().to_string().contains("seg_7"));
+        assert_eq!(fs::read(dir.0.join("seg_7/notes.txt")).unwrap(), b"mine");
+        fs::remove_dir_all(dir.0.join("seg_7")).unwrap();
+        fs::create_dir(dir.0.join("state.shm")).unwrap();
+        assert!(create().unwrap_err().to_string().contains("state.shm"));
+        assert!(!dir.0.join("manifest.json").exists());
+        fs::remove_dir(dir.0.join("state.shm")).unwrap();
+        create().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deleting_a_link_to_an_index_leaves_the_index() {
+        let (eng, dir) = setup("linked");
+        drop(eng);
+        let link = dir.0.with_extension("link");
+        let _ = fs::remove_file(&link);
+        std::os::unix::fs::symlink(&dir.0, &link).unwrap();
+        crate::delete_index(&link).unwrap();
+        assert!(fs::symlink_metadata(&link).is_err());
+        let eng = TalonEngine::open(&dir.0).unwrap();
+        assert_eq!(year(&eng, 1), Some(1));
+        drop(eng);
+        crate::delete_index(&dir.0).unwrap();
+        assert!(!dir.0.exists());
+    }
+
     fn segment_dirs(dir: &Path) -> usize {
         fs::read_dir(dir)
             .unwrap()

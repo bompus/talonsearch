@@ -451,8 +451,13 @@ impl fmt::Debug for EngineCore {
 type LoadedSegments = (Vec<ManifestSegment>, Vec<Arc<MmapSegment>>, Vec<RoaringBitmap>);
 
 /// Deletes the directory of an index, which must be closed. The manifest goes first: what a stop halfway
-/// leaves is then no index, and not one without some of its documents or settings.
+/// leaves is then no index, and not one without some of its documents or settings. Of a link, only the
+/// link itself is deleted.
 pub fn delete_index(root_dir: &Path) -> std::io::Result<()> {
+    if fs::symlink_metadata(root_dir)?.is_symlink() {
+        // Windows has a kind of link that counts as a directory.
+        return fs::remove_file(root_dir).or_else(|e| fs::remove_dir(root_dir).map_err(|_| e));
+    }
     match fs::remove_file(root_dir.join("manifest.json")) {
         Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
         _ => sync_dir(root_dir)?,
@@ -537,18 +542,39 @@ impl TalonEngine {
             ));
         }
         refuse_set_aside(root_dir)?;
-        // What is left of a deleted index: texts of its documents, and the state by which its readers
-        // would take the new index for theirs. Windows keeps a file that a reader has open.
-        let first = root_dir.join("seg_1");
-        let is_dir = fs::symlink_metadata(&first).is_ok_and(|m| m.is_dir());
-        if is_dir && segment::looks_like_segment_dir(&first) {
-            segment::remove_segment_dir(&first);
+        // What is left of a deleted index. Its segments hold texts of its documents, and a frozen copy can
+        // share their files, so none may be written to. By its state, readers of the old index would take
+        // the new one for theirs.
+        for f in fs::read_dir(root_dir)? {
+            let f = f?;
+            if !f.file_name().to_str().is_some_and(is_segment_name) {
+                continue;
+            }
+            let dir = f.path();
+            // Not through a link, whose target is someone else's.
+            if f.file_type()?.is_dir() && segment::looks_like_segment_dir(&dir) {
+                segment::remove_segment_dir(&dir);
+            }
+            if fs::symlink_metadata(&dir).is_ok() {
+                return Err(std::io::Error::other(format!(
+                    "'{}' is in the way of the new index; delete it, or use another directory",
+                    dir.display()
+                )));
+            }
         }
-        let _ = fs::remove_file(root_dir.join("state.shm"));
-        match fs::remove_file(root_dir.join("l0.wal")) {
-            Err(e) if e.kind() != ErrorKind::NotFound => Err(e),
-            _ => Ok(writer_flock),
+        for name in ["state.shm", "l0.wal"] {
+            match fs::remove_file(root_dir.join(name)) {
+                Err(e) if e.kind() != ErrorKind::NotFound => {
+                    let why = format!(
+                        "cannot delete '{name}' of an index that was in '{}': {e}; close the programs that read it",
+                        root_dir.display()
+                    );
+                    return Err(std::io::Error::new(e.kind(), why));
+                }
+                _ => {}
+            }
         }
+        Ok(writer_flock)
     }
 
     /// Create a brand-new empty index with the given schema. Fails with `AlreadyExists` if an
