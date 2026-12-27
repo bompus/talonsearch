@@ -1,5 +1,6 @@
 //! Write operations that pick the storage path themselves: upsert, partial update, and sync.
 
+use crate::checked::whole;
 use crate::doc::{DocInput, FilterSpec};
 use crate::mapping::{DocPatch, DocRef, Mapped};
 use crate::own;
@@ -706,11 +707,13 @@ impl EngineCore {
         let snap = self.snap.load();
         let s: &EngineSnapshot = &snap;
         let mut out: Vec<u64> = s.l0.live_ids(scope);
-        for (seg, dead) in s.segments.iter().zip(&s.tombstones) {
-            seg.check_filter(scope)?;
-            add_live_ids(seg, dead, scope, &mut out);
-        }
-        Ok(out)
+        whole(|| {
+            for (seg, dead) in s.segments.iter().zip(&s.tombstones) {
+                seg.check_filter(scope)?;
+                add_live_ids(seg, dead, scope, &mut out);
+            }
+            Ok(out)
+        })
     }
 
     /// Parses lines of `text` in parallel and appends their documents to `docs` in order.

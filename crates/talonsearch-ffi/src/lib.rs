@@ -1245,4 +1245,32 @@ mod tests {
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);
     }
+    /// Its filter needs the field. Without it, the sync does not know what to delete.
+    #[test]
+    fn a_sync_with_a_filter_on_a_damaged_field_says_so() {
+        let dir = std::env::temp_dir().join(format!("talon_ffi_field_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let schema = serde_json::from_str(r#"{"filters":{"brand":"text"}}"#).unwrap();
+        let engine = TalonEngine::create_empty(&dir, schema).unwrap();
+        exec_json_str(&engine, r#"{"op":"upsert","docs":[{"id":2,"brand":"x"}]}"#);
+        engine.flush_l0(1).unwrap();
+        drop(engine);
+        let segments = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path());
+        let path = segments.map(|s| s.join("fields.bin")).filter(|p| p.exists()).max().unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        std::fs::write(&path, bytes).unwrap();
+        let engine = TalonEngine::open(&dir).unwrap();
+        let ask = |command: &str| -> serde_json::Value {
+            serde_json::from_str(&exec_json_str(&engine, command)).unwrap()
+        };
+        let begun = ask(r#"{"op":"sync_begin","filter":{"brand":"x"}}"#);
+        let id = begun["sync_id"].as_str().unwrap();
+        let commit = format!(r#"{{"op":"sync_commit","sync_id":"{id}","allow_empty":true}}"#);
+        let said = ask(&commit);
+        assert_eq!(said["code"], "index_damaged", "{said} {begun}");
+        assert!(engine.get_doc(2).unwrap().is_some());
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

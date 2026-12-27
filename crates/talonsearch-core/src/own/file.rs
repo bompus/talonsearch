@@ -3,9 +3,8 @@
 //! ```text
 //! "TLF1", documents, fields, parts                                         4 x u32
 //! the place of each field in `disk_order`, or 65,535                       2 x u16
-//! checksum of all up to the first part                                    u32
 //! of each field its kind, the length of its name and its name             u8, u16, UTF-8
-//! of each part its field, what it is, its checksum and its length          u16, u16, u32, u64
+//! of each part its field, what it is and its length                        u16, u16, u64
 //! the parts, one after another
 //! ```
 //!
@@ -17,9 +16,9 @@
 
 use super::table::{Field, Table};
 use super::{DiskOrder, FieldKind, OwnFilter};
+use crate::checked::{Checked, Damaged};
 use crate::column::{self, Column, Reader, BLOCK};
 use crate::schema::IndexSchema;
-use memmap2::Mmap;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use rustc_hash::FxHashMap;
@@ -31,9 +30,9 @@ use std::sync::OnceLock;
 
 pub(crate) const FILE: &str = "fields.bin";
 const MAGIC: &[u8; 4] = b"TLF1";
-const HEAD: usize = 24;
+const HEAD: usize = 20;
 const NO_FIELD: u16 = u16::MAX;
-const PART: usize = 16;
+const PART: usize = 12;
 
 /// A field with at most so many different values has a set of documents for each. A set takes about
 /// two bytes for each of its documents, and answers a filter without a look at all the others.
@@ -68,10 +67,6 @@ const PARTS: usize = 9;
 /// The parts of a field that are written, in the order of the file.
 type Parts = Vec<(Is, Vec<u8>)>;
 
-fn damaged(why: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, format!("{FILE} is damaged: {why}"))
-}
-
 /// Writes the values of all documents of a segment, which are in `tables`, in order.
 pub(crate) fn write(
     dir: &Path,
@@ -98,7 +93,6 @@ pub(crate) fn write(
     for at in schema.disk_places() {
         head.extend_from_slice(&at.map_or(NO_FIELD, |at| at as u16).to_le_bytes());
     }
-    head.extend_from_slice(&[0; 4]);
     for (name, kind) in schema.filters.iter() {
         let len = u16::try_from(name.len()).map_err(io::Error::other)?;
         head.push(kind as u8);
@@ -109,12 +103,9 @@ pub(crate) fn write(
         for (is, bytes) in parts {
             head.extend_from_slice(&field.to_le_bytes());
             head.extend_from_slice(&(*is as u16).to_le_bytes());
-            head.extend_from_slice(&crc32fast::hash(bytes).to_le_bytes());
             head.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
         }
     }
-    let sum = crc32fast::hash(&head);
-    head[HEAD - 4..HEAD].copy_from_slice(&sum.to_le_bytes());
     let mut file = BufWriter::with_capacity(256 * 1024, File::create(dir.join(FILE))?);
     file.write_all(&head)?;
     for (_, bytes) in packed.iter().flatten() {
@@ -247,109 +238,56 @@ fn to_bytes(docs: &mut RoaringBitmap) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// A part of the file, and its checksum.
-#[derive(Clone)]
-struct Part {
-    at: Range<usize>,
-    sum: u32,
-}
-
 /// The opened file of a segment.
 pub(crate) struct OwnFile {
-    map: Mmap,
-    docs: u32,
+    file: Checked,
     pub(super) order: DiskOrder,
     kinds: Vec<u8>,
     names: Vec<String>,
-    /// The parts of each field, by what they are.
-    parts: Vec<[Option<Part>; PARTS]>,
-    /// Why the bytes of each field are not as they were written. Found out when it is first used.
-    damage: Vec<OnceLock<Option<String>>>,
+    /// Where the parts of each field are, by what they are.
+    parts: Vec<[Option<Range<usize>>; PARTS]>,
+    /// Which fields were read before, so that their bytes are known to be right.
+    is_right: Vec<OnceLock<()>>,
 }
 
 impl OwnFile {
-    pub(crate) fn open(dir: &Path, fields: usize, docs: u32) -> io::Result<Self> {
-        let file = File::open(dir.join(FILE))
-            .map_err(|e| io::Error::new(e.kind(), format!("{FILE}: {e}")))?;
-        #[expect(unsafe_code, reason = "read-only mmap of an immutable segment file")]
-        let map = unsafe { Mmap::map(&file)? };
-        let number = |at: usize| {
-            let bytes = map.get(at..at + 4).ok_or_else(|| damaged("it is too short"))?;
-            io::Result::Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
-        };
-        if map.get(..4) != Some(MAGIC) {
-            return Err(damaged("it begins with other bytes"));
+    pub(crate) fn open(file: Checked, fields: usize, docs: u32) -> Result<Self, Damaged> {
+        let head = file.try_slice(0, HEAD)?;
+        let number = |at: usize| u32::from_le_bytes(head[at..at + 4].try_into().unwrap());
+        if head[..4] != *MAGIC || number(4) != docs || number(8) as usize != fields {
+            return Err(file.why("it belongs to another segment"));
         }
-        let (has_docs, has_fields, count) = (number(4)?, number(8)?, number(12)? as usize);
-        // Up to its end the head is not known to be right yet, so any length can be wrong.
-        let short = || damaged("it is too short");
-        let (mut kinds, mut names, mut kinds_end) = (Vec::new(), Vec::new(), HEAD);
-        for _ in 0..has_fields {
-            let field = map.get(kinds_end..).and_then(|rest| rest.first_chunk::<3>());
-            let [kind, len @ ..] = *field.ok_or_else(short)?;
-            let name = kinds_end + 3..kinds_end + 3 + usize::from(u16::from_le_bytes(len));
-            kinds_end = name.end;
-            kinds.push(kind);
-            names.push(String::from_utf8_lossy(map.get(name).ok_or_else(short)?).into_owned());
-        }
-        let head = map.get(..kinds_end + count * PART).ok_or_else(short)?;
-        let mut sum = crc32fast::Hasher::new();
-        for bytes in [&head[..HEAD - 4], &[0; 4], &head[HEAD..]] {
-            sum.update(bytes);
-        }
-        if sum.finalize() != number(HEAD - 4)? {
-            return Err(damaged("its head has changed"));
-        }
-        if has_docs != docs || has_fields as usize != fields {
-            return Err(damaged("it belongs to another segment"));
-        }
-        let mut parts = vec![[const { None }; PARTS]; fields];
-        let mut at = head.len();
-        for part in head[kinds_end..].as_chunks::<PART>().0 {
-            let short = |at: usize| usize::from(u16::from_le_bytes([part[at], part[at + 1]]));
-            let len = u64::from_le_bytes(part[8..].try_into().unwrap()) as usize;
-            let end = at.checked_add(len).filter(|&end| end <= map.len());
-            let end = end.ok_or_else(|| damaged("it is too short"))?;
-            let sum = u32::from_le_bytes(part[4..8].try_into().unwrap());
-            // One that a later version adds is passed over.
-            if let Some(slot) = parts.get_mut(short(0)).and_then(|f| f.get_mut(short(2))) {
-                *slot = Some(Part { at: at..end, sum });
-            }
-            at = end;
-        }
-        if at != map.len() {
-            return Err(damaged("it is too long"));
-        }
-        let damage = kinds.iter().map(|_| OnceLock::new()).collect();
         let order = [16, 18].map(|at| {
             let at = u16::from_le_bytes([head[at], head[at + 1]]);
             (at != NO_FIELD).then_some(usize::from(at))
         });
-        Ok(Self { map, docs, order, kinds, names, parts, damage })
+        let (mut kinds, mut names, mut end) = (Vec::new(), Vec::new(), HEAD);
+        for _ in 0..fields {
+            let field = file.try_slice(end, 3)?;
+            let name = usize::from(u16::from_le_bytes([field[1], field[2]]));
+            kinds.push(field[0]);
+            names.push(String::from_utf8_lossy(file.try_slice(end + 3, name)?).into_owned());
+            end += 3 + name;
+        }
+        let list = file.try_slice(end, number(12) as usize * PART)?;
+        let mut parts = vec![[const { None }; PARTS]; fields];
+        let mut at = end + list.len();
+        for part in list.as_chunks::<PART>().0 {
+            let short = |at: usize| usize::from(u16::from_le_bytes([part[at], part[at + 1]]));
+            let end = at + u64::from_le_bytes(part[4..].try_into().unwrap()) as usize;
+            // One that a later version adds is passed over.
+            if let Some(slot) = parts.get_mut(short(0)).and_then(|f| f.get_mut(short(2))) {
+                *slot = Some(at..end);
+            }
+            at = end;
+        }
+        let is_right = kinds.iter().map(|_| OnceLock::new()).collect();
+        Ok(Self { file, order, kinds, names, parts, is_right })
     }
 
     /// Reads all of it, to know whether it is as it was written.
-    pub(crate) fn check(&self) -> io::Result<()> {
-        (0..self.kinds.len()).try_for_each(|field| self.checked(field).map(drop))
-    }
-
-    /// Why a field cannot be used. The first call reads all of its bytes.
-    fn damage(&self, at: usize) -> Option<&str> {
-        let why = || {
-            let e = self.checked(at).err()?;
-            let why = format!("field `{}`: {e}", self.names[at]);
-            crate::log!("talonsearch: {why}");
-            Some(why)
-        };
-        self.damage.get(at)?.get_or_init(why).as_deref()
-    }
-
-    /// A field, or `None` when its bytes have changed.
-    pub(crate) fn field(&self, at: usize) -> Option<OwnColumn<'_>> {
-        if self.damage(at).is_some() {
-            return None;
-        }
-        self.view(at)
+    pub(crate) fn check(&self) -> Result<(), Damaged> {
+        self.file.all().map(drop)
     }
 
     fn place_of(&self, (name, kind): (&str, FieldKind)) -> Option<usize> {
@@ -357,59 +295,37 @@ impl OwnFile {
         fields.position(|(own, of)| own == name && *of == kind as u8)
     }
 
-    /// For whatever needs the values of a field: without them, a filter would find nothing. An index
-    /// without such a field has nothing to read.
-    pub(crate) fn check_field(&self, field: (&str, FieldKind)) -> io::Result<()> {
-        let damage = self.place_of(field).and_then(|at| self.damage(at));
-        damage.map_or(Ok(()), |why| Err(io::Error::new(io::ErrorKind::InvalidData, why)))
+    /// A field. The first call reads all of its bytes, and ends the request when they have changed.
+    pub(crate) fn field(&self, at: usize) -> Option<OwnColumn<'_>> {
+        self.is_right.get(at)?.get_or_init(|| {
+            for part in self.parts[at].iter().flatten() {
+                self.file.slice(part.start, part.len());
+            }
+        });
+        let part = |is: Is| self.parts[at][is as usize].clone().map(|at| &self.file.raw()[at]);
+        let column = |is| part(is).and_then(Column::open);
+        Some(OwnColumn {
+            kind: self.kinds[at],
+            values: column(Is::Values)?,
+            ends: column(Is::Ends),
+            present: part(Is::Present),
+            texts: part(Is::Texts).unwrap_or_default(),
+            text_ends: column(Is::TextEnds),
+            sets: part(Is::Sets).unwrap_or_default(),
+            set_ends: column(Is::SetEnds),
+            set_values: column(Is::SetValues),
+        })
     }
 
     /// The field of a condition, by its name and kind.
     pub(super) fn column_of(&self, filter: &OwnFilter) -> Option<OwnColumn<'_>> {
         self.field(self.place_of(filter.field())?)
     }
-
-    fn part(&self, field: usize, is: Is) -> Option<&[u8]> {
-        self.parts[field][is as usize].as_ref().map(|part| &self.map[part.at.clone()])
-    }
-
-    fn view(&self, field: usize) -> Option<OwnColumn<'_>> {
-        let part = |is| self.part(field, is);
-        // `Some(None)` when it is not there.
-        let column = |is| part(is).map_or(Some(None), |bytes| Column::opened(bytes).map(Some));
-        Some(OwnColumn {
-            docs: self.docs,
-            kind: *self.kinds.get(field)?,
-            values: column(Is::Values)??,
-            ends: column(Is::Ends)?,
-            present: part(Is::Present),
-            texts: part(Is::Texts).unwrap_or_default(),
-            text_ends: column(Is::TextEnds)?,
-            sets: part(Is::Sets).unwrap_or_default(),
-            set_ends: column(Is::SetEnds)?,
-            set_values: column(Is::SetValues)?,
-        })
-    }
-
-    /// Reads a field and looks whether its parts are whole and fit each other.
-    fn checked(&self, field: usize) -> io::Result<()> {
-        for part in self.parts[field].iter().flatten() {
-            if crc32fast::hash(&self.map[part.at.clone()]) != part.sum {
-                return Err(damaged("the values of a field have changed"));
-            }
-        }
-        for is in [Is::Values, Is::Ends, Is::TextEnds, Is::SetEnds, Is::SetValues] {
-            self.part(field, is).map(Column::open).transpose()?;
-        }
-        let view = self.view(field).filter(OwnColumn::fits);
-        view.map(drop).ok_or_else(|| damaged("the parts of a field do not fit each other"))
-    }
 }
 
 /// The values of one field in a segment.
 #[derive(Clone, Copy)]
 pub(crate) struct OwnColumn<'a> {
-    pub(super) docs: u32,
     kind: u8,
     pub(super) values: Column<'a>,
     pub(super) ends: Option<Column<'a>>,
@@ -427,39 +343,7 @@ fn part_of(ends: Column<'_>, at: usize) -> Range<usize> {
     start as usize..ends.get(at) as usize
 }
 
-/// Whether ends rise, block by block, up to `last`.
-fn rises_to(ends: Column<'_>, last: usize) -> bool {
-    let mut before = 0.0;
-    let rises = (0..ends.block_count()).all(|block| {
-        let (least, most) = ends.bounds(block);
-        let rises = before <= least && least <= most;
-        before = most;
-        rises
-    });
-    rises && before as usize == last
-}
-
 impl<'a> OwnColumn<'a> {
-    fn fits(&self) -> bool {
-        let values = self.values.len();
-        let docs = self.docs as usize;
-        let has_places = |count: usize| {
-            let mut blocks = (0..self.values.block_count()).map(|block| self.values.bounds(block));
-            blocks.all(|(least, most)| least >= 0.0 && most < count.max(1) as f64)
-        };
-        let is_text = self.kind == FieldKind::Text as u8;
-        self.ends.map_or(values == docs, |ends| ends.len() == docs && rises_to(ends, values))
-            && self.present.is_none_or(|bits| bits.len() == docs.div_ceil(8))
-            && self.text_ends.is_some() == is_text
-            && self
-                .text_ends
-                .is_none_or(|ends| rises_to(ends, self.texts.len()) && has_places(ends.len()))
-            && self.set_ends.is_none_or(|ends| {
-                rises_to(ends, self.sets.len())
-                    && self.text_ends.or(self.set_values).is_some_and(|of| of.len() == ends.len())
-            })
-    }
-
     pub(super) fn kind(&self) -> FieldKind {
         let known = FieldKind::ALL.iter().find(|(_, kind)| *kind as u8 == self.kind);
         known.map_or(FieldKind::Number, |(_, kind)| *kind)
@@ -545,7 +429,7 @@ impl<'a> OwnColumn<'a> {
     }
 }
 
-/// The checksum of the field was right, so these are the bytes that were written.
+/// The bytes of the field were right, so these are the bytes that were written.
 fn read_set(bytes: &[u8]) -> RoaringBitmap {
     RoaringBitmap::deserialize_from(bytes).unwrap_or_default()
 }
@@ -585,10 +469,8 @@ mod tests {
         ("none", FieldKind::Date),
     ];
 
-    const THREADS: usize = 12;
-
-    /// The file of 300 documents, as bytes.
-    fn written(dir: &Path) -> Vec<u8> {
+    /// The file of 300 documents.
+    fn written(dir: &Path) -> OwnFile {
         let schema = IndexSchema { filters: KINDS.into(), ..IndexSchema::default() };
         let mut tables = [Table::default(), Table::default()];
         for doc in 0..300 {
@@ -601,20 +483,14 @@ mod tests {
             tables[usize::from(doc > 170)].push(&schema, &extra).unwrap();
         }
         write(dir, &schema, 300, tables.into()).unwrap();
-        std::fs::read(dir.join(FILE)).unwrap()
+        OwnFile::open(Checked::unchecked(&dir.join(FILE)).unwrap(), KINDS.len(), 300).unwrap()
     }
 
     #[test]
-    fn every_wrong_byte_is_noticed_and_the_other_fields_stay() {
+    fn reads_what_was_written() {
         let dir = std::env::temp_dir().join(format!("talon_own_file_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let right = written(&dir);
-        let open = |bytes: &[u8]| {
-            std::fs::write(dir.join(FILE), bytes).unwrap();
-            OwnFile::open(&dir, KINDS.len(), 300)
-        };
-        let file = open(&right).unwrap();
-        file.check().unwrap();
+        let file = written(&dir);
         let several = file.field(1).unwrap();
         assert_eq!(several.find_text("b"), Some(5));
         assert_eq!(several.reader().read(7), [2.0, 5.0]);
@@ -622,33 +498,10 @@ mod tests {
         assert_eq!(file.field(2).unwrap().sets(1.0, 2.0).map(|docs| docs.len()).sum::<u64>(), 120);
         assert_eq!(file.field(3).unwrap().first_and_last(9), Some((1.125, 1.125)));
         assert_eq!(file.field(4).unwrap().first_and_last(9), None);
-        drop(file);
-        let try_from = &|first: usize| {
-            let dir = dir.join(first.to_string());
-            std::fs::create_dir_all(&dir).unwrap();
-            let open = |bytes: &[u8]| {
-                std::fs::write(dir.join(FILE), bytes).unwrap();
-                OwnFile::open(&dir, KINDS.len(), 300)
-            };
-            for at in (first..right.len()).step_by(THREADS) {
-                assert!(open(&right[..at]).is_err(), "{at} bytes");
-                let mut bytes = right.clone();
-                bytes[at] ^= 1 << (at % 8);
-                // A wrong head keeps the segment from being opened.
-                let Ok(file) = open(&bytes) else { continue };
-                file.check().unwrap_err();
-                let whole = (0..KINDS.len()).filter(|&field| file.field(field).is_some()).count();
-                assert_eq!(whole, KINDS.len() - 1, "at {at}");
-            }
+        let other = |fields, docs| {
+            OwnFile::open(Checked::unchecked(&dir.join(FILE)).unwrap(), fields, docs)
         };
-        std::thread::scope(|threads| {
-            for first in 0..THREADS {
-                threads.spawn(move || try_from(first));
-            }
-        });
-        assert!(open(&[&right[..], &[0]].concat()).is_err());
-        assert!(open(&right).is_ok() && OwnFile::open(&dir, KINDS.len(), 299).is_err());
-        assert!(OwnFile::open(&dir, 4, 300).is_err());
+        assert!(other(KINDS.len(), 299).is_err() && other(4, 300).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

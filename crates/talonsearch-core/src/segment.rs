@@ -3145,7 +3145,8 @@ pub struct MmapSegment {
     /// How many sort keys came from stored documents while `sort_runs` was not made.
     keys_unpacked: AtomicU32,
     filter_cache: RwLock<FilterMapCache>,
-    own: Option<OwnFile>,
+    /// The own fields, if the index has some, or why they cannot be read.
+    own: Option<Result<OwnFile, Damaged>>,
 }
 
 /// The documents of a segment and their IDs, without the words that a search needs. `export` reads
@@ -3223,8 +3224,8 @@ impl MmapSegment {
         let infix = InfixDict::open(infix_file).map_err(|e| sums.told("infix.zst", &e));
         let roaring_file = open("roaring.bin")?;
         let (own_fields, docs) = (stored.meta.own_fields as usize, stored.meta.doc_count);
-        let own =
-            (own_fields > 0).then(|| OwnFile::open(index_dir, own_fields, docs)).transpose()?;
+        let fields = (own_fields > 0).then(|| open(own::file::FILE)).transpose()?;
+        let own = fields.map(|file| OwnFile::open(file, own_fields, docs));
 
         Ok(Self {
             stored,
@@ -3268,12 +3269,23 @@ impl MmapSegment {
             || self.damaged.get().is_some()
             || self.dict.as_ref().map_or(true, |d| !d.is_whole())
             || self.infix.as_ref().map_or(true, |i| !i.is_whole())
+            || self.check_own().is_err()
             || lists.into_iter().any(|file| file.all().is_err())
     }
 
-    /// The values of the own fields, if the index has some.
-    pub(crate) const fn own(&self) -> Option<&OwnFile> {
-        self.own.as_ref()
+    /// The values of the own fields, if the index has some. Ends the request when they cannot be read.
+    pub(crate) fn own(&self) -> Option<&OwnFile> {
+        let own = self.own.as_ref()?;
+        Some(own.as_ref().unwrap_or_else(|why| why.clone().stop()))
+    }
+
+    /// Reads all values of own fields.
+    pub(crate) fn check_own(&self) -> Result<(), Damaged> {
+        match &self.own {
+            Some(Ok(own)) => own.check(),
+            Some(Err(why)) => Err(why.clone()),
+            None => Ok(()),
+        }
     }
 
     /// Lazily decodes `roaring.bin` on first filtered, faceted, or year-sorted query (0 ms / 0 B
@@ -3297,22 +3309,13 @@ impl MmapSegment {
         }
     }
 
-    /// An error when a filter needs values of this segment that cannot be read.
+    /// An error when a filter needs the bitmaps and they cannot be read.
     pub(crate) fn check_filter(&self, filter: &FilterSpec) -> io::Result<()> {
         if filter.is_empty() {
-            return Ok(());
+            Ok(())
+        } else {
+            self.check_roaring()
         }
-        self.check_roaring()?;
-        self.check_own(filter.own.iter().map(own::OwnFilter::field))
-    }
-
-    /// The same for some of the own fields.
-    pub(crate) fn check_own<'a>(
-        &self,
-        mut fields: impl Iterator<Item = (&'a str, own::FieldKind)>,
-    ) -> io::Result<()> {
-        let Some(own) = &self.own else { return Ok(()) };
-        fields.try_for_each(|field| own.check_field(field))
     }
 
     /// The year of a document, for a search that sorts by it and so needs the bitmaps anyway.
@@ -3343,8 +3346,8 @@ impl MmapSegment {
                 .as_ref(),
         };
         let own = || {
-            let own = self.own.as_ref();
-            own.and_then(|own| own::segment::sort_key(own, internal_doc)).unwrap_or_default()
+            self.own()
+                .map_or_else(SortKey::default, |own| own::segment::sort_key(own, internal_doc))
         };
         let ext_id = self.external_id(internal_doc);
         if let Some(runs) = runs {

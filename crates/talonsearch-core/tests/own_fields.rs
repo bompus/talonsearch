@@ -851,7 +851,7 @@ fn whatever_needs_a_damaged_field_fails_and_the_rest_goes_on() {
     let dir = TempDir::new("damaged_field");
     let root = dir.at("index");
     drop({
-        let engine = products(&root, 300);
+        let engine = products(&root, 30_000);
         engine.flush_l0(1).unwrap();
         engine
     });
@@ -866,7 +866,7 @@ fn whatever_needs_a_damaged_field_fails_and_the_rest_goes_on() {
         let error = error.unwrap_or_else(|| panic!("{what} has an answer"));
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidData, "{what}");
         let said = error.to_string();
-        assert!(said.starts_with("field `in_stock`: fields.bin is damaged"), "{what}: {said}");
+        assert!(said.contains("/fields.bin is damaged"), "{what}: {said}");
     };
     for filter in [json!({ "in_stock": true }), json!({ "in_stock": { "not": true }, "price": 1 })]
     {
@@ -875,7 +875,7 @@ fn whatever_needs_a_damaged_field_fails_and_the_rest_goes_on() {
         refused(engine.search(&req()).err(), &what);
         refused(engine.first_hits(req(), None).err(), &what);
         refused(engine.search_ids(&req(), None).err(), &what);
-        refused(engine.search_now()(&req()).err(), &what);
+        refused(engine.search_now().and_then(|search| search(&req())).err(), &what);
         let several = SeveralIndexes::new(vec![("a", &engine), ("b", &engine)]).unwrap();
         refused(several.search(&req()).err(), &what);
         let scope = engine.mapper().read_filter(filter.clone()).unwrap();
@@ -887,9 +887,9 @@ fn whatever_needs_a_damaged_field_fails_and_the_rest_goes_on() {
     }
     assert_eq!(count(&engine, json!({ "price": { "max": 1 }, "brand": { "not": "x" } })), 5);
     // Another file has the documents, so a merge makes the field whole again.
-    write(&engine, 300..301);
+    write(&engine, 30_000..30_001);
     engine.compact(1).unwrap();
-    assert_eq!(count(&engine, json!({ "in_stock": true })), 151);
+    assert_eq!(count(&engine, json!({ "in_stock": true })), 15_001);
 }
 
 /// Documents with the same score come in the order of the disk, wherever they are.
@@ -999,26 +999,27 @@ fn damage_is_noticed_and_a_merge_repairs_it() {
     let path = file_of(&root, "fields.bin");
     let bytes = std::fs::read(&path).unwrap();
     let mut rng = Rng(9);
-    // Every byte of a small file is tried beside the code that reads it.
+    // Searches that need no own field go on.
+    let fails = |what: &str| {
+        let engine = TalonEngine::open_read_only_live(&root).unwrap();
+        let error = engine.search(&request(&engine, "*", &all, "relevance")).expect_err(what);
+        assert!(error.to_string().contains("fields.bin is damaged"), "{what}: {error}");
+        assert_eq!(count(&engine, json!({})), 4_200, "{what}");
+    };
     for round in 0..16 {
         let mut wrong = bytes.clone();
         let at = if round < 4 { round * 40 } else { rng.below(bytes.len()) };
         wrong[at] ^= 1 << rng.below(8);
         std::fs::write(&path, &wrong).unwrap();
-        // A segment that opens has a right head. Then every search that needs the field fails.
-        if let Ok(engine) = TalonEngine::open_read_only_live(&root) {
-            let found = engine.search(&request(&engine, "*", &all, "relevance"));
-            let error = found.expect_err(&format!("byte {at}")).to_string();
-            assert!(error.contains("fields.bin is damaged"), "{error}");
-        }
+        fails(&format!("byte {at}"));
         freeze::inspect(&root).unwrap_err();
     }
     for len in [0, 3, 19, 100, bytes.len() - 1] {
         std::fs::write(&path, &bytes[..len]).unwrap();
-        TalonEngine::open(&root).unwrap_err();
+        fails(&format!("{len} bytes"));
     }
     std::fs::remove_file(&path).unwrap();
-    assert!(TalonEngine::open(&root).unwrap_err().to_string().contains("fields.bin"));
+    fails("no file");
     let mut wrong = bytes.clone();
     wrong[bytes.len() - 5] ^= 4;
     std::fs::write(&path, &wrong).unwrap();
@@ -1027,4 +1028,32 @@ fn damage_is_noticed_and_a_merge_repairs_it() {
     write(&engine, 0..1);
     engine.compact(2).unwrap();
     assert_eq!(count(&engine, all), right);
+}
+
+/// Hits with the same score come in the order of the disk, which the field decides.
+#[test]
+fn equal_hits_have_no_order_without_the_field_that_decides_it() {
+    let dir = TempDir::new("damaged_order");
+    let root = dir.at("index");
+    let schema = r#"{"filters": {"price": "number"}, "disk_order": ["price"]}"#;
+    let engine = TalonEngine::create_empty(&root, serde_json::from_str(schema).unwrap()).unwrap();
+    for (id, price) in [(1, 1), (2, 100)] {
+        let doc = json!([{ "id": id, "title": "mug", "price": price }]).to_string();
+        engine.upsert(engine.mapper().parse_docs(doc.as_bytes()).unwrap()).unwrap();
+        engine.flush_l0(1).unwrap();
+    }
+    let first = |engine: &TalonEngine, sort: &str| {
+        let req = SearchRequest { limit: 1, ..request(engine, "mug", &json!({}), sort) };
+        engine.search(&req).map(|found| found.hits[0].id)
+    };
+    assert_eq!(first(&engine, "relevance").unwrap(), 2);
+    drop(engine);
+    let path = file_of(&root, "fields.bin");
+    let mut bytes = std::fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    let engine = TalonEngine::open(&root).unwrap();
+    let error = first(&engine, "relevance").unwrap_err();
+    assert!(talonsearch_core::is_damaged(&error), "{error}");
+    assert_eq!(first(&engine, "id_asc").unwrap(), 1);
 }

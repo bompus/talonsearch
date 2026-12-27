@@ -16,8 +16,8 @@ const FEW: u64 = 512;
 /// With more ranges than this, each value is looked up among them.
 const RANGES_APART: usize = 4;
 
-/// The column of a condition and the condition in its numbers. `None` when the field cannot be read,
-/// so that no document may pass.
+/// The column of a condition and the condition in its numbers. `None` when there is no such
+/// field, so that no document may pass.
 fn resolve<'a>(own: Option<&'a OwnFile>, filter: &OwnFilter) -> Option<(OwnColumn<'a>, Check)> {
     let column = own?.column_of(filter)?;
     let check = Check::new(filter, |text| column.find_text(text));
@@ -232,11 +232,10 @@ fn to_docs(mut words: Vec<u64>, first: usize, present: Option<&[u8]>) -> Roaring
 }
 
 /// As `sort_key_of` a document. `None` when it cannot be read.
-pub(crate) fn sort_key(own: &OwnFile, doc: u32) -> Option<SortKey> {
+pub(crate) fn sort_key(own: &OwnFile, doc: u32) -> SortKey {
     let mut key = SortKey::default();
     for (part, field) in key.iter_mut().zip(own.order) {
-        let Some(at) = field else { continue };
-        let column = own.field(at)?;
+        let Some(column) = field.and_then(|at| own.field(at)) else { continue };
         *part = match column.first_and_last(doc) {
             None => empty_key(column.kind()),
             Some((first, _)) if column.kind() == FieldKind::Text => {
@@ -245,7 +244,7 @@ pub(crate) fn sort_key(own: &OwnFile, doc: u32) -> Option<SortKey> {
             Some((_, last)) => number_key(Some(last)),
         };
     }
-    Some(key)
+    key
 }
 
 #[cfg(test)]

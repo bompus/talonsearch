@@ -137,40 +137,13 @@ pub(crate) struct Column<'a> {
     data: &'a [u8],
 }
 
-fn damaged() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "the values of a field are damaged")
-}
-
 impl<'a> Column<'a> {
-    /// Bytes that `open` has taken before.
-    pub(crate) fn opened(bytes: &'a [u8]) -> Option<Self> {
+    /// Reads what `pack` wrote. `None` for bytes that are too short.
+    pub(crate) fn open(bytes: &'a [u8]) -> Option<Self> {
         let (len, rest) = bytes.split_first_chunk()?;
         let len = u32::from_le_bytes(*len) as usize;
         let (entries, data) = rest.split_at_checked(len.div_ceil(BLOCK) * ENTRY)?;
         Some(Self { len, entries, data })
-    }
-
-    pub(crate) fn open(bytes: &'a [u8]) -> io::Result<Self> {
-        let column = Self::opened(bytes).ok_or_else(damaged)?;
-        // So that no search reads past the end.
-        let mut end = 0;
-        for block in 0..column.block_count() {
-            let entry = column.entry(block);
-            let bytes = match entry.bits {
-                0..=WIDEST => BLOCK / 8 * usize::from(entry.bits),
-                RAW => 8 * column.block_len(block),
-                _ => return Err(damaged()),
-            };
-            if entry.at != end || entry.decimals > MOST_DECIMALS {
-                return Err(damaged());
-            }
-            end += bytes;
-        }
-        if end == column.data.len() {
-            Ok(column)
-        } else {
-            Err(damaged())
-        }
     }
 
     pub(crate) const fn len(&self) -> usize {
@@ -534,25 +507,5 @@ mod tests {
         assert!(size("prices") < 2.6 && size("dates") < 3.7 && size("yes or no") < 0.2);
         assert!(size("moments") < 5.0);
         assert!(size("one value") == 0.0 && size("thirds") <= 8.1);
-    }
-
-    #[test]
-    fn damaged_bytes_are_refused_or_give_other_values() {
-        let (_, values) = kinds().swap_remove(9);
-        let right = pack(&values).unwrap();
-        for at in 0..right.len() {
-            for bit in [1, 128] {
-                let mut bytes = right.clone();
-                bytes[at] ^= bit;
-                if let Ok(column) = Column::open(&bytes) {
-                    let blocks = 0..column.block_count();
-                    column.find_range(1.0, 7.0, blocks, &mut vec![0; column.block_count() * 2]);
-                    (0..column.len()).for_each(|at| _ = column.get(at));
-                }
-            }
-        }
-        for len in 0..right.len() {
-            assert!(Column::open(&right[..len]).is_err());
-        }
     }
 }

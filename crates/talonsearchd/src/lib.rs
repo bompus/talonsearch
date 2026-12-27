@@ -3197,6 +3197,39 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Its filter needs the field. Without it, the sync does not know what to delete.
+    #[test]
+    fn a_sync_with_a_filter_on_a_damaged_field_says_so() {
+        let dir = std::env::temp_dir().join(format!("talon_damaged_sync_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let schema = serde_json::from_str(r#"{"filters":{"brand":"text"}}"#).unwrap();
+        let index = TalonEngine::create_empty(&dir.join("a"), schema).unwrap();
+        index.upsert(index.mapper().parse_docs(br#"[{"id":1,"brand":"x"}]"#).unwrap()).unwrap();
+        index.flush_l0(1).unwrap();
+        drop(index);
+        let segments = fs::read_dir(dir.join("a")).unwrap().map(|e| e.unwrap().path());
+        let path = segments.map(|s| s.join("fields.bin")).filter(|p| p.exists()).max().unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&path, bytes).unwrap();
+        let slow = SlowLog::new(None, false);
+        let reg = IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow).unwrap();
+        let reg = Arc::new(reg);
+        let ask = |path: &str, body: &[u8]| -> (String, Value) {
+            let (mut out, plain) = (Vec::new(), (false, ids::Accepted::default()));
+            let path = format!("/indexes/a/sync{path}");
+            let (status, _) =
+                dispatch_http("POST", &path, "", body, plain, &reg, &mut out, &mut None);
+            (status[..3].to_owned(), serde_json::from_slice(&out).unwrap())
+        };
+        let begun = ask("", br#"{"filter":{"brand":"x"}}"#).1;
+        let commit = format!("/{}/commit", begun["sync_id"].as_str().unwrap());
+        let (status, said) = ask(&commit, br#"{"allow_empty":true}"#);
+        assert!(status == "500" && said["code"] == "index_damaged", "{status} {said}");
+        drop(reg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// A client that sends its batch again, and one that commits all the same.
     #[test]
     fn a_session_whose_batch_could_not_be_written_deletes_nothing() {
