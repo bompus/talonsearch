@@ -82,6 +82,18 @@ fn mug() -> Value {
 }
 
 #[test]
+fn a_stored_number_comes_back_with_all_its_digits() {
+    let dir = TempDir::new("digits");
+    let schema = serde_json::from_value(json!({ "stored": ["n"] })).unwrap();
+    let eng = TalonEngine::create_empty(&dir.0, schema).unwrap();
+    let docs = r#"[{ "id": 1, "n": 920525.4452405323 }, { "id": 2, "n": 0.1234567890123456 }]"#;
+    eng.upsert(eng.mapper().parse_docs(docs.as_bytes()).unwrap()).unwrap();
+    let found: Vec<String> =
+        [1, 2].map(|id| eng.get_doc(id).unwrap().unwrap().extra).into_iter().collect();
+    assert_eq!(found, [r#"{"n":920525.4452405323}"#, r#"{"n":0.1234567890123456}"#]);
+}
+
+#[test]
 fn xxh64_matches_reference_vectors() {
     assert_eq!(xxh64(b""), 0xEF46_DB37_51D8_E999);
     assert_eq!(xxh64(b"a"), 0xD24E_C4F1_A98C_6E5B);
