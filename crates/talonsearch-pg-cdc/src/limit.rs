@@ -4,8 +4,9 @@
 //! 1. the limit: no index has a change from after it. It is raised before a write that would pass it, by
 //!    `AHEAD` more than needed, so that most commits find it high enough.
 //! 2. the writes of the indexes, at any moment after that, in their order.
-//! 3. the position: the indexes have, on disk, all changes before it. The server is told of it only then,
-//!    and keeps what comes after.
+//! 3. the position: the indexes have, on disk, all changes before it, and the limit is past every row that
+//!    was read from a table to make them so. The server is told of the position only then, and keeps what
+//!    comes after.
 //!
 //! So always: position <= what the indexes have <= limit. While only tables that nobody follows change, the
 //! position passes the limit without a change in between, so the later of the two is the one that counts.
@@ -79,6 +80,15 @@ impl Limit {
     pub(crate) fn close(&mut self, lsn: u64) {
         self.has_read_to(lsn);
         self.is_open = false;
+    }
+
+    /// Call before a position is saved. What was read can also have led to leaving a change out.
+    pub(crate) fn cover_reads(&mut self) -> io::Result<()> {
+        let read_to = self.read_to.get();
+        if read_to > self.on_disk {
+            self.save(read_to)?;
+        }
+        Ok(())
     }
 
     /// Call before the indexes get changes from before `lsn`.

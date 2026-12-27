@@ -257,6 +257,7 @@ impl CdcProcessor {
     fn save(&mut self) -> io::Result<()> {
         if self.applied > self.stats.last_lsn {
             self.targets.sync()?;
+            self.limit.as_mut().map_or(Ok(()), Limit::cover_reads)?;
             if let Some(ref p) = self.checkpoint_path {
                 write_lsn_atomic(p, self.applied)?;
             }
@@ -1083,12 +1084,25 @@ mod tests {
         proc.end_session().unwrap();
         assert_eq!((limit(), proc.last_lsn()), (900, 300));
 
+        // Also when the row was gone by then, and nothing is written: the change was left out for that.
+        proc.set_fetch_row(Arc::new(|_, _, _, _| Ok((None, 950))));
+        proc.apply_message(begin(390)).unwrap();
+        proc.apply_message(PgOutputMsg::Update {
+            rel_id: 1,
+            old_tuple: None,
+            new_tuple: row("3", TupleValue::UnchangedToast),
+        })
+        .unwrap();
+        proc.apply_message(commit(400)).unwrap();
+        proc.end_session().unwrap();
+        assert_eq!((limit(), proc.last_lsn()), (950, 400));
+
         // An index is emptied before the transaction ends.
         proc.apply_message(begin(990)).unwrap();
         proc.apply_message(PgOutputMsg::Truncate { rel_ids: vec![1] }).unwrap();
         assert!(engine.get_doc(1).unwrap().is_none() && limit() > 990);
         proc.end_session().unwrap();
-        assert!(limit() > 990 && proc.last_lsn() == 300);
+        assert!(limit() > 990 && proc.last_lsn() == 400);
         // The server sends it again.
         proc.begin_session();
         proc.apply_message(begin(990)).unwrap();
