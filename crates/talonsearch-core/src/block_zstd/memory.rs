@@ -22,6 +22,8 @@ fn layout(size: usize) -> Option<Layout> {
 }
 
 fn get(size: usize, take: unsafe fn(Layout) -> *mut u8) -> *mut c_void {
+    #[cfg(test)]
+    tests::ASKED.set(tests::ASKED.get() + 1);
     let Some(layout) = layout(size) else { return std::ptr::null_mut() };
     // SAFETY: the layout is never empty, and the block begins with the room for its size.
     unsafe {
@@ -60,6 +62,12 @@ unsafe extern "C" fn talonsearch_c_free(block: *mut c_void) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+
+    thread_local! {
+        /// How often this thread has asked for memory here.
+        pub(super) static ASKED: Cell<usize> = const { Cell::new(0) };
+    }
 
     /// So that a build without `.cargo/config.toml` is noticed.
     #[test]
@@ -68,13 +76,14 @@ mod tests {
             fn ZSTD_createCCtx() -> *mut c_void;
             fn ZSTD_freeCCtx(context: *mut c_void) -> usize;
         }
-        // SAFETY: a new context, which is a block of `get` with its size before it.
-        unsafe {
+        let before = ASKED.get();
+        // SAFETY: zstd frees what it made, and takes a null pointer too.
+        let (is_made, freed) = unsafe {
             let context = ZSTD_createCCtx();
-            let size = context.cast::<u8>().sub(HEAD).cast::<[u8; 8]>().read();
-            assert!((1_000..100_000).contains(&usize::from_ne_bytes(size)), "{size:?}");
-            assert_eq!(ZSTD_freeCCtx(context), 0);
-        }
+            (!context.is_null(), ZSTD_freeCCtx(context))
+        };
+        assert_eq!((is_made, freed), (true, 0));
+        assert!(ASKED.get() > before, "zstd was built without `.cargo/config.toml`");
     }
 
     #[test]

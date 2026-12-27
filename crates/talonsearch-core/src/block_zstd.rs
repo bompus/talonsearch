@@ -8,7 +8,13 @@ mod c;
 #[cfg(bun_zstd)]
 mod bun;
 
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+// The targets that `.cargo/config.toml` names, with pointers of 64 bits.
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    target_pointer_width = "64",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
 #[expect(unsafe_code, reason = "malloc, calloc and free for the C zstd")]
 mod memory;
 
