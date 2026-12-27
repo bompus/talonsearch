@@ -921,12 +921,123 @@ fn javascript_can_send_back_the_values_of_every_hit() {
             json!({ "query": "*", "sort": ["price", "id"], "limit": 1, "after": after });
         mapper.rewrite_search(&mut asked).unwrap();
         let asked: ParsedSearchRequest = serde_json::from_value(asked).unwrap();
-        let hits = engine.search(&asked.into_search_request(&mapper).unwrap()).unwrap().hits;
+        let hits = engine.search(&asked.into_search_request(mapper).unwrap()).unwrap().hits;
         let Some(hit) = hits.first() else { break };
         found.push(hit.id - (1 << 60));
         after = json!(hit.sort);
     }
     assert_eq!(found, [1, 3, 0, 2]);
+}
+
+/// Any order over one or several indexes, with either kind of ID, for JavaScript and for others: the pages
+/// after the last hit of the one before are together the whole list, whatever their size.
+#[test]
+fn the_pages_of_every_order_are_together_the_whole_list() {
+    let dir = TempDir::new("walks");
+    let mut rng = Rng(77);
+    let (mut same_ids, mut large) = (0, 0);
+    for round in 0..60 {
+        let has_text_ids = rng.one_in(2);
+        let ids = if has_text_ids { r#", "id_type": "string""# } else { "" };
+        let schema = format!(
+            r#"{{"filters": {{"brand": "text", "price": "number", "at": "date", "new": "boolean"}}{ids}}}"#
+        );
+        // Few different values, so that many hits are equal.
+        let doc = |rng: &mut Rng| {
+            let id = rng.below(25) as u64;
+            // Some are beyond what JavaScript keeps.
+            let id = if id % 3 == 0 { id } else { (1 << 60) + id };
+            let brand = [json!("Ärzte"), json!("arzte"), json!(["b", "A"]), json!(null)];
+            let price = ["1", "2.5", "9007199254740992", "-1e300", ""];
+            json!({
+                "id": if has_text_ids { json!(format!("Id {id}")) } else { json!(id) },
+                "title": format!("mug {}", "word ".repeat(rng.below(4))),
+                "brand": brand[rng.below(4)], "price": price[rng.below(5)],
+                "at": (["2026-01-01", "2026-01-01T00:00:00.001Z", ""][rng.below(3)]),
+                "new": rng.one_in(2),
+            })
+        };
+        let count = 1 + rng.below(3);
+        let engines: Vec<TalonEngine> = (0..count)
+            .map(|at| {
+                let docs: Vec<Value> = (0..40).map(|_| doc(&mut rng)).collect();
+                let on_disk = [0, 20, 40][rng.below(3)];
+                let engine =
+                    brands(&dir.at(&format!("{round}-{at}")), &schema, &docs[..on_disk], on_disk);
+                // A second segment, and some of the same documents again in memory.
+                engine
+                    .upsert(engine.mapper().docs_from_value(docs[on_disk..].into()).unwrap())
+                    .unwrap();
+                if rng.one_in(2) {
+                    engine.flush_l0(1).unwrap();
+                }
+                engine
+                    .upsert(engine.mapper().docs_from_value(vec![doc(&mut rng)].into()).unwrap())
+                    .unwrap();
+                engine
+            })
+            .collect();
+        let names = ["a", "b", "c"];
+        let several = SeveralIndexes::new(names.into_iter().zip(&engines).collect()).unwrap();
+        for _ in 0..6 {
+            let mut fields = vec!["brand", "price", "at", "new"];
+            let mut sort: Vec<String> = Vec::new();
+            for _ in 0..rng.below(4) {
+                let field = fields.swap_remove(rng.below(fields.len()));
+                sort.push(format!("{}{field}", if rng.one_in(2) { "-" } else { "" }));
+            }
+            sort.push(if rng.one_in(2) { "id" } else { "-id" }.to_owned());
+            let filter = [json!({}), json!({ "new": true })][rng.below(2)].clone();
+            let asked = json!({ "query": (["*", "mug", "word"][rng.below(3)]), "sort": sort, "filter": filter });
+            let is_one = count == 1 && rng.one_in(2);
+            for mapper in [engines[0].mapper(), engines[0].mapper().for_javascript()] {
+                let read = |limit: usize, after: &Value| {
+                    let mut asked = asked.clone();
+                    (asked["limit"], asked["after"]) = (limit.into(), after.clone());
+                    mapper.rewrite_search(&mut asked).unwrap_or_else(|e| panic!("{e}: {asked}"));
+                    let parsed: ParsedSearchRequest = serde_json::from_value(asked).unwrap();
+                    parsed.into_search_request(mapper).unwrap()
+                };
+                let search = |limit: usize, after: &Value| {
+                    let request = read(limit, after);
+                    let found =
+                        if is_one { engines[0].search(&request) } else { several.search(&request) };
+                    found.unwrap().hits
+                };
+                let is = |hits: &[SearchHit]| -> Vec<(Option<String>, u64, Value)> {
+                    hits.iter().map(|hit| (hit.index.clone(), hit.id, json!(hit.sort))).collect()
+                };
+                let whole = is(&search(1000, &Value::Null));
+                same_ids += whole.windows(2).filter(|two| two[0].1 == two[1].1).count();
+                large += whole
+                    .iter()
+                    .filter(|hit| hit.2.to_string().contains("9007199254740992"))
+                    .count();
+                for size in [1, 2, 3, 1 + rng.below(whole.len() + 1), whole.len().max(1)] {
+                    let (mut all, mut after) = (Vec::new(), Value::Null);
+                    loop {
+                        let hits = is(&search(size, &after));
+                        let Some(last) = hits.last() else { break };
+                        after = last.2.clone();
+                        all.extend(hits);
+                    }
+                    assert_eq!(all, whole, "{asked}, {count} indexes, {size} each");
+                }
+                // The pages of one moment give the same values.
+                if is_one {
+                    let (mut hits, mut more) =
+                        engines[0].first_hits(read(1 + rng.below(9), &Value::Null), None).unwrap();
+                    while let Some(pages) = more {
+                        let next = engines[0].next_hits(pages).unwrap();
+                        hits.extend(next.0);
+                        more = next.1;
+                    }
+                    assert_eq!(is(&hits), whole, "{asked} page by page");
+                }
+            }
+        }
+    }
+    assert!(same_ids > 100 && large > 100, "{same_ids} {large}");
 }
 
 /// Texts without regard to capitals and accents, of which the documents here have only one.
