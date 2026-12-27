@@ -145,6 +145,29 @@ describe("fields of one's own", () => {
     plain.close();
   });
 
+  test("several indexes are counted and ordered as one", async () => {
+    const opts: SimpleSearchOptions = {
+      sort: ["price", "id"],
+      facets: ["brand"],
+      filter: { price: { max: 20 } },
+    };
+    const both = { first: index, second: index };
+    const found = TalonNativeIndex.searchIndexes(both, "mug", opts);
+    expect(found.hits.map((hit) => [hit.index, hit.id])).toEqual([
+      ["first", 2],
+      ["second", 2],
+      ["first", 1],
+      ["second", 1],
+    ]);
+    expect(found.counts?.["brand"]?.values?.[0]).toEqual({ value: "Acme", count: 4 });
+    const one = TalonNativeIndex.searchIndexes({ goods: index }, "mug", opts);
+    expect(await client.searchIndexes<AnyDoc>(["goods"], "mug", opts)).toEqual(one);
+    const after = [1, Number.MAX_SAFE_INTEGER + 1];
+    const beyond = () =>
+      TalonNativeIndex.searchIndexes(both, "*", { sort: ["price", "id"], after });
+    expect(beyond).toThrow("rounded");
+  });
+
   test("a visitor gets only what the application allows", async () => {
     type Answer = SearchResponse<AnyDoc> & { error?: string };
     const ask = async (handler: (req: Request) => Promise<Response>, request: string | object) => {
