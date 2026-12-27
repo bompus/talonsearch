@@ -44,6 +44,12 @@ export function databaseSuite(
     const pg = label === "PostgreSQL";
     const uuid = (n: number) => `0198c7a2-7e5b-7c31-9f64-0000000000${String(n).padStart(2, "0")}`;
 
+    /** Several values in one column. MariaDB has JSON as text. */
+    const list = (...values: string[]) => {
+      const json = JSON.stringify(values);
+      return pg ? `{${json.slice(1, -1)}}` : json;
+    };
+
     beforeAll(async () => {
       db = await start(path.join(tmpDir, `db-${label}`));
       front = await freePort();
@@ -53,16 +59,16 @@ export function databaseSuite(
         id ${pg ? "uuid" : "varchar(36)"} PRIMARY KEY, name text NOT NULL, summary text, description text,
         account_id int, state varchar(20), price ${pg ? "numeric" : "decimal(10,2)"}, attrs ${json},
         in_stock ${pg ? "boolean" : "tinyint(1)"}, created_at timestamp NULL, deleted_at timestamp NULL,
-        password_hash text)`);
+        password_hash text, tags ${pg ? "text[]" : json})`);
       db.exec(`CREATE TABLE makers (id int PRIMARY KEY, title varchar(100))`);
       db.exec(`CREATE TABLE notes (id int PRIMARY KEY, title varchar(100), maker_id int)`);
       db.exec(
         `CREATE TABLE notes_big (id char(4) PRIMARY KEY, title varchar(100), intro text, body ${pg ? "text" : "mediumtext"}, deleted_at timestamp NULL)`,
       );
       db.exec(`INSERT INTO products VALUES
-        ('${uuid(1)}', 'Enamel Mug', 'Camping', 'Holds 350 ml', 7, 'active', 12.5, '{"colour":"red"}', ${pg ? "true" : "1"}, '2026-03-01 09:00:00', NULL, 'secret'),
-        ('${uuid(2)}', 'Old Mug', NULL, NULL, 7, 'active', 1, NULL, NULL, NULL, '2026-01-01 00:00:00', 'secret'),
-        ('${uuid(3)}', 'Tin Plate', NULL, 'Flat', 8, 'draft', NULL, NULL, ${pg ? "false" : "0"}, NULL, NULL, 'secret')`);
+        ('${uuid(1)}', 'Enamel Mug', 'Camping', 'Holds 350 ml', 7, 'active', 12.5, '{"colour":"red"}', ${pg ? "true" : "1"}, '2026-03-01 09:00:00', NULL, 'secret', '${list("camping", "dark red")}'),
+        ('${uuid(2)}', 'Old Mug', NULL, NULL, 7, 'active', 1, NULL, NULL, NULL, '2026-01-01 00:00:00', 'secret', NULL),
+        ('${uuid(3)}', 'Tin Plate', NULL, 'Flat', 8, 'draft', NULL, NULL, ${pg ? "false" : "0"}, NULL, NULL, 'secret', NULL)`);
       db.exec(`INSERT INTO makers VALUES (1, 'Acme Pottery')`);
       db.exec(`INSERT INTO notes VALUES (1, 'Glaze recipe', 1)`);
     }, 60_000);
@@ -92,6 +98,7 @@ export function databaseSuite(
       const port = await freePort();
       config.http = `127.0.0.1:${port}`;
       config.indexes.products.stored = ["price", "attrs", "in_stock", "summary", "description"];
+      config.indexes.products.filters = { price: "number", tags: "text", in_stock: "boolean" };
       delete config.indexes.notes;
       config.indexes.notes_big.fields.body = ["intro", "body"];
       config.indexes.notes_by_maker = {
@@ -312,6 +319,14 @@ export function databaseSuite(
       }
 
       await startServe();
+      const own = { price: { max: 20 }, tags: "dark red", in_stock: true };
+      expect((await products.search("mug", { filter: own })).total_hits).toBe(1);
+      db.exec(`UPDATE products SET tags = '${list("tin")}', price = 30 WHERE id = '${uuid(1)}'`);
+      await until("the new tag", async () => {
+        const found = await products.search("mug", { filter: { tags: "tin" }, sort: ["-price"] });
+        return found.hits[0]?.sort?.[0] === 30;
+      });
+      expect((await products.search("mug", { filter: own })).total_hits).toBe(0);
       for (const extra of [[], ["--rebuild"]]) {
         const busy = run(dir, ["sync", "makers", ...extra], env);
         expect([busy.code, busy.err]).toEqual([1, expect.stringContaining("or stop it first")]);
