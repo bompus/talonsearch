@@ -308,6 +308,9 @@ pub struct SegmentMeta {
     /// `WORD_RULES` of the program that built the segment. 0 when it did not say.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub word_rules: u32,
+    /// Whether the segment was written with `sums.bin`, so that one without it is damaged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) has_sums: bool,
 }
 
 #[expect(clippy::trivially_copy_pass_by_ref, reason = "serde passes a reference")]
@@ -872,6 +875,7 @@ pub fn build_empty_segment(index_dir: &Path, schema: &IndexSchema) -> io::Result
         docstore_block_size: schema.normalized_docstore_block_size() as u16,
         raw_bytes: 0,
         word_rules: WORD_RULES,
+        has_sums: true,
     };
     fs::write(
         index_dir.join("meta.json"),
@@ -1236,6 +1240,7 @@ fn write_segment(
         docstore_block_size: block_size as u16,
         raw_bytes,
         word_rules: WORD_RULES,
+        has_sums: true,
     };
     fs::write(
         index_dir.join("meta.json"),
@@ -3049,6 +3054,9 @@ impl MmapSegment {
                 meta.word_rules
             );
             return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+        }
+        if meta.has_sums && !sums.are_there() {
+            return Err(sums.missing().into());
         }
 
         let open = |name| sums.file(index_dir, name);

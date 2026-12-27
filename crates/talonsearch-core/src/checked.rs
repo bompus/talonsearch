@@ -161,6 +161,11 @@ impl SegmentSums {
         known(e).unwrap_or_else(|| said(&self.segment, name, &self.damaged, e))
     }
 
+    /// The error of a segment that was written with checksums and has none.
+    pub(crate) fn missing(&self) -> Damaged {
+        said(&self.segment, SUMS, &self.damaged, "it is missing")
+    }
+
     /// Set once a file of the segment was found to be damaged.
     pub(crate) fn damaged(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.damaged)

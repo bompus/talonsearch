@@ -569,3 +569,24 @@ fn a_cut_file_of_documents_takes_only_its_last_block_along() {
     drop(engine);
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// Without its checksums, nothing would notice a wrong byte in the other files.
+#[test]
+fn a_segment_that_lost_its_checksums_is_damaged_and_an_older_one_is_not() {
+    let (root, segment, _) = undamaged("sums");
+    std::fs::remove_file(segment.join("sums.bin")).unwrap();
+    let said = damage(TalonEngine::open(&root), "without sums.bin");
+    assert!(said.contains("sums.bin is damaged (it is missing)"), "{said}");
+    // Segments of earlier versions have none, and do not say that they should.
+    let meta = segment.join("meta.json");
+    let mut old: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&meta).unwrap()).unwrap();
+    assert_eq!(old.as_object_mut().unwrap().remove("has_sums"), Some(json!(true)));
+    std::fs::write(&meta, old.to_string()).unwrap();
+    let engine = TalonEngine::open(&root).unwrap();
+    assert_eq!(engine.search(&ask(&engine, json!({ "q": "cup" }))).unwrap().total_hits, 8);
+    engine.compact(1).unwrap();
+    assert!(newest_segment(&root).join("sums.bin").exists());
+    drop(engine);
+    std::fs::remove_dir_all(&root).unwrap();
+}

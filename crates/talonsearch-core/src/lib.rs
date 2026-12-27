@@ -281,6 +281,7 @@ fn aggregate_meta(segments: &[Arc<MmapSegment>], tombstones: &[SegmentTombstones
             .map_or(segment::DOC_STORE_BLOCK_SIZE as u16, |s| s.meta.docstore_block_size),
         raw_bytes,
         word_rules: 0,
+        has_sums: false,
     }
 }
 
@@ -913,7 +914,18 @@ impl EngineCore {
     ) -> std::io::Result<Option<EngineSnapshot>> {
         let (generation, wal_offset) = shm.snapshot_versions();
         let access = Access::Read(generation, wal_offset);
-        let mut s = Self::load_snapshot_from_manifest(root_dir, schema, access, prev)?;
+        let mut s = match Self::load_snapshot_from_manifest(root_dir, schema, access, prev) {
+            // The writer has deleted a segment meanwhile, and had published another state before.
+            Err(e)
+                if is_damaged(&e)
+                    && (shm.snapshot_versions().0 != generation
+                        || !shm.is_still(&root_dir.join("state.shm"))
+                        || !root_dir.join("manifest.json").exists()) =>
+            {
+                return Ok(None);
+            }
+            loaded => loaded?,
+        };
         if Self::read_manifest(root_dir)?.generation != s.generation {
             return Ok(None);
         }

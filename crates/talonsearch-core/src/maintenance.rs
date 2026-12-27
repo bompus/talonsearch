@@ -1883,6 +1883,7 @@ pub(crate) mod tests {
                 serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
             assert!(v["raw_bytes"].as_u64().unwrap() > 0);
             v["raw_bytes"] = (200u64 << 20).into();
+            v["has_sums"] = false.into();
             fs::write(&meta, v.to_string()).unwrap();
             fs::remove_file(meta.with_file_name("sums.bin")).unwrap();
         }
