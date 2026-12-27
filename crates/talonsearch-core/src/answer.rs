@@ -14,6 +14,7 @@ pub fn write_answer(out: &mut Vec<u8>, answer: &SearchResponse, mapper: &DocMapp
         total_hits,
         facets,
         counts,
+        next,
         profile,
         corrected,
         did_you_mean,
@@ -30,6 +31,7 @@ pub fn write_answer(out: &mut Vec<u8>, answer: &SearchResponse, mapper: &DocMapp
     write_number(out, "],\"total_hits\":", *total_hits);
     write_some(out, ",\"facets\":", facets.as_ref());
     write_some(out, ",\"counts\":", counts.as_ref());
+    write_some(out, ",\"next\":", next.as_ref());
     write_some(out, ",\"profile\":", profile.as_ref());
     write_some(out, ",\"corrected\":", Some(corrected).filter(|words| !words.is_empty()));
     write_some(out, ",\"did_you_mean\":", did_you_mean.as_ref());
@@ -47,8 +49,7 @@ fn room(hit: &SearchHit) -> usize {
 }
 
 fn write_hit(out: &mut Vec<u8>, hit: &SearchHit, mapper: &DocMapper) {
-    let SearchHit { index, id, key, score, snippet, highlighted_title, sort, doc, explanation } =
-        hit;
+    let SearchHit { index, id, key, score, snippet, highlighted_title, doc, explanation } = hit;
     out.push(b'{');
     if let Some(index) = index {
         write_text(out, "\"index\":", index);
@@ -79,7 +80,6 @@ fn write_hit(out: &mut Vec<u8>, hit: &SearchHit, mapper: &DocMapper) {
         }
     }
     write_some(out, ",\"explanation\":", explanation.as_ref());
-    write_some(out, ",\"sort\":", sort.as_ref());
     out.push(b'}');
 }
 
@@ -208,7 +208,6 @@ mod tests {
             score,
             snippet: some(2),
             highlighted_title: some(3),
-            sort: has(12).then(|| vec![json!(text), json!(null), json!(0.1), json!(u64::MAX)]),
             doc: has(4).then_some(doc),
             explanation: has(5).then(|| from_value(explanation).unwrap()),
         };
@@ -218,6 +217,7 @@ mod tests {
             total_hits: parts as u64 * 1_000_000_007,
             facets: has(6).then(FacetCounts::default),
             counts: has(11).then(|| [(text.to_owned(), from_value(counts).unwrap())].into()),
+            next: has(12).then(|| vec![json!(text), json!(null), json!(0.1), json!(u64::MAX)]),
             profile: has(7).then(|| from_value(profile).unwrap()),
             corrected: if has(8) { vec![correction] } else { Vec::new() },
             did_you_mean: some(9),

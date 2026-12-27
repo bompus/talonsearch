@@ -42,7 +42,7 @@ use self::scorers::{
     search_l1_groups_and, search_l1_match_all, search_l1_metas_scored, search_l1_synonym_and,
     search_l1_terms_general,
 };
-use self::sorted::SortedHit;
+use self::sorted::{Only, SortedHit};
 use crate::analyzer::{lowercase, Analyzer};
 use crate::checked::whole;
 use crate::codec::{bm25f_score_from_qtf, from_whole_score, idf, pack_bm25f_tf, whole_score};
@@ -53,7 +53,7 @@ use crate::doc::{
     ScoreExplain, SearchHit, SearchRequest, SearchResponse, SortBy, TermExplain, MAX_SEARCH_LIMIT,
 };
 use crate::memtable::{bm25f_weighted_score, CanonicalKey, L0Counts, L0Exclude, L0Hit, L0Memtable};
-use crate::own::{After, SortKey};
+use crate::own::{After, FieldCounts, SortKey};
 use crate::schema::{IdType, IndexSchema};
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
 use crate::snippet::SnippetOpts;
@@ -65,7 +65,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::io;
 use std::sync::Arc;
 use std::time::Instant;
@@ -159,18 +159,18 @@ fn run_segments_scored<F>(
                       seg: &MmapSegment,
                       ts: &SegmentTombstones,
                       start: Cutoff<'_>|
-     -> (Vec<InternalHit>, u64, FoundIn) {
+     -> (Vec<InternalHit>, u64, Option<Box<FoundIn>>) {
         if seg.meta.doc_count == 0 {
-            return (Vec::new(), 0, FoundIn::default());
+            return (Vec::new(), 0, None);
         }
-        let resolved = match only.map(|only| &only[seg_idx]) {
+        let resolved = match only.map(|only| &only.segments[seg_idx]) {
             None if allows_all => None,
             None => resolve_filter_cached(seg, filter),
             Some(only) if only.is_empty() => Some(CachedFilter::Empty),
             Some(only) => Some(CachedFilter::Bitmap(Arc::new(only.clone()))),
         };
         if matches!(resolved, Some(CachedFilter::Empty)) {
-            return (Vec::new(), 0, FoundIn::default());
+            return (Vec::new(), 0, None);
         }
         let filter_bm = match &resolved {
             Some(CachedFilter::Bitmap(bm)) => Some(bm.as_ref()),
@@ -219,11 +219,12 @@ fn run_segments_scored<F>(
                 sort_year: if need_sort_year { seg.year(sd.doc_id) } else { 0 },
             })
             .collect();
-        let docs = facet_bm.unwrap_or_default();
-        let seg_facets = FoundIn {
-            built_in: built_in.then(|| compute_facets(seg, &docs, filter)),
-            docs: matched.then_some(docs),
-        };
+        let seg_facets = facet_bm.map(|docs| {
+            Box::new(FoundIn {
+                built_in: built_in.then(|| compute_facets(seg, &docs, filter)),
+                docs: matched.then_some(docs),
+            })
+        });
         (seg_hits, seg_total, seg_facets)
     };
 
@@ -246,7 +247,7 @@ fn run_segments_scored<F>(
 
     if parallel {
         let best = SharedBest::new(fetch_limit);
-        let per_seg: Vec<(Vec<InternalHit>, u64, FoundIn)> = segments
+        let per_seg: Vec<(Vec<InternalHit>, u64, Option<Box<FoundIn>>)> = segments
             .par_iter()
             .zip(tombstones.par_iter())
             .enumerate()
@@ -263,7 +264,9 @@ fn run_segments_scored<F>(
         for (seg_idx, (mut seg_hits, seg_total, seg_facets)) in per_seg.into_iter().enumerate() {
             *total_hits += seg_total;
             all_hits.append(&mut seg_hits);
-            merged_facets.add_segment(seg_idx, seg_facets);
+            if let Some(found) = seg_facets {
+                merged_facets.add_segment(seg_idx, *found);
+            }
         }
         if let Some(r) = recorder {
             r.segments_end();
@@ -282,7 +285,9 @@ fn run_segments_scored<F>(
             running_thr.push_hits(&seg_hits);
         }
         all_hits.append(&mut seg_hits);
-        merged_facets.add_segment(seg_idx, seg_facets);
+        if let Some(found) = seg_facets {
+            merged_facets.add_segment(seg_idx, *found);
+        }
     }
     if let Some(r) = recorder {
         r.segments_end();
@@ -384,9 +389,9 @@ pub(crate) struct Part<'a> {
     pub(crate) tombstones: &'a [SegmentTombstones],
     pub(crate) l0: &'a L0Memtable,
     /// The documents in memory that a search leaves out, in place of those with its excluded words.
-    pub(crate) l0_excluded: Option<L0Exclude<'a>>,
-    /// For each segment, the only documents that a search looks at. They have to pass its filter.
-    pub(crate) only: Option<&'a [RoaringBitmap]>,
+    pub(crate) l0_excluded: Option<&'a FxHashSet<u32>>,
+    /// The only documents that a search looks at. They have to pass its filter.
+    pub(crate) only: Option<&'a Only>,
 }
 
 impl<'a> Part<'a> {
@@ -410,6 +415,10 @@ impl<'a> Part<'a> {
     /// An error when the search needs the bitmaps or own fields of a segment and they cannot be read, or
     /// when `after` is from a hit of another kind of search.
     fn check_filter(&self, req: &SearchRequest) -> io::Result<()> {
+        let by_year = matches!(req.sort_by, SortBy::YearDesc | SortBy::YearAsc);
+        if req.filter.is_empty() && !req.need_facets && !by_year && req.after.is_empty() {
+            return Ok(());
+        }
         let has_index = matches!(req.after.last(), Some(After::Index(_)));
         if !req.after.is_empty() && has_index != self.name.is_some() {
             return Err(invalid_input(if has_index {
@@ -417,10 +426,6 @@ impl<'a> Part<'a> {
             } else {
                 "`after` has no number of an index at its end, which a search of several indexes needs, as two can have the same ID; send the whole `next` of the page before"
             }));
-        }
-        let by_year = matches!(req.sort_by, SortBy::YearDesc | SortBy::YearAsc);
-        if req.filter.is_empty() && !req.need_facets && !by_year {
-            return Ok(());
         }
         self.segments.iter().try_for_each(|s| {
             if req.need_facets || by_year {
@@ -564,14 +569,14 @@ fn execute_search_multi_inner(
     let offset = if unclamped { req.offset } else { req.effective_offset() };
     let single_clean = segments.len() == 1 && l0.is_empty();
     let custom_sort = req.sort_by != SortBy::Relevance;
+    let wants_own = !(req.facets.is_empty() && req.sort.is_empty());
 
     // Zero-allocation fast path for the hottest query shape: 1 segment, empty L0, 1 term, no
     // synonyms/highlights/docs/string IDs/offset/exclusions/field_weights/custom-sort/explain/profile (Q1/Q2/Q6/Q7).
     if single_clean
         && part.name.is_none()
         && !req.include_docs
-        && req.facets.is_empty()
-        && req.sort.is_empty()
+        && !wants_own
         && !keys
         && offset == 0
         && schema.synonyms.is_empty()
@@ -597,27 +602,54 @@ fn execute_search_multi_inner(
         }
     }
 
+    let (ranked, own) = if wants_own {
+        let (ranked, own) = rank_with_own(part, schema, req, offset, limit, recorder.as_ref())?;
+        (ranked, Some(own))
+    } else {
+        (rank(part, schema, req, None, offset, limit, recorder.as_ref()), None)
+    };
+    let hits = read_hits(part, schema, req, keys, &ranked.hits, &ranked.words)?;
+    let profile = recorder.map(|r| Box::new(r.finish(l0.len())));
+    let Ranked { total_hits, facets, .. } = ranked;
+    let mut response =
+        SearchResponse { hits, total_hits, facets, profile, ..SearchResponse::default() };
+    if let Some(own) = own {
+        (response.counts, response.next) = own;
+    }
+    Ok(response)
+}
+
+/// What a search says of own fields: the counts, and how the next page begins.
+type OwnAnswer = (Option<BTreeMap<String, FieldCounts>>, Option<Vec<Value>>);
+
+/// `rank` for a search that counts own fields or orders by them. Apart from it, so that others carry
+/// nothing of this.
+#[inline(never)]
+fn rank_with_own(
+    part: Part<'_>,
+    schema: &IndexSchema,
+    req: &SearchRequest,
+    offset: usize,
+    limit: usize,
+    recorder: Option<&Recorder>,
+) -> io::Result<(Ranked, OwnAnswer)> {
     let (mut ranked, to_count) = rank_and_match(
         req,
         |req| {
             let (offset, limit) = if req.sort.is_empty() { (offset, limit) } else { (0, 1) };
-            rank(part, schema, req, None, offset, limit, recorder.as_ref())
+            rank(part, schema, req, None, offset, limit, recorder)
         },
         |req| rank(part, schema, req, None, 0, 1, None),
     );
-    let matched = [std::mem::take(&mut ranked.matched)];
+    let matched = [*ranked.matched.take().unwrap_or_default()];
     let counts = count(&[part], to_count.as_ref().map_or(&matched, std::slice::from_ref), req);
     let mut sorted = Vec::new();
     if !req.sort.is_empty() {
         sorted = sort_one(part, schema, req, &matched, offset, limit);
         ranked.hits = sorted.iter().map(|sorted| sorted.hit).collect();
     }
-    let hits = read_hits(part, schema, req, keys, &ranked.hits, &ranked.words)?;
     let next = next_page(&[part], schema, &mut sorted, req, limit)?;
-    let profile = recorder.map(|r| Box::new(r.finish(l0.len())));
-    let Ranked { total_hits, facets, .. } = ranked;
-    let response = SearchResponse { hits, total_hits, facets, counts, ..SearchResponse::default() };
-    Ok(SearchResponse { next, profile, ..response })
+    Ok((ranked, (counts, next)))
 }
 
 /// The hits of one index in the order of own fields, of the documents that a search found.
@@ -631,8 +663,7 @@ fn sort_one(
 ) -> Vec<SortedHit> {
     let scored = sorted::scored(req);
     sorted::page(&[part], matched, req, offset, limit, &|only, count| {
-        let part =
-            Part { only: Some(&only[0].segments), l0_excluded: Some(only[0].in_memory()), ..part };
+        let part = Part { only: Some(&only[0]), ..part };
         let ranked = rank(part, schema, &scored, None, 0, count, None);
         ranked.hits.into_iter().map(|hit| (0, hit)).collect()
     })
@@ -669,7 +700,6 @@ fn next_page(
 }
 
 /// What a search found in one segment, as far as it was wanted.
-#[derive(Default)]
 struct FoundIn {
     built_in: Option<FacetCounts>,
     docs: Option<RoaringBitmap>,
@@ -678,12 +708,13 @@ struct FoundIn {
 /// What a search gathers of all documents that it finds, as far as it is `Some`.
 struct Gathered<'a> {
     /// See [`Part::only`].
-    only: Option<&'a [RoaringBitmap]>,
+    only: Option<&'a Only>,
     built_in: Option<FacetCounts>,
-    matched: Option<Matched>,
+    matched: Option<Box<Matched>>,
 }
 
 impl Gathered<'_> {
+    #[inline(never)]
     fn add_segment(&mut self, at: usize, found: FoundIn) {
         if let (Some(sum), Some(counts)) = (&mut self.built_in, found.built_in) {
             merge_facets(sum, counts);
@@ -717,8 +748,8 @@ struct Ranked {
     hits: Vec<InternalHit>,
     total_hits: u64,
     facets: Option<FacetCounts>,
-    /// The documents, for a search that counts own fields.
-    matched: Matched,
+    /// The documents, for a search that counts own fields or orders by them.
+    matched: Option<Box<Matched>>,
     words: SearchedWords,
 }
 
@@ -787,7 +818,10 @@ fn rank(
     } else {
         req.exclude_terms.iter().map(|t| analyzer.stem_owned(t)).collect()
     };
-    let l0_exclude = l0_excluded.unwrap_or(L0Exclude::Stems(&exclude_stems));
+    let l0_exclude = match part.only {
+        None => l0_excluded.map_or(L0Exclude::Stems(&exclude_stems), L0Exclude::Slots),
+        Some(only) => only.in_memory(),
+    };
     let room = fetch_limit.min(MAX_SEARCH_LIMIT) * segments.len().min(4);
     let mut all_hits: Vec<InternalHit> = Vec::with_capacity(room);
     let mut total_hits = 0u64;
@@ -1435,7 +1469,6 @@ fn rank(
         all_hits.into_iter().skip(offset).take(limit).collect()
     };
     let Gathered { built_in: facets, matched, .. } = merged_facets;
-    let matched = matched.unwrap_or_default();
     // For several indexes, `many` finds them once for all.
     let parts_of_stems = if weights.is_some() || page.is_empty() {
         Vec::new()

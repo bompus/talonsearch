@@ -6,7 +6,7 @@
 //! then narrowed by the filters on the other counted ones.
 
 use super::filter::resolve_filter_cached;
-use super::sorted::unsorted;
+use super::sorted::{unsorted, Only};
 use super::{Gathered, Part, Ranked};
 use crate::doc::{FacetCounts, FilterSpec, SearchRequest, SortBy};
 use crate::own::tally::{finish, having, Found, Tally};
@@ -72,7 +72,7 @@ pub(super) fn rank_and_match(
     };
     let mut matched = Matched::default();
     let ranked = rayon::in_place_scope(|scope| {
-        scope.spawn(|_| matched = second(&wide).matched);
+        scope.spawn(|_| matched = *second(&wide).matched.unwrap_or_default());
         first(&unsorted(&hits))
     });
     (ranked, Some(matched))
@@ -177,11 +177,11 @@ pub(super) fn count(
 
 impl<'a> Gathered<'a> {
     /// For a search that wants the counts of the built-in fields, the documents it finds, or neither.
-    pub(super) fn new(req: &SearchRequest, only: Option<&'a [RoaringBitmap]>) -> Self {
+    pub(super) fn new(req: &SearchRequest, only: Option<&'a Only>) -> Self {
         Self {
             only,
             built_in: req.need_facets.then(FacetCounts::default),
-            matched: (!req.facets.is_empty() || !req.sort.is_empty()).then(Matched::default),
+            matched: (!req.facets.is_empty() || !req.sort.is_empty()).then(Box::default),
         }
     }
 

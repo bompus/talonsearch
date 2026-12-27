@@ -469,7 +469,7 @@ pub(super) fn search(
             },
             |req| rank(p, schema, req, Some(&weights), 0, 1, None),
         );
-        let matched = std::mem::take(&mut ranked.matched);
+        let matched = *ranked.matched.take().unwrap_or_default();
         ((ranked, recorder.map(|r| r.finish(p.l0.len()))), (matched, to_count))
     });
     let (mut ranked, matched): (Vec<_>, Vec<_>) = found.into_iter().unzip();
@@ -483,8 +483,7 @@ pub(super) fn search(
         sorted = super::sorted::page(parts, &matched, req, offset, limit, &|only, count| {
             let restricted: Vec<(Part<'_>, &Only)> = parts.iter().copied().zip(only).collect();
             let ranked = in_each(&restricted, parallel, |(part, only)| {
-                let (segments, slots) = (Some(&only.segments[..]), Some(only.in_memory()));
-                let part = Part { only: segments, l0_excluded: slots, ..part };
+                let part = Part { only: Some(only), ..part };
                 (rank(part, schema, &scored, Some(&weights), 0, count, None), None)
             });
             best(parts, &ranked, SortBy::Relevance, 0, count, has_own)

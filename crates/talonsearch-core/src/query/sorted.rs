@@ -31,7 +31,7 @@ const PARALLEL_DOCS: u64 = 200_000;
 
 /// The only documents that a search looks at.
 #[derive(Default)]
-pub(super) struct Only {
+pub(crate) struct Only {
     /// For each segment.
     pub(super) segments: Vec<RoaringBitmap>,
     /// The slots in memory.
@@ -280,7 +280,19 @@ fn order_equal_ones(
                 .map(|(at, (index, hit))| (place(*index, hit), at))
                 .collect();
         for group in groups {
-            hits[group].sort_by_key(|hit| ranked.get(&place(hit.index, &hit.hit)).copied());
+            let same = &mut hits[group];
+            let rank = |hit: &SortedHit| ranked.get(&place(hit.index, &hit.hit));
+            let mut order: Vec<(u64, u64)> =
+                same.iter().map(|hit| rank(hit).map_or(0, |&at| at as u64 + 1)).zip(0..).collect();
+            order.sort_unstable();
+            for at in 0..same.len() {
+                // Where the hit is that belongs here, which earlier ones may have moved.
+                let mut from = order[at].1 as usize;
+                while from < at {
+                    from = order[from].1 as usize;
+                }
+                same.swap(at, from);
+            }
         }
     }
     if let Some(last) = last {

@@ -689,15 +689,13 @@ pub(crate) fn values_in(table: &Table, order: Order<'_>, place: u32) -> Vec<Sort
 
 /// The place of each text in the alphabet, from 0 on. Equal ones have the same.
 pub(super) fn ranks_of(texts: &[String]) -> Vec<f64> {
-    let mut order: Vec<usize> = (0..texts.len()).collect();
-    order.sort_unstable_by(|&a, &b| texts[a].cmp(&texts[b]));
+    let mut order: Vec<(&str, u64)> = texts.iter().map(String::as_str).zip(0..).collect();
+    order.sort_unstable();
     let mut ranks = vec![0.0; texts.len()];
-    let mut rank = 0.0;
-    for (at, &text) in order.iter().enumerate() {
-        if at > 0 && texts[order[at - 1]] != texts[text] {
-            rank += 1.0;
+    for (rank, same) in order.chunk_by(|a, b| a.0 == b.0).enumerate() {
+        for &(_, at) in same {
+            ranks[at as usize] = rank as f64;
         }
-        ranks[text] = rank;
     }
     ranks
 }

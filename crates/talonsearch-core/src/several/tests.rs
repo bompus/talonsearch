@@ -365,7 +365,7 @@ impl Same {
             // A cursor over several indexes says which one the hit is from.
             let mut of_all = req.clone();
             if !of_all.after.is_empty() {
-                of_all.after.push(crate::own::After::Index(self.place(40)));
+                of_all.after.extend([crate::own::After::Index(self.place(40))]);
             }
             let got = all.search(&of_all).unwrap();
             for hit in &got.hits {

@@ -11,7 +11,6 @@ use crate::analyzer::{damerau_levenshtein_bounded, lowercase, with_lower, words,
 use crate::combined::{plain_words, Lists};
 use crate::doc::{Correction, FieldMask, FilterSpec, QueryKind, SearchRequest, SearchResponse};
 use crate::fold::shown;
-use crate::memtable::L0Exclude;
 use crate::schema::IndexSchema;
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
 use rayon::prelude::*;
@@ -184,7 +183,7 @@ pub(super) fn corrections(
         .zip(&without_excluded)
         .map(|(p, (slots, tombstones))| Part {
             tombstones: tombstones.as_deref().unwrap_or(p.tombstones),
-            l0_excluded: Some(L0Exclude::Slots(slots)),
+            l0_excluded: Some(slots),
             ..*p
         })
         .collect();

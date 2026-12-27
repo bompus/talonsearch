@@ -165,7 +165,7 @@ impl HitPages {
                 rank(part, schema, req, None, passed, more, None)
             } else {
                 let mut ranked = rank(part, schema, &unsorted(req), None, 0, 1, None);
-                let matched = [std::mem::take(&mut ranked.matched)];
+                let matched = [*ranked.matched.take().unwrap_or_default()];
                 let sorted = sort_one(part, schema, req, &matched, passed, more);
                 ranked.hits = sorted.into_iter().map(|sorted| sorted.hit).collect();
                 ranked
