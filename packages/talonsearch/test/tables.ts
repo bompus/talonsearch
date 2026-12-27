@@ -667,6 +667,46 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
       60_000,
     );
 
+    test.skipIf(pg)(
+      "text keys in another character set find their document",
+      async () => {
+        db.exec(
+          "CREATE TABLE old (id varchar(20) CHARACTER SET latin1 PRIMARY KEY, title varchar(40)) CHARACTER SET latin1",
+        );
+        // The second one's bytes in latin1 are those of `é` in UTF-8.
+        for (const key of ["café", "cafÃ©", "plain"]) {
+          await sql`INSERT INTO old VALUES (${key}, ${"Old"})`;
+        }
+        const dir = project(`tables-${label}-latin1`, {
+          ...{ http: "none", http_unix: "s.sock" },
+          indexes: {
+            posts: {
+              id_type: "string",
+              source: {
+                url: "$DATABASE_URL",
+                query: "SELECT id, title FROM old",
+                follow: { old: "id" },
+              },
+            },
+          },
+        });
+        const p = start("talonsearch", ["serve"], dir, db.url);
+        try {
+          await p.says("following changes");
+          for (const key of ["café", "cafÃ©", "plain"]) {
+            await sql`UPDATE old SET title = ${"New"} WHERE id = ${key}`;
+            await arrives(p, dir, key, "New: ");
+          }
+          await sql`DELETE FROM old WHERE id = ${"café"}`;
+          await arrives(p, dir, "café", undefined);
+          expect(Object.keys(indexed(dir)).toSorted()).toEqual(["cafÃ©", "plain"]);
+        } finally {
+          await p.stop();
+        }
+      },
+      60_000,
+    );
+
     test("`check` tells beforehand what is missing", () => {
       fill();
       const check = (source: object): Record<string, any> => {

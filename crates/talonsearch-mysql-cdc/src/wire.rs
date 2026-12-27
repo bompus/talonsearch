@@ -952,7 +952,7 @@ fn introspect_table_columns(
         validate_sql_ident(&schema, "schema")?;
         validate_sql_ident(&table, "table")?;
         let sql = format!(
-            "SELECT COLUMN_NAME, COLUMN_TYPE FROM INFORMATION_SCHEMA.COLUMNS \
+            "SELECT COLUMN_NAME, COLUMN_TYPE, CHARACTER_SET_NAME FROM INFORMATION_SCHEMA.COLUMNS \
              WHERE TABLE_SCHEMA = '{schema}' AND TABLE_NAME = '{table}' \
              ORDER BY ORDINAL_POSITION"
         );
@@ -962,6 +962,7 @@ fn introspect_table_columns(
                 let mut types = Vec::with_capacity(rows.len());
                 let mut unsigned = Vec::with_capacity(rows.len());
                 let mut labels = Vec::with_capacity(rows.len());
+                let mut charsets = Vec::new();
                 let label = format!("{schema}.{table}");
                 let id_name = processor.targets.table(&label).map(|(r, _)| r.id_name().to_owned());
                 for r in rows {
@@ -978,12 +979,16 @@ fn introspect_table_columns(
                             ),
                         ));
                     }
+                    if let Some(charset) = r.get(2).cloned().flatten() {
+                        charsets.push((cname.to_lowercase(), charset));
+                    }
                     cols.push(cname);
                     unsigned.push(ctype_low.contains("unsigned"));
                     labels.push(parse_labels(raw_type));
                     types.push(raw_type.to_owned());
                 }
                 processor.set_table_metadata(&schema, &table, cols, types, unsigned, labels);
+                processor.set_charsets(&label, charsets);
             }
         }
     }

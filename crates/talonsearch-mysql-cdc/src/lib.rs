@@ -99,6 +99,17 @@ fn cell(row: &[RowValue], i: usize) -> Option<Cow<'_, str>> {
     row.get(i).and_then(RowValue::as_text)
 }
 
+/// Whether a value from the binlog, which has the bytes of the column's character set, may be another text
+/// than it seems. Queries return UTF-8. `charset` is empty for a column that is no text.
+fn is_unsure(value: &str, charset: &str) -> bool {
+    match charset {
+        "" | "ascii" => value.contains('\u{fffd}'),
+        "ucs2" | "utf16" | "utf16le" | "utf32" => true,
+        _ if charset.starts_with("utf8") => value.contains('\u{fffd}'),
+        _ => !value.is_ascii(),
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct CdcStats {
     pub inserts: u64,
@@ -119,13 +130,16 @@ pub struct MysqlCdcProcessor {
     table_columns: FxHashMap<String, Vec<String>>,
     /// The `COLUMN_TYPE` of each of those columns, when the server gave it, and its `binlog_types`.
     table_types: FxHashMap<String, Vec<(String, &'static [u8])>>,
+    /// The character set of each text column of a table, by its name in small letters.
+    charsets: FxHashMap<String, FxHashMap<String, String>>,
     /// Prepared XA transactions that change no followed table.
     prepared: FxHashSet<String>,
     /// Tables that were dropped since their columns were read.
     gone: FxHashSet<String>,
     resolved: FxHashMap<u64, ResolvedTable>,
     /// The columns of a table that queries follow.
-    followed: FxHashMap<u64, Vec<FollowedColumn>>,
+    /// Each column with its character set.
+    followed: FxHashMap<u64, Vec<(FollowedColumn, String)>>,
     /// The position to save once the queries have read what changed before it.
     after_reading: Option<BinlogCheckpoint>,
     pub decoder: BinlogDecoder,
@@ -170,6 +184,7 @@ impl MysqlCdcProcessor {
             targets,
             table_columns,
             table_types: FxHashMap::default(),
+            charsets: FxHashMap::default(),
             prepared: FxHashSet::default(),
             gone: FxHashSet::default(),
             resolved: FxHashMap::default(),
@@ -215,7 +230,14 @@ impl MysqlCdcProcessor {
     ) {
         let Some(columns) = self.followed.get(&table_id) else { return };
         for row in rows {
-            self.targets.note_row(columns, has_past, |i| cell(row, i));
+            for (column, charset) in columns {
+                let value = column.at.and_then(|at| cell(row, at));
+                if value.is_some_and(|v| is_unsure(&v, charset)) {
+                    self.targets.note_all(column.query);
+                } else {
+                    self.targets.note_row(&[*column], has_past, |i| cell(row, i));
+                }
+            }
         }
     }
 
@@ -275,6 +297,10 @@ impl MysqlCdcProcessor {
         self.table_types.insert(format!("{schema}.{table}"), types.collect());
         self.decoder.set_table_unsigned(schema, table, unsigned_flags);
         self.decoder.set_table_labels(schema, table, labels);
+    }
+
+    pub(crate) fn set_charsets(&mut self, key: &str, charsets: Vec<(String, String)>) {
+        self.charsets.insert(key.to_owned(), charsets.into_iter().collect());
     }
 
     /// Goes on from this position, and saves it.
@@ -577,7 +603,13 @@ impl MysqlCdcProcessor {
         };
         let followed = self.targets.followed_columns(&key, cols_slice, true);
         if !followed.is_empty() {
-            self.followed.insert(tm.table_id, followed);
+            let charsets = self.charsets.get(&key);
+            let with_charset = |c: FollowedColumn| {
+                let name = c.at.map(|at| cols_slice[at].to_lowercase());
+                let charset = name.and_then(|name| charsets?.get(&name).cloned());
+                (c, charset.unwrap_or_default())
+            };
+            self.followed.insert(tm.table_id, followed.into_iter().map(with_charset).collect());
         }
         let Some((reader, engine_idx)) = self.targets.table(&key) else {
             return Ok(());
