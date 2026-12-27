@@ -1714,6 +1714,26 @@ mod tests {
         assert_eq!(exported(&to).len(), 30);
     }
 
+    /// Every way to read a folder goes through one of these: servers, programs in process, SQLite, backups and
+    /// exports.
+    #[test]
+    fn all_that_read_an_index_know_the_log_of_a_copy() {
+        let dir = scratch("readers");
+        let (at, to, saved) = (dir.0.join("leader"), dir.0.join("copy"), dir.0.join("saved"));
+        let leader = TalonEngine::create_empty(&at, IndexSchema::default()).unwrap();
+        leader.upsert_batch_live(docs(0..9, 1)).unwrap();
+        let mut copy = CopyDir::open(&to).unwrap();
+        pull(&leader, &mut copy, &mut { usize::MAX }).unwrap();
+        assert!(!to.join("l0.wal").exists());
+        let reader = TalonEngine::open_read_only_live(&to).unwrap();
+        assert_eq!(reader.sizes().documents, 9);
+        assert_eq!(crate::freeze::freeze(&to, &saved).unwrap().documents, 9);
+        assert_eq!(crate::freeze::inspect(&saved).unwrap().documents, 9);
+        assert_eq!(StoredDocs::open(&to).unwrap().len(), 9);
+        drop((copy, reader));
+        assert_eq!(TalonEngine::open_or_create(&to, IndexSchema::default()).unwrap().l0_len(), 9);
+    }
+
     #[test]
     fn one_copy_more_than_an_index_can_have_is_told_so() {
         let dir = scratch("many");
