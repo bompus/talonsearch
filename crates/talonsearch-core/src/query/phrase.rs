@@ -150,6 +150,10 @@ pub(super) fn search_l1_phrase_scored(
         }
         let mut checked_block_end = 0u32;
         let mut has_checked_block = false;
+        // What the words can add at most up to `checked_block_end`.
+        let mut block_max = [0.0f32; 16];
+        let mut others_max = 0.0f32;
+        let can_bound = !need_all_matches && active_metas.len() <= block_max.len();
         let pass_sum_max: f32 = active_metas.iter().map(|sm| sm.max_score).sum();
         let pass_sum: f64 = active_metas.iter().map(|sm| f64::from(sm.max_score)).sum();
         let pass_max_score = if skip_all_title {
@@ -161,6 +165,9 @@ pub(super) fn search_l1_phrase_scored(
         };
         // The word counts that cannot beat `applied`.
         let (mut min_q_terms, mut applied) = ([0u8; 16], 0.0f32);
+        // No sum of the words up to here can beat it, however it was rounded.
+        let mut too_low = 0.0f32;
+        let rounding = pass_sum_max * f32::EPSILON * 4.0 * stems.len() as f32;
         let mut had_title_nonmatch = false;
         // A doc from the title pass can hold the place of an equal one that comes before it.
         let cut = |t: f32| if skip_all_title { just_below(t) } else { t };
@@ -168,9 +175,11 @@ pub(super) fn search_l1_phrase_scored(
         'outer: loop {
             threshold = threshold.max(start.now());
             let has_cutoff = threshold > 0.0;
-            if title_only && threshold.to_bits() != applied.to_bits() {
+            if threshold.to_bits() != applied.to_bits() {
                 applied = threshold;
-                for (ti, c) in cursors.iter().enumerate().take(16) {
+                let factor = if skip_all_title { 1.0 } else { 2.5 };
+                too_low = cut(applied) / factor - rounding;
+                for (ti, c) in cursors.iter().enumerate().take(if title_only { 16 } else { 0 }) {
                     let others = pass_sum - f64::from(c.term_max_score);
                     min_q_terms[ti] = max_noncompetitive_q6_with(c.term_idf, applied, |s| {
                         sum_bound(others + f64::from(s), stems.len()) * 2.5
@@ -207,7 +216,7 @@ pub(super) fn search_l1_phrase_scored(
                 let mut min_end = u32::MAX;
                 let mut max_sum = 0.0f32;
                 let mut all_have_title = !skip_all_title;
-                for c in cursors.iter_mut() {
+                for (ti, c) in cursors.iter_mut().enumerate() {
                     let Some((fdoc, ldoc, bmax, has_title)) = c.shallow_seek_block_phrase(target)
                     else {
                         break 'outer;
@@ -219,6 +228,9 @@ pub(super) fn search_l1_phrase_scored(
                         min_end = ldoc;
                     }
                     max_sum += bmax;
+                    if let Some(most) = block_max.get_mut(ti) {
+                        *most = bmax;
+                    }
                     all_have_title &= has_title;
                 }
                 if max_first > hi_bound {
@@ -250,9 +262,24 @@ pub(super) fn search_l1_phrase_scored(
                 }
                 checked_block_end = min_end;
                 has_checked_block = true;
+                if can_bound {
+                    others_max = max_sum - block_max[pass_rarest];
+                }
             }
 
+            // Leaves a doc out as soon as the words read so far and the most that the others can add are
+            // not enough.
+            let bounded = can_bound && has_cutoff;
+            let mut most = 0.0f32;
+            if bounded {
+                most = others_max + cursors[pass_rarest].current_score(bp);
+                if most <= too_low {
+                    cursors[pass_rarest].next_doc(bp);
+                    continue;
+                }
+            }
             let mut aligned = true;
+            let mut is_too_low = false;
             for &i in &pass_order[1..] {
                 let mut d = cursors[i].advance_to(bp, target);
                 if d == u32::MAX || d > hi_bound {
@@ -275,6 +302,17 @@ pub(super) fn search_l1_phrase_scored(
                     aligned = false;
                     break;
                 }
+                if bounded {
+                    most -= block_max[i] - cursors[i].current_score(bp);
+                    if most <= too_low {
+                        is_too_low = true;
+                        break;
+                    }
+                }
+            }
+            if is_too_low {
+                cursors[pass_rarest].next_doc(bp);
+                continue;
             }
             if !aligned {
                 cursors[pass_rarest].advance_to(bp, target);
