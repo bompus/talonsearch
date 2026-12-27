@@ -29,6 +29,7 @@ use roaring::RoaringBitmap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::Cell;
 use std::collections::BinaryHeap;
+use std::hash::Hash;
 use std::sync::Arc;
 
 /// A part with more words than this reads its lists one after the other, a stretch of documents at
@@ -1011,23 +1012,26 @@ fn phrase<L: List>(
 }
 
 /// The words of each place of a phrase that is cut, and in how many documents they are.
-fn open_cut_phrase<'a, L: List>(
-    slots: Vec<(Slot<'a, L>, u64)>,
+/// Each slot with how many entries its lists have, and with its word when it has only one here.
+fn open_cut_phrase<'a, L: List, W: Eq + Hash>(
+    slots: Vec<(Slot<'a, L>, u64, Option<W>)>,
     slop: u32,
     part: &Part,
 ) -> Opened<'a, L> {
-    if slots.iter().any(|(slot, _)| slot.words == 0) {
+    if slots.iter().any(|(slot, ..)| slot.words == 0) {
         return (Node::Nothing, 0);
     }
     let weigh = Weigh { fields: part.fields, weights: part.weights, scored: part.scored };
-    let (slots, docs): (Vec<_>, Vec<u64>) = slots.into_iter().unzip();
-    // A word that is there twice is read once.
-    let mut first: FxHashMap<&String, usize> = FxHashMap::default();
-    let same = part.slots.iter().enumerate().map(|(i, slot)| match &slot.stems[..] {
-        [stem] => *first.entry(stem).or_insert(i),
-        _ => i,
-    });
-    let same: Vec<usize> = same.collect();
+    // A word that is there twice is read once. What a pattern stands for differs from place to place, so
+    // only the lists that are opened say what is the same.
+    let mut first: FxHashMap<W, usize> = FxHashMap::default();
+    let (mut same, mut docs, mut opened) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, (slot, entries, word)) in slots.into_iter().enumerate() {
+        same.push(word.map_or(i, |word| *first.entry(word).or_insert(i)));
+        docs.push(entries);
+        opened.push(slot);
+    }
+    let slots = opened;
     let mut order: Vec<usize> = (0..slots.len()).filter(|&i| same[i] == i).collect();
     order.sort_by_key(|&i| docs[i]);
     // It reads every list of a stretch at once.
@@ -1048,7 +1052,8 @@ fn open_on_disk<'a>(
             let open = Box::new(move |n: usize| OnDisk::new(seg, &metas[n], None));
             let top = metas.iter().map(|m| m.max_score).fold(0.0, f32::max);
             let docs = metas.iter().map(|m| u64::from(m.meta.df)).sum();
-            (Slot { open, words: metas.len(), top }, docs)
+            let word = if let [one] = metas { Some(one.tid) } else { None };
+            (Slot { open, words: metas.len(), top }, docs, word)
         });
         return open_cut_phrase(words.collect(), slop, part);
     }
@@ -1110,16 +1115,17 @@ fn open_on_disk<'a>(
 fn open_in_memory<'a>(table: &'a L0Part<'a>, part: &'a Part) -> Opened<'a, InMemory<'a>> {
     if let Look::CutPhrase { slop } = part.look {
         let words = part.slots.iter().map(|slot| {
-            let lists = slot.stems.iter().zip(&slot.idfs);
-            let lists =
-                lists.filter_map(|(stem, &idf)| Some((&table.postings.get(stem)?[..], idf)));
-            let lists: Vec<(&'a [L0Posting], f32)> = lists.collect();
+            let here = slot.stems.iter().zip(&slot.idfs);
+            let here =
+                here.filter_map(|(stem, &idf)| Some((stem, (&table.postings.get(stem)?[..], idf))));
+            let (stems, lists): (Vec<&String>, Vec<(&'a [L0Posting], f32)>) = here.unzip();
+            let word = if let [one] = stems[..] { Some(one) } else { None };
             let (words, docs) = (lists.len(), lists.iter().map(|l| l.0.len() as u64).sum());
             let open = Box::new(move |n: usize| {
                 let (rest, idf) = lists[n];
                 InMemory { part: table, rest, idf }
             });
-            (Slot { open, words, top: f32::INFINITY }, docs)
+            (Slot { open, words, top: f32::INFINITY }, docs, word)
         });
         return open_cut_phrase(words.collect(), slop, part);
     }

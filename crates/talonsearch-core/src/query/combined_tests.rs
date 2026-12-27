@@ -103,6 +103,10 @@ impl Random {
                     let word = self.word();
                     terms = vec![word; 2 + self.below(3)];
                 }
+                if cut && self.below(3) == 0 {
+                    terms =
+                        vec!["leave".to_owned(), self.one(&["leave", "mug", "care"]).to_owned()];
+                }
                 let last = terms.len() - 1;
                 if open_start {
                     terms[0] = self.one(&["ave", "e", "s", "licy", "bc", "ern"]).to_owned();
@@ -672,6 +676,7 @@ fn a_segment_is_as_the_plain_evaluation() {
 fn many_segments_and_memory_are_as_the_plain_evaluation() {
     compare(&World::new(3, StemmerMode::None, 5, 40, 60), 3, 400);
     compare(&World::new(4, StemmerMode::English, 2, 60, 90), 4, 400);
+    compare(&World::new(6, StemmerMode::None, 3, 40, 2), 6, 400);
 }
 
 #[test]
@@ -1429,4 +1434,27 @@ fn a_pattern_marks_every_form_of_its_words_and_nothing_in_a_field_without_weight
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[test]
+fn a_word_in_memory_does_not_make_the_ends_of_a_phrase_the_same_on_disk() {
+    let doc = |id, body: &str| DocInput { id, body: body.into(), ..DocInput::default() };
+    let (dir, engine) = engine_with("combined_ends", &[doc(1, "cat bat"), doc(2, "bat cat")], true);
+    let check = |when: &str| {
+        for query in ["\"*at cat\"", "\"*at cat\" OR zzz*"] {
+            let req = parse_query(query, 10);
+            let ids: Vec<u64> = engine.search(&req).unwrap().hits.iter().map(|h| h.id).collect();
+            assert_eq!(ids, [2], "{when}: {query}");
+            let mut found = Vec::new();
+            engine.search_ids(&req, None).unwrap().read_numbers(&mut found);
+            assert_eq!(found, [2], "{when}: {query}");
+        }
+    };
+    check("before");
+    engine.upsert_live(doc(3, "cat")).unwrap();
+    check("with the word in memory");
+    engine.flush_l0(1).unwrap();
+    check("with it in a segment of its own");
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
 }
