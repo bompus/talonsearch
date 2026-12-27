@@ -37,6 +37,7 @@ const LEAP: u64 = 32;
 /// document and works the IDs out as they are read. Until it is dropped, that state stays on disk.
 pub struct MatchingIds {
     total: u64,
+    /// How many IDs are still to be read, without those in `ready`.
     left: u64,
     corrected: Vec<Correction>,
     /// Whether `write_json` has begun, and whether it has written an ID.
@@ -142,8 +143,8 @@ impl MatchingIds {
     }
 
     /// How many IDs are still to be read.
-    pub const fn left(&self) -> u64 {
-        self.left
+    pub fn left(&self) -> u64 {
+        self.left + self.ready.len() as u64
     }
 
     /// Whether the IDs are texts, for `read_texts`. Otherwise they are numbers, for `read_numbers`.
@@ -154,7 +155,8 @@ impl MatchingIds {
     /// Adds the next IDs to `out`, in rising order. None when all were read.
     pub fn read_numbers(&mut self, out: &mut Vec<u64>) {
         let Ids::Numbers(sources) = &mut self.ids else { return };
-        if self.left == 0 {
+        if self.ready.len() > 0 || self.left == 0 {
+            out.extend(self.ready.by_ref());
             return;
         }
         let start = out.len();
@@ -328,8 +330,8 @@ impl MatchingIds {
     pub fn into_packed(mut self) -> io::Result<Vec<u64>> {
         if !self.are_texts() {
             let mut all = self.packed_head();
-            all.reserve_exact(self.left as usize + BLOCK);
-            while self.left > 0 {
+            all.reserve_exact(self.left() as usize + BLOCK);
+            while self.left() > 0 {
                 self.read_numbers(&mut all);
             }
             return Ok(all);
@@ -1134,6 +1136,30 @@ mod tests {
         assert_eq!((ids.len(), shares()), (memory, before));
         assert!(found.left() > 0);
         drop((found, eng));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn numbers_that_did_not_fit_are_still_to_be_read() {
+        let (dir, eng) = engine("did_not_fit", IndexSchema::default());
+        let find = || eng.search_ids(&crate::parser::parse_query("*", 20), Some(2)).unwrap();
+        let want = numbers(find());
+        for how in 0..3 {
+            let (mut found, mut out) = (find(), Vec::new());
+            assert!(found.write_packed(&mut out, 8));
+            assert_eq!((found.left(), &*out), (1, &want[0].to_le_bytes()[..]));
+            let rest = match how {
+                0 => numbers(found),
+                1 => found.into_packed().unwrap().split_off(1 + 24 / 8),
+                _ => {
+                    assert!(!found.write_packed(&mut out, 16));
+                    assert_eq!(found.left(), 0);
+                    vec![u64::from_le_bytes(out[8..].try_into().unwrap())]
+                }
+            };
+            assert_eq!(rest, want[1..], "{how}");
+        }
+        drop(eng);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
