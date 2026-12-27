@@ -2118,11 +2118,17 @@ fn serve_one_http_request(
 
 /// Announces the batch that a request brings to an open sync.
 fn arriving_batch(reg: &IndexRegistry, method: &str, path: &str) -> Option<ArrivingBatch> {
-    let mut parts = path.strip_prefix("/indexes/")?.split('/');
+    // Reads the path as `dispatch_http` does.
+    let mut parts = path.trim_start_matches('/').split('/');
+    let is_index = parts.next() == Some("indexes");
     let (name, route, id) = (parts.next()?, parts.next()?, parts.next()?);
-    let is_batch = method == "POST" && route == "sync" && parts.next().is_none();
+    let is_batch = is_index && method == "POST" && route == "sync" && parts.next().is_none();
+    // Refused later, and must not hold up the sync that `serve` itself has open.
+    if !is_batch || reg.is_managed(name) {
+        return None;
+    }
     // The answer says why there is no such sync.
-    is_batch.then(|| reg.get(name)?.sync_expect(id).ok())?
+    reg.get(name)?.sync_expect(id).ok()
 }
 
 /// Whether a request writes documents, or makes an index, whose settings can have many synonyms.
@@ -3214,6 +3220,41 @@ mod tests {
         let wait = Duration::from_millis(900);
         let connect = |_| TcpStream::connect_timeout(&addr, wait).unwrap();
         assert_eq!((0..400).map(connect).collect::<Vec<_>>().len(), 400);
+    }
+
+    #[test]
+    fn only_a_batch_that_will_be_taken_is_announced() {
+        let dir = std::env::temp_dir().join(format!("talon_announced_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let slow = SlowLog::new(None, false);
+        let managed = vec![ManagedIndex {
+            name: "from_db".to_owned(),
+            engine: Arc::new(
+                TalonEngine::create_empty(&dir.join("from_db"), IndexSchema::default()).unwrap(),
+            ),
+            source: "table".to_owned(),
+            stale: Arc::default(),
+        }];
+        let reg = IndexRegistry::open(dir.clone(), false, false, managed, None, slow).unwrap();
+        drop(reg.create_or_build("a", IndexSchema::default(), None, 1).unwrap());
+        for (name, is_taken) in [("a", true), ("from_db", false)] {
+            let engine = reg.get(name).unwrap();
+            let id = engine.sync_begin(FilterSpec::default()).unwrap();
+            for start in ["/", "//"] {
+                let path = format!("{start}indexes/{name}/sync/{id}");
+                let announced = arriving_batch(&reg, "POST", &path);
+                assert_eq!(announced.is_some(), is_taken, "{path}");
+                let commit = engine.sync_commit(&id, true);
+                assert_eq!(commit.is_err(), is_taken, "{path} {commit:?}");
+                assert!(arriving_batch(&reg, "DELETE", &path).is_none());
+                assert!(arriving_batch(&reg, "POST", &format!("{path}/commit")).is_none());
+                if !is_taken {
+                    break;
+                }
+            }
+        }
+        drop(reg);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// A client that sends its batch again, and one that commits all the same.
