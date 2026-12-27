@@ -47,7 +47,9 @@ int start(void) {
   uint32_t event[32] = {0};
   event[1] = 128;                       /* the size of this list */
   event[2] = 1;                         /* PERF_COUNT_HW_INSTRUCTIONS */
-  event[10] = 1 << 1 | 1 << 5 | 1 << 6; /* inherit, exclude_kernel, exclude_hv */
+  /* inherit, pinned, exclude_kernel, exclude_hv. Without the second, the system can take turns with others who
+     count, and a call would seem to need less than it does. */
+  event[10] = 1 << 1 | 1 << 2 | 1 << 5 | 1 << 6;
 #ifdef __aarch64__
   counter = syscall(241, event, 0, -1, -1, 0);
 #else
@@ -56,18 +58,20 @@ int start(void) {
   return counter > 0;
 }
 
-/* The least instructions of one of \`times\` calls, and the answer of the last one. */
+/* The least instructions of one of \`times\` calls, and the answer of the last one. 0 when it was not counted all the
+   time: then a read gives nothing. */
 double least(char *(*exec)(void *, const char *), void (*release)(char *), void *index, const char *command,
              int times, char **answer) {
   uint64_t before, after, least = UINT64_MAX;
+  int is_whole = 1;
   while (times--) {
-    read(counter, &before, 8);
+    is_whole &= read(counter, &before, 8) == 8;
     *answer = exec(index, command);
-    read(counter, &after, 8);
+    is_whole &= read(counter, &after, 8) == 8;
     if (after - before < least) least = after - before;
     if (times) release(*answer);
   }
-  return least;
+  return is_whole ? least : 0;
 }
 `;
 
@@ -103,6 +107,11 @@ function countAll(library: string, dir: string): Record<string, number> {
     const answer = new BigUint64Array(1);
     const [exec, release] = [address(talon.talon_exec_json), address(talon.talon_free_str)];
     const least = own.least(exec, release, index, text(JSON.stringify(command)), times, answer);
+    if (least === 0) {
+      throw new Error(
+        "another program uses the counters of this processor; try again when it is done",
+      );
+    }
     const said = new CString(Number(answer[0])).toString();
     if (!said.startsWith('{"ok":true')) {
       throw new Error(`${JSON.stringify(command).slice(0, 200)}: ${said}`);
@@ -142,7 +151,11 @@ function compare(older: string, limit: number): boolean {
     const lines = fs.readFileSync(corpus, "utf8").trimEnd().split("\n");
     fs.writeFileSync(corpus, `${lines.slice(0, DOCS).join("\n")}\n`);
     fs.writeFileSync(path.join(tmp, "more.json"), `[${lines.slice(DOCS).join(",")}]`);
-    const least = [older, ownLibrary].map((library) => {
+    // The build can replace it, when it lies in this checkout.
+    const kept = path.join(tmp, "older.so");
+    fs.copyFileSync(older, kept);
+    ensureReleaseNative();
+    const least = [kept, ownLibrary].map((library) => {
       const best: Record<string, number> = {};
       for (let round = 0; round < ROUNDS; round++) {
         const self = ["bun", import.meta.path, "--one", library, tmp];
@@ -187,5 +200,4 @@ const [older] = at < 0 ? args : args.toSpliced(at, 2);
 if (!older || Number.isNaN(limit)) {
   throw new Error("usage: bun bench/count.ts <older libtalonsearch_ffi.so> [--limit <percent>]");
 }
-ensureReleaseNative();
 process.exitCode = compare(path.resolve(older), limit) ? 0 : 1;
