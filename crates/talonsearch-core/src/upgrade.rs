@@ -116,7 +116,8 @@ fn build_again(root_dir: &Path, manifest: EngineManifest, stored: &StoredDocs) -
     refuse_damage(stored)?;
     // Some old segments have an earlier version of what is in the log. They are not taken over, so the
     // log has to be on the disk before those segments go.
-    match File::open(root_dir.join("l0.wal")) {
+    // Windows does this only for a file that is open for writing.
+    match File::options().write(true).open(root_dir.join("l0.wal")) {
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         log => log?.sync_all()?,
     }
