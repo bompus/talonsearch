@@ -4,6 +4,7 @@ use super::values::{self, span, text_of, Values};
 use super::{FieldKind, OwnFields, MAX_VALUES_PER_FIELD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 
 /// Which documents a condition lets through, by their values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -86,6 +87,12 @@ pub(crate) struct Check {
 /// A text that no document has. No number is in this.
 const NOWHERE: (f64, f64) = (f64::NAN, f64::NAN);
 
+#[cfg(test)]
+thread_local! {
+    /// How many values `all` was compared with.
+    static LOOKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 impl Check {
     /// `find` gives the number that stands for a text.
     pub(super) fn new(filter: &OwnFilter, find: impl Fn(&str) -> Option<usize>) -> Self {
@@ -143,7 +150,19 @@ impl Check {
             How::Any => values.iter().any(|&value| self.wants(value)),
             How::None => !values.iter().any(|&value| self.wants(value)),
             How::All => {
-                self.spans.iter().all(|&(from, to)| values.iter().any(|&v| from <= v && v <= to))
+                // Of texts in memory, the places are not in order.
+                let mut in_order = Cow::Borrowed(values);
+                if !values.is_sorted() {
+                    in_order.to_mut().sort_unstable_by(f64::total_cmp);
+                }
+                self.spans.iter().all(|&(from, to)| {
+                    let is_before = |value: &f64| {
+                        #[cfg(test)]
+                        LOOKS.set(LOOKS.get() + 1);
+                        *value < from
+                    };
+                    in_order.get(in_order.partition_point(is_before)).is_some_and(|&v| v <= to)
+                })
             }
         }
     }
@@ -367,5 +386,29 @@ mod tests {
         same(json!(["b", "a", "b"]), json!(["a", "b"]));
         same(json!("a"), json!(["a"]));
         assert_eq!(read("price", &json!([2, 1.0])), read("price", &json!([1, 2.0, 2])));
+    }
+    /// A document with as many values as it can have, which are all wanted.
+    #[test]
+    fn all_of_many_values_is_no_look_at_each_for_each() {
+        let count = MAX_VALUES_PER_FIELD as u32;
+        let texts: Vec<String> = (0..count).map(|n| format!("tag {n}")).collect();
+        for (name, value) in
+            [("price", json!((0..count).collect::<Vec<_>>())), ("tags", json!(texts))]
+        {
+            let filter = &read(name, &json!({ "all": value })).unwrap()[0];
+            // The places of texts in memory are in the order in which they came.
+            let find =
+                |text: &str| text[4..].parse().map(|n: usize| (n * 1009) % count as usize).ok();
+            let check = Check::new(filter, find);
+            let mut values: Vec<f64> = (0..count).map(|n| f64::from(n * 1009 % count)).collect();
+            if name == "price" {
+                values.sort_unstable_by(f64::total_cmp);
+            }
+            LOOKS.set(0);
+            assert!(check.passes(&values));
+            assert!(LOOKS.get() < 100 * u64::from(count), "{name}: {} looks", LOOKS.get());
+            values.remove(7);
+            assert!(!check.passes(&values));
+        }
     }
 }
