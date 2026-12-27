@@ -2682,7 +2682,7 @@ impl ScoreWindow {
 /// Below this many postings in all, an OR reads its lists whole instead of merging cursors.
 const SMALL_OR_POSTINGS: u64 = 4096;
 
-/// Scores the union of a few short posting lists, one list after the other. A bit per doc finds the
+/// Scores the union of a few short posting lists, one list after the other. A table of bits finds the
 /// docs that are in several lists; there are few when the words are variants of one another. Calls
 /// `hit(doc, score, matched_all_terms)` once per match, in no particular order, and
 /// returns how many there were. Returns `None`, with nothing scored, when too many docs repeat.
@@ -2695,6 +2695,8 @@ fn score_small_or(
     keep: impl Fn(u32) -> bool,
     mut hit: impl FnMut(u32, f32, bool),
 ) -> Option<u64> {
+    /// In place of the frequency of a doc that has its score. No doc has this many of a word.
+    const DONE: u32 = u32::MAX;
     let mut postings: Vec<(u32, u32)> = Vec::with_capacity(expected as usize);
     let mut lists: Vec<(std::ops::Range<usize>, f32)> = Vec::with_capacity(metas.len());
     for &sm in metas {
@@ -2706,10 +2708,12 @@ fn score_small_or(
         );
         lists.push((start..postings.len(), sm.term_idf));
     }
-    let mut seen = vec![0u64; seg.meta.doc_count as usize / 64 + 1];
+    // Where docs share a bit, a few that are in one list get the closer look too, which finds the same.
+    let words = postings.len().min(seg.meta.doc_count as usize / 64 + 1).next_power_of_two();
+    let mut seen = vec![0u64; words];
     let mut repeated: Vec<u32> = Vec::new();
     for &(d, _) in &postings {
-        let word = &mut seen[d as usize / 64];
+        let word = &mut seen[(d as usize / 64) & (words - 1)];
         let bit = 1u64 << (d % 64);
         if *word & bit != 0 {
             repeated.push(d);
@@ -2722,27 +2726,29 @@ fn score_small_or(
     repeated.sort_unstable();
     repeated.dedup();
     let mut total = 0u64;
-    let single = metas.len() == 1;
-    for (range, idf) in &lists {
-        for &(d, qtf) in &postings[range.clone()] {
-            if (!repeated.is_empty() && repeated.binary_search(&d).is_ok()) || !keep(d) {
-                continue;
-            }
-            total += 1;
-            hit(d, bm25f_score_from_qtf(*idf, qtf), single);
-        }
-    }
-    for d in repeated.into_iter().filter(|&d| keep(d)) {
+    for d in repeated {
         let (mut score, mut matched) = (0.0f32, 0usize);
         for (range, idf) in &lists {
-            let list = &postings[range.clone()];
+            let list = &mut postings[range.clone()];
             if let Ok(i) = list.binary_search_by_key(&d, |&(doc, _)| doc) {
                 score += bm25f_score_from_qtf(*idf, list[i].1);
                 matched += 1;
+                list[i].1 = DONE;
             }
         }
-        total += 1;
-        hit(d, score, matched == metas.len());
+        if keep(d) {
+            total += 1;
+            hit(d, score, matched == metas.len());
+        }
+    }
+    let single = metas.len() == 1;
+    for (range, idf) in lists {
+        for &(d, qtf) in &postings[range] {
+            if qtf != DONE && keep(d) {
+                total += 1;
+                hit(d, bm25f_score_from_qtf(idf, qtf), single);
+            }
+        }
     }
     Some(total)
 }
