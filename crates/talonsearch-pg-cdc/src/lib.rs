@@ -505,8 +505,8 @@ impl CdcProcessor {
                     let Some(engine_idx) = self.relations.get(&rel_id).map(|r| r.engine_idx) else {
                         continue;
                     };
-                    // This does not wait for the end of the transaction.
-                    self.raise_limit(self.commit_lsn)?;
+                    // This does not wait for the end of the transaction, whose record begins here.
+                    self.raise_limit(self.commit_lsn + 1)?;
                     if self.targets.clear(engine_idx)? {
                         self.pending_idx.clear();
                     } else {
@@ -1103,6 +1103,14 @@ mod tests {
         assert!(engine.get_doc(1).unwrap().is_none() && limit() > 990);
         proc.end_session().unwrap();
         assert!(limit() > 990 && proc.last_lsn() == 400);
+        // A server that took over where the record of the commit begins does not have the transaction.
+        let other = dir.join("other");
+        proc.set_limit(other.clone(), "system 1".into(), 990).unwrap();
+        proc.apply_message(begin(990)).unwrap();
+        proc.apply_message(PgOutputMsg::Truncate { rel_ids: vec![1] }).unwrap();
+        let text = fs::read_to_string(&other).unwrap();
+        assert!(text.rsplit_once(' ').unwrap().1.parse::<u64>().unwrap() > 990, "{text}");
+        proc.set_limit(file.clone(), "system 1".into(), 990).unwrap();
         // The server sends it again.
         proc.begin_session();
         proc.apply_message(begin(990)).unwrap();
