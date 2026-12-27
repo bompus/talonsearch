@@ -410,9 +410,17 @@ impl<'a> Part<'a> {
     fn canonical_key(&self, h: &InternalHit) -> (CanonicalKey, u32) {
         if h.seg_idx == usize::MAX {
             let key = self.l0.canonical_key_at(h.internal_doc);
-            (key.unwrap_or((u32::MAX, u64::MAX, u32::MAX, SortKey::default(), h.ext_id)), 0)
+            (key.unwrap_or((u32::MAX, u64::MAX, u32::MAX, h.ext_id)), 0)
         } else {
             self.segments[h.seg_idx].canonical_key(h.internal_doc)
+        }
+    }
+
+    fn own_key(&self, h: &InternalHit) -> SortKey {
+        if h.seg_idx == usize::MAX {
+            self.l0.own_key_at(h.internal_doc)
+        } else {
+            self.segments[h.seg_idx].own_key(h.internal_doc)
         }
     }
 }
@@ -1251,7 +1259,13 @@ fn rank(
                     let equal = &mut rest[..count];
                     // Everything that ties with the last result of the page can take its place.
                     if equal.windows(2).any(unordered) {
-                        order_equal(part, equal, fetch_limit - from);
+                        let need = fetch_limit - from;
+                        if schema.disk_order.is_empty() {
+                            let key = |h: &InternalHit| part.canonical_key(h);
+                            order_equal(equal, need, key, |(a, b, c, _), id| (a, b, c, id));
+                        } else {
+                            order_equal_with_own(part, equal, need);
+                        }
                     }
                     from += count;
                 }
@@ -1301,15 +1315,19 @@ fn rank(
 
 /// Puts the first `need` of hits with equal scores in canonical order. The hits of a segment follow each
 /// other and are in that order already, so this looks up few keys more than it puts in place.
-fn order_equal(part: Part<'_>, hits: &mut [InternalHit], need: usize) {
+fn order_equal<K: Ord + Copy>(
+    hits: &mut [InternalHit],
+    need: usize,
+    key: impl Fn(&InternalHit) -> (K, u32),
+    with_id: impl Fn(K, u64) -> K,
+) {
     /// What is left of the hits of one segment, or of those in memory.
-    struct Run<'a> {
+    struct Run<'a, K> {
         rest: &'a [InternalHit],
-        key: CanonicalKey,
+        key: K,
         /// Documents of the segment before this one differ from `key` only in their ID.
         alike_to: u32,
     }
-    let key = |h: &InternalHit| part.canonical_key(h);
     // Those in memory come last, and in no order. No more of them than `need` are looked at.
     let live = hits.partition_point(|h| h.seg_idx != usize::MAX);
     let numbered = hits[live..].iter().enumerate();
@@ -1317,7 +1335,7 @@ fn order_equal(part: Part<'_>, hits: &mut [InternalHit], need: usize) {
     let mut from = hits[..live].to_vec();
     let next = || keys.pop().map(|Reverse((_, i))| hits[live + i]);
     from.extend(std::iter::from_fn(next).take(need));
-    let mut runs: Vec<Run<'_>> = from
+    let mut runs: Vec<Run<'_, K>> = from
         .chunk_by(|a, b| a.seg_idx == b.seg_idx)
         .map(|rest| {
             let (key, alike_to) = key(&rest[0]);
@@ -1330,13 +1348,26 @@ fn order_equal(part: Part<'_>, hits: &mut [InternalHit], need: usize) {
         *hit = run.rest[0];
         run.rest = &run.rest[1..];
         match run.rest.first() {
-            Some(next) if next.internal_doc < run.alike_to => run.key.4 = next.ext_id,
+            Some(next) if next.internal_doc < run.alike_to => {
+                run.key = with_id(run.key, next.ext_id);
+            }
             Some(next) => (run.key, run.alike_to) = key(next),
             None => {
                 runs.swap_remove(first);
             }
         }
     }
+}
+
+/// The same when own fields order the disk. Any document can differ from the next in them.
+#[cold]
+#[inline(never)]
+fn order_equal_with_own(part: Part<'_>, hits: &mut [InternalHit], need: usize) {
+    let key = |h: &InternalHit| {
+        let (tenant, status, year, id) = part.canonical_key(h).0;
+        ((tenant, status, year, part.own_key(h), id), 0)
+    };
+    order_equal(hits, need, key, |key, _| key);
 }
 
 /// The order of the hits. Where no part of a search gives a score, it is that of the IDs.

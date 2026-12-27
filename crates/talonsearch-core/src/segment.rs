@@ -3350,20 +3350,13 @@ impl MmapSegment {
                 .get_or_init(|| SortRuns::new(&read_roaring(&self.roaring_file, false).ok()?, docs))
                 .as_ref(),
         };
-        let own = || {
-            // Without an order, the hits do not depend on that file.
-            let own = self.meta.own_order.then(|| self.own()).flatten();
-            own.map_or_else(SortKey::default, |own| own::segment::sort_key(own, internal_doc))
-        };
         let ext_id = self.external_id(internal_doc);
         if let Some(runs) = runs {
             let (tenant, tenant_to) = SortRuns::run(&runs.tenants, internal_doc);
             let (status, status_to) = SortRuns::run(&runs.statuses, internal_doc);
             let (year, year_to) = SortRuns::run(&runs.years, internal_doc);
-            // The own fields can differ from one document to the next.
-            let alike_to =
-                if self.own.is_some() { 0 } else { tenant_to.min(status_to).min(year_to) };
-            return ((tenant, status, u32::MAX - year, own(), ext_id), alike_to);
+            let alike_to = tenant_to.min(status_to).min(year_to);
+            return ((tenant, status, u32::MAX - year, ext_id), alike_to);
         }
         let key = self.get_doc_by_internal_id(internal_doc).map_or_else(
             // The bitmaps say the same of a document that cannot be read.
@@ -3375,13 +3368,19 @@ impl MmapSegment {
                     tenant.map_or(0, |(&t, _)| t),
                     pack_status_key(status.map_or("", |(s, _)| s)),
                     u32::MAX - self.year(internal_doc),
-                    own(),
                     ext_id,
                 )
             },
-            |d| canonical_key(&d, own()),
+            |d| canonical_key(&d),
         );
         (key, 0)
+    }
+
+    /// The own fields that order a document among those that are equal without them.
+    pub(crate) fn own_key(&self, internal_doc: u32) -> SortKey {
+        // Without an order, the hits do not depend on that file.
+        let own = self.meta.own_order.then(|| self.own()).flatten();
+        own.map_or_else(SortKey::default, |own| own::segment::sort_key(own, internal_doc))
     }
 
     /// Looks up a previously resolved filter in this segment's O(1) read-shared bounded cache.

@@ -25,7 +25,7 @@ use crate::codec::idf;
 use crate::doc::{
     FacetCounts, QueryKind, SearchHit, SearchProfile, SearchRequest, SearchResponse, SortBy,
 };
-use crate::memtable::CanonicalKey;
+use crate::memtable::{order_with_own, CanonicalKey};
 use crate::schema::IndexSchema;
 use crate::segment::MmapSegment;
 use crate::snippet::STRETCH;
@@ -372,14 +372,22 @@ fn best(
     sort: SortBy,
     offset: usize,
     limit: usize,
+    has_own: bool,
 ) -> Vec<(usize, InternalHit)> {
     let key = |head: &Head<'_>| {
         *head.key.get_or_init(|| parts[head.index].canonical_key(&head.rest[0]).0)
     };
+    let by_key = |x: &Head<'_>, y: &Head<'_>| {
+        if !has_own {
+            return key(x).cmp(&key(y));
+        }
+        let own = |head: &Head<'_>| parts[head.index].own_key(&head.rest[0]);
+        order_with_own(&key(x), &key(y), || own(x).cmp(&own(y)))
+    };
     let order = |x: &Head<'_>, y: &Head<'_>| -> Ordering {
         let (a, b) = (&x.rest[0], &y.rest[0]);
         let first = match sort {
-            SortBy::Relevance => b.score.total_cmp(&a.score).then_with(|| key(x).cmp(&key(y))),
+            SortBy::Relevance => b.score.total_cmp(&a.score).then_with(|| by_key(x, y)),
             SortBy::YearDesc => (b.sort_year.cmp(&a.sort_year)).then(a.ext_id.cmp(&b.ext_id)),
             SortBy::YearAsc => (a.sort_year, a.ext_id).cmp(&(b.sort_year, b.ext_id)),
             SortBy::IdAsc => a.ext_id.cmp(&b.ext_id),
@@ -454,7 +462,8 @@ pub(super) fn search(
         (ranked, recorder.map(|r| r.finish(p.l0.len())))
     });
     let searched = ms();
-    let page = best(parts, &ranked, effective_sort(req), offset, limit);
+    let page =
+        best(parts, &ranked, effective_sort(req), offset, limit, !schema.disk_order.is_empty());
     // Each index has its own lists of the words.
     let mut combined: Vec<_> =
         ranked.iter_mut().map(|(ranked, _)| ranked.words.combined.take()).collect();

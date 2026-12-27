@@ -163,7 +163,7 @@ impl L0Inner {
     }
 
     fn canonical_key(&self, place: u32) -> CanonicalKey {
-        canonical_key(&self.docs[place as usize].doc, self.own.sort_key(place))
+        canonical_key(&self.docs[place as usize].doc)
     }
 }
 
@@ -1411,6 +1411,13 @@ impl L0Memtable {
         self.read().at(slot).map(|(part, place)| part.canonical_key(place as u32))
     }
 
+    /// The own fields that order a document among those that are equal without them.
+    pub(crate) fn own_key_at(&self, slot: u32) -> SortKey {
+        let tables = self.read();
+        let found = tables.at(slot);
+        found.map_or_else(SortKey::default, |(part, place)| part.own.sort_key(place as u32))
+    }
+
     /// The caller's string ID of the document in a slot.
     pub fn key_at(&self, slot: u32) -> Option<String> {
         self.at(slot, |doc| doc.key.clone())
@@ -1868,41 +1875,44 @@ impl L0Hit {
     }
 }
 
-/// Order of documents with equal scores: tenant, status, latest year, the first own fields, ID.
-pub(crate) type CanonicalKey = (u32, u64, u32, SortKey, u64);
-
-/// The key of a document. `own` is that of its own fields.
-pub(crate) fn canonical_key(doc: &DocInput, own: SortKey) -> CanonicalKey {
-    (doc.tenant_id, pack_status_key(&doc.status), u32::MAX - doc.year, own, doc.id)
-}
-
-/// `CanonicalKey` without the own fields, so that a search of an index without any carries no more
-/// than it needs.
-type PageKey = (u32, u64, u32, u64);
+/// Order of documents with equal scores: tenant, status, latest year, ID. With `disk_order` the first own
+/// fields come before the ID. They are looked at only when all before them is equal, so that a search of
+/// an index without them carries no more than it needs.
+pub(crate) type CanonicalKey = (u32, u64, u32, u64);
 
 #[inline]
-fn page_key(doc: &DocInput) -> PageKey {
+pub(crate) fn canonical_key(doc: &DocInput) -> CanonicalKey {
     (doc.tenant_id, pack_status_key(&doc.status), u32::MAX - doc.year, doc.id)
 }
 
-/// The order of two slots as their `CanonicalKey` gives it. Apart from the loops that it is called in,
+/// The order of two documents with `disk_order`. `own` compares their own fields.
+pub(crate) fn order_with_own(
+    a: &CanonicalKey,
+    b: &CanonicalKey,
+    own: impl FnOnce() -> Order,
+) -> Order {
+    (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)).then_with(own).then_with(|| a.3.cmp(&b.3))
+}
+
+/// The order of two slots with `disk_order`. Apart from the loops that it is called in,
 /// which are slower with it.
 #[cold]
 #[inline(never)]
-fn own_order(parts: &L0Parts<'_>, a: (u32, &PageKey), b: (u32, &PageKey)) -> Order {
+fn own_order(parts: &L0Parts<'_>, a: (u32, &CanonicalKey), b: (u32, &CanonicalKey)) -> Order {
     let own = |slot| parts.at(slot).map(|(part, place)| part.own.sort_key(place as u32));
-    let ((a, a_key), (b, b_key)) = (a, b);
-    (a_key.0, a_key.1, a_key.2)
-        .cmp(&(b_key.0, b_key.1, b_key.2))
-        .then_with(|| own(a).cmp(&own(b)))
-        .then_with(|| a_key.3.cmp(&b_key.3))
+    order_with_own(a.1, b.1, || own(a.0).cmp(&own(b.0)))
 }
 
 /// `Page::is_after` among equal scores, with own fields.
 #[cold]
 #[inline(never)]
-fn comes_after(parts: &L0Parts<'_>, slot: u32, doc: &DocInput, last: &(L0Hit, PageKey)) -> bool {
-    own_order(parts, (slot, &page_key(doc)), (last.0.slot, &last.1)) == Order::Greater
+fn comes_after(
+    parts: &L0Parts<'_>,
+    slot: u32,
+    doc: &DocInput,
+    last: &(L0Hit, CanonicalKey),
+) -> bool {
+    own_order(parts, (slot, &canonical_key(doc)), (last.0.slot, &last.1)) == Order::Greater
 }
 
 /// The best `limit` hits so far, in the order asked for.
@@ -1911,9 +1921,9 @@ pub(crate) struct Page<'a> {
     own: Option<&'a L0Parts<'a>>,
     sort_by: SortBy,
     limit: usize,
-    hits: Vec<(L0Hit, PageKey)>,
+    hits: Vec<(L0Hit, CanonicalKey)>,
     /// The last hit of a full page. Whatever comes after it needs no look.
-    last: Option<(L0Hit, PageKey)>,
+    last: Option<(L0Hit, CanonicalKey)>,
 }
 
 impl<'a> Page<'a> {
@@ -1922,7 +1932,7 @@ impl<'a> Page<'a> {
         Self { own, sort_by, limit, hits: Vec::new(), last: None }
     }
 
-    fn order(&self, a: &(L0Hit, PageKey), b: &(L0Hit, PageKey)) -> Order {
+    fn order(&self, a: &(L0Hit, CanonicalKey), b: &(L0Hit, CanonicalKey)) -> Order {
         let ((a, a_key), (b, b_key)) = (a, b);
         match self.sort_by {
             SortBy::Relevance => b.score.total_cmp(&a.score).then_with(|| match self.own {
@@ -1945,7 +1955,13 @@ impl<'a> Page<'a> {
     /// Whether a document comes after `last`. Most do, so no hit is made for them: writing one to memory
     /// and reading it back at once takes longer than all the rest of a search of all documents.
     #[inline]
-    fn is_after(&self, last: &(L0Hit, PageKey), slot: u32, doc: &DocInput, score: f32) -> bool {
+    fn is_after(
+        &self,
+        last: &(L0Hit, CanonicalKey),
+        slot: u32,
+        doc: &DocInput,
+        score: f32,
+    ) -> bool {
         let (hit, last_key) = last;
         match self.sort_by {
             // `takes` left out the lower scores. Many documents of a search tie.
@@ -1978,8 +1994,11 @@ impl<'a> Page<'a> {
         if self.last.as_ref().is_some_and(|last| self.is_after(last, slot, doc, score)) {
             return;
         }
-        let key =
-            if self.sort_by == SortBy::Relevance { page_key(doc) } else { PageKey::default() };
+        let key = if self.sort_by == SortBy::Relevance {
+            canonical_key(doc)
+        } else {
+            CanonicalKey::default()
+        };
         let hit = (L0Hit::new(slot, doc, score, body_pos), key);
         self.hits.push(hit);
         if self.hits.len() >= self.limit.saturating_mul(2).max(64) {

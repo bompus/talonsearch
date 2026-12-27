@@ -514,9 +514,9 @@ impl World {
             let by_id = a.id.cmp(&b.id);
             match req.sort_by {
                 SortBy::Relevance if !scored => by_id,
-                SortBy::Relevance => y
-                    .total_cmp(x)
-                    .then_with(|| canonical_key(a, [0; 2]).cmp(&canonical_key(b, [0; 2]))),
+                SortBy::Relevance => {
+                    y.total_cmp(x).then_with(|| canonical_key(a).cmp(&canonical_key(b)))
+                }
                 SortBy::YearDesc => b.year.cmp(&a.year).then(by_id),
                 SortBy::YearAsc => a.year.cmp(&b.year).then(by_id),
                 SortBy::IdAsc => by_id,
