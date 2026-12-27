@@ -117,7 +117,7 @@ One search can have up to `1,024` words or substrings, excluded words included. 
 
 `correct_typos: true` corrects misspelled words in a plain search, such as `atendance policy`. It is off unless a search asks for it.
 
-- **Which words:** those that no document in the index has, with at least six letters, all of them from a to z once their accents are gone. Words with digits, quoted phrases, excluded words, prefixes, substrings, `word~1` and words with synonyms stay as typed.
+- **Which words:** those that no document in the index has, with at least six letters, all of them from a to z once their accents are gone. Words of more than 256 bytes, words with digits, quoted phrases, excluded words, prefixes, substrings, `word~1` and words with synonyms stay as typed.
 - **What a word is taken for:** a word one edit away, or two for words of eight letters or more, that starts with the same letter. Of several, the other words of the search choose: the one that shares more documents with them than chance would give. If none shares a document with them, the word stays as typed. A word on its own is taken for the most common one. Documents with an excluded word do not count.
 - **With a filter,** only documents that it allows count, and the word is one that such a document has. So customers who share an index never see a word that only others have.
 - **Show it on the page.** The response names each corrected word: `"corrected": [{ "word": "atendance", "taken_for": "attendance" }]`. `word` is as typed, in lower case, and `taken_for` has the accents that your documents mostly give it. Write "Showing results for attendance", and offer the search as typed, without the option. Without a correction there is no `corrected`.

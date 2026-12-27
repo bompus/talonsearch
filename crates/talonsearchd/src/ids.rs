@@ -528,4 +528,29 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
+
+    /// They come before the IDs and count as part of the first piece.
+    #[test]
+    fn corrected_words_do_not_make_an_answer_large() {
+        let dir = std::env::temp_dir().join(format!("talon_long_words_{}", std::process::id()));
+        let marks = "\u{301}".repeat(40_000);
+        // The marks are gone before a word is looked up, in a search and in a document.
+        for (typed, written) in [(&*marks, ""), ("", &*marks), ("", "")] {
+            let _ = std::fs::remove_dir_all(&dir);
+            let engine = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+            let title = format!("a{written}ttendance");
+            engine.upsert_live(DocInput { id: 1, title, ..DocInput::default() }).unwrap();
+            let q = format!("a{typed}tendance");
+            let asked = serde_json::json!({ "q": q, "correct_typos": true, "limit": 0 });
+            let asked = serde_json::to_vec(&asked).unwrap();
+            let (req, limit) = parse_http_ids_body(&asked, engine.mapper()).unwrap();
+            let find = || engine.search_ids(&req, limit).unwrap();
+            assert_eq!(find().total(), u64::from(typed.is_empty()));
+            let mut json = Vec::new();
+            assert!(!next_piece(&mut find(), false, &mut json).unwrap());
+            let packed = 8 * find().packed_head().len();
+            assert!(json.len() < PIECE && packed < PIECE, "{} and {packed} bytes", json.len());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -19,6 +19,9 @@ use std::sync::Arc;
 
 /// Only the first misspelled words of a search are corrected. A person's search has one or two.
 const MAX_CORRECTED: usize = 3;
+/// Bytes of a word, as someone typed or wrote it, that can be corrected or shown. With enough accents on a
+/// letter, a word of six letters can have any length, and an answer has both words.
+const MAX_WORD_BYTES: usize = 256;
 /// Of the other words, the rarest this many decide.
 const MAX_OTHERS: usize = 3;
 /// How many searches count documents for one search, at most, however many words it has. Each has
@@ -55,7 +58,8 @@ pub(super) fn corrections(
     let mut taken: FxHashSet<String> = excluded.iter().cloned().collect();
     // The rarest words that some document has, and the words to correct.
     let (mut others, mut unknown): (Vec<(u32, String)>, Vec<String>) = (Vec::new(), Vec::new());
-    for word in terms.iter().map(|t| lowercase(t)) {
+    for typed in terms {
+        let word = lowercase(typed);
         let stem = analyzer.stem_owned(&word);
         let in_segments =
             parts.iter().flat_map(|p| p.segments).filter_map(|s| s.dict.lookup_term(&stem));
@@ -68,6 +72,7 @@ pub(super) fn corrections(
                 others.truncate(MAX_OTHERS);
             }
         } else if unknown.len() < MAX_CORRECTED
+            && typed.len() <= MAX_WORD_BYTES
             && can_be_typo(&word)
             && !unknown.contains(&word)
             && schema.expand_synonyms(&word).len() == 1
@@ -167,7 +172,7 @@ pub(super) fn corrections(
         }
     }
     for c in &mut corrected {
-        let typed = terms.iter().find(|t| lowercase(t) == c.word);
+        let typed = terms.iter().find(|t| t.len() <= MAX_WORD_BYTES && lowercase(t) == c.word);
         c.word = typed.map_or_else(String::new, |t| t.to_lowercase());
     }
     Ok(corrected)
@@ -236,7 +241,7 @@ fn as_documents_write_it(
         let found = search_parts(parts, &schema, &req, false, false)?.hits;
         for doc in found.into_iter().filter_map(|h| h.doc) {
             for text in [&doc.title, &doc.code, &doc.body] {
-                for written in words(text) {
+                for written in words(text).filter(|w| w.len() <= MAX_WORD_BYTES) {
                     with_lower(written, |w| {
                         if w.as_bytes()[0] == letter && analyzer.with_stem_lower(w, |s| s == stem) {
                             let known = forms.entry(shown(written));
