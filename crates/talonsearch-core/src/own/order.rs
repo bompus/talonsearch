@@ -191,6 +191,11 @@ impl<'a> Order<'a> {
         last.map(|sort| sort.descending).or((!self.has_scores).then_some(false))
     }
 
+    /// The value of each field of the last hit before the page.
+    pub(crate) fn values_after(&self) -> Vec<SortValue> {
+        self.after.iter().map(SortValue::of_after).collect()
+    }
+
     fn tie(&self, id: u64, place: u64) -> u64 {
         match self.by_id() {
             None => place,
@@ -548,26 +553,38 @@ fn docs_of(best: Best) -> Vec<u32> {
 pub(crate) struct TableOrder<'a> {
     table: &'a Table,
     order: Order<'a>,
-    /// For each text field of the order, the texts as they are compared, and the place of each in the
-    /// alphabet. Equal ones have the same. Nothing for the others.
+    /// For each text field of the order, the place of each text in the alphabet. Equal ones have the same.
+    /// Nothing for the others.
     ranks: Vec<Vec<f64>>,
-    lower: Vec<Vec<String>>,
+    /// The keys of the values that the caller looks for.
+    keys: [f64; super::MAX_SORTS],
 }
 
 impl<'a> TableOrder<'a> {
-    pub(crate) fn new(table: &'a Table, order: Order<'a>) -> Self {
+    /// `wanted` has a value for each field, or nothing.
+    pub(crate) fn new(table: &'a Table, order: Order<'a>, wanted: &[SortValue]) -> Self {
         #[cfg(test)]
         READS.set((READS.get().0 + 1, READS.get().1));
-        let (mut ranks, mut lower) = (Vec::new(), Vec::new());
-        for (field, _) in order.fields() {
+        let (mut ranks, mut keys) = (Vec::new(), [0.0; super::MAX_SORTS]);
+        for (at, (field, descending)) in order.fields().enumerate() {
             let texts = table.field(field).filter(|field| field.kind == FieldKind::Text);
-            let texts: Vec<String> = texts.map_or_else(Vec::new, |field| {
+            let lower: Vec<String> = texts.map_or_else(Vec::new, |field| {
                 (0..field.texts.len()).map(|at| lowercase(field.texts.text(at))).collect()
             });
-            ranks.push(ranks_of(&texts));
-            lower.push(texts);
+            let of_field = ranks_of(&lower);
+            if let Some(value) = wanted.get(at) {
+                keys[at] = key_of(value, &lower, &of_field, descending);
+            }
+            ranks.push(of_field);
         }
-        Self { table, order, ranks, lower }
+        Self { table, order, ranks, keys }
+    }
+
+    /// The fields of the order. `None` when the table has not all of them: as in a segment, no document of
+    /// such an index is in the order.
+    fn fields(&self) -> Option<Vec<(&'a Field, bool)>> {
+        let field = |(field, descending)| Some((self.table.field(field)?, descending));
+        self.order.fields().map(field).collect()
     }
 
     /// The number that decides, of a value in the field at `at` of the order.
@@ -598,34 +615,10 @@ impl<'a> TableOrder<'a> {
         value.map_or(NO_VALUE, |value| directed(self.rank(at, value), descending))
     }
 
-    fn key_of(&self, at: usize, value: &SortValue) -> f64 {
-        let descending = self.order.sorts[at].descending;
-        match value {
-            SortValue::None => NO_VALUE,
-            SortValue::Number(number) => directed(*number, descending),
-            SortValue::Text(text, _) => {
-                let (mut before, mut equal) = (-1.0f64, None);
-                for (lower, &rank) in self.lower[at].iter().zip(&self.ranks[at]) {
-                    match lower.cmp(text) {
-                        Ordering::Less => before = before.max(rank),
-                        Ordering::Equal => equal = Some(rank),
-                        Ordering::Greater => {}
-                    }
-                }
-                directed(equal.unwrap_or(before + 0.5), descending)
-            }
-        }
-    }
-
     /// The first `count` of the documents at `places`. `id` gives the ID of one.
     pub(crate) fn first(&self, places: &[u32], count: usize, id: impl Fn(u32) -> u64) -> Vec<u32> {
-        let mut best = Best::new(count, self.order.after(|at, value| self.key_of(at, value)));
-        let field = |(field, descending)| Some((self.table.field(field)?, descending));
-        // As in a segment, no document of an index that has no such field.
-        let Some(fields) = self.order.fields().map(field).collect::<Option<Vec<(&Field, bool)>>>()
-        else {
-            return Vec::new();
-        };
+        let mut best = Best::new(count, self.order.after(|at, _| self.keys[at]));
+        let Some(fields) = self.fields() else { return Vec::new() };
         for &place in places {
             let mut keys = [0.0; super::MAX_SORTS];
             if let Some(&(first, descending)) = fields.first() {
@@ -644,27 +637,54 @@ impl<'a> TableOrder<'a> {
         docs_of(best)
     }
 
-    /// The values that the document at a place is sorted by.
-    pub(crate) fn values(&self, place: u32) -> Vec<SortValue> {
-        let value = |(at, (field, descending)): (usize, ((&str, FieldKind), bool))| {
-            let Some(field) = self.table.field(field) else { return SortValue::None };
-            match self.value(at, field, place, descending) {
-                None => SortValue::None,
-                Some(value) if field.kind == FieldKind::Text => {
-                    let text = field.texts.text(value as usize).to_owned();
-                    SortValue::Text(self.lower[at][value as usize].clone(), text)
-                }
-                Some(value) => SortValue::Number(value),
-            }
+    /// Those of `places` whose documents have the values that were looked for.
+    pub(crate) fn equal(&self, places: &[u32]) -> Vec<u32> {
+        let Some(fields) = self.fields() else { return Vec::new() };
+        let is_equal = |&place: &u32| {
+            let mut fields = fields.iter().enumerate();
+            fields.all(|(at, &(field, descending))| {
+                self.key(at, field, place, descending).to_bits() == self.keys[at].to_bits()
+            })
         };
-        self.order.fields().enumerate().map(value).collect()
+        places.iter().copied().filter(is_equal).collect()
     }
+}
 
-    /// Whether the document at a place has the same `values`.
-    pub(crate) fn is_equal(&self, place: u32, values: &[SortValue]) -> bool {
-        let same = |(a, b): (&SortValue, &SortValue)| a.order(b, false).is_eq();
-        self.values(place).iter().zip(values).all(same)
+/// The key that `value` has among the texts of a table, given as they are compared.
+fn key_of(value: &SortValue, lower: &[String], ranks: &[f64], descending: bool) -> f64 {
+    match value {
+        SortValue::None => NO_VALUE,
+        SortValue::Number(number) => directed(*number, descending),
+        SortValue::Text(text, _) => {
+            let (mut before, mut equal) = (-1.0f64, None);
+            for (lower, &rank) in lower.iter().zip(ranks) {
+                match lower.cmp(text) {
+                    Ordering::Less => before = before.max(rank),
+                    Ordering::Equal => equal = Some(rank),
+                    Ordering::Greater => {}
+                }
+            }
+            directed(equal.unwrap_or(before + 0.5), descending)
+        }
     }
+}
+
+/// The values that the document at a place of a table is sorted by.
+pub(crate) fn values_in(table: &Table, order: Order<'_>, place: u32) -> Vec<SortValue> {
+    let value = |(field, descending)| {
+        let Some(field) = table.field(field) else { return SortValue::None };
+        let of_doc = field.of(place as usize).iter();
+        if field.kind != FieldKind::Text {
+            let value = if descending { of_doc.last() } else { of_doc.clone().next() };
+            return value.map_or(SortValue::None, |value| SortValue::Number(*value));
+        }
+        let texts = of_doc.map(|value| field.texts.text(*value as usize));
+        let texts = texts.map(|text| (lowercase(text), text));
+        let by_lower = |a: &(String, &str), b: &(String, &str)| a.0.cmp(&b.0);
+        let decides = if descending { texts.max_by(by_lower) } else { texts.min_by(by_lower) };
+        decides.map_or(SortValue::None, |(lower, text)| SortValue::Text(lower, text.to_owned()))
+    };
+    order.fields().map(value).collect()
 }
 
 /// The place of each text in the alphabet, from 0 on. Equal ones have the same.

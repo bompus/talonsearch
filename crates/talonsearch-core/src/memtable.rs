@@ -138,7 +138,7 @@ pub struct L0Inner {
     /// The lengths of title, code and body, each added up over `docs`.
     lengths: [u64; 3],
     /// The own fields of `docs`.
-    own: Table,
+    pub(crate) own: Table,
 }
 
 impl L0Inner {
@@ -404,10 +404,24 @@ impl<'a> L0Parts<'a> {
     }
 
     /// The table that has a slot, and the place there.
-    fn at(&self, slot: u32) -> Option<(&L0Part<'a>, usize)> {
+    pub(crate) fn at(&self, slot: u32) -> Option<(&L0Part<'a>, usize)> {
         let part = self.iter().filter(|p| p.base <= slot).last()?;
         let place = (slot - part.base) as usize;
         (place < part.docs.len()).then_some((part, place))
+    }
+
+    /// Each table that has some of `slots`, and their places there.
+    pub(crate) fn places_of<'s>(
+        &'s self,
+        slots: &'s [u32],
+    ) -> impl Iterator<Item = (&'s L0Part<'a>, Vec<u32>)> + use<'s, 'a> {
+        self.iter().enumerate().filter_map(move |(at, part)| {
+            let end = self.iter().nth(at + 1).map_or(u32::MAX, |next| next.base);
+            let is_here = |slot: &&u32| (part.base..end).contains(slot);
+            let mut places = Vec::with_capacity(slots.len());
+            places.extend(slots.iter().filter(is_here).map(|slot| slot - part.base));
+            (!places.is_empty()).then_some((part, places))
+        })
     }
 
     /// How many live documents have `stem`.
@@ -1451,41 +1465,6 @@ impl L0Memtable {
         slots.iter().copied().filter(passes).collect()
     }
 
-    /// Calls `each` with every table, its order and the places there of some slots.
-    fn in_order<T>(
-        &self,
-        slots: &[u32],
-        order: SortOrder<'_>,
-        mut each: impl FnMut(&L0Part<'_>, &TableOrder<'_>, Vec<u32>) -> T,
-    ) -> Vec<T> {
-        let parts = self.read();
-        let of_part = |(at, part): (usize, &L0Part<'_>)| {
-            let end = parts.iter().nth(at + 1).map_or(u32::MAX, |next| next.base);
-            let is_here = |slot: &&u32| (part.base..end).contains(slot);
-            let mut places = Vec::with_capacity(slots.len());
-            places.extend(slots.iter().filter(is_here).map(|slot| slot - part.base));
-            let has_some = !places.is_empty();
-            has_some.then(|| each(part, &TableOrder::new(&part.own, order), places))
-        };
-        parts.iter().enumerate().filter_map(of_part).collect()
-    }
-
-    /// For each table a list of the first `count` of its documents in `slots`, in an order of own fields:
-    /// the slot, the ID, and the values that they are sorted by.
-    pub(crate) fn first_in_order(
-        &self,
-        slots: &[u32],
-        order: SortOrder<'_>,
-        count: usize,
-    ) -> Vec<Vec<(u32, u64, Vec<SortValue>)>> {
-        self.in_order(slots, order, |part, in_order, places| {
-            let id = |place: u32| part.docs[place as usize].doc.id;
-            let first = in_order.first(&places, count, id);
-            let one = |place| (part.base + place, id(place), in_order.values(place));
-            first.into_iter().map(one).collect()
-        })
-    }
-
     /// Those of `slots` whose documents have the same values in the order.
     pub(crate) fn equal_in_order(
         &self,
@@ -1493,37 +1472,18 @@ impl L0Memtable {
         order: SortOrder<'_>,
         values: &[SortValue],
     ) -> Vec<u32> {
-        let lists = self.in_order(slots, order, |part, in_order, places| {
-            let equal = places.into_iter().filter(|&place| in_order.is_equal(place, values));
-            equal.map(|place| part.base + place).collect::<Vec<_>>()
+        let tables = self.read();
+        let equal = tables.places_of(slots).flat_map(|(part, places)| {
+            let equal = TableOrder::new(&part.own, order, values).equal(&places);
+            equal.into_iter().map(|place| part.base + place)
         });
-        lists.concat()
-    }
-
-    /// The values that the documents in some slots are sorted by.
-    pub(crate) fn values_in_order(
-        &self,
-        slots: &[u32],
-        order: SortOrder<'_>,
-    ) -> FxHashMap<u32, Vec<SortValue>> {
-        let lists = self.in_order(slots, order, |part, in_order, places| {
-            let one = |place| (part.base + place, in_order.values(place));
-            places.into_iter().map(one).collect::<Vec<_>>()
-        });
-        lists.into_iter().flatten().collect()
+        equal.collect()
     }
 
     /// Counts an own field in the documents in `slots`, once for each table.
     pub(crate) fn tally(&self, slots: &[u32], wanted: &OwnCount) -> Vec<Tally<'static>> {
-        let parts = self.read();
-        let of_part = |(at, part): (usize, &L0Part<'_>)| {
-            let end = parts.iter().nth(at + 1).map_or(u32::MAX, |next| next.base);
-            let is_here = |slot: &&u32| (part.base..end).contains(slot);
-            let mut places = Vec::with_capacity(slots.len());
-            places.extend(slots.iter().filter(is_here).map(|slot| slot - part.base));
-            Tally::of_table(&part.own, &places, wanted)
-        };
-        parts.iter().enumerate().map(of_part).collect()
+        let tables = self.read();
+        tables.places_of(slots).map(|(part, p)| Tally::of_table(&part.own, &p, wanted)).collect()
     }
 
     pub(crate) fn live_docs(&self) -> Vec<Arc<DocInput>> {

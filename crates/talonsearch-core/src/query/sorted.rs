@@ -13,8 +13,8 @@ use super::plan::has_score;
 use super::{Matched, Part};
 use crate::doc::{SearchRequest, SortBy};
 use crate::mapping::MAX_JS_INTEGER;
-use crate::memtable::L0Exclude;
-use crate::own::order::{Order, SegmentOrder, SortValue};
+use crate::memtable::{L0Exclude, L0Part};
+use crate::own::order::{values_in, Order, SegmentOrder, SortValue, TableOrder};
 use crate::own::tally::Found;
 use crate::own::{to_value, Few, OwnSort, SortBy as By};
 use rayon::prelude::*;
@@ -50,7 +50,7 @@ pub(super) struct SortedHit {
     pub(super) hit: InternalHit,
     /// Equal hits have the same number.
     group: usize,
-    /// Those of a hit on disk are read last, once it is on the page for sure.
+    /// Read last, once the hit is on the page for sure.
     values: Vec<SortValue>,
 }
 
@@ -86,7 +86,13 @@ const fn hit(ext_id: u64, seg_idx: usize, internal_doc: u32) -> InternalHit {
     InternalHit { ext_id, score: 1.0, seg_idx, internal_doc, body_pos: None, sort_year: 0 }
 }
 
+fn order_of(req: &SearchRequest) -> Order<'_> {
+    let has_scores = has_score(&req.query);
+    Order { sorts: &req.sort, after: &req.after, index: 0, has_scores }
+}
+
 /// The hits from `offset` on, `limit` at most, of all documents in `found`, which has those of each index.
+/// They have no values until `read_values`.
 pub(super) fn page(
     parts: &[Part<'_>],
     found: &[Matched],
@@ -95,8 +101,7 @@ pub(super) fn page(
     limit: usize,
     by_relevance: &ByRelevance<'_>,
 ) -> Vec<SortedHit> {
-    let has_scores = has_score(&req.query);
-    let order = Order { sorts: &req.sort, after: &req.after, index: 0, has_scores };
+    let order = order_of(req);
     let end = offset.saturating_add(limit);
     // One more says whether the last ones of the page are equal to some after it.
     let mut hits = first(parts, found, order, end.saturating_add(1));
@@ -105,8 +110,7 @@ pub(super) fn page(
     }
     hits.truncate(end);
     hits.drain(..offset.min(hits.len()));
-    read_values(&mut hits, parts, order);
-    if req.explain && has_scores {
+    if req.explain && order.has_scores {
         let scored = by_relevance(&only(parts, &hits), hits.len());
         let scores: FxHashMap<_, _> =
             scored.iter().map(|(index, hit)| (place(*index, hit), hit.score)).collect();
@@ -117,11 +121,11 @@ pub(super) fn page(
     hits
 }
 
-/// The first documents of one segment or of one table in memory. Those of a segment are few numbers, and
-/// their texts are read once it is their turn.
+/// The first documents of one segment or of one table in memory. They are few numbers, and their texts are
+/// read once it is their turn.
 enum List<'a> {
     Segment(SegmentOrder<'a>, usize, std::vec::IntoIter<u32>),
-    Memory(std::vec::IntoIter<(u32, u64, Vec<SortValue>)>),
+    Memory(&'a L0Part<'a>, Order<'a>, std::vec::IntoIter<u32>),
 }
 
 impl List<'_> {
@@ -131,8 +135,10 @@ impl List<'_> {
                 let doc = docs.next()?;
                 Some((hit(in_order.seg.external_id(doc), *at, doc), in_order.values(doc)))
             }
-            Self::Memory(hits) => {
-                hits.next().map(|(slot, id, values)| (hit(id, MEMORY, slot), values))
+            Self::Memory(part, order, places) => {
+                let place = places.next()?;
+                let id = part.docs[place as usize].doc.id;
+                Some((hit(id, MEMORY, part.base + place), values_in(&part.own, *order, place)))
             }
         }
     }
@@ -176,7 +182,7 @@ impl PartialEq for Head<'_> {
 
 impl Eq for Head<'_> {}
 
-/// The first `count` hits. Of those on disk only the last has values.
+/// The first `count` hits. Only the last has values.
 fn first(parts: &[Part<'_>], found: &[Matched], order: Order<'_>, count: usize) -> Vec<SortedHit> {
     let of_segment = |(index, at, docs): (usize, usize, &RoaringBitmap)| {
         let seg = &parts[index].segments[at];
@@ -197,10 +203,17 @@ fn first(parts: &[Part<'_>], found: &[Matched], order: Order<'_>, count: usize) 
     } else {
         segments.into_par_iter().filter_map(of_segment).collect()
     };
-    for (index, (part, matched)) in parts.iter().zip(found).enumerate() {
+    let after = order.values_after();
+    let has_slots = |matched: &Matched| !matched.slots.is_empty();
+    let in_memory: Vec<_> =
+        parts.iter().zip(found).map(|(part, m)| has_slots(m).then(|| part.l0.read())).collect();
+    for (index, (tables, matched)) in in_memory.iter().zip(found).enumerate() {
         let order = Order { index, ..order };
-        let of_tables = part.l0.first_in_order(&matched.slots, order, count).into_iter();
-        lists.extend(of_tables.map(|table| (index, List::Memory(table.into_iter()))));
+        for (part, places) in tables.iter().flat_map(|tables| tables.places_of(&matched.slots)) {
+            let id = |place: u32| part.docs[place as usize].doc.id;
+            let first = TableOrder::new(&part.own, order, &after).first(&places, count, id);
+            lists.push((index, List::Memory(part, order, first.into_iter())));
+        }
     }
     let head = |list: usize, (index, hits): &mut (usize, List<'_>)| {
         hits.next().map(|(hit, values)| Head { order, list, index: *index, hit, values })
@@ -217,9 +230,7 @@ fn first(parts: &[Part<'_>], found: &[Matched], order: Order<'_>, count: usize) 
         };
         let group = out.last_mut().map_or(0, |last| {
             let is_equal = compare(order, &last.values, &values).is_eq();
-            if last.hit.seg_idx != MEMORY {
-                last.values = Vec::new();
-            }
+            last.values = Vec::new();
             last.group + usize::from(!is_equal)
         });
         out.push(SortedHit { index, hit, group, values });
@@ -295,20 +306,22 @@ fn order_equal_ones(
 }
 
 /// Reads the values of the hits that have none yet.
-fn read_values(hits: &mut [SortedHit], parts: &[Part<'_>], order: Order<'_>) {
+pub(super) fn read_values(hits: &mut [SortedHit], parts: &[Part<'_>], req: &SearchRequest) {
+    let order = order_of(req);
     for (at, part) in parts.iter().enumerate() {
-        let mut left: Vec<&mut SortedHit> =
-            hits.iter_mut().filter(|hit| hit.index == at && hit.values.is_empty()).collect();
-        let slots: Vec<u32> = left
-            .iter()
-            .filter(|hit| hit.hit.seg_idx == MEMORY)
-            .map(|hit| hit.hit.internal_doc)
-            .collect();
-        let mut in_memory = part.l0.values_in_order(&slots, order);
-        for SortedHit { hit, values, .. } in &mut left {
+        let is_left = |hit: &&mut SortedHit| hit.index == at && hit.values.is_empty();
+        let mut left = hits.iter_mut().filter(is_left).peekable();
+        if left.peek().is_none() {
+            continue;
+        }
+        let in_memory = part.l0.read();
+        for SortedHit { hit, values, .. } in left {
+            let doc = hit.internal_doc;
             let read = match part.segments.get(hit.seg_idx) {
-                Some(seg) => SegmentOrder::new(seg, order).map(|own| own.values(hit.internal_doc)),
-                None => in_memory.remove(&hit.internal_doc),
+                Some(seg) => SegmentOrder::new(seg, order).map(|own| own.values(doc)),
+                None => in_memory
+                    .at(doc)
+                    .map(|(table, place)| values_in(&table.own, order, place as u32)),
             };
             *values = read.unwrap_or_default();
         }

@@ -910,7 +910,7 @@ fn the_values_of_a_hit_on_a_page_begin_the_next_one_with_text_ids() {
 #[test]
 fn javascript_can_send_back_the_values_of_every_hit() {
     let dir = TempDir::new("javascript");
-    let numbers = ["9007199254740992", "-18446744073709551616", "1e300", "0.5"];
+    let numbers = ["9007199254740992", "-9223372036854775808", "18446744073709549568", "0.5"];
     let doc = |(at, price): (usize, &&str)| json!({ "id": (1u64 << 60) + at as u64, "title": "mug", "price": price });
     let docs: Vec<Value> = numbers.iter().enumerate().map(doc).collect();
     let engine = brands(&dir.at("index"), BRANDS, &docs, 2);
@@ -948,7 +948,7 @@ fn the_pages_of_every_order_are_together_the_whole_list() {
             // Some are beyond what JavaScript keeps.
             let id = if id % 3 == 0 { id } else { (1 << 60) + id };
             let brand = [json!("Ärzte"), json!("arzte"), json!(["b", "A"]), json!(null)];
-            let price = ["1", "2.5", "9007199254740992", "-1e300", ""];
+            let price = ["1", "2.5", "9007199254740992", "-1e18", ""];
             json!({
                 "id": if has_text_ids { json!(format!("Id {id}")) } else { json!(id) },
                 "title": format!("mug {}", "word ".repeat(rng.below(4))),

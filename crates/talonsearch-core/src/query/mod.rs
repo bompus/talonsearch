@@ -610,6 +610,7 @@ fn execute_search_multi_inner(
     let mut sorted = Vec::new();
     if !req.sort.is_empty() {
         sorted = sort_one(part, schema, req, &matched, offset, limit);
+        sorted::read_values(&mut sorted, &[part], req);
         ranked.hits = sorted.iter().map(|sorted| sorted.hit).collect();
     }
     let mut hits = read_hits(part, schema, req, keys, &ranked.hits, &ranked.words)?;

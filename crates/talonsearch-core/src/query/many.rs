@@ -489,6 +489,7 @@ pub(super) fn search(
             });
             best(parts, &ranked, SortBy::Relevance, 0, count, has_own)
         });
+        super::sorted::read_values(&mut sorted, parts, req);
         sorted.iter().map(|sorted| (sorted.index, sorted.hit)).collect()
     };
     let searched = ms();

@@ -3,7 +3,7 @@
 
 use super::cursor::InternalHit;
 use super::filter::{resolve_filter_cached, top_k_by_ext_id};
-use super::sorted::{unsorted, SortedHit};
+use super::sorted::{read_values, unsorted, SortedHit};
 use super::{
     add_sort_values, documents, execute_search_multi_inner, rank, read_hits, sort_one, Part,
     SearchedWords,
@@ -175,7 +175,8 @@ impl HitPages {
                 *last = next.len() < more;
                 (*hits, *words) = (next.into_iter(), ranked.words);
             }
-            let sorted: Vec<SortedHit> = hits.take(want).collect();
+            let mut sorted: Vec<SortedHit> = hits.take(want).collect();
+            read_values(&mut sorted, &[all_of(&self.snap)], &self.req);
             return (sorted.iter().map(|sorted| sorted.hit).collect(), sorted);
         }
         (self.take_ranked(want, more, schema), Vec::new())
