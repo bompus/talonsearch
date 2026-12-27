@@ -809,8 +809,8 @@ pub(crate) const SEGMENT_FILES: &[&str] = &[
     "roaring.bin",
     "dict.zst",
     "infix.zst",
-    own::file::FILE,
     "meta.json",
+    own::file::FILE,
     // Of the files above, so it comes last.
     "sums.bin",
 ];

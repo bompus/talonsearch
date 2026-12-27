@@ -10,8 +10,11 @@
 //! The form of `sums.bin`, with all numbers low byte first: `TSM1`; the CRC-32 of all that follows; then,
 //! for each name in `SEGMENT_FILES` but its own, the length of the file in 8 bytes (all ones without
 //! the file), its [`whole_sum`] in 8, how many pieces it has in 4, and the CRC-32 of each piece in 4.
+//! `fields.bin` comes last and is there only in a segment that has the file, as earlier versions do not
+//! know it.
 
 use crate::mapping::xxh64;
+use crate::own::file::FILE as OWN_FIELDS;
 use crate::segment::SEGMENT_FILES;
 #[cfg(unix)]
 use memmap2::Advice;
@@ -315,6 +318,10 @@ fn parse(bytes: &[u8]) -> Option<Vec<Recorded>> {
     let mut files = Vec::new();
     let mut rest = rest;
     for name in SEGMENT_FILES.iter().filter(|&&name| name != SUMS) {
+        if *name == OWN_FIELDS && rest.is_empty() {
+            files.push(Recorded { len: NO_FILE, whole: 0, pieces: 0..0 });
+            continue;
+        }
         let (len, more) = rest.split_first_chunk::<8>()?;
         let len = u64::from_le_bytes(*len);
         let (whole, more) = more.split_first_chunk::<8>()?;
@@ -342,6 +349,9 @@ pub(crate) fn write_sums(dir: &Path, blocks: &[u32]) -> io::Result<()> {
         }
         let file = match File::open(dir.join(name)) {
             Ok(file) => file,
+            Err(e) if e.kind() == io::ErrorKind::NotFound && **name == *OWN_FIELDS => {
+                return Ok(None)
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 return Ok(Some([&NO_FILE.to_le_bytes()[..], &[0; 12]].concat()));
             }
@@ -551,6 +561,41 @@ mod tests {
         let bytes = fs::read(path).unwrap();
         let sums: Vec<u8> = bytes.chunks(1 << 20).flat_map(|b| xxh64(b).to_le_bytes()).collect();
         (bytes.len() as u64, xxh64(&sums))
+    }
+
+    /// A segment without own fields is as earlier versions wrote it, with twelve files in this order.
+    #[test]
+    fn a_segment_without_own_fields_has_no_record_of_their_file() {
+        let dir = std::env::temp_dir().join(format!("talon_sums_form_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let docs = [DocInput { id: 1, title: "mug".into(), ..DocInput::default() }];
+        build_segment_from_docs(&docs, &dir, &IndexSchema::default(), 1).unwrap();
+        let bytes = fs::read(dir.join(SUMS)).unwrap();
+        let mut rest = &bytes[8..];
+        let mut lengths = Vec::new();
+        while !rest.is_empty() {
+            lengths.push(u64::from_le_bytes(rest[..8].try_into().unwrap()));
+            let pieces = u32::from_le_bytes(rest[16..20].try_into().unwrap()) as usize;
+            rest = &rest[20 + 4 * pieces..];
+        }
+        let names = [
+            "postings.bin",
+            "positions.bin",
+            "title_postings.bin",
+            "title_positions.bin",
+            "docstore.bin",
+            "docstore.idx",
+            "docstore.dict",
+            "docids.bin",
+            "roaring.bin",
+            "dict.zst",
+            "infix.zst",
+            "meta.json",
+        ];
+        let length = |name| fs::metadata(dir.join(name)).map_or(NO_FILE, |file| file.len());
+        assert_eq!(lengths, names.map(length));
+        assert_eq!(parse(&bytes).unwrap().len(), SEGMENT_FILES.len() - 1);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
