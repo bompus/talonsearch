@@ -129,6 +129,15 @@ impl FillThreads {
     }
 }
 
+impl Drop for FillThreads {
+    /// The thread that read the documents may wait for long now, for the next time or for ever.
+    fn drop(&mut self) {
+        if let Some(sweep) = SWEEP.get() {
+            sweep();
+        }
+    }
+}
+
 /// Runs `work` with threads that end after it.
 pub(crate) fn with_own_threads<T: Send>(threads: usize, work: impl FnOnce() -> T + Send) -> T {
     match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
