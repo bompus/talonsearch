@@ -2111,6 +2111,10 @@ fn write_found(
             write_answer(json_buf, &found, mapper);
             ("200 OK", None)
         }
+        Err(e) if e.kind() == ErrorKind::InvalidInput && !is_damaged(&e) => {
+            write_json_err(json_buf, "invalid_query", &e.to_string());
+            ("400 Bad Request", None)
+        }
         Err(e) => write_failed(json_buf, INDEX_DAMAGED, &e),
     }
 }
@@ -3432,6 +3436,26 @@ mod tests {
         let page =
             r#"{"q":"mug","sort":["price","id"],"after":[10,1],"filter":{"price":{"max":25}}}"#;
         assert_eq!(order(&ask("POST", "/indexes/a/search", "", page)), [2]);
+        // A hit of several indexes says which one it is from, and the page after it needs that.
+        let after = |after: &Value| {
+            let after = format!(r#""q":"mug","sort":["price","id"],"limit":1,"after":{after}"#);
+            let both = ask("POST", "/search", "", &format!(r#"{{"indexes":["a","b"],{after}}}"#));
+            (both, ask("POST", "/indexes/a/search", "", &format!("{{{after}}}")))
+        };
+        let (mut all, mut last) = (Vec::new(), Value::Null);
+        while let Some(hit) = after(&last).0["hits"].get(0) {
+            all.push(hit["id"].as_u64().unwrap());
+            last = hit["sort"].clone();
+        }
+        assert_eq!(all, [1, 2, 3, 4, 5, 6]);
+        for (refused, why) in [
+            (after(&serde_json::json!([10, 1])).0, "has no number of an index at its end"),
+            (after(&serde_json::json!([10, 1, 0])).1, "ends with the number of an index"),
+        ] {
+            assert_eq!(refused["code"], "invalid_query", "{refused}");
+            assert!(refused["error"].as_str().unwrap().contains(why), "{refused}");
+        }
+        ask("POST", "/indexes/a/search", "", page);
         let logged = ask("GET", "/slow", "", "")["searches"][0].clone();
         assert_eq!(
             (&logged["filters"], &logged["sort"]),

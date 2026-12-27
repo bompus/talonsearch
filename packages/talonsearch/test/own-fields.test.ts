@@ -162,6 +162,20 @@ describe("fields of one's own", () => {
     expect(found.counts?.["brand"]?.values?.[0]).toEqual({ value: "Acme", count: 4 });
     const one = TalonNativeIndex.searchIndexes({ goods: index }, "mug", opts);
     expect(await client.searchIndexes<AnyDoc>(["goods"], "mug", opts)).toEqual(one);
+    const pages: unknown[] = [];
+    for (let last: SimpleSearchOptions["after"]; ;) {
+      const page = TalonNativeIndex.searchIndexes(both, "mug", {
+        ...opts,
+        limit: 1,
+        ...(last && { after: last }),
+      });
+      if (page.hits.length === 0) {
+        break;
+      }
+      pages.push(...page.hits.map((hit) => [hit.index, hit.id]));
+      last = page.hits[0]!.sort;
+    }
+    expect(pages).toEqual(found.hits.map((hit) => [hit.index, hit.id]));
     const after = [1, Number.MAX_SAFE_INTEGER + 1];
     const beyond = () =>
       TalonNativeIndex.searchIndexes(both, "*", { sort: ["price", "id"], after });
