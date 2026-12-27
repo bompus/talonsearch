@@ -7,7 +7,7 @@
 //! Lock order: `merge_lock`, `flush_lock`, `write_lock`.
 
 use crate::doc::DocInput;
-use crate::memtable::{L0Memtable, Older, WalLog};
+use crate::memtable::{L0Memtable, Older, WalLog, LOG_AGAIN};
 use crate::segment::{
     build_segment_from_docs_with_older_dict, compact_segments_into_waves, looks_like_segment_dir,
     remove_segment_dir, reserve_segment, MmapSegment, OlderDict, SegmentMeta, SegmentTombstones,
@@ -47,7 +47,7 @@ const TAIL_UNDER_LOCK: u64 = 64 * 1024;
 const WAL: &str = "l0.wal";
 /// The next WAL while a flush prepares it. A flush under the write lock can overlap one that is
 /// not, so it uses the second name.
-const NEXT_WAL: [&str; 2] = ["l0.wal.tmp", "l0.wal.locked.tmp"];
+const NEXT_WAL: [&str; 3] = ["l0.wal.tmp", "l0.wal.locked.tmp", LOG_AGAIN];
 
 /// Makes the calling thread give the memory it has freed back to the system.
 static SWEEP: OnceLock<extern "C" fn()> = OnceLock::new();
@@ -522,7 +522,7 @@ impl EngineCore {
         let path = self.root_dir.join(name);
         let _ = fs::remove_file(&path);
         let file = NewFiles(vec![path.clone()]);
-        Ok(NextLog { log: WalLog::open(&path, 0)?, file, source, copied: from, len: 0 })
+        Ok(NextLog { log: WalLog::create(&path, 0)?, file, source, copied: from, len: 0 })
     }
 
     /// Replaces the documents that `built` has by it. `gone` are those of them that a write has
@@ -567,8 +567,13 @@ impl EngineCore {
     }
 
     /// Puts the next WAL in place of the current one.
-    pub(crate) fn replace_wal(&self, mut tail: Tail) -> io::Result<(L0Memtable, u64)> {
-        fs::rename(&tail.file.0[0], self.root_dir.join(WAL))?;
+    pub(crate) fn replace_wal(
+        &self,
+        old: &L0Memtable,
+        mut tail: Tail,
+    ) -> io::Result<(L0Memtable, u64)> {
+        let from = &tail.file.0[0];
+        tail.l0.replace_log(old, &self.root_dir.join(WAL), |place| fs::rename(from, place))?;
         tail.file.keep();
         sync_dir(&self.root_dir)?;
         Ok((tail.l0, tail.len))
@@ -952,6 +957,177 @@ pub(crate) mod tests {
             return Err(io::Error::from_raw_os_error(28));
         }
         Ok(())
+    }
+
+    thread_local! {
+        /// How many of this thread's next syncs of a log fail.
+        static FSYNCS_FAIL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+        /// The logs that a sync failed for, by the number of the file, and how many bytes of each were on
+        /// disk before. As Linux does, a later sync of such a file succeeds, and what was lost stays lost.
+        /// They stay open, so that no other file gets the number of one.
+        static LOST: std::cell::RefCell<Vec<(u64, u64, File)>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+        /// The bytes of each log that a sync has put on disk.
+        static ON_DISK: std::cell::RefCell<Vec<(u64, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// A disk that fails to write what a log has in memory.
+    #[cfg(unix)]
+    pub(crate) fn fail_this_fsync(file: &File) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let (id, len) = file.metadata().map(|m| (m.ino(), m.len()))?;
+        if FSYNCS_FAIL.get() > 0 {
+            FSYNCS_FAIL.set(FSYNCS_FAIL.get() - 1);
+            let of_file =
+                |all: &Vec<(u64, u64)>| all.iter().rfind(|(i, _)| *i == id).map_or(0, |f| f.1);
+            let kept = file.try_clone()?;
+            LOST.with_borrow_mut(|lost| lost.push((id, ON_DISK.with_borrow(of_file), kept)));
+            return Err(io::Error::from_raw_os_error(5));
+        }
+        ON_DISK.with_borrow_mut(|all| all.push((id, len)));
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn fail_this_fsync(_: &File) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// What a power loss leaves of an index, of whose log a sync has failed: a copy of its directory.
+    #[cfg(unix)]
+    fn after_power_loss(dir: &Path) -> Dir {
+        use std::os::unix::fs::MetadataExt;
+        let to = Dir(dir.with_extension("after"));
+        let _ = fs::remove_dir_all(&to.0);
+        copy_dir(dir, &to.0);
+        let id = fs::metadata(dir.join(WAL)).unwrap().ino();
+        let lost = LOST.with_borrow(|l| l.iter().find(|f| f.0 == id).map(|f| f.1));
+        if let Some(on_disk) = lost {
+            let log = File::options().write(true).open(to.0.join(WAL)).unwrap();
+            log.set_len(on_disk).unwrap();
+        }
+        // The rest of what was never synced is lost too, but the name that says so.
+        let _ = fs::remove_file(to.0.join("state.shm"));
+        to
+    }
+
+    #[cfg(unix)]
+    fn copy_dir(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for f in fs::read_dir(from).unwrap().map(|f| f.unwrap()) {
+            if f.file_type().unwrap().is_dir() {
+                copy_dir(&f.path(), &to.join(f.file_name()));
+            } else {
+                fs::copy(f.path(), to.join(f.file_name())).unwrap();
+            }
+        }
+    }
+
+    /// After a failed sync, Linux forgets what it could not write, and says that the next one worked.
+    #[cfg(unix)]
+    #[test]
+    fn a_sync_that_works_after_a_failed_one_has_put_everything_on_disk() {
+        // How many syncs fail in a row, and whether the index is opened again before the one that works.
+        for (failures, reopened) in [(1, false), (2, false), (3, false), (2, true), (4, true)] {
+            let (mut eng, dir) = setup(&format!("fsync_{failures}_{reopened}"));
+            eng.upsert_live(doc(2, 1)).unwrap();
+            eng.sync_wal().unwrap();
+            eng.upsert_live(doc(3, 1)).unwrap();
+            eng.delete_live(2).unwrap();
+            FSYNCS_FAIL.set(failures);
+            let mut errors = 0;
+            while FSYNCS_FAIL.get() > 0 {
+                errors += u32::from(eng.sync_wal().is_err());
+            }
+            assert!(errors >= failures / 2, "{failures}: {errors}");
+            eng.upsert_live(doc(4, 1)).unwrap();
+            if reopened {
+                drop(eng);
+                eng = TalonEngine::open(&dir.0).unwrap();
+            }
+            eng.sync_wal().unwrap();
+            let after = after_power_loss(&dir.0);
+            let left = TalonEngine::open(&after.0).unwrap();
+            let years = [1, 2, 3, 4].map(|id| year(&left, id));
+            assert_eq!(years, [Some(1), None, Some(1), Some(1)], "{failures} {reopened}");
+        }
+    }
+
+    /// While the disk fails, writes and searches go on and every save says that it did not work.
+    #[cfg(unix)]
+    #[test]
+    fn a_disk_that_keeps_failing_is_told_until_it_works() {
+        let (eng, dir) = setup("fsync_told");
+        let live = TalonEngine::open_read_only_live(&dir.0).unwrap();
+        let unsynced = dir.0.join(crate::memtable::UNSYNCED);
+        for round in 0..3 {
+            eng.upsert_live(doc(10 + round, 1)).unwrap();
+            // The first sync of the log, and that of the new file.
+            FSYNCS_FAIL.set(if round == 0 { 2 } else { 1 });
+            let e = eng.sync_wal().unwrap_err().to_string();
+            assert!(e.contains("could not save the log") && e.contains("tries again"), "{e}");
+            assert!(unsynced.exists() && !dir.0.join(LOG_AGAIN).exists());
+            assert_eq!((year(&eng, 10 + round), year(&live, 10 + round)), (Some(1), Some(1)));
+        }
+        // A flush needs the log on disk too. It works again with the disk, and so do readers.
+        FSYNCS_FAIL.set(0);
+        eng.flush_l0(1).unwrap();
+        assert!(!unsynced.exists());
+        eng.upsert_live(doc(20, 1)).unwrap();
+        eng.sync_wal().unwrap();
+        let after = TalonEngine::open(&after_power_loss(&dir.0).0).unwrap();
+        for id in [10, 11, 12, 20] {
+            assert_eq!([&eng, &live, &after].map(|e| year(e, id)), [Some(1); 3], "{id}");
+        }
+    }
+
+    /// Some systems drop what could not be written also from what a program reads.
+    #[cfg(unix)]
+    #[test]
+    fn a_log_that_has_lost_a_part_takes_no_writes_until_the_index_is_opened() {
+        let (eng, dir) = setup("fsync_lost");
+        eng.upsert_live(doc(2, 1)).unwrap();
+        eng.sync_wal().unwrap();
+        let on_disk = eng.snap.load().l0.synced_bytes();
+        eng.upsert_live(doc(3, 1)).unwrap();
+        FSYNCS_FAIL.set(2);
+        assert!(eng.sync_wal().is_err());
+        let mut log = File::options().write(true).open(dir.0.join(WAL)).unwrap();
+        log.seek(SeekFrom::Start(on_disk)).unwrap();
+        log.write_all(&[0; 30]).unwrap();
+        for _ in 0..2 {
+            assert!(eng.sync_wal().unwrap_err().to_string().contains("reopen the index"));
+            assert!(eng
+                .upsert_live(doc(4, 1))
+                .unwrap_err()
+                .to_string()
+                .contains("reopen the index"));
+        }
+        drop(eng);
+        let eng = TalonEngine::open(&dir.0).unwrap();
+        assert_eq!([2, 3].map(|id| year(&eng, id)), [Some(1), None]);
+        eng.upsert_live(doc(3, 2)).unwrap();
+        eng.sync_wal().unwrap();
+        let after = TalonEngine::open(&after_power_loss(&dir.0).0).unwrap();
+        assert_eq!([2, 3].map(|id| year(&after, id)), [Some(1), Some(2)]);
+    }
+
+    /// A sync that is waiting while a flush replaces the log must not put the old one back.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_log_that_was_replaced_stays_replaced() {
+        let (eng, dir) = setup("fsync_replaced");
+        eng.upsert_live(doc(2, 1)).unwrap();
+        let old = eng.snap.load_full();
+        eng.flush_l0(1).unwrap();
+        eng.upsert_live(doc(3, 1)).unwrap();
+        eng.sync_wal().unwrap();
+        let log = fs::read(dir.0.join(WAL)).unwrap();
+        old.l0.forget_syncs();
+        FSYNCS_FAIL.set(1);
+        old.l0.sync_wal().unwrap();
+        assert_eq!(FSYNCS_FAIL.replace(0), 0);
+        assert_eq!(fs::read(dir.0.join(WAL)).unwrap(), log);
     }
 
     struct Dir(PathBuf);

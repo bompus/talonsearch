@@ -16,7 +16,7 @@ use std::fs::{File, OpenOptions};
 use std::hash::Hasher;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::{Deref, Range};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -387,8 +387,12 @@ pub enum L0Exclude<'a> {
 struct Wal {
     file: File,
     len: u64,
-    /// A failed append could not be undone, so the end of the file is unknown.
+    /// A failed append could not be undone, so the end of the file is unknown, or a part of it is lost.
     damaged: bool,
+    /// Where the file is, if it is the log of the index and not one that is to become it.
+    place: Option<PathBuf>,
+    /// Another log has its place now, and everything in this one is on disk elsewhere.
+    is_replaced: bool,
 }
 
 impl Wal {
@@ -396,7 +400,7 @@ impl Wal {
     fn append(&mut self, frames: &[u8]) -> std::io::Result<()> {
         if self.damaged {
             return Err(std::io::Error::other(
-                "an earlier write to the write-ahead log failed and could not be undone; reopen the index",
+                "the write-ahead log is damaged after an error of the disk; reopen the index",
             ));
         }
         #[cfg(test)]
@@ -453,18 +457,40 @@ pub(crate) fn read_wal(path: &Path, from: u64, upto: u64) -> std::io::Result<Vec
 pub(crate) struct WalLog {
     /// Held from the append until the change is in memory, so both take changes in the same order.
     wal: Mutex<Option<Wal>>,
-    /// A second handle on the file, so waiting for the disk needs no lock a write uses.
-    file: Option<File>,
     /// Bytes handed to the operating system.
     written: AtomicU64,
-    /// Bytes known to be on disk. Held during the disk sync, so callers that arrive meanwhile share
-    /// the next one.
-    synced: Mutex<u64>,
+    /// Held during the disk sync, so callers that arrive meanwhile share the next one.
+    synced: Mutex<OnDisk>,
 }
 
+/// What is known to be on disk of a log.
+#[derive(Default)]
+struct OnDisk {
+    /// A second handle on the file, so waiting for the disk needs no lock a write uses.
+    file: Option<File>,
+    bytes: u64,
+    /// A sync of the file failed. The system may have dropped what it could not write, and would say
+    /// of the next sync that it worked. So this file is never synced again.
+    has_failed: bool,
+}
+
+/// Is there from a failed sync until the log is on disk, for whoever opens the index next: what it reads
+/// can be in memory only. After a power loss it does not matter whether it is there.
+pub(crate) const UNSYNCED: &str = "l0.wal.unsynced";
+/// The log while it is written again after a failed sync.
+pub(crate) const LOG_AGAIN: &str = "l0.wal.again.tmp";
+
 impl WalLog {
-    /// A log that goes on after the first `len` bytes of `path`, and drops what follows them.
+    /// The log of an index. It goes on after the first `len` bytes of `path`, and drops what follows them.
     pub(crate) fn open(path: &Path, len: u64) -> std::io::Result<Self> {
+        let mut log = Self::create(path, len)?;
+        log.synced.get_mut().has_failed = path.with_file_name(UNSYNCED).exists();
+        log.wal.get_mut().iter_mut().for_each(|w| w.place = Some(path.to_owned()));
+        Ok(log)
+    }
+
+    /// The same for a log that is not in its place yet.
+    pub(crate) fn create(path: &Path, len: u64) -> std::io::Result<Self> {
         let mut f = OpenOptions::new().create(true).write(true).truncate(false).open(path)?;
         if f.metadata()?.len() > len {
             // Truncate torn trailing bytes so subsequent writes remain readable after restart.
@@ -472,10 +498,15 @@ impl WalLog {
         }
         f.seek(SeekFrom::Start(len))?;
         Ok(Self {
-            file: Some(f.try_clone()?),
             written: AtomicU64::new(len),
-            wal: Mutex::new(Some(Wal { file: f, len, damaged: false })),
-            synced: Mutex::new(0),
+            synced: Mutex::new(OnDisk { file: Some(f.try_clone()?), ..OnDisk::default() }),
+            wal: Mutex::new(Some(Wal {
+                file: f,
+                len,
+                damaged: false,
+                place: None,
+                is_replaced: false,
+            })),
         })
     }
 
@@ -502,18 +533,109 @@ impl WalLog {
     /// Returns once every write that finished before the call is on disk. Searches and writes go on
     /// meanwhile, and callers that arrive together share one disk sync.
     pub(crate) fn sync(&self) -> std::io::Result<()> {
-        let Some(file) = &self.file else {
-            return Ok(());
-        };
         let wanted = self.written.load(Ordering::Acquire);
         let mut synced = self.synced.lock();
-        if *synced < wanted {
+        let Some(file) = synced.file.as_ref().filter(|_| synced.bytes < wanted) else {
+            return Ok(());
+        };
+        if !synced.has_failed {
             let upto = self.written.load(Ordering::Acquire);
-            file.sync_data()?;
-            *synced = upto;
+            match sync_log(file) {
+                Ok(()) => {
+                    synced.bytes = upto;
+                    return Ok(());
+                }
+                Err(e) => {
+                    synced.has_failed = true;
+                    if let Some(place) = self
+                        .wal
+                        .lock()
+                        .as_ref()
+                        .filter(|w| !w.is_replaced)
+                        .and_then(|w| w.place.as_ref())
+                    {
+                        let _ = File::create(place.with_file_name(UNSYNCED));
+                        crate::log!(
+                            "talonsearch: the disk could not save {}: {e}; writing it again to a new file",
+                            place.display()
+                        );
+                    }
+                }
+            }
         }
+        self.write_again(&mut synced).map_err(|e| {
+            let why = format!(
+                "the disk could not save the log of the index: {e}. What was written since the last save that worked is still found, but a power loss would take it. The next save tries again; check the disk and its free space"
+            );
+            std::io::Error::new(e.kind(), why)
+        })
+    }
+
+    /// Writes the log to a new file, from what the system still has of it in memory, and puts that in its
+    /// place. Offsets stay the same, so live readers notice nothing. Writes wait meanwhile.
+    fn write_again(&self, synced: &mut OnDisk) -> std::io::Result<()> {
+        let mut wal = self.wal.lock();
+        let Some(w) = wal.as_mut().filter(|w| !w.is_replaced) else {
+            return Ok(());
+        };
+        let Some(place) = &w.place else {
+            return Err(std::io::Error::other("an earlier sync of a new log failed"));
+        };
+        let raw = read_wal(place, 0, w.len)?;
+        if raw.len() as u64 != w.len || whole_writes(&raw) != raw.len() {
+            // Whatever can be read is there again once the index is opened.
+            w.damaged = true;
+            return Err(std::io::Error::other(
+                "a part of it is lost already; reopen the index, and write again what is missing",
+            ));
+        }
+        let new = place.with_file_name(LOG_AGAIN);
+        let written = (|| -> std::io::Result<(File, File)> {
+            let mut file = File::create(&new)?;
+            file.write_all(&raw)?;
+            sync_log(&file)?;
+            let second = file.try_clone()?;
+            std::fs::rename(&new, place)?;
+            Ok((file, second))
+        })();
+        let (file, second) = written.inspect_err(|_| {
+            let _ = std::fs::remove_file(&new);
+        })?;
+        // Also when the sync of the directory fails: the old file has no name any more.
+        (w.file, synced.file) = (file, Some(second));
+        let dir = place.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        crate::sync_dir(dir)?;
+        (synced.bytes, synced.has_failed) = (w.len, false);
+        let _ = std::fs::remove_file(place.with_file_name(UNSYNCED));
         Ok(())
     }
+
+    /// Puts this log, which is on disk under another name, in the place of `old`.
+    pub(crate) fn replace(
+        &self,
+        old: &Self,
+        rename: impl FnOnce(&Path) -> std::io::Result<()>,
+        place: &Path,
+    ) -> std::io::Result<()> {
+        // Held until the end, so that `old` is not written again over this one.
+        let mut old = old.wal.lock();
+        rename(place)?;
+        if let Some(old) = old.as_mut() {
+            old.is_replaced = true;
+        }
+        if let Some(new) = self.wal.lock().as_mut() {
+            new.place = Some(place.to_owned());
+        }
+        let _ = std::fs::remove_file(place.with_file_name(UNSYNCED));
+        Ok(())
+    }
+}
+
+/// Waits until the log is on disk.
+fn sync_log(file: &File) -> std::io::Result<()> {
+    #[cfg(test)]
+    crate::maintenance::tests::fail_this_fsync(file)?;
+    file.sync_data()
 }
 
 #[cfg(test)]
@@ -970,14 +1092,30 @@ impl L0Memtable {
         self.wal.sync()
     }
 
+    /// Puts the log of this table in the place of that of `old`.
+    pub(crate) fn replace_log(
+        &self,
+        old: &Self,
+        place: &Path,
+        rename: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        self.wal.replace(&old.wal, rename, place)
+    }
+
     #[cfg(test)]
     pub(crate) fn is_synced(&self) -> bool {
         self.synced_bytes() == self.wal.written.load(Ordering::Acquire)
     }
 
+    /// As if no sync of the log had worked yet.
+    #[cfg(test)]
+    pub(crate) fn forget_syncs(&self) {
+        self.wal.synced.lock().bytes = 0;
+    }
+
     #[cfg(test)]
     pub(crate) fn synced_bytes(&self) -> u64 {
-        *self.wal.synced.lock()
+        self.wal.synced.lock().bytes
     }
 
     /// Append a batch of CRC32-framed Upserts with a single WAL flush and single memtable lock.

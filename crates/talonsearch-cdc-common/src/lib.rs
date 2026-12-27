@@ -400,7 +400,8 @@ pub fn validate_backfill_where(expr: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Persists `bytes` atomically (`write` -> `sync_all` -> `rename` -> parent dir `sync_all`).
+/// Puts `bytes` in the place of a file in one step, which a power loss does not undo. After an error,
+/// the next call writes a new file, so it does not rely on what a failed sync has left.
 pub fn write_atomic_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -416,14 +417,8 @@ pub fn write_atomic_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
         f.sync_all()?;
     }
     fs::rename(&tmp, path)?;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            if let Ok(dir) = File::open(parent) {
-                let _ = dir.sync_all();
-            }
-        }
-    }
-    Ok(())
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    talonsearch_core::sync_dir(parent.unwrap_or(Path::new(".")))
 }
 
 fn parse_json<T: serde::de::DeserializeOwned>(text: &str) -> io::Result<T> {

@@ -287,7 +287,7 @@ pub fn is_index_file(name: &str) -> bool {
     // Only the files replaced in one step are first written under a temporary name.
     let whole = name.strip_suffix(".tmp").unwrap_or(name);
     matches!(name, "writer.lock" | "state.shm")
-        || name == "l0.wal.locked.tmp"
+        || matches!(name, "l0.wal.locked.tmp" | memtable::LOG_AGAIN | memtable::UNSYNCED)
         || matches!(whole, "manifest.json" | "schema.json" | "l0.wal")
         || is_segment_name(name)
         || whole
@@ -564,7 +564,7 @@ impl TalonEngine {
                 )));
             }
         }
-        for name in ["state.shm", "l0.wal"] {
+        for name in ["state.shm", memtable::UNSYNCED, "l0.wal"] {
             match fs::remove_file(root_dir.join(name)) {
                 Err(e) if e.kind() != ErrorKind::NotFound => {
                     let why = format!(
@@ -1307,7 +1307,7 @@ impl EngineCore {
         // After a crash here, replaying the old WAL over the new segments gives the same documents.
         let (l0, wal_offset) = if let Some(t) = tail {
             let (l0, len) = self
-                .replace_wal(t)
+                .replace_wal(&cur.l0, t)
                 .inspect_err(|_| self.half_published.store(true, Ordering::Release))?;
             (Arc::new(l0), len)
         } else {

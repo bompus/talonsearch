@@ -64,6 +64,14 @@ A batch of the sync failed on the side of the index, for example because the dis
 
 The commit came before a batch was done, for example after the program gave up waiting for it. Nothing was deleted. Wait for the answer to each batch, and commit then.
 
+### `the disk could not save the log of the index`
+
+`persist()`, the end of a sync, or a write to a full memory could not put what was written on the disk, over HTTP as `500`. The cause follows, such as `No space left on device` or `Input/output error`. TalonSearch has tried twice, the second time with a new file.
+
+Searches still find those writes, and new writes are taken, but a power loss would undo everything since the last `persist()` that worked. Free some space, or check the disk, and call `persist()` again: once it works, all of it is saved. A restart in between changes nothing about that.
+
+If the message says that a part is lost already, the index takes no writes until it is opened again. Then write again what came after the last `persist()` that worked.
+
 ## Following a database
 
 Run `talonsearch check` first. It reads three rows from each source, changes nothing, and shows an `error` for each source that cannot be read. Of a `query` or a view it reads all rows, to find an ID that comes twice.

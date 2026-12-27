@@ -420,6 +420,8 @@ pub(crate) fn forget_position(data_dir: &Path, name: &str) -> io::Result<()> {
             fs::remove_file(fill_file(data_dir, name))?;
             sync_dir(data_dir)
         }
+        // It may be gone only since a call whose sync failed.
+        FillFile::None if data_dir.exists() => sync_dir(data_dir),
         FillFile::None | FillFile::Foreign => Ok(()),
     }
 }
