@@ -384,6 +384,22 @@ describe.skipIf(!PG_BIN)("PostgreSQL, from a standby", () => {
     }
   }, 150_000);
 
+  test.concurrent("takes a publication that a standby does not have yet", async () => {
+    const a = await primary("delayed");
+    const b = await standby(a, "standby", "recovery_min_apply_delay = 3s\n");
+    const dir = follower("delayed");
+    a.exec("CREATE PUBLICATION talonsearch FOR TABLE t");
+    const p = start("talonsearch", ["serve"], dir, url("prefer-standby", a, b));
+    try {
+      await ready(p, 60);
+      expect(p.log()).toContain(`taking the standby 127.0.0.1:${b.port}`);
+      expect(fs.readFileSync(`${a.dir}.log`, "utf8")).not.toContain("already exists");
+      await isEqual(p, dir, a, 1000);
+    } finally {
+      await p.stop();
+    }
+  }, 120_000);
+
   // Somebody still writes to the old primary after its standby has taken over.
   const old = "INSERT INTO t VALUES (7777, 'of the old one')";
   const splits = [

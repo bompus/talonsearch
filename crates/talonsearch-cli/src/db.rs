@@ -1162,7 +1162,7 @@ impl Database {
 }
 
 /// Makes sure the publication exists and covers every table. Calls `before_adding` with the position of
-/// each that it does not.
+/// each that it does not. The primary says what is needed, as a standby knows it a little later.
 fn prepare_publication(
     db: &Database,
     place: &Place,
@@ -1171,35 +1171,29 @@ fn prepare_publication(
     as_whole: bool,
     before_adding: &dyn Fn(usize) -> io::Result<()>,
 ) -> io::Result<()> {
-    let needed = || -> io::Result<Option<String>> {
-        let Some(change) = db.publication_change(publication, tables, as_whole)? else {
-            return Ok(None);
-        };
-        change.tables.into_iter().try_for_each(before_adding)?;
-        Ok(Some(change.sql))
-    };
-    let Some(sql) = needed()? else {
+    let needed = |db: &Database| db.publication_change(publication, tables, as_whole);
+    let Some(change) = needed(db)? else {
         return Ok(());
     };
-    let hint = |e: Option<io::Error>, sql: &str| {
+    let hint = |sql: &str, e: Option<io::Error>| {
         let hint = "run this on the primary as the table owner, then start again";
         let kind = e.as_ref().map_or(io::ErrorKind::InvalidInput, io::Error::kind);
         let why = e.map_or_else(String::new, |e| format!(". It failed here: {e}"));
         io::Error::new(kind, format!("{hint}: {sql}{why}"))
     };
     let Some(primary) = place.primary.clone().map(Database::Pg) else {
-        return Err(hint(None, &sql));
+        return Err(hint(&change.sql, None));
     };
-    let is_done = primary.setup(&sql).is_ok();
-    place.catch_up()?;
-    if is_done {
-        return Ok(());
+    let mut is_again = false;
+    while let Some(change) = needed(&primary)? {
+        change.tables.into_iter().try_for_each(before_adding)?;
+        match primary.setup(&change.sql) {
+            Ok(()) => break,
+            Err(e) if is_again => return Err(hint(&change.sql, Some(e))),
+            // Another search server may have run the same statement a moment earlier.
+            Err(_) => is_again = true,
+        }
     }
-    // Another search server may have run the same statement a moment earlier.
-    let Some(sql) = needed()? else {
-        return Ok(());
-    };
-    primary.setup(&sql).map_err(|e| hint(Some(e), &sql))?;
     place.catch_up().map(|_| ())
 }
 
