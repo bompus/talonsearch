@@ -9,6 +9,7 @@ use crate::html;
 use crate::json::{read_json, read_json_object};
 use crate::schema::{IdType, IndexSchema, UnknownFields};
 use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
@@ -302,49 +303,68 @@ fn join_sources<'a>(parts: impl Iterator<Item = &'a str>) -> String {
     parts.filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n")
 }
 
-/// Undoes `join_sources` where only some of the `parts` are known: a text for each that is not, which
-/// together with the known ones gives `joined` again. The known ones get an empty text. `None` when the
-/// parts are not those that were joined.
-fn split_joined(joined: &str, parts: &[Option<String>]) -> Option<Vec<String>> {
-    let mut out = vec![String::new(); parts.len()];
-    let is_open = |part: &Option<String>| part.is_none();
-    // Each text with a line break behind it, also the last one.
-    let lines = |known: &[Option<String>]| -> String {
-        known.iter().flatten().filter(|p| !p.is_empty()).flat_map(|p| [p.as_str(), "\n"]).collect()
-    };
-    let all = lines(&[Some(joined.to_owned())]);
-    let Some(first) = parts.iter().position(is_open) else {
-        return (lines(parts) == all).then_some(out);
-    };
-    let last = parts.iter().rposition(is_open).unwrap_or(first);
-    let mut rest = all.strip_prefix(&lines(&parts[..first]))?;
-    rest = rest.strip_suffix(&lines(&parts[last..]))?;
-    // The open part that takes what stands before the next known one.
-    let mut open = first;
-    let mut at = first;
-    while at < last {
-        let next = at + 1 + parts[at + 1..].iter().position(is_open)?;
-        let known = lines(&parts[at..next]);
-        at = next;
-        if known.is_empty() {
-            continue;
+/// Finds texts for the fields of an exported document that feed joined texts, by trying.
+struct Joins<'a> {
+    mapper: &'a DocMapper,
+    doc: &'a DocInput,
+    /// The fields of each joined text, and its lines, all of which end.
+    joined: Vec<(&'a [String], &'a str)>,
+    /// What each field says so far, as `DocMapper::text` gives it. Empty for one that is not there.
+    texts: FxHashMap<&'a str, Cow<'a, str>>,
+    /// So many more tries.
+    left: u32,
+}
+
+impl<'a> Joins<'a> {
+    /// Gives a text to each field that has none yet, so that the texts from the join `n` on come out right,
+    /// of which the fields from `at` on give `rest`.
+    fn solve(&mut self, n: usize, at: usize, rest: &'a str) -> bool {
+        let Some(&(fields, _)) = self.joined.get(n) else { return true };
+        let Some(name) = fields.get(at).map(String::as_str) else {
+            let next = self.joined.get(n + 1).map_or("", |join| join.1);
+            return rest.is_empty() && self.solve(n + 1, 0, next);
+        };
+        if let Some(text) = self.texts.get(name) {
+            if text.is_empty() {
+                return self.solve(n, at + 1, rest);
+            }
+            let rest = rest.strip_prefix(&**text).and_then(|rest| rest.strip_prefix('\n'));
+            return rest.is_some_and(|rest| self.solve(n, at + 1, rest));
         }
-        // The first place where it fits leaves the most for what follows.
-        let mut lines =
-            std::iter::once(0).chain(memchr::memchr_iter(b'\n', rest.as_bytes()).map(|n| n + 1));
-        let place = lines.find(|&n| n != 1 && rest[n..].starts_with(&known))?;
-        rest[..place].clone_into(&mut out[open]);
-        rest = &rest[place + known.len()..];
-        open = next;
+        // As many lines as there are for a text, since the first of several gets those of all, but as few as
+        // there are for a number. The last field takes what is left.
+        let is_number = self.mapper.numbers_of(self.doc).any(|(of, ..)| of == name);
+        let is_last = at + 1 == fields.len();
+        let mut end = if is_number && !is_last { 0 } else { rest.len() };
+        loop {
+            if self.left == 0 {
+                return false;
+            }
+            self.left -= 1;
+            let text = rest[..end].strip_suffix('\n').unwrap_or("");
+            // No number has so long a text, apart from white space.
+            let can_be = !is_number
+                || (text.trim().len() < 200
+                    && self.mapper.value_for(self.doc, name, text).is_some());
+            // A field with an empty text gives no line.
+            if can_be && (end == 0 || !text.is_empty()) {
+                self.texts.insert(name, Cow::Borrowed(text));
+                if self.solve(n, at + 1, &rest[end..]) {
+                    return true;
+                }
+                self.texts.remove(name);
+            }
+            let next = if is_last {
+                None
+            } else if is_number {
+                rest[end..].find('\n').map(|n| end + n + 1)
+            } else {
+                end.checked_sub(1).map(|end| rest[..end].rfind('\n').map_or(0, |n| n + 1))
+            };
+            let Some(next) = next else { return false };
+            end = next;
+        }
     }
-    rest.clone_into(&mut out[open]);
-    if !rest.is_empty() && (rest.len() < 2 || !rest.ends_with('\n')) {
-        return None;
-    }
-    for text in &mut out {
-        text.truncate(text.len().saturating_sub(1));
-    }
-    Some(out)
 }
 
 impl DocMapper {
@@ -797,103 +817,164 @@ impl DocMapper {
         out
     }
 
-    /// The document as `read_doc` takes it to make the same one. `write_doc` can have fields in it that
-    /// a document must not have, such as `body` where several fields feed it. Only where the title and the
-    /// body are both joined from several and share one that is not stored, some text can come out twice.
-    pub(crate) fn export_doc(&self, doc: &DocInput) -> Result<Map<String, Value>, String> {
-        // A field that feeds several comes from the one that has the most of it: numbers are last.
-        const TEXTS: [Slot; 5] =
-            [Slot::Category, Slot::Status, Slot::Title, Slot::Code, Slot::Body];
-        let mut out = Map::new();
-        let id = if self.has_string_ids() { Value::from(doc.key.clone()) } else { doc.id.into() };
-        out.insert(self.id_name().to_owned(), id);
-        if !doc.extra.is_empty() {
-            let extra: Map<String, Value> =
-                serde_json::from_str(&doc.extra).map_err(|e| e.to_string())?;
-            out.extend(extra);
+    /// The fields that numbers of `doc` come from, with the slot and the number.
+    fn numbers_of(&self, doc: &DocInput) -> impl Iterator<Item = (&str, Slot, u64)> {
+        let id = (!self.has_string_ids()).then_some((Slot::Id, doc.id));
+        let others = [(Slot::Tenant, doc.tenant_id.into()), (Slot::Year, doc.year.into())];
+        id.into_iter()
+            .chain(others)
+            .filter_map(|(slot, n)| self.slot(slot).single().map(|name| (name, slot, n)))
+    }
+
+    /// What the field `name` can have, so that `text` gives `text` and its numbers are those of `doc`. An
+    /// empty text stands for no field.
+    fn value_for(&self, doc: &DocInput, name: &str, text: &str) -> Option<Value> {
+        let is_html = !text.is_empty() && self.html.iter().any(|h| h == name);
+        let raw = if is_html { html::from_text(text) } else { text.to_owned() };
+        self.raw_value_for(doc, name, raw)
+    }
+
+    fn raw_value_for(&self, doc: &DocInput, name: &str, raw: String) -> Option<Value> {
+        let mut numbers = self.numbers_of(doc).filter(|(of, ..)| *of == name).peekable();
+        if numbers.peek().is_none() {
+            return Some(raw.into());
         }
-        let is_html = |name: &str| self.html.iter().any(|h| h == name);
-        let as_text = |name: &str, text: &str| {
-            Value::from(if is_html(name) { html::from_text(text) } else { text.to_owned() })
+        // Longer than any number, apart from white space.
+        if raw.trim().len() > 40 {
+            return None;
+        }
+        let numbers: Vec<(Slot, u64)> = numbers.map(|(_, slot, n)| (slot, n)).collect();
+        let is_right = |value: &Value| {
+            numbers.iter().all(|&(slot, n)| match slot {
+                Slot::Id => self.parse_id(value).is_ok_and(|(id, _)| id == n),
+                Slot::Tenant => u32_of(name, value).is_ok_and(|of| u64::from(of) == n),
+                // The text of a date would have been stored.
+                _ => {
+                    iso_year(value).is_none()
+                        && year_of(name, value).is_ok_and(|of| u64::from(of) == n)
+                }
+            })
         };
-        for m in TEXTS.map(|slot| self.slot(slot)) {
-            let Some(name) = m.single().filter(|name| !out.contains_key(*name)) else { continue };
-            let value = match m.slot {
-                Slot::Category => doc.category.clone().into(),
-                Slot::Status => doc.status.clone().into(),
-                Slot::Title => as_text(name, &doc.title),
-                Slot::Code => as_text(name, &doc.code),
-                _ => as_text(name, &doc.body),
-            };
+        // Such as 7.0, which is a number only without quotes.
+        let number = serde_json::from_str::<serde_json::Number>(&raw).ok();
+        let is_written_so = |number: &serde_json::Number| {
+            let text = number.to_string();
+            text == raw
+        };
+        let number = number.filter(is_written_so).map(Value::Number);
+        [Some(Value::from(raw)), number].into_iter().flatten().find(is_right)
+    }
+
+    /// The document as `read_doc` takes it to make the same one. `write_doc` can have fields in it that
+    /// a document must not have, such as `body` where several fields feed it. Also says whether it makes the
+    /// same one, which it cannot when the fields of `doc` contradict each other.
+    pub(crate) fn export_doc(&self, doc: &DocInput) -> Result<(Map<String, Value>, bool), String> {
+        let mut out: Map<String, Value> = if doc.extra.is_empty() {
+            Map::new()
+        } else {
+            serde_json::from_str(&doc.extra).map_err(|e| e.to_string())?
+        };
+        // Those before it are as they came, and the others as `html` shows them.
+        let alone = [
+            (Slot::Id, if self.has_string_ids() { &doc.key } else { "" }),
+            (Slot::Category, &doc.category),
+            (Slot::Status, &doc.status),
+            (Slot::Title, &doc.title),
+            (Slot::Code, &doc.code),
+            (Slot::Body, &doc.body),
+        ];
+        for (slot, text) in alone {
+            let Some(name) = self.slot(slot).single() else { continue };
             // Leaving it out says the same.
-            if value != "" {
-                out.insert(name.to_owned(), value);
+            if text.is_empty() || out.contains_key(name) {
+                continue;
             }
-        }
-        let numbers = [(Slot::Tenant, doc.tenant_id), (Slot::Year, doc.year)];
-        let numbers = numbers.map(|(slot, n)| (self.slot(slot).single().unwrap_or(""), n));
-        // Of several fields that were joined, those that are not stored take what the others leave.
-        let is_text = |m: &&SlotMap| !matches!(m.slot, Slot::Tenant | Slot::Year);
-        let known: Vec<&str> =
-            self.slots.iter().filter(is_text).filter_map(SlotMap::single).collect();
-        let mut closed: Vec<&str> = Vec::new();
-        for m in self.slots.iter().filter(|m| m.sources.len() > 1) {
-            let joined = match m.slot {
-                Slot::Title => &doc.title,
-                Slot::Code => &doc.code,
-                _ => &doc.body,
+            let value = if matches!(slot, Slot::Id | Slot::Category | Slot::Status) {
+                self.raw_value_for(doc, name, text.to_owned())
+            } else {
+                self.value_for(doc, name, text)
             };
-            let (mut parts, mut of_numbers) = (Vec::with_capacity(m.sources.len()), Vec::new());
-            for (at, name) in m.sources.iter().enumerate() {
-                let number = numbers.iter().find(|(of, _)| of == name);
-                parts.push(match (out.get(name), number) {
-                    (Some(v), _) => Some(self.text(name, v)?),
-                    _ if self.keeps(name)
-                        || known.contains(&name.as_str())
-                        || closed.contains(&name.as_str()) =>
-                    {
-                        Some(String::new())
-                    }
-                    (None, Some((_, n))) => {
-                        of_numbers.push((at, *n));
-                        Some(if *n == 0 { String::new() } else { n.to_string() })
-                    }
-                    (None, None) => None,
-                });
-            }
-            let texts = split_joined(joined, &parts).or_else(|| {
-                // A number can be written in another way, such as `007`, on a line of its own.
-                for &(at, n) in &of_numbers {
-                    let is_it = |line: &&str| {
-                        let of = u32_of("", &(*line).into());
-                        !line.trim().is_empty() && of.is_ok_and(|of| of == n)
-                    };
-                    if let Some(line) = joined.lines().find(is_it) {
-                        parts[at] = Some(line.to_owned());
-                    }
-                }
-                split_joined(joined, &parts)
-            });
-            // Or some text is there twice, and none is lost.
-            let texts = texts.unwrap_or_else(|| {
-                let first = parts.iter().position(Option::is_none);
-                let take = |at| if Some(at) == first { joined.clone() } else { String::new() };
-                (0..parts.len()).map(take).collect()
-            });
-            for (at, (name, mut text)) in m.sources.iter().zip(texts).enumerate() {
-                if of_numbers.iter().any(|(of, _)| *of == at) {
-                    text = parts[at].take().unwrap_or(text);
-                }
-                if !text.is_empty() {
-                    out.insert(name.clone(), as_text(name, &text));
-                }
-            }
-            closed.extend(m.sources.iter().map(String::as_str));
+            out.insert(name.to_owned(), value.unwrap_or_else(|| text.to_owned().into()));
         }
-        for (name, n) in numbers.into_iter().filter(|(_, n)| *n > 0) {
-            out.entry(name).or_insert_with(|| n.into());
+        let is_joined = self.slots.iter().any(|m| m.sources.len() > 1);
+        if is_joined {
+            self.export_joined(doc, &mut out)?;
         }
-        Ok(out)
+        for (name, slot, n) in self.numbers_of(doc) {
+            if n > 0 || slot == Slot::Id {
+                out.entry(name).or_insert_with(|| n.into());
+            }
+        }
+        // Where each field feeds one thing, nothing can contradict.
+        let feeds_one = |m: &SlotMap| {
+            m.single().is_some_and(|name| {
+                !self.slots.iter().any(|of| of.slot != m.slot && of.sources[0] == name)
+            })
+        };
+        let is_same = (!is_joined && self.slots.iter().all(feeds_one))
+            || self.read_doc(&out).is_ok_and(|read| {
+                // A program can have left out what is stored of a field that is searched too.
+                read == DocInput { extra: read.extra.clone(), ..doc.clone() }
+            });
+        Ok((out, is_same))
+    }
+
+    /// Adds the fields that only joined texts still have.
+    fn export_joined(&self, doc: &DocInput, out: &mut Map<String, Value>) -> Result<(), String> {
+        let lines: Vec<(&SlotMap, String)> = self
+            .slots
+            .iter()
+            .filter(|m| m.sources.len() > 1)
+            .map(|m| {
+                let text = match m.slot {
+                    Slot::Title => &doc.title,
+                    Slot::Code => &doc.code,
+                    _ => &doc.body,
+                };
+                (m, if text.is_empty() { String::new() } else { format!("{text}\n") })
+            })
+            .collect();
+        let mut texts = FxHashMap::default();
+        for name in lines.iter().flat_map(|(m, _)| &m.sources) {
+            if let Some(value) = out.get(name) {
+                texts.insert(name.as_str(), Cow::Owned(self.text(name, value)?));
+            } else if self.keeps(name) || self.is_text_alone(name) {
+                texts.insert(name, Cow::Borrowed(""));
+            }
+        }
+        let known = texts.len();
+        let joined: Vec<(&[String], &str)> =
+            lines.iter().map(|(m, lines)| (&m.sources[..], lines.as_str())).collect();
+        let first = joined.first().map_or("", |join| join.1);
+        let mut joins = Joins { mapper: self, doc, joined, texts, left: 200_000 };
+        if !joins.solve(0, 0, first) {
+            // Then some text is there twice, and as little as possible is lost.
+            debug_assert_eq!(joins.texts.len(), known);
+            for (m, lines) in &lines {
+                let is_open = |name: &&String| !joins.texts.contains_key(name.as_str());
+                if let Some(name) = m.sources.iter().find(is_open) {
+                    joins.texts.insert(name, lines.strip_suffix('\n').unwrap_or("").into());
+                }
+            }
+        }
+        for (name, text) in joins.texts {
+            if !text.is_empty() && !out.contains_key(name) {
+                if let Some(value) = self.value_for(doc, name, &text) {
+                    out.insert(name.to_owned(), value);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a text of its own comes from the field `name`.
+    fn is_text_alone(&self, name: &str) -> bool {
+        let is_number = |slot| match slot {
+            Slot::Id => !self.has_string_ids(),
+            Slot::Tenant | Slot::Year => true,
+            _ => false,
+        };
+        self.slots.iter().any(|m| !is_number(m.slot) && m.single() == Some(name))
     }
 
     /// Translates a caller filter into a [`FilterSpec`].
@@ -1280,7 +1361,37 @@ impl Serialize for Mapped<SearchResponse> {
 mod tests {
     use super::*;
 
-    /// Random fields that feed one another, are stored or hold HTML, and random documents.
+    /// Reads `doc` as a schema with `fields` does, exports it and reads that.
+    fn out_and_in(schema: &IndexSchema, doc: &Map<String, Value>) -> Option<(DocInput, DocInput)> {
+        let mapper = DocMapper::new(schema);
+        // Such as a text for a tenant.
+        let read = mapper.read_doc(doc).ok()?;
+        let (fields, is_same) = mapper.export_doc(&read).unwrap();
+        assert!(is_same, "{schema:?}\n{doc:?}\n{fields:?}");
+        let line = serde_json::to_vec(&fields).unwrap();
+        let again = mapper.parse_docs(&line);
+        let line = String::from_utf8(line).unwrap();
+        let mut again = again.unwrap_or_else(|e| panic!("{e}: {schema:?}\n{doc:?}\n{line}"));
+        Some((read, again.remove(0)))
+    }
+
+    #[test]
+    fn a_field_that_feeds_several_comes_out_as_something_that_feeds_them_again() {
+        for (fields, doc) in [
+            (
+                r#"{ "title": ["a", "b"], "body": ["a", "c"] }"#,
+                r#"{ "id": 1, "a": "A", "b": "B", "c": "C" }"#,
+            ),
+            (r#"{ "id": "sku", "code": "sku" }"#, r#"{ "sku": "007" }"#),
+            (r#"{ "year": "n", "title": "n" }"#, r#"{ "id": 1, "n": 7.0 }"#),
+        ] {
+            let schema = serde_json::from_str(&format!("{{\"fields\": {fields}}}")).unwrap();
+            let (read, again) = out_and_in(&schema, &serde_json::from_str(doc).unwrap()).unwrap();
+            assert_eq!(again, read, "{fields} {doc}");
+        }
+    }
+
+    /// Random fields that feed one another in every way, are stored or hold HTML, and random documents.
     #[test]
     fn an_exported_document_is_read_as_the_same_one() {
         let mut seed = 5u64;
@@ -1299,73 +1410,86 @@ mod tests {
             "x\n",
             "a & b < c &amp; d",
             "7",
+            "007",
+            " 7 ",
             "2026",
             "2026-03-01",
+            "<b>x</b>",
+            "<p>x<p>y",
         ];
-        let (mut tried, mut joined) = (0, 0);
-
-        while tried < 60_000 {
+        let (mut tried, mut in_two_joins, mut in_a_join_and_alone, mut number_and_text) =
+            (0, 0, 0, 0);
+        while tried < 100_000 {
             let mut some = |most: usize| {
                 let mut some: Vec<&str> =
                     (0..dice(most + 1)).map(|_| names[dice(names.len())]).collect();
                 some.sort_unstable();
                 some.dedup();
+                // In any order.
+                let turn = dice(some.len() + 1);
+                some.rotate_left(turn);
                 some
             };
-            let schema = serde_json::json!({
+            let mut schema = serde_json::json!({
                 "fields": {
-                    "id": "key", "title": some(3), "body": some(4), "code": some(1),
+                    "title": some(3), "body": some(4), "code": some(3),
                     "category": some(1), "status": some(1), "tenant_id": some(1), "year": some(1),
                 },
                 "stored": some(3), "html": some(1),
                 "id_type": if dice(2) == 0 { "string" } else { "integer" },
                 "unknown_fields": if dice(2) == 0 { "store" } else { "ignore" },
             });
+            let id = if dice(4) == 0 { names[dice(names.len())] } else { "key" };
+            schema["fields"]["id"] = id.into();
             let schema: IndexSchema = serde_json::from_value(schema).unwrap();
             if schema.validate().is_err() {
                 continue;
             }
-            let mapper = DocMapper::new(&schema);
+            let f = &schema.fields;
+            let joins: Vec<&Vec<String>> = [&f.title, &f.body, &f.code]
+                .map(|s| &s.0)
+                .into_iter()
+                .filter(|s| s.len() > 1)
+                .collect();
+            let alone = [&f.title, &f.body, &f.code, &f.category, &f.status].map(|s| &s.0);
+            let alone: Vec<&String> =
+                alone.into_iter().filter(|s| s.len() == 1).flatten().collect();
+            let numbers = [&f.id, &f.tenant_id, &f.year].map(|s| &s.0);
+            let stored = |name: &&String| schema.stored.contains(*name);
+            let open = |name: &&String| !stored(name);
+            let is_in_two = joins.iter().enumerate().any(|(n, join)| {
+                join.iter().filter(open).any(|name| joins[n + 1..].iter().any(|j| j.contains(name)))
+            });
+            let is_alone_too =
+                joins.iter().any(|join| join.iter().filter(open).any(|name| alone.contains(&name)));
+            let is_number_too =
+                numbers.iter().flat_map(|n| n.iter()).filter(open).any(|name| {
+                    alone.contains(&name) || joins.iter().any(|join| join.contains(name))
+                });
             for _ in 0..20 {
                 let mut doc = Map::new();
-                doc.insert("key".into(), dice(1000).into());
-                for name in names.iter().chain(&["other"]) {
-                    let is_number = [&schema.fields.tenant_id, &schema.fields.year]
-                        .into_iter()
-                        .any(|field| field.0.first().map_or(*name == "year", |of| of == name));
-                    let value = match dice(8) {
-                        2 if is_number => format!("00{}", dice(3000)).into(),
-                        3.. if is_number => dice(3000).into(),
+                for name in names.iter().chain(&["key", "other"]) {
+                    let value = match dice(10) {
                         0 => continue,
                         1 => Value::Null,
-                        2 => dice(3000).into(),
-                        3 => (dice(1 << 30) as f64 / 977.0 + 0.25).into(),
-                        4 => serde_json::json!([texts[dice(texts.len())], "z", 5]),
+                        2 | 3 => dice(3000).into(),
+                        4 => (dice(1 << 30) as f64 / 977.0).into(),
+                        5 => (dice(3000) as f64).into(),
+                        6 => serde_json::json!([texts[dice(texts.len())], "z", 5]),
                         _ => texts[dice(texts.len())].into(),
                     };
                     doc.insert((*name).to_owned(), value);
                 }
-                // Such as a text for a tenant.
-                let Ok(read) = mapper.read_doc(&doc) else { continue };
-                let line = serde_json::to_vec(&mapper.export_doc(&read).unwrap()).unwrap();
-                let again =
-                    mapper.parse_docs(&line).map_err(|e| format!("{e}: {schema:?} {doc:?}"));
-                let line = String::from_utf8(line).unwrap();
-                // Which of two joined texts such a field had what of cannot be told.
-                let title = &schema.fields.title.0;
-                let shared = title.len() > 1
-                    && schema.fields.body.0.len() > 1
-                    && title.iter().any(|name| schema.fields.body.0.contains(name));
-                if shared {
-                    assert_eq!(again.unwrap().len(), 1);
-                    continue;
-                }
-                assert_eq!(again.unwrap(), [read], "{schema:?}\n{doc:?}\n{line}");
+                let Some((read, again)) = out_and_in(&schema, &doc) else { continue };
+                assert_eq!(again, read, "{schema:?}\n{doc:?}");
                 tried += 1;
-                joined += usize::from(schema.fields.body.0.len() > 1);
+                in_two_joins += usize::from(is_in_two);
+                in_a_join_and_alone += usize::from(is_alone_too);
+                number_and_text += usize::from(is_number_too);
             }
         }
-        assert!(joined > 10_000, "{joined}");
+        let counts = [in_two_joins, in_a_join_and_alone, number_and_text];
+        assert!(counts.iter().all(|&n| n > 10_000), "{counts:?}");
     }
 
     fn docs(n: u64, body: impl Fn(u64) -> String) -> Vec<DocInput> {

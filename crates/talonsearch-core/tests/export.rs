@@ -339,6 +339,26 @@ fn the_end_of_the_log_is_missed_when_it_is_damaged_or_gone() {
     }
 }
 
+/// `name` feeds both, so no field can give two texts.
+#[test]
+fn a_document_that_the_settings_cannot_give_is_written_and_named() {
+    let dir = TempDir::new("contradicts");
+    let schema = serde_json::json!({ "fields": { "title": "name", "code": "name" } });
+    let eng = TalonEngine::create_empty(&dir.0, serde_json::from_value(schema).unwrap()).unwrap();
+    let doc = |id, code: &str| DocInput {
+        id,
+        title: "Mug".into(),
+        code: code.into(),
+        ..DocInput::default()
+    };
+    eng.upsert(vec![doc(1, "Mug"), doc(2, "Cup")]).unwrap();
+    let (mut lines, mut errors) = (Vec::new(), Vec::new());
+    let stored = StoredDocs::open(&dir.0).unwrap();
+    let written = stored.write_jsonl(&mut lines, |e| errors.push(e.to_string())).unwrap();
+    assert_eq!((written, lines.split(|&b| b == b'\n').count()), (2, 3));
+    assert!(errors.len() == 1 && errors[0].starts_with("document 2 is written, but"), "{errors:?}");
+}
+
 #[test]
 fn says_when_it_cannot_read_an_index_at_all() {
     let dir = TempDir::new("none");

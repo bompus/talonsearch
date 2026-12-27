@@ -166,46 +166,58 @@ impl StoredDocs {
     }
 
     /// Writes every document as a line of JSON, with the caller's field names, from which an index with
-    /// the same settings gets the same documents. `damaged` gets the errors of `each`. Returns how many
+    /// the same settings gets the same documents. `problem` gets the errors of `each`, and one for each
+    /// document that is written but contradicts the settings, so that another one is read from its line.
+    /// Only a program that makes a `DocInput` by itself can have written such a document. Returns how many
     /// lines it wrote.
     pub fn write_jsonl(
         &self,
         out: &mut dyn Write,
-        mut damaged: impl FnMut(io::Error),
+        mut problem: impl FnMut(io::Error),
     ) -> io::Result<u64> {
         let mut written = 0;
         let to_lines = |docs: Vec<io::Result<DocInput>>| {
             let (mut lines, mut count, mut errors) = (Vec::new(), 0, Vec::new());
             for doc in docs {
                 match doc.and_then(|doc| self.write_line(&doc, &mut lines)) {
-                    Ok(()) => count += 1,
+                    Ok(as_it_is) => {
+                        count += 1;
+                        errors.extend(as_it_is.err());
+                    }
                     Err(e) => errors.push(e),
                 }
             }
             (lines, count, errors)
         };
         self.each_piece(to_lines, |(lines, count, errors)| {
-            errors.into_iter().for_each(&mut damaged);
+            errors.into_iter().for_each(&mut problem);
             written += count;
             out.write_all(&lines)
         })?;
         Ok(written)
     }
 
-    fn write_line(&self, doc: &DocInput, out: &mut Vec<u8>) -> io::Result<()> {
+    /// Adds the line, and gives an error inside when it does not make the same document.
+    fn write_line(&self, doc: &DocInput, out: &mut Vec<u8>) -> io::Result<io::Result<()>> {
+        let invalid = |why: String| io::Error::new(ErrorKind::InvalidData, why);
+        let id = || if doc.key.is_empty() { doc.id.to_string() } else { format!("{:?}", doc.key) };
+        let mut as_it_is = Ok(());
         if self.mapper.is_plain() {
             serde_json::to_writer(&mut *out, doc)?;
         } else {
-            let fields = self.mapper.export_doc(doc).map_err(|e| {
-                let id =
-                    if doc.key.is_empty() { doc.id.to_string() } else { format!("{:?}", doc.key) };
-                let why = format!("the stored fields of document {id} cannot be read: {e}");
-                io::Error::new(ErrorKind::InvalidData, why)
+            let (fields, is_same) = self.mapper.export_doc(doc).map_err(|e| {
+                invalid(format!("the stored fields of document {} cannot be read: {e}", id()))
             })?;
             serde_json::to_writer(&mut *out, &fields)?;
+            if !is_same {
+                as_it_is = Err(invalid(format!(
+                    "document {} is written, but its texts contradict the settings of the index, so the same one cannot be made from it",
+                    id()
+                )));
+            }
         }
         out.push(b'\n');
-        Ok(())
+        Ok(as_it_is)
     }
 
     /// Reads the documents on all threads, a few pieces for each at once, and hands over what `map` makes
