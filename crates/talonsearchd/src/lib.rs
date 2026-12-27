@@ -1216,7 +1216,24 @@ impl WorkerScratch {
     }
 }
 
-/// Fixed-size worker pool + Unix `poll(2)` idle keep-alive multiplexer.
+/// How long a worker waits for its next request before it ends, with the memory that it has.
+#[cfg(unix)]
+const WORKER_WAITS: Duration = Duration::from_secs(10);
+/// So many always stay, so that the first requests after a quiet time do not wait for a thread.
+#[cfg(unix)]
+const WORKERS_KEPT: usize = 4;
+
+/// The requests that wait, and the workers.
+#[cfg(unix)]
+#[derive(Default)]
+struct Work {
+    conns: VecDeque<ManagedConn>,
+    workers: usize,
+    /// Of these, the ones that wait for a request.
+    waiting: usize,
+}
+
+/// Worker pool that grows with the requests + Unix `poll(2)` idle keep-alive multiplexer.
 /// Active hot clients stay pinned on a worker thread for up to 2 ms between requests (zero poll
 /// overhead); idle sockets park in one `poll(2)` thread so `talonsearchd` serves 10,000+
 /// concurrent keep-alive connections without per-connection thread spawns or async-runtime bloat.
@@ -1225,7 +1242,7 @@ struct ServerRuntime {
     reg: Arc<IndexRegistry>,
     worker_count: usize,
     busy_workers: AtomicUsize,
-    work_queue: Mutex<VecDeque<ManagedConn>>,
+    work: Mutex<Work>,
     work_cv: Condvar,
     park_queue: Mutex<Vec<ManagedConn>>,
     wake_wr: RawFd,
@@ -1317,13 +1334,13 @@ impl ServerRuntime {
             reg,
             worker_count,
             busy_workers: AtomicUsize::new(0),
-            work_queue: Mutex::new(VecDeque::with_capacity(256)),
+            work: Mutex::new(Work { workers: WORKERS_KEPT, ..Work::default() }),
             work_cv: Condvar::new(),
             park_queue: Mutex::new(Vec::with_capacity(256)),
             wake_wr,
         });
 
-        for _ in 0..worker_count {
+        for _ in 0..WORKERS_KEPT {
             let rt_w = Arc::clone(&rt);
             thread::spawn(move || rt_w.worker_loop());
         }
@@ -1336,11 +1353,24 @@ impl ServerRuntime {
 
     fn should_stay_hot(&self) -> bool {
         let hot_cap = self.worker_count.saturating_sub(4).max(1);
-        self.busy_workers.load(Ordering::Relaxed) < hot_cap && self.work_queue.lock().is_empty()
+        self.busy_workers.load(Ordering::Relaxed) < hot_cap && self.work.lock().conns.is_empty()
     }
 
-    fn enqueue_work(&self, conn: ManagedConn) {
-        self.work_queue.lock().push_back(conn);
+    fn enqueue_work(self: &Arc<Self>, conn: ManagedConn) {
+        let mut work = self.work.lock();
+        work.conns.push_back(conn);
+        // One that was woken still counts until it has the lock.
+        let is_more_wanted = work.conns.len() > work.waiting && work.workers < self.worker_count;
+        work.workers += usize::from(is_more_wanted);
+        drop(work);
+        if is_more_wanted {
+            let rt = Arc::clone(self);
+            if thread::Builder::new().spawn(move || rt.worker_loop()).is_ok() {
+                return;
+            }
+            // Those that are there have to do it.
+            self.work.lock().workers -= 1;
+        }
         self.work_cv.notify_one();
     }
 
@@ -1351,7 +1381,7 @@ impl ServerRuntime {
         wake_pipe(self.wake_wr);
     }
 
-    fn accept_stream(&self, mut stream: ConnStream) {
+    fn accept_stream(self: &Arc<Self>, mut stream: ConnStream) {
         let Some(guard) = self.reg.admit(&mut stream) else { return };
         let conn = ManagedConn {
             reader: BufReader::with_capacity(CONN_BUF_CAP, stream),
@@ -1373,11 +1403,19 @@ impl ServerRuntime {
         let mut scratch = WorkerScratch::new();
         loop {
             let mut conn = {
-                let mut q = self.work_queue.lock();
-                while q.is_empty() {
-                    self.work_cv.wait(&mut q);
+                let mut work = self.work.lock();
+                loop {
+                    if let Some(conn) = work.conns.pop_front() {
+                        break conn;
+                    }
+                    work.waiting += 1;
+                    let waited = self.work_cv.wait_for(&mut work, WORKER_WAITS);
+                    work.waiting -= 1;
+                    if waited.timed_out() && work.conns.is_empty() && work.workers > WORKERS_KEPT {
+                        work.workers -= 1;
+                        return;
+                    }
                 }
-                q.pop_front().unwrap()
             };
             self.busy_workers.fetch_add(1, Ordering::AcqRel);
             let mut first_from_poller = conn.from_poller;
@@ -1445,7 +1483,7 @@ impl ServerRuntime {
     }
 
     #[cfg(target_os = "linux")]
-    fn poller_loop(&self, wake_rd: RawFd) {
+    fn poller_loop(self: &Arc<Self>, wake_rd: RawFd) {
         // O(ready) Linux epoll poller for up to 10,000 idle keep-alive sockets (eliminates O(C)
         // `poll(2)` array rebuilds on every park/wake).
         const WAKE_TOKEN: u64 = u64::MAX;
@@ -1541,11 +1579,11 @@ impl ServerRuntime {
     }
 
     #[cfg(not(target_os = "linux"))]
-    fn poller_loop(&self, wake_rd: RawFd) {
+    fn poller_loop(self: &Arc<Self>, wake_rd: RawFd) {
         self.poller_loop_poll(wake_rd);
     }
 
-    fn poller_loop_poll(&self, wake_rd: RawFd) {
+    fn poller_loop_poll(self: &Arc<Self>, wake_rd: RawFd) {
         let mut idle: Vec<ManagedConn> = Vec::with_capacity(256);
         let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(257);
         loop {
