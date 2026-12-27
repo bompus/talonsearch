@@ -1126,7 +1126,9 @@ fn run_replication_session(
         if !processor.is_saved() && !conn.stream.is_ready_within(SAVE_EVERY, READ_TIMEOUT)? {
             processor.save_checkpoint()?;
         }
-        if let Some(wait) = processor.targets.read_in() {
+        // Not before the stream is there, which counts as having caught up: a comparison that fails would
+        // be forgotten.
+        if let Some(wait) = processor.targets.read_in().filter(|_| accepted) {
             if wait.is_zero() {
                 rows.seen = processor.after_reading().cloned();
                 processor.read_followed(&mut rows)?;

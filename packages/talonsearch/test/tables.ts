@@ -590,7 +590,7 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
         },
         {},
       );
-      const p = start("talonsearch", ["serve"], dir, db.url);
+      let p = start("talonsearch", ["serve"], dir, db.url);
       try {
         await p.says("following changes");
         // The changes from before are all read, which would need the table too.
@@ -600,6 +600,14 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
         expect(await stale(dir)).toEqual([]);
         db.exec("ALTER TABLE extras RENAME TO extras_away");
         await until(p.log, async () => (await stale(dir)).includes("posts"));
+        // Also when it fails as soon as it starts again.
+        await p.stop();
+        await Bun.sleep(3_000);
+        p = start("talonsearch", ["serve"], dir, db.url);
+        await p.says("following changes");
+        await p.says("could not be compared");
+        await Bun.sleep(300);
+        expect(await stale(dir)).toEqual(["posts"]);
         db.exec("ALTER TABLE extras_away RENAME TO extras");
         await until(p.log, async () => (await stale(dir)).length === 0);
       } finally {
