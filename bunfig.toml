@@ -6,3 +6,6 @@ auto = "disable"
 # @types/bun and bun-types follow the installed Bun and typescript is pinned, so they skip the wait.
 minimumReleaseAge = "3d"
 minimumReleaseAgeExcludes = ["@types/bun", "bun-types", "typescript"]
+
+[test]
+preload = ["./packages/talonsearch/test/cleanup.ts"]

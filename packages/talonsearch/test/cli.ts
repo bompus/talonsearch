@@ -1,23 +1,16 @@
 // The `talonsearch` command, its folders and ports, for the tests that run it.
-import { afterAll, beforeAll } from "bun:test";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
-import os from "node:os";
 import path from "node:path";
+import { makeFolder } from "./folders.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
 export const exe = process.platform === "win32" ? ".exe" : "";
 export const BIN = path.join(REPO_ROOT, `target/release/talonsearch${exe}`);
 
-export let tmpDir = "";
-
-beforeAll(() => {
-  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "talon_cli_test_"));
-});
-afterAll(() => {
-  fs.rmSync(tmpDir, { recursive: true, force: true });
-});
+/** One for all tests of the process. */
+export const tmpDir = makeFolder();
 
 export function project(name: string, config?: unknown): string {
   const dir = path.join(tmpDir, name);
