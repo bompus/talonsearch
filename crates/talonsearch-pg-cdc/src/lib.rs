@@ -4,7 +4,7 @@ pub mod wire;
 
 use crate::limit::Limit;
 use crate::pgoutput::{decode_pgoutput, format_lsn, parse_lsn, PgOutputMsg, TupleValue};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 use std::fs;
 use std::io;
@@ -71,7 +71,6 @@ pub struct CdcStats {
     pub updates: u64,
     pub deletes: u64,
     pub commits: u64,
-    pub backfilled: u64,
     pub truncates: u64,
     pub last_lsn: u64,
 }
@@ -109,9 +108,6 @@ pub struct CdcProcessor {
     xid: u32,
     /// The OIDs of the tables whose rows the indexes have, by `schema.table`.
     oids: FxHashMap<String, u32>,
-    /// Those of `oids` that a table had when streaming started. Its index may have the rows of a former
-    /// table, which a change of that one shows.
-    assumed: FxHashSet<String>,
     pub stats: CdcStats,
 }
 
@@ -146,10 +142,9 @@ pub type Look = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
 const LOOK_EVERY: Duration = Duration::from_secs(60);
 
 impl CdcProcessor {
-    /// Creates a processor where each table goes to its own index, or to one that it shares with
-    /// others.
+    /// Creates a processor where each table goes to its own index.
     pub fn new_multi(entries: TableEngines, checkpoint_path: Option<PathBuf>) -> io::Result<Self> {
-        let targets = Targets::new(entries, "t")?;
+        let targets = Targets::new(entries);
         let last_lsn = if let Some(ref p) = checkpoint_path {
             if p.exists() {
                 let raw = fs::read_to_string(p)?;
@@ -185,7 +180,6 @@ impl CdcProcessor {
             looked_at: Instant::now(),
             xid: 0,
             oids: FxHashMap::default(),
-            assumed: FxHashSet::default(),
             stats: CdcStats { last_lsn, ..CdcStats::default() },
         })
     }
@@ -229,9 +223,10 @@ impl CdcProcessor {
         };
         let tree = fetch(rel_id)?;
         let ours = tree.iter().find(|key| self.targets.is_followed(key));
-        self.foreign.insert(rel_id, ours.map(|ours| format!(
-            "{START_OVER} changes of {ours} came under the name {name} (for talonsearch-pg-cdc, set publish_via_partition_root of the publication right, delete the index, the checkpoint and the slot, and start with --backfill)"
-        )));
+        self.foreign.insert(
+            rel_id,
+            ours.map(|ours| format!("{START_OVER} changes of {ours} came under the name {name}")),
+        );
         Ok(())
     }
 
@@ -249,30 +244,14 @@ impl CdcProcessor {
         self.oids.insert(format!("{schema}.{table}"), oid);
     }
 
-    /// The mapped tables whose OID is not known.
-    pub(crate) fn tables_without_oid(&self) -> Vec<TableMapping> {
-        let is_known =
-            |m: &TableMapping| self.oids.contains_key(&format!("{}.{}", m.schema, m.table));
-        self.targets.mappings().iter().filter(|m| !is_known(m)).cloned().collect()
-    }
-
-    /// Like `set_oid`, for the table that has the name now, whatever the index was made from.
-    pub(crate) fn assume_oid(&mut self, schema: &str, table: &str, oid: u32) {
-        self.set_oid(schema, table, oid);
-        self.assumed.insert(format!("{schema}.{table}"));
-    }
-
     /// Whether changes of the relation belong in the index of its name. Another table may have had the
     /// name before, or has it now, which is an error.
     fn is_current(&mut self, key: &str, mapping: usize, rel_id: u32) -> io::Result<bool> {
         let oid = *self.oids.entry(key.to_owned()).or_insert(rel_id);
-        let was_assumed = self.assumed.remove(key);
         if oid == rel_id {
             return Ok(true);
         }
         let now = match &self.fetch_oid {
-            // The changes of a former table are still to come, so the index has its rows.
-            _ if was_assumed => None,
             Some(fetch) => fetch(&self.targets.mappings()[mapping], self.xid)?,
             None => None,
         };
@@ -281,9 +260,7 @@ impl CdcProcessor {
         }
         Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!(
-                "{READ_AGAIN} {key} was dropped and made again, or replaced (for talonsearch-pg-cdc, delete its index and checkpoint and start with --backfill)"
-            ),
+            format!("{READ_AGAIN} {key} was dropped and made again, or replaced"),
         ))
     }
 
@@ -574,13 +551,8 @@ impl CdcProcessor {
                     };
                     // This does not wait for the end of the transaction, whose record begins here.
                     self.raise_limit(self.commit_lsn + 1)?;
-                    if self.targets.clear(engine_idx)? {
-                        self.pending_idx.clear();
-                    } else {
-                        talonsearch_core::log!(
-                            "talonsearch-pg-cdc: WARNING — TRUNCATE on relation {rel_id} is not mirrored, because its index also holds other tables; rebuild the index"
-                        );
-                    }
+                    self.targets.clear(engine_idx)?;
+                    self.pending_idx.clear();
                 }
             }
             PgOutputMsg::Other(_) => {}
@@ -658,7 +630,7 @@ impl CdcProcessor {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
-                        "doc id={} has an unchanged TOAST value that cannot be recovered (doc not in index and old tuple absent; use REPLICA IDENTITY FULL or backfill first)",
+                        "doc id={} has an unchanged TOAST value that cannot be recovered (doc not in index and old tuple absent; use REPLICA IDENTITY FULL)",
                         if id.key.is_empty() { id.id.to_string() } else { id.key.clone() }
                     ),
                 )
@@ -739,26 +711,19 @@ mod tests {
         let idx_dir = dir.join("articles");
         let ckpt = dir.join("lsn.checkpoint");
 
-        let engine = Arc::new(TalonEngine::create_empty(&idx_dir, IndexSchema::default()).unwrap());
+        let engine = Arc::new(
+            TalonEngine::create_empty(
+                &idx_dir,
+                serde_json::from_str(r#"{"fields": {"code": "slug"}}"#).unwrap(),
+            )
+            .unwrap(),
+        );
         let reader = TalonEngine::open_read_only_live(&idx_dir).unwrap();
 
         let mapping = TableMapping {
             schema: "public".into(),
             table: "articles".into(),
-            id_col: Some("id".into()),
-            title_col: Some("title".into()),
-            code_col: Some("slug".into()),
-            body_col: Some("body".into()),
-            tenant_id_col: Some("tenant_id".into()),
-            category_col: Some("category".into()),
-            status_col: Some("status".into()),
-            year_col: Some("year".into()),
-            index_dir: None,
-            index_schema: None,
-            backfill_where: None,
             soft_delete_col: None,
-            soft_delete_value: None,
-            columns: None,
         };
 
         let mut proc =
@@ -952,38 +917,12 @@ mod tests {
         let pages_map = TableMapping {
             schema: "public".into(),
             table: "pages".into(),
-            id_col: Some("id".into()),
-            title_col: Some("title".into()),
-            code_col: None,
-            body_col: None,
-            tenant_id_col: None,
-            category_col: None,
-            status_col: None,
-            year_col: None,
-            index_dir: Some("pages".into()),
-            index_schema: None,
-            backfill_where: Some("del = false".into()),
             soft_delete_col: Some("del".into()),
-            soft_delete_value: None,
-            columns: None,
         };
         let users_map = TableMapping {
             schema: "public".into(),
             table: "users".into(),
-            id_col: Some("id".into()),
-            title_col: Some("title".into()),
-            code_col: None,
-            body_col: None,
-            tenant_id_col: None,
-            category_col: None,
-            status_col: None,
-            year_col: None,
-            index_dir: Some("users".into()),
-            index_schema: None,
-            backfill_where: Some("del = false".into()),
             soft_delete_col: Some("del".into()),
-            soft_delete_value: Some("t".into()),
-            columns: None,
         };
 
         let mut proc = CdcProcessor::new_multi(
@@ -1133,13 +1072,8 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let engine =
             Arc::new(TalonEngine::create_empty(&dir.join("i"), IndexSchema::default()).unwrap());
-        let map = TableMapping {
-            schema: "public".into(),
-            table: "t".into(),
-            id_col: Some("id".into()),
-            title_col: Some("title".into()),
-            ..TableMapping::default()
-        };
+        let map =
+            TableMapping { schema: "public".into(), table: "t".into(), ..TableMapping::default() };
         let (file, position) = (dir.join("server"), dir.join("position"));
         let entries = vec![(map, Arc::clone(&engine))];
         let mut proc = CdcProcessor::new_multi(entries, Some(position.clone())).unwrap();
@@ -1255,13 +1189,8 @@ mod tests {
             Arc::new(TalonEngine::create_empty(&dir.join(name), IndexSchema::default()).unwrap())
         };
         let (direct, by_query) = (index("direct"), index("by_query"));
-        let map = TableMapping {
-            schema: "public".into(),
-            table: "t".into(),
-            id_col: Some("id".into()),
-            title_col: Some("title".into()),
-            ..TableMapping::default()
-        };
+        let map =
+            TableMapping { schema: "public".into(), table: "t".into(), ..TableMapping::default() };
         let file = dir.join("server");
         let mut proc = CdcProcessor::new_multi(vec![(map, Arc::clone(&direct))], None).unwrap();
         proc.set_limit(file.clone(), "system 1".into(), 50).unwrap();

@@ -1,60 +1,19 @@
 //! Turns database rows into documents through the target index's field mapping.
 
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::io;
 use std::sync::Arc;
-use talonsearch_core::{
-    DocInput, DocMapper, DocPatch, DocRef, FieldMap, IndexSchema, Sources, TalonEngine,
-};
+use talonsearch_core::{DocInput, DocMapper, DocPatch, DocRef};
 
-/// One source table (`schema.table`) and the index it feeds.
-///
-/// Name the columns here with `*_col`, or leave them all out to use the `fields` and `stored` of
-/// the index schema.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// One followed table (`schema.table`).
+#[derive(Debug, Clone, Default)]
 pub struct TableMapping {
     pub schema: String,
     pub table: String,
-    #[serde(default)]
-    pub id_col: Option<String>,
-    #[serde(default)]
-    pub title_col: Option<String>,
-    #[serde(default)]
-    pub code_col: Option<String>,
-    #[serde(default)]
-    pub body_col: Option<String>,
-    #[serde(default)]
-    pub tenant_id_col: Option<String>,
-    #[serde(default)]
-    pub category_col: Option<String>,
-    #[serde(default)]
-    pub status_col: Option<String>,
-    #[serde(default)]
-    pub year_col: Option<String>,
-    /// MySQL only: ordered column list, for servers where neither `INFORMATION_SCHEMA` nor
-    /// `binlog_row_metadata=FULL` supplies column names.
-    #[serde(default)]
-    pub columns: Option<Vec<String>>,
-    /// Index directory for this table (relative to `--index-dir` or absolute), so tables with
-    /// overlapping primary keys stay apart.
-    #[serde(default)]
-    pub index_dir: Option<String>,
-    /// Schema used when this table's index directory is created.
-    #[serde(default)]
-    pub index_schema: Option<IndexSchema>,
-    /// SQL predicate for the initial copy only: `WHERE (<expr>)`.
-    #[serde(default)]
-    pub backfill_where: Option<String>,
-    /// Column marking a deleted row. Such rows are skipped, and removed when they change.
-    #[serde(default)]
+    /// Column marking a deleted row. Such rows are skipped, and removed when they change. Any value does,
+    /// except NULL, empty, and the usual ways to write "no".
     pub soft_delete_col: Option<String>,
-    /// Value that means deleted. With `*_col` names the default is the database's own "true"
-    /// (`t` or `1`); otherwise any value except NULL, empty, and the usual ways to write "no".
-    #[serde(default)]
-    pub soft_delete_value: Option<String>,
 }
 
 /// How a column's text form becomes JSON.
@@ -99,10 +58,7 @@ pub struct RowReader {
     mapper: Arc<DocMapper>,
     /// `(column, required)`.
     wanted: Vec<(String, bool)>,
-    /// Columns named with `*_col` keep their text form, as the database prints it.
-    text_only: bool,
     soft_delete_col: Option<String>,
-    soft_delete_value: Option<String>,
 }
 
 /// Positions of a `RowReader`'s columns inside one row layout.
@@ -123,74 +79,7 @@ impl RowLayout {
 impl RowReader {
     /// Reads rows in the shape described by the index's own schema.
     pub fn for_index(mapper: &Arc<DocMapper>, soft_delete_col: Option<String>) -> Self {
-        Self {
-            mapper: Arc::clone(mapper),
-            wanted: mapper.source_columns(),
-            text_only: false,
-            soft_delete_col,
-            soft_delete_value: None,
-        }
-    }
-
-    /// `true_text` is how this database prints a true boolean.
-    pub fn for_table(m: &TableMapping, engine: &TalonEngine, true_text: &str) -> io::Result<Self> {
-        let source = |c: &Option<String>| Sources(c.iter().cloned().collect());
-        let fields = FieldMap {
-            id: source(&m.id_col),
-            title: source(&m.title_col),
-            code: source(&m.code_col),
-            body: source(&m.body_col),
-            tenant_id: source(&m.tenant_id_col),
-            category: source(&m.category_col),
-            status: source(&m.status_col),
-            year: source(&m.year_col),
-        };
-        let mut reader = Self::for_index(engine.mapper(), m.soft_delete_col.clone());
-        reader.soft_delete_value.clone_from(&m.soft_delete_value);
-        if fields.is_empty() {
-            return Ok(reader);
-        }
-        if m.id_col.is_none() || m.title_col.is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("mapping for {}.{} needs both `id_col` and `title_col`", m.schema, m.table),
-            ));
-        }
-        let mut wanted: Vec<(String, bool)> = Vec::new();
-        for s in [
-            &fields.id,
-            &fields.title,
-            &fields.code,
-            &fields.body,
-            &fields.tenant_id,
-            &fields.category,
-            &fields.status,
-            &fields.year,
-        ] {
-            for name in &s.0 {
-                if !wanted.iter().any(|(n, _)| n == name) {
-                    wanted.push((name.clone(), true));
-                }
-            }
-        }
-        let own = engine.schema();
-        let html = [
-            ("title", &own.fields.title, &fields.title),
-            ("code", &own.fields.code, &fields.code),
-            ("body", &own.fields.body, &fields.body),
-        ]
-        .into_iter()
-        .filter(|(name, src, _)| {
-            own.html.iter().any(|h| src.0.contains(h) || (src.is_empty() && h == name))
-        })
-        .flat_map(|(_, _, columns)| columns.0.clone())
-        .collect();
-        let schema = IndexSchema { fields, html, id_type: own.id_type, ..IndexSchema::default() };
-        reader.mapper = Arc::new(DocMapper::new(&schema));
-        reader.wanted = wanted;
-        reader.text_only = true;
-        reader.soft_delete_value.get_or_insert_with(|| true_text.to_owned());
-        Ok(reader)
+        Self { mapper: Arc::clone(mapper), wanted: mapper.source_columns(), soft_delete_col }
     }
 
     /// Column names to select from a table that has `have`, in a stable order.
@@ -235,7 +124,7 @@ impl RowReader {
             match find(name) {
                 Some(i) => {
                     // An ID keeps its exact text, which deletes and updates arrive with.
-                    let as_text = self.text_only || name == self.mapper.id_name();
+                    let as_text = name == self.mapper.id_name();
                     let kind = if as_text { ColumnKind::Text } else { have[i].kind };
                     cols.push((i, Column { name: name.clone(), kind }));
                 }
@@ -260,13 +149,8 @@ impl RowReader {
         let Some(v) = layout.soft_delete.and_then(cell) else {
             return false;
         };
-        self.soft_delete_value.as_ref().map_or_else(
-            || {
-                let no = ["", "0", "f", "n", "no", "false"];
-                !no.iter().any(|w| v.eq_ignore_ascii_case(w)) && !v.starts_with("0000-00-00")
-            },
-            |want| v == want.as_str(),
-        )
+        let no = ["", "0", "f", "n", "no", "false"];
+        !no.iter().any(|w| v.eq_ignore_ascii_case(w)) && !v.starts_with("0000-00-00")
     }
 
     /// The document a row stands for.
@@ -330,34 +214,5 @@ impl RowReader {
         doc.id = patch.id;
         doc.key = patch.key;
         Ok(doc)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_column_named_in_the_mapping_is_html_when_its_field_is() {
-        let dir = std::env::temp_dir().join(format!("talon_cdc_html_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let schema = serde_json::from_str(r#"{"html": ["body"]}"#).unwrap();
-        let engine = TalonEngine::create_empty(&dir, schema).unwrap();
-        let name = |n: &str| Some(n.to_owned());
-        let table = TableMapping {
-            id_col: name("post_id"),
-            title_col: name("post_title"),
-            body_col: name("post_content"),
-            ..TableMapping::default()
-        };
-        let column = |name: &str| Column { name: name.to_owned(), kind: ColumnKind::Text };
-        let columns = ["post_id", "post_title", "post_content"].map(column);
-        let reader = RowReader::for_table(&table, &engine, "t").unwrap();
-        let layout = reader.layout("posts", &columns, false).unwrap();
-        let row = ["7", "<b>", "<p>a</p>b"];
-        let doc = reader.read_doc(&layout, |i| Some(Cow::Borrowed(row[i]))).unwrap();
-        assert_eq!((doc.id, doc.title.as_str(), doc.body.as_str()), (7, "<b>", "a b"));
-        drop(engine);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

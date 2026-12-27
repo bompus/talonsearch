@@ -1,4 +1,4 @@
-//! The connection to a database, with or without TLS, and when to make it again.
+//! The connection to a database, with or without TLS.
 
 use crate::{build_tls_config, SslMode};
 use rustls::pki_types::ServerName;
@@ -6,13 +6,9 @@ use rustls::{ClientConnection, StreamOwned};
 use std::io::{self, BufRead as _, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const READ_BUFFER: usize = 64 * 1024;
-/// The first wait before connecting again. Each one after it is twice as long.
-const FIRST_WAIT_MS: u64 = if cfg!(test) { 1 } else { 500 };
-/// A stream that lasts this long is worth connecting for again.
-const STEADY: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 5_000 });
 
 #[derive(Debug)]
 enum Transport {
@@ -102,114 +98,6 @@ impl Write for DbStream {
         match self.0.get_mut() {
             Transport::Plain(s) => s.flush(),
             Transport::Tls(s) => s.flush(),
-        }
-    }
-}
-
-/// What a session tells `keep_connected`. It got somewhere if it applied changes, or if its stream
-/// lasted. The time that it took to connect says nothing, as a firewall can let that hang.
-#[derive(Debug, Default)]
-pub struct Progress {
-    pub applied: bool,
-    accepted: Option<Instant>,
-}
-
-impl Progress {
-    /// Call when the server has accepted the stream.
-    pub fn accepted(&mut self) {
-        self.accepted = Some(Instant::now());
-    }
-}
-
-/// Runs `session` until it ends well, or with an error that waiting cannot fix. After any other error it
-/// waits up to `max_wait_ms` and starts again, at most `max_tries` times in a row. A session that got
-/// somewhere starts the count and the waits from the beginning.
-pub fn keep_connected(
-    program: &str,
-    max_wait_ms: u64,
-    max_tries: Option<u32>,
-    can_retry: impl Fn(&io::Error) -> bool,
-    mut session: impl FnMut(&mut Progress) -> io::Result<()>,
-) -> io::Result<()> {
-    let mut wait_ms = FIRST_WAIT_MS;
-    let mut tries = 0u32;
-    loop {
-        let mut progress = Progress::default();
-        let Err(e) = session(&mut progress) else {
-            return Ok(());
-        };
-        if progress.applied || progress.accepted.is_some_and(|at| at.elapsed() >= STEADY) {
-            wait_ms = FIRST_WAIT_MS;
-            tries = 0;
-        }
-        if !can_retry(&e) || max_tries.is_some_and(|max| tries >= max) {
-            return Err(e);
-        }
-        tries = tries.saturating_add(1);
-        talonsearch_core::log!(
-            "{program}: disconnected ({e}); reconnecting in {wait_ms} ms (attempt {tries})"
-        );
-        std::thread::sleep(Duration::from_millis(wait_ms));
-        wait_ms = wait_ms.saturating_mul(2).min(max_wait_ms.max(FIRST_WAIT_MS));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The number of sessions until `keep_connected` gives up, when those in `good` get somewhere.
-    fn sessions(max_tries: u32, good: &[u32], last: io::ErrorKind) -> u32 {
-        let mut n = 0;
-        let ended = keep_connected(
-            "test",
-            0,
-            Some(max_tries),
-            |e| e.kind() == io::ErrorKind::ConnectionReset,
-            |progress| {
-                n += 1;
-                progress.applied = good.contains(&n);
-                Err(io::Error::from(if n == 2 { last } else { io::ErrorKind::ConnectionReset }))
-            },
-        );
-        assert!(ended.is_err());
-        n
-    }
-
-    #[test]
-    fn it_tries_again_as_often_as_allowed() {
-        let lost = io::ErrorKind::ConnectionReset;
-        assert_eq!(sessions(0, &[], lost), 1);
-        assert_eq!(sessions(1, &[], lost), 2);
-        // The second got somewhere, so the count starts again.
-        assert_eq!(sessions(1, &[2], lost), 3);
-        assert_eq!(sessions(9, &[], io::ErrorKind::PermissionDenied), 2);
-        assert!(keep_connected("test", 0, None, |_| true, |_| Ok(())).is_ok());
-    }
-
-    #[test]
-    fn only_a_stream_that_lasts_starts_the_count_again() {
-        for (accepts, sessions) in [(false, 2), (true, 3)] {
-            let mut n = 0;
-            let ended = keep_connected(
-                "test",
-                0,
-                Some(1),
-                |_| true,
-                |progress| {
-                    n += 1;
-                    if accepts && n == 2 {
-                        progress.accepted();
-                    }
-                    // The first and second take long, perhaps only to find that nobody answers.
-                    if n <= 2 {
-                        std::thread::sleep(STEADY);
-                    }
-                    Err(io::Error::from(io::ErrorKind::TimedOut))
-                },
-            );
-            assert!(ended.is_err());
-            assert_eq!(n, sessions, "accepts: {accepts}");
         }
     }
 }

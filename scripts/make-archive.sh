@@ -40,6 +40,5 @@ fi
 mkdir -p "$out"
 archive="$out/talonsearch-v$version-$platform.tar.gz"
 tar -czf "$archive" -C "$build" "${licenses[@]}" \
-  "talonsearch$exe" "talonsearchd$exe" "talonsearch-pg-cdc$exe" "talonsearch-mysql-cdc$exe" \
-  "${libraries[@]}"
+  "talonsearch$exe" "talonsearchd$exe" "${libraries[@]}"
 echo "$archive"

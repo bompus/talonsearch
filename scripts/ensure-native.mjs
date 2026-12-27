@@ -1,4 +1,4 @@
-// Verifies that target/release native binaries (libtalonsearch_ffi + talonsearchd + talonsearch-pg-cdc)
+// Verifies that target/release native binaries (libtalonsearch_ffi + talonsearchd + talonsearch)
 // match the current `crates/` git tree + dirty diff stamp, rebuilding automatically if stale.
 // Usage:
 //   bun scripts/ensure-native.mjs           # accept matching release or quick build; else build release
@@ -40,18 +40,12 @@ const sqliteLibName =
       ? "talonsearch_sqlite.dll"
       : "libtalonsearch_sqlite.so";
 const daemonName = process.platform === "win32" ? "talonsearchd.exe" : "talonsearchd";
-const cdcName = process.platform === "win32" ? "talonsearch-pg-cdc.exe" : "talonsearch-pg-cdc";
-const mysqlCdcName =
-  process.platform === "win32" ? "talonsearch-mysql-cdc.exe" : "talonsearch-mysql-cdc";
-
 const cliName = process.platform === "win32" ? "talonsearch.exe" : "talonsearch";
 
 const releaseDir = path.join(root, "target", "release");
 const libPath = path.join(releaseDir, libName);
 const sqliteLibPath = path.join(releaseDir, sqliteLibName);
 const daemonPath = path.join(releaseDir, daemonName);
-const cdcPath = path.join(releaseDir, cdcName);
-const mysqlCdcPath = path.join(releaseDir, mysqlCdcName);
 const cliPath = path.join(releaseDir, cliName);
 const stampFile = path.join(releaseDir, ".talonsearch-native.stamp");
 
@@ -144,12 +138,7 @@ const chosenZstd = process.env["TALONSEARCH_BUN_ZSTD"];
 /** @param {string | undefined} dir */
 const zstdStamp = (dir) => (dir ? path.basename(dir) : "c");
 const haveBins =
-  existsSync(libPath) &&
-  existsSync(sqliteLibPath) &&
-  existsSync(daemonPath) &&
-  existsSync(cdcPath) &&
-  existsSync(mysqlCdcPath) &&
-  existsSync(cliPath);
+  existsSync(libPath) && existsSync(sqliteLibPath) && existsSync(daemonPath) && existsSync(cliPath);
 
 if (haveBins && wantStamp !== null) {
   let haveStamp = "";
@@ -202,10 +191,6 @@ const pkgArgs = [
   "-p",
   "talonsearchd",
   "-p",
-  "talonsearch-pg-cdc",
-  "-p",
-  "talonsearch-mysql-cdc",
-  "-p",
   "talonsearch-cli",
 ];
 const cargoArgs = wantQuick
@@ -213,7 +198,7 @@ const cargoArgs = wantQuick
   : ["build", "--release", "--locked", ...pkgArgs];
 
 console.log(
-  `[ensure-native] building talonsearch-ffi + talonsearch-sqlite + talonsearchd + talonsearch-pg-cdc + talonsearch-mysql-cdc + talonsearch (${profile})...`,
+  `[ensure-native] building talonsearch-ffi + talonsearch-sqlite + talonsearchd + talonsearch (${profile})...`,
 );
 const zstd = chosenZstd ?? (await buildLibrary(true)) ?? "";
 const env = { ...process.env, TALONSEARCH_BUN_ZSTD: zstd };
@@ -225,7 +210,7 @@ if (build.status !== 0) {
 if (wantQuick) {
   const quickDir = path.join(root, "target", "quick");
   mkdirSync(releaseDir, { recursive: true });
-  for (const to of [libPath, sqliteLibPath, daemonPath, cdcPath, mysqlCdcPath, cliPath]) {
+  for (const to of [libPath, sqliteLibPath, daemonPath, cliPath]) {
     // Cargo's own copy of the release build can be the same file under a second name, and Cargo
     // would take what is written into it for that build.
     rmSync(to, { force: true });

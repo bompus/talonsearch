@@ -20,7 +20,6 @@ use talonsearch_cdc_common::{write_atomic_file, TableEngines};
 use talonsearch_cdc_common::{Column, ColumnKind, RowLayout, RowReader};
 use talonsearch_core::doc::DocInput;
 use talonsearch_core::mapping::DocRef;
-use talonsearch_core::TalonEngine;
 
 /// Durable binlog replication checkpoint persisted atomically after WAL fsync.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,10 +49,6 @@ pub const BINLOG_BEGAN_AGAIN: &str = "the binlog began again";
 pub const SCHEMA_DRIFT: &str = "schema drift detected on";
 /// How the error starts when a table got rows, or lost some, that the binlog does not have.
 pub const READ_AGAIN: &str = "a table must be read again:";
-/// A restart alone would keep what was indexed from the columns before the change, and a copy into an
-/// index that is kept would leave rows in it that were deleted in the meantime.
-const AFTER_DRIFT: &str = "to go on with talonsearch-mysql-cdc, move its checkpoint and the indexes it is for away, and copy the tables again with --backfill, giving each index the settings of its old schema.json (--schema, or index_schema in the mapping); then restart the programs that read them";
-
 /// JSON kind of a MySQL column type byte.
 pub(crate) const fn mysql_kind(type_byte: u8) -> ColumnKind {
     match type_byte {
@@ -123,7 +118,6 @@ pub struct CdcStats {
     pub updates: u64,
     pub deletes: u64,
     pub commits: u64,
-    pub backfilled: u64,
     pub truncates: u64,
     pub rotates: u64,
 }
@@ -173,16 +167,9 @@ impl std::fmt::Debug for MysqlCdcProcessor {
 }
 
 impl MysqlCdcProcessor {
-    /// Creates a processor where each table goes to its own index, or to one that it shares with
-    /// others.
+    /// Creates a processor where each table goes to its own index.
     pub fn new_multi(entries: TableEngines, checkpoint_path: Option<PathBuf>) -> io::Result<Self> {
-        let targets = Targets::new(entries, "1")?;
-        let mut table_columns = FxHashMap::default();
-        for m in targets.mappings() {
-            if let Some(cols) = &m.columns {
-                table_columns.insert(format!("{}.{}", m.schema, m.table), cols.clone());
-            }
-        }
+        let targets = Targets::new(entries);
         let saved = checkpoint_path.as_deref().map(read_checkpoint).transpose()?.flatten();
         let checkpoint = saved.unwrap_or_default();
         let current_file = checkpoint.file.clone();
@@ -191,7 +178,7 @@ impl MysqlCdcProcessor {
         decoder.set_tracked_tables(tracked_tables(&targets));
         Ok(Self {
             targets,
-            table_columns,
+            table_columns: FxHashMap::default(),
             table_types: FxHashMap::default(),
             charsets: FxHashMap::default(),
             prepared: FxHashSet::default(),
@@ -247,39 +234,6 @@ impl MysqlCdcProcessor {
 
     pub fn checkpoint(&self) -> &BinlogCheckpoint {
         &self.checkpoint
-    }
-
-    /// Where a first copy that has not ended yet began.
-    fn copy_file(&self) -> Option<PathBuf> {
-        let mut name = self.checkpoint_path.as_ref()?.as_os_str().to_owned();
-        name.push(".copy");
-        Some(PathBuf::from(name))
-    }
-
-    /// Starts a first copy at `now` and returns the position to follow the changes from. When an earlier
-    /// copy was not finished, that is where it began: rows that it wrote may be deleted since.
-    pub(crate) fn copy_from(&self, now: BinlogCheckpoint) -> io::Result<BinlogCheckpoint> {
-        let Some(file) = self.copy_file() else {
-            return Ok(now);
-        };
-        let has_rows = |e: &Arc<TalonEngine>| e.meta().doc_count > 0 || e.l0_len() > 0;
-        if self.targets.engines().iter().any(has_rows) {
-            if let Some(began) = read_checkpoint(&file)? {
-                return Ok(began);
-            }
-        }
-        write_checkpoint_atomic(&file, &now)?;
-        Ok(now)
-    }
-
-    /// Call once the position of the copy is saved.
-    pub(crate) fn end_copy(&self) -> io::Result<()> {
-        self.copy_file().map_or(Ok(()), fs::remove_file)
-    }
-
-    /// Column names of a table, once read from the server or given in its mapping.
-    pub(crate) fn columns_of(&self, schema: &str, table: &str) -> Option<&[String]> {
-        self.table_columns.get(&format!("{schema}.{table}")).map(Vec::as_slice)
     }
 
     /// Registers ordered column names and types (`COLUMN_TYPE`), unsigned flags, and optional ENUM labels for `schema.table`.
@@ -423,7 +377,7 @@ impl MysqlCdcProcessor {
                     return Err(io::Error::new(
                         io::ErrorKind::Unsupported,
                         format!(
-                            "the XA transaction {xid} changes a followed table, which is not supported, because its rows are sent before it is committed. Change these tables in ordinary transactions, or set `every` on the source. To go on once `XA RECOVER` lists none: with `talonsearch serve`, delete the .mysql-*.checkpoint files in `data_dir`; {AFTER_DRIFT}"
+                            "the XA transaction {xid} changes a followed table, which is not supported, because its rows are sent before it is committed. Change these tables in ordinary transactions, or set `every` on the source. To go on once `XA RECOVER` lists none: delete the .mysql-*.checkpoint files in `data_dir` and start again"
                         ),
                     ));
                 }
@@ -499,7 +453,7 @@ impl MysqlCdcProcessor {
                 self.targets.roll_back();
                 if !self.prepared.remove(&xid) && is_commit {
                     talonsearch_core::log!(
-                        "talonsearch-mysql-cdc: WARNING — the XA transaction {xid} was prepared before its changes were followed; if it changed a followed table, read that again"
+                        "talonsearch: the XA transaction {xid} was prepared before its changes were followed; if it changed a followed table, read that again"
                     );
                 }
             }
@@ -524,9 +478,7 @@ impl MysqlCdcProcessor {
                 return Err(read_again(&format!("{key} was dropped, and a query needs it")));
             }
             let Some((_, engine_idx)) = self.targets.table(&key) else { continue };
-            if !self.targets.clear(engine_idx)? {
-                return Err(read_again(&format!("{key} was dropped, and shares its index")));
-            }
+            self.targets.clear(engine_idx)?;
             self.gone.insert(key);
         }
         Ok(())
@@ -537,12 +489,7 @@ impl MysqlCdcProcessor {
         let Some((_, engine_idx)) = self.targets.table(key) else {
             return Ok(());
         };
-        if !self.targets.clear(engine_idx)? {
-            talonsearch_core::log!(
-                "talonsearch-mysql-cdc: TRUNCATE on {key} is not mirrored, because its index also holds other tables; rebuild the index"
-            );
-        }
-        Ok(())
+        self.targets.clear(engine_idx)
     }
 
     fn commit_tx(&mut self, next_position: u32) -> io::Result<()> {
@@ -594,7 +541,7 @@ impl MysqlCdcProcessor {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
-                        "{SCHEMA_DRIFT} {key}: binlog TABLE_MAP has {} columns but cached metadata has {} ({AFTER_DRIFT})",
+                        "{SCHEMA_DRIFT} {key}: binlog TABLE_MAP has {} columns but cached metadata has {}",
                         tm.column_types.len(),
                         names.len()
                     ),
@@ -607,7 +554,7 @@ impl MysqlCdcProcessor {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
-                            "{SCHEMA_DRIFT} {key}: column {name} is {known}, but the binlog has type {sent} in its place ({AFTER_DRIFT})"
+                            "{SCHEMA_DRIFT} {key}: column {name} is {known}, but the binlog has type {sent} in its place"
                         ),
                     ));
                 }
@@ -616,9 +563,7 @@ impl MysqlCdcProcessor {
         } else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!(
-                    "table {key} has no column metadata (enable binlog_row_metadata=FULL, connect via wire backfill/introspection, or provide `columns` in TableMapping)"
-                ),
+                format!("table {key} has no column metadata (set binlog_row_metadata=FULL)"),
             ));
         };
         let followed = self.targets.followed_columns(&key, cols_slice, true);
@@ -678,7 +623,7 @@ fn tracked_tables(targets: &Targets) -> FxHashSet<String> {
 }
 
 fn read_again(why: &str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, format!("{READ_AGAIN} {why} ({AFTER_DRIFT})"))
+    io::Error::new(io::ErrorKind::InvalidData, format!("{READ_AGAIN} {why}"))
 }
 
 pub fn read_checkpoint(path: &Path) -> io::Result<Option<BinlogCheckpoint>> {
@@ -712,6 +657,7 @@ mod tests {
     };
     use talonsearch_core::parser::parse_query;
     use talonsearch_core::schema::IndexSchema;
+    use talonsearch_core::TalonEngine;
 
     fn make_frame(
         event_type: u8,
@@ -889,29 +835,16 @@ mod tests {
         let laws_reader = TalonEngine::open_read_only_live(&laws_dir).unwrap();
         let guides_reader = TalonEngine::open_read_only_live(&guides_dir).unwrap();
 
-        let make_map = |table: &str, dir: &str| TableMapping {
+        let make_map = |table: &str| TableMapping {
             schema: "app".into(),
             table: table.into(),
-            id_col: Some("id".into()),
-            title_col: Some("title".into()),
-            code_col: None,
-            body_col: Some("body".into()),
-            tenant_id_col: Some("tenant_id".into()),
-            category_col: None,
-            status_col: None,
-            year_col: None,
-            columns: None,
-            index_dir: Some(dir.into()),
-            index_schema: None,
-            backfill_where: Some("del = 0".into()),
             soft_delete_col: Some("del".into()),
-            soft_delete_value: Some("1".into()),
         };
 
         let mut proc = MysqlCdcProcessor::new_multi(
             vec![
-                (make_map("laws", "laws"), Arc::clone(&laws_eng)),
-                (make_map("guides", "guides"), Arc::clone(&guides_eng)),
+                (make_map("laws"), Arc::clone(&laws_eng)),
+                (make_map("guides"), Arc::clone(&guides_eng)),
             ],
             Some(ckpt.clone()),
         )
@@ -979,7 +912,7 @@ mod tests {
         // Reload checkpoint from disk to verify atomic persistence.
         proc.save_checkpoint().unwrap();
         let reloaded = MysqlCdcProcessor::new_multi(
-            vec![(make_map("laws", "laws"), Arc::clone(&laws_eng))],
+            vec![(make_map("laws"), Arc::clone(&laws_eng))],
             Some(ckpt),
         )
         .unwrap();
@@ -1052,49 +985,14 @@ mod tests {
         drop((reloaded, proc, laws_reader, guides_reader, laws_eng, guides_eng));
         let _ = fs::remove_dir_all(&root);
     }
-    #[test]
-    fn a_copy_that_is_started_again_goes_on_from_where_it_began() {
-        let dir = std::env::temp_dir().join(format!("talon_mysql_copy_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let engine =
-            Arc::new(TalonEngine::create_empty(&dir.join("i"), IndexSchema::default()).unwrap());
-        let map =
-            TableMapping { schema: "app".into(), table: "t".into(), ..TableMapping::default() };
-        let mut proc = MysqlCdcProcessor::new_multi(
-            vec![(map, Arc::clone(&engine))],
-            Some(dir.join("binlog.checkpoint")),
-        )
-        .unwrap();
-        let at = |pos| BinlogCheckpoint { file: "bin.1".into(), pos, ..Default::default() };
-        assert_eq!(proc.copy_from(at(10)).unwrap(), at(10));
-        // Nothing was copied, so nothing can be out of date.
-        assert_eq!(proc.copy_from(at(20)).unwrap(), at(20));
-        engine.upsert_live(DocInput { id: 1, ..DocInput::default() }).unwrap();
-        assert_eq!(proc.copy_from(at(30)).unwrap(), at(20));
-        proc.end_copy().unwrap();
-        assert_eq!(proc.copy_from(at(40)).unwrap(), at(40));
-
-        // A comment in front hides no TRUNCATE.
-        proc.apply_raw_event(&fde_crc32_frame()).unwrap();
-        proc.apply_raw_event(&query_frame("app", "/* x */ -- y\n truncate t", 50)).unwrap();
-        assert!(engine.get_doc(1).unwrap().is_none());
-        drop((proc, engine));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
     /// MySQL writes `XA START` as a statement, and `one_phase` for a transaction that is complete.
     #[test]
     fn rows_of_an_xa_transaction_wait_for_its_commit() {
         let dir = std::env::temp_dir().join(format!("talon_mysql_xa_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let engine = Arc::new(TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap());
-        let map = TableMapping {
-            schema: "app".into(),
-            table: "t".into(),
-            id_col: Some("id".into()),
-            title_col: Some("title".into()),
-            ..TableMapping::default()
-        };
+        let map =
+            TableMapping { schema: "app".into(), table: "t".into(), ..TableMapping::default() };
         let entries = vec![(map, Arc::clone(&engine))];
         let mut proc = MysqlCdcProcessor::new_multi(entries, None).unwrap();
         proc.apply_raw_event(&fde_crc32_frame()).unwrap();

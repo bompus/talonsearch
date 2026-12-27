@@ -20,7 +20,7 @@ fn print_help() {
            --http-unix <path>       Unix domain socket path (env: TALONSEARCH_HTTP_UNIX)\n  \
            --cors-origin <origin>   Enable CORS with Access-Control-Allow-Origin (env: TALONSEARCH_CORS_ORIGIN)\n  \
            --allow-local-import     Allow POST /indexes/:name with local jsonl_path (env: TALONSEARCH_ALLOW_LOCAL_IMPORT)\n  \
-           --read-only-live         Open indexes via state.shm read_only_live (co-located with talonsearch-pg-cdc; env: TALONSEARCH_READ_ONLY_LIVE)\n  \
+           --read-only-live         Open indexes via state.shm read_only_live (while another program writes to them; env: TALONSEARCH_READ_ONLY_LIVE)\n  \
            --slow-ms <ms|none>      Keep searches this slow for GET /slow (env: TALONSEARCH_SLOW_MS, default: 100)\n  \
            --slow-words             Keep what was searched for in GET /slow too; it can be personal data (env: TALONSEARCH_SLOW_WORDS)\n  \
            -V, --version            Print version and exit\n  \

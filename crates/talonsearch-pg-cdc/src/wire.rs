@@ -1,6 +1,5 @@
 //! Synchronous PostgreSQL v3 wire-protocol client with TLS (`rustls`), `SCRAM-SHA-256`
-//! authentication, snapshot-consistent `COPY ... TO STDOUT` initial backfill, and
-//! `replication=database` logical streaming (`pgoutput` v1).
+//! authentication and `replication=database` logical streaming (`pgoutput` v1).
 
 use crate::limit::Limit;
 use crate::pgoutput::{format_lsn, parse_lsn};
@@ -15,18 +14,17 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use talonsearch_cdc_common::followed::{OnRow, ReadRows};
-use talonsearch_cdc_common::net::{keep_connected, DbStream as PgStream};
+use talonsearch_cdc_common::net::DbStream as PgStream;
+use talonsearch_cdc_common::ops::COMPACT_EVERY;
 use talonsearch_cdc_common::{
-    connect_tcp, decode_base64, encode_base64, is_connection_error, parse_db_url,
-    validate_backfill_where, Column, RowReader,
+    connect_tcp, decode_base64, default_cdc_threads, encode_base64, is_connection_error,
+    parse_db_url, Column, RowReader,
 };
 pub use talonsearch_cdc_common::{ParsedDbUrl as ParsedPgUrl, SslMode};
 use talonsearch_core::doc::DocInput;
 
 const PG_EPOCH_UNIX_SECS: i64 = 946_684_800;
 const PG_SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
-const BACKFILL_SEGMENT_BATCH: usize = 65_536;
-
 /// Parses a `postgres://` or `postgresql://` connection URI without external URL crates.
 pub fn parse_pg_url(url: &str) -> io::Result<ParsedPgUrl> {
     parse_db_url(url, &["postgres://", "postgresql://"], &["sslmode"], &["sslrootcert"])
@@ -44,17 +42,6 @@ pub struct PgReplConfig {
     pub publication: String,
     pub ssl_mode: SslMode,
     pub ssl_root_cert: Option<PathBuf>,
-    pub create_slot: bool,
-    pub failover_slot: bool,
-    pub backfill: bool,
-    pub compact_every: Option<u64>,
-    pub threads: usize,
-    pub max_commits: Option<u64>,
-    pub print_ready: bool,
-    /// Maximum reconnect backoff in milliseconds on transient stream errors (default 30,000 ms).
-    pub reconnect_max_ms: u64,
-    /// Maximum reconnect attempts (`None` = unlimited bounded backoff, `Some(0)` = fail immediately).
-    pub max_reconnects: Option<u32>,
     /// Read and stream only from this server state, as `server_identity` returned it. A different one ends the
     /// session as a dropped connection does.
     pub expect_server: Option<ServerIdentity>,
@@ -523,106 +510,9 @@ fn connect_pg(cfg: &PgReplConfig, replication: bool) -> io::Result<PgStream> {
     }
 }
 
-/// Parses one RFC-4180 CSV line emitted by PostgreSQL `COPY ... TO STDOUT (FORMAT csv, NULL '\N')`.
-pub fn parse_pg_csv_row(line: &str) -> Vec<Option<String>> {
-    let s = line.trim_end_matches(['\r', '\n']);
-    let bytes = s.as_bytes();
-    let len = bytes.len();
-    let mut cols = Vec::with_capacity(8);
-    let mut i = 0usize;
-
-    loop {
-        if i < len && bytes[i] == b'"' {
-            i += 1;
-            let mut val = String::new();
-            while i < len {
-                if bytes[i] == b'"' {
-                    if i + 1 < len && bytes[i + 1] == b'"' {
-                        val.push('"');
-                        i += 2;
-                    } else {
-                        i += 1;
-                        break;
-                    }
-                } else {
-                    let start = i;
-                    while i < len && bytes[i] != b'"' {
-                        i += 1;
-                    }
-                    val.push_str(&s[start..i]);
-                }
-            }
-            cols.push(Some(val));
-            if i < len && bytes[i] == b',' {
-                i += 1;
-                continue;
-            }
-            break;
-        }
-        let start = i;
-        while i < len && bytes[i] != b',' {
-            i += 1;
-        }
-        let raw = &s[start..i];
-        if raw == "\\N" {
-            cols.push(None);
-        } else {
-            cols.push(Some(raw.to_owned()));
-        }
-        if i < len && bytes[i] == b',' {
-            i += 1;
-            continue;
-        }
-        break;
-    }
-    cols
-}
-
-fn build_backfill_copy_sql(m: &TableMapping, select: &[Column]) -> io::Result<String> {
-    validate_pg_ident(&m.schema, "schema")?;
-    validate_pg_ident(&m.table, "table")?;
-    let where_clause = if let Some(ref expr) = m.backfill_where {
-        validate_backfill_where(expr)?;
-        format!(" WHERE ({})", expr.trim())
-    } else {
-        String::new()
-    };
-    let cols: Vec<String> = select.iter().map(|c| quote_pg_ident(&c.name)).collect();
-    Ok(format!(
-        "COPY (SELECT {} FROM \"{}\".\"{}\"{}) TO STDOUT (FORMAT csv, HEADER false, NULL '\\N')",
-        cols.join(", "),
-        m.schema,
-        m.table,
-        where_clause
-    ))
-}
-
 /// Quotes any identifier for use in SQL.
 pub fn quote_pg_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
-}
-
-fn query_table_columns(stream: &mut PgStream, m: &TableMapping) -> io::Result<Vec<Column>> {
-    validate_pg_ident(&m.schema, "schema")?;
-    validate_pg_ident(&m.table, "table")?;
-    let sql = format!(
-        "SELECT attname, atttypid::int8 FROM pg_attribute WHERE attrelid = '\"{}\".\"{}\"'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum",
-        m.schema, m.table
-    );
-    write_simple_query(stream, &sql)?;
-    let (rows, err) = wait_for_query_rows(stream)?;
-    if let Some((c, msg)) = err {
-        return Err(io::Error::other(format!("cannot read table columns ({c}): {msg}")));
-    }
-    Ok(rows
-        .into_iter()
-        .filter_map(|r| {
-            let mut it = r.into_iter();
-            let name = it.next()??;
-            let oid = it.next()??.parse().ok()?;
-            Some(Column { name, kind: pg_kind(oid) })
-        })
-        .collect())
 }
 
 /// Runs one SQL query and passes each row to `on_row` as it arrives. The session can only read
@@ -718,20 +608,6 @@ fn read_oid(stream: &mut PgStream) -> io::Result<Option<u32>> {
         Ok(())
     })?;
     Ok(oid)
-}
-
-/// Looks up the mapped tables whose OID is not known yet, on a connection that is open.
-fn unknown_oids(
-    stream: &mut PgStream,
-    processor: &CdcProcessor,
-) -> io::Result<Vec<(TableMapping, u32)>> {
-    let mut found = Vec::new();
-    for m in processor.tables_without_oid() {
-        let rows = walsender_rows(stream, &table_oid_sql(&m.schema, &m.table))?;
-        let oid = rows.first().and_then(|r| r.first()?.as_deref()?.parse().ok());
-        found.extend(oid.map(|oid| (m, oid)));
-    }
-    Ok(found)
 }
 
 fn table_oid_sql(schema: &str, table: &str) -> String {
@@ -1092,14 +968,6 @@ fn parse_row_description(payload: &[u8]) -> Vec<Column> {
     out
 }
 
-fn build_create_slot_sql(slot: &str, failover: bool) -> String {
-    if failover {
-        format!("CREATE_REPLICATION_SLOT {slot} LOGICAL pgoutput (FAILOVER)")
-    } else {
-        format!("CREATE_REPLICATION_SLOT {slot} LOGICAL pgoutput")
-    }
-}
-
 fn is_retryable_pg_sqlstate(code: &str) -> bool {
     code.starts_with("08")
         || matches!(
@@ -1131,179 +999,8 @@ pub fn is_retryable_stream_error(err: &io::Error) -> bool {
     false
 }
 
-fn backfill_table(
-    sql_stream: &mut PgStream,
-    m: &TableMapping,
-    threads: usize,
-    processor: &mut CdcProcessor,
-) -> io::Result<u64> {
-    let label = format!("{}.{}", m.schema, m.table);
-    let (reader, engine_idx) = processor.targets.table(&label).ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, format!("no mapping registered for {label}"))
-    })?;
-    let have = query_table_columns(sql_stream, m)?;
-    let select = reader.select_list(&label, &have, false)?;
-    let layout = reader.layout(&label, &select, false)?;
-    let copy_sql = build_backfill_copy_sql(m, &select)?;
-    let target_engine = &processor.targets.engines()[engine_idx];
-    write_simple_query(sql_stream, &copy_sql)?;
-
-    // Stream directly into immutable sorted L1 segments (zero WAL write, zero L0 memtable, zero JSONL).
-    // Buffer `CopyData` bytes across frames until a complete CSV record (outside quotes) ends at `\n`.
-    let mut batch: Vec<DocInput> = Vec::with_capacity(BACKFILL_SEGMENT_BATCH);
-    let mut row_buf: Vec<u8> = Vec::with_capacity(1024);
-    let mut in_quotes = false;
-    let mut loaded = 0u64;
-    let mut row_num = 0u64;
-    let mut err: Option<(String, String)> = None;
-
-    let push_csv_record = |raw_row: &[u8],
-                           batch: &mut Vec<DocInput>,
-                           loaded: &mut u64,
-                           row_num: &mut u64|
-     -> io::Result<()> {
-        if raw_row.is_empty() {
-            return Ok(());
-        }
-        *row_num += 1;
-        let line = std::str::from_utf8(raw_row).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("COPY backfill row {row_num} contains invalid UTF-8: {e}"),
-            )
-        })?;
-        let row = parse_pg_csv_row(line);
-        if row.len() < select.len() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("COPY backfill row {row_num} has fewer than {} columns", select.len()),
-            ));
-        }
-        let cell = |i: usize| row.get(i).and_then(|v| v.as_deref()).map(Cow::Borrowed);
-        if reader.is_deleted(&layout, cell) {
-            return Ok(());
-        }
-        batch.push(reader.read_doc(&layout, cell)?);
-        if batch.len() >= BACKFILL_SEGMENT_BATCH {
-            let n = batch.len() as u64;
-            target_engine.ingest_segment_from_docs(batch, threads)?;
-            batch.clear();
-            *loaded += n;
-        }
-        Ok(())
-    };
-
-    loop {
-        let (tag, payload) = read_pg_frame(sql_stream)?;
-        match tag {
-            b'd' => {
-                for &b in &payload {
-                    if b == b'"' {
-                        in_quotes = !in_quotes;
-                    }
-                    row_buf.push(b);
-                    if b == b'\n' && !in_quotes {
-                        push_csv_record(&row_buf, &mut batch, &mut loaded, &mut row_num)?;
-                        row_buf.clear();
-                    }
-                }
-            }
-            b'c' => {
-                if !row_buf.is_empty() {
-                    push_csv_record(&row_buf, &mut batch, &mut loaded, &mut row_num)?;
-                    row_buf.clear();
-                }
-            }
-            b'E' => err = Some(parse_error_response(&payload)),
-            b'Z' => break,
-            _ => {}
-        }
-    }
-    if let Some((c, msg)) = err {
-        return Err(io::Error::other(format!("COPY backfill failed ({c}): {msg}")));
-    }
-    if !batch.is_empty() {
-        let n = batch.len() as u64;
-        target_engine.ingest_segment_from_docs(&batch, threads)?;
-        loaded += n;
-    }
-    Ok(loaded)
-}
-
-fn run_snapshot_backfill(
-    cfg: &PgReplConfig,
-    snapshot_name: Option<&str>,
-    consistent_lsn: Option<u64>,
-    processor: &mut CdcProcessor,
-) -> io::Result<u64> {
-    if let Some(snap) = snapshot_name {
-        if !snap.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "unsafe PostgreSQL snapshot id",
-            ));
-        }
-    }
-    let started = Instant::now();
-    let mut sql_stream = connect_pg(cfg, false)?;
-    if snapshot_name.is_none() {
-        // The slot may have been read past a commit that is not visible yet.
-        wait_for_running(&mut sql_stream)?;
-    }
-    write_simple_query(
-        &mut sql_stream,
-        "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY",
-    )?;
-    if let (_, Some((c, m))) = wait_for_query_rows(&mut sql_stream)? {
-        return Err(io::Error::other(format!("BEGIN snapshot failed ({c}): {m}")));
-    }
-    if let Some(snap) = snapshot_name {
-        write_simple_query(&mut sql_stream, &format!("SET TRANSACTION SNAPSHOT '{snap}'"))?;
-        if let (_, Some((c, m))) = wait_for_query_rows(&mut sql_stream)? {
-            return Err(io::Error::other(format!("SET TRANSACTION SNAPSHOT failed ({c}): {m}")));
-        }
-    }
-
-    // Of the same moment as the rows, so that a table that is replaced while they are read is noticed.
-    for (m, oid) in unknown_oids(&mut sql_stream, processor)? {
-        processor.set_oid(&m.schema, &m.table, oid);
-    }
-    let mappings = processor.targets.mappings().to_vec();
-    let threads = cfg.threads.max(1);
-    let mut total_loaded = 0u64;
-    for m in &mappings {
-        total_loaded += backfill_table(&mut sql_stream, m, threads, processor)?;
-    }
-
-    write_simple_query(&mut sql_stream, "COMMIT")?;
-    let _ = wait_for_query_rows(&mut sql_stream)?;
-    let _ = sql_stream.write_all(&[b'X', 0, 0, 0, 4]);
-    let _ = sql_stream.flush();
-
-    if total_loaded > 0 {
-        processor.targets.compact_all(threads)?;
-        processor.stats.backfilled += total_loaded;
-        talonsearch_core::log!(
-            "talonsearch-pg-cdc: backfilled {total_loaded} docs across {} engine(s) in {:.1} ms",
-            processor.targets.engines().len(),
-            started.elapsed().as_secs_f64() * 1000.0,
-        );
-    }
-    if let Some(lsn) = consistent_lsn {
-        processor.record_checkpoint(lsn)?;
-    }
-    Ok(total_loaded)
-}
-
-/// Connects to PostgreSQL with TLS/SCRAM-SHA-256 support, optionally creates the logical
-/// replication slot (with optional PG 17+ `FAILOVER`), runs a snapshot-consistent `COPY`
-/// backfill, and streams `pgoutput` frames into `processor` with bounded reconnect backoff.
-///
-/// # Errors
-/// Returns an `io::Error` if connection, TLS, authentication, slot creation, backfill,
-/// replication streaming, or index updates fail permanently.
-///
-/// `on_stream` runs each time the server accepts the stream.
+/// Follows the changes from the saved position on until the connection ends, and saves how far that was.
+/// `on_stream` runs when the server has accepted.
 pub fn run_replication_stream(
     cfg: &PgReplConfig,
     processor: &mut CdcProcessor,
@@ -1324,35 +1021,10 @@ pub fn run_replication_stream(
     let source = Arc::clone(&rows);
     processor.set_fetch_tree(Arc::new(move |rel_id| source.tree(rel_id)));
 
-    let mut backfill_done = processor.last_lsn() > 0;
-    let mut commits_total = 0u64;
-    let mut slot_seen = None;
-    keep_connected(
-        "talonsearch-pg-cdc",
-        cfg.reconnect_max_ms,
-        cfg.max_reconnects,
-        is_retryable_stream_error,
-        |progress| {
-            let before = commits_total;
-            let ended = run_replication_session(
-                cfg,
-                processor,
-                &rows,
-                &mut backfill_done,
-                &mut commits_total,
-                &mut slot_seen,
-                &mut || {
-                    progress.accepted();
-                    on_stream();
-                },
-            );
-            // The next stream may come from another server, which has newer rows.
-            rows.close();
-            progress.applied = commits_total > before;
-            let saved = processor.end_session();
-            ended.and(saved)
-        },
-    )
+    let ended = run_replication_session(cfg, processor, &rows, on_stream);
+    rows.close();
+    let saved = processor.end_session();
+    ended.and(saved)
 }
 
 /// Fails when a slot begins after `saved`, as someone moved it or made it again while tables were read, which
@@ -1378,41 +1050,6 @@ fn check_slot_is_there(rows: &RowSource, saved: u64) -> io::Result<()> {
         format!(
             "replication slot {} was moved or made again, so changes were missed",
             rows.cfg.slot
-        ),
-    ))
-}
-
-/// Fails when the slot was dropped or recreated since `saved`, or since this process first saw it
-/// at `seen`, because the changes made in between are lost. The server is only ever told of positions already saved,
-/// so a slot further ahead than those is a new one under the old name.
-fn check_slot_kept(
-    stream: &mut PgStream,
-    cfg: &PgReplConfig,
-    saved: u64,
-    seen: &mut Option<u64>,
-) -> io::Result<()> {
-    write_simple_query(stream, &slot_position_sql(cfg))?;
-    let (rows, err) = wait_for_query_rows(stream)?;
-    if let Some((code, msg)) = err {
-        return Err(io::Error::other(format!("cannot read the replication slot ({code}): {msg}")));
-    }
-    let slot = rows.into_iter().next().map(slot_position_of).transpose()?;
-    let why = match (*seen, slot) {
-        (_, Some(now)) if saved > 0 && now > saved.max(seen.unwrap_or(0)) => "was recreated",
-        // Not created yet, or seen for the first time.
-        (None, _) => {
-            *seen = slot;
-            return Ok(());
-        }
-        (Some(_), None) => "no longer exists",
-        (Some(first), Some(now)) if now > first.max(saved) => "was recreated",
-        _ => return Ok(()),
-    };
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        format!(
-            "replication slot {} {why}, so changes were missed. `talonsearch serve` rereads its tables when started again; for talonsearch-pg-cdc, delete the index and its checkpoint and start with --backfill",
-            cfg.slot
         ),
     ))
 }
@@ -1550,9 +1187,6 @@ fn run_replication_session(
     cfg: &PgReplConfig,
     processor: &mut CdcProcessor,
     rows: &RowSource,
-    backfill_done: &mut bool,
-    commits_total: &mut u64,
-    slot_seen: &mut Option<u64>,
     on_stream: &mut dyn FnMut(),
 ) -> io::Result<()> {
     processor.begin_session();
@@ -1561,58 +1195,7 @@ fn run_replication_session(
         expect_server(&mut stream, IDENTIFY, want)?;
     }
     check_not_standby(&mut stream)?;
-    check_slot_kept(&mut stream, cfg, processor.last_lsn(), slot_seen)?;
 
-    // 1. Optionally create logical replication slot (keeping exported snapshot alive for exact backfill).
-    if cfg.create_slot {
-        let sql = build_create_slot_sql(&cfg.slot, cfg.failover_slot);
-        write_simple_query(&mut stream, &sql)?;
-        let (rows, err) = wait_for_query_rows(&mut stream)?;
-        if err.is_none() {
-            let point = rows.first().and_then(|r| r.get(1)?.as_deref());
-            *slot_seen = point.and_then(|l| parse_lsn(l).ok());
-        }
-        if let Some((code, msg)) = err {
-            if code != "42710" {
-                return Err(io::Error::other(format!(
-                    "CREATE_REPLICATION_SLOT failed ({code}): {msg}"
-                )));
-            }
-        } else if cfg.backfill && !*backfill_done && processor.last_lsn() == 0 {
-            if let Some(row) = rows.first() {
-                let raw_lsn = row.get(1).and_then(|o| o.as_deref()).ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "CREATE_REPLICATION_SLOT returned no consistent_point LSN",
-                    )
-                })?;
-                let consistent = parse_lsn(raw_lsn).map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        format!("invalid consistent_point LSN '{raw_lsn}': {e}"),
-                    )
-                })?;
-                if let Some(Some(snap_name)) = row.get(2) {
-                    run_snapshot_backfill(cfg, Some(snap_name), Some(consistent), processor)?;
-                    *backfill_done = true;
-                }
-            }
-        }
-    }
-
-    // Pre-created slot backfill (e.g. Patroni permanent failover slot): run REPEATABLE READ COPY
-    // without skipping the slot's confirmed_flush_lsn so concurrent commits replay idempotently.
-    if cfg.backfill && !*backfill_done && processor.last_lsn() == 0 {
-        run_snapshot_backfill(cfg, None, None, processor)?;
-        *backfill_done = true;
-    }
-
-    // Before streaming, so that a table that is replaced from now on is noticed.
-    for (m, oid) in unknown_oids(&mut stream, processor)? {
-        processor.assume_oid(&m.schema, &m.table, oid);
-    }
-
-    // 2. Start streaming from persisted/backfilled checkpoint LSN (or 0/0 for pre-created slot)
     let start_lsn = format_lsn(processor.last_lsn());
     let start_sql = format!(
         "START_REPLICATION SLOT {} LOGICAL {} (proto_version '1', publication_names '{}')",
@@ -1634,7 +1217,7 @@ fn run_replication_session(
     check_slot_is_there(rows, processor.last_lsn())?;
 
     talonsearch_core::log!(
-        "talonsearch-pg-cdc: streaming {}:{} db={} slot={} pub={} from lsn={start_lsn}",
+        "talonsearch: streaming {}:{} db={} slot={} pub={} from lsn={start_lsn}",
         cfg.host,
         cfg.port,
         cfg.database,
@@ -1642,14 +1225,6 @@ fn run_replication_session(
         cfg.publication
     );
     on_stream();
-    if cfg.print_ready {
-        let _ = writeln!(
-            std::io::stdout(),
-            "READY lsn={start_lsn} backfilled={}",
-            processor.stats.backfilled
-        );
-        let _ = io::stdout().flush();
-    }
 
     // The setting that makes this a standby can change at any time, and the server releases the commits
     // that wait for one by the same position that keeps the slot. So each time, in this order: save, look,
@@ -1660,7 +1235,6 @@ fn run_replication_session(
         send_standby_ack(stream, saved)
     };
 
-    // 3. Consume CopyData ('d') XLogData + PrimaryKeepalive loop
     let mut told = processor.last_lsn();
     let mut told_at = None;
     let tells_in = |saved: u64, told: u64, at: Option<Instant>| {
@@ -1729,24 +1303,11 @@ fn run_replication_session(
                                 "truncated XLogData payload",
                             ));
                         }
-                        let prev_commits = processor.stats.commits;
+                        let before = processor.stats.commits;
                         processor.apply_raw_message(&payload[25..])?;
-                        if processor.stats.commits > prev_commits {
-                            *commits_total += processor.stats.commits - prev_commits;
-                            if let Some(every) = cfg.compact_every {
-                                if every > 0 && (*commits_total).is_multiple_of(every) {
-                                    processor.targets.compact_all_tiered(cfg.threads.max(1))?;
-                                }
-                            }
-                            if let Some(max_c) = cfg.max_commits {
-                                if *commits_total >= max_c {
-                                    processor.end_session()?;
-                                    tell(&mut stream, processor.last_lsn())?;
-                                    stream.write_all(&[b'c', 0, 0, 0, 4, b'X', 0, 0, 0, 4])?;
-                                    stream.flush()?;
-                                    return Ok(());
-                                }
-                            }
+                        let commits = processor.stats.commits;
+                        if commits > before && commits.is_multiple_of(COMPACT_EVERY) {
+                            processor.targets.compact_all_tiered(default_cdc_threads())?;
                         }
                     }
                     b'k' => {
@@ -1820,20 +1381,11 @@ mod tests {
     }
 
     #[test]
-    fn wire_encoding_scram_csv_and_ident_validation() {
+    fn wire_encoding_scram_and_ident_validation() {
         assert!(validate_pg_ident("talon_slot_1", "slot").is_ok());
         assert!(validate_pg_ident("bad;drop", "slot").is_err());
         assert!(validate_pg_ident("", "slot").is_err());
 
-        // G3: PG 17+ FAILOVER slot SQL + retry classification + backoff cap
-        assert_eq!(
-            build_create_slot_sql("cms_slot", false),
-            "CREATE_REPLICATION_SLOT cms_slot LOGICAL pgoutput"
-        );
-        assert_eq!(
-            build_create_slot_sql("cms_slot", true),
-            "CREATE_REPLICATION_SLOT cms_slot LOGICAL pgoutput (FAILOVER)"
-        );
         assert!(is_retryable_stream_error(&io::Error::new(io::ErrorKind::UnexpectedEof, "eof")));
         assert!(is_retryable_stream_error(&io::Error::other(
             "PostgreSQL stream error (57P01): terminating connection"
@@ -1855,32 +1407,6 @@ mod tests {
         ] {
             assert_eq!(is_slot_lost(&io::Error::other(msg)), lost, "{msg}");
         }
-
-        // G2: backfill_where + soft_delete_col COPY SQL generation & validation
-        let sample_map = TableMapping {
-            schema: "public".into(),
-            table: "pages".into(),
-            id_col: Some("id".into()),
-            title_col: Some("title".into()),
-            code_col: Some("full_path".into()),
-            body_col: None,
-            tenant_id_col: None,
-            category_col: Some("kind".into()),
-            status_col: None,
-            year_col: None,
-            index_dir: Some("pages".into()),
-            index_schema: None,
-            backfill_where: Some("del = false".into()),
-            soft_delete_col: Some("del".into()),
-            soft_delete_value: Some("t".into()),
-            columns: None,
-        };
-        let select = ["id", "ti\"tle", "del"]
-            .map(|n| Column { name: n.into(), kind: talonsearch_cdc_common::ColumnKind::Text });
-        let copy_sql = build_backfill_copy_sql(&sample_map, &select).unwrap();
-        assert!(copy_sql.contains("\"ti\"\"tle\""));
-        assert!(copy_sql.contains("\"del\""));
-        assert!(copy_sql.contains("WHERE (del = false)"));
 
         let msg = encode_startup_message("postgres", "app", true);
         let len = u32::from_be_bytes([msg[0], msg[1], msg[2], msg[3]]) as usize;
@@ -1910,13 +1436,6 @@ mod tests {
             proof[i] = client_key[i] ^ client_sig[i];
         }
         assert_eq!(encode_base64(&proof), "dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=");
-
-        // PostgreSQL CSV parser handles quotes, escaped quotes, commas, and \N NULLs
-        let row = parse_pg_csv_row("42,\"Title, \"\"Quoted\"\"\",\\N,body,7,law,active,2026\n");
-        assert_eq!(row[0].as_deref(), Some("42"));
-        assert_eq!(row[1].as_deref(), Some("Title, \"Quoted\""));
-        assert_eq!(row[2], None);
-        assert_eq!(row[7].as_deref(), Some("2026"));
 
         // Connection URL parsing
         let u = parse_pg_url(

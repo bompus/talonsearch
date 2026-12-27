@@ -32,12 +32,12 @@ Usage: scripts/install-local.sh [--check]
 TALONSEARCH_BUN_ZSTD: the folder that native/bun-zstd/build.ts printed, or empty for the C zstd.
 Unset, Bun's zstd is built and used where that is possible.
 
-Builds release talonsearch, talonsearchd, talonsearch-pg-cdc, talonsearch-mysql-cdc,
+Builds release talonsearch, talonsearchd,
 libtalonsearch_ffi, and the TypeScript SDK, stages them into:
   ${TALONSEARCH_PREFIX:-$HOME/.local}/share/talonsearch/releases/<git_sha>/
 flips the atomic `current` symlink, keeps the last 2 releases plus any pinned one (see
 scripts/prune-releases.sh), and symlinks
-bin/{talonsearch,talonsearchd,talonsearch-pg-cdc,talonsearch-mysql-cdc} and lib/libtalonsearch_ffi.* through it.
+bin/{talonsearch,talonsearchd} and lib/libtalonsearch_ffi.* through it.
 
 Options:
   --check   Exit 0 iff installed binaries, SDK, lib_sha256, and runtime FFI
@@ -94,8 +94,6 @@ if [[ "$MODE" == "check" ]]; then
     "$CURRENT_LINK" \
     "$BIN_DIR/talonsearch" \
     "$BIN_DIR/talonsearchd" \
-    "$BIN_DIR/talonsearch-pg-cdc" \
-    "$BIN_DIR/talonsearch-mysql-cdc" \
     "$LIB_DIR/$LIB_NAME" \
     "$LIB_DIR/$SQLITE_LIB_NAME" \
     "$CURRENT_LINK/sdk/dist/native.js" \
@@ -112,12 +110,8 @@ if [[ "$MODE" == "check" ]]; then
 
   daemon_ver="$("$BIN_DIR/talonsearchd" --version 2>/dev/null || true)"
   cli_ver="$("$BIN_DIR/talonsearch" --version 2>/dev/null || true)"
-  cdc_ver="$("$BIN_DIR/talonsearch-pg-cdc" --version 2>/dev/null || true)"
-  mysql_cdc_ver="$("$BIN_DIR/talonsearch-mysql-cdc" --version 2>/dev/null || true)"
   expected_daemon="talonsearchd ${PKG_VERSION} (${GIT_SHA})"
   expected_cli="talonsearch ${PKG_VERSION} (${GIT_SHA})"
-  expected_cdc="talonsearch-pg-cdc ${PKG_VERSION} (${GIT_SHA})"
-  expected_mysql_cdc="talonsearch-mysql-cdc ${PKG_VERSION} (${GIT_SHA})"
 
   stale=0
   if [[ "$daemon_ver" != "$expected_daemon" ]]; then
@@ -126,14 +120,6 @@ if [[ "$MODE" == "check" ]]; then
   fi
   if [[ "$cli_ver" != "$expected_cli" ]]; then
     echo "stale talonsearch: installed='$cli_ver' expected='$expected_cli'" >&2
-    stale=1
-  fi
-  if [[ "$cdc_ver" != "$expected_cdc" ]]; then
-    echo "stale talonsearch-pg-cdc: installed='$cdc_ver' expected='$expected_cdc'" >&2
-    stale=1
-  fi
-  if [[ "$mysql_cdc_ver" != "$expected_mysql_cdc" ]]; then
-    echo "stale talonsearch-mysql-cdc: installed='$mysql_cdc_ver' expected='$expected_mysql_cdc'" >&2
     stale=1
   fi
   if ! grep -Fq "\"git_sha\": \"${GIT_SHA}\"" "$BUILD_INFO"; then
@@ -227,11 +213,9 @@ mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/lib" "$STAGE_DIR/sdk"
 
 cp -f "$REPO_ROOT/target/release/talonsearch" "$STAGE_DIR/bin/talonsearch"
 cp -f "$REPO_ROOT/target/release/talonsearchd" "$STAGE_DIR/bin/talonsearchd"
-cp -f "$REPO_ROOT/target/release/talonsearch-pg-cdc" "$STAGE_DIR/bin/talonsearch-pg-cdc"
-cp -f "$REPO_ROOT/target/release/talonsearch-mysql-cdc" "$STAGE_DIR/bin/talonsearch-mysql-cdc"
 cp -f "$REPO_ROOT/target/release/$LIB_NAME" "$STAGE_DIR/lib/$LIB_NAME"
 cp -f "$REPO_ROOT/target/release/$SQLITE_LIB_NAME" "$STAGE_DIR/lib/$SQLITE_LIB_NAME"
-chmod 0755 "$STAGE_DIR/bin/talonsearch" "$STAGE_DIR/bin/talonsearchd" "$STAGE_DIR/bin/talonsearch-pg-cdc" "$STAGE_DIR/bin/talonsearch-mysql-cdc" "$STAGE_DIR/lib/$LIB_NAME" "$STAGE_DIR/lib/$SQLITE_LIB_NAME"
+chmod 0755 "$STAGE_DIR/bin/talonsearch" "$STAGE_DIR/bin/talonsearchd" "$STAGE_DIR/lib/$LIB_NAME" "$STAGE_DIR/lib/$SQLITE_LIB_NAME"
 
 cp -R "$REPO_ROOT/packages/talonsearch/dist" "$STAGE_DIR/sdk/dist"
 cp -f "$REPO_ROOT/packages/talonsearch/package.json" "$STAGE_DIR/sdk/package.json"
@@ -281,8 +265,6 @@ atomic_symlink() {
 
 atomic_symlink "$CURRENT_LINK/bin/talonsearch" "$BIN_DIR/talonsearch"
 atomic_symlink "$CURRENT_LINK/bin/talonsearchd" "$BIN_DIR/talonsearchd"
-atomic_symlink "$CURRENT_LINK/bin/talonsearch-pg-cdc" "$BIN_DIR/talonsearch-pg-cdc"
-atomic_symlink "$CURRENT_LINK/bin/talonsearch-mysql-cdc" "$BIN_DIR/talonsearch-mysql-cdc"
 atomic_symlink "$CURRENT_LINK/lib/$LIB_NAME" "$LIB_DIR/$LIB_NAME"
 atomic_symlink "$CURRENT_LINK/lib/$SQLITE_LIB_NAME" "$LIB_DIR/$SQLITE_LIB_NAME"
 atomic_symlink "$CURRENT_LINK/build-info.json" "$SHARE_DIR/build-info.json"
@@ -294,5 +276,3 @@ bash "$REPO_ROOT/scripts/prune-releases.sh" "$SHARE_DIR" "$GIT_SHA" \
 echo "installed talonsearch ${EXPECTED_BUILD_VERSION} -> ${RELEASE_DIR}"
 "$BIN_DIR/talonsearch" --version
 "$BIN_DIR/talonsearchd" --version
-"$BIN_DIR/talonsearch-pg-cdc" --version
-"$BIN_DIR/talonsearch-mysql-cdc" --version

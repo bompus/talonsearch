@@ -64,6 +64,9 @@ fn apply_in_order(
     write(batch_engine, &mut upserts, &mut deletes)
 }
 
+/// After how many commits the files of an index are merged, when there is something to merge.
+pub const COMPACT_EVERY: u64 = 1_000;
+
 /// How long a position may wait to be saved while more commits arrive. Each save waits for the disk.
 pub const SAVE_EVERY: Duration = Duration::from_millis(100);
 
@@ -84,22 +87,18 @@ pub struct Targets {
 }
 
 impl Targets {
-    /// `true_text` is how the database prints a true boolean.
-    pub fn new(entries: TableEngines, true_text: &str) -> io::Result<Self> {
-        let mut engines: Vec<Arc<TalonEngine>> = Vec::new();
+    pub fn new(entries: TableEngines) -> Self {
+        let mut engines: Vec<Arc<TalonEngine>> = Vec::with_capacity(entries.len());
         let mut tables = HashMap::new();
         let mut mappings = Vec::with_capacity(entries.len());
         for (m, engine) in entries {
-            let reader = Arc::new(RowReader::for_table(&m, &engine, true_text)?);
-            let at = engines.iter().position(|e| Arc::ptr_eq(e, &engine)).unwrap_or_else(|| {
-                engines.push(engine);
-                engines.len() - 1
-            });
-            tables.insert(format!("{}.{}", m.schema, m.table), (reader, at));
+            let reader = Arc::new(RowReader::for_index(engine.mapper(), m.soft_delete_col.clone()));
+            tables.insert(format!("{}.{}", m.schema, m.table), (reader, engines.len()));
+            engines.push(engine);
             mappings.push(m);
         }
         let wal_dirty = vec![false; engines.len()];
-        Ok(Self {
+        Self {
             engines,
             tables,
             mappings,
@@ -108,7 +107,7 @@ impl Targets {
             wal_dirty,
             followed: Vec::new(),
             unread_since: None,
-        })
+        }
     }
 
     /// Follows the tables of a query. They count as mapped ones, but their rows go to no index.
@@ -290,15 +289,12 @@ impl Targets {
         &self.pending[at].op
     }
 
-    /// Empties an index, unless it holds other tables too. Returns whether it did.
-    pub fn clear(&mut self, engine_idx: usize) -> io::Result<bool> {
-        if self.tables.values().filter(|(_, at)| *at == engine_idx).count() > 1 {
-            return Ok(false);
-        }
+    /// Empties an index, after the writes before that.
+    pub fn clear(&mut self, engine_idx: usize) -> io::Result<()> {
         self.write_pending()?;
         self.engines[engine_idx].clear()?;
         self.wal_dirty[engine_idx] = true;
-        Ok(true)
+        Ok(())
     }
 
     /// Whether there are writes that may not be on disk yet.
@@ -312,15 +308,6 @@ impl Targets {
             if *dirty {
                 engine.sync_wal()?;
                 *dirty = false;
-            }
-        }
-        Ok(())
-    }
-
-    pub fn compact_all(&self, threads: usize) -> io::Result<()> {
-        for engine in &self.engines {
-            if engine.segment_count() > 1 {
-                engine.compact(threads)?;
             }
         }
         Ok(())
@@ -378,10 +365,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
     #[test]
-    fn an_index_of_two_tables_is_not_emptied_and_keeps_open_writes() {
+    fn an_index_is_emptied_after_the_writes_before_that() {
         let root = std::env::temp_dir().join(format!("talon_cdc_targets_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        let [shared, own] = ["shared", "own"].map(|n| {
+        let [a, b] = ["a", "b"].map(|n| {
             Arc::new(TalonEngine::create_empty(&root.join(n), IndexSchema::default()).unwrap())
         });
         let table = |name: &str| TableMapping {
@@ -389,33 +376,26 @@ mod tests {
             table: name.into(),
             ..TableMapping::default()
         };
-        let entries = vec![
-            (table("a"), Arc::clone(&shared)),
-            (table("b"), Arc::clone(&shared)),
-            (table("c"), Arc::clone(&own)),
-        ];
-        let mut targets = Targets::new(entries, "t").unwrap();
-        let at = |t: &Targets, key| t.table(key).unwrap().1;
-        assert_eq!(["app.a", "app.b", "app.c"].map(|k| at(&targets, k)), [0, 0, 1]);
+        let mut targets =
+            Targets::new(vec![(table("a"), Arc::clone(&a)), (table("b"), Arc::clone(&b))]);
+        assert_eq!(["app.a", "app.b"].map(|k| targets.table(k).unwrap().1), [0, 1]);
         let doc = |id| DocOp::Upsert(DocInput { id, ..DocInput::default() });
 
         assert_eq!(targets.write(1, doc(1)).unwrap(), None);
         targets.begin();
         assert_eq!(targets.write(0, doc(2)).unwrap(), Some(0));
-        assert!(!targets.clear(0).unwrap());
         assert!(matches!(targets.pending(0), DocOp::Upsert(d) if d.id == 2));
-        assert!(shared.get_doc(2).unwrap().is_none());
-        // Emptying an index of one table comes after the writes before it.
-        assert!(targets.clear(1).unwrap());
-        assert!(shared.get_doc(2).unwrap().is_some() && own.get_doc(1).unwrap().is_none());
+        assert!(a.get_doc(2).unwrap().is_none());
+        targets.clear(1).unwrap();
+        assert!(a.get_doc(2).unwrap().is_some() && b.get_doc(1).unwrap().is_none());
         targets.write(0, doc(3)).unwrap();
         targets.roll_back();
         targets.begin();
         targets.write(0, doc(4)).unwrap();
         targets.commit().unwrap();
         assert!(targets.is_idle());
-        assert!(shared.get_doc(3).unwrap().is_none() && shared.get_doc(4).unwrap().is_some());
-        drop((targets, shared, own));
+        assert!(a.get_doc(3).unwrap().is_none() && a.get_doc(4).unwrap().is_some());
+        drop((targets, a, b));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

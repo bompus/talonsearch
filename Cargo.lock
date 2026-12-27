@@ -521,7 +521,6 @@ dependencies = [
 name = "talonsearch-mysql-cdc"
 version = "0.1.0"
 dependencies = [
- "bun_malloc",
  "crc32fast",
  "ring",
  "rustc-hash",
@@ -536,7 +535,6 @@ dependencies = [
 name = "talonsearch-pg-cdc"
 version = "0.1.0"
 dependencies = [
- "bun_malloc",
  "ring",
  "rustc-hash",
  "rustls",

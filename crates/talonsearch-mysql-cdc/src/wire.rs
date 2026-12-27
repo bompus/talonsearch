@@ -1,27 +1,23 @@
 //! Synchronous pure-Rust MySQL 5.7/8.x & MariaDB 10.x/11.x wire-protocol client with TLS
 //! (`rustls`), `mysql_native_password` + `caching_sha2_password` authentication, automatic
-//! `INFORMATION_SCHEMA` column introspection, consistent-snapshot `SELECT` backfill, and
+//! `INFORMATION_SCHEMA` column introspection, and
 //! `COM_REGISTER_SLAVE` + `COM_BINLOG_DUMP` row-based CDC streaming.
 
 use crate::binlog::MYSQL_TYPE_BIT;
-use crate::{mysql_kind, BinlogCheckpoint, MysqlCdcProcessor, TableMapping};
+use crate::{mysql_kind, BinlogCheckpoint, MysqlCdcProcessor};
 use ring::digest;
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use talonsearch_cdc_common::followed::{OnRow, ReadRows};
-use talonsearch_cdc_common::net::{keep_connected, DbStream};
-use talonsearch_cdc_common::ops::SAVE_EVERY;
+use talonsearch_cdc_common::net::DbStream;
+use talonsearch_cdc_common::ops::{COMPACT_EVERY, SAVE_EVERY};
 use talonsearch_cdc_common::{
-    connect_tcp, is_connection_error, parse_db_url, validate_backfill_where, Column, ColumnKind,
-    RowLayout,
+    connect_tcp, default_cdc_threads, is_connection_error, parse_db_url, Column,
 };
 pub use talonsearch_cdc_common::{ParsedDbUrl as ParsedMysqlUrl, SslMode};
-use talonsearch_core::doc::DocInput;
 
-const BACKFILL_SEGMENT_BATCH: usize = 65_536;
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// The binlog stores `TIMESTAMP` in UTC, so copied rows must show it in UTC too.
 const SQL_UTC: &str = "SET SESSION time_zone = '+00:00'";
@@ -62,17 +58,8 @@ pub struct MysqlReplConfig {
     pub password: Option<String>,
     pub database: Option<String>,
     pub server_id: u32,
-    pub binlog_file: Option<String>,
-    pub binlog_pos: Option<u64>,
     pub ssl_mode: SslMode,
     pub ssl_root_cert: Option<PathBuf>,
-    pub backfill: bool,
-    pub compact_every: Option<u64>,
-    pub threads: usize,
-    pub max_commits: Option<u64>,
-    pub print_ready: bool,
-    pub reconnect_max_ms: u64,
-    pub max_reconnects: Option<u32>,
     /// Read and stream only from this server, as `server_identity` named it. Another one ends the session as
     /// a dropped connection does.
     pub expect_server: Option<String>,
@@ -254,7 +241,7 @@ impl MysqlConn {
                 if !server_ssl {
                     return Err(io::Error::new(
                         io::ErrorKind::PermissionDenied,
-                        "MySQL server does not advertise TLS (CLIENT_SSL) but --sslmode requires TLS",
+                        "MySQL server does not advertise TLS (CLIENT_SSL) but `sslmode` requires TLS",
                     ));
                 }
                 true
@@ -330,7 +317,7 @@ impl MysqlConn {
                         if !conn.is_tls {
                             return Err(io::Error::new(
                                 io::ErrorKind::PermissionDenied,
-                                "MySQL caching_sha2_password full auth requires TLS (--sslmode prefer/require)",
+                                "MySQL caching_sha2_password full auth requires TLS (`sslmode=prefer` or `require`)",
                             ));
                         }
                         let mut plain_pw = Vec::with_capacity(pw.len() + 1);
@@ -527,7 +514,7 @@ impl MysqlConn {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "MySQL/MariaDB server has binlog_format={fmt:?}; talonsearch-mysql-cdc requires binlog_format=ROW"
+                    "MySQL/MariaDB server has binlog_format={fmt:?}; following it needs binlog_format=ROW"
                 ),
             ));
         }
@@ -535,7 +522,7 @@ impl MysqlConn {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "MySQL/MariaDB server has binlog_row_image={img:?}; talonsearch-mysql-cdc requires binlog_row_image=FULL"
+                    "MySQL/MariaDB server has binlog_row_image={img:?}; following it needs binlog_row_image=FULL"
                 ),
             ));
         }
@@ -1004,94 +991,9 @@ fn introspect_table_columns(
     Ok(())
 }
 
-fn run_consistent_backfill(
-    conn: &mut MysqlConn,
-    processor: &mut MysqlCdcProcessor,
-    threads: usize,
-) -> io::Result<BinlogCheckpoint> {
-    // Capture binlog position BEFORE starting the REPEATABLE READ snapshot so any concurrent
-    // commits between capture and snapshot start are replayed idempotently (at-least-once)
-    // instead of being silently skipped.
-    let snap_ckpt = processor.copy_from(conn.visible_position()?)?;
-    conn.exec_cmd(SQL_UTC)?;
-    conn.exec_cmd("SET SESSION TRANSACTION ISOLATION LEVEL REPEATABLE READ")?;
-    conn.exec_cmd("START TRANSACTION WITH CONSISTENT SNAPSHOT")?;
-
-    let mappings: Vec<TableMapping> = processor.targets.mappings().to_vec();
-    for m in &mappings {
-        validate_sql_ident(&m.schema, "schema")?;
-        validate_sql_ident(&m.table, "table")?;
-        let label = format!("{}.{}", m.schema, m.table);
-        let (reader, engine_idx) = processor.targets.table(&label).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("no mapping registered for {label}"),
-            )
-        })?;
-        let have: Vec<Column> = processor
-            .columns_of(&m.schema, &m.table)
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!(
-                        "cannot read the columns of {label}; check that it exists and is readable"
-                    ),
-                )
-            })?
-            .iter()
-            .map(|n| Column { name: n.clone(), kind: ColumnKind::Text })
-            .collect();
-        let select = reader.select_list(&label, &have, true)?;
-
-        let where_sql = if let Some(ref expr) = m.backfill_where {
-            validate_backfill_where(expr)?;
-            format!(" WHERE ({expr})")
-        } else {
-            String::new()
-        };
-        let names: Vec<String> = select.iter().map(|c| quote_mysql_ident(&c.name)).collect();
-        let sql =
-            format!("SELECT {} FROM `{}`.`{}`{where_sql}", names.join(", "), m.schema, m.table);
-        let target_eng = &processor.targets.engines()[engine_idx];
-
-        let mut batch: Vec<DocInput> = Vec::with_capacity(BACKFILL_SEGMENT_BATCH);
-        let mut backfilled_here: u64 = 0;
-        let mut layout: Option<RowLayout> = None;
-        let _ = conn.query_text_stream(&sql, |cols, row| {
-            let layout = match &layout {
-                Some(l) => l,
-                None => layout.insert(reader.layout(&label, cols, true)?),
-            };
-            let cell = |i: usize| row.get(i).and_then(|v| v.as_deref()).map(Cow::Borrowed);
-            if reader.is_deleted(layout, cell) {
-                return Ok(());
-            }
-            batch.push(reader.read_doc(layout, cell)?);
-            backfilled_here += 1;
-            if batch.len() >= BACKFILL_SEGMENT_BATCH {
-                target_eng.ingest_segment_from_docs(&batch, threads)?;
-                batch.clear();
-            }
-            Ok(())
-        })?;
-        processor.stats.backfilled += backfilled_here;
-        if !batch.is_empty() {
-            target_eng.ingest_segment_from_docs(&batch, threads)?;
-        }
-    }
-
-    conn.exec_cmd("COMMIT")?;
-    processor.targets.compact_all(threads)?;
-    processor.record_checkpoint(snap_ckpt.clone())?;
-    processor.end_copy()?;
-    Ok(snap_ckpt)
-}
-
 fn run_replication_session(
     cfg: &MysqlReplConfig,
     processor: &mut MysqlCdcProcessor,
-    did_backfill: &mut bool,
-    printed_ready: &mut bool,
     on_stream: &mut dyn FnMut(),
 ) -> io::Result<()> {
     processor.begin_session();
@@ -1099,21 +1001,8 @@ fn run_replication_session(
     conn.verify_binlog_settings()?;
     introspect_table_columns(&mut conn, processor)?;
 
-    if cfg.backfill && !*did_backfill && processor.checkpoint().file.is_empty() {
-        let _ = run_consistent_backfill(&mut conn, processor, cfg.threads)?;
-        *did_backfill = true;
-    }
-
-    let (start_file, start_pos) = if !processor.checkpoint().file.is_empty() {
-        (processor.checkpoint().file.clone(), processor.checkpoint().pos.max(4))
-    } else if let Some(ref f) = cfg.binlog_file {
-        (f.clone(), cfg.binlog_pos.unwrap_or(4).max(4))
-    } else {
-        let tip = conn.show_master_status()?;
-        // Or a connection lost before the first commit would go on from a later tip.
-        processor.record_checkpoint(tip.clone())?;
-        (tip.file, tip.pos.max(4))
-    };
+    let at = processor.checkpoint();
+    let (start_file, start_pos) = (at.file.clone(), at.pos.max(4));
 
     // Enable CRC32 checksums matching server setting, and advertise MariaDB EOF/binlog capability.
     let _ = conn.exec_cmd("SET @master_binlog_checksum = @@global.binlog_checksum");
@@ -1126,14 +1015,8 @@ fn run_replication_session(
     // The server answers at once, even when idle: with the reason it refuses, or with the name of the file and
     // then its beginning, which tells whether the position is still one of it.
     let mut accepted = false;
-    let mut last_compacted_commit = processor.stats.commits;
     let mut rows = Rows { cfg, seen: None, conn: None };
     loop {
-        if let Some(max_c) = cfg.max_commits {
-            if processor.stats.commits >= max_c {
-                return Ok(());
-            }
-        }
         if !processor.is_saved() && !conn.stream.is_ready_within(SAVE_EVERY, READ_TIMEOUT)? {
             processor.save_checkpoint()?;
         }
@@ -1157,24 +1040,15 @@ fn run_replication_session(
         }
         match pkt[0] {
             0x00 => {
+                let before = processor.stats.commits;
                 processor.apply_raw_event(&pkt[1..])?;
                 if !accepted && processor.knows_file() {
                     accepted = true;
                     on_stream();
-                    if cfg.print_ready && !*printed_ready {
-                        let _ = writeln!(std::io::stdout(), "READY");
-                        let _ = io::stdout().flush();
-                        *printed_ready = true;
-                    }
                 }
-                if let Some(every) = cfg.compact_every {
-                    if every > 0
-                        && processor.stats.commits > last_compacted_commit
-                        && processor.stats.commits.is_multiple_of(every)
-                    {
-                        processor.targets.compact_all_tiered(cfg.threads)?;
-                        last_compacted_commit = processor.stats.commits;
-                    }
+                let commits = processor.stats.commits;
+                if commits > before && commits.is_multiple_of(COMPACT_EVERY) {
+                    processor.targets.compact_all_tiered(default_cdc_threads())?;
                 }
             }
             0xFE if pkt.len() < 9 => return Ok(()),
@@ -1189,38 +1063,17 @@ fn run_replication_session(
     }
 }
 
-/// Runs the MySQL/MariaDB binlog CDC stream with bounded exponential reconnect backoff on
-/// transient network/server disconnects.
+/// Follows the changes from the saved position on until the connection ends, and saves how far that was.
+/// `on_stream` runs when the server has accepted.
 pub fn run_replication_stream(
     cfg: &MysqlReplConfig,
     processor: &mut MysqlCdcProcessor,
     on_stream: &mut dyn FnMut(),
 ) -> io::Result<()> {
-    let mut did_backfill = false;
-    let mut printed_ready = false;
-    keep_connected(
-        "talonsearch-mysql-cdc",
-        cfg.reconnect_max_ms,
-        cfg.max_reconnects,
-        is_connection_error,
-        |progress| {
-            let before = processor.stats.commits;
-            let ended = run_replication_session(
-                cfg,
-                processor,
-                &mut did_backfill,
-                &mut printed_ready,
-                &mut || {
-                    progress.accepted();
-                    on_stream();
-                },
-            );
-            progress.applied = processor.stats.commits > before;
-            // Also after an error, or it would look as if nothing had come since the last save.
-            let saved = processor.save_checkpoint();
-            ended.and(saved)
-        },
-    )
+    let ended = run_replication_session(cfg, processor, on_stream);
+    // Also after an error, or it would look as if nothing had come since the last save.
+    let saved = processor.save_checkpoint();
+    ended.and(saved)
 }
 
 #[cfg(test)]
@@ -1230,6 +1083,7 @@ mod tests {
         EVENT_FORMAT_DESC, EVENT_QUERY, EVENT_ROTATE, EVENT_TABLE_MAP, EVENT_WRITE_ROWS_V2,
         EVENT_XID, MYSQL_TYPE_LONG, MYSQL_TYPE_VARCHAR,
     };
+    use crate::TableMapping;
     use std::fs;
     use std::net::{TcpListener, TcpStream};
     use std::sync::Arc;
@@ -1464,24 +1318,8 @@ mod tests {
         let root = std::env::temp_dir().join(format!("talon_mysql_wire_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let eng = Arc::new(TalonEngine::create_empty(&root, IndexSchema::default()).unwrap());
-        let map = TableMapping {
-            schema: "app".into(),
-            table: "docs".into(),
-            id_col: Some("id".into()),
-            title_col: Some("title".into()),
-            code_col: None,
-            body_col: None,
-            tenant_id_col: None,
-            category_col: None,
-            status_col: None,
-            year_col: None,
-            columns: None,
-            index_dir: None,
-            index_schema: None,
-            backfill_where: None,
-            soft_delete_col: None,
-            soft_delete_value: None,
-        };
+        let map =
+            TableMapping { schema: "app".into(), table: "docs".into(), soft_delete_col: None };
         let mut proc = MysqlCdcProcessor::new_multi(
             vec![(map, Arc::clone(&eng))],
             Some(root.join("binlog.checkpoint")),
@@ -1494,20 +1332,17 @@ mod tests {
             password: Some("pw123".into()),
             database: Some("app".into()),
             server_id: 947_201,
-            binlog_file: Some("mariadb-bin.000007".into()),
-            binlog_pos: Some(4),
             ssl_mode: SslMode::Disable,
             ssl_root_cert: None,
-            backfill: false,
-            compact_every: None,
-            threads: 1,
-            max_commits: Some(1),
-            print_ready: false,
-            reconnect_max_ms: 1000,
-            max_reconnects: Some(0),
             expect_server: None,
         };
 
+        let start = BinlogCheckpoint {
+            file: "mariadb-bin.000007".into(),
+            pos: 4,
+            ..BinlogCheckpoint::default()
+        };
+        proc.record_checkpoint(start).unwrap();
         run_replication_stream(&cfg, &mut proc, &mut || {}).unwrap();
         srv.join().unwrap();
 

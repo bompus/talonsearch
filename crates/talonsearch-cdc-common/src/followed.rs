@@ -599,7 +599,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("talon_followed_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let engine = Arc::new(TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap());
-        let mut targets = Targets::new(Vec::new(), "t").unwrap();
+        let mut targets = Targets::new(Vec::new());
         let meta =
             FollowedTable { schema: "s".into(), table: "meta".into(), column: "post_id".into() };
         let compare_in = Duration::from_secs(3600);
@@ -712,7 +712,7 @@ mod tests {
         let (began, begins) = std::sync::mpsc::channel();
         let (end, ends) = std::sync::mpsc::channel::<bool>();
         let ends = std::sync::Mutex::new(ends);
-        let mut targets = Targets::new(Vec::new(), "t").unwrap();
+        let mut targets = Targets::new(Vec::new());
         targets.follow_query(FollowedQuery {
             engine: Arc::clone(&engine),
             query: "SELECT id, title FROM posts".into(),
@@ -821,7 +821,7 @@ mod tests {
             let title = |n| engine.get_doc(id(n)).map(|d| d.map(|d| d.title));
             assert!((1..=8).all(|n| title(n).is_err()));
 
-            let mut targets = Targets::new(Vec::new(), "t").unwrap();
+            let mut targets = Targets::new(Vec::new());
             targets.follow_query(FollowedQuery {
                 engine: Arc::clone(&engine),
                 query: "SELECT id, title FROM posts".into(),

@@ -718,7 +718,7 @@ mod tests {
             let db = Database::connect_info("mysql://u@127.0.0.1:1/d").unwrap();
             let inner = compare(db, l.clone(), dir.clone(), "group".into(), None, read);
             let (ended, has_ended) = mpsc::channel();
-            let mut targets = Targets::new(Vec::new(), "t").unwrap();
+            let mut targets = Targets::new(Vec::new());
             targets.follow_query(FollowedQuery {
                 engine: Arc::clone(&engine),
                 query: String::new(),

@@ -162,14 +162,14 @@ jobs:
           dir=$(bun native/bun-zstd/build.ts)
           echo "TALONSEARCH_BUN_ZSTD=$dir" >> "$GITHUB_ENV"
       - name: Build release binaries
-        run: cargo build --release --locked --target ${{ matrix.target }} -p talonsearch-ffi -p talonsearch-sqlite -p talonsearchd -p talonsearch-pg-cdc -p talonsearch-mysql-cdc -p talonsearch-cli
+        run: cargo build --release --locked --target ${{ matrix.target }} -p talonsearch-ffi -p talonsearch-sqlite -p talonsearchd -p talonsearch-cli
       # The wheels are named after this version (scripts/build-wheels.sh), and the docs give it.
       - name: Nothing needs a glibc after 2.34
         if: runner.os == 'Linux'
         run: |
           set -euo pipefail
           cd "target/${{ matrix.target }}/release"
-          newest=$(objdump -T talonsearch talonsearchd talonsearch-pg-cdc talonsearch-mysql-cdc ./*.so \
+          newest=$(objdump -T talonsearch talonsearchd ./*.so \
             | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
           echo "$newest"
           [ "$(printf '%s\n' "$newest" GLIBC_2.34 | sort -V | tail -1)" = GLIBC_2.34 ]

@@ -136,39 +136,6 @@ describe.skipIf(!PG_BIN)("PostgreSQL, a commit that is not visible yet", () => {
     }
   }, 60_000);
 
-  test("is not lost by the first copy of the program on its own from a slot that is there", async () => {
-    exec("CREATE TABLE alone (id int PRIMARY KEY, title text)");
-    exec("INSERT INTO alone VALUES (1, 'Old')");
-    exec("CREATE PUBLICATION late_alone FOR TABLE alone");
-    exec("SELECT pg_create_logical_replication_slot('late_alone', 'pgoutput')");
-    const at = project("late-alone-pg");
-    const mapping = { schema: "public", table: "alone", id_col: "id", title_col: "title" };
-    fs.writeFileSync(path.join(at, "mapping.json"), JSON.stringify(mapping));
-    const release = await hold("UPDATE alone SET title = 'New'");
-    // Someone has read the slot past the change.
-    exec("SELECT pg_replication_slot_advance('late_alone', pg_current_wal_insert_lsn())");
-    const p = start(
-      "talonsearch-pg-cdc",
-      [
-        ...["--url", url, "--slot", "late_alone", "--publication", "late_alone", "--backfill"],
-        ...["--mapping", "mapping.json", "--index-dir", "data", "--print-ready"],
-      ],
-      at,
-    );
-    const now = () => Object.values(documents(path.join(at, "data"))).map((d) => d["title"]);
-    try {
-      await Bun.sleep(1500);
-      await release();
-      await p.says("READY");
-      exec("INSERT INTO alone VALUES (2, 'Then')");
-      await until(p.log, async () => now().includes("Then"));
-      expect(now().toSorted()).toEqual(["New", "Then"]);
-    } finally {
-      await wait(false);
-      await p.stop();
-    }
-  }, 60_000);
-
   const standbys = async (names: string): Promise<void> => {
     exec(`ALTER SYSTEM SET synchronous_standby_names = '${names}'`);
     exec("SELECT pg_reload_conf()");
@@ -184,29 +151,19 @@ describe.skipIf(!PG_BIN)("PostgreSQL, a commit that is not visible yet", () => {
     exec("CREATE ROLE follower LOGIN REPLICATION");
     exec("GRANT SELECT ON own TO follower");
     const at = slot("late_own", "own");
-    const mapping = { schema: "public", table: "own", id_col: "id", title_col: "title" };
-    fs.writeFileSync(path.join(at, "mapping.json"), JSON.stringify(mapping));
     const as = url.replace("//app", "//follower");
-    const alone = [
-      ...["--url", as, "--slot", "late_own_2", "--publication", "late_own", "--create-slot"],
-      ...["--backfill", "--mapping", "mapping.json", "--index-dir", "data", "--print-ready"],
-    ];
     try {
       await standbys("ANY 1 (elsewhere, *)");
-      for (const p of [
-        start("talonsearch", ["serve"], at, as),
-        start("talonsearch-pg-cdc", alone, at),
-      ]) {
-        try {
-          await until(p.log, async () => p.process.exitCode !== null);
-        } finally {
-          await p.stop();
-        }
-        expect(p.log()).toContain(refused);
-        expect(p.log()).toContain("`ANY 1 (elsewhere, *)`. Name only the real standbys there");
+      let p = start("talonsearch", ["serve"], at, as);
+      try {
+        await until(p.log, async () => p.process.exitCode !== null);
+      } finally {
+        await p.stop();
       }
+      expect(p.log()).toContain(refused);
+      expect(p.log()).toContain("`ANY 1 (elsewhere, *)`. Name only the real standbys there");
       await standbys("");
-      const p = start("talonsearch", ["serve"], at, as);
+      p = start("talonsearch", ["serve"], at, as);
       await p.says("following changes");
       expect(titles(at, "own")).toEqual(["Row"]);
       await p.stop();

@@ -15,14 +15,13 @@ describe.skipIf(!MARIADB_DIR)("MariaDB, rare cases", () => {
   }, 60_000);
   afterAll(() => db.process.kill("SIGKILL"));
 
-  /** Arguments of the follower for tables that each have the columns `id` and `title`. */
-  const follower = (dir: string, url: string, ...tables: string[]): string[] => {
-    const mapping = tables.map((table) => ({
-      ...{ schema: "shop", table, id_col: "id", title_col: "title", index_dir: table },
-    }));
-    fs.writeFileSync(path.join(dir, "mapping.json"), JSON.stringify(mapping));
-    return ["--url", url, "--mapping", "mapping.json", "--index-dir", "data", "--print-ready"];
-  };
+  /** `serve` for one table whose columns are all stored. */
+  const served = (table: string, columns: string[]): string =>
+    project(`gaps-${table}`, {
+      http: "none",
+      http_unix: "s.sock",
+      indexes: { [table]: { stored: columns, source: { url: "$DATABASE_URL", table } } },
+    });
   const titles = (dir: string): unknown[] =>
     Object.values(documents(dir))
       .map((d) => d["title"])
@@ -32,18 +31,17 @@ describe.skipIf(!MARIADB_DIR)("MariaDB, rare cases", () => {
     db.exec("CREATE TABLE early (id int PRIMARY KEY, title text)");
     const front = await freePort();
     const link = await openLink(front, () => port);
-    const dir = project("gaps-early");
-    const args = follower(dir, db.url.replace(`:${port}`, `:${front}`), "early");
-    const p = start("talonsearch-mysql-cdc", args, dir);
+    const dir = served("early", []);
+    const p = start("talonsearch", ["serve"], dir, db.url.replace(`:${port}`, `:${front}`));
     try {
-      await p.says("READY");
+      await p.says("following changes");
       link.to = () => 0;
       link.cut();
-      await p.says("reconnecting");
+      await p.says("trying again");
       db.exec("INSERT INTO early VALUES (1, 'Meanwhile')");
       link.to = () => port;
       db.exec("INSERT INTO early VALUES (2, 'Later')");
-      const index = path.join(dir, "data/early");
+      const index = path.join(dir, "talonsearch-data/early");
       await until("the later row", async () => titles(index).includes("Later"));
       expect(titles(index)).toEqual(["Later", "Meanwhile"]);
     } finally {
@@ -51,37 +49,6 @@ describe.skipIf(!MARIADB_DIR)("MariaDB, rare cases", () => {
       link.close();
     }
   }, 30_000);
-
-  test("a first copy that is started again keeps no row deleted meanwhile", async () => {
-    db.exec("CREATE TABLE one (id int PRIMARY KEY, title text)");
-    db.exec("CREATE TABLE two (id int PRIMARY KEY, name text)");
-    db.exec("INSERT INTO one VALUES (1, 'Kept'), (2, 'Deleted')");
-    const dir = project("gaps-copy");
-    const args = [...follower(dir, db.url, "one", "two"), "--backfill"];
-    const failed = start("talonsearch-mysql-cdc", args, dir);
-    await until("the end", async () => failed.process.exitCode !== null);
-    expect(failed.log()).toContain("has no column `title`");
-    db.exec("DELETE FROM one WHERE id = 2");
-    db.exec("ALTER TABLE two CHANGE name title text");
-    const p = start("talonsearch-mysql-cdc", args, dir);
-    try {
-      await p.says("READY");
-      db.exec("INSERT INTO one VALUES (3, 'Later')");
-      const index = path.join(dir, "data/one");
-      await until("the later row", async () => titles(index).includes("Later"));
-      expect(titles(index)).toEqual(["Kept", "Later"]);
-    } finally {
-      await p.stop();
-    }
-  }, 30_000);
-
-  /** `serve` for one table whose columns are all stored. */
-  const served = (table: string, columns: string[]): string =>
-    project(`gaps-${table}`, {
-      http: "none",
-      http_unix: "s.sock",
-      indexes: { [table]: { stored: columns, source: { url: "$DATABASE_URL", table } } },
-    });
 
   test("columns that moved keep their values when the binlog names them", async () => {
     db.exec("SET GLOBAL binlog_row_metadata = FULL");
@@ -275,17 +242,6 @@ describe.skipIf(!MARIADB_DIR)("MariaDB, rare cases", () => {
     } finally {
       await p.stop();
     }
-
-    // The program for one table alone cannot read it again by itself.
-    const alone = project("gaps-replaced");
-    const args = [...follower(alone, db.url, "again"), "--backfill"];
-    const follow = start("talonsearch-mysql-cdc", args, alone);
-    await follow.says("READY");
-    make("again_new");
-    db.exec("RENAME TABLE again TO again_older, again_new TO again");
-    await follow.says("shop.again was replaced (to go on with talonsearch-mysql-cdc, move");
-    await until("the end", async () => follow.process.exitCode !== null);
-    expect(follow.process.exitCode).not.toBe(0);
   }, 60_000);
 
   test("rows that leave or come with a partition do so in the index", async () => {
@@ -355,17 +311,6 @@ describe.skipIf(!MARIADB_DIR)("MariaDB, rare cases", () => {
       await p.stop();
     }
   }, 60_000);
-
-  test("a BINARY column is refused as the ID", async () => {
-    db.exec("CREATE TABLE padded (id binary(4) PRIMARY KEY, title text)");
-    db.exec("INSERT INTO padded VALUES ('ab', 'Row')");
-    const dir = project("gaps-padded");
-    const args = [...follower(dir, db.url, "padded"), "--backfill"];
-    const p = start("talonsearch-mysql-cdc", args, dir);
-    await until("the end", async () => p.process.exitCode !== null);
-    expect(p.process.exitCode).not.toBe(0);
-    expect(p.log()).toContain("shop.padded: the ID column id is binary(4)");
-  }, 30_000);
 
   // Its files then have their first names again, and an old position can be the start of an event in one.
   test("a binlog that begins again is noticed, while a table is read and later", async () => {

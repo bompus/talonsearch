@@ -16,9 +16,7 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 use talonsearch_cdc_common::followed::{inner_query, require_same_text, Gate};
-use talonsearch_cdc_common::{
-    default_cdc_threads, write_atomic_file, Column, RowLayout, RowReader, TableMapping,
-};
+use talonsearch_cdc_common::{write_atomic_file, Column, RowLayout, RowReader, TableMapping};
 use talonsearch_core::mapping::xxh64;
 use talonsearch_core::{sync_dir, DocInput, DocMapper, FilterSpec, SyncReport, TalonEngine};
 use talonsearch_mysql_cdc::wire::{self as mysql, MysqlReplConfig, SslMode};
@@ -80,15 +78,6 @@ impl Database {
                 publication: String::new(),
                 ssl_mode: u.ssl_mode.unwrap_or(SslMode::Prefer),
                 ssl_root_cert: u.ssl_root_cert,
-                create_slot: false,
-                failover_slot: false,
-                backfill: false,
-                compact_every: Some(1_000),
-                threads: default_cdc_threads(),
-                max_commits: None,
-                print_ready: false,
-                reconnect_max_ms: 30_000,
-                max_reconnects: Some(0), // `keep_following` reconnects, checking everything again
                 expect_server: None,
             }));
         }
@@ -101,17 +90,8 @@ impl Database {
                 password: u.password,
                 database: u.database,
                 server_id: 0,
-                binlog_file: None,
-                binlog_pos: None,
                 ssl_mode: u.ssl_mode.unwrap_or(SslMode::Prefer),
                 ssl_root_cert: u.ssl_root_cert,
-                backfill: false,
-                compact_every: Some(1_000),
-                threads: default_cdc_threads(),
-                max_commits: None,
-                print_ready: false,
-                reconnect_max_ms: 30_000,
-                max_reconnects: Some(0),
                 expect_server: None,
             }));
         }
@@ -482,12 +462,7 @@ impl LiveIndex {
 
 fn table_entry(db: &Database, l: &LiveIndex) -> io::Result<(TableMapping, Arc<TalonEngine>)> {
     let (schema, table) = db.table_parts(l.source.table.as_deref().unwrap_or_default())?;
-    let m = TableMapping {
-        schema,
-        table,
-        soft_delete_col: l.source.soft_delete.clone(),
-        ..TableMapping::default()
-    };
+    let m = TableMapping { schema, table, soft_delete_col: l.source.soft_delete.clone() };
     Ok((m, Arc::clone(l.engine()?)))
 }
 

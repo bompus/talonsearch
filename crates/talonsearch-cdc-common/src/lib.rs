@@ -1,7 +1,5 @@
-//! Shared TLS, URL parsing, atomic checkpoint persistence, and multi-table `TalonEngine`
-//! bootstrap helpers used by both `talonsearch-pg-cdc` and `talonsearch-mysql-cdc`.
+//! What following PostgreSQL and MySQL has in common: addresses, TLS, saved files, rows and writes.
 
-pub mod args;
 pub mod followed;
 pub mod net;
 pub mod ops;
@@ -12,20 +10,17 @@ pub use crate::rows::{Column, ColumnKind, RowLayout, RowReader, TableMapping};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
-use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::net::{TcpStream, ToSocketAddrs as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::{default_threads, TalonEngine};
 
-/// Tables, each with the index it goes to. Tables with the same engine share one.
+/// Tables, each with the index it goes to.
 pub type TableEngines = Vec<(TableMapping, Arc<TalonEngine>)>;
 
-/// Bounded default worker thread count for long-lived CDC daemons (`min(vCPUs, 2)`).
-/// Keeps steady RSS low on multi-core hosts and small VPSs; pass `--threads N` to override.
+/// The threads that merge the files of an index while it follows a database. Few, as this goes on all the time.
 pub fn default_cdc_threads() -> usize {
     default_threads().clamp(1, 2)
 }
@@ -51,15 +46,15 @@ impl SslMode {
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "invalid --sslmode {s:?} (expected: disable, prefer, require, verify-ca, verify-full, no-verify)"
+                    "invalid sslmode {s:?} (expected: disable, prefer, require, verify-ca, verify-full, no-verify)"
                 ),
             )),
         }
     }
 }
 
-/// Connection options from a `postgres://`, `postgresql://`, `mysql://`, or `mariadb://` URL, or
-/// from environment variables or flags. `None` where the source does not name one.
+/// Connection options from a `postgres://`, `postgresql://`, `mysql://`, or `mariadb://` URL.
+/// `None` where it does not name one.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ParsedDbUrl {
     pub host: Option<String>,
@@ -69,47 +64,6 @@ pub struct ParsedDbUrl {
     pub database: Option<String>,
     pub ssl_mode: Option<SslMode>,
     pub ssl_root_cert: Option<PathBuf>,
-}
-
-impl ParsedDbUrl {
-    /// Fills in from `base` whatever `self` leaves out.
-    #[must_use]
-    pub fn or(self, base: Self) -> Self {
-        Self {
-            host: self.host.or(base.host),
-            port: self.port.or(base.port),
-            user: self.user.or(base.user),
-            password: self.password.or(base.password),
-            database: self.database.or(base.database),
-            ssl_mode: self.ssl_mode.or(base.ssl_mode),
-            ssl_root_cert: self.ssl_root_cert.or(base.ssl_root_cert),
-        }
-    }
-}
-
-/// Reads connection options from the environment variables with these names.
-pub fn db_env(
-    [host, port, user, password, database, ssl_mode]: [&str; 6],
-) -> io::Result<ParsedDbUrl> {
-    Ok(ParsedDbUrl {
-        host: env_value(host),
-        port: match env_value(port) {
-            Some(v) => Some(v.parse().map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidInput, format!("invalid {port}: {v}"))
-            })?),
-            None => None,
-        },
-        user: env_value(user),
-        password: env_value(password),
-        database: env_value(database),
-        ssl_mode: env_value(ssl_mode).map(|v| SslMode::parse(&v)).transpose()?,
-        ssl_root_cert: None,
-    })
-}
-
-/// The environment variable's value, or `None` when it is unset or empty.
-pub fn env_value(name: &str) -> Option<String> {
-    std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
 /// Decodes `%XX` percent-encoded sequences in a URL component.
@@ -382,24 +336,6 @@ pub fn build_tls_config(
     Ok(Arc::new(builder.with_root_certificates(roots).with_no_client_auth()))
 }
 
-/// Refuses a `backfill_where` that is empty or could end the query it is put into.
-pub fn validate_backfill_where(expr: &str) -> io::Result<()> {
-    let trimmed = expr.trim();
-    if trimmed.is_empty()
-        || trimmed.contains(';')
-        || trimmed.contains("--")
-        || trimmed.contains("/*")
-        || trimmed.contains("*/")
-        || trimmed.contains('\0')
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("unsafe or empty backfill_where expression: {expr:?}"),
-        ));
-    }
-    Ok(())
-}
-
 /// Puts `bytes` in the place of a file in one step, which a power loss does not undo. After an error,
 /// the next call writes a new file, so it does not rely on what a failed sync has left.
 pub fn write_atomic_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -419,66 +355,6 @@ pub fn write_atomic_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     fs::rename(&tmp, path)?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     talonsearch_core::sync_dir(parent.unwrap_or(Path::new(".")))
-}
-
-fn parse_json<T: serde::de::DeserializeOwned>(text: &str) -> io::Result<T> {
-    serde_json::from_str(text).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-}
-
-/// Opens the indexes named in a mapping file, which holds one `TableMapping` or an array of them.
-/// Tables with the same index share it. `schema_path` is the schema for indexes that do not exist yet and
-/// have none of their own.
-pub fn open_mapping_file(
-    bin_name: &str,
-    base_dir: &Path,
-    mapping_path: &Path,
-    schema_path: Option<&Path>,
-) -> io::Result<TableEngines> {
-    let raw = fs::read_to_string(mapping_path)?;
-    let mappings: Vec<TableMapping> =
-        if raw.trim_start().starts_with('[') { parse_json(&raw)? } else { vec![parse_json(&raw)?] };
-    let default_schema = match schema_path {
-        Some(p) => parse_json(&fs::read_to_string(p)?)?,
-        None => IndexSchema::default(),
-    };
-    fs::create_dir_all(base_dir)?;
-    let mut opened_engines: HashMap<PathBuf, Arc<TalonEngine>> = HashMap::new();
-    let mut table_engines = Vec::with_capacity(mappings.len());
-
-    for m in mappings {
-        let target_dir = match m.index_dir.as_deref() {
-            Some(rel) if !rel.is_empty() => {
-                let p = Path::new(rel);
-                if p.is_absolute() {
-                    p.to_path_buf()
-                } else {
-                    base_dir.join(p)
-                }
-            }
-            _ => base_dir.to_path_buf(),
-        };
-        let eng = if let Some(existing) = opened_engines.get(&target_dir) {
-            Arc::clone(existing)
-        } else {
-            let e = if target_dir.join("manifest.json").exists() {
-                if schema_path.is_some() || m.index_schema.is_some() {
-                    talonsearch_core::log!(
-                        "{bin_name}: WARNING — schema config is ignored because index '{}' already exists",
-                        target_dir.display()
-                    );
-                }
-                let who = format!("index {}", target_dir.display());
-                Arc::new(talonsearch_core::open_upgraded_aloud(&target_dir, &who)?)
-            } else {
-                let sc = m.index_schema.as_ref().unwrap_or(&default_schema).clone();
-                Arc::new(TalonEngine::create_empty(&target_dir, sc)?)
-            };
-            opened_engines.insert(target_dir, Arc::clone(&e));
-            e
-        };
-        table_engines.push((m, eng));
-    }
-    Ok(table_engines)
 }
 
 /// Connects to a database. A host name that does not resolve is reported as `HostUnreachable`, since
@@ -538,14 +414,6 @@ mod tests {
     }
 
     #[test]
-    fn a_backfill_condition_cannot_end_its_query() {
-        assert!(validate_backfill_where("del = false").is_ok());
-        for bad in ["", "   ", "a = 0; DROP TABLE x", "a = 0 --", "a /*", "a */ b", "a\0"] {
-            assert!(validate_backfill_where(bad).is_err(), "{bad:?}");
-        }
-    }
-
-    #[test]
     fn files_that_differ_in_extension_have_their_own_temporary_file() {
         let dir = std::env::temp_dir().join(format!("talon_atomic_{}", std::process::id()));
         // A folder in the way of the temporary file of `a.fill`.
@@ -554,16 +422,5 @@ mod tests {
         write_atomic_file(&dir.join("a.checkpoint"), b"2").unwrap();
         assert_eq!(fs::read(dir.join("a.checkpoint")).unwrap(), b"2");
         fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_later_source_replaces_only_what_it_names() {
-        let parse = |url| parse_db_url(url, &["db://"], &["sslmode"], &[]).unwrap();
-        let conn = parse("db://a:pw@one:1/x?sslmode=require");
-        let conn = parse("db://two").or(conn);
-        assert_eq!(conn, parse("db://a:pw@two:1/x?sslmode=require"));
-        // An empty password is still a password.
-        let conn = parse("db://b:@:2/y?sslmode=disable").or(conn);
-        assert_eq!(conn, parse("db://b:@two:2/y?sslmode=disable"));
     }
 }

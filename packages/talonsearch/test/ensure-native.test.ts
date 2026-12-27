@@ -15,7 +15,6 @@ const CARGO = `#!${process.execPath}
 import fs from "node:fs";
 const profile = process.argv.includes("quick") ? "quick" : "release";
 const names = [${JSON.stringify(nativeLibFilename())}, "talonsearch", "talonsearchd",
-  "talonsearch-pg-cdc", "talonsearch-mysql-cdc",
   ${JSON.stringify(nativeLibFilename().replace("_ffi", "_sqlite"))}];
 fs.mkdirSync("target/" + profile + "/deps", { recursive: true });
 for (const name of names) {

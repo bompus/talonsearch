@@ -97,33 +97,5 @@ export function lateCommits(
         await p.stop();
       }
     }, 60_000);
-
-    test("is not lost by the first copy of the program on its own", async () => {
-      db.exec("CREATE TABLE alone (id int PRIMARY KEY, title varchar(50))");
-      db.exec("INSERT INTO alone VALUES (1, 'Old')");
-      const dir = project(`late-alone-${label}`);
-      const mapping = { schema: "shop", table: "alone", id_col: "id", title_col: "title" };
-      fs.writeFileSync(path.join(dir, "mapping.json"), JSON.stringify(mapping));
-      const release = await hold("UPDATE alone SET title = 'New'");
-      const p = start(
-        "talonsearch-mysql-cdc",
-        [
-          ...["--url", db.url, "--mapping", "mapping.json", "--index-dir", "data"],
-          ...["--print-ready", "--backfill"],
-        ],
-        dir,
-      );
-      const now = () => Object.values(documents(path.join(dir, "data"))).map((d) => d["title"]);
-      try {
-        await Bun.sleep(1500);
-        await release();
-        await p.says("READY");
-        db.exec("INSERT INTO alone VALUES (2, 'Then')");
-        await until(p.log, async () => now().includes("Then"));
-        expect(now().toSorted()).toEqual(["New", "Then"]);
-      } finally {
-        await p.stop();
-      }
-    }, 60_000);
   });
 }
