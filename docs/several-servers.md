@@ -66,7 +66,11 @@ A copy fetches the leader's indexes to its own disk, follows every write, and an
 
 **When you restore an older backup on the leader,** its copies go back to it too. They always become what the leader is.
 
-**Updates:** install the same version on all servers, the copies first. A copy that cannot read the files of its leader says so in `problem` and goes on with what it has.
+**Updates:** install the same version on all servers, the leader first, then one copy after another.
+
+- When the new version has another index format, the leader [builds its indexes again](backups.md#moving-to-a-new-version) first. The copies answer with what they have meanwhile, and say in `problem` that they need the new version too.
+- A copy never builds an index again itself. With the new version, it answers with the code `index_outdated` for an index of the old format until the leader's new one has arrived. So the other copies should still answer then, and a copy that is updated before the leader answers nothing for that long.
+- When a copy with indexes of the old format becomes the leader, it builds them again like any other server.
 
 **If the leader is lost for good,** stop a copy, remove `leader` from its `cluster` setting, list the indexes in `indexes`, and start it: it has all that it had received, and takes writes. Do not start the old leader again as a leader: two would take different writes. Give it the `leader` setting, and it becomes a copy.
 

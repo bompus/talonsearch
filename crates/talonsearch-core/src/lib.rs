@@ -127,7 +127,7 @@ pub use crate::schema::{FieldMap, IdType, IndexSchema, Sources, StemmerMode, Unk
 pub use crate::segment::SegmentMeta;
 pub use crate::several::{SeveralIndexes, MAX_INDEXES};
 pub use crate::source::{open_unpacked, unpacked};
-pub use crate::upgrade::{open_upgraded_aloud, Upgrade};
+pub use crate::upgrade::{free_space, open_upgraded_aloud, Upgrade};
 
 use crate::checked::{whole, Damaged};
 use crate::copies::Copies;

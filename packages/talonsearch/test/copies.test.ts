@@ -268,11 +268,13 @@ test("only a server with the secret can copy, and it takes nothing that is wrong
     await until("the segment is another", async () => segment() !== bad);
     await same(p);
 
-    // Another version, which would mean other files.
+    // Another version, which would mean other files. The answer has to stay as long as it is.
     const old = await copy.content("docs", 400);
     network.tamper = (request, answer) =>
       request.includes("/state")
-        ? Buffer.from(`${answer}`.replace('"format":1,"version":"0', '"format":9,"version":"9'))
+        ? Buffer.from(
+            `${answer}`.replace(/"format":\d+,"version":"0/, (was) => was.replace(/\d/g, "9")),
+          )
         : answer;
     await leader.call("POST", "/indexes/docs/compact");
     await until("the copy says so", async () =>

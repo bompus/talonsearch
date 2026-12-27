@@ -37,9 +37,9 @@ change it covers, not on its own. The publish workflow runs the same script
 without the flag and stops when the recorded version, source tree hashes, or
 README headline numbers differ from what is being tagged.
 
-If a file of an index changed since the last release so that the last released version could not read it, or a
-type in `crates/talonsearch-core/src/copies.rs` changed, raise `COPY_FORMAT` there. A copy on another server then
-refuses the other version with a clear error instead of failing on its files.
+If a type in `crates/talonsearch-core/src/copies.rs` changed since the last release, raise the last digits of
+`COPY_FORMAT` there. A copy on another server then refuses the other version with a clear error. It rises by itself
+with `WORD_RULES`, which every change to the files of an index has to raise.
 
 Then prepare one release commit that moves the `Unreleased` entries into a
 dated version section and sets `Cargo.toml`, `packages/talonsearch/package.json`

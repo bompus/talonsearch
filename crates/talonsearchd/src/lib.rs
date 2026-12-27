@@ -200,7 +200,13 @@ impl IndexRegistry {
                         continue;
                     }
                     if TalonEngine::is_outdated(&path).unwrap_or(false) {
-                        let why = if read_only_live {
+                        let leader = cluster.as_ref().and_then(ClusterOptions::leader);
+                        let why = if let Some(leader) = leader {
+                            talonsearch_core::log!(
+                                "talonsearchd: copy '{name}' was made by an earlier version; it can be searched again once {leader} has built the index again and it has come from there"
+                            );
+                            Outdated::WaitsForWriter
+                        } else if read_only_live {
                             talonsearch_core::log!(
                                 "talonsearchd: index '{name}' was made by an earlier version, and this server only reads. The program that writes it has to build it again, or `talonsearch upgrade {}`; it can be searched here after that",
                                 talonsearch_core::quoted(&path)
@@ -262,6 +268,7 @@ impl IndexRegistry {
         next.insert(name.to_owned(), index);
         self.indexes.store(Arc::new(next));
         self.damaged.lock().remove(name);
+        self.outdated.lock().remove(name);
     }
 
     fn search(
@@ -340,7 +347,13 @@ impl IndexRegistry {
         let outdated = self.outdated.lock().get(name).copied();
         // It may have come in since.
         let is_in = || self.indexes.load().contains_key(name);
+        let of_leader;
         let (code, why) = match outdated.or_else(|| is_in().then_some(Outdated::Upgrading)) {
+            Some(Outdated::WaitsForWriter) if self.leader().is_some() => {
+                let leader = self.leader().unwrap_or_default();
+                of_leader = format!("comes again from the leader, {leader}, once that has built it again");
+                ("index_outdated", &*of_leader)
+            }
             None if self.leader().is_some() => return self.write_not_copied(out, name),
             None => {
                 write_json_err(out, "index_not_found", &format!("index '{name}' not found{hint}"));
@@ -384,6 +397,9 @@ impl IndexRegistry {
     /// Opens the indexes that an earlier version made, once they are built again here or by another program.
     /// One that this server could not build again is not tried a second time.
     fn bring_in_outdated(&self) {
+        if self.leader().is_some() {
+            return; // The thread that follows the leader does it.
+        }
         let mut waiting: Vec<String> = self.outdated.lock().keys().cloned().collect();
         let mut said: FxHashMap<String, String> = FxHashMap::default();
         loop {

@@ -292,8 +292,12 @@ fn route(reg: &IndexRegistry, req: &Request, out: &mut Vec<u8>) -> Status {
         return ("200 OK", JSON);
     };
     let Some(index) = reg.get(name) else {
-        let why = "the leader has no index of this name";
-        return fail(out, "404 Not Found", "index_not_found", why);
+        // With the reason when it is damaged, or is being built again. Its copies keep what they have.
+        let (status, _) = reg.write_missing(out, name, "");
+        if status.starts_with("404") {
+            return fail(out, status, "index_not_found", "the leader has no index of this name");
+        }
+        return (status, JSON);
     };
     // Its copies keep what they have until it is whole again.
     if index.is_filling() {

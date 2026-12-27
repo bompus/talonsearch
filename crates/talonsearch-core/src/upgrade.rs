@@ -9,6 +9,8 @@
 //! is, if it told them less. All of that was read and synced. A disk that failed can still lose the end of it,
 //! which then is refused as damage and not overlooked.
 //!
+//! 0. Gives the log the usual name and deletes other logs, if the folder was that of a copy, which has become
+//!    the leader. The manifest was read, so it is known which log is right.
 //! 1. Deletes segments, deletions and logs that the manifest does not name, of an attempt that was stopped.
 //!    Every document and all of the log could be read, so nothing in them can be missed.
 //! 2. Writes the log to a new file, and renames it over the old one. What is written was checked in memory.
@@ -28,7 +30,7 @@ use crate::memtable::{read_logged, read_wal, say_cut, whole_writes, LOG_AGAIN};
 use crate::segment::{format_of, rebuild_segments_into_waves, SegmentTombstones, StoredSegment};
 use crate::shm::{ShmReader, ShmWriter};
 use crate::{
-    default_threads, sync_dir, EngineCore, EngineManifest, IndexSchema, ManifestSegment,
+    copy_dir, default_threads, sync_dir, EngineCore, EngineManifest, IndexSchema, ManifestSegment,
     StoredDocs, TalonEngine,
 };
 use parking_lot::Mutex;
@@ -99,6 +101,7 @@ impl TalonEngine {
         let from = oldest_format(root_dir, &manifest);
         let mut upgrade = Upgrade { from: from.min(WORD_RULES), to: WORD_RULES, documents: 0 };
         if upgrade.was_needed() {
+            copy_dir::take_over(root_dir)?;
             tell_length(root_dir, manifest.generation)?;
             at_step("told", root_dir);
             let stored = StoredDocs::open_locked(root_dir)?;
@@ -283,10 +286,10 @@ fn refuse_without_room(
     Err(io::Error::new(ErrorKind::StorageFull, why))
 }
 
-/// The bytes that this user can still write to the disk with this directory.
+/// The bytes that this user can still write to the disk with this directory, if the system says so.
 #[cfg(unix)]
 #[expect(unsafe_code, reason = "the standard library cannot tell how much of a disk is free")]
-fn free_space(dir: &Path) -> Option<u64> {
+pub fn free_space(dir: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     fn wide(n: impl Into<u64>) -> u64 {
         n.into()
@@ -305,7 +308,7 @@ fn free_space(dir: &Path) -> Option<u64> {
 
 #[cfg(windows)]
 #[expect(unsafe_code, reason = "the standard library cannot tell how much of a disk is free")]
-fn free_space(dir: &Path) -> Option<u64> {
+pub fn free_space(dir: &Path) -> Option<u64> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     extern "system" {
@@ -326,7 +329,7 @@ fn free_space(dir: &Path) -> Option<u64> {
 }
 
 #[cfg(not(any(unix, windows)))]
-fn free_space(_: &Path) -> Option<u64> {
+pub fn free_space(_: &Path) -> Option<u64> {
     None
 }
 
@@ -444,6 +447,33 @@ mod tests {
             .collect();
         names.sort_unstable();
         names
+    }
+
+    /// A copy has a log with a name of its own, and can have begun the next one.
+    #[test]
+    fn a_copy_that_becomes_the_leader_loses_nothing_by_the_upgrade() {
+        for format in formats() {
+            for has_length in [true, false] {
+                let dir = TempDir::new("promoted");
+                let old = dir.0.join("old");
+                copy(&format.join("index"), &old);
+                let want = documents(&old);
+                let generation = EngineCore::read_manifest(&old).unwrap().generation;
+                let log = |generation: u64| old.join(format!("l0_{generation}.wal"));
+                fs::rename(old.join("l0.wal"), log(generation)).unwrap();
+                fs::write(log(generation + 1), "begun").unwrap();
+                if !has_length {
+                    fs::remove_file(old.join("state.shm")).unwrap();
+                }
+                let (eng, upgrade) = TalonEngine::open_upgraded(&old, |_| ()).unwrap();
+                assert!(upgrade.was_needed());
+                drop(eng);
+                assert_eq!(documents(&old), want);
+                drop(TalonEngine::open(&old).unwrap());
+                assert_eq!(documents(&old), want);
+                assert!(!log(generation).exists() && !log(generation + 1).exists());
+            }
+        }
     }
 
     #[test]

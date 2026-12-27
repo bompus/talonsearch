@@ -4,6 +4,7 @@
 //!
 //! Copies only read, and nothing here waits for one. Without a copy, a commit takes one free lock.
 
+use crate::analyzer::WORD_RULES;
 use crate::mapping::xxh64;
 use crate::memtable::{whole_frames, WalLog, WAL_FRAME_HEAD};
 use crate::schema::IndexSchema;
@@ -19,9 +20,10 @@ use std::sync::atomic::{fence, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Raise it with every change after which an earlier version cannot read a file of an index, or this
-/// file's types. A copy refuses a leader with another number.
-pub const COPY_FORMAT: u32 = 1;
+/// A copy refuses a leader with another number. The thousands are `WORD_RULES`, which rises with every change
+/// after which an earlier version cannot read an index: a copy with other ones would fetch the files again
+/// and again, and refuse them each time. Raise the rest when a type in this file changes.
+pub const COPY_FORMAT: u32 = WORD_RULES * 1000 + 1;
 
 /// Files are kept this long after a copy has last asked for one. Longer than a copy may take for one
 /// answer.

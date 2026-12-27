@@ -18,7 +18,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
-use talonsearch_core::{CopyDir, CopyPlan, CopyState, Fetch, TalonEngine, COPY_FORMAT, VERSION};
+use talonsearch_core::{
+    free_space, CopyDir, CopyPlan, CopyState, Fetch, TalonEngine, COPY_FORMAT, VERSION,
+};
 
 const FIRST_PAUSE: Duration = Duration::from_millis(100);
 const LONGEST_PAUSE: Duration = Duration::from_secs(5);
@@ -251,28 +253,8 @@ fn no_space(e: &io::Error) -> bool {
     matches!(e.kind(), ErrorKind::StorageFull | ErrorKind::QuotaExceeded)
 }
 
-/// Bytes that a program without special rights can still write to the disk of `path`.
-#[cfg(unix)]
-fn free_bytes(path: &Path) -> Option<u64> {
-    use std::os::unix::ffi::OsStrExt;
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
-    #[expect(unsafe_code, reason = "statvfs fills a struct of plain numbers")]
-    // SAFETY: the path ends with a zero byte, and the struct is valid when all of it is zero.
-    let fs = unsafe {
-        let mut fs: libc::statvfs = std::mem::zeroed();
-        (libc::statvfs(path.as_ptr(), &raw mut fs) == 0).then_some(fs)
-    }?;
-    #[allow(clippy::useless_conversion, reason = "the types differ between systems")]
-    Some(u64::from(fs.f_bavail).saturating_mul(u64::from(fs.f_frsize)))
-}
-
-#[cfg(not(unix))]
-fn free_bytes(_: &Path) -> Option<u64> {
-    None
-}
-
 fn check_space(dir: &Path, needed: u64) -> io::Result<()> {
-    let free = free_bytes(dir).unwrap_or(u64::MAX);
+    let free = free_space(dir).unwrap_or(u64::MAX);
     if free / 20 * 19 >= needed {
         return Ok(());
     }
@@ -685,8 +667,17 @@ mod tests {
 
     /// A leader in this process, and what keeps one of its indexes like it. Nothing runs by itself.
     fn leader_and_copy(name: &str) -> (Arc<IndexRegistry>, Copy, Dir) {
+        leader_and_copy_of(new_dir(name))
+    }
+
+    fn new_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("talon_puller_{name}_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// The same with the indexes that are in `leader` and `copy` of the directory.
+    fn leader_and_copy_of(dir: PathBuf) -> (Arc<IndexRegistry>, Copy, Dir) {
         let leader = registry(&dir.join("leader"), None);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -779,6 +770,56 @@ mod tests {
             assert_eq!(served.get_doc(1).unwrap().unwrap().title, format!("round{round}"));
             assert_eq!(served.get_doc(2).unwrap().unwrap().title, format!("later{round}"));
         }
+    }
+
+    fn copy_files(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap().map(Result::unwrap) {
+            let to = to.join(entry.file_name());
+            if entry.path().is_dir() {
+                copy_files(&entry.path(), &to);
+            } else {
+                fs::copy(entry.path(), to).unwrap();
+            }
+        }
+    }
+
+    /// Both servers have a new version, and the files of the index that an earlier one made.
+    #[test]
+    fn a_copy_waits_for_the_leader_to_build_an_old_index_again() {
+        let dir = new_dir("upgrade");
+        let old = concat!(env!("CARGO_MANIFEST_DIR"), "/../talonsearch-core/tests/formats/1/index");
+        for server in ["leader", "copy"] {
+            copy_files(Path::new(old), &dir.join(server).join("docs"));
+        }
+        let (leader, mut copy, dir) = leader_and_copy_of(dir);
+        let manifest = || fs::read(dir.0.join("copy/docs/manifest.json")).unwrap();
+        let before = manifest();
+        let search = |reg: &IndexRegistry| {
+            let (mut out, how) = (Vec::new(), Default::default());
+            let path = "/indexes/docs/search";
+            let (status, _) =
+                dispatch_http("POST", path, "", br#"{"q":"a"}"#, how, reg, &mut out, &mut None);
+            (status, String::from_utf8(out).unwrap())
+        };
+        // As the server's own thread does. A copy leaves it to the leader.
+        copy.reg.bring_in_outdated();
+        for _ in 0..2 {
+            let e = connected(&mut copy, Copy::round).unwrap_err().to_string();
+            assert!(e.contains("503") && e.contains("is being built again"), "{e}");
+        }
+        assert!(search(&leader).1.contains("index_upgrading"));
+        let (status, text) = search(&copy.reg);
+        assert!(status.starts_with("503") && text.contains("index_outdated"), "{text}");
+        assert!(text.contains(copy.reg.leader().unwrap()), "{text}");
+        assert_eq!((manifest(), copy.reg.outdated(false).len()), (before, 1));
+
+        leader.bring_in_outdated();
+        connected(&mut copy, Copy::round).unwrap();
+        let (here, there) = (copy.reg.get("docs").unwrap(), leader.get("docs").unwrap());
+        assert!(here.sizes().documents > 50 && here.sizes().documents == there.sizes().documents);
+        assert_eq!(search(&copy.reg).0, "200 OK");
+        assert_eq!(copy.reg.outdated(false), Vec::<String>::new());
     }
 
     /// By the routes of one index and by those of several.
