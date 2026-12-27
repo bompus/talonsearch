@@ -280,7 +280,10 @@ impl State {
         let at = match self.holders.iter().position(|h| h.id == id) {
             Some(at) => at,
             None if self.holders.len() >= MAX_COPIES => {
-                return Err(io::Error::other(format!("{MAX_COPIES} copies follow this index")));
+                let why = format!(
+                    "{MAX_COPIES} copies follow this index already, and no more can; one that has stopped counts for two more minutes"
+                );
+                return Err(io::Error::new(ErrorKind::ResourceBusy, why));
             }
             None => {
                 self.holders.push(Holder { id, seen: Instant::now(), kept: None });

@@ -54,7 +54,7 @@ A copy fetches the leader's indexes to its own disk, follows every write, and an
 
 **What is not copied:** more than 1,000 indexes, and on Windows and macOS a second index whose name differs only in upper and lower case, or on Windows one named like a device, such as `aux`. `problem` or the log of the copy says so.
 
-**How many copies a leader can have:** its copies together have 1,024 connections, one for each index of each copy and one more for each copy. That is 100 indexes on ten copies, or 300 on three. An index that finds no room says so in `problem`, and tries again.
+**How many copies a leader can have:** its copies together have 1,024 connections, one for each index of each copy and one more for each copy. That is 100 indexes on ten copies, or 300 on three. An index that finds no room says so in `problem`, and tries again. One index can have 256 copies at most, and one that has stopped counts for two more minutes.
 
 **An index with the same name that is already on a copy is replaced** by the leader's. One that the leader deletes stays on the copies, because a leader that has lost its disk looks the same. To delete it there too, stop the copy and delete its folder in `data_dir`.
 

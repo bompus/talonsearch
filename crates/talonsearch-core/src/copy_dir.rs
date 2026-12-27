@@ -1714,6 +1714,21 @@ mod tests {
         assert_eq!(exported(&to).len(), 30);
     }
 
+    #[test]
+    fn one_copy_more_than_an_index_can_have_is_told_so() {
+        let dir = scratch("many");
+        let leader = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+        for copy in 0..256 {
+            leader.copy_state(copy, KEEP_FOR).unwrap();
+        }
+        let e = leader.copy_state(256, KEEP_FOR).unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::ResourceBusy);
+        assert!(e.to_string().contains("256 copies follow this index already"), "{e}");
+        leader.copy_state(7, KEEP_FOR).unwrap();
+        leader.forget_idle_copies(Duration::ZERO);
+        leader.copy_state(256, KEEP_FOR).unwrap();
+    }
+
     /// Stopped after each step of the first copy, before there is anything to search.
     #[test]
     fn a_new_index_has_nothing_of_a_first_copy_that_was_stopped() {

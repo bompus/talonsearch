@@ -331,6 +331,9 @@ fn route(reg: &IndexRegistry, req: &Request, out: &mut Vec<u8>) -> Status {
             let why = "this file is no longer kept; ask for the state again";
             return fail(out, "410 Gone", "gone", why);
         }
+        if e.kind() == ErrorKind::ResourceBusy {
+            return fail(out, "503 Service Unavailable", "too_many_copies", &e.to_string());
+        }
         // Its text can have a path in it, which is for this server's own log.
         talonsearch_core::log!("talonsearchd: cannot send index '{name}' to a copy: {e}");
         let why = "the leader could not read the index; see its log";
