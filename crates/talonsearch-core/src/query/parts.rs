@@ -166,7 +166,8 @@ impl<'a> Marker<'a> {
 
     /// The letters that part `number` looks for in the words of a field, and whether only at the start.
     fn letters_of(&self, number: usize, field: u32) -> Option<(&'a str, bool)> {
-        let shown = &self.shown[number];
+        // The further words of a list have numbers behind those of the parts.
+        let shown = self.shown.get(number)?;
         let (letters, only_start) = match &shown.mark {
             Mark::Start(letters) => (letters, true),
             Mark::Inside(letters) => (letters, false),

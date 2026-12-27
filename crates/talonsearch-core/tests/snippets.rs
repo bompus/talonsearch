@@ -858,3 +858,173 @@ fn a_form_found_by_another_part_counts_as_that_part() {
         });
     });
 }
+
+/// A word that fills `bytes`, of these letters.
+fn word_of(bytes: usize, letters: &str) -> String {
+    let word = letters.repeat(bytes / letters.len());
+    let rest = "w".repeat(bytes - word.len());
+    rest + &word
+}
+
+/// Every kind of part, in every place of a combined search, with a word around the size from which only
+/// pieces of it are looked at.
+#[test]
+fn a_word_of_any_length_is_marked_in_every_place_of_a_search() {
+    let mask = FieldMask::All;
+    let highlight = false;
+    let checked = std::cell::Cell::new(0);
+    for letters in ["ab", "é", "東京"] {
+        for bytes in [4_095, 4_096, 4_097, 200_000] {
+            let huge = word_of(bytes, letters);
+            let ends = |from_end: bool| -> String {
+                let mut some: Vec<char> = if from_end {
+                    huge.chars().rev().take(4).collect()
+                } else {
+                    huge.chars().take(4).collect()
+                };
+                if from_end {
+                    some.reverse();
+                }
+                some.into_iter().collect()
+            };
+            let (start, end) = (ends(false), ends(true));
+            // The words of a list or phrase with the huge one, or a piece of it, in this place.
+            let with = |place: usize, of: &str| -> Vec<String> {
+                let mut words = ["paid", "leave"].map(str::to_owned).to_vec();
+                words.insert(place, of.to_owned());
+                words
+            };
+            let in_order = |place: usize, of: &str| -> Vec<String> {
+                match place {
+                    0 => vec![of.to_owned(), "leave".to_owned()],
+                    1 => vec!["paid".to_owned(), of.to_owned(), "leave".to_owned()],
+                    _ => vec!["paid".to_owned(), of.to_owned()],
+                }
+            };
+            // Each with whether it marks the word. Of a cut end only a word up to 4,096 bytes is known.
+            let mut parts: Vec<(QueryKind, bool)> = Vec::new();
+            for place in 0..3 {
+                for require_all in [false, true] {
+                    let terms = with(place, &huge);
+                    parts.push((
+                        QueryKind::Terms { terms, require_all, field_mask: mask, highlight },
+                        true,
+                    ));
+                }
+                for (slop, open_start, open_end) in
+                    [(0, false, false), (2, false, false), (0, true, false), (0, false, true)]
+                {
+                    let is_cut = open_start && place == 0 || open_end && place == 2;
+                    let of = match (is_cut, place) {
+                        (true, 0) => &end,
+                        (true, _) => &start,
+                        _ => &huge,
+                    };
+                    let mut terms = in_order(place, of);
+                    if open_start && !is_cut {
+                        terms[0].remove(0);
+                    }
+                    if open_end && !is_cut {
+                        terms.last_mut().unwrap().pop();
+                    }
+                    parts.push((
+                        QueryKind::Phrase {
+                            terms,
+                            slop,
+                            open_start,
+                            open_end,
+                            field_mask: mask,
+                            highlight,
+                        },
+                        !is_cut || bytes <= 4_096,
+                    ));
+                }
+                let needles = with(place, &end);
+                parts.push((
+                    QueryKind::InfixTerms {
+                        needles,
+                        require_all: false,
+                        field_mask: mask,
+                        highlight,
+                    },
+                    true,
+                ));
+            }
+            for prefix in [start.clone(), huge.clone()] {
+                parts.push((QueryKind::Prefix { prefix, field_mask: mask, highlight }, true));
+            }
+            for needle in [end.clone(), huge.clone()] {
+                parts.push((QueryKind::Infix { needle, field_mask: mask, highlight }, true));
+            }
+            let text = format!("Paid {huge} leave");
+            let docs = [doc(1, &text, "", &text), doc(2, "Paid leave", "", "nothing")];
+            let name = format!("huge_{bytes}_{}", letters.len());
+            in_memory_and_saved(&name, &docs, |engine| {
+                for (part, is_marked) in &parts {
+                    let other = |prefix: &str| QueryKind::Prefix {
+                        prefix: prefix.to_owned(),
+                        field_mask: mask,
+                        highlight,
+                    };
+                    // Before and behind others, required, one of several, and only raising.
+                    for (all, any, prefer) in [
+                        (vec![part.clone(), other("noth")], vec![], vec![]),
+                        (vec![other("noth"), part.clone()], vec![], vec![]),
+                        (vec![], vec![part.clone(), other("zz")], vec![]),
+                        (vec![], vec![other("zz"), part.clone()], vec![]),
+                        (vec![other("pa")], vec![], vec![other("zz"), part.clone()]),
+                    ] {
+                        let is_absent = all.len() == 2;
+                        let query =
+                            QueryKind::Combined { all, any, none: vec![], prefer, highlight: true };
+                        for snippet_chars in [Some(24), Some(4_096)] {
+                            let req = SearchRequest {
+                                query: query.clone(),
+                                snippet_chars,
+                                ..Default::default()
+                            };
+                            let hits = engine.search(&req).unwrap().hits;
+                            let hit = hits.iter().find(|hit| hit.id == 1);
+                            assert_eq!(hit.is_none(), is_absent, "{bytes} {letters}");
+                            let Some(hit) = hit.filter(|_| *is_marked) else { continue };
+                            let [title, snippet] = [&hit.highlighted_title, &hit.snippet]
+                                .map(|t| t.as_deref().unwrap());
+                            let what = || {
+                                let part = format!("{part:?}").replace(&huge, "HUGE");
+                                format!(
+                                    "{bytes} {letters} {}",
+                                    part.chars().take(300).collect::<String>()
+                                )
+                            };
+                            assert!(marks_in(title, &huge), "title: {}", what());
+                            assert!(snippet.contains("<mark>"), "snippet: {}", what());
+                            checked.set(checked.get() + 1);
+                        }
+                    }
+                }
+            });
+        }
+    }
+    assert!(checked.get() > 3_500, "{checked:?}");
+}
+
+/// Whether some of `word` is marked in a text that has it once.
+fn marks_in(text: &str, word: &str) -> bool {
+    let plain = unmarked(text);
+    let start = plain.find(word).expect("the word");
+    let (mut at, mut inside) = (0, false);
+    for piece in text.split_inclusive('>') {
+        let (shown, tag) = match piece {
+            _ if piece.ends_with("</mark>") => (&piece[..piece.len() - 7], Some(false)),
+            _ if piece.ends_with("<mark>") => (&piece[..piece.len() - 6], Some(true)),
+            _ => (piece, None),
+        };
+        let end = at + shown.len();
+        if inside && at < start + word.len() && end > start {
+            return true;
+        }
+        at = end;
+        inside = tag.unwrap_or(inside);
+    }
+    false
+}
