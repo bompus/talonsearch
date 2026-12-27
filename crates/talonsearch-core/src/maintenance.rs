@@ -24,7 +24,7 @@ use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -103,9 +103,34 @@ pub(crate) fn remove_unused(root_dir: &std::path::Path, used: impl Fn(&str) -> b
     }
 }
 
-/// Runs work that comes seldom, such as reading a whole table, with threads that end after it. Those of the
-/// shared pool would stay, each with memory of its own.
-pub fn with_own_threads<T: Send>(threads: usize, work: impl FnOnce() -> T + Send) -> T {
+/// Threads for filling indexes. All fills that run at the same time share them, and they end with the last one,
+/// with the memory of each. Those of the shared pool would stay.
+#[derive(Debug, Default)]
+pub struct FillThreads(Option<Arc<rayon::ThreadPool>>);
+
+impl FillThreads {
+    /// Runs `work` there. The first call starts the threads, so call it when there is something to do, and not
+    /// while a database is waited for.
+    pub fn run<T: Send>(&mut self, work: impl FnOnce() -> T + Send) -> T {
+        static SHARED: Mutex<Weak<rayon::ThreadPool>> = Mutex::new(Weak::new());
+        if self.0.is_none() {
+            let mut shared = SHARED.lock();
+            self.0 = shared.upgrade().or_else(|| {
+                let threads = rayon::ThreadPoolBuilder::new().num_threads(default_threads());
+                let pool = Arc::new(threads.build().ok()?);
+                *shared = Arc::downgrade(&pool);
+                Some(pool)
+            });
+        }
+        match &self.0 {
+            Some(pool) => pool.install(work),
+            None => work(),
+        }
+    }
+}
+
+/// Runs `work` with threads that end after it.
+pub(crate) fn with_own_threads<T: Send>(threads: usize, work: impl FnOnce() -> T + Send) -> T {
     match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
         Ok(pool) => pool.install(work),
         Err(_) => work(),
@@ -1057,6 +1082,27 @@ pub(crate) mod tests {
                 fs::copy(f.path(), to.join(f.file_name())).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn fills_at_the_same_time_share_their_threads() {
+        let all_run = std::sync::Barrier::new(8);
+        let names = Mutex::new(std::collections::HashSet::new());
+        std::thread::scope(|s| {
+            for _ in 0..8 {
+                s.spawn(|| {
+                    let mut threads = FillThreads::default();
+                    threads.run(|| ());
+                    // Each still has the threads when the last one gets them.
+                    all_run.wait();
+                    threads.run(|| {
+                        rayon::broadcast(|_| names.lock().insert(std::thread::current().id()))
+                    });
+                    all_run.wait();
+                });
+            }
+        });
+        assert_eq!(names.lock().len(), default_threads());
     }
 
     /// After a failed sync, Linux forgets what it could not write, and says that the next one worked.

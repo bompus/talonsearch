@@ -871,6 +871,40 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
     }
   }, 60_000);
 
+  test.skipIf(process.platform !== "linux")(
+    "sources on a timer need no threads while they wait, and leave none",
+    async () => {
+      const slow = "SELECT g AS id, 'Row' AS title FROM generate_series(1, 500) g, pg_sleep(3)";
+      const names = Array.from({ length: 12 }, (_, i) => `timed_${i}`);
+      const source = { url: "$DATABASE_URL", query: slow, every: "1h" };
+      const dir = project("gaps-timed", {
+        ...{ http: "none", http_unix: "s.sock" },
+        indexes: Object.fromEntries(names.map((name) => [name, { source }])),
+      });
+      const p = start("talonsearch", ["serve"], dir, db.url);
+      const threads = (): number => fs.readdirSync(`/proc/${p.process.pid}/task`).length;
+      try {
+        await p.says("READY");
+        const waiting = "SELECT count(*) FROM pg_stat_activity WHERE wait_event = 'PgSleep'";
+        await until("the queries", async () => db.exec(waiting) === "12");
+        expect(threads()).toBeLessThan(30);
+        let most = 0;
+        await until(p.log, async () => {
+          most = Math.max(most, threads());
+          return names.every((name) => titles(dir, name).length === 500);
+        });
+        expect(most).toBeLessThan(80);
+        await until(
+          () => `${threads()} threads`,
+          async () => threads() < 30,
+        );
+      } finally {
+        await p.stop();
+      }
+    },
+    40_000,
+  );
+
   test("signs in with a password", async () => {
     const own = await server("password");
     own.exec("CREATE TABLE secret (id int PRIMARY KEY, title text)");

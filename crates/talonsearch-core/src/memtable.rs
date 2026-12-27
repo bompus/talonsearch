@@ -1365,7 +1365,7 @@ impl L0Memtable {
             Ok((frames, group.finish()))
         };
         let (frames, groups) = if docs.len() >= 64 {
-            // The threads of a pool that ends, as in `with_own_threads`, keep nothing.
+            // The threads of a pool that ends, as `FillThreads` do, keep nothing.
             if rayon::current_thread_index().is_none() {
                 crate::maintenance::POOL_HAS_WRITTEN.store(true, Ordering::Relaxed);
             }

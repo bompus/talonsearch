@@ -19,8 +19,7 @@ use talonsearch_cdc_common::followed::{inner_query, require_same_text, Gate};
 use talonsearch_cdc_common::{write_atomic_file, Column, RowLayout, RowReader, TableMapping};
 use talonsearch_core::mapping::xxh64;
 use talonsearch_core::{
-    default_threads, sync_dir, with_own_threads, DocInput, DocMapper, FilterSpec, SyncReport,
-    TalonEngine,
+    sync_dir, DocInput, DocMapper, FillThreads, FilterSpec, SyncReport, TalonEngine,
 };
 use talonsearch_mysql_cdc::wire::{self as mysql, MysqlReplConfig, SslMode};
 use talonsearch_mysql_cdc::{MysqlCdcProcessor, BINLOG_BEGAN_AGAIN, READ_AGAIN, SCHEMA_DRIFT};
@@ -414,16 +413,6 @@ pub(crate) fn sync_rows(
     rows: &str,
     allow_empty: bool,
     gate: &Gate,
-    read: impl FnOnce(&mut OnDoc<'_>) -> io::Result<()> + Send,
-) -> io::Result<SyncReport> {
-    with_own_threads(default_threads(), || sync_here(eng, rows, allow_empty, gate, read))
-}
-
-fn sync_here(
-    eng: &TalonEngine,
-    rows: &str,
-    allow_empty: bool,
-    gate: &Gate,
     read: impl FnOnce(&mut OnDoc<'_>) -> io::Result<()>,
 ) -> io::Result<SyncReport> {
     let id = gate.pass(|| {
@@ -439,20 +428,23 @@ fn sync_here(
         Ok(id)
     })?;
     let run = || {
+        let mut threads = FillThreads::default();
         let mut batch: Vec<DocInput> = Vec::new();
         read(&mut |d| {
             batch.push(d);
             if batch.len() >= SYNC_BATCH {
                 let batch = std::mem::take(&mut batch);
-                gate.pass(|| eng.sync_put(&id, batch))?;
+                gate.pass(|| threads.run(|| eng.sync_put(&id, batch)))?;
             }
             Ok(())
         })?;
         gate.pass(|| {
-            eng.sync_put(&id, batch)?;
-            let report = eng.sync_commit(&id, allow_empty)?;
-            eng.mark_complete(rows)?;
-            Ok(report)
+            threads.run(|| {
+                eng.sync_put(&id, batch)?;
+                let report = eng.sync_commit(&id, allow_empty)?;
+                eng.mark_complete(rows)?;
+                Ok(report)
+            })
         })
     };
     // Does nothing to a newer one.
