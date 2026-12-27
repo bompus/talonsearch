@@ -194,6 +194,17 @@ describe.skipIf(!PG_BIN)("PostgreSQL failover", () => {
         one?.start();
         await both("the change that will be lost", async (s) => (await s.hits("phantom")) === 1);
         holder.kill("SIGKILL");
+      } else {
+        // Each says on disk how far it may be. A server that has just read rows takes the end of the log in the
+        // memory of the primary, whose last record may not have left it: here the list of running
+        // transactions from above. It would then be right to read all again.
+        const has = () => BigInt(b.sql("SELECT pg_last_wal_replay_lsn() - '0/0'"));
+        await both("the standby to have what it has", async (s) => {
+          const data = path.join(s.dir, "talonsearch-data");
+          const file = fs.readdirSync(data).find((f) => /^\.pg-.*\.server$/.test(f)) ?? "";
+          const limit = fs.readFileSync(path.join(data, file), "utf8").split(" ").at(-1);
+          return BigInt(limit ?? "") <= has();
+        });
       }
       await a.ctl("-m", "immediate", "stop");
       await both("noticing", async (s) => (await s.stale()).includes("t"));

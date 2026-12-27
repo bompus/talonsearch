@@ -14,8 +14,12 @@
 //!   changes again, and each one sets a row to what it then was, so the end is the same.
 //! - After a failover, the new server has the changes up to the point where it took over, and new ones
 //!   take the place of the rest. With a limit before that point, the indexes have nothing that was lost,
-//!   and go on from the position, or from that point if it comes first. With a later one they may have, and the tables are read again. That is
-//!   sometimes not needed, but a lost change is never kept.
+//!   and go on from the position, or from that point if it comes first. With a later one they may have, and
+//!   the tables are read again. That is sometimes not needed, but a lost change is never kept.
+//! - Rows that were read from a table set the limit to the end of the log in the server's memory, since a
+//!   query sees a commit with `synchronous_commit = off` before it is on disk. That end can lie after a
+//!   record of no transaction, such as the list of the running ones, and nothing tells the two apart. So
+//!   when a server is lost before such a record has left it, just after rows were read, they are read again.
 //!
 //! After a while without changes, and when following ends, the limit is brought back to what the indexes
 //! have. Only a kill during changes and a failover before the next start together cost a needless read.
