@@ -2803,6 +2803,7 @@ fn write_roaring_map<K: RoaringKey>(
 fn read_roaring_map<K: RoaringKey>(
     buf: &[u8],
     cur: &mut usize,
+    is_wanted: bool,
 ) -> io::Result<FxHashMap<K, RoaringBitmap>> {
     let n = read_u32_checked(buf, cur)? as usize;
     let mut m = FxHashMap::with_capacity_and_hasher(n, FxBuildHasher);
@@ -2812,9 +2813,10 @@ fn read_roaring_map<K: RoaringKey>(
         let slice = buf.get(*cur..*cur + sz).ok_or_else(|| {
             io::Error::new(io::ErrorKind::UnexpectedEof, "roaring bitmap truncated")
         })?;
-        let bm = RoaringBitmap::deserialize_from(slice)?;
+        if is_wanted {
+            m.insert(k, RoaringBitmap::deserialize_from(slice)?);
+        }
         *cur += sz;
-        m.insert(k, bm);
     }
     Ok(m)
 }
@@ -2849,11 +2851,11 @@ pub struct RoaringMaps {
     pub years: FxHashMap<u32, RoaringBitmap>,
 }
 
-fn read_roaring(file: &Checked) -> io::Result<RoaringMaps> {
-    decode_roaring_slice(file.all()?)
+fn read_roaring(file: &Checked, with_categories: bool) -> io::Result<RoaringMaps> {
+    decode_roaring_slice(file.all()?, with_categories)
 }
 
-fn decode_roaring_slice(file_bytes: &[u8]) -> io::Result<RoaringMaps> {
+fn decode_roaring_slice(file_bytes: &[u8], with_categories: bool) -> io::Result<RoaringMaps> {
     if file_bytes.len() < 4
         || u32::from_le_bytes(file_bytes[0..4].try_into().unwrap()) != ROARING_ZSTD_MAGIC
     {
@@ -2861,10 +2863,10 @@ fn decode_roaring_slice(file_bytes: &[u8]) -> io::Result<RoaringMaps> {
     }
     let raw = unpack_part(&file_bytes[4..])?;
     let mut c = 0usize;
-    let tenants = read_roaring_map(&raw, &mut c)?;
-    let statuses = read_roaring_map(&raw, &mut c)?;
-    let categories = read_roaring_map(&raw, &mut c)?;
-    let years = read_roaring_map(&raw, &mut c)?;
+    let tenants = read_roaring_map(&raw, &mut c, true)?;
+    let statuses = read_roaring_map(&raw, &mut c, true)?;
+    let categories = read_roaring_map(&raw, &mut c, with_categories)?;
+    let years = read_roaring_map(&raw, &mut c, true)?;
     Ok(RoaringMaps { tenants, statuses, categories, years })
 }
 
@@ -3180,7 +3182,7 @@ impl MmapSegment {
     #[inline]
     pub fn roaring(&self) -> &RoaringMaps {
         self.roaring_lazy.get_or_init(|| {
-            read_roaring(&self.roaring_file).unwrap_or_else(|err| {
+            read_roaring(&self.roaring_file, true).unwrap_or_else(|err| {
                 let _ = self.roaring_damage.set(self.roaring_file.told(&err));
                 RoaringMaps::default()
             })
@@ -3219,7 +3221,7 @@ impl MmapSegment {
             // The runs do not need the bitmaps to stay in memory.
             (None, None) => self
                 .sort_runs
-                .get_or_init(|| SortRuns::new(&read_roaring(&self.roaring_file).ok()?, docs))
+                .get_or_init(|| SortRuns::new(&read_roaring(&self.roaring_file, false).ok()?, docs))
                 .as_ref(),
         };
         let ext_id = self.external_id(internal_doc);
