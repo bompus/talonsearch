@@ -234,6 +234,17 @@ fn intersect_category(filter: &mut FilterSpec, c: String) -> bool {
     true
 }
 
+/// Reads the column `filter` of a query.
+fn read_filter_json(raw: &str) -> Result<FilterSpec, String> {
+    let filter: FilterSpec =
+        serde_json::from_str(raw).map_err(|e| format!("invalid filter JSON: {e}"))?;
+    // `merge_filter_spec` does not know them, and the query would find more than it asks for.
+    if !filter.own.is_empty() {
+        return Err("SQL cannot filter by the fields in `filters` of the index yet".to_owned());
+    }
+    Ok(filter)
+}
+
 fn merge_filter_spec(dst: &mut FilterSpec, src: FilterSpec) -> bool {
     if let Some(t) = src.tenant_id {
         if !intersect_tenant(dst, t) {
@@ -762,14 +773,14 @@ unsafe extern "C" fn x_filter(
                 }
                 let raw = val_to_string(a, val);
                 if !raw.is_empty() {
-                    match serde_json::from_str::<FilterSpec>(&raw) {
+                    match read_filter_json(&raw) {
                         Ok(parsed) => {
                             if !merge_filter_spec(&mut filter, parsed) {
                                 return SQLITE_OK;
                             }
                         }
                         Err(e) => {
-                            set_vtab_err(a, &raw mut vt.base, &format!("invalid filter JSON: {e}"));
+                            set_vtab_err(a, &raw mut vt.base, &e);
                             return SQLITE_ERROR;
                         }
                     }
@@ -1418,4 +1429,22 @@ pub unsafe extern "C" fn sqlite3_talonsearchsqlite_init(
     p_api: *const sqlite3_api_routines,
 ) -> c_int {
     catch_unwind(AssertUnwindSafe(|| init_extension(db, pz_err_msg, p_api))).unwrap_or(SQLITE_ERROR)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use talonsearch_core::DocMapper;
+
+    /// Without them the search would find the documents of every brand.
+    #[test]
+    fn conditions_on_own_fields_are_refused_and_not_dropped() {
+        let schema = r#"{"filters": {"brand": "text"}}"#;
+        let mapper = DocMapper::new(&serde_json::from_str(schema).unwrap());
+        let brand = mapper.read_filter(serde_json::json!({ "brand": "Acme" })).unwrap();
+        let refused = read_filter_json(&serde_json::to_string(&brand).unwrap()).unwrap_err();
+        assert!(refused.contains("`filters`"), "{refused}");
+        assert!(read_filter_json(r#"{"brand": "Acme"}"#).unwrap_err().contains("`brand`"));
+        assert_eq!(read_filter_json(r#"{"tenant_id": 7}"#).unwrap().tenant_id, Some(7));
+    }
 }
