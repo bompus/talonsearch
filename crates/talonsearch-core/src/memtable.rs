@@ -1323,7 +1323,13 @@ impl L0Memtable {
 
     /// Append a batch of CRC32-framed Upserts with a single WAL flush and single memtable lock.
     /// Batches of `>= 64` documents tokenize and serialize in parallel while preserving input order.
-    pub fn insert_batch(&self, docs: Vec<DocInput>, schema: &IndexSchema) -> std::io::Result<u64> {
+    /// Calls `before_write` when nothing about the documents can be refused any more.
+    pub fn insert_batch(
+        &self,
+        docs: Vec<DocInput>,
+        schema: &IndexSchema,
+        before_write: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<u64> {
         let avgdl = self.avgdl();
         // `after` is how many documents of the batch follow these.
         let prepare = |docs: Vec<DocInput>, after: usize| {
@@ -1351,6 +1357,7 @@ impl L0Memtable {
             let (frames, group) = prepare(docs, 0)?;
             (frames, vec![group])
         };
+        before_write()?;
         let mut wal = self.wal.wal.lock();
         let new_offset = self.wal.append(&mut wal, &frames)?;
         self.apply_changes(groups, |_| {});
@@ -2802,7 +2809,7 @@ mod tests {
             let (mem, ..) =
                 L0Memtable::open_with_mode(Some(&path), true, u64::MAX, &schema, [1.0; 3]).unwrap();
             let docs = (0..pairs).flat_map(|_| [plain.clone(), mapped.clone()]).collect();
-            mem.insert_batch(docs, &schema).unwrap();
+            mem.insert_batch(docs, &schema, || Ok(())).unwrap();
             let wanted = [pair(false).repeat(pairs - 1), pair(true)].concat();
             assert!(std::fs::read(&path).unwrap() == wanted);
         }
@@ -2868,10 +2875,10 @@ mod tests {
         let docs: Vec<DocInput> = (0..DOCS_FOR_TWO_THREADS as u64 + 100).map(doc).collect();
         let schema = IndexSchema::default();
         let (together, single) = (L0Memtable::empty([1.0; 3]), L0Memtable::empty([1.0; 3]));
-        together.insert_batch(docs[..50].to_vec(), &schema).unwrap();
-        together.insert_batch(docs[50..].to_vec(), &schema).unwrap();
+        together.insert_batch(docs[..50].to_vec(), &schema, || Ok(())).unwrap();
+        together.insert_batch(docs[50..].to_vec(), &schema, || Ok(())).unwrap();
         for d in docs {
-            single.insert_batch(vec![d], &schema).unwrap();
+            single.insert_batch(vec![d], &schema, || Ok(())).unwrap();
         }
         let (a, b) = (together.fresh.inner.read(), single.fresh.inner.read());
         let words = |t: &L0Inner| -> std::collections::BTreeMap<String, (String, bool)> {

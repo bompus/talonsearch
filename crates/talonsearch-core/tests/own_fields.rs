@@ -1141,3 +1141,26 @@ fn the_number_of_own_fields_stays_in_the_stats() {
     engine.delete_batch_live(&[2]).unwrap();
     assert_eq!(fields(), 5, "with a deleted document");
 }
+
+/// The document is wrong, so the index still has all of its source.
+#[test]
+fn a_refused_write_leaves_the_index_complete() {
+    let dir = TempDir::new("complete");
+    let root = dir.at("index");
+    let engine = products(&root, 5);
+    engine.mark_complete("table").unwrap();
+    drop(engine);
+    let engine = TalonEngine::open(&root).unwrap();
+    let wrong = |id| DocInput { id, extra: r#"{"price": "cheap"}"#.into(), ..DocInput::default() };
+    for count in [1, 100, 5_000] {
+        engine.upsert_batch_live((0..count).map(wrong).collect()).unwrap_err();
+        engine.upsert((0..count).map(wrong).collect()).unwrap_err();
+        assert!(engine.is_complete("table"), "{count} documents");
+    }
+    drop(engine);
+    let engine = TalonEngine::open(&root).unwrap();
+    assert!(engine.is_complete("table"));
+    assert_eq!(engine.sizes().documents, 5);
+    write(&engine, 5..6);
+    assert!(!engine.is_complete("table"));
+}

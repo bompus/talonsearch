@@ -1359,12 +1359,12 @@ impl EngineCore {
     }
 
     fn upsert_batch_locked(&self, docs: Vec<DocInput>) -> std::io::Result<usize> {
-        // Again, because the index may have failed or closed while the caller waited for the lock.
-        self.before_write()?;
         let cur = self.snap.load();
         let ids: Vec<u64> = docs.iter().map(|d| d.id).collect();
         let count = docs.len();
-        let new_off = cur.l0.insert_batch(docs, &self.schema)?;
+        // Once all documents are known to be right. It also looks again whether the index has failed or
+        // closed while the caller waited for the lock.
+        let new_off = cur.l0.insert_batch(docs, &self.schema, || self.before_write())?;
         self.publish_wal_mutation(&cur, new_off, &ids);
         self.flush_soon_if_full();
         self.sync_note_written(&ids);
