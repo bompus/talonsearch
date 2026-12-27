@@ -538,30 +538,47 @@ pub(crate) fn byte_edits_bounded(ab: &[u8], bb: &[u8], max_dist: u8) -> Option<u
     (d <= max_dist).then_some(d)
 }
 
+/// The highest bit of each byte that is a letter or a digit, for eight bytes of ASCII.
+#[inline]
+const fn alphanumeric(eight: u64) -> u64 {
+    const ONES: u64 = u64::MAX / 255;
+    // No byte of ASCII reaches the next one with what is added here.
+    const fn from(eight: u64, first: u8) -> u64 {
+        eight + ONES * (0x80 - first as u64)
+    }
+    let small = eight | (ONES * 0x20);
+    let letter = from(small, b'a') & !from(small, b'z' + 1);
+    let digit = from(eight, b'0') & !from(eight, b'9' + 1);
+    (letter | digit) & (ONES * 0x80)
+}
+
 /// Walks alphanumeric token byte spans `(tok_idx, start_byte, end_byte)` in `text` (fast ASCII
 /// path + Unicode fallback), stopping early if `cb` returns `false`.
 #[inline]
 pub(crate) fn for_each_token_span(text: &str, mut cb: impl FnMut(usize, usize, usize) -> bool) {
     let mut tok_idx = 0usize;
     if text.is_ascii() {
-        let bytes = text.as_bytes();
-        let len = bytes.len();
-        let mut i = 0usize;
-        while i < len {
-            while i < len && !bytes[i].is_ascii_alphanumeric() {
-                i += 1;
+        // Eight bytes at a time: where a word starts or ends, a letter or digit has another sign beside it.
+        let (eights, rest) = text.as_bytes().as_chunks::<8>();
+        let mut last = [0; 8];
+        last[..rest.len()].copy_from_slice(rest);
+        let (mut start, mut in_tok, mut before) = (0, false, 0);
+        for (n, eight) in eights.iter().chain([&last]).enumerate() {
+            let inside = alphanumeric(u64::from_le_bytes(*eight));
+            let mut turns = inside ^ (inside << 8 | before);
+            before = inside >> 56;
+            while turns != 0 {
+                let at = n * 8 + turns.trailing_zeros() as usize / 8;
+                turns &= turns - 1;
+                if in_tok {
+                    if !cb(tok_idx, start, at) {
+                        return;
+                    }
+                    tok_idx += 1;
+                }
+                start = at;
+                in_tok = !in_tok;
             }
-            if i >= len {
-                break;
-            }
-            let s = i;
-            while i < len && bytes[i].is_ascii_alphanumeric() {
-                i += 1;
-            }
-            if !cb(tok_idx, s, i) {
-                return;
-            }
-            tok_idx += 1;
         }
     } else {
         let mut in_tok = false;
@@ -720,5 +737,51 @@ mod tests {
         english.with_stem_lower("policies", |a| {
             english.with_stem_lower("nurses", |b| assert_eq!((a, b), ("polici", "nurs")));
         });
+    }
+
+    /// Compares the words of an ASCII text with those that a walk over its bytes finds, also when the walk
+    /// is stopped after each of them.
+    fn check_spans(text: &str) {
+        let (mut want, mut start) = (Vec::new(), None);
+        for (at, b) in text.bytes().chain(std::iter::once(b' ')).enumerate() {
+            match start {
+                None if b.is_ascii_alphanumeric() => start = Some(at),
+                Some(from) if !b.is_ascii_alphanumeric() => {
+                    want.push((want.len(), from, at));
+                    start = None;
+                }
+                _ => {}
+            }
+        }
+        for stop in 1..=want.len() + 1 {
+            let mut found = Vec::new();
+            for_each_token_span(text, |n, from, to| {
+                found.push((n, from, to));
+                found.len() < stop
+            });
+            assert_eq!(found, want[..stop.min(want.len())], "{text:?} {stop}");
+        }
+    }
+
+    #[test]
+    fn words_of_ascii_are_those_of_a_walk_over_its_bytes() {
+        for len in 0..=40 {
+            for from in 0..=len {
+                for to in from..=len {
+                    // One word, and then the same place as a gap between two.
+                    for (inside, outside) in [("x", " "), ("-", "7")] {
+                        let sides = [outside.repeat(from), outside.repeat(len - to)];
+                        check_spans(&sides.join(&inside.repeat(to - from)));
+                    }
+                }
+            }
+        }
+        for b in 0..128 {
+            for at in 0..17 {
+                let b = char::from(b);
+                check_spans(&format!("{}a{b}Z{b}", " ".repeat(at)));
+                check_spans(&format!("{}{b}{b}9", "z".repeat(at)));
+            }
+        }
     }
 }

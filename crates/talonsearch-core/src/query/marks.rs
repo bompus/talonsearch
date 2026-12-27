@@ -50,12 +50,13 @@ pub(super) struct Marks<'a> {
 
 /// The bit of `letter` in `first_letters`, or all of them for one that is not ASCII. A word that starts
 /// with an accent of its own letter, as `é` does, so gets the closer look that takes the accent off.
+#[inline]
 fn letter_bit(letter: u8) -> u64 {
-    match letter {
-        b'0'..=b'9' => 1 << (letter - b'0'),
-        b'a'..=b'z' => 1 << (letter - b'a' + 10),
-        b'A'..=b'Z' => 1 << (letter - b'A' + 10),
-        _ => u64::MAX,
+    if letter.is_ascii() {
+        // Large and small letters have one place, apart from those of the digits.
+        1 << ((letter & 31) + (letter >> 6) * 32)
+    } else {
+        u64::MAX
     }
 }
 
@@ -101,7 +102,7 @@ impl<'a> Marks<'a> {
         // Only the English stemmer and none are known to keep the first letter of a word.
         let kept = matches!(stemmer, StemmerMode::English | StemmerMode::None);
         let first_letters = if kept {
-            let first = |word: &String| letter_bit(word.bytes().next().unwrap_or(0));
+            let first = |word: &String| word.bytes().next().map_or(u64::MAX, letter_bit);
             // The stems of a pattern are also those of the words that fit it as they are written.
             let letters = words.iter().filter(|_| mode != HighlightMode::Infix).map(first);
             letters

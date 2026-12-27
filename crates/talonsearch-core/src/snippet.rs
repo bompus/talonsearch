@@ -240,11 +240,19 @@ fn around(text: &str, start: usize, least: usize, end: usize, max: usize) -> (us
 
 /// The place `n` characters before `at`, or the start of the text.
 fn back(text: &str, at: usize, n: usize) -> usize {
+    let from = at.saturating_sub(n);
+    if text.as_bytes()[from..at].is_ascii() {
+        return from;
+    }
     text[..at].char_indices().rev().take(n).last().map_or(at, |(i, _)| i)
 }
 
 /// The place `n` characters behind `at`, or the end of the text.
 fn forward(text: &str, at: usize, n: usize) -> usize {
+    let to = text.len().min(at.saturating_add(n));
+    if text.as_bytes()[at..to].is_ascii() {
+        return to;
+    }
     text[at..].char_indices().nth(n).map_or(text.len(), |(i, _)| at + i)
 }
 
