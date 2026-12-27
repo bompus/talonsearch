@@ -1,6 +1,7 @@
 //! Gets the documents out of an index, also of one whose words this version cannot search.
 
 use crate::analyzer::WORD_RULES;
+use crate::checked::{whole, Checked};
 use crate::memtable::{read_logged, read_wal, Logged};
 use crate::segment::{is_of_later_version, StoredSegment};
 use crate::shm::ShmReader;
@@ -57,6 +58,20 @@ impl std::fmt::Debug for StoredDocs {
     }
 }
 
+/// What an index has at one moment.
+struct Loaded {
+    segments: Vec<(StoredSegment, RoaringBitmap)>,
+    logged: Vec<DocInput>,
+    problems: Vec<String>,
+    /// The other files of each segment.
+    others: Vec<(String, Vec<Checked>)>,
+}
+
+/// The ID of a document, or an error when that part of `docids.bin` is damaged.
+fn id_of(segment: &StoredSegment, doc: u32) -> io::Result<u64> {
+    whole(|| Ok(segment.external_id(doc)))
+}
+
 /// Documents that one thread reads.
 enum Piece<'a> {
     /// By their numbers in the segment. Each block is in one piece, unless its documents are packed one by
@@ -94,33 +109,51 @@ impl StoredDocs {
         let schema = EngineCore::read_schema(root_dir)?;
         // A copy of an index can lack it. Then no program has the index open for writing.
         let shm = ShmReader::open(&root_dir.join("state.shm")).ok();
-        let (segments, logged, problems) = EngineCore::until_one_moment(|| {
-            let Some(shm) = &shm else {
-                let (generation, loaded) = Self::load(root_dir, Access::Write)?;
-                let now = EngineCore::read_manifest(root_dir)?.generation;
-                return Ok((now == generation).then_some(loaded));
-            };
-            let loaded = EngineCore::load_at_one_moment(root_dir, shm, |access| {
-                Self::load(root_dir, access)
+        let Loaded { segments, logged, mut problems, others } =
+            EngineCore::until_one_moment(|| {
+                let Some(shm) = &shm else {
+                    let (generation, loaded) = Self::load(root_dir, Access::Write)?;
+                    let now = EngineCore::read_manifest(root_dir)?.generation;
+                    return Ok((now == generation).then_some(loaded));
+                };
+                let loaded = EngineCore::load_at_one_moment(root_dir, shm, |access| {
+                    Self::load(root_dir, access)
+                })?;
+                Ok(loaded.map(|(_, loaded)| loaded))
             })?;
-            Ok(loaded.map(|(_, loaded)| loaded))
-        })?;
+        for (name, files) in others {
+            let is_wrong = |file: &&Checked| file.all().is_err();
+            let wrong: Vec<_> = files.par_iter().filter(is_wrong).map(Checked::name).collect();
+            if !wrong.is_empty() {
+                problems.push(format!(
+                    "damaged in {name}: {}; no document is missing by that, but searches need it",
+                    wrong.join(", ")
+                ));
+            }
+        }
         let mapper = Arc::new(DocMapper::new(&schema));
         Ok(Self { schema, mapper, segments, logged, problems })
     }
 
-    #[expect(clippy::type_complexity, reason = "the fields of `Self`, for one caller")]
-    fn load(
-        root_dir: &Path,
-        access: Access,
-    ) -> io::Result<(u64, (Vec<(StoredSegment, RoaringBitmap)>, Vec<DocInput>, Vec<String>))> {
+    /// With the generation that it read.
+    fn load(root_dir: &Path, access: Access) -> io::Result<(u64, Loaded)> {
         let manifest = EngineCore::read_manifest(root_dir)?;
-        let (mut segments, mut problems) = (Vec::new(), Vec::new());
+        let (mut segments, mut problems, mut others) = (Vec::new(), Vec::new(), Vec::new());
         for entry in &manifest.segments {
             let name = &entry.name;
-            let segment = match StoredSegment::open(&root_dir.join(name)) {
-                Ok(segment) => segment,
-                Err(e) if is_of_later_version(&root_dir.join(name)) => return Err(e),
+            let dir = root_dir.join(name);
+            let segment = match StoredSegment::open_what_is_left(&dir) {
+                Ok((segment, sums, None)) => {
+                    others.push((name.clone(), sums.files_beside_documents(&dir)));
+                    segment
+                }
+                Ok((segment, _, Some(e))) => {
+                    problems.push(format!(
+                        "{e}. Without it, a wrong letter in a document of {name} is not noticed"
+                    ));
+                    segment
+                }
+                Err(e) if is_of_later_version(&dir) => return Err(e),
                 Err(e) => {
                     problems.push(format!("no document of {name} can be read: {e}"));
                     continue;
@@ -147,11 +180,18 @@ impl StoredDocs {
             problems.push("there is no l0.wal, which every index has; if it had documents, they are missing here, or are the version before".to_owned());
         }
         for (segment, dead) in &mut segments {
-            dead.extend(docs.keys().filter_map(|&id| segment.find_internal_id_by_ext_id(id)));
+            if segment.check_ids().is_ok() {
+                dead.extend(docs.keys().filter_map(|&id| segment.find_internal_id_by_ext_id(id)));
+            } else {
+                // They cannot be looked up, but those in the right parts can be read.
+                let is_logged =
+                    |&doc: &u32| id_of(segment, doc).is_ok_and(|id| docs.contains_key(&id));
+                dead.extend((0..segment.meta.doc_count).filter(is_logged));
+            }
         }
         let mut logged: Vec<DocInput> = docs.into_values().flatten().collect();
         logged.sort_unstable_by_key(|doc| doc.id);
-        Ok((manifest.generation, (segments, logged, problems)))
+        Ok((manifest.generation, Loaded { segments, logged, problems, others }))
     }
 
     /// The settings that the index was made with.
@@ -183,8 +223,8 @@ impl StoredDocs {
     }
 
     /// Hands over every document, or an error that names one which cannot be read. Ends with the first
-    /// error of `take`. The files have no checksums, so a single wrong byte can also change a letter
-    /// without an error. A backup has them.
+    /// error of `take`. The files of an earlier version have no checksums, so a single wrong byte there can
+    /// also change a letter without an error. A backup has them.
     pub fn each(
         &self,
         mut take: impl FnMut(io::Result<DocInput>) -> io::Result<()>,
@@ -308,7 +348,7 @@ impl StoredDocs {
                 segment.decode_stored_block(block as usize, |slot| is_live(first + slot as u32))
             }));
             if let Ok(Ok(docs)) = read {
-                if docs.len() == live.len() && docs.iter().all(|doc| self.is_whole(doc)) {
+                if docs.len() == live.len() && docs.iter().all(|doc| self.is_whole(segment, doc)) {
                     out.extend(docs.into_iter().map(Ok));
                     continue;
                 }
@@ -321,12 +361,17 @@ impl StoredDocs {
     /// The document, or an error that names it.
     fn read_one(&self, segment: &StoredSegment, doc: u32) -> io::Result<DocInput> {
         let read = catch_unwind(AssertUnwindSafe(|| segment.get_doc_by_internal_id(doc)));
-        if let Ok(Ok(found)) = read {
-            if self.is_whole(&found) {
-                return Ok(found);
-            }
+        let mut other = None;
+        match read {
+            Ok(Ok(found)) if self.is_whole(segment, &found) => return Ok(found),
+            // One of the files that all blocks need.
+            Ok(Err(e)) if !e.to_string().contains("docstore.bin") => other = Some(e),
+            _ => {}
         }
-        let id = segment.external_id(doc);
+        let id = id_of(segment, doc).map_err(|e| {
+            let why = format!("document number {doc} of {} cannot be read: {e}", segment.name());
+            io::Error::new(ErrorKind::InvalidData, why)
+        })?;
         let what = if self.mapper.has_string_ids() {
             // The text of the ID is in the same place. What is left is its hash.
             format!("a document whose ID is lost too, with the XXH64 {id:016x},")
@@ -334,16 +379,20 @@ impl StoredDocs {
             format!("document {id}")
         };
         let (name, block) = (segment.name(), doc as usize / segment.docstore_block_size());
-        Err(io::Error::new(
-            ErrorKind::InvalidData,
-            format!("{what} cannot be read: block {block} of {name}/docstore.bin is damaged"),
-        ))
+        let why = other.map_or_else(
+            || format!("block {block} of {name}/docstore.bin is damaged"),
+            |e| e.to_string(),
+        );
+        Err(io::Error::new(ErrorKind::InvalidData, format!("{what} cannot be read: {why}")))
     }
 
-    /// Whether the ID in the text is the one that the segment has for it, and the fields are JSON.
-    fn is_whole(&self, doc: &DocInput) -> bool {
-        (!self.mapper.has_string_ids() || crate::mapping::xxh64(doc.key.as_bytes()) == doc.id)
-            && (doc.extra.is_empty()
-                || serde_json::from_str::<serde::de::IgnoredAny>(&doc.extra).is_ok())
+    /// For a segment without checksums: whether the ID in the text is the one that the segment has for it,
+    /// and the fields are JSON.
+    fn is_whole(&self, segment: &StoredSegment, doc: &DocInput) -> bool {
+        segment.has_sums()
+            || (!self.mapper.has_string_ids()
+                || crate::mapping::xxh64(doc.key.as_bytes()) == doc.id)
+                && (doc.extra.is_empty()
+                    || serde_json::from_str::<serde::de::IgnoredAny>(&doc.extra).is_ok())
     }
 }

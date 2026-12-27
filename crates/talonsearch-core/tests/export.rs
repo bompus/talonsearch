@@ -270,14 +270,20 @@ fn a_damaged_file_costs_only_its_own_documents() {
         .max_by_key(|name| fs::metadata(whole.join(name).join("docstore.bin")).unwrap().len())
         .unwrap();
 
-    // Nothing that only a search needs has to be there.
+    // Nothing that only a search needs has to be there, but whoever moves the index should know.
     fresh();
     for name in &segments {
         for file in ["dict.zst", "infix.zst", "postings.bin", "positions.bin", "roaring.bin"] {
             fs::remove_file(hurt.join(name).join(file)).unwrap();
         }
     }
-    assert_eq!(read(&hurt), (want.clone(), vec![]));
+    let (docs, errors) = read(&hurt);
+    assert_eq!(docs, want);
+    assert_eq!(errors.len(), segments.len(), "{errors:?}");
+    for (name, error) in segments.iter().zip(&errors) {
+        assert!(errors.iter().any(|e| e.contains(name.as_str())), "{errors:?}");
+        assert!(error.contains("no document is missing by that"), "{error}");
+    }
 
     fresh();
     fs::write(hurt.join(largest).join("docids.bin"), "x").unwrap();
@@ -308,6 +314,57 @@ fn a_damaged_file_costs_only_its_own_documents() {
     fs::write(hurt.join("l0.wal"), &longer).unwrap();
     let (_, errors) = read(&hurt);
     assert_eq!(errors.len(), 1, "{errors:?}");
+}
+
+/// The checksums find what looks right: a letter in a text, an ID, a number in a list.
+#[test]
+fn one_wrong_byte_in_any_file_is_named_and_no_wrong_document_comes_out() {
+    let dir = TempDir::new("bytes");
+    let whole = dir.0.join("whole");
+    drop(make(&whole, serde_json::json!({})));
+    let (want, _) = read(&whole);
+    let hurt = dir.0.join("hurt");
+    copy(&whole, &hurt);
+    let mut files = 0;
+    for segment in fs::read_dir(&whole).unwrap().map(|e| e.unwrap().path()) {
+        if !segment.is_dir() {
+            continue;
+        }
+        for file in fs::read_dir(&segment).unwrap().map(|e| e.unwrap().path()) {
+            let bytes = fs::read(&file).unwrap();
+            let there = hurt.join(file.strip_prefix(&whole).unwrap());
+            for part in 0..5 {
+                if bytes.is_empty() {
+                    continue;
+                }
+                let mut wrong = bytes.clone();
+                wrong[(bytes.len() - 1) * part / 4] ^= 4;
+                fs::write(&there, wrong).unwrap();
+                let (docs, errors) = read(&hurt);
+                let what = format!("{part} of {}: {errors:?}", file.display());
+                // Nothing is lost with a block whose documents were all deleted or written again.
+                let is_deleted = file.ends_with("docstore.bin") && docs == want;
+                assert!(!errors.is_empty() || is_deleted, "{what}");
+                assert!(docs.iter().all(|doc| want.contains(doc)), "{what}");
+                let name = file.file_name().unwrap().to_str().unwrap();
+                if name == "docstore.dict" {
+                    assert!(
+                        errors.iter().all(|e| e.contains("docstore.dict is damaged")),
+                        "{what}"
+                    );
+                }
+                if !["docstore.bin", "docids.bin", "docstore.idx", "docstore.dict", "meta.json"]
+                    .contains(&name)
+                {
+                    assert_eq!((docs.len(), errors.len()), (want.len(), 1), "{what}");
+                }
+            }
+            fs::write(&there, bytes).unwrap();
+            files += 1;
+        }
+    }
+    assert!(files > 20, "{files}");
+    assert_eq!(read(&hurt), (want, vec![]));
 }
 
 /// The log has one write of three documents, and nothing behind it.

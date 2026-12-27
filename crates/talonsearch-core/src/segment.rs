@@ -1,6 +1,6 @@
 use crate::analyzer::{Analyzer, WORD_RULES};
 use crate::block_zstd::{Buffer, PackDict, Packer, UnpackDict, KEPT_ROOM};
-use crate::checked::{whole, write_sums, Checked, Damaged, SegmentSums};
+use crate::checked::{is_damaged, whole, write_sums, Checked, Damaged, SegmentSums};
 use crate::codec::{pack_bm25f_tf, read_varint, write_varint, zstd_decompress_into, ListEncoder};
 use crate::dict::{build_dicts, TermDict, TermMeta};
 use crate::doc::{deserialize_null_default, DocInput, FilterSpec};
@@ -3078,6 +3078,7 @@ impl MmapSegment {
             );
             return Err(io::Error::new(io::ErrorKind::InvalidData, why));
         }
+        stored.check_sums(&sums)?;
         let open = |name| sums.file(index_dir, name);
         let (postings, positions) = (open("postings.bin")?, open("positions.bin")?);
         let title_postings = open("title_postings.bin")?;
@@ -3286,7 +3287,36 @@ impl StoredSegment {
 
     /// Opens a segment of this format or an older one.
     pub fn open(index_dir: &Path) -> io::Result<Self> {
-        Self::open_with(index_dir, &Self::open_sums(index_dir)?)
+        let sums = Self::open_sums(index_dir)?;
+        let segment = Self::open_with(index_dir, &sums)?;
+        segment.check_sums(&sums).map(|()| segment)
+    }
+
+    /// `open` for whoever wants all documents that are left. Without right checksums, it goes on and says why
+    /// they are not there.
+    pub(crate) fn open_what_is_left(
+        index_dir: &Path,
+    ) -> io::Result<(Self, SegmentSums, Option<io::Error>)> {
+        let (sums, why) = match Self::open_sums(index_dir) {
+            Err(e) if is_damaged(&e) => (SegmentSums::unknown(index_dir), Some(e)),
+            sums => (sums?, None),
+        };
+        let segment = Self::open_with(index_dir, &sums)?;
+        let why = why.or_else(|| segment.check_sums(&sums).err());
+        Ok((segment, sums, why))
+    }
+
+    /// An error if the segment was written with checksums and has none.
+    fn check_sums(&self, sums: &SegmentSums) -> io::Result<()> {
+        if self.meta.has_sums && !sums.are_there() {
+            return Err(sums.missing().into());
+        }
+        Ok(())
+    }
+
+    /// Whether everything that is read of it is compared with checksums.
+    pub(crate) const fn has_sums(&self) -> bool {
+        self.has_sums
     }
 
     /// The checksums of a segment that this version can read, as a later one may have them in another form.
@@ -3304,9 +3334,6 @@ impl StoredSegment {
         let meta_file = sums.file(index_dir, "meta.json")?;
         let meta: SegmentMeta =
             serde_json::from_slice(meta_file.all()?).map_err(|e| meta_file.why(e))?;
-        if meta.has_sums && !sums.are_there() {
-            return Err(sums.missing().into());
-        }
 
         // Open files stay readable for a reader after a merge has deleted them.
         let open = |name| sums.file(index_dir, name);

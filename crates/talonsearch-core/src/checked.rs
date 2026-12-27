@@ -149,17 +149,24 @@ impl SegmentSums {
         Self { files: None, segment: String::new(), damaged: Arc::default() }
     }
 
-    pub(crate) fn open(dir: &Path) -> io::Result<Self> {
+    /// For a segment whose `sums.bin` cannot be read.
+    pub(crate) fn unknown(dir: &Path) -> Self {
         let segment = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        let files = match fs::read(dir.join(SUMS)) {
+        Self { files: None, segment, damaged: Arc::default() }
+    }
+
+    pub(crate) fn open(dir: &Path) -> io::Result<Self> {
+        let mut sums = Self::unknown(dir);
+        match fs::read(dir.join(SUMS)) {
             Ok(bytes) => {
-                let wrong = || Damaged(format!("{segment}/{SUMS} is damaged; {}", remedy(SUMS)));
-                Some(parse(&bytes).ok_or_else(wrong)?)
+                let wrong =
+                    || Damaged(format!("{}/{SUMS} is damaged; {}", sums.segment, remedy(SUMS)));
+                sums.files = Some(parse(&bytes).ok_or_else(wrong)?);
             }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
-        };
-        Ok(Self { files, segment, damaged: Arc::default() })
+        }
+        Ok(sums)
     }
 
     /// The error of a file that cannot be read, with its name and what to do.
@@ -223,6 +230,14 @@ impl SegmentSums {
             }
         }
         Ok(file)
+    }
+
+    /// The files of the segment that no document is read from, to look for damage in them. None without
+    /// checksums, as nothing would find it.
+    pub(crate) fn files_beside_documents(&self, dir: &Path) -> Vec<Checked> {
+        let names =
+            SEGMENT_FILES.iter().filter(|name| self.are_there() && comes_from_documents(name));
+        names.filter_map(|name| self.file(dir, name).ok()).collect()
     }
 
     /// Whether there are checksums. Segments of earlier versions have none.
@@ -368,6 +383,10 @@ impl Checked {
         let mmap = unsafe { Mmap::map(&File::open(path)?)? };
         let (segment, damaged) = ("a test".to_owned(), Arc::default());
         Ok(Self { mmap, sums: None, segment, name: "its file", damaged, broken: None })
+    }
+
+    pub(crate) const fn name(&self) -> &'static str {
+        self.name
     }
 
     pub(crate) fn len(&self) -> usize {
