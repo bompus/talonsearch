@@ -664,6 +664,19 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
       let dir = served("padded", source, {});
       if (pg) {
         // As a number it would be another text than the one that the table has.
+        for (const [i, other] of ["7 ", "7\n"].entries()) {
+          await sql.unsafe(`CREATE TABLE spaced_${i} (id varchar(10) PRIMARY KEY, title text)`);
+          await sql.unsafe(`INSERT INTO spaced_${i} VALUES ('${other}', 'First')`);
+          const spaced = served(
+            `spaced-${i}`,
+            { query: `SELECT id, title FROM spaced_${i}`, follow: { [`spaced_${i}`]: "id" } },
+            {},
+          );
+          for (const command of ["check", "serve"]) {
+            const r = run(spaced, [command], { DATABASE_URL: db.url });
+            expect([r.code, r.out + r.err]).toEqual([1, expect.stringContaining("id_type")]);
+          }
+        }
         for (const command of ["check", "serve"]) {
           const r = run(dir, [command], { DATABASE_URL: db.url });
           expect([r.code, r.out + r.err]).toEqual([1, expect.stringContaining("0007")]);
@@ -706,6 +719,9 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
           expect(indexed(dir)["7"]).toBe("First: ");
           db.exec("DELETE FROM later WHERE id = '0007'");
           await until(p.log, async () => (await stale(dir)).length === 0);
+          db.exec("INSERT INTO later VALUES ('7 ', 'Other')");
+          await until(p.log, async () => (await stale(dir)).includes("posts"));
+          expect(indexed(dir)["7"]).toBe("First: ");
         } finally {
           await p.stop();
         }

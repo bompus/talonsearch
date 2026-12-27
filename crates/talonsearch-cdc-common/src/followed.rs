@@ -385,10 +385,10 @@ pub fn rows_with_ids(query: &str, id_name: &str, ids: &[DocRef], dialect: Dialec
     )
 }
 
-/// Whether PostgreSQL would not find the number that an ID stands for, as with the text `0007`. MySQL
-/// makes a number of the text, and PostgreSQL fills up a `char(n)` with spaces.
+/// Whether PostgreSQL would not find the number that an ID stands for, as with the texts `0007` and `7 `.
+/// MySQL makes a number of the text.
 fn is_other_text(r: &DocRef, text: &str, dialect: Dialect) -> bool {
-    dialect == Dialect::Postgres && r.key.is_empty() && text.trim_end() != r.id.to_string()
+    dialect == Dialect::Postgres && r.key.is_empty() && text != r.id.to_string()
 }
 
 /// Fails when the row of a document could not be found again by its ID, `text` in the database.
