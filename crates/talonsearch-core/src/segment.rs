@@ -47,6 +47,11 @@ const ONE_BY_ONE_WITHOUT_SUMS: [u8; 4] = *b"TDS1";
 /// Keeps compaction peak RAM strictly bounded at O(1 wave) even on 10M+ document indexes,
 /// while compacting <= 400K-doc indexes into a single optimal segment.
 pub const COMPACT_WAVE_MAX_DOCS: usize = 400_000;
+/// The words of a segment are written in this many parts, which threads take one by one. So many that a
+/// few frequent words do not keep one thread busy alone at the end. The same number for any number of
+/// threads, because it decides the order of the words in the files: the same documents always give the
+/// same files.
+const WORD_PARTS: usize = 128;
 const WAVE_TARGET_BYTES: usize = 256 * 1024 * 1024;
 const TOMBSTONE_DELTA_LIMIT: usize = 256;
 
@@ -1696,25 +1701,21 @@ fn encode_final_sharded<'a>(
     avgdl_body: f32,
     index_dir: &Path,
 ) -> io::Result<EncodedTermsResult<'a>> {
-    // Fine-grained sharding (4× threads, 64..=128) eliminates Zipfian tail-straggler shards where
-    // several top-frequency terms collide onto a single core.
-    let num_shards = (threads * 4).clamp(64, 128);
-
     let shards =
-        WordShards::new(tables, num_shards, |table| table.term_spans.len(), WordTable::term_bytes);
+        WordShards::new(tables, WORD_PARTS, |table| table.term_spans.len(), WordTable::term_bytes);
 
     // Each worker takes the next shard, so they are ready about in the order they are written in, and
     // few wait in memory.
     let next_shard = AtomicUsize::new(0);
     let writer = Mutex::new(ShardWriter::create(index_dir)?);
-    (0..threads.min(num_shards)).into_par_iter().with_max_len(1).try_for_each(|_| {
+    (0..threads.min(WORD_PARTS)).into_par_iter().with_max_len(1).try_for_each(|_| {
         let mut lists = ListEncoder::default();
         // The same without what is not in a title, for Pass-1 title-first search.
         let mut title_lists = ListEncoder::default();
         let mut room = MergeRoom::default();
         loop {
             let shard_i = next_shard.fetch_add(1, Ordering::Relaxed);
-            if shard_i >= num_shards {
+            if shard_i >= WORD_PARTS {
                 source.finish(&room);
                 return Ok::<_, io::Error>(());
             }
@@ -3755,7 +3756,7 @@ mod tests {
             format!("{start}{end}{number}")
         };
         let words = |from: u64| (from..from + 9).map(word).collect::<Vec<_>>().join(" ");
-        let docs: Vec<DocInput> = (1..=2500)
+        let docs: Vec<DocInput> = (1..=9500)
             .map(|id| DocInput {
                 id,
                 title: word(id * 7),
@@ -3770,9 +3771,12 @@ mod tests {
             std::fs::remove_dir_all(&dir).unwrap();
             files
         };
-        let (one, four) = (build(1), build(4));
+        let one = build(1);
         assert!(one.len() > 8);
-        assert_same_files(&one, &four, "threads");
+        // Each thread gets 512 documents or more, so this is 18 at most.
+        for threads in [4, 12, 48] {
+            assert_same_files(&one, &build(threads), &format!("{threads} threads"));
+        }
     }
 
     fn new_dir(name: &str) -> PathBuf {
