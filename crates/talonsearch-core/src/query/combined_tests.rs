@@ -1598,3 +1598,48 @@ fn an_explanation_has_only_the_words_that_made_the_score() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+/// The marks of a text that is read in many pieces are those of its lines, one by one.
+#[test]
+fn a_long_text_is_marked_as_its_lines_are() {
+    let random = &mut Random(77);
+    let line = |random: &mut Random| random.words(12).join(" ") + ".";
+    let lines: Vec<String> = (0..400).map(|_| line(random)).collect();
+    // A word that nothing looks for, so that no phrase goes from one line into the next.
+    let gap = " x ".repeat(40);
+    let title = lines.join(&gap);
+    let mut docs = vec![DocInput { id: 1, title, ..DocInput::default() }];
+    let short =
+        |(line, id): (&String, u64)| DocInput { id, title: line.clone(), ..DocInput::default() };
+    docs.extend(lines.iter().zip(2..).map(short));
+    let (dir, engine) = engine_with("combined_long", &docs, true);
+    for query in [
+        "red* OR \"paid leave\" OR \"mug policy\"~3",
+        "\"*ave mug*\" OR \"red mug policy\"~32 OR *ea*",
+        "nurse OR \"red red\"~5 OR \"mug red\"",
+    ] {
+        let mut req = SearchRequest { limit: 1_000, ..parse_query(query, 10) };
+        req.query.set_highlight(true);
+        req.query = QueryKind::Combined {
+            all: vec![],
+            any: vec![QueryKind::MatchAll],
+            none: vec![],
+            prefer: vec![{
+                req.query.set_highlight(false);
+                req.query
+            }],
+            highlight: true,
+        };
+        let hits = engine.search(&req).unwrap().hits;
+        let title = |id| {
+            let hit = hits.iter().find(|h| h.id == id).unwrap();
+            hit.highlighted_title.clone().unwrap()
+        };
+        let want: Vec<String> = (2..402).map(title).collect();
+        let marks = want.join("").matches("<mark>").count();
+        assert!(marks > 100, "{query}: {marks}");
+        assert_eq!(title(1), want.join(&gap), "{query}");
+    }
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}

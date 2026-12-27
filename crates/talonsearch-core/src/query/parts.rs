@@ -3,16 +3,19 @@
 use super::combined::score_parts;
 use super::cursor::InternalHit;
 use super::expand::Searched;
-use super::marks::{is_marked_whole, marked};
+use super::marks::{is_marked_whole, marked, MAX_SLOP};
 use super::plan::Plan;
 use super::Marked;
 use crate::analyzer::{for_each_token_span, with_lower, Analyzer};
-use crate::doc::{FieldMask, FieldWeights, PartExplain, SearchRequest, TermExplain};
+use crate::doc::{
+    FieldMask, FieldWeights, PartExplain, SearchRequest, TermExplain, MAX_PHRASE_WORDS,
+};
 use crate::memtable::L0Memtable;
 use crate::schema::StemmerMode;
 use crate::segment::MmapSegment;
 use crate::snippet::{Found, Parts, SnippetOpts};
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::cmp::Reverse;
 use std::sync::Arc;
 
 /// What is marked of a part.
@@ -73,6 +76,17 @@ pub(super) struct Marker<'a> {
     places: usize,
     /// How many different things can be marked.
     count: usize,
+}
+
+/// Words that are read before the phrases among them are looked for. Longer than any phrase, so that each
+/// one that starts in a piece ends in the next one at the latest.
+const PIECE: usize = if cfg!(test) { 300 } else { 4_096 };
+const _: () = assert!(PIECE > MAX_PHRASE_WORDS + MAX_SLOP as usize);
+
+/// Gives the marks that start before `upto`, in order. Of two that start together the longer one is first.
+fn give(marks: &mut Vec<Found>, upto: usize, out: &mut dyn FnMut(Found)) {
+    marks.sort_unstable_by_key(|&(start, end, number)| (start, Reverse(end), number));
+    marks.drain(..marks.partition_point(|m| m.0 < upto)).for_each(out);
 }
 
 impl<'a> Marker<'a> {
@@ -142,19 +156,29 @@ impl<'a> Marker<'a> {
         }
     }
 
-    /// What to mark in the text of a field: the matches of the parts that looked there.
-    fn find(&self, text: &str, field: u32, max: usize) -> Vec<Found> {
+    /// Calls `out` with what to mark in the text of a field, in order: the matches of the parts that looked
+    /// there. It keeps those of `PIECE` words or two at most, however long the text is.
+    fn find(&self, text: &str, field: u32, max: usize, out: &mut dyn FnMut(Found)) {
         if !self.weights.is_none_or(|w| w.has(field))
             || !self.shown.iter().any(|s| s.fields.has(field))
         {
-            return Vec::new();
+            return;
         }
         let mut marks: Vec<Found> = Vec::new();
         // For each stem of a phrase its places in the text.
         let mut places: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); self.places];
         // The patterns that a word fits as it is written.
         let mut fits: Vec<usize> = Vec::new();
+        // Where each part can match again, as phrases do not overlap themselves.
+        let mut free = vec![0; self.shown.len()];
+        // The word that the last piece ended with, and where it starts.
+        let mut before = (0, 0);
         for_each_token_span(text, |at, start, end| {
+            if at == before.0 + PIECE {
+                self.phrases(&mut places, before.0, field, &mut free, &mut marks);
+                give(&mut marks, before.1, out);
+                before = (at, start);
+            }
             fits.clear();
             with_lower(&text[start..end], |word| {
                 for (part, s) in self.shown.iter().enumerate() {
@@ -197,37 +221,49 @@ impl<'a> Marker<'a> {
             });
             true
         });
+        self.phrases(&mut places, usize::MAX, field, &mut free, &mut marks);
+        give(&mut marks, usize::MAX, out);
+    }
+
+    /// Finds the phrases that start before the word `upto`, and forgets the places before it.
+    fn phrases(
+        &self,
+        places: &mut [Vec<(usize, usize, usize)>],
+        upto: usize,
+        field: u32,
+        free: &mut [usize],
+        marks: &mut Vec<Found>,
+    ) {
         for (part, s) in self.shown.iter().enumerate() {
-            if let (Mark::Phrase { slop, .. }, true) = (&s.mark, s.fields.has(field)) {
-                let lists: Vec<_> = self.numbers[part].iter().map(|&n| &places[n]).collect();
-                let Some((first, others)) = lists.split_first() else { continue };
-                let mut from = 0;
-                for &(at, start, end) in *first {
-                    // Phrases do not overlap themselves.
-                    if start < from {
-                        continue;
-                    }
-                    let most = at + others.len() + (*slop).min(32) as usize;
-                    let last = others.iter().try_fold((at, start, end), |before, list| {
-                        let next = list.partition_point(|p| p.0 <= before.0);
-                        list.get(next).copied().filter(|p| p.0 <= most)
-                    });
-                    if let Some((_, _, end)) = last {
-                        marks.push((start, end, part));
-                        from = end;
-                    }
+            let (Mark::Phrase { slop, .. }, true) = (&s.mark, s.fields.has(field)) else {
+                continue;
+            };
+            let lists: Vec<_> = self.numbers[part].iter().map(|&n| &places[n]).collect();
+            let Some((first, others)) = lists.split_first() else { continue };
+            for &(at, start, end) in first.iter().take_while(|p| p.0 < upto) {
+                if start < free[part] {
+                    continue;
+                }
+                let most = at + others.len() + (*slop).min(MAX_SLOP) as usize;
+                let last = others.iter().try_fold((at, start, end), |before, list| {
+                    let next = list.partition_point(|p| p.0 <= before.0);
+                    list.get(next).copied().filter(|p| p.0 <= most)
+                });
+                if let Some((_, _, end)) = last {
+                    marks.push((start, end, part));
+                    free[part] = end;
                 }
             }
         }
-        // Of two that start together the longer one is marked.
-        marks.sort_unstable_by_key(|&(start, end, number)| (start, std::cmp::Reverse(end), number));
-        marks
+        for list in places {
+            list.drain(..list.partition_point(|p| p.0 < upto));
+        }
     }
 
     /// The snippet and the title of a document with marks.
     pub(super) fn of(&self, title: &str, code: &str, body: &str) -> Marked {
         marked(title, code, body, self.count, self.opts, |text, field, max, out| {
-            self.find(text, field, max).into_iter().for_each(out);
+            self.find(text, field, max, out);
         })
     }
 }

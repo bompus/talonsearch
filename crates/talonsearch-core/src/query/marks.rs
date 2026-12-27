@@ -13,7 +13,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 
 /// The most words that a loose phrase can have between its own, as in `match_phrase_with_slop`.
-const MAX_SLOP: u32 = 32;
+pub(super) const MAX_SLOP: u32 = 32;
 
 /// The most words that a page remembers, and the most bytes of one.
 const MAX_KNOWN: usize = 1 << 16;
