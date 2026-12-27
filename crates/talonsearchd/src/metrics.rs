@@ -235,6 +235,13 @@ pub(crate) fn prometheus(reg: &IndexRegistry) -> String {
                 copies.iter().map(|c| (label(&c.index), c.failures as f64)).collect();
             let help = "Times that following the leader failed. Each is tried again.";
             family("talonsearch_copy_failures_total", "counter", help, &failures);
+            let look = &cluster.looking;
+            let help = "Whether the leader told which indexes it has when it was last asked.";
+            let answers = u64::from(look.problem.lock().is_none());
+            family("talonsearch_leader_answers", "gauge", help, &one(answers));
+            let help = "Times that asking the leader for its indexes failed.";
+            let failures = look.failures.load(Ordering::Relaxed);
+            family("talonsearch_leader_failures_total", "counter", help, &one(failures));
         } else {
             let copies: Vec<_> = sizes
                 .iter()

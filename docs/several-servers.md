@@ -50,6 +50,8 @@ A copy fetches the leader's indexes to its own disk, follows every write, and an
 
 **How far behind a copy is:** `behind_seconds` says that the copy has every write that the leader had taken that long ago. Up to a second is normal when nothing is written, because the leader then answers once a second. It is `null` when the copy has not reached the leader since it started, and it grows when the leader is gone; `problem` then says why. A load balancer can leave out a copy that is too far behind. [`GET /metrics`](slow-searches.md) has the same as `talonsearch_copy_behind_seconds`.
 
+**When a copy cannot find out which indexes the leader has,** for example with a wrong secret, `/health` says why in a `problem` of its own, beside `leader`. `ok` is false then as long as the copy has no index to search. With one, it goes on answering, and `ok` stays true.
+
 **What is copied:** every index of the leader with its settings, also one that is created later. An index in the `indexes` of a copy must have the settings of the leader's, or it is not copied and `problem` names the difference. The leader reads its `source`; a copy ignores it.
 
 **What is not copied:** more than 1,000 indexes, and on Windows and macOS a second index whose name differs only in upper and lower case, or on Windows one named like a device, such as `aux`. `problem` or the log of the copy says so.

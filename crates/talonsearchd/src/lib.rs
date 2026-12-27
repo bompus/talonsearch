@@ -2375,15 +2375,18 @@ fn dispatch_http(
                 "Allow: GET, OPTIONS",
             );
         }
+        let (indexes, cluster) = (reg.list(), reg.cluster.as_ref().map(Cluster::health));
+        // A copy with indexes answers searches without its leader. One without any is of no use.
+        let is_lost = cluster.as_ref().is_some_and(|c| c.problem.is_some());
         let resp = HealthResp {
-            ok: true,
+            ok: !is_lost || !indexes.is_empty(),
             version: talonsearch_core::VERSION,
             git_sha: talonsearch_core::GIT_SHA,
-            indexes: reg.list(),
+            indexes,
             stale: reg.stale(),
             upgrading: reg.outdated(true),
             outdated: reg.outdated(false),
-            cluster: reg.cluster.as_ref().map(Cluster::health),
+            cluster,
         };
         let _ = serde_json::to_writer(&mut *json_buf, &resp);
         return ("200 OK", None);

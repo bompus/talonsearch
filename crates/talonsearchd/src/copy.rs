@@ -60,6 +60,21 @@ pub(crate) struct CopyHealth {
 #[derive(Default)]
 pub(crate) struct Copying(Mutex<BTreeMap<String, Arc<Progress>>>);
 
+const NOT_ASKED_YET: &str = "the leader has not answered yet";
+
+/// How the search for the indexes of the leader goes.
+pub(crate) struct Looking {
+    /// Why it is not known now which indexes the leader has.
+    pub(crate) problem: Mutex<Option<String>>,
+    pub(crate) failures: AtomicU64,
+}
+
+impl Default for Looking {
+    fn default() -> Self {
+        Self { problem: Mutex::new(Some(NOT_ASKED_YET.to_owned())), failures: AtomicU64::new(0) }
+    }
+}
+
 impl Copying {
     pub(crate) fn has(&self, name: &str) -> bool {
         self.0.lock().contains_key(name)
@@ -152,50 +167,58 @@ pub(crate) fn start(reg: &Arc<IndexRegistry>, dirs: Vec<(String, CopyDir)>) -> i
     let look = move || {
         let Some(cluster) = &reg.cluster else { return };
         let Some(leader) = cluster.options.leader().map(str::to_owned) else { return };
-        let mut client = Client::new(leader.clone(), cluster.options.secret.clone());
-        let mut problem = None;
+        let mut client = Client::new(leader, cluster.options.secret.clone());
         loop {
-            for name in cluster.copying.waiting() {
-                follow(&reg, name, None);
-            }
-            let names = client.get("/cluster/indexes", MAX_NAMES_BYTES).and_then(|raw| {
-                check_format(&raw)?;
-                let names: Names = serde_json::from_slice(&raw)?;
-                for name in names.indexes {
-                    if !is_valid_index_name(&name) || cluster.copying.has(&name) {
-                        continue;
-                    }
-                    if cluster.copying.is_full() {
-                        return Err(io::Error::other(format!(
-                            "copies work for up to {MAX_INDEXES} indexes; '{name}' is not copied"
-                        )));
-                    }
-                    if let Some(why) = cluster.copying.refusal(&name, cfg!(windows), FOLDS_CASE) {
-                        talonsearch_core::log!(
-                            "talonsearchd: index '{name}' cannot be copied: {why}"
-                        );
-                        let problem = Mutex::new(Some(why));
-                        let refused = Progress { problem, is_refused: true, ..Progress::default() };
-                        cluster.copying.0.lock().insert(name, Arc::new(refused));
-                        continue;
-                    }
-                    follow(&reg, name, None);
-                }
-                Ok(())
-            });
-            let now = names.as_ref().err().map(ToString::to_string);
-            if now != problem {
-                if let Some(e) = &now {
-                    talonsearch_core::log!("talonsearchd: {e}");
-                } else {
-                    talonsearch_core::log!("talonsearchd: {leader} answers again");
-                }
-                problem = now;
-            }
+            find_indexes(&reg, &mut client);
             thread::sleep(LOOK_FOR_INDEXES);
         }
     };
     thread::Builder::new().name("talon-look".into()).spawn(look).map(drop)
+}
+
+/// Asks the leader once for the names of its indexes, and follows the new ones.
+fn find_indexes(reg: &Arc<IndexRegistry>, client: &mut Client) {
+    let Some(cluster) = &reg.cluster else { return };
+    for name in cluster.copying.waiting() {
+        follow(reg, name, None);
+    }
+    let names = client.get("/cluster/indexes", MAX_NAMES_BYTES).and_then(|raw| {
+        check_format(&raw)?;
+        let names: Names = serde_json::from_slice(&raw)?;
+        for name in names.indexes {
+            if !is_valid_index_name(&name) || cluster.copying.has(&name) {
+                continue;
+            }
+            if cluster.copying.is_full() {
+                return Err(io::Error::other(format!(
+                    "copies work for up to {MAX_INDEXES} indexes; '{name}' is not copied"
+                )));
+            }
+            if let Some(why) = cluster.copying.refusal(&name, cfg!(windows), FOLDS_CASE) {
+                talonsearch_core::log!("talonsearchd: index '{name}' cannot be copied: {why}");
+                let problem = Mutex::new(Some(why));
+                let refused = Progress { problem, is_refused: true, ..Progress::default() };
+                cluster.copying.0.lock().insert(name, Arc::new(refused));
+                continue;
+            }
+            follow(reg, name, None);
+        }
+        Ok(())
+    });
+    let now = names.err().map(|e| e.to_string());
+    let look = &cluster.looking;
+    if now.is_some() {
+        look.failures.fetch_add(1, Ordering::Relaxed);
+    }
+    let was = std::mem::replace(&mut *look.problem.lock(), now.clone());
+    if let Some(e) = now {
+        if was.as_ref() != Some(&e) {
+            talonsearch_core::log!("talonsearchd: {e}");
+        }
+    } else if was.is_some_and(|was| was != NOT_ASKED_YET) {
+        let leader = cluster.options.leader().unwrap_or_default();
+        talonsearch_core::log!("talonsearchd: {leader} answers again");
+    }
 }
 
 /// Gives an index a thread that follows the leader. When there is none to have, it gets one later.
@@ -820,6 +843,51 @@ mod tests {
         assert!(here.sizes().documents > 50 && here.sizes().documents == there.sizes().documents);
         assert_eq!(search(&copy.reg).0, "200 OK");
         assert_eq!(copy.reg.outdated(false), Vec::<String>::new());
+    }
+
+    /// A new copy knows no index yet, so none can tell what is wrong.
+    #[test]
+    fn a_copy_that_cannot_find_out_the_indexes_says_so() {
+        let (_leader, copy, dir) = leader_and_copy("looking");
+        let url = copy.reg.leader().unwrap().to_owned();
+        let told = || {
+            let mut out = Vec::new();
+            let get = |path, out: &mut Vec<u8>| {
+                dispatch_http("GET", path, "", b"", Default::default(), &copy.reg, out, &mut None);
+                String::from_utf8(out.clone()).unwrap()
+            };
+            let health: serde_json::Value =
+                serde_json::from_str(&get("/health", &mut out)).unwrap();
+            (
+                health["ok"] == true,
+                health["problem"].as_str().map(str::to_owned),
+                get("/metrics", &mut out),
+            )
+        };
+        assert_eq!(told().1.as_deref(), Some(NOT_ASKED_YET));
+        let options = |secret| ClusterOptions::new(secret, Some(&url)).unwrap();
+        let mut wrong = Client::new(url.clone(), options("not-the-secret-of-it").secret);
+        find_indexes(&copy.reg, &mut wrong);
+        let (ok, problem, metrics) = told();
+        assert!(
+            !ok && problem.as_ref().is_some_and(|p| p.contains("another secret")),
+            "{problem:?}"
+        );
+        assert!(metrics.contains("talonsearch_leader_answers 0\n"), "{metrics}");
+        assert!(metrics.contains("talonsearch_leader_failures_total 1\n"), "{metrics}");
+
+        let mut right = Client::new(url.clone(), options("the-secret-of-this-test").secret);
+        find_indexes(&copy.reg, &mut right);
+        let (ok, problem, metrics) = told();
+        assert!(ok && problem.is_none(), "{problem:?}");
+        assert!(metrics.contains("talonsearch_leader_answers 1\n"), "{metrics}");
+
+        // With something to search it is of use without its leader, and nobody should take it away.
+        let engine = TalonEngine::create_empty(&dir.0.join("alone"), IndexSchema::default());
+        copy.reg.put("docs", Served::new(Arc::new(engine.unwrap())));
+        find_indexes(&copy.reg, &mut wrong);
+        let (ok, problem, _) = told();
+        assert!(ok && problem.is_some());
     }
 
     /// By the routes of one index and by those of several.

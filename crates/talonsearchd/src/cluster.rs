@@ -11,7 +11,7 @@
 //! secret gets a thread of its own before its first request is answered. An answer can wait for a write,
 //! for a disk or for a copy that reads slowly, and must not take the threads of searches.
 
-use crate::copy::{CopyHealth, Copying};
+use crate::copy::{CopyHealth, Copying, Looking};
 use crate::{write_json_err, IndexRegistry, ServeOutcome, Served, WorkerScratch};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -141,6 +141,7 @@ pub(crate) struct Cluster {
     pub(crate) options: ClusterOptions,
     /// Empty on a leader.
     pub(crate) copying: Copying,
+    pub(crate) looking: Looking,
     connections: Arc<AtomicUsize>,
 }
 
@@ -158,7 +159,12 @@ pub(crate) type Refused = (&'static str, &'static str, String);
 
 impl Cluster {
     pub(crate) fn new(options: ClusterOptions) -> Self {
-        Self { options, copying: Copying::default(), connections: Arc::default() }
+        Self {
+            options,
+            copying: Copying::default(),
+            looking: Looking::default(),
+            connections: Arc::default(),
+        }
     }
 
     pub(crate) fn place(&self) -> Result<Place, Refused> {
@@ -390,6 +396,9 @@ pub(crate) struct ClusterHealth<'a> {
     role: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     leader: Option<&'a str>,
+    /// Why a copy does not know now which indexes the leader has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) problem: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     copies: Option<Vec<CopyHealth>>,
 }
@@ -400,6 +409,7 @@ impl Cluster {
         ClusterHealth {
             role: if leader.is_some() { "copy" } else { "leader" },
             leader,
+            problem: leader.and_then(|_| self.looking.problem.lock().clone()),
             copies: leader.map(|_| self.copying.health()),
         }
     }

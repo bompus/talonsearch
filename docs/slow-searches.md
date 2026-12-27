@@ -15,6 +15,7 @@ What people searched for is left out of `GET /slow`, because it can be personal 
 | `talonsearch_background_runs_total`, `_seconds_total`, `_failures_total` | Background flushes and merges, by `index` and `job`. Failures that keep rising mean the disk is full or cannot be written      |
 | `talonsearch_index_stale`                                                | `1` while an index filled from a database may be behind it                                                                     |
 | `talonsearch_copy_behind_seconds`, `talonsearch_copy_failures_total`     | On a [copy](several-servers.md): it has every write that the leader had taken this long ago, and how often following it failed |
+| `talonsearch_leader_answers`, `talonsearch_leader_failures_total`        | On a copy: `1` if the leader told which indexes it has when it was last asked, and how often it did not                        |
 | `talonsearch_copies`, `talonsearch_kept_for_copies_bytes`                | On a leader: servers that copy an index, and bytes of replaced files that they still need                                      |
 | `talonsearch_connections`, `talonsearch_build_info`                      | Open connections, and the running version and its `zstd` (`bun` or `c`)                                                        |
 
