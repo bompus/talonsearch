@@ -630,12 +630,23 @@ fn a_missing_file_ends_no_search_that_does_not_need_it() {
         "*",
     ];
     let in_body = ["saucers", "sauc* AND all", "\"*ll sauc*\" OR zz*", "@body saucers -(*zz* mug)"];
+    // Nor does a part that has to be there and is not need the lists of the others.
+    let unneeded = [
+        "*",
+        "zz* OR nothing",
+        "zz* AND saucers",
+        "\"nothing mug\" AND saucers",
+        "\"*zz saucers\" AND saucers",
+        "nothing AND (saucers OR mug)",
+        "zz* OR (nothing AND mug*) OR (saucers AND \"nothing mug\")",
+        "zz* AND @body saucers AND @body (saucers mug*)",
+    ];
     for (name, asked) in [
         ("infix.zst", &words[..]),
         ("title_positions.bin", &in_body[..]),
         ("title_postings.bin", &in_body[..]),
         ("positions.bin", &["mug", "mug AND saucers", "sauc* AND (mug OR zz*)", "*"][..]),
-        ("postings.bin", &["*", "zz* OR nothing"][..]),
+        ("postings.bin", &unneeded[..]),
     ] {
         let (root, segment, _) = undamaged("others");
         let ask_all = |engine: &TalonEngine| -> Vec<Vec<(u64, f32)>> {

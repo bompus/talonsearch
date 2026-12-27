@@ -420,11 +420,16 @@ enum Node<'a, L> {
 /// A node and about how many entries of lists it reads.
 type Opened<'a, L> = (Node<'a, L>, u64);
 
-/// Opens the lists of a plan. `open` gives those of one part.
+/// Opens the lists of a plan. `open` gives those of one part, and `can` says which plans can match at all,
+/// as no list is opened for the others.
 fn open_plan<'a, L>(
     plan: &'a Plan,
+    can: &impl Fn(&Plan) -> bool,
     open: &mut impl FnMut(&'a Part) -> Opened<'a, L>,
 ) -> Opened<'a, L> {
+    if !can(plan) {
+        return (Node::Nothing, 0);
+    }
     let Plan::Group { all, any, none, prefer } = plan else {
         return match plan {
             Plan::Part(part) => open(part),
@@ -433,7 +438,7 @@ fn open_plan<'a, L>(
         };
     };
     let many = |list: &'a [Plan], open: &mut _| {
-        let mut out: Vec<Opened<'a, L>> = list.iter().map(|p| open_plan(p, open)).collect();
+        let mut out: Vec<Opened<'a, L>> = list.iter().map(|p| open_plan(p, can, open)).collect();
         let nothing = out.iter().any(|n| matches!(n.0, Node::Nothing));
         out.retain(|n| !matches!(n.0, Node::Nothing));
         out.sort_by_key(|n| n.1);
@@ -483,6 +488,38 @@ impl Found {
     }
 }
 
+/// Whether anything in a segment can match, by the words that it has. No list is opened for that.
+fn can_match(plan: &Plan, at: usize) -> bool {
+    match plan {
+        Plan::Part(Part { look: Look::CutPhrase { .. }, slots, .. }) => {
+            slots.iter().all(|slot| !slot.segments[at].is_empty())
+        }
+        Plan::Part(part) => !part.segments[at].is_empty(),
+        Plan::Everything => true,
+        Plan::Nothing => false,
+        Plan::Group { all, any, .. } => {
+            all.iter().all(|p| can_match(p, at))
+                && (any.is_empty() || any.iter().any(|p| can_match(p, at)))
+        }
+    }
+}
+
+/// The parts of a plan that a segment needs to be read for.
+fn needed_parts<'a>(plan: &'a Plan, at: usize, out: &mut Vec<&'a Part>) {
+    if !can_match(plan, at) {
+        return;
+    }
+    match plan {
+        Plan::Part(part) => out.push(part),
+        Plan::Everything | Plan::Nothing => {}
+        Plan::Group { all, any, none, prefer } => {
+            for plan in all.iter().chain(any).chain(none).chain(prefer) {
+                needed_parts(plan, at, out);
+            }
+        }
+    }
+}
+
 /// Common words that several lists have, each with a number. Where scores need the places of a word,
 /// they are found once for all these lists.
 #[derive(Default)]
@@ -506,7 +543,7 @@ const FEW_SLOTS: usize = if cfg!(test) { 1 } else { WINDOW / 4 };
 
 fn shared_words<'a>(seg: &'a MmapSegment, at: usize, plan: &Plan) -> Shared<'a> {
     let mut parts = Vec::new();
-    parts_in(plan, &mut parts);
+    needed_parts(plan, at, &mut parts);
     let mut known = FxHashSet::default();
     let mut shared = Shared::default();
     for part in parts {
@@ -1207,7 +1244,8 @@ pub(super) fn search_segment(
     let (lo, hi) = filter_doc_bounds(filter_bm, filter_range).unwrap_or((0, u32::MAX));
     let hi = hi.min(seg.meta.doc_count - 1);
     let shared = shared_words(seg, at, plan);
-    let (mut root, _) = open_plan(plan, &mut |part| open_on_disk(seg, at, part, &shared));
+    let (mut root, _) =
+        open_plan(plan, &|p| can_match(p, at), &mut |part| open_on_disk(seg, at, part, &shared));
     let mut reader = Reader { shared: shared.lists, ..Reader::default() };
     let by_score = sort_by == SortBy::Relevance;
     let collect = facet_bm_out.is_some() || !by_score;
@@ -1278,7 +1316,7 @@ pub(super) fn search_memory(
     for table in tables.iter() {
         let Some(hi) = (table.docs.len() as u32).checked_sub(1) else { continue };
         let wanted = Wanted::new(table, filter, exclude, FieldMask::All, None);
-        let (mut root, _) = open_plan(plan, &mut |part| open_in_memory(table, part));
+        let (mut root, _) = open_plan(plan, &|_| true, &mut |part| open_in_memory(table, part));
         Reader::default().walk(
             &mut root,
             (0, hi),
