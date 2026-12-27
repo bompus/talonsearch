@@ -1486,7 +1486,6 @@ impl EngineCore {
         if wal_offset == 0 {
             l0.set_avgdl(wal_avgdl);
         }
-        let log = l0.log_id();
         self.snap.store(Arc::new(EngineSnapshot {
             generation,
             wal_offset,
@@ -1500,7 +1499,7 @@ impl EngineCore {
         if let Some(ref shm) = self.shm_writer {
             shm.publish(generation, wal_offset);
         }
-        self.copies.discard(generation, log, next.obsolete_files, next.obsolete_dirs);
+        self.copies.discard(generation, next.obsolete_files, next.obsolete_dirs);
         self.copies.news();
         Ok(())
     }

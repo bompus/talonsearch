@@ -5,10 +5,10 @@
 //! Copies only read, and nothing here waits for one. Without a copy, a commit takes one free lock.
 
 use crate::mapping::xxh64;
-use crate::memtable::{whole_frames, WAL_FRAME_HEAD};
+use crate::memtable::{whole_frames, WalLog, WAL_FRAME_HEAD};
 use crate::schema::IndexSchema;
 use crate::segment::{remove_segment_dir, SEGMENT_FILES};
-use crate::{is_segment_name, log_path, EngineCore, EngineSnapshot, ManifestSegment};
+use crate::{is_segment_name, EngineCore, ManifestSegment};
 use parking_lot::{Condvar, Mutex};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
@@ -213,18 +213,12 @@ fn size_of(path: &Path) -> u64 {
     fs::metadata(path).map_or(0, |m| m.len())
 }
 
-/// The log of one state. The open file outlives the flush that replaces it.
-#[derive(Clone)]
-struct Log {
-    id: u64,
-    file: Arc<File>,
-}
-
 /// The state that a copy is fetching.
 struct Kept {
     generation: u64,
     bytes: u64,
-    log: Log,
+    /// Its file stays open after the flush that replaces it.
+    log: Arc<WalLog>,
     log_len: u64,
 }
 
@@ -239,7 +233,6 @@ struct Holder {
 struct State {
     holders: Vec<Holder>,
     replaced: Vec<Replaced>,
-    log: Option<Log>,
     /// Of files that are part of the index, by the name of the segment or file. Names are not used
     /// again while the index is open.
     sums: FxHashMap<String, Vec<CopyFile>>,
@@ -253,12 +246,10 @@ impl State {
     /// What is kept on disk only for copies. A log that was replaced is there with all it got until then,
     /// however much of it a copy has asked for.
     fn kept_bytes(&self) -> u64 {
-        let now = self.log.as_ref().map(|l| l.id);
-        let mut logs: Vec<&Log> =
-            self.kept().map(|k| &k.log).filter(|l| Some(l.id) != now).collect();
-        logs.sort_unstable_by_key(|l| l.id);
-        logs.dedup_by_key(|l| l.id);
-        let logs = logs.iter().map(|l| l.file.metadata().map_or(0, |m| m.len()));
+        let mut logs: Vec<_> = self.kept().map(|k| &k.log).collect();
+        logs.sort_unstable_by_key(|l| l.id());
+        logs.dedup_by_key(|l| l.id());
+        let logs = logs.iter().map(|l| l.replaced_bytes());
         self.replaced.iter().map(|r| r.bytes).chain(logs).sum()
     }
 
@@ -311,17 +302,10 @@ pub(crate) struct Copies {
 
 impl Copies {
     /// Deletes what a commit has replaced, now or once no copy needs it. The snapshot without these files
-    /// is in place, so a copy that asks from now on does not get them. `log` is the one that goes on.
-    pub(crate) fn discard(
-        &self,
-        generation: u64,
-        log: u64,
-        files: Vec<PathBuf>,
-        dirs: Vec<PathBuf>,
-    ) {
+    /// is in place, so a copy that asks from now on does not get them.
+    pub(crate) fn discard(&self, generation: u64, files: Vec<PathBuf>, dirs: Vec<PathBuf>) {
         let mut replaced = Replaced { generation, files, dirs, bytes: 0 };
         let mut state = self.state.lock();
-        state.log.take_if(|l| l.id != log);
         if state.kept().next().is_none() {
             drop(state);
             return replaced.remove();
@@ -403,50 +387,24 @@ impl EngineCore {
 
     /// The state without its segments, whose names and tombstone files come beside it.
     fn hold_state(&self, holder: u64) -> io::Result<(CopyState, Vec<ManifestSegment>)> {
-        for _ in 0..400 {
-            self.ensure_writable()?;
-            let mut state = self.copies.state.lock();
-            // Read with the lock held: a commit after this finds that its files are needed.
-            let s = self.snap.load_full();
-            if let Some(log) = self.open_copy_log(&mut state, &s)? {
-                let id = log.id;
-                let generation = s.generation;
-                state.holder(holder)?.kept =
-                    Some(Kept { generation, bytes: 0, log, log_len: s.wal_offset });
-                let gone = state.free();
-                drop(state);
-                gone.into_iter().for_each(Replaced::remove);
-                let out = CopyState {
-                    generation,
-                    schema: self.schema.clone(),
-                    segments: Vec::with_capacity(s.segments.len()),
-                    avgdl: s.l0.wal_avgdl(),
-                    log: id,
-                    log_len: s.wal_offset,
-                };
-                return Ok((out, s.manifest_segments.clone()));
-            }
-            drop(state);
-            // A commit has replaced the manifest and is about to publish the snapshot.
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        Err(io::Error::new(ErrorKind::WouldBlock, "the index kept changing"))
-    }
-
-    /// The log of `s`, or `None` when another may already have its name.
-    fn open_copy_log(&self, state: &mut State, s: &EngineSnapshot) -> io::Result<Option<Log>> {
-        let id = s.l0.log_id();
-        if let Some(log) = state.log.as_ref().filter(|l| l.id == id) {
-            return Ok(Some(log.clone()));
-        }
-        let file = File::open(log_path(&self.root_dir, s.generation))?;
-        // The writer replaces the manifest first.
-        if Self::read_manifest(&self.root_dir)?.generation != s.generation {
-            return Ok(None);
-        }
-        let log = Log { id, file: Arc::new(file) };
-        state.log = Some(log.clone());
-        Ok(Some(log))
+        self.ensure_writable()?;
+        let mut state = self.copies.state.lock();
+        // Read with the lock held: a commit after this finds that its files are needed.
+        let s = self.snap.load_full();
+        let (generation, log, log_len) = (s.generation, Arc::clone(s.l0.log()), s.wal_offset);
+        state.holder(holder)?.kept = Some(Kept { generation, bytes: 0, log, log_len });
+        let gone = state.free();
+        drop(state);
+        gone.into_iter().for_each(Replaced::remove);
+        let out = CopyState {
+            generation,
+            schema: self.schema.clone(),
+            segments: Vec::with_capacity(s.segments.len()),
+            avgdl: s.l0.wal_avgdl(),
+            log: s.l0.log().id(),
+            log_len,
+        };
+        Ok((out, s.manifest_segments.clone()))
     }
 
     /// Adds up to `most` bytes of a file from [`copy_state`](Self::copy_state) to `out`. `NotFound` when
@@ -484,19 +442,19 @@ impl EngineCore {
         state.holder(holder)?;
         let s = self.snap.load_full();
         let now =
-            CopyPosition { generation: s.generation, log: s.l0.log_id(), log_len: s.wal_offset };
+            CopyPosition { generation: s.generation, log: s.l0.log().id(), log_len: s.wal_offset };
         let found = if log == now.log {
-            self.open_copy_log(&mut state, &s)?.map(|l| (l.file, now.log_len))
+            Some((Arc::clone(s.l0.log()), now.log_len))
         } else {
-            let kept = state.holder(holder)?.kept.as_ref().filter(|k| k.log.id == log);
-            kept.map(|k| (Arc::clone(&k.log.file), k.log_len))
+            let kept = state.holder(holder)?.kept.as_ref().filter(|k| k.log.id() == log);
+            kept.map(|k| (Arc::clone(&k.log), k.log_len))
         };
         drop(state);
-        let Some((file, len)) = found else {
+        let Some((log, len)) = found else {
             return Ok((None, now));
         };
-        let left = len.saturating_sub(from);
-        read_part(&file, from, left.min(most as u64) as usize, out)?;
+        let left = len.saturating_sub(from).min(most as u64);
+        out.extend(log.read(from, from + left)?);
         Ok((Some(len), now))
     }
 
@@ -512,7 +470,7 @@ impl EngineCore {
 
     pub fn copy_position(&self) -> CopyPosition {
         let s = self.snap.load();
-        CopyPosition { generation: s.generation, log: s.l0.log_id(), log_len: s.wal_offset }
+        CopyPosition { generation: s.generation, log: s.l0.log().id(), log_len: s.wal_offset }
     }
 
     /// Returns once the index is somewhere else than at `seen`, or was closed, or at `until`.
@@ -533,9 +491,6 @@ impl EngineCore {
     pub fn forget_idle_copies(&self, idle: Duration) {
         let mut state = self.copies.state.lock();
         state.holders.retain(|h| h.seen.elapsed() < idle);
-        let now = self.snap.load().l0.log_id();
-        // Or the disk could not have the space of a log that a flush has replaced.
-        state.log.take_if(|l| l.id != now);
         let gone = state.free();
         drop(state);
         gone.into_iter().for_each(Replaced::remove);

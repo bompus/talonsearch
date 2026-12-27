@@ -549,8 +549,18 @@ impl WalLog {
         self.append(&mut self.wal.lock(), frames)
     }
 
+    pub(crate) const fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// How much it takes on the disk, if another log has its place.
+    pub(crate) fn replaced_bytes(&self) -> u64 {
+        let wal = self.wal.lock();
+        wal.as_ref().filter(|w| matches!(w.place, Place::Replaced)).map_or(0, |w| w.len)
+    }
+
     /// Bytes `from..upto` of this log, wherever its file is by now. Writes wait only for a part of it.
-    fn read(&self, from: u64, upto: u64) -> std::io::Result<Vec<u8>> {
+    pub(crate) fn read(&self, from: u64, upto: u64) -> std::io::Result<Vec<u8>> {
         let mut raw = vec![0; (upto - from) as usize];
         for (i, part) in raw.chunks_mut(READ_AT_ONCE).enumerate() {
             if let Some(w) = self.wal.lock().as_mut() {
@@ -995,8 +1005,8 @@ impl L0Memtable {
         Self { fresh, older: self.older.clone(), wal, seen }
     }
 
-    pub(crate) fn log_id(&self) -> u64 {
-        self.wal.id
+    pub(crate) const fn log(&self) -> &Arc<WalLog> {
+        &self.wal
     }
 
     pub(crate) const fn older(&self) -> Option<&Arc<Older>> {

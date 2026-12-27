@@ -1551,6 +1551,36 @@ mod tests {
         }
     }
 
+    /// The disk of the leader fails to save its log, which then goes on in another file.
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_follows_a_log_that_was_written_again() {
+        use crate::maintenance::tests::fail_fsync_after;
+        let dir = scratch("again");
+        let (at, to) = (dir.0.join("leader"), dir.0.join("copy"));
+        let leader = TalonEngine::create_empty(&at, IndexSchema::default()).unwrap();
+        leader.upsert_batch_live(docs(0..20, 1)).unwrap();
+        let mut copy = CopyDir::open(&to).unwrap();
+        pull(&leader, &mut copy, &mut { usize::MAX }).unwrap();
+        let reader = TalonEngine::open_read_only_live(&to).unwrap();
+        for round in 2..6 {
+            let position = copy.log_position().unwrap();
+            leader.upsert_batch_live(docs(round..round + 9, round)).unwrap();
+            fail_fsync_after(Some(0));
+            leader.sync_wal().unwrap();
+            assert!(!fail_fsync_after(None));
+            leader.upsert_batch_live(docs(round + 5..round + 12, round + 10)).unwrap();
+            if round > 3 {
+                leader.flush_l0(1).unwrap();
+            }
+            pull(&leader, &mut copy, &mut { usize::MAX }).unwrap();
+            assert_eq!(content(&reader), content(&leader), "round {round}");
+            if round <= 3 {
+                assert_eq!(copy.log_position().unwrap().0, position.0, "it is another log");
+            }
+        }
+    }
+
     /// Stopped after each step of the first copy, before there is anything to search.
     #[test]
     fn a_new_index_has_nothing_of_a_first_copy_that_was_stopped() {
