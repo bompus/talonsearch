@@ -85,12 +85,17 @@ pub fn validate_pg_ident(ident: &str, label: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// The `application_name` of every connection, by which the server also knows its standbys. A name that is
+/// given at the start wins over those that a role, a database or the server's configuration sets, and stays.
+const APPLICATION_NAME: &str = "talonsearch";
+
 /// Encodes a PostgreSQL v3 `StartupMessage` (with optional `replication=database`).
 #[must_use]
 pub fn encode_startup_message(user: &str, database: &str, replication: bool) -> Vec<u8> {
     let mut body = Vec::new();
     body.extend_from_slice(&196_608u32.to_be_bytes());
-    let mut pairs = vec![("user", user), ("database", database)];
+    let mut pairs =
+        vec![("user", user), ("database", database), ("application_name", APPLICATION_NAME)];
     if replication {
         pairs.push(("replication", "database"));
     }
@@ -792,20 +797,16 @@ pub fn is_own_standby(err: &io::Error) -> bool {
 
 /// Fails when `synchronous_standby_names` includes this program. The server would have commits wait for
 /// it, which waits for these to become visible, and would count it as a copy of the data. The server
-/// compares the names with that of the connection, and every role may see both.
+/// compares the names with that of the replication connection. Every role may see them.
 fn check_not_standby(stream: &mut PgStream) -> io::Result<()> {
-    let both =
-        "SELECT current_setting('synchronous_standby_names'), current_setting('application_name')";
-    let row = walsender_rows(stream, both)?.pop().unwrap_or_default();
-    let cell = |i: usize| row.get(i).and_then(|v| v.as_deref()).unwrap_or_default();
-    let names = cell(0);
-    if names.is_empty() || !includes_standby(names, cell(1)) {
+    let names = column(stream, "SHOW synchronous_standby_names")?.pop().unwrap_or_default();
+    if names.is_empty() || !includes_standby(&names, APPLICATION_NAME) {
         return Ok(());
     }
     Err(io::Error::new(
         io::ErrorKind::InvalidInput,
         format!(
-            "{OWN_STANDBY}, so its commits would wait for an index: synchronous_standby_names is `{names}`. Name only the real standbys there, without `*`, and run SELECT pg_reload_conf()"
+            "{OWN_STANDBY}, so its commits would wait for an index: synchronous_standby_names is `{names}`. Name only the real standbys there, without `*` or `{APPLICATION_NAME}`, and run SELECT pg_reload_conf()"
         ),
     ))
 }
@@ -1832,6 +1833,11 @@ mod tests {
         let len = u32::from_be_bytes([msg[0], msg[1], msg[2], msg[3]]) as usize;
         assert_eq!(len, msg.len());
         assert_eq!(u32::from_be_bytes([msg[4], msg[5], msg[6], msg[7]]), 196_608);
+        for is_replication in [true, false] {
+            let msg = encode_startup_message("postgres", "app", is_replication);
+            let name = b"\0application_name\0talonsearch\0";
+            assert!(msg.windows(name.len()).any(|w| w == name));
+        }
 
         let ack = encode_standby_status_update(0x100, 0x90, 0x90, 42, false);
         assert_eq!(ack[0], b'd');

@@ -270,4 +270,55 @@ describe.skipIf(!PG_BIN)("PostgreSQL, a commit that is not visible yet", () => {
       await p.stop();
     }
   }, 120_000);
+
+  test("keeps one name on each connection, whatever the role or the server sets", async () => {
+    exec("CREATE TABLE named (id int PRIMARY KEY, title text)");
+    exec("CREATE ROLE renamed LOGIN REPLICATION");
+    exec("GRANT SELECT ON named TO renamed");
+    exec("CREATE PUBLICATION late_named FOR TABLE named");
+    exec("ALTER ROLE renamed SET application_name = 'earlier'");
+    const at = slot("late_named", "named");
+    const p = start("talonsearch", ["serve"], at, url.replace("//app", "//renamed"));
+    const sql = new Bun.SQL(url, { max: 1 });
+    const commit = async (id: number): Promise<() => boolean> => {
+      let isDone = false;
+      sql.unsafe(`INSERT INTO named VALUES (${id}, 'Row ${id}')`).then(
+        () => (isDone = true),
+        () => {},
+      );
+      await until(p.log, async () => titles(at, "named").includes(`Row ${id}`));
+      // Longer than the time between two positions that it tells the server.
+      await Bun.sleep(2500);
+      return () => isDone;
+    };
+    try {
+      await p.says("following changes");
+      exec("INSERT INTO named VALUES (1, 'Row 1')");
+      const told = "SELECT count(*) FROM pg_stat_replication WHERE flush_lsn IS NOT NULL";
+      await until("the position", async () => exec(told) === "1");
+      // A connection that is opened from now on would have the other name.
+      exec("ALTER ROLE renamed SET application_name = 'later'");
+      exec(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'renamed' AND backend_type = 'client backend'",
+      );
+      await standbys("earlier");
+      const isDone = await commit(2);
+      expect(isDone()).toBe(false);
+      await standbys("");
+      await until("the commit", async () => isDone());
+      const names = "SELECT string_agg(DISTINCT application_name, ' ') FROM pg_stat_activity";
+      expect(exec(`${names} WHERE usename = 'renamed'`)).toBe("talonsearch");
+      // By that name it can be a standby, and is none.
+      await standbys("TalonSearch");
+      const isToo = await commit(3);
+      expect(isToo()).toBe(false);
+      expect(p.log()).toContain(refused);
+      await standbys("");
+      await until("the commit", async () => isToo());
+    } finally {
+      await standbys("");
+      await p.stop();
+      await sql.close({ timeout: 0 });
+    }
+  }, 90_000);
 });
