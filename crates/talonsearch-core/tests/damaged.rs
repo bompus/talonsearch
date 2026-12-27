@@ -636,3 +636,42 @@ fn a_missing_file_is_damage_and_a_merge_makes_it_again() {
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
+
+#[test]
+fn a_list_of_ids_fails_only_when_it_needs_damaged_ids() {
+    let root = std::env::temp_dir().join(format!("talon_damaged_ids_{}", std::process::id()));
+    many_ids_of_which_some_are_damaged(&root);
+    let engine = TalonEngine::open(&root).unwrap();
+    let list = |q: &str, limit: Option<u64>| {
+        let asked = IdsRequest { q: Some(q.into()), limit, ..IdsRequest::default() };
+        let (req, limit) = asked.into_search(engine.mapper()).unwrap();
+        let mut found = engine.search_ids(&req, limit)?;
+        let (total, mut ids) = (found.total(), Vec::new());
+        while found.left() > 0 {
+            found.read_numbers(&mut ids);
+        }
+        std::io::Result::Ok((total, ids))
+    };
+    assert_eq!(list("mug", Some(0)).unwrap(), (6000, vec![]));
+    assert_eq!(list("cup", None).unwrap(), (2, vec![1, 5]));
+    damage(list("mug", None), "all IDs");
+    damage(list("mug", Some(1)), "the first ID");
+    drop(engine);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// 6,000 documents with `mug` in a segment whose last IDs are damaged, and two with `cup` in another.
+fn many_ids_of_which_some_are_damaged(root: &Path) {
+    let _ = std::fs::remove_dir_all(root);
+    let engine = TalonEngine::create_empty(root, IndexSchema::default()).unwrap();
+    let doc = |id, title: &str| DocInput { id, title: title.into(), ..DocInput::default() };
+    engine.upsert((1..=6000).map(|n| doc(n * 1000, "mug")).collect()).unwrap();
+    engine.flush_l0(1).unwrap();
+    let path = newest_segment(root).join("docids.bin");
+    engine.upsert(vec![doc(1, "cup"), doc(5, "cup")]).unwrap();
+    engine.flush_l0(1).unwrap();
+    drop(engine);
+    let mut bytes = std::fs::read(&path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+}

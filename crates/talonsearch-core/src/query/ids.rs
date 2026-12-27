@@ -85,8 +85,6 @@ impl MatchingIds {
         let snap = engine.snap.load_full();
         let (segments, dead, l0) = (&snap.segments, &snap.tombstones, &snap.l0);
         all_of(&snap).check_filter(req)?;
-        // So that nothing but a text ID can be wrong once a part of the list is sent.
-        snap.check_ids()?;
         let mut req = std::borrow::Cow::Borrowed(req);
         let mut corrected = Vec::new();
         if req.correct_typos {
@@ -120,8 +118,12 @@ impl MatchingIds {
                 Ids::Texts { segments: segments.collect(), memory }
             }
             InMemory::Numbers(ids) => {
-                let segments = found.into_iter().filter(|(_, docs)| !docs.is_empty());
-                let mut sources: Vec<Source> = segments.map(|(s, d)| Source::of(s, d)).collect();
+                let mut sources = Vec::with_capacity(found.len() + 1);
+                for (segment, docs) in found.into_iter().filter(|(_, docs)| !docs.is_empty()) {
+                    // So that nothing can be wrong once a part of the list is sent.
+                    segment.check_ids()?;
+                    sources.push(Source::of(segment, docs));
+                }
                 sources.push(Source { ahead: ids, at: 0, rest: Rest::Nothing });
                 Ids::Numbers(sources)
             }
