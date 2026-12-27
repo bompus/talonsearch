@@ -253,10 +253,11 @@ impl Config {
         };
         let cluster = top.remove("cluster").filter(|v| !v.is_null());
         let mut cluster = cluster.map(read_cluster).transpose()?;
+        let is_copy = cluster.as_ref().is_some_and(|c| c.leader().is_some());
         let raw_indexes = match top.remove("indexes") {
             Some(Value::Object(o)) => o,
             // A copy gets them all from its leader.
-            None if cluster.as_ref().is_some_and(|c| c.leader().is_some()) => Map::new(),
+            None if is_copy => Map::new(),
             _ => return Err(fail("needs an `indexes` object")),
         };
         if let Some(k) = top.keys().next() {
@@ -274,6 +275,8 @@ impl Config {
                 return Err(at("must be an object".to_owned()));
             };
             let source = match o.remove("source") {
+                // The leader reads it, and its files and the address of the database may only be there.
+                _ if is_copy => None,
                 None | Some(Value::Null) => None,
                 Some(s) => {
                     let mut s: Source =
@@ -818,6 +821,20 @@ mod tests {
         assert_eq!(c.cluster.as_ref().unwrap().expected[0].0, "notes");
         let e = c.lock(c.index("notes").unwrap()).unwrap_err().to_string();
         assert!(e.contains("run this on the leader, http://a:7700"), "{e}");
+    }
+
+    /// The same `indexes` as on the leader, without what its source needs.
+    #[test]
+    fn a_copy_needs_nothing_of_the_sources_of_its_leader() {
+        let indexes = r#""indexes": {"notes": {"stemmer": "none", "source": {"url": "$ONLY_AT_THE_LEADER_9", "query": "only-there.sql"}}}"#;
+        let with = |leader: &str| {
+            parse(&format!(r#"{{"cluster": {{"secret": "0123456789abcdef"{leader}}}, {indexes}}}"#))
+        };
+        let e = with("").err().unwrap().to_string();
+        assert!(e.contains("only-there.sql"), "{e}");
+        let copy = with(r#", "leader": "http://a:7700""#).unwrap();
+        assert!(copy.indexes[0].source.is_none());
+        assert_eq!(copy.cluster.unwrap().expected[0].1.stemmer, copy.indexes[0].schema.stemmer);
     }
 
     #[test]
