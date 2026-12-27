@@ -5,7 +5,7 @@
 //! goes over segments and over the documents in memory.
 
 use super::cursor::InternalHit;
-use super::cursor::{drain_heap_sorted, push_top_k, Cutoff, PostingCursor, ScoredDoc, ScoredMeta};
+use super::cursor::{push_top_k, Cutoff, PostingCursor, ScoredDoc, ScoredMeta, TopK};
 use super::cut_phrase::{CutPhrase, Slot};
 use super::documents;
 use super::filter::{filter_doc_bounds, select_sorted_docs, DocCollector};
@@ -28,7 +28,6 @@ use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::Cell;
-use std::collections::BinaryHeap;
 use std::hash::Hash;
 use std::sync::Arc;
 
@@ -1250,7 +1249,7 @@ pub(super) fn search_segment(
     let by_score = sort_by == SortBy::Relevance;
     let collect = facet_bm_out.is_some() || !by_score;
     let mut matched = collect.then(|| DocCollector::new(seg, u64::MAX));
-    let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
+    let mut heap = TopK::new(limit);
     let (threshold, mut total) = (Cell::new(0.0f32), 0);
     let gone = !tombstones.is_empty();
     reader.walk(
@@ -1292,7 +1291,7 @@ pub(super) fn search_segment(
     let matched = matched.map(DocCollector::into_bitmap);
     let docs = match &matched {
         Some(matched) if !by_score => select_sorted_docs(seg, matched, None, sort_by, limit),
-        _ => drain_heap_sorted(heap),
+        _ => heap.into_sorted(),
     };
     if let (Some(out), Some(matched)) = (facet_bm_out, matched) {
         *out = Some(matched);

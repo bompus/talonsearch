@@ -74,24 +74,6 @@ impl ScoredDoc {
     }
 }
 
-impl PartialEq for ScoredDoc {
-    fn eq(&self, other: &Self) -> bool {
-        self.doc_id == other.doc_id && self.score.to_bits() == other.score.to_bits()
-    }
-}
-impl Eq for ScoredDoc {}
-
-impl Ord for ScoredDoc {
-    fn cmp(&self, other: &Self) -> Ordering {
-        other.score.total_cmp(&self.score).then_with(|| self.doc_id.cmp(&other.doc_id))
-    }
-}
-impl PartialOrd for ScoredDoc {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct InternalHit {
     pub(super) ext_id: u64,
@@ -803,9 +785,144 @@ pub(super) fn threshold_max_noncompetitive_q6(term_idf: f32, threshold: f32) -> 
     max_noncompetitive_q6_with(term_idf, threshold, |s| s)
 }
 
+/// A document in a [`TopK`].
+#[derive(Clone, Copy)]
+pub(super) struct Kept {
+    /// A lower number is a better place: the score with its bits turned, and then the document. One number
+    /// is one comparison, and has no branches to guess.
+    place: u64,
+    body_pos: Option<u32>,
+    all_terms_matched: bool,
+}
+
+impl Kept {
+    #[inline]
+    fn place(score: f32, doc_id: u32) -> u64 {
+        u64::from(!rising(score.to_bits())) << 32 | u64::from(doc_id)
+    }
+
+    #[inline]
+    fn score(place: u64) -> f32 {
+        f32::from_bits(rising(!(place >> 32) as u32 ^ (1 << 31)) ^ (1 << 31))
+    }
+}
+
+impl PartialEq for Kept {
+    fn eq(&self, other: &Self) -> bool {
+        self.place == other.place
+    }
+}
+impl Eq for Kept {}
+
+impl Ord for Kept {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.place.cmp(&other.place)
+    }
+}
+impl PartialOrd for Kept {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// The bits of a score so that they rise with it, as `f32::total_cmp` orders them.
+#[inline]
+fn rising(bits: u32) -> u32 {
+    bits ^ (((bits as i32 >> 31) as u32) >> 1) ^ (1 << 31)
+}
+
+/// The best documents of a search so far.
+pub(super) struct TopK {
+    docs: Docs,
+    len: usize,
+    /// The place of the last one.
+    last: u64,
+}
+
+enum Docs {
+    /// In order. What a short page keeps moves few others.
+    Few(Vec<Kept>),
+    /// The last one on top.
+    Many(BinaryHeap<Kept>),
+}
+
+impl TopK {
+    pub(super) fn new(limit: usize) -> Self {
+        let docs = if limit <= 64 {
+            Docs::Few(Vec::with_capacity(limit))
+        } else {
+            Docs::Many(BinaryHeap::with_capacity(limit))
+        };
+        Self { docs, len: 0, last: 0 }
+    }
+
+    #[inline]
+    pub(super) fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Adds `doc`, in place of the last one when there are `limit` already.
+    fn put(&mut self, doc: Kept, limit: usize) {
+        let is_full = self.len >= limit;
+        self.len += usize::from(!is_full);
+        let last = match &mut self.docs {
+            Docs::Few(docs) => {
+                if !is_full {
+                    docs.push(doc);
+                }
+                let mut at = docs.len() - 1;
+                while at > 0 && docs[at - 1].place > doc.place {
+                    docs[at] = docs[at - 1];
+                    at -= 1;
+                }
+                docs[at] = doc;
+                docs.last()
+            }
+            Docs::Many(docs) => {
+                if !is_full {
+                    docs.push(doc);
+                } else if let Some(mut last) = docs.peek_mut() {
+                    *last = doc;
+                }
+                docs.peek()
+            }
+        };
+        self.last = last.map_or(0, |last| last.place);
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.len = 0;
+        match &mut self.docs {
+            Docs::Few(docs) => docs.clear(),
+            Docs::Many(docs) => docs.clear(),
+        }
+    }
+
+    pub(super) fn into_sorted(self) -> Vec<ScoredDoc> {
+        let docs = match self.docs {
+            Docs::Few(docs) => docs,
+            Docs::Many(docs) => {
+                // Faster than to take one after the other off the heap.
+                let mut docs = docs.into_vec();
+                docs.sort_unstable();
+                docs
+            }
+        };
+        let doc = |d: Kept| ScoredDoc {
+            doc_id: d.place as u32,
+            score: Kept::score(d.place),
+            body_pos: d.body_pos,
+            all_terms_matched: d.all_terms_matched,
+        };
+        docs.into_iter().map(doc).collect()
+    }
+}
+
+/// Keeps a document when it is one of the best `limit`. Most are not, which takes one look at the last.
 #[inline]
 pub(super) fn push_top_k(
-    heap: &mut BinaryHeap<ScoredDoc>,
+    best: &mut TopK,
     threshold: &mut f32,
     limit: usize,
     doc_id: u32,
@@ -813,29 +930,22 @@ pub(super) fn push_top_k(
     body_pos: Option<u32>,
     all_terms_matched: bool,
 ) {
-    if limit == 0 {
-        return;
-    }
-    if heap.len() < limit {
-        if *threshold > 0.0 && score <= *threshold {
-            return;
-        }
-        heap.push(ScoredDoc { doc_id, score, body_pos, all_terms_matched });
-        if heap.len() == limit {
-            *threshold = threshold.max(heap.peek().unwrap().score);
-        }
+    let place = Kept::place(score, doc_id);
+    let is_kept = if best.len() < limit {
+        *threshold <= 0.0 || score > *threshold
     } else {
-        let mut replaced = false;
-        if let Some(mut top) = heap.peek_mut() {
-            if score > top.score || (score.to_bits() == top.score.to_bits() && doc_id < top.doc_id)
-            {
-                *top = ScoredDoc { doc_id, score, body_pos, all_terms_matched };
-                replaced = true;
-            }
-        }
-        if replaced {
-            *threshold = threshold.max(heap.peek().unwrap().score);
-        }
+        place < best.last
+    };
+    if is_kept {
+        keep_top_k(best, threshold, limit, Kept { place, body_pos, all_terms_matched });
+    }
+}
+
+#[inline(never)]
+fn keep_top_k(best: &mut TopK, threshold: &mut f32, limit: usize, doc: Kept) {
+    best.put(doc, limit);
+    if best.len() == limit {
+        *threshold = threshold.max(Kept::score(best.last));
     }
 }
 
@@ -945,8 +1055,48 @@ pub(super) fn sum_bound(sum: f64, terms: usize) -> f32 {
     (sum * (terms as f64).mul_add(f64::from(f32::EPSILON), 1.0)) as f32
 }
 
-pub(super) fn drain_heap_sorted(heap: BinaryHeap<ScoredDoc>) -> Vec<ScoredDoc> {
-    let mut ranked: Vec<ScoredDoc> = heap.into_vec();
-    ranked.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.doc_id.cmp(&b.doc_id)));
-    ranked
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_place_holds_the_score_and_the_document_in_their_order() {
+        let tiny = f32::from_bits(1);
+        let mut scores = vec![0.0, tiny, f32::from_bits(2), f32::MIN_POSITIVE, 0.1, 1.0, f32::MAX];
+        scores.extend([1.0f32.next_up(), 1.0f32.next_down(), f32::INFINITY, f32::NAN]);
+        scores.extend(scores.clone().iter().map(|score| -score));
+        let kept = |&score: &f32| {
+            [0, 1, 77, u32::MAX - 1, u32::MAX].map(|doc| (score, doc, Kept::place(score, doc)))
+        };
+        let all: Vec<_> = scores.iter().flat_map(kept).collect();
+        for &(score, doc, place) in &all {
+            assert_eq!((Kept::score(place).to_bits(), place as u32), (score.to_bits(), doc));
+            for &(other, other_doc, other_place) in &all {
+                let want = other.total_cmp(&score).then(doc.cmp(&other_doc));
+                assert_eq!(place.cmp(&other_place), want, "{score} {doc}, {other} {other_doc}");
+            }
+        }
+    }
+
+    /// Many equal scores, for a page that is kept in order and for one that is kept as a heap.
+    #[test]
+    fn the_best_documents_are_those_of_a_sorted_list() {
+        for limit in [0, 1, 2, 10, 63, 64, 65, 200] {
+            for docs in [0, 1, limit as u32, limit as u32 + 1, 1000] {
+                let (mut best, mut threshold) = (TopK::new(limit), 0.0);
+                let scores = |doc: u32| (doc.wrapping_mul(0x9E37_79B9) >> 27) as f32 / 8.0;
+                let mut want = Vec::new();
+                for doc in 0..docs {
+                    let score = scores(doc) + 0.125;
+                    push_top_k(&mut best, &mut threshold, limit, doc, score, Some(doc), true);
+                    want.push((score, doc));
+                }
+                want.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+                want.truncate(limit);
+                assert_eq!(best.len(), want.len());
+                let found = best.into_sorted().into_iter().map(|d| (d.score, d.doc_id));
+                assert_eq!(found.collect::<Vec<_>>(), want, "{limit} of {docs}");
+            }
+        }
+    }
 }

@@ -1,6 +1,6 @@
 use super::cursor::{
-    drain_heap_sorted, just_below, max_noncompetitive_q6_with, push_top_k, sum_bound, CursorBuf,
-    Cutoff, PosScratchPool, ScoredDoc, ScoredMeta, POS_SCRATCH,
+    just_below, max_noncompetitive_q6_with, push_top_k, sum_bound, CursorBuf, Cutoff,
+    PosScratchPool, ScoredDoc, ScoredMeta, TopK, POS_SCRATCH,
 };
 use super::filter::{doc_passes_filter, filter_doc_bounds, select_sorted_docs};
 use super::scorers::TitlePass1Outcome;
@@ -16,7 +16,6 @@ use crate::segment::{MmapSegment, SegmentTombstones};
 use bitpacking::BitPacker4x;
 use roaring::RoaringBitmap;
 use rustc_hash::FxHashMap;
-use std::collections::BinaryHeap;
 
 #[expect(
     clippy::too_many_arguments,
@@ -94,7 +93,7 @@ pub(super) fn search_l1_phrase_scored(
         pos_scratch_heap = (0..stems.len()).map(|_| Vec::with_capacity(8)).collect();
     }
 
-    let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
+    let mut heap = TopK::new(limit);
     let mut total_hits = 0u64;
     let has_tombstones = !tombstones.is_empty();
     let mut facet_acc = (facet_bm_out.is_some() || custom_sort).then(RoaringBitmap::new);
@@ -458,7 +457,7 @@ pub(super) fn search_l1_phrase_scored(
         let bm = facet_acc.as_ref().unwrap();
         select_sorted_docs(seg, bm, Some(&custom_scores), sort_by, limit)
     } else {
-        drain_heap_sorted(heap)
+        heap.into_sorted()
     };
     if let (Some(slot), Some(bm)) = (facet_bm_out, facet_acc) {
         *slot = Some(bm);

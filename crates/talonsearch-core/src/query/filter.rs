@@ -1,4 +1,4 @@
-use super::cursor::{drain_heap_sorted, push_top_k, PostingCursor, ScoredDoc, ScoredMeta};
+use super::cursor::{push_top_k, PostingCursor, ScoredDoc, ScoredMeta, TopK};
 use super::profile::count_doc_block;
 use crate::checked::Checked;
 use crate::codec::{decode_block_docs, for_each_run, BLOCK_LEN};
@@ -602,12 +602,12 @@ pub(super) fn select_sorted_docs(
                 .collect()
         }
         SortBy::Relevance => {
-            let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
+            let mut heap = TopK::new(limit);
             let mut threshold = 0.0f32;
             for d in matched {
                 push_top_k(&mut heap, &mut threshold, limit, d, score_of(d), None, true);
             }
-            drain_heap_sorted(heap)
+            heap.into_sorted()
         }
     }
 }

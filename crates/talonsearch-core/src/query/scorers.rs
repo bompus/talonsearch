@@ -1,7 +1,6 @@
 use super::cursor::{
-    drain_heap_sorted, just_below, max_noncompetitive_q6_with, push_top_k, sum_bound,
-    threshold_max_noncompetitive_q6, Cutoff, PosScratchPool, PostingCursor, ScoredDoc, ScoredMeta,
-    POS_SCRATCH,
+    just_below, max_noncompetitive_q6_with, push_top_k, sum_bound, threshold_max_noncompetitive_q6,
+    Cutoff, PosScratchPool, PostingCursor, ScoredDoc, ScoredMeta, TopK, POS_SCRATCH,
 };
 use super::filter::{
     doc_passes_filter, doc_range, docs_with_any, filter_doc_bounds, select_sorted_docs,
@@ -19,7 +18,6 @@ use crate::memtable::{best_weighted_proximity_masked, bm25f_weighted_score, coun
 use crate::segment::{MmapSegment, SegmentTombstones};
 use bitpacking::BitPacker4x;
 use roaring::RoaringBitmap;
-use std::collections::BinaryHeap;
 use std::ops::Range;
 
 pub(super) fn search_l1_match_all(
@@ -327,7 +325,7 @@ pub(super) fn search_l1_terms_general(
     }
     let need_bm = sort_by != SortBy::Relevance || facet_bm_out.is_some();
     let mut matched_bm = DocCollector::new(seg, if need_bm { expected } else { 0 });
-    let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
+    let mut heap = TopK::new(limit);
     let can_prune = sort_by == SortBy::Relevance && !need_exact_total && facet_bm_out.is_none();
     // Docs with every word wait here for their bonus instead of competing by plain score.
     let mut boosted = sort_by == SortBy::Relevance
@@ -414,7 +412,7 @@ pub(super) fn search_l1_terms_general(
                 let mut fp1 = DecodedPosBlock::default();
                 let mut s0 = Vec::with_capacity(8);
                 let mut s1 = Vec::with_capacity(8);
-                let mut p_heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
+                let mut p_heap = TopK::new(limit);
                 let mut p_thr = initial_threshold;
                 let mut p_eval = 0u64;
 
@@ -475,7 +473,7 @@ pub(super) fn search_l1_terms_general(
                     tc0.next_doc(bp);
                 }
                 if (p_heap.len() == limit || initial_threshold > 0.0) && p_thr > non_title_max {
-                    let docs = drain_heap_sorted(p_heap);
+                    let docs = p_heap.into_sorted();
                     if can_prune {
                         return (docs, p_eval);
                     }
@@ -728,7 +726,7 @@ pub(super) fn search_l1_terms_general(
 
     let matched_bm = matched_bm.into_bitmap();
     let out = if sort_by == SortBy::Relevance {
-        let mut docs = settled.unwrap_or_else(|| drain_heap_sorted(heap));
+        let mut docs = settled.unwrap_or_else(|| heap.into_sorted());
         if !found.is_empty() {
             let mut rarest_first = metas.to_vec();
             rarest_first.sort_unstable_by_key(|sm| sm.meta.df);
@@ -843,7 +841,7 @@ pub(super) fn search_l1_groups_and(
     let expected = groups[order[0]].iter().map(|m| u64::from(m.meta.df)).sum();
     let open = |&sm| (PostingCursor::new(postings, sm), DecodedPosBlock::default());
 
-    let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
+    let mut heap = TopK::new(limit);
     let mut threshold = 0.0f32;
     let mut total_hits = 0u64;
     let need_bm = sort_by != SortBy::Relevance || facet_bm_out.is_some();
@@ -975,7 +973,7 @@ pub(super) fn search_l1_groups_and(
     }
     let facet_acc = facet_acc.map(DocCollector::into_bitmap);
     let out = if sort_by == SortBy::Relevance {
-        drain_heap_sorted(heap)
+        heap.into_sorted()
     } else {
         select_sorted_docs(seg, facet_acc.as_ref().unwrap(), None, sort_by, limit)
     };
@@ -1147,7 +1145,7 @@ impl Bonus<'_> {
         let (first, rest) = found.split_at_mut(first);
         let mut caches: Vec<DecodedPosBlock> = (0..n).map(|_| DecodedPosBlock::default()).collect();
         let mut positions: Vec<Vec<u32>> = (0..n).map(|_| Vec::with_capacity(8)).collect();
-        let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
+        let mut heap = TopK::new(limit);
         let mut threshold = start.now();
         for docs in [first, rest] {
             docs.sort_unstable_by_key(|&(doc, ..)| doc);
@@ -1175,7 +1173,7 @@ impl Bonus<'_> {
                 start.offer(score);
             }
         }
-        drain_heap_sorted(heap)
+        heap.into_sorted()
     }
 }
 
@@ -1442,7 +1440,7 @@ pub(super) fn search_single_term(
     let skip_table = &full_slice[split..split + num_skips * SKIP_ENTRY_BYTES];
     let stride_max_qtfs = &full_slice[split + num_skips * SKIP_ENTRY_BYTES..];
 
-    let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
+    let mut heap = TopK::new(limit);
     let mut threshold = initial_threshold;
     let mut threshold_q6 = threshold_max_noncompetitive_q6(term_idf, threshold);
     let seeded = initial_threshold > 0.0;
@@ -1574,7 +1572,7 @@ pub(super) fn search_single_term(
         if let (Some(slot), Some(bm)) = (facet_bm_out.as_deref_mut(), facet_acc) {
             *slot = Some(bm.into_bitmap());
         }
-        return (drain_heap_sorted(heap), matched_count);
+        return (heap.into_sorted(), matched_count);
     }
 
     if let Some(fbm) = filter_bm {
@@ -1618,7 +1616,7 @@ pub(super) fn search_single_term(
             if let (Some(slot), Some(bm)) = (facet_bm_out.as_deref_mut(), facet_acc) {
                 *slot = Some(bm.into_bitmap());
             }
-            return (drain_heap_sorted(heap), matched_count);
+            return (heap.into_sorted(), matched_count);
         }
     }
 
@@ -1967,7 +1965,7 @@ pub(super) fn search_single_term(
         *slot = Some(bm.into_bitmap());
     }
 
-    (drain_heap_sorted(heap), matched_count)
+    (heap.into_sorted(), matched_count)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2001,7 +1999,7 @@ pub(super) fn run_title_pair_pass1(
     p1: &mut DecodedPosBlock,
     s0: &mut Vec<u32>,
     s1: &mut Vec<u32>,
-    heap: &mut BinaryHeap<ScoredDoc>,
+    heap: &mut TopK,
     threshold: &mut f32,
     eval_count: &mut u64,
 ) -> TitlePass1Outcome {
@@ -2149,7 +2147,7 @@ pub(super) fn search_or_bmw_2(
         return (Vec::new(), 0);
     }
     let has_tombstones = !tombstones.is_empty();
-    let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
+    let mut heap = TopK::new(limit);
     let mut eval_count = 0u64;
 
     POS_SCRATCH.with(|cell| {
@@ -2331,7 +2329,7 @@ pub(super) fn search_or_bmw_2(
         }
     });
 
-    (drain_heap_sorted(heap), eval_count)
+    (heap.into_sorted(), eval_count)
 }
 
 #[expect(clippy::too_many_arguments, reason = "internal BMW multi-term scorer")]
@@ -2373,7 +2371,7 @@ pub(super) fn search_or_bmw(
         cursors.iter().enumerate().map(|(i, c)| (c.current_doc(), i as u32)).collect();
     order.sort_unstable_by_key(|&(d, _)| d);
 
-    let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
+    let mut heap = TopK::new(limit);
     let mut eval_count = 0u64;
     let mut matched: Vec<(u32, f32)> = Vec::with_capacity(total_terms);
     // Track how many prefix slots in `order` were modified on the previous iteration so we
@@ -2501,7 +2499,7 @@ pub(super) fn search_or_bmw(
         }
     }
 
-    (drain_heap_sorted(heap), eval_count)
+    (heap.into_sorted(), eval_count)
 }
 
 /// One score for every doc of a segment. A window needs a reader for each list at the same time, and
@@ -2769,7 +2767,7 @@ pub(super) fn search_or_exact(
     let hi_bound = bounds.map_or(u32::MAX, |(_, hi)| hi);
     let expected: u64 = metas.iter().map(|m| u64::from(m.meta.df)).sum();
     if total_terms <= 8 && expected <= SMALL_OR_POSTINGS && facet_bm_out.is_none() {
-        let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
+        let mut heap = TopK::new(limit);
         let mut threshold = 0.0f32;
         let hit = |d, score, all| {
             if heap.len() < limit || score >= threshold {
@@ -2784,7 +2782,7 @@ pub(super) fn search_or_exact(
             score_small_or(seg, bp, metas, field_mask, expected, keep, hit)
         };
         if let Some(total) = total {
-            return (drain_heap_sorted(heap), total);
+            return (heap.into_sorted(), total);
         }
     }
     let open = |&sm| {
@@ -2794,7 +2792,7 @@ pub(super) fn search_or_exact(
         }
         c
     };
-    let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
+    let mut heap = TopK::new(limit);
     let mut threshold = 0.0f32;
     let mut total_hits = 0u64;
     let mut facet_acc = facet_bm_out.is_some().then(|| DocCollector::new(seg, expected));
@@ -2831,7 +2829,7 @@ pub(super) fn search_or_exact(
         if let (Some(slot), Some(bm)) = (facet_bm_out.as_deref_mut(), facet_acc) {
             *slot = Some(bm.into_bitmap());
         }
-        return (drain_heap_sorted(heap), total_hits);
+        return (heap.into_sorted(), total_hits);
     }
 
     let mut cursors: Vec<PostingCursor<'_>> =
@@ -2860,7 +2858,7 @@ pub(super) fn search_or_exact(
     if let (Some(slot), Some(bm)) = (facet_bm_out.as_deref_mut(), facet_acc) {
         *slot = Some(bm.into_bitmap());
     }
-    (drain_heap_sorted(heap), total_hits)
+    (heap.into_sorted(), total_hits)
 }
 
 /// Zero-allocation stack-cursor 2-term AND scorer with ACL range pushdown and exact inline
@@ -2885,7 +2883,7 @@ pub(super) fn search_and_2(
     if threshold > 0.0 && m0.max_score + m1.max_score + max_prox_3 <= threshold {
         return (Vec::new(), 0);
     }
-    let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
+    let mut heap = TopK::new(limit);
     let mut total_hits = 0u64;
     let has_tombstones = !tombstones.is_empty();
 
@@ -3052,7 +3050,7 @@ pub(super) fn search_and_2(
         }
     });
 
-    (drain_heap_sorted(heap), total_hits)
+    (heap.into_sorted(), total_hits)
 }
 
 #[expect(clippy::too_many_arguments, reason = "internal AND scorer with ACL range pushdown")]
@@ -3094,7 +3092,7 @@ pub(super) fn search_and(
         return (Vec::new(), 0);
     }
 
-    let mut heap: BinaryHeap<ScoredDoc> = BinaryHeap::with_capacity(limit + 1);
+    let mut heap = TopK::new(limit);
     let mut total_hits = 0u64;
     let has_tombstones = !tombstones.is_empty();
     let mut facet_acc = facet_bm_out.is_some().then(RoaringBitmap::new);
@@ -3181,5 +3179,5 @@ pub(super) fn search_and(
     if let (Some(slot), Some(bm)) = (facet_bm_out.as_deref_mut(), facet_acc) {
         *slot = Some(bm);
     }
-    (drain_heap_sorted(heap), total_hits)
+    (heap.into_sorted(), total_hits)
 }
