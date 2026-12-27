@@ -135,6 +135,15 @@ class TalonPythonClientTest(unittest.TestCase):
             with self.assertRaisesRegex(KeyError, "it has products"):
                 TalonNativeIndex.from_config("nope", config=config)
 
+            # The same folder on a server with copies, whose leader takes the writes.
+            settings = json.loads(config.read_text())
+            settings["cluster"] = {"secret": "0123456789abcdef", "leader": "http://10.0.0.1:7700"}
+            config.write_text(json.dumps(settings))
+            with self.assertRaisesRegex(RuntimeError, "write to the leader, http://10.0.0.1:7700, or"):
+                TalonNativeIndex.from_config("products", config=config)
+            with TalonNativeIndex.from_config("products", config=config, read_only=True) as copy:
+                self.assertEqual(copy.get_doc(1)["price"], 3)
+
             config.write_text('{"data_dir": "${TALON_TEST_DIR}", "indexes": {"products": {}}}')
             for env in ({}, {"TALON_TEST_DIR": ""}):
                 with (

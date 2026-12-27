@@ -807,7 +807,7 @@ export function nativeIndexClass(
       opts?: { config?: string; readOnly?: boolean; libPath?: string },
     ): TalonNativeIndex<D, Id> {
       checkIndexOptions("fromConfig", opts, ["config", "readOnly", "libPath"]);
-      const { dir, schema } = readIndexConfig(name, opts?.config);
+      const { dir, schema } = readIndexConfig(name, opts?.config, opts?.readOnly);
       const libPath = opts?.libPath;
       return opts?.readOnly
         ? TalonNativeIndex.openReadOnlyLive<D, Id>(dir, { libPath })

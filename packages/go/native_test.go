@@ -335,6 +335,20 @@ func TestOpenFromConfig(t *testing.T) {
 	if ok, err := reader.GetInto(1, &got); !ok || err != nil || got.Name != "Mug" || got.Price != 3 {
 		t.Fatalf("got %+v ok=%v err=%v", got, ok, err)
 	}
+
+	// The same folder on a server with copies, whose leader takes the writes.
+	raw = `{"cluster": {"secret": "0123456789abcdef", "leader": "http://10.0.0.1:7700"}, ` + raw[1:]
+	if err := os.WriteFile(config, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenFromConfig("products", config); err == nil || !strings.Contains(err.Error(), "write to the leader, http://10.0.0.1:7700, or") {
+		t.Fatalf("a copy is opened for writing: %v", err)
+	}
+	copied, err := OpenReadOnlyFromConfig("products", config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copied.Close()
 }
 
 func TestOpenFromConfigDropsNoSetting(t *testing.T) {

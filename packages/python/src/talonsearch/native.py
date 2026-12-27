@@ -258,9 +258,17 @@ class TalonNativeIndex:
     ) -> TalonNativeIndex:
         """Open an index described in ``talonsearch.json``, creating it if absent.
 
-        Use ``read_only`` when a server or another process writes to it.
+        Use ``read_only`` when a server or another process writes to it. A server with copies takes no
+        writes, as the leader's next state would undo them.
         """
         data = json.loads(Path(config).read_text(encoding="utf-8"))
+        leader = (data.get("cluster") or {}).get("leader")
+        if leader and not read_only:
+            if leader.startswith("$"):
+                leader = os.environ.get(leader.strip("${}")) or leader
+            raise RuntimeError(
+                f"the server of {config} has copies, which take no writes: write to the leader, {leader}, or open the index with read_only"
+            )
         indexes = data.get("indexes") or {}
         if name not in indexes:
             raise KeyError(f"no index {name!r} in {config}; it has {', '.join(indexes) or 'none'}")

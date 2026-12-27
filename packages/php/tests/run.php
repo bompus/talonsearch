@@ -588,6 +588,20 @@ try {
             $reader->close();
             $fromConfig->close();
 
+            // The same folder on a server with copies, whose leader takes the writes.
+            $settings = json_decode((string) file_get_contents($config), true);
+            $settings['cluster'] = ['secret' => '0123456789abcdef', 'leader' => 'http://10.0.0.1:7700'];
+            file_put_contents($config, json_encode($settings));
+            try {
+                TalonNativeIndex::fromConfig('products', $config);
+                assertTrue(false, 'a copy is not opened for writing');
+            } catch (RuntimeException $e) {
+                assertTrue(str_contains($e->getMessage(), 'write to the leader, http://10.0.0.1:7700, or'), $e->getMessage());
+            }
+            $copy = TalonNativeIndex::fromConfig('products', $config, true);
+            assertTrue(($copy->getDoc(1)['price'] ?? null) === 3, 'a copy is opened read-only');
+            $copy->close();
+
             $refusalOf = static function (callable $call): string {
                 try {
                     $call();

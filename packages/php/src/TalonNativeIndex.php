@@ -138,7 +138,8 @@ final class TalonNativeIndex
 
     /**
      * Opens an index described in `talonsearch.json`, creating it if absent. Use `$readOnly` when a
-     * server or another process writes to it.
+     * server or another process writes to it. A server with copies takes no writes, as the leader's next
+     * state would undo them.
      */
     public static function fromConfig(
         string $name,
@@ -151,6 +152,15 @@ final class TalonNativeIndex
             throw new RuntimeException("Cannot read {$config}");
         }
         $data = json_decode($raw, true, 512, JSON_THROW_ON_ERROR);
+        $leader = (string) ($data['cluster']['leader'] ?? '');
+        if ($leader !== '' && !$readOnly) {
+            if (str_starts_with($leader, '$')) {
+                $leader = (string) getenv(trim($leader, '${}')) ?: $leader;
+            }
+            throw new RuntimeException(
+                "The server of {$config} has copies, which take no writes: write to the leader, {$leader}, or open the index with \$readOnly"
+            );
+        }
         $schema = $data['indexes'][$name] ?? null;
         if (!is_array($schema)) {
             $known = implode(', ', array_keys($data['indexes'] ?? []));

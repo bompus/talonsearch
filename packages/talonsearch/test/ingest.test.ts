@@ -189,6 +189,16 @@ describe("mapped documents, update and sync", () => {
     using reader = TalonNativeIndex.fromConfig("products", { config, readOnly: true });
     expect(reader.getDoc(1)).toMatchObject({ name: "Mug", price: 3 });
     expect(() => TalonNativeIndex.fromConfig("nope", { config })).toThrow("it has products");
+
+    // The same folder on a server with copies, whose leader takes the writes.
+    const cluster = { secret: "0123456789abcdef", leader: "http://10.0.0.1:7700" };
+    const settings = JSON.parse(fs.readFileSync(config, "utf8")) as object;
+    fs.writeFileSync(config, JSON.stringify({ ...settings, cluster }));
+    expect(() => TalonNativeIndex.fromConfig("products", { config })).toThrow(
+      "write to the leader, http://10.0.0.1:7700, or open the index with readOnly",
+    );
+    using copy = TalonNativeIndex.fromConfig("products", { config, readOnly: true });
+    expect(copy.getDoc(1)).toMatchObject({ name: "Mug" });
   });
 
   test("TALONSEARCH_LIB_PATH must name a library that exists", () => {

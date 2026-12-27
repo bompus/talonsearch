@@ -102,4 +102,4 @@ With `"http": "none"` and no `http_unix`, `talonsearch serve` listens nowhere an
 | PHP        | `TalonNativeIndex::fromConfig('products')`                   |
 | Go         | `talonsearch.OpenFromConfig("products", "talonsearch.json")` |
 
-One process writes to an index at a time. Beside a running `serve`, open it read-only (`readOnly: true`, `read_only=True`, or Go's `OpenReadOnlyFromConfig`).
+One process writes to an index at a time. Beside a running `serve`, open it read-only (`readOnly: true`, `read_only=True`, or Go's `OpenReadOnlyFromConfig`). On a server with [copies](several-servers.md) that is the only way, and the error for any other names the leader.
