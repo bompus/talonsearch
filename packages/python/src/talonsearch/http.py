@@ -373,7 +373,8 @@ class TalonHttpClient:
         """Send a request and return the type and the bytes of a good answer."""
         headers = {"Accept": accept, **self._headers}
         if accept != "application/json":
-            # What reads the answer needs this form, also when the caller has an `Accept` of its own.
+            # What reads the answer needs this form, so an `Accept` of the caller's own has no say.
+            headers = {k: v for k, v in headers.items() if k.lower() != "accept"}
             headers["Accept"] = accept
         raw_body: bytes | None = None
         if body is not None:

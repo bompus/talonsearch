@@ -526,7 +526,8 @@ class TalonPythonClientTest(unittest.TestCase):
                         # A tenant without a value never means every tenant.
                         http.create_index("tenants")
                         http.upsert("tenants", {"id": 1, "title": "embedded"})
-                        for headers in [{}, {"Accept": "application/json"}, {"accept": "*/*"}]:
+                        json_only = "application/json, application/octet-stream;q=0"
+                        for headers in [{}, {"Accept": json_only}, {"accept": json_only}]:
                             with TalonHttpClient("http://localhost", unix_socket=unix_sock, headers=headers) as own:
                                 found = own.search_ids("tenants", "embedded")
                             self.assertEqual(found, {"ids": array("Q", [1]), "total_hits": 1})
