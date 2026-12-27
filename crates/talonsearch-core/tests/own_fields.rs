@@ -578,6 +578,9 @@ fn read(engine: &TalonEngine, mut asked: Value) -> SearchRequest {
     parsed.into_search_request(engine.mapper()).unwrap()
 }
 
+/// Of a document, one for each field of an order.
+type Values = Vec<Option<Plain>>;
+
 /// Random orders give what sorting every document gives, on every page.
 fn assert_sorted(
     rng: &mut Rng,
@@ -624,22 +627,26 @@ fn assert_sorted(
         }
     };
     let mut right: Vec<u64> = ranked.iter().map(|hit| hit.id).collect();
-    right.sort_by(|&a, &b| {
-        let orders =
-            by.iter().map(|&(field, down)| match (value(a, field, down), value(b, field, down)) {
-                (None, None) => Ordering::Equal,
-                (None, _) => Ordering::Greater,
-                (_, None) => Ordering::Less,
-                (Some(a), Some(b)) if down => compare(&b, &a),
-                (Some(a), Some(b)) => compare(&a, &b),
-            });
+    let values =
+        |id: u64| -> Values { by.iter().map(|&(field, down)| value(id, field, down)).collect() };
+    let order = |(a_values, a): (&Values, u64), (b_values, b): (&Values, u64)| {
+        let pairs = a_values.iter().zip(b_values).zip(&by);
+        let orders = pairs.map(|(values, (_, down))| match values {
+            (None, None) => Ordering::Equal,
+            (None, _) => Ordering::Greater,
+            (_, None) => Ordering::Less,
+            (Some(a), Some(b)) if *down => compare(b, a),
+            (Some(a), Some(b)) => compare(a, b),
+        });
         let by_values = orders.into_iter().find(|order| order.is_ne());
         by_values.unwrap_or(match end {
             "id" => a.cmp(&b),
             "-id" => b.cmp(&a),
             _ => Ordering::Equal,
         })
-    });
+    };
+    let keys: BTreeMap<u64, Values> = right.iter().map(|&id| (id, values(id))).collect();
+    right.sort_by(|&a, &b| order((&keys[&a], a), (&keys[&b], b)));
     let ids = |hits: &[SearchHit]| -> Vec<u64> { hits.iter().map(|hit| hit.id).collect() };
 
     let (offset, limit) = ([0, 0, 1, 7, 300][rng.below(5)], [1, 5, 20, 1000][rng.below(4)]);
@@ -683,6 +690,19 @@ fn assert_sorted(
             after = json!(last.sort);
         }
         assert_eq!(all, right, "{asked} after {limit} each");
+
+        // Values that no document has any more, as when the last hit has changed since.
+        let mut after: Vec<Value> = by
+            .iter()
+            .map(|(field, _)| if rng.one_in(9) { Value::Null } else { field.end(rng) })
+            .collect();
+        let made = by.iter().zip(&after).map(|((f, _), v)| Some(plain(f.kind, v)?.0)).collect();
+        let id = rng.below(6_000) as u64;
+        after.push(json!(id));
+        let mut hits = engine.search(&with(json!({ "limit": 1000, "after": after }))).unwrap().hits;
+        let is_after = |other: &&u64| order((&keys[other], **other), (&made, id)).is_gt();
+        let right: Vec<u64> = right.iter().filter(is_after).take(1000).copied().collect();
+        assert_eq!(ids(&std::mem::take(&mut hits)), right, "{asked} after {after:?}");
     }
 }
 
@@ -1395,6 +1415,37 @@ fn a_count_that_was_read_for_another_index_looks_at_its_own_field() {
         engine.upsert(docs).unwrap();
         for place in ["in memory", "in a segment"] {
             assert_eq!(highest(&engine), right, "{name} {place}");
+            engine.flush_l0(1).unwrap();
+        }
+    }
+}
+
+/// And an order.
+#[test]
+fn an_order_that_was_read_for_another_index_looks_at_its_own_field() {
+    let dir = TempDir::new("other_order");
+    let open = |name: &str, filters: &str| {
+        let schema = format!(r#"{{"filters": {filters}}}"#);
+        TalonEngine::create_empty(&dir.at(name), serde_json::from_str(&schema).unwrap()).unwrap()
+    };
+    let other = open("other", r#"{"price": "number", "stock": "number"}"#);
+    let asked = request_of(&other, json!({ "query": "*", "sort": ["-price"] }));
+    for (name, filters, right) in [
+        ("index", r#"{"stock": "number", "price": "number"}"#, vec![2, 1, 0]),
+        ("few", r#"{"stock": "number"}"#, vec![]),
+    ] {
+        let engine = open(name, filters);
+        let doc = |id| match name {
+            "few" => json!({ "id": id, "title": "x", "stock": 9 - id }),
+            _ => json!({ "id": id, "title": "x", "price": id, "stock": 9 - id }),
+        };
+        let docs: Vec<Value> = (0..3).map(doc).collect();
+        let docs = engine.mapper().parse_docs(&serde_json::to_vec(&docs).unwrap()).unwrap();
+        engine.upsert(docs).unwrap();
+        for place in ["in memory", "in a segment"] {
+            let found: Vec<u64> =
+                engine.search(&asked).unwrap().hits.iter().map(|hit| hit.id).collect();
+            assert_eq!(found, right, "{name} {place}");
             engine.flush_l0(1).unwrap();
         }
     }
