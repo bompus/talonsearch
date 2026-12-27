@@ -19,8 +19,8 @@ use crate::{
 use parking_lot::{Condvar, Mutex};
 use roaring::RoaringBitmap;
 use std::borrow::Borrow;
-use std::fs::{self, File};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::fs;
+use std::io;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -194,21 +194,17 @@ pub(crate) struct NextLog {
     log: WalLog,
     /// The file, until it takes the place of the current one.
     file: NewFiles,
-    source: File,
     copied: u64,
     len: u64,
 }
 
 impl NextLog {
-    /// Copies the current WAL up to `upto`.
-    fn extend(&mut self, upto: u64) -> io::Result<()> {
+    /// Copies the WAL of `from` up to `upto`.
+    fn extend(&mut self, from: &L0Memtable, upto: u64) -> io::Result<()> {
         if upto <= self.copied {
             return Ok(());
         }
-        let mut raw = vec![0u8; (upto - self.copied) as usize];
-        self.source.seek(SeekFrom::Start(self.copied))?;
-        self.source.read_exact(&mut raw)?;
-        self.len = self.log.copy(&raw)?;
+        self.len = self.log.copy(&from.read_log(self.copied, upto)?)?;
         self.copied = upto;
         Ok(())
     }
@@ -418,10 +414,9 @@ impl EngineCore {
     ) -> io::Result<(bool, Option<SegmentMeta>)> {
         let is_there =
             |s: &EngineSnapshot| s.l0.older().is_some_and(|now| Arc::ptr_eq(now, &older));
-        let (start, source) = {
+        let start = {
             let _w = self.write_lock.lock();
-            // Opened here, so it stays this WAL even if a bulk write replaces the file.
-            (self.snap.load_full(), self.open_wal()?)
+            self.snap.load_full()
         };
         if !is_there(&start) {
             return Ok((false, None));
@@ -429,7 +424,7 @@ impl EngineCore {
         let built = self.build_flushed(&start, &older.table.live_docs(), num_threads)?;
         drop(start);
         self.crash_point("unlocked", None);
-        let mut next = self.open_next_log(source, older.wal_end, NEXT_WAL[0])?;
+        let mut next = self.open_next_log(older.wal_end, NEXT_WAL[0])?;
         self.snap.load_full().l0.sync_wal()?;
         // Leaves the syncs under the write lock little to wait for. Each pass is shorter than the
         // one before, unless writes come as fast as it copies them.
@@ -442,7 +437,7 @@ impl EngineCore {
             }
             before = left;
             self.crash_point("carrying over", None);
-            next.extend(cur.wal_offset)?;
+            next.extend(&cur.l0, cur.wal_offset)?;
             next.log.sync()?;
             cur.l0.sync_wal()?;
         }
@@ -453,7 +448,7 @@ impl EngineCore {
             // segment, possibly in a newer version.
             return Ok((false, None));
         }
-        next.extend(cur.wal_offset)?;
+        next.extend(&cur.l0, cur.wal_offset)?;
         let tail = next.with(|log| cur.l0.without_older(log));
         let gone = older.gone();
         drop(older);
@@ -470,7 +465,7 @@ impl EngineCore {
             return Ok(());
         }
         let built = self.build_flushed(&cur, &docs, num_threads)?;
-        let next = self.open_next_log(self.open_wal()?, cur.wal_offset, NEXT_WAL[1])?;
+        let next = self.open_next_log(cur.wal_offset, NEXT_WAL[1])?;
         // Its averages are set when it is published, as it is empty.
         let tail = next.with(|log| L0Memtable::with_log(cur.l0.avgdl(), log));
         self.publish_flushed_locked(&cur, built, tail, &[]).map(|_| ())
@@ -513,16 +508,12 @@ impl EngineCore {
         Ok(built)
     }
 
-    fn open_wal(&self) -> io::Result<File> {
-        File::open(self.root_dir.join(WAL))
-    }
-
-    /// Starts an empty WAL for what follows the first `from` bytes of `source`.
-    fn open_next_log(&self, source: File, from: u64, name: &str) -> io::Result<NextLog> {
+    /// Starts an empty WAL for what follows the first `from` bytes of the current one.
+    fn open_next_log(&self, from: u64, name: &str) -> io::Result<NextLog> {
         let path = self.root_dir.join(name);
         let _ = fs::remove_file(&path);
         let file = NewFiles(vec![path.clone()]);
-        Ok(NextLog { log: WalLog::create(&path, 0)?, file, source, copied: from, len: 0 })
+        Ok(NextLog { log: WalLog::create(&path, 0)?, file, copied: from, len: 0 })
     }
 
     /// Replaces the documents that `built` has by it. `gone` are those of them that a write has
@@ -918,7 +909,8 @@ pub(crate) mod tests {
     use super::*;
     use crate::shm::ShmWriter;
     use crate::{IndexSchema, TalonEngine};
-    use std::io::Write;
+    use std::fs::File;
+    use std::io::{Seek, SeekFrom, Write};
     use std::path::Path;
 
     thread_local! {
@@ -1112,6 +1104,38 @@ pub(crate) mod tests {
         assert_eq!([2, 3].map(|id| year(&after, id)), [Some(1), Some(2)]);
     }
 
+    /// The flush has to carry over what was written to the new file too.
+    #[cfg(unix)]
+    #[test]
+    fn a_flush_goes_on_when_the_log_is_written_again_meanwhile() {
+        for step in ["unlocked", "carrying over"] {
+            let (eng, dir) = setup(&format!("fsync_flush_{}", step.len()));
+            eng.upsert_live(doc(2, 1)).unwrap();
+            let once = AtomicBool::new(false);
+            let hook: Hook = Arc::new(move |eng, at, _| {
+                if at == "unlocked" {
+                    // More than is left for the end, so that the flush carries it over before.
+                    let body = "filler ".repeat(TAIL_UNDER_LOCK as usize / 7 + 1);
+                    eng.upsert_live(DocInput { body, ..doc(3, 1) }).unwrap();
+                }
+                if at == step && !once.swap(true, Ordering::Relaxed) {
+                    eng.upsert_live(doc(4, 1)).unwrap();
+                    FSYNCS_FAIL.set(1);
+                    eng.sync_wal().unwrap();
+                    assert_eq!(FSYNCS_FAIL.get(), 0);
+                    eng.upsert_live(doc(5, 1)).unwrap();
+                }
+            });
+            *eng.crash_test.lock() = Some(hook);
+            eng.flush_l0(1).unwrap();
+            *eng.crash_test.lock() = None;
+            assert_eq!([1, 2, 3, 4, 5].map(|id| year(&eng, id)), [Some(1); 5], "{step}");
+            drop(eng);
+            let eng = TalonEngine::open(&dir.0).unwrap();
+            assert_eq!([1, 2, 3, 4, 5].map(|id| year(&eng, id)), [Some(1); 5], "{step}");
+        }
+    }
+
     /// A sync that is waiting while a flush replaces the log must not put the old one back.
     #[cfg(unix)]
     #[test]
@@ -1242,11 +1266,10 @@ pub(crate) mod tests {
         let start = eng.snap.load_full();
         let older = eng.split_l0().unwrap();
         let built = eng.build_flushed(&start, &older.table.live_docs(), 1).unwrap();
-        let mut next =
-            eng.open_next_log(eng.open_wal().unwrap(), older.wal_end, NEXT_WAL[0]).unwrap();
+        let mut next = eng.open_next_log(older.wal_end, NEXT_WAL[0]).unwrap();
         eng.upsert_live(doc(1, 2)).unwrap();
         let cur = eng.snap.load_full();
-        next.extend(cur.wal_offset).unwrap();
+        next.extend(&cur.l0, cur.wal_offset).unwrap();
         next.file.0[0] = eng.root_dir.join("missing");
         let tail = next.with(|log| cur.l0.without_older(log));
         assert!(eng.publish_flushed_locked(&cur, built, tail, &older.gone()).is_err());

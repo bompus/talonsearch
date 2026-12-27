@@ -383,7 +383,10 @@ pub enum L0Exclude<'a> {
     Slots(&'a FxHashSet<u32>),
 }
 
-/// Append side of the write-ahead log.
+/// Bytes of the log that are read while writes wait.
+const READ_AT_ONCE: usize = 1 << 20;
+
+/// The file of the write-ahead log, whose position is always its end.
 struct Wal {
     file: File,
     len: u64,
@@ -415,6 +418,15 @@ impl Wal {
         }
         self.len += frames.len() as u64;
         Ok(())
+    }
+
+    /// Fills `buf` from `at` on.
+    fn read(&mut self, at: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        let read = self.file.seek(SeekFrom::Start(at)).and_then(|_| self.file.read_exact(buf));
+        // The next write goes on at the end.
+        let back = self.file.seek(SeekFrom::Start(self.len));
+        self.damaged |= back.is_err();
+        read.and(back.map(drop))
     }
 }
 
@@ -491,7 +503,8 @@ impl WalLog {
 
     /// The same for a log that is not in its place yet.
     pub(crate) fn create(path: &Path, len: u64) -> std::io::Result<Self> {
-        let mut f = OpenOptions::new().create(true).write(true).truncate(false).open(path)?;
+        let mut f =
+            OpenOptions::new().create(true).read(true).write(true).truncate(false).open(path)?;
         if f.metadata()?.len() > len {
             // Truncate torn trailing bytes so subsequent writes remain readable after restart.
             f.set_len(len)?;
@@ -528,6 +541,17 @@ impl WalLog {
             ));
         }
         self.append(&mut self.wal.lock(), frames)
+    }
+
+    /// Bytes `from..upto` of this log, wherever its file is by now. Writes wait only for a part of it.
+    fn read(&self, from: u64, upto: u64) -> std::io::Result<Vec<u8>> {
+        let mut raw = vec![0; (upto - from) as usize];
+        for (i, part) in raw.chunks_mut(READ_AT_ONCE).enumerate() {
+            if let Some(w) = self.wal.lock().as_mut() {
+                w.read(from + (i * READ_AT_ONCE) as u64, part)?;
+            }
+        }
+        Ok(raw)
     }
 
     /// Returns once every write that finished before the call is on disk. Searches and writes go on
@@ -591,7 +615,8 @@ impl WalLog {
         }
         let new = place.with_file_name(LOG_AGAIN);
         let written = (|| -> std::io::Result<(File, File)> {
-            let mut file = File::create(&new)?;
+            let mut file =
+                OpenOptions::new().create(true).read(true).write(true).truncate(true).open(&new)?;
             file.write_all(&raw)?;
             sync_log(&file)?;
             let second = file.try_clone()?;
@@ -1090,6 +1115,11 @@ impl L0Memtable {
     /// Returns once every write that finished before the call is on disk.
     pub fn sync_wal(&self) -> std::io::Result<()> {
         self.wal.sync()
+    }
+
+    /// Bytes `from..upto` of the log.
+    pub(crate) fn read_log(&self, from: u64, upto: u64) -> std::io::Result<Vec<u8>> {
+        self.wal.read(from, upto)
     }
 
     /// Puts the log of this table in the place of that of `old`.
