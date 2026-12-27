@@ -369,7 +369,7 @@ impl IndexRegistry {
         }
         let _guard = self.mutate_lock.lock();
         let cur = self.indexes.load();
-        if self.damaged.lock().remove(name).is_none() && !cur.contains_key(name) {
+        if !self.damaged.lock().contains_key(name) && !cur.contains_key(name) {
             return Ok(false);
         }
         let mut next = (**cur).clone();
@@ -383,6 +383,8 @@ impl IndexRegistry {
         if dir.exists() {
             delete_index(&dir)?;
         }
+        // Only now, so that it can be deleted again after an error.
+        self.damaged.lock().remove(name);
         Ok(true)
     }
 }
@@ -3321,6 +3323,29 @@ mod tests {
         assert_eq!(count(), 5_000);
         drop(reg);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_damaged_index_whose_deletion_failed_can_be_deleted_again() {
+        let dir = std::env::temp_dir().join(format!("talon_delete_twice_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        drop(TalonEngine::create_empty(&dir.join("a"), IndexSchema::default()).unwrap());
+        fs::write(dir.join("a/seg_1/meta.json"), "{}").unwrap();
+        let slow = SlowLog::new(None, false);
+        let reg = IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow).unwrap();
+        let status = |hint: &str| reg.write_missing(&mut Vec::new(), "a", hint).0;
+        assert_eq!(status(""), "500 Internal Server Error");
+        // A directory cannot be deleted as a file.
+        let manifest = dir.join("a/manifest.json");
+        fs::remove_file(&manifest).unwrap();
+        fs::create_dir(&manifest).unwrap();
+        assert!(reg.delete("a").is_err());
+        assert_eq!(status(""), "500 Internal Server Error");
+        fs::remove_dir(&manifest).unwrap();
+        assert!(reg.delete("a").unwrap());
+        assert_eq!(status(""), "404 Not Found");
+        assert!(!reg.delete("a").unwrap());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
