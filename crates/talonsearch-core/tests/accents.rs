@@ -6,7 +6,8 @@ use std::path::PathBuf;
 use std::time::Duration;
 use talonsearch_core::parser::parse_query;
 use talonsearch_core::{
-    CompleteRequest, DocInput, FilterSpec, IndexSchema, SearchRequest, TalonEngine,
+    CompleteRequest, DocInput, FieldMask, FilterSpec, IndexSchema, QueryKind, SearchRequest,
+    TalonEngine,
 };
 
 struct TempDir(PathBuf);
@@ -148,6 +149,61 @@ fn phrases_with_cut_ends_and_combined_searches_find_every_spelling() {
         let answer = engine.search(&SearchRequest { correct_typos: true, ..query }).unwrap();
         let words: Vec<_> = answer.corrected.iter().map(|c| (&*c.word, &*c.taken_for)).collect();
         assert_eq!(words, [("carámxl", "caramel")]);
+    });
+}
+
+/// A word can be cut before a mark that is more than an accent. The mark then says which word it is.
+#[test]
+fn a_phrase_cut_before_a_mark_keeps_the_mark() {
+    let titles = [
+        "हिन्दी भाषा",
+        "बन्दी भाषा",
+        "हिदी भाषा",
+        "भाषा हिन्दी",
+        "கல்லூரி மாணவர்",
+        "கலலூரி மாணவர்",
+        "か\u{309a}く 東京",
+        "かく 東京",
+    ];
+    everywhere("cut_marks", json!({ "stemmer": "none" }), &titles, |engine| {
+        for (cut, next, ids) in [
+            ("िन्दी", "भाषा", &[1][..]),
+            ("\u{94d}दी", "भाषा", &[1, 2]),
+            ("दी", "भाषा", &[1, 2, 3]),
+            ("ी", "भाषा", &[1, 2, 3]),
+            ("\u{bcd}லூரி", "மாணவர்", &[5]),
+            ("லூரி", "மாணவர்", &[5, 6]),
+            ("\u{309a}く", "東京", &[7]),
+            ("く", "東京", &[7, 8]),
+        ] {
+            assert_eq!(found(engine, &format!("\"*{cut} {next}\"")), ids, "{cut}");
+            let query = QueryKind::Phrase {
+                terms: vec![cut.to_owned(), next.to_owned()],
+                slop: 0,
+                open_start: true,
+                open_end: false,
+                field_mask: FieldMask::All,
+                highlight: false,
+            };
+            let asked = SearchRequest { query, ..SearchRequest::default() };
+            let hits = engine.search(&asked).unwrap().hits;
+            let mut same: Vec<u64> = hits.iter().map(|hit| hit.id).collect();
+            same.sort_unstable();
+            assert_eq!(same, ids, "{cut}");
+        }
+        for (query, ids) in [
+            ("\"भाषा हि*\"", &[4][..]),
+            ("\"भाषा हिन\u{94d}*\"", &[4]),
+            ("\"भाषा ब*\"", &[]),
+            ("*\u{94d}दी*", &[1, 2, 4]),
+            ("\"*\u{94d}दी*\"", &[1, 2, 4]),
+            ("\"*\u{94d}दी\"", &[1, 2, 4]),
+            ("हिन\u{94d}*", &[1, 4]),
+            ("*\u{bcd}லூ*", &[5]),
+            ("*\u{309a}*", &[7]),
+        ] {
+            assert_eq!(found(engine, query), ids, "{query}");
+        }
     });
 }
 

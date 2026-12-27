@@ -771,7 +771,16 @@ impl<'q> Reader<'q> {
                 Item::Words { fields, words, group: false }
             }
             Sign::Phrase { inner, slop, open: [open_start, open_end] } => {
-                let mut terms: Vec<String> = words(inner).map(as_typed).collect();
+                // No word starts with a mark, but what is left of one after a cut can.
+                let (first, rest) = if open_start {
+                    let cut = &inner.trim_start()[1..];
+                    cut.split_at(cut.find(|c| !in_word(c)).unwrap_or(cut.len()))
+                } else {
+                    ("", inner)
+                };
+                let first = Some(first).filter(|first| !first.is_empty());
+                let mut terms: Vec<String> =
+                    first.into_iter().chain(words(rest)).map(as_typed).collect();
                 if terms.is_empty() {
                     return self.note(text, "it has no word to search for");
                 }

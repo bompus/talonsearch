@@ -1,7 +1,7 @@
 //! Combined searches against a plain evaluation: which documents match is read from their texts, one
 //! by one, and a score is the sum of those that each part has as a search of its own.
 
-use crate::analyzer::{damerau_levenshtein_bounded, lowercase, Analyzer};
+use crate::analyzer::{damerau_levenshtein_bounded, lowercase, words, Analyzer};
 use crate::codec::{from_whole_score, whole_score};
 use crate::combined::simpler_phrase;
 use crate::doc::{
@@ -1003,6 +1003,9 @@ fn any_typed_text_can_be_searched() {
         "é",
         "\0",
         "日",
+        "\u{94d}दी",
+        "हिन्",
+        "\u{3099}",
         ":",
         "@nope ",
         "\"red mug\"",
@@ -1037,8 +1040,7 @@ fn any_typed_text_can_be_searched() {
 
 /// `text` as `LIKE` sees it when signs are spaces and capitals are small.
 fn plain(text: &str) -> String {
-    let words = text.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty());
-    words.map(lowercase).collect::<Vec<_>>().join(" ")
+    words(text).map(lowercase).collect::<Vec<_>>().join(" ")
 }
 
 /// A cut phrase finds what `LIKE` finds in the same text without signs and capitals. With a stemmer it
@@ -1049,11 +1051,17 @@ fn a_cut_phrase_finds_what_like_finds() {
         "leave", "leaves", "leaving", "left", "policy", "policies", "men", "man", "studied",
         "study", "runs", "running", "class", "classes", "is", "a", "as",
     ];
-    for (stemmer, seed) in
-        [(StemmerMode::None, 31), (StemmerMode::English, 32), (StemmerMode::German, 33)]
-    {
+    let latin = ["a", "b", "ab", "é", "ß", "7", "A", "É"];
+    // Signs that go on with a letter, or make another one of it, in the scripts of India and Japan.
+    let marked = ["क", "ि", "\u{94d}", "\u{93c}", "க", "\u{bcd}", "か", "\u{3099}"];
+    for (stemmer, seed, letters) in [
+        (StemmerMode::None, 31, latin),
+        (StemmerMode::English, 32, latin),
+        (StemmerMode::German, 33, latin),
+        (StemmerMode::None, 34, marked),
+        (StemmerMode::English, 35, marked),
+    ] {
         let random = &mut Random(seed);
-        let letters = ["a", "b", "ab", "é", "ß", "7", "A", "É"];
         let gaps = [" ", " ", " ", "  ", "-", ", ", ". ", "/", "\n", " & ", "_"];
         let mut text = |most: usize| {
             let mut text = String::new();
@@ -1096,7 +1104,9 @@ fn a_cut_phrase_finds_what_like_finds() {
             let piece = piece.trim();
             let (open_start, open_end) =
                 [(true, true), (true, true), (true, false), (false, true)][n % 4];
-            if piece.is_empty() || (piece.len() < 2 && open_start && open_end) {
+            // No whole word starts with a mark, so there it is a sign between words.
+            let is_no_word = !open_start && !piece.starts_with(char::is_alphanumeric);
+            if piece.is_empty() || (piece.len() < 2 && open_start && open_end) || is_no_word {
                 continue;
             }
             let typed = format!(
@@ -1105,6 +1115,9 @@ fn a_cut_phrase_finds_what_like_finds() {
                 ["", "*"][usize::from(open_end)]
             );
             let title = n % 5 == 0;
+            // A part or the start of one word is also typed without quotes.
+            let is_alone = open_end && !piece.contains(' ') && n % 3 == 0;
+            let typed = if is_alone { typed.replace('"', "") } else { typed };
             let query = if title { format!("@title {typed}") } else { typed };
             let mut req = parse_query(&query, 1_000);
             req.limit = 5_000;
