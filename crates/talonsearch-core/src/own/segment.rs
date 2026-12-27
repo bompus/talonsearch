@@ -46,13 +46,8 @@ pub(crate) fn narrow(
             (Some(first), Some(last)) => first..last + 1,
             _ => 0..0,
         });
-        let few = if column.has_sets() { FEW } else { u64::from(span.end - span.start) / ALONE };
         left = Some(match left {
-            Some(left) if left.len() <= few => {
-                let mut reader = column.reader();
-                let passes = left.iter().filter(|&doc| check.passes(reader.read(doc)));
-                RoaringBitmap::from_sorted_iter(passes).unwrap_or_default()
-            }
+            Some(left) if are_few(&left, &column, &span) => passing(&left, &column, &check),
             Some(left) if check.is_exclusion() => left - with_any(&column, &check, span),
             Some(left) => left & with(&column, &check, span),
             None if check.is_exclusion() => {
@@ -70,6 +65,17 @@ pub(crate) fn narrow(
     // Searches read it faster so, and it is kept in memory.
     left.optimize();
     left
+}
+
+/// Whether it is faster to look at these documents by themselves than at all in `span`.
+fn are_few(docs: &RoaringBitmap, column: &OwnColumn<'_>, span: &Range<u32>) -> bool {
+    docs.len() <= if column.has_sets() { FEW } else { u64::from(span.end - span.start) / ALONE }
+}
+
+fn passing(docs: &RoaringBitmap, column: &OwnColumn<'_>, check: &Check) -> RoaringBitmap {
+    let mut reader = column.reader();
+    let passes = docs.iter().filter(|&doc| check.passes(reader.read(doc)));
+    RoaringBitmap::from_sorted_iter(passes).unwrap_or_default()
 }
 
 /// The documents that the conditions leave out, when all conditions only leave out some. `None` when one
@@ -91,11 +97,11 @@ fn with(column: &OwnColumn<'_>, check: &Check, span: Range<u32>) -> RoaringBitma
     }
     let mut each = check.spans.iter().map(|&range| in_ranges(column, &[range], span.clone()));
     let mut left = each.next().unwrap_or_default();
-    while !left.is_empty() {
-        let Some(docs) = each.next() else { break };
+    while !are_few(&left, column, &span) {
+        let Some(docs) = each.next() else { return left };
         left &= docs;
     }
-    left
+    passing(&left, column, check)
 }
 
 /// The documents that have one of the values, in `span` at least.
@@ -270,6 +276,30 @@ mod tests {
         let snap = engine.snap.load_full();
         LOOKS.set(0);
         assert!(narrow(&snap.segments[0], &filter.own, None).is_empty());
+        assert!(LOOKS.get() <= 2, "looked {} times", LOOKS.get());
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The few documents that are left are read, instead of the whole column once more for each value.
+    #[test]
+    fn all_of_many_values_of_one_document_takes_few_looks() {
+        let dir = std::env::temp_dir().join(format!("talon_own_all_one_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let schema: IndexSchema =
+            serde_json::from_value(json!({ "filters": { "n": "number" } })).unwrap();
+        let engine = TalonEngine::create_empty(&dir, schema).unwrap();
+        let wanted: Vec<u32> = (0..900).collect();
+        let mut docs: Vec<_> =
+            (0..5_000).map(|id| json!({ "id": id, "title": "x", "n": [id, id + 1] })).collect();
+        docs[4_000]["n"] = json!(wanted);
+        engine.upsert(engine.mapper().docs_from_value(docs.into()).unwrap()).unwrap();
+        engine.flush_l0(1).unwrap();
+        let filter = engine.mapper().read_filter(json!({ "n": { "all": wanted } })).unwrap();
+        let snap = engine.snap.load_full();
+        LOOKS.set(0);
+        let found = narrow(&snap.segments[0], &filter.own, None);
+        assert_eq!(found.iter().collect::<Vec<_>>(), [4_000]);
         assert!(LOOKS.get() <= 2, "looked {} times", LOOKS.get());
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
