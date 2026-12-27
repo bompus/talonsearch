@@ -2,6 +2,7 @@
 //! bootstrap helpers used by both `talonsearch-pg-cdc` and `talonsearch-mysql-cdc`.
 
 pub mod args;
+pub mod followed;
 pub mod net;
 pub mod ops;
 pub mod rows;

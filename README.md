@@ -205,7 +205,7 @@ Every index has three searched fields (`title`, `code`, `body`), four filters (`
 | -------------------------- | ---------------------------------------------- | ------------------------------------------------------------ |
 | **In your process**        | One app, a command-line tool, a desktop app    | `TalonNativeIndex` in TypeScript, Python, PHP or Go          |
 | **HTTP server**            | Several services or languages                  | `talonsearch serve`, over TCP or a Unix socket               |
-| **Filled from a database** | Data that already lives in PostgreSQL or MySQL | A `source` in the config: follow a table, or re-run a query  |
+| **Filled from a database** | Data that already lives in PostgreSQL or MySQL | A `source` in the config: follow tables, or re-run a query   |
 | **Live reader**            | Many app processes reading beside one writer   | `openReadOnlyLive`: sees new writes with no network call     |
 | **Inside SQLite**          | Apps already on SQLite                         | `CREATE VIRTUAL TABLE docs USING talonsearch(path='./docs')` |
 

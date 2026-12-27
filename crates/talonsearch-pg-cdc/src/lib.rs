@@ -11,6 +11,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use talonsearch_cdc_common::followed::{FollowedColumn, FollowedQuery};
 use talonsearch_cdc_common::ops::{DocOp, Targets, SAVE_EVERY};
 pub use talonsearch_cdc_common::TableMapping;
 use talonsearch_cdc_common::{write_atomic_file, TableEngines};
@@ -78,6 +79,11 @@ pub struct CdcStats {
 pub struct CdcProcessor {
     pub(crate) targets: Targets,
     relations: FxHashMap<u32, ResolvedRelation>,
+    /// The columns of a relation that queries follow.
+    followed: FxHashMap<u32, FollowedColumns>,
+    /// The transactions whose changes the queries must read, and the position to save after that.
+    unread_xids: Vec<u32>,
+    after_reading: u64,
     checkpoint_path: Option<PathBuf>,
     last_save: Option<Instant>,
     /// The indexes have all changes before this, if not yet on disk.
@@ -98,6 +104,17 @@ pub struct CdcProcessor {
     /// table, which a change of that one shows.
     assumed: FxHashSet<String>,
     pub stats: CdcStats,
+}
+
+/// The columns of a relation that queries follow.
+#[derive(Debug, Default)]
+struct FollowedColumns {
+    all: Vec<FollowedColumn>,
+    /// The queries with a column that a deleted row comes without.
+    blind: Vec<usize>,
+    /// How to have it sent.
+    remedy: String,
+    is_said: bool,
 }
 
 impl std::fmt::Debug for CdcProcessor {
@@ -133,6 +150,9 @@ impl CdcProcessor {
         Ok(Self {
             targets,
             relations: FxHashMap::default(),
+            followed: FxHashMap::default(),
+            unread_xids: Vec::new(),
+            after_reading: 0,
             checkpoint_path,
             last_save: None,
             applied: last_lsn,
@@ -286,6 +306,53 @@ impl CdcProcessor {
         self.limit.as_mut().map_or(Ok(()), |l| l.raise(lsn))
     }
 
+    /// Keeps an index equal to a query over the tables that it names.
+    pub fn follow_query(&mut self, query: FollowedQuery) {
+        self.targets.follow_query(query);
+    }
+
+    /// Reads what has changed for the queries, and then notes the position that had to wait for it.
+    pub(crate) fn read_followed(&mut self, source: &wire::RowSource) -> io::Result<()> {
+        let seen = &self.unread_xids;
+        self.targets.read_followed(&mut wire::Rows { source, seen, limit: self.limit.as_mut() })?;
+        if self.targets.is_unread() {
+            return Ok(());
+        }
+        self.unread_xids.clear();
+        let at = std::mem::take(&mut self.after_reading);
+        self.arrived(at)
+    }
+
+    /// Notes a position between two transactions, or keeps it until the queries have read what changed
+    /// before it.
+    pub(crate) fn arrived(&mut self, lsn: u64) -> io::Result<()> {
+        if self.targets.is_unread() {
+            self.after_reading = self.after_reading.max(lsn);
+            return Ok(());
+        }
+        self.reached(lsn)
+    }
+
+    /// Notes the documents of a row for the queries that follow its table, from what the server sent of it.
+    /// `has_past` when the row was there before, which may then have belonged to another document.
+    fn note_row(&mut self, rel_id: u32, sent: &[&[TupleValue]], has_past: bool) {
+        let Some(f) = self.followed.get_mut(&rel_id) else { return };
+        for row in sent {
+            self.targets.note_row(&f.all, |i| cell(row, i));
+        }
+        if has_past && !f.blind.is_empty() {
+            for &query in &f.blind {
+                self.targets.note_all(query);
+            }
+            if !std::mem::replace(&mut f.is_said, true) {
+                talonsearch_core::log!(
+                    "talonsearch: comparing everything after each change, because {}",
+                    f.remedy
+                );
+            }
+        }
+    }
+
     /// Process one raw `pgoutput` binary message payload.
     pub fn apply_raw_message(&mut self, payload: &[u8]) -> io::Result<()> {
         let msg = decode_pgoutput(payload)
@@ -315,6 +382,7 @@ impl CdcProcessor {
             PgOutputMsg::Relation { rel_id, namespace, name, columns, .. } => {
                 // It may be mapped under the name it had until now.
                 self.relations.remove(&rel_id);
+                self.followed.remove(&rel_id);
                 let key = format!("{namespace}.{name}");
                 let mut mappings = self.targets.mappings().iter();
                 let mapping = mappings.position(|m| m.schema == namespace && m.table == name);
@@ -323,6 +391,16 @@ impl CdcProcessor {
                 };
                 if !self.is_current(&key, mapping, rel_id)? {
                     return Ok(());
+                }
+                let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
+                let all = self.targets.followed_columns(&key, &names, false);
+                if !all.is_empty() {
+                    let is_blind =
+                        |c: &&FollowedColumn| c.at.is_some_and(|at| columns[at].flags & 1 == 0);
+                    let blind = all.iter().filter(is_blind).map(|c| c.query).collect();
+                    let remedy = no_identity(&namespace, &name);
+                    let columns = FollowedColumns { all, blind, remedy, is_said: false };
+                    self.followed.insert(rel_id, columns);
                 }
                 if let Some((reader, engine_idx)) = self.targets.table(&key) {
                     let have: Vec<Column> = columns
@@ -342,6 +420,7 @@ impl CdcProcessor {
                 }
             }
             PgOutputMsg::Insert { rel_id, tuple } => {
+                self.note_row(rel_id, &[&tuple], false);
                 if let Some((engine_idx, id, is_deleted)) =
                     self.check_soft_delete(rel_id, &tuple, None)?
                 {
@@ -354,6 +433,10 @@ impl CdcProcessor {
                 }
             }
             PgOutputMsg::Update { rel_id, old_tuple, new_tuple } => {
+                match &old_tuple {
+                    Some(old) => self.note_row(rel_id, &[old, &new_tuple], true),
+                    None => self.note_row(rel_id, &[&new_tuple], true),
+                }
                 let mut changed_old_id = None;
                 if let Some(ref old) = old_tuple {
                     if let (Some((_, old_id)), Some((_, new_id))) = (
@@ -394,6 +477,7 @@ impl CdcProcessor {
                 }
             }
             PgOutputMsg::Delete { rel_id, key_tuple } => {
+                self.note_row(rel_id, &[&key_tuple], true);
                 if let Some((engine_idx, id)) = self.extract_engine_and_id(rel_id, &key_tuple)? {
                     self.write(engine_idx, DocOp::Delete(id))?;
                     self.stats.deletes += 1;
@@ -406,11 +490,17 @@ impl CdcProcessor {
                 }
                 self.targets.commit()?;
                 self.stats.commits += 1;
-                self.reached(end_lsn)?;
+                if self.targets.is_unread() {
+                    self.unread_xids.push(self.xid);
+                }
+                self.arrived(end_lsn)?;
             }
             PgOutputMsg::Truncate { rel_ids } => {
                 self.stats.truncates += 1;
                 for rel_id in rel_ids {
+                    for column in self.followed.get(&rel_id).iter().flat_map(|f| &f.all) {
+                        self.targets.note_all(column.query);
+                    }
                     let Some(engine_idx) = self.relations.get(&rel_id).map(|r| r.engine_idx) else {
                         continue;
                     };
@@ -522,6 +612,15 @@ impl CdcProcessor {
             (Err(e), None) => Err(e),
         }
     }
+}
+
+/// Why a deleted or moved row of a followed table does not tell which document it was part of, and what to
+/// do about it.
+pub fn no_identity(schema: &str, table: &str) -> String {
+    let table = format!("{}.{}", wire::quote_pg_ident(schema), wire::quote_pg_ident(table));
+    format!(
+        "PostgreSQL does not say which document a row that is deleted from {table} belonged to. Run this once: ALTER TABLE {table} REPLICA IDENTITY FULL"
+    )
 }
 
 /// A column's new value, or its logged old one when the new row marks it unchanged.

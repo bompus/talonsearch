@@ -2,6 +2,7 @@
 //! authentication, snapshot-consistent `COPY ... TO STDOUT` initial backfill, and
 //! `replication=database` logical streaming (`pgoutput` v1).
 
+use crate::limit::Limit;
 use crate::pgoutput::{format_lsn, parse_lsn};
 use crate::{pg_kind, CdcProcessor, TableMapping};
 use ring::rand::{SecureRandom as _, SystemRandom};
@@ -13,6 +14,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use talonsearch_cdc_common::followed::{OnRow, ReadRows};
 use talonsearch_cdc_common::net::{keep_connected, DbStream as PgStream};
 use talonsearch_cdc_common::{
     connect_tcp, decode_base64, encode_base64, is_connection_error, parse_db_url,
@@ -881,9 +883,9 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// would end for lack of an answer. The change is then sent again.
 const VISIBLE_WITHIN: Duration = Duration::from_secs(20);
 
-/// Waits until queries see what the transaction did. The server sends the changes of a commit before
+/// Waits until queries see what the transactions did. The server sends the changes of a commit before
 /// that, for as long as it waits for a standby.
-fn wait_until_visible(stream: &mut PgStream, xid: u32) -> io::Result<()> {
+fn wait_until_visible(stream: &mut PgStream, xids: &[u32]) -> io::Result<()> {
     let sql = "SELECT pg_snapshot_xmax(s)::text, \
                array_to_string(ARRAY(SELECT pg_snapshot_xip(s)), ' ') FROM pg_current_snapshot() s";
     // Of the 64 bits, a change has the lower half.
@@ -895,10 +897,12 @@ fn wait_until_visible(stream: &mut PgStream, xid: u32) -> io::Result<()> {
         let mut is_visible = false;
         read_rows(stream, |_, row| {
             let cell = |i: usize| row.get(i).and_then(|v| v.as_deref());
-            let running = cell(1).unwrap_or("").split(' ').any(|x| low(Some(x)) == xid);
+            let running: Vec<u32> =
+                cell(1).unwrap_or("").split(' ').map(|x| low(Some(x))).collect();
+            let next = low(cell(0));
             // Numbers start again from the beginning, so only their distance tells which is later.
-            let is_later = xid.wrapping_sub(low(cell(0))) < 1 << 31;
-            is_visible = !running && !is_later;
+            let is_later = |xid: &u32| xid.wrapping_sub(next) < 1 << 31;
+            is_visible = !xids.iter().any(|xid| is_later(xid) || running.contains(xid));
             Ok(())
         })?;
         if is_visible {
@@ -923,12 +927,59 @@ fn wait_until_visible(stream: &mut PgStream, xid: u32) -> io::Result<()> {
 const ROW_SESSION_IDLE: Duration = Duration::from_secs(10);
 
 /// Reads single rows over one connection, which opens with the first.
-struct RowSource {
+pub(crate) struct RowSource {
     cfg: PgReplConfig,
     /// The open session, and when it was last used.
     session: Mutex<Option<(PgStream, Instant)>>,
     /// The last transaction that was found visible. It stays so for every later query.
     visible: AtomicU32,
+}
+
+/// Reads the rows of followed queries over the connection of a `RowSource`.
+pub(crate) struct Rows<'a> {
+    pub(crate) source: &'a RowSource,
+    /// The transactions that must be visible.
+    pub(crate) seen: &'a [u32],
+    pub(crate) limit: Option<&'a mut Limit>,
+}
+
+impl ReadRows for Rows<'_> {
+    fn wait_until_visible(&mut self) -> io::Result<()> {
+        self.source.ask(|stream| wait_until_visible(stream, self.seen))
+    }
+
+    fn rows(&mut self, sql: &str, on_row: &mut OnRow<'_>) -> io::Result<()> {
+        // After an error, the connection may still have rows to send.
+        let taken = self.source.session().take();
+        let mut stream = match taken {
+            Some((stream, _)) => stream,
+            None => open_session(&self.source.cfg, false)?,
+        };
+        write_single_statement(&mut stream, sql, None)?;
+        read_rows(&mut stream, on_row)?;
+        *self.source.session() = Some((stream, Instant::now()));
+        Ok(())
+    }
+
+    fn before_compare(&mut self) -> io::Result<()> {
+        // Until the end is known, any failover means reading everything again.
+        self.limit.as_mut().map_or(Ok(()), |l| l.open())
+    }
+
+    fn before_write(&mut self) -> io::Result<()> {
+        if self.limit.is_none() {
+            return Ok(());
+        }
+        let mut end = 0;
+        self.rows(LOG_END, &mut |_, row| {
+            end = slot_position_of(row)?;
+            Ok(())
+        })?;
+        self.limit.as_mut().map_or(Ok(()), |l| {
+            l.close(end);
+            l.raise(end)
+        })
+    }
 }
 
 impl RowSource {
@@ -967,13 +1018,17 @@ impl RowSource {
 
     /// Reads once the changes of the transaction `xid` are visible.
     fn read<T>(&self, xid: u32, ask: impl Fn(&mut PgStream) -> io::Result<T>) -> io::Result<T> {
-        let ask = |stream: &mut PgStream| {
+        self.ask(|stream| {
             if self.visible.load(Ordering::Relaxed) != xid {
-                wait_until_visible(stream, xid)?;
+                wait_until_visible(stream, &[xid])?;
                 self.visible.store(xid, Ordering::Relaxed);
             }
             ask(stream)
-        };
+        })
+    }
+
+    /// Uses the open session, or a new one if that fails.
+    fn ask<T>(&self, ask: impl Fn(&mut PgStream) -> io::Result<T>) -> io::Result<T> {
         self.close_idle();
         let mut session = self.session();
         // A session that failed is gone. A new one tells whether the row is at fault.
@@ -1551,8 +1606,15 @@ fn run_replication_session(
     let mut told = written_lsn;
 
     loop {
-        if let Some(wait) = processor.saves_in() {
-            if !stream.is_ready_within(wait, READ_TIMEOUT)? {
+        if processor.targets.read_in().is_some_and(|wait| wait.is_zero()) {
+            processor.read_followed(rows)?;
+        }
+        let read_in = processor.targets.read_in().filter(|wait| *wait < READ_TIMEOUT);
+        let save_in = processor.saves_in();
+        let mut is_time = false;
+        if let Some(wait) = save_in.into_iter().chain(read_in).min() {
+            is_time = wait.is_zero() || !stream.is_ready_within(wait, READ_TIMEOUT)?;
+            if is_time && save_in == Some(wait) {
                 processor.save_waiting()?;
             }
         }
@@ -1560,6 +1622,10 @@ fn run_replication_session(
         if processor.last_lsn() > told {
             told = processor.last_lsn();
             send_standby_ack(&mut stream, written_lsn.max(told), told)?;
+        }
+        // Not on to a read without an end while documents are still to be read.
+        if is_time && read_in.is_some() {
+            continue;
         }
         let Some((tag, payload)) = read_pg_frame_opt(&mut stream, true)? else {
             rows.close_idle();
@@ -1623,7 +1689,7 @@ fn run_replication_session(
                         // checkpoint to `wal_end` so PostgreSQL can recycle WAL even while mapped
                         // tables are idle on a busy primary.
                         if processor.targets.is_idle() {
-                            processor.reached(wal_end)?;
+                            processor.arrived(wal_end)?;
                         }
                         written_lsn = written_lsn.max(processor.last_lsn());
                         if payload[17] != 0 {

@@ -76,6 +76,10 @@ The table is not in that database, or it is in another schema. Write the schema 
 
 PostgreSQL only sends its changes when it is set up for that. [What each database needs](config.md) is under "Sources". If you cannot change the database, add `"every": "15m"` to the source: the table is then read again every 15 minutes.
 
+### `MySQL must run with GTIDs`, `REPLICA IDENTITY FULL`, or another problem with `follow`
+
+`talonsearch check` lists all that is missing, each with the setting or the statement for it. [Documents from several tables](several-tables.md) has the steps in order.
+
 ### `is filled from its database; change the data there`
 
 An index with a `source` refuses writes over HTTP, with the code `read_only`. Change the row in the database, and the index follows.

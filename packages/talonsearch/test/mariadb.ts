@@ -71,6 +71,21 @@ export async function startMariaDb(dir: string, port: number, serverId = 1): Pro
   };
 }
 
+/** Turns waiting for a standby, which there is none of, on or off. It begins after a commit is in the
+ * binlog and before others see it. */
+export function holdCommits(db: MariaDb, on: boolean): void {
+  const isMySql = db.url.includes("no-verify");
+  const [name, standby] = isMySql ? ["source", "replica"] : ["master", "slave"];
+  if (isMySql && on) {
+    db.exec("INSTALL PLUGIN rpl_semi_sync_source SONAME 'semisync_source.so'");
+  }
+  for (const setting of on
+    ? ["wait_point = 'AFTER_SYNC'", "timeout = 60000", `wait_no_${standby} = 1`, "enabled = 1"]
+    : ["enabled = 0"]) {
+    db.exec(`SET GLOBAL rpl_semi_sync_${name}_${setting}`);
+  }
+}
+
 /** The same with MySQL 8.4 or later. Without `gtids`, as MySQL is unless told otherwise. */
 export async function startMySql(dir: string, port: number, gtids = false): Promise<MariaDb> {
   const home = MYSQL_DIR ?? "";

@@ -40,12 +40,20 @@ pub(crate) struct Limit {
     /// How far rows were read from the tables themselves, which are ahead of the changes that were sent.
     read_to: Cell<u64>,
     last_write: Option<Instant>,
+    /// Everything is being read, so how far is not known.
+    is_open: bool,
 }
 
 impl Limit {
     pub(crate) fn new(path: PathBuf, server: String, read_to: u64) -> io::Result<Self> {
-        let mut limit =
-            Self { path, server, on_disk: 0, read_to: Cell::new(read_to), last_write: None };
+        let mut limit = Self {
+            path,
+            server,
+            on_disk: 0,
+            read_to: Cell::new(read_to),
+            last_write: None,
+            is_open: false,
+        };
         limit.save(read_to)?;
         Ok(limit)
     }
@@ -61,6 +69,18 @@ impl Limit {
         self.read_to.set(self.read_to.get().max(lsn));
     }
 
+    /// Call before all rows of a query are read again and written.
+    pub(crate) fn open(&mut self) -> io::Result<()> {
+        self.is_open = true;
+        self.save(u64::MAX)
+    }
+
+    /// Call when they were, with the end of the server's log after that.
+    pub(crate) fn close(&mut self, lsn: u64) {
+        self.has_read_to(lsn);
+        self.is_open = false;
+    }
+
     /// Call before the indexes get changes from before `lsn`.
     pub(crate) fn raise(&mut self, lsn: u64) -> io::Result<()> {
         self.last_write = Some(Instant::now());
@@ -74,12 +94,13 @@ impl Limit {
     /// How long until the limit is to come back to `applied`, if it is ahead.
     pub(crate) fn settles_in(&self, applied: u64) -> Option<Duration> {
         let since = self.last_write.map_or(SETTLE, |at| at.elapsed());
-        (self.on_disk > applied.max(self.read_to.get())).then(|| SETTLE.saturating_sub(since))
+        (!self.is_open && self.on_disk > applied.max(self.read_to.get()))
+            .then(|| SETTLE.saturating_sub(since))
     }
 
     pub(crate) fn settle(&mut self, applied: u64) -> io::Result<()> {
         let have = applied.max(self.read_to.get());
-        if self.on_disk > have {
+        if !self.is_open && self.on_disk > have {
             self.save(have)?;
         }
         Ok(())

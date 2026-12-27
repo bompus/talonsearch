@@ -13,6 +13,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
+use talonsearch_cdc_common::followed::{FollowedColumn, FollowedQuery, ReadRows};
 use talonsearch_cdc_common::ops::{DocOp, Targets, SAVE_EVERY};
 pub use talonsearch_cdc_common::TableMapping;
 use talonsearch_cdc_common::{write_atomic_file, TableEngines};
@@ -123,6 +124,10 @@ pub struct MysqlCdcProcessor {
     /// Tables that were dropped since their columns were read.
     gone: FxHashSet<String>,
     resolved: FxHashMap<u64, ResolvedTable>,
+    /// The columns of a table that queries follow.
+    followed: FxHashMap<u64, Vec<FollowedColumn>>,
+    /// The position to save once the queries have read what changed before it.
+    after_reading: Option<BinlogCheckpoint>,
     pub decoder: BinlogDecoder,
     checkpoint_path: Option<PathBuf>,
     checkpoint: BinlogCheckpoint,
@@ -160,8 +165,7 @@ impl MysqlCdcProcessor {
         let current_file = checkpoint.file.clone();
         let current_gtid = checkpoint.gtid.clone();
         let mut decoder = BinlogDecoder::new();
-        let tracked: FxHashSet<String> = targets.tables().cloned().collect();
-        decoder.set_tracked_tables(tracked);
+        decoder.set_tracked_tables(tracked_tables(&targets));
         Ok(Self {
             targets,
             table_columns,
@@ -169,6 +173,8 @@ impl MysqlCdcProcessor {
             prepared: FxHashSet::default(),
             gone: FxHashSet::default(),
             resolved: FxHashMap::default(),
+            followed: FxHashMap::default(),
+            after_reading: None,
             decoder,
             checkpoint_path,
             checkpoint,
@@ -178,6 +184,33 @@ impl MysqlCdcProcessor {
             current_gtid,
             stats: CdcStats::default(),
         })
+    }
+
+    /// Keeps an index equal to a query over the tables that it names.
+    pub fn follow_query(&mut self, query: FollowedQuery) {
+        self.targets.follow_query(query);
+        self.decoder.set_tracked_tables(tracked_tables(&self.targets));
+    }
+
+    /// The position after the last change that the queries must read.
+    pub(crate) const fn after_reading(&self) -> Option<&BinlogCheckpoint> {
+        self.after_reading.as_ref()
+    }
+
+    /// Reads what has changed for the queries, and then saves the position that had to wait for it.
+    pub(crate) fn read_followed(&mut self, db: &mut dyn ReadRows) -> io::Result<()> {
+        self.targets.read_followed(db)?;
+        if self.targets.is_unread() {
+            return Ok(());
+        }
+        self.after_reading.take().map_or(Ok(()), |at| self.arrived(at))
+    }
+
+    fn note_rows<'a>(&mut self, table_id: u64, rows: impl Iterator<Item = &'a Vec<RowValue>>) {
+        let Some(columns) = self.followed.get(&table_id) else { return };
+        for row in rows {
+            self.targets.note_row(columns, |i| cell(row, i));
+        }
     }
 
     pub fn checkpoint(&self) -> &BinlogCheckpoint {
@@ -296,7 +329,11 @@ impl MysqlCdcProcessor {
                             pos: next_position,
                             gtid: self.current_gtid.clone(),
                         };
-                        self.record_checkpoint(ckpt)?;
+                        if self.targets.is_unread() {
+                            self.after_reading = Some(ckpt);
+                        } else {
+                            self.record_checkpoint(ckpt)?;
+                        }
                     }
                 }
             }
@@ -342,6 +379,7 @@ impl MysqlCdcProcessor {
                 self.resolve_table_map(&tm)?;
             }
             BinlogEvent::WriteRows { table_id, rows } => {
+                self.note_rows(table_id, rows.iter());
                 for row in &rows {
                     if let Some((engine_idx, is_del)) = self.check_soft_delete(table_id, row) {
                         if !is_del {
@@ -355,6 +393,7 @@ impl MysqlCdcProcessor {
                 self.reached(header.next_position)?;
             }
             BinlogEvent::UpdateRows { table_id, rows } => {
+                self.note_rows(table_id, rows.iter().flat_map(|(before, after)| [before, after]));
                 for (before, after) in &rows {
                     let old_id = self.extract_engine_and_id(table_id, before)?.map(|(_, id)| id);
                     let new_pair = self.extract_engine_and_id(table_id, after)?;
@@ -382,6 +421,7 @@ impl MysqlCdcProcessor {
                 self.reached(header.next_position)?;
             }
             BinlogEvent::DeleteRows { table_id, rows } => {
+                self.note_rows(table_id, rows.iter());
                 for row in &rows {
                     if let Some((engine_idx, id)) = self.extract_engine_and_id(table_id, row)? {
                         self.targets.write(engine_idx, DocOp::Delete(id))?;
@@ -413,7 +453,7 @@ impl MysqlCdcProcessor {
 
     /// The binlog has no rows for what these statements do to a table.
     fn apply_ddl(&mut self, schema: &str, ddl: &Ddl) -> io::Result<()> {
-        let is_followed = |key: &String| self.targets.table(key).is_some();
+        let is_followed = |key: &String| self.targets.is_followed(key);
         // Before anything is emptied, so that searches keep the old rows until the new ones are read.
         if let Some(key) = ddl.replaced.iter().map(|n| n.key(schema)).find(is_followed) {
             return Err(read_again(&format!("{key} was replaced")));
@@ -425,6 +465,9 @@ impl MysqlCdcProcessor {
             gone.extend(of_db.map(|m| format!("{}.{}", m.schema, m.table)));
         }
         for key in gone {
+            if self.targets.note_all_of(&key) {
+                return Err(read_again(&format!("{key} was dropped, and a query needs it")));
+            }
             let Some((_, engine_idx)) = self.targets.table(&key) else { continue };
             if !self.targets.clear(engine_idx)? {
                 return Err(read_again(&format!("{key} was dropped, and shares its index")));
@@ -435,6 +478,7 @@ impl MysqlCdcProcessor {
     }
 
     fn apply_truncate(&mut self, key: &str) -> io::Result<()> {
+        self.targets.note_all_of(key);
         let Some((_, engine_idx)) = self.targets.table(key) else {
             return Ok(());
         };
@@ -457,11 +501,20 @@ impl MysqlCdcProcessor {
         if !self.targets.is_idle() || next_position == 0 || self.current_file.is_empty() {
             return Ok(());
         }
-        self.note_checkpoint(BinlogCheckpoint {
+        let at = BinlogCheckpoint {
             file: self.current_file.clone(),
             pos: u64::from(next_position),
             gtid: self.current_gtid.clone(),
-        });
+        };
+        if self.targets.is_unread() {
+            self.after_reading = Some(at);
+            return Ok(());
+        }
+        self.arrived(at)
+    }
+
+    fn arrived(&mut self, at: BinlogCheckpoint) -> io::Result<()> {
+        self.note_checkpoint(at);
         if self.last_save.is_some_and(|at| at.elapsed() < SAVE_EVERY) {
             return Ok(());
         }
@@ -471,10 +524,11 @@ impl MysqlCdcProcessor {
     fn resolve_table_map(&mut self, tm: &TableMapInfo) -> io::Result<()> {
         // Always drop any stale resolution for a reused table_id before checking mappings.
         self.resolved.remove(&tm.table_id);
+        self.followed.remove(&tm.table_id);
         let key = format!("{}.{}", tm.schema, tm.table);
-        let Some((reader, engine_idx)) = self.targets.table(&key) else {
+        if !self.targets.is_followed(&key) {
             return Ok(());
-        };
+        }
         let cols_slice: &[String] = if let Some(ref names) = tm.column_names {
             names.as_slice()
         } else if self.gone.contains(&key) {
@@ -510,6 +564,13 @@ impl MysqlCdcProcessor {
                     "table {key} has no column metadata (enable binlog_row_metadata=FULL, connect via wire backfill/introspection, or provide `columns` in TableMapping)"
                 ),
             ));
+        };
+        let followed = self.targets.followed_columns(&key, cols_slice, true);
+        if !followed.is_empty() {
+            self.followed.insert(tm.table_id, followed);
+        }
+        let Some((reader, engine_idx)) = self.targets.table(&key) else {
+            return Ok(());
         };
         let have: Vec<Column> = cols_slice
             .iter()
@@ -547,6 +608,11 @@ impl MysqlCdcProcessor {
         };
         t.reader.read_doc(&t.layout, |i| cell(row, i)).map(Some)
     }
+}
+
+/// `schema.table` of each table whose rows are needed.
+fn tracked_tables(targets: &Targets) -> FxHashSet<String> {
+    targets.mappings().iter().map(|m| format!("{}.{}", m.schema, m.table)).collect()
 }
 
 fn read_again(why: &str) -> io::Error {

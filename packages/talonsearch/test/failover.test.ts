@@ -78,9 +78,14 @@ describe.skipIf(!PG_BIN)("PostgreSQL failover", () => {
     const servers = await Promise.all(
       ["one", "two"].map(async (name) => {
         const port = await freePort();
+        // One follows the table itself, and one a query that reads it.
+        const what =
+          name === "one"
+            ? { table: "t" }
+            : { query: "SELECT id, title FROM t", follow: { t: "id" } };
         const dir = project(`ha-${label}-${name}`, {
           http: `127.0.0.1:${port}`,
-          indexes: { t: { source: { url: "$DATABASE_URL", table: "t", slot: `slot_${name}` } } },
+          indexes: { t: { source: { url: "$DATABASE_URL", ...what, slot: `slot_${name}` } } },
         });
         const env = { DATABASE_URL: `postgres://app@127.0.0.1:${front}/postgres?sslmode=disable` };
         const s = {

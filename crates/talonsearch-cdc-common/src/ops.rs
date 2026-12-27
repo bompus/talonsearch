@@ -1,10 +1,12 @@
 //! The indexes that tables go to, and the writes of a transaction to them.
 
+use crate::followed::{Followed, FollowedColumn, FollowedQuery, FollowedTable, ReadRows};
 use crate::{RowReader, TableEngines, TableMapping};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use talonsearch_core::doc::DocInput;
 use talonsearch_core::mapping::DocRef;
 use talonsearch_core::TalonEngine;
@@ -76,6 +78,9 @@ pub struct Targets {
     in_tx: bool,
     /// The engines with writes that may not be on disk yet.
     wal_dirty: Vec<bool>,
+    followed: Vec<Followed>,
+    /// When the first change came whose documents are not read yet.
+    unread_since: Option<Instant>,
 }
 
 impl Targets {
@@ -94,16 +99,135 @@ impl Targets {
             mappings.push(m);
         }
         let wal_dirty = vec![false; engines.len()];
-        Ok(Self { engines, tables, mappings, pending: Vec::new(), in_tx: false, wal_dirty })
+        Ok(Self {
+            engines,
+            tables,
+            mappings,
+            pending: Vec::new(),
+            in_tx: false,
+            wal_dirty,
+            followed: Vec::new(),
+            unread_since: None,
+        })
+    }
+
+    /// Follows the tables of a query. They count as mapped ones, but their rows go to no index.
+    pub fn follow_query(&mut self, query: FollowedQuery) {
+        for FollowedTable { schema, table, .. } in &query.tables {
+            if !self.mappings.iter().any(|m| m.schema == *schema && m.table == *table) {
+                self.mappings.push(TableMapping {
+                    schema: schema.clone(),
+                    table: table.clone(),
+                    ..TableMapping::default()
+                });
+            }
+        }
+        self.engines.push(Arc::clone(&query.engine));
+        self.wal_dirty.push(false);
+        self.followed.push(Followed::new(query, self.engines.len() - 1));
+    }
+
+    /// The columns of `schema.table` that queries follow, in a change where the table has `columns`.
+    pub fn followed_columns(
+        &self,
+        key: &str,
+        columns: &[String],
+        ignore_case: bool,
+    ) -> Vec<FollowedColumn> {
+        let mut out = Vec::new();
+        for (query, f) in self.followed.iter().enumerate() {
+            let Some((table, followed)) = f.table(key) else { continue };
+            for name in &followed.columns {
+                let is_it = |c: &String| c == name || (ignore_case && c.eq_ignore_ascii_case(name));
+                out.push(FollowedColumn { query, table, at: columns.iter().position(is_it) });
+            }
+        }
+        out
+    }
+
+    /// Whether changes of `schema.table` matter to an index.
+    pub fn is_followed(&self, key: &str) -> bool {
+        self.tables.contains_key(key) || self.followed.iter().any(|f| f.table(key).is_some())
+    }
+
+    /// Notes a changed row. `cell` has the value at a position, or `None` for NULL.
+    pub fn note_row<'a>(
+        &mut self,
+        columns: &[FollowedColumn],
+        cell: impl Fn(usize) -> Option<Cow<'a, str>>,
+    ) {
+        for column in columns {
+            let query = &mut self.followed[column.query];
+            match column.at.map(&cell) {
+                Some(Some(value)) => query.note(column.table, &value),
+                Some(None) => {}
+                None => query.note_all(),
+            }
+        }
+        self.note_done();
+    }
+
+    /// Notes that any document of a query may have changed.
+    pub fn note_all(&mut self, query: usize) {
+        self.followed[query].note_all();
+        self.note_done();
+    }
+
+    /// The same for each query that follows `schema.table`. Returns whether there is one.
+    pub fn note_all_of(&mut self, key: &str) -> bool {
+        let of_key = self.followed.iter_mut().filter(|f| f.table(key).is_some());
+        let found = of_key.map(Followed::note_all).count() > 0;
+        self.note_done();
+        found
+    }
+
+    fn note_done(&mut self) {
+        if !self.in_tx {
+            self.commit_notes();
+        }
+    }
+
+    fn commit_notes(&mut self) {
+        for f in &mut self.followed {
+            f.commit();
+        }
+        if self.is_unread() {
+            self.unread_since.get_or_insert_with(Instant::now);
+        }
+    }
+
+    /// Whether a query follows a table that changed, and has not read the documents yet. Until then no
+    /// position after the change may be saved.
+    pub fn is_unread(&self) -> bool {
+        self.followed.iter().any(Followed::is_unread)
+    }
+
+    /// How long to wait for more changes before `read_followed`. `None` while a transaction is open, or
+    /// when no query is followed.
+    pub fn read_in(&self) -> Option<Duration> {
+        if !self.is_idle() {
+            return None;
+        }
+        self.followed.iter().map(|f| f.wait(self.unread_since)).min()
+    }
+
+    /// Reads the documents that have changed and writes them. After an error, all are still noted.
+    pub fn read_followed(&mut self, db: &mut dyn ReadRows) -> io::Result<()> {
+        if self.is_unread() {
+            db.wait_until_visible()?;
+        }
+        for f in &mut self.followed {
+            // An error can come after a write.
+            let was_dirty = std::mem::replace(&mut self.wal_dirty[f.engine_idx], true);
+            self.wal_dirty[f.engine_idx] = f.read(db)? || was_dirty;
+        }
+        self.unread_since = self.is_unread().then(Instant::now);
+        Ok(())
     }
 
     /// How to read the rows of a mapped `schema.table`, and the position of its engine.
     pub fn table(&self, key: &str) -> Option<(&Arc<RowReader>, usize)> {
         self.tables.get(key).map(|(reader, at)| (reader, *at))
-    }
-
-    pub fn tables(&self) -> impl Iterator<Item = &String> {
-        self.tables.keys()
     }
 
     pub fn mappings(&self) -> &[TableMapping] {
@@ -118,24 +242,32 @@ impl Targets {
         !self.in_tx && self.pending.is_empty()
     }
 
-    pub const fn has_pending(&self) -> bool {
-        !self.pending.is_empty()
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty() || self.followed.iter().any(Followed::has_open)
     }
 
     /// Starts a transaction and forgets one that was not finished.
     pub fn begin(&mut self) {
         self.in_tx = true;
-        self.pending.clear();
+        self.forget_open();
     }
 
     pub fn roll_back(&mut self) {
         self.in_tx = false;
+        self.forget_open();
+    }
+
+    fn forget_open(&mut self) {
         self.pending.clear();
+        for f in &mut self.followed {
+            f.forget_open();
+        }
     }
 
     pub fn commit(&mut self) -> io::Result<()> {
         self.write_pending()?;
         self.in_tx = false;
+        self.commit_notes();
         Ok(())
     }
 

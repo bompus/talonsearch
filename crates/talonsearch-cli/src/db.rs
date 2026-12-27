@@ -1,6 +1,7 @@
 //! Database access behind the config's `source`: reading rows, listing tables, following changes.
 
 use crate::config::{fail, Mode, Source};
+use crate::tables::followed_query;
 use rustc_hash::FxHashSet;
 use serde_json::json;
 use std::borrow::Cow;
@@ -30,8 +31,9 @@ const SYNC_BATCH: usize = 50_000;
 /// MySQL error text when the server has deleted the binlog a checkpoint points into.
 const MYSQL_BINLOG_GONE: &str = "1236";
 
-type Row = Vec<Option<String>>;
+pub(crate) type Row = Vec<Option<String>>;
 
+#[derive(Clone)]
 pub(crate) enum Database {
     Pg(PgReplConfig),
     Mysql(MysqlReplConfig),
@@ -45,7 +47,7 @@ pub(crate) struct TableColumn {
     pub primary_key: bool,
 }
 
-fn quote_literal(s: &str) -> String {
+pub(crate) fn quote_literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
@@ -115,7 +117,7 @@ impl Database {
         }
     }
 
-    fn rows(&self, sql: &str) -> io::Result<Vec<Row>> {
+    pub(crate) fn rows(&self, sql: &str) -> io::Result<Vec<Row>> {
         let mut out = Vec::new();
         self.query(sql, |_, r| {
             out.push(r);
@@ -162,7 +164,7 @@ impl Database {
     }
 
     /// Splits `schema.table`, filling in the connection's default schema.
-    fn table_parts(&self, table: &str) -> io::Result<(String, String)> {
+    pub(crate) fn table_parts(&self, table: &str) -> io::Result<(String, String)> {
         if let Some((s, t)) = table.split_once('.') {
             return Ok((s.to_owned(), t.to_owned()));
         }
@@ -175,7 +177,7 @@ impl Database {
         Ok((schema, table.to_owned()))
     }
 
-    fn quote(&self, name: &str) -> String {
+    pub(crate) fn quote(&self, name: &str) -> String {
         match self {
             Self::Pg(_) => pg::quote_pg_ident(name),
             Self::Mysql(_) => mysql::quote_mysql_ident(name),
@@ -355,7 +357,8 @@ pub(crate) fn sync_index(
     Ok(report)
 }
 
-/// One index kept in step with one table.
+/// One index kept in step with one table, or with a query that follows several.
+#[derive(Clone)]
 pub(crate) struct LiveIndex {
     pub name: String,
     pub source: Source,
@@ -382,7 +385,7 @@ fn table_entry(db: &Database, l: &LiveIndex) -> io::Result<(TableMapping, Arc<Ta
 /// This file beside an index names its source and the group whose saved position in the database it is
 /// up to, and with PostgreSQL the OID of the table. Without it, or with others, the table must be read
 /// before changes are followed.
-fn fill_file(data_dir: &Path, name: &str) -> PathBuf {
+pub(crate) fn fill_file(data_dir: &Path, name: &str) -> PathBuf {
     data_dir.join(format!(".{name}.fill"))
 }
 
@@ -447,7 +450,10 @@ pub(crate) fn forget_old_positions(
 
 /// PostgreSQL leaves out the changes from before a table was in the publication that is asked for.
 fn position(group: &str, l: &LiveIndex) -> String {
-    format!("{} {:016x}", l.rows_id, xxh64(format!("{group}#{}", l.publication).as_bytes()))
+    // Another table in `follow` may have changed since.
+    let follow = l.source.follow.as_ref().map_or(String::new(), |f| format!("#{}", json!(f)));
+    let way = format!("{group}#{}{follow}", l.publication);
+    format!("{} {:016x}", l.rows_id, xxh64(way.as_bytes()))
 }
 
 /// Without the OID, which follows after a space.
@@ -490,7 +496,12 @@ fn has_copy(l: &LiveIndex) -> bool {
 }
 
 /// Says that an index is up to the saved position of its group.
-fn save_position(data_dir: &Path, group: &str, l: &LiveIndex, oid: Option<u32>) -> io::Result<()> {
+pub(crate) fn save_position(
+    data_dir: &Path,
+    group: &str,
+    l: &LiveIndex,
+    oid: Option<u32>,
+) -> io::Result<()> {
     let oid = oid.map_or(String::new(), |oid| format!(" {oid}"));
     let text = position(group, l) + &oid;
     write_atomic_file(&fill_file(data_dir, &l.name), text.as_bytes())
@@ -594,7 +605,9 @@ fn follow(
     mut ready: impl FnMut(),
 ) -> io::Result<()> {
     let first = live.first().ok_or_else(|| fail("no live tables"))?;
-    let entries = live.iter().map(|l| table_entry(&db, l)).collect::<io::Result<Vec<_>>>()?;
+    let (queries, mapped): (Vec<&LiveIndex>, Vec<&LiveIndex>) =
+        live.iter().partition(|l| l.source.follow.is_some());
+    let entries = mapped.iter().map(|l| table_entry(&db, l)).collect::<io::Result<Vec<_>>>()?;
     let url = first.source.resolved_url()?;
     for l in live {
         if l.source.resolved_url()? != url {
@@ -616,12 +629,32 @@ fn follow(
         {
             return Err(fail(format!(
                 "indexes `{}` and `{}` both follow table {}; give one of them its own `slot`, or set `every` on it",
-                live[j].name, live[i].name, m.table
+                mapped[j].name, mapped[i].name, m.table
             )));
         }
     }
-    let tables: Vec<(String, String)> =
-        entries.iter().map(|(m, _)| (m.schema.clone(), m.table.clone())).collect();
+    // Each table once, with the indexes that need it.
+    let mut tables: Vec<(String, String)> = Vec::new();
+    let mut users: Vec<Vec<&LiveIndex>> = Vec::new();
+    let mut add = |schema: &str, table: &str, l| {
+        let is_it = |(s, t): &(String, String)| s == schema && t == table;
+        let at = tables.iter().position(is_it).unwrap_or_else(|| {
+            tables.push((schema.to_owned(), table.to_owned()));
+            users.push(Vec::new());
+            tables.len() - 1
+        });
+        users[at].push(l);
+    };
+    for (l, (m, _)) in mapped.iter().zip(&entries) {
+        add(&m.schema, &m.table, *l);
+    }
+    for l in &queries {
+        db.require_for(&l.source)
+            .map_err(|e| io::Error::new(e.kind(), format!("index `{}`: {e}", l.name)))?;
+        for t in db.followed(&l.source)? {
+            add(&t.schema, &t.table, *l);
+        }
+    }
     if let Database::Pg(cfg) = &mut db {
         cfg.slot = first.source.slot.clone().unwrap_or_else(|| "talonsearch".to_owned());
         first.publication.clone_into(&mut cfg.publication);
@@ -653,12 +686,22 @@ fn follow(
             // A table that has left the publication, as by being made again, had changes that were
             // not sent. It is read again, also when this ends before that.
             prepare_publication(&db, &cfg.publication, &tables, &|table| {
-                forget_position(data_dir, &live[table].name)
+                users[table].iter().try_for_each(|l| forget_position(data_dir, &l.name))
             })?;
             let oids = tables
                 .iter()
                 .map(|(schema, table)| pg::table_oid(cfg, schema, table))
                 .collect::<io::Result<Vec<_>>>()?;
+            // Of a query, one number that stands for all its tables.
+            let oid_of = |l: &LiveIndex| {
+                let of_l =
+                    users.iter().zip(&oids).filter(|(u, _)| u.iter().any(|u| u.name == l.name));
+                let all: Vec<Option<u32>> = of_l.map(|(_, oid)| *oid).collect();
+                match all[..] {
+                    [one] if l.source.follow.is_none() => one,
+                    _ => Some(xxh64(json!(all).to_string().as_bytes()) as u32),
+                }
+            };
             let saved = fs::read_to_string(&ckpt).ok().and_then(|t| parse_lsn(&t).ok());
             // Why the saved position cannot be used, if there is one.
             let mut lost = None;
@@ -703,10 +746,11 @@ fn follow(
             }
             let (to_fill, others): (Vec<_>, Vec<_>) = live
                 .iter()
-                .zip(&oids)
-                .partition(|(l, oid)| !resume || needs_fill(data_dir, group, l, **oid));
-            for (l, oid) in others {
-                save_position(data_dir, group, l, *oid)?;
+                .map(|l| (l, oid_of(l)))
+                .partition(|(l, oid)| !resume || needs_fill(data_dir, group, l, *oid));
+            // The time of the file of a query tells when it was last compared.
+            for (l, oid) in others.into_iter().filter(|(l, _)| l.source.follow.is_none()) {
+                save_position(data_dir, group, l, oid)?;
             }
             if to_fill.is_empty() {
                 // After a kill, the limit may still be further than the server's log.
@@ -719,13 +763,13 @@ fn follow(
                 // Changes before the position of the slot are not sent again.
                 pg::wait_for_commits(cfg)?;
                 for (l, oid) in to_fill {
-                    fill(&db, group, l, data_dir, *oid)?;
+                    fill(&db, group, l, data_dir, oid)?;
                 }
                 read_to = pg::log_end(cfg)?;
             }
             let mut p = CdcProcessor::new_multi(entries, Some(ckpt))?;
-            for ((schema, table), oid) in tables.iter().zip(oids) {
-                if let Some(oid) = oid {
+            for ((schema, table), oid) in tables.iter().zip(&oids) {
+                if let Some(oid) = *oid {
                     p.set_oid(schema, table, oid);
                 }
             }
@@ -733,6 +777,9 @@ fn follow(
                 p.record_checkpoint(lsn)?;
             }
             p.set_limit(server_file, format!("{} {}", server.system, server.timeline), read_to)?;
+            for l in &queries {
+                p.follow_query(followed_query(&db, l, data_dir, group, oid_of(l))?);
+            }
             pg::run_replication_stream(cfg, &mut p, &mut ready).map_err(|e| {
                 if pg::is_slot_lost(&e) || e.to_string().contains(PG_READ_AGAIN) {
                     io::Error::new(io::ErrorKind::ConnectionAborted, e.to_string())
@@ -759,6 +806,7 @@ fn follow(
                 fs::remove_file(&ckpt)?;
             }
             let db = Database::Mysql(cfg.clone());
+            db.require_all_changes()?;
             let resume = ckpt.exists();
             // Read the position before the rows, so changes made meanwhile are replayed.
             let start = if resume { None } else { Some(mysql::visible_position(&cfg)?) };
@@ -779,6 +827,9 @@ fn follow(
             }
             let read_again_at = if drift.take() { fs::read(&ckpt).ok() } else { None };
             let mut p = MysqlCdcProcessor::new_multi(entries, Some(ckpt.clone()))?;
+            for l in &queries {
+                p.follow_query(followed_query(&db, l, data_dir, group, None)?);
+            }
             mysql::run_replication_stream(&cfg, &mut p, &mut ready).map_err(|e| {
                 let text = e.to_string();
                 let drifted = text.contains(SCHEMA_DRIFT);

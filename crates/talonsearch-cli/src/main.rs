@@ -7,6 +7,7 @@ mod config;
 mod csv;
 mod db;
 mod init;
+mod tables;
 
 use crate::config::{fail, Config, IndexConfig, Mode};
 use crate::db::{Database, LiveIndex};
@@ -20,9 +21,10 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::thread;
+use std::time::Instant;
 use talonsearch_core::{
-    default_threads, DocInput, DocMapper, IdsRequest, Mapped, ParsedSearchRequest, SyncReport,
-    TalonEngine,
+    default_threads, DocInput, DocMapper, DocRef, IdsRequest, Mapped, ParsedSearchRequest,
+    SyncReport, TalonEngine,
 };
 use talonsearchd::{ManagedIndex, ServerOptions};
 
@@ -344,17 +346,29 @@ fn cmd_check(cfg: &Config, names: &[String]) -> io::Result<()> {
             Mode::Poll(d) => format!("every {}s", d.as_secs()),
         };
         let mut sample: Vec<DocInput> = Vec::new();
+        let began = Instant::now();
         let read = src.resolved_url().and_then(|u| Database::connect_info(&u)).and_then(|db| {
             db.read_docs(src, &mapper, Some(3), |d| {
                 if sample.len() < 3 {
                     sample.push(d);
                 }
                 Ok(())
-            })
+            })?;
+            if src.follow.is_none() {
+                return Ok(Value::Null);
+            }
+            let took = began.elapsed();
+            let some: Vec<DocRef> =
+                sample.iter().map(|d| DocRef { id: d.id, key: d.key.clone() }).collect();
+            db.check_follow(src, &mapper, &some, took)
         });
         let mut entry = json!({"index": idx.name, "source": src.describe(), "mode": mode});
         match read {
-            Ok(()) => {
+            Ok(follow) => {
+                if follow != Value::Null {
+                    failed += usize::from(follow["problems"] != json!([]));
+                    entry["follow"] = follow;
+                }
                 // Engine field names show where each column goes; `returned` is what a search gives.
                 entry["indexed"] = serde_json::to_value(&sample).map_err(io::Error::other)?;
                 let docs: Vec<Mapped<DocInput>> = sample
@@ -372,7 +386,9 @@ fn cmd_check(cfg: &Config, names: &[String]) -> io::Result<()> {
     }
     print_json(&json!({"ok": failed == 0, "indexes": out}));
     if failed > 0 {
-        return Err(fail(format!("{failed} source(s) cannot be read; see `error` above")));
+        return Err(fail(format!(
+            "{failed} source(s) cannot be read or followed; see `error` and `problems` above"
+        )));
     }
     Ok(())
 }

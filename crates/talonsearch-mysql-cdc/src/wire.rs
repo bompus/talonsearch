@@ -10,7 +10,8 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use talonsearch_cdc_common::followed::{OnRow, ReadRows};
 use talonsearch_cdc_common::net::{keep_connected, DbStream};
 use talonsearch_cdc_common::ops::SAVE_EVERY;
 use talonsearch_cdc_common::{
@@ -842,8 +843,11 @@ pub fn visible_position(cfg: &MysqlReplConfig) -> io::Result<BinlogCheckpoint> {
 
 /// Waits until queries see all changes before a position that was followed to.
 pub fn wait_until_visible(cfg: &MysqlReplConfig, to: &BinlogCheckpoint) -> io::Result<()> {
+    wait_until_seen(&mut connect_expected(cfg)?, to)
+}
+
+fn wait_until_seen(conn: &mut MysqlConn, to: &BinlogCheckpoint) -> io::Result<()> {
     let place = |c: &BinlogCheckpoint| (c.file.len(), c.file.clone(), c.pos);
-    let mut conn = connect_expected(cfg)?;
     let mut waited = Waited::default();
     // A position past the end is of a binlog that was started again, which following it will tell.
     while place(&conn.show_master_status()?) >= place(to)
@@ -881,6 +885,10 @@ pub fn query_rows(
     sql: &str,
     on_row: impl FnMut(&[Column], Vec<Option<String>>) -> io::Result<()>,
 ) -> io::Result<()> {
+    open_session(cfg)?.query_text_stream(sql, on_row).map(|_| ())
+}
+
+fn open_session(cfg: &MysqlReplConfig) -> io::Result<MysqlConn> {
     let mut conn = connect_expected(cfg)?;
     // A query may think for longer than the replication read timeout before its first row.
     conn.stream.set_read_timeout(None)?;
@@ -888,7 +896,50 @@ pub fn query_rows(
     conn.exec_cmd("SET SESSION TRANSACTION READ ONLY")?;
     // Past its limit, by default 1,024 bytes on MySQL, GROUP_CONCAT cuts text without an error.
     conn.exec_cmd("SET SESSION group_concat_max_len = @@max_allowed_packet")?;
-    conn.query_text_stream(sql, on_row).map(|_| ())
+    Ok(conn)
+}
+
+/// How long the connection for a followed query stays open without a use. A firewall may drop one that
+/// waits for much longer.
+const ROWS_IDLE: Duration = Duration::from_secs(10);
+
+/// Reads the rows of followed queries over one connection, which opens with the first.
+struct Rows<'a> {
+    cfg: &'a MysqlReplConfig,
+    /// The changes before this must be visible.
+    seen: Option<BinlogCheckpoint>,
+    conn: Option<(MysqlConn, Instant)>,
+}
+
+impl ReadRows for Rows<'_> {
+    fn wait_until_visible(&mut self) -> io::Result<()> {
+        let Some(to) = self.seen.take() else { return Ok(()) };
+        self.conn.take_if(|(_, used)| used.elapsed() >= ROWS_IDLE);
+        if let Some((mut conn, _)) = self.conn.take() {
+            match wait_until_seen(&mut conn, &to) {
+                Err(e) if is_connection_error(&e) => {}
+                done => {
+                    self.conn = Some((conn, Instant::now()));
+                    return done;
+                }
+            }
+        }
+        let mut conn = open_session(self.cfg)?;
+        wait_until_seen(&mut conn, &to)?;
+        self.conn = Some((conn, Instant::now()));
+        Ok(())
+    }
+
+    fn rows(&mut self, sql: &str, on_row: &mut OnRow<'_>) -> io::Result<()> {
+        // After an error, the connection may still have rows to send.
+        let mut conn = match self.conn.take() {
+            Some((conn, _)) => conn,
+            None => open_session(self.cfg)?,
+        };
+        conn.query_text_stream(sql, &mut *on_row)?;
+        self.conn = Some((conn, Instant::now()));
+        Ok(())
+    }
 }
 
 fn introspect_table_columns(
@@ -1060,6 +1111,7 @@ fn run_replication_session(
     // The server answers with an event at once, even when idle, or with the reason it refuses.
     let mut accepted = false;
     let mut last_compacted_commit = processor.stats.commits;
+    let mut rows = Rows { cfg, seen: None, conn: None };
     loop {
         if let Some(max_c) = cfg.max_commits {
             if processor.stats.commits >= max_c {
@@ -1068,6 +1120,16 @@ fn run_replication_session(
         }
         if !processor.is_saved() && !conn.stream.is_ready_within(SAVE_EVERY, READ_TIMEOUT)? {
             processor.save_checkpoint()?;
+        }
+        if let Some(wait) = processor.targets.read_in() {
+            if wait.is_zero() {
+                rows.seen = processor.after_reading().cloned();
+                processor.read_followed(&mut rows)?;
+                continue;
+            }
+            if !conn.stream.is_ready_within(wait.min(READ_TIMEOUT), READ_TIMEOUT)? {
+                continue;
+            }
         }
         let Some((pkt, _)) = conn.read_packet_opt(true)? else {
             continue;
