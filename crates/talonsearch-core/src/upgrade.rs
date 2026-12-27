@@ -189,6 +189,14 @@ fn refuse_without_room(
             takes += file?.metadata()?.len();
         }
     }
+    let deletions =
+        manifest.segments.iter().filter_map(|segment| segment.tombstone_file.as_deref());
+    for file in deletions.chain(["l0.wal"]) {
+        match fs::metadata(root_dir.join(file)) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            found => takes += found?.len(),
+        }
+    }
     let needs = takes + takes / 4 + SPARE_BYTES;
     // Where the system does not say how much is free, a full disk stops it later, and the old index stays.
     let Some(free) = free.filter(|free| *free < needs) else { return Ok(()) };
@@ -410,6 +418,20 @@ mod tests {
         }
     }
 
+    /// Every file, without the one that programs share.
+    fn all_bytes(root_dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut all = Vec::new();
+        for path in fs::read_dir(root_dir).unwrap().map(|e| e.unwrap().path()) {
+            if path.is_dir() {
+                all.extend(all_bytes(&path));
+            } else if !path.ends_with("writer.lock") {
+                all.push((path.clone(), fs::read(&path).unwrap()));
+            }
+        }
+        all.sort_unstable();
+        all
+    }
+
     /// Looks at the files as they are at each step, also with half of the new ones, and goes on from
     /// there as the next start would.
     #[test]
@@ -510,6 +532,17 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::StorageFull);
         assert!(error.to_string().contains("needs 65 MB"), "{error}");
         assert!(error.to_string().contains("50 MB are free"), "{error}");
+        // The log is written anew beside the old one.
+        fs::write(dir.0.join("l0.wal"), vec![0; 150_000_000]).unwrap();
+        let mut takes = 0;
+        for (path, bytes) in all_bytes(&dir.0) {
+            let is_shared =
+                ["manifest.json", "schema.json", "state.shm"].iter().any(|n| path.ends_with(n));
+            takes += if is_shared { 0 } else { bytes.len() as u64 };
+        }
+        let needs = takes + takes / 4 + SPARE_BYTES;
+        refuse_without_room(&dir.0, &manifest, Some(needs)).unwrap();
+        assert!(refuse_without_room(&dir.0, &manifest, Some(needs - 1)).is_err());
         for enough in [Some(1 << 30), None] {
             refuse_without_room(&dir.0, &manifest, enough).unwrap();
         }
