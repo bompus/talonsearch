@@ -122,9 +122,9 @@ fn first(parts: &[Part<'_>], found: &[Matched], order: &Order<'_>, count: usize)
         segments.into_par_iter().map(of_segment).collect()
     };
     for (index, (part, matched)) in parts.iter().zip(found).enumerate() {
-        let of_table = part.l0.first_in_order(&matched.slots, order, count).into_iter();
         let one = |(slot, id, values)| SortedHit { index, hit: hit(id, MEMORY, slot), values };
-        lists.push(of_table.map(one).collect());
+        let of_tables = part.l0.first_in_order(&matched.slots, order, count).into_iter();
+        lists.extend(of_tables.map(|table| table.into_iter().map(one).collect::<Vec<_>>()));
     }
     lists.retain(|list| !list.is_empty());
     if lists.len() == 1 {

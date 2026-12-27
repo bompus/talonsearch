@@ -1470,21 +1470,20 @@ impl L0Memtable {
         parts.iter().enumerate().filter_map(of_part).collect()
     }
 
-    /// Of the documents in `slots` the first `count` of each table in an order of own fields: the slot,
-    /// the ID, and the values that they are sorted by.
+    /// For each table a list of the first `count` of its documents in `slots`, in an order of own fields:
+    /// the slot, the ID, and the values that they are sorted by.
     pub(crate) fn first_in_order(
         &self,
         slots: &[u32],
         order: &SortOrder<'_>,
         count: usize,
-    ) -> Vec<(u32, u64, Vec<SortValue>)> {
-        let lists = self.in_order(slots, order, |part, in_order, places| {
+    ) -> Vec<Vec<(u32, u64, Vec<SortValue>)>> {
+        self.in_order(slots, order, |part, in_order, places| {
             let id = |place: u32| part.docs[place as usize].doc.id;
             let first = in_order.first(&places, count, id);
             let one = |place| (part.base + place, id(place), in_order.values(place));
-            first.into_iter().map(one).collect::<Vec<_>>()
-        });
-        lists.concat()
+            first.into_iter().map(one).collect()
+        })
     }
 
     /// Those of `slots` whose documents have the same values in the order.

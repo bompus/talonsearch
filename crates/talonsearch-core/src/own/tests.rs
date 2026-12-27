@@ -848,6 +848,7 @@ fn round_of_changes(root: &Path, seed: u64) {
             }
             // A flush that is under way: older documents in one table, new ones in another.
             2 | 7 => {
+                engine.split_l0();
                 let count = 1 + rng.below(300);
                 let docs = new(&mut rng, &mut docs, count);
                 engine.upsert(engine.mapper().parse_docs(&docs).unwrap()).unwrap();
