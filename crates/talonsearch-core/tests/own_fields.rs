@@ -1876,6 +1876,33 @@ fn no_way_in_moves_a_moment_over_midnight() {
     assert!(accepted > 30, "{accepted}");
 }
 
+/// The first block has numbers with three decimals, and the second one with four.
+#[test]
+fn numbers_from_blocks_with_other_decimals_are_counted_apart() {
+    let dir = TempDir::new("decimals");
+    let schema = serde_json::from_str(r#"{"filters": {"n": "number"}}"#).unwrap();
+    let engine = TalonEngine::create_empty(&dir.at("index"), schema).unwrap();
+    let number = |id: u64| {
+        if id < 128 {
+            (281_474_976_710_600 + id) as f64 / 1000.0
+        } else {
+            281_474_976_710.668_1
+        }
+    };
+    let docs: Vec<Value> =
+        (0..256).map(|id| json!({ "id": id, "title": "x", "n": number(id) })).collect();
+    engine.upsert(engine.mapper().docs_from_value(docs.into()).unwrap()).unwrap();
+    let asked = json!({ "query": "*", "facets": [{ "field": "n", "limit": 1000 }] });
+    let counts = || {
+        let found = engine.search(&request_of(&engine, asked.clone())).unwrap();
+        serde_json::to_value(found.counts).unwrap()
+    };
+    let in_memory = counts();
+    assert_eq!(in_memory["n"]["values"].as_array().unwrap().len(), 129);
+    engine.flush_l0(1).unwrap();
+    assert_eq!(counts(), in_memory);
+}
+
 /// Second 60 would be the first of the next minute, and of a year with five digits.
 #[test]
 fn a_leap_second_is_refused_in_every_zone() {

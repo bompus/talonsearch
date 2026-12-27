@@ -31,6 +31,8 @@ const ALONE: u64 = 16;
 const MOST_PERIODS: f64 = 1e6;
 /// Different numbers that get one, such as prices up to 40,000 with their cents.
 const MOST_NUMBERS: f64 = 4e6;
+/// Numbers up to here come out as the same whole ones after a division and a multiplication, 2^51.
+const WHOLE: f64 = 2_251_799_813_685_248.0;
 /// Up to so many edges are compared with a whole block of values at once.
 const EDGES_AT_ONCE: usize = 16;
 
@@ -310,7 +312,11 @@ impl<'a> Tally<'a> {
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(least, most), (first, last)| {
                 (least.min(first), most.max(last))
             });
-        // Each was a whole number when it was packed.
+        // Each was a whole number when it was packed, but with the decimals of its own block. Beyond this, one
+        // from a block with fewer can become the number beside it.
+        if least.abs().max(most.abs()) * tens >= WHOLE {
+            return None;
+        }
         let least = (least * tens).round();
         let size = (most * tens).round() - least + 1.0;
         // A table that is much larger than the documents takes longer than sorting them.
