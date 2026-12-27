@@ -62,8 +62,15 @@ impl FieldKind {
 
 /// The caller's fields to filter by, in the order of the settings:
 /// `{ "brand": "text", "price": "number", "created_at": "date", "in_stock": "boolean" }`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Eq)]
 pub struct OwnFields(Vec<(String, FieldKind)>);
+
+/// Another order of the same fields makes no difference: everything finds a field by its name.
+impl PartialEq for OwnFields {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.0.iter().all(|field| other.0.contains(field))
+    }
+}
 
 impl<const N: usize> From<[(&str, FieldKind); N]> for OwnFields {
     fn from(fields: [(&str, FieldKind); N]) -> Self {

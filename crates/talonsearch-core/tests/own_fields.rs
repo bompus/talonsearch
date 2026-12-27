@@ -1083,3 +1083,31 @@ fn a_sync_for_a_number_that_no_float_has_deletes_nothing() {
     let wrong = br#"[{"id": 1, "n": 18446744073709551617}]"#;
     assert!(engine.mapper().parse_docs(wrong).unwrap_err().contains("more digits"));
 }
+/// JSON gives the fields of an object no order. The one that matters is that of `disk_order`.
+#[test]
+fn the_order_of_the_names_in_filters_is_no_difference() {
+    let dir = TempDir::new("name_order");
+    let schema = |filters: &str, order: &str| -> IndexSchema {
+        let json = format!(r#"{{"filters": {filters}, "disk_order": {order}}}"#);
+        serde_json::from_str(&json).unwrap()
+    };
+    let (one, order) = (r#"{"price": "number", "brand": "text"}"#, r#"["price", "brand"]"#);
+    let turned = r#"{"brand": "text", "price": "number"}"#;
+    let a = TalonEngine::create_empty(&dir.at("a"), schema(one, order)).unwrap();
+    let b = TalonEngine::create_empty(&dir.at("b"), schema(turned, order)).unwrap();
+    for (engine, id, price) in [(&a, 1, 5), (&b, 2, 6)] {
+        let doc = json!([{ "id": id, "title": "mug", "brand": "x", "price": price }]).to_string();
+        engine.upsert(engine.mapper().parse_docs(doc.as_bytes()).unwrap()).unwrap();
+        engine.flush_l0(1).unwrap();
+    }
+    let both = SeveralIndexes::new(vec![("a", &a), ("b", &b)]).unwrap();
+    let found = both.search(&request(&a, "mug", &json!({ "price": { "min": 6 } }), "relevance"));
+    assert_eq!(found.unwrap().hits[0].id, 2);
+    drop((a, b));
+    let open = |filters: &str, order: &str| {
+        TalonEngine::open_or_create(&dir.at("a"), schema(filters, order)).map(drop)
+    };
+    open(turned, order).unwrap();
+    assert!(open(r#"{"brand": "text", "price": "date"}"#, order).is_err());
+    assert!(open(turned, r#"["brand", "price"]"#).is_err());
+}
