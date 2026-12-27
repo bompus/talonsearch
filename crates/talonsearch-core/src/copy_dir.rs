@@ -62,6 +62,59 @@ pub(crate) fn remove_logs_of_copies(root: &Path, keep: &Path) -> io::Result<()> 
     Ok(())
 }
 
+#[cfg(all(test, unix))]
+thread_local! {
+    static NO_CHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Gives `new` the group of `old`.
+#[cfg(unix)]
+fn take_group(new: &Path, old: &fs::Metadata) -> io::Result<()> {
+    use std::os::unix::fs::{chown, MetadataExt};
+    if fs::metadata(new)?.gid() == old.gid() {
+        return Ok(());
+    }
+    #[cfg(test)]
+    if NO_CHOWN.get() {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    chown(new, None, Some(old.gid()))
+}
+
+/// Lets what is made in a new folder have the group that it would have in the old one. The folder stays
+/// closed to that group.
+#[cfg(unix)]
+fn prepare_group(new: &Path, old: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    const FILES_GET_THE_GROUP: u32 = 0o2000;
+    let old = fs::metadata(old)?;
+    take_group(new, &old)?;
+    let passed_on = old.permissions().mode() & FILES_GET_THE_GROUP;
+    fs::set_permissions(new, fs::Permissions::from_mode(0o700 | passed_on))
+}
+
+#[cfg(not(unix))]
+fn prepare_group(_: &Path, _: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Opens `new` to those that can enter `old`. The rights of a folder are for its group, so without the same
+/// group it stays closed.
+#[cfg(unix)]
+fn take_rights(new: &Path, old: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let was = fs::metadata(old)?;
+    if let Err(e) = take_group(new, &was) {
+        crate::log!(
+            "talonsearch: only the user of this program can open {} now, as its new folder could not get the group {} of the old one: {e}. Give it the group and the rights by hand",
+            old.display(),
+            was.gid()
+        );
+        return Ok(());
+    }
+    fs::set_permissions(new, was.permissions())
+}
+
 /// Waits until the files of a segment are on disk. All at once, as the disk then waits once for many.
 fn sync_files(dir: &Path, files: &[CopyFile]) -> io::Result<()> {
     #[cfg(all(test, unix))]
@@ -288,13 +341,16 @@ impl CopyDir {
         Ok(dir)
     }
 
-    /// The same for a copy that will take the place of another. Only this user can enter it until
+    /// The same for a copy that will take the place of the one in `old`. Only this user can enter it until
     /// `move_to`, as the one that it replaces may be closed to others.
-    pub fn open_private(root: &Path) -> io::Result<Self> {
+    pub fn open_private(root: &Path, old: &Path) -> io::Result<Self> {
         match create_private_dir(root) {
-            Err(e) if e.kind() != ErrorKind::AlreadyExists => Err(e),
-            _ => Self::open(root),
+            Err(e) if e.kind() != ErrorKind::AlreadyExists => return Err(e),
+            // Again with `move_to`, which says it when this does not work.
+            Ok(()) => drop(prepare_group(root, old)),
+            Err(_) => {}
         }
+        Self::open(root)
     }
 
     /// Takes up what is on disk, unless that is known.
@@ -665,7 +721,7 @@ impl CopyDir {
         // One that could not be deleted the last time.
         Self::recover(to)?;
         #[cfg(unix)]
-        fs::set_permissions(&self.root, fs::metadata(to)?.permissions())?;
+        take_rights(&self.root, to)?;
         fs::rename(to, aside)?;
         if let Err(e) = fs::rename(&self.root, to) {
             fs::rename(aside, to)?;
@@ -1453,13 +1509,66 @@ mod tests {
         pull(&leader, &mut CopyDir::open(&to).unwrap(), &mut { usize::MAX }).unwrap();
         for wanted in [0o700, 0o750, 0o755] {
             fs::set_permissions(&to, fs::Permissions::from_mode(wanted)).unwrap();
-            let mut copy = CopyDir::open_private(&next).unwrap();
+            let mut copy = CopyDir::open_private(&next, &to).unwrap();
             assert_eq!(mode(&next), 0o700);
             pull(&leader, &mut copy, &mut { usize::MAX }).unwrap();
             assert_eq!(mode(&next), 0o700);
             copy.move_to(&to).unwrap();
             assert_eq!(mode(&to), wanted);
         }
+    }
+
+    /// A folder that is made gets the group of this process, or of the folder that it is in.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_directory_is_open_to_the_group_of_the_old_one_and_to_no_other() {
+        use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+        #[expect(
+            unsafe_code,
+            reason = "the standard library does not tell the groups of a process"
+        )]
+        // SAFETY: the system writes at most as many numbers as there is room for.
+        let groups = unsafe {
+            let mut groups = vec![0; 256];
+            let n = libc::getgroups(256, groups.as_mut_ptr());
+            groups.truncate(usize::try_from(n).unwrap());
+            groups
+        };
+        let dir = scratch("group");
+        let ours = fs::metadata(&dir.0).unwrap().gid();
+        let Some(other) = groups.into_iter().find(|g| *g != ours) else {
+            return println!("this user is in one group only, so there is nothing to see");
+        };
+        let (at, to, next) = (dir.0.join("leader"), dir.0.join("copy"), dir.0.join(".copy.copy"));
+        let leader = TalonEngine::create_empty(&at, IndexSchema::default()).unwrap();
+        leader.ingest_segment_from_docs(&docs(0..9, 1), 1).unwrap();
+        pull(&leader, &mut CopyDir::open(&to).unwrap(), &mut { usize::MAX }).unwrap();
+        chown(&to, None, Some(other)).unwrap();
+        let rights = |dir: &Path| {
+            let m = fs::metadata(dir).unwrap();
+            (m.gid(), m.permissions().mode() & 0o7777)
+        };
+        // With the second one, what is made in the folder gets its group too.
+        for wanted in [0o750, 0o2750] {
+            fs::set_permissions(&to, fs::Permissions::from_mode(wanted)).unwrap();
+            let mut copy = CopyDir::open_private(&next, &to).unwrap();
+            pull(&leader, &mut copy, &mut { usize::MAX }).unwrap();
+            assert_eq!(rights(&next).1 & 0o777, 0o700);
+            copy.move_to(&to).unwrap();
+            assert_eq!(rights(&to), (other, wanted));
+            for file in fs::read_dir(&to).unwrap().map(|f| f.unwrap().path()) {
+                assert_eq!(rights(&file).0 == other, wanted == 0o2750, "{}", file.display());
+            }
+        }
+        // Rather to nobody than to the wrong ones.
+        let mut copy = CopyDir::open_private(&next, &to).unwrap();
+        pull(&leader, &mut copy, &mut { usize::MAX }).unwrap();
+        chown(&next, None, Some(ours)).unwrap();
+        NO_CHOWN.set(true);
+        copy.move_to(&to).unwrap();
+        NO_CHOWN.set(false);
+        assert_eq!((rights(&to).0, rights(&to).1 & 0o777), (ours, 0o700));
+        assert_eq!(content(&TalonEngine::open_read_only_live(&to).unwrap()), content(&leader));
     }
 
     /// Both hold the same log, one from before a write and one from after it.

@@ -493,11 +493,11 @@ impl Copy {
             self.show()?;
         } else {
             // Readers keep the settings that they were opened with, so they need a new directory.
-            let mut new = CopyDir::open_private(&next)?;
+            let mut new = CopyDir::open_private(&next, &root)?;
             if new.has_state() && !new.schema()?.differences(&state.schema).is_empty() {
                 // Of an attempt before the leader changed the settings again.
                 new.delete()?;
-                new = CopyDir::open_private(&next)?;
+                new = CopyDir::open_private(&next, &root)?;
             }
             let plan = new.plan(state)?;
             self.fetch_and_finish(plan, Some(&mut new))?;
