@@ -38,7 +38,8 @@ pub(crate) struct Limit {
     /// The system and the timeline that the positions are of.
     server: String,
     on_disk: u64,
-    /// How far rows were read from the tables themselves, which are ahead of the changes that were sent.
+    /// How far the indexes may be: by the changes written to them, and by rows read from the tables
+    /// themselves, which are ahead of the changes that were sent. The limit never goes back past this.
     read_to: Cell<u64>,
     last_write: Option<Instant>,
     /// Everything is being read, so how far is not known.
@@ -94,7 +95,9 @@ impl Limit {
     /// Call before the indexes get changes from before `lsn`.
     pub(crate) fn raise(&mut self, lsn: u64) -> io::Result<()> {
         self.last_write = Some(Instant::now());
-        let need = lsn.max(self.read_to.get());
+        // The position comes later, and only after a reading if a followed query has to read first.
+        self.has_read_to(lsn);
+        let need = self.read_to.get();
         if need > self.on_disk {
             self.save(need.saturating_add(AHEAD))?;
         }

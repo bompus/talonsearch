@@ -1118,4 +1118,73 @@ mod tests {
         drop((proc, engine));
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// A transaction on a followed table and on one that a followed query reads is written at once, but its
+    /// position waits for the reading.
+    #[test]
+    fn the_limit_stays_past_a_write_whose_position_waits() {
+        use talonsearch_cdc_common::followed::{Dialect, FollowedTable};
+        let dir = std::env::temp_dir().join(format!("talon_pg_waits_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let index = |name: &str| {
+            Arc::new(TalonEngine::create_empty(&dir.join(name), IndexSchema::default()).unwrap())
+        };
+        let (direct, by_query) = (index("direct"), index("by_query"));
+        let map = TableMapping {
+            schema: "public".into(),
+            table: "t".into(),
+            id_col: Some("id".into()),
+            title_col: Some("title".into()),
+            ..TableMapping::default()
+        };
+        let file = dir.join("server");
+        let mut proc = CdcProcessor::new_multi(vec![(map, Arc::clone(&direct))], None).unwrap();
+        proc.set_limit(file.clone(), "system 1".into(), 50).unwrap();
+        let hour = Duration::from_secs(3600);
+        proc.follow_query(FollowedQuery {
+            engine: Arc::clone(&by_query),
+            query: "SELECT id, title FROM u".into(),
+            dialect: Dialect::Postgres,
+            tables: vec![FollowedTable {
+                schema: "public".into(),
+                table: "u".into(),
+                columns: vec!["id".into()],
+                lookup: None,
+            }],
+            compare: Box::new(|| Ok(true)),
+            compare_every: hour,
+            compare_in: hour,
+        });
+        for (rel_id, name) in [(1, "t"), (2, "u")] {
+            let column = |name: &str| pgoutput::ColumnDef {
+                flags: u8::from(name == "id"),
+                name: name.into(),
+                type_oid: 25,
+                type_mod: -1,
+            };
+            proc.apply_message(PgOutputMsg::Relation {
+                rel_id,
+                namespace: "public".into(),
+                name: name.into(),
+                replica_identity: b'd',
+                columns: vec![column("id"), column("title")],
+            })
+            .unwrap();
+        }
+        proc.apply_message(PgOutputMsg::Begin { final_lsn: 990, commit_ts_us: 0, xid: 1 }).unwrap();
+        for rel_id in [1, 2] {
+            let tuple = ["1", "title"].map(|text| TupleValue::Text(text.into())).into();
+            proc.apply_message(PgOutputMsg::Insert { rel_id, tuple }).unwrap();
+        }
+        let commit =
+            PgOutputMsg::Commit { flags: 0, commit_lsn: 990, end_lsn: 1000, commit_ts_us: 0 };
+        proc.apply_message(commit).unwrap();
+        assert!(direct.get_doc(1).unwrap().is_some() && by_query.get_doc(1).unwrap().is_none());
+        // The connection ends before the document is read.
+        proc.end_session().unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        assert_eq!((text.as_str(), proc.last_lsn()), ("system 1 1000", 0));
+        drop((proc, direct, by_query));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
