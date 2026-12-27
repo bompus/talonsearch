@@ -5,9 +5,10 @@ use super::{HighlightMode, Marked};
 use crate::analyzer::{for_each_token_span, with_lower, Analyzer};
 use crate::doc::{FieldMask, FieldWeights, QueryKind, SearchRequest};
 use crate::schema::StemmerMode;
-use crate::snippet::{best_piece, is_word_alone, mark_all, opening, Found, Letters, SnippetOpts};
+use crate::snippet::{is_word_alone, mark_all, opening, BestPiece, Found, Letters, SnippetOpts};
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
+use std::collections::VecDeque;
 
 /// The most words that a loose phrase can have between its own, as in `match_phrase_with_slop`.
 const MAX_SLOP: u32 = 32;
@@ -93,79 +94,101 @@ impl<'a> Marks<'a> {
     ///
     /// Without a match in the body, the piece is its beginning, or the code when only that matches.
     pub(super) fn of(&self, title: &str, code: &str, body: &str, at: Option<u32>) -> Marked {
-        let in_title = self.find(title, 0, None, usize::MAX);
+        let mut in_title = Vec::new();
+        self.find(title, 0, None, usize::MAX, &mut |found| in_title.push(found));
         let marked = (!title.is_empty()).then(|| mark_all(title, &in_title, self.opts));
-        let max = self.opts.max_chars;
-        let in_body = self.find(body, 2, at, max);
-        let mut piece = self.piece(body, &in_body);
+        let mut piece = self.piece(body, 2, at);
         if piece.is_none() && in_title.is_empty() {
-            piece = self.piece(code, &self.find(code, 1, None, max));
+            piece = self.piece(code, 1, None);
         }
         (piece.or_else(|| opening(body, self.opts)), marked)
     }
 
-    fn piece(&self, text: &str, found: &[Found]) -> Option<String> {
-        (!found.is_empty()).then(|| best_piece(text, found, self.words.len(), self.opts))
+    fn piece(&self, text: &str, field: u32, at: Option<u32>) -> Option<String> {
+        let mut best = BestPiece::new(text, self.words.len(), self.opts);
+        self.find(text, field, at, self.opts.max_chars, &mut |found| best.add(found));
+        best.finish()
     }
 
-    /// The matches in the text of a field, of which `max` characters are shown at most. No phrase starts
-    /// before the word `at`.
-    fn find(&self, text: &str, field: u32, at: Option<u32>, max: usize) -> Vec<Found> {
+    /// Calls `out` with each match in the text of a field, in order. `max` characters of the text are
+    /// shown at most. No phrase starts before the word `at`.
+    fn find(
+        &self,
+        text: &str,
+        field: u32,
+        at: Option<u32>,
+        max: usize,
+        out: &mut impl FnMut(Found),
+    ) {
         let searched = self.fields.has(field) && self.weights.is_none_or(|w| w.has(field));
         if text.is_empty() || self.words.is_empty() || !searched {
-            return Vec::new();
+            return;
         }
         match self.mode {
             HighlightMode::Terms => {
-                self.stems(text, |stem| self.words.iter().position(|word| word == stem))
+                self.stems(text, |stem| self.words.iter().position(|word| word == stem), out);
             }
-            HighlightMode::Typo(_) => self.stems(text, |stem| {
-                self.words.binary_search_by(|word| word.as_str().cmp(stem)).ok().map(|_| 0)
-            }),
+            HighlightMode::Typo(_) => {
+                let find = |stem: &str| self.words.binary_search_by(|word| word.as_str().cmp(stem));
+                self.stems(text, |stem| find(stem).ok().map(|_| 0), out);
+            }
             HighlightMode::Prefix => {
-                self.letters(text, max, |word, letters| word.starts_with(letters))
+                self.letters(text, max, |word, letters| word.starts_with(letters), out);
             }
             HighlightMode::Infix => {
                 // One letter alone is not looked for.
-                self.letters(text, max, |word, letters| {
-                    letters.len() >= 2 && word.contains(letters)
-                })
+                let fits = |word: &str, letters: &str| letters.len() >= 2 && word.contains(letters);
+                self.letters(text, max, fits, out);
             }
             HighlightMode::Phrase => {
-                let phrases = |from| {
-                    if self.slop == 0 {
-                        self.exact_phrases(text, from)
-                    } else {
-                        self.loose_phrases(text, from)
-                    }
-                };
-                match at.map(|at| phrases(at as usize)) {
-                    Some(found) if !found.is_empty() => found,
-                    _ => phrases(0),
+                let from = at.unwrap_or(0) as usize;
+                if !self.phrases(text, from, out) && from > 0 {
+                    self.phrases(text, 0, out);
                 }
             }
         }
     }
 
+    /// Finds the phrase from the word `from` on, and says whether it is there.
+    fn phrases(&self, text: &str, from: usize, out: &mut impl FnMut(Found)) -> bool {
+        let mut any = false;
+        let mut out = |found| {
+            any = true;
+            out(found);
+        };
+        if self.slop == 0 {
+            self.exact_phrases(text, from, &mut out);
+        } else {
+            self.loose_phrases(text, from, &mut out);
+        }
+        any
+    }
+
     /// Every word whose stem `kind` knows.
-    fn stems(&self, text: &str, kind: impl Fn(&str) -> Option<usize>) -> Vec<Found> {
-        let mut found = Vec::new();
+    fn stems(&self, text: &str, kind: impl Fn(&str) -> Option<usize>, out: &mut impl FnMut(Found)) {
         for_each_token_span(text, |_, start, end| {
             if self.first_letters & letter_bit(text.as_bytes()[start]) == 0 {
                 return true;
             }
             let known =
                 with_lower(&text[start..end], |lower| self.analyzer.with_stem_lower(lower, &kind));
-            found.extend(known.map(|kind| (start, end, kind)));
+            if let Some(kind) = known {
+                out((start, end, kind));
+            }
             true
         });
-        found
     }
 
-    /// Every form of a word that fits one of the patterns. In a script without spaces, where a word goes on up to
-    /// the next sign, only the letters of the pattern, and so in a word longer than `max` characters.
-    fn letters(&self, text: &str, max: usize, fits: impl Fn(&str, &str) -> bool) -> Vec<Found> {
-        let mut found = Vec::new();
+    /// Every form of a word that fits one of the patterns. In a script without spaces, where a word goes
+    /// on up to the next sign, only the letters of the pattern, and so in a word longer than `max`
+    /// characters.
+    fn letters(
+        &self,
+        text: &str,
+        max: usize,
+        fits: impl Fn(&str, &str) -> bool,
+        out: &mut impl FnMut(Found),
+    ) {
         let only_start = self.mode == HighlightMode::Prefix;
         for_each_token_span(text, |_, start, end| {
             if self.first_letters & letter_bit(text.as_bytes()[start]) == 0 {
@@ -174,16 +197,18 @@ impl<'a> Marks<'a> {
             let word = &text[start..end];
             with_lower(word, |lower| {
                 let Some(kind) = self.words.iter().position(|letters| fits(lower, letters)) else {
-                    found.extend(self.pattern_of(lower).map(|kind| (start, end, kind)));
+                    if let Some(kind) = self.pattern_of(lower) {
+                        out((start, end, kind));
+                    }
                     return;
                 };
                 let alone = !word.is_ascii() && word.chars().any(is_word_alone);
                 if !alone && (word.len() <= max || word.chars().count() <= max) {
-                    found.push((start, end, kind));
+                    out((start, end, kind));
                     return;
                 }
                 let written = Letters::of(word);
-                let before = found.len();
+                let mut found: Vec<Found> = Vec::new();
                 for (kind, letters) in self.words.iter().enumerate() {
                     if !fits(lower, letters) {
                         continue;
@@ -200,11 +225,11 @@ impl<'a> Marks<'a> {
                         from = at + letters.chars().next().map_or(1, char::len_utf8);
                     }
                 }
-                found[before..].sort_unstable();
+                found.sort_unstable();
+                found.into_iter().for_each(&mut *out);
             });
             true
         });
-        found
     }
 
     /// The pattern that stands for the stem of `lower`.
@@ -226,11 +251,10 @@ impl<'a> Marks<'a> {
     }
 
     /// Every place with the words of the phrase one after another, from the word `from` on.
-    fn exact_phrases(&self, text: &str, from: usize) -> Vec<Found> {
+    fn exact_phrases(&self, text: &str, from: usize, out: &mut impl FnMut(Found)) {
         // A word whose first letter does not fit needs no stem.
         let by_letter = self.first_letters != u64::MAX;
         let mut phrase = PhraseFinder::new(self.words);
-        let mut found: Vec<Found> = Vec::new();
         for_each_token_span(text, |at, start, end| {
             if at < from {
                 return true;
@@ -245,44 +269,54 @@ impl<'a> Marks<'a> {
             let from = with_lower(word, |lower| {
                 self.analyzer.with_stem_lower(lower, |stem| phrase.push(stem))
             });
-            found.extend(from.map(|from| (from, end, 0)));
+            if let Some(from) = from {
+                out((from, end, 0));
+            }
             true
         });
-        found
     }
 
     /// Every place with the words of the phrase in order and few others between them.
-    fn loose_phrases(&self, text: &str, from: usize) -> Vec<Found> {
-        // The words that the phrase has, each with its number, and its stem as a place in the phrase.
-        let mut words: Vec<(usize, usize, usize, usize)> = Vec::new();
+    fn loose_phrases(&self, text: &str, from: usize, out: &mut impl FnMut(Found)) {
         let number = |stem: &str| self.words.iter().position(|word| word == stem);
-        for_each_token_span(text, |at, start, end| {
-            if at >= from && self.first_letters & letter_bit(text.as_bytes()[start]) != 0 {
-                let known = with_lower(&text[start..end], |lower| {
-                    self.analyzer.with_stem_lower(lower, number)
-                });
-                words.extend(known.map(|kind| (at, start, end, kind)));
-            }
-            true
-        });
         let wanted: Vec<_> = self.words.iter().map(|word| number(word)).collect();
         let most = self.words.len() - 1 + self.slop as usize;
-        let mut found: Vec<Found> = Vec::new();
-        for (i, &(first, start, end, kind)) in words.iter().enumerate() {
-            if wanted[0] != Some(kind) || found.last().is_some_and(|before| start < before.1) {
-                continue;
+        // The words that the phrase has, from one that can start it to all that can be with that one:
+        // each with its number, its place, and its stem as a place in the phrase.
+        let mut words: VecDeque<(usize, usize, usize, usize)> = VecDeque::new();
+        let mut last_end = 0;
+        let mut check_first = |words: &mut VecDeque<(usize, usize, usize, usize)>| {
+            let Some((first, start, mut end, kind)) = words.pop_front() else { return };
+            if wanted[0] != Some(kind) || start < last_end {
+                return;
             }
-            let mut rest = words[i + 1..].iter().take_while(|word| word.0 <= first + most);
-            let mut end = end;
+            let mut rest = words.iter().take_while(|word| word.0 <= first + most);
             let complete = wanted[1..].iter().all(|want| {
                 let next = rest.find(|word| Some(word.3) == *want);
                 next.map(|word| end = word.2).is_some()
             });
             if complete {
-                found.push((start, end, 0));
+                last_end = end;
+                out((start, end, 0));
             }
+        };
+        for_each_token_span(text, |at, start, end| {
+            if at >= from && self.first_letters & letter_bit(text.as_bytes()[start]) != 0 {
+                let known = with_lower(&text[start..end], |lower| {
+                    self.analyzer.with_stem_lower(lower, number)
+                });
+                if let Some(kind) = known {
+                    while words.front().is_some_and(|first| first.0 + most < at) {
+                        check_first(&mut words);
+                    }
+                    words.push_back((at, start, end, kind));
+                }
+            }
+            true
+        });
+        while !words.is_empty() {
+            check_first(&mut words);
         }
-        found
     }
 }
 

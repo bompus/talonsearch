@@ -2,6 +2,7 @@
 
 use crate::analyzer::push_indexed;
 use crate::fold::is_mark;
+use std::collections::VecDeque;
 use std::ops::Range;
 
 /// The longest and shortest snippet that can be asked for, in characters.
@@ -44,19 +45,110 @@ pub(crate) fn mark_all(text: &str, found: &[Found], opts: SnippetOpts<'_>) -> St
     render(text, 0, text.len(), found, opts)
 }
 
-/// The piece of `text` with the most different things of `found`, which are numbered below `kinds`,
-/// and among those with the most matches.
-pub(crate) fn best_piece(
-    text: &str,
-    found: &[Found],
-    kinds: usize,
-    opts: SnippetOpts<'_>,
-) -> String {
-    let (first, last) = best_cluster(text, found, kinds, opts.max_chars);
-    let (start, least, end) = (found[first].0, found[first].1, found[last].1);
-    let least = past_marks(text, least);
-    let (from, to) = around(text, start, least, past_marks(text, end).max(least), opts.max_chars);
-    render(text, from, to, found, opts)
+/// Finds the piece of a text with the most different things that were searched for, and among those
+/// with the most matches. It gets the matches one after another and keeps only those near the best
+/// piece and near the last match, so that a long text needs no more memory than a short one.
+pub(crate) struct BestPiece<'a> {
+    text: &'a str,
+    opts: SnippetOpts<'a>,
+    ascii: bool,
+    /// Up to where the characters are counted, in bytes, and how many there are.
+    read: (usize, usize),
+    /// The last matches, each with the characters before its start and before its end.
+    recent: VecDeque<(Found, usize, usize)>,
+    /// Which of them is the first that fits into a piece with the last one.
+    first: usize,
+    /// How often each thing is in that piece, and how many different ones.
+    counts: Vec<u32>,
+    different: usize,
+    best: Option<Best>,
+}
+
+struct Best {
+    /// How many different things and matches, and how many characters from the first to the last.
+    score: (usize, usize, usize),
+    first: Found,
+    /// Where the last match ends, in bytes and in characters.
+    end: (usize, usize),
+    /// The matches that can be in a piece around it.
+    beside: Vec<Found>,
+}
+
+impl<'a> BestPiece<'a> {
+    /// The things searched for are numbered below `kinds`.
+    pub(crate) fn new(text: &'a str, kinds: usize, opts: SnippetOpts<'a>) -> Self {
+        Self {
+            text,
+            opts,
+            ascii: text.is_ascii(),
+            read: (0, 0),
+            recent: VecDeque::new(),
+            first: 0,
+            counts: vec![0; kinds.max(1)],
+            different: 0,
+            best: None,
+        }
+    }
+
+    /// Takes the next match, which starts no earlier than the one before.
+    pub(crate) fn add(&mut self, found: Found) {
+        let (start, end, kind) = found;
+        let end = past_marks(self.text, end);
+        let chars = |from: usize, to: usize| {
+            if self.ascii {
+                to - from
+            } else {
+                self.text[from..to].chars().count()
+            }
+        };
+        self.read = (start, self.read.1 + chars(self.read.0, start));
+        let (starts, ends, max) =
+            (self.read.1, self.read.1 + chars(start, end), self.opts.max_chars);
+        self.recent.push_back((found, starts, ends));
+        self.different += usize::from(self.counts[kind] == 0);
+        self.counts[kind] += 1;
+        while self.first + 1 < self.recent.len() && ends - self.recent[self.first].1 > max {
+            let left = &mut self.counts[self.recent[self.first].0 .2];
+            *left -= 1;
+            self.different -= usize::from(*left == 0);
+            self.first += 1;
+        }
+        // A piece can start up to `max` characters before its first match.
+        while self.first > 0 && self.recent[0].2 + max < self.recent[self.first].1 {
+            self.recent.pop_front();
+            self.first -= 1;
+        }
+
+        let (matches, span) = (self.recent.len() - self.first, ends - self.recent[self.first].1);
+        let score = (self.different, matches, span);
+        let first = self.recent[self.first].0;
+        let is_better = self.best.as_ref().is_none_or(|best| {
+            let (most, more, less) = best.score;
+            (score.0, score.1, less) > (most, more, span)
+        });
+        let near = |best: &&mut Best| starts <= best.end.1 + max;
+        if let Some(best) = self.best.as_mut().filter(near) {
+            // It has every match up to here.
+            best.beside.push(found);
+            if is_better {
+                (best.score, best.first, best.end) = (score, first, (end, ends));
+                if best.beside.len() > 2 * self.recent.len() + 64 {
+                    best.beside.drain(..best.beside.len() - self.recent.len());
+                }
+            }
+        } else if is_better {
+            let beside = self.recent.iter().map(|recent| recent.0).collect();
+            self.best = Some(Best { score, first, end: (end, ends), beside });
+        }
+    }
+
+    /// The best piece with its marks, or `None` without a match.
+    pub(crate) fn finish(self) -> Option<String> {
+        let Best { first: (start, least, _), end, beside, .. } = self.best?;
+        let least = past_marks(self.text, least);
+        let (from, to) = around(self.text, start, least, end.0.max(least), self.opts.max_chars);
+        Some(render(self.text, from, to, &beside, self.opts))
+    }
 }
 
 /// How `text` begins, or `None` when it is blank.
@@ -102,47 +194,6 @@ fn render(text: &str, from: usize, to: usize, found: &[Found], opts: SnippetOpts
         out.push_str("...");
     }
     out
-}
-
-/// The first and the last match of the best run that fits into `max` characters.
-fn best_cluster(text: &str, found: &[Found], kinds: usize, max: usize) -> (usize, usize) {
-    if found.len() < 2 {
-        return (0, 0);
-    }
-    // How many characters stand before each match, and how many it has itself.
-    let ascii = text.is_ascii();
-    let mut read = (0, 0);
-    let chars: Vec<(usize, usize)> = found
-        .iter()
-        .map(|&(start, end, _)| {
-            if ascii {
-                return (start, end - start);
-            }
-            read = (start, read.1 + text[read.0..start].chars().count());
-            (read.1, text[start..past_marks(text, end)].chars().count())
-        })
-        .collect();
-    let mut counts = vec![0u32; kinds.max(1)];
-    let mut different = 0;
-    let mut from = 0;
-    let mut best = ((0, 0, usize::MAX), (0, 0));
-    for (to, &(_, _, kind)) in found.iter().enumerate() {
-        different += usize::from(counts[kind] == 0);
-        counts[kind] += 1;
-        let ends = chars[to].0 + chars[to].1;
-        while from < to && ends - chars[from].0 > max {
-            let left = &mut counts[found[from].2];
-            *left -= 1;
-            different -= usize::from(*left == 0);
-            from += 1;
-        }
-        let (matches, span) = (to - from + 1, ends - chars[from].0);
-        let (most, more, less) = best.0;
-        if (different, matches, less) > (most, more, span) {
-            best = ((different, matches, span), (from, to));
-        }
-    }
-    best.1
 }
 
 /// The piece of `max` characters at most around what stands from `start` to `end`: with some text
@@ -420,6 +471,14 @@ mod tests {
         "🙂",
         "O(n)",
     ];
+
+    fn best_piece(text: &str, found: &[Found], kinds: usize, opts: SnippetOpts<'_>) -> String {
+        let mut best = BestPiece::new(text, kinds, opts);
+        for &found in found {
+            best.add(found);
+        }
+        best.finish().unwrap()
+    }
 
     fn opts(max_chars: usize) -> SnippetOpts<'static> {
         SnippetOpts { pre: "⟦", post: "⟧", max_chars }
