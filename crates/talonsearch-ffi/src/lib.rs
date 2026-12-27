@@ -76,6 +76,13 @@ pub extern "C" fn talon_last_error() -> *const c_char {
     })
 }
 
+/// Leaves a field that is `null` to [`check_fields`], which tells it from one that is not there.
+fn not_null<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
 /// Refuses unknown fields, because it does not see that one of them is repeated.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -87,9 +94,9 @@ pub enum FfiCommand {
     Complete(CompleteRequest),
     /// One `doc`, or many in `docs`. The engine picks the write path for the batch size.
     Upsert {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "not_null")]
         doc: Option<DocInput>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "not_null")]
         docs: Option<Vec<DocInput>>,
     },
     #[serde(skip)]
@@ -114,9 +121,9 @@ pub enum FfiCommand {
     },
     /// One `id`, or many in `ids`.
     Delete {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "not_null")]
         id: Option<DocRef>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "not_null")]
         ids: Option<Vec<DocRef>>,
     },
     GetDoc {
@@ -1069,10 +1076,15 @@ mod tests {
             assert!(all.contains("sync_put"), "{all}");
             for (op, rest) in [
                 ("upsert", r#""doc":{"id":3},"docs":[{"id":4}]"#),
+                ("upsert", r#""doc":null,"docs":[{"id":4}]"#),
+                ("upsert", r#""doc":{"id":3},"docs":null"#),
                 ("delete", r#""id":1,"ids":[2]"#),
+                ("delete", r#""id":null,"ids":[1]"#),
+                ("delete", r#""id":1,"ids":null"#),
                 ("update", r#""id":1,"changes":{},"docs":[]"#),
             ] {
                 let why = ask(&format!(r#"{{"op":"{op}",{rest}}}"#));
+                assert_eq!(why["code"], "invalid_request", "{name}, {op}, {rest}: {why}");
                 assert!(why["error"].as_str().unwrap().contains("not both"), "{name}, {op}: {why}");
             }
             let found: Vec<u64> = search_ids_packed(&engine, r#"{"q":"mug","filtr":{}}"#);

@@ -106,7 +106,8 @@ impl SearchBody {
         let limit = self.limit.clamp(1, MAX_SEARCH_LIMIT);
         let offset = self.offset.min(MAX_SEARCH_OFFSET);
         let text_q = match (self.q, self.query) {
-            (Some(q), _) | (None, Some(RawQueryField::Text(q))) => Some(q),
+            (Some(_), Some(_)) => return Err("a search takes `q` or `query`, not both".to_owned()),
+            (Some(q), None) | (None, Some(RawQueryField::Text(q))) => Some(q),
             (None, Some(RawQueryField::Structured(mut kind))) => {
                 if self.highlight {
                     kind = kind.with_marks(true);

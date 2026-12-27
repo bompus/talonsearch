@@ -278,6 +278,12 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
       error: "unknown field `facets` in POST body; did you mean `need_facets`?",
     });
 
+    const twoQueries = await handler(post({ q: "family", query: { kind: "match_all" } }));
+    expect([twoQueries.status, await twoQueries.json()]).toEqual([
+      400,
+      expect.objectContaining({ error: "a search takes `q` or `query`, not both" }),
+    ]);
+
     const badGetSort = await handler(new Request("http://localhost/search?q=family&sort_by=bogus"));
     expect(badGetSort.status).toBe(400);
     const badPostBool = await handler(

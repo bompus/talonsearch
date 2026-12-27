@@ -534,6 +534,9 @@ export function createTalonHandler(
           snippetChars = sc;
         }
 
+        if ((body["q"] ?? null) !== null && (body["query"] ?? null) !== null) {
+          throw new BadRequestError("invalid_query", "a search takes `q` or `query`, not both");
+        }
         const textQ =
           typeof body["q"] === "string"
             ? body["q"]

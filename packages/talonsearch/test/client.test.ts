@@ -348,6 +348,7 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       );
       const refusal = async (body: object) => (await post(body))[1].error;
       expect(await refusal({ ...typo, ...ask })).toContain("choose one");
+      expect(await refusal({ q: "family", query: asTerms.query })).toContain("not both");
       const typed = { query: { kind: "fuzzy" as const, term: "famliy", highlight: true } };
       for (const found of [
         await http.search("articles", "famliy~1", { highlight: true }),
