@@ -480,11 +480,11 @@ fn to_json(answer: FfiResponse) -> Vec<u8> {
 pub(crate) static JAVASCRIPT: AtomicBool = AtomicBool::new(false);
 
 /// Reads what the caller sends. All commands get their mapper here.
-fn caller_mapper(mapper: &Arc<DocMapper>) -> Arc<DocMapper> {
+fn caller_mapper(mapper: &Arc<DocMapper>) -> &Arc<DocMapper> {
     if JAVASCRIPT.load(Ordering::Relaxed) {
-        Arc::new(mapper.for_javascript())
+        mapper.for_javascript()
     } else {
-        Arc::clone(mapper)
+        mapper
     }
 }
 
@@ -496,7 +496,7 @@ pub extern "C" fn talon_from_javascript() {
 }
 
 pub(crate) fn exec_json(engine: &TalonEngine, raw: &str) -> Vec<u8> {
-    let mapper = &*caller_mapper(engine.mapper());
+    let mapper = caller_mapper(engine.mapper());
     let typed = if mapper.is_plain() {
         read_large_upsert(mapper, raw).or_else(|| serde_json::from_str::<FfiCommand>(raw).ok())
     } else {
@@ -520,7 +520,7 @@ pub(crate) fn exec_json(engine: &TalonEngine, raw: &str) -> Vec<u8> {
 /// Answers an [`IdsRequest`] in JSON with [`talonsearch_core::MatchingIds::into_packed`], or with an error
 /// in the same form.
 pub(crate) fn search_ids_packed(engine: &TalonEngine, raw: &str) -> Vec<u64> {
-    let mapper = &*caller_mapper(engine.mapper());
+    let mapper = caller_mapper(engine.mapper());
     let request = IdsRequest::from_json(raw.as_bytes(), mapper);
     let error = match request.and_then(|r| r.into_search(mapper)) {
         Ok((request, limit)) => {
@@ -900,7 +900,7 @@ pub(crate) fn exec_several<'a>(
         let named = names.iter().map(String::as_str).zip(engines).collect();
         let indexes = SeveralIndexes::new(named)?;
         // The rest is the body of the server's route.
-        let mapper = &caller_mapper(indexes.mapper());
+        let mapper = caller_mapper(indexes.mapper());
         mapper.rewrite_search(&mut command)?;
         let wrong = |e: serde_json::Error| e.to_string();
         match op.as_ref().and_then(Value::as_str) {

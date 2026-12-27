@@ -2164,7 +2164,7 @@ fn method_not_allowed(
 /// Reads what this caller sends. JavaScript rounds large numbers before it sends them.
 fn mapper_for(mapper: &Arc<DocMapper>, js_numbers: bool) -> Arc<DocMapper> {
     if js_numbers {
-        Arc::new(mapper.for_javascript())
+        Arc::clone(mapper.for_javascript())
     } else {
         Arc::clone(mapper)
     }

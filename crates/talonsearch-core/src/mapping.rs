@@ -16,7 +16,7 @@ use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub const MAX_KEY_BYTES: usize = 512;
 
@@ -130,6 +130,8 @@ pub struct DocMapper {
     own: OwnFields,
     /// The caller's numbers come from JavaScript.
     js_numbers: bool,
+    /// Made once, as every search of such a program needs it.
+    for_javascript: OnceLock<Arc<Self>>,
 }
 
 /// XXH64 of `data` with seed 0: a fixed, documented hash, because string IDs are stored under it.
@@ -424,14 +426,15 @@ impl DocMapper {
             html: schema.html.clone(),
             own: schema.filters.clone(),
             js_numbers: false,
+            for_javascript: OnceLock::new(),
         }
     }
 
     /// The same mapper for input from JavaScript. It refuses a number as an ID when JavaScript may
     /// have rounded it, since two documents could then have the same one. Text is always exact.
-    #[must_use]
-    pub fn for_javascript(&self) -> Self {
-        Self { js_numbers: true, ..self.clone() }
+    pub fn for_javascript(&self) -> &Arc<Self> {
+        let make = || Arc::new(Self { js_numbers: true, ..self.clone() });
+        self.for_javascript.get_or_init(make)
     }
 
     /// `true` when documents already use the engine's own names and need no translation.
