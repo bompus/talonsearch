@@ -101,6 +101,40 @@ describe("backup and restore", () => {
     expect([total(dir, "good"), total(dir, "newer")]).toEqual([499, 0]);
   }, 60_000);
 
+  test("saves no file that has changed since it was written", () => {
+    const dir = project("backup-changed", config);
+    fs.writeFileSync(path.join(dir, "a.jsonl"), rows(1, 500, "good"));
+    expect(run(dir, ["import", "notes", "a.jsonl"]).code).toBe(0);
+    const data = path.join(dir, "data/notes");
+    const index = TalonNativeIndex.open(data);
+    index.flush();
+    index.close();
+    const segments = fs.readdirSync(data).filter((name) => name.startsWith("seg_"));
+    const size = (name: string) => fs.statSync(path.join(data, name, "postings.bin")).size;
+    const segment = segments.toSorted((a, b) => size(b) - size(a))[0]!;
+    const damage = (file: string) => {
+      const place = path.join(data, segment, file);
+      const right = fs.readFileSync(place);
+      const wrong = Buffer.from(right);
+      wrong[wrong.length >> 1]! ^= 1;
+      fs.writeFileSync(place, wrong);
+      return () => fs.writeFileSync(place, right);
+    };
+    for (const file of ["postings.bin", "docstore.bin", "roaring.bin"]) {
+      const repair = damage(file);
+      const failed = run(dir, ["backup", "saved", "notes"]);
+      expect([failed.code, failed.err]).toEqual([1, expect.stringContaining(`${file} is damaged`)]);
+      expect(run(dir, ["list-backups", "saved"]).json.backups).toEqual([]);
+      repair();
+    }
+    expect(run(dir, ["backup", "saved", "notes"]).code).toBe(0);
+    // Its hash is known from the last backup, unless the file has another time.
+    damage("postings.bin");
+    expect(run(dir, ["backup", "saved", "notes"]).err).toContain("postings.bin is damaged");
+    expect(run(dir, ["restore", "notes", "saved", "--force"]).code).toBe(0);
+    expect(total(dir, "good")).toBe(499);
+  });
+
   test("keeps the newest backups, and the files that any backup still needs", () => {
     const dir = project("backup-keep", config);
     for (const [i, word] of ["one", "two", "three"].entries()) {

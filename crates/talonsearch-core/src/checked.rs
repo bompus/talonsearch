@@ -19,7 +19,7 @@ use memmap2::{Mmap, MmapMut};
 use rayon::prelude::*;
 use std::fmt;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read};
 use std::ops::Range;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::Path;
@@ -252,6 +252,27 @@ pub(crate) fn whole_files(dir: &Path) -> io::Result<Option<Vec<WholeFile>>> {
     let own = fs::read(dir.join(SUMS))?;
     all.push((SUMS, own.len() as u64, whole_sum(own.chunks(BLOCK).map(xxh64))));
     Ok(Some(all))
+}
+
+/// An error if the file `name` of the segment in `dir` is not as it was written. Reads all of it, but
+/// nothing for a segment of an earlier version, which does not say how its files were.
+pub(crate) fn check_whole(dir: &Path, name: &str) -> io::Result<()> {
+    let sums = SegmentSums::open(dir)?;
+    let of_file = SEGMENT_FILES.iter().zip(sums.files.iter().flatten());
+    let Some((_, recorded)) = of_file.into_iter().find(|(known, _)| **known == name) else {
+        return Ok(());
+    };
+    let mut file = File::open(dir.join(name))?;
+    let (mut len, mut blocks, mut block) = (0, Vec::new(), Vec::with_capacity(BLOCK));
+    while file.by_ref().take(BLOCK as u64).read_to_end(&mut block)? > 0 {
+        len += block.len() as u64;
+        blocks.push(xxh64(&block));
+        block.clear();
+    }
+    if (len, whole_sum(blocks.into_iter())) == (recorded.len, recorded.whole) {
+        return Ok(());
+    }
+    Err(said(&sums.segment, name, &sums.damaged, "it is not as it was written").into())
 }
 
 /// What is recorded of each file, in the order of `SEGMENT_FILES`.

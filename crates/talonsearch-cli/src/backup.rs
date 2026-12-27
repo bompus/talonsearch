@@ -25,7 +25,9 @@ use std::io::{self, ErrorKind, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use talonsearch_core::freeze::{create_private_dir, freeze, inspect, lock_out_writers, Frozen};
+use talonsearch_core::freeze::{
+    check_file, create_private_dir, freeze, inspect, lock_out_writers, Frozen,
+};
 use talonsearch_core::{is_file_of_index, sync_dir, unpack_frames, FramePacker};
 
 const FORMAT: u32 = 1;
@@ -652,6 +654,10 @@ fn copy_to_store(
             .get(&name)
             .filter(|(s, h)| Some(s) == seen_as.as_ref() && is_hash(h))
             .map(|(_, h)| h.clone());
+        // The last backup has checked the others.
+        if before.is_none() {
+            check_file(frozen_dir, file)?;
+        }
         let like = last.as_ref().and_then(|b| b.files.get(&name));
         let mut found = match &before {
             Some(hash) => store.find(hash, size, like)?,
@@ -816,6 +822,8 @@ fn fill(next: &Path, store: &Store, backup: &Backup, idx: &IndexConfig) -> io::R
         }
     }
     copy_all(next, store, backup)?;
+    // Also one that was damaged before it was saved.
+    backup.files.keys().try_for_each(|name| check_file(next, Path::new(name)))?;
     let found = inspect(next)?;
     // Which `inspect` made.
     File::options().write(true).open(next.join("state.shm"))?.sync_all()?;

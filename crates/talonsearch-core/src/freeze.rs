@@ -1,5 +1,6 @@
 //! A frozen copy of an index, taken while another process may be writing to it.
 
+use crate::checked::check_whole;
 use crate::memtable::whole_writes;
 use crate::schema::IndexSchema;
 use crate::segment::SEGMENT_FILES;
@@ -166,6 +167,17 @@ pub fn inspect(frozen: &Path) -> io::Result<Contents> {
     opened.snap.load().segments.iter().try_for_each(|seg| seg.check_found())?;
     let (documents, schema) = (opened.sizes().documents, opened.schema().clone());
     Ok(Contents { generation, documents, schema })
+}
+
+/// An error if `file`, one of those in [`Frozen`], is a file of a segment that has changed since it was
+/// written. Reads all of it. [`inspect`] finds only what is missing or cut.
+pub fn check_file(frozen: &Path, file: &Path) -> io::Result<()> {
+    match (file.parent(), file.file_name().and_then(|name| name.to_str())) {
+        (Some(segment), Some(name)) if segment != Path::new("") => {
+            check_whole(&frozen.join(segment), name)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Keeps every writer out of the index in `root` for as long as the result is held, without opening
