@@ -392,10 +392,19 @@ struct Wal {
     len: u64,
     /// A failed append could not be undone, so the end of the file is unknown, or a part of it is lost.
     damaged: bool,
-    /// Where the file is, if it is the log of the index and not one that is to become it.
-    place: Option<PathBuf>,
+    place: Place,
+}
+
+/// What a log is to the index.
+enum Place {
+    /// It is to become the log.
+    Next,
+    /// The log, at this path.
+    Current(PathBuf),
     /// Another log has its place now, and everything in this one is on disk elsewhere.
-    is_replaced: bool,
+    Replaced,
+    /// The index was closed, and there may be another one at its path.
+    Closed,
 }
 
 impl Wal {
@@ -496,7 +505,7 @@ impl WalLog {
     pub(crate) fn open(path: &Path, len: u64) -> std::io::Result<Self> {
         let mut log = Self::create(path, len)?;
         log.synced.get_mut().needs_new_file = len > 0;
-        log.wal.get_mut().iter_mut().for_each(|w| w.place = Some(path.to_owned()));
+        log.wal.get_mut().iter_mut().for_each(|w| w.place = Place::Current(path.to_owned()));
         Ok(log)
     }
 
@@ -512,13 +521,7 @@ impl WalLog {
         Ok(Self {
             written: AtomicU64::new(len),
             synced: Mutex::new(OnDisk { file: Some(f.try_clone()?), ..OnDisk::default() }),
-            wal: Mutex::new(Some(Wal {
-                file: f,
-                len,
-                damaged: false,
-                place: None,
-                is_replaced: false,
-            })),
+            wal: Mutex::new(Some(Wal { file: f, len, damaged: false, place: Place::Next })),
         })
     }
 
@@ -570,12 +573,7 @@ impl WalLog {
                 }
                 Err(e) => {
                     synced.needs_new_file = true;
-                    if let Some(place) = self
-                        .wal
-                        .lock()
-                        .as_ref()
-                        .filter(|w| !w.is_replaced)
-                        .and_then(|w| w.place.as_ref())
+                    if let Some(Place::Current(place)) = self.wal.lock().as_ref().map(|w| &w.place)
                     {
                         crate::log!(
                             "talonsearch: the disk could not save {}: {e}; writing it again to a new file",
@@ -597,14 +595,23 @@ impl WalLog {
     /// place. Offsets stay the same, so live readers notice nothing. Writes wait meanwhile.
     fn write_again(&self, synced: &mut OnDisk) -> std::io::Result<()> {
         let mut wal = self.wal.lock();
-        let Some(w) = wal.as_mut().filter(|w| !w.is_replaced) else {
+        let Some(w) = wal.as_mut() else {
             return Ok(());
         };
-        let Some(place) = &w.place else {
-            return Err(std::io::Error::other("an earlier sync of a new log failed"));
+        let place = match &w.place {
+            Place::Current(place) => place.clone(),
+            Place::Replaced => return Ok(()),
+            Place::Next => {
+                return Err(std::io::Error::other("an earlier sync of a new log failed"))
+            }
+            Place::Closed => return Err(std::io::Error::other("this index was closed or deleted")),
         };
-        let raw = read_wal(place, 0, w.len)?;
-        if raw.len() as u64 != w.len || whole_writes(&raw) != raw.len() {
+        let mut raw = vec![0; w.len as usize];
+        let is_whole = match w.read(0, &mut raw) {
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => false,
+            read => read.map(|()| whole_writes(&raw) == raw.len())?,
+        };
+        if !is_whole {
             // Whatever can be read is there again once the index is opened.
             w.damaged = true;
             return Err(std::io::Error::other(
@@ -618,7 +625,7 @@ impl WalLog {
             file.write_all(&raw)?;
             sync_log(&file)?;
             let second = file.try_clone()?;
-            std::fs::rename(&new, place)?;
+            std::fs::rename(&new, &place)?;
             Ok((file, second))
         })();
         let (file, second) = written.inspect_err(|_| {
@@ -632,6 +639,13 @@ impl WalLog {
         Ok(())
     }
 
+    /// Lets nothing put a file in the place of the log any more. Returns once that is so.
+    fn close(&self) {
+        if let Some(w) = self.wal.lock().as_mut() {
+            w.place = Place::Closed;
+        }
+    }
+
     /// Puts this log, which is on disk under another name, in the place of `old`.
     pub(crate) fn replace(
         &self,
@@ -643,10 +657,10 @@ impl WalLog {
         let mut old = old.wal.lock();
         rename(place)?;
         if let Some(old) = old.as_mut() {
-            old.is_replaced = true;
+            old.place = Place::Replaced;
         }
         if let Some(new) = self.wal.lock().as_mut() {
-            new.place = Some(place.to_owned());
+            new.place = Place::Current(place.to_owned());
         }
         Ok(())
     }
@@ -1111,6 +1125,11 @@ impl L0Memtable {
     /// Returns once every write that finished before the call is on disk.
     pub fn sync_wal(&self) -> std::io::Result<()> {
         self.wal.sync()
+    }
+
+    /// Has to be called before the directory of the index can go.
+    pub(crate) fn close_log(&self) {
+        self.wal.close();
     }
 
     /// Bytes `from..upto` of the log.

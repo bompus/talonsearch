@@ -839,6 +839,8 @@ impl EngineCore {
         drop(self.maintenance.merge_lock.lock());
         drop(self.maintenance.flush_lock.lock());
         drop(self.write_lock.lock());
+        // A save takes none of them, and can put a new file in the place of the log.
+        self.snap.load().l0.close_log();
     }
 
     /// Stops the background jobs and waits for them. Work in progress is abandoned; the WAL still
@@ -1154,6 +1156,27 @@ pub(crate) mod tests {
         old.l0.sync_wal().unwrap();
         assert_eq!(FSYNCS_FAIL.replace(0), 0);
         assert_eq!(fs::read(dir.0.join(WAL)).unwrap(), log);
+    }
+
+    /// There may be another index at the same path by then.
+    #[test]
+    fn a_save_that_ends_after_the_index_was_closed_puts_no_log_in_its_place() {
+        let (eng, dir) = setup("fsync_closed");
+        eng.upsert_live(doc(2, 1)).unwrap();
+        drop(eng);
+        let eng = TalonEngine::open(&dir.0).unwrap();
+        // As a save that has begun has it. The first one after an index is opened writes a new file.
+        let begun = eng.snap.load_full();
+        eng.close();
+        drop(eng);
+        fs::remove_dir_all(&dir.0).unwrap();
+        let next = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+        next.upsert_live(doc(7, 1)).unwrap();
+        let log = fs::read(dir.0.join(WAL)).unwrap();
+        let e = begun.l0.sync_wal().unwrap_err();
+        assert!(e.to_string().contains("closed"), "{e}");
+        assert_eq!(fs::read(dir.0.join(WAL)).unwrap(), log);
+        assert!(!dir.0.join(LOG_AGAIN).exists());
     }
 
     struct Dir(PathBuf);
