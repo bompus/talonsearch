@@ -174,7 +174,13 @@ impl<'de> Deserialize<'de> for OwnFields {
 
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<OwnFields, A::Error> {
                 let mut fields = OwnFields::default();
-                while let Some((name, given)) = map.next_entry::<String, serde_json::Value>()? {
+                while let Some(name) = map.next_key::<String>()? {
+                    if fields.len() == MAX_OWN_FIELDS {
+                        return Err(A::Error::custom(format!(
+                            "`filters` has more than {MAX_OWN_FIELDS} fields"
+                        )));
+                    }
+                    let given: serde_json::Value = map.next_value()?;
                     let known = FieldKind::ALL.iter().find(|(kind, _)| given == *kind);
                     let Some(&(_, kind)) = known else {
                         return Err(A::Error::custom(format!(

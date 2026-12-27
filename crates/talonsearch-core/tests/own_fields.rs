@@ -589,7 +589,11 @@ fn settings_that_cannot_work_are_refused_by_name() {
         read(&format!("{{{}}}", fields.join(",")))
     };
     assert_eq!(many(128), Ok(()));
-    assert_eq!(many(129).unwrap_err(), "`filters` has 129 fields; the most is 128");
+    assert!(many(129).unwrap_err().contains("`filters` has more than 128 fields"));
+    // What follows the 129th is not read: it is no JSON.
+    let endless: Vec<String> = (0..129).map(|i| format!(r#""f{i}": "text""#)).collect();
+    let endless = read(&format!("{{{}, then !!", endless.join(","))).unwrap_err();
+    assert!(endless.contains("`filters` has more than 128 fields"), "{endless}");
     let order = |order: &str| -> Result<(), String> {
         let schema = format!(
             r#"{{"filters": {{"brand": "text", "price": "number", "size": "text"}}, "disk_order": {order}}}"#
