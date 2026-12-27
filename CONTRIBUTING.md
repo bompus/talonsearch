@@ -39,7 +39,10 @@ These run separately:
 ```sh
 bash scripts/check-clients.sh  # only the client tests, after bun run build:native
 bun run bench:full             # repeatable 200,000-document benchmark
+bun run bench:count <library>  # instructions of usual searches, a write and a merge, against an older library (Linux)
 ```
+
+A feature costs a search that does not use it next to nothing. `bench:count` shows such a cost within seconds, on a busy machine too. Run it for every pull request that changes the engine, also inside a stack, with the `libtalonsearch_ffi.so` of a release build of `main`. It fails when a row grew by more than 0.5%. It does not replace a measurement of time.
 
 ## Fast native edit-test builds & profiling
 
