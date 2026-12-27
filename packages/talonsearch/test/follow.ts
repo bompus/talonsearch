@@ -5,6 +5,7 @@ import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { TalonHttpClient } from "../src/http.ts";
+import { TalonNativeIndex } from "../src/native-bun.ts";
 import { BIN, freePort, project, run, tmpDir, until } from "./cli.ts";
 import { documents, openLink, start as startProgram, type Link } from "./link.ts";
 
@@ -566,8 +567,12 @@ export function databaseSuite(
           followed: { source: { url: "$DATABASE_URL", table: "quiet", ...names } },
           timed: { source: { url: "$DATABASE_URL", query: "SELECT * FROM quiet", every: "1h" } },
           own: {},
+          later: {},
         },
       });
+      // Another program writes to one index without a source, and has not made the other one yet.
+      const data = path.join(dir, "talonsearch-data");
+      const writer = TalonNativeIndex.openOrCreate(path.join(data, "own"));
       const p = startProgram("talonsearch", ["serve"], dir, url);
       const isReady = (): boolean => /^READY$/m.test(p.log());
       const count = (index: string): number =>
@@ -576,17 +581,20 @@ export function databaseSuite(
       try {
         await p.says("again in 2s");
         expect([p.process.exitCode, isReady()]).toEqual([null, false]);
-        // It does not hold the index that has no source.
-        const file = path.join(dir, "own.jsonl");
-        fs.writeFileSync(file, '{"id": 7, "title": "Mine"}\n');
-        expect(run(dir, ["import", "own", file], { DATABASE_URL: url }).json).toBeTruthy();
+        writer.upsert([{ id: 7, title: "Mine" }]);
         opened = await openLink(front, () => target);
         await until(p.log, async () => isReady(), 45);
         expect([count("followed"), count("timed"), count("own")]).toEqual([2, 2, 1]);
         db.exec("INSERT INTO quiet VALUES (3, 'Three')");
         await until(p.log, async () => count("followed") === 3);
         expect(p.log()).not.toContain("listening on");
+        expect(fs.readdirSync(data).filter((f) => /own|later/.test(f))).toEqual(["own"]);
+
+        const idle = project(`idle-${label}`, { http: "none", indexes: { own: {} } });
+        expect(run(idle, ["serve"]).err).toContain("nothing to do");
+        expect(fs.readdirSync(idle)).toEqual(["talonsearch.json"]);
       } finally {
+        writer.close();
         await p.stop();
         opened?.close();
       }

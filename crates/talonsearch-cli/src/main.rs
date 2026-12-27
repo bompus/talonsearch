@@ -779,12 +779,22 @@ fn cmd_restore(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
 }
 
 fn cmd_serve(cfg: &Config) -> io::Result<()> {
+    // Without a listener this only follows, and is ready when the indexes are.
+    let only_follows = cfg.http.is_none() && cfg.http_unix.is_none();
+    if only_follows && cfg.indexes.iter().all(|i| i.source.is_none()) {
+        return Err(fail(
+            "nothing to do: no index has a `source` to follow, and there is no `http` or `http_unix` to listen on",
+        ));
+    }
     fs::create_dir_all(&cfg.data_dir)?;
     let mut managed: Vec<ManagedIndex> = Vec::new();
     let mut live: BTreeMap<String, Vec<LiveIndex>> = BTreeMap::new();
     let mut polled = Vec::new();
     let mut locks = Vec::with_capacity(cfg.indexes.len());
     for idx in &cfg.indexes {
+        if only_follows && idx.source.is_none() {
+            continue; // Another process may write to it, or make it.
+        }
         let lock = cfg.lock(idx).map_err(|e| at(idx, &e))?;
         let eng = cfg.open_locked(idx, &lock)?;
         locks.push(Arc::new(lock));
@@ -820,14 +830,7 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
 
     db::forget_old_positions(&cfg.data_dir, &live)?;
 
-    // Without a listener this only follows, and is ready when the indexes are.
-    let only_follows = cfg.http.is_none() && cfg.http_unix.is_none();
     let sources = live.len() + polled.len();
-    if only_follows && sources == 0 {
-        return Err(fail(
-            "nothing to do: no index has a `source` to follow, and there is no `http` or `http_unix` to listen on",
-        ));
-    }
     let (filled, is_filled) = mpsc::channel::<()>();
 
     // Any source thread that cannot continue ends the process, so stale results are never served
@@ -887,7 +890,6 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
     }
 
     if only_follows {
-        // Other processes may write to an index that has no source.
         drop(locks);
         thread::spawn(move || {
             if (0..sources).all(|_| is_filled.recv().is_ok()) {
