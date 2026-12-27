@@ -202,16 +202,8 @@ impl<'a> Marks<'a> {
         });
     }
 
-    /// Calls `f` with the stem of `word`. A word that is too long to have one of those searched for gets
-    /// one that no word has, so that this takes no memory for it.
     fn with_stem<R>(&self, word: &str, f: impl FnOnce(&str) -> R) -> R {
-        if word.len() <= STRETCH {
-            return with_lower(word, |lower| self.analyzer.with_stem_lower(lower, f));
-        }
-        match lowercase_up_to(word, self.longest + MAX_ENDING) {
-            Some(lower) => self.analyzer.with_stem_lower(&lower, f),
-            None => f("\0"),
-        }
+        with_stem(self.analyzer, word, self.longest, f)
     }
 
     /// Every form of a word that fits one of the patterns. In a script without spaces, where a word goes
@@ -341,6 +333,23 @@ impl<'a> Marks<'a> {
         while !words.is_empty() {
             check_first(&mut words);
         }
+    }
+}
+
+/// Calls `f` with the stem of `word`. A word that is too long to have one of those searched for, of which
+/// the longest has `longest` bytes, gets one that no word has, so that this takes no memory for it.
+pub(super) fn with_stem<R>(
+    analyzer: Analyzer,
+    word: &str,
+    longest: usize,
+    f: impl FnOnce(&str) -> R,
+) -> R {
+    if word.len() <= STRETCH {
+        return with_lower(word, |lower| analyzer.with_stem_lower(lower, f));
+    }
+    match lowercase_up_to(word, longest + MAX_ENDING) {
+        Some(lower) => analyzer.with_stem_lower(&lower, f),
+        None => f("\0"),
     }
 }
 

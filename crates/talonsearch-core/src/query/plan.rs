@@ -345,7 +345,7 @@ impl Planner<'_> {
                     return Plan::Nothing;
                 };
                 let words = stems.iter().cloned().zip(idfs.iter().copied());
-                let words = words.map(|(stem, idf)| Searched { stem, idf, patterns: 1 });
+                let words = words.map(|(stem, idf)| Searched { stem, idf, patterns: 0 });
                 let words = Arc::new(words.collect());
                 slots.push(Meant { segments, stems, idfs, words });
                 continue;

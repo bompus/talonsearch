@@ -3,7 +3,7 @@
 use super::combined::score_parts;
 use super::cursor::InternalHit;
 use super::expand::Searched;
-use super::marks::{is_marked_whole, marked, MAX_SLOP};
+use super::marks::{is_marked_whole, marked, with_stem, MAX_SLOP};
 use super::plan::Plan;
 use super::Marked;
 use crate::analyzer::{for_each_token_span, with_lower, Analyzer};
@@ -13,7 +13,7 @@ use crate::doc::{
 use crate::memtable::L0Memtable;
 use crate::schema::StemmerMode;
 use crate::segment::MmapSegment;
-use crate::snippet::{Found, Parts, SnippetOpts};
+use crate::snippet::{Found, Parts, SnippetOpts, STRETCH};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
 use std::sync::Arc;
@@ -76,6 +76,8 @@ pub(super) struct Marker<'a> {
     places: usize,
     /// How many different things can be marked.
     count: usize,
+    /// Bytes of the longest stem that a huge word is compared with.
+    longest: usize,
 }
 
 /// Words that are read before the phrases among them are looked for. Longer than any phrase, so that each
@@ -83,10 +85,13 @@ pub(super) struct Marker<'a> {
 const PIECE: usize = if cfg!(test) { 300 } else { 4_096 };
 const _: () = assert!(PIECE > MAX_PHRASE_WORDS + MAX_SLOP as usize);
 
-/// Gives the marks that start before `upto`, in order. Of two that start together the longer one is first.
-fn give(marks: &mut Vec<Found>, upto: usize, out: &mut dyn FnMut(Found)) {
+/// The number of a word in which only the letters that fit are marked. They are looked for when its turn
+/// comes, as there can be very many.
+const LETTERS: usize = usize::MAX;
+
+/// Puts marks in order. Of two that start together the longer one is first.
+fn sort(marks: &mut [Found]) {
     marks.sort_unstable_by_key(|&(start, end, number)| (start, Reverse(end), number));
-    marks.drain(..marks.partition_point(|m| m.0 < upto)).for_each(out);
 }
 
 impl<'a> Marker<'a> {
@@ -143,7 +148,10 @@ impl<'a> Marker<'a> {
                 }
             }
         }
+        let longest = shown.iter().flat_map(Shown::places).flat_map(|words| words.iter());
+        let longest = longest.filter(|w| w.patterns == 0 || w.stem.len() <= STRETCH);
         Self {
+            longest: longest.map(|w| w.stem.len()).max().unwrap_or(0),
             shown,
             opts,
             weights,
@@ -153,6 +161,60 @@ impl<'a> Marker<'a> {
             numbers,
             places,
             count,
+        }
+    }
+
+    /// The letters that part `number` looks for in the words of a field, and whether only at the start.
+    fn letters_of(&self, number: usize, field: u32) -> Option<(&'a str, bool)> {
+        let shown = &self.shown[number];
+        let (letters, only_start) = match &shown.mark {
+            Mark::Start(letters) => (letters, true),
+            Mark::Inside(letters) => (letters, false),
+            _ => return None,
+        };
+        let is_looked_for = letters.len() >= if only_start { 1 } else { 2 };
+        (is_looked_for && shown.fields.has(field)).then_some((letters, only_start))
+    }
+
+    /// Calls `out` with the letters of `word`, which starts at `start` of its text, that fit a pattern.
+    fn in_word(&self, word: &str, start: usize, field: u32, out: &mut dyn FnMut(Found)) {
+        let of = |starts: bool| {
+            let parts = (0..self.shown.len()).filter_map(move |number| {
+                let (letters, only_start) = self.letters_of(number, field)?;
+                (only_start == starts).then_some((number, letters))
+            });
+            parts
+        };
+        let mut at = |(from, to, number)| out((start + from, start + to, number));
+        if word.len() > STRETCH {
+            // One for each place, which is the longest.
+            Parts::new(of(true)).find_in(word, true, &mut at);
+            return Parts::new(of(false)).find_in(word, false, &mut at);
+        }
+        let mut found: Vec<Found> = Vec::new();
+        for (only_start, one) in of(true).map(|p| (true, p)).chain(of(false).map(|p| (false, p))) {
+            Parts::new(std::iter::once(one)).find_in(word, only_start, |f| found.push(f));
+        }
+        sort(&mut found);
+        found.into_iter().for_each(at);
+    }
+
+    /// Gives the marks of `text` that start before `upto`, in order.
+    fn give(
+        &self,
+        text: &str,
+        field: u32,
+        marks: &mut Vec<Found>,
+        upto: usize,
+        out: &mut dyn FnMut(Found),
+    ) {
+        sort(marks);
+        for (start, end, number) in marks.drain(..marks.partition_point(|m| m.0 < upto)) {
+            if number == LETTERS {
+                self.in_word(&text[start..end], start, field, out);
+            } else {
+                out((start, end, number));
+            }
         }
     }
 
@@ -167,6 +229,7 @@ impl<'a> Marker<'a> {
         let mut marks: Vec<Found> = Vec::new();
         // For each stem of a phrase its places in the text.
         let mut places: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); self.places];
+        let has_patterns = (0..self.shown.len()).any(|n| self.letters_of(n, field).is_some());
         // The patterns that a word fits as it is written.
         let mut fits: Vec<usize> = Vec::new();
         // Where each part can match again, as phrases do not overlap themselves.
@@ -176,53 +239,50 @@ impl<'a> Marker<'a> {
         for_each_token_span(text, |at, start, end| {
             if at == before.0 + PIECE {
                 self.phrases(&mut places, before.0, field, &mut free, &mut marks);
-                give(&mut marks, before.1, out);
+                self.give(text, field, &mut marks, before.1, out);
                 before = (at, start);
             }
             fits.clear();
-            with_lower(&text[start..end], |word| {
-                for (part, s) in self.shown.iter().enumerate() {
-                    let (letters, once) = match &s.mark {
-                        Mark::Start(letters)
-                            if !letters.is_empty() && word.starts_with(letters.as_str()) =>
-                        {
-                            (letters, true)
-                        }
-                        Mark::Inside(letters)
-                            if letters.len() >= 2 && word.contains(letters.as_str()) =>
-                        {
-                            (letters, false)
-                        }
-                        _ => continue,
-                    };
-                    if !s.fields.has(field) {
-                        continue;
-                    }
-                    fits.push(part);
-                    let (written, before) = (&text[start..end], marks.len());
-                    if !is_marked_whole(written, max) {
-                        let one = Parts::new(std::iter::once((part, letters.as_str())));
-                        one.find_in(written, once, |(from, to, _)| {
-                            marks.push((start + from, start + to, part));
-                        });
-                    }
-                    if marks.len() == before {
-                        marks.push((start, end, part));
-                    }
-                }
-                self.analyzer.with_stem_lower(word, |stem| {
-                    let known = self.stems.get(stem).into_iter().flatten();
-                    let here = known.filter(|(n, fields)| fields.has(field) && !fits.contains(n));
-                    marks.extend(here.map(|(number, _)| (start, end, *number)));
-                    for &number in self.in_phrases.get(stem).into_iter().flatten() {
-                        places[number].push((at, start, end));
-                    }
+            let word = &text[start..end];
+            let is_long = word.len() > STRETCH;
+            if is_long && !is_marked_whole(word, max) {
+                marks.push((start, end, LETTERS));
+            } else if is_long {
+                let mut first = None;
+                self.in_word(word, start, field, &mut |found| first = first.or(Some(found.2)));
+                marks.extend(first.map(|number| (start, end, number)));
+            } else if has_patterns {
+                with_lower(word, |lower| {
+                    fits.extend((0..self.shown.len()).filter(|&number| {
+                        self.letters_of(number, field).is_some_and(|(letters, only_start)| {
+                            let is_there =
+                                if only_start { str::starts_with } else { str::contains };
+                            is_there(lower, letters)
+                        })
+                    }));
                 });
+                if !fits.is_empty() && is_marked_whole(word, max) {
+                    marks.extend(fits.iter().map(|&number| (start, end, number)));
+                } else if !fits.is_empty() {
+                    marks.push((start, end, LETTERS));
+                }
+            }
+            with_stem(self.analyzer, word, self.longest, |stem| {
+                let known = self.stems.get(stem).into_iter().flatten();
+                // As in other searches, a pattern marks a huge word only where it fits as it is written.
+                let here = known.filter(|&&(n, fields)| {
+                    let is_pattern = || self.letters_of(n, field).is_some();
+                    fields.has(field) && !fits.contains(&n) && !(is_long && is_pattern())
+                });
+                marks.extend(here.map(|(number, _)| (start, end, *number)));
+                for &number in self.in_phrases.get(stem).into_iter().flatten() {
+                    places[number].push((at, start, end));
+                }
             });
             true
         });
         self.phrases(&mut places, usize::MAX, field, &mut free, &mut marks);
-        give(&mut marks, usize::MAX, out);
+        self.give(text, field, &mut marks, usize::MAX, out);
     }
 
     /// Finds the phrases that start before the word `upto`, and forgets the places before it.

@@ -63,7 +63,15 @@ fn a_snippet_of_a_huge_text_takes_little_memory() {
         if saved {
             engine.flush_l0(1).unwrap();
         }
-        for query in ["\"paid leave\"", "\"paid leave\"~2", "paid leave", "lea*", "*eav*|*京*"] {
+        for query in [
+            "\"paid leave\"",
+            "\"paid leave\"~2",
+            "paid leave",
+            "lea*",
+            "*eav*|*京*",
+            "lea* OR \"for all\"",
+            "lea* OR *京* OR \"all 東*\"",
+        ] {
             let (more, _, snippet) = more_with_marks(&engine, query);
             assert!(more < 256 * 1024, "{query}, {saved}: {more} bytes more");
             if query.contains("paid") {
@@ -88,15 +96,18 @@ fn a_snippet_of_a_huge_word_takes_little_memory() {
     let dropped: String = (char::MIN..=char::MAX).filter(is_dropped).collect();
     assert!(dropped.contains(['\u{640}', '\u{301}']) && dropped.chars().count() > 100);
     for (word, queries) in [
-        ("a", &["*aa*", "*aaa*|*aa*", "aba*", "leave"][..]),
-        ("東京", &["*京東*", "*東京東*|*京*", "ab東*", "leave"][..]),
-        ("e\u{301}x", &["*éx*", "*xe*", "abe*", "leave"][..]),
+        ("a", &["*aa*", "*aaa*|*aa*", "aba*", "leave", "*aa* OR aba* OR \"leave ab*\""][..]),
+        (
+            "東京",
+            &["*京東*", "*東京東*|*京*", "ab東*", "leave", "*京* OR ab* OR \"leave ab*\""][..],
+        ),
+        ("e\u{301}x", &["*éx*", "*xe*", "abe*", "leave", "*éx* OR abe* OR leav~1"][..]),
         // One letter with very many marks.
         ("\u{301}", &["*ab*", "a*", "leave"][..]),
-        ("\u{e48}", &["*ab*", "a*", "leave"][..]),
+        ("\u{e48}", &["*ab*", "a*", "leave", "*ab* OR a* OR \"leave a*\""][..]),
         // Signs of a word that are not indexed, so that nothing of it is: one, and all that there are.
-        ("\u{640}", &["*ab*", "a*", "leave"][..]),
-        (&dropped, &["*ab*", "a*", "leave"][..]),
+        ("\u{640}", &["*ab*", "a*", "leave", "*ab* OR a* OR \"leave a*\""][..]),
+        (&dropped, &["*ab*", "a*", "leave", "*ab* OR a* OR \"leave a*\""][..]),
     ] {
         let engine = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
         let body = format!("Leave ab{}", word.repeat(n / word.chars().count()));
