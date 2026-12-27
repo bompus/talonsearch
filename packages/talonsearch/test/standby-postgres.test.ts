@@ -271,6 +271,38 @@ describe.skipIf(!PG_BIN)("PostgreSQL, from a standby", () => {
     }
   }, 120_000);
 
+  test.concurrent("misses nothing when its slot is moved while a later table is still read", async () => {
+    const a = await primary("moved");
+    const b = await standby(a);
+    const source = { url: "$DATABASE_URL" };
+    const slow = "SELECT other.n AS id, 'x' AS title FROM other CROSS JOIN pg_sleep(4)";
+    const dir = project("standby-moved", {
+      http: "none",
+      indexes: {
+        a: { source: { ...source, table: "t" } },
+        b: { source: { ...source, query: slow, follow: { other: "n" } } },
+      },
+    });
+    a.exec("ALTER TABLE other REPLICA IDENTITY FULL");
+    const p = start("talonsearch", ["serve"], dir, url("prefer-standby", a, b));
+    const title = () => documents(path.join(dir, "talonsearch-data/a"))["0"]?.["title"];
+    try {
+      await until(p.log, async () => p.log().includes("`a` filled from"), 40);
+      a.exec("UPDATE t SET title = 'after' WHERE id = 0");
+      const lsn = a.exec("SELECT pg_current_wal_lsn()");
+      const has = async () => b.exec(`SELECT pg_last_wal_replay_lsn() >= '${lsn}'`) === "t";
+      await until("the standby", has);
+      b.exec(
+        "SELECT pg_replication_slot_advance(slot_name, pg_last_wal_replay_lsn()) FROM pg_replication_slots",
+      );
+      expect(p.log()).not.toContain("`b` filled from");
+      await ready(p, 60);
+      await until(p.log, async () => title() === "after");
+    } finally {
+      await p.stop();
+    }
+  }, 150_000);
+
   test.concurrent("an old slot misses nothing after all was read again", async () => {
     const a = await primary("old-slot");
     const b = await standby(a);
