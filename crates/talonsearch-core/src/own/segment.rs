@@ -90,8 +90,12 @@ fn with(column: &OwnColumn<'_>, check: &Check, span: Range<u32>) -> RoaringBitma
         return with_any(column, check, span);
     }
     let mut each = check.spans.iter().map(|&range| in_ranges(column, &[range], span.clone()));
-    let first = each.next().unwrap_or_default();
-    each.fold(first, |all, docs| all & docs)
+    let mut left = each.next().unwrap_or_default();
+    while !left.is_empty() {
+        let Some(docs) = each.next() else { break };
+        left &= docs;
+    }
+    left
 }
 
 /// The documents that have one of the values, in `span` at least.
@@ -127,8 +131,16 @@ fn with_any(column: &OwnColumn<'_>, check: &Check, span: Range<u32>) -> RoaringB
     found.docs(column, span)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How often `in_ranges` looked through a column.
+    static LOOKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// The documents with a value in one of the ranges, in `span` at least.
 fn in_ranges(column: &OwnColumn<'_>, ranges: &[(f64, f64)], span: Range<u32>) -> RoaringBitmap {
+    #[cfg(test)]
+    LOOKS.set(LOOKS.get() + 1);
     if column.has_sets() {
         let mut all = ranges.iter().flat_map(|&(from, to)| column.sets(from, to));
         let first = all.next().unwrap_or_default();
@@ -234,4 +246,33 @@ pub(crate) fn sort_key(own: &OwnFile, doc: u32) -> Option<SortKey> {
         };
     }
     Some(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{IndexSchema, TalonEngine};
+    use serde_json::json;
+
+    /// More values than a document can have rule every document out soon, without a look for the rest.
+    #[test]
+    fn all_of_many_values_stops_when_no_document_is_left() {
+        let dir = std::env::temp_dir().join(format!("talon_own_all_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let schema: IndexSchema =
+            serde_json::from_value(json!({ "filters": { "n": "number" } })).unwrap();
+        let engine = TalonEngine::create_empty(&dir, schema).unwrap();
+        let docs: Vec<_> =
+            (0..5_000).map(|id| json!({ "id": id, "title": "x", "n": id })).collect();
+        engine.upsert(engine.mapper().docs_from_value(docs.into()).unwrap()).unwrap();
+        engine.flush_l0(1).unwrap();
+        let wanted: Vec<u32> = (0..3_000).collect();
+        let filter = engine.mapper().read_filter(json!({ "n": { "all": wanted } })).unwrap();
+        let snap = engine.snap.load_full();
+        LOOKS.set(0);
+        assert!(narrow(&snap.segments[0], &filter.own, None).is_empty());
+        assert!(LOOKS.get() <= 2, "looked {} times", LOOKS.get());
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -647,6 +647,10 @@ fn documents_and_filters_that_do_not_fit_are_refused_by_name() {
     assert!(rounded.contains("`brand`") && rounded.contains("rounded"), "{rounded}");
     assert!(js.read_filter(json!({"price": 1e17})).unwrap_err().contains("rounded"));
     let refused = |filter: Value| engine.mapper().read_filter(filter).unwrap_err();
+    let all = |count: u32| json!({ "price": { "all": (0..count).collect::<Vec<_>>() } });
+    assert!(engine.mapper().read_filter(all(4096)).is_ok());
+    assert!(refused(all(4097))
+        .contains("filter `price` has 4097 different values in `all`; the most is 4096"));
     assert!(refused(json!({"pirce": 1}))
         .contains("unknown filter field `pirce`; did you mean `price`?"));
     assert!(refused(json!({"title": 1})).contains("cannot filter on `title`; filterable fields are tenant_id, category, status, year, brand, tags, price, created_at, in_stock"));

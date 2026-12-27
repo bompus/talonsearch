@@ -1,7 +1,7 @@
 //! What a search asks of the caller's own fields.
 
 use super::values::{self, span, text_of, Values};
-use super::{FieldKind, OwnFields};
+use super::{FieldKind, OwnFields, MAX_VALUES_PER_FIELD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -183,6 +183,16 @@ impl Reading<'_> {
                     let all = self.condition(How::All, value)?;
                     if matches!(value, Value::Array(list) if list.is_empty()) {
                         return Err("needs at least one value in `all`".to_owned());
+                    }
+                    let count = match &all.wanted {
+                        Wanted::Texts(texts) => texts.len(),
+                        Wanted::Numbers(spans) => spans.len(),
+                    };
+                    // Each is a look of its own, and no document has more.
+                    if count > MAX_VALUES_PER_FIELD {
+                        return Err(format!(
+                            "has {count} different values in `all`; the most is {MAX_VALUES_PER_FIELD}"
+                        ));
                     }
                     found.push(all);
                 }
