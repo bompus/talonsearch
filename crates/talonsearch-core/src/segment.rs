@@ -2533,7 +2533,7 @@ fn read_col_strings(raw: &[u8], c: &mut usize, live: &[bool]) -> Option<Vec<Stri
         let slen = read_varint(raw, c) as usize;
         let bytes = raw.get(*c..*c + slen)?;
         *c += slen;
-        out.push(if live { String::from_utf8_lossy(bytes).into_owned() } else { String::new() });
+        out.push(if live { text_of(bytes).into_owned() } else { String::new() });
     }
     Some(out)
 }
@@ -2692,6 +2692,11 @@ fn borrow_title_and_code_from_raw(raw: &[u8], target_idx: usize) -> Option<(&str
     Some((title, code))
 }
 
+/// `String::from_utf8_lossy` looks at one byte after the other, and `from_utf8` at many.
+fn text_of(bytes: &[u8]) -> Cow<'_, str> {
+    std::str::from_utf8(bytes).map_or_else(|_| String::from_utf8_lossy(bytes), Cow::Borrowed)
+}
+
 /// Decodes only the single `target_idx` document inside a columnar docstore block (avoids
 /// allocating 75 unnecessary `String`s for the other 15 documents in the block).
 fn decode_single_doc_from_raw(raw: &[u8], target_idx: usize, ext_id: u64) -> Option<DocInput> {
@@ -2706,9 +2711,7 @@ fn decode_single_doc_from_raw(raw: &[u8], target_idx: usize, ext_id: u64) -> Opt
     let tenant_id = read_varint_col_at(raw, &mut c, count, target_idx)?;
     let year = read_varint_col_at(raw, &mut c, count, target_idx)?;
     let col_str = |c: &mut usize| -> Option<String> {
-        Some(
-            String::from_utf8_lossy(read_str_col_bytes_at(raw, c, count, target_idx)?).into_owned(),
-        )
+        Some(text_of(read_str_col_bytes_at(raw, c, count, target_idx)?).into_owned())
     };
     let category = col_str(&mut c)?;
     let status = col_str(&mut c)?;
