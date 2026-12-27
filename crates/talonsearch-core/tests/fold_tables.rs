@@ -111,6 +111,21 @@ fn tables() -> String {
     let about = "The first and the last of each row of marks.";
     list(&mut out, about, "MARKS", "(u32, u32)", &marks, 6);
 
+    let mut classes: Vec<(u32, u32, u8)> = Vec::new();
+    for c in chars(0x300, 0xe_0000) {
+        let class = canonical_combining_class(c);
+        match classes.last_mut() {
+            _ if class == 0 => {}
+            Some(last) if last.1 + 1 == c as u32 && last.2 == class => last.1 += 1,
+            _ => classes.push((c as u32, c as u32, class)),
+        }
+    }
+    let classes: Vec<String> =
+        classes.iter().map(|(a, b, class)| format!("({a:#x}, {b:#x}, {class})")).collect();
+    let about =
+        "The first and the last of each row of marks that Unicode gives a class, and the class.";
+    list(&mut out, about, "CLASSES", "(u32, u32, u8)", &classes, 5);
+
     let latin = |c: char| {
         let stroke = STROKES.iter().find(|(from, _)| *from == c).map(|(_, to)| *to);
         stroke.or_else(|| letter(c)).filter(|l| l.is_ascii() && is_small(c))

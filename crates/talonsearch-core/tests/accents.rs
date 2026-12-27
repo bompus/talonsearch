@@ -190,6 +190,13 @@ fn both_ways_to_write_an_accent_are_one_word_in_what_is_shown() {
         ("greek", vec!["καλημερα", "καλημε\u{301}ρα"], "καλημέ", "καλημέρα"),
         ("cyrillic", vec!["елка", "е\u{308}лка"], "ёл", "ёлка"),
         ("korean", vec!["한국어", "\u{1112}\u{1161}\u{11ab}국어"], "한국", "한국어"),
+        // With a vowel, which stands before or behind the other mark.
+        (
+            "arabic",
+            vec!["امان", "أ\u{64e}مان", "ا\u{654}\u{64e}مان", "ا\u{64e}\u{654}مان"],
+            "أ\u{64e}م",
+            "أ\u{64e}مان",
+        ),
         // Unicode has no such letter in one character.
         ("none", vec!["xylo", "x\u{304}ylo"], "x\u{304}y", "x\u{304}ylo"),
     ] {

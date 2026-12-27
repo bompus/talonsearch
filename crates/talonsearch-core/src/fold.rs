@@ -8,7 +8,7 @@
 use crate::analyzer::as_typed;
 use crate::schema::StemmerMode;
 use std::borrow::Cow;
-use tables::{GREEK, GREEK_MORE, HEBREW, LATIN, LATIN_MORE, MARKS, PAIRS, WHOLE};
+use tables::{CLASSES, GREEK, GREEK_MORE, HEBREW, LATIN, LATIN_MORE, MARKS, PAIRS, WHOLE};
 
 #[rustfmt::skip]
 mod tables;
@@ -144,57 +144,75 @@ pub(crate) fn shown(word: &str) -> String {
     if !lower.contains(is_part) {
         return lower;
     }
-    let mut out = String::with_capacity(lower.len());
-    let mut rest = lower.as_str();
-    while let Some(letter) = rest.chars().next() {
-        let marks = &rest[letter.len_utf8()..];
-        let end = marks.find(|c| !is_mark(c)).unwrap_or(marks.len());
-        rest = &marks[end..];
-        let letter =
-            out.chars().next_back().and_then(|last| joined(last, letter)).map_or(letter, |whole| {
-                out.pop();
-                whole
-            });
-        add_whole(&mut out, letter, &marks[..end]);
+    let mut parts = Vec::with_capacity(lower.len());
+    let mut letters = lower.chars().peekable();
+    while let Some(c) = letters.next() {
+        // It can have some of its marks already, and one that follows can belong before them. A mark can
+        // be made of two.
+        if is_mark(c) || letters.peek().is_some_and(|&next| class(next) > 0) {
+            parts.extend(apart(c));
+        } else {
+            parts.push(c);
+        }
     }
-    out
+    // Only the order of marks of one class says something.
+    for marks in parts.split_mut(|&c| class(c) == 0) {
+        marks.sort_by_key(|&mark| class(mark));
+    }
+    // What Unicode calls NFC.
+    let mut out: Vec<char> = Vec::with_capacity(parts.len());
+    let mut letter = None;
+    for c in parts {
+        if let (Some(at), Some(&last)) = (letter, out.last()) {
+            // Nothing stands between them, or only marks of a lower class.
+            if at + 1 == out.len() || (1..class(c)).contains(&class(last)) {
+                if let Some(whole) = together(out[at], c) {
+                    out[at] = whole;
+                    continue;
+                }
+            }
+        }
+        if class(c) == 0 {
+            letter = Some(out.len());
+        }
+        out.push(c);
+    }
+    out.into_iter().collect()
 }
 
-/// Adds `letter` with its `marks` to `out`.
-fn add_whole(out: &mut String, letter: char, marks: &str) {
-    if marks.is_empty() {
-        out.push(letter);
-        return;
+/// Where a mark stands, as a number of Unicode, or 0 for what stays in its place.
+fn class(c: char) -> u8 {
+    if !may_be_mark(c) {
+        return 0;
     }
-    // The letter can have some of its marks already.
-    let own = WHOLE.find(&format!("={letter} ")).map(|at| {
+    let after = CLASSES.partition_point(|&(_, last, _)| last < c as u32);
+    CLASSES.get(after).filter(|row| row.0 <= c as u32).map_or(0, |row| row.2)
+}
+
+/// The letter `c`, which is in lower case, and its marks.
+fn apart(c: char) -> Vec<char> {
+    if c.is_ascii() {
+        return vec![c];
+    }
+    if let Some(at) = WHOLE.find(&format!("={c} ")) {
         let start = WHOLE[..at].rfind(' ').map_or(0, |space| space + 1);
-        &WHOLE[start..at]
-    });
-    let mut parts: Vec<char> = own.map_or_else(|| vec![letter], |own| own.chars().collect());
-    parts.extend(marks.chars());
-    // Marks that touch a letter, stand below it, above it, or under a Greek one. Only the order of those
-    // in one place says something.
-    parts[1..].sort_by_key(|mark| match *mark as u32 {
-        0x327 | 0x328 => 0,
-        0x31b => 1,
-        0x316..=0x333 => 2,
-        0x345 => 4,
-        _ => 3,
-    });
-    let key = format!(" {}=", parts.iter().collect::<String>());
-    if let Some(at) = WHOLE.find(&key) {
-        out.extend(WHOLE[at + key.len()..].chars().next());
-        return;
+        return WHOLE[start..at].chars().collect();
     }
-    let mut last = letter;
-    for mark in marks.chars() {
-        last = joined(last, mark).unwrap_or_else(|| {
-            out.push(last);
-            mark
-        });
+    let Some(&(mark, letter, _)) = PAIRS.iter().find(|pair| pair.2 == c) else { return vec![c] };
+    let mut parts = apart(letter);
+    parts.push(mark);
+    parts
+}
+
+/// The one character for `letter`, which can have marks already, with `mark`.
+fn together(letter: char, mark: char) -> Option<char> {
+    if class(mark) == 0 {
+        return joined(letter, mark);
     }
-    out.push(last);
+    joined(letter, mark).or_else(|| {
+        let key = format!(" {}{mark}=", apart(letter).iter().collect::<String>());
+        WHOLE[WHOLE.find(&key)? + key.len()..].chars().next()
+    })
 }
 
 /// `word` with `a`, `o` and `u` for `ae`, `oe` and `ue`, which is how `ä`, `ö` and `ü` are written without
@@ -327,10 +345,35 @@ mod tests {
             let apart: String = whole.nfd().collect();
             let is_twin = whole.nfc().ne(whole.chars()) && whole.nfc().count() == 2;
             if !is_twin && !matches!(c, '\u{fb1d}'..='\u{fb4e}') {
-                assert_eq!(shown(&whole), whole, "{c:?}");
-                assert_eq!(shown(&apart), whole, "{c:?} {apart:?}");
+                // A few vowels of Tibetan are never one character in what Unicode puts together.
+                let want = if whole.nfc().count() > 2 { shown(&apart) } else { whole.clone() };
+                assert_eq!(shown(&whole), want, "{c:?}");
+                assert_eq!(shown(&apart), want, "{c:?} {apart:?}");
             }
         }
+    }
+
+    /// Every letter that is one character with a mark, and each of these with one or two marks more.
+    #[test]
+    fn a_letter_with_more_marks_is_shown_as_unicode_puts_it_together() {
+        let marks = [
+            '\u{300}', '\u{301}', '\u{304}', '\u{308}', '\u{323}', '\u{327}', '\u{345}', '\u{64e}',
+            '\u{651}', '\u{654}', '\u{655}', '\u{93c}', '\u{94d}', '\u{3099}',
+        ];
+        let is_small = |c: &char| c.is_alphanumeric() && c.to_lowercase().eq([*c]);
+        let letters = all().filter(|c| is_small(c) && c.nfc().eq([*c]) && c.nfd().count() > 1);
+        for (n, c) in letters.chain("aoعاوي한कか".chars()).enumerate() {
+            for (m, a) in marks.iter().enumerate() {
+                let text = format!("x{c}{a}{}a", marks[(n + m) % marks.len()]);
+                let (one, apart) = (shown(&text), text.nfd().collect::<String>());
+                assert_eq!(one, shown(&apart), "{}", text.escape_unicode());
+                // The same letters and marks in no more characters. Unicode never joins a few letters
+                // of Hindi with their dot again, and this does.
+                assert!(one.nfd().eq(apart.chars()), "{}", text.escape_unicode());
+                assert!(one.chars().count() <= text.nfc().count(), "{}", text.escape_unicode());
+            }
+        }
+        assert_eq!(shown("ا\u{654}\u{64e}مان"), "أ\u{64e}مان");
     }
 
     #[test]
