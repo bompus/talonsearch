@@ -155,6 +155,8 @@ pub(crate) struct Maintenance {
     flusher: Worker,
     merger: Worker,
     closing: AtomicBool,
+    /// The next flush moves what is in memory, however little it is.
+    is_quiet: AtomicBool,
     pub(crate) next_seg_id: AtomicU64,
 }
 
@@ -759,6 +761,12 @@ impl EngineCore {
         }
     }
 
+    /// Starts a flush in the background of all that is in memory. For when no more writes come.
+    pub fn flush_soon(&self) {
+        self.maintenance.is_quiet.store(true, Ordering::Relaxed);
+        self.start(Job::Flush);
+    }
+
     pub(crate) fn merge_soon(&self) {
         self.start(Job::Merge);
     }
@@ -854,8 +862,11 @@ impl EngineCore {
         };
         match job {
             Job::Flush => {
-                if l0_over(&self.snap.load(), 1) {
+                let is_quiet = &self.maintenance.is_quiet;
+                if is_quiet.load(Ordering::Relaxed) || l0_over(&self.snap.load(), 1) {
                     let (worked, _) = self.flush(threads)?;
+                    // Not before, as one that failed is tried again.
+                    is_quiet.store(false, Ordering::Relaxed);
                     if worked {
                         finished();
                     }

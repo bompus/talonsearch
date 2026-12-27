@@ -127,24 +127,23 @@ impl Served {
         Arc::new(Self { engine, times: SearchTimes::default(), source, written })
     }
 
-    /// Call now and then. Moves the documents in memory to disk when nothing was written for the time `after`.
-    fn rest(&self, after: Duration) -> std::io::Result<()> {
+    /// Call now and then. Has the documents in memory moved to disk when nothing was written for the time `after`.
+    fn rest(&self, after: Duration) {
         let version = self.engine.version();
         {
             let mut written = self.written.lock();
             if written.0 == version && written.1.elapsed() < after {
-                return Ok(());
+                return;
             }
-            // Also after an error, so that it is not tried again at once.
             let is_quiet = std::mem::replace(&mut *written, (version, Instant::now())).0 == version;
             if !is_quiet {
-                return Ok(());
+                return;
             }
         }
         if self.engine.is_read_only() || self.engine.l0_len() < REST_FROM_DOCS {
-            return Ok(());
+            return;
         }
-        self.engine.flush_l0((default_threads() / 2).max(1)).map(|_| ())
+        self.engine.flush_soon();
     }
 
     /// Whether the index still has to get all that its source has. Until then it may hold part of
@@ -193,14 +192,14 @@ struct IndexRegistry {
 }
 
 impl IndexRegistry {
-    fn rest(&self) {
-        for (name, served) in self.indexes.load().iter() {
-            if let Err(e) = served.rest(REST_AFTER) {
-                talonsearch_core::log!(
-                    "talonsearchd: `{name}` could not move documents to disk: {e}"
-                );
-            }
+    /// Looks for indexes that nobody has written to for the time `after`, once a fifth of it has passed since
+    /// `looked`. Returns the time until the next look. The work itself is done in the background.
+    fn rest(&self, after: Duration, looked: &mut Instant) -> Duration {
+        if looked.elapsed() >= after / 5 {
+            *looked = Instant::now();
+            self.indexes.load().values().for_each(|served| served.rest(after));
         }
+        (after / 5).saturating_sub(looked.elapsed())
     }
 
     fn open(
@@ -1285,6 +1284,8 @@ struct ServerRuntime {
     worker_count: usize,
     /// `WORKER_WAITS`, but for tests.
     worker_waits: Duration,
+    /// `REST_AFTER`, but for tests.
+    rest_after: Duration,
     busy_workers: AtomicUsize,
     work: Mutex<Work>,
     work_cv: Condvar,
@@ -1342,9 +1343,11 @@ fn poll_fds_and_drain(fds: &mut [libc::pollfd], wake_rd: RawFd, timeout_ms: i32)
 impl ServerRuntime {
     fn start(reg: Arc<IndexRegistry>) -> std::io::Result<Arc<Self>> {
         let resting = Arc::clone(&reg);
-        thread::spawn(move || loop {
-            thread::sleep(REST_AFTER);
-            resting.rest();
+        thread::spawn(move || {
+            let mut looked = Instant::now();
+            loop {
+                thread::sleep(resting.rest(REST_AFTER, &mut looked));
+            }
         });
         Ok(Arc::new(Self { reg }))
     }
@@ -1377,16 +1380,21 @@ impl ServerRuntime {
 #[cfg(unix)]
 impl ServerRuntime {
     fn start(reg: Arc<IndexRegistry>) -> std::io::Result<Arc<Self>> {
-        Self::start_with(reg, WORKER_WAITS)
+        Self::start_with(reg, WORKER_WAITS, REST_AFTER)
     }
 
-    fn start_with(reg: Arc<IndexRegistry>, worker_waits: Duration) -> std::io::Result<Arc<Self>> {
+    fn start_with(
+        reg: Arc<IndexRegistry>,
+        worker_waits: Duration,
+        rest_after: Duration,
+    ) -> std::io::Result<Arc<Self>> {
         let worker_count = default_threads().clamp(8, 32);
         let (wake_rd, wake_wr) = create_nonblocking_pipe()?;
         let rt = Arc::new(Self {
             reg,
             worker_count,
             worker_waits,
+            rest_after,
             busy_workers: AtomicUsize::new(0),
             work: Mutex::new(Work { workers: WORKERS_KEPT, ..Work::default() }),
             work_cv: Condvar::new(),
@@ -1465,13 +1473,9 @@ impl ServerRuntime {
                     work.waiting += 1;
                     let waited = self.work_cv.wait_for(&mut work, self.worker_waits);
                     work.waiting -= 1;
-                    if waited.timed_out() && work.conns.is_empty() {
-                        if work.workers > WORKERS_KEPT {
-                            work.workers -= 1;
-                            return;
-                        }
-                        // Another one starts if a request comes meanwhile.
-                        parking_lot::MutexGuard::unlocked(&mut work, || self.reg.rest());
+                    if waited.timed_out() && work.conns.is_empty() && work.workers > WORKERS_KEPT {
+                        work.workers -= 1;
+                        return;
                     }
                 }
             };
@@ -1568,6 +1572,7 @@ impl ServerRuntime {
             std::collections::HashMap::with_capacity(256);
         let mut events = vec![libc::epoll_event { events: 0, u64: 0 }; 256];
         let mut last_sweep = Instant::now();
+        let mut looked = Instant::now();
 
         loop {
             {
@@ -1586,7 +1591,8 @@ impl ServerRuntime {
                 }
             }
 
-            let timeout_ms = if idle.is_empty() { -1 } else { 1000 };
+            let until_look = self.reg.rest(self.rest_after, &mut looked).as_millis() as i32 + 1;
+            let timeout_ms = if idle.is_empty() { until_look } else { until_look.min(1000) };
             #[expect(unsafe_code, reason = "wait for ready idle sockets via epoll_wait")]
             let n = unsafe {
                 libc::epoll_wait(epfd, events.as_mut_ptr(), events.len() as i32, timeout_ms)
@@ -1644,6 +1650,7 @@ impl ServerRuntime {
     fn poller_loop_poll(self: &Arc<Self>, wake_rd: RawFd) {
         let mut idle: Vec<ManagedConn> = Vec::with_capacity(256);
         let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(257);
+        let mut looked = Instant::now();
         loop {
             {
                 let mut incoming = self.park_queue.lock();
@@ -1660,7 +1667,8 @@ impl ServerRuntime {
                     revents: 0,
                 });
             }
-            let timeout_ms = if idle.is_empty() { -1 } else { 1000 };
+            let until_look = self.reg.rest(self.rest_after, &mut looked).as_millis() as i32 + 1;
+            let timeout_ms = if idle.is_empty() { until_look } else { until_look.min(1000) };
             let rc = poll_fds_and_drain(&mut pfds, wake_rd, timeout_ms);
             if rc < 0 {
                 continue;
@@ -3164,7 +3172,6 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
         SlowLog::new(slow_over, slow_words),
     )?);
     drop(until_open);
-    let runtime = ServerRuntime::start(Arc::clone(&reg))?;
     let to_upgrade = Arc::clone(&reg);
     let mut joins = Vec::new();
     let mut listeners_desc = Vec::new();
@@ -3179,6 +3186,8 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
     let unix = http_unix.as_deref().map(listen_unix).transpose()?;
     #[cfg(unix)]
     listeners_desc.extend(http_unix.map(|path| format!("unix://{}", path.display())));
+    // Its threads keep the indexes open, so not before the addresses are taken either.
+    let runtime = ServerRuntime::start(Arc::clone(&reg))?;
 
     if let Some(listener) = tcp {
         let rt_c = Arc::clone(&runtime);
@@ -3609,7 +3618,8 @@ mod tests {
             served.engine.upsert_batch_live(ids.map(doc).collect()).unwrap();
         };
         let left = |after| {
-            served.rest(after).unwrap();
+            served.rest(after);
+            served.engine.wait_for_maintenance();
             served.engine.l0_len()
         };
         let segments = || served.engine.segment_count();
@@ -3627,7 +3637,7 @@ mod tests {
         let live = TalonEngine::open_read_only_live(&dir).unwrap();
         let reader = Served::new(Arc::new(live));
         for _ in 0..2 {
-            reader.rest(Duration::ZERO).unwrap();
+            reader.rest(Duration::ZERO);
         }
         assert_eq!((reader.engine.l0_len(), served.engine.l0_len()), (1000, 1000));
 
@@ -3648,7 +3658,8 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let slow = SlowLog::new(None, false);
         let reg = IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow).unwrap();
-        let rt = ServerRuntime::start_with(Arc::new(reg), Duration::from_millis(100)).unwrap();
+        let rt = ServerRuntime::start_with(Arc::new(reg), Duration::from_millis(100), REST_AFTER)
+            .unwrap();
         let workers = || rt.work.lock().workers;
         let becomes = |is_it: &dyn Fn(usize) -> bool| {
             let started = Instant::now();
@@ -3683,6 +3694,62 @@ mod tests {
         thread::sleep(Duration::from_millis(300));
         assert_eq!(workers(), WORKERS_KEPT);
         ask(1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn documents_go_to_disk_while_others_only_read() {
+        let dir = std::env::temp_dir().join(format!("talond_reads_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let slow = SlowLog::new(None, false);
+        let reg = IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow).unwrap();
+        drop(reg.create_or_build("a", IndexSchema::default(), None, 1).unwrap());
+        let served = Arc::clone(&reg.indexes.load()["a"]);
+        let rest_after = Duration::from_millis(500);
+        let rt = ServerRuntime::start_with(Arc::new(reg), WORKER_WAITS, rest_after).unwrap();
+        let started = Instant::now();
+        for round in 1..=6_u64 {
+            let doc = |id| talonsearch_core::DocInput { id, ..Default::default() };
+            let ids = round * 10_000..round * 10_000 + 1000;
+            served.engine.upsert_batch_live(ids.map(doc).collect()).unwrap();
+            // As many at once as there are threads that stay, so none of these waits for long.
+            while served.engine.l0_len() > 0 {
+                assert!(started.elapsed() < Duration::from_secs(30), "round {round}");
+                let ask = |_| {
+                    let (mut client, server) = UnixStream::pair().unwrap();
+                    let get = b"GET /health HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n";
+                    client.write_all(get).unwrap();
+                    rt.accept_stream(ConnStream::Unix(server));
+                    client
+                };
+                let clients: Vec<_> = (0..WORKERS_KEPT).map(ask).collect();
+                for mut client in clients {
+                    client.read_to_string(&mut String::new()).unwrap();
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        // Each made a small segment, and enough of them are merged without another write.
+        served.engine.wait_for_maintenance();
+        assert!(served.engine.segment_count() < 6, "{}", served.engine.segment_count());
+        assert_eq!(served.engine.sizes().documents, 6000);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_server_that_cannot_listen_leaves_the_indexes_free() {
+        let dir = std::env::temp_dir().join(format!("talond_bind_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        drop(TalonEngine::create_empty(&dir.join("a"), IndexSchema::default()).unwrap());
+        let taken = TcpListener::bind("127.0.0.1:0").unwrap();
+        let options = ServerOptions {
+            data_dir: dir.clone(),
+            http_addr: Some(taken.local_addr().unwrap().to_string()),
+            ..ServerOptions::default()
+        };
+        assert_eq!(serve(options).unwrap_err().kind(), ErrorKind::AddrInUse);
+        TalonEngine::open(&dir.join("a")).unwrap().delete_live(1).unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 
