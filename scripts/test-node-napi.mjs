@@ -194,9 +194,23 @@ try {
   const several = TalonNativeIndex.searchIndexes(both, "family");
   assert.deepEqual(several.hits.map((h) => `${h.index} ${h.id}`).toSorted(), ["2025 1", "now 1"]);
   assert.deepEqual(TalonNativeIndex.completeIndexes(both, "fami"), ["family"]);
-  const names = Array.from({ length: 65 }, (_, i) => `i${i}`);
-  const many = Object.fromEntries(names.map((name) => [name, idx]));
-  assert.throws(() => TalonNativeIndex.searchIndexes(many, "family"), /1 to 64 indexes/);
+  for (const count of [64, 65, 66, 200_000]) {
+    const names = Array.from({ length: count }, (_, i) => `i${i}`);
+    const many = Object.fromEntries(names.map((name) => [name, idx]));
+    const search = () => TalonNativeIndex.searchIndexes(many, "family", { limit: 100 });
+    if (count > 64) {
+      assert.throws(search, new RegExp(`1 to 64 indexes; this one names ${count}$`));
+    } else {
+      assert.equal(search().hits.length, count);
+    }
+  }
+  for (const count of [0, 65, 66, 500]) {
+    const handles = Array.from({ length: count }, () => ext);
+    assert.throws(
+      () => addon.execJsonSeveral(command, ...handles),
+      new RegExp(`1 to 64 indexes; this one names ${count}$`),
+    );
+  }
   assert.throws(() => addon.execJsonSeveral(command, ext), /closed/i);
   assert.throws(() => addon.execJsonSeveral(command, {}), TypeError);
 

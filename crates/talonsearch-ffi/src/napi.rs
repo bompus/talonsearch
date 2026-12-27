@@ -26,7 +26,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::ptr;
 use std::sync::OnceLock;
-use talonsearch_core::{default_threads, TalonEngine, MAX_INDEXES};
+use talonsearch_core::{default_threads, SeveralIndexes, TalonEngine, MAX_INDEXES};
 
 type NapiEnv = *mut c_void;
 type NapiValue = *mut c_void;
@@ -609,14 +609,18 @@ unsafe fn text_value(env: NapiEnv, text: &str) -> NapiValue {
 unsafe extern "C" fn cb_exec_json_several(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
     let name = "execJsonSeveral";
     guard_napi(env, || {
-        // One more than a search takes, so that the engine can say that there are too many.
-        let Some((argv, argc)) = get_args::<{ MAX_INDEXES + 2 }>(env, info) else {
+        // `argc` counts also those that find no room here.
+        let Some((argv, argc)) = get_args::<{ MAX_INDEXES + 1 }>(env, info) else {
             return throw_msg(env, &format!("{name}: invalid arguments"));
         };
         let raw = match read_command(env, argv[0], name) {
             Ok(raw) => raw,
             Err(thrown) => return thrown,
         };
+        let count = argc.saturating_sub(1);
+        if let Err(e) = SeveralIndexes::check_count(count) {
+            return throw_msg(env, &e);
+        }
         let handles = argv.iter().take(argc).skip(1);
         let Some(opened) = handles.map(|&h| read_external(env, h)).collect::<Option<Vec<_>>>()
         else {
@@ -626,7 +630,7 @@ unsafe extern "C" fn cb_exec_json_several(env: NapiEnv, info: NapiCallbackInfo) 
         let Some(engines) = guards.iter().map(|g| g.as_ref()).collect::<Option<Vec<_>>>() else {
             return throw_msg(env, &format!("{name}: TalonNativeIndex has been closed"));
         };
-        text_value(env, &exec_several_str(engines, raw))
+        text_value(env, &exec_several_str(count, || Ok(engines), raw))
     })
 }
 

@@ -131,6 +131,17 @@ test("refuses what a search in one index refuses", async () => {
   }
 });
 
+test("more indexes than a search takes are refused before anything is done with them", () => {
+  const index = TalonNativeIndex.createEmpty(path.join(dir, "many"));
+  open.push(index);
+  for (const count of [0, 65, 66, 200_000]) {
+    const many = Object.fromEntries(Array.from({ length: count }, (_, i) => [`i${i}`, index]));
+    const refusal = `a search takes 1 to 64 indexes; this one names ${count}`;
+    expect(() => TalonNativeIndex.searchIndexes(many, "mug")).toThrow(refusal);
+    expect(() => TalonNativeIndex.completeIndexes(many, "mu")).toThrow(refusal);
+  }
+});
+
 test("a closed index is named", () => {
   const index = TalonNativeIndex.createEmpty(path.join(dir, "closed"));
   index.close();

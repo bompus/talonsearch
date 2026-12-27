@@ -55,6 +55,8 @@ interface FfiResponse {
 }
 
 const FAST_MAX_LIMIT = 256;
+/** The most indexes in one search. */
+const MAX_INDEXES = 64;
 const FLAG_EXACT_TOTAL = 1;
 const FLAG_PROXIMITY_BOOST = 2;
 const FLAG_HAS_TENANT = 4;
@@ -343,20 +345,21 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
     indexes: Record<string, TalonNativeIndexBase<D, Id>>,
     command: { op: string; filter?: object | null | undefined },
   ): FfiResponse {
+    const [first, ...others] = Object.values(indexes);
+    if (!first || others.length >= MAX_INDEXES) {
+      const count = Object.keys(indexes).length;
+      throw new RangeError(`a search takes 1 to ${MAX_INDEXES} indexes; this one names ${count}`);
+    }
     // Refuses values that JSON would drop.
     isFastFilter(command.filter);
-    const [first] = Object.values(indexes);
     for (const [name, index] of Object.entries(indexes)) {
       if (!index.handle) {
         throw new Error(`index '${name}' is closed`);
       }
-      if (index.backend !== first?.backend) {
+      if (index.backend !== first.backend) {
         throw new Error(`index '${name}' was opened with another native library`);
       }
       checkTenant(command.filter, index.tenantKeys);
-    }
-    if (!first) {
-      throw new Error("a search takes 1 to 64 indexes; this one names 0");
     }
     const handles = Object.values(indexes).map((index) => index.handle);
     const named = cstr(JSON.stringify({ ...command, indexes: Object.keys(indexes) }));

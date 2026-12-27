@@ -781,8 +781,15 @@ pub unsafe extern "C" fn talon_search_fast(
     }
 }
 
-pub(crate) fn exec_several_str(engines: Vec<&TalonEngine>, raw: &str) -> String {
+/// Runs a command on `count` indexes, which are read from their handles only if a search takes so many.
+pub(crate) fn exec_several_str<'a>(
+    count: usize,
+    engines: impl FnOnce() -> Result<Vec<&'a TalonEngine>, String>,
+    raw: &str,
+) -> String {
     let answer = (|| {
+        SeveralIndexes::check_count(count)?;
+        let engines = engines()?;
         let mut command = read_json(raw.as_bytes()).map_err(|e| e.to_string())?;
         let o = command.as_object_mut().ok_or("the command must be an object")?;
         let op = o.remove("op");
@@ -835,13 +842,14 @@ pub unsafe extern "C" fn talon_exec_json_several(
         return std::ptr::null_mut();
     }
     let answer = catch_unwind(AssertUnwindSafe(|| {
-        let handles = std::slice::from_raw_parts(handles, count as usize);
-        let engines = handles.iter().map(|h| h.as_ref()).collect::<Option<Vec<_>>>();
-        let error = |e: &str| serde_json::to_string(&FfiResponse::err(e)).unwrap_or_default();
-        match (engines, cstr_strict(cmd_json)) {
-            (Some(engines), Ok(raw)) => exec_several_str(engines, raw.unwrap_or("")),
-            (None, _) => error("one of the handles is null"),
-            (_, Err(e)) => error(e),
+        let engines = || {
+            let handles = std::slice::from_raw_parts(handles, count as usize);
+            let engines = handles.iter().map(|h| h.as_ref()).collect::<Option<Vec<_>>>();
+            engines.ok_or_else(|| "one of the handles is null".to_owned())
+        };
+        match cstr_strict(cmd_json) {
+            Ok(raw) => exec_several_str(count as usize, engines, raw.unwrap_or("")),
+            Err(e) => serde_json::to_string(&FfiResponse::err(e)).unwrap_or_default(),
         }
     }));
     let s = answer.unwrap_or_else(|_| {

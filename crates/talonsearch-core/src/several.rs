@@ -29,12 +29,7 @@ pub struct SeveralIndexes<'a> {
 impl<'a> SeveralIndexes<'a> {
     /// Fails without an index, for one that is named twice, and for ones with different settings.
     pub fn new(indexes: Vec<(&'a str, &'a TalonEngine)>) -> Result<Self, String> {
-        if indexes.is_empty() || indexes.len() > MAX_INDEXES {
-            return Err(format!(
-                "a search takes 1 to {MAX_INDEXES} indexes; this one names {}",
-                indexes.len()
-            ));
-        }
+        Self::check_count(indexes.len())?;
         let (names, engines): (Vec<_>, Vec<_>) = indexes.into_iter().unzip();
         for (i, name) in names.iter().enumerate() {
             if names[..i].contains(name) {
@@ -48,6 +43,14 @@ impl<'a> SeveralIndexes<'a> {
             }
         }
         Ok(Self { names, engines })
+    }
+
+    /// Refuses a number of indexes that no search takes.
+    pub fn check_count(count: usize) -> Result<(), String> {
+        if (1..=MAX_INDEXES).contains(&count) {
+            return Ok(());
+        }
+        Err(format!("a search takes 1 to {MAX_INDEXES} indexes; this one names {count}"))
     }
 
     /// Reads searches and writes answers for all of them.
