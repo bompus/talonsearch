@@ -280,13 +280,13 @@ describe.skipIf(!PG_BIN)("PostgreSQL, a commit that is not visible yet", () => {
     const at = slot("late_named", "named");
     const p = start("talonsearch", ["serve"], at, url.replace("//app", "//renamed"));
     const sql = new Bun.SQL(url, { max: 1 });
-    const commit = async (id: number): Promise<() => boolean> => {
+    const commit = async (id: number, isSeen: () => boolean): Promise<() => boolean> => {
       let isDone = false;
       sql.unsafe(`INSERT INTO named VALUES (${id}, 'Row ${id}')`).then(
         () => (isDone = true),
         () => {},
       );
-      await until(p.log, async () => titles(at, "named").includes(`Row ${id}`));
+      await until(p.log, async () => isSeen());
       // Longer than the time between two positions that it tells the server.
       await Bun.sleep(2500);
       return () => isDone;
@@ -302,7 +302,7 @@ describe.skipIf(!PG_BIN)("PostgreSQL, a commit that is not visible yet", () => {
         "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'renamed' AND backend_type = 'client backend'",
       );
       await standbys("earlier");
-      const isDone = await commit(2);
+      const isDone = await commit(2, () => titles(at, "named").includes("Row 2"));
       expect(isDone()).toBe(false);
       await standbys("");
       await until("the commit", async () => isDone());
@@ -310,9 +310,9 @@ describe.skipIf(!PG_BIN)("PostgreSQL, a commit that is not visible yet", () => {
       expect(exec(`${names} WHERE usename = 'renamed'`)).toBe("talonsearch");
       // By that name it can be a standby, and is none.
       await standbys("TalonSearch");
-      const isToo = await commit(3);
+      // It may notice that before the change comes, and then takes none.
+      const isToo = await commit(3, () => p.log().includes(refused));
       expect(isToo()).toBe(false);
-      expect(p.log()).toContain(refused);
       await standbys("");
       await until("the commit", async () => isToo());
     } finally {
