@@ -40,14 +40,14 @@ All of these go together:
 | `handbook -"old draft" -draf*`         | `handbook`, without the phrase and without words that start with `draf` |
 | `@title handbook AND @body california` | `handbook` in the title, and `california` in the text                   |
 
-- **`NOT` and `-` come first, then `AND`, then `OR`.** Parentheses change that. They open at the start of a word and close at its end, so `f(x)` is two words.
+- **`AND` comes before `OR`.** Parentheses change that. They open at the start of a word and close at its end, so `f(x)` is two words.
 - **Only `AND`, `OR` and `NOT` in capitals are signs.** `this and that` has three words.
 - **A space means `AND` beside an `AND`, and `OR` beside an `OR`.** `overtime AND california policy` needs all three.
 - **With neither of them,** phrases and parts of words must be there. Words, `start*` and `typo~1` need not be, but they raise a document; without a phrase or a part beside them, one is enough. So `"paid leave" "sick leave"` needs both phrases. A group in parentheses is like a phrase if it has one, and like a word if not.
-- **What is excluded is left out of the whole list it stands in.** For one side of an `OR`, use parentheses: `nurse OR (doctor -intern)`. A group with an exclusion of its own is left out as a whole: `handbook -(draft -final)` leaves out drafts, but not those that are final.
-- **`@field` holds until the next `@field` or the closing parenthesis.** `@(title,code,body)` goes back to all fields. Excluded parts are looked for in every field; `-(@title draft)` looks only in the title.
+- **`-` and `NOT` leave out one thing,** a word, phrase or pattern, in every field. In parentheses they leave out each of several: `handbook -(memo form "old plan")` has none of the three. `-(@title draft memo)` looks only in the title. No other sign works in these parentheses.
+- **What is excluded is left out of the whole list it stands in.** For one side of an `OR`, use parentheses: `nurse OR (doctor -intern)`.
+- **`@field` holds until the next `@field` or the closing parenthesis.** `@(title,code,body)` goes back to all fields.
 - **Punctuation inside a word splits it.** `e-mail AND policy` needs `e`, `mail` and `policy`.
-- **In a search of only words,** parentheses are punctuation too, except around what is excluded: `shoes (red blue)` is three words, and `handbook -(memo form)` finds `handbook` without either of the others.
 
 More about patterns:
 
@@ -73,14 +73,14 @@ A word is the same with and without accents, in every language and every kind of
 
 ## Checking the syntax
 
-A search never fails on its signs, because people type all kinds of things: a sign that makes no sense is left out, and the words are searched. `(paid leave`, `5" pipe` and `paid AND` search for their words. A program or an agent that writes `@titel mug` or `mug AND` gets results that look right and are not. `strict_syntax: true` refuses such a search and says what is wrong:
+A search never fails on its signs, because people type all kinds of things: a sign that does nothing is passed over by itself, and the words are searched. `(paid leave`, `5" pipe` and `paid AND` search for their words. In excluded parentheses every word is left out, whatever signs stand there. A program or an agent that writes `@titel mug` or `mug AND` gets results that look right and are not. `strict_syntax: true` refuses such a search and says what is wrong:
 
 ```text
 invalid search: `titel` at character 2: no field to search in has this name; did you mean `@title`?
 ```
 
-- **What it refuses:** fields that do not exist or have nothing after them, `title:mug`, quotes without a partner, `*` in quotes anywhere but at the start of the first word or the end of the last, `AND`, `OR`, `|` or `NOT` without a word, parentheses without a partner or with nothing in them, `word~3`, `*a*`, `*mug`, and `*` beside words.
-- **What is easy to misread is refused too:** an excluded word right after `OR` or before it, and `a OR b AND NOT c`, which leaves `c` out of all results. Put what belongs together in parentheses.
+- **Every sign and field has to do something.** So these are refused: fields that do not exist or have no word of their own, `@title -draft`, `title:mug`, `AND`, `OR`, `|`, `NOT` or `-` without a word, quotes and parentheses without a partner or a word in them, a sign right behind a phrase or a parenthesis, signs in excluded parentheses, `word~3`, `*a*`, `*mug`, `*` beside words, `*` in quotes anywhere but at the start of the first word or the end of the last, and a text of only punctuation.
+- **What is easy to misread is refused too:** an excluded word right after `OR` or before it, and one in a list with both `AND` and `OR`, as in `a OR b AND NOT c`, which leaves `c` out of all results. Put what belongs together in parentheses.
 - **Where:** in every client and over HTTP, for searches as text. Over HTTP the answer is `400` with the code `invalid_query`. A search route does not take it, as people type there. A structured search has no syntax to check, and is refused with the option.
 
 ## Structured JSON

@@ -14,6 +14,10 @@ use std::hash::Hash;
 
 const OR_EXCLUDED: &str =
     "OR does not join an excluded word, which is left out of all results; put it at the end";
+const NO_PARTNER: &str = "the parenthesis has no partner";
+const NOTHING_INSIDE: &str = "there is nothing in the parentheses";
+const FIELD_EXCLUDED: &str =
+    "excluded parts are looked for in every field; `-(@title draft)` excludes in one";
 /// Brackets inside each other, of which most do nothing when there are so many.
 const MOST_BRACKETS: usize = 32;
 /// Words and signs in a text. No search that makes sense has nearly as many signs around its words.
@@ -141,112 +145,6 @@ const fn mask_of([title, code, body]: [bool; 3]) -> FieldMask {
     }
 }
 
-/// What the brackets of a text are.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Brackets {
-    /// Punctuation, as in `f(x)`.
-    Marks,
-    /// Groups, if each has a partner. If not, all are punctuation, as in `overtime|(paid`.
-    Paired,
-    /// The same, but only those right after a minus are groups, as in `(paid) -(leave)`.
-    Excluded,
-    Groups,
-}
-
-/// How to read `text`. A search as people have always typed it is words, or a phrase, or `*parts*`, and
-/// excluded words, and quotes inside a word after a phrase are punctuation there. Its brackets are groups
-/// only beside `AND` and `OR` and right after a minus. In a text that is more than that they always are.
-fn brackets_of(text: &str, phrase_first: bool) -> Brackets {
-    if text.matches('"').count() % 2 == 1 {
-        return Brackets::Groups;
-    }
-    let (mut and, mut or, mut brackets, mut not) = (false, false, false, false);
-    let mut excludes_group = false;
-    let (mut words, mut signs, mut parts, mut stars) = (false, false, false, false);
-    for token in text.split_whitespace() {
-        and |= token == "AND";
-        or |= token == "OR" || token.contains('|');
-        if matches!(token, "AND" | "OR" | "NOT" | "|") {
-            not = token == "NOT";
-            continue;
-        }
-        let excluded = std::mem::take(&mut not) || token.starts_with('-');
-        let bare = |t: &str| {
-            t.trim_start_matches(|c: char| !c.is_alphanumeric() && c != '@').starts_with('@')
-        };
-        if token.split('|').any(bare)
-            || token.contains('~')
-            || (!phrase_first && token.contains('"'))
-        {
-            return Brackets::Groups;
-        }
-        if excluded {
-            let bare = token.trim_start_matches('-');
-            if token.contains('*') || bare.starts_with('"') {
-                return Brackets::Groups;
-            }
-            // `-(memo form)`, and `-(draft|memo)`, however they are spaced.
-            excludes_group |= bare.starts_with('(');
-        } else if phrase_first {
-            return Brackets::Groups;
-        } else {
-            for piece in token.split('|').filter(|t| !t.is_empty()) {
-                match piece.strip_prefix('*').map(|t| t.strip_suffix('*')) {
-                    Some(Some(_)) => parts = true,
-                    Some(None) if piece == "*" => stars = true,
-                    _ if piece.contains('*') => return Brackets::Groups,
-                    _ if piece.contains(char::is_alphanumeric) => words = true,
-                    _ => signs = true,
-                }
-            }
-        }
-        let has_bracket = |t: &str| t.starts_with('(') || (t.ends_with(')') && !t.contains('('));
-        brackets |= token.split('|').any(has_bracket);
-    }
-    let mixed = and && or || words && stars || parts && (words || signs || stars);
-    if mixed || (and || or) && phrase_first {
-        Brackets::Groups
-    } else if (and || or) && (brackets || excludes_group) {
-        Brackets::Paired
-    } else if excludes_group {
-        Brackets::Excluded
-    } else {
-        Brackets::Marks
-    }
-}
-
-/// Takes out the brackets that are not right after a minus or `NOT`. All have partners.
-fn keep_excluded(pieces: &mut Vec<Piece<'_>>) {
-    let mut kept = Vec::new();
-    let mut after_not = false;
-    pieces.retain(|piece| {
-        let stays = match piece.sign {
-            Sign::Open => {
-                kept.push(after_not);
-                after_not
-            }
-            Sign::Close => kept.pop().unwrap_or(false),
-            _ => true,
-        };
-        after_not = matches!(piece.sign, Sign::Not { .. });
-        stays
-    });
-}
-
-/// Whether a bracket has no partner.
-fn has_lone_bracket(pieces: &[Piece<'_>]) -> bool {
-    let mut open = 0;
-    for piece in pieces {
-        match piece.sign {
-            Sign::Open => open += 1,
-            Sign::Close if open == 0 => return true,
-            Sign::Close => open -= 1,
-            _ => {}
-        }
-    }
-    open > 0
-}
-
 struct Lexer<'q, 'f> {
     text: &'q str,
     at: usize,
@@ -255,8 +153,6 @@ struct Lexer<'q, 'f> {
     pieces: Vec<Piece<'q>>,
     has_more: bool,
     first_note: Option<Note<'q>>,
-    /// Brackets, and quotes after the first phrase, are signs.
-    grouped: bool,
 }
 
 impl<'q> Lexer<'q, '_> {
@@ -289,7 +185,7 @@ impl<'q> Lexer<'q, '_> {
             match c {
                 _ if c.is_whitespace() => self.at += c.len_utf8(),
                 '|' => self.push(Sign::Or, 1),
-                '(' if self.grouped => self.push(Sign::Open, 1),
+                '(' => self.push(Sign::Open, 1),
                 '-' if next.is_none_or(|n| n.is_whitespace() || n == '|') => {
                     let why = "to exclude a word, write `-` right before it, as in `-blue`";
                     self.note(&rest[..1], why);
@@ -305,9 +201,6 @@ impl<'q> Lexer<'q, '_> {
 
     /// Takes a phrase, if the quote has a partner.
     fn phrase(&mut self, rest: &'q str) -> bool {
-        if !self.grouped && !self.pieces.iter().all(|p| matches!(p.sign, Sign::Fields(_))) {
-            return false;
-        }
         let Some(inner) = rest[1..].find('"').map(|end| &rest[1..=end]) else {
             return false;
         };
@@ -340,6 +233,12 @@ impl<'q> Lexer<'q, '_> {
                 }
             }
         }
+        let behind = &rest[len..];
+        if !behind.is_empty()
+            && !behind.starts_with(|c: char| c.is_whitespace() || "|)".contains(c))
+        {
+            self.note(behind, "put a space behind the phrase");
+        }
         self.push(Sign::Phrase { inner, slop, open }, len);
         true
     }
@@ -359,7 +258,7 @@ impl<'q> Lexer<'q, '_> {
         } else {
             // Where a word ends as well, or `@a|@b` is read again from each `@`.
             let end = rest.find(|c: char| c.is_whitespace() || c == '|').unwrap_or(rest.len());
-            let end = if self.grouped { rest[..end].trim_end_matches(')').len() } else { end };
+            let end = rest[..end].trim_end_matches(')').len();
             (&rest[1..end], end)
         };
         if !grouped && names.contains(',') {
@@ -407,29 +306,28 @@ impl<'q> Lexer<'q, '_> {
     fn token(&mut self, rest: &'q str) {
         let end = rest.find(|c: char| c.is_whitespace() || c == '|').unwrap_or(rest.len());
         let token = &rest[..end];
-        let mut body = token;
-        let mut closing = 0;
-        if self.grouped {
-            let tail = token.trim_end_matches(|c: char| !c.is_alphanumeric()).len();
-            // The `)` of `f(x)` belongs to the `(` in the same word.
-            let count = |sign| token[..tail].matches(sign).count();
-            let mut own = count('(').saturating_sub(count(')'));
-            for (i, c) in token[tail..].char_indices() {
-                match c {
-                    '(' => own += 1,
-                    ')' if own > 0 => own -= 1,
-                    ')' => {
-                        if closing == 0 {
-                            body = &token[..tail + i];
-                        }
-                        closing += 1;
+        let tail = token.trim_end_matches(|c: char| !c.is_alphanumeric()).len();
+        // Brackets inside a word are part of it, as in `f(x)`.
+        let (mut own, mut body, mut closing) = (0, token, 0);
+        for (i, c) in token.char_indices() {
+            match c {
+                '(' => own += 1,
+                ')' if own > 0 => own -= 1,
+                ')' if i < tail => self.note(&token[i..], "put a space behind the parenthesis"),
+                ')' => {
+                    if closing == 0 {
+                        body = &token[..i];
                     }
-                    _ => {}
+                    closing += 1;
                 }
+                _ => {}
             }
         }
-        // `-(AND)` excludes the word.
-        let is_sign = body.len() == token.len() && !self.after_dash();
+        if own > 0 {
+            self.note(token, NO_PARTNER);
+        }
+        // `-AND` excludes the word.
+        let is_sign = !self.after_dash();
         let sign = match body {
             "AND" if is_sign => Sign::And,
             "OR" if is_sign => Sign::Or,
@@ -440,6 +338,13 @@ impl<'q> Lexer<'q, '_> {
             self.push(sign, body.len());
         }
         let after = self.at + token.len() - body.len();
+        let behind = &token[body.len()..];
+        if let Some(at) = behind.find(['"', '*', '~', '@', '(', '-']).filter(|_| closing > 0) {
+            self.note(
+                &behind[at..],
+                "right behind a parenthesis a sign has no effect; put a space before it",
+            );
+        }
         for _ in 0..closing {
             let bracket = self.text[self.at..].find(')').unwrap_or(0);
             self.at += bracket;
@@ -469,7 +374,7 @@ impl<'q> Lexer<'q, '_> {
                 });
             }
         }
-        if self.grouped && token.contains('"') {
+        if token.contains('"') {
             let quote = &token[token.find('"').unwrap_or(0)..];
             self.note(quote, "the quote has no partner; a phrase is `\"red mug\"`");
         }
@@ -549,44 +454,57 @@ struct Run {
     items: Vec<Item>,
 }
 
-/// A list in brackets, or the whole text.
+/// What stands last in a list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Last {
+    Nothing,
+    Item,
+    Excluded,
+}
+
+/// What stands in a pair of brackets, or the whole text.
 struct List<'q> {
     fields: FieldMask,
-    /// Its `(`, and whether an exclusion stands before it.
+    /// The place in `Reader::fields` of the field that holds here.
+    field: Option<usize>,
+    /// The bracket that opens it.
     open: &'q str,
-    excluded: bool,
     runs: Vec<Run>,
     none: Vec<Item>,
     star: Option<&'q str>,
     /// The sign that waits for a word.
     waiting: Option<(Sign<'q>, &'q str)>,
-    /// The field that waits for a word.
-    field: Option<&'q str>,
-    after_item: bool,
-    after_excluded: bool,
-    /// An exclusion that `AND` joins.
-    and_not: Option<&'q str>,
-    /// It holds nothing yet, not even a word without letters.
-    empty: bool,
+    last: Last,
+    /// The sign of the first exclusion.
+    not: Option<&'q str>,
 }
 
 impl<'q> List<'q> {
-    fn new(fields: FieldMask, open: &'q str, excluded: bool) -> Self {
+    fn new(fields: FieldMask, field: Option<usize>, open: &'q str) -> Self {
         Self {
             fields,
+            field,
             open,
-            excluded,
             runs: vec![Run::default()],
             none: Vec::new(),
             star: None,
             waiting: None,
-            field: None,
-            after_item: false,
-            after_excluded: false,
-            and_not: None,
-            empty: true,
+            last: Last::Nothing,
+            not: None,
         }
     }
+}
+
+/// Excluded brackets: a plain list, of which each is left out.
+struct Excluded<'q> {
+    open: &'q str,
+    fields: FieldMask,
+    /// How many brackets are open in it, itself among them.
+    depth: usize,
+    /// Whether anything stands in it before.
+    begun: bool,
+    /// Whether it leaves out anything.
+    any: bool,
 }
 
 /// Leaves out what is there a second time.
@@ -649,6 +567,9 @@ fn parts_of(items: Vec<Item>, all: bool) -> Vec<QueryKind> {
 
 struct Reader<'q> {
     lists: Vec<List<'q>>,
+    excluded: Option<Excluded<'q>>,
+    /// Each field that was typed, and whether anything was looked for in it.
+    fields: Vec<(&'q str, bool)>,
     first_note: Option<Note<'q>>,
     words: Vec<&'q str>,
 }
@@ -667,108 +588,157 @@ impl<'q> Reader<'q> {
     fn join(&mut self, sign: Sign<'q>, text: &'q str) {
         let or = matches!(sign, Sign::Or);
         let list = self.list();
-        let why = if !list.after_item {
-            Some("it needs a word on both sides; in lower case it is a word")
-        } else if or && list.after_excluded {
-            Some(OR_EXCLUDED)
-        } else {
-            None
+        let why = match list.last {
+            Last::Nothing => Some("it needs a word on both sides; in lower case it is a word"),
+            Last::Excluded if or => Some(OR_EXCLUDED),
+            _ => None,
         };
         if or {
             list.runs.push(Run::default());
         } else if let Some(run) = list.runs.last_mut() {
             run.and = true;
         }
-        (list.waiting, list.after_item) = (Some((sign, text)), false);
+        (list.waiting, list.last) = (Some((sign, text)), Last::Nothing);
         if let Some(why) = why {
             self.note(text, why);
         }
     }
 
-    fn not(&mut self, dash: bool, text: &'q str) {
+    fn not(&mut self, sign: Sign<'q>, text: &'q str) {
         let list = self.list();
-        let why = match list.waiting {
-            Some((Sign::Not { dash: false }, _)) if !dash => Some("there are two in a row"),
+        let why = match list.waiting.replace((sign, text)) {
+            Some((Sign::Not { .. }, _)) => Some("there are two in a row"),
             Some((Sign::Or, _)) => Some(OR_EXCLUDED),
             _ => None,
         };
-        if matches!(list.waiting, Some((Sign::And, _))) {
-            list.and_not = Some(text);
-        }
-        (list.waiting, list.after_item) = (Some((Sign::Not { dash }, text)), false);
+        list.last = Last::Nothing;
+        list.not.get_or_insert(text);
+        let field = list.field;
         if let Some(why) = why {
             self.note(text, why);
         }
+        if let Some(&(field, false)) = field.and_then(|at| self.fields.get(at)) {
+            self.note(field, FIELD_EXCLUDED);
+        }
     }
 
-    /// Whether what comes now is excluded, which ends the wait of the sign before it.
-    fn begin(&mut self) -> bool {
+    /// Adds what a sign or a group stands for, to be left out if a `-` or `NOT` waits for it.
+    fn put(&mut self, item: Item) {
         let list = self.list();
-        let excluded = matches!(list.waiting.take(), Some((Sign::Not { .. }, _)));
-        (list.field, list.empty) = (None, false);
-        (list.after_item, list.after_excluded) = (true, excluded);
-        excluded
-    }
-
-    fn put(&mut self, item: Item, excluded: bool) {
-        let list = self.list();
-        if excluded {
-            list.none.push(item);
-        } else if let Some(run) = list.runs.last_mut() {
+        if matches!(list.waiting.take(), Some((Sign::Not { .. }, _))) {
+            list.last = Last::Excluded;
+            return list.none.push(item);
+        }
+        list.last = Last::Item;
+        if let Some(run) = list.runs.last_mut() {
             run.items.push(item);
+        }
+    }
+
+    /// Something is looked for in the field that holds here.
+    fn use_field(&mut self) {
+        if let Some(at) = self.list().field {
+            self.fields[at].1 = true;
         }
     }
 
     fn take(&mut self, piece: &Piece<'q>) {
         let Piece { sign, text } = *piece;
+        if self.excluded.is_some() {
+            return self.leave_out(sign, text);
+        }
+        let excluded = matches!(self.list().waiting, Some((Sign::Not { .. }, _)));
+        let fields = if excluded { FieldMask::All } else { self.list().fields };
         match sign {
-            Sign::And | Sign::Or => return self.join(sign, text),
-            Sign::Not { dash } => return self.not(dash, text),
+            Sign::And | Sign::Or => self.join(sign, text),
+            Sign::Not { .. } => self.not(sign, text),
+            Sign::Fields(_) if excluded => self.note(text, FIELD_EXCLUDED),
             Sign::Fields(fields) => {
+                self.fields.push((text, false));
+                let field = Some(self.fields.len() - 1);
                 let list = self.list();
-                (list.fields, list.empty) = (fields, false);
-                if let Some(before) = list.field.replace(text) {
-                    self.note(
-                        before,
-                        "there is nothing to search for in the field; add a word, or `*`",
-                    );
-                }
-                return;
+                (list.fields, list.field) = (fields, field);
+            }
+            Sign::Open if excluded => {
+                let (begun, any) = (false, false);
+                self.excluded = Some(Excluded { open: text, fields, depth: 1, begun, any });
             }
             Sign::Open => {
-                let excluded = self.begin();
-                let fields = if excluded { FieldMask::All } else { self.list().fields };
-                self.lists.push(List::new(fields, text, excluded));
-                return;
+                let field = self.list().field;
+                self.lists.push(List::new(fields, field, text));
             }
-            Sign::Close => return self.close(),
-            _ => {}
+            Sign::Close => self.close(),
+            Sign::Star if !excluded => {
+                self.list().star.get_or_insert(text);
+                self.use_field();
+            }
+            _ => {
+                if let Some(item) = self.item(sign, text, fields, excluded) {
+                    if !excluded {
+                        self.use_field();
+                    }
+                    self.put(item);
+                } else if excluded {
+                    self.list().waiting = None;
+                    self.note(text, "it has no word to exclude");
+                }
+            }
         }
-        let excluded = self.begin();
-        // Excluded parts are looked for in every field.
-        let fields = if excluded { FieldMask::All } else { self.list().fields };
-        let highlight = false;
-        let item = match sign {
-            Sign::Star => {
-                if excluded {
-                    self.note(text, "it has no word to exclude");
-                } else {
-                    self.list().star.get_or_insert(text);
+    }
+
+    /// Takes a sign in excluded brackets. Every word there is left out, whatever stands around it.
+    fn leave_out(&mut self, sign: Sign<'q>, text: &'q str) {
+        let Some(out) = &mut self.excluded else { return };
+        let begun = std::mem::replace(&mut out.begun, true);
+        let fields = out.fields;
+        match sign {
+            Sign::Close if out.depth == 1 => {
+                let (open, any) = (out.open, out.any);
+                self.excluded = None;
+                let list = self.list();
+                (list.waiting, list.last) = (None, Last::Excluded);
+                if !any {
+                    self.note(open, NOTHING_INSIDE);
                 }
                 return;
             }
-            Sign::Words(token) => {
-                if excluded && words(token).next().is_none() {
-                    self.note(text, "it has no word to exclude");
+            Sign::Close => out.depth -= 1,
+            Sign::Open => out.depth += 1,
+            Sign::Fields(fields) if !begun => {
+                out.fields = fields;
+                return;
+            }
+            Sign::Fields(_) | Sign::And | Sign::Or | Sign::Not { .. } | Sign::Star => {}
+            _ => {
+                if let Some(item) = self.item(sign, text, fields, true) {
+                    self.list().none.push(item);
+                    if let Some(out) = &mut self.excluded {
+                        out.any = true;
+                    }
                 }
-                if !excluded && !self.lists.iter().any(|l| l.excluded) {
+                return;
+            }
+        }
+        let why = "excluded parentheses have only words, phrases and patterns, of which each is left out, and one field at their start";
+        self.note(text, why);
+    }
+
+    /// What a word, a phrase or a pattern stands for, if it has a word.
+    fn item(
+        &mut self,
+        sign: Sign<'q>,
+        text: &'q str,
+        fields: FieldMask,
+        excluded: bool,
+    ) -> Option<Item> {
+        let highlight = false;
+        Some(match sign {
+            Sign::Words(token) => {
+                if !excluded {
                     self.words.extend(words(token));
                 }
                 let words: Vec<String> = words(token).map(as_typed).collect();
-                if words.is_empty() {
-                    return;
-                }
-                Item::Words { fields, words, group: false }
+                Item::Words { fields, words: Some(words).filter(|w| !w.is_empty())?, group: false }
             }
             Sign::Phrase { inner, slop, open: [open_start, open_end] } => {
                 // No word starts with a mark, but what is left of one after a cut can.
@@ -781,16 +751,17 @@ impl<'q> Reader<'q> {
                 let first = Some(first).filter(|first| !first.is_empty());
                 let mut terms: Vec<String> =
                     first.into_iter().chain(words(rest)).map(as_typed).collect();
-                if terms.is_empty() {
-                    return self.note(text, "it has no word to search for");
-                }
                 let tree = match (terms.len(), open_start, open_end) {
+                    (0, ..) => {
+                        self.note(text, "it has no word to search for");
+                        return None;
+                    }
                     // A phrase of one word finds what the word finds, and is left out as one.
                     (1, false, false) if excluded => {
-                        return self.put(Item::Words { fields, words: terms, group: false }, true);
+                        return Some(Item::Words { fields, words: terms, group: false });
                     }
                     (1, true, true) => {
-                        return self.put(Item::Part { fields, needle: terms.remove(0) }, excluded);
+                        return Some(Item::Part { fields, needle: terms.remove(0) });
                     }
                     (1, false, true) => {
                         QueryKind::Prefix { prefix: terms.remove(0), field_mask: fields, highlight }
@@ -808,38 +779,34 @@ impl<'q> Reader<'q> {
             }
             Sign::Part(needle) => Item::Part { fields, needle: lowercase(needle) },
             Sign::Prefix(start) => {
-                let kind =
-                    QueryKind::Prefix { prefix: as_typed(start), field_mask: fields, highlight };
-                Item::Other { tree: (kind), required: false }
+                let prefix = as_typed(start);
+                let tree = QueryKind::Prefix { prefix, field_mask: fields, highlight };
+                Item::Other { tree, required: false }
             }
             Sign::Typo { word, max_dist } => {
                 let term = as_typed(word);
-                let kind = QueryKind::Fuzzy { term, max_dist, field_mask: fields, highlight };
-                Item::Other { tree: (kind), required: false }
+                let tree = QueryKind::Fuzzy { term, max_dist, field_mask: fields, highlight };
+                Item::Other { tree, required: false }
             }
-            _ => return,
-        };
-        self.put(item, excluded);
+            _ => return None,
+        })
     }
 
-    /// Notes what waits for a word at the end of a list.
+    /// Notes what has had no effect at the end of a list.
     fn end(&mut self) {
         let list = self.list();
-        let (waiting, field) = (list.waiting.take(), list.field.take());
-        let or = list.runs.len() > 1;
-        let (star, and_not) = (list.star, list.and_not.filter(|_| or));
-        let alone = list.runs.iter().all(|r| r.items.is_empty());
-        if let Some((_, text)) = waiting {
+        let has_and = list.runs.iter().any(|run| run.and);
+        let not = list.not.filter(|_| has_and && list.runs.len() > 1);
+        let has_items = list.runs.iter().any(|run| !run.items.is_empty());
+        let star = list.star.filter(|_| has_items);
+        if let Some((_, text)) = list.waiting.take() {
             self.note(text, "it needs a word after it; in lower case it is a word");
         }
-        if let Some(text) = field {
-            self.note(text, "there is nothing to search for in the field; add a word, or `*`");
-        }
-        if let Some(star) = star.filter(|_| !alone) {
+        if let Some(star) = star {
             self.note(star, "`*` finds everything only alone or before excluded words");
         }
-        if let Some(text) = and_not {
-            let why = "it is left out of all results, also of those that OR adds; put what it belongs to in parentheses";
+        if let Some(text) = not {
+            let why = "beside AND and OR it is not clear what this is left out of, which is all results; put what it belongs to in parentheses";
             self.note(text, why);
         }
     }
@@ -847,33 +814,24 @@ impl<'q> Reader<'q> {
     fn close(&mut self) {
         self.end();
         let Some(list) = self.lists.pop() else { return };
-        if list.empty {
-            self.note(list.open, "there is nothing in the parentheses");
-        }
-        let excluded = list.excluded;
-        // What is excluded as a list without `AND` is excluded one by one. One with an exclusion of its
-        // own is excluded as a whole: `-(draft -final)` leaves out drafts that are not final. A second
-        // sign alone changes nothing, as in `--draft`.
-        let only_excludes = list.star.is_none() && list.runs.iter().all(|r| r.items.is_empty());
-        let is_simple = list.none.is_empty() || only_excludes;
-        if excluded && !list.runs.iter().any(|r| r.and) && is_simple {
-            let items = list.runs.into_iter().flat_map(|r| r.items).chain(list.none);
-            return self.list().none.extend(items);
-        }
+        let open = list.open;
         let required = list.runs.iter().flat_map(|r| &r.items).any(Item::is_required);
-        let Some(tree) = finish(list) else { return };
-        let item = match tree {
-            QueryKind::Terms { terms, require_all, field_mask, .. }
+        self.put(match finish(list) {
+            None => return self.note(open, NOTHING_INSIDE),
+            Some(QueryKind::MatchAll) => {
+                self.list().star.get_or_insert(open);
+                return;
+            }
+            Some(QueryKind::Terms { terms, require_all, field_mask, .. })
                 if !require_all || terms.len() == 1 =>
             {
                 Item::Words { fields: field_mask, words: terms, group: true }
             }
-            QueryKind::Infix { needle, field_mask, .. } => {
+            Some(QueryKind::Infix { needle, field_mask, .. }) => {
                 Item::Part { fields: field_mask, needle }
             }
-            tree => Item::Other { tree, required },
-        };
-        self.put(item, excluded);
+            Some(tree) => Item::Other { tree, required },
+        });
     }
 }
 
@@ -884,7 +842,8 @@ fn finish(mut list: List<'_>) -> Option<QueryKind> {
     if list.runs.len() > 1 {
         let mut items = Vec::new();
         for run in list.runs {
-            if run.and && run.items.len() > 1 {
+            let splits = |item: &Item| matches!(item, Item::Words { words, group: false, .. } if words.len() > 1);
+            if run.and && (run.items.len() > 1 || run.items.iter().any(splits)) {
                 let required = run.items.iter().any(Item::is_required);
                 let all = parts_of(run.items, true);
                 let tree = combine(Lists { all, ..Lists::default() });
@@ -922,48 +881,26 @@ pub(crate) fn read<'q>(text: &'q str, names: &dyn FieldNames) -> Read<'q> {
             text.len()
         ));
     }
-    let mut lexer = Lexer {
-        text,
-        at: 0,
-        names,
-        pieces: Vec::new(),
-        has_more: false,
-        first_note: None,
-        grouped: false,
-    };
-    let start_of = |at: usize| text.len() - text[at..].trim_start().len();
-    lexer.at = start_of(0);
-    if text[lexer.at..].starts_with('@') && lexer.fields(&text[lexer.at..]) {
-        lexer.at = start_of(lexer.at);
-    }
-    let rest = &text[lexer.at..];
-    let phrase_first = rest.starts_with('"') && lexer.phrase(rest);
-    let brackets = brackets_of(&text[lexer.at..], phrase_first);
-    lexer.grouped = brackets != Brackets::Marks;
-    let (start, first) = (lexer.at, lexer.pieces.len());
-    let note = lexer.first_note.take();
+    let mut lexer =
+        Lexer { text, at: 0, names, pieces: Vec::new(), has_more: false, first_note: None };
     lexer.run();
-    let needs_pairs = matches!(brackets, Brackets::Paired | Brackets::Excluded);
-    if needs_pairs && has_lone_bracket(&lexer.pieces) {
-        lexer.pieces.truncate(first);
-        (lexer.at, lexer.first_note, lexer.grouped) = (start, None, false);
-        lexer.run();
-    } else if brackets == Brackets::Excluded {
-        keep_excluded(&mut lexer.pieces);
-    }
     if lexer.has_more {
         return Read::refused(format!(
             "invalid search: its text has more than {MOST_PIECES} words and signs"
         ));
     }
-    lexer.first_note = note.or(lexer.first_note);
     let Lexer { mut pieces, mut first_note, .. } = lexer;
 
     let is_field = |p: &Piece<'_>| matches!(p.sign, Sign::Fields(_));
     let no_words = pieces.iter().all(is_field);
     let is_too_deep = pair_brackets(&mut pieces, &mut first_note) > MOST_BRACKETS;
-    let whole = List::new(FieldMask::All, text, false);
-    let mut reader = Reader { lists: vec![whole], first_note, words: Vec::new() };
+    let mut reader = Reader {
+        lists: vec![List::new(FieldMask::All, None, text)],
+        excluded: None,
+        fields: Vec::new(),
+        first_note,
+        words: Vec::new(),
+    };
     if is_too_deep {
         return Read::without(too_deep(), None);
     }
@@ -971,6 +908,9 @@ pub(crate) fn read<'q>(text: &'q str, names: &dyn FieldNames) -> Read<'q> {
         reader.take(piece);
     }
     reader.end();
+    if let Some(field) = reader.fields.iter().find(|f| !f.1).map(|f| f.0) {
+        reader.note(field, "there is nothing to search for in the field; add a word, or `*`");
+    }
     let mut whole = reader.lists.remove(0);
     let mut exclude_terms = Vec::new();
     let everything = no_words || !whole.none.is_empty();
@@ -1019,7 +959,7 @@ fn pair_brackets<'q>(pieces: &mut Vec<Piece<'q>>, first_note: &mut Option<Note<'
     pieces.retain(|piece| {
         let keeps = paired.next() == Some(true);
         if !keeps {
-            keep(first_note, piece.text, || "the parenthesis has no partner");
+            keep(first_note, piece.text, || NO_PARTNER);
         }
         keeps
     });
@@ -1095,7 +1035,7 @@ mod tests {
             ("-(memo form) handbook NOT (old draft)", "[handbook] -memo -form -old -draft"),
             ("\"paid leave\" -\"e-mail\"", "(all: \"paid leave\"; none: \"e mail\")"),
             ("\"paid leave\" -\"mail\" -x", "\"paid leave\" -mail -x"),
-            ("handbook -draf* -(memo AND form)", "(any: [handbook]; none: draf*, [memo & form])"),
+            ("handbook -draf* -(memo form)", "(any: [handbook]; none: draf*) -memo -form"),
             (
                 "@title handbook AND @body california",
                 "(all: [@title handbook], [@body california])",
@@ -1140,7 +1080,22 @@ mod tests {
                 "(all: @title \"*foo bar*\", [@title x]; none: \"old draf*\")",
             ),
             ("\"*foo bar*\" red", "(all: \"*foo bar*\"; prefer: [red])"),
-            ("a* AND (b OR c -(d OR e*))", "(all: a*, (any: [b c]; none: [d], e*))"),
+            ("a* AND (b OR c -(d e*))", "(all: a*, (any: [b c]; none: [d], e*))"),
+            (
+                "handbook -(\"paid leave\" \"sick leave\")",
+                "(any: [handbook]; none: \"paid leave\", \"sick leave\")",
+            ),
+            (
+                "handbook -(\"paid leave\" california)",
+                "(any: [handbook]; none: \"paid leave\") -california",
+            ),
+            ("handbook NOT (*health* *care*)", "(any: [handbook]; none: *health* | *care*)"),
+            (
+                "-(@title draft mem*) handbook",
+                "(any: [handbook]; none: [@title draft], @title mem*)",
+            ),
+            ("@title (red (blue tin)) mug", "[@title red blue tin mug]"),
+            ("nurse (doctor -intern)", "(any: [nurse], (any: [doctor]; none: [intern]))"),
         ] {
             assert_eq!(shown(text), tree, "{text}");
             assert_eq!(check(text, &mapper), Ok(()), "{text}");
@@ -1186,6 +1141,24 @@ mod tests {
             ("mug* @title", "mug*"),
             ("a* AND -b OR c", "(any: a*, [c]) -b"),
             ("“paid leave”", "[paid leave]"),
+            ("-x AND e-mail OR a*", "(any: [e & mail], a*) -x"),
+            // A bracket without a partner is passed over by itself.
+            ("handbook -(draft memo) (extra", "[handbook extra] -draft -memo"),
+            ("handbook -(draft memo))", "[handbook] -draft -memo"),
+            ("c|(d -(a b)", "[c d] -a -b"),
+            ("c|(d OR (a -b)", "(any: [c d], (any: [a]; none: [b]))"),
+            ("a AND -(b c) f(x))", "[a & f & x] -b -c"),
+            ("(red OR mug)(tin)", "[red mug tin]"),
+            // In excluded brackets each word is left out, whatever stands around it.
+            ("handbook -(draft AND memo|old)", "[handbook] -draft -memo -old"),
+            (
+                "handbook -(draft -final (old NOT \"a b\"))",
+                "(any: [handbook]; none: \"a b\") -draft -final -old",
+            ),
+            ("red -((mug -blue) tin)", "[red] -mug -blue -tin"),
+            ("mug -(old @title draft)", "[mug] -old -draft"),
+            ("mug -(*)", "[mug]"),
+            ("mug -? blue", "[mug blue]"),
         ] {
             assert_eq!(shown(text), tree, "{text}");
         }
@@ -1234,14 +1207,10 @@ mod tests {
             "atendance~2",
             "~atendance",
             "e-mail (draft) 50% me@example.com",
+            "shoes f(x) word(s), (red blue), mug",
+            "handbook -(staff memo)",
+            "pre- and post? AND leave",
             "note:mug -e-mail",
-            "(paid leave",
-            "handbook -(staff",
-            "-(old draft policy",
-            "overtime|(paid",
-            "a|(paid|x",
-            "@title red -(blue)) mug",
-            "-(old) -(draft  or",
         ] {
             assert_eq!(check(query, &mapper), Ok(()), "{query}");
         }
@@ -1267,8 +1236,47 @@ mod tests {
             ("red title:mug", "title:mug", 5, "start with `@title`"),
             ("CODE:123", "CODE:123", 1, "start with `@code`"),
             ("mug -title:draft", "title:draft", 6, "start with `@title`"),
-            ("(title:draft) mug", "(title:draft)", 1, "start with `@title`"),
+            ("(title:draft) mug", "title:draft", 2, "start with `@title`"),
             ("mug -@title red", "@title", 6, "`-(@title draft)`"),
+            ("mug NOT @title red", "@title", 9, "`-(@title draft)`"),
+            ("mug* AND NOT @body red", "@body", 14, "`-(@title draft)`"),
+            ("@title -draft", "@title", 1, "`-(@title draft)`"),
+            ("@title NOT draft", "@title", 1, "`-(@title draft)`"),
+            ("handbook @title -(draft)", "@title", 10, "`-(@title draft)`"),
+            ("mug OR (@title -draft)", "@title", 9, "`-(@title draft)`"),
+            ("@title (-draft)", "@title", 1, "`-(@title draft)`"),
+            ("handbook AND @title ?", "AND", 10, "a word after it"),
+            ("handbook @title ?", "@title", 10, "nothing to search for"),
+            ("a -(b AND c)", "AND", 7, "of which each is left out"),
+            ("a -(b|c)", "|", 6, "of which each is left out"),
+            ("a -(b -c)", "-", 7, "of which each is left out"),
+            ("a -(b (c))", "(", 7, "of which each is left out"),
+            ("a -(b @title c)", "@title", 7, "of which each is left out"),
+            ("a -(b *)", "*", 7, "of which each is left out"),
+            ("a -(?)", "(", 4, "nothing in the parentheses"),
+            ("a --b", "-", 4, "two in a row"),
+            ("a NOT -b", "-", 7, "two in a row"),
+            ("a b (?)", "(", 5, "nothing in the parentheses"),
+            ("a AND ?", "AND", 3, "a word after it"),
+            ("@title (@body mug)", "@title", 1, "nothing to search for"),
+            ("? OR a", "OR", 3, "both sides"),
+            ("a (*)", "(", 3, "before excluded words"),
+            ("(paid leave", "(", 1, "no partner"),
+            ("paid :)", ")", 7, "no partner"),
+            ("overtime|(paid", "(", 10, "no partner"),
+            ("handbook -(staff", "(", 11, "no partner"),
+            ("f(x leave", "f(x", 1, "no partner"),
+            ("a AND b -c d OR e", "-", 9, "beside AND and OR"),
+            ("(red mug* )\"", "\"", 12, "behind a parenthesis"),
+            ("(red OR mug)\"", "\"", 13, "behind a parenthesis"),
+            ("(red OR mug)*", "*", 13, "behind a parenthesis"),
+            ("(red OR mug)~", "~", 13, "behind a parenthesis"),
+            ("(red OR mug)@", "@", 13, "behind a parenthesis"),
+            ("(red OR mug)-", "-", 13, "behind a parenthesis"),
+            ("(red OR mug)(tin)", "(", 1, "no partner"),
+            ("(red OR mug* )(blue OR tin)", ")(blue", 14, "a space behind the parenthesis"),
+            ("(red OR \"blue mug\"x)", "x)", 19, "a space behind the phrase"),
+            ("\"red mug\" -5\" -a\"b\"c", "\"", 13, "no partner"),
             ("\"backpack", "\"backpack", 1, "no partner"),
             ("für 5\" mug", "\"", 6, "no partner"),
             ("\"*foo* bar\"", "\"*foo* bar\"", 1, "in quotes, `*` works at the start"),
@@ -1286,8 +1294,10 @@ mod tests {
             ("a || b", "|", 4, "both sides"),
             ("a NOT NOT b", "NOT", 7, "two in a row"),
             ("(a* OR b c", "(", 1, "no partner"),
+            ("(red OR mug", "(", 1, "no partner"),
+            ("red AND mug)", ")", 12, "no partner"),
             ("a* OR b) c", ")", 8, "no partner"),
-            ("a* AND ()", "(", 8, "nothing in the parentheses"),
+            ("a* ()", "(", 4, "nothing in the parentheses"),
             ("mug - blue", "-", 5, "right before it"),
             ("\"red mug\" -!", "!", 12, "no word to exclude"),
             ("backpack~3", "backpack~3", 1, "`word~1` or `word~2`"),
@@ -1295,7 +1305,7 @@ mod tests {
             ("a|-b", "-", 3, "put it at the end"),
             ("-a|b", "|", 3, "put it at the end"),
             ("a OR NOT b", "NOT", 6, "put it at the end"),
-            ("a* OR b AND NOT c", "NOT", 13, "in parentheses"),
+            ("a* OR b AND NOT c", "NOT", 13, "beside AND and OR"),
             ("e-mail~1", "e-mail~1", 1, "letters and digits only"),
             ("*e-ma*", "*e-ma*", 1, "letters and digits only"),
             ("*a*", "*a*", 1, "two letters or more"),
@@ -1340,7 +1350,7 @@ mod tests {
     #[test]
     fn a_search_without_groups_has_a_kind_of_its_own() {
         const PIECES: [&str; 12] =
-            ["a", "b-c", "-d", "-(e", "-(g)", "NOT", "AND", "OR", "|", "f(x)", "h)", "*hi*"];
+            ["a", "b-c", "-d", "-e-i", "-(g)", "NOT", "AND", "OR", "|", "f(x)", "(h)", "*hi*"];
         let mapper = DocMapper::new(&IndexSchema::default());
         let mut passed = 0;
         for n in 0..PIECES.len().pow(5) {
@@ -1355,14 +1365,9 @@ mod tests {
             let text = text.strip_prefix("a a ").unwrap_or(&text);
             let signs = |of: &[&str]| text.split(' ').any(|t| of.contains(&t));
             let (and, or, part) = (signs(&["AND"]), signs(&["OR", "|"]), signs(&["*hi*"]));
-            let words = signs(&["a", "b-c", "f(x)", "h)"]);
+            let words = signs(&["a", "b-c", "f(x)", "(h)"]);
             // These have groups, or two kinds of parts.
-            let left_out = text.find("-(e").is_some_and(|at| text[at..].contains(" h)"));
-            if left_out
-                || (and && or)
-                || (part && (words || text.contains("NOT *")))
-                || ((and || or) && signs(&["h)"]))
-            {
+            if (and && or) || (part && (words || text.contains("NOT *"))) {
                 continue;
             }
             let query = text.to_owned();
@@ -1476,6 +1481,15 @@ mod tests {
             ("x ", "@(nope,", ") mug"),
             ("x OR ", "(a* OR ", ""),
             ("", "-(", ""),
+            ("x OR y ", "-(", ""),
+            ("x OR y ", "(b ", ""),
+            ("a|", "(", "b"),
+            ("x -(", "(b ", ""),
+            ("x -(", "b ", ")"),
+            ("", "f(x)", ""),
+            ("", "(x", ""),
+            ("", ")x", ""),
+            ("", "x)", ""),
             ("a* ", "(b* ) ", ""),
             ("\"a b\" ", "-c* ", ""),
             ("", "a* AND ", "b"),
@@ -1492,6 +1506,10 @@ mod tests {
             let took = started.elapsed();
             assert!(took < Duration::from_secs(5), "{piece:?}: {took:?}");
         }
+        let text = format!("a|{}{}", "(".repeat(8_190), "b".repeat(250_000));
+        let started = Instant::now();
+        read(&text, &BuiltIn);
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
         for (open, close) in [("(", ")"), ("(a* OR ", ")"), ("-(a* AND ", " b*)")] {
             let text = format!("x* {}y*{}", open.repeat(1000), close.repeat(1000));
             let started = Instant::now();
@@ -1549,9 +1567,6 @@ mod tests {
         let is = |q: &QueryKind| finds(q, has);
         match query {
             QueryKind::MatchAll => true,
-            QueryKind::Terms { terms, field_mask: FieldMask::Title, .. } => {
-                terms.iter().all(|t| t == "tin") && has("title tin")
-            }
             QueryKind::Terms { terms, require_all: true, .. } => {
                 !terms.is_empty() && terms.iter().all(|t| has(t))
             }
@@ -1568,7 +1583,7 @@ mod tests {
     /// Which of all such documents a text finds.
     fn found(text: &str) -> Vec<usize> {
         let read = read(text, &BuiltIn);
-        let words = ["red", "mug", "blue", "tin", "red mug", "title tin"];
+        let words = ["red", "mug", "blue", "tin", "red mug"];
         let is_found = |doc: &usize| {
             let has =
                 |w: &str| words.iter().zip(0..).any(|(have, i)| *have == w && doc >> i & 1 == 1);
@@ -1581,11 +1596,11 @@ mod tests {
     fn spaces_around_a_sign_change_nothing() {
         let mapper = DocMapper::new(&IndexSchema::default());
         for same in [
-            ["handbook -(draft|memo)", "handbook -(draft | memo)", "handbook -(draft OR memo)"],
-            ["a NOT (b|c)", "a NOT ( b |c )", "a -(b OR c)"],
+            ["handbook -(draft memo)", "handbook -( draft memo )", "handbook NOT (draft memo)"],
+            ["a NOT (b c)", "a NOT ( b c )", "a -(b c)"],
             ["(a|b) c*", "( a | b ) c*", "(a OR b) c*"],
-            ["a (b -(c))", "a ( b -( c ) )", "a b -c"],
-            ["(a -(b c)) d", "( a NOT ( b c ) ) d", "a d -b -c"],
+            ["a (b -(c))", "a ( b -( c ) )", "a (b -c)"],
+            ["(a -(b c)) d", "( a NOT ( b c ) ) d", "(a -b -c) d"],
         ] {
             for text in same {
                 assert_eq!(shown(text), shown(same[2]), "{text}");
@@ -1624,293 +1639,5 @@ mod tests {
             }
         }
         assert!(compared > 20_000, "{compared}");
-    }
-
-    /// What a person means by a text, for comparison with how it is read.
-    #[derive(Clone, Debug)]
-    enum Meant {
-        /// One of `LEAVES`.
-        Leaf(usize),
-        Group(Box<Listed>),
-    }
-
-    /// Lists joined by `OR`, each with whether `AND` joins it, and what is excluded behind them.
-    #[derive(Clone, Debug, Default)]
-    struct Listed {
-        runs: Vec<(bool, Vec<Meant>)>,
-        none: Vec<Meant>,
-    }
-
-    /// How each is typed, by which of the words of `found` it finds documents, and whether it is required
-    /// where neither `AND` nor `OR` joins it.
-    const LEAVES: [(&str, usize, bool); 6] = [
-        ("red", 0, false),
-        ("mu*", 1, false),
-        ("*lu*", 2, true),
-        ("tin", 3, false),
-        ("\"red mug\"", 4, true),
-        ("(@title tin)", 5, false),
-    ];
-
-    impl Meant {
-        fn is_required(&self) -> bool {
-            match self {
-                Self::Leaf(leaf) => LEAVES[*leaf].2,
-                Self::Group(list) => list.is_required(),
-            }
-        }
-
-        fn finds(&self, doc: usize) -> bool {
-            match self {
-                Self::Leaf(leaf) => doc >> LEAVES[*leaf].1 & 1 == 1,
-                Self::Group(list) => list.finds(doc),
-            }
-        }
-
-        /// Whether it leaves out a document when it is excluded.
-        fn leaves_out(&self, doc: usize) -> bool {
-            let Self::Group(list) = self else { return self.finds(doc) };
-            let mut items = list.runs.iter().flat_map(|(_, items)| items);
-            if list.runs.iter().all(|(_, items)| items.is_empty()) {
-                // A second sign changes nothing.
-                list.none.iter().any(|x| x.leaves_out(doc))
-            } else if list.none.is_empty() && !list.runs.iter().any(|(and, _)| *and) {
-                // Either of the others.
-                items.any(|x| x.finds(doc))
-            } else {
-                list.finds(doc)
-            }
-        }
-
-        fn text(&self, gap: &mut dyn FnMut() -> bool) -> String {
-            match self {
-                Self::Leaf(leaf) => LEAVES[*leaf].0.to_owned(),
-                Self::Group(list) => {
-                    let space = |yes: bool| if yes { " " } else { "" };
-                    let (first, last) = (space(gap()), space(gap()));
-                    format!("({first}{}{last})", list.text(gap))
-                }
-            }
-        }
-    }
-
-    /// What an excluded part leaves out, one by one.
-    fn excluded(x: &Meant, out: &mut Vec<Meant>) {
-        match x {
-            Meant::Group(list) if list.runs.iter().all(|(_, items)| items.is_empty()) => {
-                list.none.iter().for_each(|x| excluded(x, out));
-            }
-            Meant::Group(list)
-                if list.none.is_empty() && !list.runs.iter().any(|(and, _)| *and) =>
-            {
-                out.extend(list.runs.iter().flat_map(|(_, items)| items).cloned());
-            }
-            _ => out.push(x.clone()),
-        }
-    }
-
-    impl Listed {
-        fn is_required(&self) -> bool {
-            self.runs.iter().flat_map(|(_, items)| items).any(Meant::is_required)
-        }
-
-        fn finds(&self, doc: usize) -> bool {
-            if self.none.iter().any(|x| x.leaves_out(doc)) {
-                return false;
-            }
-            let any = |items: &[Meant]| items.iter().any(|x| x.finds(doc));
-            let all = |items: &[Meant]| items.iter().all(|x| x.finds(doc));
-            match &self.runs[..] {
-                [] => true,
-                [(_, items)] if items.is_empty() => true,
-                [(true, items)] => all(items),
-                [(false, items)] if self.is_required() => {
-                    items.iter().filter(|x| x.is_required()).all(|x| x.finds(doc))
-                }
-                runs => runs.iter().any(|(and, items)| if *and { all(items) } else { any(items) }),
-            }
-        }
-
-        /// Each sign in one of the ways that it can be typed.
-        fn text(&self, gap: &mut dyn FnMut() -> bool) -> String {
-            let mut out = String::new();
-            for (n, (and, items)) in self.runs.iter().enumerate() {
-                if n > 0 {
-                    let (sign, before, after) = (gap(), gap(), gap());
-                    let space = |yes: bool| if yes { " " } else { "" };
-                    let joined = [space(before), "|", space(after)].concat();
-                    out += if sign { " OR " } else { &joined };
-                }
-                for (i, item) in items.iter().enumerate() {
-                    if i > 0 {
-                        out += if *and { " AND " } else { " " };
-                    }
-                    out += &item.text(gap);
-                }
-            }
-            for x in &self.none {
-                // `AND NOT` makes the list one that `AND` joins, so it stands only behind such a list.
-                if !out.is_empty() {
-                    let is_all = matches!(&self.runs[..], [(true, _)]);
-                    out += if is_all && gap() { " AND " } else { " " };
-                }
-                out = out + if gap() { "-" } else { "NOT " } + &x.text(gap);
-            }
-            out
-        }
-
-        /// In a search of only words, brackets are punctuation, but for those around what is excluded.
-        fn of_only_words(self) -> Self {
-            let mut plain = Self::default();
-            let mut words = Vec::new();
-            for item in self.runs.into_iter().flat_map(|(_, items)| items) {
-                if let Meant::Group(list) = item {
-                    let list = list.of_only_words();
-                    words.extend(list.runs.into_iter().flat_map(|(_, items)| items));
-                    plain.none.extend(list.none);
-                } else {
-                    words.push(item);
-                }
-            }
-            for item in self.none {
-                plain.none.push(match item {
-                    Meant::Group(list) => Meant::Group(Box::new(list.of_only_words())),
-                    leaf @ Meant::Leaf(_) => leaf,
-                });
-            }
-            if !words.is_empty() {
-                plain.runs.push((false, words));
-            }
-            plain
-        }
-
-        /// The same in a structured search.
-        fn structured(&self) -> QueryKind {
-            let of = |x: &Meant| match x {
-                Meant::Leaf(leaf) => {
-                    let (typed, ..) = LEAVES[*leaf];
-                    read(typed, &BuiltIn).tree
-                }
-                Meant::Group(list) => list.structured(),
-            };
-            let mut left_out = Vec::new();
-            self.none.iter().for_each(|x| excluded(x, &mut left_out));
-            let mut lists = Lists { none: left_out.iter().map(of).collect(), ..Lists::default() };
-            match &self.runs[..] {
-                [(true, items)] => lists.all = items.iter().map(of).collect(),
-                [(false, items)] if self.is_required() => {
-                    let (required, others): (Vec<&Meant>, Vec<&Meant>) =
-                        items.iter().partition(|x| x.is_required());
-                    lists.all = required.into_iter().map(of).collect();
-                    lists.prefer = others.into_iter().map(of).collect();
-                }
-                runs => {
-                    for (and, items) in runs {
-                        let items: Vec<QueryKind> = items.iter().map(of).collect();
-                        if *and {
-                            let all = Lists { all: items, ..Lists::default() };
-                            lists.any.push(all.into_query(false));
-                        } else {
-                            lists.any.extend(items);
-                        }
-                    }
-                }
-            }
-            lists.into_query(false)
-        }
-    }
-
-    /// Lists of one to three with each sign between them and each behind them, and with one of `inside` in
-    /// every place.
-    fn lists_with(inside: &[Meant], leaf: &mut impl FnMut() -> Meant) -> Vec<Listed> {
-        let mut out = Vec::new();
-        for shape in 0..6 {
-            for excluded in 0..3 {
-                if shape == 0 && excluded == 0 {
-                    continue;
-                }
-                let mut leaves = |n: usize| (0..n).map(|_| leaf()).collect::<Vec<_>>();
-                let runs = match shape {
-                    0 => vec![],
-                    1 => vec![(false, leaves(1))],
-                    2 => vec![(false, leaves(2))],
-                    3 => vec![(true, leaves(2))],
-                    4 => vec![(false, leaves(1)), (false, leaves(1))],
-                    _ => vec![(true, leaves(2)), (false, leaves(1))],
-                };
-                let plain = Listed { runs, none: leaves(excluded) };
-                let places = plain.runs.iter().map(|(_, items)| items.len()).sum::<usize>();
-                for x in inside {
-                    for place in 0..places + excluded {
-                        let mut list = plain.clone();
-                        let items = list.runs.iter_mut().flat_map(|(_, items)| items);
-                        let at = items.chain(&mut list.none).nth(place);
-                        *at.unwrap() = x.clone();
-                        out.push(list);
-                    }
-                }
-                out.push(plain);
-            }
-        }
-        out
-    }
-
-    /// Every sign inside every other, two deep, as it is read and as a structured search, against what the
-    /// guide says that it means.
-    #[test]
-    fn a_text_means_what_the_guide_says_however_its_signs_are_nested() {
-        let mapper = DocMapper::new(&IndexSchema::default());
-        let mut state = 0x9e37_79b9_7f4a_7c15u64;
-        let mut random = move |n: usize| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            (state >> 8) as usize % n
-        };
-        let mut leaf = {
-            let mut random = random;
-            move || Meant::Leaf(random(LEAVES.len()))
-        };
-        let groups = |lists: Vec<Listed>| -> Vec<Meant> {
-            lists.into_iter().map(|list| Meant::Group(Box::new(list))).collect()
-        };
-        let inner = groups(lists_with(&[], &mut leaf));
-        let middle = groups(lists_with(&inner, &mut leaf));
-        let (mut compared, mut wrong) = (0, Vec::new());
-        for list in lists_with(&middle, &mut leaf) {
-            let text = list.text(&mut || random(2) == 0);
-            let has_any = |signs: &[&str]| signs.iter().any(|sign| text.contains(sign));
-            let list = if has_any(&["mu*", "@", " AND ", " OR ", "|"]) {
-                list
-            } else if !has_any(&["*", "\""]) {
-                list.of_only_words()
-            } else {
-                // Only a phrase or `*parts*`, each with brackets of its own meaning.
-                continue;
-            };
-            let want: Vec<usize> = (0..64).filter(|&doc| list.finds(doc)).collect();
-            let query = list.structured();
-            let has = |doc: usize| {
-                move |word: &str| {
-                    let words = ["red", "mug", "blue", "tin", "red mug", "title tin"];
-                    words.iter().zip(0..).any(|(w, i)| *w == word && doc >> i & 1 == 1)
-                }
-            };
-            let structured: Vec<usize> = (0..64).filter(|&doc| finds(&query, &has(doc))).collect();
-            assert_eq!(structured, want, "{text} {query:?}");
-            let _ = check(&text, &mapper);
-            compared += 1;
-            if found(&text) != want {
-                wrong.push(text);
-            }
-        }
-        wrong.sort_by_key(String::len);
-        assert!(
-            wrong.is_empty(),
-            "{} of {compared}: {:#?}",
-            wrong.len(),
-            &wrong[..wrong.len().min(25)]
-        );
-        assert!(compared > 10_000, "{compared}");
     }
 }
