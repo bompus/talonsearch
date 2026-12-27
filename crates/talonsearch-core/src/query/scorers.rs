@@ -1523,6 +1523,44 @@ pub(super) fn search_single_term(
                 let cnt = hdr.count();
                 let payload = &cursor.postings_slice[cursor.block_offset + hdr.header_bytes()..];
                 count_doc_block();
+                if field_mask == FieldMask::All && !has_tombstones && facet_acc.is_none() {
+                    // Every doc of the range counts, and only those that can win need a look.
+                    let mut range = 0..cnt;
+                    if !fully_inside {
+                        decode_block_docs(bp, &hdr, payload, &mut docs_buf);
+                        let before = |end| docs_buf[..cnt].partition_point(|&d| u64::from(d) < end);
+                        range = before(u64::from(lo))..before(u64::from(hi) + 1);
+                    }
+                    matched_count += range.len() as u64;
+                    if !non_competitive {
+                        decode_block_tfs(bp, &hdr, payload, &mut tfs_buf);
+                        keep_best_of_block(
+                            bp,
+                            &hdr,
+                            payload,
+                            &tfs_buf,
+                            range,
+                            &mut docs_buf,
+                            !fully_inside,
+                            term_idf,
+                            limit,
+                            seeded,
+                            &mut heap,
+                            &mut threshold,
+                            &mut threshold_q6,
+                        );
+                    }
+                    if can_skip_by_score
+                        && (seeded || heap.len() == limit)
+                        && sm.max_score <= threshold
+                    {
+                        break;
+                    }
+                    if hdr.last_doc >= hi || !cursor.advance_block() {
+                        break;
+                    }
+                    continue;
+                }
                 decode_block_docs(bp, &hdr, payload, &mut docs_buf);
                 let need_score = !(non_competitive && field_mask == FieldMask::All);
                 if need_score {
@@ -1679,44 +1717,23 @@ pub(super) fn search_single_term(
             continue;
         }
         if unfiltered_fast {
-            let cnt = hdr.count();
             count_doc_block();
             decode_block_tfs(bp, &hdr, payload, &mut tfs_buf);
-            let mut docs_ready = false;
-            let is_consec = hdr.is_consecutive();
-            let mut prev_thr = threshold;
-            let mut cutoff = has_cutoff;
-            for (i, &qtf) in tfs_buf.iter().enumerate().take(cnt) {
-                if cutoff && (qtf >> 2) <= u32::from(threshold_q6) {
-                    continue;
-                }
-                let d = if is_consec {
-                    hdr.first_doc + i as u32
-                } else {
-                    if !docs_ready {
-                        decode_block_docs(bp, &hdr, payload, &mut docs_buf);
-                        docs_ready = true;
-                    }
-                    docs_buf[i]
-                };
-                push_top_k(
-                    &mut heap,
-                    &mut threshold,
-                    limit,
-                    d,
-                    bm25f_score_from_qtf(term_idf, qtf),
-                    None,
-                    true,
-                );
-                if !cutoff && heap.len() == limit {
-                    cutoff = true;
-                    prev_thr = threshold;
-                    threshold_q6 = threshold_max_noncompetitive_q6(term_idf, threshold);
-                } else if threshold.to_bits() != prev_thr.to_bits() {
-                    prev_thr = threshold;
-                    threshold_q6 = threshold_max_noncompetitive_q6(term_idf, threshold);
-                }
-            }
+            keep_best_of_block(
+                bp,
+                &hdr,
+                payload,
+                &tfs_buf,
+                0..hdr.count(),
+                &mut docs_buf,
+                false,
+                term_idf,
+                limit,
+                seeded,
+                &mut heap,
+                &mut threshold,
+                &mut threshold_q6,
+            );
             continue;
         }
         if let Some(fbm) = filter_bm {
@@ -1966,6 +1983,54 @@ pub(super) fn search_single_term(
     }
 
     (heap.into_sorted(), matched_count)
+}
+
+/// Keeps those docs in `range` of a block that are among the best. All that have too few of the word are
+/// left out by their frequency, so that most blocks need no docs. `has_docs` says that `docs` has them.
+#[inline]
+#[expect(clippy::too_many_arguments, reason = "a block and the best docs so far")]
+fn keep_best_of_block(
+    bp: BitPacker4x,
+    hdr: &BlockHeader,
+    payload: &[u8],
+    tfs: &[u32; BLOCK_LEN],
+    range: Range<usize>,
+    docs: &mut [u32; BLOCK_LEN],
+    mut has_docs: bool,
+    term_idf: f32,
+    limit: usize,
+    seeded: bool,
+    best: &mut TopK,
+    threshold: &mut f32,
+    threshold_q6: &mut u8,
+) {
+    let least = |q6: u8| (u32::from(q6) + 1) << 2;
+    for from in range.clone().step_by(16) {
+        let to = range.end.min(from + 16);
+        // Without a branch for each, as few blocks have more than one or two that can win.
+        let too_few = |tfs: &[u32]| {
+            let least = least(*threshold_q6) as i32;
+            tfs.iter().fold(0, |any, &tf| any | u32::from(tf as i32 >= least)) == 0
+        };
+        if (seeded || best.len() == limit) && too_few(&tfs[from..to]) {
+            continue;
+        }
+        for i in from..to {
+            if (seeded || best.len() == limit) && tfs[i] < least(*threshold_q6) {
+                continue;
+            }
+            if !has_docs {
+                decode_block_docs(bp, hdr, payload, docs);
+                has_docs = true;
+            }
+            let score = bm25f_score_from_qtf(term_idf, tfs[i]);
+            let before = *threshold;
+            push_top_k(best, threshold, limit, docs[i], score, None, true);
+            if threshold.to_bits() != before.to_bits() {
+                *threshold_q6 = threshold_max_noncompetitive_q6(term_idf, *threshold);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
