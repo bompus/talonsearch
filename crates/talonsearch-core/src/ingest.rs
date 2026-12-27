@@ -2,6 +2,7 @@
 
 use crate::doc::{DocInput, FilterSpec};
 use crate::mapping::{DocPatch, DocRef, Mapped};
+use crate::own;
 use crate::query::add_live_ids;
 use crate::{
     default_threads, invalid_input, EngineCore, EngineManifest, EngineSnapshot, SegmentMeta,
@@ -399,6 +400,10 @@ impl EngineCore {
             last.into_iter().filter_map(compare).collect::<io::Result<_>>()?
         };
         drop(snap);
+        // Before they count as received: a commit deletes what was not.
+        for doc in &changed {
+            own::check_extra(&self.schema().filters, &doc.extra).map_err(invalid_input)?;
+        }
         let written = changed.len();
         if !self.with_sync(token, |s| s.held.is_some())? {
             // Only what is written counts as received.

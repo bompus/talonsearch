@@ -307,6 +307,11 @@ pub(crate) fn check(name: &str, kind: FieldKind, value: &Value, js: bool) -> Res
     read(kind, value, js).map(drop).map_err(|why| format!("`{name}` {why}"))
 }
 
+/// Checks the values of all own fields in `extra`, the JSON of `DocInput::extra`.
+pub(crate) fn check_extra(fields: &OwnFields, extra: &str) -> Result<(), String> {
+    read_extra(fields, extra, |_, _| ())
+}
+
 /// Calls `each` with the place and the values of every own field that `extra` has, the JSON of
 /// `DocInput::extra`. Passes over what cannot be read, and gives the first reason.
 pub(crate) fn read_extra(

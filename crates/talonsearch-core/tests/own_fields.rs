@@ -786,6 +786,43 @@ fn a_filter_that_was_read_for_another_index_looks_at_its_own_field() {
     }
 }
 
+/// Documents that a sync refused were not received, so a commit after them does not empty the index.
+#[test]
+fn a_refused_batch_does_not_count_as_received() {
+    let dir = TempDir::new("refused_batch");
+    let engine = products(&dir.at("index"), 20);
+    let read =
+        |doc: Value| engine.mapper().parse_docs(&serde_json::to_vec(&[doc]).unwrap()).unwrap();
+    for held in [false, true] {
+        let begin = || {
+            let all = FilterSpec::default();
+            if held { engine.sync_begin_held(all) } else { engine.sync_begin(all) }.unwrap()
+        };
+        // Written by a program that does not ask the mapper.
+        let wrong = || {
+            let mut doc = read(json!({ "id": 500, "title": "new" })).remove(0);
+            doc.extra = r#"{"price": "cheap"}"#.into();
+            vec![doc]
+        };
+        let token = begin();
+        let refused = engine.sync_put(&token, wrong()).unwrap_err().to_string();
+        assert!(refused.contains("`price` must be a number"), "{refused}");
+        let commit = engine.sync_commit(&token, false).unwrap_err().to_string();
+        assert!(commit.contains("received no documents"), "{commit}");
+        assert_eq!(engine.sizes().documents, 20);
+
+        let token = begin();
+        engine.sync_put(&token, wrong()).unwrap_err();
+        let all: Vec<Value> = (0..20).map(product).collect();
+        let all = engine.mapper().parse_docs(&serde_json::to_vec(&all).unwrap()).unwrap();
+        engine.sync_put(&token, all).unwrap();
+        engine.sync_put(&token, read(json!({ "id": 500, "title": "new", "price": 1 }))).unwrap();
+        let report = engine.sync_commit(&token, false).unwrap();
+        assert_eq!((report.written, report.unchanged, report.deleted), (1, 20, 0), "held: {held}");
+        engine.delete_batch_live(&[500]).unwrap();
+    }
+}
+
 /// Documents with the same score come in the order of the disk, wherever they are.
 #[test]
 fn equal_documents_keep_their_order_in_memory_and_in_segments() {

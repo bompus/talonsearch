@@ -14,7 +14,7 @@ mod values;
 pub use filter::OwnFilter;
 pub(crate) use filter::{read_filter, Check};
 pub(crate) use table::Table;
-pub(crate) use values::{check, sort_key_of, SortKey};
+pub(crate) use values::{check, check_extra, sort_key_of, SortKey};
 
 use serde::de::{Error, MapAccess, Visitor};
 use serde::ser::SerializeMap;
