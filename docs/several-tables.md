@@ -107,7 +107,7 @@ For MySQL, begin the address with `mysql://`. `check` changes nothing. It shows 
 
 - `problems`: what must change first, each with the setting or statement for it. It must be empty.
 - `one_document_ms`: how long reading one post takes, which happens after each change. A few milliseconds are good.
-- `hints`: what you may want to know, such as a table that the query reads and `follow` does not name. For `wp_term_taxonomy` that is fine: what matters in it changes together with the other tables.
+- `hints`: what you may want to know, such as a table that the query reads and `follow` does not name. For `wp_term_taxonomy` that is fine: WordPress counts posts in it, so following it would read all posts of a category again each time one is added. Which category a row stands for stays the same, unless a tool turns categories into tags. The daily comparison finds that.
 
 MariaDB from version 11.4 encrypts connections with a certificate that it made itself. If `check` says `UnknownIssuer`, add `?sslmode=no-verify` to the address when the database is on the same computer. Over a network, give its certificate with `?sslrootcert=/path/to/ca.pem` instead.
 
