@@ -696,6 +696,65 @@ mod tests {
     }
 
     #[test]
+    fn a_damaged_document_is_written_again_or_deleted() {
+        for texts in [false, true] {
+            let name = format!("talon_followed_damaged_{texts}_{}", std::process::id());
+            let dir = std::env::temp_dir().join(name);
+            let _ = std::fs::remove_dir_all(&dir);
+            let kind = if texts { "string" } else { "integer" };
+            let schema = serde_json::from_value(serde_json::json!({ "id_type": kind })).unwrap();
+            let engine = TalonEngine::create_empty(&dir, schema).unwrap();
+            let make = |id: u64| serde_json::json!({ "id": id.to_string(), "title": "first" });
+            let docs = engine.mapper().docs_from_value((1..=8).map(make).collect()).unwrap();
+            engine.upsert(docs).unwrap();
+            engine.flush_l0(1).unwrap();
+            drop(engine);
+            // The eight are packed as one, so none of them can be read.
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let stored = entry.unwrap().path().join("docstore.bin");
+                if let Ok(mut bytes) = std::fs::read(&stored) {
+                    bytes.iter_mut().skip(8).for_each(|b| *b = 0xff);
+                    std::fs::write(&stored, bytes).unwrap();
+                }
+            }
+            let engine = Arc::new(TalonEngine::open(&dir).unwrap());
+            let id = |n: u64| engine.mapper().parse_ref(&Value::from(n.to_string())).unwrap().id;
+            let title = |n| engine.get_doc(id(n)).map(|d| d.map(|d| d.title));
+            assert!((1..=8).all(|n| title(n).is_err()));
+
+            let mut targets = Targets::new(Vec::new(), "t").unwrap();
+            targets.follow_query(FollowedQuery {
+                engine: Arc::clone(&engine),
+                query: "SELECT id, title FROM posts".into(),
+                dialect: Dialect::MySql,
+                tables: vec![FollowedTable {
+                    schema: "s".into(),
+                    table: "posts".into(),
+                    columns: vec!["id".into()],
+                    lookup: None,
+                }],
+                compare: Box::new(|| Ok(true)),
+                compare_every: Duration::from_secs(3600),
+                compare_in: Duration::from_secs(3600),
+            });
+            let column = targets.followed_columns("s.posts", &["id".to_owned()], true);
+            // The database no longer has 2, and never had 9.
+            for n in ["1", "2", "9"] {
+                targets.note_row(&column, false, |_| Some(Cow::Borrowed(n)));
+            }
+            let titles = HashMap::from([(1, "second")]);
+            let mut db = Fake { titles, fails: None, asked: Vec::new() };
+            targets.read_followed(&mut db).unwrap();
+            assert_eq!(title(1).unwrap().as_deref(), Some("second"), "texts: {texts}");
+            assert_eq!((title(2).unwrap(), title(9).unwrap()), (None, None));
+            // Nobody asked for the others, which stay as they are.
+            assert!(title(3).is_err());
+            drop((targets, engine));
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
     fn ids_of_any_text_stay_texts() {
         let ids = [
             DocRef { id: 1, key: "a-1".into() },
