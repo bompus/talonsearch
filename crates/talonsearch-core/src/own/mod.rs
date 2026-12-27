@@ -90,6 +90,15 @@ impl OwnFields {
         Some((at, self.0[at].1))
     }
 
+    /// The error names a condition on a field that is not one of these. No document may pass it.
+    pub(crate) fn check(&self, filters: &[OwnFilter]) -> Result<(), String> {
+        let is_there = |filter: &&OwnFilter| self.iter().any(|field| field == filter.field());
+        filters.iter().find(|filter| !is_there(filter)).map_or(Ok(()), |filter| {
+            let (name, kind) = filter.field();
+            Err(format!("the filter on `{name}` is for another index: this one has no such field of the kind {kind:?}"))
+        })
+    }
+
     /// `is_taken` says of a name what it already stands for.
     pub(crate) fn validate(&self, is_taken: impl Fn(&str) -> Option<String>) -> Result<(), String> {
         if self.len() > MAX_OWN_FIELDS {

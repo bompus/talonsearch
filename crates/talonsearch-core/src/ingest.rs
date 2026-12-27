@@ -290,6 +290,7 @@ impl EngineCore {
         held: Option<FxHashMap<u64, DocInput>>,
     ) -> io::Result<String> {
         self.ensure_writable()?;
+        self.schema().filters.check(&scope.own).map_err(invalid_input)?;
         let token =
             format!("{:x}-{:x}", std::process::id(), NEXT_SYNC.fetch_add(1, Ordering::Relaxed));
         let _w = self.write_lock.lock();

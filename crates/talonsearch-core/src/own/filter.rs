@@ -31,8 +31,6 @@ enum Wanted {
 #[serde(deny_unknown_fields)]
 pub struct OwnFilter {
     name: String,
-    /// Its place in the settings.
-    field: usize,
     kind: FieldKind,
     how: How,
     wanted: Wanted,
@@ -47,8 +45,9 @@ impl OwnFilter {
         matches!(self.how, How::None)
     }
 
-    pub(crate) const fn field(&self) -> usize {
-        self.field
+    /// The field that it is about. Its place differs between indexes, so everything looks for these.
+    pub(crate) fn field(&self) -> (&str, FieldKind) {
+        (&self.name, self.kind)
     }
 
     /// About how much memory it takes.
@@ -79,7 +78,6 @@ impl OwnFilter {
 /// A condition on the numbers of one table or segment.
 #[derive(Debug)]
 pub(crate) struct Check {
-    pub(super) field: usize,
     how: How,
     /// In order and apart, but for `All`.
     pub(super) spans: Vec<(f64, f64)>,
@@ -111,7 +109,12 @@ impl Check {
                 touch
             });
         }
-        Self { field: filter.field, how: filter.how, spans }
+        Self { how: filter.how, spans }
+    }
+
+    /// For a field that is not there. No document passes.
+    pub(super) const fn nothing() -> Self {
+        Self { how: How::Any, spans: Vec::new() }
     }
 
     /// Whether it lets through those that `has_any` is wrong for.
@@ -154,14 +157,13 @@ pub(crate) fn read_filter(
     given: &Value,
     js: bool,
 ) -> Option<Result<Vec<OwnFilter>, String>> {
-    let (field, kind) = fields.find(name)?;
-    let read = Reading { name, field, kind, js };
+    let (_, kind) = fields.find(name)?;
+    let read = Reading { name, kind, js };
     Some(read.conditions(given).map_err(|why| format!("filter `{name}` {why}")))
 }
 
 struct Reading<'a> {
     name: &'a str,
-    field: usize,
     kind: FieldKind,
     js: bool,
 }
@@ -214,7 +216,7 @@ impl Reading<'_> {
     }
 
     fn with(&self, how: How, wanted: Wanted) -> OwnFilter {
-        OwnFilter { name: self.name.to_owned(), field: self.field, kind: self.kind, how, wanted }
+        OwnFilter { name: self.name.to_owned(), kind: self.kind, how, wanted }
     }
 
     fn condition(&self, how: How, value: &Value) -> Result<OwnFilter, String> {

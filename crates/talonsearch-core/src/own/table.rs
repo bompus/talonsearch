@@ -1,6 +1,6 @@
 //! The own fields of documents in memory, and of those that a segment is made of.
 
-use super::filter::Check;
+use super::filter::{Check, OwnFilter};
 use super::values::{empty_key, number_key, read_extra, text_key, SortKey, Values};
 use super::{DiskOrder, FieldKind};
 use crate::doc::FilterSpec;
@@ -17,6 +17,7 @@ pub(crate) struct Table {
 
 #[derive(Debug)]
 pub(super) struct Field {
+    name: String,
     pub(super) kind: FieldKind,
     /// The different texts, in no order.
     pub(super) texts: ArenaStrMap<()>,
@@ -38,16 +39,17 @@ impl Field {
 }
 
 impl Table {
-    fn begin(&mut self, kinds: impl Iterator<Item = FieldKind>, order: DiskOrder) {
+    fn begin<'a>(&mut self, fields: impl Iterator<Item = (&'a str, FieldKind)>, order: DiskOrder) {
         if self.fields.is_empty() {
             self.order = order;
-            let new = |kind| Field {
+            let new = |(name, kind): (&str, FieldKind)| Field {
+                name: name.to_owned(),
                 kind,
                 texts: ArenaStrMap::with_capacity(0),
                 values: Vec::new(),
                 ends: Vec::new(),
             };
-            self.fields = kinds.map(new).collect();
+            self.fields = fields.map(new).collect();
         }
     }
 
@@ -63,7 +65,7 @@ impl Table {
             return Ok(());
         }
         if self.fields.is_empty() {
-            self.begin(fields.iter().map(|(_, kind)| kind), schema.disk_places());
+            self.begin(fields.iter(), schema.disk_places());
         }
         let mut is_full = false;
         let done = read_extra(fields, extra, |at, values| {
@@ -91,7 +93,7 @@ impl Table {
 
     /// Adds the documents of another table after its own.
     pub(crate) fn append(&mut self, other: &Self) {
-        self.begin(other.fields.iter().map(|field| field.kind), other.order);
+        self.begin(other.fields.iter().map(|f| (f.name.as_str(), f.kind)), other.order);
         for (field, new) in self.fields.iter_mut().zip(&other.fields) {
             let base = field.values.len() as u32;
             if new.kind == FieldKind::Text {
@@ -105,18 +107,21 @@ impl Table {
         }
     }
 
-    /// The conditions of a filter for the documents here.
-    pub(crate) fn checks(&self, filter: &FilterSpec) -> Vec<Check> {
-        let texts = |field: usize| self.fields.get(field).map(|field| &field.texts);
-        let check = |own| Check::new(own, |text| texts(own.field())?.get_idx(text));
+    /// The conditions of a filter for the documents here, each with the place of its field.
+    pub(crate) fn checks(&self, filter: &FilterSpec) -> Vec<(usize, Check)> {
+        let check = |own: &OwnFilter| {
+            let is_it = |field: &Field| (field.name.as_str(), field.kind) == own.field();
+            let Some(at) = self.fields.iter().position(is_it) else { return (0, Check::nothing()) };
+            (at, Check::new(own, |text| self.fields[at].texts.get_idx(text)))
+        };
         filter.own.iter().map(check).collect()
     }
 
     /// Whether the document at a place passes all of `checks`.
     #[inline]
-    pub(crate) fn passes(&self, place: u32, checks: &[Check]) -> bool {
-        checks.iter().all(|check| {
-            let field = self.fields.get(check.field);
+    pub(crate) fn passes(&self, place: u32, checks: &[(usize, Check)]) -> bool {
+        checks.iter().all(|(field, check)| {
+            let field = self.fields.get(*field);
             check.passes(field.map_or(&[], |field| field.of(place as usize)))
         })
     }

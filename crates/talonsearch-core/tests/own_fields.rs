@@ -732,6 +732,60 @@ fn a_range_without_an_end_leaves_out_what_is_below_it() {
     assert!(engine.get_doc(0).unwrap().is_some());
 }
 
+/// A filter knows its field by name, also on an index that has it at another place.
+#[test]
+fn a_filter_that_was_read_for_another_index_looks_at_its_own_field() {
+    let dir = TempDir::new("other_index");
+    let open = |name: &str, filters: &str| {
+        let schema = format!(r#"{{"filters": {filters}}}"#);
+        TalonEngine::create_empty(&dir.at(name), serde_json::from_str(&schema).unwrap()).unwrap()
+    };
+    let other = open("other", r#"{"price": "number", "stock": "number"}"#);
+    let engine = open("index", r#"{"stock": "number", "price": "number"}"#);
+    let docs: Vec<Value> = (0..200)
+        .map(|id| json!({ "id": id, "title": "x", "price": id, "stock": 199 - id }))
+        .collect();
+    let read =
+        |docs: &[Value]| engine.mapper().parse_docs(&serde_json::to_vec(docs).unwrap()).unwrap();
+    engine.upsert(read(&docs)).unwrap();
+    let filter = other.mapper().read_filter(json!({ "price": { "max": 9 } })).unwrap();
+    let found = |engine: &TalonEngine, filter: &FilterSpec| -> Vec<u64> {
+        let mut req = request(engine, "*", &json!({}), "id_asc");
+        req.filter = filter.clone();
+        engine.search(&req).unwrap().hits.iter().map(|hit| hit.id).collect()
+    };
+    for place in ["in memory", "in a segment"] {
+        assert_eq!(found(&engine, &filter), (0..10).collect::<Vec<u64>>(), "{place}");
+        engine.flush_l0(1).unwrap();
+    }
+    let token = engine.sync_begin(filter.clone()).unwrap();
+    engine.sync_put(&token, read(&docs[..5])).unwrap();
+    assert_eq!(engine.sync_commit(&token, false).unwrap().deleted, 5);
+    assert!((5..200).all(|id| engine.get_doc(id).unwrap().is_some() == (id >= 10)));
+
+    // Without such a field nothing passes, not even a condition that only leaves out some.
+    let without = other.mapper().read_filter(json!({ "price": { "not": 1 } })).unwrap();
+    for (name, filters) in [
+        ("none", "{}"),
+        ("few", r#"{"stock": "number"}"#),
+        ("other_kind", r#"{"stock": "number", "price": "text"}"#),
+    ] {
+        let engine = open(name, filters);
+        let docs =
+            engine.mapper().parse_docs(br#"[{"id": 1, "title": "x"}, {"id": 2, "title": "y"}]"#);
+        engine.upsert(docs.unwrap()).unwrap();
+        for place in ["in memory", "in a segment"] {
+            assert_eq!(found(&engine, &without), Vec::<u64>::new(), "{name} {place}");
+            engine.flush_l0(1).unwrap();
+        }
+        for refused in [engine.sync_begin(without.clone()), engine.sync_begin_held(without.clone())]
+        {
+            let error = refused.unwrap_err().to_string();
+            assert!(error.contains("`price`"), "{name}: {error}");
+        }
+    }
+}
+
 /// Documents with the same score come in the order of the disk, wherever they are.
 #[test]
 fn equal_documents_keep_their_order_in_memory_and_in_segments() {

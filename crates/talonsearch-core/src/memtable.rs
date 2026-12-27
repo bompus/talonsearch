@@ -171,7 +171,7 @@ impl L0Inner {
 pub(crate) struct TableFilter<'a> {
     /// `None` when it allows every document.
     filter: Option<&'a FilterSpec>,
-    own: Vec<Check>,
+    own: Vec<(usize, Check)>,
 }
 
 impl<'a> TableFilter<'a> {

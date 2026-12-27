@@ -4,7 +4,7 @@
 //! "TLF1", documents, fields, parts                                         4 x u32
 //! the place of each field in `disk_order`, or 65,535                       2 x u16
 //! checksum of all up to the first part                                    u32
-//! the kind of each field                                                   u8 each
+//! of each field its kind, the length of its name and its name             u8, u16, UTF-8
 //! of each part its field, what it is, its checksum and its length          u16, u16, u32, u64
 //! the parts, one after another
 //! ```
@@ -16,7 +16,7 @@
 //! has the set of documents of each, which answers a filter or a count without the column.
 
 use super::table::{Field, Table};
-use super::{DiskOrder, FieldKind};
+use super::{DiskOrder, FieldKind, OwnFilter};
 use crate::column::{self, Column, Reader, BLOCK};
 use crate::schema::IndexSchema;
 use memmap2::Mmap;
@@ -90,7 +90,7 @@ pub(crate) fn write(
     let packed: Vec<io::Result<Parts>> = kinds.par_iter().zip(of_fields).map(pack).collect();
     let packed = packed.into_iter().collect::<io::Result<Vec<_>>>()?;
     let count: usize = packed.iter().map(Vec::len).sum();
-    let mut head = Vec::with_capacity(HEAD + kinds.len() + count * PART);
+    let mut head = Vec::with_capacity(HEAD + kinds.len() * 32 + count * PART);
     head.extend_from_slice(MAGIC);
     for number in [docs, kinds.len() as u32, count as u32] {
         head.extend_from_slice(&number.to_le_bytes());
@@ -99,7 +99,12 @@ pub(crate) fn write(
         head.extend_from_slice(&at.map_or(NO_FIELD, |at| at as u16).to_le_bytes());
     }
     head.extend_from_slice(&[0; 4]);
-    head.extend(kinds.iter().map(|&kind| kind as u8));
+    for (name, kind) in schema.filters.iter() {
+        let len = u16::try_from(name.len()).map_err(io::Error::other)?;
+        head.push(kind as u8);
+        head.extend_from_slice(&len.to_le_bytes());
+        head.extend_from_slice(name.as_bytes());
+    }
     for (field, parts) in (0u16..).zip(&packed) {
         for (is, bytes) in parts {
             head.extend_from_slice(&field.to_le_bytes());
@@ -255,6 +260,7 @@ pub(crate) struct OwnFile {
     docs: u32,
     pub(super) order: DiskOrder,
     kinds: Vec<u8>,
+    names: Vec<String>,
     /// The parts of each field, by what they are.
     parts: Vec<[Option<Part>; PARTS]>,
     /// Whether the bytes of each field are as they were written. Found out when it is first used.
@@ -275,8 +281,18 @@ impl OwnFile {
             return Err(damaged("it begins with other bytes"));
         }
         let (has_docs, has_fields, count) = (number(4)?, number(8)?, number(12)? as usize);
-        let kinds_end = HEAD + has_fields as usize;
-        let head = map.get(..kinds_end + count * PART).ok_or_else(|| damaged("it is too short"))?;
+        // Up to its end the head is not known to be right yet, so any length can be wrong.
+        let short = || damaged("it is too short");
+        let (mut kinds, mut names, mut kinds_end) = (Vec::new(), Vec::new(), HEAD);
+        for _ in 0..has_fields {
+            let field = map.get(kinds_end..).and_then(|rest| rest.first_chunk::<3>());
+            let [kind, len @ ..] = *field.ok_or_else(short)?;
+            let name = kinds_end + 3..kinds_end + 3 + usize::from(u16::from_le_bytes(len));
+            kinds_end = name.end;
+            kinds.push(kind);
+            names.push(String::from_utf8_lossy(map.get(name).ok_or_else(short)?).into_owned());
+        }
+        let head = map.get(..kinds_end + count * PART).ok_or_else(short)?;
         let mut sum = crc32fast::Hasher::new();
         for bytes in [&head[..HEAD - 4], &[0; 4], &head[HEAD..]] {
             sum.update(bytes);
@@ -304,13 +320,12 @@ impl OwnFile {
         if at != map.len() {
             return Err(damaged("it is too long"));
         }
-        let kinds = head[HEAD..kinds_end].to_vec();
         let is_whole = kinds.iter().map(|_| OnceLock::new()).collect();
         let order = [16, 18].map(|at| {
             let at = u16::from_le_bytes([head[at], head[at + 1]]);
             (at != NO_FIELD).then_some(usize::from(at))
         });
-        Ok(Self { map, docs, order, kinds, parts, is_whole })
+        Ok(Self { map, docs, order, kinds, names, parts, is_whole })
     }
 
     /// Reads all of it, to know whether it is as it was written.
@@ -325,6 +340,13 @@ impl OwnFile {
             checked.inspect_err(|e| crate::log!("talonsearch: field {}: {e}", at + 1)).is_ok()
         };
         self.is_whole.get(at)?.get_or_init(is_whole).then(|| self.view(at))?
+    }
+
+    /// The field of a condition, by its name and kind.
+    pub(super) fn column_of(&self, filter: &OwnFilter) -> Option<OwnColumn<'_>> {
+        let (name, kind) = filter.field();
+        let mut fields = self.names.iter().zip(&self.kinds);
+        self.field(fields.position(|(own, of)| own == name && *of == kind as u8)?)
     }
 
     fn part(&self, field: usize, is: Is) -> Option<&[u8]> {
