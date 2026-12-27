@@ -3022,14 +3022,18 @@ fn keep_freed_memory() {
     }
 }
 
+/// Has the engine give memory back to the system once it is free.
+pub fn free_memory_soon() {
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    talonsearch_core::set_memory_sweep(bun_malloc::mi_on_thread_idle);
+}
+
 /// Opens every index under `data_dir` and serves HTTP until the listeners stop. Prints `READY` to
 /// stdout once listening.
 pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    {
-        keep_freed_memory();
-        talonsearch_core::set_memory_sweep(bun_malloc::mi_on_thread_idle);
-    }
+    keep_freed_memory();
+    free_memory_soon();
     let ServerOptions {
         data_dir,
         http_addr,

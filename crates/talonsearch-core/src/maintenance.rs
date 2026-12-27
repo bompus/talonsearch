@@ -103,6 +103,15 @@ pub(crate) fn remove_unused(root_dir: &std::path::Path, used: impl Fn(&str) -> b
     }
 }
 
+/// Runs work that comes seldom, such as reading a whole table, with threads that end after it. Those of the
+/// shared pool would stay, each with memory of its own.
+pub fn with_own_threads<T: Send>(threads: usize, work: impl FnOnce() -> T + Send) -> T {
+    match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
+        Ok(pool) => pool.install(work),
+        Err(_) => work(),
+    }
+}
+
 /// A background job that runs at most once at a time.
 #[derive(Default)]
 struct Worker {

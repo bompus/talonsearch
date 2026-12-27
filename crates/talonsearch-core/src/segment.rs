@@ -7,6 +7,7 @@ use crate::codec::{
 use crate::dict::{build_dicts, TermDict, TermMeta};
 use crate::doc::{deserialize_null_default, DocInput, FilterSpec};
 use crate::infix::InfixDict;
+use crate::maintenance::with_own_threads;
 use crate::memtable::{canonical_key, CanonicalKey};
 use crate::own::file::OwnFile;
 use crate::own::{self, sort_key_of, SortKey, Table};
@@ -269,7 +270,7 @@ pub enum CachedFilter {
 
 #[cfg(target_env = "gnu")]
 #[expect(unsafe_code, reason = "glibc malloc_trim returns temporary build arenas to the OS")]
-fn trim_allocator() {
+pub(crate) fn trim_allocator() {
     extern "C" {
         fn malloc_trim(pad: usize) -> i32;
     }
@@ -279,7 +280,7 @@ fn trim_allocator() {
 }
 
 #[cfg(not(target_env = "gnu"))]
-fn trim_allocator() {}
+pub(crate) fn trim_allocator() {}
 
 struct DocBlockCache {
     seg_id: u64,
@@ -876,6 +877,11 @@ fn sync_segment_dir(index_dir: &Path, pool: Option<&rayon::ThreadPool>) -> io::R
 
 /// Build an empty immutable segment (0 documents) so an index can start empty and accept live writes / CDC.
 pub fn build_empty_segment(index_dir: &Path, schema: &IndexSchema) -> io::Result<SegmentMeta> {
+    // The steps for all segments would start the threads of the shared pool, which stay.
+    with_own_threads(1, || empty_segment(index_dir, schema))
+}
+
+fn empty_segment(index_dir: &Path, schema: &IndexSchema) -> io::Result<SegmentMeta> {
     fs::create_dir_all(index_dir)?;
     File::create(index_dir.join("postings.bin"))?;
     File::create(index_dir.join("positions.bin"))?;

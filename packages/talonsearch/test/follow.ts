@@ -616,6 +616,14 @@ export function databaseSuite(
         expect(filled.map(count)).toEqual(filled.map(() => 2));
         expect(count("own")).toBe(1);
         expect(p.log()).toContain("`viewed` is read from table quiet_view every 60s");
+        if (process.platform === "linux") {
+          // Those that filled the indexes have ended, with the memory of each.
+          const threads = () => fs.readdirSync(`/proc/${p.process.pid}/task`).length;
+          await until(
+            () => `${threads()} threads`,
+            async () => threads() <= 10,
+          );
+        }
         db.exec("INSERT INTO quiet VALUES (3, 'Three')");
         await until(p.log, async () => count("followed") === 3);
         if (tellsVisibility) {

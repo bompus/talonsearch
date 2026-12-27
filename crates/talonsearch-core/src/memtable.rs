@@ -1365,7 +1365,10 @@ impl L0Memtable {
             Ok((frames, group.finish()))
         };
         let (frames, groups) = if docs.len() >= 64 {
-            crate::maintenance::POOL_HAS_WRITTEN.store(true, Ordering::Relaxed);
+            // The threads of a pool that ends, as in `with_own_threads`, keep nothing.
+            if rayon::current_thread_index().is_none() {
+                crate::maintenance::POOL_HAS_WRITTEN.store(true, Ordering::Relaxed);
+            }
             let (all, size) = (docs.len(), group_size(docs.len()));
             let after = |n: usize| all.saturating_sub((n + 1) * size);
             let groups = docs.into_par_iter().chunks(size).enumerate();

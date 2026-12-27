@@ -18,7 +18,10 @@ use std::time::Duration;
 use talonsearch_cdc_common::followed::{inner_query, require_same_text, Gate};
 use talonsearch_cdc_common::{write_atomic_file, Column, RowLayout, RowReader, TableMapping};
 use talonsearch_core::mapping::xxh64;
-use talonsearch_core::{sync_dir, DocInput, DocMapper, FilterSpec, SyncReport, TalonEngine};
+use talonsearch_core::{
+    default_threads, sync_dir, with_own_threads, DocInput, DocMapper, FilterSpec, SyncReport,
+    TalonEngine,
+};
 use talonsearch_mysql_cdc::wire::{self as mysql, MysqlReplConfig, SslMode};
 use talonsearch_mysql_cdc::{MysqlCdcProcessor, BINLOG_BEGAN_AGAIN, READ_AGAIN, SCHEMA_DRIFT};
 use talonsearch_pg_cdc::pgoutput::{format_lsn, parse_lsn};
@@ -397,6 +400,16 @@ pub(crate) type OnDoc<'a> = dyn FnMut(DocInput) -> io::Result<()> + 'a;
 
 /// The same with the documents of `read`, from the source `rows`, for as long as the gate is open.
 pub(crate) fn sync_rows(
+    eng: &TalonEngine,
+    rows: &str,
+    allow_empty: bool,
+    gate: &Gate,
+    read: impl FnOnce(&mut OnDoc<'_>) -> io::Result<()> + Send,
+) -> io::Result<SyncReport> {
+    with_own_threads(default_threads(), || sync_here(eng, rows, allow_empty, gate, read))
+}
+
+fn sync_here(
     eng: &TalonEngine,
     rows: &str,
     allow_empty: bool,

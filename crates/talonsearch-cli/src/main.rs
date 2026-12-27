@@ -1053,6 +1053,7 @@ impl ToUpgrade {
 }
 
 fn cmd_serve(cfg: &Config) -> io::Result<()> {
+    talonsearchd::free_memory_soon();
     // Without a listener this only follows, and is ready when the indexes are.
     let only_follows = cfg.http.is_none() && cfg.http_unix.is_none();
     if only_follows && cfg.indexes.iter().all(|i| i.source.is_none()) {
