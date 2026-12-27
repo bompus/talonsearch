@@ -1462,8 +1462,10 @@ mod tests {
             let raw = text.repeat(times).into_bytes();
             let mut packed = Vec::with_capacity(zstd::zstd_safe::compress_bound(raw.len()));
             assert!(packer.pack(&raw, &mut packed));
-            // The second records no size.
-            let packed = [packed, zstd::encode_all(&raw[..], 3).unwrap()];
+            // The second records no size, as its packer is not told where the text ends.
+            let mut unsized_packer = zstd::Encoder::new(Vec::new(), 3).unwrap();
+            std::io::Write::write_all(&mut unsized_packer, &raw).unwrap();
+            let packed = [packed, unsized_packer.finish().unwrap()];
             assert_eq!(zstd::zstd_safe::get_frame_content_size(&packed[1]).ok().flatten(), None);
             for packed in &packed {
                 assert!(zstd_decompress_into(packed, None, &mut out), "{times}");
