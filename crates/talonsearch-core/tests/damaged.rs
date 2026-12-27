@@ -660,6 +660,37 @@ fn a_list_of_ids_fails_only_when_it_needs_damaged_ids() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn a_log_that_needs_no_damaged_id_is_read() {
+    use std::os::unix::fs::FileExt;
+    let root = std::env::temp_dir().join(format!("talon_damaged_log_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let writer = TalonEngine::create_empty(&root, IndexSchema::default()).unwrap();
+    let doc = |id| DocInput { id, title: "mug".into(), ..DocInput::default() };
+    writer.upsert((1..=6000).map(|n| doc(n * 1000)).collect()).unwrap();
+    writer.flush_l0(1).unwrap();
+    // With this, the writer has checked all IDs. It would refuse to write later.
+    writer.upsert(vec![doc(7_000_000), doc(1000)]).unwrap();
+    let ids = newest_segment(&root).join("docids.bin");
+    let ids = std::fs::File::options().read(true).write(true).open(ids).unwrap();
+    let (last, mut byte) = (ids.metadata().unwrap().len() - 1, [0]);
+    ids.read_exact_at(&mut byte, last).unwrap();
+    ids.write_all_at(&[byte[0] ^ 1], last).unwrap();
+
+    let reader = TalonEngine::open_read_only_live(&root).unwrap();
+    assert_eq!(reader.get_doc(7_000_000).unwrap(), Some(doc(7_000_000)));
+    writer.upsert(vec![doc(7_000_001)]).unwrap();
+    assert_eq!(reader.get_doc(7_000_001).unwrap(), Some(doc(7_000_001)));
+    writer.upsert(vec![doc(6_000_000)]).unwrap();
+    for _ in 0..2 {
+        damage(reader.get_doc(7_000_000), "a reader that needs a damaged ID");
+    }
+    drop((reader, writer));
+    damage(TalonEngine::open(&root), "a log that needs a damaged ID");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// 6,000 documents with `mug` in a segment whose last IDs are damaged, and two with `cup` in another.
 fn many_ids_of_which_some_are_damaged(root: &Path) {
     let _ = std::fs::remove_dir_all(root);

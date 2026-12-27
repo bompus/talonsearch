@@ -895,10 +895,8 @@ impl EngineCore {
             schema,
             manifest.wal_avgdl.unwrap_or_else(|| init_meta.avgdl()),
         )?;
-        if !ext_tombstones.is_empty() {
-            segments.iter().try_for_each(|seg| seg.check_ids())?;
-        }
-        let tombstones = apply_ext_tombstones(&segments, init_ts, &ext_tombstones);
+        // Only the IDs that it needs have to be right.
+        let tombstones = whole(|| Ok(apply_ext_tombstones(&segments, init_ts, &ext_tombstones)))?;
         let meta = aggregate_meta(&segments, &tombstones);
         Ok(EngineSnapshot {
             generation,
@@ -1186,9 +1184,10 @@ impl EngineCore {
         }
 
         if shm_gen == cur.generation && shm_wal > cur.wal_offset {
-            if let Some(raw) = self.read_published_wal(cur.wal_offset, shm_wal, shm_gen) {
-                // Before anything changes, because the documents that go are found by their IDs.
-                cur.check_ids()?;
+            let raw = self.read_published_wal(cur.wal_offset, shm_wal, shm_gen);
+            // The documents that go are found by their IDs. When some of those are damaged, a snapshot of
+            // its own tells whether they are needed, and nothing has changed if they are.
+            if let Some(raw) = raw.filter(|_| cur.check_ids().is_ok()) {
                 let mut ids = Vec::new();
                 let used = cur.l0.apply_frames(&raw, &self.schema, &mut ids);
                 if used == raw.len() {
