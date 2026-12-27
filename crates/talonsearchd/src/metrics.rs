@@ -72,6 +72,11 @@ struct SlowSearch {
     filters: Vec<String>,
     excluded_words: usize,
     sort_by: SortBy,
+    /// Names of own fields that order the hits and whose values are counted.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    sort: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    facets: Vec<String>,
     limit: usize,
     offset: usize,
     need_exact_total: bool,
@@ -142,6 +147,8 @@ impl SlowLog {
             filters: filters_of(&req.filter),
             excluded_words: req.exclude_terms.len(),
             sort_by: req.sort_by,
+            sort: req.sort.iter().map(ToString::to_string).collect(),
+            facets: req.facets.iter().map(|facet| facet.name().to_owned()).collect(),
             limit: req.limit,
             offset: req.offset,
             need_exact_total: req.need_exact_total,

@@ -23,6 +23,11 @@ pub struct OwnCount {
 }
 
 impl OwnCount {
+    /// The field that is counted.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     pub(crate) fn field(&self) -> (&str, FieldKind) {
         (&self.name, self.kind)
     }

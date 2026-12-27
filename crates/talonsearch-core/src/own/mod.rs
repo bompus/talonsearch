@@ -10,7 +10,7 @@ mod counts;
 mod few;
 pub(crate) mod file;
 mod filter;
-pub(crate) mod inner;
+pub mod inner;
 pub(crate) mod order;
 pub(crate) mod segment;
 mod sort;

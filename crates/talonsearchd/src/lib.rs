@@ -58,7 +58,10 @@ const MAX_MSEARCH_BATCH: usize = 128;
 /// Documents that one call gets by their IDs, and bytes of their JSON together.
 const MAX_GET_DOCS: usize = 1000;
 const MAX_GET_BYTES: usize = 16 * 1024 * 1024;
-const GET_OPTIONS: &str = "q, tenant_id, status, category, year_min, year_max, sort_by, limit, offset, need_exact_total, need_facets, enable_proximity_boost, highlight, highlight_pre, highlight_post, snippet_chars, include_docs, explain, profile, correct_typos, suggest_spelling, strict_syntax, w_title, w_code, w_body";
+const GET_OPTIONS: &str = "q, tenant_id, status, category, year_min, year_max, sort_by, limit, offset, need_exact_total, need_facets, facets, sort, enable_proximity_boost, highlight, highlight_pre, highlight_post, snippet_chars, include_docs, explain, profile, correct_typos, suggest_spelling, strict_syntax, w_title, w_code, w_body";
+/// Options of a query string that are filters on an index with a field of that name. Such an index takes the
+/// option in a POST body only.
+const MAYBE_FIELDS: [&str; 3] = ["profile", "facets", "sort"];
 const COMPLETE_OPTIONS: &str = "q, tenant_id, status, category, year_min, year_max, limit";
 
 fn has_option(options: &str, name: &str) -> bool {
@@ -702,8 +705,7 @@ fn parse_complete_body(body: &[u8], mapper: &DocMapper) -> Result<CompleteReques
 /// Refuses the options of a search that are not in `options`.
 fn refuse_other_options(qs: &str, mapper: &DocMapper, options: &str) -> Result<(), String> {
     let keys = qs.split('&').map(|pair| pair.split_once('=').map_or(pair, |(k, _)| k));
-    // On an index with a field called `profile`, this is a filter.
-    let mut other = keys.filter(|&k| k != "profile" || !mapper.has_field(k));
+    let mut other = keys.filter(|&k| !MAYBE_FIELDS.contains(&k) || !mapper.has_field(k));
     match other.find(|&k| has_option(GET_OPTIONS, k) && !has_option(options, k)) {
         Some(k) => Err(format!("unknown query parameter `{k}` (use {options})")),
         None => Ok(()),
@@ -803,6 +805,11 @@ fn add_mapped_filter(f: &mut Map<String, Value>, key: String, val: String) -> Re
     }
 }
 
+/// The fields in `facets` or `sort` of a query string, such as `price,-created_at`.
+fn names_in(list: &str) -> Value {
+    list.split(',').map(str::trim).filter(|name| !name.is_empty()).collect()
+}
+
 /// Takes a filter from a query string. With two values for one, a caller could mean either.
 fn set_once<T>(slot: &mut Option<T>, key: &str, val: T) -> Result<(), String> {
     match slot.replace(val) {
@@ -825,6 +832,8 @@ fn parse_get_search_query(
     let mut sort_by = SortBy::Relevance;
     let mut need_exact_total = false;
     let mut need_facets = false;
+    let mut facets = Vec::new();
+    let mut sort = Vec::new();
     let mut enable_proximity_boost = true;
     let mut highlight = false;
     let mut include_docs = false;
@@ -902,6 +911,8 @@ fn parse_get_search_query(
             "need_facets" if !val.is_empty() => {
                 need_facets = parse_bool_param(raw_k, &val)?;
             }
+            "facets" if !mapper.has_field(raw_k) => facets = mapper.read_facets(&names_in(&val))?,
+            "sort" if !mapper.has_field(raw_k) => sort = mapper.read_sort(&names_in(&val))?,
             "enable_proximity_boost" if !val.is_empty() => {
                 enable_proximity_boost = parse_bool_param(raw_k, &val)?;
             }
@@ -923,8 +934,6 @@ fn parse_get_search_query(
             "strict_syntax" if !val.is_empty() => {
                 strict_syntax = parse_bool_param(raw_k, &val)?;
             }
-            // On an index with a field called `profile`, this is a filter. Such an index takes the
-            // option in a POST body only.
             "profile" if !mapper.has_field("profile") => {
                 profile = !val.is_empty() && parse_bool_param(raw_k, &val)?;
             }
@@ -945,7 +954,7 @@ fn parse_get_search_query(
                 w_body = Some(parse_non_neg_f32_param("w_body", &val)?);
             }
             // Without a value, the same as left out.
-            _ if raw_k != "profile" && has_option(GET_OPTIONS, raw_k) => {}
+            _ if !MAYBE_FIELDS.contains(&raw_k) && has_option(GET_OPTIONS, raw_k) => {}
             other if !mapper.is_plain() => {
                 add_mapped_filter(&mut mapped_filter, percent_decode(other)?, val)?;
             }
@@ -957,6 +966,9 @@ fn parse_get_search_query(
                 return Err(format!("unknown query parameter `{other}`{hint}"));
             }
         }
+    }
+    if !sort.is_empty() && sort_by != SortBy::Relevance {
+        return Err("a search takes `sort` or `sort_by`, not both".to_owned());
     }
     if !mapped_filter.is_empty() {
         filter = mapper.read_filter(Value::Object(mapped_filter)).map_err(|e| {
@@ -991,8 +1003,8 @@ fn parse_get_search_query(
         sort_by,
         need_exact_total,
         need_facets,
-        facets: Vec::new().into(),
-        sort: Vec::new().into(),
+        facets: facets.into(),
+        sort: sort.into(),
         after: Vec::new().into(),
         enable_proximity_boost,
         highlight,
@@ -3353,6 +3365,87 @@ mod tests {
             assert!(ask(false, path, &number).0.starts_with("20"), "{path}");
             let text = body.replace('F', r#"{"code":"9007199254740992"}"#);
             assert!(ask(true, path, &text).0.starts_with("20"), "{path}");
+        }
+        drop(reg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_way_to_search_takes_facets_and_an_order() {
+        let dir = std::env::temp_dir().join(format!("talon_own_http_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let schema = r#"{"filters": {"price": "number", "brand": "text", "sale": "boolean"}}"#;
+        for name in ["a", "b"] {
+            let schema = serde_json::from_str(schema).unwrap();
+            let index = TalonEngine::create_empty(&dir.join(name), schema).unwrap();
+            let first = if name == "a" { 1 } else { 4 };
+            let doc = |id: u32| {
+                let brand = if id % 2 == 0 { "even" } else { "odd" };
+                serde_json::json!({ "id": id, "title": "mug", "price": id * 10, "brand": brand })
+            };
+            let docs: Vec<Value> = (first..first + 3).map(doc).collect();
+            let docs = serde_json::to_vec(&docs).unwrap();
+            index.upsert(index.mapper().parse_docs(&docs).unwrap()).unwrap();
+        }
+        let slow = SlowLog::new(Some(Duration::ZERO), false);
+        let reg = IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow).unwrap();
+        let reg = Arc::new(reg);
+        let ask = |method: &str, path: &str, query: &str, body: &str| -> Value {
+            let (mut out, plain) = (Vec::new(), (false, ids::Accepted::default()));
+            let body = body.as_bytes();
+            dispatch_http(method, path, query, body, plain, &reg, &mut out, &mut None);
+            serde_json::from_slice(&out).unwrap()
+        };
+        let order = |found: &Value| -> Vec<u64> {
+            let hits = found["hits"].as_array().unwrap_or_else(|| panic!("{found}"));
+            hits.iter().map(|hit| hit["id"].as_u64().unwrap()).collect()
+        };
+        let options = r#""sort":["-price"],"facets":["brand"]"#;
+        let found = [
+            ask("GET", "/indexes/a/search", "q=mug&sort=-price&facets=brand", ""),
+            ask("POST", "/indexes/a/search", "", &format!(r#"{{"q":"mug",{options}}}"#)),
+            ask(
+                "POST",
+                "/indexes/a/search",
+                "",
+                &format!(r#"{{"query":{{"kind":"terms","terms":["mug"]}},{options}}}"#),
+            ),
+            ask("POST", "/indexes/a/msearch", "", &format!(r#"[{{"q":"mug",{options}}}]"#))
+                ["results"][0]
+                .clone(),
+        ];
+        for found in found {
+            assert_eq!(order(&found), [3, 2, 1]);
+            assert_eq!(found["hits"][0]["sort"], serde_json::json!([30]));
+            let odd = serde_json::json!({ "value": "odd", "count": 2 });
+            assert_eq!(found["counts"]["brand"]["values"][0], odd);
+        }
+        let both = format!(r#"{{"indexes":["a","b"],"q":"mug",{options}}}"#);
+        let both = ask("POST", "/search", "", &both);
+        assert_eq!(order(&both), [6, 5, 4, 3, 2, 1]);
+        assert_eq!(both["counts"]["brand"]["values"][1]["count"], 3);
+
+        assert_eq!(
+            order(&ask("GET", "/indexes/a/search", "q=mug&brand=odd&sort=price", "")),
+            [1, 3]
+        );
+        let page =
+            r#"{"q":"mug","sort":["price","id"],"after":[10,1],"filter":{"price":{"max":25}}}"#;
+        assert_eq!(order(&ask("POST", "/indexes/a/search", "", page)), [2]);
+        let logged = ask("GET", "/slow", "", "")["searches"][0].clone();
+        assert_eq!(
+            (&logged["filters"], &logged["sort"]),
+            (&serde_json::json!(["price"]), &serde_json::json!(["price", "id"]))
+        );
+
+        for (query, wanted) in [
+            ("sort=prise", "`sort` names `prise`"),
+            ("facets=title", "facet `title` is not in `filters`; the fields to count are price"),
+            ("sort=price&sort_by=id_asc", "a search takes `sort` or `sort_by`, not both"),
+            ("price=cheap", "filter `price` must be a number"),
+        ] {
+            let said = ask("GET", "/indexes/a/search", &format!("q=mug&{query}"), "");
+            assert!(said["error"].as_str().unwrap_or_default().contains(wanted), "{query}: {said}");
         }
         drop(reg);
         let _ = fs::remove_dir_all(&dir);

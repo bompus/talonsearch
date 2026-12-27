@@ -11,7 +11,7 @@ use std::sync::LazyLock;
 
 static MADE_HERE: LazyLock<u64> = LazyLock::new(|| RandomState::new().hash_one("own"));
 
-pub(crate) trait Inner: Serialize + DeserializeOwned {
+pub trait Inner: Serialize + DeserializeOwned {
     fn refused<E: Error>() -> E;
 }
 
@@ -48,7 +48,7 @@ struct Made {
     list: String,
 }
 
-pub(crate) fn serialize<T: Inner, S: Serializer>(list: &[T], s: S) -> Result<S::Ok, S::Error> {
+pub fn serialize<T: Inner, S: Serializer>(list: &[T], s: S) -> Result<S::Ok, S::Error> {
     let list = serde_json::to_string(list).map_err(serde::ser::Error::custom)?;
     Made { by: *MADE_HERE, list }.serialize(s)
 }
@@ -57,7 +57,7 @@ pub(crate) fn to_value<T: Inner>(list: &[T]) -> Result<serde_json::Value, String
     serialize(list, serde_json::value::Serializer).map_err(|e| e.to_string())
 }
 
-pub(crate) fn deserialize<'de, T: Inner, D: Deserializer<'de>>(d: D) -> Result<Few<T>, D::Error> {
+pub fn deserialize<'de, T: Inner, D: Deserializer<'de>>(d: D) -> Result<Few<T>, D::Error> {
     let made = Made::deserialize(d).ok().filter(|made| made.by == *MADE_HERE);
     let list: Option<Vec<T>> = made.and_then(|made| serde_json::from_str(&made.list).ok());
     list.map(Few::from).ok_or_else(T::refused)

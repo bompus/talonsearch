@@ -6,6 +6,7 @@ use crate::mapping::kind_of;
 use crate::several::MAX_INDEXES;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::fmt;
 
 /// What one search can be sorted by, one after the other.
 pub const MAX_SORTS: usize = 8;
@@ -17,6 +18,15 @@ pub struct OwnSort {
     pub(crate) by: SortBy,
     /// The largest first, the latest, or the last of the alphabet.
     pub(crate) descending: bool,
+}
+
+/// As a caller writes it: `price`, or `-price` for the other direction.
+impl fmt::Display for OwnSort {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let sign = if self.descending { "-" } else { "" };
+        let name = if let SortBy::Field(name, _) = &self.by { name } else { "id" };
+        write!(f, "{sign}{name}")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]

@@ -6,6 +6,7 @@ use crate::doc::{
     MAX_SEARCH_OFFSET,
 };
 use crate::mapping::DocMapper;
+use crate::own::{self, After, Few, OwnCount, OwnSort};
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{Error, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -69,6 +70,12 @@ pub struct SearchBody {
     need_exact_total: bool,
     #[serde(default)]
     need_facets: bool,
+    #[serde(default, with = "own::inner")]
+    facets: Few<OwnCount>,
+    #[serde(default, with = "own::inner")]
+    sort: Few<OwnSort>,
+    #[serde(default, with = "own::inner")]
+    after: Few<After>,
     #[serde(default = "default_proximity_boost")]
     enable_proximity_boost: bool,
     #[serde(default)]
@@ -125,9 +132,9 @@ impl SearchBody {
                     offset,
                     need_exact_total: self.need_exact_total,
                     need_facets: self.need_facets,
-                    facets: Vec::new().into(),
-                    sort: Vec::new().into(),
-                    after: Vec::new().into(),
+                    facets: self.facets,
+                    sort: self.sort,
+                    after: self.after,
                     enable_proximity_boost: self.enable_proximity_boost,
                     include_docs: self.include_docs,
                     highlight_pre: self.highlight_pre,
@@ -162,9 +169,9 @@ impl SearchBody {
             sort_by: self.sort_by,
             need_exact_total: self.need_exact_total,
             need_facets: self.need_facets,
-            facets: Vec::new().into(),
-            sort: Vec::new().into(),
-            after: Vec::new().into(),
+            facets: self.facets,
+            sort: self.sort,
+            after: self.after,
             enable_proximity_boost: self.enable_proximity_boost,
             highlight: self.highlight,
             include_docs: self.include_docs,

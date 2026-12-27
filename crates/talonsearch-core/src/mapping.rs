@@ -7,7 +7,7 @@ use crate::analyzer::damerau_levenshtein_bounded;
 use crate::doc::{missing_tenant, DocInput, FilterSpec, SearchHit, SearchResponse};
 use crate::html;
 use crate::json::{read_json, read_json_object};
-use crate::own::{self, OwnFields, OwnFilter};
+use crate::own::{self, OwnCount, OwnFields, OwnFilter, OwnSort};
 use crate::schema::{IdType, IndexSchema, UnknownFields};
 use crate::text_query::{BuiltIn, FieldNames};
 use rayon::prelude::*;
@@ -1207,16 +1207,24 @@ impl DocMapper {
         }
     }
 
+    /// Reads the facets that a caller asks for: `["brand", { "field": "price", "buckets": [10, 50] }]`.
+    pub fn read_facets(&self, given: &Value) -> Result<Vec<OwnCount>, String> {
+        own::read_counts(&self.own, given, self.js_numbers)
+    }
+
+    /// Reads the order that a caller asks for: `["price", "-created_at"]`.
+    pub fn read_sort(&self, given: &Value) -> Result<Vec<OwnSort>, String> {
+        own::read_sort(&self.own, self.id_name(), given)
+    }
+
     /// Reads `sort` and `after`.
     fn rewrite_sort(&self, req: &mut Map<String, Value>) -> Result<(), String> {
-        let sorts = match req.get("sort") {
-            None | Some(Value::Null) => Vec::new(),
-            Some(given) => own::read_sort(&self.own, self.id_name(), given)?,
-        };
-        if req.contains_key("sort") {
+        let mut sorts = Vec::new();
+        if let Some(given) = req.remove("sort").filter(|given| !given.is_null()) {
             if req.get("sort_by").is_some_and(|by| !by.is_null()) {
                 return Err("a search takes `sort` or `sort_by`, not both".to_owned());
             }
+            sorts = self.read_sort(&given)?;
             req.insert("sort".to_owned(), own::inner::to_value(&sorts)?);
         }
         let Some(after) = req.remove("after").filter(|after| !after.is_null()) else {
@@ -1248,9 +1256,8 @@ impl DocMapper {
             let spec = self.read_filter(f.take())?;
             *f = serde_json::to_value(spec).map_err(|e| e.to_string())?;
         }
-        if let Some(facets) = o.get_mut("facets") {
-            let counts = own::read_counts(&self.own, facets, self.js_numbers)?;
-            *facets = own::inner::to_value(&counts)?;
+        if let Some(facets) = o.remove("facets").filter(|facets| !facets.is_null()) {
+            o.insert("facets".to_owned(), own::inner::to_value(&self.read_facets(&facets)?)?);
         }
         self.rewrite_sort(o)?;
         if let Some(Value::Object(w)) = o.get_mut("field_weights") {
