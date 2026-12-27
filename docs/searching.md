@@ -56,7 +56,7 @@ More about patterns:
   - Signs, spaces and capitals do not count: `"*foo bar*"` also finds `Foo-Bar` and `foo, bar`.
   - It finds the other forms of the words too, as every search does: `"*id leave"` finds `paid leaving`, and `"*id leavin*"` finds `paid leave` once `leaving` is in the index. With `"stemmer": "none"` it does not.
   - A single word that is cut at both ends needs two letters or more.
-  - It can stand beside other parts, with `~3`, and in a field: `@title "*foo bar*" AND nurse`. Beside other parts, each cut end counts as one of the 32 parts; with two or three letters it counts as 4, and with one letter as 8.
+  - It can stand beside other parts, with `~3`, and in a field: `@title "*foo bar*" AND nurse`. Beside other parts, each cut end of a phrase of several words counts as one of the 32 parts; with two or three letters it counts as 4, and with one letter as 8.
 - **One letter can be slow** in an index with very many different words, such as codes: about 150 ms for `1*` over 1.1 million codes in 10 million documents.
 - Typos are counted in UTF-8 bytes, in words of up to 63 bytes.
 

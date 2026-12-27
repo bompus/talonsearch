@@ -1508,3 +1508,43 @@ fn a_word_in_two_places_is_corrected_whichever_comes_first() {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn a_limit_is_the_same_for_a_search_as_text_and_as_json() {
+    let (dir, engine) = engine_with("combined_limits", &[], true);
+    // Each as text and as JSON, and whether many of them fit.
+    for (text, word, open_start, open_end, most) in [
+        ("\"?*\"", "?", false, true, 32),
+        ("\"*??*\"", "??", true, true, 32),
+        ("\"*?\"", "?", true, false, 4),
+        ("\"*?mily\"", "?mily", true, false, 32),
+    ] {
+        for count in [most, most + 1] {
+            let letter = |i: usize| char::from_u32(0x430 + i as u32).unwrap().to_string();
+            let texts: Vec<String> = (0..count).map(|i| text.replace('?', &letter(i))).collect();
+            // In two fields, or the parts of words are one list with a limit of its own.
+            let texts: Vec<String> = (0..)
+                .zip(texts)
+                .map(|(i, t)| format!("@{} {t}", ["title", "body"][i % 2]))
+                .collect();
+            let typed = ParsedSearchRequest {
+                query: texts.join(" AND "),
+                ..ParsedSearchRequest::default()
+            };
+            let all = (0..count).map(|i| QueryKind::Phrase {
+                terms: vec![word.replace('?', &letter(i))],
+                slop: 0,
+                open_start,
+                open_end,
+                field_mask: [FieldMask::Title, FieldMask::Body][i % 2],
+                highlight: false,
+            });
+            let json = combined([all.collect(), vec![], vec![], vec![]]);
+            let fits =
+                [typed.into_search_request(engine.mapper()).is_ok(), json.check_size().is_ok()];
+            assert_eq!(fits, [count == most; 2], "{count} of {text}");
+        }
+    }
+    drop(engine);
+    let _ = std::fs::remove_dir_all(&dir);
+}

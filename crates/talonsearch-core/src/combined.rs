@@ -50,6 +50,12 @@ fn add_up(query: &QueryKind, depth: usize, size: &mut Size) -> Result<(), String
         );
     }
     let QueryKind::Combined { all, any, none, prefer, .. } = query else {
+        // It is a pattern, as the text `"a*"` is `a*`.
+        if matches!(query, QueryKind::Phrase { terms, open_end: true, .. } if terms.len() == 1) {
+            size.words += 1;
+            size.parts += 1;
+            return Ok(());
+        }
         let words = query.word_count();
         size.words += words;
         // Each substring reads lists of its own, and so does each cut end of a phrase.
@@ -327,6 +333,7 @@ mod tests {
         let parts = |n: usize| json!({ "kind": "infix_terms", "needles": words(n) });
         let any = |parts: Vec<Value>| json!({ "kind": "combined", "any": parts });
         let cut = |start: &str, end: &str| json!({ "kind": "phrase", "terms": [start, end], "open_start": true, "open_end": true });
+        let one = |word: &str, start: bool, end: bool| json!({ "kind": "phrase", "terms": [word], "open_start": start, "open_end": end });
         for (query, why) in [
             (any((0..16).map(|i| cut("mily", &format!("lea{i}"))).collect()), ""),
             (any((0..17).map(|i| cut("mily", &format!("lea{i}"))).collect()), "34 parts"),
@@ -335,6 +342,10 @@ mod tests {
             (any(vec![cut("s", "a"), cut("e", "t")]), ""),
             (any(vec![cut("s", "a"), cut("e", "t"), start(1)]), "33 parts"),
             (cut("s", "a"), ""),
+            (any((0..32).map(|i| one(&format!("{i}"), i % 2 == 0, true)).collect()), ""),
+            (any((0..33).map(|i| one(&format!("{i}"), i % 2 == 0, true)).collect()), "33 parts"),
+            (any((0..4).map(|_| one("s", true, false)).collect()), ""),
+            (any((0..5).map(|_| one("s", true, false)).collect()), "40 parts"),
             (any(starts(32)), ""),
             (any(starts(33)), "33 parts; the most is 32"),
             (json!({ "kind": "combined", "all": starts(16), "none": starts(17) }), "33 parts"),
