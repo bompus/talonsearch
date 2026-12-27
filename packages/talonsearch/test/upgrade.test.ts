@@ -392,6 +392,11 @@ test("killed at any time, it leaves all documents, and the next one ends it", as
 
   let killed = 0;
   for (let n = 0; n < 24; n++) {
+    if (n % 2 === 1) {
+      // As after a power loss: others were told of less of the log than there is.
+      const state = fs.readFileSync(path.join(index, "state.shm"));
+      fs.writeFileSync(path.join(index, "state.shm"), state.fill(0, 16, 24));
+    }
     const upgrade = spawn(BIN, ["upgrade", "notes"], { cwd: dir, stdio: "ignore" });
     const end = new Promise<NodeJS.Signals | null>((done) =>
       upgrade.once("exit", (_, signal) => done(signal)),

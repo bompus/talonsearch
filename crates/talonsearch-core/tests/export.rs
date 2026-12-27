@@ -462,6 +462,31 @@ fn a_broken_end_of_the_log_is_named_when_nobody_knows_whether_it_is_a_loss() {
     }
 }
 
+/// The length of a change says where the next one begins.
+#[test]
+fn a_change_with_a_wrong_length_costs_only_itself() {
+    let dir = TempDir::new("length");
+    let eng = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+    let doc = |id| DocInput { id, title: format!("title {id}"), ..DocInput::default() };
+    for id in 1..=5 {
+        eng.upsert(vec![doc(id)]).unwrap();
+    }
+    eng.delete_live(1).unwrap();
+    drop(eng);
+    let log = dir.0.join("l0.wal");
+    let mut bytes = fs::read(&log).unwrap();
+    let second = 9 + u32::from_le_bytes(*bytes.first_chunk().unwrap()) as usize;
+    bytes[second + 2] ^= 8;
+    fs::write(&log, bytes).unwrap();
+    let (docs, errors) = read(&dir.0);
+    assert_eq!(docs, [doc(3), doc(4), doc(5)]);
+    assert!(
+        errors.len() == 1 && errors[0].contains("of document 2 is")
+            || errors[0].contains("of document 2,"),
+        "{errors:?}"
+    );
+}
+
 /// `name` feeds both, so no field can give two texts.
 #[test]
 fn a_document_that_the_settings_cannot_give_is_written_and_named() {

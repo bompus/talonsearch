@@ -845,7 +845,7 @@ pub(crate) fn read_logged(raw: &[u8], sure: Option<u64>) -> Logged {
     let mut out = Logged::default();
     let (mut at, mut write) = (0, Vec::new());
     while at < raw.len() {
-        let next = raw[at..].first_chunk::<4>().map_or(usize::MAX, |len| {
+        let mut next = raw[at..].first_chunk::<4>().map_or(usize::MAX, |len| {
             (at + WAL_FRAME_HEAD).saturating_add(u32::from_le_bytes(*len) as usize)
         });
         let change = first_frame(&raw[at..]).and_then(|(tag, payload)| {
@@ -865,7 +865,11 @@ pub(crate) fn read_logged(raw: &[u8], sure: Option<u64>) -> Logged {
                 out.docs.extend(write.drain(..));
             }
         } else {
-            let goes_on = raw.get(next..).is_some_and(|rest| first_frame(rest).is_some());
+            if raw.get(next..).is_none_or(|rest| first_frame(rest).is_none()) {
+                // Its length can be what is wrong.
+                next = change_after(raw, at).unwrap_or(usize::MAX);
+            }
+            let goes_on = next != usize::MAX;
             // A write that was stopped halfway is no loss, as nobody was told that it was there.
             if !goes_on && sure.is_none_or(|sure| at as u64 >= sure) {
                 break;
@@ -902,6 +906,23 @@ pub(crate) fn read_logged(raw: &[u8], sure: Option<u64>) -> Logged {
         ));
     }
     out
+}
+
+/// Where the next whole change begins behind the damaged one at `at`.
+fn change_after(raw: &[u8], at: usize) -> Option<usize> {
+    let is_change = |rest: &[u8]| {
+        let (Some(len), Some(tag)) = (rest.first_chunk::<4>(), rest.get(WAL_FRAME_HEAD - 1)) else {
+            return false;
+        };
+        // Looked at before the checksum, which would take long at every byte.
+        let may_be = match tag & !WAL_MORE {
+            WAL_TAG_DELETE => u32::from_le_bytes(*len) == 8,
+            WAL_TAG_UPSERT | WAL_TAG_UPSERT_EXT => rest.get(WAL_FRAME_HEAD) == Some(&b'{'),
+            _ => false,
+        };
+        may_be && first_frame(rest).is_some()
+    };
+    (at + 1..raw.len()).find(|&next| is_change(&raw[next..]))
 }
 
 /// The ID in what is left of a document in the WAL.

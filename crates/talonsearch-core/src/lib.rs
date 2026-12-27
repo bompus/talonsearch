@@ -247,6 +247,16 @@ enum Access {
     Read(u64, u64),
 }
 
+impl Access {
+    /// How much of the log was there for others, if that is known for this generation.
+    fn published(self, of: u64) -> Option<u64> {
+        match self {
+            Self::Read(generation, offset) if generation == of => Some(offset),
+            _ => None,
+        }
+    }
+}
+
 struct EngineSnapshot {
     generation: u64,
     wal_offset: u64,

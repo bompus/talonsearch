@@ -1,20 +1,35 @@
 //! Builds an index of an earlier format again, from the texts that it has itself.
 //!
 //! New segments are written beside the old ones, and one rename of the manifest puts them in their place,
-//! as when segments are merged. So a stop at any point leaves the old index or the new one. The log and
-//! what else is known of the index stay as they are.
+//! as when segments are merged. So a stop at any point leaves the old index or the new one. What the log
+//! has and what else is known of the index stay as they are.
+//!
+//! All that it changes on the disk, in this order, and what is certain before. The lock of the writer is
+//! held from the start, and the path is absolute.
+//!
+//! 1. Deletes segments, deletions and logs that the manifest does not name, of an attempt that was stopped.
+//!    Every document and all of the log could be read, so nothing in them can be missed.
+//! 2. Writes the log to a new file, and renames it over the old one. What is written was checked in memory.
+//!    It lacks only the end of a write that was stopped, which nobody was told of. A break before that, or
+//!    where it cannot be told, was refused.
+//! 3. Writes new segments in new folders. The room was there. They are deleted again after an error.
+//! 4. Renames a new manifest over the old one. The new segments are whole, on the disk, and have as many
+//!    documents as the old ones, whose texts were checked once more while they were copied. The log, which
+//!    has the newer versions of some, is on the disk.
+//! 5. Opens the index as always, which deletes the old segments. The new manifest is on the disk.
 
 use crate::analyzer::WORD_RULES;
 use crate::checked::whole;
 use crate::maintenance::{is_named, remove_unused, Built};
-use crate::memtable::{read_wal, whole_writes, WalLog};
+use crate::memtable::{read_logged, read_wal, whole_writes, LOG_AGAIN};
 use crate::segment::{format_of, rebuild_segments_into_waves, SegmentTombstones, StoredSegment};
+use crate::shm::ShmReader;
 use crate::{
-    default_threads, EngineCore, EngineManifest, ManifestSegment, StoredDocs, TalonEngine,
+    default_threads, sync_dir, EngineCore, EngineManifest, ManifestSegment, StoredDocs, TalonEngine,
 };
 use parking_lot::Mutex;
-use std::fs;
-use std::io::{self, ErrorKind};
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -75,7 +90,7 @@ impl TalonEngine {
         let from = oldest_format(root_dir, &manifest);
         let mut upgrade = Upgrade { from: from.min(WORD_RULES), to: WORD_RULES, documents: 0 };
         if upgrade.was_needed() {
-            let stored = StoredDocs::open(root_dir)?;
+            let stored = StoredDocs::open_locked(root_dir)?;
             upgrade.documents = stored.len();
             begins(&upgrade);
             build_again(root_dir, manifest, &stored)?;
@@ -115,22 +130,20 @@ pub fn open_upgraded_aloud(root_dir: &Path, who: &str) -> io::Result<TalonEngine
 
 /// The caller holds the lock of the index.
 fn build_again(root_dir: &Path, manifest: EngineManifest, stored: &StoredDocs) -> io::Result<()> {
+    refuse_damage(stored)?;
     // Of an attempt that was stopped, which can take as much room as the index.
     remove_unused(root_dir, |name| is_named(&manifest.segments, name));
     refuse_without_room(root_dir, &manifest, free_space(root_dir))?;
-    refuse_damage(stored)?;
     for damaged in stored.damaged_lists() {
         crate::log!("talonsearch: {damaged}; the upgrade makes them again from the texts");
     }
     // Some old segments have an earlier version of what is in the log. They are not taken over, so the
     // log has to be on the disk before those segments go.
-    let log = root_dir.join("l0.wal");
-    let len = whole_writes(&read_wal(&log, 0, u64::MAX)?) as u64;
-    WalLog::open(&log, len)?.sync()?;
+    save_log(root_dir, manifest.generation)?;
     at_step("ready", root_dir);
     // Opened again, so that all that is copied is checked again: a part is checked only once, and what the
     // disk damages after that would get a right checksum.
-    let stored = StoredDocs::open(root_dir)?;
+    let stored = StoredDocs::open_locked(root_dir)?;
     refuse(stored.problems().to_vec())?;
     let segments: Vec<&StoredSegment> = stored.segments().iter().map(|(s, _)| s).collect();
     let dead: Vec<SegmentTombstones> =
@@ -175,6 +188,32 @@ fn build_again(root_dir: &Path, manifest: EngineManifest, stored: &StoredDocs) -
     written?;
     at_step("placed", root_dir);
     Ok(())
+}
+
+/// Writes the log to a new file and puts that in its place. A disk that failed before can say that a sync of
+/// the old one worked although a part is lost.
+fn save_log(root_dir: &Path, generation: u64) -> io::Result<()> {
+    let (place, new) = (root_dir.join("l0.wal"), root_dir.join(LOG_AGAIN));
+    let shm = ShmReader::open(&root_dir.join("state.shm")).ok().map(|shm| shm.snapshot_versions());
+    let sure = shm.and_then(|(of, offset)| (of == generation).then_some(offset));
+    let raw = read_wal(&place, 0, u64::MAX)?;
+    // The bytes that are written, and not those that were read before.
+    refuse(read_logged(&raw, sure).problems)?;
+    if raw.is_empty() {
+        return Ok(());
+    }
+    let written = (|| {
+        let mut file = File::create(&new)?;
+        file.write_all(&raw[..whole_writes(&raw)])?;
+        file.sync_all()?;
+        drop(file);
+        at_step("log", root_dir);
+        fs::rename(&new, &place)
+    })();
+    written.inspect_err(|_| {
+        let _ = fs::remove_file(&new);
+    })?;
+    sync_dir(root_dir)
 }
 
 /// The new segments take about as much room as the old ones, which stay until those are whole.
@@ -418,6 +457,22 @@ mod tests {
         }
     }
 
+    /// Where each change in a log begins, and where the log ends.
+    fn frames(log: &[u8]) -> Vec<usize> {
+        let mut at = vec![0];
+        while let Some(len) = log[at[at.len() - 1]..].first_chunk::<4>() {
+            at.push(at[at.len() - 1] + 9 + u32::from_le_bytes(*len) as usize);
+        }
+        at
+    }
+
+    /// Makes `state.shm` say that so many bytes of the log were there for others, as after a power loss.
+    fn publish(root_dir: &Path, len: usize) {
+        let mut state = fs::read(root_dir.join("state.shm")).unwrap();
+        state[16..24].copy_from_slice(&(len as u64).to_le_bytes());
+        fs::write(root_dir.join("state.shm"), state).unwrap();
+    }
+
     /// Every file, without the one that programs share.
     fn all_bytes(root_dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
         let mut all = Vec::new();
@@ -432,16 +487,76 @@ mod tests {
         all
     }
 
+    /// Whatever `state.shm` says, and wherever the damage is.
+    #[test]
+    fn a_log_with_damage_inside_is_not_written_to() {
+        for format in formats() {
+            let whole = fs::read(format.join("index/l0.wal")).unwrap();
+            let at = frames(&whole);
+            assert!(at.len() > 6 && at[at.len() - 1] == whole.len());
+            let hurt = at.len() / 2;
+            for (what, byte) in [("a text", at[hurt] + 30), ("a length", at[hurt] + 1)] {
+                for published in [Some(at[1]), Some(at[hurt]), Some(whole.len()), None] {
+                    let what = format!("{what}, {published:?}");
+                    let dir = TempDir::new("inside");
+                    copy(&format.join("index"), &dir.0);
+                    let mut log = whole.clone();
+                    log[byte] ^= 1;
+                    fs::write(dir.0.join("l0.wal"), log).unwrap();
+                    match published {
+                        Some(len) => publish(&dir.0, len),
+                        None => fs::remove_file(dir.0.join("state.shm")).unwrap(),
+                    }
+                    // Of an earlier attempt. Nothing is deleted from an index that is damaged.
+                    fs::create_dir(dir.0.join("seg_99")).unwrap();
+                    let before = all_bytes(&dir.0);
+                    let error = TalonEngine::upgrade(&dir.0).unwrap_err().to_string();
+                    assert!(error.contains("l0.wal") && error.contains("stays"), "{what}: {error}");
+                    assert!(all_bytes(&dir.0) == before, "{what}");
+                    assert!(dir.0.join("seg_99").exists(), "{what}");
+                }
+            }
+        }
+    }
+
+    /// The log becomes unreadable after the first look at it.
+    #[test]
+    fn a_log_that_is_damaged_meanwhile_is_not_cut() {
+        for format in formats() {
+            let dir = TempDir::new("meanwhile");
+            copy(&format.join("index"), &dir.0);
+            let place = dir.0.join("l0.wal");
+            let mut log = fs::read(&place).unwrap();
+            let second = frames(&log)[2];
+            log[second + 30] ^= 1;
+            let (to, hurt) = (place.clone(), log.clone());
+            let error = TalonEngine::open_upgraded(&dir.0, move |_| fs::write(to, hurt).unwrap());
+            let error = error.unwrap_err().to_string();
+            assert!(error.contains("l0.wal") && error.contains("stays"), "{error}");
+            assert!(fs::read(&place).unwrap() == log);
+        }
+    }
+
     /// Looks at the files as they are at each step, also with half of the new ones, and goes on from
     /// there as the next start would.
     #[test]
     fn a_stop_at_any_step_leaves_the_old_index_or_the_new_one() {
-        for format in formats() {
+        // Also when a write was stopped halfway, and after a power loss that took what others know.
+        let of = ["whole", "stopped", "lagging", "lagging and stopped"];
+        for (format, log) in formats().iter().flat_map(|f| of.map(|log| (f, log))) {
             let dir = TempDir::new("stops");
             let old = dir.0.join("old");
             copy(&format.join("index"), &old);
             let want = documents(&old);
             let had = files(&old);
+            let mut bytes = fs::read(old.join("l0.wal")).unwrap();
+            if log.starts_with("lagging") {
+                publish(&old, frames(&bytes)[1]);
+            }
+            if log.ends_with("stopped") {
+                bytes.extend([200, 0, 0, 0, 1, 2, 3, 4, 1, b'{']);
+                fs::write(old.join("l0.wal"), bytes).unwrap();
+            }
             let stops = Rc::new(RefCell::new(Vec::new()));
             let (seen, at) = (Rc::clone(&stops), dir.0.clone());
             AT_STEP.set(Box::new(move |step, root| {
@@ -452,9 +567,9 @@ mod tests {
             TalonEngine::upgrade(&old).unwrap();
             AT_STEP.set(Box::new(|_, _| ()));
             let mut stops = stops.take();
-            assert_eq!(stops.len(), 3);
+            assert_eq!(stops.len(), 4);
             // A segment is written file by file, and each of them from its start.
-            let built = stops[1].1.clone();
+            let built = stops[2].1.clone();
             let new = files(&built).into_iter().find(|name| !had.contains(name)).unwrap();
             for n in 0..8 {
                 let to = dir.0.join(format!("part_{n}"));
@@ -478,6 +593,7 @@ mod tests {
                 assert_eq!(documents(&stopped), want, "{step}");
                 // Nothing of the attempt is left, and nothing of the old index.
                 assert_eq!(files(&stopped).len(), 1, "{step} {:?}", files(&stopped));
+                assert!(!stopped.join("l0.wal.again.tmp").exists(), "{step}");
             }
         }
     }

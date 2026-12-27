@@ -110,17 +110,35 @@ impl StoredDocs {
         let schema = EngineCore::read_schema(root_dir)?;
         // A copy of an index can lack it. Then no program has the index open for writing.
         let shm = ShmReader::open(&root_dir.join("state.shm")).ok();
-        let Loaded { segments, logged, problems, others } = EngineCore::until_one_moment(|| {
+        let loaded = EngineCore::until_one_moment(|| {
             let Some(shm) = &shm else {
-                let (generation, loaded) = Self::load(root_dir, Access::Write)?;
+                let (generation, loaded) = Self::load(root_dir, Access::Write, false)?;
                 let now = EngineCore::read_manifest(root_dir)?.generation;
                 return Ok((now == generation).then_some(loaded));
             };
             let loaded = EngineCore::load_at_one_moment(root_dir, shm, |access| {
-                Self::load(root_dir, access)
+                Self::load(root_dir, access, false)
             })?;
             Ok(loaded.map(|(_, loaded)| loaded))
         })?;
+        Ok(Self::checked(schema, loaded))
+    }
+
+    /// `open` for the one that holds the lock of the writer. Reads all of the log, also behind what was
+    /// there for others.
+    pub(crate) fn open_locked(root_dir: &Path) -> io::Result<Self> {
+        let schema = EngineCore::read_schema(root_dir)?;
+        let shm = ShmReader::open(&root_dir.join("state.shm")).ok();
+        let access = shm.map_or(Access::Write, |shm| {
+            let (generation, offset) = shm.snapshot_versions();
+            Access::Read(generation, offset)
+        });
+        Ok(Self::checked(schema, Self::load(root_dir, access, true)?.1))
+    }
+
+    /// Looks for damage in the files beside the documents, too.
+    fn checked(schema: IndexSchema, loaded: Loaded) -> Self {
+        let Loaded { segments, logged, problems, others } = loaded;
         let mut damaged_lists = Vec::new();
         for (name, files) in others {
             let is_wrong = |file: &&Checked| file.all().is_err();
@@ -133,11 +151,11 @@ impl StoredDocs {
             }
         }
         let mapper = Arc::new(DocMapper::new(&schema));
-        Ok(Self { schema, mapper, segments, logged, problems, damaged_lists })
+        Self { schema, mapper, segments, logged, problems, damaged_lists }
     }
 
     /// With the generation that it read.
-    fn load(root_dir: &Path, access: Access) -> io::Result<(u64, Loaded)> {
+    fn load(root_dir: &Path, access: Access, is_locked: bool) -> io::Result<(u64, Loaded)> {
         let manifest = EngineCore::read_manifest(root_dir)?;
         let (mut segments, mut problems, mut others) = (Vec::new(), Vec::new(), Vec::new());
         for entry in &manifest.segments {
@@ -168,12 +186,13 @@ impl StoredDocs {
                 RoaringBitmap::new()
             })));
         }
-        let end = EngineCore::wal_end(root_dir, manifest.generation, access);
-        let raw = read_wal(&root_dir.join("l0.wal"), 0, end)?;
-        let sure = match access {
-            Access::Read(generation, offset) if generation == manifest.generation => Some(offset),
-            _ => None,
+        let end = if is_locked {
+            u64::MAX
+        } else {
+            EngineCore::wal_end(root_dir, manifest.generation, access)
         };
+        let raw = read_wal(&root_dir.join("l0.wal"), 0, end)?;
+        let sure = access.published(manifest.generation);
         let Logged { docs, problems: more } = read_logged(&raw, sure);
         problems.extend(more);
         // With that number, `read_logged` knows.
