@@ -275,6 +275,20 @@ impl Database {
                 ));
             }
         }
+        // PostgreSQL before 13 has no such column.
+        let partitions = self.rows(&format!(
+            "SELECT n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE c.relispartition AND EXISTS (SELECT 1 FROM pg_publication p WHERE p.pubname = {name} AND to_jsonb(p) ->> 'pubviaroot' = 'true')"
+        ))?;
+        for row in partitions {
+            let [Some(schema), Some(table)] = &row[..] else { continue };
+            if tables.iter().any(|t| t.schema == *schema && t.table == *table) {
+                out.push(format!(
+                    "{schema}.{table} is a partition, whose changes the publication {publication} sends under the name of the whole table. Run as its owner: ALTER PUBLICATION {} SET (publish_via_partition_root = false)",
+                    self.quote(publication)
+                ));
+            }
+        }
         Ok(out)
     }
 

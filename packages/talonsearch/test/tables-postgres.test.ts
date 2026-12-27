@@ -43,16 +43,36 @@ if (PG_BIN) {
       const dir = project("tables-publication-index", {
         indexes: { t: { source: { url: "$DATABASE_URL", query, follow: { t: "id" } } } },
       });
-      for (const [made, why] of [
+      exec(`CREATE TABLE p (id int PRIMARY KEY, title text) PARTITION BY RANGE (id);
+        CREATE TABLE p_1 PARTITION OF p FOR VALUES FROM (0) TO (100)`);
+      const partition = project("tables-publication-partition", {
+        indexes: {
+          t: {
+            source: {
+              url: "$DATABASE_URL",
+              query: "SELECT id, title FROM p",
+              follow: { p_1: "id" },
+            },
+          },
+        },
+      });
+      for (const [made, why, of] of [
         [
           "TABLE t WITH (publish = 'insert, update')",
           "SET (publish = 'insert, update, delete, truncate')",
+          dir,
         ],
-        ["TABLE t WHERE (id > 5)", "only some rows of public.t"],
+        ["TABLE t WHERE (id > 5)", "only some rows of public.t", dir],
+        // PostgreSQL then sends the changes of `p_1` as those of `p`.
+        [
+          "TABLE p WHERE (id > 5) WITH (publish_via_partition_root = true)",
+          "public.p_1 is a partition",
+          partition,
+        ],
       ] as const) {
         exec(`CREATE PUBLICATION talonsearch FOR ${made}`);
         for (const command of ["check", "serve"]) {
-          const r = run(dir, [command], { DATABASE_URL: url });
+          const r = run(of, [command], { DATABASE_URL: url });
           expect([r.code, r.out + r.err]).toEqual([1, expect.stringContaining(why)]);
         }
         exec("DROP PUBLICATION talonsearch");
