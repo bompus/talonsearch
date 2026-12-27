@@ -54,6 +54,10 @@ pub const fn pg_kind(oid: u32) -> ColumnKind {
         16 => ColumnKind::Bool,
         20 | 21 | 23 | 26 | 700 | 701 | 1700 => ColumnKind::Number,
         114 | 3802 => ColumnKind::Json,
+        1000 => ColumnKind::BoolList,
+        1005 | 1007 | 1016 | 1021 | 1022 | 1231 => ColumnKind::NumberList,
+        // Of texts, UUIDs and dates.
+        1009 | 1014 | 1015 | 2951 | 1115 | 1182 | 1185 => ColumnKind::TextList,
         _ => ColumnKind::Text,
     }
 }

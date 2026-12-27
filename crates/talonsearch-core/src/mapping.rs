@@ -452,6 +452,11 @@ impl DocMapper {
         self.known_fields().contains(&name)
     }
 
+    /// Whether `name` is one of the fields in `filters`.
+    pub fn is_filter(&self, name: &str) -> bool {
+        self.own.find(name).is_some()
+    }
+
     pub fn has_string_ids(&self) -> bool {
         self.id_type == IdType::String
     }

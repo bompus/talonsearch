@@ -267,7 +267,8 @@ fn date(value: &Value) -> Moment {
         Value::Number(_) => "",
         _ => return wrong("send it as \"2026-03-01\" or \"2026-03-01T09:30:00Z\""),
     };
-    if value.is_string() && text.is_empty() {
+    // MySQL writes no date so where a column cannot be null.
+    if value.is_string() && (text.is_empty() || text.starts_with("0000-00-00")) {
         return Ok(None);
     }
     let written = if value.is_number() { value.to_string() } else { text.to_owned() };

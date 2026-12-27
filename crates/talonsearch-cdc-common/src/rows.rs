@@ -23,10 +23,57 @@ pub enum ColumnKind {
     Number,
     Bool,
     Json,
+    /// Lists as PostgreSQL writes them, such as `{red,"dark blue"}`.
+    TextList,
+    NumberList,
+    BoolList,
+    /// A field to filter by. MariaDB has JSON as text, so a list there looks like one of JSON.
+    TextOrList,
+}
+
+/// The texts in a PostgreSQL array, those of inner arrays one after another. `None` when it is none.
+fn list_items(text: &str) -> Option<Vec<Option<String>>> {
+    // One whose numbers do not start with 1 says so before it: `[0:1]={a,b}`.
+    let text = if text.starts_with('[') { text.split_once('=')?.1 } else { text };
+    let (mut items, mut depth, mut chars) = (Vec::new(), 0usize, text.chars().peekable());
+    while let Some(c) = chars.next() {
+        match c {
+            '{' => depth += 1,
+            '}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return chars.next().is_none().then_some(items);
+                }
+            }
+            _ if depth == 0 => return None,
+            ',' => {}
+            '"' => {
+                let mut item = String::new();
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\\' => item.push(chars.next()?),
+                        c => item.push(c),
+                    }
+                }
+                items.push(Some(item));
+            }
+            c => {
+                let mut item = String::from(c);
+                while let Some(c) = chars.next_if(|c| !matches!(c, ',' | '}')) {
+                    item.push(if c == '\\' { chars.next()? } else { c });
+                }
+                // Between quotes it is a text like any other.
+                items.push((item != "NULL").then_some(item));
+            }
+        }
+    }
+    None
 }
 
 impl ColumnKind {
     fn value(self, text: &str) -> Value {
+        let json = |text| -> Option<Value> { serde_json::from_str(&with_all_digits(text)).ok() };
         let parsed = match self {
             Self::Text => None,
             Self::Bool => match text {
@@ -34,14 +81,24 @@ impl ColumnKind {
                 "f" | "false" | "0" => Some(Value::Bool(false)),
                 _ => None,
             },
-            Self::Number => serde_json::from_str(text).ok().filter(Value::is_number),
-            // A database keeps more digits than a number here. As text they stay.
-            Self::Json => {
-                return serde_json::from_str(&with_all_digits(text)).unwrap_or_else(|_| text.into())
+            Self::Number => {
+                // A database keeps more digits than a number here. As text they stay.
+                let is_kept = |_: &Value| changed_number(text.as_bytes()).is_none();
+                serde_json::from_str(text).ok().filter(Value::is_number).filter(is_kept)
             }
+            Self::TextOrList if !text.starts_with('[') => None,
+            Self::TextOrList => json(text).filter(Value::is_array),
+            Self::Json => json(text),
+            Self::TextList => Self::Text.list(text),
+            Self::NumberList => Self::Number.list(text),
+            Self::BoolList => Self::Bool.list(text),
         };
-        let is_kept = |_: &Value| changed_number(text.as_bytes()).is_none();
-        parsed.filter(is_kept).unwrap_or_else(|| Value::String(text.to_owned()))
+        parsed.unwrap_or_else(|| Value::String(text.to_owned()))
+    }
+
+    fn list(self, text: &str) -> Option<Value> {
+        let item = |item: Option<String>| item.map_or(Value::Null, |item| self.value(&item));
+        Some(list_items(text)?.into_iter().map(item).collect())
     }
 }
 
@@ -129,7 +186,11 @@ impl RowReader {
                 Some(i) => {
                     // An ID keeps its exact text, which deletes and updates arrive with.
                     let as_text = name == self.mapper.id_name();
-                    let kind = if as_text { ColumnKind::Text } else { have[i].kind };
+                    let kind = match have[i].kind {
+                        _ if as_text => ColumnKind::Text,
+                        ColumnKind::Text if self.mapper.is_filter(name) => ColumnKind::TextOrList,
+                        kind => kind,
+                    };
                     cols.push((i, Column { name: name.clone(), kind }));
                 }
                 None if *required => return Err(missing(name)),
@@ -225,6 +286,82 @@ impl RowReader {
 mod tests {
     use super::*;
     use serde_json::json;
+    use talonsearch_core::IndexSchema;
+
+    #[test]
+    fn a_list_of_postgresql_becomes_one_of_json() {
+        for (kind, text, wanted) in [
+            (ColumnKind::TextList, r"{}", "[]"),
+            (
+                ColumnKind::TextList,
+                r#"{red,"dark blue","a\"b\\c","NULL",NULL,""}"#,
+                r#"["red","dark blue","a\"b\\c","NULL",null,""]"#,
+            ),
+            (ColumnKind::TextList, r#"[0:1]={"a,b","{c}"}"#, r#"["a,b","{c}"]"#),
+            (ColumnKind::TextList, r"{{a,b},{c,d}}", r#"["a","b","c","d"]"#),
+            (ColumnKind::TextList, r"{ä,2026-03-01}", r#"["ä","2026-03-01"]"#),
+            (ColumnKind::NumberList, r"{1,2.50,NULL}", "[1,2.50,null]"),
+            (ColumnKind::BoolList, r"{t,f}", "[true,false]"),
+            // What is no list stays a text.
+            (ColumnKind::TextList, r"{a", r#""{a""#),
+            (ColumnKind::TextList, r"plain", r#""plain""#),
+        ] {
+            let wanted: Value = serde_json::from_str(wanted).unwrap();
+            assert_eq!(kind.value(text), wanted, "{text}");
+        }
+    }
+
+    /// Own fields are read from a table as every other field, in the kinds that databases have.
+    #[test]
+    fn own_fields_of_a_row_are_read_by_their_kind() {
+        let schema = r#"{"filters": {"price": "number", "tags": "text", "sold_at": "date", "sale": "boolean"}}"#;
+        let schema: IndexSchema = serde_json::from_str(schema).unwrap();
+        let reader = RowReader::for_index(&Arc::new(DocMapper::new(&schema)), None);
+        let column = |(name, kind): (&str, ColumnKind)| Column { name: name.to_owned(), kind };
+        let columns = [
+            ("id", ColumnKind::Number),
+            ("price", ColumnKind::Number),
+            ("tags", ColumnKind::TextList),
+            ("sold_at", ColumnKind::Text),
+            ("sale", ColumnKind::Bool),
+        ]
+        .map(column);
+        let layout = reader.layout("t", &columns, false).unwrap();
+        let read = |row: [Option<&str>; 5]| {
+            let doc = reader.read_doc(&layout, |i| row[i].map(|v| Cow::Owned(v.to_owned())));
+            doc.map(|doc| doc.extra).map_err(|e| e.to_string())
+        };
+        assert_eq!(
+            read([
+                Some("7"),
+                Some("19.90"),
+                Some("{a,b}"),
+                Some("2026-03-01 09:30:00.123456+00"),
+                Some("t")
+            ])
+            .unwrap(),
+            r#"{"price":19.9,"sale":true,"sold_at":"2026-03-01 09:30:00.123456+00","tags":["a","b"]}"#
+        );
+        let mut as_text = columns.clone();
+        as_text[2].kind = ColumnKind::Text;
+        let layout_of_text = reader.layout("t", &as_text, false).unwrap();
+        for (given, wanted) in
+            [(r#"["a","b"]"#, r#"["a","b"]"#), ("[a", r#""[a""#), ("a", r#""a""#)]
+        {
+            let row = ["7", "1", given, "2026-03-01", "0"];
+            let doc = reader.read_doc(&layout_of_text, |i| Some(Cow::Borrowed(row[i]))).unwrap();
+            assert!(doc.extra.contains(&format!(r#""tags":{wanted}"#)), "{}", doc.extra);
+        }
+        // MySQL has this date for none.
+        read([Some("7"), None, None, Some("0000-00-00 00:00:00"), Some("0")]).unwrap();
+        let wrong = read([Some("7"), None, None, Some("infinity"), None]).unwrap_err();
+        assert!(wrong.contains("row \"7\": `sold_at` must be a date"), "{wrong}");
+        assert!(reader
+            .layout("t", &columns[..2], false)
+            .unwrap_err()
+            .to_string()
+            .contains("no column `tags`"));
+    }
 
     /// What a database sends becomes the number that it has, or stays a text for the index to refuse.
     #[test]
