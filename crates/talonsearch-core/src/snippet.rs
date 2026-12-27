@@ -353,6 +353,19 @@ struct Stretch {
 }
 
 impl Stretch {
+    /// A letter starts at `len`, and at `at` in the word. Signs that are not indexed, such as the Arabic
+    /// tatweel, all start at one place of `indexed`. What is before them ends with the first and what is
+    /// behind them starts with the last, so only those two are kept.
+    fn start_letter(&mut self, len: usize, at: usize) {
+        if let [.., first, last] = &mut self.letters[..] {
+            if first.0 == len && last.0 == len {
+                last.1 = at;
+                return;
+            }
+        }
+        self.letters.push((len, at));
+    }
+
     /// Calls `out` for each place from `from` to `last` where one of the `parts` starts, with where it is
     /// in the word. The letters end at `end` there. Returns where to go on.
     fn search(
@@ -435,7 +448,7 @@ impl<'a> Parts<'a> {
                 push_indexed(&mut here.indexed, c);
                 // A mark can change the character before it.
                 if here.indexed.len() >= len && here.indexed.is_char_boundary(len) {
-                    here.letters.push((len, at));
+                    here.start_letter(len, at);
                 }
             } else {
                 push_indexed(&mut here.indexed, c);
@@ -802,5 +815,36 @@ mod tests {
             assert_eq!(found, want.into_iter().filter(|f| f.0 == 0).collect::<Vec<_>>());
         }
         assert!(found_in_all > 10_000, "{found_in_all}");
+    }
+
+    /// Some belong to the letter before them, and others stand between two. The places are the same
+    /// however many there are.
+    #[test]
+    fn signs_that_are_not_indexed_change_no_place() {
+        let is_dropped = |c: &char| {
+            let mut out = "a".to_owned();
+            push_indexed(&mut out, *c);
+            out == "a"
+        };
+        let dropped: Vec<char> = (char::MIN..=char::MAX).filter(is_dropped).collect();
+        assert!(dropped.len() > 100);
+        let parts = Parts::new([(0, "ab")].into_iter());
+        for c in dropped {
+            for count in [1, 2, 3, 70] {
+                let between = c.to_string().repeat(count);
+                let mut found = Vec::new();
+                parts.find_in(&format!("ab{between}ab"), false, |f| found.push((f.0, f.1)));
+                let belongs = cut_between('b', c) == Cut::Never;
+                let ends = if belongs { 2 + between.len() } else { 2 };
+                let second = 2 + between.len();
+                // A joiner makes one letter of the two beside it, and both places have all of that.
+                let want = if cut_between(c, 'a') == Cut::Never {
+                    [(0, second + 1), (1, second + 2)]
+                } else {
+                    [(0, ends), (second, second + 2)]
+                };
+                assert_eq!(found, want, "{c:?}, {count}");
+            }
+        }
     }
 }

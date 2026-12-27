@@ -2,6 +2,7 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use talonsearch_core::analyzer::{lowercase, words};
 use talonsearch_core::{DocInput, IndexSchema, ParsedSearchRequest, TalonEngine};
 
 static NOW: AtomicUsize = AtomicUsize::new(0);
@@ -80,6 +81,12 @@ fn a_snippet_of_a_huge_word_takes_little_memory() {
     let dir = std::env::temp_dir().join(format!("talon_word_memory_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let n = 200_000;
+    let is_dropped = |c: &char| {
+        let word = format!("a{c}a");
+        lowercase(&word) == "aa" && words(&word).count() == 1
+    };
+    let dropped: String = (char::MIN..=char::MAX).filter(is_dropped).collect();
+    assert!(dropped.contains(['\u{640}', '\u{301}']) && dropped.chars().count() > 100);
     for (word, queries) in [
         ("a", &["*aa*", "*aaa*|*aa*", "aba*", "leave"][..]),
         ("東京", &["*京東*", "*東京東*|*京*", "ab東*", "leave"][..]),
@@ -87,9 +94,12 @@ fn a_snippet_of_a_huge_word_takes_little_memory() {
         // One letter with very many marks.
         ("\u{301}", &["*ab*", "a*", "leave"][..]),
         ("\u{e48}", &["*ab*", "a*", "leave"][..]),
+        // Signs of a word that are not indexed, so that nothing of it is: one, and all that there are.
+        ("\u{640}", &["*ab*", "a*", "leave"][..]),
+        (&dropped, &["*ab*", "a*", "leave"][..]),
     ] {
         let engine = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
-        let body = format!("Leave ab{}", word.repeat(n));
+        let body = format!("Leave ab{}", word.repeat(n / word.chars().count()));
         engine.upsert_live(DocInput { id: 1, body, ..DocInput::default() }).unwrap();
         for saved in [false, true] {
             if saved {
