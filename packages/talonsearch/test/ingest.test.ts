@@ -310,6 +310,38 @@ describe("mapped documents, update and sync", () => {
     }
   });
 
+  test("a rounded number is no value of a field, wherever it comes in", async () => {
+    // Another one than was meant, which some document has.
+    const rounded = Number("9007199254740993");
+    const schema = { filters: { brand: "text" } } as unknown as IndexSchema;
+    const doc = { id: 1, title: "Mug", brand: "9007199254740992" };
+    const index = TalonNativeIndex.createEmpty<AnyDoc>(path.join(tmpDir, "rounded"), { schema });
+    index.upsert(doc);
+    await http.createIndex("rounded", { schema });
+    await http.upsert("rounded", doc);
+    const sync = { filter: { brand: rounded }, allowEmpty: true };
+    for (const write of [
+      () => index.sync([], sync),
+      () => index.update({ id: 1, brand: rounded }),
+      () => index.upsert({ id: 2, brand: rounded }),
+      () => index.searchIds("*", { filter: { brand: rounded } }),
+      () => TalonNativeIndex.searchIndexes({ a: index }, "*", { filter: { brand: rounded } }),
+      () => http.sync("rounded", [], sync),
+      () => http.update("rounded", [{ id: 1, brand: rounded }]),
+      () => http.update("rounded", 1, { brand: rounded }),
+    ] as (() => unknown)[]) {
+      await expect((async () => await write())()).rejects.toThrow("rounded");
+    }
+    expect(index.getDoc(1)).toMatchObject(doc);
+    expect(await http.getDoc("rounded", 1)).toMatchObject(doc);
+    // As text it is exact.
+    await http.update("rounded", 1, { brand: "9007199254740993" });
+    index.update({ id: 1, brand: "9007199254740993" });
+    index.sync([], { filter: { brand: "9007199254740992" }, allowEmpty: true });
+    expect(index.getDoc(1)).toMatchObject({ brand: "9007199254740993" });
+    index.close();
+  });
+
   test("async iterables stream over HTTP", async () => {
     await http.createIndex("stream");
     async function* rows() {

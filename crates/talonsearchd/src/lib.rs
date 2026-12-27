@@ -2149,7 +2149,7 @@ fn single_patch(mapper: &DocMapper, raw_id: &str, body: &[u8]) -> Result<DocPatc
         }
     }
     fields.remove(mapper.id_name());
-    Ok(DocPatch { id, key, fields })
+    mapper.patch((id, key), fields)
 }
 
 fn method_not_allowed(

@@ -8,6 +8,7 @@ use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use talonsearch_core::doc::{
     CompleteRequest, Completions, DocInput, FieldWeights, FilterSpec, ParsedSearchRequest,
@@ -475,8 +476,27 @@ fn to_json(answer: FfiResponse) -> Vec<u8> {
     serde_json::to_vec(&answer).unwrap_or_else(|_| b"{\"ok\":false}".to_vec())
 }
 
+/// Whether the program around this library is JavaScript, which rounds large numbers before it sends them.
+pub(crate) static JAVASCRIPT: AtomicBool = AtomicBool::new(false);
+
+/// Reads what the caller sends. All commands get their mapper here.
+fn caller_mapper(mapper: &Arc<DocMapper>) -> Arc<DocMapper> {
+    if JAVASCRIPT.load(Ordering::Relaxed) {
+        Arc::new(mapper.for_javascript())
+    } else {
+        Arc::clone(mapper)
+    }
+}
+
+/// Says once that all commands come from JavaScript. Node.js needs no such call.
+#[no_mangle]
+#[expect(unsafe_code, reason = "C-ABI FFI entry point")]
+pub extern "C" fn talon_from_javascript() {
+    JAVASCRIPT.store(true, Ordering::Relaxed);
+}
+
 pub(crate) fn exec_json(engine: &TalonEngine, raw: &str) -> Vec<u8> {
-    let mapper = engine.mapper();
+    let mapper = &*caller_mapper(engine.mapper());
     let typed = if mapper.is_plain() {
         read_large_upsert(mapper, raw).or_else(|| serde_json::from_str::<FfiCommand>(raw).ok())
     } else {
@@ -500,7 +520,7 @@ pub(crate) fn exec_json(engine: &TalonEngine, raw: &str) -> Vec<u8> {
 /// Answers an [`IdsRequest`] in JSON with [`talonsearch_core::MatchingIds::into_packed`], or with an error
 /// in the same form.
 pub(crate) fn search_ids_packed(engine: &TalonEngine, raw: &str) -> Vec<u64> {
-    let mapper = engine.mapper();
+    let mapper = &*caller_mapper(engine.mapper());
     let request = IdsRequest::from_json(raw.as_bytes(), mapper);
     let error = match request.and_then(|r| r.into_search(mapper)) {
         Ok((request, limit)) => {
@@ -880,7 +900,7 @@ pub(crate) fn exec_several<'a>(
         let named = names.iter().map(String::as_str).zip(engines).collect();
         let indexes = SeveralIndexes::new(named)?;
         // The rest is the body of the server's route.
-        let mapper = indexes.mapper();
+        let mapper = &caller_mapper(indexes.mapper());
         mapper.rewrite_search(&mut command)?;
         let wrong = |e: serde_json::Error| e.to_string();
         match op.as_ref().and_then(Value::as_str) {
@@ -1142,7 +1162,7 @@ mod tests {
             r#"{"op":"complete","q":"a","filter":{"own":[]}}"#,
             r#"{"op":"sync_begin","filter":{"own":[]}}"#,
         ] {
-            let said = exec_json_str(&engine, command);
+            let said = String::from_utf8(exec_json(&engine, command)).unwrap();
             assert!(said.contains(r#""ok":false"#) && said.contains("`own`"), "{said}");
         }
         drop(engine);
@@ -1252,7 +1272,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let schema = serde_json::from_str(r#"{"filters":{"brand":"text"}}"#).unwrap();
         let engine = TalonEngine::create_empty(&dir, schema).unwrap();
-        exec_json_str(&engine, r#"{"op":"upsert","docs":[{"id":2,"brand":"x"}]}"#);
+        exec_json(&engine, r#"{"op":"upsert","docs":[{"id":2,"brand":"x"}]}"#);
         engine.flush_l0(1).unwrap();
         drop(engine);
         let segments = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path());
@@ -1262,7 +1282,7 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         let engine = TalonEngine::open(&dir).unwrap();
         let ask = |command: &str| -> serde_json::Value {
-            serde_json::from_str(&exec_json_str(&engine, command)).unwrap()
+            serde_json::from_slice(&exec_json(&engine, command)).unwrap()
         };
         let begun = ask(r#"{"op":"sync_begin","filter":{"brand":"x"}}"#);
         let id = begun["sync_id"].as_str().unwrap();

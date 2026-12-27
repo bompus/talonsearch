@@ -640,12 +640,11 @@ fn documents_and_filters_that_do_not_fit_are_refused_by_name() {
     ] {
         let error = engine.mapper().parse_docs(&serde_json::to_vec(&[&doc]).unwrap()).unwrap_err();
         assert!(error.contains(wanted), "{error}");
-        let patch = engine.mapper().parse_patches(&serde_json::to_vec(&[&doc]).unwrap()).unwrap();
-        assert!(engine
-            .update(&patch)
-            .unwrap_err()
-            .to_string()
-            .contains(&wanted.replace("(id 1): ", "")));
+        let change = engine.mapper().parse_patches(&serde_json::to_vec(&[&doc]).unwrap());
+        let error = change
+            .and_then(|change| engine.update(&change).map(drop).map_err(|e| e.to_string()))
+            .unwrap_err();
+        assert!(error.contains(&wanted.replace("(id 1): ", "")), "{error}");
     }
     let js = engine.mapper().for_javascript();
     let rounded = js.parse_docs(br#"[{"id": 1, "brand": 9007199254740992}]"#).unwrap_err();

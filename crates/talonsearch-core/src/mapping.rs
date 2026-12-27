@@ -800,6 +800,17 @@ impl DocMapper {
             .collect()
     }
 
+    /// Fields to change in a document. Their values are checked here, because only this mapper knows
+    /// whether they come from JavaScript.
+    pub fn patch(
+        &self,
+        (id, key): (u64, String),
+        fields: Map<String, Value>,
+    ) -> Result<DocPatch, String> {
+        self.check_own(&fields)?;
+        Ok(DocPatch { id, key, fields })
+    }
+
     /// Parses partial documents (each with its ID) for `TalonEngine::update`.
     pub fn parse_patches(&self, raw: &[u8]) -> Result<Vec<DocPatch>, String> {
         Self::split_payload(raw)?
@@ -809,7 +820,7 @@ impl DocMapper {
                     .get(self.id_name())
                     .ok_or_else(|| format!("{label}: missing required field `{}`", self.id_name()))
                     .and_then(|v| self.parse_id(v).map_err(|e| format!("{label}: {e}")))?;
-                Ok(DocPatch { id: id.0, key: id.1, fields: m })
+                self.patch(id, m).map_err(|e| format!("{label}: {e}"))
             })
             .collect()
     }

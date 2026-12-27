@@ -17,7 +17,8 @@
 
 use crate::{
     clear_last_error, exec_json, exec_several, parse_schema_str, run_search_fast,
-    search_ids_packed, set_last_error, set_memory_sweep, take_last_error_string, FAST_MAX_LIMIT,
+    search_ids_packed, set_last_error, set_memory_sweep, take_last_error_string,
+    talon_from_javascript, FAST_MAX_LIMIT,
 };
 use parking_lot::RwLock;
 use std::ffi::{CStr, CString};
@@ -714,6 +715,7 @@ pub unsafe extern "C" fn napi_register_module_v1(env: NapiEnv, exports: NapiValu
     let Some(f) = init_napi_fns() else {
         return ptr::null_mut();
     };
+    talon_from_javascript();
     let methods: [(&CStr, NapiCallback); 14] = [
         (c"version", cb_version),
         (c"buildInfo", cb_build_info),

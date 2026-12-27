@@ -21,6 +21,7 @@ export function loadBunBackend(ffi: BunFfi, resolvedPath: string): NativeBackend
   const { CString, FFIType, dlopen, ptr, toArrayBuffer } = ffi;
   const lib = dlopen(resolvedPath, {
     talon_version: { args: [], returns: FFIType.ptr },
+    talon_from_javascript: { args: [], returns: FFIType.void },
     talon_build_info: { args: [], returns: FFIType.ptr },
     talon_last_error: { args: [], returns: FFIType.ptr },
     talon_create_empty: { args: [FFIType.cstring, FFIType.cstring], returns: FFIType.ptr },
@@ -72,6 +73,8 @@ export function loadBunBackend(ffi: BunFfi, resolvedPath: string): NativeBackend
     syms.talon_free_str(text);
     return raw;
   };
+  // It refuses numbers that may have been rounded.
+  syms.talon_from_javascript();
 
   return {
     version: () => new CString(syms.talon_version()).toString(),
