@@ -454,6 +454,8 @@ type LoadedSegments = (Vec<ManifestSegment>, Vec<Arc<MmapSegment>>, Vec<RoaringB
 /// leaves is then no index, and not one without some of its documents or settings. Of a link, only the
 /// link itself is deleted.
 pub fn delete_index(root_dir: &Path) -> std::io::Result<()> {
+    // Without `/` or `/.` at the end, with which a link stands for its target.
+    let root_dir = &root_dir.components().collect::<PathBuf>();
     if fs::symlink_metadata(root_dir)?.is_symlink() {
         // Windows has a kind of link that counts as a directory.
         return fs::remove_file(root_dir).or_else(|e| fs::remove_dir(root_dir).map_err(|_| e));

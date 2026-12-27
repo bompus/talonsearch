@@ -1041,12 +1041,13 @@ pub(crate) mod tests {
         drop(eng);
         let link = dir.0.with_extension("link");
         let _ = fs::remove_file(&link);
-        std::os::unix::fs::symlink(&dir.0, &link).unwrap();
-        crate::delete_index(&link).unwrap();
-        assert!(fs::symlink_metadata(&link).is_err());
-        let eng = TalonEngine::open(&dir.0).unwrap();
-        assert_eq!(year(&eng, 1), Some(1));
-        drop(eng);
+        for end in ["", "/", "/.", "//"] {
+            std::os::unix::fs::symlink(&dir.0, &link).unwrap();
+            crate::delete_index(Path::new(&format!("{}{end}", link.display()))).unwrap();
+            assert!(fs::symlink_metadata(&link).is_err(), "{end}");
+            let eng = TalonEngine::open(&dir.0).unwrap();
+            assert_eq!(year(&eng, 1), Some(1), "{end}");
+        }
         crate::delete_index(&dir.0).unwrap();
         assert!(!dir.0.exists());
     }
