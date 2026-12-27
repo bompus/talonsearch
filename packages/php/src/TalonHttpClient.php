@@ -94,7 +94,11 @@ final class TalonHttpClient
     }
 
     /**
-     * @param array<string, mixed> $options limit, offset, filter, need_exact_total, need_facets, enable_proximity_boost, highlight, include_docs, correct_typos, suggest_spelling, strict_syntax
+     * `facets` counts the values of fields in `filters` of the index, such as `['brand', ['field' => 'price',
+     * 'buckets' => [10, 50]]]`, answered in `counts`. `sort` orders the hits by them: `['-price', 'id']`,
+     * with `-` for the largest first. `after` takes `sort` of the last hit for the page after it.
+     *
+     * @param array<string, mixed> $options limit, offset, filter, need_exact_total, need_facets, facets, sort, after, enable_proximity_boost, highlight, include_docs, correct_typos, suggest_spelling, strict_syntax
      * @return array<string, mixed>
      */
     public function search(string $index, string $query, array $options = []): array

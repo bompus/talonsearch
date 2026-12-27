@@ -291,8 +291,9 @@ var productSchema = &Schema{
 		ID: "uuid", Title: Sources{"name"}, Body: Sources{"summary", "details"},
 		TenantID: "account_id", Status: "state",
 	},
-	Stored: []string{"price", "summary", "details"},
-	IDType: "string",
+	Stored:  []string{"price", "summary", "details"},
+	Filters: map[string]string{"price": "number"},
+	IDType:  "string",
 }
 
 // mappedIndex is the call shape shared by both clients, so they run the same assertions.
@@ -356,6 +357,24 @@ func exerciseMapped(t *testing.T, idx mappedIndex) {
 	}
 	if _, err = idx.search("@nme mug", &SearchOptions{StrictSyntax: true}); err == nil || !strings.Contains(err.Error(), "did you mean `@name`?") {
 		t.Fatalf("a misspelled field with StrictSyntax: %v", err)
+	}
+	sorted := SearchOptions{
+		Sort: []string{"-price", "id"}, Limit: 1,
+		Facets: []Facet{{Field: "price", Buckets: []any{10}}},
+	}
+	res, err = idx.search("mug | item", &sorted)
+	must(err)
+	price := res.Counts["price"]
+	if string(res.Hits[0].Sort[0]) != "12.5" || len(price.Ranges) != 2 || price.Ranges[1].Count != 1 || price.WithoutValue != 3 {
+		t.Fatalf("sorted and counted: %+v", res)
+	}
+	sorted.After = res.Hits[0].Sort
+	if res, err = idx.search("mug | item", &sorted); err != nil || string(res.Hits[0].Sort[0]) != "null" {
+		t.Fatalf("the page after a hit: %+v %v", res, err)
+	}
+	dear := &FilterSpec{Fields: map[string]any{"price": map[string]any{"min": 13}}}
+	if res, err = idx.search("mug", &SearchOptions{Filter: dear}); err != nil || len(res.Hits) != 0 {
+		t.Fatalf("a range: %+v %v", res, err)
 	}
 	for account, want := range map[any]string{7: "[Enamel mug]", 8: "[]"} {
 		got, err := idx.complete("Enamel mu", &CompleteOptions{Limit: 3, Filter: &FilterSpec{Fields: map[string]any{"account_id": account}}})

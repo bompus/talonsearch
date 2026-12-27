@@ -251,7 +251,7 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     for (const [old, name] of [
       ["query=x", "q"],
       ["exact_total=1", "need_exact_total"],
-      ["facets=1", "need_facets"],
+      ["need_facet=1", "need_facets"],
       ["proximity=0", "enable_proximity_boost"],
       ["snippets=1", "highlight"],
       ["sort_by=year:desc", "year_desc"],
@@ -272,10 +272,10 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
         expect.objectContaining({ error: expect.not.stringContaining("did you mean") }),
       ]);
     }
-    const oldInBody = await handler(post({ q: "family", facets: true }));
+    const oldInBody = await handler(post({ q: "family", need_facet: true }));
     expect(await oldInBody.json()).toMatchObject({
       code: "unknown_field",
-      error: "unknown field `facets` in POST body; did you mean `need_facets`?",
+      error: "unknown field `need_facet` in POST body; did you mean `need_facets`?",
     });
 
     const twoQueries = await handler(post({ q: "family", query: { kind: "match_all" } }));

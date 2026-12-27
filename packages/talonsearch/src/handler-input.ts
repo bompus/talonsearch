@@ -1,7 +1,14 @@
 /** Reads and checks what a caller sends to a search route: query parameters and JSON bodies. */
 import { missingTenant } from "./batch.ts";
 import { closest } from "./options.ts";
-import type { AnyDoc, FilterSpec, QueryKind, SimpleSearchOptions } from "./types.ts";
+import type {
+  AnyDoc,
+  Facet,
+  FilterSpec,
+  QueryKind,
+  SimpleSearchOptions,
+  SortValue,
+} from "./types.ts";
 
 export class BadRequestError extends Error {
   readonly code: string;
@@ -57,7 +64,7 @@ export function filterFromParams(
     }
   }
   for (const key of filterFields) {
-    if (!ALLOWED_GET_PARAMS.has(key) && params.has(key)) {
+    if ((!ALLOWED_GET_PARAMS.has(key) || MAYBE_FIELDS.has(key)) && params.has(key)) {
       // The backend knows whether this is the tenant. It refuses one that is undefined.
       out[key] = filterParam(params, key) || undefined;
     }
@@ -126,8 +133,10 @@ export const ALLOWED_GET_PARAMS = new Set([
   "year_min",
   "year_max",
   "sort_by",
+  "sort",
   "need_exact_total",
   "need_facets",
+  "facets",
   "enable_proximity_boost",
   "highlight",
   "highlight_pre",
@@ -142,6 +151,8 @@ export const ALLOWED_GET_PARAMS = new Set([
   "suggest_spelling",
   "complete",
 ]);
+/** Options that are filters in a query string when the application names a field so. */
+const MAYBE_FIELDS = new Set(["facets", "sort"]);
 export const ALLOWED_POST_KEYS = new Set([
   "q",
   "query",
@@ -151,8 +162,11 @@ export const ALLOWED_POST_KEYS = new Set([
   "exclude_terms",
   "field_weights",
   "sort_by",
+  "sort",
+  "after",
   "need_exact_total",
   "need_facets",
+  "facets",
   "enable_proximity_boost",
   "highlight",
   "include_docs",
@@ -237,6 +251,84 @@ export function parseStrictSortBy(raw: unknown): SimpleSearchOptions["sort_by"] 
     );
   }
   return order;
+}
+
+/** Names in a query string, such as `price,-created_at`. */
+export function listParam(raw: string | null): string[] | undefined {
+  const names = raw?.split(",").map((name) => name.trim());
+  const given = names?.filter((name) => name !== "");
+  return given?.length ? given : undefined;
+}
+
+/** What a visitor may do with a field is up to the application, so anything else is refused. */
+function refuseField(what: string, name: string, option: string, allowed: Iterable<string>): never {
+  const known = [...allowed];
+  const near = closest(name, known);
+  const hint = near
+    ? `; did you mean \`${near}\`?`
+    : known.length > 0
+      ? `; it takes ${known.join(", ")}`
+      : ` (allow fields with \`${option}\`)`;
+  throw new BadRequestError("invalid_param", `this route does not ${what} \`${name}\`${hint}`);
+}
+
+export function parseFacets(raw: unknown, allowed: ReadonlySet<string>): Facet[] | undefined {
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
+  if (!Array.isArray(raw)) {
+    throw new BadRequestError("invalid_param", "`facets` must be an array");
+  }
+  for (const facet of raw as unknown[]) {
+    const name = facetField(facet);
+    if (typeof name !== "string") {
+      throw new BadRequestError(
+        "invalid_param",
+        "a facet must be the name of a field, or an object with `field`",
+      );
+    }
+    if (!allowed.has(name)) {
+      refuseField("count", name, "facetFields", allowed);
+    }
+  }
+  // The index knows what else a facet takes.
+  return raw as Facet[];
+}
+
+export function facetField(facet: unknown): unknown {
+  return typeof facet === "object" && facet !== null && Object.hasOwn(facet, "field")
+    ? (facet as { field: unknown }).field
+    : facet;
+}
+
+export function parseSort(raw: unknown, allowed: ReadonlySet<string>): string[] | undefined {
+  if (raw === undefined || raw === null || raw === "") {
+    return undefined;
+  }
+  const list: unknown[] = Array.isArray(raw) ? raw : [raw];
+  return list.map((by) => {
+    if (typeof by !== "string") {
+      throw new BadRequestError("invalid_param", "`sort` must be an array of names");
+    }
+    const name = by.replace(/^-/, "");
+    // As in `sort_by`. Both are in every hit anyway.
+    if (name !== "id" && by !== "relevance" && !allowed.has(name)) {
+      refuseField("sort by", name, "sortFields", allowed);
+    }
+    return by;
+  });
+}
+
+export function parseAfter(raw: unknown): SortValue[] | undefined {
+  if (raw === undefined || raw === null) {
+    return undefined;
+  }
+  const isValue = (v: unknown): boolean =>
+    v === null || ["string", "number", "boolean"].includes(typeof v);
+  if (!Array.isArray(raw) || !raw.every(isValue)) {
+    throw new BadRequestError("invalid_param", "`after` must be the `sort` of a hit");
+  }
+  return raw as SortValue[];
 }
 
 /** Refuses names that are not in `known`, and says which one may be meant. */

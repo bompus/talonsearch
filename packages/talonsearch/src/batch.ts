@@ -92,6 +92,9 @@ export function lacksValue(v: unknown): boolean {
   if (Array.isArray(v)) {
     return v.some(lacksValue);
   }
+  if (v instanceof Date) {
+    return Number.isNaN(v.getTime());
+  }
   const inner = isPlainObject(v) ? Object.values(v) : [];
   return inner.length === 0 || inner.some(lacksValue);
 }

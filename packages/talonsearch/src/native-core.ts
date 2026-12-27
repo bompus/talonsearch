@@ -406,6 +406,9 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
     const sort = FAST_SORTS[opts.sort_by ?? "relevance"];
     if (
       !opts.need_facets &&
+      !opts.facets &&
+      !opts.sort &&
+      !opts.after &&
       !opts.highlight &&
       !opts.include_docs &&
       !opts.explain &&

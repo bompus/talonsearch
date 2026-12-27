@@ -91,6 +91,9 @@ export type StemmerMode =
   | "tamil"
   | "turkish";
 
+/** What the values of a field in `filters` are. */
+export type FieldKind = "text" | "number" | "date" | "boolean";
+
 /** Per-index schema persisted in `schema.json`. */
 export interface IndexSchema {
   /** Snowball stemmer language (default `"english"`; `"none"` keeps exact surface tokens). */
@@ -109,6 +112,16 @@ export interface IndexSchema {
   fields?: FieldMap;
   /** Extra fields kept with each document and returned with it, but not searched or filtered. */
   stored?: string[];
+  /**
+   * Your fields to filter, count and sort by, such as `{ brand: "text", price: "number", created_at:
+   * "date", in_stock: "boolean" }`. A list in a document gives it several values.
+   */
+  filters?: Record<string, FieldKind>;
+  /**
+   * One or two names from `filters`. Documents next to each other on disk then have similar values, which
+   * makes filters and sorting by them faster.
+   */
+  disk_order?: string[];
   /**
    * Your fields that hold HTML. The index has the text a reader sees: no tags, and the sign for each
    * name such as `&amp;`.
@@ -143,6 +156,44 @@ export interface FilterSpec {
   year_min?: number;
   year_max?: number;
 }
+
+/** A value of a field in `filters`. A date is text such as `"2026-03-01"`, or a `Date`. */
+export type FieldValue = string | number | boolean | Date;
+
+/** What a search can ask of a field in `filters`. All members of an object must hold. */
+export type FieldFilter =
+  | FieldValue
+  /** One of these is enough. */
+  | FieldValue[]
+  | {
+      /** All of these, in a field with several values. */
+      all?: FieldValue[];
+      /** None of these. Documents without a value pass. */
+      not?: FieldValue | FieldValue[];
+      /** The lowest value that passes. For numbers and dates. */
+      min?: number | string | Date;
+      /** The highest value that passes. A date without a time is all of that day. */
+      max?: number | string | Date;
+      /** Whether the document has a value. */
+      exists?: boolean;
+    };
+
+/** What to count of a field in `filters`. A name alone counts its 10 most common values. */
+export type Facet =
+  | string
+  /** The most common values: 10, or up to 1,000. */
+  | { field: string; limit?: number }
+  /** How many are below the first of these, between two of them, and from the last one on. */
+  | { field: string; buckets: (number | string | Date)[] }
+  /** One count for each period that has documents, for dates. */
+  | {
+      field: string;
+      every: "hour" | "day" | "week" | "month" | "quarter" | "year";
+      limit?: number;
+    };
+
+/** A value that a hit was sorted by. */
+export type SortValue = string | number | boolean | null;
 
 /** Field scope restriction for term, prefix, and infix queries. */
 export type FieldMask = "all" | "title_and_code" | "title" | "code" | "body";
@@ -212,6 +263,18 @@ export interface SearchRequest {
   offset?: number;
   need_exact_total?: boolean;
   need_facets?: boolean;
+  /**
+   * Fields in `filters` whose values are counted. The answer has them in `counts`. A count ignores the
+   * filter on its own field, so that a page can offer the other brands next to the chosen one.
+   */
+  facets?: Facet[];
+  /**
+   * The order of the hits, by fields in `filters`: `["price", "-created_at"]`, with `-` for the largest
+   * first. Documents without a value come last. Equal ones come by relevance, or end with `"id"`.
+   */
+  sort?: string | string[];
+  /** The `sort` of the last hit you have, for the page after it. Needs a `sort` that ends with `"id"`. */
+  after?: SortValue[];
   enable_proximity_boost?: boolean;
   include_docs?: boolean;
   highlight_pre?: string;
@@ -238,6 +301,18 @@ export interface SimpleSearchOptions {
   sort_by?: SortBy;
   need_exact_total?: boolean;
   need_facets?: boolean;
+  /**
+   * Fields in `filters` whose values are counted. The answer has them in `counts`. A count ignores the
+   * filter on its own field, so that a page can offer the other brands next to the chosen one.
+   */
+  facets?: Facet[];
+  /**
+   * The order of the hits, by fields in `filters`: `["price", "-created_at"]`, with `-` for the largest
+   * first. Documents without a value come last. Equal ones come by relevance, or end with `"id"`.
+   */
+  sort?: string | string[];
+  /** The `sort` of the last hit you have, for the page after it. Needs a `sort` that ends with `"id"`. */
+  after?: SortValue[];
   enable_proximity_boost?: boolean;
   /** Adds `snippet` and `highlighted_title` to each hit. */
   highlight?: boolean;
@@ -334,6 +409,23 @@ export interface SearchHit<D = DocInput, Id extends DocId = number> {
   doc?: D;
   /** Populated when `explain: true` is requested. */
   explanation?: ScoreExplain;
+  /** With `sort`: its values of this document. `after` takes them. */
+  sort?: SortValue[];
+}
+
+/** What a search counted of one field in `facets`. */
+export interface FieldCounts {
+  /** The most common first. Not for `buckets` or `every`. */
+  values?: { value: string | number | boolean; count: number }[];
+  /** `from` is the first value of each, and `to` the first one after it. */
+  ranges?: { from?: string | number; to?: string | number; count: number }[];
+  /** The lowest and highest value that the search found, of a number or date. */
+  lowest?: string | number;
+  highest?: string | number;
+  /** Values that are not listed, and documents that have none of the listed ones. */
+  left_out: { values: number; documents: number };
+  /** Documents that have no value in the field. */
+  without_value: number;
 }
 
 /** Per-facet hit counts returned when `need_facets: true`. */
@@ -349,6 +441,8 @@ export interface SearchResponse<D = DocInput, Id extends DocId = number> {
   hits: SearchHit<D, Id>[];
   total_hits: number;
   facets?: FacetCounts;
+  /** With `facets`: what was counted, by the names of the fields. */
+  counts?: Record<string, FieldCounts>;
   /** Populated when `profile: true` is requested. */
   profile?: SearchProfile;
   /** With `correct_typos: true`: the words that no document has, and what each was taken for. */

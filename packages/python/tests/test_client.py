@@ -30,6 +30,7 @@ PRODUCTS = {
         "status": "state",
     },
     "stored": ["price", "summary", "details"],
+    "filters": {"price": "number"},
     "id_type": "string",
 }
 MUG = {
@@ -78,6 +79,15 @@ class TalonPythonClientTest(unittest.TestCase):
         self.assertEqual((hit["id"], hit["doc"]["price"]), (MUG["uuid"], 12.5))
         self.assertEqual(idx.search("mug")["hits"][0]["id"], MUG["uuid"])
         self.assertEqual(idx.search("mug", filter={"account_id": 8})["hits"], [])
+        by_price = {"sort": ["-price", "id"], "limit": 1}
+        found = idx.search("mug | item", facets=[{"field": "price", "buckets": [10]}], **by_price)
+        self.assertEqual(found["hits"][0]["sort"], [12.5, MUG["uuid"]])
+        counts = found["counts"]["price"]
+        self.assertEqual([r["count"] for r in counts["ranges"]], [0, 1])
+        self.assertEqual(counts["without_value"], 5)
+        after = idx.search("mug | item", after=found["hits"][0]["sort"], **by_price)
+        self.assertIsNone(after["hits"][0]["sort"][0])
+        self.assertEqual(idx.search("mug", filter={"price": {"min": 13}})["hits"], [])
         corrected = [{"word": "enamle", "taken_for": "enamel"}]
         typo = idx.search("enamle mug", correct_typos=True)
         self.assertEqual((typo["corrected"], typo["hits"][0]["id"]), (corrected, MUG["uuid"]))

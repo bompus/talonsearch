@@ -55,6 +55,11 @@ type Schema struct {
 	Fields *FieldMap `json:"fields,omitempty"`
 	// Stored lists extra fields kept with each document but not searched or filtered.
 	Stored []string `json:"stored,omitempty"`
+	// Filters names your fields to filter, count and sort by, each "text", "number", "date" or "boolean".
+	Filters map[string]string `json:"filters,omitempty"`
+	// DiskOrder has up to two names of Filters. Documents with the same value there are stored next to
+	// each other, which makes filters on them faster.
+	DiskOrder []string `json:"disk_order,omitempty"`
 	// HTML lists your fields that hold HTML. The index has the text a reader sees: no tags, and
 	// the sign for each name such as &amp;.
 	HTML []string `json:"html,omitempty"`
@@ -176,15 +181,22 @@ func (f FilterSpec) MarshalJSON() ([]byte, error) {
 
 // SearchOptions controls query ranking, filtering, pagination, snippets, and hydration.
 type SearchOptions struct {
-	Limit                int           `json:"limit,omitempty"`
-	Offset               int           `json:"offset,omitempty"`
-	Filter               *FilterSpec   `json:"filter,omitempty"`
-	ExcludeTerms         []string      `json:"exclude_terms,omitempty"`
-	FieldWeights         *FieldWeights `json:"field_weights,omitempty"`
-	SortBy               string        `json:"sort_by,omitempty"`
-	NeedExactTotal       bool          `json:"need_exact_total,omitempty"`
-	NeedFacets           bool          `json:"need_facets,omitempty"`
-	EnableProximityBoost *bool         `json:"enable_proximity_boost,omitempty"`
+	Limit          int           `json:"limit,omitempty"`
+	Offset         int           `json:"offset,omitempty"`
+	Filter         *FilterSpec   `json:"filter,omitempty"`
+	ExcludeTerms   []string      `json:"exclude_terms,omitempty"`
+	FieldWeights   *FieldWeights `json:"field_weights,omitempty"`
+	SortBy         string        `json:"sort_by,omitempty"`
+	NeedExactTotal bool          `json:"need_exact_total,omitempty"`
+	NeedFacets     bool          `json:"need_facets,omitempty"`
+	// Facets counts the values of fields in Schema.Filters. See SearchResponse.Counts.
+	Facets []Facet `json:"facets,omitempty"`
+	// Sort orders the hits by fields in Schema.Filters: "price", or "-price" for the largest first. Documents
+	// without a value come last. "id" and "relevance" can only be the last one.
+	Sort []string `json:"sort,omitempty"`
+	// After is SearchHit.Sort of the last hit you have, for the page after it. Sort must end with "id".
+	After                []json.RawMessage `json:"after,omitempty"`
+	EnableProximityBoost *bool             `json:"enable_proximity_boost,omitempty"`
 	// Highlight adds Snippet and HighlightedTitle to each hit.
 	Highlight     bool   `json:"highlight,omitempty"`
 	IncludeDocs   bool   `json:"include_docs,omitempty"`
@@ -205,6 +217,47 @@ type SearchOptions struct {
 	// "mug AND". The error says where it is and what to write. For searches that a program writes, not for
 	// what people type.
 	StrictSyntax bool `json:"strict_syntax,omitempty"`
+}
+
+// Facet is what to count of a field in Schema.Filters. With only a Field, its 10 most common values.
+type Facet struct {
+	Field string `json:"field"`
+	// Limit is how many values or periods to list, up to 1000.
+	Limit int `json:"limit,omitempty"`
+	// Buckets are the values that divide a number or date into ranges, in order.
+	Buckets []any `json:"buckets,omitempty"`
+	// Every counts dates by "hour", "day", "week", "month", "quarter" or "year".
+	Every string `json:"every,omitempty"`
+}
+
+// FieldCounts is what a search counted of one field.
+type FieldCounts struct {
+	// Values has the most common first. It is nil for Buckets and Every.
+	Values []ValueCount `json:"values,omitempty"`
+	Ranges []RangeCount `json:"ranges,omitempty"`
+	// Lowest and Highest are of all documents that the search found, for numbers and dates.
+	Lowest  any `json:"lowest,omitempty"`
+	Highest any `json:"highest,omitempty"`
+	// LeftOut counts the values that are not listed, and the documents that have none of the listed ones.
+	LeftOut struct {
+		Values    uint64 `json:"values"`
+		Documents uint64 `json:"documents"`
+	} `json:"left_out"`
+	// WithoutValue counts documents that have no value in the field.
+	WithoutValue uint64 `json:"without_value"`
+}
+
+// ValueCount says how many documents have a value.
+type ValueCount struct {
+	Value any    `json:"value"`
+	Count uint64 `json:"count"`
+}
+
+// RangeCount says how many documents have a value from From up to but not including To. A nil end is open.
+type RangeCount struct {
+	From  any    `json:"from,omitempty"`
+	To    any    `json:"to,omitempty"`
+	Count uint64 `json:"count"`
 }
 
 // CompleteOptions configures Complete.
@@ -245,23 +298,26 @@ type SearchHit struct {
 	Doc         *Doc
 	RawDoc      json.RawMessage
 	Explanation json.RawMessage
+	// Sort has the values that SearchOptions.Sort took, as JSON. SearchOptions.After takes them.
+	Sort []json.RawMessage
 }
 
 // UnmarshalJSON accepts integer and string IDs.
 func (h *SearchHit) UnmarshalJSON(b []byte) error {
 	var w struct {
-		Index       string          `json:"index"`
-		ID          json.RawMessage `json:"id"`
-		Score       float32         `json:"score"`
-		Snippet     string          `json:"snippet"`
-		Title       string          `json:"highlighted_title"`
-		Doc         json.RawMessage `json:"doc"`
-		Explanation json.RawMessage `json:"explanation"`
+		Index       string            `json:"index"`
+		ID          json.RawMessage   `json:"id"`
+		Score       float32           `json:"score"`
+		Snippet     string            `json:"snippet"`
+		Title       string            `json:"highlighted_title"`
+		Doc         json.RawMessage   `json:"doc"`
+		Explanation json.RawMessage   `json:"explanation"`
+		Sort        []json.RawMessage `json:"sort"`
 	}
 	if err := json.Unmarshal(b, &w); err != nil {
 		return err
 	}
-	*h = SearchHit{Index: w.Index, Score: w.Score, Snippet: w.Snippet, HighlightedTitle: w.Title, RawDoc: w.Doc, Explanation: w.Explanation}
+	*h = SearchHit{Index: w.Index, Score: w.Score, Snippet: w.Snippet, HighlightedTitle: w.Title, RawDoc: w.Doc, Explanation: w.Explanation, Sort: w.Sort}
 	if len(w.ID) > 0 && w.ID[0] == '"' {
 		if err := json.Unmarshal(w.ID, &h.Key); err != nil {
 			return err
@@ -281,14 +337,15 @@ func (h *SearchHit) UnmarshalJSON(b []byte) error {
 // MarshalJSON writes the hit in the shape the server sends.
 func (h SearchHit) MarshalJSON() ([]byte, error) {
 	w := struct {
-		Index       string          `json:"index,omitempty"`
-		ID          any             `json:"id"`
-		Score       float32         `json:"score"`
-		Snippet     string          `json:"snippet,omitempty"`
-		Title       string          `json:"highlighted_title,omitempty"`
-		Doc         any             `json:"doc,omitempty"`
-		Explanation json.RawMessage `json:"explanation,omitempty"`
-	}{Index: h.Index, ID: h.ID, Score: h.Score, Snippet: h.Snippet, Title: h.HighlightedTitle, Explanation: h.Explanation}
+		Index       string            `json:"index,omitempty"`
+		ID          any               `json:"id"`
+		Score       float32           `json:"score"`
+		Snippet     string            `json:"snippet,omitempty"`
+		Title       string            `json:"highlighted_title,omitempty"`
+		Doc         any               `json:"doc,omitempty"`
+		Explanation json.RawMessage   `json:"explanation,omitempty"`
+		Sort        []json.RawMessage `json:"sort,omitempty"`
+	}{Index: h.Index, ID: h.ID, Score: h.Score, Snippet: h.Snippet, Title: h.HighlightedTitle, Explanation: h.Explanation, Sort: h.Sort}
 	if h.Key != "" {
 		w.ID = h.Key
 	}
@@ -409,6 +466,8 @@ type SearchResponse struct {
 	Hits      []SearchHit     `json:"hits"`
 	TotalHits uint64          `json:"total_hits"`
 	Facets    json.RawMessage `json:"facets,omitempty"`
+	// Counts is set with SearchOptions.Facets: what was counted, by the names of the fields.
+	Counts map[string]FieldCounts `json:"counts,omitempty"`
 	// Profile is set with SearchOptions.Profile.
 	Profile json.RawMessage `json:"profile,omitempty"`
 	// Corrected is set with SearchOptions.CorrectTypos, when a word was taken for another one.

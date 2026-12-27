@@ -227,7 +227,11 @@ final class TalonNativeIndex
     }
 
     /**
-     * @param array<string, mixed> $options limit, offset, filter, need_exact_total, need_facets, enable_proximity_boost, highlight, include_docs, correct_typos, suggest_spelling, strict_syntax
+     * `facets` counts the values of fields in `filters` of the index, such as `['brand', ['field' => 'price',
+     * 'buckets' => [10, 50]]]`, answered in `counts`. `sort` orders the hits by them: `['-price', 'id']`,
+     * with `-` for the largest first. `after` takes `sort` of the last hit for the page after it.
+     *
+     * @param array<string, mixed> $options limit, offset, filter, need_exact_total, need_facets, facets, sort, after, enable_proximity_boost, highlight, include_docs, correct_typos, suggest_spelling, strict_syntax
      * @return array{hits: list<array<string, mixed>>, total_hits: int, facets?: array<string, mixed>|null, corrected?: list<array{word: string, taken_for: string}>, did_you_mean?: string, no_hits?: array<string, mixed>}
      */
     public function search(string $query, array $options = []): array
@@ -264,6 +268,9 @@ final class TalonNativeIndex
             || $suggestSpelling
             || $strictSyntax
             || isset($options['field_weights'])
+            || isset($options['facets'])
+            || isset($options['sort'])
+            || isset($options['after'])
             || $sort === null
             || !empty($options['exclude_terms'])
             || isset($options['highlight_pre'])
@@ -344,7 +351,7 @@ final class TalonNativeIndex
         if ($filter !== []) {
             $cmd['filter'] = $filter;
         }
-        foreach (['exclude_terms', 'field_weights', 'sort_by', 'highlight_pre', 'highlight_post', 'snippet_chars'] as $optKey) {
+        foreach (['exclude_terms', 'field_weights', 'sort_by', 'facets', 'sort', 'after', 'highlight_pre', 'highlight_post', 'snippet_chars'] as $optKey) {
             if (array_key_exists($optKey, $options) && $options[$optKey] !== null) {
                 $cmd[$optKey] = $options[$optKey];
             }

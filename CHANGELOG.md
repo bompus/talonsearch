@@ -16,7 +16,7 @@ The first release.
 - **Spelling:** `correct_typos` searches for the nearest word when nothing has the one typed, `suggest_spelling` gives a "Did you mean", and `complete` finishes the word that someone is typing.
 - **Answers about a search:** `explain` says why it found nothing, `profile` where its time went, and `strict_syntax` what is wrong with how it was written.
 - **All matching IDs in one call:** `searchIds` gives your database every ID that a search matches, to filter, sort and page itself.
-- **Your own fields:** name them as you like, store and return extra ones, and use whole numbers or text such as UUIDs as IDs. A field that holds HTML is searched as a reader sees it.
+- **Your own fields:** name them as you like, filter, count and sort by texts, numbers, dates and yes/no values of your own, store and return extra ones, and use whole numbers or text such as UUIDs as IDs. A field that holds HTML is searched as a reader sees it.
 - **Writes:** `upsert`, `update`, `delete`, and `sync`, which makes an index match its source. `persist` waits until earlier writes survive a power loss. A rejected document is named by position and ID.
 - **In your process:** libraries for TypeScript (Bun and Node.js), Python, PHP and Go, without other dependencies. Other processes can read an index while one writes to it.
 - **As a server:** the same over HTTP, on TCP or a Unix socket, with several indexes, batches of searches, `GET /health`, `GET /metrics` for Prometheus and `GET /slow` for slow searches.

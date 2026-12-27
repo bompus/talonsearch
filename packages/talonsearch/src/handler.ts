@@ -8,8 +8,13 @@ import {
   checkQuery,
   clampLimit,
   clampOffset,
+  facetField,
   filterFromParams,
+  listParam,
+  parseAfter,
   parseBoolParam,
+  parseFacets,
+  parseSort,
   parseStrictBoolField,
   parseStrictFilterObject,
   parseStrictSortBy,
@@ -23,10 +28,12 @@ import type {
   AnyDoc,
   CompleteOptions,
   DocId,
+  Facet,
   FilterSpec,
   SearchRequest,
   SearchResponse,
   SimpleSearchOptions,
+  SortValue,
 } from "./types.ts";
 
 type AnySearchResponse = SearchResponse<object, DocId>;
@@ -65,10 +72,18 @@ export interface TalonHandlerOptions {
   /** Default `limit` when omitted by callers (default `20`). */
   defaultLimit?: number;
   /**
-   * Your own field names that callers may filter on, for indexes created with `fields`. Callers
-   * can always use the engine's names (`tenant_id`, `status`, ...).
+   * Your own field names that callers may filter on, for indexes created with `fields` or `filters`.
+   * Callers can always use the engine's names (`tenant_id`, `status`, ...).
    */
   filterFields?: string[];
+  /**
+   * Fields in `filters` of the index whose values callers may count with `facets`: none unless you name
+   * them. A count shows which values there are. A field that `authorize` filters by cannot be counted,
+   * because a count ignores the filter on its own field.
+   */
+  facetFields?: string[];
+  /** Fields in `filters` of the index that callers may `sort` by: none unless you name them. */
+  sortFields?: string[];
   /** Maximum POST JSON body size in bytes (default `65536`). */
   maxBodyBytes?: number;
   /** Optional `Access-Control-Allow-Origin` header value; also enables `OPTIONS` preflight. */
@@ -316,6 +331,8 @@ export function createTalonHandler(
   const corsOrigin = options.corsOrigin;
   const allowIncludeDocs = options.allowIncludeDocs === true;
   const filterFields = new Set(options.filterFields);
+  const facetFields = new Set(options.facetFields);
+  const sortFields = new Set(options.sortFields);
   const getParams = new Set([...ALLOWED_GET_PARAMS, ...filterFields]);
 
   return async (req: Request): Promise<Response> => {
@@ -353,6 +370,9 @@ export function createTalonHandler(
       let suggestSpelling = false;
       let complete = false;
       let sortBy: SimpleSearchOptions["sort_by"];
+      let sort: string[] | undefined;
+      let after: SortValue[] | undefined;
+      let facets: Facet[] | undefined;
       let fieldWeights: SimpleSearchOptions["field_weights"];
       let excludeTerms: string[] | undefined;
       let highlightPre: string | undefined;
@@ -384,6 +404,13 @@ export function createTalonHandler(
         offset = clampOffset(params.get("offset"));
         filter = filterFromParams(params, filterFields);
         sortBy = parseStrictSortBy(params.get("sort_by"));
+        // On an index with a field of that name, these are filters.
+        if (!filterFields.has("sort")) {
+          sort = parseSort(listParam(params.get("sort")), sortFields);
+        }
+        if (!filterFields.has("facets")) {
+          facets = parseFacets(listParam(params.get("facets")), facetFields);
+        }
         const rawPre = params.get("highlight_pre");
         if (rawPre !== null && rawPre !== "") {
           highlightPre = rawPre;
@@ -476,6 +503,9 @@ export function createTalonHandler(
         correctTypos = parseStrictBoolField("correct_typos", body["correct_typos"], false);
         suggestSpelling = parseStrictBoolField("suggest_spelling", body["suggest_spelling"], false);
         sortBy = parseStrictSortBy(body["sort_by"]);
+        sort = parseSort(body["sort"], sortFields);
+        after = parseAfter(body["after"]);
+        facets = parseFacets(body["facets"], facetFields);
         if (body["field_weights"] !== undefined && body["field_weights"] !== null) {
           if (typeof body["field_weights"] !== "object" || Array.isArray(body["field_weights"])) {
             throw new BadRequestError("invalid_field_weights", "field_weights must be an object");
@@ -563,6 +593,9 @@ export function createTalonHandler(
             ...(excludeTerms ? { exclude_terms: excludeTerms } : {}),
             ...(fieldWeights ? { field_weights: fieldWeights } : {}),
             ...(sortBy ? { sort_by: sortBy } : {}),
+            ...(sort ? { sort } : {}),
+            ...(after ? { after } : {}),
+            ...(facets ? { facets } : {}),
             limit,
             offset,
             need_exact_total: needExactTotal,
@@ -615,6 +648,14 @@ export function createTalonHandler(
         }
         ({ filter, limit, decided } = decision);
       }
+      // Its count would show what the filter of `authorize` hides.
+      const hidden = facets?.map(facetField).find((name) => decided.includes(name as string));
+      if (hidden !== undefined) {
+        throw new BadRequestError(
+          "invalid_param",
+          `this route does not count \`${hidden as string}\``,
+        );
+      }
 
       if (complete) {
         const completions = await resolved.complete(simpleQuery ?? "", { limit, filter });
@@ -630,6 +671,9 @@ export function createTalonHandler(
               ...(excludeTerms ? { exclude_terms: excludeTerms } : {}),
               ...(fieldWeights ? { field_weights: fieldWeights } : {}),
               ...(sortBy ? { sort_by: sortBy } : {}),
+              ...(sort ? { sort } : {}),
+              ...(after ? { after } : {}),
+              ...(facets ? { facets } : {}),
               need_exact_total: needExactTotal,
               need_facets: needFacets,
               enable_proximity_boost: enableProximityBoost,

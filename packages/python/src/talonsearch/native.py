@@ -347,6 +347,9 @@ class TalonNativeIndex:
         sort_by: str | None = None,
         need_exact_total: bool = False,
         need_facets: bool = False,
+        facets: list[str | dict[str, Any]] | None = None,
+        sort: str | list[str] | None = None,
+        after: list[Any] | None = None,
         enable_proximity_boost: bool = True,
         highlight: bool = False,
         include_docs: bool = False,
@@ -359,17 +362,27 @@ class TalonNativeIndex:
         suggest_spelling: bool = False,
         strict_syntax: bool = False,
     ) -> dict[str, Any]:
+        """Search as text.
+
+        ``facets`` counts the values of fields in ``filters`` of the index: ``["brand", {"field": "price",
+        "buckets": [10, 50]}]``, answered in ``counts``. ``sort`` orders the hits by them: ``["-price",
+        "id"]``, with ``-`` for the largest first. ``after`` takes ``sort`` of the last hit for the page
+        after it.
+        """
         h = self._require_handle()
         if "\x00" in query:
             raise ValueError("query must not contain NUL bytes")
         lim = max(1, int(limit))
         off = max(0, int(offset))
         flt = {} if filter is None else filter
-        sort = _FAST_SORTS.get("relevance" if sort_by is None else sort_by)
+        fast_sort = _FAST_SORTS.get("relevance" if sort_by is None else sort_by)
         if (
             lim <= _FAST_MAX_LIMIT
             and off == 0
             and not need_facets
+            and facets is None
+            and sort is None
+            and after is None
             and not highlight
             and not include_docs
             and not explain
@@ -379,7 +392,7 @@ class TalonNativeIndex:
             and not strict_syntax
             and not exclude_terms
             and field_weights is None
-            and sort is not None
+            and fast_sort is not None
             and highlight_pre is None
             and highlight_post is None
             and snippet_chars is None
@@ -391,7 +404,7 @@ class TalonNativeIndex:
             has_year_min = "year_min" in flt
             has_year_max = "year_max" in flt
             flags = (
-                sort
+                fast_sort
                 | (_FLAG_EXACT_TOTAL if need_exact_total else 0)
                 | (_FLAG_PROXIMITY if enable_proximity_boost else 0)
                 | (_FLAG_HAS_TENANT if has_tenant else 0)
@@ -457,14 +470,16 @@ class TalonNativeIndex:
             cmd["exclude_terms"] = exclude_terms
         if field_weights is not None:
             cmd["field_weights"] = field_weights
-        if sort_by is not None:
-            cmd["sort_by"] = sort_by
-        if highlight_pre is not None:
-            cmd["highlight_pre"] = highlight_pre
-        if highlight_post is not None:
-            cmd["highlight_post"] = highlight_post
-        if snippet_chars is not None:
-            cmd["snippet_chars"] = snippet_chars
+        others = {
+            "sort_by": sort_by,
+            "facets": facets,
+            "sort": sort,
+            "after": after,
+            "highlight_pre": highlight_pre,
+            "highlight_post": highlight_post,
+            "snippet_chars": snippet_chars,
+        }
+        cmd.update((name, value) for name, value in others.items() if value is not None)
         return self._exec_json(cmd)["search"]
 
     def search_structured(self, request: dict[str, Any]) -> dict[str, Any]:

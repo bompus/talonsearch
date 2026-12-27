@@ -134,6 +134,9 @@ class TalonHttpClient:
         sort_by: str | None = None,
         need_exact_total: bool | None = None,
         need_facets: bool | None = None,
+        facets: list[str | dict[str, Any]] | None = None,
+        sort: str | list[str] | None = None,
+        after: list[Any] | None = None,
         enable_proximity_boost: bool | None = None,
         highlight: bool | None = None,
         include_docs: bool | None = None,
@@ -146,6 +149,13 @@ class TalonHttpClient:
         suggest_spelling: bool | None = None,
         strict_syntax: bool | None = None,
     ) -> dict[str, Any]:
+        """Search as text.
+
+        ``facets`` counts the values of fields in ``filters`` of the index: ``["brand", {"field": "price",
+        "buckets": [10, 50]}]``, answered in ``counts``. ``sort`` orders the hits by them: ``["-price",
+        "id"]``, with ``-`` for the largest first. ``after`` takes ``sort`` of the last hit for the page
+        after it.
+        """
         payload: dict[str, Any] = {"q": query}
         opts = {
             "limit": limit,
@@ -156,6 +166,9 @@ class TalonHttpClient:
             "sort_by": sort_by,
             "need_exact_total": need_exact_total,
             "need_facets": need_facets,
+            "facets": facets,
+            "sort": sort,
+            "after": after,
             "enable_proximity_boost": enable_proximity_boost,
             "highlight": highlight,
             "include_docs": include_docs,

@@ -11,7 +11,7 @@ final class JsonBatches
     private const MAX_BYTES = 16 * 1024 * 1024;
     private const SEARCH_OPTIONS = [
         'limit', 'offset', 'filter', 'exclude_terms', 'field_weights', 'sort_by', 'need_exact_total',
-        'need_facets', 'enable_proximity_boost', 'highlight', 'include_docs', 'highlight_pre',
+        'need_facets', 'facets', 'sort', 'after', 'enable_proximity_boost', 'highlight', 'include_docs', 'highlight_pre',
         'highlight_post', 'snippet_chars', 'explain', 'profile', 'correct_typos',
         'suggest_spelling', 'strict_syntax',
     ];

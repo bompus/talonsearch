@@ -43,6 +43,13 @@ function exerciseMapped(callable $call, string $label): void
     assertTrue($call('getDoc', $mug['uuid']) == $mug, "{$label}: mapped document round trip");
     $hit = $call('search', '@name mug', ['filter' => ['account_id' => 7], 'include_docs' => true])['hits'][0];
     assertTrue($hit['id'] === $mug['uuid'] && $hit['doc']['price'] === 12.5, "{$label}: mapped search");
+    $asked = ['sort' => ['-price', 'id'], 'facets' => [['field' => 'price', 'buckets' => [10]]], 'limit' => 1];
+    $found = $call('search', 'mug | item', $asked);
+    assertTrue($found['hits'][0]['sort'] === [12.5, $mug['uuid']], "{$label}: sort");
+    assertTrue(array_column($found['counts']['price']['ranges'], 'count') === [0, 1] && $found['counts']['price']['without_value'] === 5, "{$label}: facets");
+    $next = $call('search', 'mug | item', ['after' => $found['hits'][0]['sort']] + $asked);
+    assertTrue($next['hits'][0]['sort'][0] === null, "{$label}: after");
+    assertTrue($call('search', 'mug', ['filter' => ['price' => ['min' => 13]]])['hits'] === [], "{$label}: range");
     $typo = $call('search', 'enamle mug', ['correct_typos' => true]);
     assertTrue($typo['corrected'] === [['word' => 'enamle', 'taken_for' => 'enamel']] && $typo['hits'][0]['id'] === $mug['uuid'], "{$label}: corrected search");
     assertTrue(!isset($call('search', 'enamle mug')['corrected']), "{$label}: correction only when asked");
@@ -70,10 +77,10 @@ function exerciseMapped(callable $call, string $label): void
     assertTrue($call('search', 'mug')['hits'][0]['id'] === $mug['uuid'], "{$label}: default search returns string ID");
     assertTrue($call('search', 'mug', ['filter' => ['account_id' => 8]])['hits'] === [], "{$label}: mapped filter");
     assertTrue(str_contains($message(fn() => $call('search', 'mug', ['filter' => ['account_id' => null]])), 'filter `account_id` has no value'), "{$label}: null filter fails closed");
-    foreach (['facets' => 'did you mean `need_facets`?', 'needFacets' => 'did you mean `need_facets`?', 'filters' => 'did you mean `filter`?', 'limt' => 'did you mean `limit`?', 'tenant_id' => "write it as ['filter' => ['tenant_id' => ...]]", 'x' => 'the options are limit, offset'] as $wrong => $hint) {
+    foreach (['need_facet' => 'did you mean `need_facets`?', 'needFacets' => 'did you mean `need_facets`?', 'filters' => 'did you mean `filter`?', 'limt' => 'did you mean `limit`?', 'tenant_id' => "write it as ['filter' => ['tenant_id' => ...]]", 'x' => 'the options are limit, offset'] as $wrong => $hint) {
         assertTrue(str_contains($message(fn() => $call('search', 'mug', [$wrong => 8])), "unknown option `{$wrong}`; {$hint}"), "{$label}: unknown option {$wrong}");
     }
-    assertTrue(str_contains($message(fn() => $call('msearch', [['q' => 'mug', 'facets' => true]])), 'did you mean `need_facets`?'), "{$label}: unknown option in msearch");
+    assertTrue(str_contains($message(fn() => $call('msearch', [['q' => 'mug', 'need_facet' => true]])), 'did you mean `need_facets`?'), "{$label}: unknown option in msearch");
     $start = ['kind' => 'prefix', 'prefix' => 'enam'];
     $phrase = ['kind' => 'phrase', 'terms' => ['mug', 'enamel']];
     $cut = ['kind' => 'phrase', 'terms' => ['namel', 'mu'], 'open_start' => true, 'open_end' => true];
@@ -106,6 +113,7 @@ const PRODUCTS = [
         'tenant_id' => 'account_id', 'status' => 'state',
     ],
     'stored' => ['price', 'summary', 'details'],
+    'filters' => ['price' => 'number'],
     'id_type' => 'string',
 ];
 

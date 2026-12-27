@@ -49,7 +49,7 @@ describe("options in the wrong place or misspelled", () => {
   test("stop a search, on the binary path and on the JSON path", () => {
     const search = (opts: SimpleSearchOptions) => () => index.search("backpack", opts);
     for (const [wrong, right] of [
-      ["facets", "need_facets"],
+      ["facet", "facets"],
       ["need_facet", "need_facets"],
       ["needFacets", "need_facets"],
       ["exact_total", "need_exact_total"],
@@ -57,7 +57,7 @@ describe("options in the wrong place or misspelled", () => {
       ["highlight_body", "highlight"],
       ["includeDocs", "include_docs"],
       ["filters", "filter"],
-      ["sort", "sort_by"],
+      ["sorts", "sort"],
       ["limt", "limit"],
     ] as const) {
       const message = `search: unknown option \`${wrong}\`; did you mean \`${right}\`?`;
@@ -68,8 +68,8 @@ describe("options in the wrong place or misspelled", () => {
       "write it as { filter: { tenant_id: ... } }",
     );
     expect(search({ toString: 1 } as object)).toThrow("the options are highlight, limit, offset");
-    expect(() => index.msearch([{ q: "mug", facets: true } as { q: string }])).toThrow(
-      "did you mean `need_facets`?",
+    expect(() => index.msearch([{ q: "mug", facet: true } as { q: string }])).toThrow(
+      "did you mean `facets`?",
     );
     expect(index.search("backpack", { limit: 1, need_facets: true }).facets?.categories).toEqual([
       ["outdoor", 1],
@@ -112,8 +112,8 @@ test("the HTTP client refuses unknown options before it sends anything", async (
   expect(() => new TalonHttpClient({ base_url: "http://search:7700" } as object)).toThrow(
     "TalonHttpClient: unknown option `base_url`; did you mean `baseUrl`?",
   );
-  const facets = { facets: true } as object;
-  const right = "search: unknown option `facets`; did you mean `need_facets`?";
+  const facets = { facet: true } as object;
+  const right = "search: unknown option `facet`; did you mean `facets`?";
   const query = { kind: "match_all" } as const;
   await expect(client.search("docs", "mug", facets)).rejects.toThrow(right);
   await expect(client.index("docs").search("mug", facets)).rejects.toThrow(right);

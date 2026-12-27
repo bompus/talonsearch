@@ -368,7 +368,7 @@ describe("mapped documents, update and sync", () => {
       }
     }
     expect(() => syncFilter(new Scoped())).toThrow("the options must be a plain object");
-    for (const tenant_id of [NaN, Infinity, () => 7, Symbol("7"), new Map(), new Date()]) {
+    for (const tenant_id of [NaN, Infinity, () => 7, Symbol("7"), new Map(), new Date(NaN)]) {
       const opts = { filter: { tenant_id } } as object;
       expect(() => syncFilter(opts)).toThrow("has no value");
     }
