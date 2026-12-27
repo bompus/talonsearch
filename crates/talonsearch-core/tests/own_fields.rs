@@ -1161,6 +1161,41 @@ fn large_numbers_with_decimals_are_counted_as_in_memory() {
     assert_eq!(count(), in_memory);
 }
 
+/// The first and the last moments that a date can be, whose periods reach beyond.
+#[test]
+fn the_ends_of_every_period_are_dates_too() {
+    let dir = TempDir::new("last_year");
+    let schema = serde_json::from_str(r#"{"filters": {"until": "date"}}"#).unwrap();
+    let engine = TalonEngine::create_empty(&dir.at("index"), schema).unwrap();
+    let read = |until: &str| {
+        let doc = json!({ "id": 1, "title": "x", "until": until });
+        engine.mapper().read_doc(doc.as_object().unwrap())
+    };
+    for (until, first) in [("9999-12-31", false), ("0000-01-01", true)] {
+        engine.upsert(vec![read(until).unwrap()]).unwrap();
+        for every in ["hour", "day", "week", "month", "quarter", "year"] {
+            let facet = |more: Value| {
+                let asked = json!({ "query": "*", "facets": [more] });
+                let counts = engine.search(&request_of(&engine, asked)).unwrap().counts.unwrap();
+                serde_json::to_value(&counts["until"].ranges).unwrap()
+            };
+            let ranges = facet(json!({ "field": "until", "every": every }));
+            assert_eq!(ranges.as_array().unwrap().len(), 1, "{ranges}");
+            assert_eq!(ranges[0]["count"], 1);
+            let edges = ["from", "to"].map(|end| ranges[0].get(end).cloned());
+            // Midnight is in the first hour of the last day, which ends within it.
+            if !first && every != "hour" {
+                assert_eq!(edges[1], None, "{until} by {every}");
+            }
+            let edges: Vec<Value> = edges.into_iter().flatten().collect();
+            facet(json!({ "field": "until", "buckets": edges }));
+        }
+    }
+    for beyond in ["9999-12-31T23:30:00-05:00", "0000-01-01T00:30:00+05:00"] {
+        assert!(read(beyond).unwrap_err().contains("must be a date"), "{beyond}");
+    }
+}
+
 /// The inner form of a count is no form for a caller, on any index.
 #[test]
 fn a_caller_cannot_write_what_the_mapper_makes() {

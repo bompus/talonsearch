@@ -169,7 +169,13 @@ fn iso(text: &str) -> Option<(i64, i64)> {
     }
     let ahead = (hours * 60 + minutes) * 60_000;
     at += if is_west { ahead } else { -ahead };
-    Some((at, at))
+    is_in_calendar(at as f64 / 1000.0).then_some((at, at))
+}
+
+/// Whether the year of a moment has four digits, as in every date that is read.
+pub(super) fn is_in_calendar(seconds: f64) -> bool {
+    let start = |year| (days(year, 1, 1) * DAY / 1000) as f64;
+    start(0) <= seconds && seconds < start(10_000)
 }
 
 /// The year, the month and the day of a number of days since 1970, the other way round than `days`.

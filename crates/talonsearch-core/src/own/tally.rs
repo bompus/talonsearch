@@ -9,7 +9,7 @@ use super::file::OwnColumn;
 use super::filter::OwnFilter;
 use super::segment::narrow;
 use super::table::Table;
-use super::values::Period;
+use super::values::{is_in_calendar, Period};
 use super::FieldKind;
 use crate::column::{tens, BLOCK};
 use crate::segment::MmapSegment;
@@ -610,8 +610,9 @@ pub(crate) fn finish(
             let spans = merged.iter().map(|k| span(k.0)).map(|(from, to)| (from, to.next_down()));
             shown = OwnFilter::any_number(wanted, spans);
             let range = |&(key, count): &(f64, u64)| {
+                let end = |at: f64| is_in_calendar(at).then(|| value(at));
                 let (from, to) = span(key);
-                RangeCount { from: Some(value(from)), to: Some(value(to)), count }
+                RangeCount { from: end(from), to: end(to), count }
             };
             counts.ranges = Some(merged.iter().map(range).collect());
         }
