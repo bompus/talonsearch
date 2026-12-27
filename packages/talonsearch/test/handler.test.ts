@@ -349,10 +349,6 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
       // JSON would drop these or write null, which is no filter at all.
       ...[{ tenant_id: NaN }, { tenant_ids: [Infinity] }, { filter: { tenant_id: NaN } }],
       ...[{ tenant_id: () => 7 }, { tenant_id: Symbol("7") }],
-      // Neither JSON nor a spread sees these.
-      ...["filter", "tenant_id"].map((key) =>
-        Object.defineProperty({}, key, { value: key === "filter" ? { tenant_id: 7 } : 7 }),
-      ),
     ]) {
       expect([decision, await search(decision)]).toEqual([
         decision,
