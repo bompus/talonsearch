@@ -451,7 +451,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// For a file that only this user can read, as an index may hold anything.
-fn private() -> OpenOptions {
+pub(crate) fn private() -> OpenOptions {
     let mut o = OpenOptions::new();
     o.write(true);
     #[cfg(unix)]

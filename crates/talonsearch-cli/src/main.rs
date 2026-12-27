@@ -569,11 +569,14 @@ fn cmd_export(args: &Args, config: &Path, words: &[String]) -> io::Result<()> {
         };
         let written = written.and_then(|n| out.sync_all().map(|()| n)).map_err(cannot);
         let placed = written.and_then(|n| {
+            if args.force {
+                keep_rights(&out, &to).map_err(cannot)?;
+            }
             drop(out);
             // An empty file holds the name, so that no other program's file is replaced.
             let claimed = !args.force;
             if claimed {
-                fs::File::create_new(&to).map_err(|e| match e.kind() {
+                backup::private().create_new(true).open(&to).map_err(|e| match e.kind() {
                     io::ErrorKind::AlreadyExists => exists(),
                     _ => cannot(e),
                 })?;
@@ -603,13 +606,30 @@ fn folder_of(file: &Path) -> &Path {
     file.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."))
 }
 
-/// Creates a file in the folder of `to`, under a name that nothing had.
+/// Gives `new` the owner and the access rights of the file `old` that it replaces, if there is one. Where
+/// it cannot have the owner or the group, only its own owner can read it.
+fn keep_rights(new: &fs::File, old: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    if let Ok(old) = fs::metadata(old) {
+        use std::os::unix::fs::{fchown, MetadataExt, PermissionsExt};
+        let now = new.metadata()?;
+        let is_same = (now.uid(), now.gid()) == (old.uid(), old.gid())
+            || fchown(new, Some(old.uid()), Some(old.gid())).is_ok();
+        let mode = old.mode() & if is_same { 0o777 } else { 0o700 };
+        new.set_permissions(fs::Permissions::from_mode(mode))?;
+    }
+    #[cfg(not(unix))]
+    let _ = (new, old);
+    Ok(())
+}
+
+/// Creates a file in the folder of `to`, under a name that nothing had. Only this user can read it.
 fn create_beside(to: &Path) -> io::Result<(PathBuf, fs::File)> {
     let name = to.file_name().unwrap_or_default().to_string_lossy();
     let mut n = 0;
     loop {
         let part = folder_of(to).join(format!(".{name}.{}-{n}.part", std::process::id()));
-        match fs::File::create_new(&part) {
+        match backup::private().create_new(true).open(&part) {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
             file => return Ok((part, file?)),
         }

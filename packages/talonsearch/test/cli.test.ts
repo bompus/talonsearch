@@ -944,6 +944,46 @@ describe("export", () => {
     const folder = run(dir, ["export", "notes", "folder", "--force"]);
     expect([folder.code, folder.err]).toEqual([1, expect.stringContaining("folder is not a file")]);
   });
+
+  test.skipIf(process.platform === "win32")(
+    "only you can read a new file, and one that is replaced keeps its access rights",
+    async () => {
+      const dir = project("export-rights", { data_dir: "data", indexes: { notes: {} } });
+      const docs = Array.from({ length: 200_000 }, (_, i) => ({ id: i + 1, body: `text ${i}` }));
+      fs.writeFileSync(path.join(dir, "a.jsonl"), docs.map((d) => JSON.stringify(d)).join("\n"));
+      expect(run(dir, ["import", "notes", "a.jsonl"]).code).toBe(0);
+      const rights = (name: string) => fs.statSync(path.join(dir, name)).mode & 0o777;
+      const before = new Set(fs.readdirSync(dir));
+      const writes = spawn("sh", ["-c", `umask 022; exec "$0" export notes new.jsonl`, BIN], {
+        cwd: dir,
+        stdio: "ignore",
+      });
+      const end = new Promise((done) => writes.once("exit", done));
+      const seen = new Set<number>();
+      while (writes.exitCode === null) {
+        for (const name of fs.readdirSync(dir).filter((n) => !before.has(n))) {
+          try {
+            seen.add(rights(name));
+          } catch {
+            // It has its last name now.
+          }
+        }
+        await Bun.sleep(0);
+      }
+      expect(await end).toBe(0);
+      expect([...seen]).toEqual([0o600]);
+      expect(rights("new.jsonl")).toBe(0o600);
+      for (const mode of [0o600, 0o640, 0o644]) {
+        fs.chmodSync(path.join(dir, "new.jsonl"), mode);
+        expect(run(dir, ["export", "notes", "new.jsonl", "--force"]).code).toBe(0);
+        expect(rights("new.jsonl")).toBe(mode);
+      }
+      // The file that a link names is replaced, and not the link.
+      fs.symlinkSync("new.jsonl", path.join(dir, "link.jsonl"));
+      expect(run(dir, ["export", "notes", "link.jsonl", "--force"]).code).toBe(0);
+      expect(fs.readlinkSync(path.join(dir, "link.jsonl"))).toBe("new.jsonl");
+    },
+  );
 });
 
 test("an ID with a line break is refused, as two lines would look like two IDs", () => {
