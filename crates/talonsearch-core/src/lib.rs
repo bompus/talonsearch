@@ -343,9 +343,9 @@ fn is_segment_name(name: &str) -> bool {
     name.strip_prefix("seg_").is_some_and(digits)
 }
 
-/// Comes after the documents in a file of deleted ones, before their checksum. One without it is of an
-/// earlier version.
-const TOMBSTONE_SUM: [u8; 4] = *b"TSUM";
+/// Starts a file of deleted documents. Then come their checksum and the documents. A file of an earlier
+/// version has only the documents, which never start like this.
+const TOMBSTONE_MAGIC: [u8; 4] = *b"TSD1";
 
 fn load_tombstone_file(root_dir: &Path, rel: Option<&str>) -> std::io::Result<RoaringBitmap> {
     let Some(name) = rel else {
@@ -360,13 +360,21 @@ fn load_tombstone_file(root_dir: &Path, rel: Option<&str>) -> std::io::Result<Ro
         Err(e) if e.kind() == ErrorKind::NotFound => return Err(wrong(&"it is missing").into()),
         read => read?,
     };
-    if let Some((rest, sum)) = bytes.split_last_chunk::<4>() {
-        let docs = rest.strip_suffix(&TOMBSTONE_SUM);
-        if docs.is_some_and(|docs| crc32fast::hash(docs).to_le_bytes() != *sum) {
+    let mut docs = &bytes[..];
+    if let Some(rest) = docs.strip_prefix(&TOMBSTONE_MAGIC) {
+        docs = rest.split_first_chunk().map_or(&[], |(sum, docs)| {
+            let is_right = crc32fast::hash(docs).to_le_bytes() == *sum;
+            if is_right {
+                docs
+            } else {
+                &[]
+            }
+        });
+        if docs.is_empty() {
             return Err(wrong(&"it is not what was written").into());
         }
     }
-    RoaringBitmap::deserialize_from(Cursor::new(&bytes)).map_err(|e| wrong(&e).into())
+    RoaringBitmap::deserialize_from(Cursor::new(docs)).map_err(|e| wrong(&e).into())
 }
 
 fn write_tombstone_file(
@@ -375,10 +383,11 @@ fn write_tombstone_file(
     bm: &RoaringBitmap,
 ) -> std::io::Result<()> {
     let mut buf = Vec::with_capacity(bm.serialized_size() + 8);
+    buf.extend(TOMBSTONE_MAGIC);
+    buf.extend([0; 4]);
     bm.serialize_into(&mut buf)?;
-    let sum = crc32fast::hash(&buf);
-    buf.extend(TOMBSTONE_SUM);
-    buf.extend(sum.to_le_bytes());
+    let sum = crc32fast::hash(&buf[8..]);
+    buf[4..8].copy_from_slice(&sum.to_le_bytes());
     write_atomic_durable(root_dir, file_name, &buf)
 }
 
@@ -3721,5 +3730,39 @@ mod tests {
 
         drop(eng);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_of_deleted_documents_is_what_was_written_whatever_an_older_one_holds() {
+        let dir = std::env::temp_dir().join(format!("talon_tombs_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let load = |bytes: &[u8]| {
+            fs::write(dir.join("tomb"), bytes).unwrap();
+            load_tombstone_file(&dir, Some("tomb"))
+        };
+        // Many documents are kept as one bit each, so the end of an older file can hold anything.
+        let mut dead: RoaringBitmap = (0..10_000).collect();
+        for (byte, bits) in b"TSUM1234".iter().enumerate() {
+            dead.extend(
+                (0..8).filter(|bit| bits >> bit & 1 == 1).map(|bit| 65_472 + byte as u32 * 8 + bit),
+            );
+        }
+        let mut older = Vec::new();
+        dead.serialize_into(&mut older).unwrap();
+        assert!(older.ends_with(b"TSUM1234"));
+        assert_eq!(load(&older).unwrap(), dead);
+
+        write_tombstone_file(&dir, "tomb", &dead).unwrap();
+        let written = fs::read(dir.join("tomb")).unwrap();
+        assert_eq!(load(&written).unwrap(), dead);
+        for left in (0..20).chain(written.len() - 20..written.len()) {
+            assert!(load(&written[..left]).is_err(), "{left} of {}", written.len());
+        }
+        for at in (0..20).chain(written.len() - 20..written.len()) {
+            let mut wrong = written.clone();
+            wrong[at] ^= 1;
+            assert!(load(&wrong).is_err(), "byte {at}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
