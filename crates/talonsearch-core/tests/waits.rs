@@ -1,0 +1,67 @@
+//! Searches and writes never wait for each other for ever. In a file of its own, because a failure blocks the
+//! threads that all tests of a program share.
+
+use serde_json::json;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
+use talonsearch_core::{ParsedSearchRequest, TalonEngine};
+
+/// Counts of many values in memory, beside writes, while every thread of the pool searches too. A count that
+/// waits for the pool while it holds the table stops all of them: the writer waits for the count, and the
+/// pool for the writer.
+#[test]
+fn counts_in_memory_go_on_beside_writes_and_other_searches() {
+    let dir = std::env::temp_dir().join(format!("talon_waits_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let schema = serde_json::from_value(json!({ "filters": { "tags": "text" } })).unwrap();
+    let engine = Arc::new(TalonEngine::create_empty(&dir, schema).unwrap());
+    let docs = |ids: std::ops::Range<usize>| {
+        let tags = |id: usize| (0..25).map(|n| (id * 7 + n * 131) % 4_000).collect::<Vec<_>>();
+        let doc = |id| json!({ "id": id, "title": "mug", "tags": tags(id) });
+        let docs = serde_json::Value::from_iter(ids.map(doc));
+        engine.mapper().docs_from_value(docs).unwrap()
+    };
+    engine.upsert(docs(0..3_000)).unwrap();
+    let mut asked = json!({ "query": "mug", "facets": ["tags"] });
+    engine.mapper().rewrite_search(&mut asked).unwrap();
+    let asked: ParsedSearchRequest = serde_json::from_value(asked).unwrap();
+    let asked = asked.into_search_request(engine.mapper()).unwrap();
+    let searches = {
+        let engine = Arc::clone(&engine);
+        move || {
+            let tags = &engine.search(&asked).unwrap().counts.unwrap()["tags"];
+            assert_eq!(tags.without_value, 0);
+        }
+    };
+
+    let over = Arc::new(AtomicBool::new(false));
+    let (done, all_done) = mpsc::channel();
+    let start = |work: Box<dyn Fn() + Send>, in_pool: bool| {
+        let (over, done) = (Arc::clone(&over), done.clone());
+        let run = move || {
+            while !over.load(Ordering::Relaxed) {
+                work();
+            }
+            drop(done);
+        };
+        if in_pool {
+            rayon::spawn(run);
+        } else {
+            std::thread::spawn(run);
+        }
+    };
+    for _ in 0..rayon::current_num_threads() {
+        start(Box::new(searches.clone()), true);
+    }
+    start(Box::new(searches), false);
+    let (writer, few) = (Arc::clone(&engine), docs(0..5));
+    start(Box::new(move || assert_eq!(writer.upsert(few.clone()).unwrap(), 5)), false);
+    drop(done);
+    std::thread::sleep(Duration::from_secs(3));
+    over.store(true, Ordering::Relaxed);
+    let end: Result<(), _> = all_done.recv_timeout(Duration::from_secs(60));
+    assert_eq!(end, Err(mpsc::RecvTimeoutError::Disconnected), "they wait for each other");
+    drop(engine);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

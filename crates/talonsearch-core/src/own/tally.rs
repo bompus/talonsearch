@@ -146,13 +146,17 @@ impl Classes {
     }
 }
 
-/// Puts equal keys together.
-fn add_up(mut found: Vec<f64>) -> Keys {
+/// Sorts on several threads. Never while a table in memory is held: others in the pool may wait for it.
+fn sort_shared(found: &mut [f64]) {
     if found.len() > 50_000 {
         found.par_sort_unstable_by(f64::total_cmp);
     } else {
         found.sort_unstable_by(f64::total_cmp);
     }
+}
+
+/// Puts equal keys, which are in order, together.
+fn add_up(found: &[f64]) -> Keys {
     let same = |a: &f64, b: &f64| a.to_bits() == b.to_bits();
     found.chunk_by(same).map(|keys| (keys[0], keys.len() as u64)).collect()
 }
@@ -167,10 +171,11 @@ fn add_last(keys: &mut Keys, key: f64, count: u64) {
 }
 
 impl<'a> Tally<'a> {
-    /// Counts one document after another. `values` gives those of the next one.
+    /// Counts one document after another. `values` gives those of the next one, and `sort` puts keys in order.
     fn one_by_one<T>(
         docs: impl Iterator<Item = T>,
         classes: &Classes,
+        sort: fn(&mut [f64]),
         mut values: impl FnMut(T, &mut Vec<f64>),
     ) -> Self {
         let (mut tally, mut found, mut of_doc) = (Self::default(), Vec::new(), Vec::new());
@@ -191,7 +196,8 @@ impl<'a> Tally<'a> {
                 }
             }
         }
-        tally.keys = add_up(found);
+        sort(&mut found);
+        tally.keys = add_up(&found);
         tally
     }
 
@@ -221,7 +227,9 @@ impl<'a> Tally<'a> {
         let is_apart = column.ends.is_none() || matches!(classes, Classes::Value);
         let tally = if is_few || !is_apart {
             let mut reader = column.reader();
-            Self::one_by_one(docs.iter(), &classes, |doc, out| out.extend(reader.read(doc)))
+            Self::one_by_one(docs.iter(), &classes, sort_shared, |doc, out| {
+                out.extend(reader.read(doc));
+            })
         } else if sets.is_some() {
             Self::of_sets(&column, found, &classes)
         } else if is_text {
@@ -230,7 +238,9 @@ impl<'a> Tally<'a> {
             tally
         } else if column.ends.is_some() || matches!(classes, Classes::Value) {
             let mut reader = column.reader();
-            Self::one_by_one(docs.iter(), &classes, |doc, out| out.extend(reader.read(doc)))
+            Self::one_by_one(docs.iter(), &classes, sort_shared, |doc, out| {
+                out.extend(reader.read(doc));
+            })
         } else {
             Self::of_blocks(&column, found, &classes, most)
         };
@@ -350,7 +360,7 @@ impl<'a> Tally<'a> {
             // Hours of hundreds of years, of which most have no document.
             let mut reader = column.reader();
             let values = |doc, out: &mut Vec<f64>| out.extend(reader.read(doc));
-            return Self::one_by_one(docs.iter(), classes, values);
+            return Self::one_by_one(docs.iter(), classes, sort_shared, values);
         }
         let mut counts = vec![0u64; count as usize];
         for block in 0..column.values.block_count() {
@@ -405,7 +415,8 @@ impl<'a> Tally<'a> {
         };
         // An empty range, as there is no table for a few values.
         let classes = Classes::of(&wanted.by, 1.0, 0.0);
-        let mut tally = Self::one_by_one(places.iter(), &classes, |&place, out| {
+        let sort = |keys: &mut [f64]| keys.sort_unstable_by(f64::total_cmp);
+        let mut tally = Self::one_by_one(places.iter(), &classes, sort, |&place, out| {
             out.extend(field.of(place as usize));
         });
         if wanted.kind == FieldKind::Text {
