@@ -2161,6 +2161,15 @@ fn method_not_allowed(
     ("405 Method Not Allowed", Some(allow))
 }
 
+/// Reads what this caller sends. JavaScript rounds large numbers before it sends them.
+fn mapper_for(mapper: &Arc<DocMapper>, js_numbers: bool) -> Arc<DocMapper> {
+    if js_numbers {
+        Arc::new(mapper.for_javascript())
+    } else {
+        Arc::clone(mapper)
+    }
+}
+
 /// Writes an answer to `json_buf`, except a large one with IDs, which goes to `ids`.
 #[expect(clippy::too_many_arguments, reason = "the request, the server and where the answer goes")]
 fn dispatch_http(
@@ -2229,7 +2238,7 @@ fn dispatch_http(
         return ("200 OK", Some(METRICS_TYPE));
     }
     if path == "/search" || path == "/complete" {
-        return several::dispatch(method, path, query_str, body, reg, json_buf);
+        return several::dispatch(method, path, query_str, (body, js_numbers), reg, json_buf);
     }
     if path == "/indexes" {
         if method != "GET" {
@@ -2428,11 +2437,7 @@ fn dispatch_http(
         return ("503 Service Unavailable", None);
     }
 
-    let mapper = if js_numbers && matches!(s2, Some("documents" | "sync")) {
-        &eng.mapper().for_javascript()
-    } else {
-        &**eng.mapper()
-    };
+    let mapper = &mapper_for(eng.mapper(), js_numbers);
     match (method, s2, s3) {
         ("GET", Some("stats"), None) => {
             let (meta, sizes) = match eng.stats() {
@@ -2452,16 +2457,16 @@ fn dispatch_http(
             ("200 OK", None)
         }
         ("GET", Some("search"), None) => {
-            match parse_get_search_query(query_str, eng.mapper(), GET_OPTIONS) {
-                Ok(req) => write_found(json_buf, reg.search(idx_name, &eng, &req), eng.mapper()),
+            match parse_get_search_query(query_str, mapper, GET_OPTIONS) {
+                Ok(req) => write_found(json_buf, reg.search(idx_name, &eng, &req), mapper),
                 Err(msg) => {
                     write_json_err(json_buf, "invalid_query", &msg);
                     refuse(reg)
                 }
             }
         }
-        ("POST", Some("search"), None) => match parse_http_search_body(body, eng.mapper()) {
-            Ok(req) => write_found(json_buf, reg.search(idx_name, &eng, &req), eng.mapper()),
+        ("POST", Some("search"), None) => match parse_http_search_body(body, mapper) {
+            Ok(req) => write_found(json_buf, reg.search(idx_name, &eng, &req), mapper),
             Err(msg) => {
                 write_json_err(json_buf, "invalid_query", &msg);
                 refuse(reg)
@@ -2473,14 +2478,13 @@ fn dispatch_http(
                 return refuse(reg);
             }
             let asked = if method == "GET" { Err(query_str) } else { Ok(body) };
-            ids::dispatch(reg, (idx_name, &eng), asked, accepted, json_buf, ids)
+            ids::dispatch(reg, (idx_name, &eng, mapper), asked, accepted, json_buf, ids)
         }
         ("POST", Some("msearch"), None) => {
             if let Some(list) = lists::too_long(body) {
                 write_json_err(json_buf, list.code(), &list.to_string());
                 return refuse(reg);
             }
-            let mapper = eng.mapper();
             let parsed: MultiSearchBody = match parse_search_json(body, mapper, |v| {
                 rewrite_msearch(mapper, v)
             }) {
@@ -2544,9 +2548,9 @@ fn dispatch_http(
         }
         ("GET" | "POST", Some("complete"), None) => {
             let asked = if method == "GET" {
-                parse_get_complete_query(query_str, eng.mapper())
+                parse_get_complete_query(query_str, mapper)
             } else {
-                parse_complete_body(body, eng.mapper())
+                parse_complete_body(body, mapper)
             };
             match asked {
                 Ok(asked) => match eng.complete(&asked) {
@@ -2664,7 +2668,7 @@ fn dispatch_http(
                 serde_json::from_slice(body)
                     .map_err(|e| format!("invalid sync body: {e}. Expected {{\"filter\":{{...}}}}"))
             };
-            let scope = match parsed.and_then(|b| eng.mapper().read_filter(b.filter.0)) {
+            let scope = match parsed.and_then(|b| mapper.read_filter(b.filter.0)) {
                 Ok(s) => s,
                 Err(e) => {
                     write_json_err(json_buf, "invalid_body", &e);
@@ -2768,7 +2772,7 @@ fn dispatch_http(
             }
         }
         ("GET", Some("documents"), Some(id_str)) => {
-            let id = match path_id(eng.mapper(), id_str) {
+            let id = match path_id(mapper, id_str) {
                 Ok(id) => id,
                 Err(e) => {
                     write_json_err(json_buf, "invalid_id", &e);
@@ -2782,7 +2786,7 @@ fn dispatch_http(
             if let Some(doc) = found {
                 let _ = serde_json::to_writer(
                     &mut *json_buf,
-                    &Mapped { mapper: Arc::clone(eng.mapper()), inner: doc },
+                    &Mapped { mapper: Arc::clone(mapper), inner: doc },
                 );
                 ("200 OK", None)
             } else {
@@ -2795,7 +2799,7 @@ fn dispatch_http(
             }
         }
         ("DELETE", Some("documents"), Some(id_str)) => {
-            let id = match path_id(eng.mapper(), id_str) {
+            let id = match path_id(mapper, id_str) {
                 Ok(id) => id,
                 Err(e) => {
                     write_json_err(json_buf, "invalid_id", &e);
@@ -3276,6 +3280,45 @@ mod tests {
         ] {
             assert!(error.contains("`own`"), "{error}");
         }
+    }
+
+    /// JavaScript has rounded such a number before it sends it, so it could be the one of another document.
+    #[test]
+    fn a_number_that_javascript_rounded_is_refused_in_every_search() {
+        let dir = std::env::temp_dir().join(format!("talon_js_filter_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let schema = r#"{"filters": {"code": "text"}}"#;
+        drop(TalonEngine::create_empty(&dir.join("a"), serde_json::from_str(schema).unwrap()));
+        let slow = SlowLog::new(None, false);
+        let reg = IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow).unwrap();
+        let reg = Arc::new(reg);
+        let ask = |js: bool, path: &str, body: &str| {
+            let (mut out, from) = (Vec::new(), (js, ids::Accepted::default()));
+            let (status, _) =
+                dispatch_http("POST", path, "", body.as_bytes(), from, &reg, &mut out, &mut None);
+            (status, String::from_utf8(out).unwrap())
+        };
+        for (path, body) in [
+            ("/indexes/a/search", r#"{"q":"*","filter":F}"#),
+            ("/indexes/a/msearch", r#"{"requests":[{"q":"*","filter":F}]}"#),
+            ("/indexes/a/complete", r#"{"q":"a","filter":F}"#),
+            ("/indexes/a/ids", r#"{"q":"*","filter":F}"#),
+            ("/indexes/a/sync", r#"{"filter":F}"#),
+            ("/search", r#"{"indexes":["a"],"q":"*","filter":F}"#),
+            ("/complete", r#"{"indexes":["a"],"q":"a","filter":F}"#),
+        ] {
+            let number = body.replace('F', r#"{"code":9007199254740992}"#);
+            let (status, said) = ask(true, path, &number);
+            assert!(
+                status.starts_with("400") && said.contains("rounded"),
+                "{path}: {status} {said}"
+            );
+            assert!(ask(false, path, &number).0.starts_with("20"), "{path}");
+            let text = body.replace('F', r#"{"code":"9007199254740992"}"#);
+            assert!(ask(true, path, &text).0.starts_with("20"), "{path}");
+        }
+        drop(reg);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

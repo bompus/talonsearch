@@ -108,13 +108,12 @@ fn next_piece(
 /// Finds the IDs and writes a small answer to `out`. A large one comes back in `large`.
 pub(crate) fn dispatch(
     reg: &IndexRegistry,
-    (name, index): (&str, &Served),
+    (name, index, mapper): (&str, &Served, &DocMapper),
     asked: Result<&[u8], &str>,
     accepted: Accepted,
     out: &mut Vec<u8>,
     large: &mut Option<Answer>,
 ) -> HttpReply {
-    let mapper = index.mapper();
     let asked = match asked {
         Ok(body) => parse_http_ids_body(body, mapper),
         Err(query) => read_query(query, mapper),

@@ -4,8 +4,9 @@
 //! which lets a caller reach one index by its path does not let through a second name behind it.
 
 use crate::{
-    method_not_allowed, parse_complete_body, parse_http_search_body, refuse, spelling_hint,
-    write_failed, write_found, write_json_err, HttpReply, IndexRegistry, INDEX_DAMAGED,
+    mapper_for, method_not_allowed, parse_complete_body, parse_http_search_body, refuse,
+    spelling_hint, write_failed, write_found, write_json_err, HttpReply, IndexRegistry,
+    INDEX_DAMAGED,
 };
 use serde::de::{Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -128,7 +129,7 @@ pub(crate) fn dispatch(
     method: &str,
     path: &str,
     query_str: &str,
-    body: &[u8],
+    (body, js_numbers): (&[u8], bool),
     reg: &IndexRegistry,
     out: &mut Vec<u8>,
 ) -> HttpReply {
@@ -165,8 +166,9 @@ pub(crate) fn dispatch(
         found.push((name.as_str(), &*index.engine));
     }
     let answered = SeveralIndexes::new(found).and_then(|indexes| {
+        let mapper = &mapper_for(indexes.mapper(), js_numbers);
         if path == "/complete" {
-            let asked = parse_complete_body(&rest, indexes.mapper())?;
+            let asked = parse_complete_body(&rest, mapper)?;
             return Ok(match indexes.complete(&asked) {
                 Ok(found) => {
                     let _ = serde_json::to_writer(&mut *out, &found);
@@ -175,7 +177,7 @@ pub(crate) fn dispatch(
                 Err(e) => write_failed(out, INDEX_DAMAGED, &e),
             });
         }
-        let req = parse_http_search_body(&rest, indexes.mapper())?;
+        let req = parse_http_search_body(&rest, mapper)?;
         let started = Instant::now();
         let found = indexes.search(&req);
         let took = started.elapsed();
@@ -183,7 +185,7 @@ pub(crate) fn dispatch(
             reg.several.add(&req.query, took);
             reg.slow.add(&names.join(","), &req, took, found.total_hits);
         }
-        Ok(write_found(out, found, indexes.mapper()))
+        Ok(write_found(out, found, mapper))
     });
     match answered {
         Ok(reply) => reply,
