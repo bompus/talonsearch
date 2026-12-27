@@ -9,8 +9,8 @@ use crate::memtable::{
 };
 
 const DOCS: usize = STRETCH as usize;
-/// Places of words that a phrase keeps at once, with 16 bytes for each. More are only kept when one
-/// document has more.
+/// Places of words that a phrase keeps at once, with 16 bytes for each, and entries of the tables that
+/// say where those of a document are. More are only kept when one document has more.
 const MOST_PLACES: usize = if cfg!(test) { 64 } else { 1 << 18 };
 
 /// A bit for each document of a stretch.
@@ -19,6 +19,11 @@ struct Docs(Vec<u64>);
 impl Docs {
     fn has(&self, at: usize) -> bool {
         self.0[at / 64] >> (at % 64) & 1 != 0
+    }
+
+    /// Those of a document's word of bits that come before it.
+    fn before(&self, at: usize) -> u32 {
+        (self.0[at / 64] & ((1 << (at % 64)) - 1)).count_ones()
     }
 
     fn first_from(&self, from: usize) -> Option<usize> {
@@ -70,7 +75,8 @@ pub(super) struct Slot<'a, L> {
 /// Where the words of one slot are in some of the documents that are left.
 #[derive(Default)]
 struct Places {
-    /// The document, the place in it, and the score of the word there.
+    /// The number of the document among those that are read, the place in it, and the score of the word
+    /// there.
     found: Vec<(u16, u32, f32)>,
     /// For each document where its places end in `sorted`.
     ends: Vec<u32>,
@@ -136,6 +142,9 @@ pub(super) struct CutPhrase<'a, L> {
     /// No match is between the end of the stretch and this document.
     later: u32,
     seen: Docs,
+    /// The documents that have a word for each slot, and how many of them come before each 64.
+    asked: Docs,
+    ranks: Vec<u32>,
     scores: Vec<f32>,
     places: Vec<Places>,
 }
@@ -157,7 +166,9 @@ impl<'a, L: List> CutPhrase<'a, L> {
             start: u32::MAX,
             later: 0,
             seen: Docs(vec![0; DOCS / 64]),
-            scores: vec![0.0; DOCS],
+            asked: Docs(Vec::new()),
+            ranks: Vec::new(),
+            scores: Vec::new(),
         }
     }
 
@@ -181,6 +192,21 @@ impl<'a, L: List> CutPhrase<'a, L> {
         self.seen.has(at).then(|| self.scores[at])
     }
 
+    /// How many documents of `asked` come before this one.
+    fn rank(&self, at: usize) -> usize {
+        (self.ranks[at / 64] + self.asked.before(at)) as usize
+    }
+
+    /// The end of the range from `from` on that has this many documents of `asked`, or all that are left.
+    fn end_of(&self, from: usize, docs: usize) -> usize {
+        let upto = self.rank(from) + docs;
+        let mut end = 64 * (self.ranks.partition_point(|&n| n as usize <= upto) - 1);
+        while end < DOCS && (self.rank(end) < upto || end <= from) {
+            end += 1;
+        }
+        end
+    }
+
     /// Reads the places of `used`, which are words of slots, in the documents `from..to` of the stretch.
     /// Says no when these have too many together.
     fn read_places(
@@ -190,11 +216,18 @@ impl<'a, L: List> CutPhrase<'a, L> {
         weigh: Weigh,
         buffer: &mut Vec<u32>,
     ) -> bool {
-        let mut left = if to - from > 1 { MOST_PLACES } else { usize::MAX };
+        let (first, asked, ranks) = (self.rank(from), &self.asked, &self.ranks);
+        let docs = if to < DOCS {
+            self.rank(to)
+        } else {
+            self.rank(DOCS - 1) + usize::from(asked.has(DOCS - 1))
+        } - first;
+        let number = |at: usize| (ranks[at / 64] + asked.before(at)) as usize - first;
+        let mut left = if docs > 1 { MOST_PLACES } else { usize::MAX };
         for &(slot, word) in used {
             let (mut list, found) = ((self.slots[slot].open)(word), &mut self.places[slot].found);
             let mut fits = true;
-            self.seen.each_of(&mut list, self.start, (from, to), |list, at| {
+            asked.each_of(&mut list, self.start, (from, to), |list, at| {
                 if !fits {
                     return;
                 }
@@ -213,19 +246,21 @@ impl<'a, L: List> CutPhrase<'a, L> {
                     None => bm25f_score_from_qtf(list.idf(), list.tf()),
                 };
                 let wanted = buffer.iter().filter(|&&place| weigh.has(place));
-                found.extend(wanted.map(|&place| ((at - from) as u16, place, score)));
+                found.extend(wanted.map(|&place| (number(at) as u16, place, score)));
             });
             if !fits {
                 self.places.iter_mut().for_each(|p| p.found.clear());
                 return false;
             }
         }
+        // Slots that share the places of another keep none of their own.
+        self.order.iter().for_each(|&slot| self.places[slot].sort(docs));
         #[cfg(test)]
-        if to - from > 1 {
-            let kept = self.places.iter().map(|p| p.found.len()).sum();
+        if docs > 1 {
+            let kept = |p: &Places| p.sorted.len() + p.ends.capacity() + p.best.capacity();
+            let kept = self.places.iter().map(kept).sum();
             tests::MOST_KEPT.fetch_max(kept, std::sync::atomic::Ordering::Relaxed);
         }
-        self.places.iter_mut().for_each(|p| p.sort(to - from));
         true
     }
 
@@ -262,15 +297,31 @@ impl<'a, L: List> CutPhrase<'a, L> {
         let later = self.order.iter().map(|&slot| first(&self.next[slot])).max();
         let later = later.unwrap_or(u32::MAX);
         self.later = later.max(start + STRETCH);
-        let (mut from, mut docs) = (0, DOCS);
-        while let Some(first) = self.seen.first_from(from.min(DOCS - 1)).filter(|&at| at >= from) {
-            let to = DOCS.min(first + docs);
+        if self.seen.first_from(0).is_none() {
+            return;
+        }
+        self.scores.resize(DOCS, 0.0);
+        self.asked.0.clone_from(&self.seen.0);
+        self.ranks.clear();
+        let mut before = 0;
+        self.ranks.extend(self.asked.0.iter().map(|word| {
+            let rank = before;
+            before += word.count_ones();
+            rank
+        }));
+        // Two tables for each slot have an entry for each document.
+        let most = (MOST_PLACES / (2 * self.order.len())).max(1);
+        let (mut from, mut docs) = (0, most);
+        while let Some(first) =
+            Some(from).filter(|&at| at < DOCS).and_then(|at| self.asked.first_from(at))
+        {
+            let to = self.end_of(first, docs);
             if self.read_places(&used, (first, to), weigh, buffer) {
                 self.match_places((first, to));
                 from = to;
-                docs = DOCS.min(docs * 2);
+                docs = most.min(docs * 2);
             } else {
-                docs = (to - first) / 2;
+                docs = (docs / 2).max(1);
             }
         }
     }
@@ -278,16 +329,18 @@ impl<'a, L: List> CutPhrase<'a, L> {
     /// Leaves the documents `from..to` in which the words stand together, with their scores.
     fn match_places(&mut self, (from, to): (usize, usize)) {
         let mut slices: Vec<&[u32]> = Vec::with_capacity(self.same.len());
-        let mut at = self.seen.first_from(from);
+        let mut at = self.asked.first_from(from);
+        let mut number = 0;
         while let Some(here) = at.filter(|&here| here < to) {
-            at = if here + 1 < DOCS { self.seen.first_from(here + 1) } else { None };
+            at = if here + 1 < DOCS { self.asked.first_from(here + 1) } else { None };
             let mut score = 0.0f32;
             slices.clear();
             for &slot in &self.same {
                 let places = &self.places[slot];
-                score += places.best[here - from];
-                slices.push(places.of(here - from));
+                score += places.best[number];
+                slices.push(places.of(number));
             }
+            number += 1;
             let found = if slices.iter().any(|s| s.is_empty()) {
                 None
             } else if self.slop == 0 {
@@ -334,7 +387,9 @@ mod tests {
             }
             engine.flush_l0(1).unwrap();
         }
-        assert!((1..=MOST_PLACES).contains(&MOST_KEPT.load(Ordering::Relaxed)));
+        // The tables have one entry more for each slot, and `Vec` can take twice what it needs.
+        let most = 2 * (2 * MOST_PLACES + 2 * 3);
+        assert!((1..=most).contains(&MOST_KEPT.load(Ordering::Relaxed)));
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
     }
