@@ -7,12 +7,12 @@
 //! All that it changes on the disk, in this order, and what is certain before. The lock of the writer is
 //! held from the start, and the path is absolute.
 //!
-//! 1. Deletes segments, deletions and logs that the manifest does not name, of an attempt that was stopped.
-//!    Every document and all of the log could be read, so nothing in them can be missed.
-//! 2. Writes the log to a new file, and renames it over the old one. What is written was checked in memory.
+//! 1. Writes the log to a new file, and renames it over the old one. What is written was checked in memory.
 //!    It lacks only what comes after the last whole write, which opening an index leaves out too: a write that
 //!    was stopped, or that a power loss has spoiled. A break in what others were told of, before good writes, or
 //!    where it cannot be told, was refused. Then others are told how long it is.
+//! 2. Deletes segments, deletions and logs that the manifest does not name, of an attempt that was stopped.
+//!    Every document and all of the log could be read, so nothing in them can be missed.
 //! 3. Writes new segments in new folders. The room was there. They are deleted again after an error.
 //! 4. Renames a new manifest over the old one. The new segments are whole, on the disk, and have as many
 //!    documents as the old ones, whose texts were checked once more while they were copied. The log, which
@@ -97,6 +97,10 @@ impl TalonEngine {
         let from = oldest_format(root_dir, &manifest);
         let mut upgrade = Upgrade { from: from.min(WORD_RULES), to: WORD_RULES, documents: 0 };
         if upgrade.was_needed() {
+            // Some old segments have an earlier version of what is in the log. They are not taken over, so the
+            // log has to be on the disk before those segments go. This comes first for those that export meanwhile.
+            save_log(root_dir, manifest.generation)?;
+            at_step("saved", root_dir);
             let stored = StoredDocs::open_locked(root_dir)?;
             upgrade.documents = stored.len();
             build_again(root_dir, manifest, &stored, || begins(&upgrade))?;
@@ -148,9 +152,6 @@ fn build_again(
     for damaged in stored.damaged_lists() {
         crate::log!("talonsearch: {damaged}; the upgrade makes them again from the texts");
     }
-    // Some old segments have an earlier version of what is in the log. They are not taken over, so the
-    // log has to be on the disk before those segments go.
-    save_log(root_dir, manifest.generation)?;
     at_step("ready", root_dir);
     begins();
     // Opened again, so that all that is copied is checked again: a part is checked only once, and what the
@@ -562,14 +563,21 @@ mod tests {
             let dir = TempDir::new("export");
             copy(&format.join("index"), &dir.0);
             let want = documents(&dir.0);
-            let log = fs::read(dir.0.join("l0.wal")).unwrap();
-            let ends = frames(&log);
+            let ends = frames(&fs::read(dir.0.join("l0.wal")).unwrap());
             publish(&dir.0, ends[ends.len() - 2]);
-            let (place, seen) = (dir.0.clone(), Rc::new(RefCell::new(None)));
+            let seen = Rc::new(RefCell::new(Vec::new()));
             let to = Rc::clone(&seen);
-            let begins = move |_: &Upgrade| *to.borrow_mut() = Some(documents(&place));
-            TalonEngine::open_upgraded(&dir.0, begins).unwrap();
-            assert_eq!(seen.take().unwrap(), want);
+            AT_STEP.set(Box::new(move |step, root| {
+                if step != "log" {
+                    to.borrow_mut().push((step.to_owned(), documents(root)));
+                }
+            }));
+            TalonEngine::upgrade(&dir.0).unwrap();
+            AT_STEP.set(Box::new(|_, _| ()));
+            assert_eq!(seen.borrow()[0].0, "saved");
+            for (step, docs) in seen.take() {
+                assert_eq!(docs, want, "{step}");
+            }
         }
     }
 
@@ -603,9 +611,9 @@ mod tests {
             TalonEngine::upgrade(&old).unwrap();
             AT_STEP.set(Box::new(|_, _| ()));
             let mut stops = stops.take();
-            assert_eq!(stops.len(), 4);
+            assert_eq!(stops.len(), 5);
             // A segment is written file by file, and each of them from its start.
-            let built = stops[2].1.clone();
+            let built = stops[3].1.clone();
             let new = files(&built).into_iter().find(|name| !had.contains(name)).unwrap();
             for n in 0..8 {
                 let to = dir.0.join(format!("part_{n}"));
