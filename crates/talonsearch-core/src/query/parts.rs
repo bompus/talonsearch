@@ -142,7 +142,9 @@ impl<'a> Marker<'a> {
             with_lower(&text[start..end], |word| {
                 for (part, s) in self.shown.iter().enumerate() {
                     let (letters, once) = match &s.mark {
-                        Mark::Start(letters) if word.starts_with(letters.as_str()) => {
+                        Mark::Start(letters)
+                            if !letters.is_empty() && word.starts_with(letters.as_str()) =>
+                        {
                             (letters, true)
                         }
                         Mark::Inside(letters)

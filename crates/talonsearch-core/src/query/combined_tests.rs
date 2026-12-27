@@ -1548,3 +1548,23 @@ fn a_limit_is_the_same_for_a_search_as_text_and_as_json() {
     drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn an_empty_prefix_marks_nothing() {
+    let docs = [DocInput { id: 1, body: "red mug".into(), ..DocInput::default() }];
+    for flush in [false, true] {
+        let (dir, engine) = engine_with("combined_empty_prefix", &docs, flush);
+        let empty = |fields| QueryKind::Prefix {
+            prefix: String::new(),
+            field_mask: fields,
+            highlight: false,
+        };
+        let mug = vec![terms(&["mug"], false, FieldMask::All)];
+        let req =
+            combined([mug, vec![], vec![], vec![empty(FieldMask::All), empty(FieldMask::Body)]]);
+        let hit = engine.search(&req).unwrap().hits.remove(0);
+        assert_eq!(hit.snippet.as_deref(), Some("red <mark>mug</mark>"));
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
