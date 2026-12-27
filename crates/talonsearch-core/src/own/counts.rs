@@ -87,10 +87,9 @@ pub(crate) fn to_value(kind: FieldKind, number: f64) -> Value {
     match kind {
         FieldKind::Boolean => Value::Bool(number > 0.0),
         FieldKind::Date => Value::String(iso_text(number)),
-        // So that 5 is not written as 5.0.
-        _ if number.fract() == 0.0 && number.abs() < 9_007_199_254_740_992.0 => {
-            Value::from(number as i64)
-        }
+        // So that 5 is not written as 5.0, and 2^63 not in fewer digits than it has. All fit in 64 bits.
+        _ if number.fract() == 0.0 && number < 0.0 => Value::from(number as i64),
+        _ if number.fract() == 0.0 => Value::from(number as u64),
         _ => Value::from(number),
     }
 }

@@ -391,9 +391,8 @@ fn shown(kind: &str, value: &Plain) -> Value {
         Plain::Text(text) => json!(text),
         Plain::Number(n) if kind == "boolean" => json!(*n > 0.0),
         Plain::Number(n) if kind == "date" => json!(iso(*n)),
-        Plain::Number(n) if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 => {
-            json!(*n as i64)
-        }
+        Plain::Number(n) if n.fract() == 0.0 && *n >= 0.0 => json!(*n as u64),
+        Plain::Number(n) if n.fract() == 0.0 => json!(*n as i64),
         Plain::Number(n) => json!(n),
     }
 }
@@ -1901,6 +1900,36 @@ fn numbers_from_blocks_with_other_decimals_are_counted_apart() {
     assert_eq!(in_memory["n"]["values"].as_array().unwrap().len(), 129);
     engine.flush_l0(1).unwrap();
     assert_eq!(counts(), in_memory);
+}
+
+/// JSON gives a large float in fewer digits than it has, which would be refused when it is sent back.
+#[test]
+fn large_numbers_in_counts_can_be_sent_back() {
+    let dir = TempDir::new("large_counts");
+    let schema = serde_json::from_str(r#"{"filters": {"n": "number"}}"#).unwrap();
+    let engine = TalonEngine::create_empty(&dir.at("index"), schema).unwrap();
+    let numbers = [i64::MIN.into(), json!(-5), 7.into(), json!(1u64 << 63), json!(u64::MAX - 2047)];
+    let docs = numbers.iter().zip(1..).map(|(n, id)| json!({ "id": id, "title": "x", "n": n }));
+    let docs: Value = docs.collect();
+    engine.upsert(engine.mapper().docs_from_value(docs).unwrap()).unwrap();
+    for _ in ["in memory", "in a segment"] {
+        let asked = json!({ "query": "*", "facets": ["n"] });
+        let found = engine.search(&request_of(&engine, asked)).unwrap();
+        let mut values: Vec<Value> = found.counts.unwrap()["n"]
+            .values
+            .iter()
+            .flatten()
+            .map(|value| value.value.clone())
+            .collect();
+        values.sort_by(|a, b| a.as_f64().unwrap().total_cmp(&b.as_f64().unwrap()));
+        assert_eq!(values, numbers);
+        for n in values {
+            let filter = engine.mapper().read_filter(json!({ "n": n })).unwrap();
+            let request = SearchRequest { filter, ..request_of(&engine, json!({ "query": "*" })) };
+            assert_eq!(engine.search(&request).unwrap().total_hits, 1, "{n}");
+        }
+        engine.flush_l0(1).unwrap();
+    }
 }
 
 /// Second 60 would be the first of the next minute, and of a year with five digits.
