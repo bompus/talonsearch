@@ -2241,7 +2241,7 @@ impl<'c, 'a> DocPacker<'c, 'a> {
 
     fn add(&mut self, doc: DocInputBorrowed<'a>, schema: &IndexSchema) -> io::Result<()> {
         let docs = &mut self.docs;
-        docs.own.push(schema, &doc.extra)?;
+        docs.own.push(schema, [&doc.title, &doc.code, &doc.body], &doc.extra)?;
         let local_doc = docs.doc_ids.len() as u32;
         docs.doc_ids.push(doc.id);
         docs.tenants.entry(doc.tenant_id).or_default().push(local_doc);

@@ -480,7 +480,7 @@ mod tests {
                 r#"{{"one": {one}, "several": ["a{tag}", "b"], "few": {tag}, "many": {}}}"#,
                 f64::from(doc) / 8.0
             );
-            tables[usize::from(doc > 170)].push(&schema, &extra).unwrap();
+            tables[usize::from(doc > 170)].push(&schema, [""; 3], &extra).unwrap();
         }
         write(dir, &schema, 300, tables.into()).unwrap();
         OwnFile::open(Checked::unchecked(&dir.join(FILE)).unwrap(), KINDS.len(), 300).unwrap()

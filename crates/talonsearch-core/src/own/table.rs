@@ -1,7 +1,7 @@
 //! The own fields of documents in memory, and of those that a segment is made of.
 
 use super::filter::{Check, OwnFilter};
-use super::values::{empty_key, number_key, read_extra, text_key, SortKey, Values};
+use super::values::{empty_key, number_key, read_new, text_key, SortKey, Values};
 use super::{DiskOrder, FieldKind};
 use crate::doc::FilterSpec;
 use crate::schema::IndexSchema;
@@ -12,6 +12,8 @@ use std::io;
 #[derive(Debug, Default)]
 pub(crate) struct Table {
     order: DiskOrder,
+    /// See `texts_in_filters`.
+    texts_in: [Option<usize>; 3],
     pub(super) fields: Vec<Field>,
 }
 
@@ -58,17 +60,24 @@ impl Table {
         self.order[0].is_some()
     }
 
-    /// Adds a document with these extra fields. After an error it has what could be read.
-    pub(crate) fn push(&mut self, schema: &IndexSchema, extra: &str) -> io::Result<()> {
+    /// Adds a document with this title, code and body and these extra fields. After an error it has what could
+    /// be read.
+    pub(crate) fn push(
+        &mut self,
+        schema: &IndexSchema,
+        texts: [&str; 3],
+        extra: &str,
+    ) -> io::Result<()> {
         let fields = &schema.filters;
         if fields.is_empty() {
             return Ok(());
         }
         if self.fields.is_empty() {
             self.begin(fields.iter(), schema.disk_places());
+            self.texts_in = schema.texts_in_filters();
         }
         let mut is_full = false;
-        let done = read_extra(fields, extra, |at, values| {
+        let done = read_new(fields, self.texts_in, texts, extra, |at, values| {
             let field = &mut self.fields[at];
             match values {
                 Values::Texts(texts) => {

@@ -402,8 +402,11 @@ impl EngineCore {
         };
         drop(snap);
         // Before they count as received: a commit deletes what was not.
+        let texts_in = self.schema().texts_in_filters();
         for doc in &changed {
-            own::check_extra(&self.schema().filters, &doc.extra).map_err(invalid_input)?;
+            let texts = [&*doc.title, &doc.code, &doc.body];
+            own::read_new(&self.schema().filters, texts_in, texts, &doc.extra, |_, _| ())
+                .map_err(invalid_input)?;
         }
         let written = changed.len();
         if !self.with_sync(token, |s| s.held.is_some())? {

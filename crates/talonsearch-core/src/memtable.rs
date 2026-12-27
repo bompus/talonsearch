@@ -2247,7 +2247,7 @@ impl<'a> Group<'a> {
 
     /// Leaves out own fields that cannot be read, and says so.
     fn add(&mut self, doc: DocInput) -> std::io::Result<()> {
-        let own = self.own.push(self.schema, &doc.extra);
+        let own = self.own.push(self.schema, [&doc.title, &doc.code, &doc.body], &doc.extra);
         let Self { analyzer, word_numbers, stem_numbers, found, .. } = self;
         let Words { text, surfaces, stems, postings, positions } = &mut self.words;
         found.clear();

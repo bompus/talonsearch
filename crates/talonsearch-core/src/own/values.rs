@@ -281,9 +281,29 @@ pub(crate) fn check(name: &str, kind: FieldKind, value: &Value, js: bool) -> Res
     read(kind, value, js).map(drop).map_err(|why| format!("`{name}` {why}"))
 }
 
-/// Checks the values of all own fields in `extra`, the JSON of `DocInput::extra`.
-pub(crate) fn check_extra(fields: &OwnFields, extra: &str) -> Result<(), String> {
-    read_extra(fields, extra, |_, _| ())
+/// `read_extra` for a document to be written, with its title, code and body. `texts_in` is from
+/// `texts_in_filters`: such a text has to be in `extra` too, which is where filters look. Only a program that
+/// makes a document by itself leaves it out.
+pub(crate) fn read_new(
+    fields: &OwnFields,
+    texts_in: [Option<usize>; 3],
+    texts: [&str; 3],
+    extra: &str,
+    mut each: impl FnMut(usize, Values<'_>),
+) -> Result<(), String> {
+    let mut seen = 0u128;
+    read_extra(fields, extra, |at, values| {
+        seen |= 1 << at;
+        each(at, values);
+    })?;
+    let mut places = texts_in.into_iter().zip(texts);
+    let missing =
+        places.find_map(|(at, text)| at.filter(|at| !text.is_empty() && seen >> at & 1 == 0));
+    missing.and_then(|at| fields.iter().nth(at)).map_or(Ok(()), |(name, _)| {
+        Err(format!(
+            "`{name}` has a value but is missing in `extra`, where filters look for it, as it is in `filters`; put it in both"
+        ))
+    })
 }
 
 /// Calls `each` with the place and the values of every own field that `extra` has, the JSON of

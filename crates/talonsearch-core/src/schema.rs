@@ -336,6 +336,20 @@ impl IndexSchema {
         self.filters.validate_order(&self.disk_order)
     }
 
+    /// The place in `filters` of each field that is the only source of the title, the code or the body. No
+    /// field in `filters` is that of another built-in one.
+    pub(crate) fn texts_in_filters(&self) -> [Option<usize>; 3] {
+        let f = &self.fields;
+        [("title", &f.title), ("code", &f.code), ("body", &f.body)].map(|(own, sources)| {
+            let name = match sources.0.as_slice() {
+                [] => own,
+                [one] => one,
+                _ => return None,
+            };
+            self.filters.find(name).map(|(at, _)| at)
+        })
+    }
+
     /// Where the fields of `disk_order` are in `filters`.
     pub(crate) fn disk_places(&self) -> DiskOrder {
         let mut names = self.disk_order.iter();
