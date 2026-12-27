@@ -83,7 +83,9 @@ pub(crate) fn whole<T>(run: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
 
 /// The checksums of one file.
 struct Sums {
-    of_piece: Vec<u32>,
+    /// `sums.bin`, and where in it those of the file are.
+    recorded: Arc<Mmap>,
+    pieces: Range<usize>,
     /// A bit for each piece that is right.
     right: Vec<AtomicU64>,
     left: AtomicUsize,
@@ -95,13 +97,23 @@ struct Recorded {
     /// `NO_FILE` without the file.
     len: u64,
     whole: u64,
-    pieces: Vec<u32>,
+    /// The bytes of `sums.bin` with the checksums of the pieces.
+    pieces: Range<usize>,
+}
+
+impl Sums {
+    fn of_piece(&self, nth: usize) -> Option<u32> {
+        let sum = self.recorded[self.pieces.clone()].as_chunks().0.get(nth)?;
+        Some(u32::from_le_bytes(*sum))
+    }
 }
 
 /// The checksums of all files of a segment, as `sums.bin` has them.
 pub(crate) struct SegmentSums {
     /// `None` in a segment of an earlier version, which has no checksums.
     files: Option<Vec<Recorded>>,
+    /// `sums.bin`, when there is one.
+    recorded: Option<Arc<Mmap>>,
     segment: String,
     damaged: Arc<OnceLock<Damaged>>,
 }
@@ -146,22 +158,25 @@ fn said(
 impl SegmentSums {
     /// For files that are not checked.
     pub(crate) fn none() -> Self {
-        Self { files: None, segment: String::new(), damaged: Arc::default() }
+        Self { files: None, recorded: None, segment: String::new(), damaged: Arc::default() }
     }
 
     /// For a segment whose `sums.bin` cannot be read.
     pub(crate) fn unknown(dir: &Path) -> Self {
         let segment = dir.file_name().unwrap_or_default().to_string_lossy().into_owned();
-        Self { files: None, segment, damaged: Arc::default() }
+        Self { files: None, recorded: None, segment, damaged: Arc::default() }
     }
 
     pub(crate) fn open(dir: &Path) -> io::Result<Self> {
         let mut sums = Self::unknown(dir);
-        match fs::read(dir.join(SUMS)) {
-            Ok(bytes) => {
+        match File::open(dir.join(SUMS)) {
+            Ok(file) => {
+                #[expect(unsafe_code, reason = "read-only mmap of an immutable segment file")]
+                let bytes = unsafe { Mmap::map(&file)? };
                 let wrong =
                     || Damaged(format!("{}/{SUMS} is damaged; {}", sums.segment, remedy(SUMS)));
                 sums.files = Some(parse(&bytes).ok_or_else(wrong)?);
+                sums.recorded = Some(Arc::new(bytes));
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
@@ -207,11 +222,15 @@ impl SegmentSums {
             Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
         };
         let mut file = Checked {
-            sums: known.map(|Recorded { pieces: sums, .. }| Sums {
-                of_piece: sums.clone(),
-                right: (0..sums.len().div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
-                left: AtomicUsize::new(sums.len()),
-                all_right: AtomicBool::new(sums.is_empty()),
+            sums: known.zip(self.recorded.as_ref()).map(|(known, recorded)| {
+                let count = known.pieces.len() / 4;
+                Sums {
+                    recorded: Arc::clone(recorded),
+                    pieces: known.pieces.clone(),
+                    right: (0..count.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+                    left: AtomicUsize::new(count),
+                    all_right: AtomicBool::new(count == 0),
+                }
             }),
             mmap,
             segment: self.segment.clone(),
@@ -305,12 +324,13 @@ fn parse(bytes: &[u8]) -> Option<Vec<Recorded>> {
         let (whole, more) = more.split_first_chunk::<8>()?;
         let (count, more) = more.split_first_chunk::<4>()?;
         let count = u32::from_le_bytes(*count) as usize;
-        let bytes = if len == NO_FILE { 0 } else { len };
-        if *name != DOCUMENTS && count as u64 != bytes.div_ceil(PIECE as u64) {
+        let size = if len == NO_FILE { 0 } else { len };
+        if *name != DOCUMENTS && count as u64 != size.div_ceil(PIECE as u64) {
             return None;
         }
-        let (sums, more) = more.split_at_checked(4 * count)?;
-        let pieces = sums.as_chunks().0.iter().map(|s| u32::from_le_bytes(*s)).collect();
+        let from = bytes.len() - more.len();
+        let (_, more) = more.split_at_checked(4 * count)?;
+        let pieces = from..from + 4 * count;
         files.push(Recorded { len, whole: u64::from_le_bytes(*whole), pieces });
         rest = more;
     }
@@ -472,13 +492,13 @@ impl Checked {
     /// Whether the `nth` block of `docstore.bin` is as it was written. `bytes` are what its checksum is of.
     pub(crate) fn is_right_block(&self, nth: usize, bytes: &[u8]) -> bool {
         let Some(sums) = &self.sums else { return true };
-        let Some((sum, word)) = sums.of_piece.get(nth).zip(sums.right.get(nth / 64)) else {
+        let Some((sum, word)) = sums.of_piece(nth).zip(sums.right.get(nth / 64)) else {
             return false;
         };
         if word.load(Ordering::Relaxed) >> (nth % 64) & 1 == 1 {
             return true;
         }
-        let is_right = crc32fast::hash(bytes) == *sum;
+        let is_right = crc32fast::hash(bytes) == sum;
         if is_right {
             word.fetch_or(1 << (nth % 64), Ordering::Relaxed);
         }
@@ -512,7 +532,7 @@ impl Checked {
             }
             let from = piece * PIECE;
             let bytes = &self.mmap[from..self.len().min(from + PIECE)];
-            if crc32fast::hash(bytes) != sums.of_piece[piece] {
+            if Some(crc32fast::hash(bytes)) != sums.of_piece(piece) {
                 return Err(self.why(format_args!("bytes {from} to {}", from + bytes.len())));
             }
             if word.fetch_or(bit, Ordering::Relaxed) & bit == 0
