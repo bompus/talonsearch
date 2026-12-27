@@ -294,9 +294,13 @@ fn random_filter(rng: &mut Rng, fields: &[Field]) -> Map<String, Value> {
 }
 
 fn request(engine: &TalonEngine, query: &str, filter: &Value, sort: &str) -> SearchRequest {
-    let mut wanted = json!({
+    let wanted = json!({
         "query": query, "filter": filter, "limit": 1000, "need_exact_total": true, "sort_by": sort,
     });
+    request_of(engine, wanted)
+}
+
+fn request_of(engine: &TalonEngine, mut wanted: Value) -> SearchRequest {
     engine.mapper().rewrite_search(&mut wanted).unwrap();
     let parsed: talonsearch_core::ParsedSearchRequest = serde_json::from_value(wanted).unwrap();
     parsed.into_search_request(engine.mapper()).unwrap()
@@ -1072,6 +1076,41 @@ fn a_filter_that_was_read_for_another_index_looks_at_its_own_field() {
         {
             let error = refused.unwrap_err().to_string();
             assert!(error.contains("`price`"), "{name}: {error}");
+        }
+    }
+}
+
+/// So does a count that was asked for another index, which none of these counts for another field.
+#[test]
+fn a_count_that_was_read_for_another_index_looks_at_its_own_field() {
+    let dir = TempDir::new("other_counts");
+    let open = |name: &str, filters: &str| {
+        let schema = format!(r#"{{"filters": {filters}}}"#);
+        TalonEngine::create_empty(&dir.at(name), serde_json::from_str(&schema).unwrap()).unwrap()
+    };
+    let other = open("other", r#"{"price": "number", "stock": "number"}"#);
+    let highest = |engine: &TalonEngine| {
+        let mut req = request(engine, "*", &json!({}), "id_asc");
+        req.facets = request_of(&other, json!({ "query": "*", "facets": ["price"] })).facets;
+        let counts = engine.search(&req).unwrap().counts.unwrap();
+        (counts["price"].highest.clone(), counts["price"].without_value)
+    };
+    for (name, filters, right) in [
+        ("index", r#"{"stock": "number", "price": "number"}"#, (Some(json!(9)), 0)),
+        ("few", r#"{"stock": "number"}"#, (None, 10)),
+        ("other_kind", r#"{"price": "text", "stock": "number"}"#, (None, 10)),
+    ] {
+        let engine = open(name, filters);
+        let doc = |id| match name {
+            "few" => json!({ "id": id, "title": "x", "stock": 100 }),
+            _ => json!({ "id": id, "title": "x", "price": id, "stock": 100 }),
+        };
+        let docs: Vec<Value> = (0..10).map(doc).collect();
+        let docs = engine.mapper().parse_docs(&serde_json::to_vec(&docs).unwrap()).unwrap();
+        engine.upsert(docs).unwrap();
+        for place in ["in memory", "in a segment"] {
+            assert_eq!(highest(&engine), right, "{name} {place}");
+            engine.flush_l0(1).unwrap();
         }
     }
 }

@@ -19,7 +19,7 @@ const RANGES_APART: usize = 4;
 /// The column of a condition and the condition in its numbers. `None` when there is no such
 /// field, so that no document may pass.
 fn resolve<'a>(own: Option<&'a OwnFile>, filter: &OwnFilter) -> Option<(OwnColumn<'a>, Check)> {
-    let column = own?.column_of(filter)?;
+    let column = own?.column_of(filter.field())?;
     let check = Check::new(filter, |text| column.find_text(text));
     Some((column, check))
 }

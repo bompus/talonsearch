@@ -55,8 +55,12 @@ impl Table {
         }
     }
 
-    pub(super) fn field(&self, at: usize) -> Option<&Field> {
-        self.fields.get(at)
+    fn place_of(&self, wanted: (&str, FieldKind)) -> Option<usize> {
+        self.fields.iter().position(|field| (field.name.as_str(), field.kind) == wanted)
+    }
+
+    pub(super) fn field(&self, wanted: (&str, FieldKind)) -> Option<&Field> {
+        self.place_of(wanted).map(|at| &self.fields[at])
     }
 
     /// Whether own fields decide where a document goes among equal ones.
@@ -123,8 +127,7 @@ impl Table {
     /// The conditions of a filter for the documents here, each with the place of its field.
     pub(crate) fn checks(&self, filter: &FilterSpec) -> Vec<(usize, Check)> {
         let check = |own: &OwnFilter| {
-            let is_it = |field: &Field| (field.name.as_str(), field.kind) == own.field();
-            let Some(at) = self.fields.iter().position(is_it) else { return (0, Check::nothing()) };
+            let Some(at) = self.place_of(own.field()) else { return (0, Check::nothing()) };
             (at, Check::new(own, |text| self.fields[at].texts.get_idx(text)))
         };
         filter.own.iter().map(check).collect()

@@ -15,7 +15,7 @@
 //! has the set of documents of each, which answers a filter or a count without the column.
 
 use super::table::{Field, Table};
-use super::{DiskOrder, FieldKind, OwnFilter};
+use super::{DiskOrder, FieldKind};
 use crate::checked::{Checked, Damaged};
 use crate::column::{self, Column, Reader, BLOCK};
 use crate::schema::IndexSchema;
@@ -321,9 +321,9 @@ impl OwnFile {
         })
     }
 
-    /// The field of a condition, by its name and kind.
-    pub(super) fn column_of(&self, filter: &OwnFilter) -> Option<OwnColumn<'_>> {
-        self.field(self.place_of(filter.field())?)
+    /// The field with a name and a kind.
+    pub(super) fn column_of(&self, field: (&str, FieldKind)) -> Option<OwnColumn<'_>> {
+        self.field(self.place_of(field)?)
     }
 }
 

@@ -198,8 +198,8 @@ impl<'a> Tally<'a> {
     /// Counts a field in the documents `docs` of a segment.
     pub(crate) fn of_segment(seg: &'a MmapSegment, found: &Found<'_>, wanted: &OwnCount) -> Self {
         let docs = &*found.docs;
-        let Some(column) = seg.own().and_then(|own| own.field(wanted.field)) else {
-            return Self::default();
+        let Some(column) = seg.own().and_then(|own| own.column_of(wanted.field())) else {
+            return Self { docs: docs.len(), ..Self::default() };
         };
         let is_text = column.kind() == FieldKind::Text;
         let bounds = (0..column.values.block_count()).map(|block| column.values.bounds(block));
@@ -400,7 +400,7 @@ impl<'a> Tally<'a> {
 
     /// Counts a field in the documents at some places of a table in memory.
     pub(crate) fn of_table(table: &Table, places: &[u32], wanted: &OwnCount) -> Self {
-        let Some(field) = table.field(wanted.field) else {
+        let Some(field) = table.field(wanted.field()) else {
             return Self { docs: places.len() as u64, ..Self::default() };
         };
         // An empty range, as there is no table for a few values.

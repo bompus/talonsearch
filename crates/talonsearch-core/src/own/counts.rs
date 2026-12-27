@@ -17,11 +17,15 @@ const DEFAULT_COUNTS: usize = 10;
 #[serde(deny_unknown_fields)]
 pub struct OwnCount {
     pub(crate) name: String,
-    /// Its place in the settings.
-    pub(crate) field: usize,
     pub(crate) kind: FieldKind,
     pub(crate) limit: usize,
     pub(crate) by: By,
+}
+
+impl OwnCount {
+    pub(crate) fn field(&self) -> (&str, FieldKind) {
+        (&self.name, self.kind)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -132,7 +136,7 @@ fn read_count(fields: &OwnFields, given: &Value, js: bool) -> Result<OwnCount, S
             ))
         }
     };
-    let Some((field, kind)) = fields.find(name) else {
+    let Some((_, kind)) = fields.find(name) else {
         let names: Vec<&str> = fields.iter().map(|(name, _)| name).collect();
         return Err(if names.is_empty() {
             format!("facet `{name}`: this index has no fields in `filters`, which are the ones to count")
@@ -143,8 +147,7 @@ fn read_count(fields: &OwnFields, given: &Value, js: bool) -> Result<OwnCount, S
             )
         });
     };
-    let mut count =
-        OwnCount { name: name.clone(), field, kind, limit: DEFAULT_COUNTS, by: By::Value };
+    let mut count = OwnCount { name: name.clone(), kind, limit: DEFAULT_COUNTS, by: By::Value };
     let Value::Object(given) = given else { return Ok(count) };
     for (key, value) in given {
         match key.as_str() {
