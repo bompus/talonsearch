@@ -507,6 +507,74 @@ fn a_document_that_the_settings_cannot_give_is_written_and_named() {
     assert!(errors.len() == 1 && errors[0].starts_with("document 2 is written, but"), "{errors:?}");
 }
 
+/// The values to filter by come out as they were sent, from the log and from a segment, and also without the
+/// file that a filter reads.
+#[test]
+fn own_fields_come_out_as_they_were_sent_and_do_not_need_their_file() {
+    let dir = TempDir::new("own");
+    let schema = serde_json::json!({ "filters": {
+        "price": "number", "brand": "text", "at": "date", "new": "boolean"
+    } });
+    let schema: IndexSchema = serde_json::from_value(schema).unwrap();
+    let (old, new) = (dir.0.join("old"), dir.0.join("new"));
+    let eng = TalonEngine::create_empty(&old, schema.clone()).unwrap();
+    let sent = [
+        r#"{"id":1,"price":18446744073709551616,"at":"1704067199.999999999","brand":["b","A","b"]}"#,
+        r#"{"id":2,"price":"18446744073709551616","at":1704067199.999,"new":"t"}"#,
+        r#"{"id":3,"price":920525.4452405323,"at":1704067199999,"brand":" x "}"#,
+        r#"{"id":4,"price":9007199254740992,"at":"2023-12-31T23:59:59.9999+02:00","new":false}"#,
+        r#"{"id":5,"price":["12.50",-1e300,0.1],"at":"2024-02-01","brand":7}"#,
+        r#"{"id":6,"price":170141183460469231731687303715884105728,"at":["2024-03-01",1704067200]}"#,
+    ];
+    let values = |lines: &[u8]| -> Vec<serde_json::Value> {
+        let lines = lines.split(|&b| b == b'\n').filter(|line| !line.is_empty());
+        let mut docs: Vec<serde_json::Value> =
+            lines.map(|line| serde_json::from_slice(line).unwrap()).collect();
+        docs.sort_by_key(|doc| doc["id"].as_u64());
+        docs
+    };
+    let exported = |dir: &Path| {
+        let (mut lines, stored) = (Vec::new(), StoredDocs::open(dir).unwrap());
+        stored.write_jsonl(&mut lines, |e| panic!("{e}")).unwrap();
+        assert_eq!(stored.problems(), [""; 0]);
+        (lines, stored.damaged_lists().to_vec())
+    };
+    let right = values(sent.join("\n").as_bytes());
+    eng.upsert(eng.mapper().parse_docs(sent.join("\n").as_bytes()).unwrap()).unwrap();
+    assert_eq!(values(&exported(&old).0), right);
+    eng.flush_l0(1).unwrap();
+    drop(eng);
+    let (lines, damaged) = exported(&old);
+    assert_eq!((values(&lines), damaged), (right.clone(), vec![]));
+
+    let file = fs::read_dir(&old).unwrap().map(|e| e.unwrap().path().join("fields.bin"));
+    let file = file.into_iter().find(|file| file.exists()).unwrap();
+    let mut broken = fs::read(&file).unwrap();
+    *broken.last_mut().unwrap() ^= 1;
+    fs::write(&file, broken).unwrap();
+    for state in ["damaged", "gone"] {
+        let (lines, damaged) = exported(&old);
+        assert_eq!(values(&lines), right, "{state}");
+        assert!(damaged.len() == 1 && damaged[0].contains("fields.bin;"), "{state}: {damaged:?}");
+        let _ = fs::remove_file(&file);
+    }
+
+    // A new index has the same values to filter by.
+    let eng = TalonEngine::create_empty(&new, schema).unwrap();
+    eng.upsert(eng.mapper().parse_docs(&lines).unwrap()).unwrap();
+    for (filter, ids) in [
+        (serde_json::json!({ "price": 18_446_744_073_709_551_616_f64 }), vec![1, 2]),
+        (serde_json::json!({ "at": "2023-12-31" }), vec![1, 2, 3, 4]),
+        (serde_json::json!({ "brand": "A" }), vec![1]),
+    ] {
+        let filter = eng.mapper().read_filter(filter).unwrap();
+        let docs = eng.get_docs(&[1, 2, 3, 4, 5, 6]).unwrap().into_iter().flatten();
+        let found: Vec<u64> =
+            docs.filter(|doc| filter.matches_doc(doc)).map(|doc| doc.id).collect();
+        assert_eq!(found, ids);
+    }
+}
+
 #[test]
 fn says_when_it_cannot_read_an_index_at_all() {
     let dir = TempDir::new("none");
