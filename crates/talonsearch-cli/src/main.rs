@@ -7,6 +7,7 @@ mod config;
 mod csv;
 mod db;
 mod init;
+mod servers;
 mod tables;
 
 use crate::config::{fail, Config, IndexConfig, Mode, Source};

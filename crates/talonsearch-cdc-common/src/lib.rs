@@ -18,6 +18,7 @@ use std::io::{self, Write};
 use std::net::{TcpStream, ToSocketAddrs as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::{default_threads, TalonEngine};
 
@@ -69,6 +70,10 @@ pub struct ParsedDbUrl {
     pub database: Option<String>,
     pub ssl_mode: Option<SslMode>,
     pub ssl_root_cert: Option<PathBuf>,
+    /// The servers after the first one, as in `host1:5432,host2`.
+    pub others: Vec<(String, Option<u16>)>,
+    /// `target_session_attrs`.
+    pub session: Option<String>,
 }
 
 impl ParsedDbUrl {
@@ -83,6 +88,8 @@ impl ParsedDbUrl {
             database: self.database.or(base.database),
             ssl_mode: self.ssl_mode.or(base.ssl_mode),
             ssl_root_cert: self.ssl_root_cert.or(base.ssl_root_cert),
+            others: if self.others.is_empty() { base.others } else { self.others },
+            session: self.session.or(base.session),
         }
     }
 }
@@ -104,6 +111,7 @@ pub fn db_env(
         database: env_value(database),
         ssl_mode: env_value(ssl_mode).map(|v| SslMode::parse(&v)).transpose()?,
         ssl_root_cert: None,
+        ..ParsedDbUrl::default()
     })
 }
 
@@ -131,6 +139,27 @@ pub fn percent_decode(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Reads `host`, `host:port` or `[address]:port`.
+fn host_and_port(text: &str) -> io::Result<(String, Option<u16>)> {
+    let in_brackets = text.strip_prefix('[').and_then(|s| s.split_once(']'));
+    let (host, port) = if let Some((address, rest)) = in_brackets {
+        (address.to_owned(), rest.strip_prefix(':').unwrap_or(""))
+    } else {
+        let (host, port) = text.rsplit_once(':').unwrap_or((text, ""));
+        (percent_decode(host), port)
+    };
+    if port.is_empty() {
+        return Ok((host, None));
+    }
+    let port = port.parse().map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid port in URL (percent-encode `/`, `@`, `,` and `:` in the password)",
+        )
+    })?;
+    Ok((host, Some(port)))
 }
 
 /// Parses a database connection URL matching one of `schemes` (e.g. `&["postgres://", "postgresql://"]`).
@@ -177,32 +206,14 @@ pub fn parse_db_url(
         }
     }
 
+    let (hostport, others) = hostport.split_once(',').unwrap_or((hostport, ""));
+    for other in others.split(',').filter(|o| !o.is_empty()) {
+        parsed.others.push(host_and_port(other)?);
+    }
     if !hostport.is_empty() {
-        if let Some(bracket_end) = hostport.strip_prefix('[').and_then(|s| s.find(']')) {
-            parsed.host = Some(hostport[1..=bracket_end].to_owned());
-            if let Some(port_s) = hostport[bracket_end + 2..].strip_prefix(':') {
-                parsed.port = Some(port_s.parse::<u16>().map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "invalid port in URL (percent-encode `/`, `@` and `:` in the password)",
-                    )
-                })?);
-            }
-        } else if let Some((h, p)) = hostport.rsplit_once(':') {
-            if !h.is_empty() {
-                parsed.host = Some(percent_decode(h));
-            }
-            if !p.is_empty() {
-                parsed.port = Some(p.parse::<u16>().map_err(|_| {
-                    io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "invalid port in URL (percent-encode `/`, `@` and `:` in the password)",
-                    )
-                })?);
-            }
-        } else {
-            parsed.host = Some(percent_decode(hostport));
-        }
+        let (host, port) = host_and_port(hostport)?;
+        parsed.host = (!host.is_empty()).then_some(host);
+        parsed.port = port;
     }
 
     if let Some(db) = path {
@@ -221,7 +232,9 @@ pub fn parse_db_url(
             if val.is_empty() {
                 continue;
             }
-            if sslmode_keys.contains(&k) {
+            if k == "target_session_attrs" {
+                parsed.session = Some(val);
+            } else if sslmode_keys.contains(&k) {
                 parsed.ssl_mode = Some(SslMode::parse(&val)?);
             } else if rootcert_keys.contains(&k) {
                 parsed.ssl_root_cert = Some(PathBuf::from(val));
@@ -483,10 +496,24 @@ pub fn open_mapping_file(
 /// Connects to a database. A host name that does not resolve is reported as `HostUnreachable`, since
 /// name lookups fail for a while when a network or its DNS server goes away.
 pub fn connect_tcp(host: &str, port: u16) -> io::Result<TcpStream> {
+    connect_within(host, port, None)
+}
+
+/// The same for at most the time `within` for each address of the host.
+pub fn connect_within(host: &str, port: u16, within: Option<Duration>) -> io::Result<TcpStream> {
     let addrs = (host, port).to_socket_addrs().map_err(|e| {
         io::Error::new(io::ErrorKind::HostUnreachable, format!("cannot look up {host}: {e}"))
     })?;
-    TcpStream::connect(&addrs.collect::<Vec<_>>()[..])
+    let addrs: Vec<_> = addrs.collect();
+    let Some(within) = within else { return TcpStream::connect(&addrs[..]) };
+    let mut last = io::Error::from(io::ErrorKind::HostUnreachable);
+    for addr in &addrs {
+        match TcpStream::connect_timeout(addr, within) {
+            Err(e) => last = e,
+            stream => return stream,
+        }
+    }
+    Err(last)
 }
 
 /// `true` when the network or the server went away, which waiting may fix.
@@ -514,6 +541,19 @@ pub fn is_connection_error(err: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_address_can_name_several_servers() {
+        let parse = |url: &str| parse_db_url(url, &["pg://"], &["sslmode"], &[]);
+        let u = parse("pg://u:p%2C@a:1,b,[::1]:3/d?target_session_attrs=prefer-standby").unwrap();
+        assert_eq!((u.host.as_deref(), u.port), (Some("a"), Some(1)));
+        assert_eq!(u.others, [("b".to_owned(), None), ("::1".to_owned(), Some(3))]);
+        assert_eq!((u.password.as_deref(), u.database.as_deref()), (Some("p,"), Some("d")));
+        assert_eq!(u.session.as_deref(), Some("prefer-standby"));
+        let one = parse("pg://[::1]:3/d").unwrap();
+        assert_eq!((one.host.as_deref(), one.port, one.others.len()), (Some("::1"), Some(3), 0));
+        assert!(parse("pg://a:1,b:x/d").is_err() && parse("pg://a:p@ss:x/d").is_err());
+    }
 
     #[test]
     fn base64_has_the_values_of_its_standard() {

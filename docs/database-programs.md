@@ -12,8 +12,6 @@ Prerequisites: `wal_level = logical`, a `REPLICATION` role with `SELECT` on the 
 
 `--sslmode require` enforces TLS certificate verification via `rustls` (pass `--sslrootcert <ca.pem>` for custom CAs or `--sslmode no-verify` for self-signed dev servers). Worker threads default to `min(vCPUs, 2)` to keep memory low; pass `--threads N` to scale backfill faster. To serve a CDC-owned index over HTTP, run `talonsearchd --read-only-live` or use `openReadOnlyLive` in-process.
 
-`talonsearch serve` also needs the right to run `pg_control_system()`, `pg_walfile_name(pg_lsn)` and `pg_current_wal_insert_lsn()` in the database it reads, to tell whether a connection reached the right server. Every role has it by default. Where it was taken away, a superuser gives it with `GRANT EXECUTE ON FUNCTION pg_control_system() TO <role>`, and so on. The separate program does not need it.
-
 Example `mapping.json` (single object or array; leave out every `*_col` to use the `fields` and `stored` of `index_schema` instead; optional per-table `index_dir`, `index_schema`, `backfill_where`, `soft_delete_col`/`soft_delete_value`):
 
 ```json

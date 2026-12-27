@@ -11,13 +11,13 @@ use std::borrow::Cow;
 use std::io::{self, Read, Write};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use talonsearch_cdc_common::followed::{OnRow, ReadRows};
 use talonsearch_cdc_common::net::{keep_connected, DbStream as PgStream};
 use talonsearch_cdc_common::{
-    connect_tcp, decode_base64, encode_base64, is_connection_error, parse_db_url,
+    connect_within, decode_base64, encode_base64, is_connection_error, parse_db_url,
     validate_backfill_where, Column, RowReader,
 };
 pub use talonsearch_cdc_common::{ParsedDbUrl as ParsedPgUrl, SslMode};
@@ -30,6 +30,35 @@ const BACKFILL_SEGMENT_BATCH: usize = 65_536;
 /// Parses a `postgres://` or `postgresql://` connection URI without external URL crates.
 pub fn parse_pg_url(url: &str) -> io::Result<ParsedPgUrl> {
     parse_db_url(url, &["postgres://", "postgresql://"], &["sslmode"], &["sslrootcert"])
+}
+
+/// Which servers of an address are wanted, as `target_session_attrs` names them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Servers {
+    #[default]
+    Primary,
+    Standby,
+    PreferStandby,
+    Any,
+}
+
+impl Servers {
+    pub fn parse(text: &str) -> io::Result<Self> {
+        Ok(match text {
+            "primary" | "read-write" => Self::Primary,
+            "standby" | "read-only" => Self::Standby,
+            "prefer-standby" => Self::PreferStandby,
+            "any" => Self::Any,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "target_session_attrs is `{text}`, and can be primary, standby, prefer-standby or any"
+                    ),
+                ))
+            }
+        })
+    }
 }
 
 /// Connection parameters for a PostgreSQL logical-replication stream.
@@ -58,14 +87,48 @@ pub struct PgReplConfig {
     /// Read and stream only from this server state, as `server_identity` returned it. A different one ends the
     /// session as a dropped connection does.
     pub expect_server: Option<ServerIdentity>,
+    /// Further servers of the address. Queries go to the first one of the kind that `servers` names.
+    pub others: Vec<(String, u16)>,
+    /// All servers of the address, which stays when one of them is chosen.
+    pub address: String,
+    pub servers: Option<Servers>,
+    /// Ends the session once the saved position is past this one, from which another server can be
+    /// followed. 0 for never.
+    pub leave_at: Option<Arc<AtomicU64>>,
+}
+
+impl PgReplConfig {
+    /// One for each server of the address.
+    pub fn each(&self) -> Vec<Self> {
+        let first = std::iter::once((self.host.clone(), self.port));
+        first
+            .chain(self.others.iter().cloned())
+            .map(|(host, port)| Self { host, port, others: Vec::new(), ..self.clone() })
+            .collect()
+    }
 }
 
 /// Which database cluster a server belongs to, and which timeline it is on. Every promotion of a
 /// standby starts a new timeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerIdentity {
+    /// The same for a primary and its standbys.
     pub system: String,
+    /// The branch of the history, which a promotion starts.
     pub timeline: u32,
+    /// When the server was started, which no other one has.
+    pub instance: String,
+    pub is_standby: bool,
+}
+
+/// A replication slot of a server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Slot {
+    pub name: String,
+    /// It has the changes from here on.
+    pub position: u64,
+    /// `false` for one that is lost, and for a copy on a standby.
+    pub is_usable: bool,
 }
 
 /// Validates a PostgreSQL identifier used in SQL/replication commands (`slot`, `publication`, table/column).
@@ -451,8 +514,56 @@ fn scram_sha256_auth(stream: &mut PgStream, password: &str, mechanisms: &[u8]) -
     Ok(())
 }
 
+/// How long a server of several may take to answer before the next one is tried.
+const CONNECT_WITHIN: Duration = Duration::from_secs(5);
+
 fn connect_pg(cfg: &PgReplConfig, replication: bool) -> io::Result<PgStream> {
-    let tcp = connect_tcp(&cfg.host, cfg.port)?;
+    let kind = match cfg.servers {
+        _ if cfg.expect_server.is_some() => None,
+        None | Some(Servers::Any) => None,
+        kind => kind,
+    };
+    if cfg.others.is_empty() && kind.is_none() {
+        return connect_one(cfg, replication, None);
+    }
+    // Of the kind, else any that a preference allows.
+    let mut second = None;
+    let mut last = io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        "no server is of the kind that target_session_attrs names",
+    );
+    for at in cfg.each() {
+        let opened = connect_one(&at, replication, Some(CONNECT_WITHIN)).and_then(|mut stream| {
+            let is_standby = kind.is_some() && is_in_recovery(&mut stream)?;
+            Ok((stream, is_standby))
+        });
+        match (opened, kind) {
+            (Err(e), _) => last = e,
+            (Ok((stream, _)), None) => return Ok(stream),
+            (Ok((stream, is_standby)), Some(kind)) => {
+                if is_standby == (kind != Servers::Primary) {
+                    return Ok(stream);
+                }
+                if kind == Servers::PreferStandby {
+                    second.get_or_insert(stream);
+                }
+            }
+        }
+    }
+    second.ok_or(last)
+}
+
+fn is_in_recovery(stream: &mut PgStream) -> io::Result<bool> {
+    let answer = column(stream, "SELECT pg_is_in_recovery()::text")?;
+    Ok(answer.first().is_some_and(|a| a == "true"))
+}
+
+fn connect_one(
+    cfg: &PgReplConfig,
+    replication: bool,
+    within: Option<Duration>,
+) -> io::Result<PgStream> {
+    let tcp = connect_within(&cfg.host, cfg.port, within)?;
     tcp.set_nodelay(true)?;
     tcp.set_read_timeout(Some(READ_TIMEOUT))?;
 
@@ -650,7 +761,7 @@ fn open_session(cfg: &PgReplConfig, writable: bool) -> io::Result<PgStream> {
     // A query may think for longer than the replication read timeout before its first row.
     stream.set_read_timeout(None)?;
     if let Some(want) = &cfg.expect_server {
-        expect_server(&mut stream, IDENTIFY_BY_QUERY, want).map_err(|e| missing_right(cfg, e))?;
+        expect_server(&mut stream, want)?;
     }
     if !writable {
         write_simple_query(&mut stream, "SET default_transaction_read_only = on")?;
@@ -687,28 +798,6 @@ fn read_rows(
             _ => {}
         }
     }
-}
-
-/// Says how to give back the right to a function that everyone has by default (42501: no permission).
-fn missing_right(cfg: &PgReplConfig, e: io::Error) -> io::Error {
-    let text = e.to_string();
-    if !text.contains("(42501)") {
-        return e;
-    }
-    let after = text.rsplit_once("function ").map_or("", |(_, name)| name);
-    let function = after.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next();
-    let function = function.filter(|f| !f.is_empty()).unwrap_or("pg_control_system");
-    // The arguments are part of the name.
-    let args = if function == "pg_walfile_name" { "pg_lsn" } else { "" };
-    io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        format!(
-            "the role {} may not run {function}(), which tells whether a connection reached the server that is followed. As a superuser in the database {}, run: GRANT EXECUTE ON FUNCTION {function}({args}) TO {}",
-            cfg.user,
-            cfg.database,
-            quote_pg_ident(&cfg.user)
-        ),
-    )
 }
 
 fn read_oid(stream: &mut PgStream) -> io::Result<Option<u32>> {
@@ -792,7 +881,9 @@ pub fn is_own_standby(err: &io::Error) -> bool {
 /// it, which waits for these to become visible, and would count it as a copy of the data. The server
 /// compares the names with that of the replication connection. Every role may see them.
 fn check_not_standby(stream: &mut PgStream) -> io::Result<()> {
-    let names = column(stream, "SHOW synchronous_standby_names")?.pop().unwrap_or_default();
+    // Nobody waits for a standby of a standby.
+    let sql = "SELECT CASE WHEN pg_is_in_recovery() THEN '' ELSE current_setting('synchronous_standby_names') END";
+    let names = column(stream, sql)?.pop().unwrap_or_default();
     if names.is_empty() || !includes_standby(&names, APPLICATION_NAME) {
         return Ok(());
     }
@@ -833,6 +924,10 @@ fn includes_standby(names: &str, name: &str) -> bool {
 const LOOK_AGAIN: Duration = Duration::from_secs(1);
 
 fn wait_for_running(stream: &mut PgStream) -> io::Result<()> {
+    // A standby shows a commit as soon as it has it.
+    if is_in_recovery(stream)? {
+        return Ok(());
+    }
     // Nothing tells which transactions are being committed, so this waits for all that write. Each has
     // a lock on its own number until others see it. One that was prepared may stay for days, and is
     // sent when it is committed.
@@ -1411,49 +1506,178 @@ fn walsender_rows(stream: &mut PgStream, sql: &str) -> io::Result<Vec<PgRow>> {
     }
 }
 
-/// Gives the system and the timeline on a replication connection.
-const IDENTIFY: &str = "IDENTIFY_SYSTEM";
-/// The same on any other connection.
-const IDENTIFY_BY_QUERY: &str = "SELECT system_identifier, \
-     ('x' || left(pg_walfile_name(pg_current_wal_insert_lsn()), 8))::bit(32)::int \
-     FROM pg_control_system()";
+fn instance(stream: &mut PgStream) -> io::Result<(String, bool)> {
+    // The same text whatever the settings of the role.
+    let both =
+        "SELECT extract(epoch FROM pg_postmaster_start_time())::text, pg_is_in_recovery()::text";
+    let mut row = walsender_rows(stream, both)?.pop().unwrap_or_default().into_iter().flatten();
+    match (row.next(), row.next()) {
+        (Some(started), Some(is_standby)) => Ok((started, is_standby == "true")),
+        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "the server did not say who it is")),
+    }
+}
 
-fn identify(stream: &mut PgStream, sql: &str) -> io::Result<ServerIdentity> {
-    let standby = walsender_rows(stream, "SELECT pg_is_in_recovery()::text")?;
-    if standby.first().and_then(|r| r.first()?.as_deref()) == Some("true") {
+/// Ends a session that reached another server than the checks before it did, or one that has been promoted.
+fn expect_server(stream: &mut PgStream, want: &ServerIdentity) -> io::Result<()> {
+    let (instance, is_standby) = instance(stream)?;
+    let why = if instance != want.instance {
+        TOOK_OVER
+    } else if is_standby != want.is_standby {
+        PROMOTED
+    } else {
+        return Ok(());
+    };
+    Err(io::Error::new(io::ErrorKind::ConnectionAborted, why))
+}
+
+/// Looks whether the server still is what following it began with, and may be told a position.
+fn check_server(stream: &mut PgStream, want: Option<&ServerIdentity>) -> io::Result<()> {
+    want.map_or(Ok(()), |want| expect_server(stream, want))?;
+    check_not_standby(stream)
+}
+
+const TOOK_OVER: &str = "another server took over";
+const PROMOTED: &str = "the standby has become the primary";
+const MOVING: &str = "another server is ready";
+
+/// `true` when following only goes on in another way, and nothing is wrong.
+pub fn is_moving(err: &io::Error) -> bool {
+    [PROMOTED, MOVING].contains(&err.to_string().as_str())
+}
+
+/// The slots of a server that the role sees.
+pub fn slots(cfg: &PgReplConfig) -> io::Result<Vec<Slot>> {
+    // `synced` came with 17.
+    let sql = "SELECT slot_name, coalesce(confirmed_flush_lsn, '0/0')::text, \
+               (wal_status IS DISTINCT FROM 'lost' AND NOT (pg_is_in_recovery() \
+               AND coalesce((to_jsonb(s)->>'synced')::boolean, false)))::text \
+               FROM pg_replication_slots s WHERE slot_type = 'logical' AND database = current_database()";
+    let mut out = Vec::new();
+    query_rows(cfg, sql, false, |_, row| {
+        let mut row = row.into_iter();
+        let name = row.next().flatten().unwrap_or_default();
+        let position = slot_position_of(vec![row.next().flatten()])?;
+        let is_usable = row.next().flatten().is_some_and(|v| v == "true");
+        out.push(Slot { name, position, is_usable });
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+/// Makes the slot, in place of one that is there. From PostgreSQL 17 on it can move to a standby that takes
+/// over.
+pub fn make_slot(cfg: &PgReplConfig, is_standby: bool) -> io::Result<()> {
+    let name = &cfg.slot;
+    validate_pg_ident(name, "slot")?;
+    let run = |sql: &str| query_rows(cfg, sql, true, |_, _| Ok(()));
+    let mut version = 0u32;
+    query_rows(cfg, "SELECT current_setting('server_version_num')", false, |_, row| {
+        version = row.first().and_then(|v| v.as_deref()?.parse().ok()).unwrap_or(0);
+        Ok(())
+    })?;
+    if is_standby && version < 160_000 {
         return Err(io::Error::new(
-            io::ErrorKind::ConnectionAborted,
-            "this server is a standby; waiting for the primary",
+            io::ErrorKind::InvalidInput,
+            "a standby can be followed from PostgreSQL 16 on; name the primary in the url, or set `every` on the source to poll instead",
         ));
     }
-    let rows = walsender_rows(stream, sql)?;
-    let mut cols = rows.into_iter().next().unwrap_or_default().into_iter();
-    let system = cols.next().flatten();
-    let timeline = cols.next().flatten().and_then(|t| t.parse().ok());
-    match (system, timeline) {
-        (Some(system), Some(timeline)) => Ok(ServerIdentity { system, timeline }),
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "the server did not say which system and timeline it is on",
-        )),
+    let failover = if version >= 170_000 && !is_standby { ", failover => true" } else { "" };
+    run(&format!(
+        "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '{name}'"
+    ))?;
+    run(&format!("SELECT pg_create_logical_replication_slot('{name}', 'pgoutput'{failover})")).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "live sync needs wal_level=logical and a role with REPLICATION; set `every` on the source to poll instead. Cannot create replication slot {name}: {e}"
+            ),
+        )
+    })
+}
+
+/// Drops a slot that only this data directory uses. Fine when it is gone. Fails while a program uses it,
+/// while it is a copy, and when the address leads to another cluster than `expect_server` names.
+pub fn drop_unused_slot(cfg: &PgReplConfig, name: &str) -> io::Result<()> {
+    validate_pg_ident(name, "slot")?;
+    let at = PgReplConfig { expect_server: None, servers: None, others: Vec::new(), ..cfg.clone() };
+    let now = server_identity(&at)?;
+    let is_cluster = cfg.expect_server.as_ref().is_some_and(|s| s.system == now.system);
+    let at = PgReplConfig { expect_server: Some(now), ..at };
+    let mut is_free = true;
+    let sql = format!(
+        "SELECT (NOT active AND NOT (pg_is_in_recovery() AND coalesce((to_jsonb(s)->>'synced')::boolean, false)))::text \
+         FROM pg_replication_slots s WHERE slot_name = '{name}'"
+    );
+    query_rows(&at, &sql, false, |_, row| {
+        is_free = row.first().is_some_and(|v| v.as_deref() == Some("true"));
+        Ok(())
+    })?;
+    if !is_cluster || !is_free {
+        return Err(io::Error::from(io::ErrorKind::ResourceBusy));
+    }
+    // This fails too when a program has begun to use it.
+    let sql = format!("SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '{name}'");
+    query_rows(&at, &sql, true, |_, _| Ok(()))
+}
+
+/// Whether a standby has nothing yet that its former primary changed after `new` took over from that.
+pub fn is_before_split(cfg: &PgReplConfig, new: &PgReplConfig, timeline: u32) -> io::Result<bool> {
+    let Some(now) = &new.expect_server else { return Ok(false) };
+    let end = timeline_end(new, now, timeline)?;
+    Ok(end.is_some_and(|end| log_end(cfg).is_ok_and(|at| at <= end)))
+}
+
+/// Has a primary write the snapshot that a new slot on a standby waits for, or at least something, after
+/// which it writes one by itself.
+pub fn ask_for_snapshot(primary: &PgReplConfig) {
+    for sql in [
+        "SELECT pg_log_standby_snapshot()",
+        "SELECT pg_logical_emit_message(true, 'talonsearch', '')",
+    ] {
+        if query_rows(primary, sql, true, |_, _| Ok(())).is_ok() {
+            return;
+        }
     }
 }
 
-/// Ends a session that reached another server than the checks before it did.
-fn expect_server(stream: &mut PgStream, sql: &str, want: &ServerIdentity) -> io::Result<()> {
-    if identify(stream, sql)? == *want {
+/// Waits until a standby shows everything from before `lsn`. A primary always does, but for commits that
+/// `wait_for_commits` waits for.
+pub fn wait_for_replay(cfg: &PgReplConfig, lsn: u64) -> io::Result<()> {
+    if cfg.expect_server.as_ref().is_none_or(|s| !s.is_standby) {
         return Ok(());
     }
-    Err(io::Error::new(io::ErrorKind::ConnectionAborted, "another server took over"))
+    let started = Instant::now();
+    let mut is_said = false;
+    while log_end(cfg)? < lsn {
+        if !is_said && started.elapsed() >= Duration::from_secs(5) {
+            is_said = true;
+            talonsearch_core::log!(
+                "talonsearch: waiting until the standby has replayed what the indexes already have"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Ok(())
 }
 
-/// Identifies the primary. A standby is an error that waiting can fix. Fails too when the primary would
-/// take the follower for a standby.
+/// Says which server this is.
 pub fn server_identity(cfg: &PgReplConfig) -> io::Result<ServerIdentity> {
     let mut stream = connect_pg(cfg, true)?;
-    let identity = identify(&mut stream, IDENTIFY)?;
-    check_not_standby(&mut stream)?;
-    Ok(identity)
+    let row = walsender_rows(&mut stream, "IDENTIFY_SYSTEM")?.pop().unwrap_or_default();
+    let mut row = row.into_iter().flatten();
+    let (Some(system), Some(Ok(timeline))) = (row.next(), row.next().map(|t| t.parse())) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the server did not say which system and timeline it is on",
+        ));
+    };
+    let (instance, is_standby) = instance(&mut stream)?;
+    Ok(ServerIdentity { system, timeline, instance, is_standby })
+}
+
+/// Fails when the server takes this program for one of its standbys.
+pub fn check_followable(cfg: &PgReplConfig) -> io::Result<()> {
+    check_not_standby(&mut connect_pg(cfg, true)?)
 }
 
 /// Where the server's history left `timeline`, or `None` when it was never on it. Changes after
@@ -1468,7 +1692,7 @@ pub fn timeline_end(
         return Ok(None);
     }
     let mut stream = connect_pg(cfg, true)?;
-    expect_server(&mut stream, IDENTIFY, now)?;
+    expect_server(&mut stream, now)?;
     let rows = walsender_rows(&mut stream, &format!("TIMELINE_HISTORY {}", now.timeline))?;
     let text = rows.into_iter().next().and_then(|r| r.into_iter().nth(1)?).unwrap_or_default();
     Ok(parse_timeline_end(&text, timeline))
@@ -1483,13 +1707,14 @@ fn parse_timeline_end(history: &str, timeline: u32) -> Option<u64> {
     })
 }
 
-const LOG_END: &str = "SELECT pg_current_wal_insert_lsn()::text";
+const LOG_END: &str = "SELECT (CASE WHEN pg_is_in_recovery() THEN pg_last_wal_replay_lsn() \
+                       ELSE pg_current_wal_insert_lsn() END)::text";
 
 /// The end of the server's change log. Everything a query could have read lies before it.
 pub fn log_end(cfg: &PgReplConfig) -> io::Result<u64> {
     let mut stream = connect_pg(cfg, true)?;
     if let Some(want) = &cfg.expect_server {
-        expect_server(&mut stream, IDENTIFY, want)?;
+        expect_server(&mut stream, want)?;
     }
     let rows = walsender_rows(&mut stream, LOG_END)?;
     slot_position_of(rows.into_iter().next().unwrap_or_default())
@@ -1531,7 +1756,7 @@ fn run_replication_session(
     processor.begin_session();
     let mut stream = connect_pg(cfg, true)?;
     if let Some(want) = &cfg.expect_server {
-        expect_server(&mut stream, IDENTIFY, want)?;
+        expect_server(&mut stream, want)?;
     }
     check_not_standby(&mut stream)?;
     check_slot_kept(&mut stream, cfg, processor.last_lsn(), slot_seen)?;
@@ -1628,7 +1853,7 @@ fn run_replication_session(
     // tell what was saved before the look. A commit made after the change is never among that, as it was
     // saved after the look that found the change.
     let tell = |stream: &mut PgStream, saved: u64| {
-        rows.ask(check_not_standby)?;
+        rows.ask(|sql| check_server(sql, cfg.expect_server.as_ref()))?;
         send_standby_ack(stream, saved)
     };
 
@@ -1671,6 +1896,10 @@ fn run_replication_session(
                 processor.looks_in(),
                 processor.targets.read_in(),
             ];
+            let leave_at = cfg.leave_at.as_ref().map_or(0, |at| at.load(Ordering::Relaxed));
+            if leave_at > 0 && processor.last_lsn() >= leave_at {
+                return Err(io::Error::new(io::ErrorKind::ConnectionAborted, MOVING));
+            }
             // The read below waits no longer than its timeout, and then all this comes again.
             let Some(next) = waits.into_iter().flatten().min().filter(|w| *w < READ_TIMEOUT) else {
                 break;
@@ -1817,7 +2046,7 @@ mod tests {
         for kind in [io::ErrorKind::HostUnreachable, io::ErrorKind::NetworkDown] {
             assert!(is_retryable_stream_error(&io::Error::from(kind)));
         }
-        let e = connect_tcp("no-such-host.invalid", 5432).unwrap_err();
+        let e = connect_within("no-such-host.invalid", 5432, None).unwrap_err();
         assert!(is_retryable_stream_error(&e), "{e}");
         for (msg, lost) in [
             ("START_REPLICATION failed (42704): replication slot \"s\" does not exist", true),

@@ -87,6 +87,10 @@ fn main() -> io::Result<()> {
         reconnect_max_ms: args.reconnect_max_ms,
         max_reconnects: args.max_reconnects,
         expect_server: None,
+        others: Vec::new(),
+        address: String::new(),
+        servers: None,
+        leave_at: None,
     };
     run_replication_stream(&cfg, &mut processor, &mut || {})
 }

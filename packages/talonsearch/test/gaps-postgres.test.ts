@@ -768,7 +768,7 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
     }
   }, 60_000);
 
-  test("a missing right is named, with the statement that gives it", async () => {
+  test("needs no right to functions that a host may have taken away", async () => {
     db.exec("CREATE DATABASE strict");
     const url = db.url.replace(/postgres$/, "strict");
     const exec = (sql: string) => pgRun("psql", [url, "-qAtv", "ON_ERROR_STOP=1", "-c", sql]);
@@ -780,16 +780,8 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
     exec("REVOKE EXECUTE ON FUNCTION pg_control_system() FROM PUBLIC");
     exec("REVOKE EXECUTE ON FUNCTION pg_walfile_name(pg_lsn) FROM PUBLIC");
     const dir = served("guarded", "guarded");
-    const reader = url.replace("//app", "//search-reader");
-    let p = start("talonsearch", ["serve"], dir, reader);
+    const p = start("talonsearch", ["serve"], dir, url.replace("//app", "//search-reader"));
     try {
-      for (const name of ["pg_control_system", "pg_walfile_name"]) {
-        await until(p.log, async () => p.process.exitCode !== null);
-        const [grant] = /GRANT EXECUTE ON FUNCTION .* TO "search-reader"/.exec(p.log()) ?? [];
-        expect(grant).toContain(name);
-        exec(grant ?? "");
-        p = start("talonsearch", ["serve"], dir, reader);
-      }
       await p.says("following changes");
       expect(titles(dir, "guarded")).toEqual(["Row"]);
     } finally {

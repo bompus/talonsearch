@@ -1,6 +1,7 @@
 //! Database access behind the config's `source`: reading rows, listing tables, following changes.
 
 use crate::config::{fail, Mode, Source};
+use crate::servers::{Place, Position};
 use crate::tables::followed_query;
 use rustc_hash::FxHashSet;
 use serde_json::json;
@@ -23,8 +24,8 @@ use talonsearch_core::mapping::xxh64;
 use talonsearch_core::{sync_dir, DocInput, DocMapper, FilterSpec, SyncReport, TalonEngine};
 use talonsearch_mysql_cdc::wire::{self as mysql, MysqlReplConfig, SslMode};
 use talonsearch_mysql_cdc::{MysqlCdcProcessor, READ_AGAIN, SCHEMA_DRIFT};
-use talonsearch_pg_cdc::pgoutput::{format_lsn, parse_lsn};
-use talonsearch_pg_cdc::wire::{self as pg, PgReplConfig};
+use talonsearch_pg_cdc::pgoutput::format_lsn;
+use talonsearch_pg_cdc::wire::{self as pg, PgReplConfig, Servers};
 use talonsearch_pg_cdc::{CdcProcessor, READ_AGAIN as PG_READ_AGAIN, START_OVER};
 
 const SYNC_BATCH: usize = 50_000;
@@ -70,7 +71,7 @@ impl Database {
         if url.starts_with("postgres://") || url.starts_with("postgresql://") {
             let u = pg::parse_pg_url(url)?;
             let user = u.user.unwrap_or_else(|| "postgres".to_owned());
-            return Ok(Self::Pg(PgReplConfig {
+            let mut cfg = PgReplConfig {
                 host: u.host.unwrap_or_else(|| "127.0.0.1".to_owned()),
                 port: u.port.unwrap_or(5432),
                 database: u.database.unwrap_or_else(|| user.clone()),
@@ -90,10 +91,21 @@ impl Database {
                 reconnect_max_ms: 30_000,
                 max_reconnects: Some(0), // `keep_following` reconnects, checking everything again
                 expect_server: None,
-            }));
+                others: u.others.into_iter().map(|(h, p)| (h, p.unwrap_or(5432))).collect(),
+                servers: u.session.as_deref().map(Servers::parse).transpose()?,
+                leave_at: None,
+                address: String::new(),
+            };
+            let all: Vec<String> =
+                cfg.each().iter().map(|s| format!("{}:{}", s.host, s.port)).collect();
+            cfg.address = all.join(",");
+            return Ok(Self::Pg(cfg));
         }
         if url.starts_with("mysql://") || url.starts_with("mariadb://") {
             let u = mysql::parse_mysql_url(url)?;
+            if !u.others.is_empty() {
+                return Err(fail("a MySQL or MariaDB url names one server"));
+            }
             return Ok(Self::Mysql(MysqlReplConfig {
                 host: u.host.unwrap_or_else(|| "127.0.0.1".to_owned()),
                 port: u.port.unwrap_or(3306),
@@ -151,7 +163,7 @@ impl Database {
     /// Identifies the server and database, without credentials.
     pub(crate) fn identity(&self) -> String {
         match self {
-            Self::Pg(c) => format!("pg://{}:{}/{}", c.host, c.port, c.database),
+            Self::Pg(c) => format!("pg://{}/{}", c.address, c.database),
             Self::Mysql(c) => {
                 format!("mysql://{}:{}/{}", c.host, c.port, c.database.as_deref().unwrap_or(""))
             }
@@ -192,6 +204,11 @@ impl Database {
     pub(crate) fn wrong_slot(&self, src: &Source) -> io::Result<Option<String>> {
         let Self::Pg(c) = self else { return Ok(None) };
         let slot = self.slot(src);
+        // With several servers, or a standby, the slots have names that nothing else has.
+        let is_one = c.others.is_empty() && c.servers.unwrap_or_default() == Servers::Primary;
+        if !is_one || !c.slot.is_empty() && c.slot != slot {
+            return Ok(None);
+        }
         let found = self.rows(&format!(
             "SELECT database, plugin, database IS NOT DISTINCT FROM current_database() FROM pg_replication_slots WHERE slot_name = {}",
             quote_literal(&slot)
@@ -741,6 +758,11 @@ pub(crate) fn keep_following(
         let e = res.err().unwrap_or_else(|| {
             io::Error::new(io::ErrorKind::UnexpectedEof, "the change stream ended")
         });
+        if url.starts_with("postgres") && pg::is_moving(&e) {
+            talonsearch_core::log!("talonsearch: {e}; going on there");
+            wait = 1;
+            continue;
+        }
         mark(true);
         if !can_wait(url, live, waits_to_fill, &e) {
             return e;
@@ -810,6 +832,27 @@ fn follow(
     for (l, (m, _)) in mapped.iter().zip(&entries) {
         add(&m.schema, &m.table, *l);
     }
+    let key = key_of(group);
+    // The server comes first. A standby tells how the tables are published as of the changes that it has
+    // replayed, which its own stream goes by too.
+    let slot = db.slot(&first.source);
+    let mut found = None;
+    if let Database::Pg(cfg) = &mut db {
+        cfg.slot = slot;
+        first.publication.clone_into(&mut cfg.publication);
+        pg::validate_pg_ident(&cfg.slot, "slot")?;
+        pg::validate_pg_ident(&cfg.publication, "publication")?;
+        let server_file = data_dir.join(format!(".pg-{key}.server"));
+        let position = Position::read(&position_file(data_dir, group), &server_file);
+        let slots_file = data_dir.join(format!(".pg-{key}.slots"));
+        let base = cfg.clone();
+        let place = Place::find(&base, &position, slots_file, data_dir)?;
+        *cfg = place.at.clone();
+        pg::check_followable(cfg)?;
+        // Older rows than the indexes have would take their place.
+        pg::wait_for_replay(cfg, place.resume.unwrap_or(0))?;
+        found = Some((base, position, place, server_file));
+    }
     for l in &queries {
         for t in db.followed(&l.source)? {
             add(&t.schema, &t.table, *l);
@@ -838,10 +881,21 @@ fn follow(
     // Without a position, all is read again and followed with a new slot. So nothing is left of the time in
     // which a change may have been missed, also when this is killed.
     let look = |db: &Database| {
-        let published = db.publishes(&first.publication, &tables, &others)?;
-        let oids = published.oids(&tables);
-        let left = |i| published.lacks(&tables[i]) && has_left(i, &oids);
-        if (0..tables.len()).any(left) || !published.problems.is_empty() {
+        let ask = || {
+            let published = db.publishes(&first.publication, &tables, &others)?;
+            let oids = published.oids(&tables);
+            let left = |i| published.lacks(&tables[i]) && has_left(i, &oids);
+            let is_wrong = (0..tables.len()).any(left) || !published.problems.is_empty();
+            io::Result::Ok((published, is_wrong))
+        };
+        let (mut published, mut is_wrong) = ask()?;
+        // Perhaps it was put right a moment ago, which a standby has a little later.
+        if let (true, Some((.., place, _))) = (is_wrong, &found) {
+            if place.catch_up().is_ok_and(|waited| waited) {
+                (published, is_wrong) = ask()?;
+            }
+        }
+        if is_wrong {
             forget_group(data_dir, group)?;
         }
         io::Result::Ok(published)
@@ -853,39 +907,21 @@ fn follow(
             .map_err(|e| io::Error::new(e.kind(), format!("index `{}`: {e}", l.name)))?;
     }
     published.require_right()?;
-    let slot = db.slot(&first.source);
-    if let Database::Pg(cfg) = &mut db {
-        cfg.slot = slot;
-        first.publication.clone_into(&mut cfg.publication);
-        pg::validate_pg_ident(&cfg.slot, "slot")?;
-        pg::validate_pg_ident(&cfg.publication, "publication")?;
-    }
-    let key = key_of(group);
     match &mut db {
         Database::Pg(cfg) => {
-            let ckpt = position_file(data_dir, group);
-            let server_file = data_dir.join(format!(".pg-{key}.server"));
-            let server = pg::server_identity(cfg)?;
-            let known = fs::read_to_string(&server_file).ok().and_then(|t| {
-                let mut words = t.split_whitespace();
-                let (system, timeline) = (words.next()?.to_owned(), words.next()?.parse().ok()?);
-                Some((system, timeline, words.next()?.parse::<u64>().ok()?))
-            });
-            // How far the indexes may be, which the saved position does not tell: see `limit.rs` of the
-            // follower.
-            let mut read_to = known.as_ref().map_or(0, |k| k.2);
-            let remember = |read_to: u64| {
-                let text = format!("{} {} {read_to}", server.system, server.timeline);
-                write_atomic_file(&server_file, text.as_bytes())
+            let Some((base, position, place, server_file)) = &found else {
+                return Err(fail("no server"));
             };
-            cfg.expect_server = Some(server.clone());
+            let ckpt = position_file(data_dir, group);
+            let server = cfg.expect_server.clone().ok_or_else(|| fail("no server"))?;
+            let mut read_to = position.limit;
             let cfg = &*cfg;
             let db = Database::Pg(cfg.clone());
             if let Some(why) = db.wrong_slot(&first.source)? {
                 return Err(fail(why));
             }
             let whole = published.as_whole;
-            prepare_publication(&db, &cfg.publication, &tables, whole, &|i| {
+            prepare_publication(&db, place, &cfg.publication, &tables, whole, &|i| {
                 if has_left(i, &published.oids(&tables)) {
                     forget_group(data_dir, group)?;
                 }
@@ -896,31 +932,16 @@ fn follow(
             published.require_right()?;
             let oids = published.oids(&tables);
             let oid_of = |l: &LiveIndex| oid_of(l, &oids);
-            let mut saved = fs::read_to_string(&ckpt).ok().and_then(|t| parse_lsn(&t).ok());
+            let mut saved = position.saved.filter(|_| ckpt.exists());
             // Why the saved position cannot be used, if there is one.
-            let mut lost = None;
-            if saved.is_some() && known.is_none() {
-                lost = Some("the position was saved without naming its server");
-            } else if let (Some(had), Some((system, timeline, _))) = (saved, &known) {
-                if *system != server.system {
-                    lost = Some("this is a different database server");
-                } else if *timeline != server.timeline {
-                    // Changes this index took after the point where the new primary branched off
-                    // were lost in the failover, and new ones reuse their positions.
-                    let end = pg::timeline_end(cfg, &server, *timeline)?;
-                    match end.filter(|end| read_to <= *end) {
-                        None => lost = Some("the failover lost changes this index already had"),
-                        // Between that point and the position, only other tables had changed.
-                        Some(end) if had > end => {
-                            write_atomic_file(&ckpt, format_lsn(end).as_bytes())?;
-                            saved = Some(end);
-                        }
-                        Some(_) => {}
-                    }
-                }
+            let mut lost = place.resume.err();
+            if let Some(at) = place.resume.ok().filter(|at| saved.is_some_and(|saved| saved != *at))
+            {
+                write_atomic_file(&ckpt, format_lsn(at).as_bytes())?;
+                saved = Some(at);
             }
             match pg::slot_position(cfg)? {
-                None => lost = Some("the replication slot is gone"),
+                None => lost = lost.or(Some("the replication slot is gone")),
                 // The server is only ever told of positions already saved here. A slot further
                 // ahead is a new one under the old name, and changes before it are lost.
                 Some(slot) if saved.is_some_and(|saved| slot > saved) => {
@@ -933,12 +954,14 @@ fn follow(
                 talonsearch_core::log!("talonsearch: reading the tables again, because {why}");
             }
             if !resume {
-                create_slot(&db, &cfg.slot)?;
+                place.make_slot()?;
             }
             // Taken before the rows are read, so changes made meanwhile are replayed.
             let start = if resume { None } else { pg::slot_position(cfg)? };
+            let server_text = Position::server_text(&server);
+            pg::wait_for_replay(cfg, start.unwrap_or(0))?;
             if !resume {
-                for f in [&ckpt, &server_file] {
+                for f in [&ckpt, server_file] {
                     if f.exists() {
                         fs::remove_file(f)?;
                     }
@@ -958,7 +981,8 @@ fn follow(
             } else {
                 // Until the end is known, any failover means reading the tables again.
                 if resume {
-                    remember(u64::MAX)?;
+                    let text = format!("{server_text} {}", u64::MAX);
+                    write_atomic_file(server_file, text.as_bytes())?;
                 }
                 // Changes before the position of the slot are not sent again.
                 pg::wait_for_commits(cfg)?;
@@ -967,7 +991,7 @@ fn follow(
                 }
                 read_to = pg::log_end(cfg)?;
             }
-            let mut p = CdcProcessor::new_multi(entries, Some(ckpt))?;
+            let mut p = CdcProcessor::new_multi(entries, Some(ckpt.clone()))?;
             for ((schema, table), oid) in tables.iter().zip(&oids) {
                 if let Some(oid) = *oid {
                     p.set_oid(schema, table, oid);
@@ -976,7 +1000,7 @@ fn follow(
             if let Some(lsn) = start {
                 p.record_checkpoint(lsn)?;
             }
-            p.set_limit(server_file, format!("{} {}", server.system, server.timeline), read_to)?;
+            p.set_limit(server_file.clone(), server_text, read_to)?;
             for l in &queries {
                 p.follow_query(followed_query(&db, l, data_dir, group, oid_of(l))?);
             }
@@ -1000,7 +1024,10 @@ fn follow(
                 }
                 Ok(())
             }));
-            pg::run_replication_stream(cfg, &mut p, &mut ready).map_err(|e| {
+            let mut cfg = cfg.clone();
+            let beside = place.beside(base.clone(), ckpt, server_file.clone());
+            cfg.leave_at = beside.as_ref().map(|b| Arc::clone(&b.leave_at));
+            pg::run_replication_stream(&cfg, &mut p, &mut ready).map_err(|e| {
                 let text = e.to_string();
                 if text.contains(START_OVER) {
                     if let Err(e) = forget_group(data_dir, group) {
@@ -1085,29 +1112,6 @@ fn follow(
     }
 }
 
-/// Makes the slot, in place of one that has older changes. From PostgreSQL 17 on it can move to a standby that takes over.
-fn create_slot(db: &Database, slot: &str) -> io::Result<()> {
-    let version = db.rows("SELECT current_setting('server_version_num')")?;
-    let version = version.first().and_then(|r| r.first()?.as_deref()?.parse::<u32>().ok());
-    let failover = if version.is_some_and(|v| v >= 170_000) { ", failover => true" } else { "" };
-    db.setup(&format!(
-        "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = {}",
-        quote_literal(slot)
-    ))?;
-    let sql = format!(
-        "SELECT pg_create_logical_replication_slot({}, 'pgoutput'{failover})",
-        quote_literal(slot)
-    );
-    db.setup(&sql).map_err(|e| {
-        io::Error::new(
-            e.kind(),
-            format!(
-                "live sync needs wal_level=logical and a role with REPLICATION; set `every` on the source to poll instead. Cannot create replication slot {slot}: {e}"
-            ),
-        )
-    })
-}
-
 /// The statement that a publication still needs, for the tables at these positions.
 pub(crate) struct PublicationChange {
     pub tables: Vec<usize>,
@@ -1159,6 +1163,7 @@ impl Database {
 /// each that it does not.
 fn prepare_publication(
     db: &Database,
+    place: &Place,
     publication: &str,
     tables: &[(String, String)],
     as_whole: bool,
@@ -1174,17 +1179,26 @@ fn prepare_publication(
     let Some(sql) = needed()? else {
         return Ok(());
     };
-    if db.setup(&sql).is_ok() {
+    let hint = |e: Option<io::Error>, sql: &str| {
+        let hint = "run this on the primary as the table owner, then start again";
+        let kind = e.as_ref().map_or(io::ErrorKind::InvalidInput, io::Error::kind);
+        let why = e.map_or_else(String::new, |e| format!(". It failed here: {e}"));
+        io::Error::new(kind, format!("{hint}: {sql}{why}"))
+    };
+    let Some(primary) = place.primary.clone().map(Database::Pg) else {
+        return Err(hint(None, &sql));
+    };
+    let is_done = primary.setup(&sql).is_ok();
+    place.catch_up()?;
+    if is_done {
         return Ok(());
     }
     // Another search server may have run the same statement a moment earlier.
     let Some(sql) = needed()? else {
         return Ok(());
     };
-    db.setup(&sql).map_err(|e| {
-        let hint = "run this as the table owner, then start again";
-        io::Error::new(e.kind(), format!("{hint}: {sql}. It failed here: {e}"))
-    })
+    primary.setup(&sql).map_err(|e| hint(Some(e), &sql))?;
+    place.catch_up().map(|_| ())
 }
 
 /// Groups live indexes that can share one replication connection.
