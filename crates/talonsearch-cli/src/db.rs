@@ -717,6 +717,7 @@ pub(crate) fn keep_following(
     url: &str,
     group: &str,
     live: &[LiveIndex],
+    beside: &[Source],
     data_dir: &Path,
     waits_to_fill: bool,
     mut ready: impl FnMut(),
@@ -736,7 +737,7 @@ pub(crate) fn keep_following(
             ready();
         };
         let res = Database::connect_info(url)
-            .and_then(|db| follow(db, group, live, data_dir, &drift, on_ready));
+            .and_then(|db| follow(db, group, live, beside, data_dir, &drift, on_ready));
         let e = res.err().unwrap_or_else(|| {
             io::Error::new(io::ErrorKind::UnexpectedEof, "the change stream ended")
         });
@@ -754,11 +755,13 @@ pub(crate) fn keep_following(
 /// Fills indexes that need it, then follows the database until the connection ends. `ready` runs
 /// once the changes are streaming. Each call checks from the start that the saved position still means
 /// something, because another server may have taken over. `drift` says that the call before this one
-/// ended because the columns of a table had changed.
+/// ended because the columns of a table had changed. `beside` are the sources of other groups with the
+/// same publication, which has to suit all of them whoever makes it.
 fn follow(
     mut db: Database,
     group: &str,
     live: &[LiveIndex],
+    beside: &[Source],
     data_dir: &Path,
     drift: &Cell<bool>,
     mut ready: impl FnMut(),
@@ -812,11 +815,33 @@ fn follow(
             add(&t.schema, &t.table, *l);
         }
     }
+    // Of a query, one number that stands for all its tables.
+    let oid_of = |l: &LiveIndex, oids: &[Option<u32>]| {
+        let of_l = users.iter().zip(oids).filter(|(u, _)| u.iter().any(|u| u.name == l.name));
+        let all: Vec<Option<u32>> = of_l.map(|(_, oid)| *oid).collect();
+        match all[..] {
+            [one] if l.source.follow.is_none() => one,
+            _ => Some(xxh64(json!(all).to_string().as_bytes()) as u32),
+        }
+    };
+    let mut others = Vec::new();
+    if let Database::Pg(_) = db {
+        for src in beside {
+            others.extend(db.needs(src)?);
+        }
+    }
+    // A table that left the publication and is still the same had changes that were not sent. One that was
+    // made again, or is new here, is read alone.
+    let has_left = |i: usize, oids: &[Option<u32>]| {
+        users[i].iter().any(|l| is_up_to_date(data_dir, group, l, oid_of(l, oids)))
+    };
     // Without a position, all is read again and followed with a new slot. So nothing is left of the time in
     // which a change may have been missed, also when this is killed.
     let look = |db: &Database| {
-        let published = db.publishes(&first.publication, &tables, &[])?;
-        if !published.problems.is_empty() {
+        let published = db.publishes(&first.publication, &tables, &others)?;
+        let oids = published.oids(&tables);
+        let left = |i| published.lacks(&tables[i]) && has_left(i, &oids);
+        if (0..tables.len()).any(left) || !published.problems.is_empty() {
             forget_group(data_dir, group)?;
         }
         io::Result::Ok(published)
@@ -859,31 +884,18 @@ fn follow(
             if let Some(why) = db.wrong_slot(&first.source)? {
                 return Err(fail(why));
             }
-            let oids = tables
-                .iter()
-                .map(|(schema, table)| pg::table_oid(cfg, schema, table))
-                .collect::<io::Result<Vec<_>>>()?;
-            // Of a query, one number that stands for all its tables.
-            let oid_of = |l: &LiveIndex| {
-                let of_l =
-                    users.iter().zip(&oids).filter(|(u, _)| u.iter().any(|u| u.name == l.name));
-                let all: Vec<Option<u32>> = of_l.map(|(_, oid)| *oid).collect();
-                match all[..] {
-                    [one] if l.source.follow.is_none() => one,
-                    _ => Some(xxh64(json!(all).to_string().as_bytes()) as u32),
-                }
-            };
-            // A table that left it and is still the same had changes that were not sent. One that was made
-            // again, or is new here, is read alone.
-            prepare_publication(&db, &cfg.publication, &tables, published.as_whole, &|table| {
-                let left = |l: &&LiveIndex| is_up_to_date(data_dir, group, l, oid_of(l));
-                if users[table].iter().any(left) {
+            let whole = published.as_whole;
+            prepare_publication(&db, &cfg.publication, &tables, whole, &|i| {
+                if has_left(i, &published.oids(&tables)) {
                     forget_group(data_dir, group)?;
                 }
                 Ok(())
             })?;
             // Another group or server may have made the publication since the first look, in its own way.
-            look(&db)?.require_right()?;
+            let published = look(&db)?;
+            published.require_right()?;
+            let oids = published.oids(&tables);
+            let oid_of = |l: &LiveIndex| oid_of(l, &oids);
             let mut saved = fs::read_to_string(&ckpt).ok().and_then(|t| parse_lsn(&t).ok());
             // Why the saved position cannot be used, if there is one.
             let mut lost = None;
@@ -969,15 +981,22 @@ fn follow(
                 p.follow_query(followed_query(&db, l, data_dir, group, oid_of(l))?);
             }
             let (now, publication, names) = (db.clone(), cfg.publication.clone(), tables.clone());
+            let filled = oids.clone();
             p.set_look(Arc::new(move || {
-                let published = now.publishes(&publication, &names, &[])?;
+                let mut published = now.publishes(&publication, &names, &[])?;
+                let oids = published.oids(&names);
+                for ((name, had), oid) in names.iter().zip(&filled).zip(&oids) {
+                    if had == oid && published.lacks(name) {
+                        let (schema, table) = name;
+                        let why = format!("{schema}.{table} is not in {publication} any more");
+                        published.problems.push(why);
+                    }
+                }
                 if !published.problems.is_empty() {
                     return Err(fail(format!("{START_OVER} {}", published.problems.join("; "))));
                 }
-                if published.lacks {
-                    return Err(fail(format!(
-                        "{PG_READ_AGAIN} it is not in {publication} any more"
-                    )));
+                if oids != filled {
+                    return Err(fail(format!("{PG_READ_AGAIN} it was dropped or replaced")));
                 }
                 Ok(())
             }));

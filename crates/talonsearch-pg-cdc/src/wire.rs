@@ -711,13 +711,6 @@ fn missing_right(cfg: &PgReplConfig, e: io::Error) -> io::Error {
     )
 }
 
-/// The OID of a table, which another one of the same name does not have.
-pub fn table_oid(cfg: &PgReplConfig, schema: &str, table: &str) -> io::Result<Option<u32>> {
-    let mut stream = open_session(cfg, false)?;
-    write_single_statement(&mut stream, &table_oid_sql(schema, table), None)?;
-    read_oid(&mut stream)
-}
-
 fn read_oid(stream: &mut PgStream) -> io::Result<Option<u32>> {
     let mut oid = None;
     read_rows(stream, |_, row| {

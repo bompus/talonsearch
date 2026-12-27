@@ -9,7 +9,7 @@ mod db;
 mod init;
 mod tables;
 
-use crate::config::{fail, Config, IndexConfig, Mode};
+use crate::config::{fail, Config, IndexConfig, Mode, Source};
 use crate::db::{Database, LiveIndex};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -1041,12 +1041,26 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
     // quietly. A supervisor can then restart it.
     let (stop, stopped) = mpsc::channel::<io::Error>();
     let tell = Tell { only_follows, filled, stop };
+    let publications: Vec<(String, String, String, Source)> = live
+        .iter()
+        .flat_map(|(key, group)| group.iter().map(move |l| (key, l)))
+        .map(|(key, l)| {
+            let db = Database::connect_info(&l.source.resolved_url()?)?;
+            Ok((key.clone(), db.identity(), l.publication.clone(), l.source.clone()))
+        })
+        .collect::<io::Result<_>>()?;
     for (key, group) in live {
+        let own: Vec<_> = publications.iter().filter(|p| p.0 == key).collect();
+        let beside: Vec<Source> = publications
+            .iter()
+            .filter(|p| p.0 != key && own.iter().any(|o| o.1 == p.1 && o.2 == p.2))
+            .map(|p| p.3.clone())
+            .collect();
         let dir = cfg.data_dir.clone();
         let tell = tell.clone();
         thread::spawn(move || {
             let names = names_of(&group);
-            if let Err(e) = keep_in_step(&key, group, &dir, &tell) {
+            if let Err(e) = keep_in_step(&key, group, &beside, &dir, &tell) {
                 let e = io::Error::new(e.kind(), format!("live sync for {names}: {e}"));
                 let _ = tell.stop.send(e);
             }
@@ -1099,7 +1113,13 @@ fn names_of(group: &[LiveIndex]) -> String {
 }
 
 /// Follows the tables of a group until waiting cannot help, and has its views read on a timer.
-fn keep_in_step(key: &str, mut group: Vec<LiveIndex>, dir: &Path, tell: &Tell) -> io::Result<()> {
+fn keep_in_step(
+    key: &str,
+    mut group: Vec<LiveIndex>,
+    beside: &[Source],
+    dir: &Path,
+    tell: &Tell,
+) -> io::Result<()> {
     db::set_timers(&mut group, tell.only_follows)?;
     let mut tables = Vec::with_capacity(group.len());
     for l in group {
@@ -1115,7 +1135,7 @@ fn keep_in_step(key: &str, mut group: Vec<LiveIndex>, dir: &Path, tell: &Tell) -
     let Some(first) = tables.first() else { return Ok(()) };
     let url = first.source.resolved_url()?;
     let mut unfilled = tables.len();
-    Err(db::keep_following(&url, key, &tables, dir, tell.only_follows, || {
+    Err(db::keep_following(&url, key, &tables, beside, dir, tell.only_follows, || {
         talonsearch_core::log!("talonsearch: following changes for {}", names_of(&tables));
         for _ in 0..std::mem::take(&mut unfilled) {
             let _ = tell.filled.send(());

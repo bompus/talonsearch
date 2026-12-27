@@ -31,12 +31,22 @@ pub(crate) struct Publishes {
     pub as_whole: bool,
     /// It leaves out kinds of changes or rows, of which PostgreSQL sends no sign.
     pub leaves_out: bool,
-    /// A table is not in it.
-    pub lacks: bool,
+    /// Each table that is there, with its OID and whether the publication lacks it.
+    pub found: Vec<((String, String), u32, bool)>,
     pub problems: Vec<String>,
 }
 
 impl Publishes {
+    /// The OIDs of `tables`, with none for one that is not there.
+    pub(crate) fn oids(&self, tables: &[(String, String)]) -> Vec<Option<u32>> {
+        let oid_of = |t: &(String, String)| self.found.iter().find(|f| f.0 == *t).map(|f| f.1);
+        tables.iter().map(oid_of).collect()
+    }
+
+    pub(crate) fn lacks(&self, table: &(String, String)) -> bool {
+        self.found.iter().any(|(t, _, lacks)| t == table && *lacks)
+    }
+
     pub(crate) fn require_right(&self) -> io::Result<()> {
         if self.problems.is_empty() {
             return Ok(());
@@ -247,7 +257,7 @@ impl Database {
                     ))?;
                     if let Some(others) = others.into_iter().flatten().flatten().next() {
                         out.push(format!(
-                            "the login does not own {others}, so it cannot publish the changes. Run as the owner: {}",
+                            "the login does not own {others}, so it cannot publish the changes. If the index followed them before, run `talonsearch sync` after this and before `talonsearch serve`. Run as the owner: {}",
                             change.sql
                         ));
                     }
@@ -292,9 +302,9 @@ impl Database {
             .chain(beside)
             .map(|(s, t)| format!("({}, {})", db::quote_literal(s), db::quote_literal(t)))
             .collect();
-        // Table, whether it has partitions, the table above it that is published or followed too, and of the
-        // publication, if there is one: whether it uses the name of the whole table, leaves out kinds of
-        // changes or rows of this table, or this table. PostgreSQL before 13 publishes no table with
+        // Table, its OID, whether it has partitions, the table above it that is published or followed too, and
+        // of the publication, if there is one: whether it uses the name of the whole table, leaves out kinds
+        // of changes or rows of this table, or this table. PostgreSQL before 13 publishes no table with
         // partitions, and before 15 no part of the rows.
         let rows = self.rows(&format!(
             "WITH RECURSIVE t AS (SELECT c.oid, n.nspname, c.relname, c.relkind = 'p' AS is_whole, c.relispartition \
@@ -305,19 +315,19 @@ impl Database {
              has AS (SELECT r.prrelid AS oid, to_jsonb(r) ->> 'prqual' IS NOT NULL AS in_part FROM p JOIN pg_publication_rel r ON r.prpubid = p.oid \
              UNION ALL SELECT c.oid, false FROM pg_publication_tables l JOIN pg_namespace n ON n.nspname = l.schemaname \
              JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = l.tablename WHERE l.pubname = {name}) \
-             SELECT t.nspname, t.relname, t.is_whole, (SELECT max(n.nspname || '.' || w.relname) FROM up \
+             SELECT t.nspname, t.relname, t.oid, t.is_whole, (SELECT max(n.nspname || '.' || w.relname) FROM up \
              JOIN pg_class w ON w.oid = up.inhparent JOIN pg_namespace n ON n.oid = w.relnamespace WHERE up.oid = t.oid \
              AND (p.puballtables OR w.oid IN (SELECT oid FROM t UNION ALL SELECT oid FROM has))), \
              p.as_whole, NOT (p.pubinsert AND p.pubupdate AND p.pubdelete AND p.pubtruncate), \
              EXISTS (SELECT 1 FROM has WHERE has.oid = t.oid AND has.in_part), \
-             NOT p.puballtables AND t.oid NOT IN (SELECT oid FROM has) FROM t LEFT JOIN p ON true",
+             COALESCE(NOT p.puballtables AND t.oid NOT IN (SELECT oid FROM has), true) FROM t LEFT JOIN p ON true",
             list = list.join(", "),
             name = db::quote_literal(publication)
         ))?;
         let (mut whole, mut part) = (None, None);
         let (mut is_ours, mut is_wrong, mut is_partial) = (false, false, false);
         for row in rows {
-            let [Some(schema), Some(table), is_whole, above, as_whole, some_kinds, some_rows, lacks] =
+            let [Some(schema), Some(table), Some(oid), is_whole, above, as_whole, some_kinds, some_rows, lacks] =
                 &row[..]
             else {
                 continue;
@@ -326,7 +336,9 @@ impl Database {
                 [is_whole, some_kinds, some_rows, lacks].map(|v| v.as_deref() == Some("t"));
             let is_own = tables.iter().any(|(s, t)| s == schema && t == table);
             is_partial |= some_kinds;
-            out.lacks |= is_own && lacks;
+            if let (true, Ok(oid)) = (is_own, oid.parse()) {
+                out.found.push(((schema.clone(), table.clone()), oid, lacks));
+            }
             if is_own && some_rows {
                 out.leaves_out = true;
                 out.problems.push(format!(

@@ -357,38 +357,49 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
     expect(indexes.map((i: { error?: string }) => i.error)).toEqual([own, own, undefined]);
   }, 60_000);
 
-  test("two groups that start on a new publication never lose changes silently", async () => {
+  test("groups that share a new publication make one that suits them all", async () => {
     db.exec(`CREATE TABLE single (id int PRIMARY KEY, title text);
       CREATE TABLE multi (id int PRIMARY KEY, title text) PARTITION BY RANGE (id);
       CREATE TABLE multi_1 PARTITION OF multi FOR VALUES FROM (0) TO (100)`);
-    const publication = "both";
-    const dir = project("gaps-both", {
-      ...{ http: "none", http_unix: "s.sock" },
-      indexes: {
-        single: { source: { url: "$DATABASE_URL", table: "single", slot: "both_a", publication } },
-        multi: { source: { url: "$DATABASE_URL", table: "multi", slot: "both_b", publication } },
-      },
-    });
-    const p = start("talonsearch", ["serve"], dir, db.url);
-    try {
-      const says = (table: string) => p.log().includes(`following changes for ${table}`);
-      await until(
-        p.log,
-        async () => p.process.exitCode !== null || (says("single") && says("multi")),
-      );
-      if (p.process.exitCode === null) {
+    // The slots a and b, so each table is that of the first group once.
+    const of = (publication: string, ...tables: string[]): string =>
+      project(`gaps-${publication}`, {
+        ...{ http: "none", http_unix: "s.sock" },
+        indexes: Object.fromEntries(
+          tables.map((table, i) => {
+            const slot = `${publication}_${"ab"[i]}`;
+            return [table, { source: { url: "$DATABASE_URL", table, slot, publication } }];
+          }),
+        ),
+      });
+    for (const [publication, tables] of [
+      ["both", ["single", "multi"]],
+      ["turned", ["multi", "single"]],
+    ] as const) {
+      const dir = of(publication, ...tables);
+      const p = start("talonsearch", ["serve"], dir, db.url);
+      try {
+        for (const table of tables) {
+          await p.says(`following changes for ${table}`);
+        }
         db.exec("INSERT INTO single VALUES (1, 'One'); INSERT INTO multi VALUES (1, 'One')");
-        for (const table of ["single", "multi"]) {
+        for (const table of tables) {
           await until(p.log, async () => titles(dir, table).join() === "One");
         }
-      } else {
-        expect(p.log()).toContain("publish_via_partition_root = true");
+      } finally {
+        await p.stop();
+        await dropSlot(`${publication}_a`);
+        await dropSlot(`${publication}_b`);
+        db.exec("TRUNCATE single, multi");
       }
-    } finally {
-      await p.stop();
-      await dropSlot("both_a");
-      await dropSlot("both_b");
     }
+    // The whole and its part need two, which is said before anything is made.
+    const refused = run(of("neither", "multi", "multi_1"), ["serve"], { DATABASE_URL: db.url });
+    const own = "Give public.multi_1 its own `publication` and `slot`";
+    expect([refused.code, refused.err]).toEqual([1, expect.stringContaining(own)]);
+    const made = `SELECT (SELECT count(*) FROM pg_publication WHERE pubname = 'neither')
+      + (SELECT count(*) FROM pg_replication_slots WHERE slot_name LIKE 'neither%')`;
+    expect(db.exec(made)).toBe("0");
   }, 60_000);
 
   test("a publication that sends the changes of a partition under another name is refused", async () => {
