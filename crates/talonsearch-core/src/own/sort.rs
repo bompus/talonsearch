@@ -96,7 +96,7 @@ pub(crate) fn read_sort(
     Ok(sorts)
 }
 
-/// Reads `after`: the `sort` values of the last hit that the caller has. `read_id` reads an ID.
+/// Reads `after`: the values in `next` of the page before. `read_id` reads an ID.
 pub(crate) fn read_after(
     sorts: &[OwnSort],
     given: &Value,
@@ -114,7 +114,7 @@ pub(crate) fn read_after(
     };
     let list = given.as_array().filter(is_right).ok_or_else(|| {
         format!(
-            "`after` takes the {} values that the last hit has in `sort`, got {given}",
+            "`after` takes the {} values that the page before has in `next`, got {given}",
             sorts.len()
         )
     })?;

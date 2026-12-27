@@ -1420,9 +1420,6 @@ impl Serialize for MappedHits<'_> {
                 if let Some(ex) = &h.explanation {
                     m.serialize_entry("explanation", ex)?;
                 }
-                if let Some(sort) = &h.sort {
-                    m.serialize_entry("sort", sort)?;
-                }
                 m.end()
             }
         }
@@ -1447,6 +1444,9 @@ impl Serialize for Mapped<SearchResponse> {
         }
         if let Some(counts) = &self.inner.counts {
             m.serialize_entry("counts", counts)?;
+        }
+        if let Some(next) = &self.inner.next {
+            m.serialize_entry("next", next)?;
         }
         if let Some(p) = &self.inner.profile {
             m.serialize_entry("profile", p)?;

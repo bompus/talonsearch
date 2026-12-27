@@ -489,7 +489,6 @@ pub(super) fn search(
             });
             best(parts, &ranked, SortBy::Relevance, 0, count, has_own)
         });
-        super::sorted::read_values(&mut sorted, parts, req);
         sorted.iter().map(|sorted| (sorted.index, sorted.hit)).collect()
     };
     let searched = ms();
@@ -529,18 +528,11 @@ pub(super) fn search(
     }
     // `read_hits` leaves out a hit in memory whose text ID is gone.
     let mut hits: Vec<SearchHit> = Vec::with_capacity(page.len());
-    for (at, (index, hit)) in page.iter().enumerate() {
-        let Some(mut read) = own[*index].next_if(|h| h.id == hit.ext_id) else { continue };
-        // One at a time, because two indexes can have the same ID.
-        super::add_sort_values(
-            parts[*index],
-            schema,
-            std::slice::from_mut(&mut read),
-            sorted.get(at..=at).unwrap_or_default(),
-            req,
-        )?;
+    for (index, hit) in &page {
+        let Some(read) = own[*index].next_if(|h| h.id == hit.ext_id) else { continue };
         hits.push(read);
     }
+    let next = super::next_page(parts, schema, &mut sorted, req, limit)?;
     let total = ms();
     let profile = req.profile.then(|| {
         Box::new(SearchProfile {
@@ -554,5 +546,6 @@ pub(super) fn search(
             segments: profiles.into_iter().flat_map(|p| p.segments).collect(),
         })
     });
-    Ok(SearchResponse { hits, total_hits, facets, counts, profile, ..SearchResponse::default() })
+    let response = SearchResponse { hits, total_hits, facets, counts, ..SearchResponse::default() };
+    Ok(SearchResponse { next, profile, ..response })
 }

@@ -36,7 +36,7 @@ impl Inner for OwnSort {
 
 impl Inner for After {
     fn refused<E: Error>() -> E {
-        E::custom("`after` takes the values that the last hit has in `sort`")
+        E::custom("`after` takes the values that the page before has in `next`")
     }
 }
 

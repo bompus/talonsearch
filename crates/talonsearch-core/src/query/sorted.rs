@@ -305,27 +305,20 @@ fn order_equal_ones(
     }
 }
 
-/// Reads the values of the hits that have none yet.
-pub(super) fn read_values(hits: &mut [SortedHit], parts: &[Part<'_>], req: &SearchRequest) {
-    let order = order_of(req);
-    for (at, part) in parts.iter().enumerate() {
-        let is_left = |hit: &&mut SortedHit| hit.index == at && hit.values.is_empty();
-        let mut left = hits.iter_mut().filter(is_left).peekable();
-        if left.peek().is_none() {
-            continue;
-        }
-        let in_memory = part.l0.read();
-        for SortedHit { hit, values, .. } in left {
-            let doc = hit.internal_doc;
-            let read = match part.segments.get(hit.seg_idx) {
-                Some(seg) => SegmentOrder::new(seg, order).map(|own| own.values(doc)),
-                None => in_memory
-                    .at(doc)
-                    .map(|(table, place)| values_in(&table.own, order, place as u32)),
-            };
-            *values = read.unwrap_or_default();
-        }
+/// Reads the values of a hit if it has none yet.
+pub(super) fn read_values(last: &mut SortedHit, part: &Part<'_>, req: &SearchRequest) {
+    if !last.values.is_empty() {
+        return;
     }
+    let (order, doc) = (order_of(req), last.hit.internal_doc);
+    let read = if let Some(seg) = part.segments.get(last.hit.seg_idx) {
+        SegmentOrder::new(seg, order).map(|own| own.values(doc))
+    } else {
+        let tables = part.l0.read();
+        let found = tables.at(doc);
+        found.map(|(table, place)| values_in(&table.own, order, place as u32))
+    };
+    last.values = read.unwrap_or_default();
 }
 
 /// The documents of some hits and no others.

@@ -249,11 +249,9 @@ fn answer(req: &SearchRequest, mut found: SearchResponse) -> Value {
     if !req.need_exact_total && !req.need_facets {
         found.total_hits = 0;
     }
-    for hit in &mut found.hits {
-        // One index has no number in `sort`.
-        if hit.index.take().is_some() {
-            hit.sort.as_mut().and_then(Vec::pop);
-        }
+    if found.hits.iter_mut().filter_map(|hit| hit.index.take()).count() > 0 {
+        // One index has no number in `next`.
+        found.next.as_mut().and_then(Vec::pop);
     }
     let bits: Vec<u32> = found.hits.iter().map(|h| h.score.to_bits()).collect();
     json!([found, bits])

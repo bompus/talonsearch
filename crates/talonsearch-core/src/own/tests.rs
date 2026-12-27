@@ -707,11 +707,13 @@ fn assert_sorted(
     let wanted: Vec<u64> = right.iter().skip(offset).take(limit).copied().collect();
     assert_eq!(ids(&page.hits), wanted, "{asked} from {offset}, {limit}");
     assert_eq!(page.total_hits as usize, right.len(), "{asked}");
-    for hit in &page.hits {
+    let mut next = None;
+    if let Some(last) = page.hits.last().filter(|_| end.ends_with("id") && page.hits.len() == limit)
+    {
         let mut values: Vec<Value> = by
             .iter()
             .map(|&(field, down)| {
-                let shown = value(hit.id, field, down).map(|v| shown(field.kind, &v));
+                let shown = value(last.id, field, down).map(|v| shown(field.kind, &v));
                 // JavaScript would round these.
                 let is_large = |v: &Value| v.as_f64().is_some_and(|n| n.abs() >= 2f64.powi(53));
                 match shown {
@@ -720,12 +722,10 @@ fn assert_sorted(
                 }
             })
             .collect();
-        match end {
-            "id" | "-id" => values.push(json!(hit.id)),
-            _ => {}
-        }
-        assert_eq!(hit.sort.as_ref(), Some(&values), "{asked}: {}", hit.id);
+        values.push(json!(last.id));
+        next = Some(values);
     }
+    assert_eq!(page.next, next, "{asked}");
 
     // The pages of an embedding program, which are of one moment.
     let (mut hits, mut more) = engine.first_hits(with(json!({ "limit": 20 })), None).unwrap();
@@ -740,11 +740,10 @@ fn assert_sorted(
         let limit = [70, 400, 1000][rng.below(3)];
         let (mut all, mut after) = (Vec::new(), Value::Null);
         loop {
-            let hits =
-                engine.search(&with(json!({ "limit": limit, "after": after }))).unwrap().hits;
-            all.extend(ids(&hits));
-            let Some(last) = hits.last().filter(|_| hits.len() == limit) else { break };
-            after = json!(last.sort);
+            let found = engine.search(&with(json!({ "limit": limit, "after": after }))).unwrap();
+            all.extend(ids(&found.hits));
+            let Some(next) = found.next else { break };
+            after = json!(next);
         }
         assert_eq!(all, right, "{asked} after {limit} each");
 
@@ -792,17 +791,19 @@ fn a_page_after_a_hit_of_several_indexes_has_the_other_one_with_the_same_id() {
             let search = |more: Value| {
                 let mut asked = json!({ "query": query, "sort": sort });
                 asked.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
-                several.search(&request_of(&engines[0], asked)).unwrap().hits
+                several.search(&request_of(&engines[0], asked)).unwrap()
             };
             let names = |hits: &[SearchHit]| -> Vec<_> {
                 hits.iter().map(|hit| (hit.id, hit.index.clone().unwrap())).collect()
             };
-            let right = names(&search(json!({ "limit": 100 })));
+            let right = names(&search(json!({ "limit": 100 })).hits);
             assert_eq!(right.len(), 18);
             let (mut all, mut after) = (Vec::new(), Value::Null);
-            while let [hit] = &search(json!({ "limit": 1, "after": after }))[..] {
-                all.extend(names(std::slice::from_ref(hit)));
-                after = json!(hit.sort);
+            loop {
+                let found = search(json!({ "limit": 1, "after": after }));
+                all.extend(names(&found.hits));
+                let Some(next) = found.next else { break };
+                after = json!(next);
             }
             assert_eq!(all, right, "{sort} {query}");
         }
@@ -889,9 +890,9 @@ fn a_long_page_reads_no_texts_but_its_own() {
     assert!(documents <= 1_002 + 6, "read the texts of {documents} documents");
 }
 
-/// Hits of pages have the number of a text ID, and still say in `sort` what the ID is.
+/// A hit has the number of a text ID, and `next` still says what the ID is.
 #[test]
-fn the_values_of_a_hit_on_a_page_begin_the_next_one_with_text_ids() {
+fn the_next_page_begins_after_a_text_id() {
     let dir = TempDir::new("text_ids");
     let schema = r#"{"filters": {"price": "number"}, "id_type": "string"}"#;
     let doc = |id: u64| json!({ "id": format!("doc-{id}"), "title": "mug", "price": id / 5 });
@@ -904,19 +905,50 @@ fn the_values_of_a_hit_on_a_page_begin_the_next_one_with_text_ids() {
     };
     let right: Vec<u64> =
         engine.search(&asked(json!({}))).unwrap().hits.iter().map(|hit| hit.id).collect();
-    let (first, pages) = engine.first_hits(asked(json!({})), None).unwrap();
-    let (second, _) = engine.next_hits(pages.unwrap()).unwrap();
-    for hit in [first.last().unwrap(), second.last().unwrap()] {
-        assert!(hit.key.is_none());
-        let after = engine.search(&asked(json!({ "after": hit.sort }))).unwrap().hits;
-        let at = right.iter().position(|id| *id == hit.id).unwrap();
-        assert_eq!(after.iter().map(|hit| hit.id).collect::<Vec<_>>(), right[at + 1..]);
+    for limit in [3, 256, 700] {
+        let next = engine.search(&asked(json!({ "limit": limit }))).unwrap().next;
+        let after = engine.search(&asked(json!({ "after": next }))).unwrap().hits;
+        assert_eq!(after.iter().map(|hit| hit.id).collect::<Vec<_>>(), right[limit..]);
+    }
+}
+
+/// `next` is there after a full page, when `after` can take it. No other answer knows of it.
+#[test]
+fn only_a_page_that_another_can_follow_says_how_it_begins() {
+    let dir = TempDir::new("next");
+    let doc = |id: u64| json!({ "id": id, "title": "mug", "price": id });
+    let docs: Vec<Value> = (1..=6).map(doc).collect();
+    let engine = brands(&dir.at("index"), BRANDS, &docs, 3);
+    let several = SeveralIndexes::new(vec![("a", &engine)]).unwrap();
+    for (more, next, of_several) in [
+        (json!({ "sort": ["price", "id"], "limit": 2 }), json!([2, 2]), json!([2, 2, 0])),
+        (json!({ "sort": "-id", "limit": 2, "offset": 1 }), json!([4]), json!([4, 0])),
+        // Whether more follow is not known.
+        (json!({ "sort": ["price", "id"], "limit": 6 }), json!([6, 6]), json!([6, 6, 0])),
+        (json!({ "sort": ["price", "id"], "limit": 1, "after": [6, 6] }), json!(null), json!(null)),
+        (json!({ "sort": ["price", "id"], "limit": 7 }), json!(null), json!(null)),
+        (json!({ "sort": ["price"], "limit": 2 }), json!(null), json!(null)),
+        (json!({ "sort": ["price", "relevance"], "limit": 2 }), json!(null), json!(null)),
+        (json!({ "sort_by": "id_desc", "limit": 2 }), json!(null), json!(null)),
+        (json!({ "limit": 2 }), json!(null), json!(null)),
+    ] {
+        for query in ["mug", "*"] {
+            let mut asked = json!({ "query": query });
+            asked.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            let found = engine.search(&request_of(&engine, asked.clone())).unwrap();
+            assert_eq!(json!(found.next), next, "{asked}");
+            assert_eq!(serde_json::to_string(&found).unwrap().contains("next"), !next.is_null());
+            if asked.get("after").is_none() {
+                let found = several.search(&request_of(&engine, asked.clone())).unwrap();
+                assert_eq!(json!(found.next), of_several, "{asked}");
+            }
+        }
     }
 }
 
 /// JavaScript would round a number beyond 2^53, so a page after one is asked for with its text.
 #[test]
-fn javascript_can_send_back_the_values_of_every_hit() {
+fn javascript_can_send_back_the_values_of_every_page() {
     let dir = TempDir::new("javascript");
     let numbers = ["9007199254740992", "-9223372036854775808", "18446744073709549568", "0.5"];
     let doc = |(at, price): (usize, &&str)| json!({ "id": (1u64 << 60) + at as u64, "title": "mug", "price": price });
@@ -929,10 +961,10 @@ fn javascript_can_send_back_the_values_of_every_hit() {
             json!({ "query": "*", "sort": ["price", "id"], "limit": 1, "after": after });
         mapper.rewrite_search(&mut asked).unwrap();
         let asked: ParsedSearchRequest = serde_json::from_value(asked).unwrap();
-        let hits = engine.search(&asked.into_search_request(mapper).unwrap()).unwrap().hits;
-        let Some(hit) = hits.first() else { break };
-        found.push(hit.id - (1 << 60));
-        after = json!(hit.sort);
+        let page = engine.search(&asked.into_search_request(mapper).unwrap()).unwrap();
+        found.extend(page.hits.iter().map(|hit| hit.id - (1 << 60)));
+        let Some(next) = page.next else { break };
+        after = json!(next);
     }
     assert_eq!(found, [1, 3, 0, 2]);
 }
@@ -955,12 +987,18 @@ fn the_pages_of_every_order_are_together_the_whole_list() {
             let id = rng.below(25) as u64;
             // Some are beyond what JavaScript keeps.
             let id = if id % 3 == 0 { id } else { (1 << 60) + id };
-            let brand = [json!("Ärzte"), json!("arzte"), json!(["b", "A"]), json!(null)];
-            let price = ["1", "2.5", "9007199254740992", "-1e18", ""];
+            let brand = [
+                json!("Ärzte"),
+                json!("arzte"),
+                json!(["b", "A"]),
+                json!(null),
+                json!("\"a\"\n, b "),
+            ];
+            let price = ["1", "2.5", "9007199254740992", "-1e18", "", "9223372036854775808"];
             json!({
                 "id": if has_text_ids { json!(format!("Id {id}")) } else { json!(id) },
                 "title": format!("mug {}", "word ".repeat(rng.below(4))),
-                "brand": brand[rng.below(4)], "price": price[rng.below(5)],
+                "brand": brand[rng.below(5)], "price": price[rng.below(6)],
                 "at": (["2026-01-01", "2026-01-01T00:00:00.001Z", ""][rng.below(3)]),
                 "new": rng.one_in(2),
             })
@@ -1010,24 +1048,21 @@ fn the_pages_of_every_order_are_together_the_whole_list() {
                     let request = read(limit, after);
                     let found =
                         if is_one { engines[0].search(&request) } else { several.search(&request) };
-                    found.unwrap().hits
+                    found.unwrap()
                 };
-                let is = |hits: &[SearchHit]| -> Vec<(Option<String>, u64, Value)> {
-                    hits.iter().map(|hit| (hit.index.clone(), hit.id, json!(hit.sort))).collect()
+                let is = |hits: &[SearchHit]| -> Vec<(Option<String>, u64)> {
+                    hits.iter().map(|hit| (hit.index.clone(), hit.id)).collect()
                 };
-                let whole = is(&search(1000, &Value::Null));
+                let whole = is(&search(1000, &Value::Null).hits);
                 same_ids += whole.windows(2).filter(|two| two[0].1 == two[1].1).count();
-                large += whole
-                    .iter()
-                    .filter(|hit| hit.2.to_string().contains("9007199254740992"))
-                    .count();
                 for size in [1, 2, 3, 1 + rng.below(whole.len() + 1), whole.len().max(1)] {
                     let (mut all, mut after) = (Vec::new(), Value::Null);
                     loop {
-                        let hits = is(&search(size, &after));
-                        let Some(last) = hits.last() else { break };
-                        after = last.2.clone();
-                        all.extend(hits);
+                        let found = search(size, &after);
+                        all.extend(is(&found.hits));
+                        let Some(next) = found.next else { break };
+                        after = json!(next);
+                        large += usize::from(after.to_string().contains("9007199254740992"));
                     }
                     assert_eq!(all, whole, "{asked}, {count} indexes, {size} each");
                 }
@@ -1496,8 +1531,7 @@ fn accents_do_not_matter_for_the_order_but_make_another_value() {
     for place in ["in memory", "in a segment"] {
         let asked = json!({ "query": "*", "sort": ["job", "id"], "facets": ["job"] });
         let found = engine.search(&read(&engine, asked)).unwrap();
-        let order: Vec<&str> =
-            found.hits.iter().map(|hit| hit.sort.as_ref().unwrap()[0].as_str().unwrap()).collect();
+        let order: Vec<&str> = found.hits.iter().map(|hit| jobs[hit.id as usize - 1]).collect();
         let wanted = ["Ångström", "Arzt", "Ärzte", "Café", "Cafe", "cafés", "Öl", "Oper", "Zebra"];
         assert_eq!(order, wanted, "{place}");
         let counts = found.counts.unwrap()["job"].values.clone().unwrap();
@@ -1523,10 +1557,10 @@ fn pages_after_a_hit_stay_whole_while_documents_are_written() {
         let (mut seen, mut after) = (Vec::new(), Value::Null);
         loop {
             let asked = json!({ "query": "*", "sort": sort, "limit": 150, "after": after, "filter": { "tenant_id": 1 } });
-            let hits = engine.search(&read(&engine, asked)).unwrap().hits;
-            seen.extend(hits.iter().map(|hit| hit.id));
-            let Some(last) = hits.last() else { break };
-            after = json!(last.sort);
+            let found = engine.search(&read(&engine, asked)).unwrap();
+            seen.extend(found.hits.iter().map(|hit| hit.id));
+            let Some(next) = found.next else { break };
+            after = json!(next);
             // Those of customer 1 stay as they are. New ones of theirs come with other IDs.
             let ids: Vec<u64> =
                 (0..30).map(|_| rng.below(4_000) as u64).filter(|id| id % 3 != 1).collect();
@@ -1568,7 +1602,7 @@ fn orders_that_do_not_fit_are_refused_by_name() {
         (json!({ "sort": ["price"], "sort_by": "id_asc" }), "`sort` or `sort_by`, not both"),
         (json!({ "sort": ["price"], "after": [1] }), "`after` needs a `sort` that ends with `id`"),
         (json!({ "after": [1] }), "`after` needs a `sort`"),
-        (json!({ "sort": ["price", "id"], "after": [1] }), "`after` takes the 2 values that the last hit has in `sort`, got [1]"),
+        (json!({ "sort": ["price", "id"], "after": [1] }), "`after` takes the 2 values that the page before has in `next`, got [1]"),
         (json!({ "sort": ["price", "id"], "after": ["x", 1] }), "`after`: `price` must be a number"),
         (json!({ "sort": ["price", "id"], "after": [1, "x"] }), "`id` must be a non-negative whole number"),
         (json!({ "sort": ["price", "id"], "after": [1, 1], "offset": 5 }), "`after` or `offset`, not both"),
