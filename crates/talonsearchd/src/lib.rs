@@ -414,11 +414,15 @@ struct MaintenanceBody {
     threads: usize,
 }
 
-#[derive(Debug, Default, Deserialize)]
+fn no_filter() -> UniqueFields {
+    UniqueFields(serde_json::json!({}))
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SyncBeginBody {
-    /// Limits which documents the sync may delete.
-    #[serde(default)]
+    /// Limits which documents the sync may delete. Without it, that is all of them.
+    #[serde(default = "no_filter")]
     filter: UniqueFields,
 }
 
@@ -2556,7 +2560,7 @@ fn dispatch_http(
         }
         ("POST", Some("sync"), None) => {
             let parsed: Result<SyncBeginBody, String> = if body.trim_ascii().is_empty() {
-                Ok(SyncBeginBody::default())
+                Ok(SyncBeginBody { filter: no_filter() })
             } else {
                 serde_json::from_slice(body)
                     .map_err(|e| format!("invalid sync body: {e}. Expected {{\"filter\":{{...}}}}"))

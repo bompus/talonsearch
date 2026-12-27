@@ -1007,11 +1007,10 @@ impl DocMapper {
     /// takes a value, an array of values, `{"not": ...}`, or `{"min": .., "max": ..}` for years.
     pub fn read_filter(&self, v: Value) -> Result<FilterSpec, String> {
         let Value::Object(src) = v else {
-            return if v.is_null() {
-                Ok(FilterSpec::default())
-            } else {
-                Err(format!("`filter` must be an object, not {}", kind_of(&v)))
-            };
+            return Err(format!(
+                "`filter` must be an object, not {}; leave it out for all documents",
+                kind_of(&v)
+            ));
         };
         let mut out = Map::new();
         for (k, v) in src {
@@ -1191,7 +1190,7 @@ impl DocMapper {
         let Value::Object(o) = req else {
             return Ok(());
         };
-        if let Some(f) = o.get_mut("filter") {
+        if let Some(f) = o.get_mut("filter").filter(|f| !f.is_null()) {
             let spec = self.read_filter(f.take())?;
             *f = serde_json::to_value(spec).map_err(|e| e.to_string())?;
         }

@@ -340,7 +340,7 @@ fn read_mapped_command(mapper: &DocMapper, mut v: Value) -> Result<FfiCommand, S
             Ok(FfiCommand::Update { patches: mapper.parse_patches(&raw)? })
         }
         "sync_begin" => Ok(FfiCommand::SyncBegin {
-            scope: mapper.read_filter(take("filter").unwrap_or(Value::Null))?,
+            scope: mapper.read_filter(take("filter").unwrap_or_else(|_| serde_json::json!({})))?,
         }),
         "sync_put" => {
             let docs = mapper.docs_from_value(take("docs")?)?;
@@ -1086,6 +1086,11 @@ mod tests {
                 let why = ask(&format!(r#"{{"op":"{op}",{rest}}}"#));
                 assert_eq!(why["code"], "invalid_request", "{name}, {op}, {rest}: {why}");
                 assert!(why["error"].as_str().unwrap().contains("not both"), "{name}, {op}: {why}");
+            }
+            // A tenant that got lost on the way must not become all of them.
+            for filter in ["null", "[]", "7"] {
+                let said = ask(&format!(r#"{{"op":"sync_begin","filter":{filter}}}"#));
+                assert_eq!(said["code"], "invalid_request", "{name}, {filter}: {said}");
             }
             let found: Vec<u64> = search_ids_packed(&engine, r#"{"q":"mug","filtr":{}}"#);
             let bytes: Vec<u8> = found.iter().flat_map(|w| w.to_le_bytes()).collect();

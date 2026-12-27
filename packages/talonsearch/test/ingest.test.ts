@@ -379,6 +379,11 @@ describe("mapped documents, update and sync", () => {
     );
     expect((await call("PATCH", "/documents/none", { price: 1 }))[0]).toBe(404);
     expect((await call("POST", "/sync/bogus", []))[1]["code"]).toBe("sync_not_found");
+    const lost = await call("POST", "/sync", { filter: null });
+    expect([lost[0], lost[1]["error"]]).toEqual([400, expect.stringContaining("leave it out")]);
+    for (const all of [{}, { filter: {} }]) {
+      expect((await call("POST", "/sync", all))[0]).toBe(201);
+    }
     expect((await call("GET", `/documents/${MUG.uuid}`))[1]["price"]).toBe(1);
   });
 
