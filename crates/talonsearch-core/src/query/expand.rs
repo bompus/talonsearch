@@ -494,46 +494,6 @@ fn is_in(field_mask: FieldMask, spelling: Spelling) -> bool {
     !field_mask.is_title_or_code() || spelling.in_title_code()
 }
 
-/// Returns true iff `prefix` can be the start of some string within OSA distance `max_dist` of `target`.
-#[inline]
-pub(super) fn prefix_within_osa(prefix: &[u8], target: &[u8], max_dist: usize) -> bool {
-    let m = prefix.len();
-    if m <= max_dist {
-        return true;
-    }
-    let tlen = target.len().min(m + max_dist).min(63);
-    let mut prev2 = [0u8; 64];
-    let mut prev1 = [0u8; 64];
-    let mut curr = [0u8; 64];
-    let md = max_dist as u8;
-    for (j, slot) in prev1.iter_mut().enumerate().take(tlen + 1) {
-        *slot = j.min(255) as u8;
-    }
-    for i in 1..=m {
-        curr[0] = i.min(255) as u8;
-        let mut row_min = curr[0];
-        for j in 1..=tlen {
-            let cost = u8::from(prefix[i - 1] != target[j - 1]);
-            let mut v = (prev1[j].saturating_add(1))
-                .min(curr[j - 1].saturating_add(1))
-                .min(prev1[j - 1].saturating_add(cost));
-            if i > 1 && j > 1 && prefix[i - 1] == target[j - 2] && prefix[i - 2] == target[j - 1] {
-                v = v.min(prev2[j - 2].saturating_add(1));
-            }
-            curr[j] = v;
-            if v < row_min {
-                row_min = v;
-            }
-        }
-        if row_min > md {
-            return false;
-        }
-        prev2[..=tlen].copy_from_slice(&prev1[..=tlen]);
-        prev1[..=tlen].copy_from_slice(&curr[..=tlen]);
-    }
-    true
-}
-
 /// `str::contains` prepares a search first, which takes longer than comparing a single word.
 #[inline]
 fn contains(word: &[u8], needle: &[u8]) -> bool {
@@ -580,36 +540,36 @@ fn resolve_fuzzy_tids(
         }
     });
 
-    let infix = seg.infix();
-    let (bytes, most) = (lower.as_bytes(), usize::from(max_dist));
-    let lengths = lower.len().saturating_sub(most)..lower.len() + most + 1;
-    let mut find_in = |block: usize| {
-        infix.for_each_in_block(block, lengths.clone(), |word, spelling| {
-            if byte_edits_bounded(bytes, word, max_dist).is_some() && is_in(field_mask, spelling) {
-                tids.push(spelling.term());
-            }
-        });
+    let (infix, bytes) = (seg.infix(), lower.as_bytes());
+    let mut find = |_: &[u8], spelling: Spelling| {
+        if is_in(field_mask, spelling) {
+            tids.push(spelling.term());
+        }
     };
-    let can_have = |block: usize| {
-        let (start, len) = infix.common_start(block);
-        infix.has_length(block, lengths.start, lengths.end - 1)
-            && prefix_within_osa(&start[..len], bytes, most)
-    };
-    if max_dist == 1 && lower.is_ascii() && bytes.len() > 2 {
-        // One mistake is either after the first letter, or it leaves all the other letters in place,
-        // or it swaps the first two.
-        let same_letter = infix.blocks_with_prefix(&bytes[..1]);
-        same_letter.clone().filter(|&block| can_have(block)).for_each(&mut find_in);
-        for block in infix.blocks_with(&bytes[1..], field_mask.is_title_or_code()) {
-            if !same_letter.contains(&(block as usize)) {
-                find_in(block as usize);
+    if max_dist == 1 && bytes.len() > 2 {
+        // One mistake is either after the first letters, or it leaves all the other letters in place,
+        // or it swaps the two between them.
+        let first = (bytes.len() / 3).min(3);
+        let same_start = infix.blocks_with_prefix(&bytes[..first]);
+        infix.for_each_near(same_start.clone(), bytes, 1, &mut find);
+        for block in infix.blocks_with(&bytes[first..], field_mask.is_title_or_code()) {
+            if !same_start.contains(&(block as usize)) {
+                infix.for_each_in_block(
+                    block as usize,
+                    bytes.len() - 1..bytes.len() + 2,
+                    |w, s| {
+                        if byte_edits_bounded(bytes, w, 1).is_some() {
+                            find(w, s);
+                        }
+                    },
+                );
             }
         }
         let mut swapped = bytes.to_vec();
-        swapped.swap(0, 1);
-        tids.extend(infix.lookup(&swapped).filter(|&s| is_in(field_mask, s)).map(Spelling::term));
+        swapped.swap(first - 1, first);
+        infix.lookup(&swapped).into_iter().for_each(|s| find(&swapped, s));
     } else {
-        (0..infix.block_count()).filter(|&block| can_have(block)).for_each(find_in);
+        infix.for_each_near(0..infix.block_count(), bytes, max_dist, &mut find);
     }
     tids.sort_unstable();
     tids.dedup();

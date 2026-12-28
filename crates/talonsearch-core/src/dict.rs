@@ -416,6 +416,23 @@ impl FrontCodedStrings {
     ) where
         F: FnMut(u32, &[u8]),
     {
+        let cb = |at: u32, key: &[u8], _| cb(at, key);
+        self.for_each_shared_in_blocks(blk_start, blk_end, min_len, max_len, cb);
+    }
+
+    /// `for_each_bytes_in_blocks`, with how many bytes the key shares with the one before it in the
+    /// block, whatever the length of that one.
+    #[inline]
+    pub(crate) fn for_each_shared_in_blocks<F>(
+        &self,
+        blk_start: usize,
+        blk_end: usize,
+        min_len: usize,
+        max_len: usize,
+        mut cb: F,
+    ) where
+        F: FnMut(u32, &[u8], usize),
+    {
         let mut stack_buf = [0u8; 256];
         let mut heap_buf: Vec<u8> = Vec::new();
         let min_u8 = min_len.min(255) as u8;
@@ -440,7 +457,7 @@ impl FrontCodedStrings {
             c += len0;
             if (min_len..=max_len).contains(&len0) {
                 let bytes = if use_heap { heap_buf.as_slice() } else { &stack_buf[..len0] };
-                cb(base_id as u32, bytes);
+                cb(base_id as u32, bytes, 0);
             }
             let mut cur_len = len0;
             for slot in 1..blk_cnt {
@@ -468,7 +485,7 @@ impl FrontCodedStrings {
                 c += slen;
                 if (min_len..=max_len).contains(&full_len) {
                     let bytes = if use_heap { heap_buf.as_slice() } else { &stack_buf[..full_len] };
-                    cb((base_id + slot) as u32, bytes);
+                    cb((base_id + slot) as u32, bytes, shared);
                 }
             }
         }

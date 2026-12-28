@@ -219,6 +219,27 @@ impl InfixDict {
         part.words.for_each_bytes_in_blocks(block, block + 1, lengths.start, longest, each);
     }
 
+    /// Calls `each` for all words of a block in order, with how many bytes each one shares with the
+    /// word before it.
+    #[inline]
+    pub(crate) fn for_each_shared(
+        &self,
+        block: usize,
+        mut each: impl FnMut(&[u8], Spelling, usize),
+    ) {
+        let part = self.part(block / PART_BLOCKS);
+        let block = block % PART_BLOCKS;
+        part.words.for_each_shared_in_blocks(
+            block,
+            block + 1,
+            0,
+            usize::MAX,
+            |at, word, shared| {
+                each(word, part.of_words[at as usize], shared);
+            },
+        );
+    }
+
     /// All spellings in order, without keeping them unpacked.
     pub(crate) fn for_each(&self, mut each: impl FnMut(&[u8], Spelling)) -> io::Result<()> {
         let mut unpacker = Decompressor::new()?;
@@ -250,6 +271,21 @@ impl InfixDict {
         let bytes = a.to_be_bytes();
         let same = ((a ^ b).leading_zeros() / 8) as usize;
         (bytes, bytes[..same].iter().position(|&b| b == 0).unwrap_or(same))
+    }
+
+    /// The last block whose first word begins with the same `len` bytes, 1 to 8, as that of `block`.
+    /// The blocks between the two have only words that begin so.
+    pub(crate) fn last_with_start(&self, block: usize, len: usize) -> usize {
+        let first = &self.keys().first[block..];
+        let last = first[0] | u64::MAX.checked_shr(8 * len as u32).unwrap_or(0);
+        // Mostly it is close.
+        let mut most = 1;
+        while first.get(most).is_some_and(|&key| key <= last) {
+            most *= 2;
+        }
+        let least = most / 2;
+        let rest = &first[least..most.min(first.len())];
+        block + least + rest.partition_point(|&key| key <= last) - 1
     }
 
     /// The blocks that can have words from `from` up to and including `to`, by their first 8 bytes.
@@ -565,13 +601,13 @@ struct Gram {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{InfixDict, NewInfixDict, Spelling};
     use crate::checked::{whole, Checked};
     use std::collections::BTreeMap;
 
     /// Words of few letters, so that many share their start or a part, some of them long.
-    fn words(count: u64, seed: u64) -> BTreeMap<Vec<u8>, Spelling> {
+    pub(crate) fn words(count: u64, seed: u64) -> BTreeMap<Vec<u8>, Spelling> {
         let mut state = seed;
         let mut below = |n: u64| {
             state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_889);
@@ -591,7 +627,7 @@ mod tests {
         NewInfixDict::new(&text, words.values().copied().collect()).pack().unwrap()
     }
 
-    fn open(words: &BTreeMap<Vec<u8>, Spelling>, name: &str) -> InfixDict {
+    pub(crate) fn open(words: &BTreeMap<Vec<u8>, Spelling>, name: &str) -> InfixDict {
         let path = std::env::temp_dir().join(format!("talon_{name}_{}", std::process::id()));
         std::fs::write(&path, bytes_of(words)).unwrap();
         let infix = InfixDict::open(Checked::unchecked(&path).unwrap()).unwrap();

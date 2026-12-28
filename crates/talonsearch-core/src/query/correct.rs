@@ -3,7 +3,6 @@
 //! chance would give.
 
 use super::combined::left_out;
-use super::expand::prefix_within_osa;
 use super::filter::{build_excluded_bitmap, resolve_filter_cached};
 use super::many::Weights;
 use super::{execute_search_multi_inner, search_parts, Part, PARALLEL_SEG_THRESHOLD};
@@ -381,21 +380,12 @@ fn near_words(parts: &[Part<'_>], word: &str, edits: u8) -> Vec<String> {
             && damerau_levenshtein_bounded(word, w, edits).is_some()
     };
     let mut out: Vec<String> = parts.iter().flat_map(|p| p.l0.words(is_near)).collect();
-    let most = usize::from(edits);
-    let lengths = (word.len() - most, word.len() + most);
     for infix in parts.iter().flat_map(|p| p.segments).map(|s| s.infix()) {
-        for block in infix.blocks_with_prefix(&[letter]) {
-            let (start, len) = infix.common_start(block);
-            if infix.has_length(block, lengths.0, lengths.1)
-                && prefix_within_osa(&start[..len], word.as_bytes(), most)
-            {
-                infix.for_each_in_block(block, lengths.0..lengths.1 + 1, |w, _| {
-                    if let Some(w) = std::str::from_utf8(w).ok().filter(|w| is_near(w)) {
-                        out.push(w.to_owned());
-                    }
-                });
-            }
-        }
+        let blocks = infix.blocks_with_prefix(&[letter]);
+        infix.for_each_near(blocks, word.as_bytes(), edits, &mut |near, _| {
+            let near = std::str::from_utf8(near).ok();
+            out.extend(near.filter(|w| w.as_bytes()[0] == letter).map(str::to_owned));
+        });
     }
     out.sort_unstable();
     out.dedup();
