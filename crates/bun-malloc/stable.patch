@@ -1,8 +1,8 @@
 diff --git a/src/malloc/arena.rs b/src/malloc/arena.rs
-index 8aa15227..826bda55 100644
+index 23ab4fb1..213845ba 100644
 --- a/src/malloc/arena.rs
 +++ b/src/malloc/arena.rs
-@@ -1464,12 +1464,7 @@ pub(crate) fn zeroed(claim: Claim, size: usize, align: usize) -> Option<Claim> {
+@@ -1569,12 +1569,7 @@ pub(crate) fn zeroed(claim: Claim, size: usize, align: usize) -> Option<Claim> {
          let wanted = (claim.span.start + size).saturating_sub(span.start);
          // SAFETY: the span is in the claim, which holds no block yet.
          unsafe {
@@ -34,12 +34,12 @@ index 88a0e2ce..3114426f 100644
  mod arena;
  #[forbid(unsafe_code)]
 diff --git a/src/malloc/os/mod.rs b/src/malloc/os/mod.rs
-index 76aadbe8..d5dc4e03 100644
+index 7cd48690..e8a63224 100644
 --- a/src/malloc/os/mod.rs
 +++ b/src/malloc/os/mod.rs
-@@ -19,29 +19,14 @@ pub(crate) use windows::*;
+@@ -47,29 +47,14 @@ pub(crate) const IS_MACH: bool = cfg!(all(target_os = "macos", not(miri)));
  /// Until the system needs the memory, and then it holds zeros.
- pub(crate) const PURGE_KEEPS_CONTENTS: bool = cfg!(all(target_os = "macos", not(miri)));
+ pub(crate) const PURGE_KEEPS_CONTENTS: bool = IS_MACH;
  
 -/// Zeroes the range. Linux shows one shared page for all that were only read, so there those are not written.
 +/// Zeroes the range. Bun's version reads it first on Linux, to leave pages alone that hold zeros. A freed block can
@@ -88,10 +88,10 @@ index a7c0985d..6da5db06 100644
          #[inline(always)]
          pub(crate) fn get() -> &'static Thread {
 diff --git a/src/malloc/os/unix.rs b/src/malloc/os/unix.rs
-index 8d2d9b56..b37a484f 100644
+index 061124df..aee4aba3 100644
 --- a/src/malloc/os/unix.rs
 +++ b/src/malloc/os/unix.rs
-@@ -527,29 +527,6 @@ pub(crate) fn resident_units(start: usize, count: usize, unit: usize) -> u64 {
+@@ -538,29 +538,6 @@ pub(crate) fn resident_units(start: usize, count: usize, unit: usize) -> u64 {
      (0..count).filter(is_resident).map(|index| 1 << index).sum()
  }
  
@@ -122,10 +122,10 @@ index 8d2d9b56..b37a484f 100644
      true
  }
 diff --git a/src/malloc/os/windows.rs b/src/malloc/os/windows.rs
-index 2511c056..3ac436fc 100644
+index 81929463..d6f35112 100644
 --- a/src/malloc/os/windows.rs
 +++ b/src/malloc/os/windows.rs
-@@ -328,10 +328,6 @@ pub(crate) fn resident_units(start: usize, count: usize, unit: usize) -> u64 {
+@@ -344,10 +344,6 @@ pub(crate) fn resident_units(start: usize, count: usize, unit: usize) -> u64 {
      (0..count).filter(is_resident).map(|index| 1 << index).sum()
  }
  
@@ -137,7 +137,7 @@ index 2511c056..3ac436fc 100644
  pub(crate) fn may_have_room_to_commit(size: usize) -> bool {
      let _error = keep_last_error();
 diff --git a/src/malloc/thread.rs b/src/malloc/thread.rs
-index bdb0b148..9657ecc5 100644
+index ca54605d..b4047f1d 100644
 --- a/src/malloc/thread.rs
 +++ b/src/malloc/thread.rs
 @@ -132,8 +132,9 @@ impl Thread {
