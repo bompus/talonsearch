@@ -1728,6 +1728,18 @@ impl EngineCore {
         whole(|| HitPages::first(state, &self.schema, req, limit))
     }
 
+    /// As [`first_hits_in`](Self::first_hits_in), all hits in the order of a key that is read from each hit and
+    /// its document. Hits with equal keys stay in the order of the search.
+    pub fn first_hits_by(
+        &self,
+        state: IndexState,
+        req: SearchRequest,
+        key: &dyn Fn(&SearchHit) -> String,
+        descending: bool,
+    ) -> std::io::Result<(Vec<SearchHit>, Option<HitPages>)> {
+        whole(|| HitPages::by_key(state, &self.schema, req, key, descending))
+    }
+
     /// The index as it is now.
     pub fn state(&self) -> std::io::Result<IndexState> {
         whole(|| self.maybe_refresh_reader())?;

@@ -110,9 +110,8 @@ impl HitPages {
         if limit == Some(0) {
             return Ok((Vec::new(), None));
         }
-        req.need_scores &=
-            has_score(&req.query) && !(req.sort.is_empty() && req.sort_by == SortBy::Relevance);
-        if req.need_scores {
+        let by_relevance = req.sort.is_empty() && req.sort_by == SortBy::Relevance;
+        if req.need_scores && !by_relevance && has_score(&req.query) {
             let rest = Rest::none_yet();
             let (passed, size) = (req.offset, req.limit);
             return Self { snap, req, passed, left: limit, size, rest }.next(schema);
@@ -148,6 +147,36 @@ impl HitPages {
         Ok((hits, Some(pages)))
     }
 
+    /// All hits in the order of what `key` reads from each and its document. Of the others only that is kept.
+    pub(crate) fn by_key(
+        IndexState(snap): IndexState,
+        schema: &IndexSchema,
+        req: SearchRequest,
+        key: &dyn Fn(&SearchHit) -> String,
+        descending: bool,
+    ) -> io::Result<(Vec<SearchHit>, Option<Self>)> {
+        let mut pages =
+            Self { snap, req, passed: 0, left: None, size: FIRST_PAGE, rest: Rest::none_yet() };
+        let mut keyed = Vec::new();
+        loop {
+            let found = pages.take(MOST_KEPT, schema);
+            if found.is_empty() {
+                break;
+            }
+            pages.passed += found.len();
+            for page in found.chunks(PAGE) {
+                let (part, none) = (all_of(&pages.snap), SearchedWords::none());
+                let hits = read_hits(part, schema, &pages.req, false, page, &none)?;
+                keyed.extend(hits.iter().map(key).zip(page.iter().copied()));
+            }
+        }
+        keyed.sort_by(|(a, _), (b, _)| if descending { b.cmp(a) } else { a.cmp(b) });
+        if let Rest::Ranked { hits, .. } = &mut pages.rest {
+            *hits = keyed.into_iter().map(|(_, hit)| hit).collect::<Vec<_>>().into_iter();
+        }
+        pages.next(schema)
+    }
+
     pub(crate) fn next(
         mut self,
         schema: &IndexSchema,
@@ -168,7 +197,7 @@ impl HitPages {
                     continue;
                 }
             }
-            if self.req.need_scores && !page.is_empty() {
+            if self.req.need_scores && has_score(&self.req.query) && !page.is_empty() {
                 let (part, relevance) = (all_of(&self.snap), scored(&self.req));
                 let mut hits: Vec<_> = page.iter_mut().map(|hit| (0, hit)).collect();
                 read_scores(&[part], &mut hits, &|only, count| {

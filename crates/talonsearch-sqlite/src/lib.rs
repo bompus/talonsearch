@@ -23,7 +23,6 @@ use crate::sys::{
     SQLITE_READONLY, SQLITE_UTF8,
 };
 use serde_json::{json, Map, Number, Value};
-use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::error::Error;
 use std::ffi::{c_char, c_int, c_void, CStr};
@@ -560,27 +559,18 @@ impl TalonCursor {
                 request.filter.own.extend(ask(own, json!({ "exists": false }))?);
             }
         }
-        // A list that came after SQLite made its plan. The index has another place for it.
-        let late = order.filter(|(own, _)| has_lists(own));
-        (self.hits, self.more) = vt.engine.first_hits_in(state, request, limit)?;
-        self.read_on(&vt.engine)?;
-        let Some((own, descending)) = late else { return Ok(()) };
-        while let Some(more) = self.more.take() {
-            let (hits, more) = vt.engine.next_hits(more)?;
-            self.hits.extend(hits);
-            self.more = more;
-        }
-        // SQL has nothing first, then numbers and dates, which are in order, and then the texts of lists.
+        let Some((own, descending)) = order.filter(|(own, _)| has_lists(own)) else {
+            (self.hits, self.more) = vt.engine.first_hits_in(state, request, limit)?;
+            return Ok(self.read_on(&vt.engine)?);
+        };
+        // A list that came after SQLite made its plan. The index has another place for it: SQL has nothing
+        // first, then numbers and dates, which are in order, and then the texts of lists.
         let place = |hit: &SearchHit| match hit.doc.as_ref().map(|doc| vt.own_value(doc, own)) {
             None | Some(Value::Null) => String::new(),
             Some(Value::String(text)) if text.starts_with('[') => text,
             Some(_) => "0".to_owned(),
         };
-        if descending {
-            self.hits.sort_by_cached_key(|hit| Reverse(place(hit)));
-        } else {
-            self.hits.sort_by_cached_key(place);
-        }
+        (self.hits, self.more) = vt.engine.first_hits_by(state, request, &place, descending)?;
         Ok(())
     }
 
