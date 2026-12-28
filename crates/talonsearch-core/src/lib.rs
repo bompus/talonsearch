@@ -1391,29 +1391,45 @@ impl EngineCore {
     /// Past 32,768 docs or 32 MiB of WAL, a background thread moves L0 to a new segment. A huge batch
     /// becomes a segment right away.
     pub fn upsert_batch_live(&self, docs: Vec<DocInput>) -> std::io::Result<usize> {
+        self.write_batch_live(docs, &[])
+    }
+
+    /// As [`upsert_batch_live`](Self::upsert_batch_live), and deletes the documents `gone`, none of which is in
+    /// `docs`. It fails as a whole, except that a huge batch can be there without the deletes.
+    pub fn write_batch_live(&self, docs: Vec<DocInput>, gone: &[u64]) -> std::io::Result<usize> {
         self.ensure_writable()?;
         if docs.is_empty() {
+            self.delete_batch_live(gone)?;
             return Ok(0);
         }
         if docs.len() >= HUGE_BATCH_DOCS && !cfg!(target_family = "wasm") {
-            return self.upsert(docs);
+            let count = self.upsert(docs)?;
+            self.delete_batch_live(gone)?;
+            return Ok(count);
         }
         self.make_room()?;
         let _w = self.write_lock.lock();
         self.check_key_collisions(&docs)?;
-        self.upsert_batch_locked(docs)
+        let count = self.write_batch_locked(docs, gone)?;
+        self.sync_note_deleted(gone);
+        Ok(count)
     }
 
     fn upsert_batch_locked(&self, docs: Vec<DocInput>) -> std::io::Result<usize> {
+        self.write_batch_locked(docs, &[])
+    }
+
+    fn write_batch_locked(&self, docs: Vec<DocInput>, gone: &[u64]) -> std::io::Result<usize> {
         let cur = self.snap.load();
-        let ids: Vec<u64> = docs.iter().map(|d| d.id).collect();
+        let mut ids: Vec<u64> = docs.iter().map(|d| d.id).collect();
         let count = docs.len();
         // Once all documents are known to be right. It also looks again whether the index has failed or
         // closed while the caller waited for the lock.
-        let new_off = cur.l0.insert_batch(docs, &self.schema, || self.before_write())?;
+        let new_off = cur.l0.insert_batch(docs, gone, &self.schema, || self.before_write())?;
+        ids.extend(gone);
         self.publish_wal_mutation(&cur, new_off, &ids);
         self.flush_soon_if_full();
-        self.sync_note_written(&ids);
+        self.sync_note_written(&ids[..count]);
         Ok(count)
     }
 

@@ -588,6 +588,83 @@ def check_older_savepoints(con: sqlite3.Connection, tmp: str) -> None:
         con.execute(f"DROP TABLE {name}")
 
 
+def check_failed_commits(tmp: str) -> None:
+    """A COMMIT that fails leaves the indexes and the database as they were."""
+    db = f"{tmp}/commits.db"
+    con, other = sqlite3.connect(db, isolation_level=None, timeout=0), sqlite3.connect(db, isolation_level=None)
+    con.enable_load_extension(True)
+    con.load_extension(str(resolve_lib().with_suffix("")))
+    con.execute("CREATE TABLE plain(id INTEGER)")
+    names = ["small", "large"]
+    for name in names:
+        con.execute(f"CREATE VIRTUAL TABLE {name} USING talonsearch(path='{tmp}/commits-{name}')")
+        con.executemany(f"INSERT INTO {name}(rowid, title) VALUES (?, 'old')", [[1], [2]])
+    con.execute("INSERT INTO large(rowid, title, body) VALUES (3, 'old', ?)", ["x" * 200_000])
+
+    def rows() -> list[list[tuple]]:
+        found = []
+        for name in names:
+            found.append(con.execute(f"SELECT rowid, title FROM {name} ORDER BY rowid").fetchall())
+            with TalonNativeIndex.open_read_only_live(f"{tmp}/commits-{name}") as index:
+                assert [(i, index.get_doc(i)["title"]) for i in range(20) if index.get_doc(i)] == found[-1]
+        return [*found, other.execute("SELECT id FROM plain").fetchall()]
+
+    before = rows()
+
+    def change() -> None:
+        con.execute("BEGIN")
+        con.execute("INSERT INTO plain VALUES (1)")
+        for name in names:
+            con.execute(f"UPDATE {name} SET rowid = 11, title = 'moved' WHERE rowid = 1")
+            con.execute(f"UPDATE {name} SET title = 'new' WHERE rowid = 2")
+            con.execute(f"INSERT INTO {name}(rowid, title, body) VALUES (12, 'new', ?)", ["y" * 20_000])
+
+    def refused(sql: str, why: str) -> None:
+        try:
+            con.execute(sql)
+        except sqlite3.Error as e:
+            assert why in str(e), e
+        else:
+            raise AssertionError(f"{sql} worked, although: {why}")
+
+    try:
+        import resource
+    except ImportError:
+        resource = None  # Windows has no limit for the size of a file.
+    if resource:
+        # The first index takes its writes, and the log of the second is at the limit.
+        limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+        change()
+        resource.setrlimit(resource.RLIMIT_FSIZE, (200_100, limits[1]))
+        try:
+            refused("COMMIT", "File too large")
+            assert not con.in_transaction
+            refused("INSERT INTO large(rowid, title, body) VALUES (4, 'new', 'yyyyyyyyyyyyyyy')", "File too large")
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+        assert rows() == before, rows()
+
+    # Somebody reads the database, so SQLite cannot write its file.
+    for end in ("ROLLBACK", "COMMIT"):
+        reading = other.execute("SELECT 1 FROM sqlite_master")
+        reading.fetchone()
+        change()
+        refused("COMMIT", "locked")
+        assert con.in_transaction
+        con.execute("INSERT INTO small(rowid, title) VALUES (13, 'later')")
+        reading.close()
+        con.execute(end)
+        if end == "ROLLBACK":
+            assert rows() == before, rows()
+    after = [(2, "new"), (11, "moved"), (12, "new")]
+    assert rows() == [[*after, (13, "later")], [(2, "new"), (3, "old"), *after[1:]], [(1,)]], rows()
+    con.close()
+    other.close()
+    # Read from the log again.
+    with TalonNativeIndex.open(f"{tmp}/commits-small") as index:
+        assert [i for i in range(20) if index.get_doc(i)] == [2, 11, 12, 13]
+
+
 def check_own_columns_in_a_transaction(con: sqlite3.Connection, tmp: str) -> None:
     """Own columns beside built-in ones: neither is rounded, and an UPDATE goes on from the row so far."""
     con.execute(f"""CREATE VIRTUAL TABLE o USING talonsearch(path='{tmp}/both', filters='{json.dumps(OWN)}')""")
@@ -653,6 +730,7 @@ def main() -> int:
         check_operands(con, tmp)
         check_own_writes(con, tmp)
         check_older_savepoints(con, tmp)
+        check_failed_commits(tmp)
         check_own_columns_in_a_transaction(con, tmp)
 
         con.execute(

@@ -16,6 +16,8 @@ A statement reads the table as it was when it began. Writes before its last row,
 
 Inside a transaction, `WHERE rowid = 42` gives the row as the transaction has it so far. A search, or a condition without a `rowid`, finds what was there before it, until `COMMIT`.
 
+`COMMIT` writes to the index first and then to the file of the database. If the index cannot be written, for example because the disk is full, `COMMIT` fails and changes nothing. If the database cannot be written after that, `ROLLBACK` puts the index back as it was. Until then, other programs can find the new rows. They stay if the program or the computer stops in between, or if the index cannot be written again. A transaction with more than 262,143 new or changed rows writes its deletes after them.
+
 Numbers that a query gives to `IN` on a text column are compared as texts: `category IN (SELECT n FROM allowed)` finds `'1'` for 1, but not `'01'`, which an ordinary table finds too. With a `LIMIT`, so are those in `category = (SELECT ...)` and `status = (SELECT ...)`. With a `+` before the column, SQLite compares by its own rules and reads every row that the other conditions find: `+category IN (SELECT n FROM allowed)`.
 
 ## Columns for your own fields

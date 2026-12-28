@@ -517,6 +517,20 @@ fn push_wal_frame(
     Ok(())
 }
 
+/// The frames of deletes, and the changes. `last` is `WAL_MORE` when more follows in the same write.
+fn deletes(ids: &[u64], last: u8) -> std::io::Result<(Vec<u8>, Prepared)> {
+    let mut frames = Vec::with_capacity(ids.len() * (WAL_FRAME_HEAD + 8));
+    for (n, id) in ids.iter().enumerate() {
+        let more = if n + 1 < ids.len() { WAL_MORE } else { last };
+        push_wal_frame(&mut frames, WAL_TAG_DELETE | more, |out| {
+            out.extend_from_slice(&id.to_le_bytes());
+            Ok(())
+        })?;
+    }
+    let changes = ids.iter().map(|&id| Change::Delete(id)).collect();
+    Ok((frames, Prepared { changes, words: Words::default(), own: Table::default() }))
+}
+
 /// Reads WAL bytes `from..upto`, or up to the end of a shorter file.
 pub(crate) fn read_wal(path: &Path, from: u64, upto: u64) -> std::io::Result<Vec<u8>> {
     let mut raw = Vec::new();
@@ -1344,9 +1358,12 @@ impl L0Memtable {
     /// Append a batch of CRC32-framed Upserts with a single WAL flush and single memtable lock.
     /// Batches of `>= 64` documents tokenize and serialize in parallel while preserving input order.
     /// Calls `before_write` when nothing about the documents can be refused any more.
+    ///
+    /// `gone` are IDs of other documents to delete, in the same write.
     pub fn insert_batch(
         &self,
         docs: Vec<DocInput>,
+        gone: &[u64],
         schema: &IndexSchema,
         before_write: impl FnOnce() -> std::io::Result<()>,
     ) -> std::io::Result<u64> {
@@ -1364,7 +1381,7 @@ impl L0Memtable {
             }
             Ok((frames, group.finish()))
         };
-        let (frames, groups) = if docs.len() >= 64 {
+        let (mut frames, mut groups) = if docs.len() >= 64 {
             // The threads of a pool that ends, as `FillThreads` do, keep nothing.
             if rayon::current_thread_index().is_none() {
                 crate::maintenance::POOL_HAS_WRITTEN.store(true, Ordering::Relaxed);
@@ -1380,6 +1397,12 @@ impl L0Memtable {
             let (frames, group) = prepare(docs, 0)?;
             (frames, vec![group])
         };
+        if !gone.is_empty() {
+            let (mut both, deleted) = deletes(gone, WAL_MORE)?;
+            both.append(&mut frames);
+            frames = both;
+            groups.insert(0, deleted);
+        }
         before_write()?;
         let mut wal = self.wal.wal.lock();
         let new_offset = self.wal.append(&mut wal, &frames)?;
@@ -1389,21 +1412,10 @@ impl L0Memtable {
 
     /// Append a batch of CRC32-framed Deletes under one WAL flush and one memtable lock.
     pub fn delete_batch(&self, doc_ids: &[u64]) -> std::io::Result<u64> {
-        let mut frames = Vec::with_capacity(doc_ids.len() * (WAL_FRAME_HEAD + 8));
-        for (n, id) in doc_ids.iter().enumerate() {
-            let more = if n + 1 < doc_ids.len() { WAL_MORE } else { 0 };
-            push_wal_frame(&mut frames, WAL_TAG_DELETE | more, |out| {
-                out.extend_from_slice(&id.to_le_bytes());
-                Ok(())
-            })?;
-        }
+        let (frames, deleted) = deletes(doc_ids, 0)?;
         let mut wal = self.wal.wal.lock();
         let new_offset = self.wal.append(&mut wal, &frames)?;
-        let changes = doc_ids.iter().map(|&id| Change::Delete(id)).collect();
-        self.apply_changes(
-            vec![Prepared { changes, words: Words::default(), own: Table::default() }],
-            |_| {},
-        );
+        self.apply_changes(vec![deleted], |_| {});
         Ok(new_offset)
     }
 
@@ -2936,7 +2948,7 @@ mod tests {
             let (mem, ..) =
                 L0Memtable::open_with_mode(Some(&path), true, u64::MAX, &schema, [1.0; 3]).unwrap();
             let docs = (0..pairs).flat_map(|_| [plain.clone(), mapped.clone()]).collect();
-            mem.insert_batch(docs, &schema, || Ok(())).unwrap();
+            mem.insert_batch(docs, &[], &schema, || Ok(())).unwrap();
             let wanted = [pair(false).repeat(pairs - 1), pair(true)].concat();
             assert!(std::fs::read(&path).unwrap() == wanted);
         }
@@ -3002,10 +3014,10 @@ mod tests {
         let docs: Vec<DocInput> = (0..DOCS_FOR_TWO_THREADS as u64 + 100).map(doc).collect();
         let schema = IndexSchema::default();
         let (together, single) = (L0Memtable::empty([1.0; 3]), L0Memtable::empty([1.0; 3]));
-        together.insert_batch(docs[..50].to_vec(), &schema, || Ok(())).unwrap();
-        together.insert_batch(docs[50..].to_vec(), &schema, || Ok(())).unwrap();
+        together.insert_batch(docs[..50].to_vec(), &[], &schema, || Ok(())).unwrap();
+        together.insert_batch(docs[50..].to_vec(), &[], &schema, || Ok(())).unwrap();
         for d in docs {
-            single.insert_batch(vec![d], &schema, || Ok(())).unwrap();
+            single.insert_batch(vec![d], &[], &schema, || Ok(())).unwrap();
         }
         let (a, b) = (together.fresh.inner.read(), single.fresh.inner.read());
         let words = |t: &L0Inner| -> std::collections::BTreeMap<String, (String, bool)> {

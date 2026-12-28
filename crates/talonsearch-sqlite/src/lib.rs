@@ -522,10 +522,6 @@ impl Pending {
         self.writes.truncate(len);
         self.last = (0..).zip(&self.writes).map(|(at, write)| (write.id(), at)).collect();
     }
-
-    fn take(&mut self) -> Vec<PendingWrite> {
-        std::mem::take(self).writes
-    }
 }
 
 #[repr(C)]
@@ -538,6 +534,8 @@ struct TalonVtab {
     read_only: bool,
     in_tx: bool,
     pending: Pending,
+    /// The index as it was before `xSync` wrote to it, and the IDs it wrote, until the transaction ends.
+    written: Option<(IndexState, Vec<u64>)>,
     savepoints: Vec<(c_int, usize)>,
 }
 
@@ -810,6 +808,7 @@ unsafe fn connect_or_create(
         read_only: read_only_live,
         in_tx: false,
         pending: Pending::default(),
+        written: None,
         savepoints: Vec::new(),
     });
     *pp_vtab = Box::into_raw(boxed).cast::<sqlite3_vtab>();
@@ -1501,33 +1500,43 @@ unsafe extern "C" fn x_rowid(
     .unwrap_or(SQLITE_ERROR)
 }
 
-fn flush_vtab_writes(vt: &mut TalonVtab) -> std::io::Result<()> {
-    let mut upserts = Vec::new();
-    let mut deletes = Vec::new();
-    for op in vt.pending.take() {
-        match op {
-            PendingWrite::Upsert(doc) => {
-                if !deletes.is_empty() {
-                    vt.engine.delete_batch_live(&deletes)?;
-                    deletes.clear();
-                }
-                upserts.push(doc);
+impl TalonVtab {
+    /// Writes what the transaction has so far, all in one write.
+    fn write_pending(&mut self) -> std::io::Result<()> {
+        let Pending { writes, last } = std::mem::take(&mut self.pending);
+        if writes.is_empty() {
+            return Ok(());
+        }
+        let state = self.engine.state()?;
+        let (_, written) = self.written.get_or_insert_with(|| (state, Vec::new()));
+        written.extend(last.keys());
+        let (mut docs, mut gone) = (Vec::new(), Vec::new());
+        // Only the last write of each document counts.
+        let is_once = last.len() == writes.len();
+        for (at, write) in writes.into_iter().enumerate() {
+            if !is_once && last[&write.id()] != at {
+                continue;
             }
-            PendingWrite::Delete(id) => {
-                if !upserts.is_empty() {
-                    vt.engine.upsert_batch_live(std::mem::take(&mut upserts))?;
-                }
-                deletes.push(id);
+            match write {
+                PendingWrite::Upsert(doc) => docs.push(doc),
+                PendingWrite::Delete(id) => gone.push(id),
             }
         }
+        self.engine.write_batch_live(docs, &gone).map(drop)
     }
-    if !deletes.is_empty() {
-        vt.engine.delete_batch_live(&deletes)?;
+
+    /// Puts back what `write_pending` changed.
+    fn take_back(&mut self) -> std::io::Result<()> {
+        let Some((state, ids)) = self.written.take() else { return Ok(()) };
+        let (mut docs, mut gone) = (Vec::new(), Vec::new());
+        for id in ids.into_iter().collect::<std::collections::BTreeSet<_>>() {
+            match state.get_doc(id)? {
+                Some(doc) => docs.push(doc),
+                None => gone.push(id),
+            }
+        }
+        self.engine.write_batch_live(docs, &gone).map(drop)
     }
-    if !upserts.is_empty() {
-        vt.engine.upsert_batch_live(upserts)?;
-    }
-    Ok(())
 }
 
 unsafe extern "C" fn x_update(
@@ -1716,24 +1725,28 @@ unsafe extern "C" fn x_begin(vtab: *mut sqlite3_vtab) -> c_int {
     .unwrap_or(SQLITE_ERROR)
 }
 
-unsafe extern "C" fn x_sync(_vtab: *mut sqlite3_vtab) -> c_int {
-    // Defer flushing until `x_commit` so an abort during another attached database's `x_sync`
-    // can cleanly roll back via `x_rollback` without leaking uncommitted writes.
-    SQLITE_OK
-}
-
-unsafe extern "C" fn x_commit(vtab: *mut sqlite3_vtab) -> c_int {
+/// The writes are done here, because SQLite does not look at the result of `xCommit`. When another table or the
+/// file of the database fails afterwards, `xRollback` takes them back.
+unsafe extern "C" fn x_sync(vtab: *mut sqlite3_vtab) -> c_int {
     catch_unwind(AssertUnwindSafe(|| {
         let Some(a) = api() else {
             return SQLITE_ERROR;
         };
-        let vt = &mut *vtab.cast::<TalonVtab>();
-        vt.in_tx = false;
-        vt.savepoints.clear();
-        if let Err(e) = flush_vtab_writes(vt) {
+        if let Err(e) = (*vtab.cast::<TalonVtab>()).write_pending() {
             set_vtab_err(a, vtab, &e.to_string());
             return SQLITE_ERROR;
         }
+        SQLITE_OK
+    }))
+    .unwrap_or(SQLITE_ERROR)
+}
+
+unsafe extern "C" fn x_commit(vtab: *mut sqlite3_vtab) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| {
+        let vt = &mut *vtab.cast::<TalonVtab>();
+        vt.in_tx = false;
+        vt.written = None;
+        vt.savepoints.clear();
         SQLITE_OK
     }))
     .unwrap_or(SQLITE_ERROR)
@@ -1745,6 +1758,9 @@ unsafe extern "C" fn x_rollback(vtab: *mut sqlite3_vtab) -> c_int {
         vt.in_tx = false;
         vt.pending = Pending::default();
         vt.savepoints.clear();
+        if vt.take_back().is_err() {
+            return SQLITE_ERROR;
+        }
         SQLITE_OK
     }))
     .unwrap_or(SQLITE_ERROR)

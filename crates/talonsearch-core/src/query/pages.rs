@@ -10,12 +10,12 @@ use super::{
     SearchedWords,
 };
 use crate::combined::simplified;
-use crate::doc::{QueryKind, SearchHit, SearchRequest, SortBy};
+use crate::doc::{DocInput, QueryKind, SearchHit, SearchRequest, SortBy};
 use crate::memtable::TableFilter;
 use crate::own::FieldKind;
 use crate::schema::IndexSchema;
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
-use crate::EngineSnapshot;
+use crate::{EngineCore, EngineSnapshot};
 use std::cmp::Reverse;
 use std::fmt;
 use std::io;
@@ -56,6 +56,11 @@ impl fmt::Debug for IndexState {
 }
 
 impl IndexState {
+    /// A document as it was then.
+    pub fn get_doc(&self, id: u64) -> io::Result<Option<DocInput>> {
+        crate::whole(|| EngineCore::get_doc_in_snap(&self.0, id))
+    }
+
     /// Whether a document has more than one value in a field in `filters`, without a look at them. It can be one
     /// that was deleted, until it is merged away.
     pub fn has_several(&self, name: &str, kind: FieldKind) -> bool {
@@ -424,7 +429,7 @@ impl Iterator for Walk {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::doc::{DocInput, FilterSpec};
+    use crate::doc::FilterSpec;
     use crate::parser::parse_query;
     use crate::TalonEngine;
 
