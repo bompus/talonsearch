@@ -54,6 +54,7 @@ use crate::doc::{
     Correction, DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, PartExplain, QueryKind,
     ScoreExplain, SearchHit, SearchRequest, SearchResponse, SortBy, TermExplain, MAX_SEARCH_LIMIT,
 };
+use crate::keyed::{KeyedMap, KeyedSet, KeyedState};
 use crate::memtable::{bm25f_weighted_score, CanonicalKey, L0Counts, L0Exclude, L0Hit, L0Memtable};
 use crate::own::{After, FieldCounts};
 use crate::schema::IndexSchema;
@@ -63,7 +64,7 @@ use crate::{invalid_input, HUGE_BATCH_DOCS};
 use bitpacking::{BitPacker, BitPacker4x};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
-use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::cmp::Reverse;
@@ -1510,7 +1511,7 @@ fn rank(
 
         QueryKind::InfixTerms { needles, require_all, field_mask, highlight } => {
             // Asking for the same substring twice asks for nothing more.
-            let mut seen = FxHashSet::default();
+            let mut seen = KeyedSet::default();
             let lowered: Vec<String> =
                 needles.iter().map(|n| lowercase(n)).filter(|n| seen.insert(n.clone())).collect();
             if !lowered.is_empty() && (!*require_all || lowered.iter().all(|n| n.len() >= 2)) {
@@ -1690,7 +1691,7 @@ fn rank(
         }
     }
     if !l0_empty && all_hits.len() > 1 {
-        let mut seen = FxHashSet::with_capacity_and_hasher(all_hits.len(), FxBuildHasher);
+        let mut seen = KeyedSet::with_capacity_and_hasher(all_hits.len(), KeyedState::default());
         all_hits.retain(|h| seen.insert(h.ext_id));
         if total_hits < all_hits.len() as u64 {
             total_hits = all_hits.len() as u64;
@@ -1861,7 +1862,7 @@ fn read_hits(
         } else {
             &[]
         };
-        let explained_at: FxHashMap<&str, usize> =
+        let explained_at: KeyedMap<&str, usize> =
             explained.iter().enumerate().map(|(i, s)| (s.stem.as_str(), i)).collect();
         let marker = combined.as_ref().filter(|_| want_highlight);
         let marker =
@@ -1970,7 +1971,7 @@ fn build_hit_explanation(
     doc: &DocInput,
     total_score: f32,
     searched: &[Searched],
-    searched_at: &FxHashMap<&str, usize>,
+    searched_at: &KeyedMap<&str, usize>,
     field_mask: FieldMask,
     combined: Option<(&parts::Combined, &[PartExplain])>,
     schema: &IndexSchema,

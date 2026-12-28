@@ -1,11 +1,11 @@
 use crate::analyzer::lowercase;
 use crate::clock::{Clock, Deadline};
 use crate::combined;
+use crate::keyed::KeyedSet;
 use crate::mapping::{try_parse_extra, DocMapper};
 use crate::own::{After, Few, FieldCounts, OwnCount, OwnFilter, OwnSort};
 use crate::parser::request_of;
 use crate::text_query;
-use rustc_hash::FxHashSet;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -522,7 +522,7 @@ impl SearchRequest {
         }
         // Asking for the same substring twice asks for nothing more.
         let different = |needles: &[String]| {
-            needles.iter().map(|n| lowercase(n)).collect::<FxHashSet<_>>().len()
+            needles.iter().map(|n| lowercase(n)).collect::<KeyedSet<_>>().len()
         };
         let (words, most, what) = match &self.query {
             QueryKind::Terms { terms, .. } => (terms.len(), MAX_QUERY_WORDS, "words"),
@@ -682,7 +682,7 @@ impl ParsedSearchRequest {
         req.offset = self.offset.min(MAX_SEARCH_OFFSET);
         req.filter = self.filter;
         if !self.exclude_terms.is_empty() {
-            let mut seen: FxHashSet<String> = req.exclude_terms.iter().cloned().collect();
+            let mut seen: KeyedSet<String> = req.exclude_terms.iter().cloned().collect();
             for t in self.exclude_terms {
                 let low = lowercase(t.trim());
                 if !low.is_empty() && seen.insert(low.clone()) {

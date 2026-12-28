@@ -51,6 +51,7 @@ mod ids_request;
 pub mod infix;
 mod ingest;
 mod json;
+pub mod keyed;
 mod maintenance;
 pub mod mapping;
 pub mod memtable;
@@ -148,6 +149,7 @@ pub use crate::upgrade::{open_upgraded_aloud, Upgrade};
 
 use crate::checked::{whole, Damaged};
 use crate::id_key::IdKey;
+use crate::keyed::KeyedSet;
 use crate::maintenance::{Built, Maintenance, NextSegments, Tail};
 use crate::memtable::{read_wal, L0Memtable};
 use crate::parser::parse_query_for;
@@ -162,7 +164,6 @@ use arc_swap::ArcSwap;
 use parking_lot::Mutex;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
-use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::{self, File};
@@ -478,7 +479,7 @@ fn write_tombstone_file(
 fn apply_ext_tombstones(
     segments: &[Arc<MmapSegment>],
     tombstones: Vec<SegmentTombstones>,
-    ids: &FxHashSet<u64>,
+    ids: &KeyedSet<u64>,
 ) -> Vec<SegmentTombstones> {
     segments
         .iter()

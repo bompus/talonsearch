@@ -13,10 +13,10 @@ use crate::clock::Ticks;
 use crate::combined::{plain_words, Lists};
 use crate::doc::{Correction, FieldMask, FilterSpec, QueryKind, SearchRequest, SearchResponse};
 use crate::fold::shown;
+use crate::keyed::{KeyedMap, KeyedSet};
 use crate::schema::IndexSchema;
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
 use rayon::prelude::*;
-use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::io;
@@ -104,12 +104,12 @@ pub(super) fn corrections(
     let analyzer = Analyzer::new(schema.language);
     // The stems that no word is taken for, because the search has or excludes them.
     let excluded: Vec<String> = req.exclude_terms.iter().map(|t| analyzer.stem_owned(t)).collect();
-    let mut taken: FxHashSet<String> = excluded.iter().cloned().collect();
+    let mut taken: KeyedSet<String> = excluded.iter().cloned().collect();
     // What the whole search leaves out is found once, and what a group leaves out with each count.
     let outermost: &[QueryKind] =
         if let QueryKind::Combined { none, .. } = &req.query { none } else { &[] };
     let mut searched: Vec<Word<'_>> = Vec::new();
-    let mut places: FxHashMap<String, usize> = FxHashMap::default();
+    let mut places: KeyedMap<String, usize> = KeyedMap::default();
     let mut typed: Vec<&String> = Vec::new();
     plain_words(&req.query, false, &mut Vec::new(), &mut |words, fields, is_excluded, none| {
         // An exclusion in some fields or in one group forbids no word elsewhere: the documents it leaves out
@@ -128,7 +128,7 @@ pub(super) fn corrections(
         }
     });
     let scopes = searched.iter().flat_map(|w| &w.scopes);
-    let in_groups: FxHashSet<&QueryKind> = scopes.flat_map(|(_, none)| none).copied().collect();
+    let in_groups: KeyedSet<&QueryKind> = scopes.flat_map(|(_, none)| none).copied().collect();
     let cost = searched.iter().map(|w| w.scopes.len()).max().unwrap_or(1) + in_groups.len();
     // The rarest words that some document has, and the words to correct.
     let (mut others, mut unknown): (Vec<(u32, String, Word<'_>)>, Vec<Word<'_>>) =

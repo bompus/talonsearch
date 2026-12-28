@@ -11,11 +11,12 @@ use crate::clock::{Clock, Ticks};
 use crate::doc::{
     FieldMask, FieldWeights, PartExplain, SearchRequest, TermExplain, MAX_PHRASE_WORDS,
 };
+use crate::keyed::{KeyedMap, KeyedSet};
 use crate::memtable::L0Memtable;
 use crate::schema::StemmerMode;
 use crate::segment::MmapSegment;
 use crate::snippet::{Found, Parts, SnippetOpts, STRETCH};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use std::cmp::Reverse;
 use std::sync::Arc;
 
@@ -69,9 +70,9 @@ pub(super) struct Marker<'a> {
     weights: Option<FieldWeights>,
     analyzer: Analyzer,
     /// For each stem the numbers under which it is marked, each with its fields.
-    stems: FxHashMap<&'a str, Vec<(usize, FieldMask)>>,
+    stems: KeyedMap<&'a str, Vec<(usize, FieldMask)>>,
     /// For each stem the places of phrases that it fits, each with a number.
-    in_phrases: FxHashMap<&'a str, Vec<usize>>,
+    in_phrases: KeyedMap<&'a str, Vec<usize>>,
     /// For each part the numbers of its places.
     numbers: Vec<Vec<usize>>,
     places: usize,
@@ -105,10 +106,10 @@ impl<'a> Marker<'a> {
         ticks: &'a Ticks<'a>,
     ) -> Self {
         let weights = req.field_weights.map(FieldWeights::sanitized);
-        let mut stems: FxHashMap<&str, Vec<_>> = FxHashMap::default();
-        let mut in_phrases: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
+        let mut stems: KeyedMap<&str, Vec<_>> = KeyedMap::default();
+        let mut in_phrases: KeyedMap<&str, Vec<usize>> = KeyedMap::default();
         // The same word in two places is looked for once, and so are the words of the same pattern.
-        let mut single: FxHashMap<&str, usize> = FxHashMap::default();
+        let mut single: KeyedMap<&str, usize> = KeyedMap::default();
         let mut several: FxHashMap<*const Vec<Searched>, usize> = FxHashMap::default();
         let (mut numbers, mut places) = (vec![Vec::new(); shown.len()], 0);
         // Each part has the number of its place, and each further word of a list one of its own.
@@ -342,7 +343,7 @@ impl<'a> Marker<'a> {
 impl Combined {
     /// Every word of the parts once. A document is only explained with those that it has.
     pub(super) fn words(&self) -> Vec<Searched> {
-        let mut seen = FxHashSet::default();
+        let mut seen = KeyedSet::default();
         let words = self.shown.iter().flat_map(Shown::places).flat_map(|words| &**words);
         let words = words.filter(|w| seen.insert(w.stem.as_str()));
         words.map(|w| Searched { stem: w.stem.clone(), idf: w.idf, patterns: 1 }).collect()
@@ -357,7 +358,7 @@ impl Combined {
         explain: impl Fn(&Searched, [bool; 3]) -> Option<TermExplain>,
     ) -> (Vec<TermExplain>, f32, [bool; 3]) {
         let (mut terms, mut sum, mut found) = (Vec::new(), 0.0, [false; 3]);
-        let mut seen = FxHashSet::default();
+        let mut seen = KeyedSet::default();
         let better = |a: &TermExplain, b: &TermExplain| a.score.total_cmp(&b.score);
         for (shown, _) in self.shown.iter().zip(parts).filter(|(_, p)| p.score > 0.0) {
             let fields = [0, 1, 2].map(|f| shown.fields.has(f));

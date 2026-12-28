@@ -4,8 +4,8 @@ use crate::analyzer::lowercase;
 use crate::combined::{in_fields, text_of, Lists};
 use crate::doc::{FieldMask, FieldWeights, NoHits, QueryKind, SearchRequest, WordCount};
 use crate::fields::Group;
+use crate::keyed::KeyedSet;
 use crate::schema::IndexSchema;
-use rustc_hash::FxHashSet;
 use std::io;
 
 /// Only the first words of a search are counted on their own.
@@ -33,7 +33,7 @@ pub(super) fn explain(
     };
     let documents = count(ask(QueryKind::MatchAll))?;
     let (field_mask, words) = one_by_one(&req.query);
-    let mut seen = FxHashSet::default();
+    let mut seen = KeyedSet::default();
     let words: Vec<WordCount> = words
         .into_iter()
         .filter(|(word, _)| seen.insert(lowercase(word)))
@@ -124,7 +124,7 @@ fn to_blame(query: &QueryKind, is_missing: &impl Fn(&str) -> bool) -> Vec<String
         if any.iter().all(|missing| !missing.is_empty()) {
             parts.extend(any);
         }
-        let mut seen = FxHashSet::default();
+        let mut seen = KeyedSet::default();
         return parts.into_iter().flatten().filter(|w| seen.insert(w.clone())).collect();
     }
     blame_words(query, one_by_one(query).1, is_missing)

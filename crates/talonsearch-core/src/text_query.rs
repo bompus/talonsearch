@@ -7,8 +7,8 @@ use crate::analyzer::{as_typed, lowercase, words};
 use crate::combined::{combine, too_deep, Lists};
 use crate::doc::{FieldMask, QueryKind, MAX_QUERY_BYTES, MAX_QUERY_WORDS};
 use crate::fold::in_word;
+use crate::keyed::KeyedSet;
 use crate::mapping::closest;
-use rustc_hash::FxHashSet;
 use std::borrow::Cow;
 use std::hash::Hash;
 
@@ -527,7 +527,7 @@ struct Excluded<'q> {
 
 /// Leaves out what is there a second time.
 fn different<T: Clone + Eq + Hash>(list: &mut Vec<T>) {
-    let mut seen = FxHashSet::default();
+    let mut seen = KeyedSet::default();
     list.retain(|x| seen.insert(x.clone()));
 }
 
@@ -555,7 +555,7 @@ fn parts_of(items: Vec<Item>, all: bool) -> Vec<QueryKind> {
         }
     }
     let mut out: Vec<QueryKind> = Vec::new();
-    let mut seen = FxHashSet::default();
+    let mut seen = KeyedSet::default();
     let mut words_at: Vec<(FieldMask, usize)> = Vec::new();
     for item in items {
         let kind = match item {

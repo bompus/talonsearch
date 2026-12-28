@@ -5,11 +5,11 @@ use super::HighlightMode;
 use crate::analyzer::{for_each_token_span, lowercase_up_to, with_lower, Analyzer};
 use crate::clock::Ticks;
 use crate::doc::{FieldMask, FieldWeights, QueryKind, SearchRequest};
+use crate::keyed::KeyedMap;
 use crate::schema::StemmerMode;
 use crate::snippet::{
     is_word_alone, mark_all, opening, BestPiece, Found, Marked, Parts, SnippetOpts, STRETCH,
 };
-use rustc_hash::FxHashMap;
 use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
 
@@ -45,7 +45,7 @@ pub(super) struct Marks<'a> {
     longest: usize,
     /// The words of a page that no pattern fits as they are written, and the pattern of their stem.
     /// Long texts repeat them.
-    known: RefCell<FxHashMap<Box<str>, Option<usize>>>,
+    known: RefCell<KeyedMap<Box<str>, Option<usize>>>,
     recent: RecentWords,
     opts: SnippetOpts<'a>,
     ticks: &'a Ticks<'a>,

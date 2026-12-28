@@ -19,6 +19,7 @@ use crate::checked::Checked;
 use crate::clock::{Clock, Ticks};
 use crate::codec::{bm25f_score_from_qtf, from_whole_score, whole_score, DecodedPosBlock};
 use crate::doc::{FieldMask, FieldWeights, FilterSpec, QueryKind, SortBy};
+use crate::keyed::{KeyedMap, KeyedSet};
 use crate::memtable::{
     best_weighted_proximity_masked, bm25f_weighted_score, count_field_tfs, find_phrase,
     has_pair_at_delta, FacetCounter, L0Counts, L0Exclude, L0Hit, L0Memtable, L0Part, L0Posting,
@@ -552,7 +553,7 @@ const FEW_SLOTS: usize = if cfg!(test) { 1 } else { WINDOW / 4 };
 fn shared_words<'a>(seg: &'a MmapSegment, at: usize, plan: &Plan) -> Shared<'a> {
     let mut parts = Vec::new();
     needed_parts(plan, at, &mut parts);
-    let mut known = FxHashSet::default();
+    let mut known = KeyedSet::default();
     let mut shared = Shared::default();
     for part in parts {
         let needs_places =
@@ -1095,7 +1096,7 @@ fn open_cut_phrase<'a, L: List, W: Eq + Hash>(
     let weigh = Weigh { fields: part.fields, weights: part.weights, scored: part.scored };
     // A word that is there twice is read once. What a pattern stands for differs from place to place, so
     // only the lists that are opened say what is the same.
-    let mut first: FxHashMap<W, usize> = FxHashMap::default();
+    let mut first: KeyedMap<W, usize> = KeyedMap::default();
     let (mut same, mut docs, mut opened) = (Vec::new(), Vec::new(), Vec::new());
     for (i, (slot, entries, word)) in slots.into_iter().enumerate() {
         same.push(word.map_or(i, |word| *first.entry(word).or_insert(i)));
@@ -1129,7 +1130,7 @@ fn open_cut_phrase<'a, L: List, W: Eq + Hash>(
 
 /// For each stem the place of the first that is the same.
 fn first_of_same(stems: &[String]) -> Vec<usize> {
-    let mut first: FxHashMap<&String, usize> = FxHashMap::default();
+    let mut first: KeyedMap<&String, usize> = KeyedMap::default();
     stems.iter().enumerate().map(|(i, stem)| *first.entry(stem).or_insert(i)).collect()
 }
 

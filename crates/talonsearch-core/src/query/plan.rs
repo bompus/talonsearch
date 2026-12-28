@@ -11,10 +11,10 @@ use crate::analyzer::{lowercase, Analyzer};
 use crate::clock::Clock;
 use crate::combined::{in_fields, text_of};
 use crate::doc::{FieldMask, FieldWeights, QueryKind};
+use crate::keyed::{KeyedMap, KeyedSet};
 use crate::memtable::L0Memtable;
 use crate::schema::IndexSchema;
 use crate::segment::MmapSegment;
-use rustc_hash::{FxHashMap, FxHashSet};
 use std::mem::take;
 use std::sync::Arc;
 
@@ -112,7 +112,7 @@ pub(super) struct Meant {
 }
 
 /// The patterns of a search, each in its fields.
-type Patterns = FxHashMap<(Asked, FieldMask), Meant>;
+type Patterns = KeyedMap<(Asked, FieldMask), Meant>;
 
 fn patterns_in(query: &QueryKind, out: &mut Vec<(Asked, FieldMask)>) {
     let fields = query.field_mask();
@@ -143,7 +143,7 @@ fn patterns_in(query: &QueryKind, out: &mut Vec<(Asked, FieldMask)>) {
 pub(super) fn different_patterns(query: &QueryKind) -> Vec<(Asked, FieldMask)> {
     let mut asked = Vec::new();
     patterns_in(query, &mut asked);
-    let mut seen = FxHashSet::default();
+    let mut seen = KeyedSet::default();
     asked.retain(|a| seen.insert(a.clone()));
     asked
 }
@@ -416,7 +416,7 @@ impl Planner<'_> {
                     return group(all, Vec::new(), Vec::new(), Vec::new());
                 }
                 let has_synonyms = groups.iter().any(|g| g.len() > 1);
-                let mut seen = FxHashSet::default();
+                let mut seen = KeyedSet::default();
                 let stems: Vec<String> =
                     groups.into_iter().flatten().filter(|s| seen.insert(s.clone())).collect();
                 let look = if *require_all && terms.len() > 1 { Look::Every } else { Look::Any };
@@ -441,7 +441,7 @@ impl Planner<'_> {
                 self.pattern(Asked::Inside(lowercase(needle)), query, scored, patterns, out)
             }
             QueryKind::InfixTerms { needles, require_all, field_mask, .. } => {
-                let mut seen = FxHashSet::default();
+                let mut seen = KeyedSet::default();
                 let mut parts = Vec::new();
                 for needle in needles.iter().map(|n| lowercase(n)) {
                     if seen.insert(needle.clone()) {

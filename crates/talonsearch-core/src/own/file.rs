@@ -21,6 +21,7 @@ use super::{DiskOrder, FieldKind};
 use crate::analyzer::lowercase;
 use crate::checked::{Checked, Damaged};
 use crate::column::{self, Column, Reader, BLOCK};
+use crate::keyed::KeyedMap;
 use crate::schema::IndexSchema;
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -348,7 +349,7 @@ struct Sets {
     most: usize,
     found: Option<Vec<(f64, Vec<u32>)>>,
     /// Where each value is in `found`, by its bits.
-    places: FxHashMap<u64, usize>,
+    places: KeyedMap<u64, usize>,
     /// The value before, as many documents have the same as the one before them.
     last: Option<(u64, usize)>,
 }
@@ -356,7 +357,7 @@ struct Sets {
 impl Sets {
     fn new(most: usize, are_few: bool) -> Self {
         let found = are_few.then(Vec::new);
-        Self { most, found, places: FxHashMap::default(), last: None }
+        Self { most, found, places: KeyedMap::default(), last: None }
     }
 
     fn add(&mut self, value: f64, doc: u32) {

@@ -17,6 +17,7 @@ pub use talonsearch_cdc_common::TableMapping;
 use talonsearch_cdc_common::{write_atomic_file, TableEngines};
 use talonsearch_cdc_common::{Column, ColumnKind, RowLayout, RowReader};
 use talonsearch_core::doc::DocInput;
+use talonsearch_core::keyed::KeyedMap;
 use talonsearch_core::mapping::DocRef;
 
 /// Reads one row's current document from the database, or `None` when the row is gone.
@@ -99,7 +100,7 @@ pub struct CdcProcessor {
     commit_lsn: u64,
     /// Where the last write of `(engine_idx, doc_id)` in the open transaction is, for values that a
     /// change leaves out.
-    pending_idx: FxHashMap<(usize, u64), usize>,
+    pending_idx: KeyedMap<(usize, u64), usize>,
     fetch_row: Option<FetchRow>,
     fetch_oid: Option<FetchOid>,
     fetch_tree: Option<FetchTree>,
@@ -175,7 +176,7 @@ impl CdcProcessor {
             applied: last_lsn,
             limit: None,
             commit_lsn: 0,
-            pending_idx: FxHashMap::default(),
+            pending_idx: KeyedMap::default(),
             fetch_row: None,
             fetch_oid: None,
             fetch_tree: None,

@@ -4,6 +4,7 @@ use crate::checked::Checked;
 use crate::clock::{in_pieces, Clock, Ticks, PIECE_STEPS};
 use crate::codec::{decode_block_docs, for_each_run, BLOCK_LEN};
 use crate::doc::{FacetCounts, FilterSpec, SortBy};
+use crate::keyed::KeyedMap;
 use crate::own::{self, OwnFilter};
 use crate::segment::{CachedFilter, MmapSegment, RoaringMaps, SegmentTombstones};
 use bitpacking::{BitPacker, BitPacker4x};
@@ -714,7 +715,7 @@ pub(super) fn merge_facets(dst: &mut FacetCounts, mut src: FacetCounts, ticks: &
 
 /// `matched` is `None` when every doc matches.
 fn count_facet_filtered<K: Clone + Ord>(
-    map: &FxHashMap<K, RoaringBitmap>,
+    map: &KeyedMap<K, RoaringBitmap>,
     matched: Option<&RoaringBitmap>,
     include_key: impl Fn(&K) -> bool,
     ticks: &Ticks<'_>,

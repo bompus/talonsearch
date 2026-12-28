@@ -3,6 +3,7 @@ use crate::clock::{Clock, Ticks, LONG, TURNS};
 use crate::codec::{bm25f_score_from_qtf, from_whole_score, idf, pack_bm25f_tf, whole_score};
 use crate::doc::{DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, SortBy};
 use crate::fields::FieldList;
+use crate::keyed::{hash_of, KeyedMap, KeyedSet, KeyedState};
 use crate::own::order::{Order as SortOrder, SortValue, TableOrder};
 use crate::own::tally::Tally;
 use crate::own::{sort_key_of, Check, DiskOrder, Extras, FieldKind, OwnCount, SortKey, Table};
@@ -14,12 +15,11 @@ use crc32fast::Hasher as Crc32;
 use memchr::memmem;
 use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 use rayon::prelude::*;
-use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering as Order;
 use std::fmt;
 use std::fs::File;
-use std::hash::Hasher;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::{Deref, Range};
 use std::path::{Path, PathBuf};
@@ -125,16 +125,16 @@ const LIVE: u32 = u32::MAX;
 pub struct L0Inner {
     pub docs: Vec<L0Doc>,
     /// Live documents of each customer.
-    customers: FxHashMap<u32, u32>,
+    customers: KeyedMap<u32, u32>,
     /// The customer of each document in `docs`. Counting reads this for every match, and a whole
     /// document takes longer to reach.
     customer_of: Vec<u32>,
     /// How many changes there were. A batch is one, so that it is seen whole or not at all.
     changes: u32,
     /// Where the last version of each document is, also of a deleted one.
-    id_to_local: FxHashMap<u64, u32>,
+    id_to_local: KeyedMap<u64, u32>,
     live: usize,
-    pub postings: FxHashMap<String, Vec<L0Posting>>,
+    pub postings: KeyedMap<String, Vec<L0Posting>>,
     /// For each posting that has several positions, how many, then the positions.
     positions: Vec<u32>,
     surfaces: Surfaces,
@@ -239,7 +239,9 @@ struct Surfaces {
     text: String,
     stems: String,
     words: Vec<Surface>,
+    /// By the hash that `hash` gives a word.
     numbers: FxHashMap<u64, usize>,
+    hash: KeyedState,
 }
 
 #[derive(Debug)]
@@ -263,7 +265,7 @@ impl Surfaces {
     }
 
     fn add(&mut self, word: &str, stem: &str, titled: u32) {
-        match number_of(&self.numbers, word, |n| self.word(n)) {
+        match number_of(&self.numbers, &self.hash, word, |n| self.word(n)) {
             Ok(n) => self.words[n].titled = self.words[n].titled.min(titled),
             Err(key) => {
                 self.numbers.insert(key, self.words.len());
@@ -857,7 +859,7 @@ struct Left {
     /// The last change of the next table that this has.
     changes: u32,
     /// How many of each customer.
-    customers: FxHashMap<u32, u32>,
+    customers: KeyedMap<u32, u32>,
 }
 
 impl Left {
@@ -955,7 +957,7 @@ fn frames_of_writes(raw: &[u8]) -> (Vec<(u8, &[u8])>, usize) {
 #[derive(Default)]
 pub(crate) struct Logged {
     /// The last version of each, or `None` for a deleted one.
-    pub(crate) docs: FxHashMap<u64, Option<DocInput>>,
+    pub(crate) docs: KeyedMap<u64, Option<DocInput>>,
     /// What cannot be read.
     pub(crate) problems: Vec<String>,
 }
@@ -1132,7 +1134,7 @@ impl L0Memtable {
         let table = Arc::clone(&self.fresh);
         let docs = self.seen.docs;
         let places = vec![LIVE; docs as usize];
-        let left = Left { places, count: 0, changes: 0, customers: FxHashMap::default() };
+        let left = Left { places, count: 0, changes: 0, customers: KeyedMap::default() };
         Self {
             fresh: Arc::new(L0Table::new(avgdl)),
             older: Some(Arc::new(Older {
@@ -1162,7 +1164,7 @@ impl L0Memtable {
         wal_upto: u64,
         schema: &IndexSchema,
         avgdl: [f32; 3],
-    ) -> std::io::Result<(Self, FxHashSet<u64>, u64)> {
+    ) -> std::io::Result<(Self, KeyedSet<u64>, u64)> {
         let mut ids = Vec::new();
         let mut mem = Self::empty(avgdl);
 
@@ -2187,10 +2189,10 @@ pub struct L0Counts {
 #[derive(Default)]
 pub(crate) struct FacetCounter<'a> {
     built_in: bool,
-    tenants: FxHashMap<u32, u64>,
-    statuses: FxHashMap<&'a str, u64>,
-    categories: FxHashMap<&'a str, u64>,
-    years: FxHashMap<u32, u64>,
+    tenants: KeyedMap<u32, u64>,
+    statuses: KeyedMap<&'a str, u64>,
+    categories: KeyedMap<&'a str, u64>,
+    years: KeyedMap<u32, u64>,
     slots: Option<Vec<u32>>,
 }
 
@@ -2215,7 +2217,7 @@ impl<'a> FacetCounter<'a> {
     /// In order, without the documents that have no value.
     pub(crate) fn finish(self, out: &mut L0Counts, ticks: &Ticks<'_>) {
         fn sorted<K: Ord + Default, T>(
-            counts: FxHashMap<K, u64>,
+            counts: KeyedMap<K, u64>,
             own: impl Fn(K) -> T,
             ticks: &Ticks<'_>,
         ) -> Vec<(T, u64)> {
@@ -2365,12 +2367,11 @@ struct PreparedWord {
 #[inline]
 fn number_of<'a>(
     numbers: &FxHashMap<u64, usize>,
+    hash: &KeyedState,
     word: &str,
     nth: impl Fn(usize) -> &'a str,
 ) -> Result<usize, u64> {
-    let mut hasher = FxHasher::default();
-    hasher.write(word.as_bytes());
-    let mut key = hasher.finish();
+    let mut key = hash_of(hash, word.as_bytes());
     while let Some(&n) = numbers.get(&key) {
         if nth(n) == word {
             return Ok(n);
@@ -2387,6 +2388,7 @@ struct Group<'a> {
     analyzer: Analyzer,
     word_numbers: FxHashMap<u64, usize>,
     stem_numbers: FxHashMap<u64, usize>,
+    hash: KeyedState,
     /// Of each word of a document, the number of its stem above its position. One list, because one for
     /// each stem would take many small pieces of memory.
     found: Vec<u64>,
@@ -2408,6 +2410,7 @@ impl<'a> Group<'a> {
             analyzer: Analyzer::new(schema.language),
             word_numbers: FxHashMap::with_capacity_and_hasher(words, FxBuildHasher),
             stem_numbers: FxHashMap::with_capacity_and_hasher(words, FxBuildHasher),
+            hash: KeyedState::default(),
             found: Vec::with_capacity(bytes / 6),
             docs: 0,
             changes: Vec::new(),
@@ -2440,20 +2443,22 @@ impl<'a> Group<'a> {
     /// Apart from `add`: with own fields in the same function, the loop over the words is slower.
     #[inline(never)]
     fn add_text(&mut self, doc: DocInput) {
-        let Self { analyzer, word_numbers, stem_numbers, found, .. } = self;
+        let Self { analyzer, word_numbers, stem_numbers, hash, found, .. } = self;
         let Words { text, surfaces, stems, postings, positions } = &mut self.words;
         found.clear();
         let mut field_lens = [0u16; 3];
         for (field_idx, field) in [&doc.title, &doc.code, &doc.body].into_iter().enumerate() {
             Analyzer::tokenize_raw_lower(field, |word, p| {
                 field_lens[field_idx] = field_lens[field_idx].saturating_add(1);
-                let known = number_of(word_numbers, word, |n| &text[surfaces[n].word.clone()]);
+                let known =
+                    number_of(word_numbers, hash, word, |n| &text[surfaces[n].word.clone()]);
                 let number = known.unwrap_or_else(|key| {
                     let start = text.len();
                     text.push_str(word);
                     let word_range = start..text.len();
                     let stem = analyzer.with_stem_lower(word, |stem| {
-                        let known = number_of(stem_numbers, stem, |n| &text[stems[n].clone()]);
+                        let known =
+                            number_of(stem_numbers, hash, stem, |n| &text[stems[n].clone()]);
                         known.unwrap_or_else(|key| {
                             let range = if stem == word {
                                 word_range.clone()
@@ -2572,7 +2577,7 @@ fn add_surfaces(surfaces: &mut Surfaces, new: &[(Vec<u32>, Words)], change: u32)
 const GROW_BY_A_QUARTER_FROM: usize = 1_024;
 
 fn add_postings(
-    lists: &mut FxHashMap<String, Vec<L0Posting>>,
+    lists: &mut KeyedMap<String, Vec<L0Posting>>,
     positions: &mut Vec<u32>,
     new: &[(Vec<u32>, Words)],
 ) {
@@ -3204,13 +3209,27 @@ mod tests {
     #[test]
     fn tells_apart_words_whose_hashes_meet() {
         let words = ["one", "two", "three"];
-        let mut numbers = FxHashMap::default();
-        let Err(key) = number_of(&numbers, "one", |n| words[n]) else { panic!("found one") };
+        let (mut numbers, hash) = (FxHashMap::default(), &KeyedState::default());
+        let Err(key) = number_of(&numbers, hash, "one", |n| words[n]) else { panic!("found one") };
         // As if the two others had the hash of the first.
         numbers.extend([(key, 1), (key.wrapping_add(1), 2)]);
-        assert_eq!(number_of(&numbers, "one", |n| words[n]), Err(key.wrapping_add(2)));
+        assert_eq!(number_of(&numbers, hash, "one", |n| words[n]), Err(key.wrapping_add(2)));
         numbers.insert(key.wrapping_add(2), 0);
-        assert_eq!(number_of(&numbers, "one", |n| words[n]), Ok(0));
+        assert_eq!(number_of(&numbers, hash, "one", |n| words[n]), Ok(0));
+    }
+
+    #[test]
+    fn each_table_has_hashes_of_its_own() {
+        let keys = || {
+            let mut words = Surfaces::default();
+            for word in ["one", "two", "three"] {
+                words.add(word, word, LIVE);
+            }
+            let mut keys: Vec<u64> = words.numbers.keys().copied().collect();
+            keys.sort_unstable();
+            keys
+        };
+        assert_ne!(keys(), keys());
     }
 
     #[test]

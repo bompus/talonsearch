@@ -2,12 +2,12 @@
 
 use crate::checked::whole;
 use crate::doc::{DocInput, FilterSpec};
+use crate::keyed::{KeyedMap, KeyedSet, KeyedState};
 use crate::mapping::{DocPatch, DocRef, Mapped};
 use crate::own::{self, Extras};
 use crate::query::add_live_ids;
 use crate::{default_threads, invalid_input, EngineCore, EngineManifest, EngineSnapshot};
 use rayon::prelude::*;
-use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -72,18 +72,18 @@ fn held_size(d: &DocInput) -> usize {
 pub(crate) struct SyncState {
     token: String,
     scope: FilterSpec,
-    keep: FxHashSet<u64>,
+    keep: KeyedSet<u64>,
     /// IDs someone else wrote or deleted since the sync began. Their version is newer, so it wins.
-    touched: FxHashSet<u64>,
+    touched: KeyedSet<u64>,
     /// IDs of batches that could not be written. Until all of them have arrived, a commit would delete or
     /// miss documents that the source has.
-    unwritten: FxHashSet<u64>,
+    unwritten: KeyedSet<u64>,
     /// Has another owner for each batch that is on its way, whose documents the commit would miss too.
     arriving: Arc<()>,
     /// Set while this sync writes, so its own writes are not taken for someone else's.
     writing: bool,
     /// Changed documents waiting for commit, when the sync was started with `sync_begin_held`.
-    held: Option<FxHashMap<u64, DocInput>>,
+    held: Option<KeyedMap<u64, DocInput>>,
     held_bytes: usize,
     received: usize,
     report: SyncReport,
@@ -147,8 +147,8 @@ impl EngineCore {
         let Some(id_key) = self.mapper.id_key() else {
             return Ok(());
         };
-        let mut batch: FxHashMap<u64, &str> =
-            FxHashMap::with_capacity_and_hasher(docs.len(), rustc_hash::FxBuildHasher);
+        let mut batch: KeyedMap<u64, &str> =
+            KeyedMap::with_capacity_and_hasher(docs.len(), KeyedState::default());
         for d in docs {
             if d.key.is_empty() {
                 return Err(invalid_input("this index uses string IDs; the document has no key"));
@@ -233,14 +233,14 @@ impl EngineCore {
         let _w = self.write_lock.lock();
         let snap = self.snap.load();
         let mut order: Vec<u64> = Vec::new();
-        let mut docs: FxHashMap<u64, DocInput> = FxHashMap::default();
+        let mut docs: KeyedMap<u64, DocInput> = KeyedMap::default();
         // Read each stored block once for large batches, then apply patches in input order.
         // If a block is damaged, retry in input order so an earlier invalid patch still wins.
         let mut loaded = if patches.len() >= 64 {
             let mut ids: Vec<_> = patches.iter().map(|p| p.id).collect();
             ids.sort_unstable();
             ids.dedup();
-            let mut found = FxHashMap::default();
+            let mut found = KeyedMap::default();
             self.each_doc(&ids, |place, doc| {
                 if let Some(doc) = doc {
                     found.insert(ids[place], doc);
@@ -303,13 +303,13 @@ impl EngineCore {
     /// Like `sync_begin`, but keeps changes in memory and writes them on commit, so a source that
     /// fails partway leaves the index as it was. Past 512 MiB of changes it writes as it goes.
     pub fn sync_begin_held(&self, scope: FilterSpec) -> io::Result<String> {
-        self.sync_open(scope, Some(FxHashMap::default()))
+        self.sync_open(scope, Some(KeyedMap::default()))
     }
 
     fn sync_open(
         &self,
         scope: FilterSpec,
-        held: Option<FxHashMap<u64, DocInput>>,
+        held: Option<KeyedMap<u64, DocInput>>,
     ) -> io::Result<String> {
         self.ensure_writable()?;
         self.schema().fields.own.check(&scope.own).map_err(invalid_input)?;
@@ -319,9 +319,9 @@ impl EngineCore {
         *self.sync.lock() = Some(SyncState {
             token: token.clone(),
             scope,
-            keep: FxHashSet::default(),
-            touched: FxHashSet::default(),
-            unwritten: FxHashSet::default(),
+            keep: KeyedSet::default(),
+            touched: KeyedSet::default(),
+            unwritten: KeyedSet::default(),
             arriving: Arc::new(()),
             writing: false,
             held,
@@ -376,7 +376,7 @@ impl EngineCore {
         self.check_key_collisions(&docs)?;
         let snap = self.snap.load();
         // Keep only the last copy of a repeated ID, so an older copy cannot look unchanged.
-        let mut seen = FxHashSet::default();
+        let mut seen = KeyedSet::default();
         let mut last: Vec<DocInput> =
             docs.into_iter().rev().filter(|d| seen.insert(d.id)).collect();
         last.reverse();
@@ -486,7 +486,9 @@ impl EngineCore {
 
     /// Writes what a sync held. If that fails, the sync is over: its documents are gone, also those of
     /// earlier batches, so no later commit may report success.
-    fn sync_write_held(&self, token: &str, docs: Vec<DocInput>) -> io::Result<()> {
+    fn sync_write_held(&self, token: &str, mut docs: Vec<DocInput>) -> io::Result<()> {
+        // They come out of a hash table.
+        docs.sort_unstable_by_key(|d| d.id);
         self.sync_write(token, docs).inspect_err(|_| *self.sync.lock() = None)
     }
 
@@ -599,8 +601,8 @@ impl EngineCore {
         self.with_sync(token, |s| {
             s.applied = true;
             // Only the report is needed from here on.
-            s.keep = FxHashSet::default();
-            s.touched = FxHashSet::default();
+            s.keep = KeyedSet::default();
+            s.touched = KeyedSet::default();
             s.report
         })
     }

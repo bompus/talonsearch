@@ -9,11 +9,11 @@ use crate::codec::idf;
 use crate::dict::TermStringCache;
 use crate::doc::FieldMask;
 use crate::infix::Spelling;
+use crate::keyed::{KeyedMap, KeyedSet};
 use crate::memtable::L0Memtable;
 use crate::segment::MmapSegment;
 use memchr::memmem;
 use rayon::prelude::*;
-use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 use std::sync::Arc;
 
@@ -151,9 +151,9 @@ impl Pattern<'_> {
         l0: &L0Memtable,
         field_mask: FieldMask,
         look: &Lookup<'_>,
-    ) -> (Vec<Vec<u32>>, FxHashSet<String>) {
+    ) -> (Vec<Vec<u32>>, KeyedSet<String>) {
         let many = has_work_for_threads(segments);
-        let mut in_memory = FxHashSet::default();
+        let mut in_memory = KeyedSet::default();
         let (ticks, mut new) = (&Ticks::new(look.clock), 0);
         let found = |stem: &str| {
             new += 1;
@@ -234,7 +234,7 @@ pub(super) struct Searched {
 /// The different stems that the patterns stand for, each under a number.
 #[derive(Default)]
 struct Stems<'a> {
-    numbers: FxHashMap<&'a str, usize>,
+    numbers: Option<KeyedMap<&'a str, usize>>,
     texts: Vec<&'a str>,
     /// How many documents have each.
     dfs: Vec<u32>,
@@ -244,7 +244,15 @@ struct Stems<'a> {
 
 impl<'a> Stems<'a> {
     fn add(&mut self, text: &'a str) -> usize {
-        let number = *self.numbers.entry(text).or_insert(self.texts.len());
+        // Most patterns match only a few stems. Look in the list we already have.
+        let number = if self.texts.len() < 8 {
+            self.texts.iter().position(|&word| word == text).unwrap_or(self.texts.len())
+        } else {
+            let numbers = self.numbers.get_or_insert_with(|| {
+                self.texts.iter().enumerate().map(|(i, &word)| (word, i)).collect()
+            });
+            *numbers.entry(text).or_insert(self.texts.len())
+        };
         if number == self.texts.len() {
             self.texts.push(text);
             self.dfs.push(0);

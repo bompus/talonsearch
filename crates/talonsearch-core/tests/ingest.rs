@@ -881,6 +881,54 @@ fn a_held_sync_changes_nothing_until_commit() {
     assert!(eng.get_doc(2).unwrap().is_none() && eng.get_doc(3).unwrap().is_some());
 }
 
+/// The files below a folder with what is in them, without those that name a time or a process.
+fn files(dir: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+    let mut found = std::collections::BTreeMap::new();
+    let mut folders = vec![dir.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                let bytes = std::fs::read(&path).unwrap();
+                found.insert(path.strip_prefix(dir).unwrap().to_path_buf(), bytes);
+            }
+        }
+    }
+    found
+}
+
+#[test]
+fn the_same_documents_make_the_same_files() {
+    let write = |name: &str| {
+        let dir = TempDir::new(name);
+        let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
+        let docs = |ids: std::ops::Range<u64>, word: &str| -> Vec<DocInput> {
+            let title = |id: u64| format!("{word}{} running {word} number{}", id % 7, id * 31 % 97);
+            ids.map(|id| doc(id, id as u32 % 3, &title(id))).collect()
+        };
+        eng.upsert(docs(0..200, "first")).unwrap();
+        eng.flush_l0(2).unwrap();
+        let t = eng.sync_begin_held(FilterSpec::default()).unwrap();
+        eng.sync_put(&t, docs(50..300, "second")).unwrap();
+        eng.sync_commit(&t, false).unwrap();
+        let log = std::fs::read(dir.0.join("l0.wal")).unwrap();
+        eng.flush_l0(2).unwrap();
+        let apart = files(&dir.0);
+        eng.compact(2).unwrap();
+        (log, apart, files(&dir.0))
+    };
+    let (one, other) = (write("same_files_one"), write("same_files_other"));
+    assert!(one.0 == other.0, "the logs differ");
+    for (one, other) in [(one.1, other.1), (one.2, other.2)] {
+        assert!(one.keys().eq(other.keys()));
+        let differ: Vec<_> = one.iter().filter(|(path, bytes)| other[*path] != **bytes).collect();
+        let differ: Vec<_> = differ.into_iter().map(|(path, _)| path).collect();
+        assert!(differ.is_empty(), "{differ:?}");
+    }
+}
+
 #[test]
 fn a_scoped_sync_cannot_take_another_tenants_document() {
     let dir = TempDir::new("takeover");

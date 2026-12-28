@@ -6,6 +6,7 @@ use crate::codec::{pack_bm25f_tf, unpack_part, zstd_decompress_into, ListEncoder
 use crate::dict::{build_dicts, TermDict, TermMeta};
 use crate::doc::{deserialize_null_default, DocInput, FilterSpec};
 use crate::infix::InfixDict;
+use crate::keyed::{hash_of, KeyedMap, KeyedSet, KeyedState};
 use crate::maintenance::with_own_threads;
 use crate::mapping::{DocMapper, Places};
 use crate::memtable::{canonical_key, key_without_fields, CanonicalKey};
@@ -456,6 +457,7 @@ pub(crate) struct ArenaStrMap<V> {
     entries: Vec<(u32, u32, V)>,
     /// Power-of-two linear-probing table storing `entry_idx + 1` (`0` = empty).
     table: Vec<u32>,
+    hash: KeyedState,
 }
 
 impl<V> ArenaStrMap<V> {
@@ -465,19 +467,20 @@ impl<V> ArenaStrMap<V> {
             bytes: Vec::with_capacity(cap_entries * 10),
             entries: Vec::with_capacity(cap_entries),
             table: vec![0u32; slots],
+            hash: KeyedState::default(),
         }
     }
 
     #[inline]
-    fn hash_str(s: &[u8]) -> usize {
-        FxBuildHasher.hash_one(s) as usize
+    fn slot_of(&self, s: &[u8]) -> usize {
+        hash_of(&self.hash, s) as usize & (self.table.len() - 1)
     }
 
     #[inline]
     pub(crate) fn get_idx(&self, s: &str) -> Option<usize> {
         let sb = s.as_bytes();
         let mask = self.table.len() - 1;
-        let mut slot = Self::hash_str(sb) & mask;
+        let mut slot = self.slot_of(sb);
         loop {
             let v = self.table[slot];
             if v == 0 {
@@ -503,7 +506,8 @@ impl<V> ArenaStrMap<V> {
         let mask = new_len - 1;
         let mut new_table = vec![0u32; new_len];
         for (idx, &(st, en, _)) in self.entries.iter().enumerate() {
-            let mut slot = Self::hash_str(&self.bytes[st as usize..en as usize]) & mask;
+            let mut slot =
+                hash_of(&self.hash, &self.bytes[st as usize..en as usize]) as usize & mask;
             while new_table[slot] != 0 {
                 slot = (slot + 1) & mask;
             }
@@ -519,7 +523,7 @@ impl<V> ArenaStrMap<V> {
         }
         let sb = s.as_bytes();
         let mask = self.table.len() - 1;
-        let mut slot = Self::hash_str(sb) & mask;
+        let mut slot = self.slot_of(sb);
         while self.table[slot] != 0 {
             slot = (slot + 1) & mask;
         }
@@ -559,10 +563,10 @@ struct ChunkDocs {
     docstore_blocks: Vec<(u64, u32)>,
     /// Those of the segment, which its blocks can leave out (`stored`).
     names: Arc<[u8]>,
-    tenants: FxHashMap<u32, Vec<u32>>,
-    statuses: FxHashMap<String, Vec<u32>>,
-    categories: FxHashMap<String, Vec<u32>>,
-    years: FxHashMap<u32, Vec<u32>>,
+    tenants: KeyedMap<u32, Vec<u32>>,
+    statuses: KeyedMap<String, Vec<u32>>,
+    categories: KeyedMap<String, Vec<u32>>,
+    years: KeyedMap<u32, Vec<u32>>,
     /// The own fields, if the index has some and nothing else has them (`OwnValues`).
     own: Option<Box<Table>>,
 }
@@ -742,7 +746,7 @@ impl<'a, F: Fn(&'a WordTable, usize) -> &'a [u8] + Sync> WordShards<'a, F> {
     ) -> Self {
         let split = |(chunk, ch): (usize, &'a WordTable)| {
             let shard_of = |at| {
-                // The hash of a `str` of these bytes.
+                // The hash of a `str` of these bytes. If one shard gets all words, only that thread sorts.
                 let mut hasher = FxBuildHasher.build_hasher();
                 hasher.write(word(ch, at));
                 hasher.write_u8(0xff);
@@ -1007,10 +1011,10 @@ fn empty_segment(index_dir: &Path, schema: &IndexSchema) -> io::Result<SegmentMe
     write_docstore_index(&index_dir.join("docstore.idx"), &[], &[])?;
     write_roaring_binary(
         &index_dir.join("roaring.bin"),
-        &mut FxHashMap::default(),
-        &mut FxHashMap::default(),
-        &mut FxHashMap::default(),
-        &mut FxHashMap::default(),
+        &mut KeyedMap::default(),
+        &mut KeyedMap::default(),
+        &mut KeyedMap::default(),
+        &mut KeyedMap::default(),
     )?;
     if !schema.fields.own.is_empty() {
         own::file::write(index_dir, schema, 0, &[], &|| Box::new(std::iter::empty()))?;
@@ -1393,7 +1397,7 @@ fn split_wave<R: ReadLines>(
 }
 
 /// Adds the documents without a value, which are all that no other value has.
-fn add_rest<K: Default + Eq + Hash>(map: &mut FxHashMap<K, RoaringBitmap>, docs: u32) {
+fn add_rest<K: Default + Eq + Hash>(map: &mut KeyedMap<K, RoaringBitmap>, docs: u32) {
     let mut rest = RoaringBitmap::new();
     rest.insert_range(0..docs);
     for others in map.values() {
@@ -1407,8 +1411,8 @@ fn add_rest<K: Default + Eq + Hash>(map: &mut FxHashMap<K, RoaringBitmap>, docs:
 fn merge_filter_map<K: Eq + Hash + Clone>(
     chunks: &[ChunkDocs],
     offsets: &[u32],
-    pick: impl Fn(&ChunkDocs) -> &FxHashMap<K, Vec<u32>>,
-    dst: &mut FxHashMap<K, RoaringBitmap>,
+    pick: impl Fn(&ChunkDocs) -> &KeyedMap<K, Vec<u32>>,
+    dst: &mut KeyedMap<K, RoaringBitmap>,
 ) {
     for (ci, ch) in chunks.iter().enumerate() {
         let base = offsets[ci];
@@ -1557,10 +1561,10 @@ fn write_segment(
 
         // Track A: Filter maps + docids + docstore + roaring writes
         s.spawn(move |_| {
-            let mut tenants_bm: FxHashMap<u32, RoaringBitmap> = FxHashMap::default();
-            let mut statuses_bm: FxHashMap<String, RoaringBitmap> = FxHashMap::default();
-            let mut categories_bm: FxHashMap<String, RoaringBitmap> = FxHashMap::default();
-            let mut years_bm: FxHashMap<u32, RoaringBitmap> = FxHashMap::default();
+            let mut tenants_bm: KeyedMap<u32, RoaringBitmap> = KeyedMap::default();
+            let mut statuses_bm: KeyedMap<String, RoaringBitmap> = KeyedMap::default();
+            let mut categories_bm: KeyedMap<String, RoaringBitmap> = KeyedMap::default();
+            let mut years_bm: KeyedMap<u32, RoaringBitmap> = KeyedMap::default();
 
             rayon::scope(|rs| {
                 let chunks_ref = &chunks;
@@ -1720,7 +1724,7 @@ pub fn build_segment_from_docs_with_older_dict<D: Borrow<DocInput> + Sync>(
         rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(io::Error::other)?;
 
     let number = |at: usize| numbers.map_or_else(|| docs[at].borrow().id, |of| of[at]);
-    let mut seen_ids = rustc_hash::FxHashSet::with_capacity_and_hasher(docs.len(), FxBuildHasher);
+    let mut seen_ids = KeyedSet::with_capacity_and_hasher(docs.len(), KeyedState::default());
     let mut newest: Vec<usize> = (0..docs.len()).rev().collect();
     let mut replaced = Vec::new();
     newest.retain(|&at| {
@@ -1734,7 +1738,7 @@ pub fn build_segment_from_docs_with_older_dict<D: Borrow<DocInput> + Sync>(
     if schema.fields.has_text_ids() && !replaced.is_empty() {
         // Two texts can have one number. Then the older document is no version of the newer one.
         let numbered = |&at: &usize| (number(at), &*docs[at].borrow().key);
-        let kept: FxHashMap<u64, &str> = newest.iter().map(numbered).collect();
+        let kept: KeyedMap<u64, &str> = newest.iter().map(numbered).collect();
         for (number, old) in replaced.iter().map(numbered) {
             if kept[&number] != old {
                 return Err(crate::ingest::key_clash(old));
@@ -2107,7 +2111,7 @@ fn into_waves(
         emitted.push(seg_name);
         fs::create_dir_all(&seg_dir)?;
         // Of several versions of a document, the last one stays.
-        let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(wave.len(), FxBuildHasher);
+        let mut seen = KeyedSet::with_capacity_and_hasher(wave.len(), KeyedState::default());
         let mut keys: Vec<MergeKey> =
             wave.iter().rev().filter(|k| seen.insert(k.order.2)).copied().collect();
         drop(seen);
@@ -2387,6 +2391,7 @@ pub fn pack_status_key(s: &str) -> u64 {
         buf[..b.len()].copy_from_slice(b);
         u64::from_be_bytes(buf)
     } else {
+        // It decides an order that is stored, so it is the same in every process.
         FxBuildHasher.hash_one(b) | 1
     }
 }
@@ -2454,10 +2459,10 @@ impl<'c, 'a> DocPacker<'c, 'a> {
             },
             docstore_blocks: Vec::with_capacity(count.div_ceil(block_size)),
             names: Arc::clone(names),
-            tenants: FxHashMap::default(),
-            statuses: FxHashMap::default(),
-            categories: FxHashMap::default(),
-            years: FxHashMap::default(),
+            tenants: KeyedMap::default(),
+            statuses: KeyedMap::default(),
+            categories: KeyedMap::default(),
+            years: KeyedMap::default(),
             own: (reads_own && !schema.fields.own.is_empty()).then(Box::default),
         };
         Self {
@@ -2893,7 +2898,7 @@ impl RoaringKey for String {
 
 fn write_roaring_map<K: RoaringKey>(
     buf: &mut Vec<u8>,
-    map: &mut FxHashMap<K, RoaringBitmap>,
+    map: &mut KeyedMap<K, RoaringBitmap>,
 ) -> io::Result<()> {
     buf.extend_from_slice(&(map.len() as u32).to_le_bytes());
     // In a fixed order, not that of the hash table.
@@ -2913,9 +2918,9 @@ fn read_roaring_map<K: RoaringKey>(
     buf: &[u8],
     cur: &mut usize,
     is_wanted: bool,
-) -> io::Result<FxHashMap<K, RoaringBitmap>> {
+) -> io::Result<KeyedMap<K, RoaringBitmap>> {
     let n = read_u32_checked(buf, cur)? as usize;
-    let mut m = FxHashMap::with_capacity_and_hasher(n, FxBuildHasher);
+    let mut m = KeyedMap::with_capacity_and_hasher(n, KeyedState::default());
     for _ in 0..n {
         let k = K::read_key(buf, cur)?;
         let sz = read_u32_checked(buf, cur)? as usize;
@@ -2934,10 +2939,10 @@ const ROARING_ZSTD_MAGIC: u32 = 0x5452_4232; // "TRB2"
 
 fn write_roaring_binary(
     path: &Path,
-    tenants: &mut FxHashMap<u32, RoaringBitmap>,
-    statuses: &mut FxHashMap<String, RoaringBitmap>,
-    categories: &mut FxHashMap<String, RoaringBitmap>,
-    years: &mut FxHashMap<u32, RoaringBitmap>,
+    tenants: &mut KeyedMap<u32, RoaringBitmap>,
+    statuses: &mut KeyedMap<String, RoaringBitmap>,
+    categories: &mut KeyedMap<String, RoaringBitmap>,
+    years: &mut KeyedMap<u32, RoaringBitmap>,
 ) -> io::Result<()> {
     let mut raw = Vec::with_capacity(64 * 1024);
     write_roaring_map(&mut raw, tenants)?;
@@ -2954,10 +2959,10 @@ fn write_roaring_binary(
 /// Lazily loaded Roaring filter/facet bitmap maps decoded from `roaring.bin` on first use.
 #[derive(Debug, Default)]
 pub struct RoaringMaps {
-    pub tenants: FxHashMap<u32, RoaringBitmap>,
-    pub statuses: FxHashMap<String, RoaringBitmap>,
-    pub categories: FxHashMap<String, RoaringBitmap>,
-    pub years: FxHashMap<u32, RoaringBitmap>,
+    pub tenants: KeyedMap<u32, RoaringBitmap>,
+    pub statuses: KeyedMap<String, RoaringBitmap>,
+    pub categories: KeyedMap<String, RoaringBitmap>,
+    pub years: KeyedMap<u32, RoaringBitmap>,
 }
 
 fn read_roaring(file: &Checked, with_categories: bool) -> io::Result<RoaringMaps> {
@@ -3054,7 +3059,7 @@ impl SortRuns {
     }
 
     fn runs<K, V>(
-        map: &FxHashMap<K, RoaringBitmap>,
+        map: &KeyedMap<K, RoaringBitmap>,
         docs: u32,
         value: impl Fn(&K) -> V,
     ) -> Option<Vec<(u32, V)>> {
@@ -3137,6 +3142,7 @@ impl MmapDocstoreIndex {
 }
 
 struct FilterMapCache {
+    /// So few entries that filters with the same hash do no harm, and each segment looks here in each search.
     map: FxHashMap<Arc<FilterSpec>, (CachedFilter, usize)>,
     order: VecDeque<Arc<FilterSpec>>,
     total_bytes: usize,
@@ -3972,8 +3978,8 @@ impl StoredSegment {
 mod tests {
     use super::{
         build_segment_from_docs, build_segments_from_jsonl, compact_segments_into_waves,
-        merge_lists, read_merge_keys, MergeKey, MmapSegment, OneByOne, SegmentTombstones,
-        DOC_DECODE_CACHE, KEPT_ROOM,
+        merge_lists, read_merge_keys, ArenaStrMap, MergeKey, MmapSegment, OneByOne,
+        SegmentTombstones, DOC_DECODE_CACHE, KEPT_ROOM,
     };
     use crate::checked::whole;
     use crate::clock::{Clock, Deadline, Ticks};
@@ -4038,6 +4044,19 @@ mod tests {
         std::fs::write(dir.join("index/seg_1"), "").unwrap();
         assert_eq!(build().kind(), std::io::ErrorKind::AlreadyExists);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn each_table_of_words_has_an_order_of_its_own() {
+        let places = || {
+            let mut words = ArenaStrMap::with_capacity(64);
+            (0..60).for_each(|n| {
+                words.insert(&format!("word{n}"), ());
+            });
+            assert!((0..60).all(|n| words.get_idx(&format!("word{n}")) == Some(n)));
+            words.table
+        };
+        assert_ne!(places(), places());
     }
 
     /// A segment with 30,000 words, in a folder of its own.

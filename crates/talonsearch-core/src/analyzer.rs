@@ -62,6 +62,7 @@ impl RecentStems {
             self.slots.clear();
             self.slots.resize(STEM_CACHE_SLOTS, Default::default());
         }
+        // Words with the same slot take it from each other, and nothing more.
         let mut hasher = FxHasher::default();
         hasher.write(lower.as_bytes());
         let slot = &mut self.slots[hasher.finish() as usize % STEM_CACHE_SLOTS];

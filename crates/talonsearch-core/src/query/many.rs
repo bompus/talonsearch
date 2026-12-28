@@ -27,12 +27,12 @@ use crate::codec::idf;
 use crate::doc::{
     FacetCounts, QueryKind, SearchHit, SearchProfile, SearchRequest, SearchResponse, SortBy,
 };
+use crate::keyed::KeyedSet;
 use crate::memtable::CanonicalKey;
 use crate::schema::IndexSchema;
 use crate::segment::MmapSegment;
 use crate::snippet::STRETCH;
 use rayon::prelude::*;
-use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use std::cell::OnceCell;
 use std::cmp::Ordering;
@@ -279,7 +279,7 @@ fn stems_of_patterns(parts: &[Part<'_>], schema: &IndexSchema, query: &QueryKind
         | QueryKind::Infix { needle: word, .. }
         | QueryKind::Fuzzy { term: word, .. } => (vec![lowercase(word)], false),
         QueryKind::InfixTerms { needles, require_all, .. } => {
-            let mut seen = FxHashSet::default();
+            let mut seen = KeyedSet::default();
             let words = needles.iter().map(|n| lowercase(n)).filter(|n| seen.insert(n.clone()));
             (words.collect(), *require_all)
         }

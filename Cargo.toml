@@ -75,6 +75,7 @@ strip = false
 arc-swap = "1.7"
 bitpacking = "0.9"
 crc32fast = "1.4"
+foldhash = "0.2"
 memchr = "2.8"
 memmap2 = "0.9"
 bun_malloc = { path = "crates/bun-malloc" }

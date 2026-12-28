@@ -2,7 +2,6 @@
 
 use crate::config::{fail, Mode, Source};
 use crate::tables::followed_query;
-use rustc_hash::FxHashSet;
 use serde_json::json;
 use std::borrow::Cow;
 use std::cell::Cell;
@@ -17,6 +16,7 @@ use std::thread;
 use std::time::Duration;
 use talonsearch_cdc_common::followed::{inner_query, Gate};
 use talonsearch_cdc_common::{write_atomic_file, Column, RowLayout, RowReader, TableMapping};
+use talonsearch_core::keyed::KeyedSet;
 use talonsearch_core::mapping::xxh64;
 use talonsearch_core::{
     sync_dir, DocInput, DocMapper, FillThreads, FilterSpec, SyncReport, TalonEngine,
@@ -328,7 +328,7 @@ impl Database {
             (None, None) => return Err(fail("source needs `table` or `query`")),
         };
         let mut layout: Option<RowLayout> = None;
-        let mut ids: FxHashSet<u64> = FxHashSet::default();
+        let mut ids: KeyedSet<u64> = KeyedSet::default();
         let mut seen = 0usize;
         let mut enough = false;
         let res = self.query(&sql, |cols, row| {

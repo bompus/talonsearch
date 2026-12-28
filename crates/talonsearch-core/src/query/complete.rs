@@ -14,6 +14,7 @@ use crate::clock::{Clock, Ticks};
 use crate::dict::{TermMeta, TermStringCache};
 use crate::doc::{DocInput, FieldMask, FilterSpec, MAX_QUERY_BYTES};
 use crate::fold::{in_word, is_mark, shown, with_ending};
+use crate::keyed::{KeyedMap, KeyedSet};
 use crate::mapping::DocMapper;
 use crate::memtable::TableFilter;
 use crate::schema::{IndexSchema, StemmerMode};
@@ -22,7 +23,6 @@ use crate::text_query;
 use bitpacking::{BitPacker, BitPacker4x};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
-use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::io;
@@ -304,13 +304,13 @@ fn in_memory(
 
 /// For each stem that is `wanted`, the words in some texts that start with what was typed, and how often. A long
 /// text can have millions of others.
-type Forms = FxHashMap<String, FxHashMap<String, u32>>;
+type Forms = KeyedMap<String, KeyedMap<String, u32>>;
 
 fn read_forms(
     doc: &DocInput,
     typed: &str,
     analyzer: Analyzer,
-    wanted: &FxHashMap<String, Known>,
+    wanted: &KeyedMap<String, Known>,
     forms: &mut Forms,
     ticks: &Ticks<'_>,
 ) {
@@ -467,7 +467,7 @@ pub(crate) fn complete<'a>(
         segments.iter().map(start).unzip()
     };
     let ticks = &Ticks::new(clock);
-    let mut all: FxHashMap<String, Known> = FxHashMap::default();
+    let mut all: KeyedMap<String, Known> = KeyedMap::default();
     for (p, part) in parts.iter().enumerate() {
         for (stem, n, places) in in_memory(p, part, filter, &starts, &short) {
             ticks.tick(1);
@@ -479,7 +479,7 @@ pub(crate) fn complete<'a>(
     // that nobody has named can still be more common than these over all, so more are named until none can.
     let (mut forms, mut counts) = (Forms::default(), 0);
     // Those of which no document that is read has the accents that were typed.
-    let mut others: FxHashSet<String> = FxHashSet::default();
+    let mut others: KeyedSet<String> = KeyedSet::default();
     loop {
         for (i, (stem, n, places)) in
             named.into_iter().enumerate().flat_map(|(i, l)| l.into_iter().map(move |w| (i, w)))
@@ -575,7 +575,7 @@ pub(crate) fn complete<'a>(
             places.sort_by_key(|(nth, _)| *nth);
             for &&(_, (index, segment, doc)) in places.iter().take(PLACES) {
                 let fits =
-                    |known: &FxHashMap<String, u32>| known.keys().any(|w| accents.fit(w) == 0);
+                    |known: &KeyedMap<String, u32>| known.keys().any(|w| accents.fit(w) == 0);
                 if others.contains(stem) || forms.get(stem).is_some_and(fits) {
                     break;
                 }
