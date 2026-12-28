@@ -176,6 +176,9 @@ describe.skipIf(!PG_BIN)("PostgreSQL, from a standby", () => {
       p = serve(dir, b.url);
       await ready(p);
       expect(p.log()).toContain("the failover lost changes this index already had");
+      // A copy on the next standby would have the name of the slot that `serve` makes there.
+      const isCopied = "SELECT failover FROM pg_replication_slots WHERE slot_type = 'logical'";
+      expect([slots(b), b.exec(isCopied)]).toEqual(["talonsearch_postgres_standby", "f"]);
       await isEqual(p, dir, b, 1001);
     } finally {
       await p.stop();

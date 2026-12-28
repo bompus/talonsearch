@@ -910,7 +910,7 @@ fn follow(
                     && pg::slot_position(&PgReplConfig { slot: own.clone(), ..cfg.clone() })?
                         .is_some()
             {
-                cfg.slot = own;
+                cfg.slot.clone_from(&own);
             }
             let asked = Database::Pg(cfg.clone());
             let ask = &*cfg;
@@ -978,7 +978,7 @@ fn follow(
                 talonsearch_core::log!("talonsearch: reading the tables again, because {why}");
             }
             if !resume {
-                create_slot(&db, &cfg.slot, server.is_standby)?;
+                create_slot(&db, &cfg.slot, server.is_standby, cfg.slot == own)?;
             }
             // Taken before the rows are read, so changes made meanwhile are replayed.
             let start = if resume { None } else { pg::slot_position(cfg)? };
@@ -1161,7 +1161,9 @@ fn wait_for_primary(cfg: &PgReplConfig, server: &ServerIdentity) -> io::Result<(
 }
 
 /// Makes the slot, in place of one that has older changes. From PostgreSQL 17 on it can move to a standby that takes over.
-fn create_slot(db: &Database, slot: &str, is_standby: bool) -> io::Result<()> {
+/// `stays` says that the slot has the name for a standby. PostgreSQL would copy one of a primary to its standbys
+/// under the same name, and `serve` could not use its own there.
+fn create_slot(db: &Database, slot: &str, is_standby: bool, stays: bool) -> io::Result<()> {
     let version = db.rows("SELECT current_setting('server_version_num')")?;
     let version = version.first().and_then(|r| r.first()?.as_deref()?.parse::<u32>().ok());
     if is_standby {
@@ -1172,7 +1174,7 @@ fn create_slot(db: &Database, slot: &str, is_standby: bool) -> io::Result<()> {
             "talonsearch: making a slot on the standby, which waits for a snapshot that the primary writes every 15s when it has changes; this on the primary ends the wait: SELECT pg_log_standby_snapshot()"
         );
     }
-    let can_move = !is_standby && version.is_some_and(|v| v >= 170_000);
+    let can_move = !is_standby && !stays && version.is_some_and(|v| v >= 170_000);
     let failover = if can_move { ", failover => true" } else { "" };
     db.setup(&format!(
         "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = {}",
