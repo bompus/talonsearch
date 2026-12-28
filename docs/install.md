@@ -48,6 +48,8 @@ npm install ~/talonsearch/packages/talonsearch
 
 `bun add ~/talonsearch/packages/talonsearch` does the same for a Bun project.
 
+A program made with `bun build --compile` takes the library beside itself, or in a folder `lib` there, and otherwise the one in `~/.local/lib`. It never takes one from the folder where it is started. Compile it with `--no-compile-autoload-dotenv --no-compile-autoload-bunfig` when people start it in folders that others made: otherwise Bun reads `.env` and `bunfig.toml` there, and these can name code to run.
+
 ### Python
 
 Needs Python 3.10 or later:

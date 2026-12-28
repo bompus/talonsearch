@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import path from "node:path";
 import {
   assertDocId,
   fieldWith,
@@ -157,6 +158,24 @@ export function libPathFromEnv(): string | undefined {
     throw new Error(`TALONSEARCH_LIB_PATH names a file that does not exist: ${file}`);
   }
   return file || undefined;
+}
+
+/**
+ * The library that belongs to this module: that of the installed release or of the checkout that `dir`,
+ * the folder of the module, is in. A bundler can put this code in a file of any program. The folders above
+ * that one can belong to others, so only the names of the folders say where it is.
+ */
+export function ownLibrary(dir: string, file: string): string | undefined {
+  const at = dir.replaceAll("\\", "/");
+  let library: string;
+  if (/\/talonsearch\/(current|releases\/[^/]+)\/sdk\/dist$/.test(at)) {
+    library = path.resolve(dir, "../../lib", file);
+  } else if (/\/packages\/talonsearch\/(src|dist)$/.test(at)) {
+    library = path.resolve(dir, "../../../target/release", file);
+  } else {
+    return undefined;
+  }
+  return existsSync(library) ? library : undefined;
 }
 
 export function cstr(s: string): Uint8Array {

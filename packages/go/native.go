@@ -218,6 +218,8 @@ type ffiResponse struct {
 	Error        string          `json:"error"`
 }
 
+const howToInstall = "to install it, see https://github.com/bompus/talonsearch/blob/main/docs/install.md, or name it in TALONSEARCH_LIB_PATH or NativeOptions.LibPath"
+
 func resolveLibPath(explicit string) (string, error) {
 	if explicit != "" {
 		return explicit, nil
@@ -235,15 +237,8 @@ func resolveLibPath(explicit string) (string, error) {
 	case "windows":
 		name = "talonsearch_ffi.dll"
 	}
-	candidates := []string{}
-	if _, srcFile, _, ok := runtime.Caller(0); ok {
-		repoRoot := filepath.Dir(filepath.Dir(filepath.Dir(srcFile)))
-		candidates = append(
-			candidates,
-			filepath.Join(repoRoot, "target", "release", name),
-			filepath.Join(repoRoot, "target", "debug", name),
-		)
-	}
+	_, srcFile, _, _ := runtime.Caller(0)
+	candidates := inCheckout(srcFile, name)
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		candidates = append(
 			candidates,
@@ -251,11 +246,13 @@ func resolveLibPath(explicit string) (string, error) {
 			filepath.Join(home, ".local", "lib", name),
 		)
 	}
-	candidates = append(
-		candidates,
-		filepath.Join("/usr/local/lib", name),
-		filepath.Join("/usr/lib", name),
-	)
+	if runtime.GOOS != "windows" {
+		candidates = append(
+			candidates,
+			filepath.Join("/usr/local/lib", name),
+			filepath.Join("/usr/lib", name),
+		)
+	}
 	for _, p := range candidates {
 		if _, err := os.Stat(p); err == nil {
 			if abs, err := filepath.Abs(p); err == nil {
@@ -264,7 +261,24 @@ func resolveLibPath(explicit string) (string, error) {
 			return p, nil
 		}
 	}
-	return name, nil
+	// The loader of Linux looks for a name in the folders of the system, those of others in the current folder too.
+	if runtime.GOOS == "linux" {
+		return name, nil
+	}
+	return "", fmt.Errorf("there is no %s; %s", name, howToInstall)
+}
+
+// The builds of the checkout that this file is in. With -trimpath a program knows no folder of its source, only
+// a path that would begin in the current folder. The folder of a downloaded module has no builds.
+func inCheckout(srcFile, name string) []string {
+	if !filepath.IsAbs(srcFile) || !strings.HasSuffix(filepath.ToSlash(filepath.Dir(srcFile)), "/packages/go") {
+		return nil
+	}
+	repoRoot := filepath.Dir(filepath.Dir(filepath.Dir(srcFile)))
+	return []string{
+		filepath.Join(repoRoot, "target", "release", name),
+		filepath.Join(repoRoot, "target", "debug", name),
+	}
 }
 
 func loadNativeAPI(explicitPath string) (*C.talon_api_t, error) {
@@ -286,7 +300,7 @@ func loadNativeAPI(explicitPath string) (*C.talon_api_t, error) {
 	rc := C.talon_load_api(cPath, api)
 	if rc != 0 {
 		C.free(unsafe.Pointer(api))
-		return nil, fmt.Errorf("failed to load %q (code=%d); to install it, see https://github.com/bompus/talonsearch/blob/main/docs/install.md, or name it in TALONSEARCH_LIB_PATH or NativeOptions.LibPath", resolved, int(rc))
+		return nil, fmt.Errorf("failed to load %q (code=%d); %s", resolved, int(rc), howToInstall)
 	}
 	loadedLibs[resolved] = api
 	return api, nil

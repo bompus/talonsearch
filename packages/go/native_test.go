@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -383,6 +384,23 @@ func TestLibraryPathFromTheEnvironment(t *testing.T) {
 	t.Setenv("TALONSEARCH_LIB_PATH", "")
 	if path, err := resolveLibPath(""); err != nil || !strings.Contains(path, "talonsearch_ffi") {
 		t.Fatalf("got %q, %v", path, err)
+	}
+}
+
+func TestLibraryIsNotTakenFromTheCurrentFolder(t *testing.T) {
+	module, err := filepath.Abs("bompus/talonsearch/packages/go@v0.1.0/native.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The first is what runtime.Caller says in a program that was built with -trimpath.
+	for _, srcFile := range []string{"github.com/bompus/talonsearch/packages/go/native.go", module} {
+		if got := inCheckout(srcFile, "lib.so"); got != nil {
+			t.Errorf("%s: got %q", srcFile, got)
+		}
+	}
+	_, srcFile, _, _ := runtime.Caller(0)
+	if got := inCheckout(srcFile, "lib.so"); filepath.IsAbs(srcFile) && len(got) != 2 {
+		t.Errorf("got %q", got)
 	}
 }
 

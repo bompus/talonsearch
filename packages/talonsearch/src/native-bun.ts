@@ -5,6 +5,7 @@ import {
   libPathFromEnv,
   nativeIndexClass,
   nativeLibFilename,
+  ownLibrary,
   type NativeBackend,
   type NativeIndexClass,
   type TalonNativeIndexBase,
@@ -25,11 +26,12 @@ const backendCache = new Map<string, NativeBackend>();
  * Resolution order:
  * 1. Explicit `explicitPath` argument
  * 2. `TALONSEARCH_LIB_PATH` environment variable, which must name an existing file
- * 3. Installed `@talonsearch/<platform>-<arch>`, found from this file, then from `process.cwd()`
- *    for a program made with `bun build --compile`
- * 4. Local workspace build (`target/release/<file>` from `process.cwd()`)
- * 5. Executable sibling (`<dirname(execPath)>/<file>` or `<dirname(execPath)>/lib/<file>`)
- * 6. User-installed atomic release (`${TALONSEARCH_PREFIX:-$HOME/.local}/share/talonsearch/current/lib/<file>` / `~/.local/lib/<file>`)
+ * 3. In a program made with `bun build --compile`, beside it: `<file>`, `lib/<file>` or
+ *    `node_modules/@talonsearch/<platform>-<arch>/<file>`. Otherwise the library of the installed release
+ *    or of the checkout that this file is in, then the installed `@talonsearch/<platform>-<arch>`
+ * 4. User-installed atomic release (`${TALONSEARCH_PREFIX:-$HOME/.local}/share/talonsearch/current/lib/<file>` / `~/.local/lib/<file>`)
+ *
+ * Never in the current folder: whoever made it could have put any code there.
  */
 export function resolveNativeLibraryPath(explicitPath?: string): string {
   if (explicitPath) {
@@ -41,50 +43,45 @@ export function resolveNativeLibraryPath(explicitPath?: string): string {
   }
 
   const file = nativeLibFilename();
-  const pkgDir = `${process.platform}-${process.arch}`;
-  const cwd = process.cwd();
-
-  try {
-    return Bun.resolveSync(`@talonsearch/${pkgDir}/${file}`, import.meta.dir);
-  } catch {
-    // Not installed next to this file, or this file is inside a compiled program.
-  }
-  const nmCandidate = path.join(cwd, "node_modules", "@talonsearch", pkgDir, file);
-  if (fs.existsSync(nmCandidate)) {
-    return nmCandidate;
-  }
-
-  const localRelease = path.join(cwd, "target", "release", file);
-  if (fs.existsSync(localRelease)) {
-    return localRelease;
-  }
-
-  const execDir = path.dirname(process.execPath);
-  const execSibling = path.join(execDir, file);
-  if (fs.existsSync(execSibling)) {
-    return execSibling;
-  }
-  const execLibSibling = path.join(execDir, "lib", file);
-  if (fs.existsSync(execLibSibling)) {
-    return execLibSibling;
+  const pkg = `@talonsearch/${process.platform}-${process.arch}`;
+  const candidates: string[] = [];
+  if (Bun.isStandaloneExecutable) {
+    // Bun would look for the package in the current folder too, and `import.meta.dir` can be the folder
+    // of the source on the computer that compiled it.
+    const dir = path.dirname(process.execPath);
+    candidates.push(
+      path.join(dir, file),
+      path.join(dir, "lib", file),
+      path.join(dir, "node_modules", pkg, file),
+    );
+  } else {
+    const own = ownLibrary(import.meta.dir, file);
+    if (own) {
+      return own;
+    }
+    try {
+      return Bun.resolveSync(`${pkg}/${file}`, import.meta.dir);
+    } catch {
+      // Not installed next to this file.
+    }
   }
 
   const prefix = process.env["TALONSEARCH_PREFIX"];
   const home = process.env["HOME"];
   const basePrefix = prefix || (home ? path.join(home, ".local") : "");
   if (basePrefix) {
-    const currentInstalled = path.join(basePrefix, "share", "talonsearch", "current", "lib", file);
-    if (fs.existsSync(currentInstalled)) {
-      return currentInstalled;
-    }
-    const userInstalled = path.join(basePrefix, "lib", file);
-    if (fs.existsSync(userInstalled)) {
-      return userInstalled;
-    }
+    candidates.push(
+      path.join(basePrefix, "share", "talonsearch", "current", "lib", file),
+      path.join(basePrefix, "lib", file),
+    );
+  }
+  const found = candidates.find((candidate) => fs.existsSync(candidate));
+  if (found) {
+    return found;
   }
 
   throw new Error(
-    `Could not locate TalonSearch native library (${file}). Install @talonsearch/${pkgDir}, set TALONSEARCH_LIB_PATH, or run \`cargo build --release -p talonsearch-ffi\`.`,
+    `Could not locate TalonSearch native library (${file}). Install ${pkg}, set TALONSEARCH_LIB_PATH, or run \`cargo build --release -p talonsearch-ffi\`.`,
   );
 }
 

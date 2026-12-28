@@ -648,6 +648,9 @@ final class TalonNativeIndex
         return new self($ffi, $handle);
     }
 
+    private const HOW_TO_INSTALL = 'To install it, see https://github.com/bompus/talonsearch/blob/main/docs/install.md, '
+        . 'or name it in TALONSEARCH_LIB_PATH or $libPath.';
+
     private static function loadLibrary(?string $explicitPath): FFI
     {
         if (!extension_loaded('ffi')) {
@@ -662,8 +665,7 @@ final class TalonNativeIndex
             } catch (\Throwable $e) {
                 throw new RuntimeException(
                     "Failed to load TalonSearch native library '{$resolved}': {$e->getMessage()}. "
-                    . 'To install it, see https://github.com/bompus/talonsearch/blob/main/docs/install.md, '
-                    . 'or name it in TALONSEARCH_LIB_PATH or $libPath.',
+                    . self::HOW_TO_INSTALL,
                     0,
                     $e,
                 );
@@ -707,13 +709,19 @@ final class TalonNativeIndex
             $candidates[] = rtrim($home, '/') . '/.local/share/talonsearch/current/lib/' . $fileName;
             $candidates[] = rtrim($home, '/') . '/.local/lib/' . $fileName;
         }
-        $candidates[] = '/usr/local/lib/' . $fileName;
-        $candidates[] = '/usr/lib/' . $fileName;
+        if (PHP_OS_FAMILY !== 'Windows') {
+            $candidates[] = '/usr/local/lib/' . $fileName;
+            $candidates[] = '/usr/lib/' . $fileName;
+        }
         foreach ($candidates as $path) {
             if (is_file($path)) {
                 return $path;
             }
         }
-        return $fileName;
+        // The loader of Linux looks for a name in the folders of the system, those of others in the current folder too.
+        if (PHP_OS_FAMILY === 'Linux') {
+            return $fileName;
+        }
+        throw new RuntimeException("There is no {$fileName}. " . self::HOW_TO_INSTALL);
     }
 }

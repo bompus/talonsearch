@@ -26,6 +26,11 @@ _FAST_MAX_LIMIT = 256
 _FLAG_EXACT_TOTAL = 1
 _FLAG_PROXIMITY = 2
 
+_HOW_TO_INSTALL = (
+    "To install it, see https://github.com/bompus/talonsearch/blob/main/docs/install.md, "
+    "or name it in TALONSEARCH_LIB_PATH or lib_path."
+)
+
 _LIB_CACHE: dict[str, ctypes.CDLL] = {}
 
 
@@ -59,14 +64,17 @@ def _resolve_library_path(explicit_path: str | None) -> str:
         (
             Path.home() / ".local/share/talonsearch/current/lib" / filename,
             Path.home() / ".local" / "lib" / filename,
-            Path("/usr/local/lib") / filename,
-            Path("/usr/lib") / filename,
         )
     )
+    if sys.platform != "win32":
+        candidates.extend((Path("/usr/local/lib") / filename, Path("/usr/lib") / filename))
     for candidate in candidates:
         if candidate.is_file():
             return str(candidate)
-    return filename
+    # The loader of Linux looks for a name in the folders of the system, those of others in the current folder too.
+    if sys.platform.startswith("linux"):
+        return filename
+    raise FileNotFoundError(f"There is no {filename}. {_HOW_TO_INSTALL}")
 
 
 def _load_library(explicit_path: str | None) -> ctypes.CDLL:
@@ -79,8 +87,7 @@ def _load_library(explicit_path: str | None) -> ctypes.CDLL:
     except OSError as exc:
         raise OSError(
             f"Could not load TalonSearch native library '{resolved}': {exc}. "
-            "To install it, see https://github.com/bompus/talonsearch/blob/main/docs/install.md, "
-            "or name it in TALONSEARCH_LIB_PATH or lib_path."
+            f"{_HOW_TO_INSTALL}"
         ) from exc
 
     c_char_p = ctypes.c_char_p
