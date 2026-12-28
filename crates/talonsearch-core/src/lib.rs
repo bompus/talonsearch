@@ -52,6 +52,7 @@ pub mod infix;
 mod ingest;
 mod json;
 pub mod keyed;
+mod lists;
 mod maintenance;
 pub mod mapping;
 pub mod memtable;

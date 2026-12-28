@@ -657,18 +657,6 @@ struct MaintenanceBody {
     threads: usize,
 }
 
-fn no_filter() -> Value {
-    serde_json::json!({})
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SyncBeginBody {
-    /// Limits which documents the sync may delete. Without it, that is all of them.
-    #[serde(default = "no_filter")]
-    filter: Value,
-}
-
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SyncCommitBody {
@@ -2142,18 +2130,6 @@ fn write_sync_report(json_buf: &mut Vec<u8>, report: SyncReport) -> HttpReply {
     ("200 OK", None)
 }
 
-fn parse_ids_body(mapper: &DocMapper, body: &[u8]) -> Result<Vec<DocRef>, String> {
-    let v =
-        read_json(body).map_err(|e| format!("invalid JSON: {e}. Expected {{\"ids\":[...]}}"))?;
-    let ids = match v {
-        Value::Object(mut o) => {
-            o.remove("ids").ok_or_else(|| "missing `ids`. Expected {\"ids\":[...]}".to_owned())?
-        }
-        other => other,
-    };
-    mapper.parse_ids(&ids)
-}
-
 fn path_id(mapper: &DocMapper, raw: &str) -> Result<DocRef, String> {
     // `+` is a literal in a path, unlike in a query string.
     mapper.parse_ref(&Value::String(percent_decode(&raw.replace('+', "%2B"))?))
@@ -2681,14 +2657,8 @@ fn dispatch_http(
             }
         }
         ("POST", Some("sync"), None) => {
-            let parsed: Result<SyncBeginBody, String> = if body.trim_ascii().is_empty() {
-                Ok(SyncBeginBody { filter: no_filter() })
-            } else {
-                read_json(body)
-                    .and_then(serde_json::from_value)
-                    .map_err(|e| format!("invalid sync body: {e}. Expected {{\"filter\":{{...}}}}"))
-            };
-            let scope = match parsed.and_then(|b| mapper.read_filter(b.filter)) {
+            let body = if body.trim_ascii().is_empty() { b"{}" } else { body };
+            let scope = match mapper.read_sync_body(body) {
                 Ok(s) => s,
                 Err(e) => {
                     write_json_err(json_buf, "invalid_body", &e);
@@ -2742,7 +2712,7 @@ fn dispatch_http(
             Err(e) => write_failed(json_buf, "sync_failed", &e),
         },
         ("DELETE", Some("documents"), None) => {
-            let ids = match parse_ids_body(mapper, body) {
+            let ids = match mapper.read_ids_body(body) {
                 Ok(ids) => ids,
                 Err(e) => {
                     write_json_err(json_buf, "invalid_body", &e);
@@ -2765,7 +2735,7 @@ fn dispatch_http(
             if lists::too_many_ids(body).is_some() {
                 return too_many(json_buf);
             }
-            let ids = match parse_ids_body(mapper, body) {
+            let ids = match mapper.read_ids_body(body) {
                 Ok(ids) if ids.len() > MAX_GET_DOCS => return too_many(json_buf),
                 Ok(ids) => ids,
                 Err(e) => {

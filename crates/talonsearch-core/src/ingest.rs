@@ -71,7 +71,8 @@ fn held_size(d: &DocInput) -> usize {
 #[derive(Debug)]
 pub(crate) struct SyncState {
     token: String,
-    scope: FilterSpec,
+    /// Shared, as it can have a very long list.
+    scope: Arc<FilterSpec>,
     keep: KeyedSet<u64>,
     /// IDs someone else wrote or deleted since the sync began. Their version is newer, so it wins.
     touched: KeyedSet<u64>,
@@ -318,7 +319,7 @@ impl EngineCore {
         let _w = self.write_lock.lock();
         *self.sync.lock() = Some(SyncState {
             token: token.clone(),
-            scope,
+            scope: Arc::new(scope),
             keep: KeyedSet::default(),
             touched: KeyedSet::default(),
             unwritten: KeyedSet::default(),
@@ -368,7 +369,7 @@ impl EngineCore {
         self.ensure_writable()?;
         self.make_room()?;
         let _w = self.write_lock.lock();
-        let scope = self.with_sync(token, |s| s.scope.clone())?;
+        let scope = self.with_sync(token, |s| Arc::clone(&s.scope))?;
         if let Some(d) = docs.iter().find(|d| !scope.matches_doc(d)) {
             let id = if d.key.is_empty() { d.id.to_string() } else { d.key.clone() };
             return Err(invalid_input(format!("document {id} is outside this sync's scope")));
@@ -569,7 +570,7 @@ impl EngineCore {
         token: &str,
         allow_empty: bool,
     ) -> io::Result<SyncReport> {
-        let scope = self.with_sync(token, |s| s.scope.clone())?;
+        let scope = self.with_sync(token, |s| Arc::clone(&s.scope))?;
         let live = self.live_ids(&scope)?;
         let stale = self.with_sync(token, |s| {
             if Arc::strong_count(&s.arriving) > 1 {

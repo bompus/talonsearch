@@ -24,7 +24,7 @@ pub use counts::{FieldCounts, LeftOut, OwnCount, RangeCount, ValueCount};
 pub use counts::{MAX_COUNTED_FIELDS, MAX_COUNTS};
 pub use few::Few;
 pub use filter::OwnFilter;
-pub(crate) use filter::{read_filter, Check};
+pub(crate) use filter::{merge_filters, read_filter, settle_filters, Check};
 pub(crate) use sort::{read_after, read_sort, SortBy};
 pub use sort::{After, OwnSort, MAX_SORTS};
 pub(crate) use table::Table;

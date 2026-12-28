@@ -1,8 +1,9 @@
 //! What a search asks of the caller's own fields.
 
 use super::values::{self, span, text_of, Values};
-use super::{FieldKind, OwnCount, MAX_VALUES_PER_FIELD};
+use super::{Few, FieldKind, OwnCount, MAX_VALUES_PER_FIELD};
 use crate::json::{Key, Wish};
+use crate::lists::{add_all, settle};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::hash::{Hash, Hasher};
@@ -36,6 +37,17 @@ impl Wanted {
             Self::Numbers(spans) => spans.len(),
         }
     }
+
+    /// Each value of `all` is a look of its own, and no document has more.
+    fn check_count(&self, how: How) -> Result<(), String> {
+        let count = self.count();
+        if how == How::All && count > MAX_VALUES_PER_FIELD {
+            return Err(format!(
+                "has {count} different values in `all`; the most is {MAX_VALUES_PER_FIELD}"
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// A list in order, with each value once. Most have one, and need no memory of their own for it.
@@ -53,6 +65,30 @@ impl<T: Ord> From<Vec<T>> for OneOrMore<T> {
         match <[T; 1]>::try_from(list) {
             Ok([one]) => Self::One(one),
             Err(list) => Self::Many(list),
+        }
+    }
+}
+
+impl<T: Ord> OneOrMore<T> {
+    fn into_list(self) -> Vec<T> {
+        match self {
+            Self::One(one) => vec![one],
+            Self::Many(list) => list,
+        }
+    }
+
+    fn append(&mut self, more: Self) {
+        let mut list = std::mem::replace(self, Self::Many(Vec::new())).into_list();
+        add_all(&mut list, more.into_list());
+        *self = Self::Many(list);
+    }
+
+    fn settle(&mut self) {
+        if let Self::Many(list) = self {
+            settle(list);
+            if list.len() == 1 {
+                *self = Self::One(list.remove(0));
+            }
         }
     }
 }
@@ -121,15 +157,7 @@ impl OwnFilter {
     /// Steps of a search to compare a document with it.
     pub(crate) fn steps(&self) -> u32 {
         // `all` looks for each value in the document, the others for each value of that in the list.
-        1 + if self.how == How::All { (self.count() / 16) as u32 } else { 0 }
-    }
-
-    /// How many values or ranges it names.
-    fn count(&self) -> usize {
-        match &self.wanted {
-            Wanted::Texts(texts) => texts.len(),
-            Wanted::Numbers(spans) => spans.len(),
-        }
+        1 + if self.how == How::All { (self.wanted.count() / 16) as u32 } else { 0 }
     }
 
     /// About how much memory it takes.
@@ -267,6 +295,40 @@ impl Check {
     }
 }
 
+/// Adds conditions that parts of longer lists gave. `settle_filters` ends this.
+pub(crate) fn merge_filters(filters: &mut Few<OwnFilter>, more: Few<OwnFilter>) {
+    for new in more {
+        let is_part = |f: &&mut OwnFilter| f.how == new.how && f.name == new.name;
+        let same =
+            filters.iter_mut().filter(is_part).find_map(|f| match (&mut f.wanted, &new.wanted) {
+                (Wanted::Texts(_), Wanted::Texts(_)) | (Wanted::Numbers(_), Wanted::Numbers(_)) => {
+                    Some(&mut f.wanted)
+                }
+                _ => None,
+            });
+        match (same, new.wanted) {
+            (Some(Wanted::Texts(list)), Wanted::Texts(more)) => list.append(more),
+            (Some(Wanted::Numbers(list)), Wanted::Numbers(more)) => list.append(more),
+            (_, wanted) => filters.extend([OwnFilter { wanted, ..new }]),
+        }
+    }
+}
+
+/// Puts the values of each condition in order, as `read_filter` does.
+pub(crate) fn settle_filters(filters: &mut Few<OwnFilter>) -> Result<(), String> {
+    for filter in filters.iter_mut() {
+        match &mut filter.wanted {
+            Wanted::Texts(list) => list.settle(),
+            Wanted::Numbers(list) => list.settle(),
+        }
+        filter
+            .wanted
+            .check_count(filter.how)
+            .map_err(|why| format!("filter `{}` {why}", filter.name))?;
+    }
+    Ok(())
+}
+
 /// Reads what a filter wants of the field `name`: a value, a list of which one is enough, or an
 /// object with `all`, `not`, `min`, `max` and `exists`, of which all must hold. Adds the conditions to `out`.
 pub(crate) fn read_filter(
@@ -306,13 +368,7 @@ impl Reading {
                         return Err("needs at least one value in `all`".to_owned());
                     }
                     let all = self.wanted(value)?;
-                    let count = all.count();
-                    // Each is a look of its own, and no document has more.
-                    if count > MAX_VALUES_PER_FIELD {
-                        return Err(format!(
-                            "has {count} different values in `all`; the most is {MAX_VALUES_PER_FIELD}"
-                        ));
-                    }
+                    all.check_count(How::All)?;
                     add(How::All, all);
                 }
                 Key::Not => add(How::None, self.wanted(value)?),
