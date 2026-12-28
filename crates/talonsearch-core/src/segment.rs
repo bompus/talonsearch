@@ -4306,6 +4306,7 @@ mod tests {
     #[test]
     fn words_that_could_not_be_read_are_read_again() {
         let (dir, path) = segment_with_many_words("words_again");
+        let clock = Clock::new(Some(0), None);
         let right = std::fs::read(&path).unwrap();
         let seg = MmapSegment::open(&dir).unwrap();
         // In place, because the segment has the file mapped.
@@ -4320,10 +4321,10 @@ mod tests {
         for letter in [None, Some(b'c')] {
             assert!(whole(|| Ok(words_of(&seg, letter))).is_err());
         }
-        assert!(whole(|| Ok(seg.infix().blocks_with(b"abc", false))).is_err());
+        assert!(whole(|| Ok(seg.infix().blocks_with(b"abc", false, &Ticks::new(&clock)))).is_err());
         overwrite(&right);
         assert!(words_of(&seg, None).len() > 20_000 && words_of(&seg, Some(b'c')).len() > 500);
-        assert_ne!(seg.infix().blocks_with(b"abc", false).len(), 0);
+        assert_ne!(seg.infix().blocks_with(b"abc", false, &Ticks::new(&clock)).len(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

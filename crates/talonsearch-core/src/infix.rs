@@ -7,6 +7,7 @@
 //! and `Grams` which blocks have three given letters.
 
 use crate::checked::Checked;
+use crate::clock::Ticks;
 use crate::codec::{read_varint, unpack_part, write_varint, MOST_PER_PACKED_BYTE};
 use crate::dict::{pack_checked, pack_prefix_u64, CheckedPacker, FrontCodedStrings, FC_BLOCK};
 use rayon::prelude::*;
@@ -343,7 +344,7 @@ impl InfixDict {
 
     /// The blocks that can have a word with `part`, which has two bytes or more, in order. With
     /// `title_code`, a block may be left out if only words of other fields have it.
-    pub fn blocks_with(&self, part: &[u8], title_code: bool) -> Vec<u32> {
+    pub(crate) fn blocks_with(&self, part: &[u8], title_code: bool, ticks: &Ticks<'_>) -> Vec<u32> {
         // Without a table of their own, words in a title or code are most of the words.
         let table = usize::from(title_code && !self.sections[5].is_empty());
         let lists = self.section(4 + 2 * table).unwrap_or_else(|e| self.file.stop(&e));
@@ -353,11 +354,32 @@ impl InfixDict {
             &lists[start as usize..grams.ends[at] as usize]
         };
         let unpack = |list: &[u8], blocks: &mut Vec<u32>| {
+            ticks.tick_list(list.len() as u32);
             let (mut cur, mut block) = (0, 0);
             while cur < list.len() {
                 block += read_varint(list, &mut cur);
                 blocks.push(block);
             }
+        };
+        // Leaves only those that are in `list` too. Both are in order.
+        let keep = |list: &[u8], blocks: &mut Vec<u32>| {
+            let (mut cur, mut block, mut at, mut kept) = (0, 0, 0, 0);
+            for turn in 0.. {
+                if cur == list.len() || at == blocks.len() {
+                    break;
+                }
+                ticks.turn(turn);
+                block += read_varint(list, &mut cur);
+                while at < blocks.len() && blocks[at] < block {
+                    at += 1;
+                }
+                if blocks.get(at) == Some(&block) {
+                    blocks[kept] = block;
+                    kept += 1;
+                    at += 1;
+                }
+            }
+            blocks.truncate(kept);
         };
         let mut blocks = Vec::new();
         if let [a, b] = *part {
@@ -365,26 +387,26 @@ impl InfixDict {
             let start = grams.keys.partition_point(|&key| key < from);
             let end = grams.keys.partition_point(|&key| key <= from | 0xff);
             (start..end).for_each(|at| unpack(list(at), &mut blocks));
-            blocks.sort_unstable();
+            ticks.sort(&mut blocks, u32::cmp);
             blocks.dedup();
             return blocks;
         }
-        let found: Option<Vec<&[u8]>> =
-            part.windows(3).map(|w| grams.keys.binary_search(&gram(w)).ok().map(list)).collect();
+        let of = |w: &[u8]| grams.keys.binary_search(&gram(w)).ok().map(list);
+        let found: Option<Vec<&[u8]>> = part.windows(3).map(of).collect();
         let Some(mut found) = found else {
             return blocks;
         };
-        found.sort_unstable_by_key(|list| list.len());
+        // Three letters that come again have the same list, which is read once.
+        found.sort_unstable_by_key(|list| (list.len(), list.as_ptr()));
+        found.dedup_by_key(|list| list.as_ptr());
         unpack(found[0], &mut blocks);
-        let mut others = Vec::new();
         for list in &found[1..] {
             // To look through a few blocks takes less time than another list.
             if blocks.len() <= 8 {
                 break;
             }
-            others.clear();
-            unpack(list, &mut others);
-            blocks.retain(|block| others.binary_search(block).is_ok());
+            ticks.tick_list(list.len() as u32);
+            keep(list, &mut blocks);
         }
         blocks
     }
@@ -604,6 +626,7 @@ struct Gram {
 pub(crate) mod tests {
     use super::{InfixDict, NewInfixDict, Spelling};
     use crate::checked::{whole, Checked};
+    use crate::clock::{Clock, Ticks};
     use std::collections::BTreeMap;
 
     /// Words of few letters, so that many share their start or a part, some of them long.
@@ -637,6 +660,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_search_of_some_blocks_finds_the_words_of_all() {
+        let clock = Clock::new(Some(0), None);
         // Around the 32 words of a block, the 256 of a part and the 16,384 that one thread takes.
         for count in [0, 1, 2, 31, 32, 33, 255, 256, 257, 3000, 40_000] {
             let mut all = words(count * 2, count + 1);
@@ -669,7 +693,7 @@ pub(crate) mod tests {
                         of_word.map(|(w, _)| w.clone()).collect()
                     };
                     let contains = |w: &[u8]| w.windows(part.len()).any(|at| at == part);
-                    let blocks = infix.blocks_with(part, title_code);
+                    let blocks = infix.blocks_with(part, title_code, &Ticks::new(&clock));
                     let blocks = blocks.into_iter().map(|b| b as usize).collect();
                     assert_eq!(find(blocks, &contains), want(&contains), "{count} {part:?}");
                     let starts = |w: &[u8]| w.starts_with(part);
@@ -689,6 +713,7 @@ pub(crate) mod tests {
         let all = words(300, 3);
         let right = bytes_of(&all);
         let path = std::env::temp_dir().join(format!("talon_infix_byte_{}", std::process::id()));
+        let clock = Clock::new(Some(0), None);
         for at in 4..right.len() {
             let mut bytes = right.clone();
             bytes[at] ^= 1;
@@ -710,7 +735,8 @@ pub(crate) mod tests {
                 });
                 has
             };
-            let is_right = whole(|| Ok(infix.blocks_with(b"ab", false).iter().all(has)));
+            let is_right =
+                whole(|| Ok(infix.blocks_with(b"ab", false, &Ticks::new(&clock)).iter().all(has)));
             assert!(read.is_err() || is_right.unwrap_or(true), "byte {at}");
         }
         std::fs::remove_file(&path).unwrap();

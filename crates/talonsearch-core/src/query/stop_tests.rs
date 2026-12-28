@@ -394,6 +394,23 @@ fn a_long_word_has_looks_in_it() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Many words have the same letters, and a part can have them thousands of times.
+#[test]
+fn a_part_with_the_same_letters_again_and_again_reads_their_words_once() {
+    let dir = std::env::temp_dir().join(format!("talon_stop_again_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let engine = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+    let body = (0..2_000).map(|n| format!("abcabcabc{n}")).collect::<Vec<_>>().join(" ");
+    engine.upsert_batch_live(vec![DocInput { id: 1, body, ..DocInput::default() }]).unwrap();
+    engine.flush_l0(1).unwrap();
+    let found = |part: &str| engine.search(&parse_query(part, 10)).unwrap().total_hits;
+    assert_eq!((found("*cabc19*"), found("*abc2000*"), found("*abcabcabcabc*")), (1, 0, 0));
+    let n = looks(&engine, &parse_query(&format!("*{}*", "abc".repeat(700)), 10), 0);
+    assert!((90..200).contains(&n), "{n} looks");
+    drop(engine);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A search in one document can take as long as in millions of them.
 #[test]
 fn a_long_document_has_looks_in_it() {

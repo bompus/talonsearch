@@ -610,7 +610,7 @@ fn resolve_end_tids(seg: &MmapSegment, end: &[u8], field_mask: FieldMask, out: &
     if end.is_empty() {
         return;
     }
-    let infix = seg.infix();
+    let (infix, ticks) = (seg.infix(), out.ticks);
     let mut find_in = |block: usize| {
         out.next_block();
         infix.for_each_in_block(block, end.len()..usize::MAX, |word, spelling| {
@@ -620,7 +620,7 @@ fn resolve_end_tids(seg: &MmapSegment, end: &[u8], field_mask: FieldMask, out: &
         });
     };
     if end.len() > 1 {
-        let blocks = infix.blocks_with(end, field_mask.is_title_or_code());
+        let blocks = infix.blocks_with(end, field_mask.is_title_or_code(), ticks);
         for block in blocks {
             find_in(block as usize);
         }
@@ -667,7 +667,7 @@ fn resolve_infix_tids(
     }
 
     let (infix, needle, ticks) = (seg.infix(), needle.as_bytes(), out.ticks);
-    for block in infix.blocks_with(needle, field_mask.is_title_or_code()) {
+    for block in infix.blocks_with(needle, field_mask.is_title_or_code(), ticks) {
         out.next_block();
         let (block, lengths) = (block as usize, needle.len()..usize::MAX);
         if infix.has_length(block, LONG_WORD, usize::MAX) {
@@ -723,7 +723,7 @@ fn resolve_fuzzy_tids(
         // or it swaps the two between them.
         let same_start = infix.blocks_with_prefix(&bytes[..first]);
         infix.for_each_near(same_start.clone(), bytes, 1, ticks, &mut find);
-        for block in infix.blocks_with(&bytes[first..], field_mask.is_title_or_code()) {
+        for block in infix.blocks_with(&bytes[first..], field_mask.is_title_or_code(), ticks) {
             if !same_start.contains(&(block as usize)) {
                 ticks.tick(4);
                 infix.for_each_in_block(
