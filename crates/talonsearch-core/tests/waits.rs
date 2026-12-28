@@ -5,7 +5,7 @@ use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
 use std::time::Duration;
-use talonsearch_core::{ParsedSearchRequest, TalonEngine};
+use talonsearch_core::{ParsedSearchRequest, SeveralIndexes, TalonEngine};
 
 /// Counts, filters and orders of many values in memory, beside writes, while every thread of the pool searches too. One that
 /// waits for the pool while it holds the table stops all of them: the writer waits for it, and the pool for
@@ -34,6 +34,9 @@ fn searches_in_memory_go_on_beside_writes_and_other_searches() {
         move || {
             let tags = &engine.search(&asked).unwrap().counts.unwrap()["tags"];
             assert_eq!(tags.without_value, 0);
+            // An index under two names would lock its memory twice.
+            let twice = SeveralIndexes::new(vec![("a", &engine), ("b", &engine)]).unwrap();
+            assert_eq!(twice.search(&asked).unwrap().hits.len(), asked.limit);
         }
     };
 

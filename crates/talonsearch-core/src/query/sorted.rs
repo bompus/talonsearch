@@ -13,7 +13,7 @@ use super::plan::has_score;
 use super::{Matched, Part};
 use crate::doc::{SearchRequest, SortBy};
 use crate::mapping::MAX_JS_INTEGER;
-use crate::memtable::{L0Exclude, L0Part};
+use crate::memtable::{L0Exclude, L0Memtable};
 use crate::own::order::{values_in, Order, SegmentOrder, SortValue, TableOrder};
 use crate::own::tally::Found;
 use crate::own::{to_value, Few, OwnSort, SortBy as By};
@@ -125,7 +125,9 @@ pub(super) fn page(
 /// read once it is their turn.
 enum List<'a> {
     Segment(SegmentOrder<'a>, usize, std::vec::IntoIter<u32>),
-    Memory(&'a L0Part<'a>, Order<'a>, std::vec::IntoIter<u32>),
+    /// The slots. No list keeps the lock of its memory, because a search that waits for a second one while it
+    /// has the first can stop two writers and itself for ever.
+    Memory(&'a L0Memtable, Order<'a>, std::vec::IntoIter<u32>),
 }
 
 impl List<'_> {
@@ -135,10 +137,12 @@ impl List<'_> {
                 let doc = docs.next()?;
                 Some((hit(in_order.seg.external_id(doc), *at, doc), in_order.values(doc)))
             }
-            Self::Memory(part, order, places) => {
-                let place = places.next()?;
-                let id = part.docs[place as usize].doc.id;
-                Some((hit(id, MEMORY, part.base + place), values_in(&part.own, *order, place)))
+            Self::Memory(l0, order, slots) => {
+                let slot = slots.next()?;
+                let tables = l0.read();
+                let (part, place) = tables.at(slot)?;
+                let id = part.docs[place].doc.id;
+                Some((hit(id, MEMORY, slot), values_in(&part.own, *order, place as u32)))
             }
         }
     }
@@ -204,15 +208,18 @@ fn first(parts: &[Part<'_>], found: &[Matched], order: Order<'_>, count: usize) 
         segments.into_par_iter().filter_map(of_segment).collect()
     };
     let after = order.values_after();
-    let has_slots = |matched: &Matched| !matched.slots.is_empty();
-    let in_memory: Vec<_> =
-        parts.iter().zip(found).map(|(part, m)| has_slots(m).then(|| part.l0.read())).collect();
-    for (index, (tables, matched)) in in_memory.iter().zip(found).enumerate() {
+    for (index, (part, matched)) in parts.iter().zip(found).enumerate() {
+        if matched.slots.is_empty() {
+            continue;
+        }
         let order = Order { index, ..order };
-        for (part, places) in tables.iter().flat_map(|tables| tables.places_of(&matched.slots)) {
-            let id = |place: u32| part.docs[place as usize].doc.id;
-            let first = TableOrder::new(&part.own, order, &after).first(&places, count, id);
-            lists.push((index, List::Memory(part, order, first.into_iter())));
+        for (table, places) in part.l0.read().places_of(&matched.slots) {
+            let id = |place: u32| table.docs[place as usize].doc.id;
+            let mut first = TableOrder::new(&table.own, order, &after).first(&places, count, id);
+            for place in &mut first {
+                *place += table.base;
+            }
+            lists.push((index, List::Memory(part.l0, order, first.into_iter())));
         }
     }
     let head = |list: usize, (index, hits): &mut (usize, List<'_>)| {
