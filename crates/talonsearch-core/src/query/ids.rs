@@ -724,7 +724,6 @@ fn docs_with_word(
     let mut docs = DocCollector::new(seg, expected);
     let mut positions = Vec::new();
     for &(mut word) in words {
-        ticks.tick_list(word.meta.df);
         if by_title {
             // Words in titles have lists of their own.
             let Some(meta) = seg.resolve_title_meta(word.tid, word.meta) else { continue };
@@ -732,17 +731,18 @@ fn docs_with_word(
         }
         let leap = possible.saturating_mul(LEAP) < u64::from(word.meta.df);
         if every && !leap {
-            docs.insert_term(postings, bp, word, allowed, bounds);
+            docs.insert_term(postings, bp, word, allowed, bounds, ticks);
             continue;
         }
+        ticks.tick_list(word.meta.df);
         let mut block = DecodedPosBlock::default();
         let mut list = PostingCursor::new(postings, word);
         let mut has = |list: &mut PostingCursor<'_>| {
-            ticks.tick(1);
             every || fields.have(seg, bp, list, (&mut block, &mut positions), ticks)
         };
         if let Some(allowed) = allowed.filter(|_| leap) {
             for doc in allowed {
+                ticks.tick(1);
                 let at = list.advance_to(bp, doc);
                 if list.exhausted {
                     break;
@@ -754,9 +754,20 @@ fn docs_with_word(
             continue;
         }
         let mut doc = list.advance_to(bp, bounds.0);
-        while !list.exhausted && doc <= bounds.1 {
-            if allowed.is_none_or(|a| a.contains(doc)) && has(&mut list) {
-                docs.insert(doc);
+        let mut stop = Ticks::stretch(word.meta.df, doc, bounds.1);
+        while !list.exhausted {
+            if doc > stop {
+                if doc > bounds.1 {
+                    break;
+                }
+                ticks.look();
+                stop = Ticks::stretch(word.meta.df, doc, bounds.1);
+            }
+            if allowed.is_none_or(|a| a.contains(doc)) {
+                ticks.tick(1);
+                if has(&mut list) {
+                    docs.insert(doc);
+                }
             }
             doc = list.next_doc(bp);
         }

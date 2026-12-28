@@ -417,6 +417,42 @@ fn a_part_with_the_same_letters_again_and_again_reads_their_words_once() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// One word can be in all documents, also in those that a filter leaves out.
+#[test]
+fn a_long_list_has_looks_in_it() {
+    const DOCS: u64 = 3_000;
+    let dir = std::env::temp_dir().join(format!("talon_stop_list_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let engine = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+    // Few of the documents have one of many words, whose lists are added up in turn then.
+    let doc = |n: u64| DocInput {
+        id: n + 1,
+        category: ["red", "blue"][n as usize % 2].into(),
+        body: format!("mug tea leaf{} {}", n % 200, ["cup", "jug"][n as usize % 2]),
+        ..DocInput::default()
+    };
+    engine.upsert_batch_live((0..DOCS).map(doc).collect()).unwrap();
+    engine.upsert_batch_live(vec![DocInput { id: DOCS + 1, ..DocInput::default() }]).unwrap();
+    engine.flush_l0(1).unwrap();
+    let blue = FilterSpec { category: Some("blue".into()), ..FilterSpec::default() };
+    for (typed, filter, way, total, least) in [
+        ("mug", None, 1, DOCS, 20),
+        ("cup", Some(&blue), 1, 0, 10),
+        ("@body cup", Some(&blue), 1, 0, 20),
+        ("mug -tea", None, 0, 0, 20),
+        ("*ea*", None, 0, DOCS, 260),
+        ("*ea* *mu*", None, 0, DOCS, 270),
+    ] {
+        let filter = filter.cloned().unwrap_or_default();
+        let req = SearchRequest { filter, ..parse_query(typed, 10) };
+        assert_eq!(engine.search(&req).unwrap().total_hits, total, "{typed}");
+        let n = looks(&engine, &req, way);
+        assert!(n >= least, "{typed}: {n} looks");
+    }
+    drop(engine);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// With weights, a phrase of one word 255 times would take 255 times as long.
 #[test]
 fn the_places_of_a_word_that_a_phrase_repeats_are_counted_once() {

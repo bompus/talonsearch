@@ -707,7 +707,7 @@ pub(super) fn search_l1_terms_general(
                 start.ticks.tick_list(list.0.documents());
                 scan!(&mut list, hi_bound, false, |d, sc, _| *scores.slot(d) += sc);
             }
-            scores.drain(|d, sc| {
+            scores.drain(start.ticks, |d, sc| {
                 total += 1;
                 if need_bm {
                     matched_bm.insert(d);
@@ -904,7 +904,15 @@ pub(super) fn search_l1_groups_and(
             for (mut c, mut pos_cache) in groups[g].iter().map(open) {
                 ticks.tick_list(c.documents());
                 let mut d = c.advance_to(bp, from);
-                while !c.exhausted && d <= hi_bound {
+                let mut stop = Ticks::stretch(c.documents(), d, hi_bound);
+                while !c.exhausted {
+                    if d > stop {
+                        if d > hi_bound {
+                            break;
+                        }
+                        ticks.look();
+                        stop = Ticks::stretch(c.documents(), d, hi_bound);
+                    }
                     let candidate = if step == 0 {
                         doc_passes_filter(d, filter_bm, filter_range, has_tombstones, tombstones)
                     } else {
@@ -928,12 +936,13 @@ pub(super) fn search_l1_groups_and(
                 }
             }
             kept.clone_from(&group.seen);
-            group.drain(|d, score| {
+            group.drain(ticks, |d, score| {
                 let sum = &mut sums[d as usize];
                 *sum = whole_score(score) + if step == 0 { 0 } else { *sum };
             });
         }
         for (i, &word) in kept.iter().enumerate() {
+            ticks.turn(i);
             let mut bits = word;
             while bits != 0 {
                 let d = i as u32 * 64 + bits.trailing_zeros();
@@ -2644,8 +2653,9 @@ impl SegmentScores {
     }
 
     /// Calls `hit(doc, score)` in doc order and empties the scores.
-    fn drain(&mut self, mut hit: impl FnMut(u32, f32)) {
+    fn drain(&mut self, ticks: &Ticks<'_>, mut hit: impl FnMut(u32, f32)) {
         for (i, word) in self.seen.iter_mut().enumerate() {
+            ticks.turn(i);
             let mut bits = std::mem::take(word);
             while bits != 0 {
                 let doc = i * 64 + bits.trailing_zeros() as usize;
@@ -2944,9 +2954,17 @@ pub(super) fn search_or_exact(
     if let Some(mut all) = SegmentScores::if_smaller(seg, total_terms, 0) {
         for sm in metas {
             ticks.tick_list(sm.meta.df);
-            scan!(&mut open(sm), hi_bound, |d, score, _| *all.slot(d) += score);
+            let mut list = open(sm);
+            loop {
+                let stop = Ticks::stretch(sm.meta.df, list.current_doc(), hi_bound);
+                scan!(&mut list, stop, |d, score, _| *all.slot(d) += score);
+                if list.exhausted || list.current_doc() > hi_bound {
+                    break;
+                }
+                ticks.look();
+            }
         }
-        all.drain(|d, score| {
+        all.drain(ticks, |d, score| {
             total_hits += 1;
             if let Some(ref mut acc) = facet_acc {
                 acc.insert(d);

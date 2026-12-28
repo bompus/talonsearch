@@ -294,7 +294,9 @@ impl DocCollector {
         sm: ScoredMeta,
         filter_bm: Option<&RoaringBitmap>,
         (lo, hi): (u32, u32),
+        ticks: &Ticks<'_>,
     ) {
+        ticks.tick_list(sm.meta.df);
         if sm.meta.is_pulsed() {
             let d = sm.meta.pulsed_doc();
             if d >= lo && d <= hi {
@@ -307,10 +309,15 @@ impl DocCollector {
         if lo > 0 && !cursor.seek_block(lo) {
             return;
         }
+        let mut stop = Ticks::stretch(sm.meta.df, cursor.hdr.first_doc, hi);
         loop {
             let hdr = cursor.hdr;
-            if hdr.first_doc > hi {
-                break;
+            if hdr.first_doc > stop {
+                if hdr.first_doc > hi {
+                    break;
+                }
+                ticks.look();
+                stop = Ticks::stretch(sm.meta.df, hdr.first_doc, hi);
             }
             let skip_block = filter_bm
                 .is_some_and(|fbm| fbm.range_cardinality(hdr.first_doc..=hdr.last_doc) == 0);
@@ -351,8 +358,7 @@ pub(super) fn docs_with_any(
     let bounds = filter_doc_bounds(filter_bm, filter_range).unwrap_or((0, u32::MAX));
     let mut docs = DocCollector::new(seg, metas.iter().map(|m| u64::from(m.meta.df)).sum());
     for &sm in metas {
-        ticks.tick_list(sm.meta.df);
-        docs.insert_term(&seg.postings, bp, sm, filter_bm, bounds);
+        docs.insert_term(&seg.postings, bp, sm, filter_bm, bounds, ticks);
     }
     let mut docs = docs.into_bitmap();
     if let Some(bm) = filter_bm {

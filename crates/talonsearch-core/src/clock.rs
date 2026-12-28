@@ -29,6 +29,9 @@ pub(crate) const TURNS: usize = if cfg!(test) { 4 } else { 4_096 };
 pub(crate) const PIECE: u32 = if cfg!(test) { 16 } else { 1 << 16 };
 pub(crate) const PIECE_STEPS: u32 = 256;
 
+/// Documents of a segment that one list is read for between two looks.
+pub(crate) const STRETCH: u32 = if cfg!(test) { 64 } else { 1 << 18 };
+
 /// `docs` in parts of `PIECE`.
 pub(crate) fn in_pieces(docs: &RoaringBitmap) -> impl Iterator<Item = roaring::bitmap::Iter<'_>> {
     let whole = docs.len() <= u64::from(PIECE);
@@ -261,6 +264,17 @@ impl<'a> Ticks<'a> {
     #[inline]
     pub(crate) fn tick_list(&self, documents: u32) {
         self.tick(1 + documents / 1_024);
+    }
+
+    /// Where to stop for a look when a list with so many documents is read from `doc` to `last`. A short list
+    /// is read at once.
+    #[inline]
+    pub(crate) fn stretch(documents: u32, doc: u32, last: u32) -> u32 {
+        if documents > STRETCH {
+            last.min(doc.saturating_add(STRETCH))
+        } else {
+            last
+        }
     }
 }
 
