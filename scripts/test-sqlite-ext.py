@@ -182,16 +182,18 @@ def check_own_fields(con: sqlite3.Connection, tmp: str) -> None:
 
 
 PLAIN = (
-    "CREATE TABLE plain(id INTEGER PRIMARY KEY, title TEXT, price NUMERIC, brand TEXT, made_at TEXT, "
+    "CREATE TABLE IF NOT EXISTS plain(id INTEGER PRIMARY KEY, title TEXT, price NUMERIC, brand TEXT, made_at TEXT, "
     "in_stock INTEGER, category TEXT, status TEXT, score REAL, highlighted_title TEXT, snippet TEXT)"
 )
 SHOWN = "title, price, brand, made_at, in_stock, category, status"
 
 
 def fill_plain(con: sqlite3.Connection) -> None:
-    """Makes an ordinary table of what the columns of `goods` show, with what a search by relevance says."""
-    con.execute("DROP TABLE IF EXISTS plain")
+    """Makes an ordinary table of what the columns of `goods` show, with what a search by relevance says.
+
+    A table that is there stays, because SQLite makes all its plans again when one goes."""
     con.execute(PLAIN)
+    con.execute("DELETE FROM plain")
     con.execute(f"INSERT INTO plain(id, {SHOWN}) SELECT rowid, {SHOWN} FROM goods")
     found = con.execute("SELECT score, highlighted_title, snippet, rowid FROM goods WHERE goods MATCH 'mug'").fetchall()
     con.executemany("UPDATE plain SET score = ?, highlighted_title = ?, snippet = ? WHERE id = ?", found)
@@ -268,6 +270,8 @@ def check_order_and_lower_ends(con: sqlite3.Connection, tmp: str, lists: bool, e
         assert set(con.execute(want.format("goods"), args)) == set(con.execute(want.format("plain"), args)), want
     # Statements that SQLite has made its plan for, before each of these rows is there.
     late = [query for query in asked if "LIMIT" in query[0]][:16]
+    # The first list is the first row of this one.
+    late.append((f"SELECT {{id}}, {SHOWN} FROM {{table}} ORDER BY price DESC LIMIT 3", [], 2))
     for i, row in enumerate(([None] * 4, ["[3,1]", "[1]", '["2025-01-01","2027-01-01"]', "[true,false]"], [2, "Zed", None, 1])):
         for sql, args, by in late:
             compare(sql, args, by)
