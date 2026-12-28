@@ -327,6 +327,12 @@ fn intersect_category(filter: &mut FilterSpec, c: String) -> bool {
 
 /// Reads the column `filter` of a query.
 fn read_filter_json(mapper: &DocMapper, raw: &str) -> Result<FilterSpec, String> {
+    // As over HTTP, where an index without settings of its own takes null for what is not given.
+    if mapper.is_plain() {
+        if let Ok(filter) = serde_json::from_str(raw) {
+            return Ok(filter);
+        }
+    }
     // A field that is repeated could narrow the search less than its first value.
     let given = read_json_object(raw.as_bytes()).map_err(|e| e.to_string());
     let filter = given.and_then(|given| mapper.read_filter(Value::Object(given)));

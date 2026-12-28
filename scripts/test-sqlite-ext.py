@@ -668,6 +668,10 @@ def main() -> int:
                 raise AssertionError(f"a null {key} in `filter` returned {rows}")
             except sqlite3.OperationalError as e:
                 assert f"filter `{key}` has no value" in str(e), e
+        # As over HTTP: what a program leaves empty in its own filter type limits nothing.
+        unset = {"status": None, "statuses": None, "category": None, "categories": None, "year_min": None, "year_max": None}
+        rows = con.execute("SELECT rowid FROM docs WHERE filter = ?", (json.dumps({"tenant_id": 10} | unset),)).fetchall()
+        assert rows and rows == con.execute("SELECT rowid FROM docs WHERE tenant_id = 10").fetchall(), rows
         assert con.execute("SELECT rowid FROM docs WHERE docs MATCH NULL").fetchall() == []
         assert con.execute(
             "SELECT rowid FROM docs WHERE filter = '{\"tenant_id\":10}' AND tenant_id = 20"
