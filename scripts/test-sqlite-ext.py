@@ -305,6 +305,23 @@ def check_marks(con: sqlite3.Connection, tmp: str) -> None:
     con.execute("DROP TABLE marks")
 
 
+def check_quotes(con: sqlite3.Connection, tmp: str) -> None:
+    """In a quoted argument, two of its quotes are one."""
+    path = f"{tmp}/it's 5\" wide"
+    names = {"seller's price": "number", 'size "inch"': "number"}
+    price, size = ('"' + name.replace('"', '""') + '"' for name in names)
+    columns = f"{price}, {size}"
+    for quote in ("'", '"'):
+        quoted = [quote + text.replace(quote, quote * 2) + quote for text in (path, json.dumps(names))]
+        for _ in range(2):
+            con.execute(f"CREATE VIRTUAL TABLE quoted USING talonsearch(path={quoted[0]}, filters={quoted[1]})")
+            con.execute(f"INSERT INTO quoted(rowid, title, {columns}) VALUES (1, 'mug', 5, 7)")
+            row = con.execute(f"SELECT {columns} FROM quoted WHERE {price} = 5").fetchall()
+            assert row == [(5, 7)], row
+            con.execute("DROP TABLE quoted")
+    assert Path(path).is_dir()
+
+
 def check_taken_names(con: sqlite3.Connection, tmp: str) -> None:
     """A field whose name is taken has no column, and a write would lose its values."""
     for name in ("code", "RowId", "_rowid_", "oid", "taken"):
@@ -431,6 +448,7 @@ def main() -> int:
         for lists, empty, place in itertools.product((False, True), (False, True), ("memory", "both", "disk")):
             check_order_and_lower_ends(con, tmp, lists, empty, place)
         check_marks(con, tmp)
+        check_quotes(con, tmp)
         check_taken_names(con, tmp)
         check_updates(con, tmp)
 

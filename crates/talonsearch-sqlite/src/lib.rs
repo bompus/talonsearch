@@ -634,15 +634,14 @@ impl TalonVtab {
     }
 }
 
-fn unquote_arg(s: &str) -> &str {
+/// The text of an argument. In quotes, two of them are one, as everywhere in SQL.
+fn unquote_arg(s: &str) -> String {
     let t = s.trim();
-    if t.len() >= 2
-        && ((t.starts_with('\'') && t.ends_with('\'')) || (t.starts_with('"') && t.ends_with('"')))
-    {
-        &t[1..t.len() - 1]
-    } else {
-        t
-    }
+    let inside = |quote: &str| {
+        let text = t.strip_prefix(quote)?.strip_suffix(quote)?;
+        Some(text.replace(&quote.repeat(2), quote))
+    };
+    inside("'").or_else(|| inside("\"")).unwrap_or_else(|| t.to_owned())
 }
 
 fn parse_stemmer(s: &str) -> Result<StemmerMode, String> {
@@ -690,14 +689,14 @@ unsafe fn connect_or_create(
         let val = unquote_arg(v);
         match key.as_str() {
             "path" | "index_dir" => index_path = Some(PathBuf::from(val)),
-            "stemmer" => match parse_stemmer(val) {
+            "stemmer" => match parse_stemmer(&val) {
                 Ok(m) => schema.stemmer = m,
                 Err(e) => {
                     set_err(a, pz_err, &e);
                     return SQLITE_ERROR;
                 }
             },
-            "filters" => match serde_json::from_str(val) {
+            "filters" => match serde_json::from_str(&val) {
                 Ok(filters) => schema.filters = filters,
                 Err(e) => {
                     set_err(a, pz_err, &format!("invalid filters: {e}"));
