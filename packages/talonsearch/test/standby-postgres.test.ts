@@ -18,10 +18,10 @@ import { PG_BIN, pgCtl } from "./postgres.ts";
 
 describe.skipIf(!PG_BIN)("PostgreSQL, from a standby", () => {
   afterAll(stopServers);
-  const make = async (name: string) => {
+  const make = async (name: string, settings = "") => {
     const a = await primary(name);
     a.exec("CREATE PUBLICATION talonsearch FOR TABLE t, other");
-    const b = await standby(a);
+    const b = await standby(a, "standby", settings);
     // Only follows, so READY means that the index is filled.
     const dir = project(`standby-${name}`, {
       http: "none",
@@ -125,6 +125,36 @@ describe.skipIf(!PG_BIN)("PostgreSQL, from a standby", () => {
       await isEqual(p, dir, b, 1000);
     } finally {
       await end();
+      await p.stop();
+    }
+  }, 150_000);
+
+  test.concurrent("reads again when the standby had to give up the slot", async () => {
+    const settings = "hot_standby_feedback=off\nmax_standby_streaming_delay=0\n";
+    const { a, b, dir } = await make("conflict", settings);
+    const p = serve(dir, b.url);
+    try {
+      await ready(p, a);
+      for (const sql of ["CREATE TABLE gone (n int)", "DROP TABLE gone", "VACUUM pg_class"]) {
+        a.exec(sql);
+      }
+      await ready(p, a, 2);
+      expect(p.log()).toContain("because the replication slot is gone");
+      await isEqual(p, dir, a, 1000);
+    } finally {
+      await p.stop();
+    }
+  }, 150_000);
+
+  test.concurrent("a primary with a slot of another program under the standby's name", async () => {
+    const { a, dir } = await make("foreign");
+    a.exec("SELECT pg_create_physical_replication_slot('talonsearch_postgres_standby')");
+    const p = serve(dir, a.url);
+    try {
+      await ready(p);
+      expect(slots(a)).toBe("talonsearch_postgres");
+      await isEqual(p, dir, a, 1000);
+    } finally {
       await p.stop();
     }
   }, 150_000);

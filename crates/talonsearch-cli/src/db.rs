@@ -53,6 +53,16 @@ fn default_slot(database: &str) -> String {
     format!("talonsearch_{start}_{:08x}", xxh64(database.as_bytes()) as u32)
 }
 
+/// The slot that a standby is followed with, for the `slot` that its primary would be followed with.
+fn standby_slot(slot: &str) -> String {
+    match slot.get(..46) {
+        Some(start) if slot.len() > 55 => {
+            format!("{start}_{:08x}_standby", xxh64(slot.as_bytes()) as u32)
+        }
+        _ => format!("{slot}_standby"),
+    }
+}
+
 /// A column found by `list_tables`.
 #[derive(Debug, Clone)]
 pub(crate) struct TableColumn {
@@ -894,13 +904,12 @@ fn follow(
             pg::check_kept_session(cfg)?;
             // A standby has copies of its primary's slots, under the same names, that cannot be used. When it
             // takes over, following goes on with the slot that it was followed with.
-            let own = format!("{}_standby", cfg.slot);
+            let own = standby_slot(&cfg.slot);
             if server.is_standby
                 || pg::slot_position(cfg)?.is_none()
                     && pg::slot_position(&PgReplConfig { slot: own.clone(), ..cfg.clone() })?
                         .is_some()
             {
-                pg::validate_pg_ident(&own, "slot")?;
                 cfg.slot = own;
             }
             let asked = Database::Pg(cfg.clone());
@@ -1290,6 +1299,14 @@ mod tests {
             pg::validate_pg_ident(slot, "slot").unwrap();
             assert_eq!(*slot, slot.to_lowercase());
             assert!(!slots[..i].contains(slot), "{slot}");
+        }
+        assert_eq!(standby_slot("talonsearch_shop"), "talonsearch_shop_standby");
+        let long = ["a", "b"].map(|end| standby_slot(&format!("{}{end}", "d".repeat(62))));
+        assert_ne!(long[0], long[1]);
+        for slot in
+            long.iter().chain(&[standby_slot(&"d".repeat(55)), standby_slot(&"d".repeat(56))])
+        {
+            pg::validate_pg_ident(slot, "slot").unwrap();
         }
     }
 }

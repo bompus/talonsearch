@@ -1110,9 +1110,11 @@ fn check_slot_is_there(rows: &RowSource, saved: u64) -> io::Result<()> {
     ))
 }
 
+/// Finds only a slot that can be followed from this database. One that conflicted with what a standby had to
+/// replay counts as `lost` too.
 fn slot_position_sql(cfg: &PgReplConfig) -> String {
     format!(
-        "SELECT COALESCE(confirmed_flush_lsn, '0/0')::text FROM pg_replication_slots WHERE slot_name = '{}' AND wal_status IS DISTINCT FROM 'lost'",
+        "SELECT COALESCE(confirmed_flush_lsn, '0/0')::text FROM pg_replication_slots WHERE slot_name = '{}' AND wal_status IS DISTINCT FROM 'lost' AND plugin = 'pgoutput' AND database = current_database()",
         cfg.slot
     )
 }
