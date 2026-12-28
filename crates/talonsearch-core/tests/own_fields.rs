@@ -1173,24 +1173,39 @@ fn a_built_in_field_that_filters_miss_is_refused() {
     engine.upsert(vec![DocInput { code: "a".into(), ..doc }]).unwrap();
 }
 
-/// JSON readers differ on what a number may be, and the filter column passes over fields that are only stored.
+/// JSON readers differ on what a number or a text may be. A filter column of a document that shows no fields
+/// would have a sync delete it, or a part of it leave out the rest.
 #[test]
-fn a_document_that_cannot_be_read_whole_is_outside_every_filter() {
+fn a_document_that_cannot_be_read_whole_is_refused() {
     let dir = TempDir::new("unreadable");
     let schema = json!({"filters": {"brand": "text"}, "stored": ["more"]});
     let schema: IndexSchema = serde_json::from_value(schema).unwrap();
     let engine = TalonEngine::create_empty(&dir.at("index"), schema).unwrap();
-    let extra = r#"{"brand": "protected", "more": 1e400}"#.to_owned();
-    let doc = DocInput { id: 1, title: "Mug".into(), extra, ..DocInput::default() };
-    engine.upsert(vec![doc.clone()]).unwrap();
+    let deep = format!("{}1{}", "[".repeat(200), "]".repeat(200));
     let filter = json!({"brand": {"not": "protected"}});
     let scope = engine.mapper().read_filter(filter).unwrap();
-    assert!(!scope.matches_doc(&doc));
-    let sync = engine.sync_begin(scope).unwrap();
-    let other = json!([{"id": 1, "title": "Cup", "brand": "x"}]);
-    let e = engine.sync_put(&sync, engine.mapper().docs_from_value(other).unwrap()).unwrap_err();
-    assert!(e.to_string().contains("outside this sync's scope"), "{e}");
-    // A part of a document leaves out what it does not name, so the rest has to be read first.
+    for more in ["1e400", r#"{"a": [-1e400]}"#, r#""\ud800""#, r#"{"\ud800": 1}"#, &deep] {
+        let extra = format!(r#"{{"brand": "protected", "more": {more}}}"#);
+        let doc = DocInput { id: 1, title: "Mug".into(), extra, ..DocInput::default() };
+        assert!(!scope.matches_doc(&doc), "{more}");
+        let e = engine.upsert(vec![doc]).unwrap_err();
+        assert!(e.to_string().contains("extra fields of a document cannot be read"), "{e}");
+    }
+    let more = r#"{"a": [1e300, -5, 18446744073709551615, true, null, "\u00e9\n", {"b": []}]}"#;
+    let extra = format!(r#"{{"brand": "x", "more": {more}}}"#);
+    engine.upsert(vec![DocInput { id: 1, extra, ..DocInput::default() }]).unwrap();
+}
+
+/// An index without filters takes it. A part of a document leaves out what it does not name, so the rest has to
+/// be read first.
+#[test]
+fn an_update_never_loses_fields_that_cannot_be_read() {
+    let dir = TempDir::new("unreadable-part");
+    let schema: IndexSchema = serde_json::from_value(json!({"stored": ["more"]})).unwrap();
+    let engine = TalonEngine::create_empty(&dir.at("index"), schema).unwrap();
+    let extra = r#"{"more": 1e400}"#.to_owned();
+    let doc = DocInput { id: 1, title: "Mug".into(), extra, ..DocInput::default() };
+    engine.upsert(vec![doc.clone()]).unwrap();
     let part = engine.mapper().parse_patches(br#"[{"id": 1, "title": "Cup"}]"#).unwrap();
     let e = engine.update(&part).unwrap_err();
     assert!(e.to_string().contains("send the whole document"), "{e}");

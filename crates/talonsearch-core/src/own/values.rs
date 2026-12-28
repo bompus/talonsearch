@@ -7,7 +7,8 @@ use crate::json::{changed_number, has_doubtful};
 use crate::mapping::{kind_of, MAX_JS_INTEGER};
 use crate::number::{self, Read};
 use crate::segment::pack_status_key;
-use serde::de::{DeserializeSeed, Error, IgnoredAny, MapAccess, Visitor};
+use serde::de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor};
+use serde::Deserialize;
 use serde_json::Value;
 use std::borrow::Cow;
 use std::fmt;
@@ -306,6 +307,49 @@ pub(crate) fn read_new(
     })
 }
 
+/// A value that nobody needs, but which `parse_extra` can read. `IgnoredAny` takes others too, such as `1e400`.
+struct Skipped;
+
+impl<'de> Deserialize<'de> for Skipped {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Any;
+        impl<'de> Visitor<'de> for Any {
+            type Value = Skipped;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("any value")
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Skipped, E> {
+                Ok(Skipped)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Skipped, E> {
+                Ok(Skipped)
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Skipped, E> {
+                Ok(Skipped)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Skipped, E> {
+                Ok(Skipped)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Skipped, E> {
+                Ok(Skipped)
+            }
+            fn visit_unit<E>(self) -> Result<Skipped, E> {
+                Ok(Skipped)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Skipped, A::Error> {
+                while list.next_element::<Skipped>()?.is_some() {}
+                Ok(Skipped)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Skipped, A::Error> {
+                while map.next_entry::<Skipped, Skipped>()?.is_some() {}
+                Ok(Skipped)
+            }
+        }
+        d.deserialize_any(Any)
+    }
+}
+
 /// Calls `each` with the place and the values of every own field that `extra` has, the JSON of
 /// `DocInput::extra`. Passes over what cannot be read, and gives the first reason.
 pub(crate) fn read_extra(
@@ -336,7 +380,7 @@ pub(crate) fn read_extra(
             let (mut done, mut is_doubtful, mut seen) = (Ok(()), false, 0u128);
             while let Some(name) = map.next_key::<Name<'de>>()? {
                 let Some((at, kind)) = self.fields.find(&name.0) else {
-                    map.next_value::<IgnoredAny>()?;
+                    map.next_value::<Skipped>()?;
                     continue;
                 };
                 // `parse_extra` would show the last value only, and a filter find both.
