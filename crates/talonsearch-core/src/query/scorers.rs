@@ -2509,7 +2509,11 @@ pub(super) fn search_or_best(
             while doc <= last {
                 let block = f64::from(list.hdr.block_max_score(list.term_idf));
                 if !is_enough(block + rest, threshold) {
-                    doc = list.advance_to(bp, list.hdr.last_doc.saturating_add(1));
+                    // The next window may need the rest of a block that goes on there.
+                    if list.hdr.last_doc >= last {
+                        break;
+                    }
+                    doc = list.advance_to(bp, list.hdr.last_doc + 1);
                     continue;
                 }
                 let most = f64::from(list.current_score(bp)) + rest;
@@ -3325,6 +3329,52 @@ mod tests {
                 };
                 assert_eq!(search(false), search(true), "{terms:?} {enable_proximity_boost}");
             }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A block that goes on in the next window may only be passed over in this one.
+    #[test]
+    fn a_block_in_two_windows_counts_in_both() {
+        let dir = std::env::temp_dir().join(format!("talon_or_two_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let schema = IndexSchema { stemmer: StemmerMode::None, ..IndexSchema::default() };
+        let engine = TalonEngine::create_empty(&dir, schema).unwrap();
+        let docs = (1..=12_000).map(|id| {
+            let mut words = Vec::new();
+            match id {
+                // The first block of the word, with the best score until the last document of the second.
+                1..=128 => words.extend(["rare"; 3]),
+                4_000..=5_000 if id % 8 == 0 => words.push("rare"),
+                _ => {}
+            }
+            if id > 4_200 && id % 3 == 0 || id == 5_000 {
+                words.push("often");
+            }
+            if id > 4_200 && id % 3 == 1 || id == 5_000 {
+                words.push("much");
+            }
+            words.resize(6, "other");
+            DocInput { id, body: words.join(" "), ..DocInput::default() }
+        });
+        engine.upsert_batch_live(docs.collect()).unwrap();
+        engine.flush_l0(1).unwrap();
+        for need_exact_total in [true, false] {
+            let query = QueryKind::Terms {
+                terms: ["rare", "often", "much"].map(String::from).to_vec(),
+                require_all: false,
+                field_mask: FieldMask::All,
+                highlight: false,
+            };
+            let req = SearchRequest {
+                query,
+                limit: 1,
+                enable_proximity_boost: false,
+                need_exact_total,
+                ..SearchRequest::default()
+            };
+            let hits = engine.search(&req).unwrap().hits;
+            assert_eq!(hits[0].id, 5_000, "{need_exact_total}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }
