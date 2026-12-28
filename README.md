@@ -182,6 +182,9 @@ cargo build --release --workspace
 
 Then [make a first search](docs/first-search.md), step by step. If something fails, see [Troubleshooting](docs/troubleshooting.md).
 
+If TalonSearch is useful to you, please [star it on GitHub](https://github.com/bompus/talonsearch). It helps other
+people find it.
+
 ## Adding and changing documents
 
 The same calls work in every language, over HTTP and in process ([how each language writes them](docs/documents.md#the-calls-in-each-language)):
