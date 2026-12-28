@@ -9,7 +9,7 @@ use super::filter::{
 use super::pages::all_of;
 use super::phrase::search_l1_phrase_scored;
 use super::plan::{Plan, Planner};
-use super::{correct_words, documents, Cutoff, PARALLEL_SEG_THRESHOLD};
+use super::{correct_words, documents, has_work_for_threads, Cutoff};
 use crate::analyzer::{lowercase, Analyzer};
 use crate::clock::{Clock, Ticks};
 use crate::codec::DecodedPosBlock;
@@ -106,7 +106,7 @@ impl MatchingIds {
             (Arc::clone(seg), matching_docs(&wanted, &req, clock, i, seg, dead, &excluded))
         };
         let parts = segments.par_iter().zip(dead).enumerate();
-        let found: Vec<_> = if segments.len() >= PARALLEL_SEG_THRESHOLD {
+        let found: Vec<_> = if has_work_for_threads(segments) {
             parts.map(|x| clock.thread(|| search(x))).collect()
         } else {
             segments.iter().zip(dead).enumerate().map(search).collect()

@@ -5,7 +5,7 @@
 use super::combined::left_out;
 use super::filter::{build_excluded_bitmap, resolve_filter_cached};
 use super::many::Weights;
-use super::{execute_search_multi_inner, search_parts, Part, PARALLEL_SEG_THRESHOLD};
+use super::{execute_search_multi_inner, has_work_for_threads, search_parts, Part};
 use crate::analyzer::{
     damerau_levenshtein_bounded, for_each_token_span, lowercase, with_lower, Analyzer,
 };
@@ -314,7 +314,7 @@ fn without(
             &Ticks::new(clock),
         ))
     };
-    Some(if segments.len() >= PARALLEL_SEG_THRESHOLD {
+    Some(if has_work_for_threads(segments) {
         segments.par_iter().zip(tombstones).map(|x| clock.thread(|| one(x))).collect()
     } else {
         segments.iter().zip(tombstones).map(one).collect()

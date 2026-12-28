@@ -115,8 +115,29 @@ impl RunningThreshold {
     }
 }
 
-/// Minimum number of L1 segments before fanning out segment scoring across Rayon threads.
+/// With fewer segments than this, one thread reads them all.
 const PARALLEL_SEG_THRESHOLD: usize = 4;
+
+/// A search wakes threads only when the segments beside the largest one have this many documents. One thread
+/// reads the largest anyway, and waking the others takes as long as reading some thousands of documents. Tests
+/// have few documents, and use the threads for them too.
+const SPARE_DOCS: u64 = if cfg!(test) { 1 } else { 4096 };
+/// The same for documents that have one of the words, which are read faster.
+const SPARE_MATCHES: u64 = if cfg!(test) { 1 } else { 16_384 };
+
+fn has_work_for_threads<'a>(
+    segments: impl IntoIterator<Item = &'a Arc<MmapSegment>, IntoIter: ExactSizeIterator>,
+) -> bool {
+    let segments = segments.into_iter();
+    segments.len() >= PARALLEL_SEG_THRESHOLD
+        && beside_largest(segments.map(|seg| seg.meta.doc_count.into())) >= SPARE_DOCS
+}
+
+/// The sum of all but the largest number.
+fn beside_largest(numbers: impl Iterator<Item = u64>) -> u64 {
+    let (sum, most) = numbers.fold((0, 0), |(sum, most), n| (sum + n, n.max(most)));
+    sum - most
+}
 
 /// Runs a per-segment scorer either serially (for 1–3 segments, avoiding thread-pool overhead)
 /// or in parallel across Rayon threads (for 4+ segments, e.g. multi-million-doc wave indexes),
@@ -237,7 +258,7 @@ fn run_segments_scored<F>(
         (seg_hits, seg_total, seg_facets)
     };
 
-    let parallel = prefer_parallel && segments.len() >= PARALLEL_SEG_THRESHOLD;
+    let parallel = prefer_parallel && has_work_for_threads(segments);
     if let Some(r) = recorder {
         r.segments_start(parallel);
     }
@@ -922,8 +943,15 @@ fn rank(
                 && !use_general;
             let can_share_thr =
                 (!req.need_exact_total || single_unfiltered_all) && !need_facets && !custom_sort;
-            let non_trivial_work =
-                total_df >= 4_096 || need_facets || !req.filter.is_empty() || use_general;
+            let has_many_matches = || {
+                // At most this many documents of each segment can be found.
+                let matches = segments.iter().zip(&cached_seg_metas).map(|(seg, metas)| {
+                    let df: u64 = metas.iter().flatten().map(|(_, meta)| u64::from(meta.df)).sum();
+                    let Some(customer) = req.filter.one_customer() else { return df };
+                    df.min(seg.roaring().tenants.get(&customer).map_or(0, RoaringBitmap::len))
+                });
+                beside_largest(matches) >= SPARE_MATCHES
+            };
             // For unfiltered single-term queries (`Q1`/`Q2`), segment 0 saturates `seed_kth_score`
             // on the first pass so remaining segments skip in O(1) (~10 ns each) serially without
             // paying Rayon wakeup latency.
@@ -931,16 +959,15 @@ fn rank(
             let left_out: u64 = tombstones.iter().map(SegmentTombstones::len).sum();
             let must_read = req.need_exact_total && left_out * 8 >= total_df && left_out > 0;
             let prefer_parallel = (!single_unfiltered_all || must_read)
-                && non_trivial_work
                 && (segments.len() >= 8
-                    || (segments.len() >= PARALLEL_SEG_THRESHOLD
-                        && (need_facets
-                            || must_read
-                            || (req.need_exact_total
-                                && (flat_stems.len() >= 2 || !req.filter.is_empty()))
-                            || (*require_all && flat_stems.len() >= 2)
-                            || !req.filter.is_empty()
-                            || use_general)));
+                    || need_facets
+                    || must_read
+                    || (req.need_exact_total && flat_stems.len() >= 2)
+                    || (*require_all && flat_stems.len() >= 2)
+                    || !req.filter.is_empty()
+                    || use_general)
+                && has_work_for_threads(segments)
+                && has_many_matches();
             run_segments_scored(
                 segments,
                 tombstones,
@@ -1421,7 +1448,7 @@ fn rank(
                 false,
                 need_facets,
                 need_sort_year,
-                segments.len() >= PARALLEL_SEG_THRESHOLD,
+                has_work_for_threads(segments),
                 &mut all_hits,
                 &mut total_hits,
                 &mut merged_facets,

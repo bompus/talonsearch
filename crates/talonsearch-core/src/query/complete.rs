@@ -6,7 +6,7 @@
 
 use super::cursor::{PostingCursor, ScoredMeta};
 use super::filter::resolve_filter_cached;
-use super::{Part, PARALLEL_SEG_THRESHOLD};
+use super::{has_work_for_threads, Part};
 use crate::analyzer::{
     for_each_token_span, irregular_singulars, is_irregular_plural, lowercase, with_lower, Analyzer,
 };
@@ -460,7 +460,7 @@ pub(crate) fn complete<'a>(
             let named = words.name(want);
             (words, named)
         };
-    let many = segments.len() >= PARALLEL_SEG_THRESHOLD;
+    let many = has_work_for_threads(segments.iter().map(|(_, seg, _)| *seg));
     let (mut segments, mut named): (Vec<Words<'_>>, Vec<Vec<Found>>) = if many {
         segments.par_iter().map(|x| clock.thread(|| start(x))).unzip()
     } else {

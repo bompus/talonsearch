@@ -1,7 +1,7 @@
 use super::cursor::ScoredMeta;
+use super::has_work_for_threads;
 use super::many::{StemList, Weights};
 use super::CustomerRange;
-use super::PARALLEL_SEG_THRESHOLD;
 use crate::analyzer::{byte_edits_bounded, Analyzer};
 use crate::checked::stop;
 use crate::clock::{Clock, Stopped, Ticks, MOST_WORDS};
@@ -152,7 +152,7 @@ impl Pattern<'_> {
         field_mask: FieldMask,
         look: &Lookup<'_>,
     ) -> (Vec<Vec<u32>>, FxHashSet<String>) {
-        let many = segments.len() >= PARALLEL_SEG_THRESHOLD;
+        let many = has_work_for_threads(segments);
         let mut in_memory = FxHashSet::default();
         let (ticks, mut new) = (&Ticks::new(look.clock), 0);
         let found = |stem: &str| {
@@ -305,7 +305,7 @@ pub(super) fn expand_everywhere(
         matches.push((tids, in_memory));
     }
     let words: usize = matches.iter().flat_map(|(tids, _)| tids).map(Vec::len).sum();
-    let many = segments.len() >= PARALLEL_SEG_THRESHOLD;
+    let many = has_work_for_threads(segments);
     // A search can stand for every word of an index, so nothing here is larger than it has to be.
     let (texts, found): (Vec<String>, Vec<Vec<Found>>) =
         for_each_segment(segments, many && words > PARALLEL_WORDS, look.clock, |i, seg| {
@@ -494,7 +494,7 @@ pub(super) fn stems_of(
     patterns: &[Pattern<'_>],
     field_mask: FieldMask,
 ) -> Vec<StemList> {
-    let many = segments.len() >= PARALLEL_SEG_THRESHOLD;
+    let many = has_work_for_threads(segments);
     let of = |pattern: &Pattern<'_>| {
         let (tids, in_memory) = pattern.matches(segments, l0, field_mask, look);
         let words: usize = tids.iter().map(Vec::len).sum();
@@ -539,7 +539,7 @@ pub(super) fn expand_weighed(
         wanted.clear();
     }
     let words = wanted.len() * segments.len();
-    let many = segments.len() >= PARALLEL_SEG_THRESHOLD && words > PARALLEL_WORDS;
+    let many = has_work_for_threads(segments) && words > PARALLEL_WORDS;
     let segments = for_each_segment(segments, many, clock, |_, seg| {
         // Only what is here, because the other indexes can have many more.
         let ticks = Ticks::new(clock);
