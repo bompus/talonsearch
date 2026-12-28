@@ -7,7 +7,7 @@ export interface Example {
   schema: string;
   docs: string;
   search: Search;
-  /** A misspelled word of six letters or more that `correct_typos` finds a document for. */
+  /** A misspelled word that `allow_typos` finds a document for. */
   typo: string;
 }
 
@@ -34,7 +34,7 @@ export interface Answer {
   documents: number;
   /** Why the results are as they are, where a reader may wonder. */
   note: string;
-  /** Nothing was found, and correcting typing mistakes may help. */
+  /** Nothing was found, and allowing typing mistakes may help. */
   offer: boolean;
 }
 
@@ -46,14 +46,14 @@ const MARK_END = "\uE001";
 export function ask(engine: Engine, search: Search, schema: Schema, documents: number): Answer {
   const found = engine.search({ ...body(search), highlight_pre: MARK, highlight_post: MARK_END });
   const finds = (q: string) =>
-    engine.search({ q, limit: 1, correct_typos: search.correct_typos }).total_hits > 0;
+    engine.search({ q, limit: 1, allow_typos: search.allow_typos }).total_hits > 0;
   const nothing = found.total_hits === 0;
   const filtered = Object.keys(search.filter).length > 0;
   const answer = { found, schema, documents, note: "", offer: false };
   if (nothing && filtered && finds(search.q)) {
     answer.note = "The filters leave out everything that this search finds.";
-  } else if (search.correct_typos) {
-    answer.note = uncorrected(engine, search, found, filtered);
+  } else if (search.allow_typos) {
+    answer.note = notFound(engine, search, found, filtered);
   } else if (nothing) {
     answer.note = "Is there a typing mistake in the search?";
     answer.offer = true;
@@ -61,34 +61,32 @@ export function ask(engine: Engine, search: Search, schema: Schema, documents: n
   return answer;
 }
 
-/** Why `correct_typos` left words as they are. Its rules are in docs/searching.md. */
-function uncorrected(engine: Engine, { q }: Search, found: Found, filtered: boolean): string {
-  const corrected = new Set(found.corrected?.map(({ word }) => word));
-  const words = plainWords(q);
-  const missing = words.filter(
-    (word) => !corrected.has(word) && engine.search({ q: word, limit: 1 }).total_hits === 0,
+/** Which words `allow_typos` found nothing for. Its rules are in docs/searching.md. */
+function notFound(engine: Engine, { q }: Search, found: Found, filtered: boolean): string {
+  const similar = new Set(found.similar_words?.flatMap(({ word }) => word.split(" ")));
+  const missing = plainWords(q).filter(
+    (word) => !similar.has(word) && engine.search({ q: word, limit: 1 }).total_hits === 0,
   );
   const listed = (words: string[]) => words.map((word) => `“${word}”`).join(", ");
-  const short = missing.filter((word) => word.length < 6);
-  const long = missing.filter((word) => word.length >= 6);
+  const short = missing.filter((word) => word.length < 4);
+  const long = missing.filter((word) => word.length >= 4);
   const notes = [];
   if (short.length > 0) {
     notes.push(
-      `Not in any document: ${listed(short)}. Only words of six letters or more are corrected.`,
+      `Not in any document: ${listed(short)}. Only words of four letters or more find similar ones.`,
     );
   }
   if (long.length > 0) {
     const allowed = filtered ? " that the filters allow" : "";
-    const together = words.length > 1 ? " together with the other words" : "";
     notes.push(
-      `Not in any document: ${listed(long)}. A word is only corrected to a similar one in a document${allowed}${together}.`,
+      `Not in any document: ${listed(long)}. No similar word is in a document${allowed} either.`,
     );
   }
-  if (notes.length === 0 && corrected.size === 0) {
+  if (notes.length === 0 && similar.size === 0) {
     notes.push(
       found.total_hits > 0
-        ? "There was nothing to correct."
-        : "Nothing was corrected. Words in quotes or with a sign, such as camp*, stay as typed.",
+        ? "No typing mistake was found."
+        : "Words in quotes or with a sign, such as camp*, only find what is typed.",
     );
   }
   return notes.join(" ");
@@ -147,13 +145,13 @@ function countOf({ found, documents }: Answer): string {
 /** What an answer says beside its hits. A screen reader reads it with each answer. */
 export function says(answer: Answer): Tree[] {
   const trees: Tree[] = [["p", {}, ["strong", {}, countOf(answer)]]];
-  for (const { word, taken_for } of answer.found.corrected ?? []) {
+  for (const { word, similar } of answer.found.similar_words ?? []) {
     trees.push([
       "p",
-      { class: "corrected" },
-      "Showing results for ",
-      ["strong", {}, taken_for],
-      ` instead of “${word}”.`,
+      { class: "similar" },
+      `“${word}” also finds `,
+      ["strong", {}, similar.join(", ")],
+      ".",
     ]);
   }
   if (answer.note) {
@@ -168,7 +166,7 @@ export function hits({ found, schema }: Answer): Tree {
 
 /** What may help when nothing was found. */
 export function offer(): Tree {
-  const button: Tree = ["button", { type: "button" }, "Correct typing mistakes"];
+  const button: Tree = ["button", { type: "button" }, "Allow typing mistakes"];
   return ["div", { class: "demo-buttons offer" }, button];
 }
 
@@ -290,8 +288,8 @@ export function form(id: string, search: Search, typo: string): Tree {
       [
         "label",
         { class: "check" },
-        ["input", { type: "checkbox", class: "typos", checked: search.correct_typos }],
-        "Correct typing mistakes",
+        ["input", { type: "checkbox", class: "typos", checked: search.allow_typos }],
+        "Allow typing mistakes",
       ],
       ["button", { type: "button", class: "try" }, `Try “${typo}”`],
     ],

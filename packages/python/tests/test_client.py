@@ -62,9 +62,9 @@ class TalonPythonClientTest(unittest.TestCase):
         self.assertEqual(sorted(every["ids"]), [f"p-{i}" for i in range(5)])
         view = MappingProxyType({"kind": "prefix", "prefix": "it"})
         self.assertEqual(idx.search_ids(view)["total_hits"], 5)
-        typo = idx.search_ids("enamle", correct_typos=True)
-        corrected = [{"word": "enamle", "taken_for": "enamel"}]
-        self.assertEqual(typo, {"ids": [MUG["uuid"]], "total_hits": 1, "corrected": corrected})
+        typo = idx.search_ids("enamle", allow_typos=True)
+        similar = [{"word": "enamle", "similar": ["enamel"]}]
+        self.assertEqual(typo, {"ids": [MUG["uuid"]], "total_hits": 1, "similar_words": similar})
         with self.assertRaisesRegex(RuntimeError, "account_id"):
             idx.search_ids("mug", filter={"account_id": None})
         with self.assertRaisesRegex(RuntimeError, "did you mean `@name`"):
@@ -88,10 +88,10 @@ class TalonPythonClientTest(unittest.TestCase):
         after = idx.search("mug | item", after=found["next"], **by_price)
         self.assertIsNone(after["next"][0])
         self.assertEqual(idx.search("mug", filter={"price": {"min": 13}})["hits"], [])
-        corrected = [{"word": "enamle", "taken_for": "enamel"}]
-        typo = idx.search("enamle mug", correct_typos=True)
-        self.assertEqual((typo["corrected"], typo["hits"][0]["id"]), (corrected, MUG["uuid"]))
-        self.assertNotIn("corrected", idx.search("enamle mug"))
+        similar = [{"word": "enamle", "similar": ["enamel"]}]
+        typo = idx.search("enamle mug", allow_typos=True)
+        self.assertEqual((typo["similar_words"], typo["hits"][0]["id"]), (similar, MUG["uuid"]))
+        self.assertNotIn("similar_words", idx.search("enamle mug"))
         meant = idx.search("@name enamle mug", suggest_spelling=True)
         self.assertEqual(meant["did_you_mean"], "@name enamel mug")
         self.assertNotIn("did_you_mean", idx.search("enamle mug"))
@@ -408,7 +408,7 @@ class TalonPythonClientTest(unittest.TestCase):
                 hits = found["hits"]
                 self.assertEqual([[h["index"], h["id"]] for h in hits], case["hits"])
                 self.assertEqual(found["total_hits"], case.get("total", len(hits)))
-                self.assertEqual(found.get("corrected"), case.get("corrected"))
+                self.assertEqual(found.get("similar_words"), case.get("similar_words"))
                 self.assertEqual(hits[0].get("highlighted_title"), case.get("title"))
         self.assertIn("limt", error_of(search, ["y2025"], "overtime", limt=3))
 
@@ -617,8 +617,8 @@ class TalonPythonClientTest(unittest.TestCase):
                         with self.assertRaisesRegex(RuntimeError, "the most is 256"):
                             live.search('"' + "family " * 257 + '"')
 
-                        typo = live.search("famliy", correct_typos=True)
-                        self.assertEqual(typo["corrected"][0]["taken_for"], "family")
+                        typo = live.search("famliy", allow_typos=True)
+                        self.assertEqual(typo["similar_words"][0]["similar"][0], "family")
                         self.assertEqual(live.search("famliy")["hits"], [])
                         meant = live.search("famliy", suggest_spelling=True)
                         self.assertEqual((meant["hits"], meant["did_you_mean"]), ([], "family"))

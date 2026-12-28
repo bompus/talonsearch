@@ -12,10 +12,10 @@ final class JsonBatches
     private const SEARCH_OPTIONS = [
         'limit', 'offset', 'filter', 'exclude_terms', 'weights', 'need_exact_total', 'facets',
         'sort', 'after', 'enable_proximity_boost', 'highlight', 'include_docs', 'highlight_pre',
-        'highlight_post', 'snippet_chars', 'explain', 'profile', 'correct_typos',
+        'highlight_post', 'snippet_chars', 'explain', 'profile', 'allow_typos',
         'suggest_spelling', 'strict_syntax', 'search_timeout_ms',
     ];
-    private const IDS_OPTIONS = ['filter', 'exclude_terms', 'weights', 'correct_typos', 'strict_syntax', 'limit', 'search_timeout_ms'];
+    private const IDS_OPTIONS = ['filter', 'exclude_terms', 'weights', 'allow_typos', 'strict_syntax', 'limit', 'search_timeout_ms'];
     private const COMPLETE_OPTIONS = ['limit', 'filter', 'search_timeout_ms'];
 
     /**

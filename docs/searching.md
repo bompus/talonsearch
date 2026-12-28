@@ -3,7 +3,7 @@
 - **Ranked multi-field search:** BM25F scoring with [weights](#options) for each field, `3×` title-weighted proximity, and `2.5×` title-phrase boosts.
 - **Rare words count more:** with a filter on one [`customer`](fields.md#customers-who-share-an-index), what is rare is counted in that customer's documents alone. A word that every document of one customer has says little there, however rare it is elsewhere. With several customers in the filter, or without such a filter, all documents of the index count. Scores of the two kinds of search do not compare.
 - **Query operators:** default OR with proximity, `AND`, `OR`, exclusion (`-term` / `NOT`), parentheses, field scopes (`@name`, `@(name,sku)`), and match-all (an empty text or `*`), also between phrases, prefixes, substrings and typos.
-- **Phrases, prefixes, substrings, and typos:** exact and slop phrases (`"a b"~3`), prefix (`pol*`), single and multi-term infix (`*sub*`, `*ab*|*cd*`, `*ab* *cd*`), edit-distance 1–2 fuzzy (`term~1`), correction of misspelled words (`correct_typos: true`), and "Did you mean" (`suggest_spelling: true`).
+- **Phrases, prefixes, substrings, and typos:** exact and slop phrases (`"a b"~3`), prefix (`pol*`), single and multi-term infix (`*sub*`, `*ab*|*cd*`, `*ab* *cd*`), edit-distance 1–2 fuzzy (`term~1`), [typing mistakes](#allowing-typing-mistakes) in any word (`allow_typos: true`), and "Did you mean" (`suggest_spelling: true`).
 - **18 stemmer languages + synonyms:** Snowball stemmers for European, Arabic, Tamil, and Turkish languages, plus `"none"` for exact SKU/admin matching and query-time synonyms.
 - **Accents make no difference:** `jose` finds `José`, and `josé` finds `Jose`. See [Accents](#accents).
 - **Your own fields** to [filter](fields.md#filtering), [count](#counting-values) and [sort](#sorting-and-pages) by: texts, numbers, dates and yes/no.
@@ -65,7 +65,7 @@ More about patterns:
 
 A word is the same with and without accents, in every language and every kind of search: `creme brulee`, `"crème brûlée"`, `cre*`, `*rul*` and `creme~1` all find `Crème brûlée`. There is nothing to set.
 
-- **What is shown stays as written:** documents, snippets, completions and corrected words have the accents of your documents. Texts can hold `é` as one character or as an `e` and an accent; completions and corrected words always have it as one.
+- **What is shown stays as written:** documents, snippets, completions and similar words have the accents of your documents. Texts can hold `é` as one character or as an `e` and an accent; completions and similar words always have it as one.
 - **Letters without a plain form:** `ø` is read as `o`, `đ` as `d`, `ł` as `l`, `ı` as `i`, `ß` as `ss`, `æ` as `ae`, `œ` as `oe` and `þ` as `th`.
 - **German:** with `"language": "german"`, `mueller` also finds `Müller`. This works for whole words, not for `muell*` or `*uell*`.
 - **Other scripts:** the accents of Greek, the vowel signs of Hebrew and Arabic and the stress marks of Russian do not count either, and `ё` is `е`. Marks that make another letter do count, such as those of `й`, `が` and the scripts of India.
@@ -130,7 +130,7 @@ The kind `combined` has four lists of queries, of any kind and also of this one:
 - **The score** is the sum of the scores of all parts that match. A prefix, a substring or a typo counts with its best matching word here, because one can stand for thousands of words. On its own it counts with their sum.
 - **`highlight`** goes on the outermost `combined` and marks every part. `explain: true` adds `parts`: each part as text, whether the document has it, and what it added.
 - **Typed text** can say the same: `"paid leave" AND (@title california OR @(title,code,body) calif*) -draft`.
-- `correct_typos` corrects the plain words of every list but `none`. `suggest_spelling` suggests nothing for a `combined` query in JSON.
+- `allow_typos` works for the plain words of every list but `none`. `suggest_spelling` suggests nothing for a `combined` query in JSON.
 
 ## Options
 
@@ -208,7 +208,7 @@ The kind `combined` has four lists of queries, of any kind and also of this one:
 - **`highlighted_title`** is always the whole title, so a page can show it as it is. Without a match it has no marks. It has this name also when your field is called `name`. A document without a title has none.
 - **`snippet`** is the part of the text with the most different words of the search, and among those with the most matches. It starts and ends with whole words, and with the start of a sentence where one is near. `...` stands where text is left out. In Chinese, Japanese, Thai and other scripts without spaces, it can start and end at any character.
 - **Without a match in the text,** the snippet is how the text begins. When only the `code` matches, such as a product number, the snippet is the code with its marks. A document without a text has no snippet otherwise.
-- **What is marked:** every form of a word that the search finds, words with a synonym or a corrected typo, and a phrase as one piece. A prefix, a part of a word or a typo marks every form of the words it stands for, so `leavin*` can mark `leave`. Marks stand only in fields that were searched: `@title leave` marks nothing in the body, and neither does a search that gives the body a weight of 0. Of `@title handbook AND @body california` each word is marked in its own field. A part of a word (`*ueen*`) marks the whole word, or only its letters in a script without spaces and in a word that is longer than the snippet.
+- **What is marked:** every form of a word that the search finds, synonyms and [similar words](#allowing-typing-mistakes), and a phrase as one piece. A prefix, a part of a word or a typo marks every form of the words it stands for, so `leavin*` can mark `leave`. Marks stand only in fields that were searched: `@title leave` marks nothing in the body, and neither does a search that gives the body a weight of 0. Of `@title handbook AND @body california` each word is marked in its own field. A part of a word (`*ueen*`) marks the whole word, or only its letters in a script without spaces and in a word that is longer than the snippet.
 - **`snippet_chars`** is the most characters of text in a snippet, from 24 to 4,096: 180 when left out. The marks and the dots come on top. The title is never cut.
 - **`highlight_pre` and `highlight_post`** replace `<mark>` and `</mark>`. A title or snippet has at most 32 KiB of them, which ordinary marks never reach. What is found after that has no mark.
 - **Escape both before you put them into a page.** They hold the text as it is in the index, which can have HTML of its own. Choose marks that no text has, escape, and then replace them with tags.
@@ -252,32 +252,34 @@ the search was stopped, as it took longer than 2000 ms (`search_timeout_ms`); us
 - **The limit protects the server; it is no exact clock.** A search ends at the latest 100 ms after it, and one that is done a little late still gives its answer. Reading files that are not in memory yet can take longer, and so can `explain` with a pattern that matches a single word of many megabytes.
 - **Change it** for one search with `search_timeout_ms`, in every client and over HTTP. `0` sets no limit.
 - **A server has its own limit,** `--search-timeout-ms` or `search_timeout_ms` in [`talonsearch.json`](config.md). A search can ask it for less, not for more, so give it a value that you can afford for every visitor. With `0` there it has none.
-- **The whole request counts,** with facets, snippets, corrected words, several indexes and all searches of an `msearch`. In the same process, each search of an `msearch` has its own time. For `searchIds` it is the time to find the matches, not to send them: all IDs of 10 million documents are found in about 0.1 seconds.
+- **The whole request counts,** with facets, snippets, similar words, several indexes and all searches of an `msearch`. In the same process, each search of an `msearch` has its own time. For `searchIds` it is the time to find the matches, not to send them: all IDs of 10 million documents are found in about 0.1 seconds.
 - **The code is `search_timeout`,** with the status `503` over HTTP. Clients do not send the search again.
 
 **An answer of a server has at most 16 MiB** of documents, snippets, explanations and counts, for all searches of an `msearch` together. Beyond that the whole request gets `413` with the code `answer_too_large`. Ask for fewer hits, or leave out `include_docs` and read the documents that you show with `documents/get`. One document alone can have more, and [all matching IDs](#all-matching-ids-for-your-database) have no such limit. In your own process there is none either.
 
-## Correcting misspelled words
+## Allowing typing mistakes
 
-`correct_typos: true` corrects misspelled words, such as `atendance` in `atendance policy` or `"paid leave" atendance`. It is off unless a search asks for it.
+`allow_typos: true` also finds what someone probably meant: `atendance policy` finds documents with `attendance`, and `creditcard` those with `credit card`. It is off unless a search asks for it.
 
-- **Which words:** those that no document in the index has, with at least six letters, all of them from a to z once their accents are gone. Words of more than 256 bytes, words with digits, quoted phrases, excluded words, prefixes, substrings, `word~1` and words with synonyms stay as typed.
-- **What a word is taken for:** a word one edit away, or two for words of eight letters or more, that starts with the same letter. Of several, the other words of the search choose: the one that shares more documents with them than chance would give. If none shares a document with them, the word stays as typed. A word on its own is taken for the most common one. Documents with an excluded word do not count.
-- **With a filter,** only documents that it allows count, and the word is one that such a document has. So customers who share an index never see a word that only others have.
-- **Show it on the page.** The response names each corrected word: `"corrected": [{ "word": "atendance", "taken_for": "attendance" }]`. `word` is as typed, in lower case, and `taken_for` has the accents that your documents mostly give it. Write "Showing results for attendance", and offer the search as typed, without the option. Without a correction there is no `corrected`.
-- **When not to use it:** where people search for names, product names or product codes. A right name that is missing from the index can be taken for a word that looks like it. In our test with 7,605 questions and claims that people wrote, 80 were corrected, 14 of them wrongly, about 1 in 6. We chose the rules about the first letter and the length of a word on these same searches, so the share can be higher on yours.
-- **Limits:** the first three misspelled words of a search are corrected, and choosing takes at most 100 short searches of one or two words, however long the search is. Where that is not enough, a word stays as typed.
-- **Cost:** a search without the option costs the same as before. A corrected one looks at several words more: on 10,000,000 documents it took 1.5 to 1.7 times as long as the same search spelled right. The first correction for each first letter also reads that part of the word list: 6 ms and 3 to 13 MiB of memory there, and 2 ms and 3 MiB on 290,000 forum posts.
-- Customers who share an index can sometimes tell that another one uses a certain word, because it is then not corrected.
+- **Which words:** those that no document has, or few: fewer than 30, or fewer than one in 3,000 where that is more. They need at least four letters, all of them from a to z once their accents are gone. Quoted phrases, excluded words, prefixes, substrings, `word~1` and words with synonyms only find what is typed, and so do words with digits and those of more than 256 bytes.
+- **What such a word also finds:** up to five words that start with the same letter and are one typing mistake away, or two for words of seven letters or more. Each has to be in at least three times as many documents as the word as typed.
+- **In a search for one word,** nothing else says what was meant, so less is allowed: in words of four letters only two letters that changed places or a letter typed once instead of twice, or the reverse, and two mistakes only in long words. For a word of up to five letters, similar ones also have to be in at least ten documents, or in one of 200 where that is less.
+- **A space too many or too few:** `note book` also finds `notebook`, and `creditcard` finds `credit card` where at least ten documents have it. Only plain words do this, not those in parentheses, in one field or beside a phrase.
+- **What was typed counts most.** In a search for one word, every document that has it comes before those with a similar one. In a longer search a similar word counts less, the more it differs. With a [`sort`](#sorting-and-pages) of your own, documents with similar words stand among the others, and `total_hits` counts them.
+- **Show it on the page.** The response names the words: `"similar_words": [{ "word": "atendance", "similar": ["attendance"] }]`. `word` is as typed, in lower case, and `similar` has the nearest first, each as one of your documents writes it. Without any, there is no `similar_words`.
+- **With a filter,** only words of documents that it allows are named and used, so customers who share an index never see a word that only others have. How rare the typed word is, is counted in all documents: one that is common among other customers finds nothing similar.
+- **When not to use it:** where people search for product codes or an exact name, and expect nothing when it is not there.
+- **Limits:** similar words are looked for only for the first ten rare words of a search.
 
 ## Did you mean
 
-`suggest_spelling: true` leaves the search and its results as they are, and says how it would be spelled right: "Did you mean". It is off unless a search asks for it.
+`suggest_spelling: true` says how it would be spelled right: "Did you mean". It is off unless a search asks for it.
 
 - **The answer has `did_you_mean`:** the whole search as text with the misspelled words replaced, such as `"@title attendance policy -draft"` for `@title atendance policy -draft`. Everything else stays as typed. Search for it with the same filter and options when someone picks it. Without a suggestion there is no `did_you_mean`.
-- **Which words:** the same as for `correct_typos`, with the same limits. A search with both options is refused.
-- **With a filter,** the suggestion too only has words of documents that the filter allows, spelled as there. As with `correct_typos`, a word that only another customer has is not taken for misspelled.
-- **Which one to use:** `correct_typos` helps people at once, and is sometimes wrong. A wrong suggestion only takes up a line, so `suggest_spelling` also fits where people search for names or product codes.
+- **Which words:** those that no document in the index has, with at least six letters, all of them from a to z once their accents are gone. Words with digits, quoted phrases, excluded words, prefixes, substrings, `word~1` and words with synonyms stay as typed.
+- **What it suggests:** a word one edit away, or two for words of eight letters or more, that starts with the same letter. Of several, the other words of the search choose: the one that shares more documents with them than chance would give. If none shares a document with them, the word stays as typed. For a word on its own it is the most common one. At most three words are replaced.
+- **With a filter,** the suggestion too only has words of documents that the filter allows, spelled as there. A word that only another customer has is not taken for misspelled, so customers who share an index can sometimes tell that another one uses it.
+- **Which one to use:** `allow_typos` helps people at once, and adds results that are sometimes wrong. A suggestion leaves the search and its results as they are, so it also fits where people search for names or product codes. A search can have both.
 - **A structured search** gets its suggestion as text too: `{ "kind": "terms", "terms": ["atendance", "policy"], "field_mask": "title" }` gives `@title attendance policy`. It gets none when no text would stand for its words, such as one with a space in it.
 - **Cost:** a search without the option costs the same as before, and one with nothing to suggest hardly more. With a misspelled word, looking for the right one adds to the search as typed: for searches of two and of four words 0.1 and 0.2 ms on 290,000 forum posts, 0.5 and 1.3 ms on 200,000 generated documents, and 22 and 59 ms on 10,000,000. For one customer among many it was 1.6 ms there.
 - **How good it is:** in searches made from three collections of texts, each with one misspelled word, the right document was among the first ten for 84, 52 and 84 of 100 as typed, and for 97, 70 and 96 when the suggestion was followed.
@@ -328,7 +330,7 @@ curl http://127.0.0.1:7700/search \
 # {"hits":[{"index":"tickets-2026","id":7,"score":9.1}, ...],"total_hits":31}
 ```
 
-- **What it finds:** what one index with all these documents finds: the same hits, counts and facets. How rare a word is, which words a prefix or typo stands for, a corrected word and a "Did you mean" are decided by all of them together. All options work.
+- **What it finds:** what one index with all these documents finds: the same hits, counts and facets. How rare a word is, which words a prefix or typo stands for, similar words and a "Did you mean" are decided by all of them together. All options work.
 - **Order:** scores can be compared across the indexes. How long a text is for its kind is measured within each index, or within each part of one, so two results with nearly the same score can change places against one index.
 - **IDs:** each hit says its `index` (Go: `Index`). An ID that two of the indexes have is two documents, and both are found.
 - **Which indexes:** 1 to `64`, each by its full name. They need the same settings. When one is missing, still being filled or has other settings, the whole search is refused, and the error names it.
@@ -352,7 +354,7 @@ const page = await sql`
 - **Everywhere:** `searchIds` in TypeScript and PHP, `search_ids` in Python and `SearchIDs` in Go, in process and over HTTP at [`/indexes/:name/ids`](http-api.md#all-matching-ids). `talonsearch ids <index> <query>` prints one ID on each line. It fails on a text ID with a line break; the JSON of the server has those too. In TypeScript, PHP and Python a structured search can take the place of the text; in Go it goes in `Structured`.
 - **One index at a time.** For [several indexes](#searching-several-indexes) call it once for each, as their IDs are of different tables.
 - **The same documents** as a search finds with the same text and options, all from one state of the index, also while others write.
-- **Options:** `filter`, `exclude_terms`, `weights`, `correct_typos`, `strict_syntax`, `search_timeout_ms` and `limit`. Any other option of a search is refused, because it would change nothing.
+- **Options:** `filter`, `exclude_terms`, `weights`, `allow_typos`, `strict_syntax`, `search_timeout_ms` and `limit`. Any other option of a search is refused, because it would change nothing.
 - **All of them, unless you set a `limit`.** `total_hits` always says how many documents match, so with fewer `ids` than that you do not have all. An answer that breaks off on the way is an error.
 - **Not ranked.** Numbers come in rising order, which databases look up fastest. Text IDs come in no order that means anything. For the best matches first, use `search`.
 - **What you get:** a `Float64Array` in TypeScript, an `array` in Python, a list of `int` in PHP and `[]uint64` in Go. Text IDs are lists of texts.

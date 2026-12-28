@@ -99,7 +99,7 @@ final class TalonHttpClient
      * with `-` for the largest first. A full page has `next` when `sort` ends
      * with `id`: `after` takes it for the page after it, which can be empty.
      *
-     * @param array<string, mixed> $options limit, offset, filter, weights, need_exact_total, facets, sort, after, enable_proximity_boost, highlight, include_docs, correct_typos, suggest_spelling, strict_syntax, search_timeout_ms (2000 when left out, 0 for no limit)
+     * @param array<string, mixed> $options limit, offset, filter, weights, need_exact_total, facets, sort, after, enable_proximity_boost, highlight, include_docs, allow_typos, suggest_spelling, strict_syntax, search_timeout_ms (2000 when left out, 0 for no limit)
      * @return array<string, mixed>
      */
     public function search(string $index, string $query, array $options = []): array
@@ -151,8 +151,8 @@ final class TalonHttpClient
      * A number above PHP_INT_MAX comes as text.
      *
      * @param string|array<string, mixed> $query a search as text, or a structured one: `['kind' => ...]`
-     * @param array<string, mixed> $options filter, exclude_terms, weights, correct_typos, strict_syntax, limit, search_timeout_ms
-     * @return array{ids: list<int|string>, total_hits: int, corrected?: list<array{word: string, taken_for: string}>}
+     * @param array<string, mixed> $options filter, exclude_terms, weights, allow_typos, strict_syntax, limit, search_timeout_ms
+     * @return array{ids: list<int|string>, total_hits: int, similar_words?: list<array{word: string, similar: list<string>}>}
      */
     public function searchIds(string $index, string|array $query, array $options = []): array
     {

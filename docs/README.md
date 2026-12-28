@@ -14,7 +14,7 @@ New to TalonSearch? Do these two in order:
 
 ## Search
 
-- [Searching](searching.md): the query syntax, options, misspelled words, completing words, and related documents.
+- [Searching](searching.md): the query syntax, options, typing mistakes, completing words, and related documents.
 - [Search routes for a website](search-routes.md): let visitors search, each with only the documents they may see.
 - [Ways to connect](ways-to-connect.md): inside your app, over HTTP, or as a live reader beside a writer.
 - [HTTP API](http-api.md): every route of the server.

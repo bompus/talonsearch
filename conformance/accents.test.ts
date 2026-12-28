@@ -108,9 +108,9 @@ const ONE_SPELLING: Search[] = [
   ['"கல்லூரி மாணவர்"', {}, [4]],
   ["லூரி", {}, [5]],
   ["cooperate", {}, [6]],
-  ["résumme crème", { correct_typos: true }, ACCENTED],
+  ["résumme crème", { allow_typos: true }, ACCENTED],
   ["résumme crème", { suggest_spelling: true }, ACCENTED],
-  ['"crème brûlée" résumme', { correct_typos: true }, ACCENTED],
+  ['"crème brûlée" résumme', { allow_typos: true }, ACCENTED],
 ];
 const SEARCHES: Search[] = [
   ...[(s: string) => s, plain, apart].flatMap((f) =>
@@ -154,7 +154,7 @@ const STRUCTURED = [(s: string) => s, plain, apart].flatMap((f) => [
 const COMPLETIONS = ["cr", "crè", apart("crè"), "jose muñ", "हि", "கல்"];
 
 interface Answers {
-  searches: (Pick<SearchResponse, "hits" | "corrected" | "did_you_mean"> | null)[];
+  searches: (Pick<SearchResponse, "hits" | "similar_words" | "did_you_mean"> | null)[];
   structured: Pick<SearchResponse, "hits">[];
   completions: string[][];
 }
@@ -185,8 +185,8 @@ function check(who: string, answers: Partial<Answers>): void {
         ]);
       }
     }
-    if (options.correct_typos) {
-      expect(found.corrected?.map((c) => [c.word, plain(c.taken_for)])).toEqual([
+    if (options.allow_typos) {
+      expect(found.similar_words?.map((s) => [s.word, ...s.similar.map(plain)])).toEqual([
         ["résumme", "resume"],
       ]);
     }

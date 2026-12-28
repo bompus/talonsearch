@@ -116,7 +116,7 @@ live-search .demo-says {
   overflow-wrap: anywhere;
 }
 
-live-search .corrected {
+live-search .similar {
   margin-block: 0.4rem;
   padding: 0.5rem 0.75rem;
   border-inline-start: 4px solid var(--sl-color-text-accent);
@@ -145,7 +145,7 @@ live-search .facts {
   font-size: 0.875rem;
 }
 
-live-search :is(mark, .corrected strong) {
+live-search :is(mark, .similar strong) {
   background: none;
   color: var(--sl-color-text-accent);
   font-weight: 700;

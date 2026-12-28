@@ -314,10 +314,10 @@ interface SearchSettings {
   explain?: boolean;
   /** Adds `profile` to the response: where the search spent its time. */
   profile?: boolean;
-  /** Takes words of six letters or more that no document has for near ones. See `corrected`. */
-  correct_typos?: boolean;
-  /** Leaves such words as they are, and says how to spell the search. See `did_you_mean`. Not together with
-   * `correct_typos`. */
+  /** Rare words, and words that no document has, also find words that are spelled much like them, ranked lower.
+   * See `similar_words`. */
+  allow_typos?: boolean;
+  /** Says how to spell a search with words that no document has. See `did_you_mean`. */
   suggest_spelling?: boolean;
   /**
    * Stop the search with an error after so many milliseconds: 2,000 when left out. `0` sets no limit. A server
@@ -346,8 +346,8 @@ export type IdsOptions<L extends FieldList = FieldList> = Pick<FieldOptions<L>, 
   exclude_terms?: string[];
   /** A match only in fields of weight 0 does not count, as in a search. */
   weights?: Weights<L>;
-  /** As for a search. See `corrected`. */
-  correct_typos?: boolean;
+  /** As for a search. See `similar_words`. */
+  allow_typos?: boolean;
   /** As for a search as text. */
   strict_syntax?: boolean;
   /** Return no more than this. With fewer IDs than `total_hits`, you do not have all of them. */
@@ -365,8 +365,8 @@ export interface MatchingIds<Id extends DocId = number> {
   ids: Id extends string ? string[] : Float64Array;
   /** How many documents match. As many as there are `ids`, unless you set a `limit`. */
   total_hits: number;
-  /** With `correct_typos: true`: the words that no document has, and what each was taken for. */
-  corrected?: Correction[];
+  /** With `allow_typos: true`: the words that also found others, each with those. */
+  similar_words?: SimilarWords[];
 }
 
 /** Per-term breakdown returned when `explain: true`. */
@@ -440,8 +440,8 @@ export interface SearchResponse<D = DocInput, Id extends DocId = number> {
   next?: SortValue[];
   /** Populated when `profile: true` is requested. */
   profile?: SearchProfile;
-  /** With `correct_typos: true`: the words that no document has, and what each was taken for. */
-  corrected?: Correction[];
+  /** With `allow_typos: true`: the words that also found others, each with those. */
+  similar_words?: SimilarWords[];
   /** With `suggest_spelling: true`: the whole search with its misspelled words replaced, to be searched for with
    * the same filter. */
   did_you_mean?: string;
@@ -473,10 +473,11 @@ export interface NoHits {
   not_searched?: string[];
 }
 
-/** A word of the search, in lowercase, that was taken for another one. */
-export interface Correction {
+/** A word of the search, in lowercase, and the words like it that the search also looked for, the nearest first.
+ * Two words that documents have as one, or one that they have as two, are one text with a space. */
+export interface SimilarWords {
   word: string;
-  taken_for: string;
+  similar: string[];
 }
 
 /** Where one search spent its time. The four stages add up to `total_ms`. */

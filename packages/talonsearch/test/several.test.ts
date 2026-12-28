@@ -97,14 +97,14 @@ test("a filter for one customer holds in every index", async () => {
   }
 });
 
-test("completes and corrects from all of them, and from no other", async () => {
+test("completes and finds similar words from all of them, and from no other", async () => {
   const indexes = ["y2025", "y2026"];
   const all = await send("POST", "/complete", { indexes, q: "y20" });
   expect(all.completions.toSorted()).toEqual(["y2025", "y2026"]);
   expect((await send("POST", "/complete", { indexes, q: "secr" })).completions).toEqual([]);
-  const corrected = await search({ indexes, q: "overtmie", correct_typos: true });
-  expect(corrected.total_hits).toBe(4);
-  expect(corrected).toHaveProperty("corrected", [{ word: "overtmie", taken_for: "overtime" }]);
+  const forgiving = await search({ indexes, q: "overtmie", allow_typos: true });
+  expect(forgiving.total_hits).toBe(4);
+  expect(forgiving).toHaveProperty("similar_words", [{ word: "overtmie", similar: ["overtime"] }]);
 });
 
 test("refuses the whole search when one index cannot be searched", async () => {

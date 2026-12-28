@@ -351,10 +351,10 @@ func exerciseMapped(t *testing.T, idx mappedIndex) {
 		t.Fatalf("mapped search: %+v %+v", res.Hits[0], got)
 	}
 	for _, ask := range []bool{true, false} {
-		res, err = idx.search("enamle mug", &SearchOptions{CorrectTypos: ask})
+		res, err = idx.search("enamle mug", &SearchOptions{AllowTypos: ask})
 		must(err)
-		if len(res.Hits) != 1 || (len(res.Corrected) == 1) != ask || ask && res.Corrected[0] != (Correction{"enamle", "enamel"}) {
-			t.Fatalf("search with a typo, CorrectTypos %v: %+v", ask, res)
+		if len(res.Hits) != 1 || (len(res.SimilarWords) == 1) != ask || ask && !reflect.DeepEqual(res.SimilarWords[0], SimilarWords{"enamle", []string{"enamel"}}) {
+			t.Fatalf("search with a typo, AllowTypos %v: %+v", ask, res)
 		}
 	}
 	for _, ask := range []bool{true, false} {

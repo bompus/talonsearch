@@ -22,17 +22,14 @@ test.each([
   ["(cofee|-blankte) mugs", ["cofee"]],
   ["mugs well-blankte NOT", []],
 ])("names the words of %p that no document has", (q, missing) => {
-  const { note } = ask(engine({}), { q, filter: {}, sort: "", correct_typos: true }, {}, 1);
+  const { note } = ask(engine({}), { q, filter: {}, sort: "", allow_typos: true }, {}, 1);
   expect([...note.matchAll(/“(.*?)”/g)].map(([, word]) => word!)).toEqual(missing);
 });
 
-test.each([
-  ["blankte", "in a document."],
-  // `blankte` alone is corrected to `blanket`, which no document has with `mugs`.
-  ["mugs blankte", "in a document together with the other words."],
-])("says why it leaves the long word in %p", (q, why) => {
-  const { note } = ask(engine({}), { q, filter: {}, sort: "", correct_typos: true }, {}, 1);
-  expect(note).toEndWith(why);
+test("says what a filter does to the words like one that no document has", () => {
+  const search = { q: "mugs blankte", filter: { kind: "tent" }, sort: "", allow_typos: true };
+  const { note } = ask(engine({}), search, {}, 1);
+  expect(note).toEndWith("No similar word is in a document that the filters allow either.");
 });
 
 test.each<[Schema["fields"], Record<string, unknown>, string]>([
@@ -45,7 +42,7 @@ test.each<[Schema["fields"], Record<string, unknown>, string]>([
   ],
   [{ name: "title" }, {}, "Document 0"],
 ])("shows the title that %j names", (fields, doc, title) => {
-  const search = { q: "", filter: {}, sort: "", correct_typos: false };
+  const search = { q: "", filter: {}, sort: "", allow_typos: false };
   expect(JSON.stringify(hits(ask(engine(doc), search, { fields }, 1)))).toContain(
     JSON.stringify(["strong", {}, title]),
   );

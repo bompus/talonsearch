@@ -16,9 +16,9 @@ type hit struct {
 }
 
 type answer struct {
-	Hits       []hit                    `json:"hits"`
-	Corrected  []talonsearch.Correction `json:"corrected,omitempty"`
-	DidYouMean string                   `json:"did_you_mean,omitempty"`
+	Hits         []hit                      `json:"hits"`
+	SimilarWords []talonsearch.SimilarWords `json:"similar_words,omitempty"`
+	DidYouMean   string                     `json:"did_you_mean,omitempty"`
 }
 
 func must[T any](value T, err error) T {
@@ -29,7 +29,7 @@ func must[T any](value T, err error) T {
 }
 
 func read(found *talonsearch.SearchResponse) answer {
-	a := answer{Hits: []hit{}, Corrected: found.Corrected, DidYouMean: found.DidYouMean}
+	a := answer{Hits: []hit{}, SimilarWords: found.SimilarWords, DidYouMean: found.DidYouMean}
 	for _, h := range found.Hits {
 		a.Hits = append(a.Hits, hit{h.ID, h.Snippet, h.HighlightedTitle})
 	}

@@ -17,8 +17,8 @@ type IDsOptions struct {
 	Filter       Filter             `json:"filter,omitempty"`
 	ExcludeTerms []string           `json:"exclude_terms,omitempty"`
 	Weights      map[string]float64 `json:"weights,omitempty"`
-	// CorrectTypos and StrictSyntax do what they do in SearchOptions.
-	CorrectTypos bool `json:"correct_typos,omitempty"`
+	// AllowTypos and StrictSyntax do what they do in SearchOptions.
+	AllowTypos   bool `json:"allow_typos,omitempty"`
 	StrictSyntax bool `json:"strict_syntax,omitempty"`
 	// Limit is the most IDs to return: all when it is nil, and none when it points to 0, which only counts.
 	// When fewer come back than TotalHits, you do not have all of them.
@@ -35,8 +35,8 @@ type MatchingIDs struct {
 	Keys []string
 	// TotalHits is how many documents match.
 	TotalHits uint64
-	// Corrected is set with IDsOptions.CorrectTypos, when a word was taken for another one.
-	Corrected []Correction
+	// SimilarWords is set with IDsOptions.AllowTypos, when a word also found others.
+	SimilarWords []SimilarWords
 }
 
 type idsRequest struct {
@@ -60,11 +60,11 @@ func newIDsRequest(query string, opts *IDsOptions) (*idsRequest, error) {
 // readIDsJSON reads the JSON of an answer, which has the IDs only when they are strings.
 func readIDsJSON(raw []byte) (*MatchingIDs, error) {
 	var w struct {
-		OK        *bool        `json:"ok"`
-		Error     string       `json:"error"`
-		TotalHits uint64       `json:"total_hits"`
-		Corrected []Correction `json:"corrected"`
-		IDs       []string     `json:"ids"`
+		OK           *bool          `json:"ok"`
+		Error        string         `json:"error"`
+		TotalHits    uint64         `json:"total_hits"`
+		SimilarWords []SimilarWords `json:"similar_words"`
+		IDs          []string       `json:"ids"`
 	}
 	if err := json.Unmarshal(raw, &w); err != nil {
 		return nil, err
@@ -72,7 +72,7 @@ func readIDsJSON(raw []byte) (*MatchingIDs, error) {
 	if w.OK != nil && !*w.OK {
 		return nil, errors.New(w.Error)
 	}
-	return &MatchingIDs{Keys: w.IDs, TotalHits: w.TotalHits, Corrected: w.Corrected}, nil
+	return &MatchingIDs{Keys: w.IDs, TotalHits: w.TotalHits, SimilarWords: w.SimilarWords}, nil
 }
 
 // readIDs reads what the engine packs: how many bytes of JSON follow, the JSON, then 8 bytes for each

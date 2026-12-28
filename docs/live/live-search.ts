@@ -188,7 +188,7 @@ class LiveSearch extends HTMLElement {
       q: this.#part<HTMLInputElement>(".query").value,
       filter: {},
       sort: "",
-      correct_typos: this.#part<HTMLInputElement>(".typos").checked,
+      allow_typos: this.#part<HTMLInputElement>(".typos").checked,
     };
     for (const { name, value } of this.querySelectorAll<Control>(".controls :is(input, select)")) {
       const [kind] = name.split(":", 1);

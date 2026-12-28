@@ -19,7 +19,7 @@ final class TalonNativeIndex
     private const FLAG_EXACT_TOTAL = 1;
     private const FLAG_PROXIMITY = 2;
     /** Off when they are left out, so that `false` changes nothing. */
-    private const OFF_WHEN_FALSE = ['highlight', 'include_docs', 'explain', 'profile', 'correct_typos', 'suggest_spelling', 'strict_syntax'];
+    private const OFF_WHEN_FALSE = ['highlight', 'include_docs', 'explain', 'profile', 'allow_typos', 'suggest_spelling', 'strict_syntax'];
     /** What a search without JSON can say. */
     private const FAST_OPTIONS = ['limit', 'filter', 'need_exact_total', 'enable_proximity_boost'];
 
@@ -227,8 +227,8 @@ final class TalonNativeIndex
      * with `-` for the largest first. A full page has `next` when `sort` ends
      * with `id`: `after` takes it for the page after it, which can be empty.
      *
-     * @param array<string, mixed> $options limit, offset, filter, weights, need_exact_total, facets, sort, after, enable_proximity_boost, highlight, include_docs, correct_typos, suggest_spelling, strict_syntax, search_timeout_ms (2000 when left out, 0 for no limit)
-     * @return array{hits: list<array<string, mixed>>, total_hits: int, facets?: array<string, mixed>, corrected?: list<array{word: string, taken_for: string}>, did_you_mean?: string, no_hits?: array<string, mixed>}
+     * @param array<string, mixed> $options limit, offset, filter, weights, need_exact_total, facets, sort, after, enable_proximity_boost, highlight, include_docs, allow_typos, suggest_spelling, strict_syntax, search_timeout_ms (2000 when left out, 0 for no limit)
+     * @return array{hits: list<array<string, mixed>>, total_hits: int, facets?: array<string, mixed>, similar_words?: list<array{word: string, similar: list<string>}>, did_you_mean?: string, no_hits?: array<string, mixed>}
      */
     public function search(string $query, array $options = []): array
     {
@@ -275,7 +275,7 @@ final class TalonNativeIndex
             ];
         }
 
-        /** @var array{hits: list<array<string, mixed>>, total_hits: int, facets?: array<string, mixed>, corrected?: list<array{word: string, taken_for: string}>, did_you_mean?: string, no_hits?: array<string, mixed>} */
+        /** @var array{hits: list<array<string, mixed>>, total_hits: int, facets?: array<string, mixed>, similar_words?: list<array{word: string, similar: list<string>}>, did_you_mean?: string, no_hits?: array<string, mixed>} */
         return $this->execJson(['op' => 'search', 'q' => $query] + $given)['search'];
     }
 
@@ -353,8 +353,8 @@ final class TalonNativeIndex
      * A number above PHP_INT_MAX comes as text.
      *
      * @param string|array<string, mixed> $query a search as text, or a structured one: `['kind' => ...]`
-     * @param array<string, mixed> $options filter, exclude_terms, weights, correct_typos, strict_syntax, limit, search_timeout_ms
-     * @return array{ids: list<int|string>, total_hits: int, corrected?: list<array{word: string, taken_for: string}>}
+     * @param array<string, mixed> $options filter, exclude_terms, weights, allow_typos, strict_syntax, limit, search_timeout_ms
+     * @return array{ids: list<int|string>, total_hits: int, similar_words?: list<array{word: string, similar: list<string>}>}
      */
     public function searchIds(string|array $query, array $options = []): array
     {

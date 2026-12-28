@@ -10,16 +10,16 @@ import (
 )
 
 type severalCase struct {
-	Indexes     []string        `json:"indexes"`
-	Q           string          `json:"q"`
-	Query       map[string]any  `json:"query"`
-	Options     json.RawMessage `json:"options"`
-	Hits        [][2]any        `json:"hits"`
-	Total       *int            `json:"total"`
-	Title       string          `json:"title"`
-	Corrected   []Correction    `json:"corrected"`
-	Completions []string        `json:"completions"`
-	Error       string          `json:"error"`
+	Indexes      []string        `json:"indexes"`
+	Q            string          `json:"q"`
+	Query        map[string]any  `json:"query"`
+	Options      json.RawMessage `json:"options"`
+	Hits         [][2]any        `json:"hits"`
+	Total        *int            `json:"total"`
+	Title        string          `json:"title"`
+	SimilarWords []SimilarWords  `json:"similar_words"`
+	Completions  []string        `json:"completions"`
+	Error        string          `json:"error"`
 }
 
 type severalTable struct {
@@ -105,7 +105,7 @@ func exerciseSeveral(t *testing.T, table *severalTable, calls severalCalls, isHT
 			total = *c.Total
 		}
 		if !reflect.DeepEqual(hits, c.Hits) || int(found.TotalHits) != total ||
-			!reflect.DeepEqual(found.Corrected, c.Corrected) || found.Hits[0].HighlightedTitle != c.Title {
+			!reflect.DeepEqual(found.SimilarWords, c.SimilarWords) || found.Hits[0].HighlightedTitle != c.Title {
 			t.Fatalf("http %v, %+v: %+v", isHTTP, c, found)
 		}
 	}

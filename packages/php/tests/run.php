@@ -50,9 +50,9 @@ function exerciseMapped(callable $call, string $label): void
     $next = $call('search', 'mug | item', ['after' => $found['next']] + $asked);
     assertTrue($next['next'][0] === null, "{$label}: after");
     assertTrue($call('search', 'mug', ['filter' => ['price' => ['min' => 13]]])['hits'] === [], "{$label}: range");
-    $typo = $call('search', 'enamle mug', ['correct_typos' => true]);
-    assertTrue($typo['corrected'] === [['word' => 'enamle', 'taken_for' => 'enamel']] && $typo['hits'][0]['id'] === $mug['uuid'], "{$label}: corrected search");
-    assertTrue(!isset($call('search', 'enamle mug')['corrected']), "{$label}: correction only when asked");
+    $typo = $call('search', 'enamle mug', ['allow_typos' => true]);
+    assertTrue($typo['similar_words'] === [['word' => 'enamle', 'similar' => ['enamel']]] && $typo['hits'][0]['id'] === $mug['uuid'], "{$label}: a search with a typo");
+    assertTrue(!isset($call('search', 'enamle mug')['similar_words']), "{$label}: similar words only when asked");
     assertTrue($call('search', '@name enamle mug', ['suggest_spelling' => true])['did_you_mean'] === '@name enamel mug', "{$label}: suggested spelling");
     assertTrue(!isset($call('search', 'enamle mug')['did_you_mean']), "{$label}: suggestion only when asked");
     try {
@@ -73,7 +73,7 @@ function exerciseMapped(callable $call, string $label): void
     $all = $call('searchIds', ['kind' => 'prefix', 'prefix' => 'it'], ['filter' => []])['ids'];
     sort($all);
     assertTrue($all === ['p-0', 'p-1', 'p-2', 'p-3', 'p-4'], "{$label}: all matching IDs");
-    assertTrue($call('searchIds', 'enamle', ['correct_typos' => true])['corrected'][0]['taken_for'] === 'enamel', "{$label}: matching IDs of a corrected search");
+    assertTrue($call('searchIds', 'enamle', ['allow_typos' => true])['similar_words'][0]['similar'][0] === 'enamel', "{$label}: matching IDs of a search with a typo");
     assertTrue(str_contains($message(fn() => $call('searchIds', 'mug', ['filter' => ['account_id' => null]])), 'filter `account_id` has no value'), "{$label}: null filter in searchIds fails closed");
     assertTrue(str_contains($message(fn() => $call('searchIds', 'mug', ['limt' => 1])), 'searchIds: unknown option `limt`; did you mean `limit`?'), "{$label}: unknown option in searchIds");
     assertTrue($call('search', 'mug')['hits'][0]['id'] === $mug['uuid'], "{$label}: default search returns string ID");
@@ -142,7 +142,7 @@ function exerciseSeveral(array $table, callable $search, callable $complete, str
             $hits = $found['hits'];
             assertTrue(array_map(static fn(array $h): array => [$h['index'], $h['id']], $hits) === $case['hits'], $what);
             assertTrue($found['total_hits'] === ($case['total'] ?? count($hits)), "{$what}: total");
-            assertTrue(($found['corrected'] ?? null) === ($case['corrected'] ?? null), "{$what}: corrected");
+            assertTrue(($found['similar_words'] ?? null) === ($case['similar_words'] ?? null), "{$what}: similar words");
             assertTrue(($hits[0]['highlighted_title'] ?? null) === ($case['title'] ?? null), "{$what}: title");
         }
     }
@@ -363,8 +363,8 @@ try {
             }
             assertTrue(str_contains($refusal, 'the most is 256'), 'FFI refuses a phrase of 257 words');
 
-            $typo = $live->search('famliy', ['correct_typos' => true]);
-            assertTrue($typo['corrected'][0]['taken_for'] === 'family' && $live->search('famliy')['hits'] === [], 'FFI corrected search');
+            $typo = $live->search('famliy', ['allow_typos' => true]);
+            assertTrue($typo['similar_words'][0]['similar'][0] === 'family' && $live->search('famliy')['hits'] === [], 'FFI search with a typo');
             $meant = $live->search('famliy', ['suggest_spelling' => true]);
             assertTrue($meant['did_you_mean'] === 'family' && $meant['hits'] === [], 'FFI suggested spelling');
 
@@ -461,7 +461,7 @@ try {
                     }
                 };
                 $switches = ['need_exact_total', 'enable_proximity_boost', 'highlight', 'include_docs', 'explain'];
-                $switches = [...$switches, 'profile', 'correct_typos', 'suggest_spelling', 'strict_syntax'];
+                $switches = [...$switches, 'profile', 'allow_typos', 'suggest_spelling', 'strict_syntax'];
                 foreach ($switches as $name) {
                     foreach ([true, false] as $value) {
                         $both = [$said([$name => $value], 256), $said([$name => $value], 257)];

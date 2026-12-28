@@ -14,7 +14,7 @@ The first release.
 - **Languages:** word forms for 18 languages, or none with `"language": "none"`.
 - **Accents:** they make no difference. `Jose` finds `José` and `José` finds `Jose`, also as the start or a part of a word, in a phrase or with a typo, and in every language. Results are shown as they were written.
 - **Filters, counts and sorting:** by your own texts, numbers, dates and yes/no values. A search by one customer ranks by that customer's documents alone, and one whose customer has no value is refused.
-- **Spelling:** `correct_typos` searches for the nearest word when nothing has the one typed, `suggest_spelling` gives a "Did you mean", and `complete` finishes the word that someone is typing.
+- **Spelling:** `allow_typos` also finds words like the ones typed, and those with a space too many or too few, `suggest_spelling` gives a "Did you mean", and `complete` finishes the word that someone is typing.
 - **Answers about a search:** `explain` says why it found nothing, `profile` where its time went, and `strict_syntax` what is wrong with how it was written.
 - **All matching IDs in one call:** `searchIds` gives your database every ID that a search matches, to filter, sort and page itself.
 - **Your own fields:** one list names each field and says what it is, such as `"name": "title"` or `"price": "number"`. Documents come back as they were sent. IDs are whole numbers, or texts such as UUIDs. A field that holds HTML is searched as a reader sees it. TypeScript knows from the list what a search can ask.

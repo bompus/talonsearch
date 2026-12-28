@@ -55,7 +55,7 @@ const SHARED = {
   snippet_chars: true,
   explain: true,
   profile: true,
-  correct_typos: true,
+  allow_typos: true,
   suggest_spelling: true,
   search_timeout_ms: true,
 } as const;
@@ -65,7 +65,7 @@ const IDS = namesOf<IdsOptions>({
   filter: true,
   exclude_terms: true,
   weights: true,
-  correct_typos: true,
+  allow_typos: true,
   strict_syntax: true,
   limit: true,
   search_timeout_ms: true,

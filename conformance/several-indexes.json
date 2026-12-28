@@ -60,8 +60,8 @@
     {
       "indexes": ["y2025", "y2026"],
       "q": "holidya",
-      "options": { "correct_typos": true },
-      "corrected": [{ "word": "holidya", "taken_for": "holiday" }],
+      "options": { "allow_typos": true },
+      "similar_words": [{ "word": "holidya", "similar": ["holiday"] }],
       "hits": [["y2026", 3]]
     },
     {

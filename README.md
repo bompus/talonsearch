@@ -224,7 +224,7 @@ One list says what each field of your documents is: a `title`, `code`, `text` or
 ## Search features
 
 - Ranking that counts a match in a title or a product code for more, and favors words that appear close together
-- `AND`, exclusions, exact and loose phrases, prefixes, substrings, typo matching, correction of misspelled words, and "Did you mean"
+- `AND`, exclusions, exact and loose phrases, prefixes, substrings, typo matching, typing mistakes (`allow_typos`), and "Did you mean"
 - Word forms in 18 languages, and synonyms
 - Filters, counts and sorting by any of your fields: texts, numbers, dates, yes/no values, and lists of them
 - Highlighted titles and snippets, and score explanations

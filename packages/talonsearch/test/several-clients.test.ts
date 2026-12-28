@@ -18,7 +18,7 @@ type Case = {
   hits?: [string, number][];
   total?: number;
   title?: string;
-  corrected?: object[];
+  similar_words?: object[];
   completions?: string[];
   error?: string;
 };
@@ -103,7 +103,7 @@ test("every way to search several indexes gives what the table says", async () =
         what,
       ).toEqual(c.hits!);
       expect(found.total_hits, what).toBe(c.total ?? c.hits!.length);
-      expect(found.corrected, what).toEqual(c.corrected as Found["corrected"]);
+      expect(found.similar_words, what).toEqual(c.similar_words as Found["similar_words"]);
       expect(found.hits[0]?.highlighted_title, what).toBe(c.title);
     }
     for (const c of cases(table.completions)) {

@@ -164,11 +164,10 @@ type SearchOptions struct {
 	Explain      bool `json:"explain,omitempty"`
 	// Profile adds SearchResponse.Profile: where the search spent its time.
 	Profile bool `json:"profile,omitempty"`
-	// CorrectTypos takes words of six letters or more that no document has for near ones. See
-	// SearchResponse.Corrected.
-	CorrectTypos bool `json:"correct_typos,omitempty"`
-	// SuggestSpelling leaves such words as they are, and says how to spell the search. See
-	// SearchResponse.DidYouMean. Not together with CorrectTypos.
+	// AllowTypos lets rare words, and words that no document has, also find words that are spelled much like
+	// them, ranked lower. See SearchResponse.SimilarWords.
+	AllowTypos bool `json:"allow_typos,omitempty"`
+	// SuggestSpelling says how to spell a search with words that no document has. See SearchResponse.DidYouMean.
 	SuggestSpelling bool `json:"suggest_spelling,omitempty"`
 	// StrictSyntax refuses a query with a sign that has no effect, such as "@titel mug", an open quote or
 	// "mug AND". The error says where it is and what to write. For searches that a program writes, not for
@@ -475,8 +474,8 @@ type SearchResponse struct {
 	Next []json.RawMessage `json:"next,omitempty"`
 	// Profile is set with SearchOptions.Profile.
 	Profile json.RawMessage `json:"profile,omitempty"`
-	// Corrected is set with SearchOptions.CorrectTypos, when a word was taken for another one.
-	Corrected []Correction `json:"corrected,omitempty"`
+	// SimilarWords is set with SearchOptions.AllowTypos, when a word also found others.
+	SimilarWords []SimilarWords `json:"similar_words,omitempty"`
 	// DidYouMean is set with SearchOptions.SuggestSpelling, when a word looks misspelled: the whole
 	// search with such words replaced, to be searched for with the same filter.
 	DidYouMean string `json:"did_you_mean,omitempty"`
@@ -506,10 +505,11 @@ type WordCount struct {
 	Documents uint64 `json:"documents"`
 }
 
-// Correction is a word of the search, in lowercase, that no document has, and what it was taken for.
-type Correction struct {
-	Word     string `json:"word"`
-	TakenFor string `json:"taken_for"`
+// SimilarWords is a word of the search, in lowercase, and the words like it that the search also looked for, the
+// nearest first. Two words that documents have as one, or one that they have as two, are one text with a space.
+type SimilarWords struct {
+	Word    string   `json:"word"`
+	Similar []string `json:"similar"`
 }
 
 // SegmentMeta reports aggregate corpus metrics for an index.

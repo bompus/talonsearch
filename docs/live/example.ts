@@ -26,6 +26,6 @@ export const products: Example = {
     "description": "Grinds enough beans for two mugs",
     "kind": "kitchen", "price": 59 }
 ]`,
-  search: { q: "mugs", filter: {}, sort: "", correct_typos: false },
+  search: { q: "mugs", filter: {}, sort: "", allow_typos: false },
   typo: "blankte",
 };

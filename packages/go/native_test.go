@@ -61,9 +61,9 @@ func TestNativeIndexAndLiveShmSync(t *testing.T) {
 	}
 
 	noLimit := uint64(0)
-	typo, err := live.Search("famliy", &SearchOptions{CorrectTypos: true, SearchTimeoutMS: &noLimit})
-	if err != nil || len(typo.Hits) != 1 || len(typo.Corrected) != 1 || typo.Corrected[0].TakenFor != "family" {
-		t.Fatalf("corrected Search unexpected: %+v err=%v", typo, err)
+	typo, err := live.Search("famliy", &SearchOptions{AllowTypos: true, SearchTimeoutMS: &noLimit})
+	if err != nil || len(typo.Hits) != 1 || len(typo.SimilarWords) != 1 || typo.SimilarWords[0].Similar[0] != "family" {
+		t.Fatalf("Search with a typo unexpected: %+v err=%v", typo, err)
 	}
 	meant, err := live.Search("famliy", &SearchOptions{SuggestSpelling: true})
 	if err != nil || len(meant.Hits) != 0 || meant.DidYouMean != "family" {

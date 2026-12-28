@@ -80,7 +80,7 @@ const OFF_WHEN_FALSE = new Set([
   "include_docs",
   "explain",
   "profile",
-  "correct_typos",
+  "allow_typos",
   "suggest_spelling",
   "strict_syntax",
 ]);

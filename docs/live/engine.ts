@@ -18,7 +18,7 @@ export interface Hit {
 export interface Found {
   hits: Hit[];
   total_hits: number;
-  corrected?: { word: string; taken_for: string }[];
+  similar_words?: { word: string; similar: string[] }[];
 }
 
 type Answer = { ok: true; search: Found } | { ok: false; error: string };

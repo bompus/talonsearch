@@ -98,7 +98,7 @@ export const SWITCHES = {
   enable_proximity_boost: true,
   highlight: false,
   explain: false,
-  correct_typos: false,
+  allow_typos: false,
   suggest_spelling: false,
 } as const;
 const EITHER_WAY = [

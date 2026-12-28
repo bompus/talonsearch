@@ -3,7 +3,7 @@ export interface Search {
   q: string;
   filter: Record<string, string | { max: number }>;
   sort: string;
-  correct_typos: boolean;
+  allow_typos: boolean;
 }
 
 /** How a language writes the values of a search. Its text is what a visitor typed. */
@@ -65,7 +65,7 @@ function options(
   return [
     filter && line("filter", filter),
     search.sort && line("sort", writer.text(search.sort)),
-    search.correct_typos && line("correct_typos", writer.yes),
+    search.allow_typos && line("allow_typos", writer.yes),
     line("highlight", writer.yes),
     line("include_docs", writer.yes),
   ]
@@ -74,12 +74,12 @@ function options(
 }
 
 /** The body of `POST /indexes/products/search`. */
-export function body({ q, filter, sort, correct_typos }: Search): Record<string, unknown> {
+export function body({ q, filter, sort, allow_typos }: Search): Record<string, unknown> {
   return {
     q,
     ...(Object.keys(filter).length > 0 && { filter }),
     ...(sort && { sort }),
-    ...(correct_typos && { correct_typos }),
+    ...(allow_typos && { allow_typos }),
     highlight: true,
     include_docs: true,
   };
@@ -115,7 +115,7 @@ ${options(php, search, (name, value) => `    '${name}' => ${value},`)}
     const lines = [
       filter && `Filter: ${filter},`,
       search.sort && `Sort: []string{${go.text(search.sort)}},`,
-      search.correct_typos && "CorrectTypos: true,",
+      search.allow_typos && "AllowTypos: true,",
       "Highlight: true,",
       "IncludeDocs: true,",
     ].filter(Boolean);

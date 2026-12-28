@@ -323,24 +323,30 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
         ]);
       }
       expect(found.hits[0]?.snippet).toContain("<mark>");
-      const corrected = [{ word: "famliy", taken_for: "family" }];
-      const typo = { q: "famliy", correct_typos: true };
-      const near = await http.search("articles", "famliy", { correct_typos: true });
-      expect(near).toEqual({ ...(await http.search("articles", "family")), corrected });
+      const similar_words = [{ word: "famliy", similar: ["family"] }];
+      const typo = { q: "famliy", allow_typos: true };
+      const near = await http.search("articles", "famliy", { allow_typos: true });
+      const right = await http.search("articles", "family");
+      expect(near).toMatchObject({ similar_words, total_hits: right.total_hits });
+      expect(near.hits.map((h) => h.id)).toEqual(right.hits.map((h) => h.id));
       expect(await http.msearch("articles", [typo, { q: "famliy" }])).toMatchObject({
         results: [near, { total_hits: 0 }],
       });
       const asTerms = {
         query: { kind: "terms" as const, terms: ["famliy"] },
-        correct_typos: true,
+        allow_typos: true,
       };
       expect(await http.searchStructured("articles", asTerms)).toEqual(near);
-      const byGet = `http://127.0.0.1:${httpPort}/indexes/articles/search?q=famliy&correct_typos=1`;
+      const byGet = `http://127.0.0.1:${httpPort}/indexes/articles/search?q=famliy&allow_typos=1`;
       expect(await (await fetch(byGet)).json()).toEqual(near);
-      expect(liveReader.search("famliy", { correct_typos: true }).corrected).toEqual(corrected);
-      expect(liveReader.searchStructured(asTerms).corrected).toEqual(corrected);
-      expect(liveReader.msearch([typo]).results[0]?.corrected).toEqual(corrected);
-      expect(liveReader.search("family", { correct_typos: true })).not.toHaveProperty("corrected");
+      expect(liveReader.search("famliy", { allow_typos: true }).similar_words).toEqual(
+        similar_words,
+      );
+      expect(liveReader.searchStructured(asTerms).similar_words).toEqual(similar_words);
+      expect(liveReader.msearch([typo]).results[0]?.similar_words).toEqual(similar_words);
+      expect(liveReader.search("family", { allow_typos: true })).not.toHaveProperty(
+        "similar_words",
+      );
       const meant = { hits: [], total_hits: 0, did_you_mean: "family" };
       const ask = { suggest_spelling: true };
       const termsAsked = { query: asTerms.query, ...ask };
@@ -349,17 +355,17 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       expect(await http.msearch("articles", [{ q: "famliy", ...ask }, typo])).toEqual({
         results: [meant, near],
       });
-      const getMeant = byGet.replace("correct_typos=1", "suggest_spelling=1");
+      const getMeant = byGet.replace("allow_typos=1", "suggest_spelling=1");
       expect(await (await fetch(getMeant)).json()).toEqual(meant);
       expect(liveReader.search("famliy", ask)).toEqual(meant);
       expect(liveReader.searchStructured(termsAsked)).toEqual(meant);
       expect(liveReader.msearch([{ q: "famliy", ...ask }]).results).toEqual([meant]);
       expect(liveReader.search("family", ask)).not.toHaveProperty("did_you_mean");
-      expect(() => liveReader.search("famliy", { ...ask, correct_typos: true })).toThrow(
-        "choose one",
-      );
+      expect(liveReader.search("famliy", { ...ask, allow_typos: true })).toMatchObject({
+        similar_words,
+        did_you_mean: "family",
+      });
       const refusal = async (body: object) => (await post(body))[1].error;
-      expect(await refusal({ ...typo, ...ask })).toContain("choose one");
       expect(await refusal({ q: "family", query: asTerms.query })).toContain("not both");
       const typed = { query: { kind: "fuzzy" as const, term: "famliy", highlight: true } };
       for (const found of [

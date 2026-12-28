@@ -86,12 +86,12 @@ async function exercise(idx: TalonIndex<Product, string> | TalonNativeIndex<Prod
     .hits[0];
   expect(hit?.id).toBe(MUG.uuid);
   expect(hit?.doc?.price).toBe(12.5);
-  const typo = await idx.search("enamle mug", { correct_typos: true });
+  const typo = await idx.search("enamle mug", { allow_typos: true });
   expect(typo).toMatchObject({
     hits: [{ id: MUG.uuid }],
-    corrected: [{ word: "enamle", taken_for: "enamel" }],
+    similar_words: [{ word: "enamle", similar: ["enamel"] }],
   });
-  expect(await idx.search("enamle mug")).not.toHaveProperty("corrected");
+  expect(await idx.search("enamle mug")).not.toHaveProperty("similar_words");
   // The field is called as the caller calls it.
   const meant = await idx.search("@name Enamle mug", { suggest_spelling: true });
   expect(meant).toMatchObject({ hits: [{ id: MUG.uuid }], did_you_mean: "@name enamel mug" });
@@ -106,10 +106,10 @@ async function exercise(idx: TalonIndex<Product, string> | TalonNativeIndex<Prod
   expect([some.ids.length, some.total_hits]).toEqual([1, 2]);
   const both = await idx.searchIds("mug | plate", { filter: { state: "active" } });
   expect(both.ids.toSorted()).toEqual([MUG.uuid, PLATE.uuid]);
-  expect(await idx.searchIds("enamle", { correct_typos: true })).toEqual({
+  expect(await idx.searchIds("enamle", { allow_typos: true })).toEqual({
     ids: [MUG.uuid],
     total_hits: 1,
-    corrected: [{ word: "enamle", taken_for: "enamel" }],
+    similar_words: [{ word: "enamle", similar: ["enamel"] }],
   });
   // The default-options path must not leak the hashed internal ID.
   expect((await idx.search("plate")).hits[0]?.id).toBe(PLATE.uuid);

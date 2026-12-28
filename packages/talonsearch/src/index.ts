@@ -3,7 +3,6 @@ export { MAX_SAFE_DOC_ID } from "./types.ts";
 export type {
   AnyDoc,
   CompleteOptions,
-  Correction,
   DocId,
   DocInput,
   DocOf,
@@ -36,6 +35,7 @@ export type {
   SearchRequest,
   SearchResponse,
   SegmentMeta,
+  SimilarWords,
   SimpleSearchOptions,
   Sort,
   SortValue,

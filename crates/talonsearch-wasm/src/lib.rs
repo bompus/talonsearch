@@ -154,7 +154,7 @@ mod tests {
         assert_eq!(ids(json!({ "q": "mugs", "filter": of_kitchen, "sort": "price" })), [1, 5]);
         let cheap = json!({ "kind": "outdoor", "price": { "max": 50 } });
         assert_eq!(ids(json!({ "q": "mugs", "filter": cheap, "sort": "price" })), [4, 2]);
-        assert_eq!(ids(json!({ "q": "blankte", "correct_typos": true })), [3]);
+        assert_eq!(ids(json!({ "q": "blankte", "allow_typos": true })), [3]);
         assert_eq!(
             ids(json!({ "q": "camping", "weights": { "name": 9, "description": 0.1 } })),
             [2, 1]
