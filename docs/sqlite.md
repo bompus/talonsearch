@@ -14,6 +14,8 @@ SELECT rowid, score, highlighted_title, snippet FROM docs WHERE docs MATCH 'fami
 
 A statement reads the table as it was when it began. Writes before its last row, by this connection or another process, do not add, repeat or skip a row. A join, or `IN` on a column, can read the table more than once, each time as it is then.
 
+Inside a transaction, `WHERE rowid = 42` gives the row as the transaction has it so far. A search, or a condition without a `rowid`, finds what was there before it, until `COMMIT`.
+
 ## Columns for your own fields
 
 **A column is a plain SQL value.** Every query gives what SQLite gives for the values that the columns show, and the index only makes it faster. What only the engine can do goes through the columns `filter` and `sort_by`.

@@ -1302,7 +1302,7 @@ unsafe extern "C" fn x_filter(
 
         if (idx_num & IDX_BY_ROWID) != 0 {
             if let Some(id) = rowid_lookup {
-                let doc = match vt.engine.get_doc(id) {
+                let doc = match vt.doc_so_far(id) {
                     Ok(doc) => doc,
                     Err(e) => {
                         set_vtab_err(a, cur.base.pVtab, &e.to_string());

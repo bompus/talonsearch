@@ -492,6 +492,79 @@ def check_operands(con: sqlite3.Connection, tmp: str) -> None:
         con.execute(f"DROP TABLE {table}")
 
 
+def check_own_writes(con: sqlite3.Connection, tmp: str) -> None:
+    """A row that is looked up by its ID is as this transaction has it so far."""
+    con.execute(f"CREATE VIRTUAL TABLE w USING talonsearch(path='{tmp}/writes')")
+    con.execute("CREATE TABLE ids(id INTEGER)")
+    con.execute("INSERT INTO ids VALUES (1), (42)")
+    con.execute("INSERT INTO w(rowid, title, tenant_id) VALUES (1, 'old', 7)")
+
+    def row(i: int, more: str = "") -> list[tuple]:
+        return con.execute(f"SELECT title, body, tenant_id FROM w WHERE rowid = ?{more}", [i]).fetchall()
+
+    con.execute("BEGIN")
+    con.execute("INSERT INTO w(rowid, title, tenant_id) VALUES (42, 'new', 8)")
+    con.execute("UPDATE w SET body = 'more' WHERE rowid = 42")
+    con.execute("UPDATE w SET title = title || '!' WHERE rowid IN (SELECT id FROM ids)")
+    assert row(42) == [("new!", "more", 8)] and row(1) == [("old!", "", 7)]
+    assert row(42, " AND tenant_id = 8") == row(42) and row(42, " AND tenant_id = 7") == []
+    con.execute("SAVEPOINT a")
+    con.execute("DELETE FROM w WHERE rowid = 42")
+    con.execute("UPDATE w SET rowid = 2 WHERE rowid = 1")
+    assert (row(42), row(1), row(2)) == ([], [], [("old!", "", 7)])
+    con.execute("ROLLBACK TO a")
+    assert (row(42), row(1), row(2)) == ([("new!", "more", 8)], [("old!", "", 7)], [])
+    con.execute("COMMIT")
+    assert con.execute("SELECT rowid, title, body FROM w ORDER BY rowid").fetchall() == [(1, "old!", ""), (42, "new!", "more")]
+    con.execute("BEGIN")
+    con.execute("DELETE FROM w WHERE rowid = 1")
+    assert row(1) == []
+    con.execute("ROLLBACK")
+    assert row(1) == [("old!", "", 7)]
+    con.execute("DROP TABLE w")
+    con.execute("DROP TABLE ids")
+
+
+def check_own_columns_in_a_transaction(con: sqlite3.Connection, tmp: str) -> None:
+    """Own columns beside built-in ones: neither is rounded, and an UPDATE goes on from the row so far."""
+    con.execute(f"""CREATE VIRTUAL TABLE o USING talonsearch(path='{tmp}/both', filters='{json.dumps(OWN)}')""")
+    con.execute("INSERT INTO o(rowid, year, price) VALUES (1, 2026, 1), (2, 2026, 1.5), (3, 2027, 2)")
+
+    def ids(where: str) -> list[int]:
+        return [row[0] for row in con.execute(f"SELECT rowid FROM o WHERE {where} ORDER BY rowid")]
+
+    for where, want in (
+        ("price = 1.5", [2]),
+        ("price = 1.25", []),
+        ("price > 1.25", [2, 3]),
+        ("price <= 1.75 AND year < 2026.5", [1, 2]),
+        ("price = 1.5 AND year = 2026.5", []),
+        ("price = 1.5 AND rowid = 2.0", [2]),
+        ("price = 1.5 AND rowid = 2.5", []),
+        ("price >= 1.5 AND year > 2026.5 LIMIT 5", [3]),
+    ):
+        assert ids(where.replace(" LIMIT 5", "")) == want, where
+        assert sorted(row[0] for row in con.execute(f"SELECT rowid FROM o WHERE {where}")) == want, where
+
+    def row(i: int, more: str = "") -> list[tuple]:
+        return con.execute(f"SELECT title, year, price, brand, made_at FROM o WHERE rowid = {i}{more}").fetchall()
+
+    con.execute("BEGIN")
+    con.execute("INSERT INTO o(rowid, title, year, price, brand) VALUES (42, 'mug', '2026-03-01', 1.5, '[\"b\",\"a\"]')")
+    con.execute("UPDATE o SET price = price + 0.25 WHERE rowid = 42")
+    con.execute("UPDATE o SET made_at = '2026-03-01' WHERE rowid = 42 AND price = 1.75")
+    con.execute("UPDATE o SET title = 'missed' WHERE rowid = 42 AND price = 1.5")
+    want = [("mug", 2026, 1.75, '["a","b"]', "2026-03-01T00:00:00.000Z")]
+    assert row(42) == row(42, " AND price > 1.5 AND year < 2026.5") == want, row(42)
+    assert row(42, " AND price = 1.5") == []
+    con.execute("COMMIT")
+    assert row(42) == want and ids("price = 1.75") == [42]
+    con.execute("DROP TABLE o")
+    with TalonNativeIndex.open(f"{tmp}/both") as index:
+        # The list is as it was sent, not as the column shows it.
+        assert index.get_doc(42)["brand"] == ["b", "a"]
+
+
 def main() -> int:
     lib = resolve_lib()
     if not lib.is_file():
@@ -515,6 +588,8 @@ def main() -> int:
         check_taken_names(con, tmp)
         check_updates(con, tmp)
         check_operands(con, tmp)
+        check_own_writes(con, tmp)
+        check_own_columns_in_a_transaction(con, tmp)
 
         con.execute(
             f"CREATE VIRTUAL TABLE docs USING talonsearch(path='{idx}', stemmer='english')"
