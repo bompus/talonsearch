@@ -11,6 +11,7 @@ use crate::own_file;
 use crate::query::{ScoreWindow, WINDOW, WINDOW_LAST, WINDOW_STEPS};
 use crate::schema::IndexSchema;
 use crate::segment::pack_status_key;
+use crate::synonyms::Places;
 use crc32fast::Hasher as Crc32;
 use memchr::memmem;
 use parking_lot::{Mutex, RwLock, RwLockReadGuard};
@@ -1816,8 +1817,8 @@ impl L0Memtable {
         let (mut page, mut total) = (Page::new(sort_by, limit), 0u64);
         let mut facets = facets_out.as_deref().map(FacetCounter::new);
         // The places of a word that comes again are counted once.
-        let first_of = |i: usize| stems[..i].iter().position(|s| *s == stems[i]).unwrap_or(i);
-        let same: Vec<usize> = (0..stems.len()).map(first_of).collect();
+        let places = Places::of(stems);
+        let same: Vec<usize> = stems.iter().filter_map(|stem| places.find(stem)).collect();
         let mut scores = vec![0.0; stems.len()];
         'parts: for guard in parts.iter() {
             let score_of = |idf: f32, p: &L0Posting| match field_weights {

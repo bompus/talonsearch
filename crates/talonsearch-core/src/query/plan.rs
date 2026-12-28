@@ -153,9 +153,7 @@ pub(super) fn stems_of_words(query: &QueryKind, schema: &IndexSchema, out: &mut 
     let analyzer = Analyzer::new(schema.language);
     match query {
         QueryKind::Terms { terms, .. } => {
-            for word in terms.iter().flat_map(|t| schema.expand_synonyms(&lowercase(t))) {
-                out.push(analyzer.stem_lower(&word).into_owned());
-            }
+            out.extend(terms.iter().flat_map(|t| schema.synonyms.stems(&lowercase(t), analyzer)));
         }
         QueryKind::Phrase { terms, .. } => {
             out.extend(terms.iter().map(|t| analyzer.stem_owned(t)));
@@ -392,19 +390,11 @@ impl Planner<'_> {
                 for term in terms {
                     let lower = lowercase(term);
                     // Excluded words have no synonyms, wherever they stand.
-                    let words = if scored && !self.schema.synonyms.is_empty() {
-                        self.schema.expand_synonyms(&lower)
+                    groups.push(if scored {
+                        self.schema.synonyms.stems(&lower, self.analyzer)
                     } else {
-                        vec![lower]
-                    };
-                    let mut group = Vec::with_capacity(words.len());
-                    for word in words {
-                        let stem = self.analyzer.stem_lower(&word).into_owned();
-                        if !group.contains(&stem) {
-                            group.push(stem);
-                        }
-                    }
-                    groups.push(group);
+                        vec![self.analyzer.stem_lower(&lower).into_owned()]
+                    });
                 }
                 if *require_all && groups.len() > 1 && groups.iter().any(|g| g.len() > 1) {
                     // Of a word and its synonyms the best counts.

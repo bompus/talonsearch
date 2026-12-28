@@ -35,7 +35,7 @@ fn search_with(engine: &TalonEngine, query: &str, req: ParsedSearchRequest) -> V
 fn a_hit_has_its_title_and_a_piece_of_its_body_with_marks() {
     let dir = TempDir::new("shape");
     let schema = IndexSchema {
-        synonyms: vec![vec!["vacation".into(), "holiday".into()]],
+        synonyms: vec![vec!["vacation".into(), "holiday".into()]].into(),
         ..IndexSchema::default()
     };
     let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();

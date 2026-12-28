@@ -220,8 +220,7 @@ fn stems_of_words(schema: &IndexSchema, query: &QueryKind) -> Option<Stems> {
     let analyzer = Analyzer::new(schema.language);
     let mut all: Vec<String> = match query {
         QueryKind::Terms { terms, .. } => {
-            let words = terms.iter().flat_map(|t| schema.expand_synonyms(&lowercase(t)));
-            words.map(|w| analyzer.stem_lower(&w).into_owned()).collect()
+            terms.iter().flat_map(|t| schema.synonyms.stems(&lowercase(t), analyzer)).collect()
         }
         QueryKind::Phrase { terms, open_start: false, open_end: false, .. } => {
             terms.iter().map(|t| analyzer.stem_owned(t)).collect()

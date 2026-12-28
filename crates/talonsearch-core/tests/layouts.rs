@@ -619,7 +619,7 @@ fn a_suggestion_is_the_search_as_typed_with_the_words_replaced() {
     let docs: Vec<DocInput> = (1..).zip(texts).map(doc).collect();
     let dir = TempDir::new("suggest");
     let synonyms = vec![vec!["purchase".to_owned(), "acquisition".to_owned()]];
-    let schema = IndexSchema { synonyms, ..IndexSchema::default() };
+    let schema = IndexSchema { synonyms: synonyms.into(), ..IndexSchema::default() };
     let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();
     for flush in [false, true] {
         engine.upsert_batch_live(docs.clone()).unwrap();

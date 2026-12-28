@@ -11,7 +11,7 @@ use crate::doc::{
 use crate::memtable::L0Memtable;
 use crate::parser::parse_query;
 use crate::query::{execute_corrected, Part};
-use crate::{FieldList, IndexSchema, StemmerMode, TalonEngine};
+use crate::{FieldList, IndexSchema, StemmerMode, Synonyms, TalonEngine};
 use serde_json::{json, Value};
 
 /// Some share a stem, and some of these do not start with it.
@@ -405,7 +405,7 @@ fn check(seed: u64) -> [usize; 3] {
     let dir = TempDir::of("several", &format!("same_{seed}"), false);
     let synonyms = [["leave", "overtime"], ["nurse", "queen"]].map(|g| g.map(Into::into).to_vec());
     let schema = IndexSchema {
-        synonyms: if seed % 3 == 0 { synonyms.to_vec() } else { Vec::new() },
+        synonyms: if seed % 3 == 0 { synonyms.to_vec().into() } else { Synonyms::default() },
         language: if seed % 5 == 4 { StemmerMode::None } else { StemmerMode::English },
         fields: if seed % 2 == 0 {
             FieldList::new([("price", "number"), ("color", "filter")]).unwrap()

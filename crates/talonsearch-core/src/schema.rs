@@ -1,5 +1,5 @@
-use crate::analyzer::lowercase;
 use crate::fields::FieldList;
+use crate::synonyms::Synonyms;
 use serde::{Deserialize, Serialize};
 
 /// Per-index stemming configuration (18 Snowball languages + `none`).
@@ -37,7 +37,7 @@ pub struct IndexSchema {
     /// Whose word endings a search ignores.
     pub language: StemmerMode,
     /// Groups of words that a search takes for each other, such as `[["writeup", "warning"]]`.
-    pub synonyms: Vec<Vec<String>>,
+    pub synonyms: Synonyms,
 }
 
 /// As they are written. What was a setting once is refused with what says the same now.
@@ -48,7 +48,7 @@ struct Settings {
     #[serde(default)]
     language: StemmerMode,
     #[serde(default)]
-    synonyms: Vec<Vec<String>>,
+    synonyms: Synonyms,
     #[serde(flatten)]
     others: serde_json::Map<String, serde_json::Value>,
 }
@@ -103,21 +103,5 @@ impl IndexSchema {
             ("synonyms", *synonyms == other.synonyms),
         ];
         same.into_iter().find_map(|(name, same)| (!same).then_some(name))
-    }
-
-    /// Expand a query token with configured single-word synonyms (lowercased).
-    pub fn expand_synonyms(&self, token_lower: &str) -> Vec<String> {
-        let mut out = vec![token_lower.to_owned()];
-        for group in &self.synonyms {
-            let group: Vec<String> = group.iter().map(|s| lowercase(s)).collect();
-            if group.iter().any(|s| s == token_lower) {
-                for low in group {
-                    if !out.contains(&low) {
-                        out.push(low);
-                    }
-                }
-            }
-        }
-        out
     }
 }

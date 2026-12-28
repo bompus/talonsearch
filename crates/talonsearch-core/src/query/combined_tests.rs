@@ -265,7 +265,7 @@ impl World {
         let synonyms = seed % 2 == 0;
         let mut schema = IndexSchema { language: stemmer, ..IndexSchema::default() };
         if synonyms {
-            schema.synonyms = vec![vec!["lamp".into(), "lantern".into()]];
+            schema.synonyms = vec![vec!["lamp".into(), "lantern".into()]].into();
         }
         let engine = TalonEngine::create_empty(&dir, schema).unwrap();
         let mut docs = BTreeMap::new();

@@ -60,6 +60,7 @@ use crate::own::{After, FieldCounts};
 use crate::schema::IndexSchema;
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
 use crate::snippet::SnippetOpts;
+use crate::synonyms::{each_once, Places};
 use crate::{invalid_input, HUGE_BATCH_DOCS};
 use bitpacking::{BitPacker, BitPacker4x};
 use rayon::prelude::*;
@@ -929,35 +930,33 @@ fn rank(
     let mut combined_parts = None;
     let (highlight_stems, highlight_mode, want_highlight) = match &req.query {
         QueryKind::Terms { terms, require_all, field_mask, highlight } => {
-            let mut groups: Vec<Vec<String>> = Vec::with_capacity(terms.len());
-            let mut flat_stems: Vec<String> = Vec::with_capacity(terms.len());
+            let mut groups = Vec::new();
             let mut has_syn = false;
-            for t in terms {
-                let lower = lowercase(t);
-                if schema.synonyms.is_empty() {
-                    let st = analyzer.stem_lower(&lower).into_owned();
-                    if !flat_stems.contains(&st) {
-                        flat_stems.push(st.clone());
+            let flat_stems = if schema.synonyms.is_empty() {
+                let mut flat = Vec::with_capacity(terms.len());
+                for term in terms {
+                    let stem = analyzer.stem_lower(&lowercase(term)).into_owned();
+                    if !flat.contains(&stem) {
+                        flat.push(stem);
                     }
-                    groups.push(vec![st]);
-                } else {
-                    let expanded = schema.expand_synonyms(&lower);
-                    if expanded.len() > 1 {
-                        has_syn = true;
-                    }
-                    let mut g = Vec::with_capacity(expanded.len());
-                    for e in expanded {
-                        let st = analyzer.stem_lower(&e).into_owned();
-                        if !g.contains(&st) {
-                            g.push(st.clone());
-                        }
-                        if !flat_stems.contains(&st) {
-                            flat_stems.push(st);
-                        }
-                    }
-                    groups.push(g);
                 }
-            }
+                flat
+            } else {
+                groups.reserve(terms.len());
+                for term in terms {
+                    let lower = lowercase(term);
+                    has_syn |= schema.synonyms.has(&lower);
+                    groups.push(schema.synonyms.stems(&lower, analyzer));
+                }
+                each_once(groups.iter().flatten().cloned())
+            };
+            // Where the words of each group are in `flat_stems`, when one of each group is needed.
+            let groups: Option<Vec<Vec<usize>>> = (*require_all && has_syn && groups.len() >= 2)
+                .then(|| {
+                    let places = Places::of(&flat_stems);
+                    let of = |g: &Vec<String>| g.iter().filter_map(|st| places.find(st)).collect();
+                    groups.iter().map(of).collect()
+                });
             let single_clean = single_clean && req.filter.one_customer().is_none();
             let (mut global_idfs, cached_seg_metas, total_df) = if single_clean {
                 (Vec::new(), Vec::new(), 0u64)
@@ -1046,7 +1045,7 @@ fn rank(
                 &mut merged_facets,
                 recorder,
                 |seg_idx, seg, ts, filter_bm, filter_range, start, mut facet_bm_out| {
-                    if *require_all && has_syn && groups.len() >= 2 {
+                    if let Some(groups) = &groups {
                         let local_idfs: Vec<f32>;
                         let idfs = if single_clean {
                             local_idfs = flat_stems
@@ -1063,7 +1062,7 @@ fn rank(
                         search_l1_synonym_and(
                             seg,
                             bp,
-                            &groups,
+                            groups,
                             &flat_stems,
                             idfs,
                             *field_mask,
@@ -1244,13 +1243,10 @@ fn rank(
 
             if !l0_empty && !flat_stems.is_empty() {
                 let mut l0_fc = merged_facets.for_memory();
-                let (l0_hits, l0_total) = if *require_all && has_syn && groups.len() >= 2 {
-                    let at = |st: &String| flat_stems.iter().position(|f| f == st);
-                    let groups: Vec<Vec<usize>> =
-                        groups.iter().map(|g| g.iter().filter_map(at).collect()).collect();
+                let (l0_hits, l0_total) = if let Some(groups) = &groups {
                     l0.search_synonym_and(
                         clock,
-                        &groups,
+                        groups,
                         &flat_stems,
                         Some(&global_idfs),
                         *field_mask,

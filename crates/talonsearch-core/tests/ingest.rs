@@ -1313,7 +1313,7 @@ fn random_pages_are_the_top_of_the_whole_list() {
         } else {
             Vec::new()
         };
-        let schema = IndexSchema { synonyms, ..IndexSchema::default() };
+        let schema = IndexSchema { synonyms: synonyms.into(), ..IndexSchema::default() };
         let eng = TalonEngine::open_or_create(&dir.0, schema).unwrap();
         let parts = round % 4;
         for part in 0..=parts {
@@ -1674,7 +1674,7 @@ fn extreme_weights_keep_the_order_of_required_groups() {
     };
     let dir = TempDir::new("extreme");
     let schema = IndexSchema {
-        synonyms: vec![vec!["apex".into(), "alias".into()]],
+        synonyms: vec![vec!["apex".into(), "alias".into()]].into(),
         ..IndexSchema::default()
     };
     let eng = TalonEngine::open_or_create(&dir.0, schema).unwrap();

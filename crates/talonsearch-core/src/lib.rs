@@ -68,6 +68,7 @@ mod several;
 pub mod shm;
 mod snippet;
 mod source;
+mod synonyms;
 #[cfg(test)]
 #[path = "../tests/support/dir.rs"]
 mod test_dir;
@@ -145,6 +146,7 @@ pub use crate::schema::{IndexSchema, StemmerMode};
 pub use crate::segment::SegmentMeta;
 pub use crate::several::{SeveralIndexes, MAX_INDEXES};
 pub use crate::source::{open_unpacked, unpacked};
+pub use crate::synonyms::Synonyms;
 pub use crate::upgrade::{open_upgraded_aloud, Upgrade};
 
 use crate::checked::{whole, Damaged};
@@ -1964,7 +1966,7 @@ mod tests {
         ];
 
         let schema = IndexSchema {
-            synonyms: vec![vec!["writeup".into(), "disciplinary".into(), "warning".into()]],
+            synonyms: vec![vec!["writeup".into(), "disciplinary".into(), "warning".into()]].into(),
             ..IndexSchema::default()
         };
         let idx_dir = dir.join("content");
@@ -2272,7 +2274,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
 
         let schema = IndexSchema {
-            synonyms: vec![vec!["writeup".into(), "disciplinary".into()]],
+            synonyms: vec![vec!["writeup".into(), "disciplinary".into()]].into(),
             ..IndexSchema::default()
         };
         let idx_dir = dir.join("idx");
@@ -2420,7 +2422,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
 
         let schema = IndexSchema {
-            synonyms: vec![vec!["writeup".into(), "disciplinary".into()]],
+            synonyms: vec![vec!["writeup".into(), "disciplinary".into()]].into(),
             ..IndexSchema::default()
         };
 
@@ -3191,7 +3193,7 @@ mod tests {
             },
         ];
         let schema = IndexSchema {
-            synonyms: vec![vec!["warning".into(), "writeup".into()]],
+            synonyms: vec![vec!["warning".into(), "writeup".into()]].into(),
             ..IndexSchema::default()
         };
         let (eng, _) =
@@ -3768,7 +3770,7 @@ mod tests {
     fn finds_the_same_in_memory_and_in_a_segment() {
         let dir = std::env::temp_dir().join(format!("talon_same_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let synonyms = vec![vec!["Road".into(), "οδος".into()]];
+        let synonyms = vec![vec!["Road".into(), "οδος".into()]].into();
         let schema = IndexSchema { synonyms, ..IndexSchema::default() };
         let eng = TalonEngine::create_empty(&dir, schema).unwrap();
         let doc = |id: u64, title: &str, body: &str| DocInput {

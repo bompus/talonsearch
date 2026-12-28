@@ -432,10 +432,7 @@ impl Wanted {
             }
             QueryKind::Terms { terms, .. } if terms.is_empty() => Self::Nothing,
             QueryKind::Terms { terms, require_all, .. } => {
-                let stems = |term: &String| {
-                    let words = schema.expand_synonyms(&lowercase(term));
-                    words.iter().map(|w| analyzer.stem_lower(w).into_owned()).collect()
-                };
+                let stems = |term: &String| schema.synonyms.stems(&lowercase(term), analyzer);
                 let mut groups: Vec<Vec<String>> = terms.iter().map(stems).collect();
                 if !*require_all {
                     groups = vec![groups.concat()];
@@ -1081,7 +1078,8 @@ mod tests {
     fn they_are_those_of_all_pages_of_the_search() {
         let synonyms = vec![vec!["leave".to_owned(), "vacation".to_owned(), "holiday".to_owned()]];
         for (name, synonyms) in [("plain", Vec::new()), ("synonyms", synonyms)] {
-            let (dir, eng) = engine(name, IndexSchema { synonyms, ..IndexSchema::default() });
+            let (dir, eng) =
+                engine(name, IndexSchema { synonyms: synonyms.into(), ..IndexSchema::default() });
             let mut random = Random(5);
             let (mut some, mut corrected) = (0, 0);
             for round in 0..3 {

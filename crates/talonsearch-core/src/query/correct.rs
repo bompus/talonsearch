@@ -16,6 +16,7 @@ use crate::fold::shown;
 use crate::keyed::{KeyedMap, KeyedSet};
 use crate::schema::IndexSchema;
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
+use crate::synonyms::Synonyms;
 use rayon::prelude::*;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
@@ -150,7 +151,7 @@ pub(super) fn corrections(
         } else if unknown.len() < MAX_CORRECTED
             && word.is_short
             && can_be_typo(&word.text)
-            && schema.expand_synonyms(&word.text).len() == 1
+            && !schema.synonyms.has(&word.text)
         {
             unknown.push(word);
         }
@@ -345,7 +346,7 @@ fn as_documents_write_it(
     c: &Correction,
 ) -> io::Result<Option<String>> {
     // A document that only has a synonym does not have the word.
-    let schema = IndexSchema { synonyms: Vec::new(), ..schema.clone() };
+    let schema = IndexSchema { synonyms: Synonyms::default(), ..schema.clone() };
     let mut req = SearchRequest {
         query,
         filter: filter.clone(),

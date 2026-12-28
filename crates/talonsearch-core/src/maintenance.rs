@@ -2335,7 +2335,7 @@ pub(crate) mod tests {
         let make = |name: &str| {
             let dir = Dir::of("unit", name, false);
             let schema = IndexSchema {
-                synonyms: vec![vec!["manual".into(), "handbook".into(), "policy".into()]],
+                synonyms: vec![vec!["manual".into(), "handbook".into(), "policy".into()]].into(),
                 ..IndexSchema::default()
             };
             let eng = TalonEngine::create_empty(&dir.0, schema).unwrap();

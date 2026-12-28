@@ -10,7 +10,7 @@ use super::profile::count_doc_block;
 use crate::checked::Checked;
 use crate::clock::{in_pieces, Ticks, PIECE};
 use crate::codec::{
-    bm25f_score_from_qtf, decode_block_docs, decode_block_tfs, from_whole_score, idf,
+    bm25f_score_from_qtf, decode_block_docs, decode_block_tfs, from_whole_score,
     skip_entries_count, skip_table_bytes, whole_score, BlockHeader, DecodedPosBlock, BLOCK_LEN,
     SKIP_ENTRY_BYTES, SKIP_STRIDE, STRIDE_HAS_TITLE_CODE, STRIDE_MAX_QTF_MASK,
 };
@@ -1032,12 +1032,12 @@ pub(super) fn search_l1_groups_and(
 }
 
 /// Strict AND across synonym groups: every group must match at least one of its stems.
-/// Supports all `FieldMask` variants, query-time `FieldWeights`, and custom `SortBy`.
+/// `groups` has the place of each in `flat_stems`. Supports all `FieldMask` variants, query-time `FieldWeights`, and custom `SortBy`.
 #[expect(clippy::too_many_arguments, reason = "synonym-group AND scorer")]
 pub(super) fn search_l1_synonym_and(
     seg: &MmapSegment,
     bp: BitPacker4x,
-    groups: &[Vec<String>],
+    groups: &[Vec<usize>],
     flat_stems: &[String],
     global_idfs: &[f32],
     field_mask: FieldMask,
@@ -1053,15 +1053,11 @@ pub(super) fn search_l1_synonym_and(
     let mut resolved_groups: Vec<Vec<ScoredMeta>> = Vec::with_capacity(groups.len());
     for g in groups {
         let mut gms = Vec::with_capacity(g.len());
-        for st in g {
-            let Some((tid, meta)) = seg.dict().lookup_term(st) else {
+        for &i in g {
+            let Some((tid, meta)) = seg.dict().lookup_term(&flat_stems[i]) else {
                 continue;
             };
-            let gidf = flat_stems
-                .iter()
-                .position(|s| s == st)
-                .map_or_else(|| idf(seg.meta.doc_count.max(1), meta.df), |i| global_idfs[i]);
-            gms.push(ScoredMeta::with_global_idf(tid, meta, gidf));
+            gms.push(ScoredMeta::with_global_idf(tid, meta, global_idfs[i]));
         }
         if gms.is_empty() {
             return (Vec::new(), 0);
