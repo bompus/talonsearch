@@ -115,32 +115,81 @@ fn write_number(out: &mut Vec<u8>, name: &str, number: u64) {
     push_number(out, number);
 }
 
+// The compiler works on all bytes of these at once.
+type Sixteen = [u8; 16];
+
+/// Below 0x21 for a quote and for what is below a space, and for no other byte.
+#[inline]
+fn near_quote(some: &Sixteen) -> Sixteen {
+    some.map(|b| b ^ 2)
+}
+
+/// 0 for a backslash alone.
+#[inline]
+fn near_slash(some: &Sixteen) -> Sixteen {
+    some.map(|b| b ^ b'\\')
+}
+
+#[inline]
+fn least(mut a: Sixteen, b: Sixteen) -> Sixteen {
+    for (a, b) in a.iter_mut().zip(b) {
+        *a = b.min(*a);
+    }
+    a
+}
+
+#[inline]
+fn are_plain(quotes: &Sixteen, slashes: &Sixteen) -> bool {
+    let special = |any, (&a, &b): (&u8, &u8)| any | u8::from(a < 0x21) | u8::from(b == 0);
+    quotes.iter().zip(slashes).fold(0, special) == 0
+}
+
 /// How many bytes `text` starts with that JSON has as they are.
 #[inline]
 fn plain_bytes(text: &[u8]) -> usize {
-    const ONES: u64 = u64::MAX / 255;
-    let (sixteens, _) = text.as_chunks::<16>();
-    let is_plain = |some: &&[u8; 16]| {
-        // Without a branch for each, so that the compiler takes all of them at once.
-        let special = |b: u8| u8::from(b < b' ') | u8::from(b == b'"') | u8::from(b == b'\\');
-        some.iter().fold(0, |any, &b| any | special(b)) == 0
-    };
-    let mut at = sixteens.iter().take_while(is_plain).count() * 16;
-    while at < text.len() {
-        let some = &text[at..text.len().min(at + 8)];
-        let mut eight = [b' '; 8];
-        eight[..some.len()].copy_from_slice(some);
-        let eight = u64::from_le_bytes(eight);
-        // The highest bit of each byte that is less than `n`. Only the first one is sure.
-        let below = |x: u64, n: u8| x.wrapping_sub(ONES * u64::from(n)) & !x;
-        let is = |b: u8| below(eight ^ (ONES * u64::from(b)), 1);
-        let special = (below(eight, b' ') | is(b'"') | is(b'\\')) & (ONES * 0x80);
-        if special != 0 {
-            return at + special.trailing_zeros() as usize / 8;
+    // Most names and values are short.
+    if let Some(&[first, second]) = text.as_chunks::<8>().0.first_chunk() {
+        let found = first_special(first).or_else(|| Some(8 + first_special(second)?));
+        if let Some(at) = found {
+            return at;
         }
-        at += some.len();
     }
-    at
+    let (sixteens, tail) = text.as_chunks::<16>();
+    let (fours, _) = sixteens.as_chunks::<4>();
+    let of_four = |[a, b, c, d]: &&[Sixteen; 4]| {
+        let quotes =
+            least(least(near_quote(a), near_quote(b)), least(near_quote(c), near_quote(d)));
+        let slashes =
+            least(least(near_slash(a), near_slash(b)), least(near_slash(c), near_slash(d)));
+        are_plain(&quotes, &slashes)
+    };
+    let of_one = |some: &&Sixteen| are_plain(&near_quote(some), &near_slash(some));
+    let plain = fours.iter().take_while(of_four).count() * 4;
+    let plain = plain + sixteens[plain..].iter().take_while(of_one).count();
+    let (at, rest) = (plain * 16, sixteens.get(plain).map_or(tail, |some| some));
+    let len = rest.len();
+    // The first bytes and the last ones, which can be partly the same.
+    if let (Some(first), Some(last)) = (rest.first_chunk::<8>(), rest.last_chunk::<8>()) {
+        let first = first_special(*first).or_else(|| Some(len - 8 + first_special(*last)?));
+        return at + first.unwrap_or(len);
+    }
+    if let (Some(&[a, b, c, d]), Some(&[e, f, g, h])) = (rest.first_chunk(), rest.last_chunk()) {
+        let first = first_special([a, b, c, d, e, f, g, h]);
+        return at + first.map_or(len, |at| if at < 4 { at } else { len + at - 8 });
+    }
+    at + rest.iter().take_while(|&&b| b >= b' ' && b != b'"' && b != b'\\').count()
+}
+
+/// The place of the first byte that JSON does not have as it is.
+#[inline]
+fn first_special(eight: [u8; 8]) -> Option<usize> {
+    const ONES: u64 = u64::MAX / 255;
+    let eight = u64::from_le_bytes(eight);
+    // The highest bit of each byte that is less than `n`. Only the first one is sure.
+    let below = |x: u64, n: u8| x.wrapping_sub(ONES * u64::from(n)) & !x;
+    let is = |b: u8| below(eight ^ (ONES * u64::from(b)), 1);
+    let special = (below(eight, b' ') | is(b'"') | is(b'\\')) & (ONES * 0x80);
+    (special != 0).then(|| special.trailing_zeros() as usize / 8)
 }
 
 fn write_text(out: &mut Vec<u8>, name: &str, text: &str) {
@@ -178,6 +227,23 @@ mod tests {
     use crate::mapping::Mapped;
     use serde_json::{from_value, json};
     use std::sync::Arc;
+
+    #[test]
+    fn plain_bytes_end_at_the_first_special_one() {
+        for len in 0..50 {
+            let plain: Vec<u8> =
+                (0..len).map(|n| [b'a', b' ', 0x7f, 0xff, b'#', b'!'][n % 6]).collect();
+            assert_eq!(plain_bytes(&plain), len);
+            for at in 0..len {
+                for (special, next) in [(b'"', b'"'), (b'\\', b'#'), (0, 1), (0x1f, b' ')] {
+                    let mut text = plain.clone();
+                    text[at] = special;
+                    text[(at + 1).min(len - 1)] = if at + 1 < len { next } else { special };
+                    assert_eq!(plain_bytes(&text), at, "{text:?}");
+                }
+            }
+        }
+    }
 
     /// Has the parts of an answer that `parts` has a bit for, with `text` wherever a text goes.
     fn answer(text: &str, parts: usize, hits: usize, score: f32) -> SearchResponse {
