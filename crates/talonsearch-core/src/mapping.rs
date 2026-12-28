@@ -457,6 +457,17 @@ impl DocMapper {
         self.own.find(name).is_some()
     }
 
+    /// The different values that a document has in a field in `filters`, as `plain_values` gives them.
+    pub fn filter_values(&self, doc: &DocInput, name: &str) -> Vec<Value> {
+        self.plain_values(name, parse_extra(&doc.extra).get(name).unwrap_or(&Value::Null))
+    }
+
+    /// What a value for a field in `filters` stands for: its different values in order, and every date as
+    /// `2026-03-01T09:30:00.000Z`, so that their texts are in the order of time. Nothing for a wrong one.
+    pub fn plain_values(&self, name: &str, value: &Value) -> Vec<Value> {
+        self.own.find(name).map_or_else(Vec::new, |(_, kind)| own::plain_values(kind, value))
+    }
+
     pub fn has_string_ids(&self) -> bool {
         self.id_type == IdType::String
     }

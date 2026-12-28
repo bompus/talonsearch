@@ -29,7 +29,7 @@ pub(crate) use filter::{read_filter, Check};
 pub(crate) use sort::{read_after, read_sort, SortBy};
 pub use sort::{After, OwnSort, MAX_SORTS};
 pub(crate) use table::Table;
-pub(crate) use values::{check, read_new, sort_key_of, SortKey};
+pub(crate) use values::{check, plain_values, read_new, sort_key_of, SortKey};
 
 use serde::de::{Error, MapAccess, Visitor};
 use serde::ser::SerializeMap;

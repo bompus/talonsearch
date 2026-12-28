@@ -14,20 +14,27 @@ mod sys;
 
 use crate::sys::{
     sqlite3, sqlite3_api_routines, sqlite3_context, sqlite3_index_info, sqlite3_int64,
-    sqlite3_module, sqlite3_value, sqlite3_vtab, sqlite3_vtab_cursor, sqlite_transient,
-    SQLITE_CONSTRAINT, SQLITE_ERROR, SQLITE_INDEX_CONSTRAINT_EQ, SQLITE_INDEX_CONSTRAINT_GE,
-    SQLITE_INDEX_CONSTRAINT_GT, SQLITE_INDEX_CONSTRAINT_LE, SQLITE_INDEX_CONSTRAINT_LIMIT,
+    sqlite3_module, sqlite3_value, sqlite3_vtab, sqlite3_vtab_cursor, sqlite_transient, VtabMore,
+    SQLITE_CONSTRAINT, SQLITE_ERROR, SQLITE_FLOAT, SQLITE_INDEX_CONSTRAINT_EQ,
+    SQLITE_INDEX_CONSTRAINT_GE, SQLITE_INDEX_CONSTRAINT_GT, SQLITE_INDEX_CONSTRAINT_ISNOTNULL,
+    SQLITE_INDEX_CONSTRAINT_ISNULL, SQLITE_INDEX_CONSTRAINT_LE, SQLITE_INDEX_CONSTRAINT_LIMIT,
     SQLITE_INDEX_CONSTRAINT_LT, SQLITE_INDEX_CONSTRAINT_MATCH, SQLITE_INDEX_CONSTRAINT_OFFSET,
-    SQLITE_INDEX_SCAN_UNIQUE, SQLITE_NOMEM, SQLITE_NULL, SQLITE_OK, SQLITE_READONLY, SQLITE_UTF8,
+    SQLITE_INDEX_SCAN_UNIQUE, SQLITE_INTEGER, SQLITE_NOMEM, SQLITE_NULL, SQLITE_OK,
+    SQLITE_READONLY, SQLITE_UTF8,
 };
+use serde_json::{json, Map, Number, Value};
+use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use talonsearch_core::doc::{DocInput, FilterSpec, ParsedSearchRequest, SearchHit, SortBy};
+use talonsearch_core::own::OwnSort;
 use talonsearch_core::schema::{IndexSchema, StemmerMode};
-use talonsearch_core::{HitPages, TalonEngine};
+use talonsearch_core::{
+    read_json_object, with_all_digits, DocMapper, FieldKind, HitPages, TalonEngine,
+};
 
 static SQLITE_API: AtomicPtr<sqlite3_api_routines> = AtomicPtr::new(ptr::null_mut());
 
@@ -60,9 +67,36 @@ const RESERVED_COL_NAMES: &[&str] = &[
     "filter",
     "sort_by",
     "highlighted_title",
+    // SQLite's names of the ID, which a column would hide.
+    "rowid",
+    "_rowid_",
+    "oid",
 ];
 
-fn build_vtab_schema(table_name: &str) -> std::ffi::CString {
+/// A column for a field in `filters` of the index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct OwnColumn {
+    name: String,
+    kind: FieldKind,
+}
+
+/// Those that a table can have: SQLite does not tell capitals apart in names, and some are taken.
+fn own_columns(schema: &IndexSchema, table_name: &str) -> Vec<OwnColumn> {
+    let mut columns: Vec<OwnColumn> = Vec::new();
+    for (name, kind) in schema.filters.iter() {
+        let taken =
+            RESERVED_COL_NAMES.iter().copied().chain(columns.iter().map(|c| c.name.as_str()));
+        let is_free = !taken.chain([table_name]).any(|taken| taken.eq_ignore_ascii_case(name));
+        if is_free && !name.contains('\0') {
+            columns.push(OwnColumn { name: name.to_owned(), kind });
+        }
+    }
+    columns
+}
+
+/// `own` come last, so that the others keep their places.
+fn build_vtab_schema(table_name: &str, own: &[OwnColumn]) -> std::ffi::CString {
+    let quoted = |name: &str| format!("\"{}\"", name.replace('"', "\"\""));
     let base = "CREATE TABLE x(\
 title TEXT, \
 code TEXT, \
@@ -77,16 +111,25 @@ snippet HIDDEN TEXT, \
 filter HIDDEN TEXT, \
 sort_by HIDDEN TEXT, \
 highlighted_title HIDDEN TEXT";
-    let sql = if !table_name.is_empty()
-        && !RESERVED_COL_NAMES.iter().any(|&r| r.eq_ignore_ascii_case(table_name))
-    {
-        let escaped = table_name.replace('"', "\"\"");
-        format!("{base}, \"{escaped}\" HIDDEN TEXT)")
-    } else {
-        format!("{base})")
-    };
-    std::ffi::CString::new(sql)
+    let mut sql = base.to_owned();
+    if has_table_column(table_name) {
+        sql.extend([", ", &quoted(table_name), " HIDDEN TEXT"]);
+    }
+    for column in own {
+        let affinity = match column.kind {
+            FieldKind::Text | FieldKind::Date => " TEXT",
+            FieldKind::Number => " NUMERIC",
+            FieldKind::Boolean => " INTEGER",
+        };
+        sql.extend([", ", &quoted(&column.name), affinity]);
+    }
+    std::ffi::CString::new(sql + ")")
         .unwrap_or_else(|_| std::ffi::CString::new(format!("{base})")).unwrap())
+}
+
+/// `WHERE docs MATCH ..` needs a column with the name of the table.
+fn has_table_column(table_name: &str) -> bool {
+    !table_name.is_empty() && !RESERVED_COL_NAMES.iter().any(|r| r.eq_ignore_ascii_case(table_name))
 }
 
 const IDX_NEED_DOCS: c_int = 1 << 0;
@@ -115,10 +158,28 @@ const TAG_YEAR_LE: u8 = b'L';
 const TAG_YEAR_LT: u8 = b'l';
 const TAG_FILTER_JSON: u8 = b'f';
 const TAG_SORT_BY: u8 = b'o';
+/// Rows that these leave out cannot match. SQLite compares the others with what their column shows.
+const TAG_OWN_EQ: u8 = b'E';
+const TAG_OWN_FROM: u8 = b'A';
+const TAG_OWN_TO: u8 = b'Z';
+const TAG_OWN_NULL: u8 = b'U';
+const TAG_OWN_NOT_NULL: u8 = b'V';
 const TAG_LIMIT: u8 = b'k';
 /// The rows to leave out here, and those that SQLite leaves out itself.
 const TAG_OFFSET: u8 = b'p';
 const TAG_OFFSET_OF_SQLITE: u8 = b'P';
+
+/// What the arguments of `xFilter` are, from `xBestIndex`: a tag for each, and the place of its own column.
+fn plan_text(args: &[(u8, usize)]) -> String {
+    let one = |(tag, at): &(u8, usize)| format!("{}{at:02x}", char::from(*tag));
+    args.iter().map(one).collect::<Vec<_>>().concat()
+}
+
+fn read_plan(text: &[u8]) -> Vec<(u8, usize)> {
+    let place = |at: &[u8]| usize::from_str_radix(std::str::from_utf8(at).ok()?, 16).ok();
+    let one = |[tag, at @ ..]: &[u8; 3]| (*tag, place(at).unwrap_or(usize::MAX));
+    text.as_chunks().0.iter().map(one).collect()
+}
 
 /// The parts of a `UNION ALL` share one OFFSET. Before this version, SQLite also gives it to a table that
 /// is only one of them.
@@ -178,6 +239,29 @@ unsafe fn val_to_string(a: &sqlite3_api_routines, val: *mut sqlite3_value) -> St
     String::from_utf8_lossy(slice).into_owned()
 }
 
+/// A value as JSON.
+unsafe fn val_to_json(a: &sqlite3_api_routines, val: *mut sqlite3_value) -> Value {
+    if is_null_val(a, val) {
+        return Value::Null;
+    }
+    match (a.value_type)(val) {
+        SQLITE_INTEGER => (a.value_int64)(val).into(),
+        SQLITE_FLOAT => {
+            let number = (a.value_double)(val);
+            // JSON has no infinity. As a text it is refused, where null would be stored.
+            Number::from_f64(number).map_or_else(|| number.to_string().into(), Value::Number)
+        }
+        _ => Value::String(val_to_string(a, val)),
+    }
+}
+
+/// `'["a","b"]'` in a column that is written is two texts, as in a document.
+fn with_lists(value: Value) -> Value {
+    let text = value.as_str().filter(|text| text.starts_with('['));
+    let list = text.and_then(|text| serde_json::from_str(&with_all_digits(text)).ok());
+    list.filter(Value::is_array).unwrap_or(value)
+}
+
 unsafe fn val_to_opt_u32_write(
     a: &sqlite3_api_routines,
     val: *mut sqlite3_value,
@@ -235,17 +319,15 @@ fn intersect_category(filter: &mut FilterSpec, c: String) -> bool {
 }
 
 /// Reads the column `filter` of a query.
-fn read_filter_json(raw: &str) -> Result<FilterSpec, String> {
-    let filter: FilterSpec =
-        serde_json::from_str(raw).map_err(|e| format!("invalid filter JSON: {e}"))?;
-    // `merge_filter_spec` does not know them, and the query would find more than it asks for.
-    if !filter.own.is_empty() {
-        return Err("SQL cannot filter by the fields in `filters` of the index yet".to_owned());
-    }
-    Ok(filter)
+fn read_filter_json(mapper: &DocMapper, raw: &str) -> Result<FilterSpec, String> {
+    // A field that is repeated could narrow the search less than its first value.
+    let given = read_json_object(raw.as_bytes()).map_err(|e| e.to_string());
+    let filter = given.and_then(|given| mapper.read_filter(Value::Object(given)));
+    filter.map_err(|e| format!("invalid filter JSON: {e}"))
 }
 
 fn merge_filter_spec(dst: &mut FilterSpec, src: FilterSpec) -> bool {
+    dst.own.extend(src.own);
     if let Some(t) = src.tenant_id {
         if !intersect_tenant(dst, t) {
             return false;
@@ -357,13 +439,53 @@ enum PendingWrite {
     Delete(u64),
 }
 
+impl PendingWrite {
+    const fn id(&self) -> u64 {
+        match self {
+            Self::Upsert(doc) => doc.id,
+            Self::Delete(id) => *id,
+        }
+    }
+}
+
+/// The writes of a transaction, in order.
+#[derive(Default)]
+struct Pending {
+    writes: Vec<PendingWrite>,
+    /// The place of the last one for each document.
+    last: HashMap<u64, usize>,
+}
+
+impl Pending {
+    fn push(&mut self, write: PendingWrite) {
+        self.last.insert(write.id(), self.writes.len());
+        self.writes.push(write);
+    }
+
+    fn last_of(&self, id: u64) -> Option<&PendingWrite> {
+        self.last.get(&id).map(|&at| &self.writes[at])
+    }
+
+    fn truncate(&mut self, len: usize) {
+        self.writes.truncate(len);
+        self.last = (0..).zip(&self.writes).map(|(at, write)| (write.id(), at)).collect();
+    }
+
+    fn take(&mut self) -> Vec<PendingWrite> {
+        std::mem::take(self).writes
+    }
+}
+
 #[repr(C)]
 struct TalonVtab {
     base: sqlite3_vtab,
     engine: TalonEngine,
+    own: Vec<OwnColumn>,
+    /// The number of the first of them.
+    own_start: c_int,
     read_only: bool,
     in_tx: bool,
-    pending: Vec<PendingWrite>,
+    pending: Pending,
     savepoints: Vec<(c_int, usize)>,
 }
 
@@ -375,6 +497,51 @@ struct TalonCursor {
     /// The hits after `hits`, if there are more. Holds the state of the index that the statement reads,
     /// so it goes as soon as the last row is read or the statement ends.
     more: Option<HitPages>,
+}
+
+impl TalonVtab {
+    fn own(&self, column: c_int) -> Option<(usize, &OwnColumn)> {
+        let at = usize::try_from(column.checked_sub(self.own_start)?).ok()?;
+        self.own.get(at).map(|own| (at, own))
+    }
+
+    /// What the column of an own field shows: one value, or a list as text, which an `INSERT` takes too.
+    fn own_value(&self, doc: &DocInput, own: &OwnColumn) -> Value {
+        let mut values = self.engine.mapper().filter_values(doc, &own.name);
+        match values.pop() {
+            None => Value::Null,
+            Some(Value::Bool(value)) if values.is_empty() => i64::from(value).into(),
+            Some(value) if values.is_empty() => value,
+            Some(last) => {
+                values.push(last);
+                Value::from(values).to_string().into()
+            }
+        }
+    }
+
+    /// The value in a comparison with an own column, if the index can leave out rows by it. It does so for one
+    /// that rows can show: a text of several values begins with `[`, and a date has one form, of which this
+    /// can be the beginning. SQLite turns texts into numbers, and the other way round, by rules of its own.
+    fn comparable(&self, own: &OwnColumn, value: Value) -> Option<Value> {
+        let fits = match own.kind {
+            FieldKind::Text => value.as_str().is_some_and(|text| !text.starts_with('[')),
+            FieldKind::Date => value.as_str().is_some_and(|text| {
+                let shown = self.engine.mapper().plain_values(&own.name, &value);
+                shown.iter().any(|date| date.as_str().is_some_and(|date| date.starts_with(text)))
+            }),
+            FieldKind::Number | FieldKind::Boolean => value.is_number(),
+        };
+        fits.then_some(value)
+    }
+
+    /// A document as this transaction has it so far.
+    fn doc_so_far(&self, id: u64) -> std::io::Result<Option<DocInput>> {
+        match self.pending.last_of(id) {
+            Some(PendingWrite::Upsert(doc)) => Ok(Some(doc.clone())),
+            Some(PendingWrite::Delete(_)) => Ok(None),
+            None => self.engine.get_doc(id),
+        }
+    }
 }
 
 fn unquote_arg(s: &str) -> &str {
@@ -393,14 +560,20 @@ fn parse_stemmer(s: &str) -> Result<StemmerMode, String> {
         .map_err(|_| format!("unsupported stemmer mode: {s:?}"))
 }
 
-fn parse_sort_by(s: &str) -> SortBy {
-    match s.trim().to_ascii_lowercase().as_str() {
+/// Reads the column `sort_by`: an order of the engine, or own fields as in `sort`: `-price,id`.
+fn read_sort_by(mapper: &DocMapper, given: &str) -> Result<(SortBy, Vec<OwnSort>), String> {
+    let sort_by = match given.trim().to_ascii_lowercase().as_str() {
+        "" | "relevance" => SortBy::Relevance,
         "year_desc" => SortBy::YearDesc,
         "year_asc" => SortBy::YearAsc,
         "id_asc" => SortBy::IdAsc,
         "id_desc" => SortBy::IdDesc,
-        _ => SortBy::Relevance,
-    }
+        _ => {
+            let sort = mapper.read_sort(&given.split(',').map(str::trim).collect())?;
+            return Ok((SortBy::Relevance, sort));
+        }
+    };
+    Ok((sort_by, Vec::new()))
 }
 
 unsafe fn connect_or_create(
@@ -431,6 +604,13 @@ unsafe fn connect_or_create(
                 Ok(m) => schema.stemmer = m,
                 Err(e) => {
                     set_err(a, pz_err, &e);
+                    return SQLITE_ERROR;
+                }
+            },
+            "filters" => match serde_json::from_str(val) {
+                Ok(filters) => schema.filters = filters,
+                Err(e) => {
+                    set_err(a, pz_err, &format!("invalid filters: {e}"));
                     return SQLITE_ERROR;
                 }
             },
@@ -480,7 +660,9 @@ unsafe fn connect_or_create(
     } else {
         String::new()
     };
-    let schema_sql = build_vtab_schema(&table_name);
+    let own = own_columns(engine.schema(), &table_name);
+    let own_start = COL_TABLE_MATCH + c_int::from(has_table_column(&table_name));
+    let schema_sql = build_vtab_schema(&table_name, &own);
     let rc = (a.declare_vtab)(db, schema_sql.as_ptr());
     if rc != SQLITE_OK {
         return rc;
@@ -489,9 +671,11 @@ unsafe fn connect_or_create(
     let boxed = Box::new(TalonVtab {
         base: sqlite3_vtab { pModule: ptr::null(), nRef: 0, zErrMsg: ptr::null_mut() },
         engine,
+        own,
+        own_start,
         read_only: read_only_live,
         in_tx: false,
-        pending: Vec::new(),
+        pending: Pending::default(),
         savepoints: Vec::new(),
     });
     *pp_vtab = Box::into_raw(boxed).cast::<sqlite3_vtab>();
@@ -532,25 +716,36 @@ unsafe extern "C" fn x_disconnect(vtab: *mut sqlite3_vtab) -> c_int {
     .unwrap_or(SQLITE_ERROR)
 }
 
-unsafe extern "C" fn x_best_index(
-    _vtab: *mut sqlite3_vtab,
-    info: *mut sqlite3_index_info,
-) -> c_int {
+unsafe extern "C" fn x_best_index(vtab: *mut sqlite3_vtab, info: *mut sqlite3_index_info) -> c_int {
     catch_unwind(AssertUnwindSafe(|| {
         let Some(a) = api() else {
             return SQLITE_ERROR;
         };
+        let vt = &*vtab.cast::<TalonVtab>();
+        // SQLite's function gets the whole of `info`, so it is not borrowed then.
+        let more = VtabMore::of(SQLITE_API.load(Ordering::Acquire));
+        // Whether texts are compared as they are, as the index does. Another collation is left to SQLite.
+        let is_exact: Vec<bool> = (0..(*info).nConstraint)
+            .map(|at| {
+                let name = more.map(|api| (api.collation)(info, at)).filter(|name| !name.is_null());
+                name.is_some_and(|name| {
+                    CStr::from_ptr(name).to_bytes().eq_ignore_ascii_case(b"BINARY")
+                })
+            })
+            .collect();
         let info = &mut *info;
         let mut idx_num: c_int = 0;
-        // Columns 0..=6 are DocInput fields; columns 9 and 12 have marks.
-        if (info.colUsed & 0x7F) != 0 {
+        // Columns 0..=6 are DocInput fields, as own ones are; columns 9 and 12 have marks. The last bit
+        // stands for all columns from the 64th on.
+        let own_used = if vt.own.is_empty() { 0 } else { u64::MAX << vt.own_start };
+        if (info.colUsed & (0x7F | own_used)) != 0 {
             idx_num |= IDX_NEED_DOCS;
         }
         if (info.colUsed & (1u64 << COL_SNIPPET | 1u64 << COL_HIGHLIGHTED_TITLE)) != 0 {
             idx_num |= IDX_NEED_MARKS;
         }
 
-        let mut tags: Vec<u8> = Vec::new();
+        let mut plan: Vec<(u8, usize)> = Vec::new();
         let mut argc = 0i32;
         let mut has_query = false;
         let mut has_rowid = false;
@@ -577,7 +772,35 @@ unsafe extern "C" fn x_best_index(
                 all_where_omitted = false;
                 continue;
             }
+            let is_text =
+                vt.own(c.iColumn).is_some() || matches!(c.iColumn, COL_CATEGORY | COL_STATUS);
+            let has_value =
+                !matches!(c.op, SQLITE_INDEX_CONSTRAINT_ISNULL | SQLITE_INDEX_CONSTRAINT_ISNOTNULL);
+            if is_text && has_value && !is_exact[i as usize] {
+                all_where_omitted = false;
+                continue;
+            }
             let usage = &mut *info.aConstraintUsage.offset(i as isize);
+            if let Some((at, own)) = vt.own(c.iColumn) {
+                all_where_omitted = false;
+                let has_ranges = matches!(own.kind, FieldKind::Number | FieldKind::Date);
+                let tag = match c.op {
+                    SQLITE_INDEX_CONSTRAINT_EQ => TAG_OWN_EQ,
+                    SQLITE_INDEX_CONSTRAINT_GE | SQLITE_INDEX_CONSTRAINT_GT if has_ranges => {
+                        TAG_OWN_FROM
+                    }
+                    SQLITE_INDEX_CONSTRAINT_LE | SQLITE_INDEX_CONSTRAINT_LT if has_ranges => {
+                        TAG_OWN_TO
+                    }
+                    SQLITE_INDEX_CONSTRAINT_ISNULL => TAG_OWN_NULL,
+                    SQLITE_INDEX_CONSTRAINT_ISNOTNULL => TAG_OWN_NOT_NULL,
+                    _ => continue,
+                };
+                argc += 1;
+                usage.argvIndex = argc;
+                plan.push((tag, at));
+                continue;
+            }
             let tag_and_omit = match (c.iColumn, c.op) {
                 (-1, SQLITE_INDEX_CONSTRAINT_EQ) => {
                     has_rowid = true;
@@ -624,7 +847,7 @@ unsafe extern "C" fn x_best_index(
                 argc += 1;
                 usage.argvIndex = argc;
                 usage.omit = omit;
-                tags.push(tag);
+                plan.push((tag, 0));
                 if omit == 0 {
                     all_where_omitted = false;
                 }
@@ -673,7 +896,7 @@ unsafe extern "C" fn x_best_index(
                 argc += 1;
                 usage.argvIndex = argc;
                 usage.omit = 0;
-                tags.push(TAG_LIMIT);
+                plan.push((TAG_LIMIT, 0));
             }
             if let Some(oi) = offset_idx {
                 let usage = &mut *info.aConstraintUsage.offset(oi as isize);
@@ -681,14 +904,13 @@ unsafe extern "C" fn x_best_index(
                 usage.argvIndex = argc;
                 let ours = (a.libversion_number)() >= SQLITE_KEEPS_SHARED_OFFSETS;
                 usage.omit = u8::from(ours);
-                tags.push(if ours { TAG_OFFSET } else { TAG_OFFSET_OF_SQLITE });
+                plan.push((if ours { TAG_OFFSET } else { TAG_OFFSET_OF_SQLITE }, 0));
             }
         }
 
         info.idxNum = idx_num;
-        if !tags.is_empty() {
-            let s = std::str::from_utf8(&tags).unwrap_or("");
-            let p = sqlite_strdup(a, s);
+        if !plan.is_empty() {
+            let p = sqlite_strdup(a, &plan_text(&plan));
             if p.is_null() {
                 return SQLITE_NOMEM;
             }
@@ -744,7 +966,14 @@ unsafe extern "C" fn x_filter(
         cur.pos = 0;
         cur.more = None;
 
-        let tags = if idx_str.is_null() { &[][..] } else { CStr::from_ptr(idx_str).to_bytes() };
+        let plan = if idx_str.is_null() {
+            Vec::new()
+        } else {
+            read_plan(CStr::from_ptr(idx_str).to_bytes())
+        };
+        // What an own column is compared with.
+        let mut own: Vec<(u8, usize, Value)> = Vec::new();
+        let mut sort: Vec<OwnSort> = Vec::new();
 
         let mut query = String::new();
         let mut rowid_lookup: Option<u64> = None;
@@ -762,7 +991,7 @@ unsafe extern "C" fn x_filter(
 
         // First pass: parse & intersect JSON `filter` predicates so explicit column predicates
         // always AND-intersect cleanly regardless of SQLite's constraint ordering.
-        for (i, &tag) in tags.iter().enumerate() {
+        for (i, &(tag, _)) in plan.iter().enumerate() {
             if (i as c_int) >= argc {
                 break;
             }
@@ -773,7 +1002,7 @@ unsafe extern "C" fn x_filter(
                 }
                 let raw = val_to_string(a, val);
                 if !raw.is_empty() {
-                    match read_filter_json(&raw) {
+                    match read_filter_json(vt.engine.mapper(), &raw) {
                         Ok(parsed) => {
                             if !merge_filter_spec(&mut filter, parsed) {
                                 return SQLITE_OK;
@@ -788,12 +1017,16 @@ unsafe extern "C" fn x_filter(
             }
         }
 
-        for (i, &tag) in tags.iter().enumerate() {
+        for (i, &(tag, at)) in plan.iter().enumerate() {
             if (i as c_int) >= argc {
                 break;
             }
             let val = *argv.add(i);
             if tag == TAG_FILTER_JSON {
+                continue;
+            }
+            if matches!(tag, TAG_OWN_NULL | TAG_OWN_NOT_NULL) {
+                own.push((tag, at, Value::Null));
                 continue;
             }
             if is_null_val(a, val) {
@@ -902,7 +1135,14 @@ unsafe extern "C" fn x_filter(
                             Some(filter.year_max.map_or(bound, |cur_y| cur_y.min(bound)));
                     }
                 }
-                TAG_SORT_BY => sort_by = parse_sort_by(&val_to_string(a, val)),
+                TAG_OWN_EQ | TAG_OWN_FROM | TAG_OWN_TO => own.push((tag, at, val_to_json(a, val))),
+                TAG_SORT_BY => match read_sort_by(vt.engine.mapper(), &val_to_string(a, val)) {
+                    Ok(read) => (sort_by, sort) = read,
+                    Err(e) => {
+                        set_vtab_err(a, &raw mut vt.base, &e);
+                        return SQLITE_ERROR;
+                    }
+                },
                 TAG_LIMIT => {
                     // A negative limit means none.
                     match (a.value_int64)(val) {
@@ -926,6 +1166,28 @@ unsafe extern "C" fn x_filter(
         if let (Some(lo), Some(hi)) = (filter.year_min, filter.year_max) {
             if lo > hi {
                 return SQLITE_OK;
+            }
+        }
+
+        // A row with several values shows a text that comes after every number and date.
+        let mut has_end = Vec::new();
+        own.sort_by_key(|&(tag, ..)| tag == TAG_OWN_FROM);
+        for (tag, at, value) in own {
+            let Some(own) = vt.own.get(at) else { return SQLITE_ERROR };
+            let asked = match (tag, vt.comparable(own, value)) {
+                (TAG_OWN_NULL, _) => json!({ "exists": false }),
+                (TAG_OWN_NOT_NULL, _) => json!({ "exists": true }),
+                (TAG_OWN_EQ, Some(value)) => value,
+                (TAG_OWN_TO, Some(value)) => {
+                    has_end.push(at);
+                    json!({ "max": value })
+                }
+                (TAG_OWN_FROM, Some(value)) if has_end.contains(&at) => json!({ "min": value }),
+                _ => continue,
+            };
+            // An error is for a value that no row has, such as an empty text. SQLite can compare with it.
+            if let Ok(asked) = vt.engine.mapper().read_filter(json!({ &own.name: asked })) {
+                filter.own.extend(asked.own);
             }
         }
 
@@ -972,10 +1234,15 @@ unsafe extern "C" fn x_filter(
         let need_marks = (idx_num & IDX_NEED_MARKS) != 0;
         // Read with the search, so that a row's columns, score and snippet are of one version.
         let need_docs = (idx_num & IDX_NEED_DOCS) != 0;
+        // One row has no order.
+        if rowid_lookup.is_some() {
+            sort.clear();
+        }
         let parsed = ParsedSearchRequest {
             query: if query.trim().is_empty() { "*".to_owned() } else { query },
             filter,
             sort_by,
+            sort: sort.into(),
             limit: 20,
             offset: 0,
             include_docs: need_docs,
@@ -1047,7 +1314,13 @@ unsafe extern "C" fn x_column(
         let Some(a) = api() else {
             return SQLITE_ERROR;
         };
+        let unchanged = VtabMore::of(SQLITE_API.load(Ordering::Acquire));
+        if unchanged.is_some_and(|api| (api.is_asked)(ctx) != 0) {
+            // `xUpdate` keeps what is stored, which a column cannot always show.
+            return SQLITE_OK;
+        }
         let cur = &mut *cursor.cast::<TalonCursor>();
+        let vt = &*cur.base.pVtab.cast::<TalonVtab>();
         let Some(hit) = cur.hits.get(cur.pos) else {
             (a.result_null)(ctx);
             return SQLITE_OK;
@@ -1069,6 +1342,20 @@ unsafe extern "C" fn x_column(
                 return SQLITE_OK;
             }
             COL_TITLE..=COL_YEAR => {}
+            _ if vt.own(col).is_some() => {
+                let (Some((_, own)), Some(doc)) = (vt.own(col), &hit.doc) else {
+                    return SQLITE_ERROR;
+                };
+                match vt.own_value(doc, own) {
+                    Value::Null => (a.result_null)(ctx),
+                    Value::String(value) => set_str(&value),
+                    value => match value.as_i64() {
+                        Some(whole) => (a.result_int64)(ctx, whole),
+                        None => (a.result_double)(ctx, value.as_f64().unwrap_or(0.0)),
+                    },
+                }
+                return SQLITE_OK;
+            }
             _ => {
                 (a.result_null)(ctx);
                 return SQLITE_OK;
@@ -1107,12 +1394,9 @@ unsafe extern "C" fn x_rowid(
 }
 
 fn flush_vtab_writes(vt: &mut TalonVtab) -> std::io::Result<()> {
-    if vt.pending.is_empty() {
-        return Ok(());
-    }
     let mut upserts = Vec::new();
     let mut deletes = Vec::new();
-    for op in vt.pending.drain(..) {
+    for op in vt.pending.take() {
         match op {
             PendingWrite::Upsert(doc) => {
                 if !deletes.is_empty() {
@@ -1154,12 +1438,25 @@ unsafe extern "C" fn x_update(
             return SQLITE_READONLY;
         }
 
-        if !vt.engine.mapper().is_plain() {
+        // Own fields have columns. An index with other settings needs more than the columns can say.
+        let filters = vt.engine.schema().filters.clone();
+        let plain = IndexSchema { filters, ..vt.engine.schema().clone() };
+        let without = IndexSchema { filters: IndexSchema::default().filters, ..plain };
+        if !without.is_plain() {
             set_vtab_err(
                 a,
                 vtab,
                 "this index maps its own field names or holds HTML; write to it over HTTP or with a client library",
             );
+            return SQLITE_CONSTRAINT;
+        }
+        // Without a column for a field, a write would lose its values.
+        let mut fields = vt.engine.schema().filters.iter();
+        if let Some((name, _)) = fields.find(|(name, _)| !vt.own.iter().any(|o| o.name == *name)) {
+            let why = format!(
+                "the name of `{name}` in `filters` is taken here, so the table has no column for it; write to this index over HTTP or with a client library"
+            );
+            set_vtab_err(a, vtab, &why);
             return SQLITE_CONSTRAINT;
         }
         // DELETE: argc == 1, argv[0] is rowid to delete
@@ -1189,17 +1486,20 @@ unsafe extern "C" fn x_update(
             set_vtab_err(a, vtab, "talonsearch rowid must be non-negative");
             return SQLITE_CONSTRAINT;
         }
-        if !old_is_null {
-            let old_id = (a.value_int64)(*argv);
-            if old_id >= 0 && old_id != new_id {
-                if vt.in_tx {
-                    vt.pending.push(PendingWrite::Delete(old_id as u64));
-                } else if let Err(e) = vt.engine.delete_live(old_id as u64) {
+        let old_id = (!old_is_null).then(|| (a.value_int64)(*argv) as u64);
+        let mut doc = DocInput::default();
+        if let Some(old_id) = old_id {
+            match vt.doc_so_far(old_id) {
+                Ok(Some(old)) => doc = old,
+                // It was deleted since the statement found it.
+                Ok(None) => return SQLITE_OK,
+                Err(e) => {
                     set_vtab_err(a, vtab, &e.to_string());
                     return SQLITE_ERROR;
                 }
             }
         }
+        doc.id = new_id as u64;
 
         let col_val = |col_idx: c_int| -> *mut sqlite3_value {
             let arg_idx = 2 + col_idx;
@@ -1209,33 +1509,75 @@ unsafe extern "C" fn x_update(
                 ptr::null_mut()
             }
         };
+        let unchanged =
+            old_id.and_then(|_| VtabMore::of(SQLITE_API.load(Ordering::Acquire)));
+        let is_kept = |col: c_int| {
+            let val = col_val(col);
+            !val.is_null() && unchanged.is_some_and(|api| (api.is_kept)(val) != 0)
+        };
+        // No statement sets the column `query`, so without a mark on it there is none on the others either.
+        if old_id.is_some() && !vt.own.is_empty() && !is_kept(COL_QUERY) {
+            set_vtab_err(
+                a,
+                vtab,
+                "this version of SQLite does not say which columns the UPDATE changes, and the others would lose what they do not show; write to this index over HTTP or with a client library",
+            );
+            return SQLITE_CONSTRAINT;
+        }
+        let mut changed = Map::new();
+        for (col, number) in [(COL_TENANT_ID, &mut doc.tenant_id), (COL_YEAR, &mut doc.year)] {
+            if !is_kept(col) {
+                match val_to_opt_u32_write(a, col_val(col)) {
+                    Ok(value) => *number = value,
+                    Err(msg) => {
+                        set_vtab_err(a, vtab, msg);
+                        return SQLITE_CONSTRAINT;
+                    }
+                }
+            }
+        }
+        for (col, text) in [
+            (COL_TITLE, &mut doc.title),
+            (COL_CODE, &mut doc.code),
+            (COL_BODY, &mut doc.body),
+            (COL_CATEGORY, &mut doc.category),
+            (COL_STATUS, &mut doc.status),
+        ] {
+            if !is_kept(col) {
+                *text = val_to_string(a, col_val(col));
+            }
+        }
 
-        let tenant_id = match val_to_opt_u32_write(a, col_val(COL_TENANT_ID)) {
-            Ok(v) => v,
-            Err(msg) => {
-                set_vtab_err(a, vtab, msg);
+        if old_id.is_some() && !vt.own.is_empty() && !is_kept(COL_YEAR) {
+            // So that a date that was sent as the year goes too.
+            changed.insert("year".to_owned(), doc.year.into());
+        }
+        for (at, own) in (0..).zip(&vt.own) {
+            let col = vt.own_start + at;
+            if is_kept(col) {
+                continue;
+            }
+            let value = with_lists(val_to_json(a, col_val(col)));
+            if old_id.is_some() || !value.is_null() {
+                changed.insert(own.name.clone(), value);
+            }
+        }
+        if !changed.is_empty() {
+            // The same checks as everywhere, and errors that name the field.
+            if let Err(e) = vt.engine.mapper().apply_patch(&mut doc, &changed) {
+                set_vtab_err(a, vtab, &e);
                 return SQLITE_CONSTRAINT;
             }
-        };
-        let year = match val_to_opt_u32_write(a, col_val(COL_YEAR)) {
-            Ok(v) => v,
-            Err(msg) => {
-                set_vtab_err(a, vtab, msg);
-                return SQLITE_CONSTRAINT;
-            }
-        };
-        let doc = DocInput {
-            id: new_id as u64,
-            title: val_to_string(a, col_val(COL_TITLE)),
-            code: val_to_string(a, col_val(COL_CODE)),
-            body: val_to_string(a, col_val(COL_BODY)),
-            tenant_id,
-            category: val_to_string(a, col_val(COL_CATEGORY)),
-            status: val_to_string(a, col_val(COL_STATUS)),
-            year,
-            ..DocInput::default()
-        };
+        }
 
+        if let Some(old_id) = old_id.filter(|&old_id| old_id != doc.id) {
+            if vt.in_tx {
+                vt.pending.push(PendingWrite::Delete(old_id));
+            } else if let Err(e) = vt.engine.delete_live(old_id) {
+                set_vtab_err(a, vtab, &e.to_string());
+                return SQLITE_ERROR;
+            }
+        }
         if vt.in_tx {
             vt.pending.push(PendingWrite::Upsert(doc));
         } else if let Err(e) = vt.engine.upsert_live(doc) {
@@ -1254,7 +1596,7 @@ unsafe extern "C" fn x_begin(vtab: *mut sqlite3_vtab) -> c_int {
     catch_unwind(AssertUnwindSafe(|| {
         let vt = &mut *vtab.cast::<TalonVtab>();
         vt.in_tx = true;
-        vt.pending.clear();
+        vt.pending = Pending::default();
         vt.savepoints.clear();
         SQLITE_OK
     }))
@@ -1288,7 +1630,7 @@ unsafe extern "C" fn x_rollback(vtab: *mut sqlite3_vtab) -> c_int {
     catch_unwind(AssertUnwindSafe(|| {
         let vt = &mut *vtab.cast::<TalonVtab>();
         vt.in_tx = false;
-        vt.pending.clear();
+        vt.pending = Pending::default();
         vt.savepoints.clear();
         SQLITE_OK
     }))
@@ -1299,7 +1641,7 @@ unsafe extern "C" fn x_savepoint(vtab: *mut sqlite3_vtab, id: c_int) -> c_int {
     catch_unwind(AssertUnwindSafe(|| {
         let vt = &mut *vtab.cast::<TalonVtab>();
         vt.savepoints.retain(|&(sp, _)| sp < id);
-        vt.savepoints.push((id, vt.pending.len()));
+        vt.savepoints.push((id, vt.pending.writes.len()));
         SQLITE_OK
     }))
     .unwrap_or(SQLITE_ERROR)
@@ -1436,15 +1778,37 @@ mod tests {
     use super::*;
     use talonsearch_core::DocMapper;
 
-    /// Without them the search would find the documents of every brand.
+    fn mapper(schema: &str) -> DocMapper {
+        DocMapper::new(&serde_json::from_str(schema).unwrap())
+    }
+
     #[test]
-    fn conditions_on_own_fields_are_refused_and_not_dropped() {
-        let schema = r#"{"filters": {"brand": "text"}}"#;
-        let mapper = DocMapper::new(&serde_json::from_str(schema).unwrap());
-        let brand = mapper.read_filter(serde_json::json!({ "brand": "Acme" })).unwrap();
-        let refused = read_filter_json(&serde_json::to_string(&brand).unwrap()).unwrap_err();
-        assert!(refused.contains("`filters`"), "{refused}");
-        assert!(read_filter_json(r#"{"brand": "Acme"}"#).unwrap_err().contains("`brand`"));
-        assert_eq!(read_filter_json(r#"{"tenant_id": 7}"#).unwrap().tenant_id, Some(7));
+    fn the_filter_column_takes_the_names_of_the_caller() {
+        let mapper = mapper(r#"{"filters": {"brand": "text"}}"#);
+        let mut filter = FilterSpec { tenant_id: Some(7), ..FilterSpec::default() };
+        let brand = read_filter_json(&mapper, r#"{"brand": "Acme"}"#).unwrap();
+        assert!(merge_filter_spec(&mut filter, brand.clone()) && filter.own == brand.own);
+        assert_eq!(filter.own.len(), 1);
+        for wrong in [r#"{"brnad": "Acme"}"#, r#"{"own": []}"#, "[]", "{", "null"] {
+            assert!(read_filter_json(&mapper, wrong)
+                .unwrap_err()
+                .starts_with("invalid filter JSON"));
+        }
+    }
+
+    #[test]
+    fn own_columns_keep_away_from_the_names_that_are_taken() {
+        let schema = r#"{"filters": {"price": "number", "Score": "number", "RowId": "number", "oid": "text", "docs": "text", "Price": "text", "a \\"b": "date"}}"#;
+        let schema: IndexSchema = serde_json::from_str(&schema.replace("\\\\", "\\")).unwrap();
+        let own = own_columns(&schema, "docs");
+        assert_eq!(own.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["price", "a \"b"]);
+        let sql = build_vtab_schema("docs", &own).into_string().unwrap();
+        assert!(sql.ends_with(r#""docs" HIDDEN TEXT, "price" NUMERIC, "a ""b" TEXT)"#), "{sql}");
+    }
+
+    #[test]
+    fn a_plan_is_read_as_it_was_written() {
+        let plan = [(TAG_QUERY, 0), (TAG_OWN_FROM, 127), (TAG_LIMIT, 0)];
+        assert_eq!(read_plan(plan_text(&plan).as_bytes()), plan);
     }
 }

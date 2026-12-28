@@ -364,6 +364,26 @@ fn is_no_day(first: f64, last: f64) -> bool {
     last - first > 86_400.0
 }
 
+/// For [`crate::DocMapper::plain_values`].
+pub(crate) fn plain_values(kind: FieldKind, value: &Value) -> Vec<Value> {
+    match read(kind, value, false) {
+        Ok(Values::Texts(texts)) => {
+            texts.into_iter().map(|t| Value::from(t.into_owned())).collect()
+        }
+        Ok(Values::Numbers(numbers)) => {
+            let plain = |n| match super::to_value(kind, n) {
+                // Those with thousandths have more characters.
+                Value::String(date) if date.len() == "2026-03-01T09:30:00Z".len() => {
+                    date.replace('Z', ".000Z").into()
+                }
+                value => value,
+            };
+            numbers.into_iter().map(plain).collect()
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
 /// Checks a value of the field `name` in a document.
 pub(crate) fn check(name: &str, kind: FieldKind, value: &Value, js: bool) -> Result<(), String> {
     read(kind, value, js).map(drop).map_err(|why| format!("`{name}` {why}"))

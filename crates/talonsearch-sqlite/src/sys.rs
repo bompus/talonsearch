@@ -22,6 +22,8 @@ pub const SQLITE_NOMEM: c_int = 7;
 pub const SQLITE_READONLY: c_int = 8;
 pub const SQLITE_CONSTRAINT: c_int = 19;
 
+pub const SQLITE_INTEGER: c_int = 1;
+pub const SQLITE_FLOAT: c_int = 2;
 pub const SQLITE_NULL: c_int = 5;
 pub const SQLITE_UTF8: c_int = 1;
 
@@ -33,6 +35,8 @@ pub const SQLITE_INDEX_CONSTRAINT_LE: c_uchar = 8;
 pub const SQLITE_INDEX_CONSTRAINT_LT: c_uchar = 16;
 pub const SQLITE_INDEX_CONSTRAINT_GE: c_uchar = 32;
 pub const SQLITE_INDEX_CONSTRAINT_MATCH: c_uchar = 64;
+pub const SQLITE_INDEX_CONSTRAINT_ISNOTNULL: c_uchar = 70;
+pub const SQLITE_INDEX_CONSTRAINT_ISNULL: c_uchar = 71;
 pub const SQLITE_INDEX_CONSTRAINT_LIMIT: c_uchar = 73;
 pub const SQLITE_INDEX_CONSTRAINT_OFFSET: c_uchar = 74;
 
@@ -178,6 +182,33 @@ pub struct sqlite3_api_routines {
     pub value_text16be: *const c_void,        // 111
     pub value_text16le: *const c_void,        // 112
     pub value_type: unsafe extern "C" fn(*mut sqlite3_value) -> c_int, // 113
+}
+
+/// The functions for virtual tables since SQLite 3.22.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct VtabMore {
+    /// Whether `xColumn` is asked for a column that the statement does not change.
+    pub is_asked: unsafe extern "C" fn(*mut sqlite3_context) -> c_int,
+    /// Whether a value in `xUpdate` is one that `xColumn` then did not give.
+    pub is_kept: unsafe extern "C" fn(*mut sqlite3_value) -> c_int,
+    /// The name of the collation that a constraint compares with.
+    pub collation: unsafe extern "C" fn(*mut sqlite3_index_info, c_int) -> *const c_char,
+}
+
+impl VtabMore {
+    const SINCE: c_int = 3_022_000;
+    /// The place of the first in `sqlite3_api_routines`. The others follow it.
+    const SLOT: usize = 222;
+
+    /// `None` before SQLite 3.22, whose table of functions ends earlier.
+    #[expect(unsafe_code, reason = "reads slots that the version of SQLite is known to have")]
+    pub unsafe fn of(api: *const sqlite3_api_routines) -> Option<Self> {
+        if ((*api).libversion_number)() < Self::SINCE {
+            return None;
+        }
+        Some(api.cast::<usize>().add(Self::SLOT).cast::<Self>().read())
+    }
 }
 
 #[repr(C)]
