@@ -644,15 +644,46 @@ def check_failed_commits(tmp: str) -> None:
             resource.setrlimit(resource.RLIMIT_FSIZE, limits)
         assert rows() == before, rows()
 
-    # Somebody reads the database, so SQLite cannot write its file.
-    for end in ("ROLLBACK", "COMMIT"):
+    def locked() -> None:
+        """Somebody reads the database, so SQLite cannot write its file. The indexes have the rows already."""
         reading = other.execute("SELECT 1 FROM sqlite_master")
         reading.fetchone()
-        change()
         refused("COMMIT", "locked")
         assert con.in_transaction
-        con.execute("INSERT INTO small(rowid, title) VALUES (13, 'later')")
         reading.close()
+
+    if resource:
+        # A small write, and then a large one that finds no room. There is room to take back the small one.
+        con.execute("BEGIN")
+        con.execute("INSERT INTO plain VALUES (1)")
+        con.execute("INSERT INTO large(rowid, title) VALUES (5, 'new')")
+        locked()
+        con.execute("UPDATE large SET title = 'new' WHERE rowid = 3")
+        largest = max(f.stat().st_size for f in Path(f"{tmp}/commits-large").rglob("*") if f.is_file())
+        resource.setrlimit(resource.RLIMIT_FSIZE, (largest + 50_000, limits[1]))
+        try:
+            refused("COMMIT", "File too large")
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+        assert rows() == before, rows()
+    # A savepoint from before the refused COMMIT.
+    con.execute("BEGIN")
+    con.execute("INSERT INTO plain VALUES (1)")
+    con.executemany("INSERT INTO small(rowid, title) VALUES (?, 'new')", [[5], [6]])
+    con.execute("SAVEPOINT a")
+    locked()
+    con.execute("INSERT INTO small(rowid, title) VALUES (7, 'new')")
+    con.execute("ROLLBACK TO a")
+    con.execute("COMMIT")
+    assert rows() == [[*before[0], (5, "new"), (6, "new")], before[1], [(1,)]], rows()
+    con.execute("DELETE FROM small WHERE rowid > 4")
+    con.execute("DELETE FROM plain")
+    assert rows() == before, rows()
+
+    for end in ("ROLLBACK", "COMMIT"):
+        change()
+        locked()
+        con.execute("INSERT INTO small(rowid, title) VALUES (13, 'later')")
         con.execute(end)
         if end == "ROLLBACK":
             assert rows() == before, rows()

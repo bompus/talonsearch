@@ -38,6 +38,7 @@ use talonsearch_core::own::OwnSort;
 use talonsearch_core::schema::{IndexSchema, StemmerMode};
 use talonsearch_core::{
     read_json_object, with_all_digits, DocMapper, FieldKind, HitPages, IndexState, TalonEngine,
+    HUGE_BATCH_DOCS,
 };
 
 static SQLITE_API: AtomicPtr<sqlite3_api_routines> = AtomicPtr::new(ptr::null_mut());
@@ -1504,12 +1505,12 @@ impl TalonVtab {
     /// Writes what the transaction has so far, all in one write.
     fn write_pending(&mut self) -> std::io::Result<()> {
         let Pending { writes, last } = std::mem::take(&mut self.pending);
+        // They count writes that are no longer in `pending`.
+        self.savepoints.clear();
         if writes.is_empty() {
             return Ok(());
         }
         let state = self.engine.state()?;
-        let (_, written) = self.written.get_or_insert_with(|| (state, Vec::new()));
-        written.extend(last.keys());
         let (mut docs, mut gone) = (Vec::new(), Vec::new());
         // Only the last write of each document counts.
         let is_once = last.len() == writes.len();
@@ -1522,7 +1523,14 @@ impl TalonVtab {
                 PendingWrite::Delete(id) => gone.push(id),
             }
         }
-        self.engine.write_batch_live(docs, &gone).map(drop)
+        let is_whole = docs.len() < HUGE_BATCH_DOCS || gone.is_empty();
+        let result = self.engine.write_batch_live(docs, &gone);
+        // To put back what was never written could need room that a full disk does not have.
+        if result.is_ok() || !is_whole {
+            let (_, written) = self.written.get_or_insert_with(|| (state, Vec::new()));
+            written.extend(last.keys());
+        }
+        result.map(drop)
     }
 
     /// Puts back what `write_pending` changed.

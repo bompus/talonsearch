@@ -160,7 +160,7 @@ use std::sync::{Arc, OnceLock, Weak};
 
 /// So many documents never go into memory at once, not even from several writers together: a table there
 /// has room for 2^24.
-const HUGE_BATCH_DOCS: usize = 1 << 18;
+pub const HUGE_BATCH_DOCS: usize = 1 << 18;
 
 /// Default worker thread count derived from host parallelism (never hardcoded to 4).
 pub fn default_threads() -> usize {
@@ -1395,7 +1395,8 @@ impl EngineCore {
     }
 
     /// As [`upsert_batch_live`](Self::upsert_batch_live), and deletes the documents `gone`, none of which is in
-    /// `docs`. It fails as a whole, except that a huge batch can be there without the deletes.
+    /// `docs`. It fails as a whole, except that a batch of [`HUGE_BATCH_DOCS`] or more can be there without the
+    /// deletes.
     pub fn write_batch_live(&self, docs: Vec<DocInput>, gone: &[u64]) -> std::io::Result<usize> {
         self.ensure_writable()?;
         if docs.is_empty() {
