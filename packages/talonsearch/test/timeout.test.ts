@@ -78,6 +78,12 @@ test("the server stops a search on every route, whatever limit it asks for", asy
   expect(await answer("/indexes/one/msearch", { requests: [{ q: "tea" }, more] })).toMatchObject(
     stopped,
   );
+  // The server keeps the last 128 of them, and the next request has as many.
+  const { searches } = (await (await fetch(`${base}/slow`)).json()) as {
+    searches: { stopped?: boolean; index: string }[];
+  };
+  expect(searches).toContainEqual(expect.objectContaining({ stopped: true, index: "one,two" }));
+  expect(searches).toContainEqual(expect.objectContaining({ stopped: true, index: "one" }));
   // One of them alone takes less than the limit.
   const requests = Array.from({ length: 128 }, () => ({ q: `"${"mug ".repeat(20)}tea"` }));
   const started = performance.now();
@@ -97,11 +103,6 @@ test("the server stops a search on every route, whatever limit it asks for", asy
     expect((await http.search("one", "tea", opts)).hits).toHaveLength(20);
     expect(await http.complete("one", "te", opts)).toEqual(["tea"]);
   }
-  const { searches } = (await (await fetch(`${base}/slow`)).json()) as {
-    searches: { stopped?: boolean; index: string }[];
-  };
-  expect(searches).toContainEqual(expect.objectContaining({ stopped: true, index: "one,two" }));
-  expect(searches).toContainEqual(expect.objectContaining({ stopped: true, index: "one" }));
 });
 
 test("an index in the same process throws, and 0 sets no limit", () => {
