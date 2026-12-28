@@ -1785,6 +1785,10 @@ impl L0Memtable {
         let parts = self.read();
         let (mut page, mut total) = (Page::new(&parts, sort_by, limit), 0u64);
         let mut facets = facets_out.as_deref().map(FacetCounter::new);
+        // The places of a word that comes again are counted once.
+        let first_of = |i: usize| stems[..i].iter().position(|s| *s == stems[i]).unwrap_or(i);
+        let same: Vec<usize> = (0..stems.len()).map(first_of).collect();
+        let mut scores = vec![0.0; stems.len()];
         'parts: for guard in parts.iter() {
             let score_of = |idf: f32, p: &L0Posting| match field_weights {
                 Some(fw) => {
@@ -1819,6 +1823,7 @@ impl L0Memtable {
                 }
                 let mut matched = true;
                 let mut score = score_of(idfs[0], p0);
+                scores[0] = score;
                 term_pos.clear();
                 term_pos.push(guard.places_of(p0, &ticks));
 
@@ -1829,7 +1834,10 @@ impl L0Memtable {
                         *c += 1;
                     }
                     if *c < pl.len() && pl[*c].local_idx() == target {
-                        score += score_of(idfs[i], &pl[*c]);
+                        if same[i] == i {
+                            scores[i] = score_of(idfs[i], &pl[*c]);
+                        }
+                        score += scores[same[i]];
                         term_pos.push(guard.places_of(&pl[*c], &ticks));
                     } else {
                         matched = false;
@@ -2593,9 +2601,17 @@ fn add_postings(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many places this thread has counted.
+    pub(crate) static COUNTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Counts `(tf_title, tf_code, tf_body)` directly from `(pos << 2) | field` positions.
 #[inline]
 pub fn count_field_tfs(positions: &[u32]) -> (u32, u32, u32) {
+    #[cfg(test)]
+    COUNTED.set(COUNTED.get() + positions.len());
     let mut t = 0u32;
     let mut c = 0u32;
     let mut b = 0u32;

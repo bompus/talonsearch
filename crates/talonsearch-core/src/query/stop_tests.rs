@@ -8,6 +8,7 @@ use crate::doc::{
     CompleteRequest, DocInput, FieldWeights, FilterSpec, ParsedSearchRequest, SearchHit,
     SearchRequest, SearchResponse, SortBy,
 };
+use crate::memtable::COUNTED;
 use crate::parser::parse_query;
 use crate::schema::{IndexSchema, StemmerMode};
 use crate::several::SeveralIndexes;
@@ -412,6 +413,34 @@ fn a_part_with_the_same_letters_again_and_again_reads_their_words_once() {
     assert_eq!((found("*cabc19*"), found("*abc2000*"), found("*abcabcabcabc*")), (1, 0, 0));
     let n = looks(&engine, &parse_query(&format!("*{}*", "abc".repeat(700)), 10), 0);
     assert!((90..200).contains(&n), "{n} looks");
+    drop(engine);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// With weights, a phrase of one word 255 times would take 255 times as long.
+#[test]
+fn the_places_of_a_word_that_a_phrase_repeats_are_counted_once() {
+    let dir = std::env::temp_dir().join(format!("talon_stop_count_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let engine = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+    let body = "mug tea ".repeat(1_000);
+    engine.upsert_batch_live(vec![DocInput { id: 1, body, ..DocInput::default() }]).unwrap();
+    let weights = Some(FieldWeights { title: 1.0, code: 2.0, body: 3.0 });
+    for place in ["memory", "a segment"] {
+        let count = |typed: &str| {
+            let before = COUNTED.get();
+            let req = SearchRequest { field_weights: weights, ..parse_query(typed, 10) };
+            let found = engine.search(&req).unwrap();
+            assert_eq!(found.total_hits, 1, "{typed} in {place}");
+            (COUNTED.get() - before, found.hits[0].score)
+        };
+        let (once, one) = count("\"mug tea\"");
+        assert!(once >= 2_000, "{once} in {place}");
+        let (again, five) = count("\"mug tea mug tea mug tea mug tea mug tea\"");
+        assert_eq!(again, once, "in {place}");
+        assert!((five - 5.0 * one).abs() < 1e-3 * five, "{five}, {one} in {place}");
+        engine.flush_l0(1).unwrap();
+    }
     drop(engine);
     std::fs::remove_dir_all(&dir).unwrap();
 }

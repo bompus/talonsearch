@@ -99,6 +99,7 @@ pub(super) fn search_l1_phrase_scored(
     let first_of = |i: usize| metas[..i].iter().position(|m| m.tid == metas[i].tid).unwrap_or(i);
     let same: Vec<usize> =
         if repeats { (0..metas.len()).map(first_of).collect() } else { Vec::new() };
+    let mut scores = vec![0.0; same.len()];
 
     let bounds = filter_doc_bounds(filter_bm, filter_range);
     let hi_bound = bounds.map_or(u32::MAX, |(_, hi)| hi);
@@ -436,20 +437,25 @@ pub(super) fn search_l1_phrase_scored(
                                     score = 0.0;
                                     for (k, c) in cursors.iter_mut().enumerate() {
                                         let from = if repeats { same[k] } else { k };
-                                        if from == k {
-                                            // Again, because words outside the wanted fields count too.
-                                            c.current_positions(
-                                                bp,
-                                                positions_ref,
-                                                &mut pos_caches[k],
-                                                &mut pos_scratch[k],
-                                                start.ticks,
-                                            );
+                                        if from != k {
+                                            score += scores[from];
+                                            continue;
                                         }
-                                        let (title, code, body) =
-                                            count_field_tfs(&pos_scratch[from]);
-                                        score +=
+                                        // Again, because words outside the wanted fields count too.
+                                        c.current_positions(
+                                            bp,
+                                            positions_ref,
+                                            &mut pos_caches[k],
+                                            &mut pos_scratch[k],
+                                            start.ticks,
+                                        );
+                                        let (title, code, body) = count_field_tfs(&pos_scratch[k]);
+                                        let of_word =
                                             bm25f_weighted_score(c.term_idf, title, code, body, fw);
+                                        score += of_word;
+                                        if repeats {
+                                            scores[k] = of_word;
+                                        }
                                     }
                                 }
                                 let final_score = if in_title { score * 2.5 } else { score };
