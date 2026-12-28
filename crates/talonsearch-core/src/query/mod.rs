@@ -11,6 +11,9 @@ mod filter;
 mod ids;
 mod many;
 mod marks;
+mod near;
+#[cfg(test)]
+mod near_tests;
 mod no_hits;
 mod pages;
 mod parts;
@@ -48,11 +51,11 @@ use crate::analyzer::{for_each_token_span, lowercase, Analyzer};
 use crate::checked::whole;
 use crate::clock::{Clock, Ticks, LONG};
 use crate::codec::{bm25f_score_from_qtf, from_whole_score, idf, pack_bm25f_tf, whole_score};
-use crate::combined::{change_words, simplified};
+use crate::combined::simplified;
 use crate::dict::TermMeta;
 use crate::doc::{
-    Correction, DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, QueryKind,
-    ScoreExplain, SearchHit, SearchRequest, SearchResponse, SortBy, TermExplain, MAX_SEARCH_LIMIT,
+    DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, QueryKind, ScoreExplain, SearchHit,
+    SearchRequest, SearchResponse, SortBy, TermExplain, MAX_SEARCH_LIMIT,
 };
 use crate::keyed::{KeyedMap, KeyedSet, KeyedState};
 use crate::memtable::{bm25f_weighted_score, CanonicalKey, L0Counts, L0Exclude, L0Hit, L0Memtable};
@@ -473,6 +476,8 @@ pub(crate) struct Part<'a> {
     pub(crate) only: Option<&'a Only>,
     /// Says when the search has to be done.
     pub(crate) clock: &'a Clock,
+    /// The words near those of the search, which it also takes.
+    similar: Option<&'a near::Near>,
 }
 
 impl<'a> Part<'a> {
@@ -483,7 +488,11 @@ impl<'a> Part<'a> {
         l0: &'a L0Memtable,
         clock: &'a Clock,
     ) -> Self {
-        Self { name, segments, tombstones, l0, l0_excluded: None, only: None, clock }
+        Self { name, segments, tombstones, l0, l0_excluded: None, only: None, clock, similar: None }
+    }
+
+    fn with_near(self, near: &'a near::Near) -> Self {
+        Self { similar: (!near.is_empty()).then_some(near), ..self }
     }
 
     fn live_docs(&self) -> u32 {
@@ -561,12 +570,11 @@ pub fn execute_search_multi(
 ) -> io::Result<SearchResponse> {
     let clock = req.clock();
     let part = [Part::new(None, segments, tombstones, l0, &clock)];
-    whole(|| execute_corrected(&part, schema, req, keys, false))
+    whole(|| execute_spelled(&part, schema, req, keys, false))
 }
 
-/// Runs a search, with its misspelled words corrected or a better spelling suggested when it asks
-/// for that.
-pub(crate) fn execute_corrected(
+/// Runs a search, which also finds near words or suggests a better spelling when it asks for that.
+pub(crate) fn execute_spelled(
     parts: &[Part<'_>],
     schema: &IndexSchema,
     req: &SearchRequest,
@@ -588,39 +596,28 @@ pub(crate) fn execute_corrected(
         let why = nothing.then(|| no_hits::explain(schema, req, count)).transpose()?;
         Ok(SearchResponse { no_hits: why.map(Box::new), ..found })
     };
-    if !req.correct_typos && !req.suggest_spelling {
+    if !req.allow_typos && !req.suggest_spelling {
         return explained(req, search(req)?);
     }
     let started = Instant::now();
-    let mut req = Cow::Borrowed(req);
-    let (mut corrected, mut did_you_mean) = (Vec::new(), None);
-    if req.correct_typos {
-        corrected = correct_words(parts, schema, req.to_mut())?;
-    } else if has_text {
-        did_you_mean = suggest::did_you_mean(parts, schema, &req)?;
-    }
-    let correcting = started.elapsed().as_secs_f64() * 1e3;
-    let mut found = explained(&req, search(&req)?)?;
+    let suggests = req.suggest_spelling && has_text;
+    let did_you_mean = if suggests { suggest::did_you_mean(parts, schema, req)? } else { None };
+    let near::Found { near, similar, apart } =
+        if req.allow_typos { near::find(parts, schema, req)? } else { near::Found::default() };
+    let spelling = started.elapsed().as_secs_f64() * 1e3;
+    let also = apart.as_ref().unwrap_or(req);
+    let found = if near.is_empty() {
+        search(also)?
+    } else {
+        let parts: Vec<_> = parts.iter().map(|part| part.with_near(&near)).collect();
+        search_parts(&parts, schema, also, keys, unclamped)?
+    };
+    let mut found = explained(req, found)?;
     if let Some(profile) = &mut found.profile {
-        profile.prepare_ms += correcting;
-        profile.total_ms += correcting;
+        profile.prepare_ms += spelling;
+        profile.total_ms += spelling;
     }
-    Ok(SearchResponse { corrected, did_you_mean, ..found })
-}
-
-/// Puts the right words in place of the misspelled ones of a search, and says which.
-fn correct_words(
-    parts: &[Part<'_>],
-    schema: &IndexSchema,
-    req: &mut SearchRequest,
-) -> io::Result<Vec<Correction>> {
-    let corrected = correct::corrections(parts, schema, req)?;
-    change_words(&mut req.query, &mut |word| {
-        if let Some(c) = corrected.iter().find(|c| correct::is_of(c, word)) {
-            word.clone_from(&c.taken_for);
-        }
-    });
-    Ok(corrected)
+    Ok(SearchResponse { similar_words: similar, did_you_mean, ..found })
 }
 
 /// Like `execute_search_multi`, without clamping `limit`/`offset` to `MAX_SEARCH_LIMIT`/
@@ -635,7 +632,7 @@ pub fn execute_search_multi_unclamped(
 ) -> io::Result<SearchResponse> {
     let clock = req.clock();
     let part = [Part::new(None, segments, tombstones, l0, &clock)];
-    whole(|| execute_corrected(&part, schema, req, keys, true))
+    whole(|| execute_spelled(&part, schema, req, keys, true))
 }
 
 fn execute_search_multi_inner(
@@ -672,6 +669,7 @@ fn execute_search_multi_inner(
         && !custom_sort
         && !req.explain
         && recorder.is_none()
+        && part.similar.is_none()
     {
         if let QueryKind::Terms { terms, require_all, field_mask, highlight: false } = &req.query {
             if terms.len() == 1 && matches!(field_mask, FieldMask::All | FieldMask::TitleAndCode) {
@@ -935,7 +933,7 @@ fn rank(
         QueryKind::Terms { terms, require_all, field_mask, highlight } => {
             let mut groups = Vec::new();
             let mut has_syn = false;
-            let flat_stems = if schema.synonyms.is_empty() {
+            let mut flat_stems = if schema.synonyms.is_empty() && part.similar.is_none() {
                 let mut flat = Vec::with_capacity(terms.len());
                 for term in terms {
                     let stem = analyzer.stem_lower(&lowercase(term)).into_owned();
@@ -953,6 +951,27 @@ fn rank(
                 }
                 each_once(groups.iter().flatten().cloned())
             };
+            // Each near stem with that of the typed word, of the first near one, and its factor.
+            let mut nears: Vec<(usize, usize, usize, f32)> = Vec::new();
+            if let Some(near) = part.similar {
+                let place = |stems: &[String], stem: &String| stems.iter().position(|s| s == stem);
+                for (group, term) in groups.iter_mut().zip(terms) {
+                    let Some(list) = near.get(&lowercase(term)) else { continue };
+                    let typed = place(&flat_stems, &group[0]).unwrap_or(0);
+                    let mut first = None;
+                    for (stem, factor) in list {
+                        has_syn = true;
+                        if !group.contains(stem) {
+                            group.push(stem.clone());
+                        }
+                        if place(&flat_stems, stem).is_none() {
+                            let at = flat_stems.len();
+                            flat_stems.push(stem.clone());
+                            nears.push((at, typed, *first.get_or_insert(at), *factor));
+                        }
+                    }
+                }
+            }
             // Where the words of each group are in `flat_stems`, when one of each group is needed.
             let groups: Option<Vec<Vec<usize>>> = (*require_all && has_syn && groups.len() >= 2)
                 .then(|| {
@@ -960,7 +979,8 @@ fn rank(
                     let of = |g: &Vec<String>| g.iter().filter_map(|st| places.find(st)).collect();
                     groups.iter().map(of).collect()
                 });
-            let single_clean = single_clean && req.filter.one_customer().is_none();
+            let single_clean =
+                single_clean && req.filter.one_customer().is_none() && nears.is_empty();
             let (mut global_idfs, cached_seg_metas, total_df) = if single_clean {
                 (Vec::new(), Vec::new(), 0u64)
             } else {
@@ -980,6 +1000,12 @@ fn rank(
                 );
                 global_idfs = idfs;
                 customer_matches = Some(matches);
+            }
+
+            // A near word counts no more than the typed one, or than the nearest.
+            let own = if nears.is_empty() { Vec::new() } else { global_idfs.clone() };
+            for &(at, typed, first, factor) in &nears {
+                global_idfs[at] = own[at].min(own[first]).min(own[typed]) * factor;
             }
 
             let use_general = req.field_weights.is_some()
@@ -1303,6 +1329,7 @@ fn rank(
                 near: req.enable_proximity_boost,
                 counted: weights,
                 keep: req.explain || *highlight,
+                similar: part.similar,
             };
             let mut shown = Vec::new();
             let plan = planner.plan(&req.query, &mut shown);

@@ -8,7 +8,7 @@ use crate::clock::Clock;
 use crate::doc::{CompleteRequest, Completions, SearchRequest, SearchResponse, MAX_COMPLETIONS};
 use crate::mapping::DocMapper;
 use crate::own::After;
-use crate::query::{complete, execute_corrected, Part};
+use crate::query::{complete, execute_spelled, Part};
 use crate::schema::IndexSchema;
 use crate::{EngineSnapshot, TalonEngine};
 use std::borrow::Cow;
@@ -81,7 +81,7 @@ impl<'a> SeveralIndexes<'a> {
             let now = self.now()?;
             let keys = self.mapper().has_string_ids();
             let req = &*self.with_number(req);
-            execute_corrected(&self.parts(&now, &req.clock()), self.schema(), req, keys, false)
+            execute_spelled(&self.parts(&now, &req.clock()), self.schema(), req, keys, false)
         })
     }
 

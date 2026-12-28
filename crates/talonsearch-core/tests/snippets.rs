@@ -125,8 +125,8 @@ fn a_hit_has_its_title_and_a_piece_of_its_body_with_marks() {
         let fields = search(&engine, "vacation").remove(0);
         assert_eq!((fields.id, fields.snippet), (3, None));
     }
-    let corrected = ParsedSearchRequest { correct_typos: true, ..ParsedSearchRequest::default() };
-    let hits = search_with(&engine, "parentel", corrected);
+    let forgiving = ParsedSearchRequest { allow_typos: true, ..ParsedSearchRequest::default() };
+    let hits = search_with(&engine, "parentel", forgiving);
     assert_eq!(hits[0].highlighted_title.as_deref(), Some("<mark>Parental</mark> leave"));
 }
 

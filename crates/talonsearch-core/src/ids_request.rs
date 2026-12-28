@@ -27,7 +27,7 @@ pub struct IdsRequest {
     #[serde(default)]
     pub weights: Asked,
     #[serde(default)]
-    pub correct_typos: bool,
+    pub allow_typos: bool,
     #[serde(default)]
     pub strict_syntax: bool,
     /// The most IDs to return. All without it.
@@ -48,7 +48,7 @@ impl IdsRequest {
             filter: mapper.read_filter(self.filter)?,
             exclude_terms: self.exclude_terms,
             field_weights,
-            correct_typos: self.correct_typos,
+            allow_typos: self.allow_typos,
             search_timeout_ms: self.search_timeout_ms,
             ..ParsedSearchRequest::default()
         };
@@ -68,7 +68,7 @@ impl IdsRequest {
                     filter: parsed.filter,
                     exclude_terms: parsed.exclude_terms,
                     field_weights: parsed.field_weights,
-                    correct_typos: parsed.correct_typos,
+                    allow_typos: parsed.allow_typos,
                     search_timeout_ms: parsed.search_timeout_ms,
                     ..SearchRequest::default()
                 };

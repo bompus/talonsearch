@@ -1048,7 +1048,7 @@ pub unsafe extern "C" fn talon_free_str(ptr: *mut c_char) {
 }
 
 /// Finds the IDs of all documents that a search matches. `request_json` has `q` or `query`, and may have
-/// `filter`, `exclude_terms`, `field_weights`, `correct_typos`, `strict_syntax` and `limit`.
+/// `filter`, `exclude_terms`, `field_weights`, `allow_typos`, `strict_syntax` and `limit`.
 ///
 /// Returns `out_len` numbers. The first says how many bytes of JSON follow, which end at a whole number of
 /// 8 bytes: `{"total_hits":3}` and then the IDs, one number each, in rising order. With text IDs the JSON

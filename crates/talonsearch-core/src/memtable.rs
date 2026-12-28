@@ -2022,6 +2022,14 @@ impl L0Memtable {
         }
     }
 
+    /// Whether a document had just this word, also one that was replaced or deleted.
+    pub(crate) fn has_word(&self, word: &str) -> bool {
+        self.read().iter().any(|p| {
+            let words = &p.surfaces;
+            number_of(&words.numbers, word, |n| words.word(n)).is_ok_and(|n| n < p.seen_words)
+        })
+    }
+
     /// The words that `wanted` picks, also those of documents that were replaced or deleted.
     pub(crate) fn words(&self, clock: &Clock, wanted: impl Fn(&str) -> bool) -> Vec<String> {
         let (parts, ticks) = (self.read(), Ticks::new(clock));

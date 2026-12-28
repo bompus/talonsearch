@@ -10,8 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use talonsearch_core::{read_asked, DocMapper, IdsRequest, MatchingIds, SearchRequest};
 
-pub(crate) const OPTIONS: &str =
-    "q, limit, correct_typos, strict_syntax, search_timeout_ms, weights";
+pub(crate) const OPTIONS: &str = "q, limit, allow_typos, strict_syntax, search_timeout_ms, weights";
 /// An answer up to this size is sent like any other. Of a larger one, only so much is made at a time.
 const PIECE: usize = 64 * 1024;
 /// Large answers under way at once. Each keeps a bit for every document, and the files of its state of
@@ -536,7 +535,7 @@ mod tests {
 
     /// They come before the IDs and count as part of the first piece.
     #[test]
-    fn corrected_words_do_not_make_an_answer_large() {
+    fn near_words_do_not_make_an_answer_large() {
         let dir = std::env::temp_dir().join(format!("talon_long_words_{}", std::process::id()));
         let marks = "\u{301}".repeat(40_000);
         // The marks are gone before a word is looked up, in a search and in a document.
@@ -546,7 +545,7 @@ mod tests {
             let title = format!("a{written}ttendance");
             engine.upsert_live(DocInput { id: 1, title, ..DocInput::default() }).unwrap();
             let q = format!("a{typed}tendance");
-            let asked = serde_json::json!({ "q": q, "correct_typos": true, "limit": 0 });
+            let asked = serde_json::json!({ "q": q, "allow_typos": true, "limit": 0 });
             let asked = serde_json::to_vec(&asked).unwrap();
             let (req, limit) = parse_http_ids_body(&asked, engine.mapper()).unwrap();
             let find = || engine.search_ids(&req, limit).unwrap();

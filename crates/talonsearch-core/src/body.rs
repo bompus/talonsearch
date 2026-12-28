@@ -88,7 +88,7 @@ pub struct SearchBody {
     #[serde(default)]
     profile: bool,
     #[serde(default)]
-    correct_typos: bool,
+    allow_typos: bool,
     #[serde(default)]
     suggest_spelling: bool,
     /// Only for `q`: a structured search has no syntax that could be wrong.
@@ -136,7 +136,7 @@ impl SearchBody {
                     snippet_chars: self.snippet_chars,
                     explain: self.explain,
                     profile: self.profile,
-                    correct_typos: self.correct_typos,
+                    allow_typos: self.allow_typos,
                     suggest_spelling: self.suggest_spelling,
                     search_timeout_ms: self.search_timeout_ms,
                     ..SearchRequest::default()
@@ -171,7 +171,7 @@ impl SearchBody {
             snippet_chars: self.snippet_chars,
             explain: self.explain,
             profile: self.profile,
-            correct_typos: self.correct_typos,
+            allow_typos: self.allow_typos,
             suggest_spelling: self.suggest_spelling,
             strict_syntax: self.strict_syntax,
             search_timeout_ms: self.search_timeout_ms,

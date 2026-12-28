@@ -110,7 +110,7 @@ fn asked() -> Vec<SearchRequest> {
         req.need_exact_total = n % 3 == 1;
         req.sort_by = sorts[n % 7 % 3];
         req.include_docs = n % 5 == 0;
-        req.correct_typos = n % 4 == 3;
+        req.allow_typos = n % 4 == 3;
         req.suggest_spelling = n % 4 == 0;
     }
     out.retain(|req| req.check_size().is_ok());
@@ -615,7 +615,8 @@ fn many_documents_and_long_texts_have_looks_in_them() {
         ("a loose marked phrase", marked("\"policing zebras\"~2")),
         ("marked in a combined search", marked("zebra AND (polic* OR absent)")),
         ("explained", SearchRequest { explain: true, ..parse_query("zebra", 10) }),
-        ("corrected", SearchRequest { correct_typos: true, ..parse_query("zebrax", 10) }),
+        ("suggested", SearchRequest { suggest_spelling: true, ..parse_query("zebrax", 10) }),
+        ("marked similar words", SearchRequest { allow_typos: true, ..marked("zebrax") }),
     ];
     for place in ["memory", "a segment"] {
         for (name, req) in &asked {

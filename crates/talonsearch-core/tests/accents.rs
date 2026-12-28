@@ -55,22 +55,22 @@ fn found(engine: &TalonEngine, query: &str) -> Vec<u64> {
 }
 
 #[test]
-fn a_correction_names_the_word_as_typed_and_as_documents_write_it() {
+fn near_words_are_named_as_typed_and_as_documents_write_them() {
     let titles = ["crème brûlée", "crème brûlée", "creme brulee"];
     everywhere("corrected", json!({}), &titles, |engine| {
         for typed in ["Brulée", "BRÛLÉE", "bru\u{302}le\u{301}e"] {
             let query = format!("creme x{typed}");
-            let asked = SearchRequest { correct_typos: true, ..parse_query(&query, 10) };
+            let asked = SearchRequest { allow_typos: true, ..parse_query(&query, 10) };
             // The first letter has to be right.
-            assert_eq!(engine.search(&asked).unwrap().corrected, [], "{query}");
+            assert_eq!(engine.search(&asked).unwrap().similar_words, [], "{query}");
 
             let query = format!("creme {typed}x");
-            let asked = SearchRequest { correct_typos: true, ..parse_query(&query, 10) };
+            let asked = SearchRequest { allow_typos: true, ..parse_query(&query, 10) };
             let answer = engine.search(&asked).unwrap();
-            let [c] = answer.corrected.as_slice() else { panic!("{query}: {answer:?}") };
+            let [near] = answer.similar_words.as_slice() else { panic!("{query}: {answer:?}") };
             assert_eq!(
-                (c.word.clone(), c.taken_for.as_str()),
-                (format!("{typed}x").to_lowercase(), "brûlée")
+                (near.word.clone(), near.similar.join(" ")),
+                (format!("{typed}x").to_lowercase(), "brûlée".into())
             );
             assert_eq!(answer.hits.len(), 3);
 
@@ -137,9 +137,10 @@ fn phrases_with_cut_ends_and_combined_searches_find_every_spelling() {
             assert_eq!(found(engine, query), ids, "{query}");
         }
         let query = parse_query("\"crème brûlée\" OR Carámxl", 10);
-        let answer = engine.search(&SearchRequest { correct_typos: true, ..query }).unwrap();
-        let words: Vec<_> = answer.corrected.iter().map(|c| (&*c.word, &*c.taken_for)).collect();
-        assert_eq!(words, [("carámxl", "caramel")]);
+        let answer = engine.search(&SearchRequest { allow_typos: true, ..query }).unwrap();
+        let words: Vec<_> =
+            answer.similar_words.iter().map(|n| (&*n.word, n.similar.join(" "))).collect();
+        assert_eq!(words, [("carámxl", "caramel".into())]);
     });
 }
 
@@ -285,8 +286,8 @@ fn both_ways_to_write_an_accent_are_one_word_in_what_is_shown() {
     }
     let titles = ["fiancee fiancée fiance\u{301}e soup"];
     everywhere("spelled", json!({}), &titles, |engine| {
-        let asked = SearchRequest { correct_typos: true, ..parse_query("fianceex soup", 10) };
-        assert_eq!(engine.search(&asked).unwrap().corrected[0].taken_for, "fiancée");
+        let asked = SearchRequest { suggest_spelling: true, ..parse_query("fianceex soup", 10) };
+        assert_eq!(engine.search(&asked).unwrap().did_you_mean.as_deref(), Some("fiancée soup"));
     });
 }
 

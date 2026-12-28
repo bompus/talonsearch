@@ -160,7 +160,7 @@ fn words_of_part(part: &QueryKind) -> Vec<(String, QueryKind)> {
 }
 
 /// The parts of a combined search that are not left out.
-fn parts_of<'a>(query: &'a QueryKind, out: &mut Vec<&'a QueryKind>) {
+pub(super) fn parts_of<'a>(query: &'a QueryKind, out: &mut Vec<&'a QueryKind>) {
     if let QueryKind::Combined { all, any, prefer, .. } = query {
         all.iter().chain(any).chain(prefer).for_each(|q| parts_of(q, out));
     } else {

@@ -2300,7 +2300,7 @@ pub(crate) mod tests {
         }
         let mut misspelled = crate::parser::parse_query("overtmie handbokk", 50);
         for correct in [true, false] {
-            misspelled.correct_typos = correct;
+            misspelled.allow_typos = correct;
             misspelled.suggest_spelling = !correct;
             out.push(serde_json::to_string(&eng.search(&misspelled).unwrap()).unwrap());
         }

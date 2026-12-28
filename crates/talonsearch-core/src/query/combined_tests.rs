@@ -11,7 +11,7 @@ use crate::doc::{
 use crate::memtable::canonical_key;
 use crate::parser::parse_query;
 use crate::schema::{IndexSchema, StemmerMode};
-use crate::TalonEngine;
+use crate::{SimilarWords, TalonEngine};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -914,7 +914,7 @@ fn an_explanation_says_what_each_part_added() {
 }
 
 #[test]
-fn plain_words_anywhere_in_the_tree_are_corrected() {
+fn plain_words_anywhere_in_the_tree_find_near_ones() {
     let doc = |id, title: &str, body: &str| DocInput {
         id,
         title: title.to_owned(),
@@ -940,10 +940,9 @@ fn plain_words_anywhere_in_the_tree_are_corrected() {
         vec![terms(&["handbok"], false, FieldMask::Title), phrase(&["handbok"], 0)],
         vec![],
     ]);
-    let found = engine.search(&SearchRequest { correct_typos: true, ..req.clone() }).unwrap();
-    let corrected: Vec<_> =
-        found.corrected.iter().map(|c| (c.word.as_str(), c.taken_for.as_str())).collect();
-    assert_eq!(corrected, [("atendance", "attendance")]);
+    let found = engine.search(&SearchRequest { allow_typos: true, ..req.clone() }).unwrap();
+    let similar = vec!["attendance".to_owned()];
+    assert_eq!(found.similar_words, [SimilarWords { word: "atendance".into(), similar }]);
     assert_eq!(found.hits.iter().map(|h| h.id).collect::<Vec<_>>(), [1, 2]);
     assert!(engine.search(&req).unwrap().hits.is_empty());
     let suggested = engine.search(&SearchRequest { suggest_spelling: true, ..req }).unwrap();
@@ -953,7 +952,7 @@ fn plain_words_anywhere_in_the_tree_are_corrected() {
 }
 
 #[test]
-fn typed_groups_are_corrected_suggested_and_completed() {
+fn typed_groups_find_near_words_and_are_suggested_and_completed() {
     let docs = [
         DocInput {
             id: 1,
@@ -964,11 +963,11 @@ fn typed_groups_are_corrected_suggested_and_completed() {
         DocInput { id: 2, title: "attendance rules".into(), ..DocInput::default() },
     ];
     let (dir, engine) = engine_with("combined_typed", &docs, true);
-    let ask = |query: &str, correct_typos, suggest_spelling| {
+    let ask = |query: &str, allow_typos, suggest_spelling| {
         let query = query.to_owned();
         let typed = ParsedSearchRequest {
             query,
-            correct_typos,
+            allow_typos,
             suggest_spelling,
             ..ParsedSearchRequest::default()
         };
@@ -978,7 +977,7 @@ fn typed_groups_are_corrected_suggested_and_completed() {
     let text = "\"paid leave\" AND (atendance~1 OR @title Atendance) -(atendance x*)";
     let found = ask(text, true, false);
     assert_eq!(ids(&found), [1]);
-    assert_eq!(found.corrected[0].taken_for, "attendance");
+    assert_eq!(found.similar_words[0].similar, ["attendance"]);
     let suggested = ask(text, false, true).did_you_mean.unwrap();
     assert_eq!(suggested, text.replace("Atendance", "attendance"));
     // Nothing else is touched, and only letters that were searched are looked at.
@@ -1034,14 +1033,13 @@ fn any_typed_text_can_be_searched() {
                 query.push_str(&random.word());
             }
         }
-        let (corrects, suggests) = (random.below(4) == 0, random.below(4) == 0);
         let typed = ParsedSearchRequest {
             query: query.clone(),
             highlight: random.below(2) == 0,
             explain: random.below(3) == 0,
             need_facets: random.below(5) == 0,
-            correct_typos: corrects,
-            suggest_spelling: suggests && !corrects,
+            allow_typos: random.below(4) == 0,
+            suggest_spelling: random.below(4) == 0,
             sort_by: random.one(&[SortBy::Relevance, SortBy::Relevance, SortBy::YearDesc]),
             ..ParsedSearchRequest::default()
         };
@@ -1424,17 +1422,13 @@ fn an_excluded_document_corrects_no_word() {
             ("manadger -(@body draft)", Some("manager -(@body draft)")),
             ("zz OR (manadger -(@title draft))", None),
         ] {
-            let ask = |correct_typos| ParsedSearchRequest {
+            let ask = ParsedSearchRequest {
                 query: query.into(),
-                correct_typos,
-                suggest_spelling: !correct_typos,
+                suggest_spelling: true,
                 ..ParsedSearchRequest::default()
             };
-            let run = |ask: ParsedSearchRequest| {
-                engine.search(&ask.into_search_request(engine.mapper()).unwrap()).unwrap()
-            };
-            assert_eq!(run(ask(false)).did_you_mean.as_deref(), want, "{query}");
-            assert_eq!(run(ask(true)).corrected.is_empty(), want.is_none(), "{query}");
+            let req = ask.into_search_request(engine.mapper()).unwrap();
+            assert_eq!(engine.search(&req).unwrap().did_you_mean.as_deref(), want, "{query}");
         }
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1602,9 +1596,12 @@ fn a_word_in_two_places_is_corrected_whichever_comes_first() {
             ("@body atendance -(@title attendance)", true, &[1]),
             ("atendance -attendance", false, &[]),
         ] {
-            let req = SearchRequest { correct_typos: true, ..parse_query(query, 10) };
+            let (allow_typos, suggest_spelling) = (true, true);
+            let typed = Some(query.to_owned());
+            let req = parse_query(query, 10);
+            let req = SearchRequest { allow_typos, suggest_spelling, typed, ..req };
             let found = engine.search(&req).unwrap();
-            assert_eq!(!found.corrected.is_empty(), corrected, "{query}");
+            assert_eq!(found.did_you_mean.is_some(), corrected, "{query}");
             assert_eq!(found.hits.iter().map(|h| h.id).collect::<Vec<_>>(), ids, "{query}");
         }
         drop(engine);

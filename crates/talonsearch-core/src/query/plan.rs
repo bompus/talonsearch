@@ -76,6 +76,8 @@ pub(super) struct Planner<'a> {
     pub(super) near: bool,
     /// The words of the search and how much each counts, when that was found over several indexes.
     pub(super) counted: Option<&'a Weights>,
+    /// The words near those of the search, which it also takes.
+    pub(super) similar: Option<&'a super::near::Near>,
     /// Also gives the words of each pattern, for snippets and explanations.
     pub(super) keep: bool,
 }
@@ -305,6 +307,51 @@ impl Planner<'_> {
         Plan::Part(Part { near, segments, stems: Arc::new(stems), idfs: Arc::new(idfs), ..part })
     }
 
+    /// The words near `stem`, of which the best counts, and none more than `stem` itself would.
+    fn near_part(
+        &self,
+        stem: &str,
+        list: &[(String, f32)],
+        fields: FieldMask,
+        out: &mut Vec<Shown>,
+    ) -> Plan {
+        let mut stems: Vec<String> = list.iter().map(|(s, _)| s.clone()).collect();
+        stems.push(stem.to_owned());
+        let (mut idfs, mut found, _) =
+            lookup_terms_across_segments(self.segments, self.l0, self.documents, &stems);
+        if let Some(counted) = self.counted {
+            idfs = counted.of(&stems);
+        } else if let Some(customer) = self.customer {
+            idfs = customer_idfs(self.segments, self.l0, self.clock, customer, &stems, |seg, i| {
+                found[seg][i]
+            });
+        }
+        stems.pop();
+        let most = idfs.pop().unwrap_or(f32::MAX);
+        let first = idfs[0];
+        for (idf, (_, factor)) in idfs.iter_mut().zip(list) {
+            *idf = idf.min(first).min(most) * factor;
+        }
+        for here in &mut found {
+            here.pop();
+        }
+        if self.keep {
+            let words = stems.iter().cloned().zip(idfs.iter().copied());
+            let words = words.map(|(stem, idf)| Searched { stem, idf, patterns: 0 });
+            let (mark, words) = (Mark::Stems, Arc::new(words.collect()));
+            out.push(Shown { text: format!("{stem}~"), fields, mark, words, best: true });
+        }
+        let segments = found.into_iter().map(|here| {
+            let metas = here.into_iter().zip(&idfs);
+            metas
+                .filter_map(|(m, &idf)| m.map(|(t, m)| ScoredMeta::with_global_idf(t, m, idf)))
+                .collect()
+        });
+        let segments = Arc::new(segments.collect());
+        let part = self.part(Look::Best, fields, true);
+        Plan::Part(Part { segments, stems: Arc::new(stems), idfs: Arc::new(idfs), ..part })
+    }
+
     fn pattern(
         &self,
         asked: Asked,
@@ -395,6 +442,46 @@ impl Planner<'_> {
                     } else {
                         vec![self.analyzer.stem_lower(&lower).into_owned()]
                     });
+                }
+                let near_ones: Vec<Vec<(String, f32)>> = match self.similar {
+                    Some(n) if scored => {
+                        let of = |t: &String| n.get(&lowercase(t)).cloned().unwrap_or_default();
+                        terms.iter().map(of).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                if near_ones.iter().any(|n| !n.is_empty()) {
+                    let near = |stem: &str, list: &[(String, f32)], out: &mut Vec<Shown>| {
+                        self.near_part(stem, list, *field_mask, out)
+                    };
+                    if *require_all {
+                        let mut all = Vec::new();
+                        for ((g, list), term) in groups.into_iter().zip(&near_ones).zip(terms) {
+                            let first = g[0].clone();
+                            let part = self.part(Look::Best, *field_mask, scored);
+                            let exact = self.words(part, g, in_fields(*field_mask, term), out);
+                            all.push(if list.is_empty() {
+                                exact
+                            } else {
+                                let any = vec![exact, near(&first, list, out)];
+                                group(Vec::new(), any, Vec::new(), Vec::new())
+                            });
+                        }
+                        return group(all, Vec::new(), Vec::new(), Vec::new());
+                    }
+                    let firsts: Vec<String> = groups.iter().map(|g| g[0].clone()).collect();
+                    let mut seen = KeyedSet::default();
+                    let stems: Vec<String> =
+                        groups.into_iter().flatten().filter(|s| seen.insert(s.clone())).collect();
+                    let close = self.near && (2..=MAX_BOOSTED_TERMS).contains(&stems.len());
+                    let close = close.then_some(PROXIMITY_SHARE);
+                    let part = Part { near: close, ..self.part(Look::Any, *field_mask, scored) };
+                    let mut any = vec![self.words(part, stems, text_of(query), out)];
+                    for (stem, list) in firsts.iter().zip(&near_ones).filter(|(_, l)| !l.is_empty())
+                    {
+                        any.push(near(stem, list, out));
+                    }
+                    return group(Vec::new(), any, Vec::new(), Vec::new());
                 }
                 if *require_all && groups.len() > 1 && groups.iter().any(|g| g.len() > 1) {
                     // Of a word and its synonyms the best counts.

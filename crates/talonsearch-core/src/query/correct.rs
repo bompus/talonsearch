@@ -11,7 +11,7 @@ use crate::analyzer::{
 };
 use crate::clock::Ticks;
 use crate::combined::{plain_words, Lists};
-use crate::doc::{Correction, FieldMask, FilterSpec, QueryKind, SearchRequest, SearchResponse};
+use crate::doc::{FieldMask, FilterSpec, QueryKind, SearchRequest, SearchResponse};
 use crate::fold::shown;
 use crate::keyed::{KeyedMap, KeyedSet};
 use crate::schema::IndexSchema;
@@ -39,6 +39,12 @@ const MAX_COUNTS: usize = 100;
 /// Which documents are read, at most, to see how the caller's own documents write a word: the first
 /// and how many. The first few nearly always tell.
 const DOCUMENTS_READ: [(usize, usize); 2] = [(0, 3), (3, 27)];
+
+/// A word of the search, and the one that it is taken for.
+pub(super) struct Correction {
+    pub(super) word: String,
+    pub(super) taken_for: String,
+}
 
 /// Fields that a word is looked for in, and what the groups that it stands in leave out.
 type Scope<'a> = (FieldMask, Vec<&'a QueryKind>);
@@ -82,11 +88,11 @@ const fn all_of_words(terms: Vec<String>, field_mask: FieldMask) -> QueryKind {
     QueryKind::Terms { terms, require_all: true, field_mask, highlight: false }
 }
 
-/// Most short words are one edit from another, and so are codes and numbers. So a word needs six
-/// letters and nothing but letters. Edits are counted in bytes, so the letters are those of ASCII. An
+/// Most short words are one edit from another, and so are codes and numbers. So a word needs some letters,
+/// `shortest` at least, and nothing else. Edits are counted in bytes, so the letters are those of ASCII. An
 /// accent does not matter, because `word` has none.
-fn can_be_typo(word: &str) -> bool {
-    word.len() >= 6 && word.bytes().all(|b| b.is_ascii_lowercase())
+pub(super) fn can_be_typo(word: &str, shortest: usize) -> bool {
+    word.len() >= shortest && word.bytes().all(|b| b.is_ascii_lowercase())
 }
 
 /// Whether `typed` is a word that `c` corrects. A long one with the same letters stays as typed.
@@ -150,7 +156,7 @@ pub(super) fn corrections(
             }
         } else if unknown.len() < MAX_CORRECTED
             && word.is_short
-            && can_be_typo(&word.text)
+            && can_be_typo(&word.text, 6)
             && !schema.synonyms.has(&word.text)
         {
             unknown.push(word);
@@ -275,7 +281,7 @@ pub(super) fn corrections(
     for mut c in unknown.iter().filter_map(&mut correct) {
         let scopes = unknown.iter().find(|w| w.text == c.word).map(|w| &w.scopes[..]);
         let query = in_any_field(&c.taken_for, scopes.unwrap_or_default());
-        let seen = as_documents_write_it(&parts, schema, &req.filter, query, &c)?;
+        let seen = as_documents_write_it(&parts, schema, &req.filter, query, &c, false)?;
         // Without a filter, the word is one that every search may show.
         if seen.map(|w| c.taken_for = w).is_some() || req.filter.is_empty() {
             corrected.push(c);
@@ -337,13 +343,15 @@ fn in_any_field(word: &str, scopes: &[Scope<'_>]) -> QueryKind {
 /// The form of the word `c` was taken for that is in a document of `query` that `filter` lets through, the
 /// nearest to what was typed, with the accents that it mostly has there. The index knows which
 /// documents have a word in any of its forms, but not in which, so `c` can name one that only other
-/// documents have, and it knows no accents.
-fn as_documents_write_it(
+/// documents have, and it knows no accents. With `soon`, one document decides, and the first place in it
+/// with the form that `c` names, or with one as near.
+pub(super) fn as_documents_write_it(
     parts: &[Part<'_>],
     schema: &IndexSchema,
     filter: &FilterSpec,
     query: QueryKind,
     c: &Correction,
+    soon: bool,
 ) -> io::Result<Option<String>> {
     // A document that only has a synonym does not have the word.
     let schema = IndexSchema { synonyms: Synonyms::default(), ..schema.clone() };
@@ -361,24 +369,33 @@ fn as_documents_write_it(
     let near = edits_to(&c.taken_for);
     // Of each form how many edits away it is, and how often it was read.
     let mut forms: BTreeMap<String, (u8, Reverse<u32>)> = BTreeMap::new();
-    for (offset, limit) in DOCUMENTS_READ {
+    let mut is_done = false;
+    for &(offset, limit) in if soon { &[(0, 1)][..] } else { &DOCUMENTS_READ } {
         (req.offset, req.limit) = (offset, limit);
         let found = search_parts(parts, &schema, &req, false, false)?.hits;
         for doc in found.into_iter().filter_map(|h| h.doc) {
             ticks.look();
             for text in [&doc.title, &doc.code, &doc.body] {
+                if is_done {
+                    break;
+                }
                 for_each_token_span(text, &ticks, |_, start, end| {
                     let written = &text[start..end];
-                    if written.len() > MAX_WORD_BYTES {
+                    let first = written.as_bytes()[0];
+                    if written.len() > MAX_WORD_BYTES
+                        || first.is_ascii() && first.to_ascii_lowercase() != letter
+                    {
                         return true;
                     }
                     with_lower(written, |w| {
                         if w.as_bytes()[0] == letter && analyzer.with_stem_lower(w, |s| s == stem) {
                             let known = forms.entry(shown(written));
-                            known.or_insert_with(|| (edits_to(w), Reverse(0))).1 .0 += 1;
+                            let known = known.or_insert_with(|| (edits_to(w), Reverse(0)));
+                            known.1 .0 += 1;
+                            is_done = soon && known.0 <= near;
                         }
                     });
-                    true
+                    !is_done
                 });
             }
         }
@@ -390,7 +407,7 @@ fn as_documents_write_it(
 }
 
 /// The words at most `edits` from `word` that start with the same letter, in order.
-fn near_words(parts: &[Part<'_>], word: &str, edits: u8) -> Vec<String> {
+pub(super) fn near_words(parts: &[Part<'_>], word: &str, edits: u8) -> Vec<String> {
     let letter = word.as_bytes()[0];
     let is_near = |w: &str| {
         w.as_bytes().first() == Some(&letter)
@@ -420,6 +437,7 @@ mod tests {
     use super::{COUNTS, MAX_CORRECTED, MAX_COUNTS};
     use crate::schema::StemmerMode;
     use crate::{DocInput, IndexSchema, QueryKind, SearchRequest, TalonEngine};
+    use std::collections::BTreeSet;
 
     /// A word of eight letters for each number. Two of them differ in three letters or more.
     fn word(n: usize) -> String {
@@ -447,16 +465,20 @@ mod tests {
         engine.upsert_live(doc).unwrap();
         let run = |terms: Vec<String>| {
             COUNTS.set(0);
+            let typed = terms.clone();
             let query = QueryKind::Terms {
                 terms,
                 require_all: false,
                 field_mask: crate::FieldMask::All,
                 highlight: false,
             };
-            let req = SearchRequest { query, correct_typos: true, ..SearchRequest::default() };
-            let corrected = engine.search(&req).unwrap().corrected.len();
-            assert_eq!(engine.search_unclamped(&req).unwrap().corrected.len(), corrected);
-            (corrected, COUNTS.get() / 2)
+            let req = SearchRequest { query, suggest_spelling: true, ..SearchRequest::default() };
+            let text = engine.search(&req).unwrap().did_you_mean;
+            assert_eq!(engine.search_unclamped(&req).unwrap().did_you_mean, text);
+            let text = text.unwrap_or_else(|| typed.join(" "));
+            let changed: BTreeSet<_> =
+                text.split(' ').zip(&typed).filter(|(a, b)| a != b).collect();
+            (changed.len(), COUNTS.get() / 2)
         };
         // `x` for the last letter.
         let wrong = |n: usize| format!("{}x", &word(n)[..7]);
@@ -488,11 +510,8 @@ mod tests {
                 field_mask: crate::FieldMask::All,
                 highlight: false,
             };
-            let req = SearchRequest { query, ..SearchRequest::default() };
-            let found =
-                engine.search(&SearchRequest { correct_typos: true, ..req.clone() }).unwrap();
-            assert_eq!((found.corrected.len(), found.hits.len()), (1, 0));
-            let found = engine.search(&SearchRequest { suggest_spelling: true, ..req }).unwrap();
+            let req = SearchRequest { query, suggest_spelling: true, ..SearchRequest::default() };
+            let found = engine.search(&req).unwrap();
             let want = terms.join(" AND ").replace("atendance", "attendance");
             assert_eq!(found.did_you_mean, Some(want));
         }

@@ -128,9 +128,9 @@ pub use crate::clock::{
     DEFAULT_SEARCH_TIMEOUT_MS,
 };
 pub use crate::doc::{
-    CompleteRequest, Completions, Correction, DocInput, FacetCounts, FieldMask, FieldWeights,
-    FilterSpec, NoHits, ParsedSearchRequest, PartExplain, QueryKind, ScoreExplain, SearchHit,
-    SearchProfile, SearchRequest, SearchResponse, SegmentProfile, SortBy, TermExplain, WordCount,
+    CompleteRequest, Completions, DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec,
+    NoHits, ParsedSearchRequest, PartExplain, QueryKind, ScoreExplain, SearchHit, SearchProfile,
+    SearchRequest, SearchResponse, SegmentProfile, SimilarWords, SortBy, TermExplain, WordCount,
 };
 pub use crate::export::StoredDocs;
 pub use crate::fields::FieldList;
@@ -1876,7 +1876,7 @@ impl EngineCore {
 
     /// Finds the IDs of all documents that `req` matches, `limit` of them at most when there is one. They
     /// are not ranked. Of `req`, only what decides which documents match counts: the query, its filter,
-    /// excluded words and field weights, and `correct_typos`.
+    /// excluded words and field weights, and `allow_typos`.
     pub fn search_ids(
         &self,
         req: &SearchRequest,

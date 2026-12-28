@@ -18,7 +18,7 @@ pub fn write_answer(out: &mut Vec<u8>, answer: &SearchResponse, mapper: &DocMapp
         counts,
         next,
         profile,
-        corrected,
+        similar_words,
         did_you_mean,
         no_hits,
     } = answer;
@@ -34,7 +34,7 @@ pub fn write_answer(out: &mut Vec<u8>, answer: &SearchResponse, mapper: &DocMapp
     write_some(out, ",\"facets\":", counts.as_ref());
     write_some(out, ",\"next\":", next.as_ref());
     write_some(out, ",\"profile\":", profile.as_ref());
-    write_some(out, ",\"corrected\":", Some(corrected).filter(|words| !words.is_empty()));
+    write_some(out, ",\"similar_words\":", Some(similar_words).filter(|words| !words.is_empty()));
     write_some(out, ",\"did_you_mean\":", did_you_mean.as_ref());
     write_some(out, ",\"no_hits\":", no_hits.as_ref());
     out.push(b'}');
@@ -227,7 +227,7 @@ pub(crate) fn write_text(out: &mut Vec<u8>, name: &str, text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::doc::{Correction, FacetCounts, NoHits};
+    use crate::doc::{FacetCounts, NoHits, SimilarWords};
     use crate::mapping::Mapped;
     use serde_json::{from_value, json};
     use std::sync::Arc;
@@ -264,7 +264,7 @@ mod tests {
             doc: has(4).then_some(doc),
             explanation: has(5).then(|| from_value(explanation).unwrap()),
         };
-        let correction = Correction { word: text.to_owned(), taken_for: text.to_owned() };
+        let similar = SimilarWords { word: text.to_owned(), similar: vec![text.to_owned(); 2] };
         SearchResponse {
             hits: vec![hit; hits],
             total_hits: parts as u64 * 1_000_000_007,
@@ -272,7 +272,7 @@ mod tests {
             counts: has(11).then(|| [(text.to_owned(), from_value(counts).unwrap())].into()),
             next: has(12).then(|| vec![json!(text), json!(null), json!(0.1), json!(u64::MAX)]),
             profile: has(7).then(|| from_value(profile).unwrap()),
-            corrected: if has(8) { vec![correction] } else { Vec::new() },
+            similar_words: if has(8) { vec![similar] } else { Vec::new() },
             did_you_mean: some(9),
             no_hits: has(10).then(|| {
                 Box::new(NoHits {

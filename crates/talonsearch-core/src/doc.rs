@@ -433,10 +433,10 @@ pub struct SearchRequest {
     pub explain: bool,
     /// Adds a [`SearchProfile`] to the response.
     pub profile: bool,
-    /// Takes words of six letters or more that no document has for near ones. See [`Correction`].
-    pub correct_typos: bool,
-    /// Leaves such words as they are, and says how to spell the search. See
-    /// [`SearchResponse::did_you_mean`]. Not together with `correct_typos`.
+    /// Rare words, and words that no document has, also find words that are spelled much like them, ranked lower.
+    /// See [`SimilarWords`].
+    pub allow_typos: bool,
+    /// Says how to spell a search with words that no document has. See [`SearchResponse::did_you_mean`].
     pub suggest_spelling: bool,
     /// The search as the caller typed it, for `suggest_spelling`. Without it, the text is made from
     /// `query`.
@@ -518,7 +518,7 @@ impl Default for SearchRequest {
             snippet_chars: None,
             explain: false,
             profile: false,
-            correct_typos: false,
+            allow_typos: false,
             suggest_spelling: false,
             typed: None,
             only_doc: None,
@@ -551,9 +551,6 @@ impl SearchRequest {
     pub fn check_size(&self) -> Result<(), String> {
         if let Some(why) = &self.refused {
             return Err(why.clone());
-        }
-        if self.correct_typos && self.suggest_spelling {
-            return Err("invalid search: it has both `correct_typos` and `suggest_spelling`; choose one, to search for the corrected words or only to suggest them".to_owned());
         }
         // Asking for the same substring twice asks for nothing more.
         let different = |needles: &[String]| {
@@ -663,10 +660,10 @@ pub struct ParsedSearchRequest {
     pub explain: bool,
     /// Adds a [`SearchProfile`] to the response.
     pub profile: bool,
-    /// Takes words of six letters or more that no document has for near ones. See [`Correction`].
-    pub correct_typos: bool,
-    /// Leaves such words as they are, and says how to spell the search. See
-    /// [`SearchResponse::did_you_mean`]. Not together with `correct_typos`.
+    /// Rare words, and words that no document has, also find words that are spelled much like them, ranked lower.
+    /// See [`SimilarWords`].
+    pub allow_typos: bool,
+    /// Says how to spell a search with words that no document has. See [`SearchResponse::did_you_mean`].
     pub suggest_spelling: bool,
     /// Refuses a `query` with a sign that has no effect, such as `@titel mug` or an open quote.
     pub strict_syntax: bool,
@@ -697,7 +694,7 @@ impl Default for ParsedSearchRequest {
             snippet_chars: None,
             explain: false,
             profile: false,
-            correct_typos: false,
+            allow_typos: false,
             suggest_spelling: false,
             strict_syntax: false,
             search_timeout_ms: None,
@@ -739,7 +736,7 @@ impl ParsedSearchRequest {
         req.snippet_chars = self.snippet_chars;
         req.explain = self.explain;
         req.profile = self.profile;
-        req.correct_typos = self.correct_typos;
+        req.allow_typos = self.allow_typos;
         req.suggest_spelling = self.suggest_spelling;
         req.search_timeout_ms = self.search_timeout_ms;
         req.typed = self.suggest_spelling.then_some(self.query);
@@ -852,9 +849,9 @@ pub struct SearchResponse {
     /// Present when the request set `profile`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<Box<SearchProfile>>,
-    /// With `correct_typos`: the words that no document has, and what each was taken for.
+    /// With `allow_typos`: the words that also found others, each with those.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub corrected: Vec<Correction>,
+    pub similar_words: Vec<SimilarWords>,
     /// With `suggest_spelling`: the whole search with its misspelled words replaced, to be searched
     /// for with the same filter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -889,18 +886,19 @@ pub struct WordCount {
     pub documents: u64,
 }
 
-/// A word of the search that was taken for another one.
+/// A word of the search and those near it that the search also looked for, the nearest first. Two words that
+/// documents have as one, or one that they have as two, are one text with a space.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Correction {
+pub struct SimilarWords {
     pub word: String,
-    pub taken_for: String,
+    pub similar: Vec<String>,
 }
 
 /// Where one search spent its time. The four stages add up to `total_ms`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchProfile {
     pub total_ms: f64,
-    /// Looking up and correcting the words, and finding those that a prefix, substring or typo stands for. With
+    /// Looking up the words and those near them, and finding those that a prefix, substring or typo stands for. With
     /// one segment and nothing in memory, the segment's own time includes this. Over several indexes,
     /// also counting the words in all of them.
     pub prepare_ms: f64,

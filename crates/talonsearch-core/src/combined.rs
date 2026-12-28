@@ -260,19 +260,6 @@ pub(crate) fn plain_words<'a>(
     }
 }
 
-/// Changes the plain words that are not left out.
-pub(crate) fn change_words(query: &mut QueryKind, change: &mut impl FnMut(&mut String)) {
-    match query {
-        QueryKind::Terms { terms, .. } => terms.iter_mut().for_each(change),
-        QueryKind::Combined { all, any, prefer, .. } => {
-            for part in all.iter_mut().chain(any).chain(prefer) {
-                change_words(part, change);
-            }
-        }
-        _ => {}
-    }
-}
-
 /// `text` as it is written to look for it in some fields.
 pub(crate) fn in_fields(fields: FieldMask, text: &str) -> String {
     let fields = match fields {

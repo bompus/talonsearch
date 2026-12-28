@@ -15,6 +15,7 @@
 use super::counts::rank_and_match;
 use super::expand::{stems_of, Lookup, Pattern, Searched};
 use super::filter::merge_into_opt_facets;
+use super::near::Near;
 use super::plan;
 use super::profile::{Instant, Recorder};
 use super::{
@@ -27,7 +28,7 @@ use crate::codec::idf;
 use crate::doc::{
     FacetCounts, QueryKind, SearchHit, SearchProfile, SearchRequest, SearchResponse, SortBy,
 };
-use crate::keyed::KeyedSet;
+use crate::keyed::{KeyedMap, KeyedSet};
 use crate::memtable::CanonicalKey;
 use crate::schema::IndexSchema;
 use crate::segment::MmapSegment;
@@ -215,8 +216,17 @@ fn in_each<T: Send>(
     }
 }
 
+/// The stems of the words near those of a search.
+fn stems_near(similar: Option<&Near>) -> impl Iterator<Item = &String> {
+    similar.into_iter().flat_map(KeyedMap::values).flatten().map(|(stem, _)| stem)
+}
+
 /// The stems of a search for words. They follow from the search alone.
-fn stems_of_words(schema: &IndexSchema, query: &QueryKind) -> Option<Stems> {
+fn stems_of_words(
+    schema: &IndexSchema,
+    query: &QueryKind,
+    similar: Option<&Near>,
+) -> Option<Stems> {
     let analyzer = Analyzer::new(schema.language);
     let mut all: Vec<String> = match query {
         QueryKind::Terms { terms, .. } => {
@@ -233,6 +243,7 @@ fn stems_of_words(schema: &IndexSchema, query: &QueryKind) -> Option<Stems> {
         | QueryKind::Phrase { .. }
         | QueryKind::Combined { .. } => return None,
     };
+    all.extend(stems_near(similar).cloned());
     all.sort_unstable();
     all.dedup();
     Some(Stems { all, of_pattern: Vec::new() })
@@ -257,6 +268,7 @@ fn stems_of_tree(parts: &[Part<'_>], schema: &IndexSchema, query: &QueryKind) ->
     // The whole words are one more list, which belongs to no pattern.
     let mut words = Vec::new();
     plan::stems_of_words(query, schema, &mut words);
+    words.extend(stems_near(parts.first().and_then(|part| part.similar)).cloned());
     for lists in &mut found {
         lists.push(StemList::default());
     }
@@ -450,7 +462,7 @@ pub(super) fn search(
     let limit = if unclamped { req.limit.max(1) } else { req.effective_limit() };
     let offset = if unclamped { req.offset } else { req.effective_offset() };
 
-    let words = stems_of_words(schema, &req.query);
+    let words = stems_of_words(schema, &req.query, parts.first().and_then(|part| part.similar));
     let is_pattern = words.is_none();
     let stems = sent(words.unwrap_or_else(|| stems_of_patterns(parts, schema, &req.query)));
     let customer = req.filter.one_customer();

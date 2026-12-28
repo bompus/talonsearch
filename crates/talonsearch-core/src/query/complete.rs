@@ -57,7 +57,7 @@ const MEMORY: usize = usize::MAX;
 type Found = (String, f64, Vec<Place>);
 
 /// The documents of a segment that the filter allows and that are not deleted.
-fn allowed(
+pub(super) fn allowed(
     seg: &MmapSegment,
     filter: &FilterSpec,
     deleted: &SegmentTombstones,
@@ -83,7 +83,7 @@ fn allowed(
 }
 
 /// In about how many of the documents `allowed` a word is, and the first of them.
-fn count(seg: &MmapSegment, allowed: &RoaringBitmap, word: TermMeta) -> (f64, Vec<u32>) {
+pub(super) fn count(seg: &MmapSegment, allowed: &RoaringBitmap, word: TermMeta) -> (f64, Vec<u32>) {
     let bp = BitPacker4x::new();
     let mut cursor = PostingCursor::new(&seg.postings, ScoredMeta::with_global_idf(0, word, 1.0));
     let (mut doc, mut n, mut places) = (0, 0.0, Vec::new());
@@ -250,7 +250,7 @@ impl Known {
 }
 
 /// The same of the documents in memory, each of which counts.
-fn in_memory(
+pub(super) fn in_memory(
     index: usize,
     &Part { l0, clock, .. }: &Part<'_>,
     filter: &FilterSpec,

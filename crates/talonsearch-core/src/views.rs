@@ -91,7 +91,7 @@ fn everything(s: &EngineSnapshot) -> Vec<String> {
                 need_facets: true,
                 facets: facets.clone(),
                 include_docs: true,
-                correct_typos: true,
+                allow_typos: true,
                 suggest_spelling: true,
                 ..parse_query(q, 50)
             };

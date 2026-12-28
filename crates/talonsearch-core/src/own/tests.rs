@@ -281,7 +281,7 @@ fn random_filter(rng: &mut Rng, fields: &[Field]) -> Map<String, Value> {
 /// documents are found, except `exclude_terms`.
 fn random_options(rng: &mut Rng) -> Map<String, Value> {
     let words = [json!(["rare"]), json!(["other", "absent"]), json!(["common"])];
-    let spelling = ["correct_typos", "suggest_spelling"][rng.below(2)];
+    let spelling = ["allow_typos", "suggest_spelling"][rng.below(2)];
     let options = [
         ("exclude_terms", words[rng.below(3)].clone()),
         ("weights", json!({ "title": 1 + rng.below(9) })),

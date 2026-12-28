@@ -3,6 +3,7 @@
 
 use super::cursor::InternalHit;
 use super::filter::{resolve_filter_cached, top_k_by_ext_id};
+use super::near::{self, Near};
 use super::plan::has_score;
 use super::sorted::{read_scores, scored, unsorted};
 use super::{
@@ -36,6 +37,8 @@ const MOST_KEPT: usize = if cfg!(test) { 3_000 } else { 1 << 20 };
 pub struct HitPages {
     snap: Arc<EngineSnapshot>,
     req: SearchRequest,
+    /// The words near those of the search, which every page takes too.
+    near: Near,
     /// Hits on the pages before, with those that `offset` skipped.
     passed: usize,
     /// How many more the caller wants, if not all.
@@ -101,31 +104,52 @@ pub(super) fn all_of<'a>(snap: &'a EngineSnapshot, clock: &'a Clock) -> Part<'a>
     Part::new(None, &snap.segments, &snap.tombstones, &snap.l0, clock)
 }
 
+/// The search that finds what `req` does, and the words near those of it.
+fn with_near(
+    snap: &EngineSnapshot,
+    schema: &IndexSchema,
+    req: SearchRequest,
+    clock: &Clock,
+) -> io::Result<(SearchRequest, Near)> {
+    let req = simplified(&req).unwrap_or(req);
+    if !req.allow_typos {
+        return Ok((req, Near::default()));
+    }
+    let near::Found { near, apart, .. } = near::find(&[all_of(snap, clock)], schema, &req)?;
+    Ok((apart.unwrap_or(req), near))
+}
+
 impl HitPages {
     pub(crate) fn first(
         IndexState(snap): IndexState,
         schema: &IndexSchema,
-        mut req: SearchRequest,
+        req: SearchRequest,
         limit: Option<usize>,
     ) -> io::Result<(Vec<SearchHit>, Option<Self>)> {
-        if let Some(simpler) = simplified(&req) {
-            req = simpler;
-        }
-        let largest = if req.include_docs && req.only_doc.is_none() { PAGE } else { LARGE_PAGE };
-        req.limit = limit.map_or(FIRST_PAGE, |l| l.clamp(1, largest));
         if limit == Some(0) {
             return Ok((Vec::new(), None));
         }
+        let clock = req.clock();
+        let (mut req, near) = with_near(&snap, schema, req, &clock)?;
+        let largest = if req.include_docs && req.only_doc.is_none() { PAGE } else { LARGE_PAGE };
+        req.limit = limit.map_or(FIRST_PAGE, |l| l.clamp(1, largest));
         let by_relevance = req.sort.is_empty() && req.sort_by == SortBy::Relevance;
         if req.need_scores && !by_relevance && has_score(&req.query) {
             let rest = Rest::none_yet();
             let (passed, size) = (req.offset, req.limit);
-            return Self { snap, req, passed, left: limit, size, rest }.next(schema);
+            return Self { snap, req, near, passed, left: limit, size, rest }.next(schema);
         }
         let mut hits = if req.offset > 0 && req.offset >= documents(&snap.segments, &snap.l0) {
             Vec::new()
         } else {
-            execute_search_multi_inner(all_of(&snap, &req.clock()), schema, &req, false, true)?.hits
+            execute_search_multi_inner(
+                all_of(&snap, &clock).with_near(&near),
+                schema,
+                &req,
+                false,
+                true,
+            )?
+            .hits
         };
         let read = hits.len();
         let left = limit.map(|l| l.saturating_sub(read));
@@ -146,7 +170,7 @@ impl HitPages {
         let rest = if by_id { Rest::After(after) } else { Rest::none_yet() };
         let passed = req.offset.saturating_add(read);
         let size = (read * 2).min(PAGE);
-        let pages = Self { snap, req, passed, left, size, rest };
+        let pages = Self { snap, req, near, passed, left, size, rest };
         if hits.is_empty() {
             return pages.next(schema);
         }
@@ -161,9 +185,18 @@ impl HitPages {
         key: &dyn Fn(&SearchHit) -> String,
         descending: bool,
     ) -> io::Result<(Vec<SearchHit>, Option<Self>)> {
-        let mut pages =
-            Self { snap, req, passed: 0, left: None, size: FIRST_PAGE, rest: Rest::none_yet() };
-        let (mut keyed, clock) = (Vec::new(), pages.req.clock());
+        let clock = req.clock();
+        let (req, near) = with_near(&snap, schema, req, &clock)?;
+        let mut pages = Self {
+            snap,
+            req,
+            near,
+            passed: 0,
+            left: None,
+            size: FIRST_PAGE,
+            rest: Rest::none_yet(),
+        };
+        let mut keyed = Vec::new();
         loop {
             let found = pages.take(MOST_KEPT, schema, &clock);
             if found.is_empty() {
@@ -171,7 +204,8 @@ impl HitPages {
             }
             pages.passed += found.len();
             for page in found.chunks(PAGE) {
-                let (part, none) = (all_of(&pages.snap, &clock), SearchedWords::none());
+                let (part, none) =
+                    (all_of(&pages.snap, &clock).with_near(&pages.near), SearchedWords::none());
                 let hits = read_hits(part, schema, &pages.req, false, page, &none)?;
                 keyed.extend(hits.iter().map(key).zip(page.iter().copied()));
             }
@@ -214,7 +248,8 @@ impl HitPages {
                 }
             }
             if self.req.need_scores && has_score(&self.req.query) && !page.is_empty() {
-                let (part, relevance) = (all_of(&self.snap, &clock), scored(&self.req));
+                let (part, relevance) =
+                    (all_of(&self.snap, &clock).with_near(&self.near), scored(&self.req));
                 let mut hits: Vec<_> = page.iter_mut().map(|hit| (0, hit)).collect();
                 read_scores(&[part], &mut hits, &|only, count| {
                     rank_only(part, schema, &relevance, only, count)
@@ -225,7 +260,7 @@ impl HitPages {
                 Rest::Ranked { words, .. } => words,
                 _ => &none,
             };
-            let part = all_of(&self.snap, &clock);
+            let part = all_of(&self.snap, &clock).with_near(&self.near);
             let hits = read_hits(part, schema, &self.req, false, &page, words)?;
             let ended = ended || self.req.only_doc.is_some();
             return Ok((hits, (!ended).then_some(self)));
@@ -246,7 +281,8 @@ impl HitPages {
             Rest::After(_) => return Vec::new(),
         };
         if hits.len() == 0 && !*last {
-            let (part, req, passed) = (all_of(&self.snap, clock), &self.req, self.passed);
+            let (part, req, passed) =
+                (all_of(&self.snap, clock).with_near(&self.near), &self.req, self.passed);
             let mut ranked = if req.sort.is_empty() {
                 rank(part, schema, req, None, (passed, more), None, None)
             } else {
@@ -509,12 +545,23 @@ mod tests {
         let sorts =
             [SortBy::Relevance, SortBy::IdAsc, SortBy::IdDesc, SortBy::YearDesc, SortBy::YearAsc];
         let mut all = Vec::new();
-        for q in ["*", "* -nurse", "policy", "leave | nurse", "poli*", "*andb*", "\"nurse policy\""]
-        {
+        for q in [
+            "*",
+            "* -nurse",
+            "policy",
+            "leave | nurse",
+            "poli*",
+            "*andb*",
+            "\"nurse policy\"",
+            "policey",
+            "overtiem | nurse",
+        ] {
+            // Only the last two have words that need it.
+            let allow_typos = q.starts_with("policey") || q.starts_with("overtiem");
             for filter in &filters {
                 for sort_by in sorts {
                     let filter = filter.clone();
-                    all.push(SearchRequest { filter, sort_by, ..parse_query(q, 20) });
+                    all.push(SearchRequest { filter, sort_by, allow_typos, ..parse_query(q, 20) });
                 }
             }
         }
@@ -565,6 +612,7 @@ mod tests {
             req.limit = 10_000;
             let whole: Vec<Row> = rows(eng.search_unclamped(&req).unwrap().hits).collect();
             largest = largest.max(whole.len());
+            assert!(!req.allow_typos || whole.len() > PAGE / 4, "{req:?}");
             assert_eq!(all_pages(&eng, &req, None, || ()), whole, "{req:?}");
             for (offset, limit) in [(0, 1_500), (700, 1_100), (5_000, 5_000), (9_999, 3)] {
                 req.offset = offset;

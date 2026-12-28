@@ -1421,6 +1421,7 @@ pub(super) fn left_out(
         near: false,
         counted,
         keep: false,
+        similar: None,
     };
     let plan = planner.plan(search, &mut Vec::new());
     let of_segment = |(at, seg): (usize, &Arc<MmapSegment>)| {

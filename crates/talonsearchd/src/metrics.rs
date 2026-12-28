@@ -83,7 +83,7 @@ struct SlowSearch {
     need_exact_total: bool,
     include_docs: bool,
     highlight: bool,
-    correct_typos: bool,
+    allow_typos: bool,
     suggest_spelling: bool,
     total_hits: u64,
     /// It was ended because its time was up.
@@ -143,7 +143,7 @@ impl SlowLog {
             need_exact_total: req.need_exact_total,
             include_docs: req.include_docs,
             highlight: req.query.highlights(),
-            correct_typos: req.correct_typos,
+            allow_typos: req.allow_typos,
             suggest_spelling: req.suggest_spelling,
             total_hits: found.unwrap_or(0),
             stopped,

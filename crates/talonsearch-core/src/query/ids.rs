@@ -9,12 +9,12 @@ use super::filter::{
 use super::pages::all_of;
 use super::phrase::search_l1_phrase_scored;
 use super::plan::{Plan, Planner};
-use super::{correct_words, documents, has_work_for_threads, Cutoff};
+use super::{documents, has_work_for_threads, near, Cutoff};
 use crate::analyzer::{lowercase, Analyzer};
 use crate::clock::{Clock, Ticks};
 use crate::codec::DecodedPosBlock;
 use crate::combined::simplified;
-use crate::doc::{Correction, FieldMask, FieldWeights, QueryKind, SearchRequest, SortBy};
+use crate::doc::{FieldMask, FieldWeights, QueryKind, SearchRequest, SimilarWords, SortBy};
 use crate::memtable::{count_field_tfs, L0Exclude, L0Hit, L0Memtable};
 use crate::schema::IndexSchema;
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
@@ -44,7 +44,7 @@ pub struct MatchingIds {
     total: u64,
     /// How many IDs are still to be read, without those in `ready`.
     left: u64,
-    corrected: Vec<Correction>,
+    similar: Vec<SimilarWords>,
     /// Whether `write_json` has begun, and whether it has written an ID.
     started: bool,
     follows: bool,
@@ -69,7 +69,7 @@ enum Ids {
 struct Head<'a> {
     total_hits: u64,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    corrected: &'a [Correction],
+    similar_words: &'a [SimilarWords],
 }
 
 impl fmt::Debug for MatchingIds {
@@ -91,15 +91,17 @@ impl MatchingIds {
         let clock = &req.clock();
         let (segments, dead, l0) = (&snap.segments, &snap.tombstones, &snap.l0);
         all_of(&snap, clock).check_filter(req)?;
-        let mut req = simplified(req).map_or(Cow::Borrowed(req), Cow::Owned);
-        let mut corrected = Vec::new();
-        if req.correct_typos {
-            corrected = correct_words(&[all_of(&snap, clock)], schema, req.to_mut())?;
-        }
+        let req = simplified(req).map_or(Cow::Borrowed(req), Cow::Owned);
+        let near::Found { near, similar, apart } = if req.allow_typos {
+            near::find(&[all_of(&snap, clock)], schema, &req)?
+        } else {
+            near::Found::default()
+        };
+        let req = apart.map_or(req, Cow::Owned);
         let analyzer = Analyzer::new(schema.language);
         let excluded: Vec<String> =
             req.exclude_terms.iter().map(|t| analyzer.stem_owned(t)).collect();
-        let wanted = Wanted::of(&req, schema, segments, l0, clock);
+        let wanted = Wanted::of(&req, schema, segments, l0, clock, &near);
         let memory = in_memory(&wanted, &req, l0, clock, &excluded, texts);
 
         let search = |(i, (seg, dead)): (usize, (&Arc<MmapSegment>, &SegmentTombstones))| {
@@ -138,7 +140,7 @@ impl MatchingIds {
         Ok(Self {
             total,
             left,
-            corrected,
+            similar,
             started: false,
             follows: false,
             ready,
@@ -226,9 +228,9 @@ impl MatchingIds {
         }
     }
 
-    /// What comes before the IDs, as in `{"total_hits":3}`, with the corrected words if there are any.
+    /// What comes before the IDs, as in `{"total_hits":3}`, with the near words if there are any.
     pub fn head_json(&self) -> Vec<u8> {
-        let head = Head { total_hits: self.total, corrected: &self.corrected };
+        let head = Head { total_hits: self.total, similar_words: &self.similar };
         serde_json::to_vec(&head).unwrap_or_default()
     }
 
@@ -397,6 +399,7 @@ impl Wanted {
         segments: &[Arc<MmapSegment>],
         l0: &L0Memtable,
         clock: &Clock,
+        near: &near::Near,
     ) -> Self {
         let analyzer = Analyzer::new(schema.language);
         let mask = req.query.field_mask();
@@ -423,6 +426,7 @@ impl Wanted {
                     near: false,
                     counted: None,
                     keep: false,
+                    similar: Some(near),
                 };
                 Self::Planned(planner.plan(&req.query, &mut Vec::new()))
             }
@@ -432,7 +436,14 @@ impl Wanted {
             }
             QueryKind::Terms { terms, .. } if terms.is_empty() => Self::Nothing,
             QueryKind::Terms { terms, require_all, .. } => {
-                let stems = |term: &String| schema.synonyms.stems(&lowercase(term), analyzer);
+                let stems = |term: &String| {
+                    let word = lowercase(term);
+                    let mut stems = schema.synonyms.stems(&word, analyzer);
+                    if let Some(list) = near.get(&word) {
+                        stems.extend(list.iter().map(|(stem, _)| stem.clone()));
+                    }
+                    stems
+                };
                 let mut groups: Vec<Vec<String>> = terms.iter().map(stems).collect();
                 if !*require_all {
                     groups = vec![groups.concat()];
@@ -1011,7 +1022,7 @@ mod tests {
                 filter,
                 exclude_terms: if self.one_in(4) { self.words(1) } else { Vec::new() },
                 field_weights: self.one_in(4).then_some(weights),
-                correct_typos: self.one_in(2),
+                allow_typos: self.one_in(2),
                 ..SearchRequest::default()
             }
         }
@@ -1081,24 +1092,24 @@ mod tests {
             let (dir, eng) =
                 engine(name, IndexSchema { synonyms: synonyms.into(), ..IndexSchema::default() });
             let mut random = Random(5);
-            let (mut some, mut corrected) = (0, 0);
+            let (mut some, mut forgiven) = (0, 0);
             for round in 0..3 {
                 for _ in 0..350 {
                     let req = random.request();
                     let found = eng.search_ids(&req, None).unwrap();
-                    let (total, words) = (found.total(), found.corrected.clone());
+                    let (total, words) = (found.total(), found.similar.clone());
                     let ids = numbers(found);
                     let whole = SearchRequest { limit: usize::MAX, ..req.clone() };
                     let resp = eng.search_unclamped(&whole).unwrap();
                     let mut want: Vec<u64> = resp.hits.iter().map(|h| h.id).collect();
                     want.sort_unstable();
                     assert_eq!(ids, want, "{req:?}");
-                    assert_eq!((total, &words), (ids.len() as u64, &resp.corrected), "{req:?}");
-                    if resp.corrected.is_empty() {
+                    assert_eq!((total, &words), (ids.len() as u64, &resp.similar_words), "{req:?}");
+                    if resp.similar_words.is_empty() {
                         assert_eq!(ids, all_pages(&eng, &req), "{req:?}");
                     }
                     some += usize::from(!ids.is_empty());
-                    corrected += usize::from(!resp.corrected.is_empty());
+                    forgiven += usize::from(!resp.similar_words.is_empty());
                     let limit = random.below(6_000) as u64;
                     let limited = eng.search_ids(&req, Some(limit)).unwrap();
                     assert_eq!(limited.total(), total);
@@ -1111,7 +1122,7 @@ mod tests {
                     eng.compact(1).unwrap();
                 }
             }
-            assert!(some > 600 && corrected > 5, "{some} {corrected}");
+            assert!(some > 600 && forgiven > 5, "{some} {forgiven}");
             drop(eng);
             let _ = std::fs::remove_dir_all(&dir);
         }

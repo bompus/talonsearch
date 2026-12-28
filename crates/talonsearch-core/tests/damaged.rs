@@ -113,8 +113,8 @@ fn everything_that_needs_a_damaged_document_fails() {
                 assert_eq!(several.search(&req("mug")).is_err(), reads, "{more}");
             }
         }
-        let typo = json!({ "q": "saucerz", "correct_typos": true });
-        assert_unreadable(engine.search(&ask(&engine, typo)), "correct_typos");
+        let typo = json!({ "q": "saucerz", "allow_typos": true });
+        assert_unreadable(engine.search(&ask(&engine, typo)), "allow_typos");
         assert_unreadable(engine.complete(&CompleteRequest::new("sauc")), "complete");
 
         let ids = |q: &str| {
@@ -373,7 +373,7 @@ fn answers(engine: &TalonEngine) -> Vec<Answer> {
         json!({ "q": "sauc*", "highlight": true }),
         json!({ "q": "*umbe*" }),
         json!({ "q": "kettel~1" }),
-        json!({ "q": "kettel spoon", "correct_typos": true }),
+        json!({ "q": "kettel spoon", "allow_typos": true }),
         json!({ "q": "*", "sort": ["-id"], "include_docs": true }),
         json!({ "q": "version", "sort": ["year"], "facets": ["category"] }),
         json!({ "q": "cup", "filter": { "customer": 2, "status": { "not": "draft" } } }),
@@ -386,7 +386,7 @@ fn answers(engine: &TalonEngine) -> Vec<Answer> {
         json!({ "q": "@title (spoon AND ke*) @body \"a sugar\"~2", "sort": ["-year"] }),
         json!({ "q": "\"*ettle and a sau*\"", "highlight": true, "explain": true }),
         json!({ "q": "\"*ar and\" AND NOT te*", "filter": { "customer": 1 }, "facets": ["status"] }),
-        json!({ "q": "(kettel AND cup) OR \"nothing at all\"", "correct_typos": true }),
+        json!({ "q": "(kettel AND cup) OR \"nothing at all\"", "allow_typos": true }),
     ] {
         let mut asked = req.clone();
         asked["limit"] = json!(30);

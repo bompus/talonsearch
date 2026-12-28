@@ -1,4 +1,4 @@
-//! A prefix, part of a word, a typo or a corrected word must find the same documents, with the same scores and in the
+//! A prefix, part of a word, a typo or a word near a misspelled one must find the same documents, with the same scores and in the
 //! same order, however those documents are spread over segments and memory.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -349,7 +349,6 @@ fn plain(terms: Vec<String>, filter: FilterSpec) -> SearchRequest {
         query: QueryKind::Terms { terms, require_all: false, field_mask, highlight },
         filter,
         need_exact_total: true,
-        correct_typos: true,
         ..SearchRequest::default()
     }
 }
@@ -419,17 +418,22 @@ fn a_misspelled_word_is_taken_for_the_same_one_everywhere() {
             let run = |eng: &TalonEngine, req: &SearchRequest| {
                 let r = eng.search(req).unwrap();
                 let hits: Vec<_> = r.hits.iter().map(|h| (h.id, h.score.to_bits())).collect();
-                (hits, r.total_hits, r.corrected)
+                (hits, r.total_hits, r.did_you_mean)
             };
-            let first = run(&layouts.engines[0].1, &req);
+            let literal = run(&layouts.engines[0].1, &req);
+            let asked = SearchRequest { suggest_spelling: true, ..req };
+            let (hits, total, text) = run(&layouts.engines[0].1, &asked);
+            assert_eq!((&hits, total, &None), (&literal.0, literal.1, &literal.2));
             for (place, eng) in &layouts.engines {
-                assert_eq!(run(eng, &req), first, "seed {seed}, {place}: {terms:?} {filter:?}");
+                let context = format!("seed {seed}, {place}: {terms:?} {filter:?}");
+                assert_eq!(run(eng, &asked), (hits.clone(), total, text.clone()), "{context}");
             }
             searches += 1;
-            let want = &first.2;
-            for t in &terms {
+            corrected += usize::from(text.is_some());
+            let text = text.unwrap_or_else(|| terms.join(" "));
+            for (t, got) in terms.iter().zip(text.split(' ')) {
                 let near = near_ones(&read, &terms, t, &filter);
-                let got = want.iter().find(|c| c.word == *t).map(|c| &c.taken_for);
+                let got = Some(got).filter(|got| got != t);
                 let context = || format!("seed {seed}: {terms:?} {filter:?} {got:?} {near:?}");
                 assert_eq!(got.is_some(), !near.is_empty(), "{}", context());
                 // A word of a document that the search may see.
@@ -443,39 +447,16 @@ fn a_misspelled_word_is_taken_for_the_same_one_everywhere() {
                     context()
                 );
             }
-            let asked = SearchRequest { correct_typos: false, suggest_spelling: true, ..req };
-            let literal = SearchRequest { suggest_spelling: false, ..asked.clone() };
-            let text = layouts.engines[0].1.search(&asked).unwrap().did_you_mean;
-            for (place, eng) in &layouts.engines {
-                let context = format!("seed {seed}, {place}: {terms:?} {filter:?}");
-                assert_eq!(run(eng, &asked), run(eng, &literal), "{context}");
-                assert_eq!(eng.search(&asked).unwrap().did_you_mean, text, "{context}");
-            }
-            assert_eq!(text.is_some(), !want.is_empty(), "{terms:?} {want:?}");
-            if let Some(text) = text {
-                corrected += 1;
-                let right = |t: &String| {
-                    want.iter().find(|c| c.word == *t).map_or(t, |c| &c.taken_for).clone()
-                };
-                let right: Vec<String> = terms.iter().map(right).collect();
-                assert_eq!(text, right.join(" "));
-                // The same as if the words had been typed.
-                let typed = plain(right, filter.clone());
-                let typed = run(&layouts.engines[0].1, &typed);
-                assert_eq!((&typed.0, typed.1), (&first.0, first.1), "{terms:?} {want:?}");
-            }
         }
     }
     assert!(corrected > searches / 8, "only {corrected} of {searches} searches");
 }
 
-/// The words that those of `query` were taken for.
+/// The words that those of `query` are taken for.
 fn taken_for(eng: &TalonEngine, query: &str, tenant_id: Option<u32>) -> Vec<String> {
-    let mut req = talonsearch_core::parser::parse_query(query, 10);
-    req.filter.tenant_id = tenant_id;
-    assert!(eng.search(&req).unwrap().corrected.is_empty(), "only when asked");
-    req.correct_typos = true;
-    eng.search(&req).unwrap().corrected.into_iter().map(|c| c.taken_for).collect()
+    let Some(text) = suggested(eng, query, tenant_id) else { return Vec::new() };
+    let words = text.split(' ').zip(query.split(' '));
+    words.filter(|(new, typed)| new != typed).map(|(new, _)| new.to_owned()).collect()
 }
 
 /// Most documents with `castle` are ones that the search does not want.
@@ -569,6 +550,7 @@ fn the_other_words_choose_among_the_words_near_a_misspelled_one() {
             plain(["horse", "Caxtle", "visitts"].map(String::from).into(), FilterSpec::default());
         let QueryKind::Terms { require_all, highlight, .. } = &mut req.query else { panic!() };
         (*require_all, *highlight) = (true, true);
+        req.allow_typos = true;
         req.exclude_terms = vec!["storm".into()];
         req.field_weights = Some(FieldWeights::default());
         let hits = engine.search(&req).unwrap().hits;
@@ -579,7 +561,7 @@ fn the_other_words_choose_among_the_words_near_a_misspelled_one() {
         );
         // No match in a field of weight 0 counts.
         req.field_weights = Some(FieldWeights { title: 0.0, ..FieldWeights::default() });
-        assert_eq!(engine.search(&req).unwrap().corrected, []);
+        assert!(engine.search(&req).unwrap().hits.is_empty());
     }
 }
 
@@ -595,7 +577,6 @@ fn suggested(eng: &TalonEngine, query: &str, tenant_id: Option<u32>) -> Option<S
     let found = |r: &SearchResponse| r.hits.iter().map(|h| h.id).collect::<Vec<_>>();
     assert_eq!(typed.did_you_mean, None, "only when asked");
     assert_eq!((found(&asked), asked.total_hits), (found(&typed), typed.total_hits));
-    assert_eq!(asked.corrected, []);
     asked.did_you_mean
 }
 
@@ -664,7 +645,7 @@ fn a_suggestion_is_the_search_as_typed_with_the_words_replaced() {
             let mut req = plain(terms.iter().map(|t| (*t).into()).collect(), FilterSpec::default());
             let QueryKind::Terms { require_all, field_mask, .. } = &mut req.query else { panic!() };
             (*require_all, *field_mask) = (all, fields);
-            (req.correct_typos, req.suggest_spelling) = (false, true);
+            req.suggest_spelling = true;
             engine.search(&req).unwrap().did_you_mean
         };
         for (all, fields, want) in [
@@ -679,8 +660,6 @@ fn a_suggestion_is_the_search_as_typed_with_the_words_replaced() {
         assert_eq!(structured(&["horse boat", "caxtle"], false, FieldMask::All), None);
         assert_eq!(structured(&["OR", "caxtle"], false, FieldMask::All), None);
     }
-    let both = SearchRequest { correct_typos: true, suggest_spelling: true, ..Default::default() };
-    assert!(both.check_size().unwrap_err().contains("choose one"));
 }
 
 #[test]

@@ -1732,8 +1732,8 @@ impl Serialize for Mapped<SearchResponse> {
         if let Some(p) = &self.inner.profile {
             m.serialize_entry("profile", p)?;
         }
-        if !self.inner.corrected.is_empty() {
-            m.serialize_entry("corrected", &self.inner.corrected)?;
+        if !self.inner.similar_words.is_empty() {
+            m.serialize_entry("similar_words", &self.inner.similar_words)?;
         }
         if let Some(text) = &self.inner.did_you_mean {
             m.serialize_entry("did_you_mean", text)?;

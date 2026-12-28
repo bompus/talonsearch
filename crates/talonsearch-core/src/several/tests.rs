@@ -10,7 +10,7 @@ use crate::doc::{
 };
 use crate::memtable::L0Memtable;
 use crate::parser::parse_query;
-use crate::query::{execute_corrected, Part};
+use crate::query::{execute_spelled, Part};
 use crate::{FieldList, IndexSchema, StemmerMode, Synonyms, TalonEngine};
 use serde_json::{json, Value};
 
@@ -224,7 +224,7 @@ impl Rng {
             enable_proximity_boost: !self.one_in(4),
             include_docs: self.one_in(6),
             explain: self.one_in(6),
-            correct_typos: spelling == 0,
+            allow_typos: spelling < 2,
             suggest_spelling: spelling == 1,
             ..SearchRequest::default()
         }
@@ -363,7 +363,7 @@ impl Same {
                 assert!(req.filter.matches_doc(&doc), "{}", context());
             }
             found += usize::from(!got.hits.is_empty());
-            corrected += got.corrected.len() + usize::from(got.did_you_mean.is_some());
+            corrected += got.similar_words.len() + usize::from(got.did_you_mean.is_some());
             let want = answer(&req, self.one.search(&req).unwrap());
             assert_eq!(answer(&req, got), want, "{}", context());
 
@@ -399,7 +399,7 @@ impl Same {
 }
 
 /// Compares one index with one to six in the states that writes leave them in. Returns how many
-/// searches ran, how many found something, and how many words were corrected.
+/// searches ran, how many found something, and how many words had near ones.
 fn check(seed: u64) -> [usize; 3] {
     let mut rng = Rng(seed);
     let dir = TempDir::of("several", &format!("same_{seed}"), false);
@@ -516,7 +516,7 @@ fn several_indexes_answer_as_one_with_their_segments() {
             let req = rng.request();
             let got = all.search(&req).unwrap();
             found += usize::from(!got.hits.is_empty());
-            let want = execute_corrected(&one, &schema, &req, false, false).unwrap();
+            let want = execute_spelled(&one, &schema, &req, false, false).unwrap();
             let context = || format!("seed {seed}: {req:?}");
             assert_eq!(answer(&req, got), answer(&req, want), "{}", context());
         }
@@ -841,18 +841,10 @@ fn what_is_left_out_in_all_indexes_corrects_no_word_in_one() {
             ("manadger -leavin*", true),
             ("zz OR (manadger -leavin*)", true),
         ] {
-            for suggest in [false, true] {
-                let req = SearchRequest { correct_typos: true, ..parse_query(query, 10) };
-                let req = if suggest {
-                    let typed = Some(query.to_owned());
-                    SearchRequest { correct_typos: false, suggest_spelling: true, typed, ..req }
-                } else {
-                    req
-                };
-                for found in [several.search(&req).unwrap(), one.search(&req).unwrap()] {
-                    let changed = found.did_you_mean.is_some() || !found.corrected.is_empty();
-                    assert_eq!(changed, corrected, "{query} {suggest}");
-                }
+            let typed = Some(query.to_owned());
+            let req = SearchRequest { suggest_spelling: true, typed, ..parse_query(query, 10) };
+            for found in [several.search(&req).unwrap(), one.search(&req).unwrap()] {
+                assert_eq!(found.did_you_mean.is_some(), corrected, "{query}");
             }
         }
     }
