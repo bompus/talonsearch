@@ -412,6 +412,7 @@ fn check(seed: u64) -> [usize; 3] {
         } else {
             FieldList::default()
         },
+        typed_words_first: seed % 4 < 2,
     };
     let count = 1 + seed as usize % NAMES.len();
     let same = Same {

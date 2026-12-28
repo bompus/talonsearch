@@ -44,6 +44,7 @@ pub mod doc;
 mod export;
 pub mod fields;
 mod fold;
+mod forms;
 pub mod freeze;
 mod html;
 pub mod id_key;
@@ -373,6 +374,7 @@ fn aggregate_meta(segments: &[Arc<MmapSegment>], tombstones: &[SegmentTombstones
         word_rules: 0,
         has_sums: false,
         own_fields: segments.first().map_or(0, |s| s.meta.own_fields),
+        typed_words: false,
     }
 }
 

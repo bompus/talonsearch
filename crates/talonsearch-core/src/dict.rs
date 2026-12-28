@@ -91,8 +91,8 @@ impl TermMeta {
     }
 
     #[inline]
-    pub fn max_score(&self, term_idf: f32) -> f32 {
-        term_idf * TF_SAT_LUT[self.max_q6() as usize]
+    pub fn max_score(&self, term_idf: f32, lift: u8) -> f32 {
+        term_idf * TF_SAT_LUT[usize::from(self.max_q6() | lift)]
     }
 
     #[inline]
@@ -825,12 +825,27 @@ fn decode_title_metas_zstd(comp: &[u8]) -> io::Result<Vec<(u32, TermMeta)>> {
     Ok(title_metas)
 }
 
+/// A spelling of a new segment.
+#[derive(Debug, Clone, Copy)]
+pub struct SortedSpelling<'a> {
+    pub word: &'a str,
+    /// Its term, if that is another word.
+    pub term: Option<&'a str>,
+    /// What is known of it (`infix`).
+    pub marks: u8,
+    /// One of the tables of words that have it, and its place there.
+    pub(crate) chunk: u16,
+    pub(crate) at: u32,
+}
+
 /// Builds the split `NewTermDict` (stems + posting/position offsets) and `NewInfixDict` (surfaces)
 /// in parallel without allocating a global `stem -> tid` HashMap, `gram_map`, or query-time block indexes.
+/// `number` gives the number of a spelling among those of its term (`forms`), when they have one.
 pub fn build_dicts(
     sorted_terms: &[(&str, TermMeta, [u8; 3])],
     sorted_title_terms: &[(&str, TermMeta)],
-    sorted_surfaces: &[(&str, Option<&str>, u8)],
+    sorted_surfaces: &[SortedSpelling<'_>],
+    number: Option<&(dyn Fn(u16, u32) -> u8 + Sync)>,
 ) -> (NewTermDict, NewInfixDict) {
     let build_term = || {
         let num_terms = sorted_terms.len();
@@ -862,10 +877,11 @@ pub fn build_dicts(
         let num_surfaces = sorted_surfaces.len();
         let mut kept_surfaces: Vec<&str> = Vec::with_capacity(num_surfaces);
         let mut surface_meta: Vec<Spelling> = Vec::with_capacity(num_surfaces);
+        let mut forms: Vec<u8> = Vec::new();
         let mut term_cur = 0usize;
         let n_terms = sorted_terms.len();
 
-        for (surf, stem_opt, marks) in sorted_surfaces {
+        for SortedSpelling { word: surf, term: stem_opt, marks, chunk, at } in sorted_surfaces {
             // Fast O(1) merge-advance when `stem_opt` is `None` (`surf == stem`, ~99% of tokens),
             // falling back to binary search only for stemmed surfaces (`Some(stem)`).
             let tid = match stem_opt {
@@ -891,9 +907,10 @@ pub fn build_dicts(
             };
             kept_surfaces.push(surf);
             surface_meta.push(Spelling::new(tid, *marks));
+            forms.extend(number.map(|number| number(*chunk, *at)));
         }
 
-        NewInfixDict::new(&kept_surfaces, surface_meta)
+        NewInfixDict::new(&kept_surfaces, surface_meta, forms)
     };
 
     rayon::join(build_term, build_infix)
@@ -1125,7 +1142,7 @@ mod tests {
             .zip(&names)
             .map(|(i, name)| (name.as_str(), TermMeta::new_pulsed(i, 3, i), [1, 0, 2]))
             .collect();
-        let (td, _) = build_dicts(&sorted_terms, &[], &[]);
+        let (td, _) = build_dicts(&sorted_terms, &[], &[], None);
         let bytes = td.serialize_zstd().unwrap();
         let tmp = std::env::temp_dir().join(format!("talon_dict_{}.zst", std::process::id()));
         std::fs::write(&tmp, &bytes).unwrap();

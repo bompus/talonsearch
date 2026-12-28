@@ -3,8 +3,9 @@ use crate::block_zstd::{Buffer, PackDict, Packer, UnpackDict, KEPT_ROOM};
 use crate::checked::{is_damaged, whole, write_sums, Checked, Damaged, SegmentSums};
 use crate::clock::Ticks;
 use crate::codec::{pack_bm25f_tf, unpack_part, zstd_decompress_into, ListEncoder};
-use crate::dict::{build_dicts, TermDict, TermMeta};
+use crate::dict::{build_dicts, SortedSpelling, TermDict, TermMeta};
 use crate::doc::{deserialize_null_default, DocInput, FilterSpec};
+use crate::forms::{NewForms, WordForms, MOST_NUMBERS};
 use crate::infix::{InfixDict, HAS_ACCENTS, IN_TITLE_CODE};
 use crate::keyed::{hash_of, KeyedMap, KeyedSet, KeyedState};
 use crate::maintenance::with_own_threads;
@@ -30,7 +31,7 @@ use std::io::{self, BufRead, BufWriter, Read, Seek, Write};
 use std::ops::{Deref, Range};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 mod merge_lists;
@@ -339,6 +340,9 @@ pub struct SegmentMeta {
     /// How many own fields the segment has, which are in `fields.bin`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub own_fields: u32,
+    /// Whether the segment says which spellings each document has (`forms`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub typed_words: bool,
 }
 
 #[expect(clippy::trivially_copy_pass_by_ref, reason = "serde passes a reference")]
@@ -360,7 +364,7 @@ impl SegmentMeta {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct ChunkPosting {
     local_doc: u32,
     pos_len: u32,
@@ -641,14 +645,68 @@ struct WordTable {
     term_bytes: Vec<u8>,
     term_spans: Vec<(u32, u32, ())>,
     surf_bytes: Vec<u8>,
-    /// Of each spelling: where it is, its term, and whether it is in a title or code.
-    surf_entries: Vec<(u32, u32, (u32, u8))>,
+    /// Of each spelling: where it is, its term, what is known of it (`infix`), and its number
+    /// among those of its term.
+    surf_entries: Vec<(u32, u32, (u32, u8, u16))>,
+    /// Which spellings each term has, in an index that keeps them apart.
+    forms: FormsOfTerms,
 }
+
+/// The spellings of each term of a table.
+#[derive(Default)]
+struct FormsOfTerms {
+    /// The first one of each term, with `IS_TERM` when it is the only one and the same word, or
+    /// `NO_FORM`.
+    first: Vec<u32>,
+    /// The next one of the same term after each, or `NO_FORM`.
+    next: Vec<u32>,
+    /// The number of each in the new segment.
+    numbers: Vec<AtomicU8>,
+}
+
+const NO_FORM: u32 = u32::MAX;
+const IS_TERM: u32 = 1 << 31;
 
 impl WordTable {
     fn term_bytes(&self, lid: usize) -> &[u8] {
         let (st, en, ()) = self.term_spans[lid];
         &self.term_bytes[st as usize..en as usize]
+    }
+
+    /// Finds the spellings of each term, once all words are in.
+    fn find_forms(&mut self) {
+        let mut first = vec![NO_FORM; self.term_spans.len()];
+        let mut next = vec![NO_FORM; self.surf_entries.len()];
+        for (at, &(_, _, (term, ..))) in self.surf_entries.iter().enumerate().rev() {
+            next[at] = std::mem::replace(&mut first[term as usize], at as u32);
+        }
+        for (term, first) in first.iter_mut().enumerate() {
+            let at = *first as usize;
+            if next.get(at) == Some(&NO_FORM) && self.surf_bytes(at) == self.term_bytes(term) {
+                *first |= IS_TERM;
+            }
+        }
+        let numbers = next.iter().map(|_| AtomicU8::new(0)).collect();
+        self.forms = FormsOfTerms { first, next, numbers };
+    }
+
+    /// Whether the only spelling of a term is the term.
+    fn is_term_alone(&self, term: u32) -> bool {
+        let first = self.forms.first[term as usize];
+        first != NO_FORM && first & IS_TERM != 0
+    }
+
+    /// The places of the spellings of a term.
+    fn forms(&self, term: u32) -> impl Iterator<Item = u32> + '_ {
+        let first = self.forms.first.get(term as usize).copied().unwrap_or(NO_FORM);
+        let first = if first == NO_FORM { first } else { first & !IS_TERM };
+        let some = |at: u32| (at != NO_FORM).then_some(at);
+        std::iter::successors(some(first), move |&at| some(self.forms.next[at as usize]))
+    }
+
+    /// Whether the spellings of a term have numbers in the segment that they come from.
+    fn has_numbers(&self, term: u32) -> bool {
+        self.forms(term).any(|at| self.surf_entries[at as usize].2 .2 != 0)
     }
 
     fn surf_bytes(&self, at: usize) -> &[u8] {
@@ -672,25 +730,59 @@ enum Lists<'a> {
 }
 
 impl Lists<'_> {
-    /// Calls `each` for the documents of a word in the order of the new segment, with its positions.
+    /// Calls `each` for the documents of a word in the order of the new segment, with its positions, and
+    /// adds the spellings that they have to `forms`, for all and for those with the word in the title.
     /// `of_term` says where the word is in the tables. `room` is kept from one word to the next.
-    fn read(
+    /// `HAS_FORMS` says whether there are `forms`, as this should do nothing for them for each document
+    /// of the other words.
+    fn read<const HAS_FORMS: bool>(
         &self,
+        tables: &[WordTable],
         of_term: &[WordRef],
         room: &mut MergeRoom,
+        forms: Option<(&WordForms<'_>, &mut [NewForms; 2])>,
         mut each: impl FnMut(u32, Counts, &[u32]),
     ) {
         let chunks = match self {
             Self::Chunks(chunks) => chunks,
-            Self::Segments(lists) => return lists.read(of_term, room, each),
+            Self::Segments(lists) => {
+                return lists.read::<HAS_FORMS>(tables, of_term, room, forms, each);
+            }
         };
-        for w in of_term {
+        let mut forms = forms.filter(|_| HAS_FORMS);
+        for (from, w) in of_term.iter().enumerate() {
             let (first_doc, lists) = &chunks[usize::from(w.chunk)];
-            let MergeRoom { list, positions, .. } = &mut *room;
-            lists.read(w.at as usize, list, positions, |p, positions| {
+            let table = &tables[usize::from(w.chunk)];
+            let mut each = |p: ChunkPosting, positions: &[u32]| {
                 let counts = Counts { title: p.tf_title, code: p.tf_code, body: p.tf_body() };
                 each(first_doc + p.local_doc, counts, positions);
-            });
+            };
+            if let Some((words, forms)) = &mut forms {
+                read_spellings(lists, table, (from, w.at), room, words, forms, each);
+                continue;
+            }
+            // Also an index that keeps the spellings apart has one list of a word with only one.
+            let list = table.forms(w.at).next().unwrap_or(w.at) as usize;
+            let MergeRoom { list: room, positions, .. } = &mut *room;
+            lists.read(list, room, positions, |p, positions| each(p, positions));
+        }
+    }
+
+    /// Finds the most common spelling of a word, about as often as each is there.
+    fn choose_usual(&self, tables: &[WordTable], of_term: &[WordRef], words: &mut WordForms<'_>) {
+        let of_term = of_term.iter().enumerate();
+        match self {
+            Self::Chunks(chunks) => words.choose_usual(of_term.flat_map(|(from, w)| {
+                let (table, lists) =
+                    (&tables[usize::from(w.chunk)], &chunks[usize::from(w.chunk)].1);
+                table.forms(w.at).map(move |at| {
+                    (from, table.surf_entries[at as usize].2 .2, lists.size(at as usize))
+                })
+            })),
+            Self::Segments(lists) => words.choose_usual(of_term.map(|(from, w)| {
+                let first = tables[usize::from(w.chunk)].has_numbers(w.at).into();
+                (from, first, lists.docs_of(*w))
+            })),
         }
     }
 
@@ -699,6 +791,68 @@ impl Lists<'_> {
         if let Self::Segments(lists) = self {
             lists.finish(room);
         }
+    }
+}
+
+/// Calls `each` for the documents of a word of a chunk in order, whichever of its spellings they have,
+/// and adds those to `forms`.
+fn read_spellings(
+    lists: &PackedLists,
+    table: &WordTable,
+    (from, term): (usize, u32),
+    room: &mut MergeRoom,
+    words: &WordForms<'_>,
+    forms: &mut [NewForms; 2],
+    mut each: impl FnMut(ChunkPosting, &[u32]),
+) {
+    let MergeRoom { positions, list, together, places, of_others, .. } = room;
+    // The longest list is read on its own, as most documents are in no other.
+    let size = |&at: &u32| lists.size(at as usize);
+    let longest = table.forms(term).max_by_key(size).unwrap_or(NO_FORM);
+    let place = |at: u32| words.place(from, table.surf_entries[at as usize].2 .2);
+    let others = || table.forms(term).filter(|&at| at != longest);
+    places.clear();
+    places.extend(others().map(place));
+    together.begin(lists, others().map(|at| at as usize));
+    let main = place(longest);
+    let [all, titles] = forms;
+    let mut end = |all: &mut NewForms, before: usize, has_usual: bool, in_title: bool| {
+        if in_title {
+            titles.add_as(all, before, has_usual);
+        }
+        all.end_doc(has_usual);
+    };
+    let mut next = together.doc();
+    lists.read(longest as usize, list, positions, |mut posting, positions| {
+        while next < posting.local_doc {
+            let (before, mut has_usual) = (all.others.len(), false);
+            let other = together.next(of_others, |at| has_usual |= all.add(places[at]));
+            end(all, before, has_usual, other.tf_title != 0);
+            each(other, of_others);
+            next = together.doc();
+        }
+        let before = all.others.len();
+        let mut has_usual = all.add(main);
+        if next > posting.local_doc {
+            end(all, before, has_usual, posting.tf_title != 0);
+            each(posting, positions);
+            return;
+        }
+        let other = together.next(of_others, |at| has_usual |= all.add(places[at]));
+        next = together.doc();
+        posting.pos_len += other.pos_len;
+        posting.tf_title += other.tf_title;
+        posting.tf_code += other.tf_code;
+        of_others.extend_from_slice(positions);
+        of_others.sort_unstable();
+        end(all, before, has_usual, posting.tf_title != 0);
+        each(posting, of_others);
+    });
+    while together.doc() != u32::MAX {
+        let (before, mut has_usual) = (all.others.len(), false);
+        let other = together.next(of_others, |at| has_usual |= all.add(places[at]));
+        end(all, before, has_usual, other.tf_title != 0);
+        each(other, of_others);
     }
 }
 
@@ -1019,7 +1173,7 @@ fn empty_segment(index_dir: &Path, schema: &IndexSchema) -> io::Result<SegmentMe
     if !schema.fields.own.is_empty() {
         own::file::write(index_dir, schema, 0, &[], &|| Box::new(std::iter::empty()))?;
     }
-    let (term_dict, infix_dict) = build_dicts(&[], &[], &[]);
+    let (term_dict, infix_dict) = build_dicts(&[], &[], &[], None);
     fs::write(index_dir.join("dict.zst"), term_dict.serialize_zstd()?)?;
     fs::write(index_dir.join("infix.zst"), infix_dict.pack()?)?;
     let meta = SegmentMeta {
@@ -1034,6 +1188,7 @@ fn empty_segment(index_dir: &Path, schema: &IndexSchema) -> io::Result<SegmentMe
         word_rules: WORD_RULES,
         has_sums: true,
         own_fields: schema.fields.own.len() as u32,
+        typed_words: schema.typed_words_first,
     };
     fs::write(
         index_dir.join("meta.json"),
@@ -1445,12 +1600,10 @@ fn finalize_chunks_to_segment(
     write_segment(raw_bytes, pool, threads, docs, own, &lens, tables, lists, index_dir, schema)
 }
 
-/// Spellings in order, each with its term if that is another word, and what is known of it
-/// (`infix`).
-type SortedSpellings<'a> = Vec<(&'a str, Option<&'a str>, u8)>;
+type SortedSpellings<'a> = Vec<SortedSpelling<'a>>;
 
-/// The spellings of all tables in order, each once, with its term if that is another word, and what
-/// is known of it (`infix`). `marks` tells that of one in a table, or `None` when it goes. It is
+/// The spellings of all tables in order, each once. `marks` tells what is known of one in a table
+/// (`infix`), or `None` when it goes. It is
 /// asked after `meanwhile` has run, beside the sorting.
 fn sort_surfaces<T: Send>(
     tables: &[WordTable],
@@ -1471,11 +1624,12 @@ fn sort_surfaces<T: Send>(
             let Some(marks) = same.iter().filter_map(|&w| marks(w)).reduce(|a, b| a | b) else {
                 continue;
             };
-            let surf = text(shards.word(same[0]));
-            let table = &tables[usize::from(same[0].chunk)];
-            let stem = table.term_bytes(table.surf_entries[same[0].at as usize].2 .0 as usize);
-            let stem = (stem != surf.as_bytes()).then(|| text(stem));
-            out.push((surf, stem, marks));
+            let word = text(shards.word(same[0]));
+            let WordRef { chunk, at, .. } = same[0];
+            let table = &tables[usize::from(chunk)];
+            let term = table.term_bytes(table.surf_entries[at as usize].2 .0 as usize);
+            let term = (term != word.as_bytes()).then(|| text(term));
+            out.push(SortedSpelling { word, term, marks, chunk, at });
         }
         out
     };
@@ -1484,7 +1638,7 @@ fn sort_surfaces<T: Send>(
     for shard in deduped {
         merged.extend(shard);
     }
-    merged.par_sort_unstable_by(|a, b| a.0.cmp(b.0));
+    merged.par_sort_unstable_by(|a, b| a.word.cmp(b.word));
     (done, merged)
 }
 
@@ -1649,8 +1803,12 @@ fn write_segment(
     let ((), (dict_zst, infix_zst, (unique_stems, unique_surfaces))) = pool.join(
         || drop(lists),
         || {
+            let number = |table: u16, at: u32| {
+                tables[usize::from(table)].forms.numbers[at as usize].load(Ordering::Relaxed)
+            };
+            let number = schema.typed_words_first.then_some(&number as _);
             let (term_dict, infix_dict) =
-                build_dicts(&all_terms, &all_title_terms, &sorted_surfaces);
+                build_dicts(&all_terms, &all_title_terms, &sorted_surfaces, number);
             let counts = (all_terms.len() as u32, infix_dict.len() as u32);
             let (dz, iz) = rayon::join(|| term_dict.serialize_zstd(), || infix_dict.pack());
             (dz, iz, counts)
@@ -1671,6 +1829,7 @@ fn write_segment(
         word_rules: WORD_RULES,
         has_sums: true,
         own_fields: schema.fields.own.len() as u32,
+        typed_words: schema.typed_words_first,
     };
     fs::write(
         index_dir.join("meta.json"),
@@ -2233,6 +2392,7 @@ fn encode_final_sharded<'a>(
         // The same without what is not in a title, for Pass-1 title-first search.
         let mut title_lists = ListEncoder::default();
         let mut room = MergeRoom::default();
+        let (mut words, mut forms) = (WordForms::default(), [(); 2].map(|()| NewForms::default()));
         loop {
             let shard_i = next_shard.fetch_add(1, Ordering::Relaxed);
             if shard_i >= num_shards {
@@ -2251,7 +2411,14 @@ fn encode_final_sharded<'a>(
                 let mut max_tf_t = 0u8;
                 let mut max_tf_c = 0u8;
                 let mut max_tf_b = 0u8;
-                source.read(of_term, &mut room, |doc, tf, positions| {
+                let has_forms = schema.typed_words_first && find_words(&mut words, tables, of_term);
+                if has_forms {
+                    source.choose_usual(tables, of_term, &mut words);
+                    for forms in &mut forms {
+                        forms.begin(words.usual);
+                    }
+                }
+                let each = |doc: u32, tf: Counts, positions: &[u32]| {
                     max_tf_t = max_tf_t.max(tf.title.min(255) as u8);
                     max_tf_c = max_tf_c.max(tf.code.min(255) as u8);
                     max_tf_b = max_tf_b.max(tf.body.min(255) as u8);
@@ -2275,14 +2442,32 @@ fn encode_final_sharded<'a>(
                             positions.iter().copied().filter(|p| p.trailing_zeros() >= 2);
                         title_lists.push(doc, qtf, in_title);
                     }
-                });
+                };
+                if has_forms {
+                    let forms = Some((&words, &mut forms));
+                    source.read::<true>(tables, of_term, &mut room, forms, each);
+                } else {
+                    source.read::<false>(tables, of_term, &mut room, None, each);
+                }
+                // Of a word that all documents have in the same spelling, nothing is written.
+                let numbers = if has_forms { forms[0].numbers(words.len()) } else { Vec::new() };
+                let has_forms = numbers.iter().any(|&number| number != 0);
+                if has_forms {
+                    number_forms(&words, &numbers, tables, of_term);
+                }
                 // A search reads a word of one place from its own entry, and never looks here.
                 let mut in_one_place = false;
                 if let Some(meta) = lists.finish().map_err(|len| too_long(term, len))? {
                     in_one_place = meta.is_pulsed();
+                    if has_forms && !in_one_place {
+                        lists.append(|out| forms[0].write(&numbers, out));
+                    }
                     metas.push((term, meta, [max_tf_t, max_tf_c, max_tf_b]));
                 }
                 if let Some(meta) = title_lists.finish().map_err(|len| too_long(term, len))? {
+                    if has_forms && !meta.is_pulsed() {
+                        title_lists.append(|out| forms[1].write(&numbers, out));
+                    }
                     if !in_one_place {
                         title_metas.push((term, meta));
                     }
@@ -2302,6 +2487,32 @@ fn encode_final_sharded<'a>(
         }
     })?;
     Ok(writer.into_inner().finish())
+}
+
+/// The spellings of a word in all tables that have it. `false` when it has only one.
+fn find_words<'a>(words: &mut WordForms<'a>, tables: &'a [WordTable], of_term: &[WordRef]) -> bool {
+    let table = |w: &WordRef| &tables[usize::from(w.chunk)];
+    if of_term.iter().all(|w| table(w).is_term_alone(w.at)) {
+        return false;
+    }
+    let of_table = |w: &WordRef| {
+        let table = table(w);
+        let form = |at: u32| (table.surf_entries[at as usize].2 .2, table.surf_bytes(at as usize));
+        table.forms(w.at).map(form)
+    };
+    words.find(of_term.iter().map(of_table))
+}
+
+/// Keeps the numbers of the spellings of a word for `infix.zst`.
+fn number_forms(words: &WordForms<'_>, numbers: &[u8], tables: &[WordTable], of_term: &[WordRef]) {
+    for (from, w) in of_term.iter().enumerate() {
+        let table = &tables[usize::from(w.chunk)];
+        for at in table.forms(w.at) {
+            let form = table.surf_entries[at as usize].2 .2;
+            let number = words.of(from, &[form]).next().map_or(0, |at| numbers[usize::from(at)]);
+            table.forms.numbers[at as usize].store(number, Ordering::Relaxed);
+        }
+    }
 }
 
 /// Writes the shards of a segment one after another, in their order, as soon as each is ready.
@@ -2529,7 +2740,26 @@ impl<'c, 'a> DocPacker<'c, 'a> {
     }
 }
 
+/// Splits the documents of a chunk into words.
 fn process_chunk_docs(
+    count: usize,
+    docs: &mut dyn Iterator<Item = io::Result<DocInputBorrowed<'_>>>,
+    schema: &IndexSchema,
+    docstore_cdict: Option<&PackDict>,
+    names: &Arc<[u8]>,
+    reads_own: bool,
+    aside: Option<PathBuf>,
+) -> io::Result<ChunkOutput> {
+    // Apart, as an index that does not keep the spellings should do nothing for each word.
+    let process = if schema.typed_words_first {
+        process_chunk_docs_as::<true>
+    } else {
+        process_chunk_docs_as::<false>
+    };
+    process(count, docs, schema, docstore_cdict, names, reads_own, aside)
+}
+
+fn process_chunk_docs_as<const HAS_FORMS: bool>(
     count: usize,
     docs: &mut dyn Iterator<Item = io::Result<DocInputBorrowed<'_>>>,
     schema: &IndexSchema,
@@ -2543,13 +2773,16 @@ fn process_chunk_docs(
     let mut lens = Vec::with_capacity(count);
 
     let mut term_map: ArenaStrMap<()> = ArenaStrMap::with_capacity(4096);
+    // In an index that keeps the spellings apart, each has a list of its own, and they become one when
+    // the segment is written.
     let mut postings = PackedLists::default();
-
-    // Surface -> (local_term_id, what is known of it): eliminates ~99.5% of Snowball calls and all
+    // How many spellings each term has so far, and the term of each spelling.
+    let (mut form_counts, mut term_of): (Vec<u16>, Vec<u32>) = (Vec::new(), Vec::new());
+    // Surface -> (its list, what is known of it, number among the spellings of the term): eliminates ~99.5% of Snowball calls and all
     // per-string heap allocations during build!
-    let mut surface_cache: ArenaStrMap<(u32, u8)> = ArenaStrMap::with_capacity(4096);
+    let mut surface_cache: ArenaStrMap<(u32, u8, u16)> = ArenaStrMap::with_capacity(4096);
 
-    // Packed u64 sort key: `(tid << 32) | ep` for single-register sort comparisons.
+    // Packed u64 sort key: `(list << 32) | ep` for single-register sort comparisons.
     let mut doc_term_entries: Vec<u64> = Vec::with_capacity(128);
 
     for doc_res in docs {
@@ -2567,7 +2800,7 @@ fn process_chunk_docs(
             let of_field = if in_tc { IN_TITLE_CODE } else { 0 };
             Analyzer::tokenize_raw_lower(text, |surf, p, written| {
                 field_lens[field_idx] = field_lens[field_idx].saturating_add(1);
-                let tid = if let Some(entry) = surface_cache.get_mut(surf) {
+                let list = if let Some(entry) = surface_cache.get_mut(surf) {
                     if in_tc {
                         entry.1 |= IN_TITLE_CODE;
                     }
@@ -2583,18 +2816,28 @@ fn process_chunk_docs(
                             term_map.insert(stem, ()) as u32
                         }
                     });
+                    let (mut list, mut form) = (tid, 0);
+                    if HAS_FORMS {
+                        list = term_of.len() as u32;
+                        term_of.push(tid);
+                        form_counts.resize(term_map.entries.len(), 0);
+                        let count = &mut form_counts[tid as usize];
+                        form = *count;
+                        *count = (*count + 1).min(MOST_NUMBERS);
+                    }
                     let accents = written.is_some_and(|written| has_accents(written, surf));
                     let marks = of_field | if accents { HAS_ACCENTS } else { 0 };
-                    surface_cache.insert(surf, (tid, marks));
-                    tid
+                    surface_cache.insert(surf, (list, marks, form));
+                    list
                 };
                 let ep = (p << 2) | (field_idx as u32);
-                doc_term_entries.push((u64::from(tid) << 32) | u64::from(ep));
+                doc_term_entries.push((u64::from(list) << 32) | u64::from(ep));
             });
         }
 
         lens.push(field_lens);
-        while postings.len() < term_map.entries.len() {
+        let lists = if HAS_FORMS { surface_cache.len() } else { term_map.len() };
+        while postings.len() < lists {
             postings.add_list();
         }
 
@@ -2607,9 +2850,16 @@ fn process_chunk_docs(
     }
 
     let (term_bytes, term_spans) = term_map.into_flat();
-    let (surf_bytes, surf_entries) = surface_cache.into_flat();
+    let (surf_bytes, mut surf_entries) = surface_cache.into_flat();
+    for ((.., (list, ..)), term) in surf_entries.iter_mut().zip(term_of) {
+        *list = term;
+    }
 
-    let words = WordTable { term_bytes, term_spans, surf_bytes, surf_entries };
+    let forms = FormsOfTerms::default();
+    let mut words = WordTable { term_bytes, term_spans, surf_bytes, surf_entries, forms };
+    if HAS_FORMS {
+        words.find_forms();
+    }
     Ok(ChunkOutput { docs: packer.docs, words, postings, lens })
 }
 
@@ -4166,6 +4416,7 @@ mod tests {
         dead: Vec<SegmentTombstones>,
         /// The documents that a merge keeps.
         live: Vec<DocInput>,
+        schema: IndexSchema,
     }
 
     impl Drop for Sources {
@@ -4174,7 +4425,8 @@ mod tests {
         }
     }
 
-    fn random_sources(name: &str, seed: u64) -> Sources {
+    fn random_sources(name: &str, seed: u64, typed_words_first: bool) -> Sources {
+        let schema = IndexSchema { typed_words_first, ..IndexSchema::default() };
         let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
         let mut below = move |n: u64| {
             state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_889);
@@ -4239,7 +4491,7 @@ mod tests {
             }
             let of_segment: Vec<DocInput> = docs.values().cloned().collect();
             let path = dir.join(format!("seg_{at}"));
-            build_segment_from_docs(&of_segment, &path, &IndexSchema::default(), 1).unwrap();
+            build_segment_from_docs(&of_segment, &path, &schema, 1).unwrap();
             let segment = MmapSegment::open(&path).unwrap();
             places
                 .push((0..of_segment.len() as u32).map(|n| (segment.external_id(n), n)).collect());
@@ -4248,7 +4500,7 @@ mod tests {
             live.extend(docs);
         }
         let dead = dead.into_iter().map(SegmentTombstones::from_bitmap).collect();
-        Sources { dir, segments, dead, live: live.into_values().collect() }
+        Sources { dir, segments, dead, live: live.into_values().collect(), schema }
     }
 
     /// The files of a build from the documents that stay, and of a merge from the word lists if that
@@ -4260,7 +4512,7 @@ mod tests {
     /// The same for each new segment, when one ends before each of `ends`, places among the documents
     /// that stay.
     fn build_and_merge_each(sources: &Sources, ends: &[usize]) -> Vec<(Files, Option<Files>)> {
-        let schema = IndexSchema::default();
+        let schema = &sources.schema;
         let (built, merged) = (sources.dir.join("built"), sources.dir.join("merged"));
         let (segments, dead) = (&sources.segments, &sources.dead);
         let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
@@ -4268,9 +4520,8 @@ mod tests {
         for (at, segment) in segments.iter().enumerate() {
             let blocks = 0..segment.docstore_block_count();
             let texts = super::texts_of(segments);
-            let schema = IndexSchema::default();
             let dead = Some(&dead[at]);
-            keys.extend(read_merge_keys(&pool, &schema, &texts, at, dead, blocks, None).unwrap());
+            keys.extend(read_merge_keys(&pool, schema, &texts, at, dead, blocks, None).unwrap());
         }
         assert_eq!(keys.len(), sources.live.len());
         let (mut first, mut start) = (0, (0, 0));
@@ -4287,10 +4538,10 @@ mod tests {
                 let _ = std::fs::remove_dir_all(dir);
                 std::fs::create_dir_all(dir).unwrap();
             }
-            build_segment_from_docs(&docs, &built, &schema, 1).unwrap();
+            build_segment_from_docs(&docs, &built, schema, 1).unwrap();
             keys.sort_unstable_by_key(|k| k.order);
             let meta = merge_lists::build(
-                segments, dead, &keys, None, span, &merged, &schema, &pool, 3, None,
+                segments, dead, &keys, None, span, &merged, schema, &pool, 3, None,
             );
             (files_of(&built), meta.unwrap().map(|_| files_of(&merged)))
         };
@@ -4300,7 +4551,7 @@ mod tests {
     #[test]
     fn a_merge_of_word_lists_gives_the_files_of_a_build() {
         let merge = |seed| {
-            let sources = random_sources("merge", seed);
+            let sources = random_sources("merge", seed, seed % 3 != 0);
             let mut is_from_lists = false;
             if !sources.live.is_empty() {
                 // Every other time into three segments.
@@ -4349,7 +4600,7 @@ mod tests {
             &sources.dead,
             &root,
             &AtomicU64::new(1),
-            &IndexSchema::default(),
+            &sources.schema,
             2,
             None,
             &AtomicBool::new(false),
@@ -4359,8 +4610,8 @@ mod tests {
         files_of(&root.join(&names[0]))
     }
 
-    fn sources_with(name: &str, docs: Range<usize>) -> (Sources, Files) {
-        let mut all = (1..99).map(|seed| random_sources(name, seed));
+    fn sources_with(name: &str, docs: Range<usize>, typed: bool) -> (Sources, Files) {
+        let mut all = (1..99).map(|seed| random_sources(name, seed, typed));
         let is_wanted =
             |s: &Sources| docs.contains(&s.live.len()) && build_and_merge(s).1.is_some();
         let sources = all.find(is_wanted).unwrap();
@@ -4371,7 +4622,7 @@ mod tests {
     #[test]
     fn a_merge_repairs_damaged_word_lists() {
         for file in ["postings.bin", "positions.bin", "dict.zst", "infix.zst"] {
-            let (sources, built) = sources_with("damaged", 500..9999);
+            let (sources, built) = sources_with("damaged", 500..9999, true);
             for at in 0..sources.segments.len() {
                 let path = sources.dir.join(format!("seg_{at}")).join(file);
                 let mut bytes = std::fs::read(&path).unwrap();
@@ -4386,7 +4637,7 @@ mod tests {
 
     #[test]
     fn a_merge_notices_one_wrong_byte_in_a_list() {
-        let (sources, built) = sources_with("byte", 100..300);
+        let (sources, built) = sources_with("byte", 100..300, true);
         for file in ["postings.bin", "positions.bin", "infix.zst"] {
             let path = sources.dir.join("seg_0").join(file);
             let right = std::fs::read(&path).unwrap();
@@ -4404,11 +4655,11 @@ mod tests {
 
     #[test]
     fn a_merge_keeps_the_length_of_a_document_that_repeats_a_word() {
-        let mut sources = random_sources("repeats", 1);
+        let mut sources = random_sources("repeats", 1, true);
         let doc = |id, body: String| DocInput { id, body, ..DocInput::default() };
         let of_segment = [doc(9000, "again ".repeat(70_000)), doc(9001, "again once".into())];
         let path = sources.dir.join(format!("seg_{}", sources.segments.len()));
-        build_segment_from_docs(&of_segment, &path, &IndexSchema::default(), 1).unwrap();
+        build_segment_from_docs(&of_segment, &path, &sources.schema, 1).unwrap();
         sources.segments.push(Arc::new(MmapSegment::open(&path).unwrap()));
         sources.dead.push(SegmentTombstones::empty());
         sources.live.extend(of_segment);
@@ -4419,7 +4670,7 @@ mod tests {
 
     #[test]
     fn a_segment_with_the_words_of_another_version_is_refused() {
-        let (sources, _) = sources_with("rules", 0..10);
+        let (sources, _) = sources_with("rules", 0..10, false);
         let dir = sources.dir.join("seg_0");
         std::fs::remove_file(dir.join("sums.bin")).unwrap();
         let meta = std::fs::read_to_string(dir.join("meta.json")).unwrap();

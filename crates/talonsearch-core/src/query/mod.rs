@@ -25,6 +25,7 @@ mod sorted;
 #[cfg(test)]
 mod stop_tests;
 mod suggest;
+pub(crate) mod typed;
 
 pub(crate) use complete::complete;
 pub(crate) use filter::add_live_ids;
@@ -47,15 +48,18 @@ use self::scorers::{
     search_l1_terms_general,
 };
 use self::sorted::{Only, SortedHit};
+use self::typed::TypedWords;
 use crate::analyzer::{for_each_token_span, lowercase, Analyzer};
 use crate::checked::whole;
 use crate::clock::{Clock, Ticks, LONG};
-use crate::codec::{bm25f_score_from_qtf, from_whole_score, idf, pack_bm25f_tf, whole_score};
+use crate::codec::{
+    bm25f_score_from_qtf, from_whole_score, idf, pack_bm25f_tf, typed_gain, whole_score, TYPED,
+};
 use crate::combined::simplified;
 use crate::dict::TermMeta;
 use crate::doc::{
     DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, QueryKind, ScoreExplain, SearchHit,
-    SearchRequest, SearchResponse, SortBy, TermExplain, MAX_SEARCH_LIMIT,
+    SearchRequest, SearchResponse, SimilarWords, SortBy, TermExplain, MAX_SEARCH_LIMIT,
 };
 use crate::keyed::{KeyedMap, KeyedSet, KeyedState};
 use crate::memtable::{bm25f_weighted_score, CanonicalKey, L0Counts, L0Exclude, L0Hit, L0Memtable};
@@ -480,6 +484,8 @@ pub(crate) struct Part<'a> {
     pub(crate) clock: &'a Clock,
     /// The words near those of the search, which it also takes.
     similar: Option<&'a near::Near>,
+    /// The same words in full.
+    similar_words: &'a [SimilarWords],
 }
 
 impl<'a> Part<'a> {
@@ -490,11 +496,22 @@ impl<'a> Part<'a> {
         l0: &'a L0Memtable,
         clock: &'a Clock,
     ) -> Self {
-        Self { name, segments, tombstones, l0, l0_excluded: None, only: None, clock, similar: None }
+        Self {
+            name,
+            segments,
+            tombstones,
+            l0,
+            l0_excluded: None,
+            only: None,
+            clock,
+            similar: None,
+            similar_words: &[],
+        }
     }
 
-    fn with_near(self, near: &'a near::Near) -> Self {
-        Self { similar: (!near.is_empty()).then_some(near), ..self }
+    fn with_near(self, found: &'a near::Found) -> Self {
+        let similar = (!found.near.is_empty()).then_some(&found.near);
+        Self { similar, similar_words: &found.similar, ..self }
     }
 
     fn live_docs(&self) -> u32 {
@@ -604,11 +621,11 @@ pub(crate) fn execute_spelled(
     let started = Instant::now();
     let suggests = req.suggest_spelling && has_text;
     let did_you_mean = if suggests { suggest::did_you_mean(parts, schema, req)? } else { None };
-    let near::Found { near, similar, apart } =
+    let near =
         if req.allow_typos { near::find(parts, schema, req)? } else { near::Found::default() };
     let spelling = started.elapsed().as_secs_f64() * 1e3;
-    let also = apart.as_ref().unwrap_or(req);
-    let found = if near.is_empty() {
+    let also = near.apart.as_ref().unwrap_or(req);
+    let found = if near.near.is_empty() {
         search(also)?
     } else {
         let parts: Vec<_> = parts.iter().map(|part| part.with_near(&near)).collect();
@@ -619,7 +636,7 @@ pub(crate) fn execute_spelled(
         profile.prepare_ms += spelling;
         profile.total_ms += spelling;
     }
-    Ok(SearchResponse { similar_words: similar, did_you_mean, ..found })
+    Ok(SearchResponse { similar_words: near.similar, did_you_mean, ..found })
 }
 
 /// Like `execute_search_multi`, without clamping `limit`/`offset` to `MAX_SEARCH_LIMIT`/
@@ -958,6 +975,7 @@ fn rank(
                 }
                 each_once(groups.iter().flatten().cloned())
             };
+            let typed_words = TypedWords::new(schema, req, part.similar_words);
             // Each near stem with that of the typed word, of the first near one, and its factor.
             let mut nears: Vec<(usize, usize, usize, f32)> = Vec::new();
             if let Some(near) = part.similar {
@@ -1081,6 +1099,7 @@ fn rank(
                 &mut merged_facets,
                 recorder,
                 &|seg_idx, seg, ts, filter_bm, filter_range, start, mut facet_bm_out| {
+                    let typed = |stem: &str| typed_words.as_ref().map(|t| t.numbers(seg, stem));
                     if let Some(groups) = &groups {
                         let local_idfs: Vec<f32>;
                         let idfs = if single_clean {
@@ -1101,6 +1120,7 @@ fn rank(
                             groups,
                             &flat_stems,
                             idfs,
+                            typed,
                             *field_mask,
                             req.field_weights,
                             req.sort_by,
@@ -1113,7 +1133,7 @@ fn rank(
                         )
                     } else {
                         let lookup = |idx: usize, stem: &String| {
-                            if single_clean {
+                            let meta = if single_clean {
                                 seg.dict().lookup_term(stem).map(|(tid, meta)| {
                                     ScoredMeta::local(tid, meta, seg.meta.doc_count)
                                 })
@@ -1121,7 +1141,8 @@ fn rank(
                                 cached_seg_metas[seg_idx][idx].map(|(tid, meta)| {
                                     ScoredMeta::with_global_idf(tid, meta, global_idfs[idx])
                                 })
-                            }
+                            }?;
+                            Some(typed(stem).map_or(meta, |numbers| meta.with_typed(numbers)))
                         };
                         let one;
                         let mut many;
@@ -1187,6 +1208,7 @@ fn rank(
                                     meta,
                                     term_idf: 0.0,
                                     max_score: 0.0,
+                                    typed: crate::forms::Numbers::NONE,
                                 })
                             };
                             let single;
@@ -1293,6 +1315,7 @@ fn rank(
                         req.sort_by,
                         fetch_limit,
                         l0_fc.as_mut(),
+                        typed_words.as_ref(),
                     )
                 } else {
                     l0.search_terms(
@@ -1309,6 +1332,7 @@ fn rank(
                         req.sort_by,
                         fetch_limit,
                         l0_fc.as_mut(),
+                        typed_words.as_ref(),
                     )
                 };
                 total_hits += l0_total;
@@ -1912,6 +1936,8 @@ fn read_hits(
             .as_ref()
             .filter(|_| req.explain)
             .map_or_else(Vec::new, |c| c.explain_scores(segments, l0, clock, page));
+        let typed =
+            if req.explain { TypedWords::new(schema, req, part.similar_words) } else { None };
         // A text can be long, so each document is a look of its own.
         let hydrate_one = |i: usize| -> io::Result<ReadDoc> {
             ticks.look();
@@ -1964,6 +1990,7 @@ fn read_hits(
                     schema,
                     req.field_weights,
                     averages,
+                    typed.as_ref(),
                     Analyzer::new(schema.language),
                     ticks,
                 )
@@ -2017,6 +2044,7 @@ fn build_hit_explanation(
     schema: &IndexSchema,
     field_weights: Option<FieldWeights>,
     [avgdl_title, avgdl_code, avgdl_body]: [f32; 3],
+    typed: Option<&TypedWords>,
     analyzer: Analyzer,
     ticks: &Ticks<'_>,
 ) -> ScoreExplain {
@@ -2041,6 +2069,7 @@ fn build_hit_explanation(
             true
         });
     }
+    let as_typed = typed.map_or(0, |typed| typed.found([&doc.title, &doc.code, &doc.body]));
     let explain_in = |s: &Searched, wanted: [bool; 3]| {
         let [tf_title, tf_code, tf_body] = counts[searched_at[s.stem.as_str()]];
         let tfs = [tf_title, tf_code, tf_body];
@@ -2063,6 +2092,12 @@ fn build_hit_explanation(
                 avgdl_body,
             );
             bm25f_score_from_qtf(s.idf, qtf)
+        };
+        let is_typed = || Some(as_typed >> typed?.place(&s.stem)? & 1 != 0);
+        let score = if score > 0.0 && is_typed() == Some(true) {
+            score + typed_gain(s.idf, TYPED)
+        } else {
+            score
         };
         TermExplain { term: s.stem.clone(), idf: s.idf, tf_title, tf_code, tf_body, score }
     };
@@ -2189,6 +2224,11 @@ fn execute_single_term_fast(
                 ScoredMeta::with_global_idf(tid, meta, idf(docs, df.max(1)))
             }
             None => ScoredMeta::local(tid, meta, seg.meta.doc_count),
+        };
+        let sm = if schema.typed_words_first {
+            sm.with_typed(typed::numbers(seg, &[&*lower]))
+        } else {
+            sm
         };
         let (scored, total) = search_l1_metas_scored(
             seg,
@@ -2422,6 +2462,7 @@ fn execute_expanded_multi(
             sort_by,
             fetch_limit,
             l0_fc.as_mut(),
+            None,
         );
         *total_hits += l0_total;
         all_hits.extend(l0_hits.into_iter().map(|h| in_memory_like_segments(h, custom_sort)));
@@ -2568,6 +2609,7 @@ fn execute_infix_and_multi(
             sort_by,
             fetch_limit,
             l0_fc.as_mut(),
+            None,
         );
         *total_hits += l0_total;
         all_hits.extend(l0_hits.into_iter().map(|h| in_memory_like_segments(h, custom_sort)));

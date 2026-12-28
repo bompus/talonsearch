@@ -207,7 +207,7 @@ pub(super) fn search_l1_phrase_scored(
                 too_low = cut(applied) / factor - rounding;
                 for (ti, c) in cursors.iter().enumerate().take(if title_only { 16 } else { 0 }) {
                     let others = pass_sum - f64::from(c.term_max_score);
-                    min_q_terms[ti] = max_noncompetitive_q6_with(c.term_idf, applied, |s| {
+                    min_q_terms[ti] = max_noncompetitive_q6_with(c.term_idf, 0, applied, |s| {
                         sum_bound(others + f64::from(s), stems.len()) * 2.5
                     });
                 }

@@ -38,6 +38,9 @@ pub struct IndexSchema {
     pub language: StemmerMode,
     /// Groups of words that a search takes for each other, such as `[["writeup", "warning"]]`.
     pub synonyms: Synonyms,
+    /// Whether documents that have a word just as it was typed come before those with another form of it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub typed_words_first: bool,
 }
 
 /// As they are written. What was a setting once is refused with what says the same now.
@@ -49,6 +52,8 @@ struct Settings {
     language: StemmerMode,
     #[serde(default)]
     synonyms: Synonyms,
+    #[serde(default)]
+    typed_words_first: bool,
     #[serde(flatten)]
     others: serde_json::Map<String, serde_json::Value>,
 }
@@ -69,7 +74,7 @@ impl TryFrom<Settings> for IndexSchema {
                 "unknown_fields" => "a field that is not in `fields` is refused",
                 "docstore_block_size" | "disk_order" => "it is no setting any more; leave it out",
                 "id_type" => "write it in `fields`: \"id\": \"text_id\" for texts, \"id\": \"id\" for whole numbers",
-                _ => "the settings are fields, language and synonyms",
+                _ => "the settings are fields, language, synonyms and typed_words_first",
             };
             return Err(format!("unknown setting `{other}`: {now}"));
         }
@@ -77,6 +82,7 @@ impl TryFrom<Settings> for IndexSchema {
             fields: given.fields.unwrap_or_default(),
             language: given.language,
             synonyms: given.synonyms,
+            typed_words_first: given.typed_words_first,
         })
     }
 }
@@ -96,11 +102,12 @@ impl IndexSchema {
     /// The first setting that differs in `other`, of those that a search or its answer depends on.
     pub fn differs_in(&self, other: &Self) -> Option<&'static str> {
         // Without `..`, so that a new setting is decided on here.
-        let Self { fields, language, synonyms } = self;
+        let Self { fields, language, synonyms, typed_words_first } = self;
         let same = [
             ("fields", *fields == other.fields),
             ("language", *language == other.language),
             ("synonyms", *synonyms == other.synonyms),
+            ("typed_words_first", *typed_words_first == other.typed_words_first),
         ];
         same.into_iter().find_map(|(name, same)| (!same).then_some(name))
     }

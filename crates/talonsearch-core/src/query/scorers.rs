@@ -11,10 +11,12 @@ use crate::checked::Checked;
 use crate::clock::{in_pieces, Ticks, PIECE};
 use crate::codec::{
     bm25f_score_from_qtf, decode_block_docs, decode_block_tfs, from_whole_score,
-    skip_entries_count, skip_table_bytes, whole_score, BlockHeader, DecodedPosBlock, BLOCK_LEN,
-    SKIP_ENTRY_BYTES, SKIP_STRIDE, STRIDE_HAS_TITLE_CODE, STRIDE_MAX_QTF_MASK,
+    skip_entries_count, skip_table_bytes, typed_gain, whole_score, BlockHeader, DecodedPosBlock,
+    BLOCK_LEN, SKIP_ENTRY_BYTES, SKIP_STRIDE, STRIDE_HAS_TITLE_CODE, STRIDE_MAX_QTF_MASK, TYPED,
+    TYPED_LIFT,
 };
 use crate::doc::{FieldMask, FieldWeights, SortBy};
+use crate::forms::{Numbers, Typed};
 use crate::memtable::{best_weighted_proximity_masked, bm25f_weighted_score, count_field_tfs};
 use crate::segment::{MmapSegment, SegmentTombstones};
 use bitpacking::{BitPacker, BitPacker4x};
@@ -224,14 +226,14 @@ pub(super) fn search_l1_terms_general(
     if let ([sm], FieldMask::Title, None, SortBy::Relevance, None) =
         (metas, field_mask, field_weights, sort_by, &facet_bm_out)
     {
-        let Some(tm) = seg.resolve_title_meta(sm.tid, sm.meta) else {
+        let Some(in_titles) = sm.in_titles(seg) else {
             return (Vec::new(), 0);
         };
         return search_single_term(
             seg,
             &seg.title_postings,
             bp,
-            ScoredMeta::with_global_idf(sm.tid, tm, sm.term_idf),
+            in_titles,
             FieldMask::All,
             filter_bm,
             filter_range,
@@ -306,7 +308,7 @@ pub(super) fn search_l1_terms_general(
                 None
             } else if let Some(fw) = field_weights {
                 let s = bm25f_weighted_score(cursor.term_idf, tf_t, tf_c, tf_b, fw);
-                (s > 0.0).then_some(s)
+                (s > 0.0).then_some(s + typed_gain(cursor.term_idf, qtf))
             } else {
                 Some(bm25f_score_from_qtf(cursor.term_idf, qtf))
             }
@@ -345,18 +347,20 @@ pub(super) fn search_l1_terms_general(
     let mut settled: Option<Vec<ScoredDoc>> = None;
     let mut threshold = if can_prune && !boosted { initial_threshold } else { 0.0f32 };
     let mut total = 0u64;
-    let exact_fw_ub = |term_idf: f32, [mt, mc, mb]: [u8; 3], fw: FieldWeights| -> f32 {
+    let exact_fw_ub = |sm: ScoredMeta, [mt, mc, mb]: [u8; 3], fw: FieldWeights| -> f32 {
+        let term_idf = sm.term_idf;
+        let gain = typed_gain(term_idf, u32::from(sm.lift()) << 2);
         if (mt == 255 && fw.title > 0.0)
             || (mc == 255 && fw.code > 0.0)
             || (mb == 255 && fw.body > 0.0)
         {
-            return term_idf * 2.200_1;
+            return term_idf * 2.200_1 + gain;
         }
-        bm25f_weighted_score(term_idf, u32::from(mt), u32::from(mc), u32::from(mb), fw)
+        bm25f_weighted_score(term_idf, u32::from(mt), u32::from(mc), u32::from(mb), fw) + gain
     };
     let max_term_ub = |sm: ScoredMeta| -> f32 {
         if let Some(fw) = field_weights {
-            exact_fw_ub(sm.term_idf, seg.dict().max_field_tfs(sm.tid), fw)
+            exact_fw_ub(sm, seg.dict().max_field_tfs(sm.tid), fw)
         } else {
             sm.max_score
         }
@@ -384,8 +388,7 @@ pub(super) fn search_l1_terms_general(
                 let mft1 = seg.dict().max_field_tfs(m1.tid);
                 let idf_sum = m0.term_idf + m1.term_idf;
                 let prox_unit = 0.85 * idf_sum;
-                let max_base_sum =
-                    exact_fw_ub(m0.term_idf, mft0, fw) + exact_fw_ub(m1.term_idf, mft1, fw);
+                let max_base_sum = exact_fw_ub(m0, mft0, fw) + exact_fw_ub(m1, mft1, fw);
                 let both_code_possible = mft0[1] > 0 && mft1[1] > 0;
                 let min_title_wf = if both_code_possible { 2.0 } else { 1.0 };
                 let non_title_max = max_base_sum + prox_unit * min_title_wf;
@@ -514,15 +517,10 @@ pub(super) fn search_l1_terms_general(
             Vec::with_capacity(need_cnt);
         for (i, &sm) in metas.iter().enumerate() {
             if use_title_index {
-                let Some(tm) = seg.resolve_title_meta(sm.tid, sm.meta) else {
+                let Some(sm) = sm.in_titles(seg) else {
                     return (Vec::new(), 0);
                 };
-                resolved_metas.push((
-                    &seg.title_postings,
-                    &seg.title_positions,
-                    ScoredMeta::with_global_idf(sm.tid, tm, sm.term_idf),
-                    i,
-                ));
+                resolved_metas.push((&seg.title_postings, &seg.title_positions, sm, i));
             } else {
                 resolved_metas.push((&seg.postings, &seg.positions, sm, i));
             }
@@ -623,12 +621,7 @@ pub(super) fn search_l1_terms_general(
         let relevance = sort_by == SortBy::Relevance;
         let open = |&sm: &ScoredMeta| {
             let (postings_ref, positions_ref, active_sm) = if use_title_index {
-                let tm = seg.resolve_title_meta(sm.tid, sm.meta)?;
-                (
-                    &seg.title_postings,
-                    &seg.title_positions,
-                    ScoredMeta::with_global_idf(sm.tid, tm, sm.term_idf),
-                )
+                (&seg.title_postings, &seg.title_positions, sm.in_titles(seg)?)
             } else {
                 (&seg.postings, &seg.positions, sm)
             };
@@ -664,7 +657,7 @@ pub(super) fn search_l1_terms_general(
                             break;
                         }
                         if field_weights.is_none() {
-                            if cursor.hdr.block_max_score(cursor.term_idf) <= threshold {
+                            if cursor.block_max() <= threshold {
                                 let skip_to = cursor.hdr.last_doc.saturating_add(1);
                                 cursor.advance_to(bp, skip_to);
                                 continue;
@@ -822,7 +815,7 @@ fn group_word_score(
         return Some(bm25f_score_from_qtf(cursor.term_idf, qtf));
     };
     let s = bm25f_weighted_score(cursor.term_idf, tf_t, tf_c, tf_b, fw);
-    (s > 0.0).then_some(s)
+    (s > 0.0).then_some(s + typed_gain(cursor.term_idf, qtf))
 }
 
 /// Strict AND across pre-resolved `ScoredMeta` OR-groups (used by both synonym-AND and multi-term
@@ -851,10 +844,7 @@ pub(super) fn search_l1_groups_and(
     let mut in_titles: Vec<Vec<ScoredMeta>> = Vec::new();
     let (groups, postings) = if field_mask == FieldMask::Title && field_weights.is_none() {
         for group in groups {
-            let titles = group.iter().filter_map(|sm| {
-                let meta = seg.resolve_title_meta(sm.tid, sm.meta)?;
-                Some(ScoredMeta::with_global_idf(sm.tid, meta, sm.term_idf))
-            });
+            let titles = group.iter().filter_map(|sm| sm.in_titles(seg));
             in_titles.push(titles.collect());
         }
         if in_titles.iter().any(Vec::is_empty) {
@@ -1040,6 +1030,7 @@ pub(super) fn search_l1_synonym_and(
     groups: &[Vec<usize>],
     flat_stems: &[String],
     global_idfs: &[f32],
+    typed: impl Fn(&str) -> Option<Numbers>,
     field_mask: FieldMask,
     field_weights: Option<FieldWeights>,
     sort_by: SortBy,
@@ -1057,7 +1048,8 @@ pub(super) fn search_l1_synonym_and(
             let Some((tid, meta)) = seg.dict().lookup_term(&flat_stems[i]) else {
                 continue;
             };
-            gms.push(ScoredMeta::with_global_idf(tid, meta, global_idfs[i]));
+            let sm = ScoredMeta::with_global_idf(tid, meta, global_idfs[i]);
+            gms.push(typed(&flat_stems[i]).map_or(sm, |typed| sm.with_typed(typed)));
         }
         if gms.is_empty() {
             return (Vec::new(), 0);
@@ -1569,7 +1561,7 @@ pub(super) fn search_single_term(
 
     if meta.is_pulsed() {
         let d = meta.pulsed_doc();
-        let qtf = meta.pulsed_tf();
+        let qtf = meta.pulsed_tf() | Typed::new(postings, meta, sm.typed).of(0, 0);
         if (field_mask == FieldMask::TitleAndCode && (qtf & 1) == 0)
             || !doc_passes_filter(d, filter_bm, filter_range, !tombstones.is_empty(), tombstones)
         {
@@ -1632,7 +1624,12 @@ pub(super) fn search_single_term(
 
     let mut heap = TopK::new(limit);
     let mut threshold = initial_threshold;
-    let mut threshold_q6 = threshold_max_noncompetitive_q6(term_idf, threshold);
+    let lift = sm.lift();
+    let mut threshold_q6 = threshold_max_noncompetitive_q6(term_idf, lift, threshold);
+    let mut typed = Typed::new(postings, meta, sm.typed);
+    // Apart, as a search without such words should do nothing for them for each document.
+    let keep_best =
+        if lift == 0 { keep_best_of_block::<0> } else { keep_best_of_block::<TYPED_LIFT> };
     let seeded = initial_threshold > 0.0;
     let mut docs_buf = [0u32; BLOCK_LEN];
     let mut tfs_buf = [0u32; BLOCK_LEN];
@@ -1763,7 +1760,7 @@ pub(super) fn search_single_term(
                 }
                 let fully_inside = hdr.first_doc >= lo && hdr.last_doc <= hi;
                 let non_competitive =
-                    (seeded || heap.len() == limit) && hdr.block_max_score(term_idf) <= threshold;
+                    (seeded || heap.len() == limit) && cursor.block_max() <= threshold;
                 if fully_inside
                     && non_competitive
                     && field_mask == FieldMask::All
@@ -1792,7 +1789,7 @@ pub(super) fn search_single_term(
                     matched_count += range.len() as u64;
                     if !non_competitive {
                         decode_block_tfs(bp, &hdr, payload, &mut tfs_buf);
-                        keep_best_of_block(
+                        keep_best(
                             bp,
                             &hdr,
                             payload,
@@ -1800,7 +1797,7 @@ pub(super) fn search_single_term(
                             range,
                             &mut docs_buf,
                             !fully_inside,
-                            term_idf,
+                            (term_idf, cursor.block(), &mut typed),
                             limit,
                             seeded,
                             &mut heap,
@@ -1850,7 +1847,10 @@ pub(super) fn search_single_term(
                             &mut threshold,
                             limit,
                             d,
-                            bm25f_score_from_qtf(term_idf, tfs_buf[i]),
+                            bm25f_score_from_qtf(
+                                term_idf,
+                                tfs_buf[i] | typed.of(cursor.block(), i),
+                            ),
                             None,
                             true,
                         );
@@ -1882,7 +1882,7 @@ pub(super) fn search_single_term(
                     }
                     if field_mask == FieldMask::All
                         && (seeded || heap.len() == limit)
-                        && cursor.hdr.block_max_score(term_idf) <= threshold
+                        && cursor.block_max() <= threshold
                     {
                         matched_count += 1;
                         if let Some(ref mut acc) = facet_acc {
@@ -1977,9 +1977,17 @@ pub(super) fn search_single_term(
             continue;
         }
         if unfiltered_fast {
+            // Only documents with the word as typed could still win, and none has it.
+            if has_cutoff
+                && lift != 0
+                && hdr.max_qtf <= threshold_max_noncompetitive_q6(term_idf, 0, threshold)
+                && typed.is_none_in(blk_i - 1)
+            {
+                continue;
+            }
             count_doc_block();
             decode_block_tfs(bp, &hdr, payload, &mut tfs_buf);
-            keep_best_of_block(
+            keep_best(
                 bp,
                 &hdr,
                 payload,
@@ -1987,7 +1995,7 @@ pub(super) fn search_single_term(
                 0..hdr.count(),
                 &mut docs_buf,
                 false,
-                term_idf,
+                (term_idf, blk_i - 1, &mut typed),
                 limit,
                 seeded,
                 &mut heap,
@@ -2052,12 +2060,16 @@ pub(super) fn search_single_term(
                                 &mut threshold,
                                 limit,
                                 fd,
-                                bm25f_score_from_qtf(term_idf, tfs_buf[slot]),
+                                bm25f_score_from_qtf(
+                                    term_idf,
+                                    tfs_buf[slot] | typed.of(blk_i - 1, slot),
+                                ),
                                 None,
                                 true,
                             );
                             if threshold.to_bits() != prev_thr.to_bits() {
-                                threshold_q6 = threshold_max_noncompetitive_q6(term_idf, threshold);
+                                threshold_q6 =
+                                    threshold_max_noncompetitive_q6(term_idf, lift, threshold);
                             }
                         }
                     }
@@ -2097,15 +2109,15 @@ pub(super) fn search_single_term(
                         &mut threshold,
                         limit,
                         d,
-                        bm25f_score_from_qtf(term_idf, qtf),
+                        bm25f_score_from_qtf(term_idf, qtf | typed.of(blk_i - 1, i)),
                         None,
                         true,
                     );
                     if !cutoff && heap.len() == limit {
                         cutoff = true;
-                        threshold_q6 = threshold_max_noncompetitive_q6(term_idf, threshold);
+                        threshold_q6 = threshold_max_noncompetitive_q6(term_idf, lift, threshold);
                     } else if threshold.to_bits() != prev_thr.to_bits() {
-                        threshold_q6 = threshold_max_noncompetitive_q6(term_idf, threshold);
+                        threshold_q6 = threshold_max_noncompetitive_q6(term_idf, lift, threshold);
                     }
                 }
             } else {
@@ -2136,12 +2148,13 @@ pub(super) fn search_single_term(
                             &mut threshold,
                             limit,
                             d,
-                            bm25f_score_from_qtf(term_idf, tfs_buf[i]),
+                            bm25f_score_from_qtf(term_idf, tfs_buf[i] | typed.of(blk_i - 1, i)),
                             None,
                             true,
                         );
                         if threshold.to_bits() != prev_thr.to_bits() {
-                            threshold_q6 = threshold_max_noncompetitive_q6(term_idf, threshold);
+                            threshold_q6 =
+                                threshold_max_noncompetitive_q6(term_idf, lift, threshold);
                         }
                     }
                 }
@@ -2204,7 +2217,7 @@ pub(super) fn search_single_term(
                             None,
                             true,
                         );
-                        threshold_q6 = threshold_max_noncompetitive_q6(term_idf, threshold);
+                        threshold_q6 = threshold_max_noncompetitive_q6(term_idf, lift, threshold);
                     }
                     break;
                 }
@@ -2250,15 +2263,15 @@ pub(super) fn search_single_term(
                     &mut threshold,
                     limit,
                     d,
-                    bm25f_score_from_qtf(term_idf, qtf),
+                    bm25f_score_from_qtf(term_idf, qtf | typed.of(blk_i - 1, i)),
                     None,
                     true,
                 );
                 if !cutoff && heap.len() == limit {
                     cutoff = true;
-                    threshold_q6 = threshold_max_noncompetitive_q6(term_idf, threshold);
+                    threshold_q6 = threshold_max_noncompetitive_q6(term_idf, lift, threshold);
                 } else if threshold.to_bits() != prev_thr.to_bits() {
-                    threshold_q6 = threshold_max_noncompetitive_q6(term_idf, threshold);
+                    threshold_q6 = threshold_max_noncompetitive_q6(term_idf, lift, threshold);
                 }
             }
             continue;
@@ -2290,12 +2303,12 @@ pub(super) fn search_single_term(
                     &mut threshold,
                     limit,
                     d,
-                    bm25f_score_from_qtf(term_idf, tfs_buf[i]),
+                    bm25f_score_from_qtf(term_idf, tfs_buf[i] | typed.of(blk_i - 1, i)),
                     None,
                     true,
                 );
                 if threshold.to_bits() != prev_thr.to_bits() {
-                    threshold_q6 = threshold_max_noncompetitive_q6(term_idf, threshold);
+                    threshold_q6 = threshold_max_noncompetitive_q6(term_idf, lift, threshold);
                 }
             }
         }
@@ -2310,9 +2323,8 @@ pub(super) fn search_single_term(
 
 /// Keeps those docs in `range` of a block that are among the best. All that have too few of the word are
 /// left out by their frequency, so that most blocks need no docs. `has_docs` says that `docs` has them.
-#[inline]
 #[expect(clippy::too_many_arguments, reason = "a block and the best docs so far")]
-fn keep_best_of_block(
+fn keep_best_of_block<const LIFT: u8>(
     bp: BitPacker4x,
     hdr: &BlockHeader,
     payload: &[u8],
@@ -2320,7 +2332,7 @@ fn keep_best_of_block(
     range: Range<usize>,
     docs: &mut [u32; BLOCK_LEN],
     mut has_docs: bool,
-    term_idf: f32,
+    (term_idf, block, typed): (f32, u32, &mut Typed<'_>),
     limit: usize,
     seeded: bool,
     best: &mut TopK,
@@ -2328,6 +2340,11 @@ fn keep_best_of_block(
     threshold_q6: &mut u8,
 ) {
     let least = |q6: u8| (u32::from(q6) + 1) << 2;
+    // The same for documents that do not have the word as typed.
+    let mut plain_q6 = 0;
+    if LIFT != 0 {
+        plain_q6 = threshold_max_noncompetitive_q6(term_idf, 0, *threshold);
+    }
     for from in range.clone().step_by(16) {
         let to = range.end.min(from + 16);
         // Without a branch for each, as few blocks have more than one or two that can win.
@@ -2339,18 +2356,27 @@ fn keep_best_of_block(
             continue;
         }
         for i in from..to {
-            if (seeded || best.len() == limit) && tfs[i] < least(*threshold_q6) {
-                continue;
+            if seeded || best.len() == limit {
+                if tfs[i] < least(*threshold_q6) {
+                    continue;
+                }
+                if LIFT != 0 && tfs[i] < least(plain_q6) && typed.of(block, i) == 0 {
+                    continue;
+                }
             }
             if !has_docs {
                 decode_block_docs(bp, hdr, payload, docs);
                 has_docs = true;
             }
-            let score = bm25f_score_from_qtf(term_idf, tfs[i]);
+            let typed = if LIFT == 0 { 0 } else { typed.of(block, i) };
+            let score = bm25f_score_from_qtf(term_idf, tfs[i] | typed);
             let before = *threshold;
             push_top_k(best, threshold, limit, docs[i], score, None, true);
             if threshold.to_bits() != before.to_bits() {
-                *threshold_q6 = threshold_max_noncompetitive_q6(term_idf, *threshold);
+                *threshold_q6 = threshold_max_noncompetitive_q6(term_idf, LIFT, *threshold);
+                if LIFT != 0 {
+                    plain_q6 = threshold_max_noncompetitive_q6(term_idf, 0, *threshold);
+                }
             }
         }
     }
@@ -2391,13 +2417,9 @@ pub(super) fn run_title_pair_pass1(
     threshold: &mut f32,
     eval_count: &mut u64,
 ) -> TitlePass1Outcome {
-    let (Some(tm0), Some(tm1)) =
-        (seg.resolve_title_meta(m0.tid, m0.meta), seg.resolve_title_meta(m1.tid, m1.meta))
-    else {
+    let (Some(sm0), Some(sm1)) = (m0.in_titles(seg), m1.in_titles(seg)) else {
         return TitlePass1Outcome::RunPass2SkipTitle;
     };
-    let sm0 = ScoredMeta::with_global_idf(m0.tid, tm0, m0.term_idf);
-    let sm1 = ScoredMeta::with_global_idf(m1.tid, tm1, m1.term_idf);
     let (rare, common) = if sm0.meta.df <= sm1.meta.df { (sm0, sm1) } else { (sm1, sm0) };
     let bounds = filter_doc_bounds(filter_bm, filter_range);
     let hi_bound = bounds.map_or(u32::MAX, |(_, hi)| hi);
@@ -2423,10 +2445,10 @@ pub(super) fn run_title_pair_pass1(
         if threshold.to_bits() != applied.to_bits() {
             applied = *threshold;
             open_to = None;
-            min_q0 = max_noncompetitive_q6_with(c0.term_idf, applied, |s| {
+            min_q0 = max_noncompetitive_q6_with(c0.term_idf, c0.lift, applied, |s| {
                 s + c1.term_max_score + max_prox_3
             });
-            min_q1 = max_noncompetitive_q6_with(c1.term_idf, applied, |s| {
+            min_q1 = max_noncompetitive_q6_with(c1.term_idf, c1.lift, applied, |s| {
                 c0.term_max_score + s + max_prox_3
             });
         }
@@ -2453,7 +2475,7 @@ pub(super) fn run_title_pair_pass1(
             if end1 == u32::MAX {
                 break;
             }
-            let bm0 = c0.hdr.block_max_score(c0.term_idf);
+            let bm0 = c0.block_max();
             if bm0 + bm1 + max_prox_3 <= *threshold {
                 let jump = c0.hdr.last_doc.min(end1).saturating_add(1);
                 c0.advance_to(bp, jump);
@@ -2479,7 +2501,7 @@ pub(super) fn run_title_pair_pass1(
             continue;
         }
         let q1 = c1.current_packed_tf(bp);
-        if (q1 >> 2) > u32::from(min_q1)
+        if ((q1 % TYPED) >> 2) > u32::from(min_q1)
             && doc_passes_filter(target, filter_bm, filter_range, has_tombstones, tombstones)
         {
             let q0 = c0.current_packed_tf(bp);
@@ -2636,8 +2658,8 @@ pub(super) fn search_or_bmw_2(
                 if has_cutoff && max_pair <= cut(threshold) {
                     break;
                 }
-                let (bm_a, end_a) = (a.hdr.block_max_score(a.term_idf), a.hdr.last_doc);
-                let (bm_b, end_b) = (b.hdr.block_max_score(b.term_idf), b.hdr.last_doc);
+                let (bm_a, end_a) = (a.block_max(), a.hdr.last_doc);
+                let (bm_b, end_b) = (b.block_max(), b.hdr.last_doc);
                 let b_prox = block_prox_bound(&a.hdr, &b.hdr);
                 if has_cutoff && bm_a + bm_b + b_prox <= cut(threshold) {
                     let target = end_a.min(end_b).saturating_add(1).max(da.saturating_add(1));
@@ -2692,7 +2714,7 @@ pub(super) fn search_or_bmw_2(
                 a.next_doc(bp);
                 b.next_doc(bp);
             } else if !has_cutoff || a.term_max_score > cut(threshold) {
-                let (bm_a, end_a) = (a.hdr.block_max_score(a.term_idf), a.hdr.last_doc);
+                let (bm_a, end_a) = (a.block_max(), a.hdr.last_doc);
                 if has_cutoff && bm_a <= cut(threshold) {
                     let target = end_a.saturating_add(1).min(db).max(da.saturating_add(1));
                     a.advance_to(bp, target);
@@ -2713,7 +2735,7 @@ pub(super) fn search_or_bmw_2(
                     break;
                 }
                 let (bm_a, end_a) = a.shallow_seek_block_max(db);
-                let (bm_b, end_b) = (b.hdr.block_max_score(b.term_idf), b.hdr.last_doc);
+                let (bm_b, end_b) = (b.block_max(), b.hdr.last_doc);
                 let b_prox = block_prox_bound(a.shallow_block(db), &b.hdr);
                 if bm_a + bm_b + b_prox <= cut(threshold) {
                     let target = end_a.min(end_b).saturating_add(1).max(db.saturating_add(1));
@@ -2835,7 +2857,7 @@ pub(super) fn search_or_best(
             let list = &mut scans[i];
             let mut doc = list.advance_to(bp, first);
             while doc <= last {
-                let block = f64::from(list.hdr.block_max_score(list.term_idf));
+                let block = f64::from(list.block_max());
                 if !is_enough(block + rest, threshold) {
                     // The next window may need the rest of a block that goes on there.
                     if list.hdr.last_doc >= last {
@@ -3401,7 +3423,7 @@ pub(super) fn search_and_2(
                 if end1 == u32::MAX {
                     break;
                 }
-                let bm0 = c0.hdr.block_max_score(c0.term_idf);
+                let bm0 = c0.block_max();
                 let b_prox = block_prox_bound(&c0.hdr, c1.shallow_block(target));
                 if bm0 + bm1 + b_prox <= cut(threshold) {
                     let jump = c0.hdr.last_doc.min(end1).saturating_add(1);
@@ -3532,7 +3554,7 @@ pub(super) fn search_and(
         // Pre-alignment block-max check: skip non-competitive block ranges before decoding docs/TFs.
         threshold = threshold.max(start.now());
         if can_bm_skip && threshold > 0.0 {
-            let mut max_sum = f64::from(cursors[0].hdr.block_max_score(cursors[0].term_idf));
+            let mut max_sum = f64::from(cursors[0].block_max());
             let mut min_end = cursors[0].hdr.last_doc;
             for c in &mut cursors[1..] {
                 let (bmax, bend) = c.shallow_seek_block_max(target);

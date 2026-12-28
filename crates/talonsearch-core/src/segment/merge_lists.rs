@@ -4,10 +4,11 @@
 //! say comes from the texts when a document is packed: how many words each field has, and which of
 //! the spellings of a word its documents have, when some documents of a segment go elsewhere.
 
+use super::packed_lists::ListsTogether;
 use super::{
     learn_dict, partition_count, read_for_merge, write_segment, ArenaStrMap, ChunkDocs, Counts,
-    DocPacker, Lists, MergeKey, MmapSegment, OlderDict, OwnValues, SegmentMeta, SegmentTombstones,
-    WordRef, WordTable, DOC_STORE_BLOCK_SIZE,
+    DocPacker, FormsOfTerms, Lists, MergeKey, MmapSegment, OlderDict, OwnValues, SegmentMeta,
+    SegmentTombstones, WordRef, WordTable, DOC_STORE_BLOCK_SIZE,
 };
 use crate::analyzer::{has_accents, Analyzer};
 use crate::block_zstd::PackDict;
@@ -16,6 +17,7 @@ use crate::codec::{
     DecodedPosBlock, BLOCK_LEN,
 };
 use crate::dict::TermMeta;
+use crate::forms::{FormsOfList, NewForms, WordForms, NOT_KEPT};
 use crate::infix::{HAS_ACCENTS, IN_TITLE_CODE};
 use crate::keyed::KeyedSet;
 use crate::schema::IndexSchema;
@@ -55,7 +57,8 @@ pub(super) fn build(
     // The lists of all documents are read, also of those that go. A `WordRef` counts the parts in 16
     // bits.
     let can_merge = docs - keys.len() <= keys.len() / 2 && u16::try_from(parts.len()).is_ok();
-    if !can_merge {
+    let knows_forms = |source: &Arc<MmapSegment>| source.meta.typed_words;
+    if !can_merge || schema.typed_words_first && !sources.iter().all(knows_forms) {
         return Ok(None);
     }
     let texts = super::texts_of(sources);
@@ -64,7 +67,7 @@ pub(super) fn build(
     let (words, dict) = pool.join(
         || {
             let words: io::Result<Vec<_>> =
-                parts.par_iter().map(|part| read_words(part.segment)).collect();
+                parts.par_iter().map(|part| read_words(part.segment, schema)).collect();
             let (tables, metas): (Vec<_>, Vec<_>) = words?.into_iter().unzip();
             let spellings = Spellings::new(&parts, &tables);
             io::Result::Ok((tables, metas, spellings))
@@ -79,6 +82,11 @@ pub(super) fn build(
             return Ok(None);
         }
     };
+    // Of a word with more spellings than are kept, only the texts know all.
+    let is_lost = |entry: &(u32, u32, (u32, u8, u16))| entry.2 .2 == u16::from(NOT_KEPT);
+    if schema.typed_words_first && tables.iter().any(|t| t.surf_entries.iter().any(is_lost)) {
+        return Ok(None);
+    }
     let (in_lists, in_texts) = (AtomicU64::new(0), AtomicU64::new(0));
     let found = |metas: &Vec<TermMeta>| metas.iter().map(|_| AtomicU8::new(0)).collect();
     let found = metas.iter().map(found).collect();
@@ -199,7 +207,10 @@ impl<'a> Part<'a> {
 }
 
 /// The words of a segment, and where their lists are.
-fn read_words(source: &MmapSegment) -> io::Result<(WordTable, Vec<TermMeta>)> {
+fn read_words(
+    source: &MmapSegment,
+    schema: &IndexSchema,
+) -> io::Result<(WordTable, Vec<TermMeta>)> {
     let add = |bytes: &mut Vec<u8>, word: &[u8]| {
         let start = bytes.len() as u32;
         bytes.extend_from_slice(word);
@@ -218,15 +229,20 @@ fn read_words(source: &MmapSegment) -> io::Result<(WordTable, Vec<TermMeta>)> {
     };
     let read_spellings = || {
         let (mut bytes, mut entries) = (Vec::new(), Vec::new());
-        source.infix().for_each(|word, spelling| {
+        source.infix().for_each(|word, spelling, form| {
             let (start, end) = add(&mut bytes, word);
-            entries.push((start, end, (spelling.term(), spelling.marks())));
+            entries.push((start, end, (spelling.term(), spelling.marks(), form.into())));
         })?;
         io::Result::Ok((bytes, entries))
     };
     let (terms, spellings) = rayon::join(read_terms, read_spellings);
     let ((term_bytes, term_spans, metas), (surf_bytes, surf_entries)) = (terms?, spellings?);
-    Ok((WordTable { term_bytes, term_spans, surf_bytes, surf_entries }, metas))
+    let forms = FormsOfTerms::default();
+    let mut words = WordTable { term_bytes, term_spans, surf_bytes, surf_entries, forms };
+    if schema.typed_words_first {
+        words.find_forms();
+    }
+    Ok((words, metas))
 }
 
 /// The lists of the segments that are merged.
@@ -255,8 +271,11 @@ struct ListReader {
     /// How many documents the block has, and the current one.
     len: usize,
     slot: usize,
-    /// The term, and what is known of it.
+    /// The number of the block after this one.
+    next_block: u32,
+    /// The term, which of the words that are read it is, and what is known of it.
     term: u32,
+    from: usize,
     found: u8,
 }
 
@@ -273,7 +292,9 @@ impl Default for ListReader {
             single: None,
             len: 0,
             slot: 0,
+            next_block: 0,
             term: 0,
+            from: 0,
             found: 0,
         }
     }
@@ -283,6 +304,7 @@ impl ListReader {
     /// Begins a list, before its first block.
     fn begin(&mut self, meta: TermMeta) {
         (self.len, self.slot, self.last_doc, self.is_first) = (0, 0, 0, true);
+        self.next_block = 0;
         self.single = meta.is_pulsed().then(|| meta.pulsed_pos());
         if self.single.is_some() {
             self.docs[0] = meta.pulsed_doc();
@@ -300,6 +322,7 @@ impl ListReader {
             return false;
         }
         self.blocks -= 1;
+        self.next_block += 1;
         self.slot = 0;
         if self.single.is_some() {
             self.len = 1;
@@ -374,6 +397,11 @@ pub(super) struct MergeRoom {
     /// The new place of the next document of each reader that has one, and its source.
     next: Vec<(u32, usize)>,
     pub(super) positions: Vec<u32>,
+    /// The lists of the spellings of a word in a chunk but the longest, the place of each among all
+    /// spellings, and the positions in a document of theirs.
+    pub(super) together: ListsTogether,
+    pub(super) places: Vec<u16>,
+    pub(super) of_others: Vec<u32>,
     /// A list that is in pieces, put together.
     pub(super) list: Vec<u8>,
     sum: u64,
@@ -385,11 +413,16 @@ impl SegmentLists<'_> {
         self.sum.fetch_add(room.sum, Ordering::Relaxed);
     }
 
+    /// How many documents a word has in a source.
+    pub(super) fn docs_of(&self, w: WordRef) -> usize {
+        self.metas[usize::from(w.chunk)][w.at as usize].df as usize
+    }
+
     /// What is known of a spelling, or `None` when no document that stays has it. To ask once all lists
     /// and texts were read.
     pub(super) fn marks(&self, tables: &[WordTable], w: WordRef) -> Option<u8> {
         let (part, at) = (usize::from(w.chunk), w.at as usize);
-        let (_, _, (term, marks)) = tables[part].surf_entries[at];
+        let (_, _, (term, marks, _)) = tables[part].surf_entries[at];
         let Some(places) = &self.spellings.of_parts[part] else {
             return Some(marks);
         };
@@ -408,15 +441,22 @@ impl SegmentLists<'_> {
 
     /// As `Lists::read`.
     #[inline]
-    pub(super) fn read(
+    pub(super) fn read<const HAS_FORMS: bool>(
         &self,
+        tables: &[WordTable],
         of_term: &[WordRef],
         room: &mut MergeRoom,
+        forms: Option<(&WordForms<'_>, &mut [NewForms; 2])>,
         mut each: impl FnMut(u32, Counts, &[u32]),
     ) {
+        let mut forms = forms.filter(|_| HAS_FORMS);
         room.readers.resize_with(self.parts.len(), ListReader::default);
         room.next.clear();
-        for w in of_term {
+        // Of each reader the spellings, if the word has several in its source, and whether the first of
+        // them is the usual one in the new segment.
+        let mut forms_of: Vec<(Option<FormsOfList<'_>>, bool)> = Vec::new();
+        let mut of_doc = Vec::new();
+        for (from, w) in of_term.iter().enumerate() {
             let source = usize::from(w.chunk);
             let reader = &mut room.readers[source];
             let meta = self.metas[source][w.at as usize];
@@ -426,10 +466,17 @@ impl SegmentLists<'_> {
                 file.slice(meta.postings_offset as usize, meta.postings_len() as usize);
             }
             reader.begin(meta);
-            (reader.term, reader.found) = (w.at, 0);
+            (reader.term, reader.from, reader.found) = (w.at, from, 0);
             let place = reader.find(&self.parts[source]);
             if place != GONE {
                 room.next.push((place, source));
+            }
+            if let Some((words, _)) = &forms {
+                let has_numbers = tables[source].has_numbers(w.at);
+                let postings = &self.parts[source].segment.postings;
+                let of_list =
+                    (has_numbers && !meta.is_pulsed()).then(|| FormsOfList::new(postings, meta));
+                forms_of.push((of_list, words.is_usual(from, has_numbers.into())));
             }
         }
         while let Some(first) = (0..room.next.len()).min_by_key(|&at| room.next[at].0) {
@@ -444,6 +491,25 @@ impl SegmentLists<'_> {
                 }
                 let [title, code, body] = count_fields(&room.positions);
                 reader.found |= if title | code != 0 { IS_THERE | IN_TITLE } else { IS_THERE };
+                if let Some((words, lists)) = &mut forms {
+                    let from = reader.from;
+                    let (of_list, first_is_usual) = &mut forms_of[from];
+                    let (block, slot) = (reader.next_block - 1, reader.slot);
+                    let has_first = of_list.as_mut().is_none_or(|list| list.is_usual(block, slot));
+                    let lists = &mut lists[..=usize::from(title != 0)];
+                    if has_first && *first_is_usual {
+                        lists.iter_mut().for_each(NewForms::push_usual);
+                    } else {
+                        of_doc.clear();
+                        of_doc.push(0);
+                        if let Some(list) = of_list {
+                            list.of(slot, &mut of_doc);
+                        }
+                        for list in lists {
+                            list.push(words.of(from, &of_doc));
+                        }
+                    }
+                }
                 each(place, Counts { title, code, body }, &room.positions);
                 reader.slot += 1;
                 place = reader.find(part);
@@ -495,10 +561,10 @@ impl Spellings {
                 return None;
             }
             let mut counts = vec![0u8; table.term_spans.len()];
-            for (_, _, (term, _)) in &table.surf_entries {
+            for (_, _, (term, ..)) in &table.surf_entries {
                 counts[*term as usize] = counts[*term as usize].saturating_add(1);
             }
-            let place = |(at, &(_, _, (term, marks))): (usize, &(u32, u32, (u32, u8)))| {
+            let place = |(at, &(_, _, (term, marks, _)))| {
                 looks_for_accents |= marks & HAS_ACCENTS != 0;
                 if counts[term as usize] == 1 {
                     return ONLY;
@@ -511,7 +577,7 @@ impl Spellings {
                 wanted[id] |= if marks & IN_TITLE_CODE != 0 { IN_TITLE } else { 0 };
                 id as u32
             };
-            Some(table.surf_entries.iter().enumerate().map(place).collect())
+            Some(table.surf_entries.iter().enumerate().map::<u32, _>(place).collect())
         };
         let of_parts = parts.iter().zip(tables).map(&mut of_part).collect();
         let found = wanted.iter().map(|_| AtomicU8::new(0)).collect();

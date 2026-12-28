@@ -59,6 +59,8 @@ impl Spelling {
 struct Part {
     words: FrontCodedStrings,
     of_words: Vec<Spelling>,
+    /// The number of each among the spellings of its term (`forms`), in an index that has them.
+    forms: Vec<u8>,
 }
 
 /// What is known of each block without unpacking it.
@@ -88,7 +90,8 @@ fn damaged(what: &str) -> io::Error {
 }
 
 /// A length of 255 can stand for a much longer word. Read just the block lengths
-/// before making room for the text. What follows it is one varint per spelling.
+/// before making room for the text. Each spelling then has one varint and,
+/// when the index ranks forms, one more byte.
 fn check_long_part(packed: &[u8], size: u64, count: usize) -> io::Result<()> {
     use std::io::Read;
     let mut input = zstd::Decoder::with_buffer(packed)?.take(size);
@@ -99,7 +102,7 @@ fn check_long_part(packed: &[u8], size: u64, count: usize) -> io::Result<()> {
             .ok_or_else(|| damaged("the word offsets overflow"))?;
     }
     let remaining = input.limit().saturating_sub(u64::from(text));
-    if !(count as u64..=5 * count as u64).contains(&remaining) {
+    if !(count as u64..=6 * count as u64).contains(&remaining) {
         return Err(damaged("a part has a wrong length for its blocks"));
     }
     Ok(())
@@ -215,8 +218,8 @@ impl InfixDict {
         let most = packed.len().saturating_mul(MOST_PER_PACKED_BYTE);
         let size = size.filter(|&size| size <= most as u64);
         let size = size.ok_or_else(|| damaged("a part has no size that it can have"))?;
-        // With short words each has at most 255 bytes and three u32 varints.
-        if size > (count * (255 + 15) + blocks * 5) as u64 {
+        // With short words each has at most 255 bytes, three u32 varints and an optional form byte.
+        if size > (count * (255 + 15 + 1) + blocks * 5) as u64 {
             if let Some(keys) = self.keys.get() {
                 let start = at * PART_BLOCKS;
                 if !keys.longest[start..start + blocks].contains(&u8::MAX) {
@@ -241,7 +244,12 @@ impl InfixDict {
             Spelling(before as u32)
         };
         let of_words = (0..count).map(|_| spelling()).collect();
-        Ok(Part { words: FrontCodedStrings::from_raw(count as u32, block_ends, words), of_words })
+        let forms = raw[cur..].to_vec();
+        if !forms.is_empty() && forms.len() != count {
+            return Err(damaged("a part has a wrong length"));
+        }
+        let words = FrontCodedStrings::from_raw(count as u32, block_ends, words);
+        Ok(Part { words, of_words, forms })
     }
 
     fn part(&self, at: usize) -> &Part {
@@ -284,13 +292,15 @@ impl InfixDict {
         );
     }
 
-    /// All spellings in order, without keeping them unpacked.
-    pub(crate) fn for_each(&self, mut each: impl FnMut(&[u8], Spelling)) -> io::Result<()> {
+    /// All spellings in order with their numbers, or 0 in an index without, and without keeping them
+    /// unpacked.
+    pub(crate) fn for_each(&self, mut each: impl FnMut(&[u8], Spelling, u8)) -> io::Result<()> {
         let mut unpacker = Decompressor::new()?;
         for at in 0..self.parts.len() {
             let part = self.read_part(&mut unpacker, at)?;
             part.words.for_each_bytes_in_blocks(0, PART_BLOCKS, 0, usize::MAX, |at, word| {
-                each(word, part.of_words[at as usize]);
+                let form = part.forms.get(at as usize).copied().unwrap_or(0);
+                each(word, part.of_words[at as usize], form);
             });
         }
         Ok(())
@@ -357,6 +367,23 @@ impl InfixDict {
                     }
                 });
             }
+        }
+        found
+    }
+
+    /// The term of a word, and the number of the word among its spellings. `None` when no document has
+    /// it, or in an index without these numbers.
+    pub(crate) fn form(&self, word: &[u8]) -> Option<(u32, u8)> {
+        let (key, len) = (pack_prefix_u64(word), word.len());
+        let mut found = None;
+        for block in self.blocks_between(key, key).filter(|&at| self.has_length(at, len, len)) {
+            let (part, at) = (self.part(block / PART_BLOCKS), block % PART_BLOCKS);
+            part.words.for_each_bytes_in_blocks(at, at + 1, len, len, |at, other| {
+                if other == word {
+                    let form = part.forms.get(at as usize);
+                    found = form.map(|&form| (part.of_words[at as usize].term(), form));
+                }
+            });
         }
         found
     }
@@ -460,6 +487,7 @@ impl InfixDict {
 pub struct NewInfixDict {
     words: FrontCodedStrings,
     of_words: Vec<Spelling>,
+    forms: Vec<u8>,
 }
 
 /// The grams of some of the blocks, in order, each with the end of its blocks in `blocks`.
@@ -469,11 +497,11 @@ struct SomeGrams {
 }
 
 impl NewInfixDict {
-    /// From words in order.
-    pub(crate) fn new(words: &[&str], of_words: Vec<Spelling>) -> Self {
+    /// From words in order. `forms` has their numbers among the spellings of their terms, or nothing.
+    pub(crate) fn new(words: &[&str], of_words: Vec<Spelling>, forms: Vec<u8>) -> Self {
         let mut words = FrontCodedStrings::build_from_sorted_for_serialize(words, words.len());
         words.rebuild_block_index();
-        Self { words, of_words }
+        Self { words, of_words, forms }
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -533,6 +561,8 @@ impl NewInfixDict {
                 write_varint((step << 1 ^ step >> 31) as u32, &mut raw);
                 before = spelling.0 as i32;
             }
+            let forms = self.forms.chunks(PART_BLOCKS * FC_BLOCK).nth(at);
+            raw.extend_from_slice(forms.unwrap_or_default());
             raw
         };
         let parts = self.of_words.par_chunks(PART_BLOCKS * FC_BLOCK).enumerate();
@@ -690,7 +720,7 @@ pub(crate) mod tests {
 
     fn bytes_of(words: &BTreeMap<Vec<u8>, Spelling>) -> Vec<u8> {
         let text: Vec<_> = words.keys().map(|w| std::str::from_utf8(w).unwrap()).collect();
-        NewInfixDict::new(&text, words.values().copied().collect()).pack().unwrap()
+        NewInfixDict::new(&text, words.values().copied().collect(), Vec::new()).pack().unwrap()
     }
 
     pub(crate) fn open(words: &BTreeMap<Vec<u8>, Spelling>, name: &str) -> InfixDict {
@@ -713,7 +743,7 @@ pub(crate) mod tests {
             let infix = open(&all, &format!("infix_{count}"));
             assert_eq!(infix.len(), all.len());
             let mut seen = Vec::new();
-            infix.for_each(|word, spelling| seen.push((word.to_vec(), spelling))).unwrap();
+            infix.for_each(|word, spelling, _| seen.push((word.to_vec(), spelling))).unwrap();
             assert!(seen.iter().map(|(w, s)| (w, s)).eq(&all), "{count}");
 
             let parts = ["ab", "7x", "abc", "é", "東a", "xx7d", "abcdabcd", "zz", "\u{e9}é", "d7"];
@@ -752,6 +782,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_long_spelling_can_have_a_five_byte_number_and_a_form() {
+        let word = "a".repeat(1024);
+        let spelling = Spelling::new(1 << 26, super::HAS_ACCENTS);
+        let raw = NewInfixDict::new(&[&word], vec![spelling], vec![7]).pack().unwrap();
+        let path = std::env::temp_dir().join(format!("talon_long_form_{}", std::process::id()));
+        std::fs::write(&path, raw).unwrap();
+        let infix = InfixDict::open(Checked::unchecked(&path).unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(infix.form(word.as_bytes()), Some((spelling.term(), 7)));
+    }
+
+    #[test]
     fn a_part_cannot_hold_more_text_than_its_blocks() {
         let packed = super::pack_checked(&[0; 1024]).unwrap();
         assert!(super::check_long_part(&packed, 1024, 1).is_err());
@@ -779,7 +821,7 @@ pub(crate) mod tests {
                 continue;
             };
             let mut seen = 0;
-            let read = infix.for_each(|word, spelling| {
+            let read = infix.for_each(|word, spelling, _| {
                 assert_eq!(all.get(word), Some(&spelling), "byte {at}");
                 seen += 1;
             });

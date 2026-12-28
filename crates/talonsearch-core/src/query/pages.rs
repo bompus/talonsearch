@@ -3,7 +3,7 @@
 
 use super::cursor::InternalHit;
 use super::filter::{resolve_filter_cached, top_k_by_ext_id};
-use super::near::{self, Near};
+use super::near::{self, Found};
 use super::plan::has_score;
 use super::sorted::{read_scores, scored, unsorted};
 use super::{
@@ -38,7 +38,7 @@ pub struct HitPages {
     snap: Arc<EngineSnapshot>,
     req: SearchRequest,
     /// The words near those of the search, which every page takes too.
-    near: Near,
+    near: Found,
     /// Hits on the pages before, with those that `offset` skipped.
     passed: usize,
     /// How many more the caller wants, if not all.
@@ -110,13 +110,13 @@ fn with_near(
     schema: &IndexSchema,
     req: SearchRequest,
     clock: &Clock,
-) -> io::Result<(SearchRequest, Near)> {
+) -> io::Result<(SearchRequest, Found)> {
     let req = simplified(&req).unwrap_or(req);
     if !req.allow_typos {
-        return Ok((req, Near::default()));
+        return Ok((req, Found::default()));
     }
-    let near::Found { near, apart, .. } = near::find(&[all_of(snap, clock)], schema, &req)?;
-    Ok((apart.unwrap_or(req), near))
+    let mut near = near::find(&[all_of(snap, clock)], schema, &req)?;
+    Ok((near.apart.take().unwrap_or(req), near))
 }
 
 impl HitPages {

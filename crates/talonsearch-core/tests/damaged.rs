@@ -44,6 +44,7 @@ fn schema(texts: bool) -> IndexSchema {
         "fields": {
             "id": if texts { "text_id" } else { "id" }, "title": "title", "body": "text", "customer": "customer",
         },
+        "typed_words_first": texts,
     }))
     .unwrap()
 }
@@ -329,7 +330,7 @@ fn busy_index(root: &Path, texts: bool) {
     let schema = json!({ "fields": {
         "id": if texts { "text_id" } else { "id" }, "title": "title", "body": "text", "customer": "customer",
         "status": "filter", "year": "number", "category": "filter", "price": "keep",
-    }});
+    }, "typed_words_first": texts });
     let engine = TalonEngine::create_empty(root, serde_json::from_value(schema).unwrap()).unwrap();
     let doc = |n: u64, version: u64| {
         let words = ["mug", "cup", "saucer", "teapot", "kettle", "sugar", "spoon"];
@@ -395,6 +396,8 @@ fn answers(engine: &TalonEngine) -> Vec<Answer> {
         json!({ "q": "\"*ettle and a sau*\"", "highlight": true, "explain": true }),
         json!({ "q": "\"*ar and\" AND NOT te*", "filter": { "customer": 1 }, "facets": ["status"] }),
         json!({ "q": "(kettel AND cup) OR \"nothing at all\"", "allow_typos": true }),
+        json!({ "q": "kettles mugs" }),
+        json!({ "q": "kettel spoons", "allow_typos": true }),
     ] {
         let mut asked = req.clone();
         asked["limit"] = json!(30);

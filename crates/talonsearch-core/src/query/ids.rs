@@ -519,6 +519,7 @@ fn in_memory(
             order,
             all,
             None,
+            None,
         )
         .0
     };

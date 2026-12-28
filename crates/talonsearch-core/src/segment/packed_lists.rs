@@ -186,22 +186,150 @@ impl PackedLists {
         let mut cur = 0usize;
         let mut local_doc = 0u32;
         while cur < bytes.len() {
-            let head = read_varint(bytes, &mut cur);
-            local_doc += head >> 2;
-            let (mut tf_title, mut tf_code) = (0, 0);
-            if head & 2 != 0 {
-                tf_title = read_varint(bytes, &mut cur);
-                tf_code = read_varint(bytes, &mut cur);
-            }
-            let pos_len = if head & 1 != 0 { 1 } else { read_varint(bytes, &mut cur) };
-            positions.clear();
-            let mut pos = 0u32;
-            for _ in 0..pos_len {
-                pos += read_varint(bytes, &mut cur);
-                positions.push(pos);
-            }
-            each(ChunkPosting { local_doc, pos_len, tf_title, tf_code }, positions);
+            let posting = unpack(bytes, &mut cur, local_doc, positions);
+            local_doc = posting.local_doc;
+            each(posting, positions);
         }
+    }
+
+    /// About how many bytes a list has.
+    pub(super) fn size(&self, list: usize) -> usize {
+        match &self.lists[list].bytes {
+            Bytes::Short { len, .. } => usize::from(*len),
+            Bytes::Pieces { piece, .. } => {
+                let (last, all) = (usize::from(*piece), usize::from(PIECE_BYTES[12]));
+                PIECE_BYTES[..=last].iter().map(|&bytes| usize::from(bytes)).sum::<usize>() + all
+            }
+        }
+    }
+}
+
+/// Unpacks the posting at `cur`, which is after one of the document `before`.
+#[expect(clippy::inline_always, reason = "it is most of the loop that calls it")]
+#[inline(always)]
+fn unpack(bytes: &[u8], cur: &mut usize, before: u32, positions: &mut Vec<u32>) -> ChunkPosting {
+    let head = read_varint(bytes, cur);
+    positions.clear();
+    ChunkPosting { local_doc: before + (head >> 2), ..unpack_rest(bytes, cur, head, positions) }
+}
+
+/// The same without the document, after the first number of the posting.
+#[expect(clippy::inline_always, reason = "it is most of the loop that calls it")]
+#[inline(always)]
+fn unpack_rest(bytes: &[u8], cur: &mut usize, head: u32, positions: &mut Vec<u32>) -> ChunkPosting {
+    let (mut tf_title, mut tf_code) = (0, 0);
+    if head & 2 != 0 {
+        tf_title = read_varint(bytes, cur);
+        tf_code = read_varint(bytes, cur);
+    }
+    let pos_len = if head & 1 != 0 { 1 } else { read_varint(bytes, cur) };
+    let mut pos = 0u32;
+    for _ in 0..pos_len {
+        pos += read_varint(bytes, cur);
+        positions.push(pos);
+    }
+    ChunkPosting { local_doc: 0, pos_len, tf_title, tf_code }
+}
+
+/// Goes through several lists at once, in the order of the documents.
+#[derive(Default)]
+pub(super) struct ListsTogether {
+    cursors: Vec<ListCursor>,
+    /// The next document of each list above its place, as a tree in which each number is the smaller one
+    /// of the two below it. The lists are its second half. So the next list is found without a branch
+    /// that depends on the documents.
+    tree: Vec<u64>,
+}
+
+#[derive(Default)]
+struct ListCursor {
+    bytes: Vec<u8>,
+    at: usize,
+    doc: u32,
+    /// The first number of the next posting.
+    head: u32,
+}
+
+impl ListCursor {
+    /// Goes to the next posting, and gives its document, or `u32::MAX` at the end.
+    #[inline]
+    fn next(&mut self) -> u32 {
+        if self.at == self.bytes.len() {
+            return u32::MAX;
+        }
+        self.head = read_varint(&self.bytes, &mut self.at);
+        self.doc += self.head >> 2;
+        self.doc
+    }
+}
+
+impl ListsTogether {
+    /// Begins with these lists of a chunk.
+    pub(super) fn begin(&mut self, lists: &PackedLists, wanted: impl Iterator<Item = usize>) {
+        let mut count = 0;
+        for list in wanted {
+            if self.cursors.len() == count {
+                self.cursors.push(ListCursor::default());
+            }
+            let cursor = &mut self.cursors[count];
+            if let Bytes::Short { len, bytes } = &lists.lists[list].bytes {
+                cursor.bytes.clear();
+                cursor.bytes.extend_from_slice(&bytes[..usize::from(*len)]);
+            } else {
+                lists.bytes(list, &mut cursor.bytes);
+            }
+            (cursor.at, cursor.doc) = (0, 0);
+            count += 1;
+        }
+        let half = count.next_power_of_two();
+        self.tree.clear();
+        self.tree.resize(2 * half, u64::MAX);
+        for at in 0..count {
+            self.tree[half + at] = u64::from(self.cursors[at].next()) << 32 | at as u64;
+        }
+        for at in (1..half).rev() {
+            self.tree[at] = self.tree[2 * at].min(self.tree[2 * at + 1]);
+        }
+    }
+
+    /// The next document, or `u32::MAX` at the end.
+    #[inline]
+    pub(super) fn doc(&self) -> u32 {
+        (self.tree[1] >> 32) as u32
+    }
+
+    /// Unpacks the next document, unless there is none. Its positions in all lists come to `positions`, in
+    /// order, and `each` gets the place of each list that has it.
+    #[inline]
+    pub(super) fn next(
+        &mut self,
+        positions: &mut Vec<u32>,
+        mut each: impl FnMut(usize),
+    ) -> ChunkPosting {
+        let doc = self.doc();
+        positions.clear();
+        let mut all = ChunkPosting { local_doc: doc, ..ChunkPosting::default() };
+        let mut count = 0;
+        while doc != u32::MAX && self.doc() == doc {
+            let list = self.tree[1] as u32 as usize;
+            each(list);
+            let cursor = &mut self.cursors[list];
+            let part = unpack_rest(&cursor.bytes, &mut cursor.at, cursor.head, positions);
+            all.pos_len += part.pos_len;
+            all.tf_title += part.tf_title;
+            all.tf_code += part.tf_code;
+            count += 1;
+            let mut at = self.tree.len() / 2 + list;
+            self.tree[at] = u64::from(cursor.next()) << 32 | list as u64;
+            while at > 1 {
+                at /= 2;
+                self.tree[at] = self.tree[2 * at].min(self.tree[2 * at + 1]);
+            }
+        }
+        if count > 1 {
+            positions.sort_unstable();
+        }
+        all
     }
 }
 

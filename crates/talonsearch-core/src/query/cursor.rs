@@ -5,11 +5,14 @@ use crate::codec::{
     bm25f_score_from_qtf, decode_block_docs, decode_block_tfs, extract_doc_positions, extract_long,
     idf, prepare_checked_positions, skip_entries_count, skip_table_bytes, BlockHeader,
     DecodedPosBlock, BLOCK_LEN, POS_LEN_MASK, POS_TAG_BODY_SINGLE, POS_TAG_MIXED_SINGLE,
-    SKIP_ENTRY_BYTES, SKIP_STRIDE, STRIDE_HAS_TITLE, STRIDE_MAX_QTF_MASK, TF_SAT_LUT,
+    SKIP_ENTRY_BYTES, SKIP_STRIDE, STRIDE_HAS_TITLE, STRIDE_MAX_QTF_MASK, TF_SAT_LUT, TYPED,
+    TYPED_LIFT,
 };
 use crate::dict::TermMeta;
+use crate::forms::{Numbers, Typed};
 use crate::memtable::L0Hit;
-use bitpacking::BitPacker4x;
+use crate::segment::MmapSegment;
+use bitpacking::{BitPacker, BitPacker4x};
 use parking_lot::Mutex;
 use std::cell::RefCell;
 use std::cmp::{Ordering, Reverse};
@@ -40,6 +43,8 @@ pub(super) struct ScoredMeta {
     pub(super) meta: TermMeta,
     pub(super) term_idf: f32,
     pub(super) max_score: f32,
+    /// The spellings that raise the score.
+    pub(super) typed: Numbers,
 }
 
 impl ScoredMeta {
@@ -55,12 +60,44 @@ impl ScoredMeta {
     #[inline]
     pub(super) fn local(tid: u32, meta: TermMeta, seg_doc_count: u32) -> Self {
         let term_idf = idf(seg_doc_count.max(1), meta.df);
-        Self { tid, meta, term_idf, max_score: meta.max_score(term_idf) }
+        Self::with_global_idf(tid, meta, term_idf)
     }
 
     #[inline]
     pub(super) fn with_global_idf(tid: u32, meta: TermMeta, global_idf: f32) -> Self {
-        Self { tid, meta, term_idf: global_idf, max_score: meta.max_score(global_idf) }
+        let max_score = meta.max_score(global_idf, 0);
+        Self { tid, meta, term_idf: global_idf, max_score, typed: Numbers::NONE }
+    }
+
+    /// For a search that puts documents with these spellings first.
+    pub(super) fn with_typed(mut self, typed: Numbers) -> Self {
+        self.typed = typed;
+        self.max_score = self.meta.max_score(self.term_idf, self.lift());
+        self
+    }
+
+    /// What `TF_SAT_LUT` has to be read with to get the most that a document can score.
+    pub(super) fn lift(&self) -> u8 {
+        if self.typed == Numbers::NONE {
+            0
+        } else {
+            TYPED_LIFT
+        }
+    }
+
+    /// The same word in titles alone, whose lists are in `title_postings`. `None` when it is in no title.
+    pub(super) fn in_titles(self, seg: &MmapSegment) -> Option<Self> {
+        let meta = seg.resolve_title_meta(self.tid, self.meta)?;
+        let title = Self::with_global_idf(self.tid, meta, self.term_idf);
+        if !meta.is_pulsed() || matches!(self.typed, Numbers::NONE | Numbers::ALL) {
+            return Some(title.with_typed(self.typed));
+        }
+        // The one title has no list that could say which spellings it has.
+        let bp = BitPacker4x::new();
+        let mut all = PostingCursor::new(&seg.postings, self);
+        let doc = meta.pulsed_doc();
+        let has = all.advance_to(bp, doc) == doc && all.current_packed_tf(bp) & TYPED != 0;
+        Some(title.with_typed(if has { Numbers::ALL } else { Numbers::NONE }))
     }
 }
 
@@ -147,6 +184,9 @@ pub(super) struct PostingCursor<'a> {
     shallow_idx: u32,
     shallow_off: usize,
     shallow_hdr: BlockHeader,
+    typed: Typed<'a>,
+    /// As in [`ScoredMeta::lift`].
+    pub(super) lift: u8,
 }
 
 #[inline]
@@ -211,6 +251,7 @@ impl<'a> PostingCursor<'a> {
         };
         let num_skips = skip_table.len() / SKIP_ENTRY_BYTES;
         let first_skip = skip_fdoc_at(skip_table, num_skips, 0);
+        let mut typed = Typed::new(postings, meta, sm.typed);
 
         Self {
             postings_slice,
@@ -235,13 +276,26 @@ impl<'a> PostingCursor<'a> {
             cur_doc,
             exhausted,
             pulsed,
-            pulsed_tf,
+            pulsed_tf: if pulsed { pulsed_tf | typed.of(0, 0) } else { 0 },
             pulsed_pos,
             cached_pos_block: u32::MAX,
             shallow_idx: 0,
             shallow_off: 0,
             shallow_hdr: hdr,
+            typed,
+            lift: sm.lift(),
         }
+    }
+
+    /// The most that a document of the current block can score.
+    #[inline]
+    pub(super) fn block_max(&self) -> f32 {
+        self.hdr.block_max_score(self.term_idf, self.lift)
+    }
+
+    /// The number of the current block.
+    pub(super) const fn block(&self) -> u32 {
+        self.block_idx
     }
 
     /// Binary-searches the sampled skip table (`SKIP_STRIDE = 32` blocks) to jump directly to the
@@ -347,13 +401,20 @@ impl<'a> PostingCursor<'a> {
     #[inline]
     fn ensure_tfs(&mut self, bp: BitPacker4x) {
         if !self.tfs_decoded && !self.exhausted && !self.pulsed {
-            if !self.docs_decoded {
-                count_doc_block();
-            }
-            let payload = &self.postings_slice[self.block_offset + self.hdr.header_bytes()..];
-            decode_block_tfs(bp, &self.hdr, payload, &mut self.tfs);
-            self.tfs_decoded = true;
+            self.decode_tfs(bp);
         }
+    }
+
+    // Apart, so that what reads each document stays small enough to be inlined.
+    #[inline(never)]
+    fn decode_tfs(&mut self, bp: BitPacker4x) {
+        if !self.docs_decoded {
+            count_doc_block();
+        }
+        let payload = &self.postings_slice[self.block_offset + self.hdr.header_bytes()..];
+        decode_block_tfs(bp, &self.hdr, payload, &mut self.tfs);
+        self.typed.mark(self.block_idx, &mut self.tfs);
+        self.tfs_decoded = true;
     }
 
     /// About how many documents the list has.
@@ -540,7 +601,7 @@ impl<'a> PostingCursor<'a> {
             let cnt = self.hdr.count();
             while self.pos_in_block < cnt {
                 let qtf = self.tfs[self.pos_in_block];
-                if (qtf & 2) != 0 && (qtf >> 2) > min_q {
+                if (qtf & 2) != 0 && ((qtf % TYPED) >> 2) > min_q {
                     self.cur_doc = if self.hdr.is_consecutive() {
                         self.hdr.first_doc + self.pos_in_block as u32
                     } else {
@@ -688,7 +749,7 @@ impl<'a> PostingCursor<'a> {
             };
         }
         if target_doc <= self.hdr.last_doc {
-            return (self.hdr.block_max_score(self.term_idf), self.hdr.last_doc);
+            return (self.block_max(), self.hdr.last_doc);
         }
         if self.shallow_idx < self.block_idx {
             self.shallow_idx = self.block_idx;
@@ -728,7 +789,7 @@ impl<'a> PostingCursor<'a> {
                 }
             }
         }
-        (self.shallow_hdr.block_max_score(self.term_idf), self.shallow_hdr.last_doc)
+        (self.shallow_hdr.block_max_score(self.term_idf, self.lift), self.shallow_hdr.last_doc)
     }
 
     /// The block that `shallow_seek_block_max(target_doc)` took its bound from.
@@ -760,12 +821,7 @@ impl<'a> PostingCursor<'a> {
         if !self.seek_block(target_doc) {
             return None;
         }
-        Some((
-            self.hdr.first_doc,
-            self.hdr.last_doc,
-            self.hdr.block_max_score(self.term_idf),
-            self.hdr.has_title(),
-        ))
+        Some((self.hdr.first_doc, self.hdr.last_doc, self.block_max(), self.hdr.has_title()))
     }
 }
 
@@ -812,10 +868,11 @@ impl<'a> CursorBuf<'a> {
     }
 }
 
-/// Largest quantized TF `q6` in `0..=63` for which `eval_upper(term_idf * TF_SAT_LUT[q6]) <= threshold`.
+/// Largest quantized TF `q6` in `0..=63` for which `eval_upper(term_idf * TF_SAT_LUT[q6 | lift]) <= threshold`.
 #[inline]
 pub(super) fn max_noncompetitive_q6_with(
     term_idf: f32,
+    lift: u8,
     threshold: f32,
     eval_upper: impl Fn(f32) -> f32,
 ) -> u8 {
@@ -826,7 +883,7 @@ pub(super) fn max_noncompetitive_q6_with(
     let mut hi = 64usize;
     while lo < hi {
         let mid = usize::midpoint(lo, hi);
-        if eval_upper(term_idf * TF_SAT_LUT[mid]) <= threshold {
+        if eval_upper(term_idf * TF_SAT_LUT[mid | usize::from(lift)]) <= threshold {
             lo = mid + 1;
         } else {
             hi = mid;
@@ -835,10 +892,10 @@ pub(super) fn max_noncompetitive_q6_with(
     lo.saturating_sub(1) as u8
 }
 
-/// Largest quantized TF `q6` in `0..=63` whose score `term_idf * TF_SAT_LUT[q6] <= threshold`.
+/// Largest quantized TF `q6` in `0..=63` whose score `term_idf * TF_SAT_LUT[q6 | lift] <= threshold`.
 #[inline]
-pub(super) fn threshold_max_noncompetitive_q6(term_idf: f32, threshold: f32) -> u8 {
-    max_noncompetitive_q6_with(term_idf, threshold, |s| s)
+pub(super) fn threshold_max_noncompetitive_q6(term_idf: f32, lift: u8, threshold: f32) -> u8 {
+    max_noncompetitive_q6_with(term_idf, lift, threshold, |s| s)
 }
 
 /// A document in a [`TopK`].

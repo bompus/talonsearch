@@ -1,6 +1,9 @@
 use crate::analyzer::{damerau_levenshtein_bounded, has_accents, Analyzer};
 use crate::clock::{Clock, Ticks, LONG, TURNS};
-use crate::codec::{bm25f_score_from_qtf, from_whole_score, idf, pack_bm25f_tf, whole_score};
+use crate::codec::{
+    bm25f_score_from_qtf, from_whole_score, idf, pack_bm25f_tf, typed_gain, whole_score, TYPED,
+    TYPED_GAIN,
+};
 use crate::doc::{DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, SortBy};
 use crate::fields::FieldList;
 use crate::infix::{HAS_ACCENTS, IN_TITLE_CODE};
@@ -9,6 +12,7 @@ use crate::own::order::{Order as SortOrder, SortValue, TableOrder};
 use crate::own::tally::Tally;
 use crate::own::{sort_key_of, Check, DiskOrder, Extras, FieldKind, OwnCount, SortKey, Table};
 use crate::own_file;
+use crate::query::typed::TypedWords;
 use crate::query::{ScoreWindow, WINDOW, WINDOW_LAST, WINDOW_STEPS};
 use crate::schema::IndexSchema;
 use crate::segment::pack_status_key;
@@ -1624,6 +1628,7 @@ impl L0Memtable {
         sort_by: SortBy,
         limit: usize,
         facets_out: Option<&mut L0Counts>,
+        typed: Option<&TypedWords>,
     ) -> (Vec<L0Hit>, u64) {
         if self.is_empty() || stems.is_empty() {
             return (Vec::new(), 0);
@@ -1646,6 +1651,14 @@ impl L0Memtable {
             if lists.is_empty() || (require_all && lists.len() < stems.len()) {
                 continue;
             }
+            // Where each word is in what `found` gives, and the most that all words as typed add.
+            let typed = typed.map(|typed| {
+                let has_list = |stem: &&String| part.postings.contains_key(*stem);
+                let at: Vec<_> = stems.iter().filter(has_list).map(|s| typed.place(s)).collect();
+                let of = |(at, (_, idf)): (&Option<usize>, &Rest<'_>)| at.map(|_| idf * TYPED_GAIN);
+                let most = at.iter().zip(&lists).filter_map(of).sum::<f32>();
+                (typed, at, most)
+            });
             // The most that words close together add: this times 3, in the title.
             let near = 0.85 * lists.iter().map(|(_, idf)| idf).sum::<f32>();
             let can_prox = do_prox && lists.len() == stems.len();
@@ -1659,7 +1672,15 @@ impl L0Memtable {
                 if let Some(facets) = &mut facets {
                     facets.add(doc, part.base + place);
                 }
-                if can_prox && matched == stems.len() && page.takes(score + near * 3.0) {
+                let has_all = can_prox && matched == stems.len();
+                let most_near = if has_all { near * 3.0 } else { 0.0 };
+                if let Some((typed, at, most)) = &typed {
+                    // Reading the text of a document takes long, so only of those that can get on the page.
+                    if page.takes((score + most_near + most) * SLACK) {
+                        score = wanted.score_typed(place, &lists, typed, at);
+                    }
+                }
+                if has_all && page.takes(score + near * 3.0) {
                     positions.clear();
                     for (list, _) in &lists {
                         if let Ok(i) = list.binary_search_by_key(&place, |p| p.local_idx()) {
@@ -1735,6 +1756,7 @@ impl L0Memtable {
         sort_by: SortBy,
         limit: usize,
         facets_out: Option<&mut L0Counts>,
+        typed: Option<&TypedWords>,
     ) -> (Vec<L0Hit>, u64) {
         if self.is_empty() || groups.is_empty() {
             return (Vec::new(), 0);
@@ -1757,6 +1779,18 @@ impl L0Memtable {
             if lists.iter().any(Vec::is_empty) {
                 continue;
             }
+            // For each group its lists, with where each word is in what `found` gives, and the most that all
+            // words as typed add.
+            let typed = typed.map(|typed| {
+                let of = |&i: &usize| Some((list(&i)?, typed.place(&flat_stems[i])));
+                let lists: Vec<Vec<_>> =
+                    groups.iter().map(|g| g.iter().filter_map(of).collect()).collect();
+                let most = |group: &Vec<(Rest<'_>, _)>| {
+                    group.iter().map(|((_, idf), _)| idf * TYPED_GAIN).fold(0.0, f32::max)
+                };
+                let most = lists.iter().map(most).sum::<f32>();
+                (typed, lists, most)
+            });
             let mut window = ScoreWindow::default();
             // For each document of a window, how many groups it has so far, and the sum of their scores.
             // In whole numbers, as in segments, so that equal docs tie exactly in any order.
@@ -1788,7 +1822,24 @@ impl L0Memtable {
                         if let Some(facets) = &mut facets {
                             facets.add(doc, part.base + place);
                         }
-                        page.offer(part, place, from_whole_score(score), None);
+                        let mut score = from_whole_score(score);
+                        if let Some((typed, groups, most)) = &typed {
+                            if page.takes((score + most) * SLACK) {
+                                ticks.tick(READ_STEPS);
+                                let found = typed.found([&doc.title, &doc.code, &doc.body]);
+                                let of = |&((list, idf), at): &(Rest<'_>, Option<usize>)| {
+                                    let here = list.binary_search_by_key(&place, |p| p.local_idx());
+                                    let is_typed = at.is_some_and(|at| found >> at & 1 != 0);
+                                    let typed = if is_typed { TYPED } else { 0 };
+                                    wanted.score_as(list[here.ok()?], idf, typed)
+                                };
+                                let best = |group: &Vec<_>| {
+                                    whole_score(group.iter().filter_map(of).fold(0.0, f32::max))
+                                };
+                                score = from_whole_score(groups.iter().map(best).sum());
+                            }
+                        }
+                        page.offer(part, place, score, None);
                     }
                 }
             }
@@ -2303,6 +2354,13 @@ impl<'a> Wanted<'a> {
     #[expect(clippy::inline_always, reason = "asked for each document in memory, and else a call")]
     #[inline(always)]
     fn score(&self, p: L0Posting, term_idf: f32) -> Option<f32> {
+        self.score_as(p, term_idf, 0)
+    }
+
+    /// The same with `TYPED` for a document that has the word as typed, or else 0.
+    #[expect(clippy::inline_always, reason = "the same")]
+    #[inline(always)]
+    fn score_as(&self, p: L0Posting, term_idf: f32, typed: u32) -> Option<f32> {
         let in_field =
             |field| self.part.places_of(&p, self.ticks).iter().any(|&at| at & 3 == field);
         let in_fields = match self.field_mask {
@@ -2316,13 +2374,40 @@ impl<'a> Wanted<'a> {
             return None;
         }
         let Some(weights) = self.field_weights else {
-            return Some(bm25f_score_from_qtf(term_idf, p.packed_tf()));
+            return Some(bm25f_score_from_qtf(term_idf, p.packed_tf() | typed));
         };
         let (title, code, body) = count_field_tfs(self.part.places_of(&p, self.ticks));
         let score = bm25f_weighted_score(term_idf, title, code, body, weights);
-        (score > 0.0).then_some(score)
+        (score > 0.0).then(|| score + typed_gain(term_idf, typed))
+    }
+
+    /// The score of a document for all `lists`, after a look at its text for the words as they were typed.
+    /// `at` says where the word of each list is in what `TypedWords::found` gives.
+    // Apart, so that the loop over the documents stays small for a search without such words.
+    #[inline(never)]
+    fn score_typed(
+        &self,
+        place: u32,
+        lists: &[Rest<'_>],
+        typed: &TypedWords,
+        at: &[Option<usize>],
+    ) -> f32 {
+        self.ticks.tick(READ_STEPS);
+        let doc = &self.part.docs[place as usize].doc;
+        let found = typed.found([&doc.title, &doc.code, &doc.body]);
+        let of = |(&(list, idf), at): (&Rest<'_>, &Option<usize>)| {
+            let here = list.binary_search_by_key(&place, |p| p.local_idx()).ok()?;
+            let is_typed = at.is_some_and(|at| found >> at & 1 != 0);
+            self.score_as(list[here], idf, if is_typed { TYPED } else { 0 })
+        };
+        lists.iter().zip(at).filter_map(of).sum()
     }
 }
+
+/// What the text of a document counts as when it is read for the words as they were typed.
+const READ_STEPS: u32 = 64;
+/// More than what rounding can add to a sum of scores.
+const SLACK: f32 = 1.000_01;
 
 /// Up to this many postings in all are sorted in less time than a `ScoreWindow` takes to make.
 const FEW_POSTINGS: usize = 64;

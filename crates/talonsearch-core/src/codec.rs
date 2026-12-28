@@ -98,11 +98,20 @@ pub(crate) fn unpack_part(packed: &[u8]) -> std::io::Result<Vec<u8>> {
     }
 }
 
-/// Precomputed BM25F TF-saturation table for 6-bit log-quantized pseudo-TF (indices 0..64).
-pub const TF_SAT_LUT: [f32; 64] = build_tf_lut();
+/// The bit of a packed frequency that says that the document has the word just as it was typed.
+pub(crate) const TYPED: u32 = 1 << 8;
+/// The same bit in an index of `TF_SAT_LUT`.
+pub(crate) const TYPED_LIFT: u8 = (TYPED >> 2) as u8;
+/// What a word adds to a score when it is as typed, as a share of how much it counts.
+pub(crate) const TYPED_GAIN: f32 = 0.3;
 
-const fn build_tf_lut() -> [f32; 64] {
-    let mut lut = [0.0f32; 64];
+/// Precomputed BM25F TF-saturation table for 6-bit log-quantized pseudo-TF (indices 0..64), and after
+/// it the same with `TYPED_GAIN`. The rest, which only a damaged file asks for, has the most there is, so that a
+/// byte needs no check.
+pub const TF_SAT_LUT: [f32; 256] = build_tf_lut();
+
+const fn build_tf_lut() -> [f32; 256] {
+    let mut lut = [0.0f32; 256];
     let mut i = 1usize;
     while i < 64 {
         let tf = if i <= 24 {
@@ -113,6 +122,10 @@ const fn build_tf_lut() -> [f32; 64] {
             15.0 + ((i - 48) as f32) * 2.0
         };
         lut[i] = (tf * (BM25_K1 + 1.0)) / (tf + BM25_K1);
+        i += 1;
+    }
+    while i < 256 {
+        lut[i] = if i < 128 { lut[i - 64] + TYPED_GAIN } else { lut[127] };
         i += 1;
     }
     lut
@@ -146,11 +159,22 @@ pub fn from_whole_score(sum: u128) -> f32 {
     (sum as f64 / WHOLE_SCORE) as f32
 }
 
-/// Fast table-lookup BM25F score from packed TF `(quant6 << 2) | (in_title << 1) | in_title_code`.
+/// Fast table-lookup BM25F score from packed TF `(quant6 << 2) | (in_title << 1) | in_title_code`, with
+/// or without `TYPED`.
 #[inline]
 pub fn bm25f_score_from_qtf(term_idf: f32, packed_tf: u32) -> f32 {
-    let idx = ((packed_tf >> 2) as usize).min(63);
+    let idx = ((packed_tf >> 2) as usize).min(TF_SAT_LUT.len() - 1);
     term_idf * TF_SAT_LUT[idx]
+}
+
+/// What `TYPED` in a packed frequency adds to a score that was not read from `TF_SAT_LUT`.
+#[inline]
+pub(crate) fn typed_gain(term_idf: f32, packed_tf: u32) -> f32 {
+    if packed_tf & TYPED == 0 {
+        0.0
+    } else {
+        term_idf * TYPED_GAIN
+    }
 }
 
 #[inline]
@@ -293,8 +317,8 @@ impl BlockHeader {
     }
 
     #[inline]
-    pub fn block_max_score(&self, term_idf: f32) -> f32 {
-        term_idf * TF_SAT_LUT[(self.max_qtf as usize).min(63)]
+    pub fn block_max_score(&self, term_idf: f32, lift: u8) -> f32 {
+        term_idf * TF_SAT_LUT[usize::from(self.max_qtf | lift)]
     }
 
     #[inline]
@@ -779,6 +803,12 @@ impl ListEncoder {
         self.starts = (self.postings.len(), self.positions.len());
         (self.df, self.block_count, self.max_q6, self.prev_last_doc) = (0, 0, 0, 0);
         Ok(meta)
+    }
+
+    /// Puts more bytes behind the list that was finished last, which has to be one with blocks.
+    pub(crate) fn append(&mut self, write: impl FnOnce(&mut Vec<u8>)) {
+        write(&mut self.postings);
+        self.starts.0 = self.postings.len();
     }
 
     /// The finished lists, for `postings.bin` and `positions.bin`. The next list begins at 0 again.
