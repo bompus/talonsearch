@@ -45,3 +45,21 @@ const handler = createTalonNodeHandler(
 
 http.createServer((req, res) => void handler(req, res)).listen(3000);
 ```
+
+## Filters, counts and sorting for visitors
+
+A visitor can filter, count and sort only by those [fields of your own](fields.md#filters-of-your-own) that you name:
+
+```ts
+createTalonHandler(
+  { client, index: "products" },
+  {
+    authorize,
+    filterFields: ["brand", "price"],
+    facetFields: ["brand", "price"],
+    sortFields: ["price", "added_at"],
+  },
+);
+```
+
+A field that `authorize` filters by cannot be counted, because a count leaves out the filter on its own field and would show what is hidden.

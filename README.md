@@ -197,7 +197,7 @@ The same calls work in every language, over HTTP and in process ([how each langu
 
 ### Your fields
 
-Every index has three searched fields (`title`, `code`, `body`), four filters (`tenant_id`, `category`, `status`, `year`) and an `id`. The `fields` setting maps yours onto them, and searches, filters and results then use your names. `stored` keeps extra fields to return with results, and `"id_type": "string"` accepts UUIDs. [Your fields](docs/fields.md) covers every setting.
+Every index has three searched fields (`title`, `code`, `body`) and an `id`. The `fields` setting maps yours onto them, and searches and results then use your names. `filters` names the texts, numbers, dates and yes/no values of your own to filter, count and sort by, such as `"price": "number"`. `tenant_id` keeps customers apart. `stored` keeps extra fields to return with results, and `"id_type": "string"` accepts UUIDs. [Your fields](docs/fields.md) covers every setting.
 
 ## Ways to run it
 
@@ -223,7 +223,7 @@ Every index has three searched fields (`title`, `code`, `body`), four filters (`
 - Ranking that weighs title, code and body, and favors words that appear close together
 - `AND`, exclusions, exact and loose phrases, prefixes, substrings, typo matching, correction of misspelled words, and "Did you mean"
 - Word forms in 18 languages, and synonyms
-- Filters, facet counts and sorting
+- Filters, counts and sorting by any of your fields: texts, numbers, dates, yes/no values, and lists of them
 - Highlighted titles and snippets, and score explanations
 
 [Searching](docs/searching.md) has the details and the [query syntax](docs/searching.md#query-syntax).

@@ -6,7 +6,7 @@
 - **Phrases, prefixes, substrings, and typos:** exact and slop phrases (`"a b"~3`), prefix (`pol*`), single and multi-term infix (`*sub*`, `*ab*|*cd*`, `*ab* *cd*`), edit-distance 1–2 fuzzy (`term~1`), correction of misspelled words (`correct_typos: true`), and "Did you mean" (`suggest_spelling: true`).
 - **18 stemmer languages + synonyms:** Snowball stemmers for European, Arabic, Tamil, and Turkish languages, plus `"none"` for exact SKU/admin matching and query-time synonyms.
 - **Accents make no difference:** `jose` finds `José`, and `josé` finds `Jose`. See [Accents](#accents).
-- **Fast filters, facets, and sorting:** `tenant_id` / `tenant_ids`, `status` / `statuses` / `exclude_statuses`, `category` / `categories` / `exclude_categories`, `year_min` / `year_max`, facet counts, and `relevance` / `year_*` / `id_*` sorting.
+- **Fast filters, facets, and sorting:** `tenant_id` / `tenant_ids`, `status` / `statuses` / `exclude_statuses`, `category` / `categories` / `exclude_categories`, `year_min` / `year_max`, facet counts, and `relevance` / `year_*` / `id_*` sorting. The same [for any fields of your own](fields.md#filters-of-your-own), such as a price or a date.
 - **Snippets, hydration, and explanations:** [the best part of the body and the whole title with their matches marked](#snippets-and-highlighted-titles) (`highlight: true`), one-round-trip `include_docs: true`, pagination (`offset`, `need_exact_total`), and `explain: true` score breakdowns.
 - **Live durability:** single-writer `writer.lock`, WAL updates, flushes and merges in the background, and zero-IPC shared-memory live reads.
 
@@ -135,6 +135,7 @@ The kind `combined` has four lists of queries, of any kind and also of this one:
 
 - `field_weights: { title, code, body }` overrides index-time weights at query time. A match only in fields of weight 0 does not count. It is slower, as it reads the position of each word: a quoted phrase in 2.3 million of 10 million documents took 9 ms instead of 0.1.
 - `sort_by`: `"relevance" | "year_desc" | "year_asc" | "id_asc" | "id_desc"`.
+- `sort`, `after` and `facets`: order, page through and count by [fields of your own](fields.md#filters-of-your-own).
 - `total_hits` defaults to early-terminated counts unless `need_exact_total: true`.
 - Empty inclusion filter arrays (`tenant_ids: []`, `statuses: []`, `categories: []`) fail closed with `0` hits. `tenant_id: 0`, `year: 0`, and empty `status`/`category` match literally in filters and sorts while being omitted from facet buckets.
 

@@ -1,6 +1,6 @@
 # Your fields
 
-An index searches three text fields, filters on four, and identifies documents by `id`:
+An index searches three text fields, has four built-in filters, and identifies documents by `id`. [Filters of your own](#filters-of-your-own), such as a price or a brand, come on top:
 
 | Engine field | Type                | Role                                                        |
 | ------------ | ------------------- | ----------------------------------------------------------- |
@@ -80,15 +80,73 @@ A product with `"tags": ["hiking", "gear"]` is found by `hiking` only if `tags` 
 }
 ```
 
-| You want to                               | Put the field in                                                        |
-| ----------------------------------------- | ----------------------------------------------------------------------- |
-| Find documents by its words               | `title`, `code` or `body` in `fields`. It can be a text or a list       |
-| Get it back with results, such as a price | `stored`. That alone does not make it searchable                        |
-| Filter on it, count it in facets          | `category`, `status`, `tenant_id` or `year` in `fields`. One value each |
+| You want to                               | Put the field in                                                  |
+| ----------------------------------------- | ----------------------------------------------------------------- |
+| Find documents by its words               | `title`, `code` or `body` in `fields`. It can be a text or a list |
+| Get it back with results, such as a price | `stored`. That alone does not make it searchable                  |
+| Filter on it, count it, sort by it        | `filters`: up to 128 texts, numbers, dates and yes/no values      |
+| Keep customers apart                      | `tenant_id` in `fields`                                           |
+
+## Filters of your own
+
+`filters` names your fields and what they hold: `"text"`, `"number"`, `"date"` or `"boolean"`. Searches can then filter, count and sort by them, and results return them.
+
+```json
+{
+  "fields": { "title": "name", "body": "description" },
+  "filters": {
+    "brand": "text",
+    "colors": "text",
+    "price": "number",
+    "added_at": "date",
+    "in_stock": "boolean"
+  }
+}
+```
+
+```json
+{
+  "id": 1,
+  "name": "Enamel mug",
+  "brand": "Acme",
+  "colors": ["red", "blue"],
+  "price": 12.5,
+  "added_at": "2026-03-01",
+  "in_stock": true
+}
+```
+
+A list, such as `colors`, gives a document several values. In the `filter` of a search:
+
+| Filter                                     | Finds                                         |
+| ------------------------------------------ | --------------------------------------------- |
+| `{ "brand": "Acme" }`                      | This value, with the same capitals            |
+| `{ "colors": ["red", "black"] }`           | At least one of these                         |
+| `{ "colors": { "all": ["red", "blue"] } }` | All of these                                  |
+| `{ "colors": { "not": "black" } }`         | None of these, also documents without a color |
+| `{ "price": { "min": 10, "max": 20 } }`    | From 10 to 20, both included                  |
+| `{ "added_at": "2026-05-14" }`             | That whole day. `"2026-05"` is the month      |
+| `{ "added_at": { "min": "2026-05" } }`     | From the start of May on                      |
+| `{ "brand": { "exists": false } }`         | Documents without a brand                     |
+
+**Count** what a search found with `facets`. The answer has the result in `counts`:
+
+| `facets`                                      | Counts                                                    |
+| --------------------------------------------- | --------------------------------------------------------- |
+| `["brand"]`                                   | The 10 most common brands                                 |
+| `[{ "field": "brand", "limit": 50 }]`         | The 50 most common ones, 1,000 at most                    |
+| `[{ "field": "price", "buckets": [15, 20] }]` | Below 15, from 15 to below 20, and from 20 on             |
+| `[{ "field": "added_at", "every": "month" }]` | Each month. Also `hour`, `day`, `week`, `quarter`, `year` |
+
+A count leaves out the filter on its own field, so a page can still offer the other brands beside the chosen one.
+
+**Sort** with `"sort": ["price", "id"]`, and `-` for the largest or latest first: `"-added_at"`. When the order ends with `id`, a full page brings `next`. Send that as `after` to get the page after it, however far down the list.
+
+These work in every language, over HTTP and in `talonsearch search --request`. In Go, give the filters in `Fields` of the `FilterSpec`. Changing `filters` on an index that exists means [making it again](troubleshooting.md#was-built-with-a-different-).
 
 ## Filtering
 
-Filter with your field name, or with the engine's:
+Filter by the built-in fields with your name for them, or with the engine's:
 
 | Filter                                           | Matches                     |
 | ------------------------------------------------ | --------------------------- |
