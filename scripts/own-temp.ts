@@ -141,8 +141,8 @@ export const hasOwnTemp = (): boolean => path.basename(os.tmpdir()).startsWith(P
  * command, and the folder is removed once it has ended. */
 export async function runInOwnTemp(program: string, args: string[]): Promise<number> {
   const env = { ...process.env, ...withFolder(makeFolder()) };
-  const child = spawn(program, args, { env, stdio: "inherit" });
   let stopped: (typeof SIGNALS)[number] | undefined;
+  // Before the command starts, or a signal that comes at once ends this process and leaves the command and the folder.
   for (const signal of SIGNALS) {
     process.on(signal, () => {
       // At the second time, or when it takes too long, it has no choice.
@@ -151,6 +151,7 @@ export async function runInOwnTemp(program: string, args: string[]): Promise<num
       setTimeout(() => child.kill("SIGKILL"), 10_000).unref();
     });
   }
+  const child = spawn(program, args, { env, stdio: "inherit" });
   const code = await new Promise<number>((resolve) => {
     child.once("error", (e) => {
       console.error(`own-temp: cannot run ${program}: ${e.message}`);
