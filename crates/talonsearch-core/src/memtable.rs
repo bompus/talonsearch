@@ -1910,6 +1910,7 @@ impl L0Memtable {
         &self,
         prefix: &str,
         field_mask: FieldMask,
+        ticks: &Ticks<'_>,
         mut found: impl FnMut(&str),
     ) {
         if self.is_empty() || prefix.is_empty() || prefix.contains('\0') {
@@ -1917,7 +1918,7 @@ impl L0Memtable {
         }
         let start = format!("\0{prefix}");
         for part in self.read().iter() {
-            let words = part.surfaces.with(&start, part.seen_words);
+            let words = ticks.each(part.surfaces.with(&start, part.seen_words));
             part.surfaces.stems_of(words, field_mask, part.last_gone, &mut found);
         }
     }
@@ -1948,13 +1949,14 @@ impl L0Memtable {
         &self,
         needle: &str,
         field_mask: FieldMask,
+        ticks: &Ticks<'_>,
         mut found: impl FnMut(&str),
     ) {
         if self.is_empty() || needle.len() < 2 || needle.contains('\0') {
             return;
         }
         for part in self.read().iter() {
-            let words = part.surfaces.with(needle, part.seen_words);
+            let words = ticks.each(part.surfaces.with(needle, part.seen_words));
             part.surfaces.stems_of(words, field_mask, part.last_gone, &mut found);
         }
     }

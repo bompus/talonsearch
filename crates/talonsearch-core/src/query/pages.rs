@@ -672,7 +672,9 @@ mod tests {
         let snap = eng.snap.load_full();
         eng.upsert_live(with(9_999, "policing")).unwrap();
         let fields = parse_query("x", 1).query.field_mask();
-        snap.l0.stems_with_infix("licing", fields, |stem| panic!("{stem}"));
+        let clock = Clock::new(Some(0), None);
+        let ticks = Ticks::new(&clock);
+        snap.l0.stems_with_infix("licing", fields, &ticks, |stem| panic!("{stem}"));
         drop(eng);
         let _ = std::fs::remove_dir_all(&dir);
     }

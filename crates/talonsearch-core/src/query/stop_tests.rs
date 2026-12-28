@@ -416,6 +416,24 @@ fn a_part_with_the_same_letters_again_and_again_reads_their_words_once() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Those of other fields are most of the words of a table.
+#[test]
+fn words_in_memory_that_are_in_no_field_of_the_search_have_looks_too() {
+    let dir = std::env::temp_dir().join(format!("talon_stop_fields_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let engine = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+    let body = (0..2_000).map(|n| format!("tea{n}")).collect::<Vec<_>>().join(" ");
+    engine.upsert_batch_live(vec![DocInput { id: 1, body, ..DocInput::default() }]).unwrap();
+    for typed in ["@title te*", "@title *ea*", "@title \"*9\""] {
+        let req = parse_query(typed, 10);
+        assert_eq!(engine.search(&req).unwrap().total_hits, 0, "{typed}");
+        let n = looks(&engine, &req, 0);
+        assert!((500..600).contains(&n), "{typed}: {n} looks");
+    }
+    drop(engine);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A search in one document can take as long as in millions of them.
 #[test]
 fn a_long_document_has_looks_in_it() {

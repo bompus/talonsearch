@@ -168,12 +168,12 @@ impl Pattern<'_> {
             }
         };
         match self {
-            Self::Prefix(prefix) => l0.stems_with_prefix(prefix, field_mask, found),
+            Self::Prefix(prefix) => l0.stems_with_prefix(prefix, field_mask, ticks, found),
             Self::End(end) => l0.stems_with_end(end, field_mask, ticks, found),
             Self::Parts(parts) => {
                 let mut found = found;
                 for part in parts {
-                    l0.stems_with_infix(part, field_mask, &mut found);
+                    l0.stems_with_infix(part, field_mask, ticks, &mut found);
                 }
             }
             Self::Typo { word, max_dist, analyzer } => {
