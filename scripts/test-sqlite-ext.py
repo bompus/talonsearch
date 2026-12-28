@@ -357,9 +357,9 @@ def check_updates(con: sqlite3.Connection, tmp: str) -> None:
         "body": ["", "y"],
         "year": [2027, 2026, 0],
         "price": [3, 4.5, None, "[2,1]", "7.25"],
-        "brand": ["one", None, '["z","y","z"]', "[", "Acme"],
+        "brand": ["one", None, '["z","y","z"]', ' ["z"]', "[", " [", "Acme"],
         "made_at": ["2026-03-01", "2026-03-01T10:00:00+02:00", None, '["2026-03-02","2025-01-01"]'],
-        "in_stock": [0, 1, None, "[true,false]"],
+        "in_stock": [0, 1, None, "[true,false]", "\n\t[true]"],
     }
 
     def update(where: str, ids: list[int], given: dict[str, object]) -> None:
@@ -367,7 +367,7 @@ def check_updates(con: sqlite3.Connection, tmp: str) -> None:
         con.execute(f"UPDATE kept SET {sql} WHERE {where}", list(given.values()))
         for i in ids:
             for name, value in given.items():
-                is_list = name in OWN and isinstance(value, str) and value.startswith("[") and value != "["
+                is_list = name in OWN and isinstance(value, str) and value.lstrip().startswith("[") and value.strip() != "["
                 docs[i][name] = json.loads(value) if is_list else value
 
     # The same as they show, which is not what is stored.

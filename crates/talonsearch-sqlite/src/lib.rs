@@ -264,7 +264,7 @@ unsafe fn val_to_json(a: &sqlite3_api_routines, val: *mut sqlite3_value) -> Valu
 
 /// `'["a","b"]'` in a column that is written is two texts, as in a document.
 fn with_lists(value: Value) -> Value {
-    let text = value.as_str().filter(|text| text.starts_with('['));
+    let text = value.as_str().filter(|text| text.trim_start().starts_with('['));
     let list = text.and_then(|text| serde_json::from_str(&with_all_digits(text)).ok());
     list.filter(Value::is_array).unwrap_or(value)
 }
