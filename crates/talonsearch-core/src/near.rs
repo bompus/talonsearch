@@ -199,7 +199,7 @@ mod tests {
             all.insert(word.into_bytes()[n as usize % 6..].to_vec(), Spelling::new(n, true));
         }
         let infix = open(&all, "near_words");
-        let clock = Clock::new(None, None);
+        let clock = Clock::new(Some(0), None);
         let ticks = Ticks::new(&clock);
         let mut looked_for: Vec<_> = all.keys().step_by(53).cloned().collect();
         looked_for.extend(all.keys().filter(|word| (58..70).contains(&word.len())).cloned());

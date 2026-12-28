@@ -37,6 +37,7 @@ fn more_with_marks(engine: &TalonEngine, query: &str) -> (usize, String, String)
             explain: true,
             include_docs: true,
             snippet_chars: Some(40),
+            search_timeout_ms: Some(0),
             ..ParsedSearchRequest::default()
         };
         let req = req.into_search_request(engine.mapper()).unwrap();

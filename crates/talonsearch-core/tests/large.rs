@@ -29,7 +29,7 @@ fn doc(id: u64, searched: usize, stored: usize) -> DocInput {
 }
 
 fn search(engine: &TalonEngine, query: &str, docs: bool) -> Vec<SearchHit> {
-    let asked = json!({ "q": query, "limit": 50, "sort_by": "id_asc", "include_docs": docs, "highlight": true });
+    let asked = json!({ "q": query, "limit": 50, "sort_by": "id_asc", "include_docs": docs, "highlight": true, "search_timeout_ms": 0 });
     let asked: ParsedSearchRequest = serde_json::from_value(asked).unwrap();
     engine.search(&asked.into_search_request(engine.mapper()).unwrap()).unwrap().hits
 }

@@ -65,7 +65,7 @@ fn a_long_way_into_an_order_takes_little_memory() {
             })
             .collect();
         let asked = |query: &str, sort: &[&str], offset: u64| -> SearchRequest {
-            let mut asked = json!({ "query": query, "sort": sort, "offset": offset, "limit": 1 });
+            let mut asked = json!({ "query": query, "sort": sort, "offset": offset, "limit": 1, "search_timeout_ms": 0 });
             engines[0].mapper().rewrite_search(&mut asked).unwrap();
             let asked: ParsedSearchRequest = serde_json::from_value(asked).unwrap();
             asked.into_search_request(engines[0].mapper()).unwrap()

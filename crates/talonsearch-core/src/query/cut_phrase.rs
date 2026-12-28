@@ -394,9 +394,12 @@ mod tests {
         for _ in 0..2 {
             for (words, want) in [(256, 66), (18, 200)] {
                 let text = format!("\"*ug {}mu*\"", "mug ".repeat(words - 2));
-                let query = crate::parser::parse_query(&text, 10);
-                let found =
-                    engine.search(&SearchRequest { need_exact_total: true, ..query }).unwrap();
+                let query = SearchRequest {
+                    need_exact_total: true,
+                    search_timeout_ms: Some(0),
+                    ..crate::parser::parse_query(&text, 10)
+                };
+                let found = engine.search(&query).unwrap();
                 assert_eq!(found.total_hits, want);
             }
             engine.flush_l0(1).unwrap();

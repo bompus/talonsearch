@@ -1496,6 +1496,7 @@ fn extreme_weights_keep_the_order_of_required_groups() {
     }
     let ids = |mut req: SearchRequest, title: f32, body: f32| -> Vec<u64> {
         req.field_weights = Some(FieldWeights { title, code: 1.0, body });
+        req.search_timeout_ms = Some(0);
         let hits = eng.search(&req).unwrap().hits;
         assert!(hits.iter().all(|h| h.score > 0.0 && h.score.is_finite()), "{hits:?}");
         hits.iter().map(|h| h.id).collect()

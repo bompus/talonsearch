@@ -986,6 +986,7 @@ fn a_word_of_any_length_is_marked_in_every_place_of_a_search() {
                             let req = SearchRequest {
                                 query: query.clone(),
                                 snippet_chars,
+                                search_timeout_ms: Some(0),
                                 ..Default::default()
                             };
                             let hits = engine.search(&req).unwrap().hits;
