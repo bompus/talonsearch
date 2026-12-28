@@ -15,7 +15,7 @@ mod sys;
 use crate::sys::{
     sqlite3, sqlite3_api_routines, sqlite3_context, sqlite3_index_info, sqlite3_int64,
     sqlite3_module, sqlite3_value, sqlite3_vtab, sqlite3_vtab_cursor, sqlite_transient, VtabMore,
-    SQLITE_CONSTRAINT, SQLITE_ERROR, SQLITE_FLOAT, SQLITE_INDEX_CONSTRAINT_EQ,
+    SQLITE_BLOB, SQLITE_CONSTRAINT, SQLITE_ERROR, SQLITE_FLOAT, SQLITE_INDEX_CONSTRAINT_EQ,
     SQLITE_INDEX_CONSTRAINT_GE, SQLITE_INDEX_CONSTRAINT_GT, SQLITE_INDEX_CONSTRAINT_ISNOTNULL,
     SQLITE_INDEX_CONSTRAINT_ISNULL, SQLITE_INDEX_CONSTRAINT_LE, SQLITE_INDEX_CONSTRAINT_LIMIT,
     SQLITE_INDEX_CONSTRAINT_LT, SQLITE_INDEX_CONSTRAINT_MATCH, SQLITE_INDEX_CONSTRAINT_OFFSET,
@@ -1254,6 +1254,8 @@ unsafe extern "C" fn x_filter(
                             Some(filter.year_max.map_or(bound, |cur_y| cur_y.min(bound)));
                     }
                 }
+                // For SQLite, bytes are equal to no text and come after all of them.
+                TAG_OWN_EQ | TAG_OWN_FROM | TAG_OWN_TO if (a.value_type)(val) == SQLITE_BLOB => {}
                 TAG_OWN_EQ | TAG_OWN_FROM | TAG_OWN_TO => own.push((tag, at, val_to_json(a, val))),
                 TAG_SORT_BY => match read_sort_by(vt.engine.mapper(), &val_to_string(a, val)) {
                     Ok(read) => (sort_by, sort) = read,

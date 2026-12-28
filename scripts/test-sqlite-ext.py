@@ -76,10 +76,11 @@ def check_own_fields(con: sqlite3.Connection, tmp: str) -> None:
     fill_plain(con)
 
     def seen(name: str) -> object:
-        """What a row shows, or a part of a text."""
+        """What a row shows, or a part of a text, or its bytes."""
         shown = con.execute(f"SELECT {name} FROM plain WHERE id = ?", [rng.randrange(1500)]).fetchone()[0]
         if isinstance(shown, str):
             shown = shown[: rng.randrange(len(shown) + 1)] if rng.random() < 0.4 else shown
+            return shown.encode() if rng.random() < 0.1 else shown
         return shown
 
     def other() -> object:

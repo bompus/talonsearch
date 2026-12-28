@@ -24,6 +24,7 @@ pub const SQLITE_CONSTRAINT: c_int = 19;
 
 pub const SQLITE_INTEGER: c_int = 1;
 pub const SQLITE_FLOAT: c_int = 2;
+pub const SQLITE_BLOB: c_int = 4;
 pub const SQLITE_NULL: c_int = 5;
 pub const SQLITE_UTF8: c_int = 1;
 
