@@ -3,13 +3,20 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import platform
+import random
 import sqlite3
 import sys
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
+
+# The documents of a table as a client gets them.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packages/python/src"))
+from talonsearch import TalonNativeIndex
 
 
 def resolve_lib() -> Path:
@@ -27,6 +34,346 @@ def resolve_lib() -> Path:
     return root / "target" / "release" / fname
 
 
+def random_docs(rng: random.Random, count: int, lists: bool = True, empty: bool = True) -> dict[int, dict]:
+    """Documents with own fields in every form that a client can send. `lists`: some have several values.
+    `empty`: some have none."""
+
+    def date() -> str:
+        day = f"20{rng.randrange(24, 27)}-{rng.randrange(1, 13):02}-{rng.randrange(1, 4):02}"
+        time = f"T{rng.randrange(3):02}:00:0{rng.randrange(2)}"
+        return day + rng.choice(["", "", *(time + end for end in ("Z", ".100Z", ".250Z", "+02:00", "-01:30"))])
+
+    makers = {
+        "price": lambda: rng.choice([rng.randrange(20), rng.randrange(80) / 4, -1.5, 2**53, 2**60]),
+        "brand": lambda: rng.choice(["Acme", "acme", "Ärzte", "Zed", "5", "5.0", '["Acme","Zed"]', "[", ""]),
+        "made_at": date,
+        "in_stock": lambda: rng.random() < 0.5,
+    }
+
+    def value(make: Callable[[], object]) -> object:
+        several = [make() for _ in range(rng.randrange(4))]
+        return rng.choice([make(), make(), make(), make(), *([None] * empty), *([several] * lists)])
+
+    docs = {}
+    for i in range(count):
+        docs[i] = {"id": i, "title": rng.choice(["mug", "cup", "mug cup"]), "body": f"b{i}"}
+        docs[i] |= {name: rng.choice(["Acme", "acme", "acme "]) for name in ("category", "status")}
+        docs[i]["year"] = rng.choice([2024, 2025, "2026-03-01", "2025-06-30T10:00:00Z"])
+        docs[i] |= {name: value(make) for name, make in makers.items() if not empty or rng.random() < 0.95}
+    return docs
+
+
+OWN = {"price": "number", "brand": "text", "made_at": "date", "in_stock": "boolean"}
+
+
+def check_own_fields(con: sqlite3.Connection, tmp: str) -> None:
+    """Every query gives what it gives on an ordinary table that has what the columns show."""
+    rng = random.Random(1)
+    docs = random_docs(rng, 1500)
+    with TalonNativeIndex.open_or_create(f"{tmp}/goods", schema={"filters": OWN}) as index:
+        index.upsert(list(docs.values()))
+    con.execute(f"CREATE VIRTUAL TABLE goods USING talonsearch(path='{tmp}/goods')")
+    con.execute(PLAIN)
+    con.execute(f"INSERT INTO plain SELECT rowid, {SHOWN} FROM goods")
+
+    def seen(name: str) -> object:
+        """What a row shows, or a part of a text."""
+        shown = con.execute(f"SELECT {name} FROM plain WHERE id = ?", [rng.randrange(1500)]).fetchone()[0]
+        cut = isinstance(shown, str) and rng.random() < 0.4
+        return shown[: rng.randrange(len(shown) + 1)] if cut else shown
+
+    def other() -> object:
+        return rng.choice(
+            [None, "", "[", "soon", "cheap", "5", 5, 5.0, "7.5", 2**53 + 1, 2**62, 1e300, float("inf"), 0, 1, 2, b"Acme"]
+            + ["2025", "2025-03", "2025-03-01T01:00", "2025-03-01T01:00:00+02:00", "2025-03-01 01:00:00"]
+        )
+
+    def value(name: str) -> object:
+        return seen(name) if rng.random() < 0.8 else other()
+
+    def condition() -> tuple[str, list[object]]:
+        name, text = rng.choice(list(OWN)), rng.choice(["brand", "category", "status"])
+        how = rng.choice(["=", "=", "<", ">", "<=", ">=", "!=", "IS", "IS NOT"])
+        return rng.choice(
+            [
+                lambda: (f"{name} {how} ?", [value(name)]),
+                lambda: (f"{name} {how} ?", [value(name)]),
+                lambda: (f"? {how} {name}", [value(name)]),
+                lambda: (f"{name} BETWEEN ? AND ?", [value(name), value(name)]),
+                lambda: (f"{name} IN (?, ?, ?)", [value(name) for _ in range(3)]),
+                lambda: (f"{name} IN (SELECT {name} FROM plain AS p WHERE p.id < ?)", [rng.randrange(40)]),
+                lambda: (f"{name} = (SELECT {name} FROM plain AS p WHERE p.id = ?)", [rng.randrange(1500)]),
+                lambda: (f"{name} {how} {rng.choice(list(OWN))}", []),
+                lambda: (f"{name} COLLATE {rng.choice(['NOCASE', 'RTRIM'])} {how} ?", [value(name)]),
+                lambda: (f"{text} COLLATE {rng.choice(['NOCASE', 'RTRIM', 'BINARY'])} {how} ?", ["acme"]),
+                lambda: (f"{text} COLLATE NOCASE IN (?, 'zed')", ["ACME"]),
+                lambda: (f"{name} IS {rng.choice(['', 'NOT '])}NULL", []),
+                lambda: (rng.choice(["brand LIKE 'a%'", "in_stock", "NOT in_stock", "title = 'cup'"]), []),
+            ]
+        )()
+
+    found = 0
+    for _ in range(3000):
+        parts = [condition() for _ in range(rng.randrange(1, 4))]
+        # SQLite 3.46 makes one `IN` of an `OR` and then forgets a collation, with an index of its own too.
+        has_collation = any("COLLATE" in sql for sql, _ in parts)
+        joined = (" AND " if has_collation else rng.choice([" AND ", " AND ", " OR "])).join(f"({sql})" for sql, _ in parts)
+        args = [arg for _, args in parts for arg in args]
+        by = [f"{rng.choice(list(OWN))}{rng.choice(['', ' DESC'])}" for _ in range(rng.randrange(3))]
+        order = ", ".join([*by, rng.choice(["{id}", "{id} DESC"])])
+        tail = rng.choice(["", " LIMIT 7", f" LIMIT 20 OFFSET {rng.randrange(50)}"])
+        word = rng.random() < 0.3
+        sql = f"SELECT {{id}}, * FROM {{table}} WHERE {{word}} AND ({joined}{{more}}) ORDER BY {order}{tail}"
+        sql = sql.replace("*", "title, price, brand, made_at, in_stock", 1)
+        ours = {"id": "rowid", "table": "goods", "word": "goods MATCH 'mug'" if word else "1"}
+        theirs = {"id": "id", "table": "plain", "word": "title LIKE '%mug%'" if word else "1"}
+        want = con.execute(sql.format(**theirs, more=""), args).fetchall()
+        # The second is for SQLite alone: no index can answer it.
+        for more in ("", " OR length(title) = 999"):
+            asked = sql.format(**ours, more=more)
+            assert con.execute(asked, args).fetchall() == want, (asked, args)
+        found += bool(want)
+    assert found > 1000, found
+
+    for name in OWN:
+        join = "SELECT p.id, g.{id} FROM plain AS p JOIN {table} AS g ON g.%s = p.%s WHERE p.id < 30 ORDER BY 1, 2"
+        ours, theirs = (join % (name, name)).format(id="rowid", table="goods"), join % (name, name)
+        want = con.execute(theirs.format(id="id", table="plain")).fetchall()
+        assert want and con.execute(ours).fetchall() == want, name
+
+    def ids(where: str) -> list[int]:
+        return [row[0] for row in con.execute(f"SELECT rowid FROM goods WHERE {where}")]
+
+    # What the columns show, and what only the engine finds.
+    many = {"price": [9000, 5001, 9000], "brand": ["y", "x"], "made_at": ["2031-01-02", "2031-01-01T01:00:00+01:00"]}
+    with TalonNativeIndex.open_or_create(f"{tmp}/few", schema={"filters": OWN}) as index:
+        index.upsert({"id": 1, "title": "many", "in_stock": [True, False]} | many)
+        index.upsert({"id": 2, "title": "one", "price": ["8000.50"], "brand": "x", "made_at": "2031-01-01"})
+        index.upsert({"id": 3, "title": "none", "price": [], "brand": "", "made_at": None})
+    con.execute("DROP TABLE goods")
+    con.execute(f"CREATE VIRTUAL TABLE goods USING talonsearch(path='{tmp}/few')")
+    assert con.execute("SELECT price, brand, made_at, in_stock FROM goods ORDER BY rowid").fetchall() == [
+        ("[5001,9000]", '["x","y"]', '["2031-01-01T00:00:00.000Z","2031-01-02T00:00:00.000Z"]', "[false,true]"),
+        (8000.5, "x", "2031-01-01T00:00:00.000Z", None),
+        (None, None, None, None),
+    ]
+    for where, want in (
+        ("brand = 'x'", [2]),
+        ("""filter = '{"brand": "x"}' AND sort_by = 'id'""", [1, 2]),
+        ("""filter = '{"made_at": "2031-01-01"}' AND sort_by = '-id'""", [2, 1]),
+        ("""filter = '{"price": {"min": 8500}}'""", [1]),
+        ("sort_by = '-price, id'", [1, 2, 3]),
+        ("sort_by = 'price' AND price IS NOT NULL", [1, 2]),
+        ("made_at > '2031-01-01' AND made_at < '2031-01-02'", [2]),
+        ("made_at = '2031-01-01'", []),
+    ):
+        assert ids(where) == want, (where, ids(where))
+    try:
+        ids("sort_by = 'prise'")
+    except sqlite3.Error as e:
+        assert "`prise`" in str(e), e
+    else:
+        raise AssertionError("an order by a field that is not there is taken")
+    con.execute("DROP TABLE goods")
+    con.execute("DROP TABLE plain")
+
+
+PLAIN = (
+    "CREATE TABLE plain(id INTEGER PRIMARY KEY, title TEXT, price NUMERIC, brand TEXT, made_at TEXT, "
+    "in_stock INTEGER, category TEXT, status TEXT)"
+)
+SHOWN = "title, price, brand, made_at, in_stock, category, status"
+
+
+def check_order_and_lower_ends(con: sqlite3.Connection, tmp: str, lists: bool, empty: bool, place: str) -> None:
+    """The order of one own column, and a lower end alone. The index answers them unless a document has several
+    values, also one that comes after SQLite made its plan."""
+    rng = random.Random(3)
+    path = f"{tmp}/order-{lists}-{empty}-{place}"
+    docs = list(random_docs(rng, 900, lists, empty).values())
+    with TalonNativeIndex.open_or_create(path, schema={"filters": OWN}) as index:
+        index.upsert(docs[:450])
+        if place != "memory":
+            index.flush()
+        index.upsert(docs[450:])
+        if place == "disk":
+            index.flush()
+    con.execute(f"CREATE VIRTUAL TABLE goods USING talonsearch(path='{path}')")
+    con.execute(PLAIN)
+    con.execute(f"INSERT INTO plain SELECT rowid, {SHOWN} FROM goods")
+    columns = ["price", "made_at", "in_stock"]
+
+    def in_order(sql: str) -> bool:
+        """Whether SQLite leaves the order to the index."""
+        plan = con.execute("EXPLAIN QUERY PLAN " + sql).fetchall()
+        return "ORDER BY" not in str(plan)
+
+    # Older ones do not tell the index of a `LIMIT`.
+    for name in columns if sqlite3.sqlite_version_info >= (3, 38) else []:
+        for way in ("", " DESC"):
+            assert in_order(f"SELECT rowid FROM goods ORDER BY {name}{way} LIMIT 9") != lists, (name, way, place)
+    assert not in_order("SELECT rowid FROM goods ORDER BY brand LIMIT 9")
+    assert not in_order("SELECT rowid FROM goods ORDER BY price")
+    assert not in_order("SELECT rowid FROM goods WHERE title = 'cup' ORDER BY price LIMIT 9")
+    assert not in_order("SELECT rowid FROM goods ORDER BY price NULLS LAST LIMIT 9")
+
+    def compare(sql: str, args: list[object], by: int) -> None:
+        """Rows with equal values can come in any order."""
+        ours, theirs = (sql.format(id=i, table=t, word=w) for i, t, w in (
+            ("rowid", "goods", "goods MATCH 'mug'"), ("id", "plain", "title LIKE '%mug%'")))
+        got, want = con.execute(ours, args).fetchall(), con.execute(theirs, args).fetchall()
+        assert [row[by] for row in got] == [row[by] for row in want], (ours, args, place)
+        every = con.execute(theirs.split(" LIMIT ")[0], args).fetchall()
+        assert len(set(got)) == len(got) and set(got) <= set(every), (ours, args, place)
+
+    asked = []
+    for _ in range(120):
+        name, other = rng.choice(columns), rng.choice(columns)
+        seen = [con.execute(f"SELECT {other} FROM plain WHERE id = ?", [rng.randrange(900)]).fetchone()[0] for _ in "ab"]
+        where, args = rng.choice([
+            ("", []),
+            ("", []),
+            (f"{other} > ?", seen[:1]),
+            (f"{other} >= ?", seen[:1]),
+            (f"? < {other}", seen[:1]),
+            (f"{other} > ? AND {name} IS NOT NULL", seen[:1]),
+            (f"{other} IN (?, ?)", seen),
+            (f"{other} <= ? AND brand > 'B'", seen[:1]),
+            (f"{name} IS NULL", []),
+        ])
+        # SQLite tells the index of a `LIMIT` only without conditions such as `1`.
+        parts = [part for part in (rng.choice(["", "", "{word}"]), where) if part]
+        everything = "WHERE " + " AND ".join(parts) if parts else ""
+        way = rng.choice(["", " ASC", " DESC", " DESC", " NULLS LAST", " DESC NULLS FIRST"])
+        tail = rng.choice(["", " LIMIT 7", " LIMIT 300", f" LIMIT 20 OFFSET {rng.randrange(400)}"])
+        sql = f"SELECT {{id}}, {SHOWN} FROM {{table}} {everything} ORDER BY {name}{way}{tail}"
+        asked.append((sql, args, 2 + ["price", "brand", "made_at", "in_stock"].index(name)))
+        compare(*asked[-1])
+        where = where or "1"
+        want = f"SELECT {name}, count(*) FROM {{}} WHERE {where} GROUP BY {name}"
+        assert con.execute(want.format("goods"), args).fetchall() == con.execute(want.format("plain"), args).fetchall()
+        want = f"SELECT DISTINCT {name} FROM {{}} WHERE {where}"
+        assert set(con.execute(want.format("goods"), args)) == set(con.execute(want.format("plain"), args)), want
+    # Statements that SQLite has made its plan for, before each of these rows is there.
+    late = [query for query in asked if "LIMIT" in query[0]][:16]
+    for i, row in enumerate(([None] * 4, ["[3,1]", "[1]", '["2025-01-01","2027-01-01"]', "[true,false]"], [2, "Zed", None, 1])):
+        for sql, args, by in late:
+            compare(sql, args, by)
+        con.execute(f"INSERT INTO goods(rowid, {SHOWN}) VALUES (?, 'mug', ?, ?, ?, ?, 'Acme', 'Acme')", [2000 + i, *row])
+        con.execute(f"INSERT INTO plain SELECT rowid, {SHOWN} FROM goods WHERE rowid = ?", [2000 + i])
+        for sql, args, by in late:
+            compare(sql, args, by)
+    con.execute("DROP TABLE goods")
+    con.execute("DROP TABLE plain")
+
+
+def check_taken_names(con: sqlite3.Connection, tmp: str) -> None:
+    """A field whose name is taken has no column, and a write would lose its values."""
+    for name in ("code", "RowId", "_rowid_", "oid", "taken"):
+        path = f"{tmp}/taken-{name}"
+        with TalonNativeIndex.open_or_create(path, schema={"filters": {name: "number"}}) as index:
+            index.upsert({"id": 1, "title": "mug", name: 77})
+        con.execute(f"CREATE VIRTUAL TABLE taken USING talonsearch(path='{path}')")
+        assert con.execute("SELECT rowid, oid, title FROM taken WHERE rowid = 1").fetchall() == [(1, 1, "mug")]
+        for sql in ("INSERT INTO taken(rowid, title) VALUES (2, 'cup')", "DELETE FROM taken WHERE rowid = 1"):
+            try:
+                con.execute(sql)
+            except sqlite3.Error as e:
+                assert f"`{name}`" in str(e), e
+            else:
+                raise AssertionError(f"a table without a column for `{name}` takes writes")
+        con.execute("DROP TABLE taken")
+
+
+def check_updates(con: sqlite3.Connection, tmp: str) -> None:
+    """An UPDATE changes the columns that it names, and leaves the rest of the document as it was sent."""
+    rng = random.Random(2)
+    path = f"{tmp}/kept"
+    docs = random_docs(rng, 300)
+    docs[1] |= {"brand": ["one"], "year": "2026-03-01"}
+    docs[2] |= {"brand": [], "price": [7]}
+    with TalonNativeIndex.open_or_create(path, schema={"filters": OWN}) as index:
+        index.upsert(list(docs.values()))
+    con.execute(f"CREATE VIRTUAL TABLE kept USING talonsearch(path='{path}')")
+    con.execute("CREATE TABLE more(id INTEGER PRIMARY KEY, brand TEXT)")
+    con.execute("INSERT INTO more VALUES (3, 'one')")
+    values = {
+        "title": ["all", "x"],
+        "body": ["", "y"],
+        "year": [2027, 2026, 0],
+        "price": [3, 4.5, None, "[2,1]", "7.25"],
+        "brand": ["one", None, '["z","y","z"]', "[", "Acme"],
+        "made_at": ["2026-03-01", "2026-03-01T10:00:00+02:00", None, '["2026-03-02","2025-01-01"]'],
+        "in_stock": [0, 1, None, "[true,false]"],
+    }
+
+    def update(where: str, ids: list[int], given: dict[str, object]) -> None:
+        sql = ", ".join(f"{name} = ?" for name in given)
+        con.execute(f"UPDATE kept SET {sql} WHERE {where}", list(given.values()))
+        for i in ids:
+            for name, value in given.items():
+                is_list = name in OWN and isinstance(value, str) and value.startswith("[") and value != "["
+                docs[i][name] = json.loads(value) if is_list else value
+
+    # The same as they show, which is not what is stored.
+    update("rowid = 1", [1], {"brand": "one", "year": 2026})
+    update("rowid = 2", [2], {"brand": None, "price": 7})
+    for _ in range(300):
+        i = rng.randrange(3, 290)
+        given = {name: rng.choice(values[name]) for name in rng.sample(list(values), rng.randrange(1, 4))}
+        if rng.random() < 0.2:
+            con.execute("BEGIN")
+            update(f"rowid = {i}", [i], given)
+            update(f"rowid = {i}", [i], {"body": "again"})
+            con.execute("SAVEPOINT a")
+            con.execute(f"UPDATE kept SET title = 'undone', price = 1, year = 1 WHERE rowid = {i}")
+            con.execute("ROLLBACK TO a")
+            con.execute("COMMIT")
+        else:
+            update(f"rowid BETWEEN {i} AND {i + 2}", [i, i + 1, i + 2], given)
+    con.execute("BEGIN")
+    update("rowid IN (3, 4)", [3, 4], {"brand": '["one"]', "price": "[2,1]"})
+    con.execute("UPDATE kept SET rowid = 1000, title = 'moved' WHERE rowid = 293")
+    docs[1000] = docs.pop(293) | {"id": 1000, "title": "moved"}
+    con.execute("DELETE FROM kept WHERE rowid = 294")
+    con.execute("UPDATE kept SET title = 'too late' WHERE rowid = 294")
+    del docs[294]
+    con.execute("COMMIT")
+
+    refused = [
+        ("INSERT INTO kept(rowid, price) VALUES (1, 'cheap')", "must be a number"),
+        ("INSERT INTO kept(rowid, price) VALUES (1, 9e999)", "must be a number"),
+        ("INSERT INTO kept(rowid, price) VALUES (1, '[1,18446744073709551617]')", "has more digits"),
+        ("UPDATE kept SET made_at = 'soon' WHERE rowid = 1", "must be a date"),
+    ]
+    for sql, why in refused:
+        try:
+            con.execute(sql)
+        except sqlite3.Error as e:
+            assert why in str(e), e
+        else:
+            raise AssertionError(f"expected this to be refused: {sql}")
+    if sqlite3.sqlite_version_info >= (3, 33):
+        try:
+            con.execute("UPDATE kept SET brand = more.brand FROM more WHERE more.id = kept.rowid")
+            docs[3]["brand"] = "one"
+        except sqlite3.Error as e:
+            assert "does not say which columns" in str(e), e
+    con.execute("UPDATE kept SET brand = (SELECT brand FROM more WHERE id = 3) WHERE rowid = 4")
+    docs[4]["brand"] = "one"
+    con.execute("DROP TABLE kept")
+    con.execute("DROP TABLE more")
+    with TalonNativeIndex.open(path) as index:
+        for i, doc in docs.items():
+            stored = index.get_doc(i)
+            for name in ("title", "body", "year"):
+                # An empty one is left out.
+                assert (stored.get(name) or None) == (doc[name] or None), (i, name, stored, doc)
+            for name in OWN:
+                assert stored.get(name) == doc.get(name), (i, name, stored, doc)
+        assert index.get_doc(294) is None
+
+
 def main() -> int:
     lib = resolve_lib()
     if not lib.is_file():
@@ -41,6 +388,12 @@ def main() -> int:
 
         ver = con.execute("SELECT talonsearch_version()").fetchone()[0]
         assert isinstance(ver, str) and "+" in ver, f"unexpected version: {ver!r}"
+
+        check_own_fields(con, tmp)
+        for lists, empty, place in itertools.product((False, True), (False, True), ("memory", "both", "disk")):
+            check_order_and_lower_ends(con, tmp, lists, empty, place)
+        check_taken_names(con, tmp)
+        check_updates(con, tmp)
 
         con.execute(
             f"CREATE VIRTUAL TABLE docs USING talonsearch(path='{idx}', stemmer='english')"
@@ -356,9 +709,6 @@ def main() -> int:
         con.close()
 
         # An index that maps its own field names is read-only here: every kind of write is refused.
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "packages/python/src"))
-        from talonsearch import TalonNativeIndex
-
         mapped = Path(tmp) / "mapped"
         with TalonNativeIndex.open_or_create(mapped, schema={"fields": {"title": "name"}}) as idx:
             idx.upsert({"id": 1, "name": "Mug"})
