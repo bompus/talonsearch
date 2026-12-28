@@ -691,7 +691,7 @@ fn parse_column_def(pkt: &[u8]) -> io::Result<(Column, u8)> {
         let (len, consumed) = read_lenenc_slice(&pkt[pos..])?;
         pos += consumed;
         let len = len as usize;
-        if pos + len > pkt.len() {
+        if len > pkt.len() - pos {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated column def"));
         }
         if field_idx == 4 {
@@ -701,11 +701,10 @@ fn parse_column_def(pkt: &[u8]) -> io::Result<(Column, u8)> {
     }
     // org_name (lenenc), then 0x0c, charset (2), length (4) and the type byte.
     let (len, consumed) = read_lenenc_slice(&pkt[pos..])?;
-    let at = pos + consumed + len as usize;
-    let type_byte = pkt.get(at + 7).copied().unwrap_or(253);
+    let rest = pkt.get((pos + consumed).saturating_add(len as usize)..).unwrap_or_default();
+    let type_byte = rest.get(7).copied().unwrap_or(253);
     // After the type come the flags, of which 32 is `unsigned`.
-    let is_bool =
-        matches!(pkt.get(at + 3..at + 9), Some([1, 0, 0, 0, 1, flags]) if flags & 32 == 0);
+    let is_bool = matches!(rest.get(3..9), Some([1, 0, 0, 0, 1, flags]) if flags & 32 == 0);
     let kind = if is_bool { ColumnKind::Bool } else { mysql_kind(type_byte) };
     Ok((Column { name, kind }, type_byte))
 }
@@ -725,7 +724,7 @@ fn parse_text_row(pkt: &[u8], is_bit: &[bool]) -> io::Result<Vec<Option<String>>
             let (len, consumed) = read_lenenc_slice(&pkt[pos..])?;
             pos += consumed;
             let len = len as usize;
-            if pos + len > pkt.len() {
+            if len > pkt.len() - pos {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "truncated text cell"));
             }
             let raw = &pkt[pos..pos + len];
@@ -1098,6 +1097,16 @@ mod tests {
     use talonsearch_core::parser::parse_query;
     use talonsearch_core::schema::IndexSchema;
     use talonsearch_core::TalonEngine;
+
+    #[test]
+    fn a_length_past_the_end_of_an_answer_is_an_error() {
+        let endless = [0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF];
+        let after_a_text = [&[1, b'x'][..], &endless].concat();
+        assert!(parse_text_row(&after_a_text, &[false, false]).is_err());
+        assert!(parse_column_def(&after_a_text).is_err());
+        let named = [&[0, 0, 0, 0, 1, b'x'][..], &endless].concat();
+        assert_eq!(parse_column_def(&named).unwrap().1, 253);
+    }
 
     #[test]
     fn only_a_missing_or_busy_server_is_worth_waiting_for() {

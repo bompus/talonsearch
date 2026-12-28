@@ -173,11 +173,20 @@ pub(crate) fn read(sql: &str) -> Ddl {
 }
 
 fn read_alter(mut r: Reader<'_>, table: Name, out: &mut Ddl) {
+    // Once each, however often the statement says it: the name can be long.
+    let (mut is_gone, mut is_replaced) = (false, false);
+    let mut replace = |out: &mut Ddl| {
+        if !std::mem::replace(&mut is_replaced, true) {
+            out.replaced.push(table.clone());
+        }
+    };
     loop {
         if r.skip(&["RENAME"]) {
             r.skip(&["TO", "AS"]);
             if !r.skip(&["COLUMN", "INDEX", "KEY"]) {
-                out.gone.push(table.clone());
+                if !std::mem::replace(&mut is_gone, true) {
+                    out.gone.push(table.clone());
+                }
                 // Without a database, this is in the default one of the session, not in that of
                 // `table`. Both servers refuse it when there is none.
                 out.replaced.extend(r.table());
@@ -185,9 +194,9 @@ fn read_alter(mut r: Reader<'_>, table: Name, out: &mut Ddl) {
         } else if r.skip(&["TRUNCATE", "DROP", "EXCHANGE", "CONVERT", "IMPORT", "DISCARD"]) {
             // Of the table itself, or of another one that takes or gives the rows of a partition.
             if r.skip(&["PARTITION", "TABLESPACE"]) {
-                out.replaced.push(table.clone());
+                replace(out);
             } else if r.skip(&["TABLE"]) {
-                out.replaced.push(table.clone());
+                replace(out);
                 out.replaced.extend(r.table());
             }
         } else if r.skip(&["TABLE"]) {
@@ -276,6 +285,11 @@ mod tests {
             ("ALTER TABLE a CONVERT TO CHARACTER SET utf8mb4, DROP COLUMN x", "", ""),
             ("ALTER TABLE a REORGANIZE PARTITION p INTO (PARTITION q VALUES IN (1))", "", ""),
             ("ALTER TABLE a IMPORT TABLESPACE", "", ".a"),
+            (
+                "ALTER TABLE a DROP PARTITION p, DROP PARTITION q, RENAME b, RENAME c",
+                ".a",
+                ".a .b .c",
+            ),
             ("INSERT INTO a VALUES ('DROP TABLE b')", "", ""),
         ] {
             let ddl = read(sql);

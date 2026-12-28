@@ -215,7 +215,7 @@ impl<'a> Reader<'a> {
     }
 
     fn read_bytes(&mut self, n: usize) -> Result<&'a [u8], DecodeError> {
-        if self.pos + n > self.buf.len() {
+        if n > self.remaining() {
             return Err(DecodeError(format!(
                 "unexpected EOF reading {n} bytes (remaining {})",
                 self.remaining()
@@ -327,6 +327,12 @@ impl BinlogDecoder {
             flags: hr.read_u16_le()?,
         };
 
+        if (header.event_length as usize) < EVENT_HEADER_LEN {
+            return Err(DecodeError(format!(
+                "a binlog event says that it has {} bytes, less than its header",
+                header.event_length
+            )));
+        }
         let effective_len = (header.event_length as usize).min(frame.len());
         let raw_event = &frame[..effective_len];
 
@@ -514,14 +520,17 @@ impl BinlogDecoder {
             }
             let _ = r.read_bytes(extra_len - 2)?;
         }
-        let col_count = r.read_lenenc_int()? as usize;
-        let bitmap_len = col_count.div_ceil(8);
-        let present = r.read_bytes(bitmap_len)?;
+        let col_count = r.read_lenenc_int()?;
+        let present = r.read_bytes(bitmap_len(col_count)?)?;
         let Some(tm) = self.table_maps.get(&table_id) else {
             return Ok((table_id, Vec::new()));
         };
+        let most = most_rows(tm, col_count, &[present], r.remaining())?;
         let mut rows = Vec::new();
         while r.remaining() > 0 {
+            if rows.len() == most {
+                return Err(too_many_rows(tm));
+            }
             rows.push(decode_single_row(&mut r, tm, present)?);
         }
         Ok((table_id, rows))
@@ -543,21 +552,70 @@ impl BinlogDecoder {
             }
             let _ = r.read_bytes(extra_len - 2)?;
         }
-        let col_count = r.read_lenenc_int()? as usize;
-        let bitmap_len = col_count.div_ceil(8);
-        let present_before = r.read_bytes(bitmap_len)?;
-        let present_after = r.read_bytes(bitmap_len)?;
+        let col_count = r.read_lenenc_int()?;
+        let present_before = r.read_bytes(bitmap_len(col_count)?)?;
+        let present_after = r.read_bytes(bitmap_len(col_count)?)?;
         let Some(tm) = self.table_maps.get(&table_id) else {
             return Ok((table_id, Vec::new()));
         };
+        let most = most_rows(tm, col_count, &[present_before, present_after], r.remaining())?;
         let mut pairs = Vec::new();
         while r.remaining() > 0 {
+            if pairs.len() == most {
+                return Err(too_many_rows(tm));
+            }
             let before = decode_single_row(&mut r, tm, present_before)?;
             let after = decode_single_row(&mut r, tm, present_after)?;
             pairs.push((before, after));
         }
         Ok((table_id, pairs))
     }
+}
+
+/// More than any table of MySQL or MariaDB has.
+const MAX_COLUMNS: u64 = 4096;
+
+fn bitmap_len(col_count: u64) -> Result<usize, DecodeError> {
+    if col_count > MAX_COLUMNS {
+        return Err(DecodeError(format!("rows with {col_count} columns")));
+    }
+    Ok((col_count as usize).div_ceil(8))
+}
+
+/// How many rows an event can have at most, or pairs of rows with two bitmaps. A column that is not sent has no
+/// bytes and still takes memory, so a small event could fill all of it.
+fn most_rows(
+    tm: &TableMapInfo,
+    col_count: u64,
+    present: &[&[u8]],
+    len: usize,
+) -> Result<usize, DecodeError> {
+    /// What the values of the columns that are not sent may come to in one event.
+    const NOT_SENT: usize = 4_000_000;
+    let columns = tm.column_types.len();
+    if col_count != columns as u64 {
+        return Err(DecodeError(format!(
+            "rows of {}.{} have {col_count} columns, and its map has {columns}",
+            tm.schema, tm.table
+        )));
+    }
+    let sent: usize = present.iter().map(|bm| count_present(bm, columns)).sum();
+    if sent == 0 && len > 0 {
+        return Err(DecodeError(format!("rows of {}.{} without columns", tm.schema, tm.table)));
+    }
+    let not_sent = present.len() * columns - sent;
+    Ok(NOT_SENT.checked_div(not_sent).unwrap_or(usize::MAX))
+}
+
+fn too_many_rows(tm: &TableMapInfo) -> DecodeError {
+    DecodeError(format!(
+        "one event has too many rows of {}.{} without all columns; following it needs binlog_row_image=FULL",
+        tm.schema, tm.table
+    ))
+}
+
+fn count_present(present_bm: &[u8], col_count: usize) -> usize {
+    (0..col_count).filter(|&i| bitmap_is_set(present_bm, i)).count()
 }
 
 fn decode_rotate(payload: &[u8]) -> Result<BinlogEvent, DecodeError> {
@@ -644,7 +702,11 @@ fn decode_table_map(payload: &[u8]) -> Result<TableMapInfo, DecodeError> {
     let table = String::from_utf8_lossy(r.read_bytes(table_len)?).into_owned();
     let _ = r.read_u8()?; // NUL
 
-    let col_count = r.read_lenenc_int()? as usize;
+    let col_count = r.read_lenenc_int()?;
+    if col_count > MAX_COLUMNS {
+        return Err(DecodeError(format!("the table {schema}.{table} has {col_count} columns")));
+    }
+    let col_count = col_count as usize;
     let column_types = r.read_bytes(col_count)?.to_vec();
     let meta_len = r.read_lenenc_int()? as usize;
     let meta_bytes = r.read_bytes(meta_len)?;
@@ -680,8 +742,15 @@ fn decode_table_map(payload: &[u8]) -> Result<TableMapInfo, DecodeError> {
     let mut has_signedness = false;
     let mut labels = vec![None; col_count];
     let mut column_names: Option<Vec<String>> = None;
+    let mut is_read = [false; 7];
     while r.remaining() > 0 {
         let field_type = r.read_u8()?;
+        if is_read.get_mut(usize::from(field_type)).is_some_and(|was| std::mem::replace(was, true))
+        {
+            return Err(DecodeError(format!(
+                "the map of {schema}.{table} has its field {field_type} twice"
+            )));
+        }
         let field_len = r.read_lenenc_int()? as usize;
         let field_data = r.read_bytes(field_len)?;
         match field_type {
@@ -721,6 +790,12 @@ fn decode_table_map(payload: &[u8]) -> Result<TableMapInfo, DecodeError> {
                         let mut names = Vec::new();
                         for _ in 0..nr.read_lenenc_int()? {
                             let len = nr.read_lenenc_int()? as usize;
+                            // Each value in a row becomes a copy of it. 255 characters is the longest.
+                            if len > 255 * 4 {
+                                return Err(DecodeError(format!(
+                                    "a name of {len} bytes in an ENUM or SET of {schema}.{table}"
+                                )));
+                            }
                             names.push(String::from_utf8_lossy(nr.read_bytes(len)?).into_owned());
                         }
                         *labels = Some(names);
@@ -772,13 +847,7 @@ fn decode_single_row(
     present_bm: &[u8],
 ) -> Result<Vec<RowValue>, DecodeError> {
     let col_count = tm.column_types.len();
-    let mut present_count = 0usize;
-    for i in 0..col_count {
-        if bitmap_is_set(present_bm, i) {
-            present_count += 1;
-        }
-    }
-    let null_bm = r.read_bytes(present_count.div_ceil(8))?;
+    let null_bm = r.read_bytes(count_present(present_bm, col_count).div_ceil(8))?;
     let mut vals = Vec::with_capacity(col_count);
     let mut p_idx = 0usize;
     for i in 0..col_count {
@@ -1072,6 +1141,96 @@ const fn decimal_part_bytes(digits: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn event(kind: u8, body: &[u8]) -> Vec<u8> {
+        let mut f = vec![1, 0, 0, 0, kind, 1, 0, 0, 0];
+        f.extend(((EVENT_HEADER_LEN + body.len()) as u32).to_le_bytes());
+        f.extend([1, 0, 0, 0, 0, 0]);
+        f.extend(body);
+        f
+    }
+
+    /// The map of a table `s.t`, whose columns are of one byte each.
+    fn map(columns: usize) -> Vec<u8> {
+        let mut p = vec![7, 0, 0, 0, 0, 0, 0, 0, 1, b's', 0, 1, b't', 0, 0xFC];
+        p.extend((columns as u16).to_le_bytes());
+        p.extend(vec![MYSQL_TYPE_TINY; columns]);
+        p.push(0);
+        p.extend(vec![0xFF; columns.div_ceil(8)]);
+        p
+    }
+
+    fn rows(columns: usize, present: &[&[u8]], rows: &[u8]) -> Vec<u8> {
+        let mut p = vec![7, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0xFC];
+        p.extend((columns as u16).to_le_bytes());
+        p.extend(present.concat());
+        p.extend(rows);
+        p
+    }
+
+    fn error_of(map: &[u8], kind: u8, body: &[u8]) -> String {
+        let mut d = BinlogDecoder::new();
+        d.decode_event(&event(EVENT_TABLE_MAP, map)).unwrap();
+        d.decode_event(&event(kind, body)).unwrap_err().0
+    }
+
+    #[test]
+    fn wrong_lengths_and_counts_are_errors() {
+        let mut short = event(EVENT_FORMAT_DESC, &[0; 60]);
+        short[9] = 18;
+        let e = BinlogDecoder::new().decode_event(&short).unwrap_err().0;
+        assert!(e.contains("less than its header"), "{e}");
+
+        // 2^64 - 1 columns.
+        let mut many = map(0)[..14].to_vec();
+        many.extend([0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0]);
+        let e = decode_table_map(&many).unwrap_err().0;
+        assert!(e.contains("18446744073709551615 columns"), "{e}");
+        assert!(decode_table_map(&map(4096)).is_ok());
+        assert!(decode_table_map(&map(4097)).unwrap_err().0.contains("4097 columns"));
+        // As many bytes of metadata.
+        let mut long = map(0)[..14].to_vec();
+        long.extend([0, 0xFE, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        assert!(decode_table_map(&long).unwrap_err().0.contains("unexpected EOF"));
+
+        let e = decode_table_map(&[&map(1)[..], &[1, 0], &[1, 0]].concat()).unwrap_err().0;
+        assert!(e.contains("its field 1 twice"), "{e}");
+
+        let mut names = vec![7, 0, 0, 0, 0, 0, 0, 0, 1, b's', 0, 1, b't', 0, 1];
+        names.extend([MYSQL_TYPE_STRING, 2, MYSQL_TYPE_ENUM, 1, 0, 0x06, 0xFC]);
+        names.extend(1025u16.to_le_bytes());
+        names.extend([1, 0xFC]);
+        names.extend(1021u16.to_le_bytes());
+        names.extend([b'x'; 1021]);
+        assert!(decode_table_map(&names).unwrap_err().0.contains("a name of 1021 bytes"));
+    }
+
+    #[test]
+    fn rows_that_would_take_much_more_memory_than_bytes_are_errors() {
+        for (kind, bitmaps) in [(EVENT_WRITE_ROWS_V2, 1), (EVENT_UPDATE_ROWS_V2, 2)] {
+            // They would never end.
+            let none = vec![&[0u8][..]; bitmaps];
+            let e = error_of(&map(1), kind, &rows(1, &none, &[1]));
+            assert!(e.contains("without columns"), "{e}");
+            let two = vec![&[3u8][..]; bitmaps];
+            let e = error_of(&map(1), kind, &rows(2, &two, &[0, 1, 1, 0, 1, 1]));
+            assert!(e.contains("have 2 columns, and its map has 1"), "{e}");
+            // One column of 4,096 is sent, and NULL.
+            let mut one = [0u8; 512];
+            one[0] = 1;
+            let e =
+                error_of(&map(4096), kind, &rows(4096, &vec![&one[..]; bitmaps], &vec![1; 20_000]));
+            assert!(e.contains("too many rows"), "{e}");
+        }
+        // As many rows with all columns are fine, and a few without.
+        let mut d = BinlogDecoder::new();
+        d.decode_event(&event(EVENT_TABLE_MAP, &map(8))).unwrap();
+        for (present, count) in [(0xFF, 1_000_000), (1, 100_000)] {
+            let body = rows(8, &[&[present]], &vec![0xFF; count]);
+            let (_, ev) = d.decode_event(&event(EVENT_WRITE_ROWS_V2, &body)).unwrap();
+            assert!(matches!(ev, BinlogEvent::WriteRows { rows, .. } if rows.len() == count));
+        }
+    }
 
     #[test]
     fn a_table_map_says_what_its_rows_mean() {

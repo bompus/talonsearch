@@ -100,8 +100,9 @@ pub(crate) fn binary_json(b: &[u8]) -> Option<Value> {
     if b.is_empty() {
         return Some(Value::Null);
     }
-    // Every value, key and string takes up bytes of its own, so a valid document never decodes to
-    // more than it holds. A malformed one can point many entries at the same bytes.
+    // Every value, key and string, and the list of entries of every object and array, takes up bytes of its
+    // own, so a valid document never decodes to more than it holds. A malformed one can point many entries at
+    // the same bytes.
     let mut budget = b.len();
     json_value(b[0], &b[1..], 0, &mut budget)
 }
@@ -164,6 +165,8 @@ fn json_container(kind: u8, b: &[u8], depth: usize, budget: &mut usize) -> Optio
     if vals_at.checked_add(count.checked_mul(1 + w)?)? > b.len() {
         return None;
     }
+    // The byte with the type of each value is counted with the value.
+    *budget = budget.checked_sub(vals_at + count * w)?;
     let value = |i: usize, budget: &mut usize| -> Option<Value> {
         let at = vals_at + i * (1 + w);
         let t = b[at];
@@ -245,5 +248,15 @@ mod tests {
         shared.extend([246, 102, 65, 0]);
         shared.extend([0x80; 100]);
         assert!(binary_json(&shared).is_none());
+        // Many entries sharing one small object, {"": 1}.
+        let mut objects = vec![0x02u8, 20, 0, 0, 0];
+        for _ in 0..20 {
+            objects.extend([0x00, 64, 0]);
+        }
+        objects.extend([1, 0, 11, 0, 11, 0, 0, 0, 0x05, 1, 0]);
+        assert!(binary_json(&objects).is_none());
+        // The object alone, which has no byte to spare.
+        let one = [&[0x00][..], &objects[65..]].concat();
+        assert_eq!(binary_json(&one).unwrap().to_string(), r#"{"":1}"#);
     }
 }
