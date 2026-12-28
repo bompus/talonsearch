@@ -7,6 +7,7 @@ cd "$(dirname "$0")/.."
 
 # The live example shows these clients. It runs in a browser, so its types are not those of the root.
 bun --check --tsconfig-override docs/live/tsconfig.json
+bun test docs/live/
 
 have() {
   if command -v "$1" >/dev/null 2>&1; then

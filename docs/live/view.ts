@@ -81,13 +81,16 @@ function uncorrected(engine: Engine, { q }: Search, found: Found, filtered: bool
   return notes.join(" ");
 }
 
+/** What `plainWords` leaves out: phrases, lists of fields such as `@(title,body)`, and what `-` or `NOT` excludes. */
+const NOT_PLAIN =
+  /"[^"]*"?|@\([^)]*\)?|(?<![^\s(|])(?:-|NOT\s+)(?:"[^"]*"?|(?:@\([^)]*\)?:?)?\([^)]*\)?|\S+)/g;
+
 /** The words that stand for themselves: not in quotes, excluded, or part of a sign such as `camp*` or `@title`. */
 function plainWords(q: string): string[] {
   const words = q
-    .replace(/"[^"]*"?/g, " ")
-    .replace(/\bNOT\s+\S+/g, " ")
+    .replace(NOT_PLAIN, " ")
     .split(/[\s()|,.!?]+/)
-    .filter((word) => /^\p{L}+$/u.test(word) && word !== "AND" && word !== "OR");
+    .filter((word) => /^\p{L}+$/u.test(word) && !["AND", "OR", "NOT"].includes(word));
   return [...new Set(words.map((word) => word.toLowerCase()))];
 }
 
@@ -172,11 +175,14 @@ function result(hit: Hit, schema: Schema): Tree {
   ];
 }
 
-/** What a document has in the first field that `fields` names for this role. */
+/** What a document has in the fields that `fields` names for this role. The engine gives several as one text. */
 function textOf(doc: Record<string, unknown>, schema: Schema, role: "title" | "body"): string {
-  const [name = role] = [schema.fields?.[role] ?? role].flat();
-  const value = doc[name];
-  return value == null ? "" : String(value).slice(0, 180);
+  const names = [schema.fields?.[role] ?? role].flat();
+  const values = names.length > 1 && doc[role] != null ? [doc[role]] : names.map((n) => doc[n]);
+  return values
+    .filter((value) => value != null)
+    .join(" ")
+    .slice(0, 180);
 }
 
 function marked(text: string): Tree[] {
