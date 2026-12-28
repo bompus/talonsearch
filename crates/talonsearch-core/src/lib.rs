@@ -188,6 +188,14 @@ pub fn default_threads() -> usize {
         .get_or_init(|| std::thread::available_parallelism().map_or(4, usize::from).clamp(1, 32))
 }
 
+/// The threads for work that a caller wants done with `asked` of them: at least one, and no more than
+/// there are processors, as more only take memory.
+fn threads_for(asked: usize) -> usize {
+    static MOST: OnceLock<usize> = OnceLock::new();
+    let most = MOST.get_or_init(|| std::thread::available_parallelism().map_or(4, usize::from));
+    asked.clamp(1, *most)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct ManifestSegment {
     name: String,

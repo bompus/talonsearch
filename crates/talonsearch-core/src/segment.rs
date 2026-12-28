@@ -1224,7 +1224,8 @@ fn build_from_lines<R: ReadLines>(
 ) -> io::Result<Vec<(String, SegmentMeta)>> {
     let look = |lines: &[u8], at: usize| sort_keys(reader, lines, at);
     let mut waves = Waves::open(jsonl_path, WAVE_TARGET_BYTES, R::MOST_DOCS, &look)?;
-    let threads_for = |bytes: usize| (bytes / (256 * 1024)).clamp(1, num_threads.max(1));
+    let most_threads = crate::threads_for(num_threads);
+    let threads_for = |bytes: usize| (bytes / (256 * 1024)).clamp(1, most_threads);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads_for(waves.size_at_most()))
         .build()
@@ -1719,7 +1720,7 @@ pub fn build_segment_from_docs_with_older_dict<D: Borrow<DocInput> + Sync>(
     if docs.is_empty() {
         return build_empty_segment(index_dir, schema);
     }
-    let threads = (docs.len() / 512).clamp(1, num_threads.max(1));
+    let threads = (docs.len() / 512).clamp(1, crate::threads_for(num_threads));
     let pool =
         rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(io::Error::other)?;
 
@@ -2089,7 +2090,7 @@ fn into_waves(
         return Ok(vec![empty_segment()?]);
     }
 
-    let threads = (est_total / 512).clamp(1, num_threads.max(1));
+    let threads = (est_total / 512).clamp(1, crate::threads_for(num_threads));
     let pool =
         rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(io::Error::other)?;
 
