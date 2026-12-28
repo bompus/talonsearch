@@ -1,9 +1,9 @@
 //! `/indexes/:name/ids`: the IDs of all documents that a search matches.
 
 use crate::{
-    bad_search, parse_get_search_query, percent_decode, push_cors, refuse, refuse_other_options,
-    write_failed, write_json_err, write_unanswered, ConnGuard, HttpReply, IndexRegistry, Served,
-    INDEX_DAMAGED,
+    bad_search, is_own_filter, parse_get_search_query, percent_decode, push_cors, refuse,
+    refuse_other_options, write_failed, write_json_err, write_unanswered, ConnGuard, HttpReply,
+    IndexRegistry, Served, INDEX_DAMAGED,
 };
 use std::io::{ErrorKind, Write};
 use std::sync::atomic::Ordering;
@@ -70,11 +70,11 @@ impl Accepted {
 /// The search, and the most IDs to return.
 type Asked = (SearchRequest, Option<u64>);
 
-fn read_query(qs: &str, mapper: &DocMapper) -> Result<Asked, String> {
+pub(crate) fn read_query(qs: &str, mapper: &DocMapper) -> Result<Asked, String> {
     refuse_other_options(qs, mapper, OPTIONS)?;
     // Without the limits of a search.
-    let (limits, others): (Vec<&str>, Vec<&str>) =
-        qs.split('&').partition(|pair| pair.starts_with("limit="));
+    let is_limit = |pair: &&str| pair.starts_with("limit=") && !is_own_filter(mapper, "limit");
+    let (limits, others): (Vec<&str>, Vec<&str>) = qs.split('&').partition(is_limit);
     let limit = limits.last().map(|pair| percent_decode(&pair["limit=".len()..])).transpose()?;
     let limit = limit.filter(|v| !v.is_empty()).map(|v| {
         v.parse().map_err(|_| {

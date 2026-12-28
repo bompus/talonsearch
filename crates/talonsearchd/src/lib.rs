@@ -60,9 +60,6 @@ const MAX_MSEARCH_BATCH: usize = 128;
 const MAX_GET_DOCS: usize = 1000;
 const MAX_GET_BYTES: usize = 16 * 1024 * 1024;
 const GET_OPTIONS: &str = "q, tenant_id, status, category, year_min, year_max, sort_by, limit, offset, need_exact_total, need_facets, facets, sort, enable_proximity_boost, highlight, highlight_pre, highlight_post, snippet_chars, include_docs, explain, profile, correct_typos, suggest_spelling, strict_syntax, search_timeout_ms, w_title, w_code, w_body";
-/// Options of a query string that are filters on an index with a field of that name. Such an index takes the
-/// option in a POST body only.
-const MAYBE_FIELDS: [&str; 3] = ["profile", "facets", "sort"];
 const COMPLETE_OPTIONS: &str =
     "q, tenant_id, status, category, year_min, year_max, limit, search_timeout_ms";
 
@@ -787,10 +784,17 @@ fn parse_complete_body(body: &[u8], mapper: &DocMapper) -> Result<CompleteReques
     body.into_complete_request(mapper)
 }
 
+/// Whether the index has a field of the caller with the name of an option, such as `profile`. In a query
+/// string that is a filter, because a search without it would find more than it should. Such an index takes
+/// the option in a POST body only.
+fn is_own_filter(mapper: &DocMapper, name: &str) -> bool {
+    name != "q" && has_option(GET_OPTIONS, name) && mapper.has_filter(name)
+}
+
 /// Refuses the options of a search that are not in `options`.
 fn refuse_other_options(qs: &str, mapper: &DocMapper, options: &str) -> Result<(), String> {
     let keys = qs.split('&').map(|pair| pair.split_once('=').map_or(pair, |(k, _)| k));
-    let mut other = keys.filter(|&k| !MAYBE_FIELDS.contains(&k) || !mapper.has_field(k));
+    let mut other = keys.filter(|&k| !is_own_filter(mapper, k));
     match other.find(|&k| has_option(GET_OPTIONS, k) && !has_option(options, k)) {
         Some(k) => Err(format!("unknown query parameter `{k}` (use {options})")),
         None => Ok(()),
@@ -806,7 +810,7 @@ fn parse_get_complete_query(qs: &str, mapper: &DocMapper) -> Result<CompleteRequ
         match k {
             // With the space at its end, after which there is nothing to complete.
             "q" => q = Some(percent_decode(v)?),
-            "limit" => has_limit = !v.is_empty(),
+            "limit" => has_limit = !v.is_empty() && !is_own_filter(mapper, k),
             _ => {}
         }
     }
@@ -940,10 +944,19 @@ fn parse_get_search_query(
         let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
         let val = percent_decode(raw_v)?;
         match raw_k {
-            "tenant_id" if val.is_empty() => return Err(missing_tenant(raw_k)),
+            _ if val.is_empty()
+                && (raw_k == "tenant_id"
+                    || has_option(GET_OPTIONS, raw_k) && mapper.is_tenant_filter(raw_k)) =>
+            {
+                return Err(missing_tenant(raw_k));
+            }
             "tenant_id" | "status" | "category" | "year_min" | "year_max"
                 if !mapper.is_plain() && !val.is_empty() =>
             {
+                add_mapped_filter(&mut mapped_filter, raw_k.to_owned(), val)?;
+            }
+            "tenant_id" | "status" | "category" | "year_min" | "year_max" if val.is_empty() => {}
+            _ if is_own_filter(mapper, raw_k) => {
                 add_mapped_filter(&mut mapped_filter, raw_k.to_owned(), val)?;
             }
             "q" => q = Some(val),
@@ -967,12 +980,12 @@ fn parse_get_search_query(
             "tenant_id" => {
                 set_once(&mut filter.tenant_id, raw_k, parse_u32_param(raw_k, &val)?)?;
             }
-            "status" if !val.is_empty() => set_once(&mut filter.status, raw_k, val)?,
-            "category" if !val.is_empty() => set_once(&mut filter.category, raw_k, val)?,
-            "year_min" if !val.is_empty() => {
+            "status" => set_once(&mut filter.status, raw_k, val)?,
+            "category" => set_once(&mut filter.category, raw_k, val)?,
+            "year_min" => {
                 set_once(&mut filter.year_min, raw_k, parse_u32_param(raw_k, &val)?)?;
             }
-            "year_max" if !val.is_empty() => {
+            "year_max" => {
                 set_once(&mut filter.year_max, raw_k, parse_u32_param(raw_k, &val)?)?;
             }
             "sort_by" if !val.is_empty() => {
@@ -998,8 +1011,8 @@ fn parse_get_search_query(
             "need_facets" if !val.is_empty() => {
                 need_facets = parse_bool_param(raw_k, &val)?;
             }
-            "facets" if !mapper.has_field(raw_k) => facets = mapper.read_facets(&names_in(&val))?,
-            "sort" if !mapper.has_field(raw_k) => sort = mapper.read_sort(&names_in(&val))?,
+            "facets" => facets = mapper.read_facets(&names_in(&val))?,
+            "sort" => sort = mapper.read_sort(&names_in(&val))?,
             "enable_proximity_boost" if !val.is_empty() => {
                 enable_proximity_boost = parse_bool_param(raw_k, &val)?;
             }
@@ -1026,8 +1039,8 @@ fn parse_get_search_query(
                     format!("invalid `search_timeout_ms` query parameter {val:?}: expected whole milliseconds")
                 })?);
             }
-            "profile" if !mapper.has_field("profile") => {
-                profile = !val.is_empty() && parse_bool_param(raw_k, &val)?;
+            "profile" if !val.is_empty() => {
+                profile = parse_bool_param(raw_k, &val)?;
             }
             "highlight_pre" if !val.is_empty() => highlight_pre = Some(val),
             "highlight_post" if !val.is_empty() => highlight_post = Some(val),
@@ -1046,7 +1059,7 @@ fn parse_get_search_query(
                 w_body = Some(parse_non_neg_f32_param("w_body", &val)?);
             }
             // Without a value, the same as left out.
-            _ if !MAYBE_FIELDS.contains(&raw_k) && has_option(GET_OPTIONS, raw_k) => {}
+            _ if has_option(GET_OPTIONS, raw_k) => {}
             other if !mapper.is_plain() => {
                 add_mapped_filter(&mut mapped_filter, percent_decode(other)?, val)?;
             }
@@ -3878,6 +3891,54 @@ mod tests {
         );
         drop((reg, new));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A filter that is read as an option would find more than was asked for.
+    #[test]
+    fn a_field_with_the_name_of_an_option_is_a_filter_in_a_query_string() {
+        let filters = ["q", "tenant_id", "status", "category", "year_min", "year_max"];
+        let names = GET_OPTIONS.split(", ").filter(|name| !filters.contains(name));
+        for name in names {
+            let index = |slot: &str| {
+                let fields = serde_json::json!({ "id": "sku", "title": "name", slot: name });
+                let schema = serde_json::json!({ "fields": fields });
+                DocMapper::new(&serde_json::from_value::<IndexSchema>(schema).unwrap())
+            };
+            let ways = |qs: &str, mapper: &DocMapper| {
+                let mut ways = vec![
+                    parse_get_search_query(qs, mapper, GET_OPTIONS).map(|r| r.filter),
+                    ids::read_query(qs, mapper).map(|(r, _)| r.filter),
+                ];
+                ways.push(parse_get_complete_query(qs, mapper).map(|r| r.filter));
+                ways
+            };
+            let by_category = index("category");
+            let want = FilterSpec { category: Some("7".into()), ..FilterSpec::default() };
+            for found in ways(&format!("q=mug&{name}=7"), &by_category) {
+                assert_eq!(found.as_ref(), Ok(&want), "{name}");
+            }
+            let by_tenant = index("tenant_id");
+            let want = FilterSpec { tenant_id: Some(7), ..FilterSpec::default() };
+            for found in ways(&format!("{name}=7&q=mug"), &by_tenant) {
+                assert_eq!(found.as_ref(), Ok(&want), "{name}");
+            }
+            let schema = serde_json::json!({ "filters": { name: "text" } });
+            let own = DocMapper::new(&serde_json::from_value::<IndexSchema>(schema).unwrap());
+            let want = own.read_filter(serde_json::json!({ name: "7" })).unwrap();
+            assert_eq!(want.own.len(), 1);
+            for found in ways(&format!("q=mug&{name}=7"), &own) {
+                assert_eq!(found.as_ref(), Ok(&want), "{name}");
+            }
+            for found in ways(&format!("q=mug&{name}="), &by_tenant) {
+                assert_eq!(found, Err(missing_tenant(name)), "{name}");
+            }
+        }
+        // A field that no filter asks for takes no option away.
+        let schema = serde_json::json!({ "fields": { "id": "sku", "title": "limit" } });
+        let mapper = DocMapper::new(&serde_json::from_value::<IndexSchema>(schema).unwrap());
+        assert_eq!(parse_get_search_query("q=mug&limit=3", &mapper, GET_OPTIONS).unwrap().limit, 3);
+        assert_eq!(ids::read_query("q=mug&limit=3", &mapper).unwrap().1, Some(3));
+        assert_eq!(parse_get_complete_query("q=mug&limit=3", &mapper).unwrap().limit, 3);
     }
 
     #[test]

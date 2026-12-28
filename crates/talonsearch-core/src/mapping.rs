@@ -447,11 +447,6 @@ impl DocMapper {
         self.plain
     }
 
-    /// Whether documents may have a field that the caller calls `name`.
-    pub fn has_field(&self, name: &str) -> bool {
-        self.known_fields().contains(&name)
-    }
-
     /// Whether `name` is one of the fields in `filters`.
     pub fn is_filter(&self, name: &str) -> bool {
         self.own.find(name).is_some()
@@ -1085,6 +1080,12 @@ impl DocMapper {
             .find(|m| m.sources[0] == k && m.slot.name() == k)
             .or_else(|| slots.clone().find(|m| m.sources[0] == k))
             .or_else(|| slots.find(|m| m.slot.name() == k))
+    }
+
+    /// Whether the caller has a field of their own called `name` that a filter can ask for.
+    pub fn has_filter(&self, name: &str) -> bool {
+        let is_built_in = |m: &SlotMap| m.slot.filterable() && m.sources[0] == name;
+        self.is_filter(name) || (!self.plain && self.slots.iter().any(is_built_in))
     }
 
     /// Whether the filter key `k` says which tenant to search.

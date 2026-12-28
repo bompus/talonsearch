@@ -304,6 +304,20 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     expect(badPostExcl.status).toBe(400);
   });
 
+  test("a filter field with the name of an option is a filter in a query string", async () => {
+    const asked: unknown[] = [];
+    const search = (_q: string, options: unknown) => {
+      asked.push(options);
+      return { hits: [], total_hits: 0 };
+    };
+    const handler = createTalonHandler({ search }, { filterFields: ["limit", "highlight"] });
+    const reply = await handler(new Request("http://x/?q=leave&limit=7&highlight=gold&offset=3"));
+    expect(reply.status).toBe(200);
+    const filter = { limit: "7", highlight: "gold" };
+    expect(asked).toEqual([expect.objectContaining({ filter, limit: 20, offset: 3 })]);
+    expect(asked).toEqual([expect.objectContaining({ highlight: false })]);
+  });
+
   test("a misspelled or unusable authorize stops the handler from being made", () => {
     const authorise = { authorise: () => ({ tenant_id: 7 }) } as object;
     for (const make of [createTalonHandler, createTalonNodeHandler]) {

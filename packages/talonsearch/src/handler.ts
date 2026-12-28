@@ -394,6 +394,7 @@ export function createTalonHandler(
             "missing required query parameter `q` (example: ?q=family+leave&limit=20)",
           );
         }
+        filter = filterFromParams(params, filterFields);
         complete = parseBoolParam("complete", params.get("complete"), false);
         if (complete) {
           checkCompleteKeys(params.keys(), filterFields);
@@ -402,7 +403,6 @@ export function createTalonHandler(
         simpleQuery = complete ? rawQ : rawQ.trim();
         limit = clampLimit(params.get("limit"), complete ? 5 : defaultLimit, maxLimit);
         offset = clampOffset(params.get("offset"));
-        filter = filterFromParams(params, filterFields);
         sortBy = parseStrictSortBy(params.get("sort_by"));
         // On an index with a field of that name, these are filters.
         if (!filterFields.has("sort")) {

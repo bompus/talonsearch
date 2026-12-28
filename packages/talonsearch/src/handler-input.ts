@@ -41,6 +41,9 @@ function filterParam(params: URLSearchParams, key: string): string | null {
   return params.get(key);
 }
 
+const GET_FILTERS = new Set(["tenant_id", "year_min", "year_max", "status", "category"]);
+
+// Takes the filter out of `params`, so that a field of the index with the name of an option is only a filter.
 export function filterFromParams(
   params: URLSearchParams,
   filterFields: ReadonlySet<string>,
@@ -64,9 +67,10 @@ export function filterFromParams(
     }
   }
   for (const key of filterFields) {
-    if ((!ALLOWED_GET_PARAMS.has(key) || MAYBE_FIELDS.has(key)) && params.has(key)) {
+    if (key !== "q" && !GET_FILTERS.has(key) && params.has(key)) {
       // The backend knows whether this is the tenant. It refuses one that is undefined.
       out[key] = filterParam(params, key) || undefined;
+      params.delete(key);
     }
   }
   return out;
@@ -151,8 +155,6 @@ export const ALLOWED_GET_PARAMS = new Set([
   "suggest_spelling",
   "complete",
 ]);
-/** Options that are filters in a query string when the application names a field so. */
-const MAYBE_FIELDS = new Set(["facets", "sort"]);
 export const ALLOWED_POST_KEYS = new Set([
   "q",
   "query",

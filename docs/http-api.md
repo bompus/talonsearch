@@ -58,7 +58,7 @@ curl 'http://127.0.0.1:7700/indexes/products/ids?q=mug&status=active'
 { "total_hits": 3, "ids": [4, 17, 52] }
 ```
 
-- **In a query string:** `q`, `tenant_id`, `status`, `category`, `year_min`, `year_max` or your own names of these, `limit`, `correct_typos`, `strict_syntax`, `search_timeout_ms`, `w_title`, `w_code` and `w_body`. **As JSON:** `q` or `query`, `filter`, `exclude_terms`, `field_weights`, `correct_typos`, `strict_syntax`, `search_timeout_ms` and `limit`.
+- **In a query string:** `q`, `tenant_id`, `status`, `category`, `year_min`, `year_max` or your own names of these, `limit`, `correct_typos`, `strict_syntax`, `search_timeout_ms`, `w_title`, `w_code` and `w_body`. A field of your own that has the name of an option is a filter there, so send that option as JSON. **As JSON:** `q` or `query`, `filter`, `exclude_terms`, `field_weights`, `correct_typos`, `strict_syntax`, `search_timeout_ms` and `limit`.
 - **Without `limit`, all IDs.** With one, `total_hits` still counts every match. `corrected` is there when `correct_typos` changed a word.
 - **Packed:** with `Accept: application/octet-stream`, the answer has 8 bytes that say how long the JSON after them is, that JSON (`{"total_hits":3}` and spaces up to a multiple of 8 bytes), and then 8 bytes for each ID. All numbers have their low byte first. Text IDs still come as JSON, so look at the `Content-Type`.
 - **Large answers** come in pieces, JSON with `Transfer-Encoding: chunked`. When the server cannot finish one it closes the connection, so treat an answer without its end as failed.
