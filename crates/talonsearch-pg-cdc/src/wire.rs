@@ -514,6 +514,15 @@ fn connect_pg(cfg: &PgReplConfig, replication: bool) -> io::Result<PgStream> {
                 let auth_code = u32::from_be_bytes(payload[0..4].try_into().unwrap());
                 match auth_code {
                     0 => {}
+                    // A machine in between can say that there is no TLS, and ask for this. The others do not
+                    // send the password itself. With `disable`, somebody has decided to do without TLS, as in a
+                    // network that encrypts everything by itself.
+                    3 if stream.is_open_to_others() && cfg.ssl_mode != SslMode::Disable => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "the server asks for the password as plain text on a connection without TLS, where others in the network could read it, so it was not sent. Turn on TLS in the server and put `sslmode=require` in the `url`, or have the server ask with `scram-sha-256` instead of `password` in its pg_hba.conf. If the network itself encrypts, as a VPN does, `sslmode=disable` sends it",
+                        ));
+                    }
                     3 => {
                         let pw = cfg.password.as_deref().unwrap_or("");
                         let mut body = Vec::with_capacity(pw.len() + 1);
@@ -1516,6 +1525,59 @@ mod tests {
             assert!(is_retryable_stream_error(&e), "{e}");
             assert!(started.elapsed() < Duration::from_secs(5));
         }
+    }
+
+    /// Connects to a server without TLS that asks for the password as plain text, and gives the error and what
+    /// the server got.
+    fn ask_for_plain_password(on: std::net::IpAddr, ssl_mode: SslMode) -> (io::Error, Vec<u8>) {
+        let listener = std::net::TcpListener::bind((on, 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut client, _) = listener.accept().unwrap();
+            let message = |client: &mut std::net::TcpStream| {
+                let mut len = [0; 4];
+                client.read_exact(&mut len).unwrap();
+                let mut rest = vec![0; u32::from_be_bytes(len) as usize - 4];
+                client.read_exact(&mut rest).unwrap();
+                rest
+            };
+            if message(&mut client).len() == 4 {
+                client.write_all(b"N").unwrap();
+                message(&mut client);
+            }
+            client.write_all(b"R\0\0\0\x08\0\0\0\x03").unwrap();
+            client.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut got = Vec::new();
+            client.read_to_end(&mut got).unwrap();
+            got
+        });
+        let host = on.to_string();
+        let password = Some("secret".to_owned());
+        let cfg = PgReplConfig { host, port, password, ssl_mode, ..silent_after(0) };
+        (connect_pg(&cfg, false).unwrap_err(), server.join().unwrap())
+    }
+
+    #[test]
+    fn the_password_does_not_go_through_a_network_as_plain_text() {
+        for mode in [SslMode::Prefer, SslMode::Disable] {
+            let (_, got) = ask_for_plain_password(std::net::Ipv4Addr::LOCALHOST.into(), mode);
+            assert_eq!(got, b"p\0\0\0\x0bsecret\0", "on this computer");
+        }
+        // The address of this computer in its network. No packet is sent for it.
+        let socket = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        if socket.connect("192.0.2.1:9").is_err() {
+            return println!("SKIPPED: this computer has no network");
+        }
+        let here = socket.local_addr().unwrap().ip();
+        let (e, got) = ask_for_plain_password(here, SslMode::Prefer);
+        assert_eq!(got, b"");
+        for way_out in ["sslmode=require", "scram-sha-256", "sslmode=disable"] {
+            assert!(e.to_string().contains(way_out), "{e}");
+        }
+        assert!(!is_retryable_stream_error(&e), "{e}");
+        // Whoever writes this has decided it, for a network that encrypts by itself.
+        let (_, got) = ask_for_plain_password(here, SslMode::Disable);
+        assert_eq!(got, b"p\0\0\0\x0bsecret\0");
     }
 
     #[test]

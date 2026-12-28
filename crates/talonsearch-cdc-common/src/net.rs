@@ -55,6 +55,16 @@ impl DbStream {
         Ok(Self(BufReader::with_capacity(READ_BUFFER, tls)))
     }
 
+    /// Whether others in the network could read what is sent: without TLS, unless it stays on this computer.
+    pub fn is_open_to_others(&self) -> bool {
+        match self.0.get_ref() {
+            Transport::Plain(s) => {
+                !s.peer_addr().is_ok_and(|to| to.ip().to_canonical().is_loopback())
+            }
+            Transport::Tls(_) => false,
+        }
+    }
+
     /// Whether something can be read within `wait`, which the end of the connection counts as.
     /// Afterwards a read waits for `timeout` again.
     pub fn is_ready_within(&mut self, wait: Duration, timeout: Duration) -> io::Result<bool> {

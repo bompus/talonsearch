@@ -311,7 +311,8 @@ pub fn parse_pem_certificates(pem_text: &str) -> io::Result<Vec<CertificateDer<'
     Ok(certs)
 }
 
-/// Builds a pure-Rust `rustls` `ClientConfig` (ring provider, WebPKI roots + optional custom CA).
+/// Builds a pure-Rust `rustls` `ClientConfig` (ring provider). The certificate must come from an authority in
+/// `root_cert`, or without that file from one of the public ones.
 #[expect(deprecated, reason = "ring provider keeps pure-Rust build without aws-lc-sys")]
 pub fn build_tls_config(
     ssl_mode: SslMode,
@@ -328,19 +329,24 @@ pub fn build_tls_config(
             .with_no_client_auth();
         return Ok(Arc::new(cfg));
     }
-    let mut roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    if let Some(pem_path) = root_cert {
-        let pem = fs::read_to_string(pem_path)?;
-        for cert in parse_pem_certificates(&pem)? {
-            roots.add(cert).map_err(|e| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("invalid CA cert in {}: {e}", pem_path.display()),
-                )
-            })?;
-        }
+    Ok(Arc::new(builder.with_root_certificates(trusted(root_cert)?).with_no_client_auth()))
+}
+
+/// The public authorities, or only those in the file, as with `psql` and `mysql`.
+fn trusted(root_cert: Option<&Path>) -> io::Result<RootCertStore> {
+    let Some(pem_path) = root_cert else {
+        return Ok(RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned()));
+    };
+    let mut roots = RootCertStore::empty();
+    for cert in parse_pem_certificates(&fs::read_to_string(pem_path)?)? {
+        roots.add(cert).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid CA cert in {}: {e}", pem_path.display()),
+            )
+        })?;
     }
-    Ok(Arc::new(builder.with_root_certificates(roots).with_no_client_auth()))
+    Ok(roots)
 }
 
 /// Puts `bytes` in the place of a file in one step, which a power loss does not undo. After an error,
@@ -418,6 +424,27 @@ mod tests {
         let all: Vec<u8> = (0..=255).collect();
         assert_eq!(decode_base64(&encode_base64(&all)).unwrap(), all);
         assert!(decode_base64("Zm9v-").is_err());
+    }
+
+    /// Of an authority made for this test, whose key was not kept.
+    const OWN_AUTHORITY: &str = "-----BEGIN CERTIFICATE-----\n\
+        MIIBezCCASGgAwIBAgIUYX7MdTcnt8cDK+K9bZYFyv7rUhswCgYIKoZIzj0EAwIw\n\
+        EjEQMA4GA1UEAwwHVGVzdCBDQTAgFw0yNjEyMjgxOTU5MDlaGA8yMTI2MTIwNDE5\n\
+        NTkwOVowEjEQMA4GA1UEAwwHVGVzdCBDQTBZMBMGByqGSM49AgEGCCqGSM49AwEH\n\
+        A0IABHI3GKhqugUDrR9Cl/UrQIrys/l0RhQ8AWL4/AS/s3J9EQpjMD+zNvIJlgDE\n\
+        EBdkLPMyqvhQNJhRL/BEH+67zZejUzBRMB0GA1UdDgQWBBT01VO1TpFDxorflWSb\n\
+        45ZZ283jqTAfBgNVHSMEGDAWgBT01VO1TpFDxorflWSb45ZZ283jqTAPBgNVHRMB\n\
+        Af8EBTADAQH/MAoGCCqGSM49BAMCA0gAMEUCIAvxFIYSTKa/NpvdUQghXam9bK50\n\
+        jCnvMvoWrkFik6mxAiEAvtPi/bcnuNAO+7qnCmvTdke+QADF2tYK+hnmUx0Rs6k=\n\
+        -----END CERTIFICATE-----\n";
+
+    #[test]
+    fn an_own_authority_takes_the_place_of_the_public_ones() {
+        let file = std::env::temp_dir().join(format!("talon_authority_{}", std::process::id()));
+        fs::write(&file, OWN_AUTHORITY).unwrap();
+        assert_eq!(trusted(Some(&file)).unwrap().len(), 1);
+        assert_eq!(trusted(None).unwrap().len(), webpki_roots::TLS_SERVER_ROOTS.len());
+        fs::remove_file(&file).unwrap();
     }
 
     #[test]
