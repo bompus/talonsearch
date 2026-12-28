@@ -439,7 +439,8 @@ impl<'a> Parts<'a> {
     }
 
     /// Calls `out` for every place in `word` where one of them starts, or only for its start, with the
-    /// letters as they are written. A text without spaces can be one word, so it is read in stretches.
+    /// letters as they are written. A text without spaces can be one word, so it is read in stretches. Signs
+    /// that are not indexed make a stretch no longer, so there are looks at the clock between them too.
     pub(crate) fn find_in(
         &self,
         word: &str,
@@ -450,7 +451,7 @@ impl<'a> Parts<'a> {
         let longest = self.of.first().map_or(0, |(_, part)| part.len());
         let mut here = Stretch::default();
         let (mut from, mut before) = (0, None);
-        for (at, c) in word.char_indices() {
+        for (at, c) in ticks.each(word.char_indices()) {
             let len = here.indexed.len();
             let started = here.letters.last().map_or(0, |letter| letter.0);
             let is_new = before.is_none_or(|before| cut_between(before, c) != Cut::Never);

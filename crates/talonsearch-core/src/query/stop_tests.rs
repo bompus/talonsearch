@@ -639,6 +639,28 @@ fn many_documents_and_long_texts_have_looks_in_them() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Signs that are not indexed make a word no longer, and there can be millions of them after a letter.
+#[test]
+fn signs_that_are_not_indexed_have_looks_between_them_in_a_marked_word() {
+    let dir = std::env::temp_dir().join(format!("talon_stop_signs_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let engine = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+    for (id, sign) in [(1, "\u{301}"), (2, "\u{640}")] {
+        const SIGNS: u64 = 40_000;
+        let body = format!("mug{}", sign.repeat(SIGNS as usize));
+        engine.upsert_batch_live(vec![DocInput { id, body, ..DocInput::default() }]).unwrap();
+        for typed in ["mu*", "*ug*"] {
+            let mut req = parse_query(typed, 10);
+            req.query.set_highlight(true);
+            let n = looks(&engine, &req, 0);
+            // Other loops over the text have half a look for each sign.
+            assert!(n >= id * SIGNS * 5 / 8, "{typed} in {id} documents: {n} looks");
+        }
+    }
+    drop(engine);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The words of several indexes come one list after another.
 #[test]
 fn putting_very_many_words_in_order_has_looks_in_it() {
