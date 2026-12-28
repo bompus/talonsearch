@@ -16,9 +16,11 @@ A statement reads the table as it was when it began. Writes before its last row,
 
 Inside a transaction, `WHERE rowid = 42` gives the row as the transaction has it so far. A search, or a condition without a `rowid`, finds what was there before it, until `COMMIT`.
 
+Numbers that a query gives to `IN` on a text column are compared as texts: `category IN (SELECT n FROM allowed)` finds `'1'` for 1, but not `'01'`, which an ordinary table finds too. With a `LIMIT`, so are those in `category = (SELECT ...)` and `status = (SELECT ...)`. With a `+` before the column, SQLite compares by its own rules and reads every row that the other conditions find: `+category IN (SELECT n FROM allowed)`.
+
 ## Columns for your own fields
 
-**A column is a plain SQL value.** Every query gives what SQLite gives for the values that the columns show, and the index only makes it faster. What only the engine can do goes through the columns `filter` and `sort_by`.
+**A column is a plain SQL value.** Every query gives what SQLite gives for the values that the columns show, and the index only makes it faster. The one exception is `IN` with numbers from a query on a text, as above. What only the engine can do goes through the columns `filter` and `sort_by`.
 
 An index with fields in `filters` has a column for each:
 
