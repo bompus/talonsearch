@@ -227,6 +227,7 @@ mod tests {
             r#"{"id_type":"string"}"#,
             r#"{"fields":{"status":"state"},"unknown_fields":"store"}"#,
             r#"{"id_type":"string","fields":{"id":"sku","status":"state"}}"#,
+            r#"{"filters":{"color":"text"}}"#,
         ]
         .map(|schema| Arc::new(DocMapper::new(&serde_json::from_str(schema).unwrap())));
         let both = |inner: SearchResponse| {
