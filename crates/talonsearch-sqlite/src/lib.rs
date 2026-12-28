@@ -1772,10 +1772,10 @@ unsafe extern "C" fn x_release(vtab: *mut sqlite3_vtab, id: c_int) -> c_int {
 unsafe extern "C" fn x_rollback_to(vtab: *mut sqlite3_vtab, id: c_int) -> c_int {
     catch_unwind(AssertUnwindSafe(|| {
         let vt = &mut *vtab.cast::<TalonVtab>();
-        if let Some(&(_, len)) = vt.savepoints.iter().find(|&&(sp, _)| sp == id) {
-            vt.pending.truncate(len);
-            vt.savepoints.retain(|&(sp, _)| sp <= id);
-        }
+        // SQLite does not tell a table of savepoints from before its first write in the transaction.
+        let known = vt.savepoints.iter().find(|&&(sp, _)| sp == id);
+        vt.pending.truncate(known.map_or(0, |&(_, len)| len));
+        vt.savepoints.retain(|&(sp, _)| sp <= id);
         SQLITE_OK
     }))
     .unwrap_or(SQLITE_ERROR)

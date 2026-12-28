@@ -528,6 +528,66 @@ def check_own_writes(con: sqlite3.Connection, tmp: str) -> None:
     con.execute("DROP TABLE ids")
 
 
+def check_older_savepoints(con: sqlite3.Connection, tmp: str) -> None:
+    """A rollback to a savepoint from before the first write to a table takes back all its writes."""
+    for name in "xy":
+        con.execute(f"CREATE VIRTUAL TABLE {name} USING talonsearch(path='{tmp}/older-{name}')")
+
+    def ids() -> tuple[list[int], list[int]]:
+        """What each table has, as far as a lookup by ID, a search and a client can see."""
+        looked_up = [[i for i in range(9) if con.execute(f"SELECT 1 FROM {t} WHERE rowid = ?", [i]).fetchall()] for t in "xy"]
+        if not con.in_transaction:
+            for name, want in zip("xy", looked_up):
+                assert [row[0] for row in con.execute(f"SELECT rowid FROM {name} ORDER BY rowid")] == want
+                with TalonNativeIndex.open_read_only_live(f"{tmp}/older-{name}") as index:
+                    assert [i for i in range(9) if index.get_doc(i)] == want
+        return tuple(looked_up)
+
+    def write(table: str, i: int) -> None:
+        con.execute(f"INSERT INTO {table}(rowid, title) VALUES (?, 'mug')", [i])
+
+    # The outermost, which is the transaction itself.
+    con.execute("SAVEPOINT a")
+    write("x", 1)
+    con.execute("ROLLBACK TO a")
+    assert ids() == ([], [])
+    write("x", 2)
+    con.execute("ROLLBACK TO a")
+    write("y", 3)
+    con.execute("RELEASE a")
+    assert ids() == ([], [3])
+    # Several from before the first write, with and without a transaction around them.
+    for begin, end in (("BEGIN", "COMMIT"), ("SAVEPOINT z", "RELEASE z")):
+        for back in "abc":
+            for sql in (begin, "SAVEPOINT a", "SAVEPOINT b", "SAVEPOINT c"):
+                con.execute(sql)
+            write("x", 4)
+            con.execute("SAVEPOINT d")
+            write("x", 5)
+            write("y", 5)
+            con.execute("ROLLBACK TO d")
+            assert ids() == ([4], [3]), back
+            write("y", 6)
+            con.execute(f"ROLLBACK TO {back}")
+            assert ids() == ([], [3]), back
+            write("x", 7)
+            assert ids() == ([7], [3]), back
+            con.execute(end)
+            assert ids() == ([7], [3]), back
+            con.execute("DELETE FROM x WHERE rowid = 7")
+    # One that a table knows stays where it is.
+    con.execute("BEGIN")
+    write("x", 1)
+    con.execute("SAVEPOINT a")
+    write("x", 2)
+    write("y", 2)
+    con.execute("ROLLBACK TO a")
+    con.execute("COMMIT")
+    assert ids() == ([1], [3])
+    for name in "xy":
+        con.execute(f"DROP TABLE {name}")
+
+
 def check_own_columns_in_a_transaction(con: sqlite3.Connection, tmp: str) -> None:
     """Own columns beside built-in ones: neither is rounded, and an UPDATE goes on from the row so far."""
     con.execute(f"""CREATE VIRTUAL TABLE o USING talonsearch(path='{tmp}/both', filters='{json.dumps(OWN)}')""")
@@ -592,6 +652,7 @@ def main() -> int:
         check_updates(con, tmp)
         check_operands(con, tmp)
         check_own_writes(con, tmp)
+        check_older_savepoints(con, tmp)
         check_own_columns_in_a_transaction(con, tmp)
 
         con.execute(
