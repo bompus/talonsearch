@@ -190,7 +190,7 @@ impl HitPages {
                 *left -= page.len();
             }
             let goes_on = matches!(self.rest, Rest::Ranked { last: false, .. });
-            let ended = page.len() < want && !goes_on;
+            let ended = self.left == Some(0) || (page.len() < want && !goes_on);
             if let Some(id) = self.req.only_doc {
                 page.retain(|h| h.ext_id == id);
                 if page.is_empty() && !ended {
@@ -210,7 +210,7 @@ impl HitPages {
                 _ => &none,
             };
             let hits = read_hits(all_of(&self.snap), schema, &self.req, false, &page, words)?;
-            let ended = ended || self.left == Some(0) || self.req.only_doc.is_some();
+            let ended = ended || self.req.only_doc.is_some();
             return Ok((hits, (!ended).then_some(self)));
         }
     }
@@ -546,6 +546,14 @@ mod tests {
                 let got: Vec<u64> =
                     all_pages(&eng, &req, None, || ()).into_iter().map(|r| r.0).collect();
                 assert_eq!(got, want, "{req:?}");
+            }
+            // Behind the limit or within it.
+            let Some(second) = whole.get(1) else { continue };
+            (req.only_doc, req.need_scores) = (Some(second.0), true);
+            for (limit, want) in [(1, vec![]), (2, vec![second.0])] {
+                let got = all_pages(&eng, &req, Some(limit), || ());
+                let got: Vec<u64> = got.into_iter().map(|r| r.0).collect();
+                assert_eq!(got, want, "{limit} {req:?}");
             }
         }
         assert!(largest > 4 * PAGE);
