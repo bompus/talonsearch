@@ -145,7 +145,7 @@ function fastCore(): string {
 }
 
 function compare(older: string, limit: number): boolean {
-  const tmp = os.tmpdir();
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "count_"));
   const corpus = path.join(tmp, "corpus.jsonl");
   generateProtocolV2Corpus(corpus, DOCS + (SEGMENTS + 1) * SMALL + WRITTEN);
   const lines = fs.readFileSync(corpus, "utf8").trimEnd().split("\n");
