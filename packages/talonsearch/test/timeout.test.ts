@@ -85,7 +85,7 @@ test("the server stops a search on every route, whatever limit it asks for", asy
   expect(searches).toContainEqual(expect.objectContaining({ stopped: true, index: "one,two" }));
   expect(searches).toContainEqual(expect.objectContaining({ stopped: true, index: "one" }));
   // One of them alone takes less than the limit.
-  const requests = Array.from({ length: 128 }, () => ({ q: `"${"mug ".repeat(20)}tea"` }));
+  const requests = Array.from({ length: 128 }, () => ({ q: `"${"mug ".repeat(120)}tea"` }));
   const started = performance.now();
   expect(await answer("/indexes/one/msearch", { requests })).toMatchObject(stopped);
   expect(performance.now() - started).toBeLessThan(2000);
