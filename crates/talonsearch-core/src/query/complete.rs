@@ -28,7 +28,8 @@ use std::collections::BinaryHeap;
 use std::io;
 use std::sync::Arc;
 
-/// Words of one segment that are looked at. The dictionary holds them in pieces of 1,024.
+/// Words of one segment that are looked at. The dictionary holds them in pieces of 1,024. Of those in memory,
+/// so many of the most common ones are kept.
 const MAX_WORDS: u32 = 65_536;
 /// Documents of a word that are looked at to count it. More are estimated from these.
 const STEPS: usize = 256;
@@ -248,7 +249,7 @@ impl Known {
     }
 }
 
-/// The same of the documents in memory, all of them.
+/// The same of the documents in memory, each of which counts.
 fn in_memory(
     index: usize,
     &Part { l0, clock, .. }: &Part<'_>,
@@ -265,7 +266,16 @@ fn in_memory(
     };
     let mut found = Vec::new();
     let ticks = Ticks::new(clock);
+    let keep_common = |words: &mut Vec<(&String, f64, Vec<Place>)>| {
+        if words.len() > MAX_WORDS as usize {
+            ticks.select(words, MAX_WORDS as usize, |a, b| {
+                b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0))
+            });
+            words.truncate(MAX_WORDS as usize);
+        }
+    };
     for part in l0.read().iter() {
+        let mut words = Vec::new();
         let filter = TableFilter::new(part, filter, &ticks);
         let is_asked = |stem: &str| {
             ticks.tick(1);
@@ -280,20 +290,27 @@ fn in_memory(
             let slots = docs.clone().map(|d| part.base + d);
             let places: Vec<Place> = slots.take(PLACES).map(|slot| (index, MEMORY, slot)).collect();
             if !places.is_empty() {
-                found.push((stem.clone(), docs.count() as f64, places));
+                words.push((stem, docs.count() as f64, places));
+                if words.len() == 2 * MAX_WORDS as usize {
+                    keep_common(&mut words);
+                }
             }
         }
+        keep_common(&mut words);
+        found.extend(words.into_iter().map(|(stem, n, places)| (stem.clone(), n, places)));
     }
     found
 }
 
-/// For each stem, the words in some texts that start with what was typed, and how often.
+/// For each stem that is `wanted`, the words in some texts that start with what was typed, and how often. A long
+/// text can have millions of others.
 type Forms = FxHashMap<String, FxHashMap<String, u32>>;
 
 fn read_forms(
     doc: &DocInput,
     typed: &str,
     analyzer: Analyzer,
+    wanted: &FxHashMap<String, Known>,
     forms: &mut Forms,
     ticks: &Ticks<'_>,
 ) {
@@ -305,8 +322,11 @@ fn read_forms(
             }
             with_lower(written, |word| {
                 if word.len() > typed.len() && word.starts_with(typed) {
-                    let known = forms.entry(analyzer.stem_lower(word).into_owned()).or_default();
-                    *known.entry(shown(written)).or_default() += 1;
+                    let stem = analyzer.stem_lower(word);
+                    if wanted.contains_key(&*stem) {
+                        let known = forms.entry(stem.into_owned()).or_default();
+                        *known.entry(shown(written)).or_default() += 1;
+                    }
                 }
             });
             true
@@ -446,9 +466,11 @@ pub(crate) fn complete<'a>(
     } else {
         segments.iter().map(start).unzip()
     };
+    let ticks = &Ticks::new(clock);
     let mut all: FxHashMap<String, Known> = FxHashMap::default();
     for (p, part) in parts.iter().enumerate() {
         for (stem, n, places) in in_memory(p, part, filter, &starts, &short) {
+            ticks.tick(1);
             all.entry(stem).or_default().add(n, places);
         }
     }
@@ -473,14 +495,15 @@ pub(crate) fn complete<'a>(
         let mut most_left = all_unnamed;
 
         // Only words that can still be among the first `want` are worth counting everywhere.
-        let mut docs: Vec<f64> = all.values().map(|k| k.docs).collect();
+        let mut docs: Vec<f64> = ticks.each(all.values()).map(|k| k.docs).collect();
         let enough = if docs.len() > want {
-            *docs.select_nth_unstable_by(want, |a, b| b.total_cmp(a)).1
+            ticks.select(&mut docs, want, |a, b| b.total_cmp(a));
+            docs[want]
         } else {
             0.0
         };
         let mut open: Vec<(f64, &String, &mut Known)> = Vec::new();
-        for (stem, known) in &mut all {
+        for (stem, known) in ticks.each(all.iter_mut()) {
             let seen = known.segments.iter().map(|&i| unnamed[i]).sum::<f64>();
             let most = known.docs + (all_unnamed - seen);
             if most < enough {
@@ -495,7 +518,7 @@ pub(crate) fn complete<'a>(
             b.0.total_cmp(&a.0).then(b.2.docs.total_cmp(&a.2.docs)).then_with(|| a.1.cmp(b.1))
         };
         if open.len() > budget {
-            open.select_nth_unstable_by(budget, first);
+            ticks.select(&mut open, budget, first);
             most_left = open[budget..].iter().fold(most_left, |most, word| most.max(word.0));
             open.truncate(budget);
         }
@@ -534,14 +557,15 @@ pub(crate) fn complete<'a>(
         }
 
         let last = most_left == 0.0 || want == MOST_NAMED || counts == MOST_COUNTS;
-        let sure = all.iter().filter(|(_, k)| k.docs > 0.0 && (last || k.docs >= most_left));
+        let sure =
+            ticks.each(all.iter()).filter(|(_, k)| k.docs > 0.0 && (last || k.docs >= most_left));
         let mut sure: Vec<_> = sure.collect();
         let first = |(a, x): &(&String, &Known), (b, y): &(&String, &Known)| {
             y.docs.total_cmp(&x.docs).then_with(|| a.cmp(b))
         };
         // Of nearly every word a longer form is found, so more are not read.
         if sure.len() > MOST_NAMED {
-            sure.select_nth_unstable_by(MOST_NAMED, first);
+            ticks.select(&mut sure, MOST_NAMED, first);
             sure.truncate(MOST_NAMED);
         }
         sure.sort_unstable_by(first);
@@ -562,7 +586,7 @@ pub(crate) fn complete<'a>(
                     None => parts[index].l0.doc_at(doc),
                 };
                 if let Some(doc) = doc {
-                    read_forms(&doc, &typed, analyzer, &mut forms, &ticks);
+                    read_forms(&doc, &typed, analyzer, &all, &mut forms, &ticks);
                 }
             }
             // One with the accents that were typed, of those the most common form, and of two equally
@@ -588,5 +612,44 @@ pub(crate) fn complete<'a>(
         } else {
             segments.iter_mut().map(name).collect()
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// To free the forms of millions of words takes seconds, and nothing can stop that.
+    #[test]
+    fn only_forms_of_words_that_can_be_told_are_kept() {
+        let words = (0..1_000).map(|n| format!("aa{n} ")).collect::<Vec<_>>().concat();
+        let doc = DocInput { body: words + "Aabest aabest", ..DocInput::default() };
+        let wanted = std::iter::once(("aabest".to_owned(), Known::default())).collect();
+        let mut forms = Forms::default();
+        let clock = Clock::new(Some(0), None);
+        let ticks = Ticks::new(&clock);
+        read_forms(&doc, "aa", Analyzer::default(), &wanted, &mut forms, &ticks);
+        assert_eq!(forms.keys().collect::<Vec<_>>(), ["aabest"]);
+        assert_eq!(forms["aabest"].values().sum::<u32>(), 2);
+    }
+
+    /// Documents in memory are not in pieces as a dictionary is, and one can have millions of words.
+    #[test]
+    fn of_very_many_words_in_memory_the_most_common_are_kept() {
+        let dir = std::env::temp_dir().join(format!("talon_words_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = crate::TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+        let words = (0..2 * MAX_WORDS + 9_000).map(|n| format!("aa{n} "));
+        let docs = [(1, words.collect::<Vec<_>>().concat() + "aabest"), (2, "aabest".into())];
+        let doc = |(id, body)| DocInput { id, body, ..DocInput::default() };
+        engine.upsert_batch_live(docs.map(doc).to_vec()).unwrap();
+        let snap = engine.snap.load();
+        let clock = Clock::new(Some(0), None);
+        let part = Part::new(None, &snap.segments, &snap.tombstones, &snap.l0, &clock);
+        let found = in_memory(0, &part, &FilterSpec::default(), &["aa".into()], &[]);
+        assert_eq!(found.len(), MAX_WORDS as usize);
+        assert!(found.iter().any(|(stem, n, _)| stem == "aabest" && *n > 1.0));
+        drop(engine);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

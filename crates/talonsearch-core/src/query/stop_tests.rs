@@ -639,6 +639,27 @@ fn many_documents_and_long_texts_have_looks_in_them() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// One text in memory can have more words that start with the typed letters than all documents of a usual index.
+#[test]
+fn a_completion_of_very_many_words_has_looks_in_it() {
+    const WORDS: u64 = 80_000;
+    let dir = std::env::temp_dir().join(format!("talon_stop_completion_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let engine = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+    let words: Vec<_> = (0..WORDS).map(|n| format!("aa{n}")).collect();
+    let docs = [(1, words.join(" ") + " aabest"), (2, "aabest".into())];
+    let doc = |(id, body)| DocInput { id, body, ..DocInput::default() };
+    engine.upsert_batch_live(docs.map(doc).to_vec()).unwrap();
+    let (deadline, looks) = Deadline::at_look(u64::MAX);
+    let req = CompleteRequest { deadline: Some(deadline), ..CompleteRequest::new("aa") };
+    assert_eq!(engine.complete(&req).unwrap().completions[0], "aabest");
+    let n = looks.count.load(Relaxed);
+    // To find the words takes most of them, and to put them together the last 100,000.
+    assert!(n >= 750_000, "{n} looks");
+    drop(engine);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Signs that are not indexed make a word no longer, and there can be millions of them after a letter.
 #[test]
 fn signs_that_are_not_indexed_have_looks_between_them_in_a_marked_word() {
