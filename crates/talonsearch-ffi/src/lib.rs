@@ -1,7 +1,9 @@
 mod napi;
 pub use napi::napi_register_module_v1;
 
-use serde::{Deserialize, Serialize};
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::cell::RefCell;
 use std::ffi::{CStr, CString};
@@ -16,9 +18,9 @@ use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::{
     changed_number, default_threads, is_damaged, is_search_timeout, is_search_too_large, pack_json,
-    read_asked, read_json, spelling_hint, write_answer, CompleteBody, DocMapper, DocPatch, DocRef,
-    IdsRequest, IndexSizes, Mapped, MatchingIds, PlainDoc, SearchBody, SeveralIndexes, SyncReport,
-    TalonEngine,
+    read_asked, read_json, spelling_hint, write_answer, AskedFilter, CompleteBody, DocMapper,
+    DocPatch, DocRef, IdsRequest, IndexSizes, Mapped, MatchingIds, PlainDoc, SearchBody,
+    SeveralIndexes, SyncReport, TalonEngine,
 };
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -473,7 +475,7 @@ fn execute(engine: &TalonEngine, mapper: &DocMapper, cmd: FfiCommand) -> FfiResp
 /// A large command as the clients write it, whose documents are read on several threads.
 fn read_large_upsert(mapper: &DocMapper, raw: &str) -> Option<FfiCommand> {
     let docs = raw.strip_prefix(r#"{"op":"upsert","docs":"#)?.strip_suffix('}')?;
-    let docs = mapper.parse_large_array(docs.as_bytes())?;
+    let docs = mapper.parse_large_array(docs)?;
     Some(FfiCommand::Upsert { doc: None, docs: Some(docs) })
 }
 
@@ -509,9 +511,28 @@ fn to_json(answer: FfiResponse) -> Vec<u8> {
 }
 
 /// Reads a search as this library's clients write it. The other way explains what is wrong.
-fn read_search(raw: &str) -> Option<FfiCommand> {
-    let body = ["{", raw.strip_prefix(r#"{"op":"search","#)?].concat();
-    read_asked(body.as_bytes()).ok().map(FfiCommand::Search)
+fn read_search(mapper: &DocMapper, raw: &str) -> Option<Result<SearchRequest, String>> {
+    struct Command<'a>(&'a DocMapper);
+    impl<'de> Visitor<'de> for Command<'_> {
+        type Value = Result<SearchRequest, String>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a search")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            // `op`, as the text begins with it.
+            map.next_entry::<IgnoredAny, IgnoredAny>()?;
+            let body = SearchBody::deserialize(MapAccessDeserializer::new(map))?;
+            Ok(body.into_search_request(self.0))
+        }
+    }
+    if !raw.starts_with(r#"{"op":"search","#) || changed_number(raw.as_bytes()).is_some() {
+        return None;
+    }
+    let mut text = serde_json::Deserializer::from_str(raw);
+    let request = text.deserialize_map(Command(mapper)).ok()?;
+    text.end().is_ok().then_some(request)
 }
 
 /// Whether the program around this library is JavaScript, which rounds large numbers before it sends them.
@@ -535,7 +556,10 @@ pub extern "C" fn talon_from_javascript() {
 
 pub(crate) fn exec_json(engine: &TalonEngine, raw: &str) -> Vec<u8> {
     let mapper = caller_mapper(engine.mapper());
-    let typed = read_large_upsert(mapper, raw).or_else(|| read_search(raw));
+    if let Some(request) = read_search(mapper, raw) {
+        return to_json(answer_search(engine.mapper(), request, |r| engine.search(r)));
+    }
+    let typed = read_large_upsert(mapper, raw);
     let typed = typed.or_else(|| mapper.is_plain().then(|| read_plain(mapper, raw)).flatten());
     let cmd = typed.map_or_else(
         || {
@@ -606,8 +630,8 @@ pub(crate) fn run_search_fast(
     req.enable_proximity_boost = (flags & FLAG_PROXIMITY_BOOST) != 0;
     if let Some(filter) = filter {
         let mapper = caller_mapper(engine.mapper());
-        let filter = read_asked(filter.as_bytes()).map_err(refused)?;
-        req.filter = mapper.read_optional_filter(filter).map_err(refused)?;
+        let filter = read_asked::<AskedFilter>(filter.as_bytes()).map_err(refused)?;
+        req.filter = mapper.read_filter(filter).map_err(refused)?;
     }
     // Beside a filter that names a customer too, neither may widen the other.
     if (flags & FLAG_HAS_CUSTOMER) != 0 {
@@ -1490,14 +1514,25 @@ mod tests {
                 }
                 raw += "}";
                 for mapper in [engine.mapper(), engine.mapper().for_javascript()] {
-                    let short = read_search(&raw)
-                        .or_else(|| is_plain.then(|| read_plain(mapper, &raw)).flatten());
+                    let long = || {
+                        let value = read_json(raw.as_bytes()).map_err(|e| e.to_string())?;
+                        read_mapped_command(mapper, value)
+                    };
+                    if let Some(short) = read_search(mapper, &raw) {
+                        let long = long().and_then(|command| match command {
+                            FfiCommand::Search(body) => body.into_search_request(mapper),
+                            other => Err(format!("{other:?}")),
+                        });
+                        assert_eq!(format!("{short:?}"), format!("{long:?}"), "{raw}");
+                        read += 1;
+                        continue;
+                    }
+                    let short = is_plain.then(|| read_plain(mapper, &raw)).flatten();
                     let Some(short) = short else {
                         left += 1;
                         continue;
                     };
-                    let long = read_json(raw.as_bytes()).map_err(|e| e.to_string());
-                    let long = long.and_then(|value| read_mapped_command(mapper, value));
+                    let long = long();
                     // One document or ID is the same as a list with it.
                     let listed = |command: FfiCommand| match command {
                         FfiCommand::Upsert { doc: Some(doc), docs: None } => {

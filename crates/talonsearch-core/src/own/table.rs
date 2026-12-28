@@ -1,7 +1,7 @@
 //! The own fields of documents in memory, and of those that a segment is made of.
 
 use super::filter::{Check, OwnFilter};
-use super::values::{empty_key, number_key, read_new, text_key, SortKey, Values};
+use super::values::{empty_key, number_key, read_new, text_key, Extras, SortKey, Values};
 use super::{DiskOrder, FieldKind};
 use crate::clock::Ticks;
 use crate::doc::FilterSpec;
@@ -86,7 +86,7 @@ impl Table {
         &mut self,
         schema: &IndexSchema,
         texts: [&str; 3],
-        extra: &str,
+        extra: &Extras<'_>,
     ) -> io::Result<()> {
         let fields = &schema.fields.own;
         if self.fields.is_empty() {
@@ -162,9 +162,12 @@ impl Table {
         })
     }
 
-    /// The key that `keep_key` made for the document at a place.
-    pub(crate) fn sort_key(&self, place: u32) -> SortKey {
-        self.keys[place as usize]
+    /// The key that `keep_key` made for the document at a place. `None` when own fields decide nothing.
+    #[inline]
+    pub(crate) fn sort_key(&self, place: u32) -> Option<SortKey> {
+        let key = self.keys.get(place as usize).copied();
+        debug_assert_eq!(key.is_some(), self.is_ordered());
+        key
     }
 
     /// Makes the `sort_key` of the last document, which searches compare more often than it changes.

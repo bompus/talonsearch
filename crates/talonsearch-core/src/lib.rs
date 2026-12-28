@@ -128,7 +128,7 @@ pub use crate::fields::FieldList;
 pub use crate::ids_request::IdsRequest;
 pub use crate::ingest::{ArrivingBatch, SyncReport, UpdateReport};
 pub use crate::json::{
-    changed_number, read_asked, read_json, read_json_object, with_all_digits, Asked,
+    changed_number, read_asked, read_json, read_json_object, with_all_digits, Asked, AskedFilter,
 };
 pub use crate::maintenance::{set_memory_sweep, FillThreads, JobStats};
 pub use crate::mapping::{

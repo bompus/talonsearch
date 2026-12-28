@@ -127,9 +127,9 @@ pub(crate) fn read_after(
     let one = |(sort, value): (&OwnSort, &Value)| match &sort.by {
         SortBy::Id => read_id(value).map(After::Id),
         _ if value.is_null() => Ok(After::None),
-        SortBy::Field(name, FieldKind::Text) => {
-            text_of(value, js).map(After::Text).map_err(|why| format!("`after`: `{name}` {why}"))
-        }
+        SortBy::Field(name, FieldKind::Text) => text_of(value.clone(), js)
+            .map(After::Text)
+            .map_err(|why| format!("`after`: `{name}` {why}")),
         SortBy::Field(name, kind) => match span(*kind, value, js) {
             Ok(Some((first, _))) => Ok(After::Number(first.to_bits())),
             Ok(None) => Ok(After::None),

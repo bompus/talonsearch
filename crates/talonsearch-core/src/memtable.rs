@@ -5,7 +5,7 @@ use crate::doc::{DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, Sor
 use crate::fields::FieldList;
 use crate::own::order::{Order as SortOrder, SortValue, TableOrder};
 use crate::own::tally::Tally;
-use crate::own::{sort_key_of, Check, DiskOrder, FieldKind, OwnCount, SortKey, Table};
+use crate::own::{sort_key_of, Check, DiskOrder, Extras, FieldKind, OwnCount, SortKey, Table};
 use crate::query::{ScoreWindow, WINDOW, WINDOW_LAST, WINDOW_STEPS};
 use crate::schema::IndexSchema;
 use crate::segment::pack_status_key;
@@ -175,6 +175,7 @@ impl L0Inner {
         was_live
     }
 
+    #[inline]
     fn canonical_key(&self, place: u32) -> CanonicalKey {
         let doc = &self.docs[place as usize].doc;
         (doc.tenant_id, self.place_key(place, doc), doc.id)
@@ -182,11 +183,7 @@ impl L0Inner {
 
     #[inline]
     fn place_key(&self, place: u32, doc: &DocInput) -> SortKey {
-        if self.own.is_ordered() {
-            self.own.sort_key(place)
-        } else {
-            key_without_fields(doc)
-        }
+        self.own.sort_key(place).unwrap_or_else(|| key_without_fields(doc))
     }
 }
 
@@ -194,6 +191,8 @@ impl L0Inner {
 pub(crate) struct TableFilter<'a> {
     /// `None` when it allows every document.
     filter: Option<&'a FilterSpec>,
+    /// Whether it has conditions that neither `allows` nor `own` has.
+    has_more: bool,
     own: Vec<(usize, Check)>,
     /// Of asking whether it allows one.
     steps: u32,
@@ -203,8 +202,9 @@ pub(crate) struct TableFilter<'a> {
 impl<'a> TableFilter<'a> {
     pub(crate) fn new(table: &L0Inner, filter: &'a FilterSpec, ticks: &'a Ticks<'a>) -> Self {
         let own = if filter.own.is_empty() { Vec::new() } else { table.own.checks(filter, ticks) };
+        let has_more = !filter.has_only_customer_and_own();
         let steps = filter.steps();
-        Self { filter: (!filter.is_empty()).then_some(filter), own, steps, ticks }
+        Self { filter: (!filter.is_empty()).then_some(filter), has_more, own, steps, ticks }
     }
 
     /// Whether it allows the document at a place in the table it was made for.
@@ -225,7 +225,7 @@ impl<'a> TableFilter<'a> {
         if self.steps > 1 {
             self.ticks.tick(self.steps);
         }
-        filter.matches_built_in(&table.docs[place as usize].doc)
+        (!self.has_more || filter.matches_built_in(&table.docs[place as usize].doc))
             && table.own.passes(place, &self.own)
     }
 }
@@ -442,6 +442,11 @@ impl<'a> L0Parts<'a> {
         let part = self.iter().filter(|p| p.base <= slot).last()?;
         let place = (slot - part.base) as usize;
         (place < part.docs.len()).then_some((part, place))
+    }
+
+    /// Where the document in a slot goes among those with equal scores.
+    pub(crate) fn canonical_key(&self, slot: u32) -> Option<CanonicalKey> {
+        self.at(slot).map(|(part, place)| part.canonical_key(place as u32))
     }
 
     /// Each table that has some of `slots`, and their places there.
@@ -1483,11 +1488,6 @@ impl L0Memtable {
         self.read().iter().any(|part| part.own.has_several(field))
     }
 
-    /// Where the document in a slot goes among those with equal scores.
-    pub(crate) fn canonical_key_at(&self, slot: u32) -> Option<CanonicalKey> {
-        self.read().at(slot).map(|(part, place)| part.canonical_key(place as u32))
-    }
-
     /// The caller's string ID of the document in a slot.
     pub fn key_at(&self, slot: u32) -> Option<String> {
         self.at(slot, |doc| doc.key.clone())
@@ -2125,6 +2125,9 @@ impl Page {
             CanonicalKey::default()
         };
         let hit = (L0Hit::new(part.base + place, doc, score, body_pos), key);
+        if self.hits.is_empty() {
+            self.hits.reserve(16);
+        }
         self.hits.push(hit);
         if self.hits.len() >= self.limit.saturating_mul(2).max(64) {
             self.cut();
@@ -2400,7 +2403,8 @@ impl<'a> Group<'a> {
     fn add(&mut self, doc: DocInput) -> std::io::Result<()> {
         let has_own = !self.schema.fields.own.is_empty();
         let own = if has_own {
-            let read = self.own.push(self.schema, [&doc.title, &doc.code, &doc.body], &doc.extra);
+            let extra = Extras::read(&doc.extra);
+            let read = self.own.push(self.schema, [&doc.title, &doc.code, &doc.body], &extra);
             self.own.keep_key();
             read
         } else {

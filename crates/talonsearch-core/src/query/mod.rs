@@ -515,12 +515,20 @@ impl<'a> Part<'a> {
         })
     }
 
+    /// Where each of the hits in memory goes among those with equal scores.
+    fn keys_in_memory(&self, hits: &[InternalHit]) -> Vec<CanonicalKey> {
+        let l0 = self.l0.read();
+        let key = |h: &InternalHit| {
+            l0.canonical_key(h.internal_doc).unwrap_or((u32::MAX, [u64::MAX; 2], h.ext_id))
+        };
+        hits.iter().map(key).collect()
+    }
+
     /// Where a hit goes among those with equal scores. The documents of its segment from there up to the
     /// number that comes with it differ only in their ID.
     fn canonical_key(&self, h: &InternalHit) -> (CanonicalKey, u32) {
         if h.seg_idx == usize::MAX {
-            let key = self.l0.canonical_key_at(h.internal_doc);
-            (key.unwrap_or((u32::MAX, [u64::MAX; 2], h.ext_id)), 0)
+            (self.keys_in_memory(std::slice::from_ref(h))[0], 0)
         } else {
             self.segments[h.seg_idx].canonical_key(h.internal_doc)
         }
@@ -1618,19 +1626,29 @@ fn order_equal(part: Part<'_>, hits: &mut [InternalHit], need: usize) {
     let live = hits.partition_point(|h| h.seg_idx != usize::MAX);
     let ticks = Ticks::new(part.clock);
     ticks.tick_list((hits.len() - live) as u32);
-    let key = |hit: &InternalHit| {
-        ticks.tick(1);
-        part.canonical_key(hit)
-    };
-    let numbered = hits[live..].iter().enumerate();
-    let mut keys: BinaryHeap<_> = numbered.map(|(i, h)| Reverse((key(h).0, i))).collect();
     let mut from = hits[..live].to_vec();
-    let next = || keys.pop().map(|Reverse((_, i))| hits[live + i]);
-    from.extend(std::iter::from_fn(next).take(need));
+    let mut keys_in_memory = Vec::new();
+    if live < hits.len() {
+        let numbered = part.keys_in_memory(&hits[live..]).into_iter().enumerate();
+        let mut keys: BinaryHeap<_> = numbered.map(|(i, key)| Reverse((key, i))).collect();
+        for Reverse((key, i)) in std::iter::from_fn(|| keys.pop()).take(need) {
+            from.push(hits[live + i]);
+            keys_in_memory.push(key);
+        }
+    }
+    // Of the first of those that are left in a run.
+    let key = |rest: &[InternalHit]| {
+        ticks.tick(1);
+        if rest[0].seg_idx == usize::MAX {
+            (keys_in_memory[keys_in_memory.len() - rest.len()], 0)
+        } else {
+            part.canonical_key(&rest[0])
+        }
+    };
     let mut runs: Vec<Run<'_>> = from
         .chunk_by(|a, b| a.seg_idx == b.seg_idx)
         .map(|rest| {
-            let (key, alike_to) = key(&rest[0]);
+            let (key, alike_to) = key(rest);
             Run { rest, key, alike_to }
         })
         .collect();
@@ -1643,7 +1661,7 @@ fn order_equal(part: Part<'_>, hits: &mut [InternalHit], need: usize) {
             Some(next) if next.internal_doc < run.alike_to => {
                 run.key.2 = next.ext_id;
             }
-            Some(next) => (run.key, run.alike_to) = key(next),
+            Some(_) => (run.key, run.alike_to) = key(run.rest),
             None => {
                 runs.swap_remove(first);
             }

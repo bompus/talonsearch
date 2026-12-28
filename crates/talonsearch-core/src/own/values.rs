@@ -3,11 +3,11 @@
 use super::{
     DiskOrder, FieldKind, OwnFields, MAX_TEXT_VALUE_BYTES, MAX_VALUES_PER_FIELD, SORTED_BY,
 };
-use crate::json::{changed_number, fields_of, has_doubtful, is_too_deep};
+use crate::json::{changed_number, fields_of, has_doubtful, is_too_deep, short_number};
 use crate::mapping::{kind_of, AnyGiven, Given, MAX_JS_INTEGER};
 use crate::number::{self, Read};
 use crate::segment::pack_status_key;
-use serde::de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor};
+use serde::de::{DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
@@ -330,11 +330,17 @@ pub(super) fn span(kind: FieldKind, value: &Value, js: bool) -> Moment {
 }
 
 /// A text given to a filter.
-pub(super) fn text_of(value: &Value, js: bool) -> Result<String, String> {
-    if is_rounded(value, js) {
-        return Err(rounded(value));
+pub(super) fn text_of(value: Value, js: bool) -> Result<String, String> {
+    if is_rounded(&value, js) {
+        return Err(rounded(&value));
     }
-    text(value).map(Cow::into_owned)
+    if let Cow::Owned(text) = text(&value)? {
+        return Ok(text);
+    }
+    match value {
+        Value::String(text) => Ok(text),
+        value => Err(format!("must be text, not {}", kind_of(&value))),
+    }
 }
 
 /// The values that a document has in a field: one, a list of them, or none. Null and empty text are no
@@ -402,11 +408,16 @@ pub(crate) fn plain_values(kind: FieldKind, value: &Value) -> Vec<Value> {
     }
 }
 
+/// Whether a value is a text that a field of this kind takes as it is.
+pub(crate) fn is_plain_text(kind: FieldKind, text: &str) -> bool {
+    kind == FieldKind::Text && text.len() <= MAX_TEXT_VALUE_BYTES
+}
+
 /// Checks a value of the field `name` in a document.
 pub(crate) fn check(name: &str, kind: FieldKind, value: &Value, js: bool) -> Result<(), String> {
     // Most have one value of the usual kind.
     let is_right = match value {
-        Value::String(text) => kind == FieldKind::Text && text.len() <= MAX_TEXT_VALUE_BYTES,
+        Value::String(text) => is_plain_text(kind, text),
         Value::Number(number) if kind == FieldKind::Number => {
             number.as_f64().is_some_and(|number| number.abs() < number::EXACT)
         }
@@ -425,7 +436,7 @@ pub(crate) fn read_new(
     fields: &OwnFields,
     texts_in: [Option<usize>; 3],
     texts: [&str; 3],
-    extra: &str,
+    extra: &Extras<'_>,
     mut each: impl FnMut(usize, Values<'_>),
 ) -> Result<(), String> {
     let mut seen = 0u128;
@@ -486,39 +497,57 @@ impl<'de> Deserialize<'de> for Skipped {
     }
 }
 
-/// Calls `each` with the place and the values of every own field that `extra` has, the JSON of
-/// `DocInput::extra`. Passes over what cannot be read, and gives the first reason.
+/// The fields that `DocInput::extra` has, each with its JSON.
+pub(crate) struct Extras<'a> {
+    pub(crate) json: &'a str,
+    pub(crate) fields: serde_json::Result<Vec<(Cow<'a, str>, &'a str)>>,
+}
+
+impl<'a> Extras<'a> {
+    pub(crate) fn read(json: &'a str) -> Self {
+        let fields = if json.is_empty() { Ok(Vec::new()) } else { fields_of(json) };
+        Self { json, fields }
+    }
+}
+
+/// Calls `each` with the place and the values of every own field that `extra` has. Passes over what cannot be
+/// read, and gives the first reason.
 pub(crate) fn read_extra(
     fields: &OwnFields,
-    extra: &str,
+    extra: &Extras<'_>,
     mut each: impl FnMut(usize, Values<'_>),
 ) -> Result<(), String> {
-    if fields.is_empty() || extra.is_empty() {
+    if fields.is_empty() {
         return Ok(());
     }
-    let wrong = |e| format!("the extra fields of a document cannot be read: {e}");
+    let wrong =
+        |e: &dyn fmt::Display| format!("the extra fields of a document cannot be read: {e}");
     let (mut done, mut is_doubtful, mut seen) = (Ok(()), false, 0u128);
-    for (name, json) in fields_of(extra).map_err(wrong)? {
-        let Some((at, kind)) = fields.find(&name) else {
+    for (name, json) in extra.fields.as_ref().map_err(|e| wrong(e))? {
+        let Some((at, kind)) = fields.find(name) else {
             if !json.starts_with('"') || json.contains('\\') {
-                serde_json::from_str::<Skipped>(json).map_err(wrong)?;
+                serde_json::from_str::<Skipped>(json).map_err(|e| wrong(&e))?;
                 if is_too_deep(json.as_bytes()) {
-                    return Err(wrong(serde_json::Error::custom("recursion limit exceeded")));
+                    return Err(wrong(&"recursion limit exceeded"));
                 }
             }
             continue;
         };
         // `parse_extra` would show the last value only, and a filter find both.
         if seen >> at & 1 == 1 {
-            return Err(wrong(serde_json::Error::custom(format!("duplicate field `{name}`"))));
+            return Err(wrong(&format!("duplicate field `{name}`")));
         }
         seen |= 1 << at;
         let text = json.strip_prefix('"').and_then(|text| text.strip_suffix('"'));
         let given = if let Some(text) = text.filter(|text| !text.contains('\\')) {
             Given::Text(text.into())
+        } else if let Some((number, _)) =
+            short_number(json.as_bytes(), 0).filter(|(_, end)| *end == json.len())
+        {
+            Given::Other(number.into())
         } else {
             let mut value = serde_json::Deserializer::from_str(json);
-            AnyGiven::<true>.deserialize(&mut value).map_err(wrong)?
+            AnyGiven::<true>.deserialize(&mut value).map_err(|e| wrong(&e))?
         };
         is_doubtful |= matches!(&given, Given::Other(value) if has_doubtful(value));
         let value = match read_one(kind, given) {
@@ -536,7 +565,7 @@ pub(crate) fn read_extra(
     }
     // Of a document that a program made by itself. All others were read with a look at this.
     if is_doubtful && done.is_ok() {
-        if let Some(number) = changed_number(extra.as_bytes()) {
+        if let Some(number) = changed_number(extra.json.as_bytes()) {
             done = Err(format!(
                 "{number} has more digits than a number keeps exactly; send it as text"
             ));
@@ -577,7 +606,9 @@ pub(crate) fn empty_key(kind: FieldKind) -> u64 {
 pub(crate) fn sort_key_of(fields: &OwnFields, order: DiskOrder, extra: &str) -> SortKey {
     let mut key = empty_sort_key(fields, order);
     // What cannot be read was refused when the document came in.
-    let _ = read_extra(fields, extra, |at, values| add_to_key(&mut key, order, at, &values));
+    let _ = read_extra(fields, &Extras::read(extra), |at, values| {
+        add_to_key(&mut key, order, at, &values);
+    });
     key
 }
 

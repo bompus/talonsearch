@@ -279,13 +279,12 @@ fn pack_field(
                 .push((Is::Ranks, column::pack(&ranks_of(&lower, |texts| texts.sort_unstable()))?));
         }
     }
+    let most = (docs as usize / DOCS_FOR_A_SET).clamp(FEW_SETS, MOST_SETS);
+    // Each text here is in a document.
+    let mut sets = Sets::new(most, texts.len() <= most);
     drop(texts);
     let count = values.len();
     let mut present = vec![0u8; (docs as usize).div_ceil(8)];
-    let mut sets = Sets {
-        most: (docs as usize / DOCS_FOR_A_SET).clamp(FEW_SETS, MOST_SETS),
-        found: Some(FxHashMap::default()),
-    };
     // With one value at most, there is one for every document in the end.
     let fill_missing = !has_several && count < docs as usize;
     let mut one_each = Vec::with_capacity(if fill_missing { docs as usize } else { 0 });
@@ -347,13 +346,32 @@ fn pack_field(
 /// The documents of each different value, or `None` once there are more than `most`.
 struct Sets {
     most: usize,
-    found: Option<FxHashMap<u64, Vec<u32>>>,
+    found: Option<Vec<(f64, Vec<u32>)>>,
+    /// Where each value is in `found`, by its bits.
+    places: FxHashMap<u64, usize>,
+    /// The value before, as many documents have the same as the one before them.
+    last: Option<(u64, usize)>,
 }
 
 impl Sets {
+    fn new(most: usize, are_few: bool) -> Self {
+        let found = are_few.then(Vec::new);
+        Self { most, found, places: FxHashMap::default(), last: None }
+    }
+
     fn add(&mut self, value: f64, doc: u32) {
         let Some(sets) = &mut self.found else { return };
-        sets.entry(value.to_bits()).or_default().push(doc);
+        let bits = value.to_bits();
+        let last = self.last.filter(|(last, _)| *last == bits);
+        let (_, at) = last.unwrap_or_else(|| {
+            let at = *self.places.entry(bits).or_insert_with(|| {
+                sets.push((value, Vec::new()));
+                sets.len() - 1
+            });
+            (bits, at)
+        });
+        self.last = Some((bits, at));
+        sets[at].1.push(doc);
         if sets.len() > self.most {
             self.found = None;
         }
@@ -361,8 +379,7 @@ impl Sets {
 
     /// In the order of the values.
     fn finish(self) -> Option<Vec<(f64, Vec<u32>)>> {
-        let sets = self.found?.into_iter().map(|(value, docs)| (f64::from_bits(value), docs));
-        let mut sets: Vec<_> = sets.collect();
+        let mut sets = self.found?;
         sets.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         Some(sets)
     }
@@ -698,6 +715,7 @@ impl DocReader<'_> {
 mod tests {
     use super::*;
     use crate::fields::FieldList;
+    use crate::own::Extras;
 
     const KINDS: [(&str, &str); 5] = [
         ("one", "filter"),
@@ -719,7 +737,7 @@ mod tests {
                 r#"{{"one": {one}, "several": ["a{tag}", "b"], "few": {tag}, "many": {}}}"#,
                 f64::from(doc) / 8.0
             );
-            tables[usize::from(doc > 170)].push(&schema, [""; 3], &extra).unwrap();
+            tables[usize::from(doc > 170)].push(&schema, [""; 3], &Extras::read(&extra)).unwrap();
         }
         let sources = tables.each_ref().map(Source::Table);
         let places = || (0..300).map(|doc| if doc < 171 { (0, doc) } else { (1, doc - 171) });
@@ -749,7 +767,11 @@ mod tests {
         assert_eq!(sizes, [1, 0]);
         let mut table = Table::default();
         table
-            .push(&schema, [""; 3], r#"{"one":"text 1","several":["a1","b"],"few":1,"many":0.125}"#)
+            .push(
+                &schema,
+                [""; 3],
+                &Extras::read(r#"{"one":"text 1","several":["a1","b"],"few":1,"many":0.125}"#),
+            )
             .unwrap();
         write(&part, &schema, 1, &[Source::Table(&table)], &|| Box::new([(0, 0)].into_iter()))
             .unwrap();

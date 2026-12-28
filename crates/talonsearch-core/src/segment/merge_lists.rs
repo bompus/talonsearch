@@ -68,7 +68,7 @@ pub(super) fn build(
         },
         || learn_dict(keys.len(), read, index_dir, block_size, older_dict),
     );
-    let dict = dict?;
+    let (dict, names) = dict?;
     let (tables, metas, spellings) = match words {
         Ok(words) => words,
         Err(e) => {
@@ -82,7 +82,8 @@ pub(super) fn build(
     let lists = SegmentLists { parts, metas, found, spellings: &spellings, sum: &in_lists };
     let dict = (!dict.is_empty()).then(|| PackDict::new(&dict));
     let pack = |&(start, end): &(usize, usize)| {
-        let mut packer = DocPacker::new(end - start, schema, dict.as_ref(), own.is_none(), None);
+        let mut packer =
+            DocPacker::new(end - start, schema, dict.as_ref(), &names, own.is_none(), None);
         let mut lens = Vec::with_capacity(end - start);
         let mut sum = 0u64;
         for (place, doc) in (start as u32..).zip(read(start..end)) {

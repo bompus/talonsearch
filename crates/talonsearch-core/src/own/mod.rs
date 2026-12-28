@@ -29,10 +29,12 @@ pub(crate) use sort::{read_after, read_sort, SortBy};
 pub use sort::{After, OwnSort, MAX_SORTS};
 pub(crate) use table::Table;
 pub(crate) use values::{
-    check, empty_key, key_of_value, plain_values, read_new, sort_key_of, text_key, SortKey,
+    check, empty_key, is_plain_text, key_of_value, plain_values, read_new, sort_key_of, text_key,
+    Extras, SortKey,
 };
 
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 /// Fields that an index can have in `filters`.
 pub const MAX_OWN_FIELDS: usize = 128;
@@ -68,7 +70,7 @@ impl FieldKind {
 
 /// The fields to filter, count and sort by, in the order of the settings.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct OwnFields(Vec<(String, FieldKind)>);
+pub struct OwnFields(Vec<(Arc<str>, FieldKind)>);
 
 impl OwnFields {
     pub(crate) fn new(fields: Vec<(String, FieldKind)>) -> Result<Self, String> {
@@ -78,7 +80,7 @@ impl OwnFields {
                 fields.len()
             ));
         }
-        Ok(Self(fields))
+        Ok(Self(fields.into_iter().map(|(name, kind)| (name.into(), kind)).collect()))
     }
 
     pub const fn is_empty(&self) -> bool {
@@ -91,13 +93,18 @@ impl OwnFields {
 
     /// The fields in their order.
     pub fn iter(&self) -> impl Iterator<Item = (&str, FieldKind)> + Clone {
-        self.0.iter().map(|(name, kind)| (name.as_str(), *kind))
+        self.0.iter().map(|(name, kind)| (&**name, *kind))
     }
 
     /// The place and the kind of the field `name`.
     pub(crate) fn find(&self, name: &str) -> Option<(usize, FieldKind)> {
-        let at = self.0.iter().position(|(own, _)| own == name)?;
+        let at = self.0.iter().position(|(own, _)| **own == *name)?;
         Some((at, self.0[at].1))
+    }
+
+    /// The same with the name as a filter keeps it.
+    pub(crate) fn named(&self, name: &str) -> Option<(&Arc<str>, FieldKind)> {
+        self.0.iter().find(|(own, _)| **own == *name).map(|(own, kind)| (own, *kind))
     }
 
     /// The error names a condition on a field that is not one of these. No document may pass it.

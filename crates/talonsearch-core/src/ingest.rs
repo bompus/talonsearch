@@ -3,7 +3,7 @@
 use crate::checked::whole;
 use crate::doc::{DocInput, FilterSpec};
 use crate::mapping::{DocPatch, DocRef, Mapped};
-use crate::own;
+use crate::own::{self, Extras};
 use crate::query::add_live_ids;
 use crate::{default_threads, invalid_input, EngineCore, EngineManifest, EngineSnapshot};
 use rayon::prelude::*;
@@ -396,8 +396,14 @@ impl EngineCore {
         let texts_in = self.schema().fields.texts_in_filters();
         for doc in &changed {
             let texts = [&*doc.title, &doc.code, &doc.body];
-            own::read_new(&self.schema().fields.own, texts_in, texts, &doc.extra, |_, _| ())
-                .map_err(invalid_input)?;
+            own::read_new(
+                &self.schema().fields.own,
+                texts_in,
+                texts,
+                &Extras::read(&doc.extra),
+                |_, _| (),
+            )
+            .map_err(invalid_input)?;
         }
         let written = changed.len();
         if !self.with_sync(token, |s| s.held.is_some())? {

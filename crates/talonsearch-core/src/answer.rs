@@ -77,22 +77,28 @@ fn write_hit(out: &mut Vec<u8>, hit: &SearchHit, mapper: &DocMapper) {
     out.push(b'}');
 }
 
+/// Apart from `write_hit`, as most hits have no document.
+#[inline(never)]
 fn write_doc(out: &mut Vec<u8>, doc: &DocInput, mapper: &DocMapper) {
-    out.push(b'{');
-    let mut is_first = true;
-    mapper.each_sent(doc, |name, sent| {
-        if !std::mem::take(&mut is_first) {
+    let start = out.len();
+    mapper.each_sent(doc, |name, sent| match sent {
+        Sent::Number(number) => write_number(out, name, number),
+        Sent::Text(text) => write_text(out, name, text),
+        Sent::Other { named: Some(named), .. } => {
             out.push(b',');
+            out.extend_from_slice(named.as_bytes());
         }
-        match sent {
-            Sent::Number(number) => write_number(out, name, number),
-            Sent::Text(text) => write_text(out, name, text),
-            Sent::Other(json) => {
-                out.extend_from_slice(name.as_bytes());
-                out.extend_from_slice(on_one_line(json).as_bytes());
-            }
+        Sent::Other { json, named: None } => {
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(on_one_line(json).as_bytes());
         }
     });
+    // Each name has a comma before it.
+    if let Some(first) = out.get_mut(start) {
+        *first = b'{';
+    } else {
+        out.push(b'{');
+    }
     out.push(b'}');
 }
 
@@ -144,7 +150,7 @@ fn are_plain(quotes: &Sixteen, slashes: &Sixteen) -> bool {
 
 /// How many bytes `text` starts with that JSON has as they are.
 #[inline]
-fn plain_bytes(text: &[u8]) -> usize {
+pub(crate) fn plain_bytes(text: &[u8]) -> usize {
     // Most names and values are short.
     if let Some(&[first, second]) = text.as_chunks::<8>().0.first_chunk() {
         let found = first_special(first).or_else(|| Some(8 + first_special(second)?));
@@ -190,7 +196,7 @@ fn first_special(eight: [u8; 8]) -> Option<usize> {
     (special != 0).then(|| special.trailing_zeros() as usize / 8)
 }
 
-fn write_text(out: &mut Vec<u8>, name: &str, text: &str) {
+pub(crate) fn write_text(out: &mut Vec<u8>, name: &str, text: &str) {
     out.extend_from_slice(name.as_bytes());
     out.push(b'"');
     let mut rest = text.as_bytes();
@@ -225,23 +231,6 @@ mod tests {
     use crate::mapping::Mapped;
     use serde_json::{from_value, json};
     use std::sync::Arc;
-
-    #[test]
-    fn plain_bytes_end_at_the_first_special_one() {
-        for len in 0..50 {
-            let plain: Vec<u8> =
-                (0..len).map(|n| [b'a', b' ', 0x7f, 0xff, b'#', b'!'][n % 6]).collect();
-            assert_eq!(plain_bytes(&plain), len);
-            for at in 0..len {
-                for (special, next) in [(b'"', b'"'), (b'\\', b'#'), (0, 1), (0x1f, b' ')] {
-                    let mut text = plain.clone();
-                    text[at] = special;
-                    text[(at + 1).min(len - 1)] = if at + 1 < len { next } else { special };
-                    assert_eq!(plain_bytes(&text), at, "{text:?}");
-                }
-            }
-        }
-    }
 
     /// Has the parts of an answer that `parts` has a bit for, with `text` wherever a text goes.
     fn answer(text: &str, parts: usize, hits: usize, score: f32) -> SearchResponse {
@@ -299,6 +288,23 @@ mod tests {
     }
 
     #[test]
+    fn plain_bytes_end_at_the_first_special_one() {
+        for len in 0..50 {
+            let plain: Vec<u8> =
+                (0..len).map(|n| [b'a', b' ', 0x7f, 0xff, b'#', b'!'][n % 6]).collect();
+            assert_eq!(plain_bytes(&plain), len);
+            for at in 0..len {
+                for (special, next) in [(b'"', b'"'), (b'\\', b'#'), (0, 1), (0x1f, b' ')] {
+                    let mut text = plain.clone();
+                    text[at] = special;
+                    text[(at + 1).min(len - 1)] = if at + 1 < len { next } else { special };
+                    assert_eq!(plain_bytes(&text), at, "{text:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn an_answer_is_written_as_serde_writes_it() {
         const PARTS: usize = 1 << 13;
         let mappers = [
@@ -322,6 +328,28 @@ mod tests {
             for hits in 0..3 {
                 both(answer("a \"b\"", parts, hits, 0.5));
             }
+        }
+
+        // What `extra` can have when a program made it by itself, or when the list was another one.
+        for extra in [
+            "",
+            "{}",
+            r#"{"color":"red","price":1.5}"#,
+            r#"{"price":1.5,"color":"red"}"#,
+            r#"{"color":"red","other":1,"price":2}"#,
+            r#"{"color":"red","color":"blue"}"#,
+            r#"{ "color": "red" }"#,
+            r#"{"color":"\"red\"","price":null}"#,
+            r#"{"color":["red","blue"],"price":-0.5}"#,
+            r#"{"colo":"red"}"#,
+            r#"{"color":"red""#,
+            r#"{"color":"red"}}"#,
+            r#"{"color":red}"#,
+            r#""color":"red"}"#,
+        ] {
+            let mut answer = answer("a", 0b10000, 2, 0.5);
+            answer.hits[1].doc.as_mut().unwrap().extra = extra.to_owned();
+            both(answer);
         }
 
         let every: String = (0..=0x2ff).filter_map(char::from_u32).collect();

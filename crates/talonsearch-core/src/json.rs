@@ -4,6 +4,9 @@
 //! filter, or anything else that the program which sent it relied on. And it makes a float of a whole
 //! number that 64 bits do not hold, which can be another number: the filter of another customer's sync.
 
+use crate::answer::plain_bytes;
+use crate::fields::MAX_FIELDS;
+use crate::mapping::kind_of;
 use crate::number::{self, is_doubtful};
 use serde::de::{DeserializeOwned, DeserializeSeed, Error, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -62,8 +65,31 @@ fn next_changed(raw: &[u8], mut at: usize) -> Option<Range<usize>> {
     None
 }
 
+/// Whether something in the text can be a number with an exponent or of 16 signs. All others stay as they are: 15
+/// digits always come back from a float.
+#[expect(clippy::needless_bitwise_bool, reason = "so that the compiler takes many bytes at once")]
+fn has_long_number(raw: &[u8]) -> bool {
+    let is_part = |b: &u8| matches!(b, b'0'..=b'9' | b'.' | b'-' | b'+' | b'e' | b'E');
+    let ends = raw.get(1..).unwrap_or_default();
+    let has_exponent = raw.iter().zip(ends).fold(false, |found, (digit, sign)| {
+        found | ((digit.is_ascii_digit() | (*digit == b'.')) & (sign | 0x20 == b'e'))
+    });
+    // One of 16 signs has one of these places.
+    has_exponent
+        || raw.as_chunks::<16>().0.iter().enumerate().any(|(at, part)| {
+            let end = 16 * at + 15;
+            is_part(&part[15])
+                && raw[end..].iter().take_while(|b| is_part(b)).count()
+                    + raw[..end].iter().rev().take_while(|b| is_part(b)).count()
+                    >= 16
+        })
+}
+
 /// The first number in a JSON text that is another one once it is read.
 pub fn changed_number(raw: &[u8]) -> Option<&str> {
+    if !has_long_number(raw) {
+        return None;
+    }
     std::str::from_utf8(&raw[next_changed(raw, 0)?]).ok()
 }
 
@@ -95,7 +121,10 @@ pub fn read_asked<T: DeserializeOwned>(raw: &[u8]) -> Result<T, String> {
     if let Some(number) = changed_number(raw) {
         return Err(more_digits(number));
     }
-    serde_json::from_slice(raw).map_err(|e| e.to_string())
+    // One look at the whole text is less work than one at each part.
+    std::str::from_utf8(raw)
+        .map_or_else(|_| serde_json::from_slice(raw), serde_json::from_str)
+        .map_err(|e| e.to_string())
 }
 
 pub(crate) fn more_digits(number: &str) -> String {
@@ -142,14 +171,242 @@ macro_rules! only_from_an_object {
 }
 pub(crate) use only_from_an_object;
 
-/// A filter in the caller's own names, which only the index can read. A null stays one, as that is an error: it can
-/// be what is left of a customer, and must not find the documents of all of them.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct AskedFilter(pub Option<Value>);
+/// A filter in the caller's own names, which only the index can read. Null is wrong too: it can be what is left of a
+/// customer, and must not find the documents of all of them.
+#[derive(Debug, Default)]
+pub struct AskedFilter {
+    /// All names, one after the other.
+    names: String,
+    /// Where the name of each field is, and what is wanted of it, in the order of the names.
+    fields: Vec<(Range<usize>, Wish)>,
+    /// Why it cannot be read.
+    wrong: Option<String>,
+}
+
+/// What a filter wants of one field.
+#[derive(Debug)]
+pub(crate) enum Wish {
+    /// A value, or a list of which one is enough.
+    One(Value),
+    /// All of these, in the order of the keys.
+    All(Vec<(Key, Value)>),
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Key {
+    All,
+    Exists,
+    Max,
+    Min,
+    Not,
+    Unknown(String),
+}
+
+impl AskedFilter {
+    /// Calls `each` with every field. The error is a value that is no object.
+    pub(crate) fn read(
+        self,
+        mut each: impl FnMut(&str, Wish) -> Result<(), String>,
+    ) -> Result<(), String> {
+        if let Some(wrong) = self.wrong {
+            return Err(wrong);
+        }
+        self.fields.into_iter().try_for_each(|(name, given)| each(&self.names[name], given))
+    }
+}
+
+impl From<Value> for AskedFilter {
+    fn from(value: Value) -> Self {
+        let wrong = |why| Self { wrong: Some(why), ..Self::default() };
+        Self::deserialize(&value).unwrap_or_else(|e| wrong(e.to_string()))
+    }
+}
 
 impl<'de> Deserialize<'de> for AskedFilter {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Any::<true>.deserialize(d).map(|value| Self(Some(value)))
+        struct Fields;
+        impl<'de> Asks<'de> for Fields {
+            type Value = AskedFilter;
+
+            fn one(self, value: Value) -> AskedFilter {
+                AskedFilter { wrong: Some(no_object(&value)), ..AskedFilter::default() }
+            }
+
+            fn object<A: MapAccess<'de>>(self, mut map: A) -> Result<AskedFilter, A::Error> {
+                // Room for the names of most filters.
+                let mut names = String::with_capacity(64);
+                let mut fields = Vec::<(Range<usize>, Wish)>::new();
+                while let Some(name) = map.next_key_seed(AddTo(&mut names))? {
+                    let place = fields
+                        .binary_search_by(|(at, _)| names[at.clone()].cmp(&names[name.clone()]));
+                    let Err(at) = place else {
+                        return Err(repeated(&names[name]));
+                    };
+                    // Each one moves those after it, so an endless filter would take very long.
+                    if fields.len() == MAX_FIELDS {
+                        return Err(A::Error::custom(format!(
+                            "`filter` names more than {MAX_FIELDS} fields, and an index has no more"
+                        )));
+                    }
+                    fields.insert(at, (name, map.next_value()?));
+                }
+                Ok(AskedFilter { names, fields, wrong: None })
+            }
+        }
+        d.deserialize_any(Asking(Fields))
+    }
+}
+
+impl<'de> Deserialize<'de> for Wish {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Conditions;
+        impl<'de> Asks<'de> for Conditions {
+            type Value = Wish;
+
+            fn one(self, value: Value) -> Wish {
+                Wish::One(value)
+            }
+
+            fn object<A: MapAccess<'de>>(self, mut map: A) -> Result<Wish, A::Error> {
+                let mut all = Vec::<(Key, Value)>::new();
+                while let Some(key) = map.next_key::<Key>()? {
+                    let Err(at) = all.binary_search_by(|(other, _)| other.cmp(&key)) else {
+                        return Err(repeated(key.name()));
+                    };
+                    if all.len() == MOST_KEYS {
+                        return Err(A::Error::custom(
+                            "a field in `filter` takes `all`, `exists`, `max`, `min` and `not`",
+                        ));
+                    }
+                    all.insert(at, (key, map.next_value_seed(Any::<true>)?));
+                }
+                Ok(Wish::All(all))
+            }
+        }
+        d.deserialize_any(Asking(Conditions))
+    }
+}
+
+/// More than there are, so that the index can say which one it does not know.
+const MOST_KEYS: usize = 16;
+
+fn no_object(value: &Value) -> String {
+    format!("`filter` must be an object, not {}; leave it out for all documents", kind_of(value))
+}
+
+fn repeated<E: Error>(name: &str) -> E {
+    E::custom(format!("duplicate field `{name}`"))
+}
+
+impl Key {
+    fn name(&self) -> &str {
+        match self {
+            Self::All => "all",
+            Self::Exists => "exists",
+            Self::Max => "max",
+            Self::Min => "min",
+            Self::Not => "not",
+            Self::Unknown(name) => name,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Key {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct Name;
+        impl Visitor<'_> for Name {
+            type Value = Key;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a name")
+            }
+
+            fn visit_str<E>(self, name: &str) -> Result<Key, E> {
+                Ok(match name {
+                    "all" => Key::All,
+                    "exists" => Key::Exists,
+                    "max" => Key::Max,
+                    "min" => Key::Min,
+                    "not" => Key::Not,
+                    name => Key::Unknown(name.to_owned()),
+                })
+            }
+        }
+        d.deserialize_str(Name)
+    }
+}
+
+/// Adds a text to another one, and gives its place there.
+struct AddTo<'a>(&'a mut String);
+
+impl<'de> DeserializeSeed<'de> for AddTo<'_> {
+    type Value = Range<usize>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Range<usize>, D::Error> {
+        d.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for AddTo<'_> {
+    type Value = Range<usize>;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a name")
+    }
+
+    fn visit_str<E>(self, text: &str) -> Result<Range<usize>, E> {
+        let from = self.0.len();
+        self.0.push_str(text);
+        Ok(from..self.0.len())
+    }
+}
+
+/// What is made of an object, and of any other value.
+trait Asks<'de> {
+    type Value;
+    fn one(self, value: Value) -> Self::Value;
+    fn object<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error>;
+}
+
+struct Asking<T>(T);
+
+impl<'de, T: Asks<'de>> Visitor<'de> for Asking<T> {
+    type Value = T::Value;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Any::<true>.expecting(f)
+    }
+
+    fn visit_bool<E: Error>(self, v: bool) -> Result<T::Value, E> {
+        Any::<true>.visit_bool(v).map(|v| self.0.one(v))
+    }
+
+    fn visit_i64<E: Error>(self, v: i64) -> Result<T::Value, E> {
+        Any::<true>.visit_i64(v).map(|v| self.0.one(v))
+    }
+
+    fn visit_u64<E: Error>(self, v: u64) -> Result<T::Value, E> {
+        Any::<true>.visit_u64(v).map(|v| self.0.one(v))
+    }
+
+    fn visit_f64<E: Error>(self, v: f64) -> Result<T::Value, E> {
+        Any::<true>.visit_f64(v).map(|v| self.0.one(v))
+    }
+
+    fn visit_str<E: Error>(self, v: &str) -> Result<T::Value, E> {
+        Any::<true>.visit_str(v).map(|v| self.0.one(v))
+    }
+
+    fn visit_unit<E: Error>(self) -> Result<T::Value, E> {
+        Ok(self.0.one(Value::Null))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, items: A) -> Result<T::Value, A::Error> {
+        Any::<true>.visit_seq(items).map(|v| self.0.one(v))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T::Value, A::Error> {
+        self.0.object(map)
     }
 }
 
@@ -225,7 +482,7 @@ impl<'de, const CAREFUL: bool> Visitor<'de> for Any<CAREFUL> {
         let mut out = Map::new();
         while let Some(name) = fields.next_key::<String>()? {
             if CAREFUL && out.contains_key(&name) {
-                return Err(A::Error::custom(format!("duplicate field `{name}`")));
+                return Err(repeated(&name));
             }
             if out.insert(name, fields.next_value_seed(self)?).is_some() {
                 return Err(A::Error::custom("duplicate field"));
@@ -235,16 +492,54 @@ impl<'de, const CAREFUL: bool> Visitor<'de> for Any<CAREFUL> {
     }
 }
 
-/// Calls `each` with the names of an object and the JSON of their values, when it is one that the engine
-/// writes: without white space, and with texts, whole numbers, decimals, `true`, `false` and `null` alone.
-/// `None` for any other, after it was called for the fields before.
-fn plain_fields<'a>(json: &'a str, mut each: impl FnMut(&'a str, &'a str)) -> Option<()> {
-    /// Where the text ends that begins at `at`, behind its last quote.
-    fn text_end(bytes: &[u8], at: usize) -> Option<usize> {
-        let is_end = |&b: &u8| b == b'"' || b == b'\\' || b < b' ';
-        let end = at + 1 + bytes.get(at + 1..)?.iter().position(is_end)?;
-        (bytes[at] == b'"' && bytes[end] == b'"').then_some(end + 1)
+/// Where the text ends that begins at `at`, behind its last quote. `None` for one with an escape too.
+#[inline]
+pub(crate) fn text_end(json: &[u8], at: usize) -> Option<usize> {
+    if *json.get(at)? != b'"' {
+        return None;
     }
+    let end = at + 1 + plain_bytes(&json[at + 1..]);
+    (*json.get(end)? == b'"').then_some(end + 1)
+}
+
+/// The whole number that begins at `at`, and where it ends. `None` for a long one, or with a sign or decimals.
+#[inline]
+pub(crate) fn short_number(json: &[u8], at: usize) -> Option<(u64, usize)> {
+    let digits = json.get(at..)?.iter().take_while(|b| b.is_ascii_digit()).count();
+    let end = at + digits;
+    let is_right = matches!(digits, 1..=18) && (digits == 1 || json[at] != b'0');
+    if !is_right || matches!(json.get(end), Some(b'.' | b'e' | b'E')) {
+        return None;
+    }
+    Some((json[at..end].iter().fold(0, |n, b| n * 10 + u64::from(b - b'0')), end))
+}
+
+/// Where the value in an object ends that begins at `at`. `None` when it is none that the engine writes: a text,
+/// a whole number, a decimal, `true`, `false` or `null`.
+#[inline]
+pub(crate) fn value_end(json: &[u8], at: usize) -> Option<usize> {
+    if *json.get(at)? == b'"' {
+        return text_end(json, at);
+    }
+    let end = at + json[at..].iter().position(|b| matches!(b, b',' | b'}'))?;
+    let word = &json[at..end];
+    let digits = word.strip_prefix(b"-").unwrap_or(word);
+    let whole = digits.iter().take_while(|b| b.is_ascii_digit()).count();
+    let rest = &digits[whole..];
+    let has_decimals =
+        || rest.len() > 1 && rest[0] == b'.' && rest[1..].iter().all(u8::is_ascii_digit);
+    let is_number =
+        whole > 0 && (whole == 1 || digits[0] != b'0') && (rest.is_empty() || has_decimals());
+    (is_number || matches!(word, b"true" | b"false" | b"null")).then_some(end)
+}
+
+/// Calls `each` with the names of an object and the JSON of their values, when it is one that the engine
+/// writes: without white space, and with the values that `value_end` takes. `None` for any other, after it was
+/// called for the fields before.
+pub(crate) fn plain_fields<'a>(
+    json: &'a str,
+    mut each: impl FnMut(&'a str, &'a str),
+) -> Option<()> {
     let bytes = json.as_bytes();
     let mut at = 0;
     loop {
@@ -256,29 +551,8 @@ fn plain_fields<'a>(json: &'a str, mut each: impl FnMut(&'a str, &'a str)) -> Op
         if *bytes.get(colon)? != b':' {
             return None;
         }
-        let value = colon + 1;
-        let end = if *bytes.get(value)? == b'"' {
-            text_end(bytes, value)?
-        } else {
-            let end = value + bytes[value..].iter().position(|b| matches!(b, b',' | b'}'))?;
-            let word = &bytes[value..end];
-            if !matches!(word, b"true" | b"false" | b"null") {
-                let digits = word.strip_prefix(b"-").unwrap_or(word);
-                let whole = digits.iter().take_while(|b| b.is_ascii_digit()).count();
-                let rest = &digits[whole..];
-                let has_decimals =
-                    rest.len() > 1 && rest[0] == b'.' && rest[1..].iter().all(u8::is_ascii_digit);
-                if whole == 0
-                    || (whole > 1 && digits[0] == b'0')
-                    || !(rest.is_empty() || has_decimals)
-                {
-                    return None;
-                }
-            }
-            end
-        };
-        each(&json[name + 1..colon - 1], &json[value..end]);
-        at = end;
+        at = value_end(bytes, colon + 1)?;
+        each(&json[name + 1..colon - 1], &json[colon + 1..at]);
         if *bytes.get(at)? == b'}' {
             return (at + 1 == bytes.len()).then_some(());
         }
@@ -362,6 +636,95 @@ pub(crate) fn fields_of(json: &str) -> serde_json::Result<Vec<(Cow<'_, str>, &st
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write;
+
+    #[test]
+    fn a_long_number_is_found_wherever_it_is() {
+        for number in [
+            "0",
+            "-1",
+            "123456789012345",
+            "1234567890123456",
+            "9007199254740993",
+            "18446744073709551616",
+            "1e3",
+            "1E19",
+            "1.e5",
+            "123456789.1234",
+            "1234567890.123456789",
+            "-99999999999999999999",
+            "12345678901234567890.5",
+            "2.5e-7",
+        ] {
+            for before in 0..40 {
+                for after in ["", ",", " ,\"a\":1", "}                                "] {
+                    let text = format!("{}{number}{after}", " ".repeat(before));
+                    let found = next_changed(text.as_bytes(), 0).map(|at| &text[at]);
+                    assert_eq!(changed_number(text.as_bytes()), found, "{text}");
+                }
+            }
+        }
+        assert!(changed_number(b"").is_none() && !has_long_number(b"123456789012345"));
+    }
+
+    #[test]
+    fn a_filter_is_read_in_the_order_of_its_names() {
+        let read = |text: &str| -> Result<String, String> {
+            let asked: AskedFilter = read_asked(text.as_bytes())?;
+            let mut out = String::new();
+            asked
+                .read(|name, wish| write!(out, "{name}: {wish:?}; ").map_err(|e| e.to_string()))?;
+            Ok(out)
+        };
+        let whole = read(r#"{"b":[1,"x"],"a":{"min":1,"all":null,"\u006eot":{"c":2}},"":"é\n"}"#);
+        let wanted = r#": One(String("é\n")); a: All([(All, Null), (Min, Number(1)), (Not, Object {"c": Number(2)})]); b: One(Array [Number(1), String("x")]); "#;
+        assert_eq!(whole.unwrap(), wanted);
+        assert_eq!(read("{}").unwrap(), "");
+        for (text, wanted) in [
+            (r#"{"a":1,"b":2,"\u0061":3}"#, "duplicate field `a` at line 1"),
+            (r#"{"a":{"min":1,"max":2,"min":3}}"#, "duplicate field `min` at line 1"),
+            (r#"{"a":{"x":1,"y":2,"x":3}}"#, "duplicate field `x` at line 1"),
+            (r#"{"a":[{"x":1,"x":3}]}"#, "duplicate field `x` at line 1"),
+            // Not the same as no filter, which would let all documents through.
+            ("null", "`filter` must be an object, not null"),
+            ("[1]", "`filter` must be an object, not"),
+            ("7", "`filter` must be an object, not"),
+            (r#""a""#, "`filter` must be an object, not"),
+            (r#"{"a":9007199254740993.5}"#, "9007199254740993.5 has more digits"),
+        ] {
+            let why = read(text).unwrap_err();
+            assert!(why.starts_with(wanted), "{text}: {why}");
+        }
+        let why = AskedFilter::from(Value::Null).read(|_, _| Ok(())).unwrap_err();
+        assert!(why.contains("must be an object, not null"), "{why}");
+    }
+
+    /// Whoever sends them in the worst order gets an answer at once.
+    #[test]
+    fn a_filter_with_more_names_than_there_can_be_is_refused_before_it_is_read() {
+        let names = |n: usize| {
+            let all: Vec<String> = (0..n).rev().map(|i| format!("\"{i:06}\":1")).collect();
+            format!("{{{}}}", all.join(","))
+        };
+        let read = |text: &str| read_asked::<AskedFilter>(text.as_bytes());
+        assert!(read(&names(MAX_FIELDS)).is_ok());
+        let many = names(300_000);
+        for (text, wanted) in [
+            (many.clone(), "`filter` names more than 1024 fields"),
+            (
+                format!("{{\"a\":{many}}}"),
+                "a field in `filter` takes `all`, `exists`, `max`, `min` and `not`",
+            ),
+        ] {
+            let started = std::time::Instant::now();
+            let why = read(&text).unwrap_err();
+            assert!(why.starts_with(wanted), "{why}");
+            let value = serde_json::from_str::<Value>(&text).unwrap();
+            let why = AskedFilter::from(value).read(|_, _| Ok(())).unwrap_err();
+            assert!(why.starts_with(wanted), "{why}");
+            assert!(started.elapsed().as_secs() < 5);
+        }
+    }
 
     #[test]
     fn a_cut_object_is_an_error() {

@@ -4,22 +4,25 @@
 //! leave the engine, so every transport accepts the same field names, IDs and stored extras.
 
 use crate::analyzer::damerau_levenshtein_bounded;
+use crate::answer::write_text;
 use crate::doc::{
     deserialize_null_default, missing_tenant, DocInput, FieldWeights, FilterSpec, SearchHit,
     SearchResponse,
 };
 use crate::fields::{FieldList, Group, Role};
 use crate::html;
-use crate::json::{fields_of, on_one_line, read_json, read_json_object, Any, Asked, AskedFilter};
+use crate::json::{
+    fields_of, is_too_deep, on_one_line, read_json, read_json_object, short_number, text_end,
+    value_end, Any, Asked, AskedFilter, Wish,
+};
 use crate::own::{self, After, OwnCount, OwnFilter, OwnSort, SortKey};
 use crate::schema::IndexSchema;
-use crate::segment::DocInputBorrowed;
+use crate::segment::{DocInputBorrowed, Extra};
 use crate::text_query::FieldNames;
 use rayon::prelude::*;
 use serde::de::{DeserializeSeed, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_json::de::SliceRead;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
@@ -27,6 +30,9 @@ use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 pub const MAX_KEY_BYTES: usize = 512;
+
+/// As many fields as an index usually has at the most.
+const FEW_FIELDS: usize = 32;
 
 /// `Number.MAX_SAFE_INTEGER`: JavaScript rounds whole numbers above it.
 pub(crate) const MAX_JS_INTEGER: u64 = (1 << 53) - 1;
@@ -60,8 +66,12 @@ impl DocRef {
 pub struct DocMapper {
     plain: bool,
     fields: FieldList,
-    /// Each name of `fields` as it stands before a value: `"name":`.
+    /// Each name of `fields` as it stands before a value: `,"name":`.
     names: Vec<String>,
+    /// The places of the fields in the order of their names, which `DocInput::extra` has.
+    by_name: Vec<usize>,
+    /// Where each field is in `by_name`.
+    ranks: Vec<usize>,
     /// The place of the only field of each group, if it has one.
     alone: [Option<usize>; 3],
     /// The caller's numbers come from JavaScript.
@@ -259,6 +269,17 @@ pub(crate) fn try_parse_extra(extra: &str) -> Option<Map<String, Value>> {
     serde_json::from_str(extra).ok()
 }
 
+/// `text.starts_with(name)`, with less work for a name of 8 to 16 bytes, as most have with their quotes and colon.
+#[inline]
+fn starts_with(text: &[u8], name: &[u8]) -> bool {
+    match (name.first_chunk::<8>(), name.last_chunk::<8>(), text.get(..name.len())) {
+        (Some(first), Some(last), Some(start)) if name.len() <= 16 => {
+            start.first_chunk() == Some(first) && start.last_chunk() == Some(last)
+        }
+        (_, _, start) => start == Some(name),
+    }
+}
+
 impl DocMapper {
     pub fn new(schema: &IndexSchema) -> Self {
         let alone = Group::ALL.map(|group| {
@@ -268,8 +289,14 @@ impl DocMapper {
             first.filter(|_| more.is_none()).map(|(_, at)| at)
         });
         let (plain, fields) = (schema.is_plain(), schema.fields.clone());
-        let names = fields.iter().map(|(name, _)| format!("{}:", Value::from(name))).collect();
-        Self { plain, fields, names, alone, js_numbers: false, for_javascript: OnceLock::new() }
+        let names: Vec<_> =
+            fields.iter().map(|(name, _)| format!(",{}:", Value::from(name))).collect();
+        let mut by_name: Vec<_> = (0..names.len()).collect();
+        by_name.sort_unstable_by_key(|&at| fields.at(at).map(|(name, _)| name));
+        let mut ranks = vec![0; names.len()];
+        by_name.iter().zip(0..).for_each(|(&at, rank)| ranks[at] = rank);
+        let (js_numbers, for_javascript) = (false, OnceLock::new());
+        Self { plain, fields, names, by_name, ranks, alone, js_numbers, for_javascript }
     }
 
     pub(crate) const fn fields(&self) -> &FieldList {
@@ -427,7 +454,7 @@ impl DocMapper {
         reading.finish().map(DocInputBorrowed::into_owned)
     }
 
-    /// `read_doc` for the text of a document. Its error says less, and it has one for some that are right, which
+    /// `read_doc` for the text of a document. `None` for one that is wrong, and for some that are right, which
     /// `parse_docs` reads.
     ///
     /// With `checked`, somebody else looks at the values of the own fields.
@@ -435,10 +462,82 @@ impl DocMapper {
         &self,
         text: &'a [u8],
         checked: bool,
-    ) -> Result<DocInputBorrowed<'a>, String> {
-        let mut text = serde_json::Deserializer::from_slice(text);
-        let doc = Doc(self, !checked).deserialize(&mut text).map_err(|e| e.to_string())?;
-        text.end().map(|()| doc).map_err(|e| e.to_string())
+        order: &mut Order,
+    ) -> Option<DocInputBorrowed<'a>> {
+        let (doc, end) = self.read_first(text, !checked, order)?;
+        (after_space(text, end) == text.len()).then_some(doc)
+    }
+
+    /// The same for the document that a text begins with, and where it ends.
+    fn read_first<'a, J: Json + ?Sized>(
+        &self,
+        raw: &'a J,
+        checks: bool,
+        order: &mut Order,
+    ) -> Option<(DocInputBorrowed<'a>, usize)> {
+        let mut reading = Reading::new(self, checks);
+        // The places that were there, for a list that is not very long.
+        let mut seen = 0u128;
+        let end = self.each_field(raw, order, |place, at| {
+            let bit = 1u128.checked_shl(u32::try_from(place).ok()?)?;
+            if seen & bit != 0 {
+                return None;
+            }
+            seen |= bit;
+            reading.add(place, given_at(raw, at)?).ok()
+        })?;
+        Some((reading.finish().ok()?, end))
+    }
+
+    /// Calls `each` for the fields of the object that a text begins with: with their place in the list, and with
+    /// that of the value, which it moves behind it. Gives the end of the object.
+    #[inline]
+    fn each_field(
+        &self,
+        json: &(impl Json + ?Sized),
+        order: &mut Order,
+        mut each: impl FnMut(usize, &mut usize) -> Option<()>,
+    ) -> Option<usize> {
+        let raw = json.bytes();
+        let mut at = after_space(raw, 0);
+        if *raw.get(at)? != b'{' {
+            return None;
+        }
+        at = after_space(raw, at + 1);
+        if *raw.get(at)? == b'}' {
+            return Some(at + 1);
+        }
+        let mut last = 0;
+        loop {
+            let mut next = order.get(last).map_or(last, |&next| next.into());
+            // Without the comma before the name.
+            let name = self.names.get(next).map(|name| &name.as_bytes()[1..]);
+            let place = if let Some(name) = name.filter(|name| raw[at..].starts_with(name)) {
+                at += name.len();
+                next
+            } else {
+                let end = text_end(raw, at)?;
+                let name = json.text(at + 1..end - 1)?;
+                at = after_space(raw, end) + 1;
+                if raw[at - 1..].first() != Some(&b':') {
+                    return None;
+                }
+                next = self.fields.place_of(name, 0)?;
+                if let (Some(after), Ok(next)) = (order.get_mut(last), next.try_into()) {
+                    *after = next;
+                }
+                next
+            };
+            last = place + 1;
+            at = after_space(raw, at);
+            each(place, &mut at)?;
+            at = after_space(raw, at) + 1;
+            match raw.get(at - 1)? {
+                b',' => at = after_space(raw, at),
+                b'}' => return Some(at),
+                _ => return None,
+            }
+        }
     }
 
     /// Applies a partial document to `doc`. Only the fields present in `patch` change, and never the ID.
@@ -510,13 +609,17 @@ impl DocMapper {
 
     /// Reads a large JSON array of documents on several threads. `None` when it is small, or needs
     /// another way of reading, or is wrong.
-    pub fn parse_large_array(&self, array: &[u8]) -> Option<Vec<DocInput>> {
+    pub fn parse_large_array(&self, array: &str) -> Option<Vec<DocInput>> {
         if !self.plain {
-            let read = |piece: &[u8]| {
+            let read = |piece: &str| {
                 let mut docs = Vec::new();
-                let read = |text: &mut _| Doc(self, true).deserialize(text);
-                items(piece, read, |doc, _| {
-                    docs.push(doc.into_owned());
+                let mut order = NEXT_IN_LIST;
+                let doc = |at| {
+                    let (doc, len) = self.read_first(&piece[at..], true, &mut order)?;
+                    Some((doc.into_owned(), len))
+                };
+                items(piece.as_bytes(), doc, |doc, _| {
+                    docs.push(doc);
                     true
                 })?;
                 Some(docs)
@@ -529,7 +632,8 @@ impl DocMapper {
 
     /// Parses a JSON object, JSON array or NDJSON payload of documents.
     pub fn parse_docs(&self, raw: &[u8]) -> Result<Vec<DocInput>, String> {
-        if let Some(docs) = self.parse_large_array(raw.trim_ascii()) {
+        let text = std::str::from_utf8(raw.trim_ascii());
+        if let Some(docs) = text.ok().and_then(|text| self.parse_large_array(text)) {
             return Ok(docs);
         }
         if self.plain {
@@ -649,12 +753,12 @@ impl DocMapper {
         self.read_doc(&m).map_err(|e| self.locate("row", &m, &e))
     }
 
-    /// The value of a field as it was sent. `kept` is what `extra` of the document has.
+    /// The value of the field at a place as it was sent. `kept` is what `extra` of the document has for it.
     fn sent<'a>(
         &self,
         doc: &'a DocInput,
-        kept: &Kept<'a>,
-        name: &str,
+        kept: Option<Sent<'a>>,
+        at: usize,
         role: &Role,
     ) -> Option<Sent<'a>> {
         if role.is_id {
@@ -664,8 +768,8 @@ impl DocMapper {
                 Sent::Number(doc.id)
             });
         }
-        if let Some(sent) = kept.get(name) {
-            return Some(Sent::Other(sent));
+        if kept.is_some() {
+            return kept;
         }
         if role.is_customer {
             return (doc.tenant_id > 0).then_some(Sent::Number(doc.tenant_id.into()));
@@ -677,28 +781,62 @@ impl DocMapper {
             Group::Text => &doc.body,
         };
         // Of several fields, or of HTML, the text is not what was sent.
-        let is_whole = !text.is_empty() && !role.is_html && self.alone(group) == Some(name);
+        let is_whole = !text.is_empty() && !role.is_html && self.alone[group as usize] == Some(at);
         is_whole.then_some(Sent::Text(text))
     }
 
     /// Calls `each` with every value of a document as it was sent, in the order of the list, and with the JSON of
     /// its name and the colon.
     pub(crate) fn each_sent(&self, doc: &DocInput, mut each: impl FnMut(&str, Sent<'_>)) {
-        let kept = Kept::of(doc);
-        for ((name, role), json) in self.fields.iter().zip(&self.names) {
-            if let Some(sent) = self.sent(doc, &kept, name, role) {
+        let mut places = [(0, 0); FEW_FIELDS];
+        let all = self.kept_places(&doc.extra, &mut places).is_none().then(|| Kept::of(doc));
+        for (at, ((name, role), json)) in self.fields.iter().zip(&self.names).enumerate() {
+            let kept = match &all {
+                Some(all) => all.get(name),
+                None => places.get(at).filter(|(_, end)| *end > 0).map(|&(start, end)| {
+                    let named = &doc.extra[start as usize..end as usize];
+                    Sent::Other { json: &named[json.len() - 1..], named: Some(named) }
+                }),
+            };
+            if let Some(sent) = self.sent(doc, kept, at, role) {
                 each(json, sent);
             }
         }
     }
 
+    /// Finds the fields that `extra` has, each with where its name begins and its value ends, at its place in
+    /// the list. `None` when the list is long, or `extra` is not as `Reading` writes it.
+    fn kept_places(&self, extra: &str, found: &mut [(u32, u32); FEW_FIELDS]) -> Option<()> {
+        let extra = extra.as_bytes();
+        if self.names.len() > FEW_FIELDS || extra.len() > u32::MAX as usize {
+            return None;
+        }
+        let (mut places, mut at) = (self.by_name.iter(), 0);
+        while at < extra.len() {
+            if extra[at] != if at == 0 { b'{' } else { b',' } {
+                return None;
+            }
+            let start = at + 1;
+            let field = &extra[start..];
+            // Without the comma before it.
+            let name = |place: usize| &self.names[place].as_bytes()[1..];
+            let place = *places.find(|&&place| starts_with(field, name(place)))?;
+            at = value_end(extra, start + name(place).len())?;
+            found[place] = (start as u32, at as u32);
+            if *extra.get(at)? == b'}' {
+                return (at + 1 == extra.len()).then_some(());
+            }
+        }
+        Some(())
+    }
+
     /// The value of the field `name` as it was sent, or null.
     pub fn value_of(&self, doc: &DocInput, name: &str) -> Value {
-        let role = self.fields.role(name);
-        match role.and_then(|role| self.sent(doc, &Kept::of(doc), name, role)) {
+        let field = self.fields.place_of(name, 0).and_then(|at| Some((at, self.fields.at(at)?.1)));
+        match field.and_then(|(at, role)| self.sent(doc, Kept::of(doc).get(name), at, role)) {
             Some(Sent::Number(number)) => number.into(),
             Some(Sent::Text(text)) => text.into(),
-            Some(Sent::Other(value)) => serde_json::from_str(value).unwrap_or_default(),
+            Some(Sent::Other { json, .. }) => serde_json::from_str(json).unwrap_or_default(),
             None => Value::Null,
         }
     }
@@ -712,42 +850,39 @@ impl DocMapper {
     /// Reads a filter of the caller: for a field to filter by a value, an array of which one is enough, or
     /// an object with `all`, `not`, `exists`, and for numbers and dates `min` and `max`; for the customer a
     /// value or an array.
-    pub fn read_filter(&self, v: Value) -> Result<FilterSpec, String> {
-        let Value::Object(src) = v else {
-            return Err(format!(
-                "`filter` must be an object, not {}; leave it out for all documents",
-                kind_of(&v)
-            ));
-        };
-        let mut filter = FilterSpec::default();
-        for (name, v) in src {
-            if let Some(found) = own::read_filter(&self.fields.own, &name, &v, self.js_numbers) {
-                filter.own.extend(found?);
-            } else if self.fields.customer() == Some(&name) {
+    pub fn read_filter(&self, filter: impl Into<AskedFilter>) -> Result<FilterSpec, String> {
+        let mut spec = FilterSpec::default();
+        let mut own = Vec::new();
+        filter.into().read(|name, given| {
+            if let Some((name, kind)) = self.fields.own.named(name) {
+                own::read_filter(name, kind, given, self.js_numbers, &mut own)?;
+            } else if self.fields.customer() == Some(name) {
                 let one = |v: &Value| {
                     // Read as "no filter", it would find the documents of every customer.
                     let is_missing =
                         v.is_null() || v.as_str().is_some_and(|text| text.trim().is_empty());
                     if is_missing {
-                        Err(missing_tenant(&name))
+                        Err(missing_tenant(name))
                     } else {
-                        u32_of(&name, v)
+                        u32_of(name, v)
                     }
                 };
-                match &v {
-                    Value::Array(list) => {
-                        filter.tenant_ids = Some(list.iter().map(one).collect::<Result<_, _>>()?);
+                match &given {
+                    Wish::One(Value::Array(list)) => {
+                        spec.tenant_ids = Some(list.iter().map(one).collect::<Result<_, _>>()?);
                     }
-                    Value::Object(_) => {
+                    Wish::All(_) => {
                         return Err(format!("filter `{name}` takes a value or an array"))
                     }
-                    v => filter.tenant_id = Some(one(v)?),
+                    Wish::One(v) => spec.tenant_id = Some(one(v)?),
                 }
             } else {
-                return Err(self.not_filterable(&name));
+                return Err(self.not_filterable(name));
             }
-        }
-        Ok(filter)
+            Ok(())
+        })?;
+        spec.own = own.into();
+        Ok(spec)
     }
 
     /// Refuses filters that have no value once they are JSON, and are sent by their names alone, when one
@@ -830,11 +965,6 @@ impl DocMapper {
         Ok((sorts, after))
     }
 
-    /// `read_filter` for one that can be missing, which allows all documents.
-    pub fn read_optional_filter(&self, filter: AskedFilter) -> Result<FilterSpec, String> {
-        filter.0.map_or_else(|| Ok(FilterSpec::default()), |filter| self.read_filter(filter))
-    }
-
     /// As every way to search does, for a request without a text.
     #[cfg(test)]
     pub(crate) fn read_search(&self, mut req: Value) -> crate::SearchRequest {
@@ -890,6 +1020,20 @@ impl FieldNames for DocMapper {
     }
 }
 
+/// The place in the list of the field that came after each other one, in the last document that was read. At 0 is
+/// that of the first field, and at `n + 1` the one after the field at `n`. A guess, which saves looking for a name.
+pub(crate) type Order = [u8; 64];
+
+/// That of a document whose fields come as in the list.
+const NEXT_IN_LIST: Order = {
+    let (mut order, mut at) = ([0; 64], 0);
+    while at < order.len() {
+        order[at] = at as u8;
+        at += 1;
+    }
+    order
+};
+
 /// A document whose fields come one after the other.
 struct Reading<'m, 'a> {
     mapper: &'m DocMapper,
@@ -899,8 +1043,8 @@ struct Reading<'m, 'a> {
     has_id: bool,
     /// The texts of each group, with the place of their field in the list.
     texts: [Vec<(usize, String)>; 3],
-    /// What `Written` would not give back as it was sent.
-    lost: Vec<(&'m str, Value)>,
+    /// What `Written` would not give back as it was sent, with the places of the fields in the list.
+    lost: Vec<(usize, Given<'a>)>,
 }
 
 /// A value of a document, whose text can be part of a longer one.
@@ -944,6 +1088,16 @@ impl<'m, 'a> Reading<'m, 'a> {
                 *self.text_mut(group) = text;
                 return Ok(());
             }
+            // Most own fields have a short text, which stays as it is.
+            (Given::Text(text), _)
+                if role.kind.is_none_or(|kind| own::is_plain_text(kind, &text))
+                    && role.group.is_none()
+                    && !role.is_customer
+                    && !role.is_id =>
+            {
+                self.lost.push((at, Given::Text(text)));
+                return Ok(());
+            }
             (given, _) => Value::from(given),
         };
         if let Some(kind) = role.kind.filter(|_| self.checks) {
@@ -979,7 +1133,7 @@ impl<'m, 'a> Reading<'m, 'a> {
             !(role.is_id || self.mapper.plain && value.is_null())
         };
         if is_lost {
-            self.lost.push((name, value));
+            self.lost.push((at, Given::Other(value)));
         }
         Ok(())
     }
@@ -998,55 +1152,85 @@ impl<'m, 'a> Reading<'m, 'a> {
         }
         if !self.lost.is_empty() {
             // In the order that `Map` has.
-            self.lost.sort_unstable_by_key(|(name, _)| *name);
-            let extra = serde_json::to_string(&Fields(&self.lost));
-            self.doc.extra = extra.unwrap_or_default().into();
+            self.lost.sort_unstable_by_key(|(at, _)| self.mapper.ranks[*at]);
+            let mut extra = Vec::with_capacity(128);
+            for (at, given) in &self.lost {
+                let name = &self.mapper.names[*at];
+                match given {
+                    Given::Text(text) => write_text(&mut extra, name, text),
+                    Given::Other(value) => {
+                        extra.extend_from_slice(name.as_bytes());
+                        serde_json::to_writer(&mut extra, value).map_err(|e| e.to_string())?;
+                    }
+                }
+            }
+            // Each name has a comma before it.
+            extra[0] = b'{';
+            extra.push(b'}');
+            let extra = String::from_utf8(extra).map_err(|e| e.to_string())?;
+            self.doc.extra = Extra::Json(extra.into());
         }
         Ok(self.doc)
     }
 }
 
-struct Fields<'a>(&'a [(&'a str, Value)]);
+/// The bytes of JSON, and parts of it that have to be UTF-8. Of a `str` that is known, and not checked again.
+trait Json {
+    fn bytes(&self) -> &[u8];
+    fn text(&self, at: Range<usize>) -> Option<&str>;
+}
 
-impl Serialize for Fields<'_> {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_map(self.0.iter().map(|(name, value)| (name, value)))
+impl Json for str {
+    fn bytes(&self) -> &[u8] {
+        self.as_bytes()
+    }
+
+    #[inline]
+    fn text(&self, at: Range<usize>) -> Option<&str> {
+        self.get(at)
     }
 }
 
-/// Reads a document from its JSON, and looks at the values of own fields or not.
-struct Doc<'m>(&'m DocMapper, bool);
+impl Json for [u8] {
+    fn bytes(&self) -> &[u8] {
+        self
+    }
 
-impl<'de> DeserializeSeed<'de> for Doc<'_> {
-    type Value = DocInputBorrowed<'de>;
-
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-        d.deserialize_map(self)
+    #[inline]
+    fn text(&self, at: Range<usize>) -> Option<&str> {
+        std::str::from_utf8(&self[at]).ok()
     }
 }
 
-impl<'de> Visitor<'de> for Doc<'_> {
-    type Value = DocInputBorrowed<'de>;
+/// Where something other than white space begins, from `at` on.
+#[inline]
+fn after_space(raw: &[u8], at: usize) -> usize {
+    // What JSON calls white space, which is less than `trim_ascii_start` takes.
+    let is_space = |b: &&u8| matches!(b, b' ' | b'\n' | b'\t' | b'\r');
+    at + raw.get(at..).map_or(0, |rest| rest.iter().take_while(is_space).count())
+}
 
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a document")
+/// Reads the value that begins at `at`, and moves that behind it.
+#[inline]
+fn given_at<'a, J: Json + ?Sized>(json: &'a J, at: &mut usize) -> Option<Given<'a>> {
+    let raw = json.bytes();
+    // Most values are a text without an escape.
+    if let Some(end) = text_end(raw, *at) {
+        let text = json.text(*at + 1..end - 1)?;
+        *at = end;
+        return Some(Given::Text(Cow::Borrowed(text)));
     }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut reading = Reading::new(self.0, self.1);
-        // The places that were there, for a list that is not very long.
-        let (mut seen, mut next) = (0u128, 0);
-        while let Some(at) = map.next_key_seed(PlaceOf(self.0, next))? {
-            let bit = u32::try_from(at).ok().and_then(|at| 1u128.checked_shl(at)).unwrap_or(0);
-            if bit == 0 || seen & bit != 0 {
-                return Err(A::Error::custom("a field twice, or one far down the list"));
-            }
-            (seen, next) = (seen | bit, at + 1);
-            let given = map.next_value_seed(AnyGiven::<false>)?;
-            reading.add(at, given).map_err(A::Error::custom)?;
-        }
-        reading.finish().map_err(A::Error::custom)
+    if let Some((number, end)) = short_number(raw, *at) {
+        *at = end;
+        return Some(Given::Other(number.into()));
     }
+    let raw = raw.get(*at..)?;
+    let mut rest = serde_json::Deserializer::from_slice(raw);
+    let given = AnyGiven::<false>.deserialize(&mut rest).ok()?;
+    let end = rest.into_iter::<IgnoredAny>().byte_offset();
+    *at += end;
+    // The whole document is read then, which says what is wrong.
+    (!is_too_deep(&raw[..end])).then_some(given)
 }
 
 /// Reads a value as `Any` does, but borrows its text.
@@ -1112,6 +1296,8 @@ pub(crate) struct Places<'m> {
     decides: Vec<Decides>,
     /// The key of a document without own fields.
     none: SortKey,
+    /// That of the first document. The others in a file mostly have their fields in the same one.
+    order: OnceLock<Order>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1136,85 +1322,47 @@ impl<'m> Places<'m> {
             }
         });
         let none = order.map(|own| own.map_or(0, |(_, kind)| own::empty_key(kind)));
-        Self { mapper, decides: decides.collect(), none }
+        Self { mapper, decides: decides.collect(), none, order: OnceLock::new() }
     }
 
-    pub(crate) fn read(&self, text: &[u8]) -> Result<(u64, (u32, SortKey)), String> {
-        let mut read = serde_json::Deserializer::from_slice(text);
-        let place = self.deserialize(&mut read).map_err(|e| e.to_string())?;
-        read.end().map(|()| place).map_err(|e| e.to_string())
-    }
-}
-
-impl<'de> DeserializeSeed<'de> for &Places<'_> {
-    type Value = (u64, (u32, SortKey));
-
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-        d.deserialize_map(self)
-    }
-}
-
-impl<'de> Visitor<'de> for &Places<'_> {
-    type Value = (u64, (u32, SortKey));
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a document")
+    /// The order that the fields of the next document probably have.
+    pub(crate) fn order(&self) -> Order {
+        self.order.get().copied().unwrap_or(NEXT_IN_LIST)
     }
 
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let (mut id, mut customer, mut key, mut next) = (None, 0, self.none, 0);
-        while let Some(at) = map.next_key_seed(PlaceOf(self.mapper, next))? {
-            next = at + 1;
-            let decides = self.decides[at];
+    pub(crate) fn read(&self, text: &[u8]) -> Option<(u64, (u32, SortKey))> {
+        let (mut id, mut customer, mut key) = (None, 0, self.none);
+        let mut order = self.order();
+        let end = self.mapper.each_field(text, &mut order, |place, at| {
+            let decides = self.decides[place];
             if decides == Decides::Nothing {
-                map.next_value::<IgnoredAny>()?;
-                continue;
+                *at = if let Some(end) = text_end(text, *at) {
+                    end
+                } else {
+                    *at + first::<IgnoredAny>(text.get(*at..)?)?.1
+                };
+                return Some(());
             }
-            let value = match (map.next_value_seed(AnyGiven::<false>)?, decides) {
+            let value = match (given_at(text, at)?, decides) {
                 // Most are one text.
                 (Given::Text(text), Decides::Order(part, own::FieldKind::Text)) => {
                     key[part] = own::text_key(&text);
-                    continue;
+                    return Some(());
                 }
                 (given, _) => Value::from(given),
             };
             match decides {
-                Decides::Id => {
-                    id = Some(self.mapper.parse_id(&value).map_err(A::Error::custom)?.0);
-                }
-                Decides::Customer => {
-                    customer = u32_of("customer", &value).map_err(A::Error::custom)?;
-                }
+                Decides::Id => id = Some(self.mapper.parse_id(&value).ok()?.0),
+                Decides::Customer => customer = u32_of("customer", &value).ok()?,
                 Decides::Order(part, kind) => {
                     key[part] = own::key_of_value(kind, &value).unwrap_or(self.none[part]);
                 }
                 Decides::Nothing => {}
             }
-        }
-        Ok((id.ok_or_else(|| A::Error::custom("no ID"))?, (customer, key)))
-    }
-}
-
-/// The place of a name in the list, with a guess.
-struct PlaceOf<'m>(&'m DocMapper, usize);
-
-impl<'de> DeserializeSeed<'de> for PlaceOf<'_> {
-    type Value = usize;
-
-    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<usize, D::Error> {
-        d.deserialize_str(self)
-    }
-}
-
-impl Visitor<'_> for PlaceOf<'_> {
-    type Value = usize;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a field of the list")
-    }
-
-    fn visit_str<E: Error>(self, name: &str) -> Result<usize, E> {
-        self.0.fields.place_of(name, self.1).ok_or_else(|| E::custom("a field that is not there"))
+            Some(())
+        })?;
+        self.order.get_or_init(|| order);
+        (after_space(text, end) == text.len()).then_some((id?, (customer, key)))
     }
 }
 
@@ -1225,13 +1373,16 @@ const PIECE_BYTES: usize = 32 * 1024;
 /// and the next to begin, which can also be inside a text. Such a cut leaves the piece before it
 /// unfinished, so when every piece is whole documents, every cut was right. `None` otherwise.
 fn parse_in_pieces(
-    array: &[u8],
-    read: impl Fn(&[u8]) -> Option<Vec<DocInput>> + Sync,
+    array: &str,
+    read: impl Fn(&str) -> Option<Vec<DocInput>> + Sync,
 ) -> Option<Vec<DocInput>> {
-    let mut rest = array.strip_prefix(b"[")?.strip_suffix(b"]")?;
+    let mut rest = array.strip_prefix('[')?.strip_suffix(']')?;
     let size = PIECE_BYTES.max(rest.len() / (2 * crate::default_threads()));
     let mut pieces = Vec::new();
-    while let Some(cut) = rest.get(size..).and_then(|r| r.windows(3).position(|w| w == b"},{")) {
+    let next_cut = |rest: &str| {
+        rest.as_bytes().get(size..).and_then(|r| r.windows(3).position(|w| w == b"},{"))
+    };
+    while let Some(cut) = next_cut(rest) {
         let (piece, next) = rest.split_at(size + cut + 1);
         pieces.push(piece);
         rest = &next[1..];
@@ -1246,13 +1397,13 @@ fn parse_in_pieces(
     Some(docs)
 }
 
-/// Documents of an index without settings, with commas between them and nothing else. `PlainDoc::deserialize`
-/// would be the inner one, which takes a list for a document.
-fn parse_plain_list(raw: &[u8]) -> Option<Vec<DocInput>> {
+/// Documents of an index without settings, with commas between them and nothing else.
+fn parse_plain_list(raw: &str) -> Option<Vec<DocInput>> {
     let mut docs = Vec::new();
+    let raw = raw.as_bytes();
     items(
         raw,
-        |text| <PlainDoc as Deserialize>::deserialize(text),
+        |at| first::<PlainDoc>(&raw[at..]),
         |doc, _| {
             docs.push(doc.into());
             true
@@ -1272,24 +1423,29 @@ pub(crate) fn list_items(raw: &[u8], mut each: impl FnMut(Range<usize>)) -> Opti
 
 /// Stops when `each` returns false. Gives the position of the next comma or the end of the list.
 pub(crate) fn list_prefix(raw: &[u8], mut each: impl FnMut(Range<usize>) -> bool) -> Option<usize> {
-    items(raw, |text| IgnoredAny::deserialize(text), |_, at| each(at))
+    items(raw, |at| first::<IgnoredAny>(&raw[at..]), |_, at| each(at))
 }
 
-/// Reads the items of a list without its brackets, and calls `each` with them and where they are.
-fn items<'a, T>(
-    raw: &'a [u8],
-    mut read: impl FnMut(&mut serde_json::Deserializer<SliceRead<'a>>) -> serde_json::Result<T>,
+/// The value that a text begins with, and where it ends.
+fn first<'a, T: Deserialize<'a>>(raw: &'a [u8]) -> Option<(T, usize)> {
+    let mut text = serde_json::Deserializer::from_slice(raw);
+    let value = T::deserialize(&mut text).ok()?;
+    Some((value, text.into_iter::<IgnoredAny>().byte_offset()))
+}
+
+/// Reads the items of a list without its brackets, and calls `each` with them and where they are. `read` gives the
+/// one that begins at a place, and its length.
+fn items<T>(
+    raw: &[u8],
+    mut read: impl FnMut(usize) -> Option<(T, usize)>,
     mut each: impl FnMut(T, Range<usize>) -> bool,
 ) -> Option<usize> {
     let mut at = 0;
     loop {
-        let mut text = serde_json::Deserializer::from_slice(&raw[at..]);
-        let item = read(&mut text).ok()?;
-        let end = at + text.into_iter::<IgnoredAny>().byte_offset();
+        let (item, len) = read(at)?;
+        let end = at + len;
         let more = each(item, at..end);
-        // What JSON calls white space, which is less than `trim_ascii_start` takes.
-        let is_space = |b: &&u8| matches!(b, b' ' | b'\n' | b'\t' | b'\r');
-        at = end + raw[end..].iter().take_while(is_space).count();
+        at = after_space(raw, end);
         match raw.get(at) {
             None => return Some(at),
             Some(b',') if !more => return Some(at),
@@ -1356,8 +1512,8 @@ impl Serialize for Written<'_> {
         let Self(mapper, doc) = self;
         let kept = Kept::of(doc);
         let mut out = s.serialize_map(None)?;
-        for (name, role) in mapper.fields.iter() {
-            if let Some(sent) = mapper.sent(doc, &kept, name, role) {
+        for (at, (name, role)) in mapper.fields.iter().enumerate() {
+            if let Some(sent) = mapper.sent(doc, kept.get(name), at, role) {
                 out.serialize_entry(name, &sent)?;
             }
         }
@@ -1374,8 +1530,9 @@ impl<'a> Kept<'a> {
     }
 
     /// Of two equal names the last one counts, as for every reader of JSON.
-    fn get(&self, name: &str) -> Option<&'a str> {
-        self.0.iter().rfind(|(own, _)| own == name).map(|(_, value)| *value)
+    fn get(&self, name: &str) -> Option<Sent<'a>> {
+        let (_, json) = self.0.iter().rfind(|(own, _)| own == name)?;
+        Some(Sent::Other { json, named: None })
     }
 }
 
@@ -1383,8 +1540,11 @@ impl<'a> Kept<'a> {
 pub(crate) enum Sent<'a> {
     Number(u64),
     Text(&'a str),
-    /// The JSON of it.
-    Other(&'a str),
+    /// The JSON of it, and the same after its name and a colon where that is at hand.
+    Other {
+        json: &'a str,
+        named: Option<&'a str>,
+    },
 }
 
 impl Serialize for Sent<'_> {
@@ -1392,7 +1552,7 @@ impl Serialize for Sent<'_> {
         match self {
             Self::Number(number) => s.serialize_u64(*number),
             Self::Text(text) => s.serialize_str(text),
-            Self::Other(json) => {
+            Self::Other { json, .. } => {
                 let json = on_one_line(json);
                 let json: &RawValue =
                     serde_json::from_str(&json).map_err(serde::ser::Error::custom)?;
@@ -1544,7 +1704,8 @@ mod tests {
                     assert_eq!(extra.get(name), doc.get(name), "{list:?}");
                 }
                 let text = serde_json::to_vec(&doc).unwrap();
-                let quick = mapper.read_text(&text, false).unwrap().into_owned();
+                let quick =
+                    mapper.read_text(&text, false, &mut { NEXT_IN_LIST }).unwrap().into_owned();
                 assert_eq!(quick, read, "{list:?}");
                 let key =
                     own::sort_key_of(&schema.fields.own, schema.fields.disk_places(), &read.extra);
@@ -1556,6 +1717,63 @@ mod tests {
                 assert_eq!(mapper.docs_from_value(out).unwrap(), [read], "{list:?}");
             }
         }
+    }
+
+    /// The quick way takes only what the other one takes too, and gives the same.
+    #[test]
+    fn a_document_with_any_change_to_its_text_is_read_as_the_slow_way_reads_it() {
+        let words = [
+            ("id", "id"),
+            ("shop", "customer"),
+            ("brand", "filter"),
+            ("price", "number"),
+            ("name", "title"),
+            ("more", "keep"),
+        ];
+        let fields = FieldList::new(words).unwrap();
+        let mapper = DocMapper::new(&IndexSchema { fields, ..IndexSchema::default() });
+        let places = Places::new(&mapper);
+        // As the texts before had them, which changes nothing but the time.
+        let mut order = NEXT_IN_LIST;
+        let mut is_same = |text: &[u8]| {
+            let slow = read_json(text).ok().and_then(|doc| mapper.read_doc(doc.as_object()?).ok());
+            let quick = mapper
+                .read_text(text, false, &mut { NEXT_IN_LIST })
+                .map(DocInputBorrowed::into_owned);
+            let again = mapper.read_first(text, true, &mut order);
+            let again = again.filter(|(_, end)| after_space(text, *end) == text.len());
+            assert_eq!(again.map(|(doc, _)| doc.into_owned()), quick);
+            if let Some(quick) = &quick {
+                let text = String::from_utf8_lossy(text);
+                assert_eq!(slow.as_ref(), Some(quick), "{text}");
+                let (id, (customer, key)) = places.read(text.as_bytes()).unwrap();
+                assert_eq!((id, customer), (quick.id, quick.tenant_id), "{text}");
+                let fields = &mapper.fields;
+                let whole = own::sort_key_of(&fields.own, fields.disk_places(), &quick.extra);
+                assert_eq!(key, whole, "{text}");
+            }
+            quick.is_some()
+        };
+        for text in [
+            r#"{"id":7,"shop":3,"brand":"é","price":1.5,"name":"Mug","more":[1,{"a":null}]}"#,
+            "\r\n { \"more\" : \"a\\n\\\"b\" , \"name\":\t\"Mug\",\"id\": 7 }\n",
+            r#"{"id":7,"brand":["a","b"],"price":-3,"more":true}"#,
+            r#"{"id":7,"brand":null,"name":"","more":"","price":"12.5"}"#,
+        ] {
+            assert!(is_same(text.as_bytes()), "{text}");
+            for at in 0..text.len() {
+                is_same(&text.as_bytes()[..at]);
+                for byte in b"\"\\{}[]:, \n\x000719.-eEnt\xff" {
+                    let mut other = text.as_bytes().to_vec();
+                    other[at] = *byte;
+                    is_same(&other);
+                    other = text.as_bytes().to_vec();
+                    other.insert(at, *byte);
+                    is_same(&other);
+                }
+            }
+        }
+        assert!(!is_same(br#"{"id":7,"id":8}"#) && !is_same(b"{}") && !is_same(b""));
     }
 
     /// With a list too: the same documents, and for what is wrong the same error.
@@ -1581,7 +1799,7 @@ mod tests {
         };
         let simple: Vec<String> = good.iter().map(|doc| doc.replace(more, "1")).collect();
         let array = format!("[{}]", simple.join(","));
-        assert_eq!(mapper.parse_large_array(array.as_bytes()).unwrap().len(), 4_000);
+        assert_eq!(mapper.parse_large_array(&array).unwrap().len(), 4_000);
         for docs in [&good, &simple] {
             let [large, small] = read(docs);
             assert_eq!(large.as_ref().unwrap().len(), 4_000);
@@ -1606,7 +1824,7 @@ mod tests {
         }
     }
 
-    fn plain_in_pieces(array: &[u8]) -> Option<Vec<DocInput>> {
+    fn plain_in_pieces(array: &str) -> Option<Vec<DocInput>> {
         parse_in_pieces(array, parse_plain_list)
     }
 
@@ -1625,18 +1843,18 @@ mod tests {
     fn reads_the_same_documents_in_pieces_as_at_once() {
         let filler = "words and more words ".repeat(20);
         let plain = docs(2_000, |id| format!("{filler}{id}"));
-        assert_eq!(plain_in_pieces(json(&plain).as_bytes()), Some(plain.clone()));
+        assert_eq!(plain_in_pieces(&json(&plain)), Some(plain.clone()));
         let spaced = json(&plain)
             .replace("\":", "\" : ")
             .replace("},{", "}\n,{")
             .replacen("}\n,{", "},{", 1_000);
-        assert_eq!(plain_in_pieces(spaced.as_bytes()), Some(plain));
+        assert_eq!(plain_in_pieces(&spaced), Some(plain));
         for text in ["},{", r#"},{"id":7,"body":""#, "\\\"},{\\", "é},{ü\n"] {
             let tricky =
                 docs(2_000, |id| if id % 3 == 0 { text.repeat(150) } else { filler.clone() });
             let raw = json(&tricky);
             // `None` is right too, when a cut fell into a text.
-            assert!(plain_in_pieces(raw.as_bytes()).is_none_or(|read| read == tricky), "{text}");
+            assert!(plain_in_pieces(&raw).is_none_or(|read| read == tricky), "{text}");
             assert_eq!(parse_plain_docs(raw.as_bytes()), Some(tricky), "{text}");
         }
     }
@@ -1644,7 +1862,7 @@ mod tests {
     #[test]
     fn refuses_in_pieces_what_it_refuses_at_once() {
         let good = json(&docs(2_000, |_| "words ".repeat(50)));
-        assert!(plain_in_pieces(good.as_bytes()).is_some());
+        assert!(plain_in_pieces(&good).is_some());
         let middle = good.find(r#"{"id":1000,"#).unwrap();
         let with = |at: usize, text: &str| format!("{}{text}{}", &good[..at], &good[at..]);
         for bad in [
@@ -1660,9 +1878,9 @@ mod tests {
             good[..good.len() - 2].to_owned() + "]",
         ] {
             assert_eq!(serde_json::from_str::<Vec<PlainDoc>>(&bad).ok().map(drop), None);
-            assert_eq!(plain_in_pieces(bad.as_bytes()), None);
+            assert_eq!(plain_in_pieces(&bad), None);
         }
-        assert_eq!(plain_in_pieces(b"[]"), None);
-        assert_eq!(plain_in_pieces(b"["), None);
+        assert_eq!(plain_in_pieces("[]"), None);
+        assert_eq!(plain_in_pieces("["), None);
     }
 }

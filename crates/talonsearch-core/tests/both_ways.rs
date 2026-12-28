@@ -120,7 +120,18 @@ fn lists() -> Vec<Value> {
         json!({ "id": "id code", "page": "html", "size": "code number", "at": "text date", "shop": "customer" }),
         json!({ "nr": "id", "id": "keep", "name": "title filter", "kept": "keep", "shop": "customer" }),
         json!({ "name": "title", "more": "text" }),
+        // More than fit into the numbers that note which were there.
+        (0..150).map(|at| (format!("f{at}"), LONG[at % LONG.len()])).collect(),
     ]
+}
+
+const LONG: &[&str] =
+    &["keep", "filter", "number", "text", "date", "filter", "code", "keep", "number", "keep"];
+
+/// How much more a document of this list is than one of a short list. There are as many fewer of them, and as many
+/// fewer odd values in each field, so that some are right.
+fn length(fields: &Value) -> usize {
+    1 + fields.as_object().unwrap().len() / 20
 }
 
 /// A value that the field takes, for the most part.
@@ -255,8 +266,8 @@ fn documents_are_the_same_read_as_text_and_as_values() {
     for fields in lists() {
         let schema = schema_of(&fields);
         let mapper = DocMapper::new(&schema);
-        for round in 0..6_000 {
-            let text = line(&mut dice, &fields, [2, 8, 40][round % 3]);
+        for round in 0..6_000 / length(&fields) {
+            let text = line(&mut dice, &fields, [2, 8, 40][round % 3] * length(&fields));
             for mapper in [&mapper, &**mapper.for_javascript()] {
                 let (short, long) = (mapper.parse_docs(text.as_bytes()), as_values(mapper, &text));
                 match (&short, &long) {
@@ -282,10 +293,10 @@ fn a_large_list_is_the_same_read_in_pieces() {
     let (mut right, mut wrong) = (0, 0);
     for fields in lists() {
         let mapper = DocMapper::new(&schema_of(&fields));
-        for round in 0..24 {
+        for round in 0..24 / length(&fields) {
             let mut docs = Vec::new();
             while docs.len() < 1_300 {
-                let doc = document(&mut dice, &fields, 60);
+                let doc = document(&mut dice, &fields, 60 * length(&fields));
                 if as_values(&mapper, &doc).is_ok() {
                     docs.push(doc);
                 }
@@ -325,10 +336,10 @@ fn a_file_becomes_the_index_that_its_lines_say() {
     for fields in lists().into_iter().skip(1) {
         let schema = schema_of(&fields);
         let mapper = DocMapper::new(&schema);
-        for round in 0..60 {
+        for round in 0..60 / length(&fields) {
             let (count, odd) = [(3, 4), (40, 20), (400, 100)][round % 3];
             let mut lines: Vec<String> =
-                (0..count).map(|_| line(&mut dice, &fields, odd)).collect();
+                (0..count).map(|_| line(&mut dice, &fields, odd * length(&fields))).collect();
             if round % 2 == 0 {
                 lines.retain(|line| line.trim().is_empty() || as_values(&mapper, line).is_ok());
             }
@@ -395,7 +406,7 @@ fn documents_come_back_as_they_were_sent() {
         for round in 0..6 {
             let mut docs = Vec::new();
             while docs.len() < 200 {
-                let text = document(&mut dice, &fields, 6);
+                let text = document(&mut dice, &fields, 6 * length(&fields));
                 if let Ok(read) = as_values(mapper, &text) {
                     sent.insert(read[0].id, read_json(text.as_bytes()).unwrap());
                     docs.push(text);
@@ -465,7 +476,7 @@ fn a_filter_is_the_same_read_as_text_and_as_a_value() {
         let schema = schema_of(&fields);
         let mapper = DocMapper::new(&schema);
         let names: Vec<&str> = fields.as_object().unwrap().keys().map(String::as_str).collect();
-        for _ in 0..12_000 {
+        for _ in 0..12_000 / length(&fields) {
             let mut filter = String::from("{");
             for at in 0..dice.below(4) {
                 let name = if dice.once_in(20) { "nothing" } else { dice.of(&names) };

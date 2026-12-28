@@ -45,7 +45,7 @@ impl IdsRequest {
         let field_weights = self.weights.0.map(|given| mapper.read_weights(&given)).transpose()?;
         let parsed = ParsedSearchRequest {
             strict_syntax: self.strict_syntax,
-            filter: mapper.read_optional_filter(self.filter)?,
+            filter: mapper.read_filter(self.filter)?,
             exclude_terms: self.exclude_terms,
             field_weights,
             correct_typos: self.correct_typos,

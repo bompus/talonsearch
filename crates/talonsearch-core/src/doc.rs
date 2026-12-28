@@ -175,8 +175,12 @@ impl FilterSpec {
 
     /// Whether it has no conditions but those on own fields.
     pub(crate) const fn has_only_own(&self) -> bool {
-        self.tenant_id.is_none()
-            && self.tenant_ids.is_none()
+        self.tenant_id.is_none() && self.has_only_customer_and_own()
+    }
+
+    /// Whether it has no conditions but `tenant_id` and those on own fields.
+    pub(crate) const fn has_only_customer_and_own(&self) -> bool {
+        self.tenant_ids.is_none()
             && self.status.is_none()
             && self.statuses.is_none()
             && self.exclude_statuses.is_none()

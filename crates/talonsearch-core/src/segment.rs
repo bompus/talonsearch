@@ -2,9 +2,7 @@ use crate::analyzer::{Analyzer, WORD_RULES};
 use crate::block_zstd::{Buffer, PackDict, Packer, UnpackDict, KEPT_ROOM};
 use crate::checked::{is_damaged, whole, write_sums, Checked, Damaged, SegmentSums};
 use crate::clock::Ticks;
-use crate::codec::{
-    pack_bm25f_tf, read_varint, unpack_part, write_varint, zstd_decompress_into, ListEncoder,
-};
+use crate::codec::{pack_bm25f_tf, unpack_part, zstd_decompress_into, ListEncoder};
 use crate::dict::{build_dicts, TermDict, TermMeta};
 use crate::doc::{deserialize_null_default, DocInput, FilterSpec};
 use crate::infix::InfixDict;
@@ -13,7 +11,7 @@ use crate::mapping::{DocMapper, Places};
 use crate::memtable::{canonical_key, key_without_fields, CanonicalKey};
 use crate::own::file::{OwnFile, Places as OwnPlaces, Source};
 use crate::own::segment::SortKeys;
-use crate::own::{self, sort_key_of, SortKey, Table};
+use crate::own::{self, sort_key_of, Extras, SortKey, Table};
 use crate::schema::IndexSchema;
 use crate::source::Waves;
 use parking_lot::{Mutex, RwLock};
@@ -36,6 +34,10 @@ use std::sync::{Arc, OnceLock};
 
 mod merge_lists;
 mod packed_lists;
+mod stored;
+
+pub(crate) use stored::Extra;
+use stored::Rows;
 
 use merge_lists::{MergeRoom, SegmentLists};
 use packed_lists::PackedLists;
@@ -368,7 +370,7 @@ pub(crate) struct DocInputBorrowed<'a> {
     #[serde(skip)]
     pub(crate) key: Cow<'a, str>,
     #[serde(skip)]
-    pub(crate) extra: Cow<'a, str>,
+    pub(crate) extra: Extra<'a>,
 }
 
 crate::json::only_from_an_object!(DocInputBorrowed<'de>);
@@ -385,7 +387,7 @@ impl<'a> DocInputBorrowed<'a> {
             title: Cow::Borrowed(&d.title),
             body: Cow::Borrowed(&d.body),
             key: Cow::Borrowed(&d.key),
-            extra: Cow::Borrowed(&d.extra),
+            extra: Extra::Json(Cow::Borrowed(&d.extra)),
         }
     }
 
@@ -400,7 +402,7 @@ impl<'a> DocInputBorrowed<'a> {
             title: self.title.into_owned(),
             body: self.body.into_owned(),
             key: self.key.into_owned(),
-            extra: self.extra.into_owned(),
+            extra: self.extra.into_json(),
         }
     }
 
@@ -415,7 +417,7 @@ impl<'a> DocInputBorrowed<'a> {
             title: Cow::Owned(d.title),
             body: Cow::Owned(d.body),
             key: Cow::Owned(d.key),
-            extra: Cow::Owned(d.extra),
+            extra: Extra::Json(Cow::Owned(d.extra)),
         }
     }
 }
@@ -529,6 +531,8 @@ struct ChunkDocs {
     doc_ids: Vec<u64>,
     docstore: PackedDocs,
     docstore_blocks: Vec<(u64, u32)>,
+    /// Those of the segment, which its blocks can leave out (`stored`).
+    names: Arc<[u8]>,
     tenants: FxHashMap<u32, Vec<u32>>,
     statuses: FxHashMap<String, Vec<u32>>,
     categories: FxHashMap<String, Vec<u32>>,
@@ -969,7 +973,7 @@ fn empty_segment(index_dir: &Path, schema: &IndexSchema) -> io::Result<SegmentMe
     File::create(index_dir.join("title_positions.bin"))?;
     File::create(index_dir.join("docstore.bin"))?;
     DocIdWriter::new().write_to_file(&index_dir.join("docids.bin"))?;
-    write_docstore_index(&index_dir.join("docstore.idx"), &[])?;
+    write_docstore_index(&index_dir.join("docstore.idx"), &[], &[])?;
     write_roaring_binary(
         &index_dir.join("roaring.bin"),
         &mut FxHashMap::default(),
@@ -1090,7 +1094,7 @@ impl Listed<'_> {
     /// Where a document goes that `Places` cannot read, because of a number that needs a closer look.
     fn place_of(&self, text: &[u8]) -> io::Result<(u64, (u32, SortKey))> {
         let (doc, fields) = (self.read(text)?, self.0.fields());
-        let own = sort_key_of(&fields.own, fields.disk_places(), &doc.extra);
+        let own = sort_key_of(&fields.own, fields.disk_places(), &doc.extra.json());
         Ok((doc.id, (doc.tenant_id, own)))
     }
 
@@ -1135,7 +1139,7 @@ impl ReadLines for Listed<'_> {
         let end = line.trim_ascii_end().len().max(from);
         let mut one = |at: Range<usize>| {
             let text = &line[at.clone()];
-            let (id, order) = self.1.read(text).or_else(|_| self.place_of(text))?;
+            let (id, order) = self.1.read(text).map_or_else(|| self.place_of(text), Ok)?;
             add(id, order, at);
             Ok(())
         };
@@ -1159,19 +1163,20 @@ impl ReadLines for Listed<'_> {
 
     fn read<'a>(&self, doc: &'a [u8]) -> io::Result<DocInputBorrowed<'a>> {
         // The table of own fields looks at their values.
-        let read = self
-            .0
-            .read_text(doc, true)
-            .or_else(|_| self.0.parse_one(doc).map(DocInputBorrowed::from_owned));
-        read.map_err(crate::invalid_input)
+        if let Some(doc) = self.0.read_text(doc, true, &mut self.1.order()) {
+            return Ok(doc);
+        }
+        self.0.parse_one(doc).map(DocInputBorrowed::from_owned).map_err(crate::invalid_input)
     }
 
     // Own fields take memory beside the text, also of documents that have hardly any.
     const MOST_DOCS: usize = COMPACT_WAVE_MAX_DOCS;
 
     fn check(&self, doc: &[u8]) -> io::Result<String> {
-        let read = self.0.read_text(doc, false).map(DocInputBorrowed::into_owned);
-        read.or_else(|_| self.0.parse_one(doc)).map(|doc| doc.key).map_err(crate::invalid_input)
+        if let Some(doc) = self.0.read_text(doc, false, &mut self.1.order()) {
+            return Ok(doc.key.into_owned());
+        }
+        self.0.parse_one(doc).map(|doc| doc.key).map_err(crate::invalid_input)
     }
 }
 
@@ -1203,19 +1208,19 @@ fn build_from_lines<R: ReadLines>(
         let lines = waves.current();
         let learn = || {
             let block_size = DOC_STORE_BLOCK_SIZE;
-            let learned = train_docstore_dict_from_jsonl(reader, lines, block_size);
+            let (learned, names) = train_docstore_dict_from_jsonl(reader, lines, block_size);
             let ready = (!learned.is_empty()).then(|| PackDict::new(&learned));
-            (learned, ready)
+            (learned, names, ready)
         };
         let (learned, sorted) =
             pool.join(|| dict.is_none().then(learn), || merge_sort_keys(reader, lines, keys));
-        let (dict, ready) = &*dict.get_or_insert_with(|| learned.unwrap_or_default());
+        let (dict, names, ready) = &*dict.get_or_insert_with(|| learned.unwrap_or_default());
         let sorted = sorted?;
         let chunks = if sorted.is_empty() {
             Vec::new()
         } else {
             fs::write(dir.join("docstore.dict"), dict)?;
-            split_wave(reader, lines, &sorted, schema, &pool, threads, ready.as_ref(), &dir)?
+            split_wave(reader, lines, &sorted, schema, &pool, threads, ready.as_ref(), names, &dir)?
         };
         let raw = sorted.iter().map(|doc| doc.len() as u64).sum();
         drop(sorted);
@@ -1340,6 +1345,7 @@ fn split_wave<R: ReadLines>(
     pool: &rayon::ThreadPool,
     threads: usize,
     dict: Option<&PackDict>,
+    names: &Arc<[u8]>,
     dir: &Path,
 ) -> io::Result<Vec<ChunkOutput>> {
     let chunks = partition_count(places.len(), threads, DOC_STORE_BLOCK_SIZE);
@@ -1349,11 +1355,23 @@ fn split_wave<R: ReadLines>(
                 .iter()
                 .map(|at| reader.read(&data[at.start as usize..at.end as usize]));
             let aside = Some(dir.join(PackedDocs::aside(from)));
-            process_chunk_docs(to - from, docs, schema, dict, true, aside)
+            process_chunk_docs(to - from, docs, schema, dict, names, true, aside)
         };
         // The first error in the order of the chunks, whichever thread ends first.
         chunks.par_iter().map(read).collect::<Vec<_>>().into_iter().collect()
     })
+}
+
+/// Adds the documents without a value, which are all that no other value has.
+fn add_rest<K: Default + Eq + Hash>(map: &mut FxHashMap<K, RoaringBitmap>, docs: u32) {
+    let mut rest = RoaringBitmap::new();
+    rest.insert_range(0..docs);
+    for others in map.values() {
+        rest -= others;
+    }
+    if !rest.is_empty() {
+        map.insert(K::default(), rest);
+    }
 }
 
 fn merge_filter_map<K: Eq + Hash + Clone>(
@@ -1523,11 +1541,16 @@ fn write_segment(
                 });
                 rs.spawn(move |_| {
                     merge_filter_map(chunks_ref, offsets_ref, |ch| &ch.statuses, st_bm);
+                    add_rest(st_bm, global_docs);
                 });
                 rs.spawn(move |_| {
                     merge_filter_map(chunks_ref, offsets_ref, |ch| &ch.categories, cat_bm);
+                    add_rest(cat_bm, global_docs);
                 });
-                rs.spawn(move |_| merge_filter_map(chunks_ref, offsets_ref, |ch| &ch.years, y_bm));
+                rs.spawn(move |_| {
+                    merge_filter_map(chunks_ref, offsets_ref, |ch| &ch.years, y_bm);
+                    add_rest(y_bm, global_docs);
+                });
             });
 
             *io_slot = (|| -> io::Result<()> {
@@ -1537,6 +1560,7 @@ fn write_segment(
                 );
                 let mut docstore_offset = 0u64;
                 let mut docstore_blocks: Vec<(u64, u32)> = Vec::new();
+                let names = chunks.first().map(|ch| Arc::clone(&ch.names)).unwrap_or_default();
                 for ch in chunks {
                     for &(rel_off, blen) in &ch.docstore_blocks {
                         docstore_blocks.push((docstore_offset + rel_off, blen));
@@ -1546,7 +1570,7 @@ fn write_segment(
                 }
                 docids_builder.write_to_file(&index_dir.join("docids.bin"))?;
                 docstore_writer.flush()?;
-                write_docstore_index(&index_dir.join("docstore.idx"), &docstore_blocks)?;
+                write_docstore_index(&index_dir.join("docstore.idx"), &docstore_blocks, &names)?;
                 write_roaring_binary(
                     &index_dir.join("roaring.bin"),
                     &mut tenants_bm,
@@ -1671,24 +1695,29 @@ pub fn build_segment_from_docs_with_older_dict<D: Borrow<DocInput> + Sync>(
     let size = docs.len().div_ceil(threads);
     let place = |at: usize| (at / size, (at % size) as u32);
     let table = |docs: &[D]| {
-        let mut table = Table::default();
+        let (mut table, mut rows) = (Table::default(), Rows::default());
         for doc in docs {
             let doc = doc.borrow();
-            table.push(schema, [&doc.title, &doc.code, &doc.body], &doc.extra)?;
+            let extra = Extras::read(&doc.extra);
+            table.push(schema, [&doc.title, &doc.code, &doc.body], &extra)?;
             table.keep_key();
+            rows.add(&extra);
         }
-        io::Result::Ok(table)
+        io::Result::Ok((table, rows))
     };
-    let tables: Vec<Table> = if schema.fields.own.is_empty() {
-        Vec::new()
+    let (tables, rows): (Vec<Table>, Vec<Rows>) = if schema.fields.own.is_empty() {
+        Default::default()
     } else {
-        pool.install(|| docs.par_chunks(size).map(table).collect::<io::Result<_>>())?
+        let read =
+            pool.install(|| docs.par_chunks(size).map(table).collect::<io::Result<Vec<_>>>());
+        read?.into_iter().unzip()
     };
     let order = pool.install(|| {
         let key = |at: usize| {
             let (doc, (table, place)) = (docs[at].borrow(), place(at));
             let table = tables.get(table).filter(|table| table.is_ordered());
-            let key = table.map_or_else(|| key_without_fields(doc), |table| table.sort_key(place));
+            let own = table.and_then(|table| table.sort_key(place));
+            let key = own.unwrap_or_else(|| key_without_fields(doc));
             ((doc.tenant_id, key, doc.id), at)
         };
         let mut order: Vec<(CanonicalKey, usize)> = newest.into_par_iter().map(key).collect();
@@ -1702,7 +1731,16 @@ pub fn build_segment_from_docs_with_older_dict<D: Borrow<DocInput> + Sync>(
     let meta = build_ordered(
         indices.len(),
         indices.iter().map(|&i| est_doc_raw_bytes(docs[i].borrow()) as u64).sum(),
-        |places| indices[places].iter().map(|&i| Ok(DocInputBorrowed::from_doc(docs[i].borrow()))),
+        |places| {
+            indices[places].iter().map(|&i| {
+                let mut doc = DocInputBorrowed::from_doc(docs[i].borrow());
+                let (of, at) = place(i);
+                if let Some(row) = rows.get(of).and_then(|rows| rows.get(at as usize)) {
+                    doc.extra = row;
+                }
+                Ok(doc)
+            })
+        },
         own,
         index_dir,
         schema,
@@ -1715,17 +1753,18 @@ pub fn build_segment_from_docs_with_older_dict<D: Borrow<DocInput> + Sync>(
 }
 
 /// Writes `docstore.dict`, learned from some of the documents or taken from an older segment, and
-/// gives its bytes.
+/// gives its bytes. Also gives the names that the blocks leave out.
 fn learn_dict<'a, I>(
     total: usize,
     read: impl Fn(Range<usize>) -> I,
     index_dir: &Path,
     block_size: usize,
     older_dict: Option<OlderDict<'_>>,
-) -> io::Result<Vec<u8>>
+) -> io::Result<(Vec<u8>, Arc<[u8]>)>
 where
     I: Iterator<Item = io::Result<DocInputBorrowed<'a>>>,
 {
+    let names = stored::names_of(&read(0..block_size.min(total)).collect::<io::Result<Vec<_>>>()?);
     let dict_dst = index_dir.join("docstore.dict");
     // Unlink any crash-leftover hard-linked dictionary before writing so an older segment's inode
     // can never be overwritten in place.
@@ -1737,7 +1776,7 @@ where
     let is_enough = older.as_ref().is_some_and(|(d, bytes)| d.is_enough && !bytes.is_empty());
     let mut zstd_dict = Vec::new();
     if !is_enough {
-        zstd_dict = train_docstore_dict_from_docs(total, &read, block_size)?;
+        zstd_dict = train_docstore_dict_from_docs(total, &read, block_size, &names)?;
     }
     match older {
         Some((older, bytes)) if zstd_dict.is_empty() && !bytes.is_empty() => {
@@ -1748,7 +1787,7 @@ where
         }
         _ => fs::write(&dict_dst, &zstd_dict)?,
     }
-    Ok(zstd_dict)
+    Ok((zstd_dict, names))
 }
 
 /// Builds a segment from `total` documents. `read` gives those at some places of the final order,
@@ -1769,7 +1808,7 @@ where
     I: Iterator<Item = io::Result<DocInputBorrowed<'a>>>,
 {
     let block_size = DOC_STORE_BLOCK_SIZE;
-    let zstd_dict = learn_dict(total, &read, index_dir, block_size, older_dict)?;
+    let (zstd_dict, names) = learn_dict(total, &read, index_dir, block_size, older_dict)?;
     let docstore_cdict = (!zstd_dict.is_empty()).then(|| PackDict::new(&zstd_dict));
 
     let ranges = partition_count(total, threads, block_size);
@@ -1778,7 +1817,7 @@ where
             .par_iter()
             .map(|&(s, e)| {
                 let dict = docstore_cdict.as_ref();
-                process_chunk_docs(e - s, read(s..e), schema, dict, own.is_none(), None)
+                process_chunk_docs(e - s, read(s..e), schema, dict, &names, own.is_none(), None)
             })
             .collect()
     });
@@ -1891,8 +1930,8 @@ fn read_for_merge<'a>(
         *first = key.doc.min(*first);
         *last = key.doc.max(*last);
     }
-    let mut open: Vec<(usize, Vec<(u32, DocInput)>)> =
-        vec![(usize::MAX, Vec::new()); sources.len()];
+    let mut open: Vec<(usize, Vec<(u32, DocInputBorrowed<'static>)>)> =
+        sources.iter().map(|_| (usize::MAX, Vec::new())).collect();
     keys.iter().map(move |key| {
         let source = key.source as usize;
         let size = sources[source].docstore_block_size();
@@ -1907,14 +1946,14 @@ fn read_for_merge<'a>(
             };
             // Freed before the next ones are unpacked.
             *docs = Vec::new();
-            let found = sources[source].decode_stored_block(block, is_wanted);
+            let found = sources[source].read_stored_block(block, is_wanted);
             let places = (0..size).filter(|&slot| is_wanted(slot)).map(|slot| base + slot as u32);
             *docs = places.zip(found?).collect();
             *is_open = block;
         }
         let at = docs.iter().position(|(doc, _)| *doc == key.doc);
         let (_, doc) = docs.swap_remove(at.ok_or_else(|| corrupt_block(block))?);
-        Ok(DocInputBorrowed::from_owned(doc))
+        Ok(doc)
     })
 }
 
@@ -2350,6 +2389,7 @@ impl<'c, 'a> DocPacker<'c, 'a> {
         count: usize,
         schema: &'c IndexSchema,
         dict: Option<&'c PackDict>,
+        names: &Arc<[u8]>,
         reads_own: bool,
         aside: Option<PathBuf>,
     ) -> Self {
@@ -2362,6 +2402,7 @@ impl<'c, 'a> DocPacker<'c, 'a> {
                 ..PackedDocs::default()
             },
             docstore_blocks: Vec::with_capacity(count.div_ceil(block_size)),
+            names: Arc::clone(names),
             tenants: FxHashMap::default(),
             statuses: FxHashMap::default(),
             categories: FxHashMap::default(),
@@ -2383,22 +2424,25 @@ impl<'c, 'a> DocPacker<'c, 'a> {
     fn add(&mut self, doc: DocInputBorrowed<'a>) -> io::Result<()> {
         let docs = &mut self.docs;
         if let Some(own) = &mut docs.own {
-            own.push(self.schema, [&doc.title, &doc.code, &doc.body], &doc.extra)?;
+            let extra = doc.extra.json();
+            own.push(self.schema, [&doc.title, &doc.code, &doc.body], &Extras::read(&extra))?;
         }
         let local_doc = docs.doc_ids.len() as u32;
         docs.doc_ids.push(doc.id);
         docs.tenants.entry(doc.tenant_id).or_default().push(local_doc);
-        if let Some(v) = docs.statuses.get_mut(doc.status.as_ref()) {
-            v.push(local_doc);
-        } else {
-            docs.statuses.insert(doc.status.as_ref().to_owned(), vec![local_doc]);
+        // `add_rest` adds those without a value.
+        for (text, map) in
+            [(&doc.status, &mut docs.statuses), (&doc.category, &mut docs.categories)]
+        {
+            if let Some(v) = map.get_mut(text.as_ref()) {
+                v.push(local_doc);
+            } else if !text.is_empty() {
+                map.insert(text.as_ref().to_owned(), vec![local_doc]);
+            }
         }
-        if let Some(v) = docs.categories.get_mut(doc.category.as_ref()) {
-            v.push(local_doc);
-        } else {
-            docs.categories.insert(doc.category.as_ref().to_owned(), vec![local_doc]);
+        if doc.year > 0 {
+            docs.years.entry(doc.year).or_default().push(local_doc);
         }
-        docs.years.entry(doc.year).or_default().push(local_doc);
 
         self.batch.push(doc);
         // Only the last chunk of a segment can end with a smaller block.
@@ -2407,6 +2451,7 @@ impl<'c, 'a> DocPacker<'c, 'a> {
             encode_doc_block_borrowed_into(
                 &mut self.packer,
                 &self.batch,
+                &docs.names,
                 &mut self.raw,
                 &mut self.scratch,
                 &mut docs.docstore.bytes,
@@ -2425,6 +2470,7 @@ fn process_chunk_docs<'a, I>(
     docs: I,
     schema: &IndexSchema,
     docstore_cdict: Option<&PackDict>,
+    names: &Arc<[u8]>,
     reads_own: bool,
     aside: Option<PathBuf>,
 ) -> io::Result<ChunkOutput>
@@ -2432,7 +2478,7 @@ where
     I: Iterator<Item = io::Result<DocInputBorrowed<'a>>>,
 {
     let analyzer = Analyzer::new(schema.language);
-    let mut packer = DocPacker::new(count, schema, docstore_cdict, reads_own, aside);
+    let mut packer = DocPacker::new(count, schema, docstore_cdict, names, reads_own, aside);
     let mut lens = Vec::with_capacity(count);
 
     let mut term_map: ArenaStrMap<()> = ArenaStrMap::with_capacity(4096);
@@ -2505,6 +2551,7 @@ fn train_docstore_dict_from_docs<'a, I>(
     total: usize,
     read: impl Fn(Range<usize>) -> I,
     block_size: usize,
+    names: &[u8],
 ) -> io::Result<Vec<u8>>
 where
     I: Iterator<Item = io::Result<DocInputBorrowed<'a>>>,
@@ -2521,23 +2568,25 @@ where
         let base = s * step * block_size;
         let batch = read(base..base + block_size).collect::<io::Result<Vec<_>>>()?;
         if !is_large_block(&batch) {
-            pack_doc_block_borrowed(&batch, &mut raw_buf);
+            stored::pack(&batch, names, &mut raw_buf);
             samples.push(raw_buf.clone());
         }
     }
     Ok(zstd::dict::from_samples(&samples, 32 * 1024).unwrap_or_default())
 }
 
-/// Trains a 32 KiB docstore Zstd dictionary using up to 96 blocks strided evenly across the file.
+/// Trains a 32 KiB docstore Zstd dictionary using up to 96 blocks strided evenly across the file. Also gives the
+/// names that the blocks leave out.
 fn train_docstore_dict_from_jsonl(
     reader: &impl ReadLines,
     data: &[u8],
     block_size: usize,
-) -> Vec<u8> {
+) -> (Vec<u8>, Arc<[u8]>) {
     let mut samples: Vec<Vec<u8>> = Vec::with_capacity(DICT_SAMPLE_BLOCKS);
+    let mut names = Arc::default();
     let len = data.len();
     if len == 0 {
-        return Vec::new();
+        return (Vec::new(), names);
     }
     let stride = (len / DICT_SAMPLE_BLOCKS).max(1);
     let mut raw_buf = Vec::with_capacity(block_size * 512);
@@ -2581,66 +2630,18 @@ fn train_docstore_dict_from_jsonl(
                 batch.push(doc);
             }
         }
+        if next_anchor == 0 {
+            names = stored::names_of(&batch);
+        }
         if batch.len() == block_size && !is_large_block(&batch) {
-            pack_doc_block_borrowed(&batch, &mut raw_buf);
+            stored::pack(&batch, &names, &mut raw_buf);
             samples.push(raw_buf.clone());
         }
         next_anchor = (next_anchor + stride).max(pos);
     }
-    if samples.len() < 8 {
-        return Vec::new();
-    }
-    zstd::dict::from_samples(&samples, 32 * 1024).unwrap_or_default()
-}
-
-/// Packs a docstore block column-wise (omitting redundant `u64 id` stored in `docids.bin`) with an
-/// O(1) `bodies_offset` jump header at bytes `1..5` so snippet extraction skips metadata completely.
-/// Blocks with string IDs or stored fields append a `key` and an `extra` column after the bodies.
-fn pack_doc_block_borrowed(slice: &[DocInputBorrowed<'_>], raw: &mut Vec<u8>) {
-    raw.clear();
-    let cnt = slice.len();
-    debug_assert!(cnt <= 127);
-    raw.push(0x80 | (cnt as u8));
-    raw.extend_from_slice(&0u32.to_le_bytes()); // bodies_offset placeholder
-    for d in slice {
-        write_varint(d.tenant_id, raw);
-    }
-    for d in slice {
-        write_varint(d.year, raw);
-    }
-    for d in slice {
-        let s = d.category.as_bytes();
-        write_varint(s.len() as u32, raw);
-        raw.extend_from_slice(s);
-    }
-    for d in slice {
-        let s = d.status.as_bytes();
-        write_varint(s.len() as u32, raw);
-        raw.extend_from_slice(s);
-    }
-    for d in slice {
-        let s = d.title.as_bytes();
-        write_varint(s.len() as u32, raw);
-        raw.extend_from_slice(s);
-    }
-    for d in slice {
-        let s = d.code.as_bytes();
-        write_varint(s.len() as u32, raw);
-        raw.extend_from_slice(s);
-    }
-    let bodies_off = raw.len() as u32;
-    raw[1..5].copy_from_slice(&bodies_off.to_le_bytes());
-    for d in slice {
-        let s = d.body.as_bytes();
-        write_varint(s.len() as u32, raw);
-        raw.extend_from_slice(s);
-    }
-    if slice.iter().any(|d| !d.key.is_empty() || !d.extra.is_empty()) {
-        for s in slice.iter().map(|d| &d.key).chain(slice.iter().map(|d| &d.extra)) {
-            write_varint(s.len() as u32, raw);
-            raw.extend_from_slice(s.as_bytes());
-        }
-    }
+    let is_enough = samples.len() >= 8;
+    let dict = is_enough.then(|| zstd::dict::from_samples(&samples, 32 * 1024).ok()).flatten();
+    (dict.unwrap_or_default(), names)
 }
 
 fn compress_raw_block_into(
@@ -2662,7 +2663,8 @@ fn compress_raw_block_into(
 
 fn text_bytes(doc: &DocInputBorrowed<'_>) -> usize {
     let DocInputBorrowed { category, status, code, title, body, key, extra, .. } = doc;
-    [category, status, code, title, body, key, extra].map(|text| text.len()).iter().sum()
+    [category, status, code, title, body, key].map(|text| text.len()).iter().sum::<usize>()
+        + extra.len()
 }
 
 fn is_large_block(docs: &[DocInputBorrowed<'_>]) -> bool {
@@ -2677,6 +2679,7 @@ fn too_much_text() -> io::Error {
 fn encode_doc_block_borrowed_into(
     packer: &mut Packer<'_>,
     slice: &[DocInputBorrowed<'_>],
+    names: &[u8],
     raw_buf: &mut Vec<u8>,
     comp_scratch: &mut Vec<u8>,
     out: &mut Vec<u8>,
@@ -2686,7 +2689,7 @@ fn encode_doc_block_borrowed_into(
         return Err(too_much_text());
     }
     if slice.len() == 1 || !is_large_block(slice) {
-        pack_doc_block_borrowed(slice, raw_buf);
+        stored::pack(slice, names, raw_buf);
         compress_raw_block_into(packer, raw_buf, comp_scratch, out);
         return Ok(());
     }
@@ -2696,7 +2699,7 @@ fn encode_doc_block_borrowed_into(
     out.resize(lens + 8 * slice.len(), 0);
     for (i, doc) in slice.iter().enumerate() {
         let start = out.len();
-        pack_doc_block_borrowed(std::slice::from_ref(doc), raw_buf);
+        stored::pack(std::slice::from_ref(doc), names, raw_buf);
         compress_raw_block_into(packer, raw_buf, comp_scratch, out);
         let len = u32::try_from(out.len() - start).map_err(|_| too_much_text())?;
         let sum = crc32fast::hash(&out[start..]);
@@ -2770,259 +2773,33 @@ pub(crate) fn sums_of_blocks(index_dir: &Path) -> io::Result<Vec<u32>> {
     (0..index.count).into_par_iter().with_min_len(256).map(sum).collect()
 }
 
-/// One column of a block, empty in the slots that are not in `live`.
-fn read_col_strings(raw: &[u8], c: &mut usize, live: &[bool]) -> Option<Vec<String>> {
-    let mut out = Vec::with_capacity(live.len());
-    for &live in live {
-        if *c >= raw.len() {
-            return None;
-        }
-        let slen = read_varint(raw, c) as usize;
-        let bytes = raw.get(*c..*c + slen)?;
-        *c += slen;
-        out.push(if live { text_of(bytes).into_owned() } else { String::new() });
-    }
-    Some(out)
-}
-
-/// The documents of a block whose slot is `live`.
-fn decode_docs_from_raw(
-    raw: &[u8],
-    base_doc: u32,
-    seg: &StoredSegment,
-    live: impl Fn(usize) -> bool,
-) -> Option<Vec<DocInput>> {
-    if raw.len() < 5 || (raw[0] & 0x80) == 0 {
-        return None;
-    }
-    let count = (raw[0] & 0x7f) as usize;
-    let live: Vec<bool> = (0..count).map(live).collect();
-    let mut c = 5usize;
-    let mut tenants = Vec::with_capacity(count);
-    for _ in 0..count {
-        tenants.push(read_varint(raw, &mut c));
-    }
-    let mut years = Vec::with_capacity(count);
-    for _ in 0..count {
-        years.push(read_varint(raw, &mut c));
-    }
-    let categories = read_col_strings(raw, &mut c, &live)?;
-    let statuses = read_col_strings(raw, &mut c, &live)?;
-    let titles = read_col_strings(raw, &mut c, &live)?;
-    let codes = read_col_strings(raw, &mut c, &live)?;
-    let bodies = read_col_strings(raw, &mut c, &live)?;
-    let (mut keys, mut extras) = if c < raw.len() {
-        (read_col_strings(raw, &mut c, &live)?, read_col_strings(raw, &mut c, &live)?)
-    } else {
-        (vec![String::new(); count], vec![String::new(); count])
-    };
-
-    let mut out = Vec::with_capacity(count);
-    for ((((category, status), title), code), (i, body)) in categories
-        .into_iter()
-        .zip(statuses)
-        .zip(titles)
-        .zip(codes)
-        .zip(bodies.into_iter().enumerate())
-    {
-        if !live[i] {
-            continue;
-        }
-        out.push(DocInput {
-            id: seg.external_id(base_doc + i as u32),
-            tenant_id: tenants[i],
-            category,
-            status,
-            year: years[i],
-            code,
-            title,
-            body,
-            key: std::mem::take(&mut keys[i]),
-            extra: std::mem::take(&mut extras[i]),
-        });
-    }
-    Some(out)
-}
-
-/// The customer and the `est_doc_raw_bytes` of each document of a block.
-fn customers_and_sizes_from_raw(raw: &[u8]) -> Option<Vec<(u32, usize)>> {
-    let count = usize::from(raw.first()?.checked_sub(0x80)?);
-    let mut c = 5;
-    let mut number = || (c < raw.len()).then(|| read_varint(raw, &mut c));
-    let mut docs = Vec::with_capacity(count);
-    for _ in 0..count {
-        docs.push((number()?, 64));
-    }
-    for _ in 0..count {
-        number()?; // The year.
-    }
-    // From the category to `extra`, without the last two when no document has them.
-    for column in 0..7 {
-        if column == 5 && c == raw.len() {
-            break;
-        }
-        for (_, size) in &mut docs {
-            let len = (c < raw.len()).then(|| read_varint(raw, &mut c))? as usize;
-            c = c.checked_add(len).filter(|&end| end <= raw.len())?;
-            *size += len;
-        }
-    }
-    Some(docs)
-}
-
-/// Zero-allocation O(1) column-jump lookup for one document's `body` inside a decompressed block.
-fn borrow_body_from_raw(raw: &[u8], target_idx: usize) -> Option<&str> {
-    if raw.len() < 5 || (raw[0] & 0x80) == 0 {
-        return None;
-    }
-    let count = (raw[0] & 0x7f) as usize;
-    if target_idx >= count {
-        return None;
-    }
-    let mut c = u32::from_le_bytes(raw[1..5].try_into().ok()?) as usize;
-    for i in 0..=target_idx {
-        if c >= raw.len() {
-            return None;
-        }
-        let blen = read_varint(raw, &mut c) as usize;
-        if i == target_idx {
-            return std::str::from_utf8(raw.get(c..c + blen)?).ok();
-        }
-        c += blen;
-    }
-    None
-}
-
-/// One document's string ID inside a decompressed block, empty when the block has none.
-fn key_from_raw(raw: &[u8], target_idx: usize) -> Option<String> {
-    if raw.len() < 5 || (raw[0] & 0x80) == 0 {
-        return None;
-    }
-    let count = (raw[0] & 0x7f) as usize;
-    if target_idx >= count {
-        return None;
-    }
-    let mut c = u32::from_le_bytes(raw[1..5].try_into().ok()?) as usize;
-    read_str_col_bytes_at(raw, &mut c, count, target_idx)?; // body
-    if c == raw.len() {
-        return Some(String::new());
-    }
-    let key = read_str_col_bytes_at(raw, &mut c, count, target_idx)?;
-    Some(String::from_utf8_lossy(key).into_owned())
-}
-
-fn read_varint_col_at(raw: &[u8], c: &mut usize, count: usize, target_idx: usize) -> Option<u32> {
-    let mut chosen = 0u32;
-    for i in 0..count {
-        if *c >= raw.len() {
-            return None;
-        }
-        let v = read_varint(raw, c);
-        if i == target_idx {
-            chosen = v;
-        }
-    }
-    Some(chosen)
-}
-
-fn read_str_col_bytes_at<'a>(
-    raw: &'a [u8],
-    c: &mut usize,
-    count: usize,
-    target_idx: usize,
-) -> Option<&'a [u8]> {
-    // Of a field that no document has, as each takes one byte then.
-    if raw.get(*c..*c + count)?.iter().fold(0, |any, len| any | len) == 0 {
-        *c += count;
-        return Some(&[]);
-    }
-    let mut chosen = None;
-    for i in 0..count {
-        if *c >= raw.len() {
-            return None;
-        }
-        let slen = read_varint(raw, c) as usize;
-        let bytes = raw.get(*c..*c + slen)?;
-        *c += slen;
-        if i == target_idx {
-            chosen = Some(bytes);
-        }
-    }
-    chosen
-}
-
-/// Zero-allocation lookup for `(title, code)` inside an already-decompressed columnar block.
-fn borrow_title_and_code_from_raw(raw: &[u8], target_idx: usize) -> Option<(&str, &str)> {
-    if raw.len() < 5 || (raw[0] & 0x80) == 0 {
-        return None;
-    }
-    let count = (raw[0] & 0x7f) as usize;
-    if target_idx >= count {
-        return None;
-    }
-    let mut c = 5usize;
-    let _ = read_varint_col_at(raw, &mut c, count, target_idx)?; // tenant_id
-    let _ = read_varint_col_at(raw, &mut c, count, target_idx)?; // year
-    let _ = read_str_col_bytes_at(raw, &mut c, count, target_idx)?; // category
-    let _ = read_str_col_bytes_at(raw, &mut c, count, target_idx)?; // status
-    let title = std::str::from_utf8(read_str_col_bytes_at(raw, &mut c, count, target_idx)?).ok()?;
-    let code = std::str::from_utf8(read_str_col_bytes_at(raw, &mut c, count, target_idx)?).ok()?;
-    Some((title, code))
-}
-
 /// `String::from_utf8_lossy` looks at one byte after the other, and `from_utf8` at many.
 fn text_of(bytes: &[u8]) -> Cow<'_, str> {
     std::str::from_utf8(bytes).map_or_else(|_| String::from_utf8_lossy(bytes), Cow::Borrowed)
 }
 
-/// Decodes only the single `target_idx` document inside a columnar docstore block (avoids
-/// allocating 75 unnecessary `String`s for the other 15 documents in the block).
-fn decode_single_doc_from_raw(raw: &[u8], target_idx: usize, ext_id: u64) -> Option<DocInput> {
-    if raw.len() < 5 || (raw[0] & 0x80) == 0 {
-        return None;
-    }
-    let count = (raw[0] & 0x7f) as usize;
-    if target_idx >= count {
-        return None;
-    }
-    let mut c = 5usize;
-    let tenant_id = read_varint_col_at(raw, &mut c, count, target_idx)?;
-    let year = read_varint_col_at(raw, &mut c, count, target_idx)?;
-    let col_str = |c: &mut usize| -> Option<String> {
-        Some(text_of(read_str_col_bytes_at(raw, c, count, target_idx)?).into_owned())
-    };
-    let category = col_str(&mut c)?;
-    let status = col_str(&mut c)?;
-    let title = col_str(&mut c)?;
-    let code = col_str(&mut c)?;
-    let body = col_str(&mut c)?;
-    let (key, extra) = if c < raw.len() {
-        (col_str(&mut c)?, col_str(&mut c)?)
-    } else {
-        (String::new(), String::new())
-    };
-    Some(DocInput { id: ext_id, tenant_id, category, status, year, code, title, body, key, extra })
-}
-
-fn write_docstore_index(path: &Path, blocks: &[(u64, u32)]) -> io::Result<()> {
+/// Writes where each block of `docstore.bin` is, and the names that the blocks leave out.
+fn write_docstore_index(path: &Path, blocks: &[(u64, u32)], names: &[u8]) -> io::Result<()> {
     let end_off = blocks.last().map_or(0u64, |&(off, len)| off + u64::from(len));
     if u32::try_from(end_off).is_ok() {
-        let mut out = Vec::with_capacity(8 + (blocks.len() + 1) * 4);
+        let mut out = Vec::with_capacity(8 + (blocks.len() + 1) * 4 + names.len());
         out.extend_from_slice(&DOCSTORE_IDX_V2_MAGIC.to_le_bytes());
         out.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
         for &(off, _) in blocks {
             out.extend_from_slice(&(off as u32).to_le_bytes());
         }
         out.extend_from_slice(&(end_off as u32).to_le_bytes());
+        out.extend_from_slice(names);
         return fs::write(path, &out);
     }
-    let mut out = Vec::with_capacity(8 + (blocks.len() + 1) * 8);
+    let mut out = Vec::with_capacity(8 + (blocks.len() + 1) * 8 + names.len());
     out.extend_from_slice(&DOCSTORE_IDX_V2_U64_MAGIC.to_le_bytes());
     out.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
     for &(off, _) in blocks {
         out.extend_from_slice(&off.to_le_bytes());
     }
     out.extend_from_slice(&end_off.to_le_bytes());
+    out.extend_from_slice(names);
     fs::write(path, &out)
 }
 
@@ -3265,6 +3042,7 @@ struct MmapDocstoreIndex {
     file: Checked,
     is_u64: bool,
     count: usize,
+    names: Arc<[u8]>,
 }
 
 impl MmapDocstoreIndex {
@@ -3276,23 +3054,17 @@ impl MmapDocstoreIndex {
         }
         let magic = u32::from_le_bytes(mmap[0..4].try_into().unwrap());
         let count = u32::from_le_bytes(mmap[4..8].try_into().unwrap()) as usize;
-        match magic {
-            DOCSTORE_IDX_V2_MAGIC => {
-                let expected = 8 + (count + 1) * 4;
-                if mmap.len() < expected {
-                    return Err(file.why("truncated docstore.idx v2").into());
-                }
-                Ok(Self { file, is_u64: false, count })
-            }
-            DOCSTORE_IDX_V2_U64_MAGIC => {
-                let expected = 8 + (count + 1) * 8;
-                if mmap.len() < expected {
-                    return Err(file.why("truncated docstore.idx v3").into());
-                }
-                Ok(Self { file, is_u64: true, count })
-            }
-            _ => Err(file.why("bad docstore.idx magic").into()),
-        }
+        let is_u64 = match magic {
+            DOCSTORE_IDX_V2_MAGIC => false,
+            DOCSTORE_IDX_V2_U64_MAGIC => true,
+            _ => return Err(file.why("bad docstore.idx magic").into()),
+        };
+        let end = 8 + (count + 1) * if is_u64 { 8 } else { 4 };
+        let Some(len) = mmap.len().checked_sub(end) else {
+            return Err(file.why("truncated docstore.idx").into());
+        };
+        let names = file.try_slice(end, len)?.into();
+        Ok(Self { file, is_u64, count, names })
     }
 
     #[inline]
@@ -3999,7 +3771,7 @@ impl StoredSegment {
         let slot = doc_idx % bs;
         let ext_id = whole(|| Ok(self.external_id(internal_doc)))?;
         self.with_docstore_block_raw(block_idx, slot, |raw, at| {
-            decode_single_doc_from_raw(raw, at, ext_id)
+            stored::document(raw, &self.docstore_idx.names, at, ext_id)
         })
     }
 
@@ -4007,7 +3779,7 @@ impl StoredSegment {
     pub fn key_by_internal_id(&self, internal_doc: u32) -> io::Result<String> {
         let bs = self.docstore_block_size();
         let doc_idx = internal_doc as usize;
-        self.with_docstore_block_raw(doc_idx / bs, doc_idx % bs, key_from_raw)
+        self.with_docstore_block_raw(doc_idx / bs, doc_idx % bs, stored::key)
     }
 
     /// How many documents a block has. Only the last one can have fewer than the others.
@@ -4097,7 +3869,8 @@ impl StoredSegment {
         if packed.is_some_and(|b| OneByOne::of(b, Some(self.slots(block))).is_some()) {
             return Ok(None);
         }
-        self.with_docstore_block_raw(block, 0, |raw, _| customers_and_sizes_from_raw(raw)).map(Some)
+        let read = |raw: &[u8], _| stored::customers_and_sizes(raw, &self.docstore_idx.names);
+        self.with_docstore_block_raw(block, 0, read).map(Some)
     }
 
     /// The documents of a block whose place in it is `live`.
@@ -4106,14 +3879,26 @@ impl StoredSegment {
         block_idx: usize,
         live: impl Fn(usize) -> bool,
     ) -> io::Result<Vec<DocInput>> {
+        let docs = self.read_stored_block(block_idx, live)?;
+        Ok(docs.into_iter().map(DocInputBorrowed::into_owned).collect())
+    }
+
+    /// The same as a merge writes them again.
+    fn read_stored_block(
+        &self,
+        block_idx: usize,
+        live: impl Fn(usize) -> bool,
+    ) -> io::Result<Vec<DocInputBorrowed<'static>>> {
         let base_doc = (block_idx * self.docstore_block_size()) as u32;
         let slots = self.slots(block_idx);
         if self.packed_block(block_idx).is_some_and(|b| OneByOne::of(b, Some(slots)).is_some()) {
             let live = (0..slots).filter(|&slot| live(slot));
-            return live.map(|slot| self.get_doc_by_internal_id(base_doc + slot as u32)).collect();
+            let read = |slot| self.get_doc_by_internal_id(base_doc + slot as u32);
+            return live.map(|slot| read(slot).map(DocInputBorrowed::from_owned)).collect();
         }
         self.with_docstore_block_raw(block_idx, 0, |raw, _| {
-            decode_docs_from_raw(raw, base_doc, self, live)
+            let id = |slot| self.external_id(base_doc + slot as u32);
+            stored::documents(raw, &self.docstore_idx.names, live, id)
         })
     }
 
@@ -4126,8 +3911,8 @@ impl StoredSegment {
         let block_size = self.docstore_block_size();
         let doc = internal_doc as usize;
         self.with_docstore_block_raw(doc / block_size, doc % block_size, |raw, at| {
-            let (title, code) = borrow_title_and_code_from_raw(raw, at)?;
-            Some(f(title, code, borrow_body_from_raw(raw, at)?))
+            let (title, code) = stored::title_and_code(raw, at)?;
+            Some(f(title, code, stored::body(raw, at)?))
         })
     }
 }

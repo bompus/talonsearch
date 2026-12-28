@@ -1,9 +1,13 @@
 //! What a search asks of the caller's own fields.
 
 use super::values::{self, span, text_of, Values};
-use super::{FieldKind, OwnCount, OwnFields, MAX_VALUES_PER_FIELD};
+use super::{FieldKind, OwnCount, MAX_VALUES_PER_FIELD};
+use crate::json::{Key, Wish};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
+use std::hash::{Hash, Hasher};
+use std::ops::Deref;
+use std::sync::Arc;
 
 /// Which documents a condition lets through, by their values.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -18,10 +22,10 @@ enum How {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Wanted {
-    Texts(Vec<String>),
+    Texts(OneOrMore<String>),
     /// From a number up to and including another one, each as its bits: JSON has no infinity, and
     /// filters are compared.
-    Numbers(Vec<(u64, u64)>),
+    Numbers(OneOrMore<(u64, u64)>),
 }
 
 impl Wanted {
@@ -34,13 +38,51 @@ impl Wanted {
     }
 }
 
-/// One condition on a field of the caller's own. [`crate::DocMapper::read_filter`] makes them.
+/// A list in order, with each value once. Most have one, and need no memory of their own for it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum OneOrMore<T> {
+    One(T),
+    /// None, or more than one.
+    Many(Vec<T>),
+}
+
+impl<T: Ord> From<Vec<T>> for OneOrMore<T> {
+    fn from(mut list: Vec<T>) -> Self {
+        list.sort_unstable();
+        list.dedup();
+        match <[T; 1]>::try_from(list) {
+            Ok([one]) => Self::One(one),
+            Err(list) => Self::Many(list),
+        }
+    }
+}
+
+impl<T> Deref for OneOrMore<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        match self {
+            Self::One(one) => std::slice::from_ref(one),
+            Self::Many(list) => list,
+        }
+    }
+}
+
+/// One condition on a field of the caller's own. [`crate::DocMapper::read_filter`] makes them.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnFilter {
-    name: String,
+    name: Arc<str>,
     kind: FieldKind,
     how: How,
     wanted: Wanted,
+}
+
+/// Every segment looks for a filter among those that it keeps. What is wanted tells nearly all of them apart, and
+/// comparing them looks at all.
+impl Hash for OwnFilter {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.wanted.hash(state);
+    }
 }
 
 /// Every value there is.
@@ -49,7 +91,7 @@ const ANY_VALUE: (f64, f64) = (f64::NEG_INFINITY, f64::INFINITY);
 impl OwnFilter {
     /// Lets through the documents with one of the values that were counted.
     pub(super) fn any_text(of: &OwnCount, texts: impl Iterator<Item = String>) -> Self {
-        Self::any(of, Wanted::Texts(texts.collect()))
+        Self::any(of, Wanted::Texts(texts.collect::<Vec<_>>().into()))
     }
 
     /// As `any_text`, for numbers from one up to and including another.
@@ -58,7 +100,7 @@ impl OwnFilter {
     }
 
     fn any(of: &OwnCount, wanted: Wanted) -> Self {
-        Self { name: of.name.clone(), kind: of.kind, how: How::Any, wanted }
+        Self { name: of.name.as_str().into(), kind: of.kind, how: How::Any, wanted }
     }
 
     /// Whether it lets through all but some documents.
@@ -94,7 +136,7 @@ impl OwnFilter {
     pub(crate) fn size(&self) -> usize {
         let wanted = match &self.wanted {
             Wanted::Texts(texts) => texts.iter().map(|t| size_of::<String>() + t.len()).sum(),
-            Wanted::Numbers(spans) => size_of_val(spans.as_slice()),
+            Wanted::Numbers(spans) => size_of_val(&**spans),
         };
         size_of::<Self>() + self.name.len() + wanted
     }
@@ -102,7 +144,7 @@ impl OwnFilter {
     /// Whether a document with these extra fields passes. Reads them again for every call, so
     /// this is only for documents that are not in a table yet.
     pub(crate) fn passes(&self, extra: &Map<String, Value>) -> bool {
-        let values = values::read(self.kind, extra.get(&self.name).unwrap_or(&Value::Null), false);
+        let values = values::read(self.kind, extra.get(&*self.name).unwrap_or(&Value::Null), false);
         match values {
             Ok(Values::Texts(texts)) => {
                 let places: Vec<f64> = (0..texts.len()).map(|at| at as f64).collect();
@@ -226,69 +268,74 @@ impl Check {
 }
 
 /// Reads what a filter wants of the field `name`: a value, a list of which one is enough, or an
-/// object with `all`, `not`, `min`, `max` and `exists`, of which all must hold.
+/// object with `all`, `not`, `min`, `max` and `exists`, of which all must hold. Adds the conditions to `out`.
 pub(crate) fn read_filter(
-    fields: &OwnFields,
-    name: &str,
-    given: &Value,
+    name: &Arc<str>,
+    kind: FieldKind,
+    given: Wish,
     js: bool,
-) -> Option<Result<Vec<OwnFilter>, String>> {
-    let (_, kind) = fields.find(name)?;
-    let read = Reading { name, kind, js };
-    Some(read.conditions(given).map_err(|why| format!("filter `{name}` {why}")))
+    out: &mut Vec<OwnFilter>,
+) -> Result<(), String> {
+    let read = Reading { kind, js };
+    let add = |how, wanted| out.push(OwnFilter { name: Arc::clone(name), kind, how, wanted });
+    read.conditions(given, add).map_err(|why| format!("filter `{name}` {why}"))
 }
 
-struct Reading<'a> {
-    name: &'a str,
+struct Reading {
     kind: FieldKind,
     js: bool,
 }
 
-impl Reading<'_> {
-    fn conditions(&self, given: &Value) -> Result<Vec<OwnFilter>, String> {
-        let Value::Object(given) = given else {
-            return Ok(vec![self.condition(How::Any, given)?]);
+impl Reading {
+    fn conditions(&self, given: Wish, mut add: impl FnMut(How, Wanted)) -> Result<(), String> {
+        let given = match given {
+            Wish::All(given) => given,
+            Wish::One(value) => {
+                add(How::Any, self.wanted(value)?);
+                return Ok(());
+            }
         };
         if given.is_empty() {
             return Err(self.takes());
         }
-        let mut found = Vec::new();
+        let (mut min, mut max) = (None, None);
         for (key, value) in given {
-            match key.as_str() {
-                "all" => {
-                    let all = self.condition(How::All, value)?;
-                    if matches!(value, Value::Array(list) if list.is_empty()) {
+            match key {
+                Key::All => {
+                    if matches!(&value, Value::Array(list) if list.is_empty()) {
                         return Err("needs at least one value in `all`".to_owned());
                     }
-                    let count = all.wanted.count();
+                    let all = self.wanted(value)?;
+                    let count = all.count();
                     // Each is a look of its own, and no document has more.
                     if count > MAX_VALUES_PER_FIELD {
                         return Err(format!(
                             "has {count} different values in `all`; the most is {MAX_VALUES_PER_FIELD}"
                         ));
                     }
-                    found.push(all);
+                    add(How::All, all);
                 }
-                "not" => found.push(self.condition(How::None, value)?),
-                "exists" => {
+                Key::Not => add(How::None, self.wanted(value)?),
+                Key::Exists => {
                     let Value::Bool(exists) = value else {
                         return Err(format!("takes true or false for `exists`, not {value}"));
                     };
-                    let how = if *exists { How::Any } else { How::None };
-                    found.push(self.with(how, numbers([ANY_VALUE])));
+                    let how = if exists { How::Any } else { How::None };
+                    add(how, one_span(ANY_VALUE));
                 }
-                "min" | "max" if self.kind.has_ranges() => {}
+                Key::Min if self.kind.has_ranges() => min = Some(value),
+                Key::Max if self.kind.has_ranges() => max = Some(value),
                 _ => return Err(self.takes()),
             }
         }
-        if let (None, None) = (given.get("min"), given.get("max")) {
-            return Ok(found);
+        if min.is_none() && max.is_none() {
+            return Ok(());
         }
-        let end = |key: &str| given.get(key).map(|value| self.span(value)).transpose();
-        let from = end("min")?.map_or(ANY_VALUE.0, |span| span.0);
-        let to = end("max")?.map_or(ANY_VALUE.1, |span| span.1);
-        found.push(self.with(How::Any, numbers([(from, to)])));
-        Ok(found)
+        let end = |value: Option<Value>| value.map(|value| self.span(&value)).transpose();
+        let from = end(min)?.map_or(ANY_VALUE.0, |span| span.0);
+        let to = end(max)?.map_or(ANY_VALUE.1, |span| span.1);
+        add(How::Any, one_span((from, to)));
+        Ok(())
     }
 
     fn takes(&self) -> String {
@@ -298,27 +345,24 @@ impl Reading<'_> {
         )
     }
 
-    fn with(&self, how: How, wanted: Wanted) -> OwnFilter {
-        OwnFilter { name: self.name.to_owned(), kind: self.kind, how, wanted }
+    fn wanted(&self, value: Value) -> Result<Wanted, String> {
+        let is_text = self.kind == FieldKind::Text;
+        Ok(match value {
+            Value::Array(list) if is_text => {
+                let texts = list.into_iter().map(|v| self.text(v));
+                Wanted::Texts(texts.collect::<Result<Vec<_>, _>>()?.into())
+            }
+            Value::Array(list) => {
+                numbers(list.iter().map(|v| self.span(v)).collect::<Result<Vec<_>, _>>()?)
+            }
+            value if is_text => Wanted::Texts(OneOrMore::One(self.text(value)?)),
+            value => one_span(self.span(&value)?),
+        })
     }
 
-    fn condition(&self, how: How, value: &Value) -> Result<OwnFilter, String> {
-        let list = if let Value::Array(list) = value { list } else { std::slice::from_ref(value) };
-        let wanted = if self.kind == FieldKind::Text {
-            let mut texts = list.iter().map(|v| self.text(v)).collect::<Result<Vec<_>, _>>()?;
-            texts.sort_unstable();
-            texts.dedup();
-            Wanted::Texts(texts)
-        } else {
-            let spans = list.iter().map(|v| self.span(v)).collect::<Result<Vec<_>, _>>()?;
-            numbers(spans)
-        };
-        Ok(self.with(how, wanted))
-    }
-
-    fn text(&self, value: &Value) -> Result<String, String> {
+    fn text(&self, value: Value) -> Result<String, String> {
         if value.is_null() || value == "" {
-            return Err(empty(value));
+            return Err(empty(&value));
         }
         text_of(value, self.js)
     }
@@ -338,17 +382,22 @@ fn empty(value: &Value) -> String {
 }
 
 fn numbers(spans: impl IntoIterator<Item = (f64, f64)>) -> Wanted {
-    let bits = |(from, to): (f64, f64)| (from.to_bits(), to.to_bits());
-    let mut spans: Vec<_> = spans.into_iter().map(bits).collect();
-    spans.sort_unstable();
-    spans.dedup();
-    Wanted::Numbers(spans)
+    Wanted::Numbers(spans.into_iter().map(bits_of).collect::<Vec<_>>().into())
+}
+
+const fn one_span(span: (f64, f64)) -> Wanted {
+    Wanted::Numbers(OneOrMore::One(bits_of(span)))
+}
+
+const fn bits_of((from, to): (f64, f64)) -> (u64, u64) {
+    (from.to_bits(), to.to_bits())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::fields::FieldList;
+    use serde::Deserialize;
     use serde_json::json;
 
     fn fields() -> crate::own::OwnFields {
@@ -358,7 +407,11 @@ mod tests {
     }
 
     fn read(name: &str, given: &Value) -> Result<Vec<OwnFilter>, String> {
-        read_filter(&fields(), name, given, false).unwrap()
+        let mut found = Vec::new();
+        let fields = fields();
+        let (name, kind) = fields.named(name).unwrap();
+        let given = Wish::deserialize(given).unwrap();
+        read_filter(name, kind, given, false, &mut found).map(|()| found)
     }
 
     #[test]
@@ -424,7 +477,6 @@ mod tests {
             let error = read(name, &given).unwrap_err();
             assert!(error.starts_with(wanted), "{given}: {error}");
         }
-        assert!(read_filter(&fields(), "colour", &json!(1), false).is_none());
     }
 
     #[test]

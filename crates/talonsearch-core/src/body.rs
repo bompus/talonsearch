@@ -104,7 +104,7 @@ impl SearchBody {
         mapper.refuse_unset_filters(&self.unset_filters)?;
         let limit = self.limit.clamp(1, MAX_SEARCH_LIMIT);
         let offset = self.offset.min(MAX_SEARCH_OFFSET);
-        let filter = mapper.read_optional_filter(self.filter)?;
+        let filter = mapper.read_filter(self.filter)?;
         let facets = self.facets.0.map_or(Ok(Vec::new()), |facets| mapper.read_facets(&facets))?;
         let (sort, after) = mapper.read_order(&self.sort, &self.after, offset)?;
         let field_weights = self.weights.0.map(|given| mapper.read_weights(&given)).transpose()?;
@@ -201,7 +201,7 @@ impl CompleteBody {
     /// What to complete, or why it is refused.
     pub fn into_complete_request(self, mapper: &DocMapper) -> Result<CompleteRequest, String> {
         mapper.refuse_unset_filters(&self.unset_filters)?;
-        let filter = mapper.read_optional_filter(self.filter)?;
+        let filter = mapper.read_filter(self.filter)?;
         let asked = CompleteRequest { filter, ..CompleteRequest::new(&self.q) };
         let search_timeout_ms = self.search_timeout_ms;
         Ok(CompleteRequest { limit: self.limit.unwrap_or(asked.limit), search_timeout_ms, ..asked })
