@@ -648,6 +648,43 @@ impl TalonEngine {
         Ok(writer_flock)
     }
 
+    /// An empty index that lives in memory only, for WebAssembly, which has no files. Its documents stay in
+    /// the table for new ones, and score as they do there.
+    #[cfg(target_family = "wasm")]
+    pub fn in_memory(schema: IndexSchema) -> std::io::Result<Self> {
+        schema.validate().map_err(invalid_input)?;
+        let meta = aggregate_meta(&[], &[]);
+        let (l0, _, wal_offset) = L0Memtable::open_with_mode(None, true, 0, &schema, meta.avgdl())?;
+        let snapshot = EngineSnapshot {
+            generation: 1,
+            wal_offset,
+            manifest_segments: Vec::new(),
+            segments: Vec::new(),
+            tombstones: Vec::new(),
+            l0: Arc::new(l0),
+            meta,
+        };
+        let core = Arc::new_cyclic(|me| EngineCore {
+            root_dir: PathBuf::new(),
+            mapper: Arc::new(DocMapper::new(&schema)),
+            sync: Mutex::new(None),
+            schema,
+            snap: ArcSwap::from_pointee(snapshot),
+            write_lock: Mutex::new(()),
+            _writer_flock: None,
+            shm_writer: None,
+            shm_reader: None,
+            maintenance: Maintenance::new(1),
+            half_published: AtomicBool::new(false),
+            complete: Mutex::new(None),
+            writes_from: Mutex::new(None),
+            #[cfg(test)]
+            crash_test: Mutex::new(None),
+            me: Weak::clone(me),
+        });
+        Ok(Self { core })
+    }
+
     /// Create a brand-new empty index with the given schema. Fails with `AlreadyExists` if an
     /// index manifest already exists at `root_dir` (use `open_or_create` for idempotent open).
     pub fn create_empty(root_dir: &Path, schema: IndexSchema) -> std::io::Result<Self> {
@@ -1358,7 +1395,7 @@ impl EngineCore {
         if docs.is_empty() {
             return Ok(0);
         }
-        if docs.len() >= HUGE_BATCH_DOCS {
+        if docs.len() >= HUGE_BATCH_DOCS && !cfg!(target_family = "wasm") {
             return self.upsert(docs);
         }
         self.make_room()?;

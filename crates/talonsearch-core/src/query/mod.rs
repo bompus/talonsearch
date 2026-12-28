@@ -37,7 +37,7 @@ use self::filter::{build_excluded_bitmap, compute_facets, merge_facets, resolve_
 use self::many::Weights;
 use self::marks::Marks;
 use self::phrase::search_l1_phrase_scored;
-use self::profile::Recorder;
+use self::profile::{Instant, Recorder};
 use self::scorers::{
     search_l1_groups_and, search_l1_match_all, search_l1_metas_scored, search_l1_synonym_and,
     search_l1_terms_general,
@@ -68,7 +68,6 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::io;
 use std::sync::Arc;
-use std::time::Instant;
 
 /// Maintains a running tie-safe lower bound (1 ULP below the `k`-th highest score) incrementally
 /// in O(log k) per hit instead of re-selecting over all accumulated hits on every segment.
@@ -561,7 +560,7 @@ fn execute_search_multi_inner(
     part.check_filter(req)?;
     let Part { segments, tombstones, l0, .. } = part;
     let recorder = req.profile.then(Recorder::new);
-    if segments.is_empty() {
+    if segments.is_empty() && l0.is_empty() {
         let profile = recorder.map(|r| Box::new(r.finish(l0.len())));
         return Ok(SearchResponse { profile, ..SearchResponse::default() });
     }

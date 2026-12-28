@@ -7,7 +7,33 @@ use crate::doc::{SearchProfile, SegmentProfile};
 use parking_lot::Mutex;
 use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+#[cfg(not(target_family = "wasm"))]
+pub(super) use std::time::Instant;
+#[cfg(target_family = "wasm")]
+pub(super) use stopped::Instant;
+
+/// WebAssembly by itself has no clock, and that of `std` ends the program there. All times are 0.
+#[cfg(target_family = "wasm")]
+mod stopped {
+    use std::time::Duration;
+
+    #[derive(Clone, Copy)]
+    pub(in crate::query) struct Instant;
+
+    impl Instant {
+        pub(in crate::query) const fn now() -> Self {
+            Self
+        }
+
+        pub(in crate::query) const fn duration_since(self, _: Self) -> Duration {
+            Duration::ZERO
+        }
+
+        pub(in crate::query) const fn elapsed(self) -> Duration {
+            Duration::ZERO
+        }
+    }
+}
 
 static PROFILED_SEARCHES: AtomicUsize = AtomicUsize::new(0);
 

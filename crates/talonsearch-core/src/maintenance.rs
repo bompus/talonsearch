@@ -817,6 +817,9 @@ impl EngineCore {
     /// Slows writes down to the speed of the disk: does the overdue work here when the background
     /// jobs have fallen far behind or failed. Call before taking the write lock.
     pub(crate) fn make_room(&self) -> io::Result<()> {
+        if cfg!(target_family = "wasm") {
+            return Ok(());
+        }
         #[cfg(test)]
         tests::fail_this_write()?;
         let s = self.snap.load();
@@ -842,6 +845,10 @@ impl EngineCore {
     }
 
     fn start(&self, job: Job) {
+        // No files and no threads there. The compiler then leaves out what only a segment needs.
+        if cfg!(target_family = "wasm") {
+            return;
+        }
         let mut w = self.worker(job).state.lock();
         if self.maintenance.closing.load(Ordering::Acquire) {
             return;

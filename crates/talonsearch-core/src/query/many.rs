@@ -16,7 +16,7 @@ use super::counts::rank_and_match;
 use super::expand::{stems_of, Pattern, Searched};
 use super::filter::merge_into_opt_facets;
 use super::plan;
-use super::profile::Recorder;
+use super::profile::{Instant, Recorder};
 use super::sorted::Only;
 use super::{
     effective_sort, rank, read_hits, CustomerRange, HighlightMode, InternalHit, Part, Ranked,
@@ -38,7 +38,6 @@ use std::cell::OnceCell;
 use std::cmp::Ordering;
 use std::io;
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
 
 /// Below this many documents with a word of the search, waking other threads takes longer.
 const PARALLEL_DOCS: u64 = 4096;

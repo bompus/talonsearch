@@ -9,6 +9,7 @@ members = [
   "crates/talonsearch-pg-cdc",
   "crates/talonsearch-mysql-cdc",
   "crates/talonsearch-sqlite",
+  "crates/talonsearch-wasm",
 ]
 exclude = ["crates/bun-malloc"]
 
@@ -51,6 +52,11 @@ lto = "fat"
 codegen-units = 1
 debug = false
 strip = true
+
+# For the pages of the documentation, which load it. `opt-level = "z"` makes it smaller.
+[profile.wasm]
+inherits = "release"
+opt-level = "z"
 
 # Fast edit-and-test native build profile (`bun run build:native:quick`). Never measure performance with it.
 [profile.quick]

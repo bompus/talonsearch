@@ -11,6 +11,7 @@ This document describes TalonSearch's workspace layout, on-disk `segment-v2.2` /
 | `crates/talonsearch-ffi`        | Shared library (`libtalonsearch_ffi`) exporting both C-ABI and zero-dep Node-API                             |
 | `crates/talonsearch-sqlite`     | Zero-dep loadable SQLite virtual-table extension (`USING talonsearch(...)`)                                  |
 | `crates/talonsearch-cdc-common` | Shared row-to-document mapping, TLS, URL parser, checkpoint writer, engine bootstrap                         |
+| `crates/talonsearch-wasm`       | The engine in a web page, with an index in memory, for the live examples of the documentation (`docs/live`)  |
 | `crates/talonsearch-cli`        | The `talonsearch` command: `talonsearch.json`, imports, database sources, and `serve`                        |
 | `crates/talonsearch-pg-cdc`     | Pure-Rust PostgreSQL `pgoutput` logical-replication CDC streamer                                             |
 | `crates/talonsearch-mysql-cdc`  | Pure-Rust MySQL / MariaDB Binlog v4 row-based CDC streamer                                                   |

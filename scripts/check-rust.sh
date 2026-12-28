@@ -30,6 +30,14 @@ if [[ -d "$(rustc --print target-libdir --target "$windows" 2>/dev/null)" ]]; th
 else
   echo "SKIPPED: the code for Windows (\`rustup target add $windows\` installs what it needs)" >&2
 fi
+# The engine in the browser, for the examples in docs/live. It is empty on any other target.
+wasm=wasm32-unknown-unknown
+if [[ -d "$(rustc --print target-libdir --target "$wasm" 2>/dev/null)" ]]; then
+  env "CC_${wasm//-/_}=true" "AR_${wasm//-/_}=true" \
+    "$CARGO_BIN" clippy --package talonsearch-wasm --no-deps --locked --target "$wasm" -- -D warnings
+else
+  echo "SKIPPED: the code for the browser (\`rustup target add $wasm\` installs what it needs)" >&2
+fi
 "$CARGO_BIN" test --workspace --locked
 # Elsewhere the servers use the system's allocator.
 case "$(uname -m)" in

@@ -1,0 +1,106 @@
+/* Stands in for the site around the example: the variables and the `.demo` styles that
+   live-search.css takes from it. */
+:root {
+  color-scheme: dark;
+  --sl-color-accent-low: #0c2f33;
+  --sl-color-accent-high: #8df0e2;
+  --sl-color-text-accent: #8df0e2;
+  --sl-color-white: #f8fafc;
+  --sl-color-gray-1: #e2e8f0;
+  --sl-color-gray-3: #94a3b8;
+  --sl-color-gray-5: #26314a;
+  --sl-color-gray-6: #11182c;
+  --sl-color-black: #0a1024;
+  --no-back: #3f171b;
+  --no-text: #fecaca;
+  --__sl-font-mono: ui-monospace, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: light;
+    --sl-color-accent-low: #d3f5ef;
+    --sl-color-accent-high: #134e4a;
+    --sl-color-text-accent: #0f766e;
+    --sl-color-white: #0f172a;
+    --sl-color-gray-1: #1e293b;
+    --sl-color-gray-3: #475569;
+    --sl-color-gray-5: #cbd5e1;
+    --sl-color-gray-6: #eef2f7;
+    --sl-color-black: #fff;
+    --no-back: #fee2e2;
+    --no-text: #991b1b;
+  }
+}
+
+body {
+  margin: 0;
+  background: var(--sl-color-black);
+  color: var(--sl-color-gray-1);
+  font-family: system-ui, -apple-system, "Segoe UI", Helvetica, Arial, sans-serif;
+}
+
+main {
+  max-width: 72rem;
+  margin-inline: auto;
+  padding: 2rem 1rem;
+}
+
+h1 {
+  margin: 0 0 1.5rem;
+  color: var(--sl-color-white);
+  line-height: 1.2;
+}
+
+.demo {
+  display: block;
+  line-height: 1.65;
+}
+
+.demo :is(button, input:not([type="radio"]), select) {
+  min-height: 2.75rem;
+  padding-inline: 1rem;
+  border: 1px solid var(--sl-color-gray-3);
+  border-radius: 0.4rem;
+  background: none;
+  color: var(--sl-color-white);
+  font: inherit;
+}
+
+.demo button {
+  cursor: pointer;
+}
+
+.demo :is(input:not([type="radio"]), select) {
+  display: block;
+  width: 100%;
+  margin-top: 0.4rem;
+  background: var(--sl-color-gray-6);
+  font-size: 1rem;
+  font-weight: 400;
+}
+
+.demo-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  margin-top: 0.8rem;
+}
+
+.demo-says {
+  max-width: 48rem;
+  min-height: 3.3em;
+  margin-top: 1.1rem;
+  color: var(--sl-color-white);
+}
+
+.demo-note {
+  margin-top: 1rem;
+  color: var(--sl-color-gray-3);
+  font-size: 0.875rem;
+}
+
+:is(button, input, select):focus-visible {
+  outline: 2px solid var(--sl-color-text-accent);
+  outline-offset: 3px;
+}
