@@ -433,6 +433,65 @@ def check_updates(con: sqlite3.Connection, tmp: str) -> None:
         assert index.get_doc(294) is None
 
 
+def check_operands(con: sqlite3.Connection, tmp: str) -> None:
+    """Every comparison with a built-in column gives what it gives on an ordinary table."""
+    columns = "(id INTEGER PRIMARY KEY, tenant_id INTEGER, category TEXT, status TEXT, year INTEGER)"
+    con.execute(f"CREATE VIRTUAL TABLE ours USING talonsearch(path='{tmp}/operands')")
+    con.execute(f"CREATE TABLE theirs{columns}")
+    numbers = [0, 1, 2, 3, 2025, 2026, 2027, 2**32 - 1]
+    texts = ["", "1", "01", "1.0", "1.5", "2026", "law", "2026abc"]
+    for i in range(200):
+        row = (i, numbers[i % 8], texts[i % 7], texts[i % 5], numbers[i // 8 % 8])
+        con.execute("INSERT INTO ours(rowid, tenant_id, category, status, year) VALUES (?, ?, ?, ?, ?)", row)
+        con.execute("INSERT INTO theirs VALUES (?, ?, ?, ?, ?)", row)
+
+    operands = [None, *numbers, -1, 2**32, 2**63 - 1, -(2**63), *texts, " 2026 ", "2026.5", "1e0", "-1", "soon", b"1", b""]
+    operands += [n + part for n in (-1, 0, 1, 2025, 2026, 2**32 - 1) for part in (0.0, 0.5, -0.5)]
+    operands += [1e300, -1e300, float("inf"), float("-inf"), 2.0**63]
+    names = {"id": "rowid", "tenant_id": "tenant_id", "category": "category", "status": "status", "year": "year"}
+    ways = ["{} = ?1", "?1 = {}", "{} < ?1", "{} <= ?1", "{} > ?1", "{} >= ?1", "?1 < {}", "{} != ?1", "{} IS ?1"]
+    ways += ["{} BETWEEN ?1 AND 2026.5", "{} IN (?1, 1.5, 2025)", "{} > 0.5 AND {} <= ?1", "{} = CAST(?1 AS TEXT)"]
+    for (name, ours), way, value in itertools.product(names.items(), ways, operands):
+        # With a limit, the index leaves rows out by itself.
+        for tail in ("", " LIMIT 1000", " AND year >= 1 LIMIT 1000"):
+            got = con.execute(f"SELECT rowid FROM ours WHERE {way.replace('{}', ours)}{tail}", [value]).fetchall()
+            want = con.execute(f"SELECT id FROM theirs WHERE {way.replace('{}', name)}{tail}", [value]).fetchall()
+            assert sorted(got) == sorted(want), (ours, way, value, tail, len(got), len(want))
+
+    # A column of another table brings its own kind into the comparison.
+    con.execute("CREATE TABLE others(a INTEGER, b TEXT, c REAL, d NUMERIC, e)")
+    con.executemany("INSERT INTO others VALUES (?1, ?1, ?1, ?1, ?1)", [[value] for value in operands])
+    for (name, ours), way, other in itertools.product(names.items(), ["=", "<", ">="], "abcde"):
+        join = "SELECT o.rowid, t.{} FROM others AS o CROSS JOIN {} AS t ON t.{} " + way + f" o.{other}"
+        got = con.execute(join.format("rowid", "ours", ours)).fetchall()
+        assert sorted(got) == sorted(con.execute(join.format("id", "theirs", name))), (ours, way, other)
+
+    rows = con.execute("SELECT count(*) FROM ours").fetchone()
+    for sql in ("DELETE FROM ours WHERE rowid = 1.5", "UPDATE ours SET title = 'x' WHERE year = 2026.5"):
+        con.execute(sql)
+    assert con.execute("SELECT count(*) FROM ours").fetchone() == rows
+    assert con.execute("SELECT rowid FROM ours WHERE title = 'x'").fetchall() == []
+    for sql in (
+        "INSERT INTO ours(rowid, title) VALUES (1.5, 'x')",
+        "INSERT INTO ours(rowid, title) VALUES ('one', 'x')",
+        "UPDATE ours SET rowid = 7.5 WHERE rowid = 7",
+        "INSERT INTO ours(rowid, tenant_id) VALUES (900, 7.5)",
+        "INSERT INTO ours(rowid, tenant_id) VALUES (900, 'acme')",
+        "INSERT INTO ours(rowid, year) VALUES (900, 2026.5)",
+        "INSERT INTO ours(rowid, year) VALUES (900, 'soon')",
+    ):
+        try:
+            con.execute(sql)
+        except sqlite3.Error:
+            pass
+        else:
+            raise AssertionError(f"expected this to be refused: {sql}")
+    con.execute("INSERT INTO ours(rowid, tenant_id, year) VALUES ('900', 7.0, '2026-03-01')")
+    assert con.execute("SELECT rowid, tenant_id, year FROM ours WHERE rowid = 900").fetchall() == [(900, 7, 2026)]
+    for table in ("ours", "theirs", "others"):
+        con.execute(f"DROP TABLE {table}")
+
+
 def main() -> int:
     lib = resolve_lib()
     if not lib.is_file():
@@ -455,6 +514,7 @@ def main() -> int:
         check_quotes(con, tmp)
         check_taken_names(con, tmp)
         check_updates(con, tmp)
+        check_operands(con, tmp)
 
         con.execute(
             f"CREATE VIRTUAL TABLE docs USING talonsearch(path='{idx}', stemmer='english')"

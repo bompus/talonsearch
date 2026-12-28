@@ -20,7 +20,7 @@ use crate::sys::{
     SQLITE_INDEX_CONSTRAINT_ISNULL, SQLITE_INDEX_CONSTRAINT_LE, SQLITE_INDEX_CONSTRAINT_LIMIT,
     SQLITE_INDEX_CONSTRAINT_LT, SQLITE_INDEX_CONSTRAINT_MATCH, SQLITE_INDEX_CONSTRAINT_OFFSET,
     SQLITE_INDEX_SCAN_UNIQUE, SQLITE_INTEGER, SQLITE_NOMEM, SQLITE_NULL, SQLITE_OK,
-    SQLITE_READONLY, SQLITE_UTF8,
+    SQLITE_READONLY, SQLITE_TEXT, SQLITE_UTF8,
 };
 use serde_json::{json, Map, Number, Value};
 use std::collections::HashMap;
@@ -138,6 +138,7 @@ fn has_table_column(table_name: &str) -> bool {
 const IDX_NEED_DOCS: c_int = 1 << 0;
 const IDX_NEED_MARKS: c_int = 1 << 1;
 const IDX_BY_ROWID: c_int = 1 << 2;
+const IDX_HAS_LIMIT: c_int = 1 << 6;
 const IDX_NEED_SCORES: c_int = 1 << 7;
 const IDX_SORT_SHIFT: c_int = 3;
 const IDX_SORT_MASK: c_int = 0b111 << IDX_SORT_SHIFT;
@@ -269,18 +270,53 @@ fn with_lists(value: Value) -> Value {
     list.filter(Value::is_array).unwrap_or(value)
 }
 
-unsafe fn val_to_opt_u32_write(
+/// The whole numbers, from one up to and including another, that pass a comparison with `val`. As in SQLite,
+/// nothing is rounded, a text of a number is that number, and other texts come after all numbers.
+unsafe fn whole_numbers(
+    a: &sqlite3_api_routines,
+    tag: u8,
+    val: *mut sqlite3_value,
+) -> (i128, i128) {
+    // Beyond every number of SQLite.
+    const END: i128 = i128::MAX / 2;
+    let (below, above) = match (a.value_numeric_type)(val) {
+        SQLITE_INTEGER => ((a.value_int64)(val).into(), (a.value_int64)(val).into()),
+        SQLITE_FLOAT => {
+            let number = (a.value_double)(val);
+            ((number.floor() as i128).clamp(-END, END), (number.ceil() as i128).clamp(-END, END))
+        }
+        _ => (END, END),
+    };
+    match tag {
+        TAG_YEAR_GE => (above, END),
+        TAG_YEAR_GT => (below + 1, END),
+        TAG_YEAR_LE => (-END, below),
+        TAG_YEAR_LT => (-END, above - 1),
+        _ => (above, below),
+    }
+}
+
+/// The number that a column or a row ID is to be. Null is 0.
+unsafe fn number_to_write(
     a: &sqlite3_api_routines,
     val: *mut sqlite3_value,
-) -> Result<u32, &'static str> {
+    name: &str,
+    most: i64,
+) -> Result<i64, String> {
     if is_null_val(a, val) {
         return Ok(0);
     }
-    let v = (a.value_int64)(val);
-    if v < 0 || v > i64::from(u32::MAX) {
-        return Err("integer column value must be in 0..=4294967295");
+    let (from, to) = whole_numbers(a, TAG_ROWID, val);
+    let number = match i64::try_from(from) {
+        Ok(number) if from == to => number,
+        // Of a date in `year`, the year.
+        Err(_) if name == "year" && (a.value_int64)(val) > 0 => (a.value_int64)(val),
+        _ => -1,
+    };
+    if (0..=most).contains(&number) {
+        return Ok(number);
     }
-    Ok(v as u32)
+    Err(format!("`{name}` must be a whole number in 0..={most}, got {}", val_to_string(a, val)))
 }
 
 fn intersect_tenant(filter: &mut FilterSpec, t: u32) -> bool {
@@ -852,6 +888,13 @@ unsafe extern "C" fn x_best_index(vtab: *mut sqlite3_vtab, info: *mut sqlite3_in
         let mut limit_idx: Option<c_int> = None;
         let mut offset_idx: Option<c_int> = None;
 
+        // Without one, SQLite can check texts again. It compares them with a column of numbers as numbers.
+        let has_limit = (0..info.nConstraint)
+            .any(|i| (*info.aConstraint.offset(i as isize)).op == SQLITE_INDEX_CONSTRAINT_LIMIT);
+        if has_limit {
+            idx_num |= IDX_HAS_LIMIT;
+        }
+
         for i in 0..info.nConstraint {
             let c = &*info.aConstraint.offset(i as isize);
             if c.op == SQLITE_INDEX_CONSTRAINT_LIMIT {
@@ -927,8 +970,10 @@ unsafe extern "C" fn x_best_index(vtab: *mut sqlite3_vtab, info: *mut sqlite3_in
                     Some((TAG_QUERY_BODY, 1u8))
                 }
                 (COL_TENANT_ID, SQLITE_INDEX_CONSTRAINT_EQ) => Some((TAG_TENANT, 1u8)),
-                (COL_CATEGORY, SQLITE_INDEX_CONSTRAINT_EQ) => Some((TAG_CATEGORY, 1u8)),
-                (COL_STATUS, SQLITE_INDEX_CONSTRAINT_EQ) => Some((TAG_STATUS, 1u8)),
+                (COL_CATEGORY, SQLITE_INDEX_CONSTRAINT_EQ) => {
+                    Some((TAG_CATEGORY, u8::from(has_limit)))
+                }
+                (COL_STATUS, SQLITE_INDEX_CONSTRAINT_EQ) => Some((TAG_STATUS, u8::from(has_limit))),
                 (COL_YEAR, SQLITE_INDEX_CONSTRAINT_EQ) => Some((TAG_YEAR_EQ, 1u8)),
                 (COL_YEAR, SQLITE_INDEX_CONSTRAINT_GE) => Some((TAG_YEAR_GE, 1u8)),
                 (COL_YEAR, SQLITE_INDEX_CONSTRAINT_GT) => Some((TAG_YEAR_GT, 1u8)),
@@ -1153,11 +1198,11 @@ unsafe extern "C" fn x_filter(
             }
             match tag {
                 TAG_ROWID => {
-                    let v = (a.value_int64)(val);
-                    if v < 0 {
+                    let (from, to) = whole_numbers(a, tag, val);
+                    let Some(id) = i64::try_from(from).ok().filter(|_| from == to) else {
                         return SQLITE_OK;
-                    }
-                    let id = v as u64;
+                    };
+                    let id = id as u64;
                     if rowid_lookup.is_some_and(|prev| prev != id) {
                         return SQLITE_OK;
                     }
@@ -1183,13 +1228,20 @@ unsafe extern "C" fn x_filter(
                         if raw.trim().is_empty() { "*".to_owned() } else { format!("@body {raw}") };
                 }
                 TAG_TENANT => {
-                    let v = (a.value_int64)(val);
-                    if v < 0 || v > i64::from(u32::MAX) {
+                    let (from, to) = whole_numbers(a, tag, val);
+                    let Some(tenant) = u32::try_from(from).ok().filter(|_| from == to) else {
+                        return SQLITE_OK;
+                    };
+                    if !intersect_tenant(&mut filter, tenant) {
                         return SQLITE_OK;
                     }
-                    if !intersect_tenant(&mut filter, v as u32) {
-                        return SQLITE_OK;
-                    }
+                }
+                // SQLite checks these again.
+                TAG_CATEGORY | TAG_STATUS
+                    if (idx_num & IDX_HAS_LIMIT) == 0 && (a.value_type)(val) != SQLITE_TEXT => {}
+                // No text is equal to bytes.
+                TAG_CATEGORY | TAG_STATUS if (a.value_type)(val) == SQLITE_BLOB => {
+                    return SQLITE_OK
                 }
                 TAG_CATEGORY => {
                     if !intersect_category(&mut filter, val_to_string(a, val)) {
@@ -1201,53 +1253,16 @@ unsafe extern "C" fn x_filter(
                         return SQLITE_OK;
                     }
                 }
-                TAG_YEAR_EQ => {
-                    let v = (a.value_int64)(val);
-                    if v < 0 || v > i64::from(u32::MAX) {
+                TAG_YEAR_EQ | TAG_YEAR_GE | TAG_YEAR_GT | TAG_YEAR_LE | TAG_YEAR_LT => {
+                    let (from, to) = whole_numbers(a, tag, val);
+                    let from = from.max(filter.year_min.unwrap_or(0).into());
+                    let to = to.min(filter.year_max.unwrap_or(u32::MAX).into());
+                    if from > to {
                         return SQLITE_OK;
                     }
-                    let y = v as u32;
-                    filter.year_min = Some(filter.year_min.map_or(y, |cur_y| cur_y.max(y)));
-                    filter.year_max = Some(filter.year_max.map_or(y, |cur_y| cur_y.min(y)));
-                }
-                TAG_YEAR_GE => {
-                    let v = (a.value_int64)(val);
-                    if v > i64::from(u32::MAX) {
-                        return SQLITE_OK;
-                    }
-                    if v > 0 {
-                        let y = v as u32;
-                        filter.year_min = Some(filter.year_min.map_or(y, |cur_y| cur_y.max(y)));
-                    }
-                }
-                TAG_YEAR_GT => {
-                    let v = (a.value_int64)(val);
-                    if v >= i64::from(u32::MAX) {
-                        return SQLITE_OK;
-                    }
-                    let y = if v < 0 { 0 } else { (v + 1) as u32 };
-                    filter.year_min = Some(filter.year_min.map_or(y, |cur_y| cur_y.max(y)));
-                }
-                TAG_YEAR_LE => {
-                    let v = (a.value_int64)(val);
-                    if v < 0 {
-                        return SQLITE_OK;
-                    }
-                    if v < i64::from(u32::MAX) {
-                        let y = v as u32;
-                        filter.year_max = Some(filter.year_max.map_or(y, |cur_y| cur_y.min(y)));
-                    }
-                }
-                TAG_YEAR_LT => {
-                    let v = (a.value_int64)(val);
-                    if v <= 0 {
-                        return SQLITE_OK;
-                    }
-                    if v <= i64::from(u32::MAX) {
-                        let bound = (v - 1) as u32;
-                        filter.year_max =
-                            Some(filter.year_max.map_or(bound, |cur_y| cur_y.min(bound)));
-                    }
+                    // Both are in between now.
+                    filter.year_min = (from > 0).then_some(from as u32);
+                    filter.year_max = (to < u32::MAX.into()).then_some(to as u32);
                 }
                 // For SQLite, bytes are equal to no text and come after all of them.
                 TAG_OWN_EQ | TAG_OWN_FROM | TAG_OWN_TO if (a.value_type)(val) == SQLITE_BLOB => {}
@@ -1571,11 +1586,13 @@ unsafe extern "C" fn x_update(
             set_vtab_err(a, vtab, "talonsearch requires an explicit non-negative integer rowid");
             return SQLITE_CONSTRAINT;
         }
-        let new_id = (a.value_int64)(new_id_val);
-        if new_id < 0 {
-            set_vtab_err(a, vtab, "talonsearch rowid must be non-negative");
-            return SQLITE_CONSTRAINT;
-        }
+        let new_id = match number_to_write(a, new_id_val, "rowid", i64::MAX) {
+            Ok(id) => id,
+            Err(msg) => {
+                set_vtab_err(a, vtab, &msg);
+                return SQLITE_CONSTRAINT;
+            }
+        };
         let old_id = (!old_is_null).then(|| (a.value_int64)(*argv) as u64);
         let mut doc = DocInput::default();
         if let Some(old_id) = old_id {
@@ -1615,12 +1632,15 @@ unsafe extern "C" fn x_update(
             return SQLITE_CONSTRAINT;
         }
         let mut changed = Map::new();
-        for (col, number) in [(COL_TENANT_ID, &mut doc.tenant_id), (COL_YEAR, &mut doc.year)] {
+        for (col, name, number) in [
+            (COL_TENANT_ID, "tenant_id", &mut doc.tenant_id),
+            (COL_YEAR, "year", &mut doc.year),
+        ] {
             if !is_kept(col) {
-                match val_to_opt_u32_write(a, col_val(col)) {
-                    Ok(value) => *number = value,
+                match number_to_write(a, col_val(col), name, u32::MAX.into()) {
+                    Ok(value) => *number = value as u32,
                     Err(msg) => {
-                        set_vtab_err(a, vtab, msg);
+                        set_vtab_err(a, vtab, &msg);
                         return SQLITE_CONSTRAINT;
                     }
                 }

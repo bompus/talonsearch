@@ -24,6 +24,7 @@ pub const SQLITE_CONSTRAINT: c_int = 19;
 
 pub const SQLITE_INTEGER: c_int = 1;
 pub const SQLITE_FLOAT: c_int = 2;
+pub const SQLITE_TEXT: c_int = 3;
 pub const SQLITE_BLOB: c_int = 4;
 pub const SQLITE_NULL: c_int = 5;
 pub const SQLITE_UTF8: c_int = 1;
@@ -177,7 +178,7 @@ pub struct sqlite3_api_routines {
     pub value_double: unsafe extern "C" fn(*mut sqlite3_value) -> c_double, // 105
     pub value_int: unsafe extern "C" fn(*mut sqlite3_value) -> c_int, // 106
     pub value_int64: unsafe extern "C" fn(*mut sqlite3_value) -> sqlite3_int64, // 107
-    pub value_numeric_type: *const c_void,    // 108
+    pub value_numeric_type: unsafe extern "C" fn(*mut sqlite3_value) -> c_int, // 108
     pub value_text: unsafe extern "C" fn(*mut sqlite3_value) -> *const c_uchar, // 109
     pub value_text16: *const c_void,          // 110
     pub value_text16be: *const c_void,        // 111
