@@ -5,7 +5,7 @@
 //   bun scripts/own-temp.ts <command> [args...]
 // runs a command with such a folder and exits with its exit code. It lies where TMPDIR says, otherwise in /var/tmp,
 // because /tmp can be in memory.
-import { type ChildProcess, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -20,10 +20,9 @@ const made = new Set<string>();
 /** Ends what still runs in a folder or was started with it as its temporary folder: a database goes on when
  * the test that started it was stopped. Only Linux tells. */
 function endAllOf(dir: string): void {
-  const real = fs.realpathSync(dir);
   const starts = VARIABLES.map((name) => `${name}=${dir}`);
   const isOfRun = (pid: string): boolean =>
-    fs.readlinkSync(`/proc/${pid}/cwd`).startsWith(`${real}/`) ||
+    `${fs.readlinkSync(`/proc/${pid}/cwd`)}/`.startsWith(`${dir}/`) ||
     fs
       .readFileSync(`/proc/${pid}/environ`, "utf8")
       .split("\0")
@@ -85,7 +84,12 @@ function removeLeftFolders(parent: string): void {
     const pid = new RegExp(`^${PREFIX}(\\d+)_`).exec(name)?.[1];
     if (pid && !isAlive(Number(pid))) {
       try {
-        removeFolder(path.join(parent, name));
+        // /var/tmp is everybody's, and a link could lead anywhere.
+        const dir = path.join(parent, name);
+        const found = fs.lstatSync(dir);
+        if (found.isDirectory() && found.uid === (process.getuid?.() ?? found.uid)) {
+          removeFolder(dir);
+        }
       } catch {
         // Another process is removing it too, or it is someone else's.
       }
@@ -93,17 +97,14 @@ function removeLeftFolders(parent: string): void {
   }
 }
 
-/** Makes the folder, and removes it when this process is stopped. `removeFolders` does at the end. */
+/** Makes the folder. `removeFolders` removes it. */
 function makeFolder(): string {
-  const isSet = VARIABLES.some((name) => process.env[name]);
-  const parent = !isSet && fs.existsSync("/var/tmp") ? "/var/tmp" : os.tmpdir();
+  const set = VARIABLES.find((name) => process.env[name]);
+  // The folder that macOS sets for everybody is so long that no socket would fit under ours.
+  const isUsual = !set || process.env[set]!.startsWith("/var/folders/");
+  // Without links and `..`, as the system names it for a program that works there.
+  const parent = fs.realpathSync(isUsual && fs.existsSync("/var/tmp") ? "/var/tmp" : os.tmpdir());
   removeLeftFolders(parent);
-  for (const signal of SIGNALS) {
-    process.once(signal, () => {
-      removeFolders();
-      process.exit(128 + os.constants.signals[signal]);
-    });
-  }
   const dir = fs.mkdtempSync(path.join(parent, `${PREFIX}${process.pid}_`));
   made.add(dir);
   return dir;
@@ -115,6 +116,12 @@ const withFolder = (dir: string) => Object.fromEntries(VARIABLES.map((name) => [
 export function useOwnTemp(): () => void {
   const before = VARIABLES.map((name) => [name, process.env[name]] as const);
   Object.assign(process.env, withFolder(makeFolder()));
+  for (const signal of SIGNALS) {
+    process.once(signal, () => {
+      removeFolders();
+      process.exit(128 + os.constants.signals[signal]);
+    });
+  }
   return () => {
     for (const [name, value] of before) {
       if (value === undefined) {
@@ -130,16 +137,21 @@ export function useOwnTemp(): () => void {
 /** Whether this process runs in `runInOwnTemp`. */
 export const hasOwnTemp = (): boolean => path.basename(os.tmpdir()).startsWith(PREFIX);
 
-/** Runs a command with a temporary folder of its own and gives its exit code. */
+/** Runs a command with a temporary folder of its own and gives its exit code. When this process is stopped, so is the
+ * command, and the folder is removed once it has ended. */
 export async function runInOwnTemp(program: string, args: string[]): Promise<number> {
-  let child: ChildProcess | undefined;
-  // Before the folder is removed.
-  for (const signal of SIGNALS) {
-    process.once(signal, () => child?.kill(signal));
-  }
   const env = { ...process.env, ...withFolder(makeFolder()) };
+  const child = spawn(program, args, { env, stdio: "inherit" });
+  let stopped: (typeof SIGNALS)[number] | undefined;
+  for (const signal of SIGNALS) {
+    process.on(signal, () => {
+      // At the second time, or when it takes too long, it has no choice.
+      child.kill(stopped ? "SIGKILL" : signal);
+      stopped ??= signal;
+      setTimeout(() => child.kill("SIGKILL"), 10_000).unref();
+    });
+  }
   const code = await new Promise<number>((resolve) => {
-    child = spawn(program, args, { env, stdio: "inherit" });
     child.once("error", (e) => {
       console.error(`own-temp: cannot run ${program}: ${e.message}`);
       resolve(127);
@@ -149,7 +161,7 @@ export async function runInOwnTemp(program: string, args: string[]): Promise<num
     );
   });
   removeFolders();
-  return code;
+  return stopped ? 128 + os.constants.signals[stopped] : code;
 }
 
 if (import.meta.main) {

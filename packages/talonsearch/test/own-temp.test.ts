@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 
 const SCRIPT = path.resolve(import.meta.dir, "../../../scripts/own-temp.ts");
-/** Starts one program in the temporary folder and one elsewhere, takes the rights to a folder away, says so and waits. */
+/** Starts two programs in the temporary folder and one elsewhere, takes the rights to a folder away, says so and waits. */
 const WAITS = `
   const { spawn } = await import("node:child_process");
   const fs = await import("node:fs");
@@ -14,8 +14,8 @@ const WAITS = `
   fs.writeFileSync(dir + "/db/files/one", "");
   fs.chmodSync(dir + "/db/files", 0o500);
   fs.mkdirSync(dir + "/none", { mode: 0 });
-  const pids = [dir + "/db", "/"].map((cwd) => {
-    // One without the variable, one outside of the folder.
+  const pids = [dir, dir + "/db", "/"].map((cwd) => {
+    // Two without the variable, one outside of the folder.
     const env = cwd === "/" ? process.env : {};
     return spawn("/bin/sleep", ["60"], { cwd, env, stdio: "ignore", detached: true }).pid;
   });
@@ -56,7 +56,7 @@ for (const [name, args] of Object.entries(RUNS)) {
           child.once("exit", (exit) => reject(new Error(`ended with ${exit}`)));
         });
         const { dir, pids } = JSON.parse(said) as { dir: string; pids: number[] };
-        expect(path.dirname(dir)).toBe(parent);
+        expect(path.dirname(dir)).toBe(fs.realpathSync(parent));
         const ended = new Promise((resolve) => child.once("exit", resolve));
         expect(next().status).toBe(3);
         expect(fs.readdirSync(parent), "beside another run").toEqual([path.basename(dir)]);
@@ -80,3 +80,44 @@ for (const [name, args] of Object.entries(RUNS)) {
     20_000,
   );
 }
+
+test.skipIf(process.platform === "win32")(
+  "a command that is stopped can still finish before its folder is removed",
+  async () => {
+    const parent = fs.mkdtempSync(path.join(os.tmpdir(), "parent_"));
+    const last = path.join(parent, "last");
+    const script = `trap 'sleep 0.3; echo x > "$TMPDIR/x" && cp "$TMPDIR/x" "${last}"; exit 0' TERM
+      echo ready; while :; do sleep 0.05; done`;
+    const env = { ...process.env, TMPDIR: parent };
+    const child = spawn(process.execPath, [SCRIPT, "sh", "-c", script], {
+      env,
+      stdio: ["ignore", "pipe", "inherit"],
+    });
+    await new Promise((resolve) => child.stdout.once("data", resolve));
+    const ended = new Promise((resolve) => child.once("exit", resolve));
+    child.kill("SIGTERM");
+    expect(await ended).toBe(143);
+    expect(fs.readdirSync(parent)).toEqual(["last"]);
+  },
+);
+
+test.skipIf(process.platform === "win32")(
+  "a link with the name of a folder that was left is not followed",
+  () => {
+    const parent = fs.mkdtempSync(path.join(os.tmpdir(), "parent_"));
+    const other = fs.mkdtempSync(path.join(os.tmpdir(), "other_"));
+    fs.writeFileSync(path.join(other, "one"), "");
+    fs.chmodSync(other, 0o750);
+    // No process has so high a number.
+    fs.symlinkSync(other, path.join(parent, "talon_check_99999999_link"));
+    const env = { ...process.env, TMPDIR: path.relative(process.cwd(), parent) };
+    const run = spawnSync(process.execPath, [SCRIPT, "sh", "-c", 'cd / && echo "$TMPDIR"'], {
+      env,
+      encoding: "utf8",
+    });
+    expect(path.dirname(run.stdout), "a full path").toBe(fs.realpathSync(parent));
+    expect(fs.readdirSync(parent)).toEqual(["talon_check_99999999_link"]);
+    expect(fs.readdirSync(other)).toEqual(["one"]);
+    expect(fs.statSync(other).mode & 0o777).toBe(0o750);
+  },
+);
