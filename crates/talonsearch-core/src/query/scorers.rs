@@ -3274,6 +3274,89 @@ mod tests {
         }
     }
 
+    /// The hits of a search for any of `terms`, with the exact total or without.
+    fn hits(
+        engine: &TalonEngine,
+        terms: &[String],
+        limit: usize,
+        year_min: Option<u32>,
+        enable_proximity_boost: bool,
+        need_exact_total: bool,
+    ) -> Vec<(u64, u32)> {
+        let query = QueryKind::Terms {
+            terms: terms.to_vec(),
+            require_all: false,
+            field_mask: FieldMask::All,
+            highlight: false,
+        };
+        let req = SearchRequest {
+            query,
+            filter: FilterSpec { year_min, ..FilterSpec::default() },
+            limit,
+            enable_proximity_boost,
+            need_exact_total,
+            ..SearchRequest::default()
+        };
+        let hits = engine.search(&req).unwrap().hits;
+        hits.iter().map(|h| (h.id, h.score.to_bits())).collect()
+    }
+
+    /// Common words come and go. A rare word is dense for a while, many times in each text, and then
+    /// goes on thinly, so that one of its blocks lies in several windows. The best score jumps from
+    /// window to window.
+    #[test]
+    fn skipping_finds_the_best_when_words_come_and_go() {
+        let dir = std::env::temp_dir().join(format!("talon_or_runs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let schema = IndexSchema { stemmer: StemmerMode::None, ..IndexSchema::default() };
+        let engine = TalonEngine::create_empty(&dir, schema).unwrap();
+        let mut numbers = Numbers(11);
+        // Where it starts, how many texts it is dense for, and how many times it is in each of those.
+        let rare: Vec<_> = (0..40)
+            .map(|_| (numbers.below(15_000), 60 + numbers.below(400), 1 + numbers.below(4)))
+            .collect();
+        // The last text of its run, one text in how many has it, and how many times.
+        let mut common = [(0, 1, 0); 8];
+        let mut docs = Vec::new();
+        for id in 1..=20_000 {
+            let mut body = Vec::new();
+            for (word, &(start, dense, times)) in rare.iter().enumerate() {
+                if (start..start + dense).contains(&id) {
+                    body.extend(vec![format!("r{word}"); times as usize]);
+                } else if (start..start + 9_000).contains(&id) && numbers.below(40) == 0 {
+                    body.push(format!("r{word}"));
+                }
+            }
+            for (word, run) in common.iter_mut().enumerate() {
+                if run.0 < id {
+                    let every = [2, 5, 100_000][numbers.below(3) as usize];
+                    *run = (id + 200 + numbers.below(5_000), every, 1 + numbers.below(5));
+                }
+                if numbers.below(run.1) == 0 {
+                    body.extend(vec![format!("c{word}"); run.2 as usize]);
+                }
+            }
+            body.resize(body.len().max(30), "other".to_string());
+            // Texts are kept in the order of their years, the latest first.
+            let year = 2030 - (id / 1000) as u32;
+            docs.push(DocInput { id, year, body: body.join(" "), ..DocInput::default() });
+        }
+        engine.upsert_batch_live(docs).unwrap();
+        engine.flush_l0(2).unwrap();
+        for id in (1..20_000).step_by(17) {
+            engine.delete_live(id).unwrap();
+        }
+        for at in 0..400 {
+            let mut terms = vec![format!("r{}", at % 40)];
+            terms.extend((0..2 + at % 4).map(|_| format!("c{}", numbers.below(8))));
+            let year_min = (at % 4 == 0).then(|| 2010 + numbers.below(20) as u32);
+            let search =
+                |exact| hits(&engine, &terms, 1 + at / 3 % 3, year_min, at % 8 == 1, exact);
+            assert_eq!(search(false), search(true), "{terms:?} {at}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn skipping_finds_what_reading_every_list_finds() {
         let dir = std::env::temp_dir().join(format!("talon_or_best_{}", std::process::id()));
@@ -3308,25 +3391,10 @@ mod tests {
         {
             let terms = numbers.words(count);
             for enable_proximity_boost in [false, true] {
-                let search = |need_exact_total| {
-                    let query = QueryKind::Terms {
-                        terms: terms.clone(),
-                        require_all: false,
-                        field_mask: FieldMask::All,
-                        highlight: false,
-                    };
-                    let year_min = (at % 5 == 0).then_some(2012);
-                    let req = SearchRequest {
-                        query,
-                        filter: FilterSpec { year_min, ..FilterSpec::default() },
-                        limit: [1, 20, 5, 300][at % 4],
-                        enable_proximity_boost,
-                        need_exact_total,
-                        ..SearchRequest::default()
-                    };
-                    let hits = engine.search(&req).unwrap().hits;
-                    hits.iter().map(|h| (h.id, h.score.to_bits())).collect::<Vec<_>>()
-                };
+                let year_min = (at % 5 == 0).then_some(2012);
+                let limit = [1, 20, 5, 300][at % 4];
+                let search =
+                    |exact| hits(&engine, &terms, limit, year_min, enable_proximity_boost, exact);
                 assert_eq!(search(false), search(true), "{terms:?} {enable_proximity_boost}");
             }
         }
