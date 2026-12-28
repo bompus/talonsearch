@@ -9,7 +9,7 @@ use crate::snippet::{
     is_word_alone, mark_all, opening, BestPiece, Found, Marked, Parts, SnippetOpts, STRETCH,
 };
 use rustc_hash::FxHashMap;
-use std::cell::RefCell;
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
 
 /// The most words that a loose phrase can have between its own, as in `match_phrase_with_slop`.
@@ -45,7 +45,51 @@ pub(super) struct Marks<'a> {
     /// The words of a page that no pattern fits as they are written, and the pattern of their stem.
     /// Long texts repeat them.
     known: RefCell<FxHashMap<Box<str>, Option<usize>>>,
+    recent: RecentWords,
     opts: SnippetOpts<'a>,
+}
+
+/// Words of a page as they were written, and what each of them matched, or 0. The texts of a page repeat
+/// their words, and to compare one number is less work than to find the stem of a word again. A word takes
+/// the place of another one.
+#[derive(Default)]
+struct RecentWords(OnceCell<Box<[RecentWord; 64]>>);
+
+type RecentWord = Cell<(u128, usize)>;
+
+impl RecentWords {
+    /// What `text[start..end]` matches, which `find` says for a word that is not remembered.
+    #[inline]
+    fn kind(
+        &self,
+        text: &str,
+        start: usize,
+        end: usize,
+        find: impl Fn() -> Option<usize>,
+    ) -> Option<usize> {
+        let len = end - start;
+        if len > 16 {
+            return find();
+        }
+        // No word has a zero in it, so its bytes also tell its length.
+        let word = if let Some(bytes) = text.as_bytes()[start..].first_chunk() {
+            u128::from_le_bytes(*bytes) << (128 - 8 * len)
+        } else {
+            let mut bytes = [0; 16];
+            bytes[16 - len..].copy_from_slice(&text.as_bytes()[start..end]);
+            u128::from_le_bytes(bytes)
+        };
+        let words = self.0.get_or_init(|| Box::new([const { Cell::new((0, 0)) }; 64]));
+        let mixed = (word as u64 ^ (word >> 64) as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let place = &words[(mixed >> 58) as usize];
+        let (known, kind) = place.get();
+        if known == word {
+            return kind.checked_sub(1);
+        }
+        let kind = find();
+        place.set((word, kind.map_or(0, |kind| kind + 1)));
+        kind
+    }
 }
 
 /// The bit of `letter` in `first_letters`, or all of them for one that is not ASCII. A word that starts
@@ -119,6 +163,7 @@ impl<'a> Marks<'a> {
             first_letters,
             longest: words.iter().map(String::len).max().unwrap_or(0),
             known: RefCell::default(),
+            recent: RecentWords::default(),
             slop: slop.min(MAX_SLOP),
             fields: req.query.field_mask(),
             weights: req.field_weights.map(FieldWeights::sanitized),
@@ -195,8 +240,8 @@ impl<'a> Marks<'a> {
             if self.first_letters & letter_bit(text.as_bytes()[start]) == 0 {
                 return true;
             }
-            let known = self.with_stem(&text[start..end], &kind);
-            if let Some(kind) = known {
+            let find = || self.with_stem(&text[start..end], &kind);
+            if let Some(kind) = self.recent.kind(text, start, end, find) {
                 out((start, end, kind));
             }
             true
@@ -416,5 +461,39 @@ impl<'a> PhraseFinder<'a> {
         }
         self.matched = 0;
         Some(self.starts[self.words % self.phrase.len()])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RecentWords;
+
+    #[test]
+    fn a_remembered_word_matches_what_it_matched_before() {
+        // More words than there are places, of 1 to 20 bytes, some of which differ in one letter only.
+        let words = (0..400u32).flat_map(|n| {
+            let word = format!("{n:o}éabcdefghijklmnop");
+            let ends = (1..=20).filter_map(move |len| word.get(..len).map(str::to_owned));
+            ends.collect::<Vec<_>>()
+        });
+        let mut words: Vec<String> = words.collect();
+        words
+            .sort_by_key(|word| word.bytes().fold(7u32, |all, b| all * 31 % 65_521 + u32::from(b)));
+        let matches =
+            |word: &str| (word.len() % 3 != 0).then(|| word.len() + word.matches('1').count());
+        let (recent, mut asked) = (RecentWords::default(), 0);
+        // Twice each, in the middle of a text and at its end.
+        for word in &words {
+            for text in [format!("a {word} longer than sixteen"), format!("a {word}")] {
+                let again = std::cell::Cell::new(false);
+                let find = || {
+                    again.set(true);
+                    matches(word)
+                };
+                assert_eq!(recent.kind(&text, 2, 2 + word.len(), find), matches(word), "{text}");
+                asked += usize::from(again.get());
+            }
+        }
+        assert!(asked < 2 * words.len(), "none was remembered");
     }
 }
