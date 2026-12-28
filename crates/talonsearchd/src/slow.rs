@@ -1,9 +1,14 @@
 //! Tests that clients which send slowly, or not at all, do not keep the threads that searches need.
 
 use crate::metrics::SlowLog;
+use crate::place::Place;
+#[cfg(unix)]
+use crate::place::WRITE_STALL;
 use crate::{read_body, BodyRead, ConnStream, IndexRegistry, ServerRuntime, HEAD_TIMEOUT};
 use std::io::{BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -20,6 +25,11 @@ impl Drop for Dir {
 }
 
 fn server(name: &str) -> (SocketAddr, Dir) {
+    let (addr, _, dir) = start(name);
+    (addr, dir)
+}
+
+fn start(name: &str) -> (SocketAddr, Arc<ServerRuntime>, Dir) {
     let dir = std::env::temp_dir().join(format!("talon_slow_{name}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let slow = SlowLog::new(None, false);
@@ -30,12 +40,13 @@ fn server(name: &str) -> (SocketAddr, Dir) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let runtime = ServerRuntime::start(reg).unwrap();
+    let accepting = Arc::clone(&runtime);
     thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            runtime.accept_stream(ConnStream::Tcp(stream));
+            accepting.accept_stream(ConnStream::Tcp(stream));
         }
     });
-    (addr, Dir(dir))
+    (addr, runtime, Dir(dir))
 }
 
 fn connect(addr: SocketAddr) -> TcpStream {
@@ -95,6 +106,7 @@ fn a_commit_is_refused_while_a_batch_is_still_coming() {
 #[test]
 fn slow_clients_do_not_keep_searches_waiting() {
     let post = "POST /indexes/docs/documents HTTP/1.1\r\nContent-Length: 67108864\r\n\r\n";
+    let part: &str = "x".repeat(8 << 10).leak();
     for (kind, first, more) in [
         ("line", "G", "G"),
         ("headers", "GET / HTTP/1.1\r\n", "X: y\r\n"),
@@ -102,6 +114,8 @@ fn slow_clients_do_not_keep_searches_waiting() {
         ("empty", "\r\n", "\r\n"),
         ("body", post, "x"),
         ("silent", post, ""),
+        // Fast enough to go on for long.
+        ("upload", post, part),
     ] {
         let (addr, _dir) = server(kind);
         let clients: Vec<_> = (0..40)
@@ -208,7 +222,9 @@ fn a_body_takes_memory_as_it_comes() {
         let sender = thread::spawn(move || client.write_all(&vec![7; sent]));
         let mut reader = BufReader::with_capacity(4096, ConnStream::Tcp(server));
         let mut body = Vec::new();
-        assert!(read_body(&mut reader, &mut body, 64 << 20) != BodyRead::Whole);
+        assert!(
+            read_body(&mut reader, &mut body, 64 << 20, &mut Place::alone()) != BodyRead::Whole
+        );
         assert!(body.capacity() <= most, "{sent} bytes came, {} are taken", body.capacity());
         drop(reader);
         let _ = sender.join().unwrap();
@@ -241,4 +257,75 @@ fn a_long_question_is_refused_with_the_limit() {
     for route in ["/indexes/docs/documents", "/indexes/docs/sync/1", "/indexes/new"] {
         assert!(!ask(route, most + 1).starts_with("HTTP/1.1 413 "), "{route}");
     }
+}
+
+/// Bytes of an answer, of which the buffers of a Unix socket take a small part.
+#[cfg(unix)]
+const LONG: usize = 8 << 20;
+
+/// A server, and a way to ask it for a long answer.
+#[cfg(unix)]
+fn server_with_long(name: &str) -> (SocketAddr, impl Fn() -> UnixStream, Dir) {
+    let (addr, runtime, dir) = start(name);
+    let docs = runtime.reg.get("docs").unwrap();
+    let body = "tea ".repeat(LONG / 4);
+    docs.upsert_live(DocInput { id: 2, title: "cup".into(), body, ..DocInput::default() }).unwrap();
+    let ask = move || {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let get = b"GET /indexes/docs/documents/2 HTTP/1.1\r\nConnection: close\r\n\r\n";
+        client.write_all(get).unwrap();
+        runtime.accept_stream(ConnStream::Unix(server));
+        client
+    };
+    (addr, ask, dir)
+}
+
+/// More of them than there are threads.
+#[cfg(unix)]
+#[test]
+fn clients_that_read_slowly_do_not_keep_searches_waiting() {
+    let (addr, ask, _dir) = server_with_long("readers");
+    let clients: Vec<_> = (0..40).map(|_| ask()).collect();
+    for s in &clients {
+        s.set_nonblocking(true).unwrap();
+    }
+    let done = Arc::new(AtomicBool::new(false));
+    let is_done = Arc::clone(&done);
+    let reader = thread::spawn(move || {
+        let mut some = vec![0; 64 << 10];
+        while !is_done.load(Ordering::Relaxed) {
+            for mut s in &clients {
+                // One that has no answer yet must not keep the others from reading.
+                let _ = s.read(&mut some);
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+    });
+    thread::sleep(Duration::from_millis(500));
+    for _ in 0..5 {
+        let started = Instant::now();
+        assert!(search(addr).contains("\"total_hits\":1"));
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(4), "{took:?}");
+    }
+    done.store(true, Ordering::Relaxed);
+    reader.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn an_answer_ends_when_its_client_reads_too_slowly() {
+    let (_, ask, _dir) = server_with_long("reads");
+    let read = |mut client: UnixStream| {
+        let mut all = Vec::new();
+        client.read_to_end(&mut all).unwrap();
+        all.len()
+    };
+    let (honest, stopped) = (ask(), ask());
+    // With a pause, but fast enough.
+    thread::sleep(WRITE_STALL / 6);
+    assert!(read(honest) > LONG);
+    thread::sleep(WRITE_STALL * 3 / 2);
+    // What was on its way is all that comes.
+    assert!(read(stopped) < LONG);
 }

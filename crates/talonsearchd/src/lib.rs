@@ -3,6 +3,7 @@
 mod ids;
 mod lists;
 mod metrics;
+mod place;
 mod several;
 mod sites;
 #[cfg(test)]
@@ -10,14 +11,15 @@ mod slow;
 
 pub use crate::ids::parse_http_ids_body;
 use crate::lists::TooLong;
+use crate::place::{Patient, Place};
 pub use crate::sites::host_name;
 use crate::sites::{Sender, Sites};
 
 use crate::metrics::{SearchTimes, SlowLog};
 use arc_swap::ArcSwap;
-#[cfg(unix)]
-use parking_lot::Condvar;
 use parking_lot::Mutex;
+#[cfg(unix)]
+use parking_lot::{Condvar, MutexGuard};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -80,12 +82,15 @@ const HEAD_TIMEOUT: Duration =
     if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(10) };
 /// At least this much of a body has to come in each `BODY_WINDOW`, or the rest of it. That is about
 /// 34 KiB a second, which leaves half an hour for the largest one.
-const BODY_LEAST: usize = 512 * 1024;
+const BODY_LEAST: usize = if cfg!(test) { 32 * 1024 } else { 512 * 1024 };
 const BODY_WINDOW: Duration =
     if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(15) };
 /// Before a request. Some clients send one after a body.
 const MAX_EMPTY_LINES: usize = 4;
+/// For one write of a thread that sends nothing else.
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a thread of the pool waits for a client before it gives up its place there.
+const SHORT_WAIT: Duration = Duration::from_millis(100);
 #[cfg(unix)]
 const HOT_KEEPALIVE_TIMEOUT: Duration = Duration::from_millis(2);
 const CONN_BUF_CAP: usize = 4 * 1024;
@@ -372,7 +377,7 @@ impl IndexRegistry {
 
     /// Counts a new connection until the guard is dropped, or answers 503 when there are too many.
     fn admit(&self, stream: &mut ConnStream) -> Option<ConnGuard> {
-        stream.set_write_timeout(Some(WRITE_TIMEOUT));
+        stream.set_write_timeout(Some(place::WRITE_WAIT));
         let prev = self.active_conns.fetch_add(1, Ordering::AcqRel);
         if prev >= MAX_CONCURRENT_CONNS {
             self.active_conns.fetch_sub(1, Ordering::AcqRel);
@@ -1104,6 +1109,8 @@ struct Work {
     workers: usize,
     /// Of these, the ones that wait for a request.
     waiting: usize,
+    /// Threads that are none of the workers until their client goes on.
+    aside: usize,
 }
 
 /// Worker pool that grows with the requests + Unix `poll(2)` idle keep-alive multiplexer.
@@ -1193,7 +1200,8 @@ impl ServerRuntime {
             let mut reader = BufReader::with_capacity(CONN_BUF_CAP, stream);
             let mut scratch = WorkerScratch::new();
             loop {
-                let outcome = serve_one_http_request(&mut reader, &reg, &mut scratch, false);
+                let outcome =
+                    serve_one_http_request(&mut reader, &reg, &mut scratch, false, Place::alone());
                 scratch.trim();
                 let goes_on = match (outcome, scratch.ids.take()) {
                     (ServeOutcome::SendIds, Some(ids)) => {
@@ -1253,6 +1261,11 @@ impl ServerRuntime {
     fn enqueue_work(self: &Arc<Self>, conn: ManagedConn) {
         let mut work = self.work.lock();
         work.conns.push_back(conn);
+        self.wake_worker(work);
+    }
+
+    /// Finds a worker for the requests that wait.
+    fn wake_worker(self: &Arc<Self>, mut work: MutexGuard<'_, Work>) {
         // One that was woken still counts until it has the lock.
         let is_more_wanted = work.conns.len() > work.waiting && work.workers < self.worker_count;
         work.workers += usize::from(is_more_wanted);
@@ -1298,6 +1311,11 @@ impl ServerRuntime {
         loop {
             let mut conn = {
                 let mut work = self.work.lock();
+                // One that was aside has come back, and others have its place.
+                if work.workers > self.worker_count {
+                    work.workers -= 1;
+                    return;
+                }
                 loop {
                     if let Some(conn) = work.conns.pop_front() {
                         break conn;
@@ -1329,6 +1347,7 @@ impl ServerRuntime {
                         &mut scratch,
                         use_hot_timeout,
                         &mut conn.timeout_state,
+                        Place::in_pool(self),
                     )
                 }))
                 .unwrap_or_else(|_| {
@@ -1362,7 +1381,9 @@ impl ServerRuntime {
         let rt = Arc::clone(self);
         let send = move || {
             let cors = rt.reg.cors_origin.as_deref();
+            conn.reader.get_ref().set_write_timeout(Some(WRITE_TIMEOUT));
             if ids.send(conn.reader.get_mut(), cors).unwrap_or(false) {
+                conn.reader.get_ref().set_write_timeout(Some(place::WRITE_WAIT));
                 if conn.reader.buffer().is_empty() {
                     rt.park_idle(conn);
                 } else {
@@ -1563,6 +1584,7 @@ impl HeadReader {
         r: &mut BufReader<ConnStream>,
         out: &mut Vec<u8>,
         may_be_idle: bool,
+        place: &mut Place<'_>,
     ) -> LineRead {
         out.clear();
         loop {
@@ -1571,10 +1593,10 @@ impl HeadReader {
                 let now = Instant::now();
                 let deadline = *self.deadline.get_or_insert(now + HEAD_TIMEOUT);
                 let left = deadline.saturating_duration_since(now);
-                if left.is_zero() {
+                let Some(wait) = place.wait(HEAD_TIMEOUT.saturating_sub(left), left) else {
                     return LineRead::TooSlow;
-                }
-                r.get_ref().set_read_timeout(Some(left));
+                };
+                r.get_ref().set_read_timeout(Some(wait));
             }
             let buf = match r.fill_buf() {
                 Ok(b) => b,
@@ -1627,7 +1649,12 @@ enum BodyRead {
 
 /// Reads a body of `len` bytes that comes at least as fast as `BODY_LEAST` says. Leaves another read
 /// timeout behind when it had to wait. Takes 1 MiB of memory at first, and more only as more has come.
-fn read_body(reader: &mut BufReader<ConnStream>, body: &mut Vec<u8>, len: usize) -> BodyRead {
+fn read_body(
+    reader: &mut BufReader<ConnStream>,
+    body: &mut Vec<u8>,
+    len: usize,
+    place: &mut Place<'_>,
+) -> BodyRead {
     const STEP: usize = 1024 * 1024;
     body.clear();
     body.reserve_exact(len.min(STEP));
@@ -1638,20 +1665,19 @@ fn read_body(reader: &mut BufReader<ConnStream>, body: &mut Vec<u8>, len: usize)
         return BodyRead::Whole;
     }
     let mut got = here;
-    let (mut window_end, mut wanted) = (Instant::now() + BODY_WINDOW, got + BODY_LEAST);
+    let started = Instant::now();
+    let (mut window_end, mut wanted) = (started + BODY_WINDOW, got + BODY_LEAST);
     while got < len {
         let now = Instant::now();
         if got >= wanted {
             (window_end, wanted) = (now + BODY_WINDOW, got + BODY_LEAST);
         }
         let left = window_end.saturating_duration_since(now);
-        if left.is_zero() {
-            return BodyRead::TooSlow;
-        }
+        let Some(wait) = place.wait(now - started, left) else { return BodyRead::TooSlow };
         if got == body.len() {
             body.resize(len.min(got + STEP), 0);
         }
-        reader.get_ref().set_read_timeout(Some(left));
+        reader.get_ref().set_read_timeout(Some(wait));
         match reader.read(&mut body[got..]) {
             Ok(0) => return BodyRead::Eof,
             Ok(n) => got += n,
@@ -1666,7 +1692,10 @@ fn read_body(reader: &mut BufReader<ConnStream>, body: &mut Vec<u8>, len: usize)
 
 /// Reads what a client still sends after its request was refused, for a second at most. Many read the
 /// answer only once they have sent everything, and closing the connection earlier would lose it.
-fn discard_body(reader: &mut BufReader<ConnStream>, mut left: usize) {
+fn discard_body(reader: &mut BufReader<ConnStream>, mut left: usize, place: &mut Place<'_>) {
+    if left > reader.buffer().len() && !place.leave() {
+        return;
+    }
     let end = Instant::now() + Duration::from_secs(1);
     while left > 0 {
         let time = end.saturating_duration_since(Instant::now());
@@ -1728,6 +1757,7 @@ fn serve_one_http_request(
     s: &mut WorkerScratch,
     use_hot_timeout: bool,
     #[cfg(unix)] timeout_state: &mut u8,
+    mut place: Place<'_>,
 ) -> ServeOutcome {
     let cors = reg.cors_origin.as_deref();
     let mut head = HeadReader::default();
@@ -1738,7 +1768,7 @@ fn serve_one_http_request(
     let _ = use_hot_timeout;
 
     for empty_lines in 0..=MAX_EMPTY_LINES {
-        let req_line_res = head.read_line(reader, &mut s.req_line, empty_lines == 0);
+        let req_line_res = head.read_line(reader, &mut s.req_line, empty_lines == 0, &mut place);
         match req_line_res {
             LineRead::Eof => return ServeOutcome::Close,
             LineRead::IdleTimeout => {
@@ -1796,7 +1826,7 @@ fn serve_one_http_request(
         s.sender.clear();
 
         loop {
-            let hdr_res = head.read_line(reader, &mut s.hline, false);
+            let hdr_res = head.read_line(reader, &mut s.hline, false, &mut place);
             match hdr_res {
                 LineRead::Eof | LineRead::IdleTimeout => return ServeOutcome::Close,
                 LineRead::TooSlow => return too_slow(reader, s, cors),
@@ -1895,7 +1925,7 @@ fn serve_one_http_request(
             );
             if !expect_continue {
                 let left = content_length.unwrap_or(0);
-                discard_body(reader, left.min(MAX_HTTP_BODY_BYTES));
+                discard_body(reader, left.min(MAX_HTTP_BODY_BYTES), &mut place);
             }
             return ServeOutcome::Close;
         }
@@ -1940,7 +1970,7 @@ fn serve_one_http_request(
                 &format!("the body of this request may have {} MiB at most", most >> 20),
             );
             if !expect_continue {
-                discard_body(reader, content_length.min(MAX_HTTP_BODY_BYTES));
+                discard_body(reader, content_length.min(MAX_HTTP_BODY_BYTES), &mut place);
             }
             return ServeOutcome::Close;
         }
@@ -1957,7 +1987,7 @@ fn serve_one_http_request(
         let waits = head.deadline.is_some() || content_length > reader.buffer().len();
         s.body.clear();
         if content_length > 0 {
-            match read_body(reader, &mut s.body, content_length) {
+            match read_body(reader, &mut s.body, content_length, &mut place) {
                 BodyRead::Whole => {}
                 BodyRead::TooSlow => return too_slow(reader, s, cors),
                 BodyRead::Eof => return ServeOutcome::Close,
@@ -1971,6 +2001,7 @@ fn serve_one_http_request(
             #[cfg(not(unix))]
             reader.get_ref().set_read_timeout(Some(IDLE_READ_TIMEOUT));
         }
+        place.come_back();
 
         let (status, extra_hdr) = dispatch_http(
             method,
@@ -1990,7 +2021,7 @@ fn serve_one_http_request(
             return ServeOutcome::SendIds;
         }
         if write_http_response(
-            reader.get_mut(),
+            &mut Patient::new(reader.get_mut(), &mut place),
             &mut s.head,
             status,
             &s.json_buf,
@@ -3586,7 +3617,10 @@ mod tests {
         let reg = IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow).unwrap();
         let rt = ServerRuntime::start_with(Arc::new(reg), Duration::from_millis(100), REST_AFTER)
             .unwrap();
-        let workers = || rt.work.lock().workers;
+        let workers = || {
+            let work = rt.work.lock();
+            work.workers + work.aside
+        };
         let becomes = |is_it: &dyn Fn(usize) -> bool| {
             let started = Instant::now();
             while !is_it(workers()) {
