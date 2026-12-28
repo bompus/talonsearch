@@ -390,6 +390,11 @@ fn a_long_word_has_looks_in_it() {
     assert_eq!(ids, [1, 2]);
     let n = looks(&engine, &req, 0);
     assert!(n >= 600, "{n} looks");
+    // A long part is compared once with each piece, and not at each letter.
+    for (part, ids) in [(6_000, 2), (6_430, 1), (6_431, 0)] {
+        let req = parse_query(&format!("*{}zen*", "e".repeat(part)), 10);
+        assert_eq!(engine.search(&req).unwrap().total_hits, ids, "{part}");
+    }
     drop(engine);
     std::fs::remove_dir_all(&dir).unwrap();
 }

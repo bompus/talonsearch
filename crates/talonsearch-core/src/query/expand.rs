@@ -11,6 +11,7 @@ use crate::doc::FieldMask;
 use crate::infix::Spelling;
 use crate::memtable::L0Memtable;
 use crate::segment::MmapSegment;
+use memchr::memmem;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
@@ -645,14 +646,15 @@ fn contains(word: &[u8], needle: &[u8]) -> bool {
             .any(|(i, &b)| b == first && word[i + 1..].starts_with(rest))
 }
 
-/// The same for a word that is not shorter than `needle` and can have millions of letters.
+/// The same for a word that is not shorter than `needle` and can have millions of letters. The time is that of
+/// reading both, also when they have the same letters again and again.
 #[inline(never)]
 fn long_contains(word: &[u8], needle: &[u8], ticks: &Ticks<'_>) -> bool {
-    let (first, rest) = (needle[0], &needle[1..]);
-    word[..=word.len() - needle.len()].chunks(LONG_WORD).enumerate().any(|(n, starts)| {
+    let (more, piece) = (needle.len() - 1, needle.len().max(LONG_WORD));
+    let finder = memmem::Finder::new(needle);
+    (0..word.len() - more).step_by(piece).any(|from| {
         ticks.look();
-        let fits = |i: usize| word[n * LONG_WORD + i + 1..].starts_with(rest);
-        starts.iter().enumerate().any(|(i, &b)| b == first && fits(i))
+        finder.find(&word[from..word.len().min(from + piece + more)]).is_some()
     })
 }
 
@@ -751,6 +753,7 @@ fn resolve_fuzzy_tids(
 mod tests {
     use super::*;
     use crate::checked::whole;
+    use crate::clock::Deadline;
     use crate::schema::{IndexSchema, StemmerMode};
     use crate::{DocInput, TalonEngine};
 
@@ -762,6 +765,30 @@ mod tests {
         // Nothing is written after this.
         std::fs::remove_dir_all(&dir).unwrap();
         engine
+    }
+
+    /// At each letter, the time would be that of the word times that of the part.
+    #[test]
+    fn a_long_part_is_compared_once_with_each_piece_of_a_long_word() {
+        let find = |word: &str, part: &str| {
+            let (deadline, looks) = Deadline::at_look(u64::MAX);
+            let clock = Clock::new(None, Some(&deadline));
+            let found = long_contains(word.as_bytes(), part.as_bytes(), &Ticks::new(&clock));
+            (found, looks.count.load(Relaxed))
+        };
+        let of = |letters: usize, end: &str| "a".repeat(letters) + end;
+        for before in [0, 1, 31, 32, 33, 4_999, 5_000, 5_001, 10_000] {
+            let word = of(before + 5_000, "b") + &of(20, "");
+            let (found, looks) = find(&word, &of(5_000, "b"));
+            assert!(found && looks <= 5, "{before}: {found}, {looks} looks");
+            let (found, looks) = find(&word, &of(5_000, "c"));
+            assert!(!found && looks <= 5, "{before}: {found}, {looks} looks");
+        }
+        for before in 0..100 {
+            let word = of(before, "bc") + &of(70, "");
+            assert!(find(&word, "bc").0 && find(&word, "abca").0 == (before > 0), "{before}");
+        }
+        assert!(find("abc", "abc").0 && !find("abc", "abd").0);
     }
 
     /// The word itself is looked for as well, also if no word is like it.
