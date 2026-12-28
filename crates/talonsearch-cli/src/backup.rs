@@ -28,6 +28,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use talonsearch_core::freeze::{
     check_file, create_private_dir, freeze, inspect, lock_out_writers, Frozen,
 };
+use talonsearch_core::own_file::open_or_create;
 use talonsearch_core::{is_file_of_index, sync_dir, unpack_frames, FramePacker};
 
 const FORMAT: u32 = 1;
@@ -483,8 +484,7 @@ struct Known {
 impl Known {
     fn open(cfg: &Config, idx: &IndexConfig) -> io::Result<Self> {
         let path = cfg.data_dir.join(format!(".{}.backup.json", idx.name));
-        let mut file =
-            File::options().read(true).write(true).create(true).truncate(false).open(path)?;
+        let mut file = open_or_create(&path)?;
         lock(&file, false, "another backup of it is running")?;
         let mut raw = Vec::new();
         file.read_to_end(&mut raw)?;

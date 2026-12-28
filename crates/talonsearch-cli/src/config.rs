@@ -9,6 +9,7 @@ use std::fs::{self, File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use talonsearch_core::own_file::open_or_create;
 use talonsearch_core::{
     delete_index, read_json_object, sync_dir, FieldList, IndexSchema, TalonEngine,
 };
@@ -351,8 +352,7 @@ impl Config {
     pub(crate) fn lock(&self, idx: &IndexConfig) -> io::Result<File> {
         fs::create_dir_all(&self.data_dir)?;
         let path = self.data_dir.join(format!(".{}.lock", idx.name));
-        let file = File::options().write(true).create(true).truncate(false).open(&path);
-        let file = file.map_err(|e| {
+        let file = open_or_create(&path).map_err(|e| {
             io::Error::new(e.kind(), format!("cannot open {}: {e}", path.display()))
         })?;
         lock(&file, false, "it is being rebuilt, restored or opened by another process")?;
@@ -587,6 +587,31 @@ mod tests {
 
     /// A rebuild or restore of an index of 1 document into one of 2, stopped at each step, with
     /// another program that opens or makes the index before the command runs again.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_beside_the_indexes_is_not_written_through() {
+        let root = std::env::temp_dir().join(format!("talon_links_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("data")).unwrap();
+        fs::write(root.join("theirs"), "text").unwrap();
+        let cfg = Config::parse(br#"{"data_dir": "data", "indexes": {"a": {}}}"#, &root).unwrap();
+        let idx = cfg.index("a").unwrap();
+        drop(cfg.open(idx).unwrap());
+        let store = backup::Store::new(root.join("saved").to_str().unwrap()).unwrap();
+        let link = root.join("data/.a.backup.json");
+        std::os::unix::fs::symlink("../theirs", &link).unwrap();
+        assert!(backup::take(&cfg, idx, &store, None).is_err());
+        assert_eq!(fs::read(root.join("theirs")).unwrap(), b"text");
+        fs::remove_file(&link).unwrap();
+        backup::take(&cfg, idx, &store, None).unwrap();
+        let link = root.join("data/.a.lock");
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink("../gone", &link).unwrap();
+        assert!(cfg.lock(idx).is_err());
+        assert!(!root.join("gone").exists());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn a_stopped_swap_never_loses_an_index() {
         let root = std::env::temp_dir().join(format!("talon_swap_{}", std::process::id()));

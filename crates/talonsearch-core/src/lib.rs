@@ -57,6 +57,7 @@ pub mod memtable;
 mod near;
 mod number;
 pub mod own;
+pub mod own_file;
 pub mod parser;
 pub mod query;
 pub mod rights;
@@ -164,7 +165,7 @@ use roaring::RoaringBitmap;
 use rustc_hash::FxHashSet;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Cursor, ErrorKind, Write};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
@@ -210,6 +211,32 @@ struct EngineManifest {
 }
 
 impl EngineManifest {
+    /// Reads what `manifest.json` of the index in `root_dir` has. Every name in it is one that an index gives
+    /// a file of its own, and no segment is a link, so what it names is in this folder and may be deleted.
+    fn read(root_dir: &Path, raw: &[u8]) -> std::io::Result<Self> {
+        let wrong = |e: String| std::io::Error::new(ErrorKind::InvalidData, e);
+        let manifest: Self = serde_json::from_slice(raw).map_err(|e| wrong(e.to_string()))?;
+        for ManifestSegment { name, tombstone_file } in &manifest.segments {
+            let deletions = tombstone_file.as_deref().filter(|name| !is_tombstone_name(name));
+            if let Some(name) = deletions.or((!is_segment_name(name)).then_some(name)) {
+                // It can have any length.
+                let name: String = name.chars().take(100).collect();
+                return Err(wrong(format!(
+                    "'{}' names {name:?}, which is no part of an index; the folder was not made by talonsearch, or is damaged",
+                    root_dir.join("manifest.json").display()
+                )));
+            }
+            let dir = root_dir.join(name);
+            if fs::symlink_metadata(&dir).is_ok_and(|found| found.is_symlink()) {
+                return Err(wrong(format!(
+                    "'{}' is a link, and the segments of an index have to be in its own folder",
+                    dir.display()
+                )));
+            }
+        }
+        Ok(manifest)
+    }
+
     fn effective_next_seg_id(&self) -> u64 {
         let max_seen = self
             .segments
@@ -228,7 +255,7 @@ fn invalid_input(msg: impl Into<String>) -> std::io::Error {
 fn write_atomic_durable(dir: &Path, file_name: &str, bytes: &[u8]) -> std::io::Result<()> {
     let tmp = dir.join(format!("{file_name}.tmp"));
     let replaced = (|| {
-        let mut f = File::create(&tmp)?;
+        let mut f = own_file::create_anew(&tmp)?;
         f.write_all(bytes)?;
         f.sync_data()?;
         fs::rename(&tmp, dir.join(file_name))
@@ -338,18 +365,13 @@ fn aggregate_meta(segments: &[Arc<MmapSegment>], tombstones: &[SegmentTombstones
 
 /// `true` when the engine itself writes a file of this name at the top of an index directory.
 pub fn is_index_file(name: &str) -> bool {
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
     // Only the files replaced in one step are first written under a temporary name.
     let whole = name.strip_suffix(".tmp").unwrap_or(name);
     matches!(name, "writer.lock" | "state.shm")
         || matches!(name, "l0.wal.locked.tmp" | memtable::LOG_AGAIN)
         || matches!(whole, "manifest.json" | "schema.json" | "l0.wal")
         || is_segment_name(name)
-        || whole
-            .strip_prefix("tomb_")
-            .and_then(|s| s.strip_suffix(".roar"))
-            .and_then(|s| s.split_once('_'))
-            .is_some_and(|(generation, seg)| digits(generation) && is_segment_name(seg))
+        || is_tombstone_name(whole)
 }
 
 /// `true` when `name`, with `/` between its parts, is a file of an index: one at the top of its
@@ -388,9 +410,19 @@ pub fn foreign_file(dir: &Path, partial: bool) -> std::io::Result<Option<PathBuf
     Ok(None)
 }
 
+fn is_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn is_segment_name(name: &str) -> bool {
-    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    name.strip_prefix("seg_").is_some_and(digits)
+    name.strip_prefix("seg_").is_some_and(is_digits)
+}
+
+fn is_tombstone_name(name: &str) -> bool {
+    name.strip_prefix("tomb_")
+        .and_then(|s| s.strip_suffix(".roar"))
+        .and_then(|s| s.split_once('_'))
+        .is_some_and(|(generation, seg)| is_digits(generation) && is_segment_name(seg))
 }
 
 /// Starts a file of deleted documents. Then come their checksum and the documents. A file of an earlier
@@ -1129,12 +1161,7 @@ impl EngineCore {
 
     fn acquire_writer_lock(root_dir: &Path) -> std::io::Result<File> {
         let lock_path = root_dir.join("writer.lock");
-        let lock_file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)?;
+        let lock_file = own_file::open_or_create(&lock_path)?;
         let mut locked = lock_file.try_lock();
         for _ in 0..5 {
             if locked.is_ok() {
@@ -1185,8 +1212,7 @@ impl EngineCore {
     }
 
     fn read_manifest(root_dir: &Path) -> std::io::Result<EngineManifest> {
-        serde_json::from_slice(&fs::read(root_dir.join("manifest.json"))?)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+        EngineManifest::read(root_dir, &fs::read(root_dir.join("manifest.json"))?)
     }
 
     fn write_manifest_atomic(root_dir: &Path, manifest: &EngineManifest) -> std::io::Result<()> {

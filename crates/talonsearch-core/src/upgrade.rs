@@ -28,7 +28,7 @@ use crate::memtable::{read_logged, read_wal, say_cut, whole_writes, LOG_AGAIN};
 use crate::segment::{format_of, rebuild_segments_into_waves, SegmentTombstones, StoredSegment};
 use crate::shm::{ShmReader, ShmWriter};
 use crate::{
-    default_threads, sync_dir, EngineCore, EngineManifest, IndexSchema, ManifestSegment,
+    default_threads, own_file, sync_dir, EngineCore, EngineManifest, IndexSchema, ManifestSegment,
     StoredDocs, TalonEngine,
 };
 use parking_lot::Mutex;
@@ -236,7 +236,7 @@ fn save_log(root_dir: &Path, generation: u64) -> io::Result<()> {
     let len = whole_writes(&raw);
     say_cut(&place, (raw.len() - len) as u64);
     let written = (|| {
-        let mut file = File::create(&new)?;
+        let mut file = own_file::create_anew(&new)?;
         file.write_all(&raw[..len])?;
         file.sync_all()?;
         drop(file);

@@ -1,0 +1,211 @@
+//! An index folder that someone else made, which can name files outside it or have links to them.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use talonsearch_core::freeze::freeze;
+use talonsearch_core::{DocInput, IndexSchema, StoredDocs, TalonEngine};
+
+#[path = "support/dir.rs"]
+mod dir;
+use dir::TempDir;
+
+impl TempDir {
+    fn new(name: &str) -> Self {
+        Self::of("hostile", name, true)
+    }
+}
+
+fn doc(id: u64, title: &str) -> DocInput {
+    DocInput { id, title: title.into(), ..DocInput::default() }
+}
+
+/// An index with two segments, one of which has a deleted document.
+fn make(root: &Path, word: &str) {
+    let index = TalonEngine::create_empty(root, IndexSchema::default()).unwrap();
+    let docs = |from| (from..from + 3).map(|id| doc(id, word)).collect::<Vec<_>>();
+    index.ingest_segment_from_docs(&docs(1), 1).unwrap();
+    index.ingest_segment_from_docs(&docs(11), 1).unwrap();
+    index.delete_live(2).unwrap();
+    index.ingest_segment_from_docs(&docs(21), 1).unwrap();
+}
+
+/// Every file in a folder and the ones below it, with its bytes.
+fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut all = BTreeMap::new();
+    for file in fs::read_dir(dir).unwrap() {
+        let file = file.unwrap();
+        if file.file_type().unwrap().is_dir() {
+            all.extend(files(&file.path()));
+        } else {
+            all.insert(file.path(), fs::read(file.path()).unwrap());
+        }
+    }
+    all
+}
+
+/// Opens the index in every way there is, and expects each to refuse it.
+fn is_refused(root: &Path, why: &str) {
+    let copy = root.with_extension("frozen");
+    let tries = [
+        TalonEngine::open(root).map(drop),
+        TalonEngine::open_read_only_live(root).map(drop),
+        TalonEngine::upgrade(root).map(drop),
+        StoredDocs::open(root).map(drop),
+        freeze(root, &copy).map(drop),
+    ];
+    for (n, tried) in tries.into_iter().enumerate() {
+        let e = tried.expect_err(&format!("way {n} took {why}"));
+        assert_eq!(e.kind(), ErrorKind::InvalidData, "way {n}, {why}: {e}");
+    }
+    assert!(!copy.exists());
+}
+
+#[test]
+fn a_manifest_names_only_parts_of_its_own_index() {
+    let dir = TempDir::new("names");
+    let (mine, theirs) = (dir.0.join("mine"), dir.0.join("theirs"));
+    make(&mine, "ledger");
+    make(&theirs, "mug");
+    let before = files(&mine);
+    let path = theirs.join("manifest.json");
+    let right: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let absolute = mine.join("seg_2").display().to_string();
+    let long = "x".repeat(100_000);
+    for name in ["../mine/seg_2", "seg_2/../../mine/seg_2", "..", ".", "", "seg_", &absolute]
+        .into_iter()
+        .chain(["seg_2/", "seg_2\\..", "seg_2\0", "seg_-1", "seg_2 ", "SEG_2", &long])
+    {
+        for key in ["name", "tombstone_file"] {
+            let mut wrong = right.clone();
+            wrong["segments"][0][key] = name.into();
+            fs::write(&path, wrong.to_string()).unwrap();
+            is_refused(&theirs, &format!("{key} {:?}", name.get(..30).unwrap_or(name)));
+        }
+    }
+    for name in ["../mine/tomb_4_seg_2.roar", "tomb_4_../seg_2.roar", "seg_2", "tomb__seg_2.roar"] {
+        let mut wrong = right.clone();
+        wrong["segments"][0]["tombstone_file"] = name.into();
+        fs::write(&path, wrong.to_string()).unwrap();
+        is_refused(&theirs, name);
+    }
+    assert_eq!(files(&mine), before);
+    fs::write(&path, right.to_string()).unwrap();
+    assert_eq!(TalonEngine::open(&theirs).unwrap().sizes().documents, 8);
+}
+
+#[cfg(unix)]
+mod links {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn a_segment_that_is_a_link_is_refused() {
+        let dir = TempDir::new("segment");
+        let (mine, theirs) = (dir.0.join("mine"), dir.0.join("theirs"));
+        make(&mine, "ledger");
+        make(&theirs, "mug");
+        let before = files(&mine);
+        fs::remove_dir_all(theirs.join("seg_3")).unwrap();
+        for target in [Path::new("../mine/seg_3"), &mine.join("seg_3")] {
+            symlink(target, theirs.join("seg_3")).unwrap();
+            is_refused(&theirs, "a link");
+            fs::remove_file(theirs.join("seg_3")).unwrap();
+        }
+        assert_eq!(files(&mine), before);
+    }
+
+    /// Does all that writes to an index. Some of it can fail.
+    fn use_index(root: &Path) -> std::io::Result<()> {
+        let index = TalonEngine::open(root)?;
+        index.upsert_live(doc(100, "new mug"))?;
+        index.delete_live(12)?;
+        index.sync_wal()?;
+        index.ingest_segment_from_docs(&[doc(1, "newer mug")], 1)?;
+        index.flush_l0(1)?;
+        index.compact(1)?;
+        index.upsert_live(doc(101, "newest mug"))?;
+        index.delete_live(22)?;
+        index.compact(1)?;
+        assert_eq!(index.search_parsed("mug", 20).unwrap().total_hits, 8);
+        Ok(())
+    }
+
+    #[test]
+    fn nothing_is_written_through_a_link() {
+        const NAMES: [&str; 10] = [
+            "manifest.json.tmp",
+            "schema.json.tmp",
+            "writer.lock",
+            "state.shm",
+            "l0.wal",
+            "l0.wal.tmp",
+            "l0.wal.locked.tmp",
+            "l0.wal.again.tmp",
+            "tomb_5_seg_2.roar.tmp",
+            "tomb_6_seg_3.roar.tmp",
+        ];
+        let formats = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/formats/1/index");
+        for name in NAMES {
+            // The target is a file, or is not there and would be created.
+            for is_there in [true, false] {
+                let dir = TempDir::new(&format!("link_{name}_{is_there}"));
+                let (outside, index, old) =
+                    (dir.0.join("outside"), dir.0.join("index"), dir.0.join("old"));
+                fs::create_dir(&outside).unwrap();
+                if is_there {
+                    fs::write(outside.join("target"), [b'x'; 5000]).unwrap();
+                }
+                let before = files(&outside);
+                make(&index, "mug");
+                copy_dir(&formats, &old);
+                for root in [&index, &old] {
+                    let _ = fs::remove_file(root.join(name));
+                    symlink("../outside/target", root.join(name)).unwrap();
+                }
+                let used = use_index(&index);
+                let upgraded = TalonEngine::upgrade(&old);
+                assert_eq!(files(&outside), before, "{name}, {used:?}, {upgraded:?}");
+                // One that is always made anew takes the place of the link. Another one is not deleted, as it
+                // could have documents.
+                let stays = matches!(name, "writer.lock" | "state.shm" | "l0.wal");
+                assert_eq!(used.is_err(), stays, "{name}: {used:?}");
+                if let Err(e) = used {
+                    assert!(e.to_string().contains(name), "{e}");
+                }
+            }
+        }
+    }
+
+    fn copy_dir(from: &Path, to: &Path) {
+        fs::create_dir(to).unwrap();
+        for file in fs::read_dir(from).unwrap() {
+            let file = file.unwrap();
+            let to = to.join(file.file_name());
+            if file.file_type().unwrap().is_dir() {
+                copy_dir(&file.path(), &to);
+            } else {
+                fs::copy(file.path(), to).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_index_does_not_write_through_links_that_are_there() {
+        let dir = TempDir::new("new");
+        let (outside, root) = (dir.0.join("outside"), dir.0.join("index"));
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("target"), [b'x'; 5000]).unwrap();
+        let before = files(&outside);
+        fs::create_dir(&root).unwrap();
+        for name in ["manifest.json", "manifest.json.tmp", "schema.json", "schema.json.tmp"] {
+            symlink("../outside/gone", root.join(name)).unwrap();
+        }
+        for name in ["state.shm", "l0.wal"] {
+            symlink("../outside/target", root.join(name)).unwrap();
+        }
+        make(&root, "mug");
+        assert_eq!(files(&outside), before);
+    }
+}

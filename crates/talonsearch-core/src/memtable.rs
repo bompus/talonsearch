@@ -6,6 +6,7 @@ use crate::fields::FieldList;
 use crate::own::order::{Order as SortOrder, SortValue, TableOrder};
 use crate::own::tally::Tally;
 use crate::own::{sort_key_of, Check, DiskOrder, Extras, FieldKind, OwnCount, SortKey, Table};
+use crate::own_file;
 use crate::query::{ScoreWindow, WINDOW, WINDOW_LAST, WINDOW_STEPS};
 use crate::schema::IndexSchema;
 use crate::segment::pack_status_key;
@@ -17,7 +18,7 @@ use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet, FxHasher};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering as Order;
 use std::fmt;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::hash::Hasher;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::{Deref, Range};
@@ -614,8 +615,9 @@ impl WalLog {
     /// The log of an index. It goes on after the first `len` bytes of `path`, and drops what follows them.
     /// Nothing tells whether those are on disk, as a disk that failed may have taken no note of it either.
     pub(crate) fn open(path: &Path, len: u64) -> std::io::Result<Self> {
-        say_cut(path, std::fs::metadata(path).map_or(0, |file| file.len().saturating_sub(len)));
+        let had = std::fs::metadata(path).map_or(0, |file| file.len());
         let mut log = Self::create(path, len)?;
+        say_cut(path, had.saturating_sub(len));
         log.synced.get_mut().needs_new_file = len > 0;
         log.wal.get_mut().iter_mut().for_each(|w| w.place = Place::Current(path.to_owned()));
         Ok(log)
@@ -623,8 +625,7 @@ impl WalLog {
 
     /// The same for a log that is not in its place yet.
     pub(crate) fn create(path: &Path, len: u64) -> std::io::Result<Self> {
-        let mut f =
-            OpenOptions::new().create(true).read(true).write(true).truncate(false).open(path)?;
+        let mut f = own_file::open_or_create(path)?;
         if f.metadata()?.len() > len {
             // Truncate torn trailing bytes so subsequent writes remain readable after restart.
             f.set_len(len)?;
@@ -732,8 +733,7 @@ impl WalLog {
         }
         let new = place.with_file_name(LOG_AGAIN);
         let written = (|| -> std::io::Result<(File, File)> {
-            let mut file =
-                OpenOptions::new().create(true).read(true).write(true).truncate(true).open(&new)?;
+            let mut file = own_file::create_anew(&new)?;
             file.write_all(&raw)?;
             sync_log(&file)?;
             let second = file.try_clone()?;

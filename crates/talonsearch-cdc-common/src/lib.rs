@@ -10,11 +10,12 @@ pub use crate::rows::{Column, ColumnKind, RowLayout, RowReader, TableMapping};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Write};
 use std::net::{TcpStream, ToSocketAddrs as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use talonsearch_core::own_file::create_anew;
 use talonsearch_core::{default_threads, TalonEngine};
 
 /// Tables, each with the index it goes to.
@@ -361,7 +362,7 @@ pub fn write_atomic_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut tmp = path.as_os_str().to_owned();
     tmp.push(".tmp");
     {
-        let mut f = File::create(&tmp)?;
+        let mut f = create_anew(Path::new(&tmp))?;
         f.write_all(bytes)?;
         f.sync_all()?;
     }
@@ -455,6 +456,14 @@ mod tests {
         assert!(write_atomic_file(&dir.join("a.fill"), b"1").is_err());
         write_atomic_file(&dir.join("a.checkpoint"), b"2").unwrap();
         assert_eq!(fs::read(dir.join("a.checkpoint")).unwrap(), b"2");
+        #[cfg(unix)]
+        {
+            // A folder of someone else can have links in it.
+            fs::write(dir.join("theirs"), b"3").unwrap();
+            std::os::unix::fs::symlink("theirs", dir.join("b.checkpoint.tmp")).unwrap();
+            write_atomic_file(&dir.join("b.checkpoint"), b"4").unwrap();
+            assert_eq!(fs::read(dir.join("theirs")).unwrap(), b"3");
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 }

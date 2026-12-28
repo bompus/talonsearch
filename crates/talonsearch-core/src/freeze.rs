@@ -82,8 +82,7 @@ fn try_freeze(root: &Path, to: &Path) -> io::Result<Option<Frozen>> {
     let _manifest = fs::File::open(root.join("manifest.json"))?;
     let read = read_manifest(root)?;
     let raw_manifest = &read.2;
-    let manifest: EngineManifest = serde_json::from_slice(raw_manifest)
-        .map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+    let manifest = EngineManifest::read(root, raw_manifest)?;
     let before = published(root);
     fs::write(to.join("manifest.json"), raw_manifest)?;
     let mut files = vec![PathBuf::from("manifest.json"), PathBuf::from("l0.wal")];

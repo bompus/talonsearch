@@ -1,5 +1,6 @@
-use memmap2::{Mmap, MmapMut};
-use std::fs::{File, OpenOptions};
+use crate::own_file;
+use memmap2::{Mmap, MmapMut, MmapOptions};
+use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,13 +21,12 @@ pub struct ShmWriter {
 
 impl ShmWriter {
     pub fn open_or_create(path: &Path, generation: u64, wal_offset: u64) -> io::Result<Self> {
-        let file =
-            OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+        let file = own_file::open_or_create(path)?;
         if file.metadata()?.len() < SHM_SIZE as u64 {
             file.set_len(SHM_SIZE as u64)?;
         }
         #[expect(unsafe_code, reason = "mmap state.shm fixed 64-byte atomic coordination header")]
-        let mut mmap = unsafe { MmapMut::map_mut(&file)? };
+        let mut mmap = unsafe { MmapOptions::new().len(SHM_SIZE).map_mut(&file)? };
         mmap[0..8].copy_from_slice(&SHM_MAGIC.to_le_bytes());
         let writer = Self { mmap };
         writer.publish(generation, wal_offset);
