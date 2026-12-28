@@ -2,7 +2,7 @@
 
 use super::combined::{search_memory, search_segment};
 use super::cursor::{PostingCursor, ScoredMeta};
-use super::expand::{expand_everywhere, Expanded, Pattern};
+use super::expand::{expand_everywhere, Expanded, Lookup, Pattern};
 use super::filter::{
     build_excluded_bitmap, doc_range, filter_doc_bounds, resolve_filter_cached, DocCollector,
 };
@@ -11,6 +11,7 @@ use super::phrase::search_l1_phrase_scored;
 use super::plan::{Plan, Planner};
 use super::{correct_words, documents, Cutoff, PARALLEL_SEG_THRESHOLD};
 use crate::analyzer::{lowercase, Analyzer};
+use crate::clock::{Clock, Ticks};
 use crate::codec::DecodedPosBlock;
 use crate::combined::simplified;
 use crate::doc::{Correction, FieldMask, FieldWeights, QueryKind, SearchRequest, SortBy};
@@ -87,25 +88,26 @@ impl MatchingIds {
         let schema = engine.schema();
         let texts = engine.mapper().has_string_ids();
         let snap = engine.snap.load_full();
+        let clock = &req.clock();
         let (segments, dead, l0) = (&snap.segments, &snap.tombstones, &snap.l0);
-        all_of(&snap).check_filter(req)?;
+        all_of(&snap, clock).check_filter(req)?;
         let mut req = simplified(req).map_or(Cow::Borrowed(req), Cow::Owned);
         let mut corrected = Vec::new();
         if req.correct_typos {
-            corrected = correct_words(&[all_of(&snap)], schema, req.to_mut())?;
+            corrected = correct_words(&[all_of(&snap, clock)], schema, req.to_mut())?;
         }
         let analyzer = Analyzer::new(schema.stemmer);
         let excluded: Vec<String> =
             req.exclude_terms.iter().map(|t| analyzer.stem_owned(t)).collect();
-        let wanted = Wanted::of(&req, schema, segments, l0);
-        let memory = in_memory(&wanted, &req, l0, &excluded, texts);
+        let wanted = Wanted::of(&req, schema, segments, l0, clock);
+        let memory = in_memory(&wanted, &req, l0, clock, &excluded, texts);
 
         let search = |(i, (seg, dead)): (usize, (&Arc<MmapSegment>, &SegmentTombstones))| {
-            (Arc::clone(seg), matching_docs(&wanted, &req, i, seg, dead, &excluded))
+            (Arc::clone(seg), matching_docs(&wanted, &req, clock, i, seg, dead, &excluded))
         };
         let parts = segments.par_iter().zip(dead).enumerate();
         let found: Vec<_> = if segments.len() >= PARALLEL_SEG_THRESHOLD {
-            parts.map(search).collect()
+            parts.map(|x| clock.thread(|| search(x))).collect()
         } else {
             segments.iter().zip(dead).enumerate().map(search).collect()
         };
@@ -394,11 +396,15 @@ impl Wanted {
         schema: &IndexSchema,
         segments: &[Arc<MmapSegment>],
         l0: &L0Memtable,
+        clock: &Clock,
     ) -> Self {
         let analyzer = Analyzer::new(schema.stemmer);
         let mask = req.query.field_mask();
         let expand = |patterns: &[Pattern<'_>]| {
-            Self::Found(expand_everywhere(segments, l0, patterns, true, mask, 1, None, false))
+            let look = Lookup::new(clock);
+            Self::Found(expand_everywhere(
+                segments, l0, &look, patterns, true, mask, 1, None, false,
+            ))
         };
         match &req.query {
             QueryKind::MatchAll => Self::Everything,
@@ -408,6 +414,7 @@ impl Wanted {
                 let planner = Planner {
                     segments,
                     l0,
+                    clock,
                     schema,
                     analyzer,
                     documents: documents(segments, l0).max(1) as u32,
@@ -482,6 +489,7 @@ fn in_memory(
     wanted: &Wanted,
     req: &SearchRequest,
     l0: &L0Memtable,
+    clock: &Clock,
     excluded: &[String],
     texts: bool,
 ) -> InMemory {
@@ -491,6 +499,7 @@ fn in_memory(
         // Every word weighs the same, as nobody sees the scores.
         let idfs = vec![1.0; stems.len()];
         l0.search_synonym_and(
+            clock,
             groups,
             stems,
             Some(&idfs),
@@ -507,11 +516,14 @@ fn in_memory(
     };
     let hits: Vec<L0Hit> = match wanted {
         Wanted::Nothing => Vec::new(),
-        Wanted::Planned(plan) => search_memory(l0, plan, filter, excluded, order, all, None).0,
-        Wanted::Everything => l0.search_match_all(filter, excluded, order, all, None).0,
+        Wanted::Planned(plan) => {
+            search_memory(l0, clock, plan, filter, excluded, order, all, None).0
+        }
+        Wanted::Everything => l0.search_match_all(clock, filter, excluded, order, all, None).0,
         Wanted::Phrase(stems, slop) => {
             let idfs = vec![1.0; stems.len()];
             l0.search_phrase(
+                clock,
                 stems,
                 *slop,
                 mask,
@@ -547,12 +559,15 @@ fn in_memory(
 fn matching_docs(
     wanted: &Wanted,
     req: &SearchRequest,
+    clock: &Clock,
     seg_idx: usize,
     seg: &MmapSegment,
     dead: &SegmentTombstones,
     excluded: &[String],
 ) -> RoaringBitmap {
-    let filter = resolve_filter_cached(seg, &req.filter);
+    let ticks = &Ticks::new(clock);
+    let open = Cutoff { at_start: 0.0, live: None, ticks };
+    let filter = resolve_filter_cached(seg, &req.filter, ticks);
     let (mut allowed, mut range, mut also_dead) = (None, None, None);
     match &filter {
         None => {}
@@ -569,7 +584,7 @@ fn matching_docs(
         let mut order: Vec<&[ScoredMeta]> = groups.iter().map(Vec::as_slice).collect();
         order.sort_by_key(|g| docs_of(g));
         let Some((first, others)) = order.split_first() else { return RoaringBitmap::new() };
-        let mut docs = docs_with_word(seg, first, fields, allowed, range);
+        let mut docs = docs_with_word(seg, first, fields, allowed, range, ticks);
         if !dead.is_empty() {
             docs -= &*dead.to_roaring();
         }
@@ -577,7 +592,7 @@ fn matching_docs(
             if docs.is_empty() {
                 break;
             }
-            docs = docs_with_word(seg, group, fields, Some(&docs), None);
+            docs = docs_with_word(seg, group, fields, Some(&docs), None, ticks);
         }
         docs
     };
@@ -595,7 +610,7 @@ fn matching_docs(
                 range,
                 dead,
                 1,
-                Cutoff::NONE,
+                open,
                 true,
                 Some(&mut docs),
             );
@@ -639,7 +654,7 @@ fn matching_docs(
                 range,
                 dead,
                 1,
-                Cutoff::NONE,
+                open,
                 true,
                 Some(&mut docs),
             );
@@ -647,7 +662,7 @@ fn matching_docs(
         }
     };
     if !excluded.is_empty() && !docs.is_empty() {
-        docs -= build_excluded_bitmap(seg, excluded, Some(&docs), None);
+        docs -= build_excluded_bitmap(seg, excluded, Some(&docs), None, ticks);
     }
     docs
 }
@@ -668,6 +683,7 @@ impl Fields {
         bp: BitPacker4x,
         list: &mut PostingCursor<'_>,
         (block, positions): (&mut DecodedPosBlock, &mut Vec<u32>),
+        ticks: &Ticks<'_>,
     ) -> bool {
         // Bit 0 says that the word is in the title or code, and bit 1 that it is in the title.
         let packed = list.current_packed_tf(bp);
@@ -680,7 +696,7 @@ impl Fields {
         let counts = if packed & 1 == 0 {
             [0, 0, 1]
         } else {
-            list.current_positions(bp, &seg.positions, block, positions);
+            list.current_positions(bp, &seg.positions, block, positions, ticks);
             count_field_tfs(positions).into()
         };
         let any = |has: &dyn Fn(u32) -> bool| (0..3).any(|f| counts[f as usize] > 0 && has(f));
@@ -695,6 +711,7 @@ fn docs_with_word(
     fields: Fields,
     allowed: Option<&RoaringBitmap>,
     range: Option<(u32, u32)>,
+    ticks: &Ticks<'_>,
 ) -> RoaringBitmap {
     let bp = BitPacker4x::new();
     let plain = fields.weights.is_none();
@@ -707,6 +724,7 @@ fn docs_with_word(
     let mut docs = DocCollector::new(seg, expected);
     let mut positions = Vec::new();
     for &(mut word) in words {
+        ticks.tick_list(word.meta.df);
         if by_title {
             // Words in titles have lists of their own.
             let Some(meta) = seg.resolve_title_meta(word.tid, word.meta) else { continue };
@@ -720,7 +738,8 @@ fn docs_with_word(
         let mut block = DecodedPosBlock::default();
         let mut list = PostingCursor::new(postings, word);
         let mut has = |list: &mut PostingCursor<'_>| {
-            every || fields.have(seg, bp, list, (&mut block, &mut positions))
+            ticks.tick(1);
+            every || fields.have(seg, bp, list, (&mut block, &mut positions), ticks)
         };
         if let Some(allowed) = allowed.filter(|_| leap) {
             for doc in allowed {

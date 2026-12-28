@@ -66,8 +66,26 @@ impl Damaged {
     /// Ends the request, up to [`whole`]. Reading goes on inside loops over millions of documents and
     /// on several threads, where a check of every result would take time that right files do not need.
     pub(crate) fn stop(self) -> ! {
-        resume_unwind(Box::new(self))
+        stop(self.into())
     }
+}
+
+/// An error on its way to [`whole`].
+struct Stop(io::Error);
+
+/// Ends a request with an error, from inside any loop and on any thread of it.
+pub(crate) fn stop(why: io::Error) -> ! {
+    resume_unwind(Box::new(Stop(why)))
+}
+
+/// Runs a part of a request, and tells `found` when it ends because a file is damaged.
+pub(crate) fn noting<T>(found: impl FnOnce(Damaged), run: impl FnOnce() -> T) -> T {
+    catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|panic| {
+        if let Some(why) = panic.downcast_ref::<Stop>().and_then(|stop| known(&stop.0)) {
+            found(why);
+        }
+        resume_unwind(panic)
+    })
 }
 
 /// Whether a request failed because a file of the index is damaged.
@@ -75,11 +93,12 @@ pub fn is_damaged(e: &io::Error) -> bool {
     known(e).is_some()
 }
 
-/// Runs a request that only reads. It has an answer, or the error of a damaged part that it needed.
+/// Runs a request that only reads. It has an answer, or the error of a damaged part that it needed,
+/// or of a search that was ended.
 pub(crate) fn whole<T>(run: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     // What a request keeps for later ones is written only when it is complete.
-    catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|panic| match panic.downcast::<Damaged>() {
-        Ok(why) => Err((*why).into()),
+    catch_unwind(AssertUnwindSafe(run)).unwrap_or_else(|panic| match panic.downcast::<Stop>() {
+        Ok(stop) => Err(stop.0),
         Err(other) => resume_unwind(other),
     })
 }

@@ -150,7 +150,8 @@ fn pack_field(kind: FieldKind, docs: u32, tables: Vec<Field>) -> io::Result<Part
         parts.push((Is::TextEnds, column::pack(&ends)?));
         let lower: Vec<String> = texts.par_iter().map(|text| lowercase(text)).collect();
         if !lower.is_sorted_by(|a, b| a < b) {
-            parts.push((Is::Ranks, column::pack(&ranks_of(&lower))?));
+            parts
+                .push((Is::Ranks, column::pack(&ranks_of(&lower, |texts| texts.sort_unstable()))?));
         }
     }
     drop(texts);

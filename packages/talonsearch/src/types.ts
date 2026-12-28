@@ -289,6 +289,11 @@ export interface SearchRequest {
   /** Leaves such words as they are, and says how to spell the search. See `did_you_mean`. Not together with
    * `correct_typos`. */
   suggest_spelling?: boolean;
+  /**
+   * Stop the search with an error after so many milliseconds: 2,000 when left out. `0` sets no limit. A server
+   * has a limit of its own, and a search can ask it for less but not for more.
+   */
+  search_timeout_ms?: number;
 }
 
 /** Options for string-parsed queries (`search(q, opts)`). */
@@ -329,6 +334,11 @@ export interface SimpleSearchOptions {
   /** Leaves such words as they are, and says how to spell the search. See `did_you_mean`. Not together with
    * `correct_typos`. */
   suggest_spelling?: boolean;
+  /**
+   * Stop the search with an error after so many milliseconds: 2,000 when left out. `0` sets no limit. A server
+   * has a limit of its own, and a search can ask it for less but not for more.
+   */
+  search_timeout_ms?: number;
   /** Refuses a query with a sign that has no effect, such as `@titel mug`, an open quote or `mug AND`. The error
    * says where it is and what to write. For searches that a program writes, not for what people type. */
   strict_syntax?: boolean;
@@ -339,6 +349,8 @@ export interface CompleteOptions {
   /** How many completions to return: 5 when left out, 20 at most. */
   limit?: number;
   filter?: FilterSpec | AnyDoc;
+  /** As for a search. */
+  search_timeout_ms?: number;
 }
 
 /** Options for `searchIds(q, opts)`: all that decides which documents match, and `limit`. */
@@ -353,6 +365,8 @@ export interface IdsOptions {
   strict_syntax?: boolean;
   /** Return no more than this. With fewer IDs than `total_hits`, you do not have all of them. */
   limit?: number;
+  /** As for a search. */
+  search_timeout_ms?: number;
 }
 
 /** A structured search for `searchIds`, which has no snippets that could be marked. */

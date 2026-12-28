@@ -188,6 +188,20 @@ Add `explain: true`. When nothing is found, the response has `no_hits`:
 
 One search can have up to `1,024` words or substrings, excluded words included. Its text can have up to 256 KiB (262,144 bytes), and up to `8,192` words and signs together. These limits also hold without `strict_syntax`. A phrase can have up to `256` words, and up to `64` substrings can be required together. A search of several parts, typed or as a `combined` query, can have up to `32` of them, `256` words in all its phrases together, and groups `8` deep. A phrase, a pattern, a substring or a list of words is one part. A larger search is refused with an error that names the limit: HTTP answers `400` with the code `invalid_query`. A highlight tag can have up to `1,024` bytes.
 
+All patterns of a search together can stand for `2,000,000` words, and a word counts again in each segment of the index that has it. Beyond that the search is refused in the same way.
+
+**A search is stopped after 2 seconds** with an error, and never with a part of its hits:
+
+```text
+the search was stopped, as it took longer than 2000 ms (`search_timeout_ms`); use rarer words, shorter phrases, fewer parts, or more letters before or after `*`
+```
+
+- **The limit protects the server; it is no exact clock.** A search ends at the latest 100 ms after it, and one that is done a little late still gives its answer. Reading files that are not in memory yet can take longer, and so can `explain` with a pattern that matches a single word of many megabytes.
+- **Change it** for one search with `search_timeout_ms`, in every client and over HTTP. `0` sets no limit.
+- **A server has its own limit,** `--search-timeout-ms` or `search_timeout_ms` in [`talonsearch.json`](config.md). A search can ask it for less, not for more, so give it a value that you can afford for every visitor. With `0` there it has none.
+- **The whole request counts,** with facets, snippets, corrected words, several indexes and all searches of an `msearch`. In the same process, each search of an `msearch` has its own time. For `searchIds` it is the time to find the matches, not to send them: all IDs of 10 million documents are found in about 0.1 seconds.
+- **The code is `search_timeout`,** with the status `503` over HTTP. Clients do not send the search again.
+
 ## Correcting misspelled words
 
 `correct_typos: true` corrects misspelled words, such as `atendance` in `atendance policy` or `"paid leave" atendance`. It is off unless a search asks for it.
@@ -283,7 +297,7 @@ const page = await sql`
 - **Everywhere:** `searchIds` in TypeScript and PHP, `search_ids` in Python and `SearchIDs` in Go, in process and over HTTP at [`/indexes/:name/ids`](http-api.md#all-matching-ids). `talonsearch ids <index> <query>` prints one ID on each line. It fails on a text ID with a line break; the JSON of the server has those too. In TypeScript, PHP and Python a structured search can take the place of the text; in Go it goes in `Structured`.
 - **One index at a time.** For [several indexes](#searching-several-indexes) call it once for each, as their IDs are of different tables.
 - **The same documents** as a search finds with the same text and options, all from one state of the index, also while others write.
-- **Options:** `filter`, `exclude_terms`, `field_weights`, `correct_typos`, `strict_syntax` and `limit`. Any other option of a search is refused, because it would change nothing.
+- **Options:** `filter`, `exclude_terms`, `field_weights`, `correct_typos`, `strict_syntax`, `search_timeout_ms` and `limit`. Any other option of a search is refused, because it would change nothing.
 - **All of them, unless you set a `limit`.** `total_hits` always says how many documents match, so with fewer `ids` than that you do not have all. An answer that breaks off on the way is an error.
 - **Not ranked.** Numbers come in rising order, which databases look up fastest. Text IDs come in no order that means anything. For the best matches first, use `search`.
 - **What you get:** a `Float64Array` in TypeScript, an `array` in Python, a list of `int` in PHP and `[]uint64` in Go. Text IDs are lists of texts.

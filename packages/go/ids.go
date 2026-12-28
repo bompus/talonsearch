@@ -23,6 +23,8 @@ type IDsOptions struct {
 	// Limit is the most IDs to return: all when it is nil, and none when it points to 0, which only counts.
 	// When fewer come back than TotalHits, you do not have all of them.
 	Limit *uint64 `json:"limit,omitempty"`
+	// SearchTimeoutMS does what it does in SearchOptions.
+	SearchTimeoutMS *uint64 `json:"search_timeout_ms,omitempty"`
 }
 
 // MatchingIDs has the IDs of the documents that a search matches, not ranked.

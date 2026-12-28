@@ -1,5 +1,6 @@
 //! Tests that a search sees an index as it was at one moment, whatever is written while it runs.
 
+use crate::clock::Clock;
 use crate::doc::{CompleteRequest, DocInput, FilterSpec, SortBy};
 use crate::parser::parse_query;
 use crate::query::{complete, execute_search_multi, Part};
@@ -104,7 +105,7 @@ fn everything(s: &EngineSnapshot) -> Vec<String> {
     }
     for q in ["kett", "sauc", "rou", "some ke", "some sa"] {
         let found = complete(
-            &[Part::new(None, &s.segments, &s.tombstones, &s.l0)],
+            &[Part::new(None, &s.segments, &s.tombstones, &s.l0, &Clock::new(Some(0), None))],
             &schema,
             &CompleteRequest::new(q).q,
             &FilterSpec::default(),

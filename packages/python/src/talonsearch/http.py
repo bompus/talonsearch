@@ -148,6 +148,7 @@ class TalonHttpClient:
         correct_typos: bool | None = None,
         suggest_spelling: bool | None = None,
         strict_syntax: bool | None = None,
+        search_timeout_ms: int | None = None,
     ) -> dict[str, Any]:
         """Search as text.
 
@@ -181,6 +182,7 @@ class TalonHttpClient:
             "correct_typos": correct_typos,
             "suggest_spelling": suggest_spelling,
             "strict_syntax": strict_syntax,
+            "search_timeout_ms": search_timeout_ms,
         }
         for k, v in opts.items():
             if v is not None:
@@ -209,12 +211,18 @@ class TalonHttpClient:
         *,
         limit: int | None = None,
         filter: dict[str, Any] | None = None,
+        search_timeout_ms: int | None = None,
     ) -> list[str]:
         """Complete the last word of a search while someone types it.
 
         Returns whole searches, the best first: 5, or up to 20 with ``limit``.
         """
-        payload = {"q": query, "limit": limit, "filter": filter}
+        payload = {
+            "q": query,
+            "limit": limit,
+            "filter": filter,
+            "search_timeout_ms": search_timeout_ms,
+        }
         payload = {k: v for k, v in payload.items() if v is not None}
         return self._request_json("POST", self._index_route(index, "complete"), payload)["completions"]
 
@@ -236,9 +244,11 @@ class TalonHttpClient:
         *,
         limit: int | None = None,
         filter: dict[str, Any] | None = None,
+        search_timeout_ms: int | None = None,
     ) -> list[str]:
         """Complete the last word of a search from several indexes. See ``complete``."""
-        request = several_request(query, {"limit": limit, "filter": filter})
+        options = {"limit": limit, "filter": filter, "search_timeout_ms": search_timeout_ms}
+        request = several_request(query, options)
         body = {"indexes": names_of(indexes), **request}
         return self._request_json("POST", "/complete", body)["completions"]
 
@@ -253,6 +263,7 @@ class TalonHttpClient:
         correct_typos: bool = False,
         strict_syntax: bool = False,
         limit: int | None = None,
+        search_timeout_ms: int | None = None,
     ) -> dict[str, Any]:
         """Find the IDs of all documents that a search matches.
 
@@ -261,7 +272,14 @@ class TalonHttpClient:
         rising order, or a list of text IDs. They are all there unless you set ``limit``.
         """
         request = ids_request(
-            query, filter, exclude_terms, field_weights, correct_typos, strict_syntax, limit
+            query,
+            filter,
+            exclude_terms,
+            field_weights,
+            correct_typos,
+            strict_syntax,
+            limit,
+            search_timeout_ms,
         )
         route = self._index_route(index, "ids")
         content_type, payload = self._send("POST", route, request, "application/octet-stream")

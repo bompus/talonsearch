@@ -8,6 +8,7 @@
 use super::filter::resolve_filter_cached;
 use super::sorted::{unsorted, Only};
 use super::{Gathered, Part, Ranked};
+use crate::clock::{Clock, Ticks};
 use crate::doc::{FacetCounts, FilterSpec, SearchRequest, SortBy};
 use crate::own::tally::{finish, having, Found, Tally};
 use crate::own::{Few, FieldCounts, OwnCount, OwnFilter};
@@ -65,6 +66,7 @@ pub(super) fn rank_and_match(
     req: &SearchRequest,
     first: impl FnOnce(&SearchRequest) -> Ranked,
     second: impl FnOnce(&SearchRequest) -> Ranked + Send,
+    clock: &Clock,
 ) -> (Ranked, Option<Matched>) {
     let (hits, wide) = searches(req);
     let Some(wide) = wide else {
@@ -72,7 +74,9 @@ pub(super) fn rank_and_match(
     };
     let mut matched = Matched::default();
     let ranked = rayon::in_place_scope(|scope| {
-        scope.spawn(|_| matched = *second(&wide).matched.unwrap_or_default());
+        scope.spawn(|_| {
+            matched = clock.thread(|| *second(&wide).matched.unwrap_or_default());
+        });
         first(&unsorted(&hits))
     });
     (ranked, Some(matched))
@@ -84,12 +88,12 @@ enum Source<'a> {
     Memory(&'a Part<'a>, Cow<'a, [u32]>),
 }
 
-fn tally<'a>(source: &Source<'a>, wanted: &OwnCount) -> Vec<Tally<'a>> {
+fn tally<'a>(source: &Source<'a>, wanted: &OwnCount, clock: &Clock) -> Vec<Tally<'a>> {
     match source {
         Source::Segment(part, at, docs) => {
-            vec![Tally::of_segment(&part.segments[*at], docs, wanted)]
+            vec![Tally::of_segment(&part.segments[*at], docs, wanted, clock)]
         }
-        Source::Memory(part, slots) => part.l0.tally(slots, wanted),
+        Source::Memory(part, slots) => part.l0.tally(slots, wanted, clock),
     }
 }
 
@@ -103,7 +107,7 @@ fn sources<'a>(
     for (part, matched) in parts.iter().zip(found) {
         for (at, docs) in &matched.segments {
             let seg = &part.segments[*at];
-            let docs = match resolve_filter_cached(seg, others) {
+            let docs = match resolve_filter_cached(seg, others, &Ticks::new(part.clock)) {
                 None => Cow::Borrowed(docs),
                 Some(CachedFilter::Empty) => continue,
                 Some(CachedFilter::Range(first, last)) => {
@@ -120,7 +124,7 @@ fn sources<'a>(
             let slots = if others.is_empty() {
                 Cow::Borrowed(&matched.slots[..])
             } else {
-                Cow::Owned(part.l0.passing(&matched.slots, others))
+                Cow::Owned(part.l0.passing(&matched.slots, others, part.clock))
             };
             all.push(Source::Memory(part, slots));
         }
@@ -137,6 +141,7 @@ pub(super) fn count(
     if req.facets.is_empty() {
         return None;
     }
+    let clock = parts.first()?.clock;
     let is_counted = |filter: &&OwnFilter| req.facets.iter().any(|c| c.field() == filter.field());
     let filtered: Vec<&OwnFilter> = req.filter.own.iter().filter(is_counted).collect();
     // The same documents for every field that no other one narrows.
@@ -151,27 +156,37 @@ pub(super) fn count(
             narrowed = sources(parts, found, &FilterSpec { own, ..FilterSpec::default() });
             &narrowed
         };
-        let tally = |source| tally(source, wanted);
+        let tally = |source| clock.thread(|| tally(source, wanted, clock));
         let tallies: Vec<Tally<'_>> = if found.iter().map(Matched::len).sum::<u64>() < PARALLEL_DOCS
         {
             sources.iter().flat_map(tally).collect()
         } else {
             sources.par_iter().flat_map_iter(tally).collect()
         };
-        let counts = finish(wanted, &tallies, |shown| {
-            let filter = FilterSpec { own: vec![shown.clone()].into(), ..FilterSpec::default() };
-            let having = |source: &Source<'_>| match source {
-                Source::Segment(part, at, docs) => having(&part.segments[*at], &docs.docs, shown),
-                Source::Memory(part, slots) => part.l0.passing(slots, &filter).len() as u64,
-            };
-            sources.par_iter().map(having).sum()
-        });
+        let counts = finish(
+            wanted,
+            &tallies,
+            |shown| {
+                let filter =
+                    FilterSpec { own: vec![shown.clone()].into(), ..FilterSpec::default() };
+                let having = |source: &Source<'_>| match source {
+                    Source::Segment(part, at, docs) => {
+                        having(&part.segments[*at], &docs.docs, shown, &Ticks::new(clock))
+                    }
+                    Source::Memory(part, slots) => {
+                        part.l0.passing(slots, &filter, clock).len() as u64
+                    }
+                };
+                sources.par_iter().map(|source| clock.thread(|| having(source))).sum()
+            },
+            clock,
+        );
         (wanted.name.clone(), counts)
     };
     Some(if req.facets.len() == 1 || found.iter().map(Matched::len).sum::<u64>() < PARALLEL_DOCS {
         req.facets.iter().map(of_field).collect()
     } else {
-        req.facets.par_iter().map(of_field).collect()
+        req.facets.par_iter().map(|wanted| clock.thread(|| of_field(wanted))).collect()
     })
 }
 

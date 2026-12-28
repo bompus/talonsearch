@@ -11,6 +11,7 @@ use super::segment::narrow;
 use super::table::Table;
 use super::values::{is_in_calendar, Period};
 use super::FieldKind;
+use crate::clock::{Clock, Ticks, LONG, TURNS};
 use crate::column::{tens, BLOCK};
 use crate::segment::MmapSegment;
 use rayon::prelude::*;
@@ -148,9 +149,14 @@ impl Classes {
     }
 }
 
+/// Below this many numbers a sort is done before anybody would look at the clock.
+const MANY: usize = 1 << 20;
+
 /// Sorts on several threads. Never while a table in memory is held: others in the pool may wait for it.
-fn sort_shared(found: &mut [f64]) {
-    if found.len() > 50_000 {
+fn sort_shared(found: &mut [f64], clock: &Clock) {
+    if found.len() > MANY {
+        found.par_sort_unstable_by(clock.counted(f64::total_cmp));
+    } else if found.len() > 50_000 {
         found.par_sort_unstable_by(f64::total_cmp);
     } else {
         found.sort_unstable_by(f64::total_cmp);
@@ -177,11 +183,12 @@ impl<'a> Tally<'a> {
     fn one_by_one<T>(
         docs: impl Iterator<Item = T>,
         classes: &Classes,
-        sort: fn(&mut [f64]),
+        sort: impl Fn(&mut [f64]),
+        ticks: &Ticks<'_>,
         mut values: impl FnMut(T, &mut Vec<f64>),
     ) -> Self {
         let (mut tally, mut found, mut of_doc) = (Self::default(), Vec::new(), Vec::new());
-        for doc in docs {
+        for doc in ticks.each(docs) {
             tally.docs += 1;
             of_doc.clear();
             values(doc, &mut of_doc);
@@ -198,13 +205,21 @@ impl<'a> Tally<'a> {
                 }
             }
         }
+        ticks.tick_list(found.len() as u32);
         sort(&mut found);
         tally.keys = add_up(&found);
         tally
     }
 
     /// Counts a field in the documents `docs` of a segment.
-    pub(crate) fn of_segment(seg: &'a MmapSegment, found: &Found<'_>, wanted: &OwnCount) -> Self {
+    pub(crate) fn of_segment(
+        seg: &'a MmapSegment,
+        found: &Found<'_>,
+        wanted: &OwnCount,
+        clock: &Clock,
+    ) -> Self {
+        let ticks = &Ticks::new(clock);
+        let sort_shared = |found: &mut [f64]| sort_shared(found, clock);
         let docs = &*found.docs;
         let Some(column) = seg.own().and_then(|own| own.column_of(wanted.field())) else {
             return Self { docs: docs.len(), ..Self::default() };
@@ -229,32 +244,39 @@ impl<'a> Tally<'a> {
         let is_apart = column.ends.is_none() || matches!(classes, Classes::Value);
         let tally = if is_few || !is_apart {
             let mut reader = column.reader();
-            Self::one_by_one(docs.iter(), &classes, sort_shared, |doc, out| {
+            Self::one_by_one(docs.iter(), &classes, sort_shared, ticks, |doc, out| {
                 out.extend(reader.read(doc));
             })
         } else if sets.is_some() {
-            Self::of_sets(&column, found, &classes)
+            Self::of_sets(&column, found, &classes, ticks)
         } else if is_text {
-            Self::of_texts(&column, found)
-        } else if let Some(tally) = Self::of_numbers(&column, found, &classes) {
+            Self::of_texts(&column, found, ticks)
+        } else if let Some(tally) = Self::of_numbers(&column, found, &classes, ticks) {
             tally
         } else if column.ends.is_some() || matches!(classes, Classes::Value) {
             let mut reader = column.reader();
-            Self::one_by_one(docs.iter(), &classes, sort_shared, |doc, out| {
+            Self::one_by_one(docs.iter(), &classes, sort_shared, ticks, |doc, out| {
                 out.extend(reader.read(doc));
             })
         } else {
-            Self::of_blocks(&column, found, &classes, most)
+            Self::of_blocks(&column, found, &classes, most, clock)
         };
         Self { names, ..tally }
     }
 
     /// Counts the documents of each value, which are stored.
-    fn of_sets(column: &OwnColumn<'_>, found: &Found<'_>, classes: &Classes) -> Self {
+    fn of_sets(
+        column: &OwnColumn<'_>,
+        found: &Found<'_>,
+        classes: &Classes,
+        ticks: &Ticks<'_>,
+    ) -> Self {
         let docs = &*found.docs;
         let mut tally = Self { docs: docs.len(), ..Self::default() };
         let has_all = docs.len() == u64::from(column.docs);
         column.for_each_set(|value, set| {
+            // Two bytes for a document.
+            ticks.tick_list(set.len() as u32 / 2);
             let count = if has_all { len(set) } else { found.words().count_in(set) };
             if count > 0 {
                 tally.lowest = tally.lowest.min(value);
@@ -271,11 +293,11 @@ impl<'a> Tally<'a> {
     }
 
     /// Counts texts, each at its place in a table.
-    fn of_texts(column: &OwnColumn<'_>, found: &Found<'_>) -> Self {
+    fn of_texts(column: &OwnColumn<'_>, found: &Found<'_>, ticks: &Ticks<'_>) -> Self {
         let mut counts = vec![0u32; column.text_count().unwrap_or(0)];
         let (docs, words) = (&*found.docs, found.words());
         let mut places = [0; BLOCK];
-        for_wanted_values(column, words, docs.len(), |block, mut wanted| {
+        for_wanted_values(column, words, docs.len(), ticks, |block, mut wanted| {
             let (least, most) = column.values.bounds(block);
             if least.to_bits() == most.to_bits() {
                 counts[least as usize] += wanted.count_ones();
@@ -294,6 +316,7 @@ impl<'a> Tally<'a> {
             }
         });
         let with_value = with_value(column, words);
+        ticks.tick_list(counts.len() as u32);
         let keys = (0..).zip(counts).filter(|(_, count)| *count > 0);
         let keys = keys.map(|(place, count)| (f64::from(place), u64::from(count))).collect();
         Self { docs: docs.len(), with_value, keys, ..Self::default() }
@@ -301,7 +324,12 @@ impl<'a> Tally<'a> {
 
     /// Counts each value of a field of numbers in a table, if they are close enough to each other, as
     /// prices are.
-    fn of_numbers(column: &OwnColumn<'_>, found: &Found<'_>, classes: &Classes) -> Option<Self> {
+    fn of_numbers(
+        column: &OwnColumn<'_>,
+        found: &Found<'_>,
+        classes: &Classes,
+        ticks: &Ticks<'_>,
+    ) -> Option<Self> {
         if !matches!(classes, Classes::Value) {
             return None;
         }
@@ -326,7 +354,7 @@ impl<'a> Tally<'a> {
         let mut counts = vec![0u32; size as usize];
         let words = found.words();
         let mut values = [0.0; BLOCK];
-        for_wanted_values(column, words, docs.len(), |block, mut wanted| {
+        for_wanted_values(column, words, docs.len(), ticks, |block, mut wanted| {
             column.values.read_block(block, &mut values);
             while wanted != 0 {
                 let value = values[wanted.trailing_zeros() as usize];
@@ -348,7 +376,14 @@ impl<'a> Tally<'a> {
     }
 
     /// Counts numbers in buckets or periods. A block whose values are all in one is not unpacked.
-    fn of_blocks(column: &OwnColumn<'_>, found: &Found<'_>, classes: &Classes, most: f64) -> Self {
+    fn of_blocks(
+        column: &OwnColumn<'_>,
+        found: &Found<'_>,
+        classes: &Classes,
+        most: f64,
+        clock: &Clock,
+    ) -> Self {
+        let ticks = &Ticks::new(clock);
         let (docs, words) = (&*found.docs, found.words());
         let mut tally = Self { docs: docs.len(), ..Self::default() };
         let mut values = [0.0; BLOCK];
@@ -366,10 +401,11 @@ impl<'a> Tally<'a> {
             // Hours of hundreds of years, of which most have no document.
             let mut reader = column.reader();
             let values = |doc, out: &mut Vec<f64>| out.extend(reader.read(doc));
-            return Self::one_by_one(docs.iter(), classes, sort_shared, values);
+            let sort = |found: &mut [f64]| sort_shared(found, clock);
+            return Self::one_by_one(docs.iter(), classes, sort, ticks, values);
         }
         let mut counts = vec![0u64; count as usize];
-        for block in 0..column.values.block_count() {
+        for block in ticks.each(0..column.values.block_count()) {
             let mut wanted = words.block(block) & column.present_in(block);
             if wanted == 0 {
                 continue;
@@ -415,22 +451,28 @@ impl<'a> Tally<'a> {
     }
 
     /// Counts a field in the documents at some places of a table in memory.
-    pub(crate) fn of_table(table: &Table, places: &[u32], wanted: &OwnCount) -> Self {
+    pub(crate) fn of_table(
+        table: &Table,
+        places: &[u32],
+        wanted: &OwnCount,
+        ticks: &Ticks<'_>,
+    ) -> Self {
         let Some(field) = table.field(wanted.field()) else {
             return Self { docs: places.len() as u64, ..Self::default() };
         };
         // An empty range, as there is no table for a few values.
         let classes = Classes::of(&wanted.by, 1.0, 0.0);
-        let sort = |keys: &mut [f64]| keys.sort_unstable_by(f64::total_cmp);
-        let mut tally = Self::one_by_one(places.iter(), &classes, sort, |&place, out| {
+        let sort = |keys: &mut [f64]| ticks.sort(keys, f64::total_cmp);
+        let mut tally = Self::one_by_one(places.iter(), &classes, sort, ticks, |&place, out| {
             out.extend(field.of(place as usize));
         });
         if wanted.kind == FieldKind::Text {
             let mut texts: Vec<(&str, u64)> = Vec::with_capacity(tally.keys.len());
             texts.extend(tally.keys.iter().map(|&(at, n)| (field.texts.text(at as usize), n)));
-            texts.sort_unstable();
+            ticks.sort(&mut texts, Ord::cmp);
             tally.keys = (0..).zip(&texts).map(|(at, (_, n))| (f64::from(at), *n)).collect();
-            tally.names = Names::Memory(texts.iter().map(|(text, _)| (*text).to_owned()).collect());
+            let texts = ticks.each(texts.iter()).map(|(text, _)| (*text).to_owned());
+            tally.names = Names::Memory(texts.collect());
         }
         tally
     }
@@ -442,10 +484,11 @@ fn for_wanted_values(
     column: &OwnColumn<'_>,
     words: &Words,
     count: u64,
+    ticks: &Ticks<'_>,
     mut each: impl FnMut(usize, u128),
 ) {
     let Some(ends) = column.ends else {
-        for block in 0..column.values.block_count() {
+        for block in ticks.each(0..column.values.block_count()) {
             let wanted = words.block(block) & column.present_in(block);
             if wanted != 0 {
                 each(block, wanted);
@@ -458,13 +501,13 @@ fn for_wanted_values(
         _ => u128::MAX,
     };
     if count == u64::from(column.docs) {
-        (0..column.values.block_count()).for_each(|block| each(block, all(block)));
+        ticks.each(0..column.values.block_count()).for_each(|block| each(block, all(block)));
         return;
     }
     let (mut here, mut wanted) = (0, 0u128);
     let mut of_docs = [0.0; BLOCK];
     let mut before = 0;
-    for block in 0..ends.block_count() {
+    for block in ticks.each(0..ends.block_count()) {
         let mut docs = words.block(block) & column.present_in(block);
         if docs != 0 {
             ends.read_block(block, &mut of_docs);
@@ -502,27 +545,30 @@ fn with_value(column: &OwnColumn<'_>, words: &Words) -> u64 {
 
 /// The first `limit` by how common they are, then in order. `cmp` compares two keys.
 fn most_common<K: Copy>(
-    mut keys: Vec<(K, u64)>,
+    keys: Vec<(K, u64)>,
     limit: usize,
+    ticks: &Ticks<'_>,
     cmp: impl Fn(&K, &K) -> Ordering,
 ) -> Vec<(K, u64)> {
-    let order = |a: &(K, u64), b: &(K, u64)| b.1.cmp(&a.1).then_with(|| cmp(&a.0, &b.0));
-    if keys.len() > limit {
-        keys.select_nth_unstable_by(limit, order);
-        keys.truncate(limit);
-    }
-    keys.sort_unstable_by(order);
-    keys
+    ticks.first(keys, limit, |a, b| b.1.cmp(&a.1).then_with(|| cmp(&a.0, &b.0)))
 }
 
 /// The keys of all tallies in order, with the sums of their counts.
-fn merge_numbers(tallies: &[Tally<'_>]) -> Keys {
+fn merge_numbers(tallies: &[Tally<'_>], ticks: &Ticks<'_>) -> Keys {
     if let [one] = tallies {
         return one.keys.clone();
     }
     let mut all: Keys = tallies.iter().flat_map(|tally| &tally.keys).copied().collect();
     // Finds the parts that are in order, and merges them.
-    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let order = |a: &(f64, u64), b: &(f64, u64)| a.0.total_cmp(&b.0);
+    if all.len() > LONG {
+        all.sort_by(|a, b| {
+            ticks.tick(1);
+            order(a, b)
+        });
+    } else {
+        all.sort_by(order);
+    }
     all.dedup_by(|next, kept| {
         let same = next.0.to_bits() == kept.0.to_bits();
         kept.1 += if same { next.1 } else { 0 };
@@ -532,10 +578,22 @@ fn merge_numbers(tallies: &[Tally<'_>]) -> Keys {
 }
 
 /// As `merge_numbers`, for texts.
-fn merge_texts<'t>(tallies: &'t [Tally<'_>]) -> Vec<(&'t [u8], u64)> {
-    let named = |tally: &'t Tally<'_>| tally.keys.iter().map(|&(key, n)| (tally.names.get(key), n));
-    let mut all: Vec<(&[u8], u64)> = tallies.iter().flat_map(named).collect();
-    all.par_sort_by(|a, b| a.0.cmp(b.0));
+fn merge_texts<'t>(tallies: &'t [Tally<'_>], clock: &Clock) -> Vec<(&'t [u8], u64)> {
+    let ticks = &Ticks::new(clock);
+    let mut all: Vec<(&[u8], u64)> =
+        Vec::with_capacity(tallies.iter().map(|tally| tally.keys.len()).sum());
+    for tally in tallies {
+        for keys in tally.keys.chunks(TURNS) {
+            ticks.look();
+            all.extend(keys.iter().map(|&(key, n)| (tally.names.get(key), n)));
+        }
+    }
+    let order = |a: &(&[u8], u64), b: &(&[u8], u64)| a.0.cmp(b.0);
+    if all.len() > LONG {
+        all.par_sort_by(clock.counted(order));
+    } else {
+        all.par_sort_by(order);
+    }
     all.dedup_by(|next, kept| {
         let same = next.0 == kept.0;
         kept.1 += if same { next.1 } else { 0 };
@@ -550,7 +608,9 @@ pub(crate) fn finish(
     wanted: &OwnCount,
     tallies: &[Tally<'_>],
     having: impl Fn(&OwnFilter) -> u64,
+    clock: &Clock,
 ) -> FieldCounts {
+    let ticks = &Ticks::new(clock);
     let sum = |of: fn(&Tally<'_>) -> u64| tallies.iter().map(of).sum::<u64>();
     let (docs, with_value) = (sum(|t| t.docs), sum(|t| t.with_value));
     let mut counts = FieldCounts { without_value: docs - with_value, ..FieldCounts::default() };
@@ -568,12 +628,12 @@ pub(crate) fn finish(
             if let [one] = tallies {
                 // Reads only the texts that are listed.
                 (texts, all_sum) = (one.keys.len(), one.keys.iter().map(|k| k.1).sum::<u64>());
-                let keys = most_common(one.keys.clone(), wanted.limit, f64::total_cmp);
+                let keys = most_common(one.keys.clone(), wanted.limit, ticks, f64::total_cmp);
                 top = keys.into_iter().map(|(key, n)| (one.names.get(key), n)).collect();
             } else {
-                let merged = merge_texts(tallies);
+                let merged = merge_texts(tallies, clock);
                 (texts, all_sum) = (merged.len(), merged.iter().map(|k| k.1).sum());
-                top = most_common(merged, wanted.limit, Ord::cmp);
+                top = most_common(merged, wanted.limit, ticks, Ord::cmp);
             }
             all = texts;
             shown_sum = top.iter().map(|k| k.1).sum::<u64>();
@@ -584,9 +644,9 @@ pub(crate) fn finish(
             counts.values = Some(list.collect());
         }
         By::Value => {
-            let merged = merge_numbers(tallies);
+            let merged = merge_numbers(tallies, ticks);
             (all, all_sum) = (merged.len(), merged.iter().map(|k| k.1).sum());
-            let top = most_common(merged, wanted.limit, f64::total_cmp);
+            let top = most_common(merged, wanted.limit, ticks, f64::total_cmp);
             shown_sum = top.iter().map(|k| k.1).sum();
             shown = OwnFilter::any_number(wanted, top.iter().map(|k| (k.0, k.0)));
             let list = top.iter().map(|&(key, count)| ValueCount { value: value(key), count });
@@ -594,7 +654,7 @@ pub(crate) fn finish(
         }
         By::Ranges(edges) => {
             let mut of_range = vec![0; edges.len() + 1];
-            for (key, count) in merge_numbers(tallies) {
+            for (key, count) in merge_numbers(tallies, ticks) {
                 of_range[key as usize] = count;
             }
             let edge = |at: usize| edges.get(at).map(|&edge| value(f64::from_bits(edge)));
@@ -607,7 +667,7 @@ pub(crate) fn finish(
             return counts;
         }
         By::Period(period) => {
-            let mut merged = merge_numbers(tallies);
+            let mut merged = merge_numbers(tallies, ticks);
             (all, all_sum) = (merged.len(), merged.iter().map(|k| k.1).sum());
             // The latest are the ones that a caller looks for first.
             merged.drain(..merged.len().saturating_sub(wanted.limit));
@@ -633,6 +693,11 @@ pub(crate) fn finish(
 }
 
 /// How many of the documents `docs` of a segment a filter lets through.
-pub(crate) fn having(seg: &MmapSegment, docs: &RoaringBitmap, filter: &OwnFilter) -> u64 {
-    narrow(seg, std::slice::from_ref(filter), Some(docs.clone())).len()
+pub(crate) fn having(
+    seg: &MmapSegment,
+    docs: &RoaringBitmap,
+    filter: &OwnFilter,
+    ticks: &Ticks<'_>,
+) -> u64 {
+    narrow(seg, std::slice::from_ref(filter), Some(docs.clone()), ticks).len()
 }

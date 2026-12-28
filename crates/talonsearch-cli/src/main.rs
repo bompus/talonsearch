@@ -1200,6 +1200,7 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
         until_open: locks,
         slow_over: cfg.slow_over,
         slow_words: cfg.slow_words,
+        search_timeout_ms: cfg.search_timeout_ms,
         ..ServerOptions::default()
     };
     thread::spawn(move || {

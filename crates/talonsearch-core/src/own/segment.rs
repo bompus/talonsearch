@@ -4,6 +4,7 @@ use super::file::{OwnColumn, OwnFile};
 use super::filter::{Check, OwnFilter};
 use super::values::{empty_key, number_key, text_key, SortKey};
 use super::FieldKind;
+use crate::clock::Ticks;
 use crate::column::BLOCK;
 use crate::segment::MmapSegment;
 use roaring::RoaringBitmap;
@@ -18,9 +19,17 @@ const RANGES_APART: usize = 4;
 
 /// The column of a condition and the condition in its numbers. `None` when there is no such
 /// field, so that no document may pass.
-fn resolve<'a>(own: Option<&'a OwnFile>, filter: &OwnFilter) -> Option<(OwnColumn<'a>, Check)> {
+fn resolve<'a>(
+    own: Option<&'a OwnFile>,
+    filter: &OwnFilter,
+    ticks: &Ticks<'_>,
+) -> Option<(OwnColumn<'a>, Check)> {
+    ticks.tick(1);
     let column = own?.column_of(filter.field())?;
-    let check = Check::new(filter, |text| column.find_text(text));
+    let check = Check::new(filter, |text| {
+        ticks.tick(1);
+        column.find_text(text)
+    });
     Some((column, check))
 }
 
@@ -29,16 +38,17 @@ pub(crate) fn narrow(
     seg: &MmapSegment,
     filters: &[OwnFilter],
     among: Option<RoaringBitmap>,
+    ticks: &Ticks<'_>,
 ) -> RoaringBitmap {
     let docs = seg.meta.doc_count;
     let mut checks = Vec::with_capacity(filters.len());
     for filter in filters {
-        let Some(found) = resolve(seg.own(), filter) else {
+        let Some(found) = resolve(seg.own(), filter, ticks) else {
             return RoaringBitmap::new();
         };
         checks.push(found);
     }
-    narrow_by(docs, checks, among)
+    narrow_by(docs, checks, among, ticks)
 }
 
 /// As `narrow`, by conditions on columns of a segment with `docs` documents.
@@ -46,6 +56,7 @@ pub(super) fn narrow_by(
     docs: u32,
     mut checks: Vec<(OwnColumn<'_>, Check)>,
     among: Option<RoaringBitmap>,
+    ticks: &Ticks<'_>,
 ) -> RoaringBitmap {
     // The cheap ones first, and those that leave out before those that let through nearly all.
     for is_first in [
@@ -63,15 +74,15 @@ pub(super) fn narrow_by(
             _ => 0..0,
         });
         left = Some(match left {
-            Some(left) if are_few(&left, &column, &span) => passing(&left, &column, &check),
-            Some(left) if check.is_exclusion() => left - with_any(&column, &check, span),
-            Some(left) => left & with(&column, &check, span),
+            Some(left) if are_few(&left, &column, &span) => passing(&left, &column, &check, ticks),
+            Some(left) if check.is_exclusion() => left - with_any(&column, &check, span, ticks),
+            Some(left) => left & with(&column, &check, span, ticks),
             None if check.is_exclusion() => {
                 let mut all = RoaringBitmap::new();
                 all.insert_range(span.clone());
-                all - with_any(&column, &check, span)
+                all - with_any(&column, &check, span, ticks)
             }
-            None => with(&column, &check, span),
+            None => with(&column, &check, span, ticks),
         });
         if left.as_ref().is_some_and(RoaringBitmap::is_empty) {
             break;
@@ -88,48 +99,79 @@ fn are_few(docs: &RoaringBitmap, column: &OwnColumn<'_>, span: &Range<u32>) -> b
     docs.len() <= if column.has_sets() { FEW } else { u64::from(span.end - span.start) / ALONE }
 }
 
-fn passing(docs: &RoaringBitmap, column: &OwnColumn<'_>, check: &Check) -> RoaringBitmap {
+fn passing(
+    docs: &RoaringBitmap,
+    column: &OwnColumn<'_>,
+    check: &Check,
+    ticks: &Ticks<'_>,
+) -> RoaringBitmap {
     let mut reader = column.reader();
-    let passes = docs.iter().filter(|&doc| check.passes(reader.read(doc)));
-    RoaringBitmap::from_sorted_iter(passes).unwrap_or_default()
+    let steps = check.steps();
+    let mut out = RoaringBitmap::new();
+    for docs in ticks.pieces(docs) {
+        // They come in order, so all are added.
+        let _ = out.append(docs.filter(|&doc| {
+            if steps > 0 {
+                ticks.tick(steps);
+            }
+            check.passes(reader.read(doc))
+        }));
+    }
+    out
 }
 
 /// The documents that the conditions leave out, when all conditions only leave out some. `None` when one
 /// cannot be answered so.
-pub(crate) fn excluded(seg: &MmapSegment, filters: &[OwnFilter]) -> Option<RoaringBitmap> {
+pub(crate) fn excluded(
+    seg: &MmapSegment,
+    filters: &[OwnFilter],
+    ticks: &Ticks<'_>,
+) -> Option<RoaringBitmap> {
     let mut out = RoaringBitmap::new();
     for filter in filters {
-        let (column, check) = resolve(seg.own(), filter).filter(|(_, c)| c.is_exclusion())?;
-        out |= with_any(&column, &check, 0..seg.meta.doc_count);
+        let (column, check) =
+            resolve(seg.own(), filter, ticks).filter(|(_, c)| c.is_exclusion())?;
+        out |= with_any(&column, &check, 0..seg.meta.doc_count, ticks);
     }
     Some(out)
 }
 
 /// The documents that have the wanted values. Also some outside of `span`, but none of those has to
 /// be there.
-fn with(column: &OwnColumn<'_>, check: &Check, span: Range<u32>) -> RoaringBitmap {
+fn with(
+    column: &OwnColumn<'_>,
+    check: &Check,
+    span: Range<u32>,
+    ticks: &Ticks<'_>,
+) -> RoaringBitmap {
     if !check.wants_all() {
-        return with_any(column, check, span);
+        return with_any(column, check, span, ticks);
     }
-    let mut each = check.spans.iter().map(|&range| in_ranges(column, &[range], span.clone()));
+    let mut each =
+        check.spans.iter().map(|&range| in_ranges(column, &[range], span.clone(), ticks));
     let mut left = each.next().unwrap_or_default();
     while !are_few(&left, column, &span) {
         let Some(docs) = each.next() else { return left };
         left &= docs;
     }
-    passing(&left, column, check)
+    passing(&left, column, check, ticks)
 }
 
 /// The documents that have one of the values, in `span` at least.
-fn with_any(column: &OwnColumn<'_>, check: &Check, span: Range<u32>) -> RoaringBitmap {
+fn with_any(
+    column: &OwnColumn<'_>,
+    check: &Check,
+    span: Range<u32>,
+    ticks: &Ticks<'_>,
+) -> RoaringBitmap {
     if column.has_sets() || check.spans.len() <= RANGES_APART {
-        return in_ranges(column, &check.spans, span);
+        return in_ranges(column, &check.spans, span, ticks);
     }
     let mut found = Found::new(column, &span);
     // The places of texts are few enough for a table with one byte for each.
     let table = column.text_count().map(|texts| {
         let mut table = vec![0u8; texts];
-        for &(from, to) in &check.spans {
+        for &(from, to) in ticks.each(check.spans.iter()) {
             table[from as usize..=to as usize].fill(1);
         }
         table
@@ -137,6 +179,7 @@ fn with_any(column: &OwnColumn<'_>, check: &Check, span: Range<u32>) -> RoaringB
     let (first, last) = (check.spans[0].0, check.spans[check.spans.len() - 1].1);
     let mut values = [0.0; BLOCK];
     for (block, words) in found.blocks.clone().zip(found.words.as_chunks_mut::<2>().0) {
+        ticks.turn(block);
         let (least, most) = column.values.bounds(block);
         if most < first || least > last {
             continue;
@@ -150,7 +193,7 @@ fn with_any(column: &OwnColumn<'_>, check: &Check, span: Range<u32>) -> RoaringB
             words[at / 64] |= is_wanted << (at % 64);
         }
     }
-    found.docs(column, span)
+    found.docs(column, span, ticks)
 }
 
 #[cfg(test)]
@@ -160,19 +203,28 @@ thread_local! {
 }
 
 /// The documents with a value in one of the ranges, in `span` at least.
-fn in_ranges(column: &OwnColumn<'_>, ranges: &[(f64, f64)], span: Range<u32>) -> RoaringBitmap {
+fn in_ranges(
+    column: &OwnColumn<'_>,
+    ranges: &[(f64, f64)],
+    span: Range<u32>,
+    ticks: &Ticks<'_>,
+) -> RoaringBitmap {
     #[cfg(test)]
     LOOKS.set(LOOKS.get() + 1);
     if column.has_sets() {
         let mut all = ranges.iter().flat_map(|&(from, to)| column.sets(from, to));
         let first = all.next().unwrap_or_default();
-        return all.fold(first, |all, docs| all | docs);
+        return all.fold(first, |all, docs| {
+            ticks.tick_list(docs.len() as u32);
+            all | docs
+        });
     }
     let mut found = Found::new(column, &span);
     for &(from, to) in ranges {
+        ticks.tick_list(column.values.len() as u32);
         column.values.find_range(from, to, found.blocks.clone(), &mut found.words);
     }
-    found.docs(column, span)
+    found.docs(column, span, ticks)
 }
 
 /// Which values of some blocks of a column are wanted.
@@ -197,7 +249,7 @@ impl Found {
         Self { words: vec![0; blocks.len() * 2], blocks }
     }
 
-    fn docs(self, column: &OwnColumn<'_>, span: Range<u32>) -> RoaringBitmap {
+    fn docs(self, column: &OwnColumn<'_>, span: Range<u32>, ticks: &Ticks<'_>) -> RoaringBitmap {
         let first = self.blocks.start * BLOCK;
         let Some(ends) = column.ends else {
             return to_docs(self.words, first, column.present());
@@ -207,6 +259,7 @@ impl Found {
         let (mut block, mut at, mut doc_ends, mut count) = (0, 0, [0.0; BLOCK], 0);
         let mut least = 0;
         for (word, &bits) in self.words.iter().enumerate() {
+            ticks.turn(word);
             let mut bits = bits;
             while bits != 0 {
                 let value = first + word * 64 + bits.trailing_zeros() as usize;
@@ -272,6 +325,7 @@ pub(crate) fn sort_key(own: &OwnFile, doc: u32) -> SortKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::Clock;
     use crate::{IndexSchema, TalonEngine};
     use serde_json::json;
 
@@ -290,8 +344,9 @@ mod tests {
         let wanted: Vec<u32> = (0..3_000).collect();
         let filter = engine.mapper().read_filter(json!({ "n": { "all": wanted } })).unwrap();
         let snap = engine.snap.load_full();
+        let clock = Clock::new(None, None);
         LOOKS.set(0);
-        assert!(narrow(&snap.segments[0], &filter.own, None).is_empty());
+        assert!(narrow(&snap.segments[0], &filter.own, None, &Ticks::new(&clock)).is_empty());
         assert!(LOOKS.get() <= 2, "looked {} times", LOOKS.get());
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
@@ -313,8 +368,9 @@ mod tests {
         engine.flush_l0(1).unwrap();
         let filter = engine.mapper().read_filter(json!({ "n": { "all": wanted } })).unwrap();
         let snap = engine.snap.load_full();
+        let clock = Clock::new(None, None);
         LOOKS.set(0);
-        let found = narrow(&snap.segments[0], &filter.own, None);
+        let found = narrow(&snap.segments[0], &filter.own, None, &Ticks::new(&clock));
         assert_eq!(found.iter().collect::<Vec<_>>(), [4_000]);
         assert!(LOOKS.get() <= 2, "looked {} times", LOOKS.get());
         drop(engine);

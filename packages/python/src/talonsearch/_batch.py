@@ -36,6 +36,7 @@ def ids_request(
     correct_typos: bool,
     strict_syntax: bool,
     limit: int | None,
+    search_timeout_ms: int | None,
 ) -> str:
     """The JSON that asks for the IDs of all documents that a search matches."""
     request = {
@@ -46,6 +47,7 @@ def ids_request(
         "correct_typos": correct_typos,
         "strict_syntax": strict_syntax,
         "limit": limit,
+        "search_timeout_ms": search_timeout_ms,
     }
     given = {k: v for k, v in request.items() if v is not None}
     return json.dumps(given, default=str, separators=(",", ":"))

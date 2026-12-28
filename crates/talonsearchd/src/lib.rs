@@ -44,9 +44,10 @@ use talonsearch_core::freeze::lock_out_writers;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::{
-    closest, default_threads, delete_index, is_damaged, meant_option, push_number, read_json,
-    read_json_object, spelling_hint, write_answer, ArrivingBatch, CompleteBody, DocMapper,
-    DocPatch, DocRef, Mapped, SearchBody, SearchResponse, SyncReport, TalonEngine,
+    closest, default_threads, delete_index, is_damaged, is_search_timeout, meant_option,
+    push_number, read_json, read_json_object, spelling_hint, write_answer, ArrivingBatch,
+    CompleteBody, Deadline, DocMapper, DocPatch, DocRef, Mapped, SearchBody, SearchResponse,
+    SyncReport, TalonEngine, DEFAULT_SEARCH_TIMEOUT_MS,
 };
 
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -58,11 +59,12 @@ const MAX_MSEARCH_BATCH: usize = 128;
 /// Documents that one call gets by their IDs, and bytes of their JSON together.
 const MAX_GET_DOCS: usize = 1000;
 const MAX_GET_BYTES: usize = 16 * 1024 * 1024;
-const GET_OPTIONS: &str = "q, tenant_id, status, category, year_min, year_max, sort_by, limit, offset, need_exact_total, need_facets, facets, sort, enable_proximity_boost, highlight, highlight_pre, highlight_post, snippet_chars, include_docs, explain, profile, correct_typos, suggest_spelling, strict_syntax, w_title, w_code, w_body";
+const GET_OPTIONS: &str = "q, tenant_id, status, category, year_min, year_max, sort_by, limit, offset, need_exact_total, need_facets, facets, sort, enable_proximity_boost, highlight, highlight_pre, highlight_post, snippet_chars, include_docs, explain, profile, correct_typos, suggest_spelling, strict_syntax, search_timeout_ms, w_title, w_code, w_body";
 /// Options of a query string that are filters on an index with a field of that name. Such an index takes the
 /// option in a POST body only.
 const MAYBE_FIELDS: [&str; 3] = ["profile", "facets", "sort"];
-const COMPLETE_OPTIONS: &str = "q, tenant_id, status, category, year_min, year_max, limit";
+const COMPLETE_OPTIONS: &str =
+    "q, tenant_id, status, category, year_min, year_max, limit, search_timeout_ms";
 
 fn has_option(options: &str, name: &str) -> bool {
     options.split(", ").any(|o| o == name)
@@ -179,6 +181,8 @@ struct IndexRegistry {
     several: SearchTimes,
     slow: SlowLog,
     refused: AtomicU64,
+    /// The most ms that a request may search, and what one gets that asks for none. 0 for no limit.
+    search_timeout_ms: u64,
     mutate_lock: Mutex<()>,
     active_conns: Arc<AtomicUsize>,
     /// Large answers of `ids` under way.
@@ -300,19 +304,38 @@ impl IndexRegistry {
             several: SearchTimes::default(),
             slow,
             refused: AtomicU64::new(0),
+            search_timeout_ms: DEFAULT_SEARCH_TIMEOUT_MS,
             mutate_lock: Mutex::new(()),
             active_conns: Arc::new(AtomicUsize::new(0)),
             id_answers: Arc::new(AtomicUsize::new(0)),
         })
     }
 
-    fn search(
+    /// When a request that comes in now has to be answered. All its searches share it.
+    fn deadline(&self) -> Deadline {
+        Deadline::after(self.search_timeout_ms)
+    }
+
+    /// Answers one search, unless it could not be read.
+    fn answer_search(
         &self,
         name: &str,
         index: &Served,
-        req: &SearchRequest,
-    ) -> std::io::Result<SearchResponse> {
-        self.search_with(|req| index.search(req), name, index, req)
+        asked: Result<SearchRequest, String>,
+        mapper: &Arc<DocMapper>,
+        out: &mut Vec<u8>,
+    ) -> HttpReply {
+        match asked {
+            Ok(req) => {
+                let req = SearchRequest { deadline: Some(self.deadline()), ..req };
+                let found = self.search_with(|req| index.search(req), name, index, &req);
+                write_found(self, out, found, mapper)
+            }
+            Err(msg) => {
+                write_json_err(out, "invalid_query", &msg);
+                refuse(self)
+            }
+        }
     }
 
     fn search_with(
@@ -323,11 +346,11 @@ impl IndexRegistry {
         req: &SearchRequest,
     ) -> std::io::Result<SearchResponse> {
         let started = Instant::now();
-        let resp = search(req)?;
-        let took = started.elapsed();
-        index.times.add(&req.query, took);
-        self.slow.add(name, req, took, resp.total_hits);
-        Ok(resp)
+        let found = search(req);
+        self.slow.add(name, req, started.elapsed(), found.as_ref().map(|found| found.total_hits));
+        let found = found?;
+        index.times.add(&req.query, started.elapsed());
+        Ok(found)
     }
 
     /// Counts a new connection until the guard is dropped, or answers 503 when there are too many.
@@ -796,7 +819,8 @@ fn parse_get_complete_query(qs: &str, mapper: &DocMapper) -> Result<CompleteRequ
         }));
     };
     let search = search?;
-    Ok(complete_request(&q, search.filter, has_limit.then_some(search.limit)))
+    let asked = complete_request(&q, search.filter, has_limit.then_some(search.limit));
+    Ok(CompleteRequest { search_timeout_ms: search.search_timeout_ms, ..asked })
 }
 
 fn percent_decode(input: &str) -> Result<String, String> {
@@ -904,6 +928,7 @@ fn parse_get_search_query(
     let mut correct_typos = false;
     let mut suggest_spelling = false;
     let mut strict_syntax = false;
+    let mut search_timeout_ms: Option<u64> = None;
     let mut highlight_pre: Option<String> = None;
     let mut highlight_post: Option<String> = None;
     let mut snippet_chars: Option<usize> = None;
@@ -996,6 +1021,11 @@ fn parse_get_search_query(
             "strict_syntax" if !val.is_empty() => {
                 strict_syntax = parse_bool_param(raw_k, &val)?;
             }
+            "search_timeout_ms" if !val.is_empty() => {
+                search_timeout_ms = Some(val.parse::<u64>().map_err(|_| {
+                    format!("invalid `search_timeout_ms` query parameter {val:?}: expected whole milliseconds")
+                })?);
+            }
             "profile" if !mapper.has_field("profile") => {
                 profile = !val.is_empty() && parse_bool_param(raw_k, &val)?;
             }
@@ -1079,6 +1109,7 @@ fn parse_get_search_query(
         correct_typos,
         suggest_spelling,
         strict_syntax,
+        search_timeout_ms,
     }
     .into_search_request(mapper)
 }
@@ -2227,6 +2258,7 @@ fn bad_document(json_buf: &mut Vec<u8>, msg: &str) -> HttpReply {
 const INDEX_DAMAGED: &str = "index_damaged";
 
 fn write_found(
+    reg: &IndexRegistry,
     json_buf: &mut Vec<u8>,
     found: std::io::Result<SearchResponse>,
     mapper: &Arc<DocMapper>,
@@ -2236,17 +2268,23 @@ fn write_found(
             write_answer(json_buf, &found, mapper);
             ("200 OK", None)
         }
-        Err(e) if e.kind() == ErrorKind::InvalidInput && !is_damaged(&e) => {
-            write_json_err(json_buf, "invalid_query", &e.to_string());
-            ("400 Bad Request", None)
-        }
-        Err(e) => write_failed(json_buf, INDEX_DAMAGED, &e),
+        Err(e) => write_unanswered(reg, json_buf, &e),
     }
+}
+
+/// Reports a search that began and has no answer.
+fn write_unanswered(reg: &IndexRegistry, json_buf: &mut Vec<u8>, e: &std::io::Error) -> HttpReply {
+    if e.kind() == ErrorKind::InvalidInput && !is_damaged(e) {
+        write_json_err(json_buf, "invalid_query", &e.to_string());
+        return refuse(reg);
+    }
+    write_failed(json_buf, INDEX_DAMAGED, e)
 }
 
 fn write_failed(json_buf: &mut Vec<u8>, code: &str, e: &std::io::Error) -> HttpReply {
     let (status, code) = match e.kind() {
         _ if is_damaged(e) => ("500 Internal Server Error", INDEX_DAMAGED),
+        _ if is_search_timeout(e) => ("503 Service Unavailable", "search_timeout"),
         ErrorKind::InvalidInput => ("400 Bad Request", "invalid_document"),
         ErrorKind::NotFound => ("404 Not Found", "sync_not_found"),
         // Without a number it is the engine that refuses, not the system.
@@ -2601,21 +2639,13 @@ fn dispatch_http(
             ("200 OK", None)
         }
         ("GET", Some("search"), None) => {
-            match parse_get_search_query(query_str, mapper, GET_OPTIONS) {
-                Ok(req) => write_found(json_buf, reg.search(idx_name, &eng, &req), mapper),
-                Err(msg) => {
-                    write_json_err(json_buf, "invalid_query", &msg);
-                    refuse(reg)
-                }
-            }
+            let asked = parse_get_search_query(query_str, mapper, GET_OPTIONS);
+            reg.answer_search(idx_name, &eng, asked, mapper, json_buf)
         }
-        ("POST", Some("search"), None) => match parse_http_search_body(body, mapper) {
-            Ok(req) => write_found(json_buf, reg.search(idx_name, &eng, &req), mapper),
-            Err(msg) => {
-                write_json_err(json_buf, "invalid_query", &msg);
-                refuse(reg)
-            }
-        },
+        ("POST", Some("search"), None) => {
+            let asked = parse_http_search_body(body, mapper);
+            reg.answer_search(idx_name, &eng, asked, mapper, json_buf)
+        }
         ("GET" | "POST", Some("ids"), None) => {
             if let Some(list) = lists::too_long(body) {
                 write_json_err(json_buf, list.code(), &list.to_string());
@@ -2651,10 +2681,11 @@ fn dispatch_http(
                 write_json_err(json_buf, long.code(), &long.to_string());
                 return refuse(reg);
             }
+            let deadline = Some(reg.deadline());
             let mut reqs = Vec::with_capacity(raw_reqs.len());
             for (idx, item) in raw_reqs.into_iter().enumerate() {
                 match item.into_search_request(mapper) {
-                    Ok(r) => reqs.push(r),
+                    Ok(r) => reqs.push(SearchRequest { deadline: deadline.clone(), ..r }),
                     Err(msg) => {
                         write_json_err(
                             json_buf,
@@ -2687,7 +2718,7 @@ fn dispatch_http(
                     json_buf.extend_from_slice(b"]}");
                     ("200 OK", None)
                 }
-                Err(e) => write_failed(json_buf, INDEX_DAMAGED, &e),
+                Err(e) => write_unanswered(reg, json_buf, &e),
             }
         }
         ("GET" | "POST", Some("complete"), None) => {
@@ -2697,13 +2728,16 @@ fn dispatch_http(
                 parse_complete_body(body, mapper)
             };
             match asked {
-                Ok(asked) => match eng.complete(&asked) {
-                    Ok(found) => {
-                        let _ = serde_json::to_writer(&mut *json_buf, &found);
-                        ("200 OK", None)
+                Ok(asked) => {
+                    match eng.complete(&CompleteRequest { deadline: Some(reg.deadline()), ..asked })
+                    {
+                        Ok(found) => {
+                            let _ = serde_json::to_writer(&mut *json_buf, &found);
+                            ("200 OK", None)
+                        }
+                        Err(e) => write_unanswered(reg, json_buf, &e),
                     }
-                    Err(e) => write_failed(json_buf, INDEX_DAMAGED, &e),
-                },
+                }
                 Err(msg) => {
                     write_json_err(json_buf, "invalid_query", &msg);
                     refuse(reg)
@@ -3030,6 +3064,8 @@ pub struct ServerOptions {
     pub read_only_live: bool,
     /// `GET /slow` keeps searches that took at least this long. `None` keeps none.
     pub slow_over: Option<Duration>,
+    /// The most ms that a request may search. One can ask for less, not for more. 0 for no limit.
+    pub search_timeout_ms: u64,
     /// Keep what was searched for too. It can be personal data.
     pub slow_words: bool,
     /// Already-open indexes the caller keeps in step with a database. HTTP writes to them are
@@ -3049,6 +3085,7 @@ impl Default for ServerOptions {
             allow_local_import: false,
             read_only_live: false,
             slow_over: Some(Duration::from_millis(100)),
+            search_timeout_ms: DEFAULT_SEARCH_TIMEOUT_MS,
             slow_words: false,
             managed: Vec::new(),
             until_open: Vec::new(),
@@ -3167,6 +3204,7 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
         allow_local_import,
         read_only_live,
         slow_over,
+        search_timeout_ms,
         slow_words,
         managed,
         until_open,
@@ -3184,14 +3222,16 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
             "this system has no Unix sockets for servers: set an HTTP address and no socket path",
         ));
     }
-    let reg = Arc::new(IndexRegistry::open(
+    let mut reg = IndexRegistry::open(
         data_dir.clone(),
         allow_local_import,
         read_only_live,
         managed,
         cors_origin,
         SlowLog::new(slow_over, slow_words),
-    )?);
+    )?;
+    reg.search_timeout_ms = search_timeout_ms;
+    let reg = Arc::new(reg);
     drop(until_open);
     let to_upgrade = Arc::clone(&reg);
     let mut joins = Vec::new();
@@ -3837,6 +3877,46 @@ mod tests {
             (talonsearch_core::StemmerMode::German, 0)
         );
         drop((reg, new));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_search_for_too_many_words_counts_as_refused_once() {
+        let dir = std::env::temp_dir().join(format!("talon_many_words_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let engine = TalonEngine::create_empty(&dir.join("a"), IndexSchema::default()).unwrap();
+        // Each of these parts stands for every word.
+        let body = (0..70_000).map(|n| format!("{}{n}", "a".repeat(40)));
+        let body = body.collect::<Vec<_>>().join(" ");
+        let doc = talonsearch_core::DocInput { id: 1, body, ..Default::default() };
+        engine.upsert_batch_live(vec![doc]).unwrap();
+        drop(engine);
+        let slow = SlowLog::new(None, false);
+        let mut reg =
+            IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow).unwrap();
+        reg.search_timeout_ms = 0;
+        let parts = (2..32).map(|n| format!("*{}*", "a".repeat(n)));
+        let q = parts.collect::<Vec<_>>().join(" OR ");
+        let one = serde_json::json!({ "q": q });
+        let mut both = one.clone();
+        both["indexes"] = serde_json::json!(["a"]);
+        for (n, (path, body)) in [
+            ("/indexes/a/search", one.clone()),
+            ("/indexes/a/ids", one.clone()),
+            ("/indexes/a/msearch", serde_json::json!([one, one, one, one])),
+            ("/search", both),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (body, mut out) = (serde_json::to_vec(&body).unwrap(), Vec::new());
+            let plain = (false, ids::Accepted::default());
+            let reply = dispatch_http("POST", path, "", &body, plain, &reg, &mut out, &mut None);
+            let why = String::from_utf8(out).unwrap();
+            assert!(reply.0.starts_with("400") && why.contains("more than 2000000 words"), "{why}");
+            assert_eq!(reg.refused.load(Ordering::Relaxed), n as u64 + 1, "{path}");
+        }
+        drop(reg);
         let _ = fs::remove_dir_all(&dir);
     }
 

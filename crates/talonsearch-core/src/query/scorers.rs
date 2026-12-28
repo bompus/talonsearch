@@ -4,10 +4,11 @@ use super::cursor::{
 };
 use super::filter::{
     doc_passes_filter, doc_range, docs_with_any, filter_doc_bounds, select_sorted_docs,
-    top_k_by_ext_id, DocCollector,
+    sorted_years, top_k_by_ext_id, DocCollector,
 };
 use super::profile::count_doc_block;
 use crate::checked::Checked;
+use crate::clock::{in_pieces, Ticks, PIECE};
 use crate::codec::{
     bm25f_score_from_qtf, decode_block_docs, decode_block_tfs, from_whole_score, idf,
     skip_entries_count, skip_table_bytes, whole_score, BlockHeader, DecodedPosBlock, BLOCK_LEN,
@@ -20,6 +21,7 @@ use bitpacking::BitPacker4x;
 use roaring::RoaringBitmap;
 use std::ops::Range;
 
+#[expect(clippy::too_many_arguments, reason = "internal scorer with ACL pushdown and facets")]
 pub(super) fn search_l1_match_all(
     seg: &MmapSegment,
     sort_by: SortBy,
@@ -28,6 +30,7 @@ pub(super) fn search_l1_match_all(
     tombstones: &SegmentTombstones,
     limit: usize,
     facet_bm_out: Option<&mut Option<RoaringBitmap>>,
+    ticks: &Ticks<'_>,
 ) -> (Vec<ScoredDoc>, u64) {
     let sort_by = if sort_by == SortBy::Relevance { SortBy::IdAsc } else { sort_by };
     let Some(bm) = filter_bm else {
@@ -40,14 +43,14 @@ pub(super) fn search_l1_match_all(
             }
             *slot = Some(matched);
         }
-        return match_range(seg, sort_by, docs, tombstones, limit);
+        return match_range(seg, sort_by, docs, tombstones, limit, ticks);
     };
     let mut matched = bm.clone();
     if !tombstones.is_empty() {
         matched -= tombstones.to_roaring().as_ref();
     }
     let total = matched.len();
-    let out = select_sorted_docs(seg, &matched, None, sort_by, limit);
+    let out = select_sorted_docs(seg, &matched, None, sort_by, limit, ticks);
     if let Some(slot) = facet_bm_out {
         *slot = Some(matched);
     }
@@ -62,6 +65,7 @@ fn match_range(
     Range { start: lo, end: hi_excl }: Range<u32>,
     tombstones: &SegmentTombstones,
     limit: usize,
+    ticks: &Ticks<'_>,
 ) -> (Vec<ScoredDoc>, u64) {
     let has_ts = !tombstones.is_empty();
     let dead_in_range = if !has_ts {
@@ -116,6 +120,7 @@ fn match_range(
             if wide_range {
                 if asc {
                     for rank in 0..n {
+                        ticks.turn(rank);
                         let d = seg.doc_at_id_rank(rank);
                         if d >= lo && d < hi_excl && (!has_ts || !tombstones.contains(d)) {
                             out.push(ScoredDoc::unscored(d));
@@ -126,6 +131,7 @@ fn match_range(
                     }
                 } else {
                     for rank in (0..n).rev() {
+                        ticks.turn(rank);
                         let d = seg.doc_at_id_rank(rank);
                         if d >= lo && d < hi_excl && (!has_ts || !tombstones.contains(d)) {
                             out.push(ScoredDoc::unscored(d));
@@ -139,9 +145,13 @@ fn match_range(
             }
             let pairs = top_k_by_ext_id(
                 seg,
-                (lo..hi_excl).filter(|&d| !has_ts || !tombstones.contains(d)),
+                (lo..hi_excl).step_by(PIECE as usize).map(|from| {
+                    let docs = from..hi_excl.min(from.saturating_add(PIECE));
+                    docs.filter(|&d| !has_ts || !tombstones.contains(d))
+                }),
                 limit,
                 asc,
+                ticks,
             );
             for (_, d) in pairs {
                 out.push(ScoredDoc::unscored(d));
@@ -150,15 +160,11 @@ fn match_range(
         }
         SortBy::YearDesc | SortBy::YearAsc => {
             let rm = seg.roaring();
-            let mut years: Vec<u32> = rm.years.keys().copied().collect();
-            if sort_by == SortBy::YearDesc {
-                years.sort_unstable_by(|a, b| b.cmp(a));
-            } else {
-                years.sort_unstable();
-            }
+            let years = sorted_years(rm, sort_by, ticks);
             let mut out = Vec::with_capacity(limit.min(total as usize));
             let mono = seg.docids_monotonic();
             for y in years {
+                ticks.tick(1);
                 if out.len() >= limit {
                     break;
                 }
@@ -166,14 +172,15 @@ fn match_range(
                     continue;
                 };
                 let rem = limit - out.len();
-                let range_iter =
-                    ybm.range(lo..hi_excl).filter(|&d| !has_ts || !tombstones.contains(d));
+                let is_live = |d: &u32| !has_ts || !tombstones.contains(*d);
                 if mono {
-                    for d in range_iter.take(rem) {
+                    for d in ybm.range(lo..hi_excl).filter(is_live).take(rem) {
                         out.push(ScoredDoc::unscored(d));
                     }
                 } else {
-                    for (_, d) in top_k_by_ext_id(seg, range_iter, rem, true) {
+                    let wanted = |d: &u32| (lo..hi_excl).contains(d) && is_live(d);
+                    let docs = in_pieces(ybm).map(|docs| docs.filter(wanted));
+                    for (_, d) in top_k_by_ext_id(seg, docs, rem, true, ticks) {
                         out.push(ScoredDoc::unscored(d));
                     }
                 }
@@ -284,7 +291,7 @@ pub(super) fn search_l1_terms_general(
                     (0, cnt, 0)
                 }
             } else {
-                cursor.current_positions(bp, positions_ref, pos_cache, pos_vec);
+                cursor.current_positions(bp, positions_ref, pos_cache, pos_vec, start.ticks);
                 count_field_tfs(pos_vec)
             };
             let mask_ok = match field_mask {
@@ -315,8 +322,9 @@ pub(super) fn search_l1_terms_general(
         && field_weights.is_none()
         && !(require_all && metas.len() >= 2)
     {
-        let matched = docs_with_any(seg, bp, metas, filter_bm, filter_range, tombstones);
-        let out = select_sorted_docs(seg, &matched, None, sort_by, limit);
+        let matched =
+            docs_with_any(seg, bp, metas, filter_bm, filter_range, tombstones, start.ticks);
+        let out = select_sorted_docs(seg, &matched, None, sort_by, limit, start.ticks);
         let total = matched.len();
         if let Some(slot) = facet_bm_out {
             *slot = Some(matched);
@@ -436,11 +444,25 @@ pub(super) fn search_l1_terms_general(
                         has_tombstones,
                         tombstones,
                     ) {
-                        tc0.current_positions(bp, &seg.title_positions, &mut tp0, &mut s0);
-                        tc1.current_positions(bp, &seg.title_positions, &mut tp1, &mut s1);
-                        if let Some(wf) =
-                            best_weighted_proximity_masked(&[s0.as_slice(), s1.as_slice()], 0b001)
-                        {
+                        tc0.current_positions(
+                            bp,
+                            &seg.title_positions,
+                            &mut tp0,
+                            &mut s0,
+                            start.ticks,
+                        );
+                        tc1.current_positions(
+                            bp,
+                            &seg.title_positions,
+                            &mut tp1,
+                            &mut s1,
+                            start.ticks,
+                        );
+                        if let Some(wf) = best_weighted_proximity_masked(
+                            &[s0.as_slice(), s1.as_slice()],
+                            0b001,
+                            start.ticks,
+                        ) {
                             if wf >= min_title_wf {
                                 let p_boost = prox_unit * wf;
                                 let has_cut = p_heap.len() == limit || initial_threshold > 0.0;
@@ -555,6 +577,7 @@ pub(super) fn search_l1_terms_general(
                 cursors[0].advance_to(bp, target);
                 continue;
             }
+            start.ticks.tick(1);
             if doc_passes_filter(target, filter_bm, filter_range, has_tombstones, tombstones) {
                 let prune_active = can_prune
                     && threshold > 0.0
@@ -617,6 +640,7 @@ pub(super) fn search_l1_terms_general(
         };
         let mut pos_vec: Vec<u32> = Vec::with_capacity(16);
 
+        let mut turns = 0usize;
         // Calls `$hit(doc, score)` for each match of one list up to doc `$last`.
         macro_rules! scan {
             ($list:expr, $last:expr, $full:expr, $hit:expr) => {
@@ -626,6 +650,8 @@ pub(super) fn search_l1_terms_general(
                     if d > $last {
                         break;
                     }
+                    turns += 1;
+                    start.ticks.turn(turns);
                     if need_tc_block && !cursor.hdr.has_title_code() {
                         let skip_to = cursor.hdr.last_doc.saturating_add(1);
                         cursor.advance_to(bp, skip_to);
@@ -658,6 +684,10 @@ pub(super) fn search_l1_terms_general(
                         }
                     }
                     if doc_passes_filter(d, filter_bm, filter_range, has_tombstones, tombstones) {
+                        // Weights need the places of the word in each document.
+                        if field_weights.is_some() {
+                            start.ticks.tick(PLACES_STEPS);
+                        }
                         if let Some(sc) =
                             eval_term_doc(cursor, positions_ref, pos_cache, &mut pos_vec)
                         {
@@ -674,6 +704,7 @@ pub(super) fn search_l1_terms_general(
             if wide.is_some() { Vec::new() } else { metas.iter().filter_map(open).collect() };
         if let Some(scores) = &mut wide {
             for mut list in metas.iter().filter_map(open) {
+                start.ticks.tick_list(list.0.documents());
                 scan!(&mut list, hi_bound, false, |d, sc, _| *scores.slot(d) += sc);
             }
             scores.drain(|d, sc| {
@@ -701,6 +732,7 @@ pub(super) fn search_l1_terms_general(
             while let Some(base) =
                 ScoreWindow::next_base(lists.iter().map(|l| l.0.current_doc()), hi_bound)
             {
+                start.ticks.tick(WINDOW_STEPS);
                 let last = hi_bound.min(base + WINDOW_LAST);
                 for list in &mut lists {
                     scan!(list, last, false, |d: u32, sc, qtf| {
@@ -732,14 +764,14 @@ pub(super) fn search_l1_terms_general(
             rarest_first.sort_unstable_by_key(|sm| sm.meta.df);
             let unit = 0.85 * metas.iter().map(|m| m.term_idf).sum::<f32>();
             let bonus = Bonus { seg, bp, metas: &rarest_first, unit };
-            let cutoff = if can_prune { start } else { Cutoff::NONE };
+            let cutoff = if can_prune { start } else { start.open() };
             docs.extend(bonus.best(found, limit, cutoff));
             docs.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.doc_id.cmp(&b.doc_id)));
             docs.truncate(limit);
         }
         docs
     } else {
-        select_sorted_docs(seg, &matched_bm, None, sort_by, limit)
+        select_sorted_docs(seg, &matched_bm, None, sort_by, limit, start.ticks)
     };
 
     if let Some(slot) = facet_bm_out {
@@ -759,6 +791,7 @@ fn group_word_score(
     (pos_cache, pos_vec): (&mut DecodedPosBlock, &mut Vec<u32>),
     field_mask: FieldMask,
     fw: Option<FieldWeights>,
+    ticks: &Ticks<'_>,
 ) -> Option<f32> {
     let qtf = cursor.current_packed_tf(bp);
     let quick_ok = match field_mask {
@@ -772,7 +805,7 @@ fn group_word_score(
     if fw.is_none() && !matches!(field_mask, FieldMask::Code | FieldMask::Body) {
         return Some(bm25f_score_from_qtf(cursor.term_idf, qtf));
     }
-    cursor.current_positions(bp, &seg.positions, pos_cache, pos_vec);
+    cursor.current_positions(bp, &seg.positions, pos_cache, pos_vec, ticks);
     let (tf_t, tf_c, tf_b) = count_field_tfs(pos_vec);
     let mask_ok = match field_mask {
         FieldMask::All => true,
@@ -807,6 +840,7 @@ pub(super) fn search_l1_groups_and(
     filter_range: Option<(u32, u32)>,
     tombstones: &SegmentTombstones,
     limit: usize,
+    ticks: &Ticks<'_>,
     facet_bm_out: Option<&mut Option<RoaringBitmap>>,
 ) -> (Vec<ScoredDoc>, u64) {
     if groups.is_empty() || groups.iter().any(Vec::is_empty) {
@@ -868,6 +902,7 @@ pub(super) fn search_l1_groups_and(
         let mut kept: Vec<u64> = Vec::new();
         for (step, &g) in order.iter().enumerate() {
             for (mut c, mut pos_cache) in groups[g].iter().map(open) {
+                ticks.tick_list(c.documents());
                 let mut d = c.advance_to(bp, from);
                 while !c.exhausted && d <= hi_bound {
                     let candidate = if step == 0 {
@@ -883,6 +918,7 @@ pub(super) fn search_l1_groups_and(
                             (&mut pos_cache, &mut pos_vec),
                             field_mask,
                             fw_sanitized,
+                            ticks,
                         ) {
                             let best = group.slot(d);
                             *best = best.max(sc);
@@ -923,6 +959,7 @@ pub(super) fn search_l1_groups_and(
         let base = from & !WINDOW_LAST;
         let last = hi_bound.min(base + WINDOW_LAST);
         for (step, g) in lists.iter_mut().enumerate() {
+            ticks.tick(WINDOW_STEPS);
             for (c, pos_cache) in g.iter_mut() {
                 let mut d = c.advance_to(bp, from);
                 while !c.exhausted && d <= last {
@@ -940,6 +977,7 @@ pub(super) fn search_l1_groups_and(
                             (pos_cache, &mut pos_vec),
                             field_mask,
                             fw_sanitized,
+                            ticks,
                         ) {
                             window.raise(slot, sc);
                         }
@@ -975,7 +1013,7 @@ pub(super) fn search_l1_groups_and(
     let out = if sort_by == SortBy::Relevance {
         heap.into_sorted()
     } else {
-        select_sorted_docs(seg, facet_acc.as_ref().unwrap(), None, sort_by, limit)
+        select_sorted_docs(seg, facet_acc.as_ref().unwrap(), None, sort_by, limit, ticks)
     };
     if let (Some(slot), Some(bm)) = (facet_bm_out, facet_acc) {
         *slot = Some(bm);
@@ -999,6 +1037,7 @@ pub(super) fn search_l1_synonym_and(
     filter_range: Option<(u32, u32)>,
     tombstones: &SegmentTombstones,
     limit: usize,
+    ticks: &Ticks<'_>,
     facet_bm_out: Option<&mut Option<RoaringBitmap>>,
 ) -> (Vec<ScoredDoc>, u64) {
     let mut resolved_groups: Vec<Vec<ScoredMeta>> = Vec::with_capacity(groups.len());
@@ -1030,6 +1069,7 @@ pub(super) fn search_l1_synonym_and(
         filter_range,
         tombstones,
         limit,
+        ticks,
         facet_bm_out,
     )
 }
@@ -1138,7 +1178,7 @@ impl Bonus<'_> {
         // cutoff they set rules out many of the others.
         let first = (limit * 2).max(64).min(found.len());
         if first < found.len() {
-            found.select_nth_unstable_by(first, |a, b| {
+            start.ticks.select(&mut found, first, |a, b| {
                 most(b.1, b.2).total_cmp(&most(a.1, a.2)).then_with(|| a.0.cmp(&b.0))
             });
         }
@@ -1148,26 +1188,27 @@ impl Bonus<'_> {
         let mut heap = TopK::new(limit);
         let mut threshold = start.now();
         for docs in [first, rest] {
-            docs.sort_unstable_by_key(|&(doc, ..)| doc);
+            start.ticks.sort(docs, |a, b| a.0.cmp(&b.0));
             let mut cursors: Vec<PostingCursor<'_>> =
                 metas.iter().map(|&sm| PostingCursor::new(&seg.postings, sm)).collect();
             caches.fill_with(DecodedPosBlock::default);
-            for &(doc, score, flags) in &*docs {
-                threshold = threshold.max(start.now());
+            for (turn, &(doc, score, flags)) in docs.iter().enumerate() {
+                start.ticks.turn(turn);
+                threshold = threshold.max(start.score());
                 if most(score, flags) < threshold {
                     continue;
                 }
                 let mut slices = [&[][..]; MAX_BOOSTED_TERMS];
                 for ((c, cache), list) in cursors.iter_mut().zip(&mut caches).zip(&mut positions) {
                     c.advance_to(bp, doc);
-                    c.current_positions(bp, &seg.positions, cache, list);
+                    c.current_positions(bp, &seg.positions, cache, list, start.ticks);
                 }
                 for (slot, list) in slices.iter_mut().zip(&positions) {
                     *slot = list;
                 }
                 let fields = 0b100 | (flags & 1) << 1 | flags >> 1;
-                let bonus =
-                    best_weighted_proximity_masked(&slices[..n], fields as u8).unwrap_or(0.0);
+                let bonus = best_weighted_proximity_masked(&slices[..n], fields as u8, start.ticks)
+                    .unwrap_or(0.0);
                 let score = score + unit * bonus;
                 push_top_k(&mut heap, &mut threshold, limit, doc, score, None, true);
                 start.offer(score);
@@ -1215,7 +1256,7 @@ pub(super) fn search_l1_metas_scored(
                 filter_range,
                 tombstones,
                 limit,
-                if exact { Cutoff::NONE } else { start },
+                if exact { start.open() } else { start },
                 exact,
                 bonus,
                 facets,
@@ -1227,7 +1268,8 @@ pub(super) fn search_l1_metas_scored(
         if require_all || (few && facet_bm_out.is_none()) {
             return (docs, run(1, true, false, facet_bm_out).1);
         }
-        let matched = docs_with_any(seg, bp, metas, filter_bm, filter_range, tombstones);
+        let matched =
+            docs_with_any(seg, bp, metas, filter_bm, filter_range, tombstones, start.ticks);
         let total = matched.len();
         if let Some(slot) = facet_bm_out {
             *slot = Some(matched);
@@ -1295,6 +1337,7 @@ pub(super) fn search_l1_metas_scored(
                 filter_range,
                 tombstones,
                 limit,
+                start.ticks,
                 &mut facet_bm_out,
             )
         } else if metas.len() == 2 {
@@ -1426,7 +1469,8 @@ pub(super) fn search_single_term(
                 false,
                 &mut None,
             );
-            let matched = docs_with_any(seg, bp, &[sm], filter_bm, filter_range, tombstones);
+            let matched =
+                docs_with_any(seg, bp, &[sm], filter_bm, filter_range, tombstones, start.ticks);
             let total = matched.len();
             *slot = Some(matched);
             return (docs, total);
@@ -1494,7 +1538,8 @@ pub(super) fn search_single_term(
     if let Some((lo, hi)) = filter_range {
         let mut cursor = PostingCursor::new(postings, sm);
         if cursor.advance_to(bp, lo) <= hi {
-            loop {
+            for block in 0.. {
+                start.ticks.turn(block);
                 let hdr = cursor.hdr;
                 if hdr.first_doc > hi {
                     break;
@@ -1618,7 +1663,8 @@ pub(super) fn search_single_term(
     if let Some(fbm) = filter_bm {
         if fbm.len() * 2 < u64::from(meta.df) {
             let mut cursor = PostingCursor::new(postings, sm);
-            for fd in fbm {
+            for (turn, fd) in fbm.iter().enumerate() {
+                start.ticks.turn(turn);
                 if cursor.advance_to(bp, fd) == fd {
                     if has_tombstones && tombstones.contains(fd) {
                         continue;
@@ -1669,6 +1715,7 @@ pub(super) fn search_single_term(
         && !count_each
         && facet_acc.is_none();
     while blk_i < bcnt {
+        start.ticks.turn(blk_i as usize);
         let has_cutoff = seeded || heap.len() == limit;
         // Exact early exit: once `limit` hits reach `sm.max_score`, no later ascending doc can win.
         if can_skip_by_score && has_cutoff && sm.max_score <= threshold {
@@ -2166,9 +2213,13 @@ pub(super) fn run_title_pair_pass1(
                 bm25f_score_from_qtf(c0.term_idf, q0) + bm25f_score_from_qtf(c1.term_idf, q1);
             *eval_count += 1;
             if !has_cutoff || base_sc + max_prox_3 > *threshold {
-                c0.current_positions(bp, &seg.title_positions, p0, s0);
-                c1.current_positions(bp, &seg.title_positions, p1, s1);
-                match best_weighted_proximity_masked(&[s0.as_slice(), s1.as_slice()], 0b001) {
+                c0.current_positions(bp, &seg.title_positions, p0, s0, start.ticks);
+                c1.current_positions(bp, &seg.title_positions, p1, s1, start.ticks);
+                match best_weighted_proximity_masked(
+                    &[s0.as_slice(), s1.as_slice()],
+                    0b001,
+                    start.ticks,
+                ) {
                     Some(wf) if wf >= 2.0 => {
                         let sc = base_sc + prox_unit * wf;
                         push_top_k(heap, threshold, limit, target, sc, None, true);
@@ -2342,11 +2393,12 @@ pub(super) fn search_or_bmw_2(
                             if !has_cutoff || base_sc + doc_max_prox > cut(threshold) {
                                 let allowed_fields =
                                     u8::from(both_title) | (u8::from(both_tc) << 1) | 0b100;
-                                a.current_positions(bp, &seg.positions, pa, sa);
-                                b.current_positions(bp, &seg.positions, pb, sb);
+                                a.current_positions(bp, &seg.positions, pa, sa, start.ticks);
+                                b.current_positions(bp, &seg.positions, pb, sb, start.ticks);
                                 let sc = if let Some(wf) = best_weighted_proximity_masked(
                                     &[sa.as_slice(), sb.as_slice()],
                                     allowed_fields,
+                                    start.ticks,
                                 ) {
                                     base_sc + prox_unit * wf
                                 } else {
@@ -2461,6 +2513,8 @@ pub(super) fn search_or_best(
         }
     };
     while from <= hi_bound {
+        // Not for each document, which would take part of the time that this scorer saves.
+        start.ticks.tick(16 * n as u32);
         // The next window that has any of the words.
         let next = |list: &mut PostingCursor<'_>| {
             let (_, end) = list.shallow_seek_block_max(from);
@@ -2608,6 +2662,10 @@ const MAX_SKIPPING_TERMS: usize = 64;
 /// Docs scored together by [`ScoreWindow`]. Its arrays stay inside the CPU's first-level cache.
 pub(crate) const WINDOW: usize = 4096;
 pub(crate) const WINDOW_LAST: u32 = WINDOW as u32 - 1;
+/// What reading the places of a word in a document is for the clock.
+pub(crate) const PLACES_STEPS: u32 = 4;
+/// What reading a window is for the clock.
+pub(crate) const WINDOW_STEPS: u32 = 64;
 
 /// A bit for each doc of a window.
 #[derive(Clone, Copy)]
@@ -2828,6 +2886,7 @@ pub(super) fn search_or_exact(
     filter_range: Option<(u32, u32)>,
     tombstones: &SegmentTombstones,
     limit: usize,
+    ticks: &Ticks<'_>,
     facet_bm_out: &mut Option<&mut Option<RoaringBitmap>>,
 ) -> (Vec<ScoredDoc>, u64) {
     let total_terms = metas.len();
@@ -2884,6 +2943,7 @@ pub(super) fn search_or_exact(
 
     if let Some(mut all) = SegmentScores::if_smaller(seg, total_terms, 0) {
         for sm in metas {
+            ticks.tick_list(sm.meta.df);
             scan!(&mut open(sm), hi_bound, |d, score, _| *all.slot(d) += score);
         }
         all.drain(|d, score| {
@@ -2908,6 +2968,7 @@ pub(super) fn search_or_exact(
         ScoreWindow::next_base(cursors.iter().map(PostingCursor::current_doc), hi_bound)
     {
         let last = hi_bound.min(base + WINDOW_LAST);
+        ticks.tick(WINDOW_STEPS);
         for c in &mut cursors {
             scan!(c, last, |d: u32, score, qtf| window.add((d - base) as usize, score, qtf));
         }
@@ -3094,11 +3155,12 @@ pub(super) fn search_and_2(
                         if !has_cutoff || base_sc + doc_max_prox > cut(threshold) {
                             let allowed_fields =
                                 u8::from(both_title) | (u8::from(both_tc) << 1) | 0b100;
-                            c0.current_positions(bp, &seg.positions, p0, s0);
-                            c1.current_positions(bp, &seg.positions, p1, s1);
+                            c0.current_positions(bp, &seg.positions, p0, s0, start.ticks);
+                            c1.current_positions(bp, &seg.positions, p1, s1, start.ticks);
                             let sc = if let Some(wf) = best_weighted_proximity_masked(
                                 &[s0.as_slice(), s1.as_slice()],
                                 allowed_fields,
+                                start.ticks,
                             ) {
                                 base_sc + prox_unit * wf
                             } else {
@@ -3137,7 +3199,7 @@ pub(super) fn search_and(
     facet_bm_out: &mut Option<&mut Option<RoaringBitmap>>,
 ) -> (Vec<ScoredDoc>, u64) {
     let can_bm_skip = !need_exact_total && facet_bm_out.is_none();
-    let start = if can_bm_skip { start } else { Cutoff::NONE };
+    let start = if can_bm_skip { start } else { start.open() };
     let mut threshold = start.now();
     if threshold > 0.0 && metas.iter().map(|sm| sm.max_score).sum::<f32>() <= threshold {
         return (Vec::new(), 0);

@@ -1,10 +1,11 @@
 use super::cursor::{push_top_k, PostingCursor, ScoredDoc, ScoredMeta, TopK};
 use super::profile::count_doc_block;
 use crate::checked::Checked;
+use crate::clock::{in_pieces, Clock, Ticks, PIECE_STEPS};
 use crate::codec::{decode_block_docs, for_each_run, BLOCK_LEN};
 use crate::doc::{FacetCounts, FilterSpec, SortBy};
 use crate::own::{self, OwnFilter};
-use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
+use crate::segment::{CachedFilter, MmapSegment, RoaringMaps, SegmentTombstones};
 use bitpacking::{BitPacker, BitPacker4x};
 use roaring::RoaringBitmap;
 use rustc_hash::FxHashMap;
@@ -20,21 +21,23 @@ pub(super) fn doc_range(docs: std::ops::Range<u32>) -> RoaringBitmap {
 
 /// The documents that a filter allows, or `None` for all (cached per segment in
 /// `resolve_filter_cached`).
-pub fn build_filter_bitmap<'a>(
+fn build_filter_bitmap<'a>(
     seg: &'a MmapSegment,
     filter: &FilterSpec,
+    ticks: &Ticks<'_>,
 ) -> Option<Cow<'a, RoaringBitmap>> {
-    let built_in = build_built_in_bitmap(seg, filter);
+    let built_in = build_built_in_bitmap(seg, filter, ticks);
     if filter.own.is_empty() {
         return built_in;
     }
-    Some(Cow::Owned(own::segment::narrow(seg, &filter.own, built_in.map(Cow::into_owned))))
+    Some(Cow::Owned(own::segment::narrow(seg, &filter.own, built_in.map(Cow::into_owned), ticks)))
 }
 
 /// Smallest-bitmap-first intersection of all conditions but those on own fields.
 fn build_built_in_bitmap<'a>(
     seg: &'a MmapSegment,
     filter: &FilterSpec,
+    ticks: &Ticks<'_>,
 ) -> Option<Cow<'a, RoaringBitmap>> {
     if filter.has_only_own() {
         return None;
@@ -51,6 +54,7 @@ fn build_built_in_bitmap<'a>(
     if let Some(ref ts) = filter.tenant_ids {
         let mut u = RoaringBitmap::new();
         for &t in ts {
+            ticks.tick(1);
             if let Some(bm) = rm.tenants.get(&t) {
                 u |= bm;
             }
@@ -69,6 +73,7 @@ fn build_built_in_bitmap<'a>(
     if let Some(ref ss) = filter.statuses {
         let mut u = RoaringBitmap::new();
         for s in ss {
+            ticks.tick(1);
             if let Some(bm) = rm.statuses.get(s) {
                 u |= bm;
             }
@@ -87,6 +92,7 @@ fn build_built_in_bitmap<'a>(
     if let Some(ref cs) = filter.categories {
         let mut u = RoaringBitmap::new();
         for c in cs {
+            ticks.tick(1);
             if let Some(bm) = rm.categories.get(c) {
                 u |= bm;
             }
@@ -145,6 +151,7 @@ fn build_built_in_bitmap<'a>(
     } else if has_year {
         let mut a = RoaringBitmap::new();
         for (&y, bm) in &rm.years {
+            ticks.tick(1);
             if y >= ymin && y <= ymax {
                 a |= bm;
             }
@@ -161,6 +168,7 @@ fn build_built_in_bitmap<'a>(
         let mut inc_cnt = 0usize;
         let mut exc_cnt = 0usize;
         for &y in rm.years.keys() {
+            ticks.tick(1);
             if y >= ymin && y <= ymax {
                 inc_cnt += 1;
             } else {
@@ -171,6 +179,7 @@ fn build_built_in_bitmap<'a>(
             acc.clear();
         } else if exc_cnt <= inc_cnt {
             for (&y, bm) in &rm.years {
+                ticks.tick(1);
                 if y < ymin || y > ymax {
                     acc -= bm;
                 }
@@ -178,6 +187,7 @@ fn build_built_in_bitmap<'a>(
         } else {
             let mut filtered = RoaringBitmap::new();
             for (&y, bm) in &rm.years {
+                ticks.tick(1);
                 if y >= ymin && y <= ymax {
                     filtered |= &acc & bm;
                 }
@@ -187,6 +197,7 @@ fn build_built_in_bitmap<'a>(
     }
     if let Some(ref ex_s) = filter.exclude_statuses {
         for s in ex_s {
+            ticks.tick(1);
             if let Some(bm) = rm.statuses.get(s) {
                 acc -= bm;
             }
@@ -194,6 +205,7 @@ fn build_built_in_bitmap<'a>(
     }
     if let Some(ref ex_c) = filter.exclude_categories {
         for c in ex_c {
+            ticks.tick(1);
             if let Some(bm) = rm.categories.get(c) {
                 acc -= bm;
             }
@@ -334,10 +346,12 @@ pub(super) fn docs_with_any(
     filter_bm: Option<&RoaringBitmap>,
     filter_range: Option<(u32, u32)>,
     tombstones: &SegmentTombstones,
+    ticks: &Ticks<'_>,
 ) -> RoaringBitmap {
     let bounds = filter_doc_bounds(filter_bm, filter_range).unwrap_or((0, u32::MAX));
     let mut docs = DocCollector::new(seg, metas.iter().map(|m| u64::from(m.meta.df)).sum());
     for &sm in metas {
+        ticks.tick_list(sm.meta.df);
         docs.insert_term(&seg.postings, bp, sm, filter_bm, bounds);
     }
     let mut docs = docs.into_bitmap();
@@ -358,6 +372,7 @@ pub(super) fn build_excluded_bitmap(
     exclude_stems: &[String],
     filter_bm: Option<&RoaringBitmap>,
     filter_range: Option<(u32, u32)>,
+    ticks: &Ticks<'_>,
 ) -> RoaringBitmap {
     let metas: Vec<ScoredMeta> = exclude_stems
         .iter()
@@ -365,14 +380,18 @@ pub(super) fn build_excluded_bitmap(
         .map(|(tid, meta)| ScoredMeta::with_global_idf(tid, meta, 1.0))
         .collect();
     let none = SegmentTombstones::empty();
-    docs_with_any(seg, BitPacker4x::new(), &metas, filter_bm, filter_range, &none)
+    docs_with_any(seg, BitPacker4x::new(), &metas, filter_bm, filter_range, &none, ticks)
 }
 
 /// Returns `Some(excluded_bitmap)` when `filter` contains ONLY `exclude_statuses`,
 /// `exclude_categories` and own fields that leave out some documents (no positive
 /// tenant/status/category/year constraints), avoiding a full `0..doc_count` inclusion bitmap
 /// allocation.
-fn build_pure_exclusion_bitmap(seg: &MmapSegment, filter: &FilterSpec) -> Option<RoaringBitmap> {
+fn build_pure_exclusion_bitmap(
+    seg: &MmapSegment,
+    filter: &FilterSpec,
+    ticks: &Ticks<'_>,
+) -> Option<RoaringBitmap> {
     let has_positive = filter.tenant_id.is_some()
         || filter.tenant_ids.is_some()
         || filter.status.is_some()
@@ -391,13 +410,14 @@ fn build_pure_exclusion_bitmap(seg: &MmapSegment, filter: &FilterSpec) -> Option
     if !has_exclusions {
         return None;
     }
-    let mut excl = own::segment::excluded(seg, &filter.own)?;
+    let mut excl = own::segment::excluded(seg, &filter.own, ticks)?;
     if filter.has_only_own() {
         return Some(excl);
     }
     let rm = seg.roaring();
     if let Some(ref ex_s) = filter.exclude_statuses {
         for s in ex_s {
+            ticks.tick(1);
             if let Some(bm) = rm.statuses.get(s) {
                 excl |= bm;
             }
@@ -405,6 +425,7 @@ fn build_pure_exclusion_bitmap(seg: &MmapSegment, filter: &FilterSpec) -> Option
     }
     if let Some(ref ex_c) = filter.exclude_categories {
         for c in ex_c {
+            ticks.tick(1);
             if let Some(bm) = rm.categories.get(c) {
                 excl |= bm;
             }
@@ -419,6 +440,7 @@ fn build_pure_exclusion_bitmap(seg: &MmapSegment, filter: &FilterSpec) -> Option
 pub(super) fn resolve_filter_cached(
     seg: &MmapSegment,
     filter: &FilterSpec,
+    ticks: &Ticks<'_>,
 ) -> Option<CachedFilter> {
     if filter.is_empty() {
         return None;
@@ -426,7 +448,7 @@ pub(super) fn resolve_filter_cached(
     if let Some(hit) = seg.get_cached_filter(filter) {
         return Some(hit);
     }
-    if let Some(excl) = build_pure_exclusion_bitmap(seg, filter) {
+    if let Some(excl) = build_pure_exclusion_bitmap(seg, filter, ticks) {
         if excl.is_empty() {
             return None;
         }
@@ -438,7 +460,7 @@ pub(super) fn resolve_filter_cached(
         seg.put_cached_filter(filter.clone(), entry.clone());
         return Some(entry);
     }
-    let bm = build_filter_bitmap(seg, filter)?;
+    let bm = build_filter_bitmap(seg, filter, ticks)?;
     let entry = if bm.is_empty() {
         CachedFilter::Empty
     } else if let (Some(lo), Some(hi)) = (bm.min(), bm.max()) {
@@ -465,7 +487,9 @@ pub(crate) fn add_live_ids(
         ids.extend(docs.filter(|&d| !dead.contains(d)).map(|d| seg.external_id(d)));
     };
     let mut all = 0..seg.meta.doc_count;
-    match resolve_filter_cached(seg, filter) {
+    // A write has no limit of time.
+    let clock = Clock::new(Some(0), None);
+    match resolve_filter_cached(seg, filter, &Ticks::new(&clock)) {
         None => add(&mut all),
         Some(CachedFilter::Empty) => {}
         Some(CachedFilter::Range(first, last)) => add(&mut (first..=last)),
@@ -506,12 +530,14 @@ pub(super) fn doc_passes_filter(
 }
 
 /// Selects up to `limit` internal docs ordered by `ext_id` (ascending or descending) using a
-/// bounded O(limit) heap instead of materializing and sorting all `M` matched docs.
+/// bounded O(limit) heap instead of materializing and sorting all `M` matched docs. It looks at the clock
+/// before each of the `pieces`.
 pub(super) fn top_k_by_ext_id<I: Iterator<Item = u32>>(
     seg: &MmapSegment,
-    iter: I,
+    pieces: impl Iterator<Item = I>,
     limit: usize,
     ascending: bool,
+    ticks: &Ticks<'_>,
 ) -> Vec<(u64, u32)> {
     if limit == 0 {
         return Vec::new();
@@ -519,14 +545,17 @@ pub(super) fn top_k_by_ext_id<I: Iterator<Item = u32>>(
     if ascending {
         // Max-heap holding the `limit` smallest `(ext_id, internal_doc)` pairs.
         let mut heap: BinaryHeap<(u64, u32)> = BinaryHeap::with_capacity(limit + 1);
-        for d in iter {
-            let ext = seg.external_id(d);
-            if heap.len() < limit {
-                heap.push((ext, d));
-            } else if let Some(&(worst_ext, _)) = heap.peek() {
-                if ext < worst_ext {
-                    heap.pop();
+        for docs in pieces {
+            ticks.tick(PIECE_STEPS);
+            for d in docs {
+                let ext = seg.external_id(d);
+                if heap.len() < limit {
                     heap.push((ext, d));
+                } else if let Some(&(worst_ext, _)) = heap.peek() {
+                    if ext < worst_ext {
+                        heap.pop();
+                        heap.push((ext, d));
+                    }
                 }
             }
         }
@@ -537,14 +566,17 @@ pub(super) fn top_k_by_ext_id<I: Iterator<Item = u32>>(
         // Min-heap holding the `limit` largest `(ext_id, internal_doc)` pairs.
         let mut heap: BinaryHeap<std::cmp::Reverse<(u64, u32)>> =
             BinaryHeap::with_capacity(limit + 1);
-        for d in iter {
-            let ext = seg.external_id(d);
-            if heap.len() < limit {
-                heap.push(std::cmp::Reverse((ext, d)));
-            } else if let Some(&std::cmp::Reverse((worst_ext, _))) = heap.peek() {
-                if ext > worst_ext {
-                    heap.pop();
+        for docs in pieces {
+            ticks.tick(PIECE_STEPS);
+            for d in docs {
+                let ext = seg.external_id(d);
+                if heap.len() < limit {
                     heap.push(std::cmp::Reverse((ext, d)));
+                } else if let Some(&std::cmp::Reverse((worst_ext, _))) = heap.peek() {
+                    if ext > worst_ext {
+                        heap.pop();
+                        heap.push(std::cmp::Reverse((ext, d)));
+                    }
                 }
             }
         }
@@ -552,6 +584,13 @@ pub(super) fn top_k_by_ext_id<I: Iterator<Item = u32>>(
         v.sort_unstable_by_key(|&(ext, _)| std::cmp::Reverse(ext));
         v
     }
+}
+
+/// The years of a segment, the first in the order of `sort_by` first.
+pub(super) fn sorted_years(rm: &RoaringMaps, sort_by: SortBy, ticks: &Ticks<'_>) -> Vec<u32> {
+    let mut years: Vec<u32> = rm.years.keys().copied().collect();
+    ticks.sort(&mut years, |a, b| if sort_by == SortBy::YearDesc { b.cmp(a) } else { a.cmp(b) });
+    years
 }
 
 /// Selects up to `limit` internal docs from `matched` ordered by `sort_by` (`YearDesc`/`YearAsc`
@@ -563,20 +602,17 @@ pub(super) fn select_sorted_docs(
     scores: Option<&FxHashMap<u32, f32>>,
     sort_by: SortBy,
     limit: usize,
+    ticks: &Ticks<'_>,
 ) -> Vec<ScoredDoc> {
     let score_of = |d: u32| scores.and_then(|m| m.get(&d).copied()).unwrap_or(1.0);
     match sort_by {
         SortBy::YearDesc | SortBy::YearAsc => {
             let rm = seg.roaring();
-            let mut years: Vec<u32> = rm.years.keys().copied().collect();
-            if sort_by == SortBy::YearDesc {
-                years.sort_unstable_by(|a, b| b.cmp(a));
-            } else {
-                years.sort_unstable();
-            }
+            let years = sorted_years(rm, sort_by, ticks);
             let mut out = Vec::with_capacity(limit.min(matched.len() as usize));
             let mut seen = RoaringBitmap::new();
             for y in years {
+                ticks.tick(1);
                 if out.len() >= limit {
                     break;
                 }
@@ -586,7 +622,7 @@ pub(super) fn select_sorted_docs(
                         continue;
                     }
                     let rem = limit - out.len();
-                    for (_, d) in top_k_by_ext_id(seg, inter.iter(), rem, true) {
+                    for (_, d) in top_k_by_ext_id(seg, in_pieces(&inter), rem, true, ticks) {
                         seen.insert(d);
                         out.push(ScoredDoc::with_score(d, score_of(d)));
                     }
@@ -595,7 +631,7 @@ pub(super) fn select_sorted_docs(
             if out.len() < limit && seen.len() < matched.len() {
                 let rem = limit - out.len();
                 let diff = matched - &seen;
-                for (_, d) in top_k_by_ext_id(seg, diff.iter(), rem, true) {
+                for (_, d) in top_k_by_ext_id(seg, in_pieces(&diff), rem, true, ticks) {
                     out.push(ScoredDoc::with_score(d, score_of(d)));
                 }
             }
@@ -610,13 +646,14 @@ pub(super) fn select_sorted_docs(
             if !seg.docids_monotonic() && want * docs < matched.len() * matched.len() {
                 let n = docs as usize;
                 return (0..n)
+                    .inspect(|&i| ticks.turn(i))
                     .map(|i| seg.doc_at_id_rank(if asc { i } else { n - 1 - i }))
                     .filter(|&d| matched.contains(d))
                     .take(limit)
                     .map(|d| ScoredDoc::with_score(d, score_of(d)))
                     .collect();
             }
-            top_k_by_ext_id(seg, matched.iter(), limit, asc)
+            top_k_by_ext_id(seg, in_pieces(matched), limit, asc, ticks)
                 .into_iter()
                 .map(|(_, d)| ScoredDoc::with_score(d, score_of(d)))
                 .collect()
@@ -624,7 +661,8 @@ pub(super) fn select_sorted_docs(
         SortBy::Relevance => {
             let mut heap = TopK::new(limit);
             let mut threshold = 0.0f32;
-            for d in matched {
+            for (n, d) in matched.iter().enumerate() {
+                ticks.turn(n);
                 push_top_k(&mut heap, &mut threshold, limit, d, score_of(d), None, true);
             }
             heap.into_sorted()
@@ -632,19 +670,27 @@ pub(super) fn select_sorted_docs(
     }
 }
 
-pub(super) fn merge_into_opt_facets(dst: &mut Option<FacetCounts>, src: FacetCounts) {
+pub(super) fn merge_into_opt_facets(
+    dst: &mut Option<FacetCounts>,
+    src: FacetCounts,
+    clock: &Clock,
+) {
     match dst {
-        Some(ref mut acc) => merge_facets(acc, src),
+        Some(ref mut acc) => merge_facets(acc, src, &Ticks::new(clock)),
         None => *dst = Some(src),
     }
 }
 
 /// Adds the counts of one sorted list to another.
-fn merge_facet_vec<K: Ord>(dst: &mut Vec<(K, u64)>, src: Vec<(K, u64)>) {
-    dst.extend(src);
+fn merge_facet_vec<K: Ord>(dst: &mut Vec<(K, u64)>, src: &mut Vec<(K, u64)>, ticks: &Ticks<'_>) {
+    dst.append(src);
     // This sort finds the two sorted parts and merges them.
-    dst.sort_by(|a, b| a.0.cmp(&b.0));
+    dst.sort_by(|a, b| {
+        ticks.tick(1);
+        a.0.cmp(&b.0)
+    });
     dst.dedup_by(|next, kept| {
+        ticks.tick(1);
         let same = next.0 == kept.0;
         if same {
             kept.1 += next.1;
@@ -653,11 +699,11 @@ fn merge_facet_vec<K: Ord>(dst: &mut Vec<(K, u64)>, src: Vec<(K, u64)>) {
     });
 }
 
-pub(super) fn merge_facets(dst: &mut FacetCounts, src: FacetCounts) {
-    merge_facet_vec(&mut dst.tenants, src.tenants);
-    merge_facet_vec(&mut dst.statuses, src.statuses);
-    merge_facet_vec(&mut dst.categories, src.categories);
-    merge_facet_vec(&mut dst.years, src.years);
+pub(super) fn merge_facets(dst: &mut FacetCounts, mut src: FacetCounts, ticks: &Ticks<'_>) {
+    merge_facet_vec(&mut dst.tenants, &mut src.tenants, ticks);
+    merge_facet_vec(&mut dst.statuses, &mut src.statuses, ticks);
+    merge_facet_vec(&mut dst.categories, &mut src.categories, ticks);
+    merge_facet_vec(&mut dst.years, &mut src.years, ticks);
 }
 
 /// `matched` is `None` when every doc matches.
@@ -665,10 +711,12 @@ fn count_facet_filtered<K: Clone + Ord>(
     map: &FxHashMap<K, RoaringBitmap>,
     matched: Option<&RoaringBitmap>,
     include_key: impl Fn(&K) -> bool,
+    ticks: &Ticks<'_>,
 ) -> Vec<(K, u64)> {
     let mut out: Vec<(K, u64)> = map
         .iter()
         .filter_map(|(k, bm)| {
+            ticks.tick(1);
             if !include_key(k) {
                 return None;
             }
@@ -676,7 +724,7 @@ fn count_facet_filtered<K: Clone + Ord>(
             (c > 0).then(|| (k.clone(), c))
         })
         .collect();
-    out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    ticks.sort(&mut out, |a, b| a.0.cmp(&b.0));
     out
 }
 
@@ -684,6 +732,7 @@ pub(super) fn compute_facets(
     seg: &MmapSegment,
     matched: &RoaringBitmap,
     filter: &FilterSpec,
+    ticks: &Ticks<'_>,
 ) -> FacetCounts {
     let mlen = matched.len();
     if mlen == 0 {
@@ -694,17 +743,17 @@ pub(super) fn compute_facets(
     let tenants = match filter.tenant_id {
         Some(t) if t != 0 => vec![(t, mlen)],
         Some(_) => Vec::new(),
-        None => count_facet_filtered(&rm.tenants, matched, |&k| k != 0),
+        None => count_facet_filtered(&rm.tenants, matched, |&k| k != 0, ticks),
     };
     let statuses = match &filter.status {
         Some(s) if !s.is_empty() => vec![(s.clone(), mlen)],
         Some(_) => Vec::new(),
-        None => count_facet_filtered(&rm.statuses, matched, |k| !k.is_empty()),
+        None => count_facet_filtered(&rm.statuses, matched, |k| !k.is_empty(), ticks),
     };
     let categories = match &filter.category {
         Some(c) if !c.is_empty() => vec![(c.clone(), mlen)],
         Some(_) => Vec::new(),
-        None => count_facet_filtered(&rm.categories, matched, |k| !k.is_empty()),
+        None => count_facet_filtered(&rm.categories, matched, |k| !k.is_empty(), ticks),
     };
     let years = match (filter.year_min, filter.year_max) {
         (Some(lo), Some(hi)) if lo == hi => {
@@ -714,7 +763,7 @@ pub(super) fn compute_facets(
                 Vec::new()
             }
         }
-        _ => count_facet_filtered(&rm.years, matched, |&k| k != 0),
+        _ => count_facet_filtered(&rm.years, matched, |&k| k != 0, ticks),
     };
     FacetCounts { tenants, statuses, categories, years }
 }
@@ -725,10 +774,12 @@ mod tests {
 
     #[test]
     fn adds_the_counts_of_two_sorted_lists() {
+        let clock = Clock::new(Some(0), None);
+        let ticks = &Ticks::new(&clock);
         let mut counts = vec![("a", 1), ("c", 2), ("d", 3)];
-        merge_facet_vec(&mut counts, vec![("b", 10), ("c", 20), ("e", 30)]);
+        merge_facet_vec(&mut counts, &mut vec![("b", 10), ("c", 20), ("e", 30)], ticks);
         assert_eq!(counts, [("a", 1), ("b", 10), ("c", 22), ("d", 3), ("e", 30)]);
-        merge_facet_vec(&mut counts, Vec::new());
+        merge_facet_vec(&mut counts, &mut Vec::new(), ticks);
         assert_eq!(counts.len(), 5);
     }
 

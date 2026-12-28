@@ -6,7 +6,10 @@ use super::combined::left_out;
 use super::filter::{build_excluded_bitmap, resolve_filter_cached};
 use super::many::Weights;
 use super::{execute_search_multi_inner, search_parts, Part, PARALLEL_SEG_THRESHOLD};
-use crate::analyzer::{damerau_levenshtein_bounded, lowercase, with_lower, words, Analyzer};
+use crate::analyzer::{
+    damerau_levenshtein_bounded, for_each_token_span, lowercase, with_lower, Analyzer,
+};
+use crate::clock::Ticks;
 use crate::combined::{plain_words, Lists};
 use crate::doc::{Correction, FieldMask, FilterSpec, QueryKind, SearchRequest, SearchResponse};
 use crate::fold::shown;
@@ -23,7 +26,7 @@ use std::sync::Arc;
 const MAX_CORRECTED: usize = 3;
 /// Bytes of a word, as someone typed or wrote it, that can be corrected or shown. With enough accents on a
 /// letter, a word of six letters can have any length, and an answer has both words.
-const MAX_WORD_BYTES: usize = 256;
+pub(super) const MAX_WORD_BYTES: usize = 256;
 /// Of the other words, the rarest this many decide.
 const MAX_OTHERS: usize = 3;
 /// How many searches count documents for one search, at most, however many words it has. Each has
@@ -294,19 +297,25 @@ fn without(
     if excluded.is_empty() {
         return None;
     }
-    let Part { segments, tombstones, .. } = part;
+    let Part { segments, tombstones, clock, .. } = part;
     let one = |(seg, deleted): (&Arc<MmapSegment>, &SegmentTombstones)| {
-        let allowed = resolve_filter_cached(seg, filter);
+        let allowed = resolve_filter_cached(seg, filter, &Ticks::new(clock));
         let (bitmap, range) = match &allowed {
             Some(CachedFilter::Empty) => return deleted.clone(),
             Some(CachedFilter::Bitmap(bm)) => (Some(bm.as_ref()), None),
             Some(CachedFilter::Range(lo, hi)) => (None, Some((*lo, *hi))),
             Some(CachedFilter::Exclude(_)) | None => (None, None),
         };
-        deleted.with_union_bitmap(&build_excluded_bitmap(seg, excluded, bitmap, range))
+        deleted.with_union_bitmap(&build_excluded_bitmap(
+            seg,
+            excluded,
+            bitmap,
+            range,
+            &Ticks::new(clock),
+        ))
     };
     Some(if segments.len() >= PARALLEL_SEG_THRESHOLD {
-        segments.par_iter().zip(tombstones).map(one).collect()
+        segments.par_iter().zip(tombstones).map(|x| clock.thread(|| one(x))).collect()
     } else {
         segments.iter().zip(tombstones).map(one).collect()
     })
@@ -343,6 +352,7 @@ fn as_documents_write_it(
         include_docs: true,
         ..SearchRequest::default()
     };
+    let Some(ticks) = parts.first().map(|p| Ticks::new(p.clock)) else { return Ok(None) };
     let analyzer = Analyzer::new(schema.stemmer);
     let stem = analyzer.stem_owned(&c.taken_for);
     let letter = c.word.as_bytes()[0];
@@ -354,15 +364,21 @@ fn as_documents_write_it(
         (req.offset, req.limit) = (offset, limit);
         let found = search_parts(parts, &schema, &req, false, false)?.hits;
         for doc in found.into_iter().filter_map(|h| h.doc) {
+            ticks.look();
             for text in [&doc.title, &doc.code, &doc.body] {
-                for written in words(text).filter(|w| w.len() <= MAX_WORD_BYTES) {
+                for_each_token_span(text, &ticks, |_, start, end| {
+                    let written = &text[start..end];
+                    if written.len() > MAX_WORD_BYTES {
+                        return true;
+                    }
                     with_lower(written, |w| {
                         if w.as_bytes()[0] == letter && analyzer.with_stem_lower(w, |s| s == stem) {
                             let known = forms.entry(shown(written));
                             known.or_insert_with(|| (edits_to(w), Reverse(0))).1 .0 += 1;
                         }
                     });
-                }
+                    true
+                });
             }
         }
         if forms.values().any(|(edits, _)| *edits <= near) {
@@ -379,10 +395,11 @@ fn near_words(parts: &[Part<'_>], word: &str, edits: u8) -> Vec<String> {
         w.as_bytes().first() == Some(&letter)
             && damerau_levenshtein_bounded(word, w, edits).is_some()
     };
-    let mut out: Vec<String> = parts.iter().flat_map(|p| p.l0.words(is_near)).collect();
-    for infix in parts.iter().flat_map(|p| p.segments).map(|s| s.infix()) {
+    let mut out: Vec<String> = parts.iter().flat_map(|p| p.l0.words(p.clock, is_near)).collect();
+    let segments = parts.iter().flat_map(|p| p.segments.iter().map(|s| (s, p.clock)));
+    for (infix, clock) in segments.map(|(s, clock)| (s.infix(), clock)) {
         let blocks = infix.blocks_with_prefix(&[letter]);
-        infix.for_each_near(blocks, word.as_bytes(), edits, &mut |near, _| {
+        infix.for_each_near(blocks, word.as_bytes(), edits, &Ticks::new(clock), &mut |near, _| {
             let near = std::str::from_utf8(near).ok();
             out.extend(near.filter(|w| w.as_bytes()[0] == letter).map(str::to_owned));
         });

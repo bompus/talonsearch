@@ -1,6 +1,7 @@
 use crate::analyzer::{Analyzer, WORD_RULES};
 use crate::block_zstd::{Buffer, PackDict, Packer, UnpackDict, KEPT_ROOM};
 use crate::checked::{is_damaged, whole, write_sums, Checked, Damaged, SegmentSums};
+use crate::clock::Ticks;
 use crate::codec::{
     pack_bm25f_tf, read_varint, unpack_part, write_varint, zstd_decompress_into, ListEncoder,
 };
@@ -2953,6 +2954,9 @@ fn decode_roaring_slice(file_bytes: &[u8], with_categories: bool) -> io::Result<
 /// a few searches is better off without.
 const KEYS_UNPACKED: u32 = 256;
 
+/// With at most so many years in a segment, the one of a document is found by asking each.
+const FEW_YEARS: usize = 256;
+
 /// Tenant, status and year of every document. Documents that have the same follow each other in a
 /// segment, so this holds only the first document of each run, with the value.
 struct SortRuns {
@@ -3314,15 +3318,36 @@ impl MmapSegment {
         }
     }
 
-    /// The year of a document, for a search that sorts by it and so needs the bitmaps anyway.
-    pub(crate) fn year(&self, internal_doc: u32) -> u32 {
+    /// The year of each of these documents, for a search that sorts by it and so needs the bitmaps anyway.
+    pub(crate) fn years(
+        &self,
+        docs: impl ExactSizeIterator<Item = u32> + Clone,
+        ticks: &Ticks<'_>,
+    ) -> Vec<u32> {
         let maps = self.roaring();
         let runs = self.sort_runs.get_or_init(|| SortRuns::new(maps, self.meta.doc_count));
         if let Some(runs) = runs {
-            return SortRuns::at(&runs.years, internal_doc);
+            return docs.map(|doc| SortRuns::at(&runs.years, doc)).collect();
         }
-        let year = maps.years.iter().find(|(_, docs)| docs.contains(internal_doc));
-        year.map_or(0, |(&y, _)| y)
+        if maps.years.len() <= FEW_YEARS {
+            let has = |doc| maps.years.iter().find(|(_, of_year)| of_year.contains(doc));
+            return docs.map(|doc| has(doc).map_or(0, |(&year, _)| year)).collect();
+        }
+        // There can be as many years as documents, so they are read once for all of `docs`.
+        let wanted: RoaringBitmap = docs.clone().collect();
+        let mut found: FxHashMap<u32, u32> = FxHashMap::default();
+        for (&year, of_year) in &maps.years {
+            if found.len() == docs.len() {
+                break;
+            }
+            ticks.tick(1);
+            if !of_year.is_disjoint(&wanted) {
+                for doc in of_year & &wanted {
+                    found.entry(doc).or_insert(year);
+                }
+            }
+        }
+        docs.map(|doc| found.get(&doc).copied().unwrap_or(0)).collect()
     }
 
     /// Where a document goes among those with equal scores. The documents from there up to the number that
@@ -3355,10 +3380,11 @@ impl MmapSegment {
                 let maps = self.roaring();
                 let tenant = maps.tenants.iter().find(|(_, docs)| docs.contains(internal_doc));
                 let status = maps.statuses.iter().find(|(_, docs)| docs.contains(internal_doc));
+                let year = maps.years.iter().find(|(_, docs)| docs.contains(internal_doc));
                 (
                     tenant.map_or(0, |(&t, _)| t),
                     pack_status_key(status.map_or("", |(s, _)| s)),
-                    u32::MAX - self.year(internal_doc),
+                    u32::MAX - year.map_or(0, |(&y, _)| y),
                     ext_id,
                 )
             },
@@ -3843,6 +3869,7 @@ mod tests {
         MergeKey, MmapSegment, OneByOne, SegmentTombstones, DOC_DECODE_CACHE, KEPT_ROOM,
     };
     use crate::checked::whole;
+    use crate::clock::{Clock, Deadline, Ticks};
     use crate::{DocInput, IndexSchema};
     use roaring::RoaringBitmap;
     use std::collections::{BTreeMap, HashMap};
@@ -4250,6 +4277,30 @@ mod tests {
             });
         }
         words
+    }
+
+    /// All documents can have a year of their own, and a search can ask for the years of many.
+    #[test]
+    fn the_years_of_many_documents_are_read_once() {
+        const DOCS: u32 = 2_000;
+        let dir = std::env::temp_dir().join(format!("talon_years_{}", std::process::id()));
+        let year = |id: u64| 1 + (id * 7 % u64::from(DOCS)) as u32;
+        let doc = |id| DocInput { id, year: year(id), ..Default::default() };
+        let docs: Vec<_> = (0..u64::from(DOCS)).map(doc).collect();
+        build_segment_from_docs(&docs, &dir, &IndexSchema::default(), 1).unwrap();
+        let segment = MmapSegment::open(&dir).unwrap();
+        for step in [1, 2, 900] {
+            let asked: Vec<u32> = (0..DOCS).rev().step_by(step).collect();
+            let (deadline, looks) = Deadline::at_look(u64::MAX);
+            let found = segment
+                .years(asked.iter().copied(), &Ticks::new(&Clock::new(None, Some(&deadline))));
+            let of = |&n: &u32| year(segment.external_id(n));
+            assert_eq!(found, asked.iter().map(of).collect::<Vec<_>>());
+            let looks = looks.count.load(std::sync::atomic::Ordering::Relaxed);
+            assert!((3..=u64::from(DOCS) + 1).contains(&looks), "{looks} looks");
+        }
+        drop(segment);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

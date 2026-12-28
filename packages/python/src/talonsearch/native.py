@@ -361,6 +361,7 @@ class TalonNativeIndex:
         correct_typos: bool = False,
         suggest_spelling: bool = False,
         strict_syntax: bool = False,
+        search_timeout_ms: int | None = None,
     ) -> dict[str, Any]:
         """Search as text.
 
@@ -397,6 +398,7 @@ class TalonNativeIndex:
             and highlight_pre is None
             and highlight_post is None
             and snippet_chars is None
+            and search_timeout_ms is None
             # The binary call returns integer IDs.
             and not self._string_ids
             and _is_fast_filter(flt)
@@ -479,6 +481,7 @@ class TalonNativeIndex:
             "highlight_pre": highlight_pre,
             "highlight_post": highlight_post,
             "snippet_chars": snippet_chars,
+            "search_timeout_ms": search_timeout_ms,
         }
         cmd.update((name, value) for name, value in others.items() if value is not None)
         return self._exec_json(cmd)["search"]
@@ -503,13 +506,24 @@ class TalonNativeIndex:
         return {"results": results}
 
     def complete(
-        self, query: str, *, limit: int | None = None, filter: dict[str, Any] | None = None
+        self,
+        query: str,
+        *,
+        limit: int | None = None,
+        filter: dict[str, Any] | None = None,
+        search_timeout_ms: int | None = None,
     ) -> list[str]:
         """Complete the last word of a search while someone types it.
 
         Returns whole searches, the best first: 5, or up to 20 with ``limit``.
         """
-        cmd = {"op": "complete", "q": query, "limit": limit, "filter": filter}
+        cmd = {
+            "op": "complete",
+            "q": query,
+            "limit": limit,
+            "filter": filter,
+            "search_timeout_ms": search_timeout_ms,
+        }
         return self._exec_json({k: v for k, v in cmd.items() if v is not None})["completions"]
 
     @staticmethod
@@ -532,9 +546,11 @@ class TalonNativeIndex:
         *,
         limit: int | None = None,
         filter: dict[str, Any] | None = None,
+        search_timeout_ms: int | None = None,
     ) -> list[str]:
         """Complete the last word of a search from several open indexes. See ``complete``."""
-        request = several_request(query, {"limit": limit, "filter": filter})
+        options = {"limit": limit, "filter": filter, "search_timeout_ms": search_timeout_ms}
+        request = several_request(query, options)
         return TalonNativeIndex._exec_several(indexes, {"op": "complete", **request})["completions"]
 
     @staticmethod
@@ -576,6 +592,7 @@ class TalonNativeIndex:
         correct_typos: bool = False,
         strict_syntax: bool = False,
         limit: int | None = None,
+        search_timeout_ms: int | None = None,
     ) -> dict[str, Any]:
         """Find the IDs of all documents that a search matches.
 
@@ -584,7 +601,14 @@ class TalonNativeIndex:
         rising order, or a list of text IDs. They are all there unless you set ``limit``.
         """
         request = ids_request(
-            query, filter, exclude_terms, field_weights, correct_typos, strict_syntax, limit
+            query,
+            filter,
+            exclude_terms,
+            field_weights,
+            correct_typos,
+            strict_syntax,
+            limit,
+            search_timeout_ms,
         )
         length = ctypes.c_uint64(0)
         with self._lock:

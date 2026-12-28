@@ -3,6 +3,7 @@
 use super::expand::Searched;
 use super::HighlightMode;
 use crate::analyzer::{for_each_token_span, lowercase_up_to, with_lower, Analyzer};
+use crate::clock::Ticks;
 use crate::doc::{FieldMask, FieldWeights, QueryKind, SearchRequest};
 use crate::schema::StemmerMode;
 use crate::snippet::{
@@ -47,6 +48,7 @@ pub(super) struct Marks<'a> {
     known: RefCell<FxHashMap<Box<str>, Option<usize>>>,
     recent: RecentWords,
     opts: SnippetOpts<'a>,
+    ticks: &'a Ticks<'a>,
 }
 
 /// Words of a page as they were written, and what each of them matched, or 0. The texts of a page repeat
@@ -133,6 +135,10 @@ pub(super) fn marked(
 }
 
 impl<'a> Marks<'a> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the words, what they stand for and how to mark them"
+    )]
     pub(super) fn new(
         words: &'a [String],
         pattern_stems: &'a [Searched],
@@ -141,6 +147,7 @@ impl<'a> Marks<'a> {
         req: &SearchRequest,
         stemmer: StemmerMode,
         opts: SnippetOpts<'a>,
+        ticks: &'a Ticks<'a>,
     ) -> Self {
         let slop = if let QueryKind::Phrase { slop, .. } = req.query { slop } else { 0 };
         // Only the English stemmer and none are known to keep the first letter of a word.
@@ -169,6 +176,7 @@ impl<'a> Marks<'a> {
             weights: req.field_weights.map(FieldWeights::sanitized),
             analyzer: Analyzer::new(stemmer),
             opts,
+            ticks,
         }
     }
 
@@ -236,7 +244,7 @@ impl<'a> Marks<'a> {
 
     /// Every word whose stem `kind` knows.
     fn stems(&self, text: &str, kind: impl Fn(&str) -> Option<usize>, out: &mut impl FnMut(Found)) {
-        for_each_token_span(text, |_, start, end| {
+        for_each_token_span(text, self.ticks, |_, start, end| {
             if self.first_letters & letter_bit(text.as_bytes()[start]) == 0 {
                 return true;
             }
@@ -265,7 +273,7 @@ impl<'a> Marks<'a> {
         let only_start = self.mode == HighlightMode::Prefix;
         let looked_for = self.words.iter().map(String::as_str).enumerate();
         let parts = Parts::new(looked_for.filter(|(_, part)| fits(part, part)));
-        for_each_token_span(text, |_, start, end| {
+        for_each_token_span(text, self.ticks, |_, start, end| {
             if self.first_letters & letter_bit(text.as_bytes()[start]) == 0 {
                 return true;
             }
@@ -285,13 +293,14 @@ impl<'a> Marks<'a> {
                 }
             } else if is_marked_whole(word, max) {
                 let mut first = None;
-                parts.find_in(word, only_start, |found| first = first.or(Some(found.2)));
+                parts
+                    .find_in(word, only_start, self.ticks, |found| first = first.or(Some(found.2)));
                 if let Some(kind) = first {
                     out((start, end, kind));
                 }
                 return true;
             }
-            parts.find_in(word, only_start, |(from, to, kind)| {
+            parts.find_in(word, only_start, self.ticks, |(from, to, kind)| {
                 out((start + from, start + to, kind));
             });
             true
@@ -321,7 +330,7 @@ impl<'a> Marks<'a> {
         // A word whose first letter does not fit needs no stem.
         let by_letter = self.first_letters != u64::MAX;
         let mut phrase = PhraseFinder::new(self.words);
-        for_each_token_span(text, |at, start, end| {
+        for_each_token_span(text, self.ticks, |at, start, end| {
             if at < from {
                 return true;
             }
@@ -364,7 +373,7 @@ impl<'a> Marks<'a> {
                 out((start, end, 0));
             }
         };
-        for_each_token_span(text, |at, start, end| {
+        for_each_token_span(text, self.ticks, |at, start, end| {
             if at >= from && self.first_letters & letter_bit(text.as_bytes()[start]) != 0 {
                 let known = self.with_stem(&text[start..end], number);
                 if let Some(kind) = known {
@@ -401,8 +410,9 @@ pub(super) fn with_stem<R>(
 
 /// Whether a match in `word` marks all of it, and not only the letters that match.
 pub(super) fn is_marked_whole(word: &str, max: usize) -> bool {
-    let alone = !word.is_ascii() && word.chars().any(is_word_alone);
-    !alone && (word.len() <= max || word.chars().count() <= max)
+    // Only as much is read of a huge word as it takes.
+    (word.len() <= max || word.chars().nth(max).is_none())
+        && (word.is_ascii() || !word.chars().any(is_word_alone))
 }
 
 /// Finds a phrase in a text that is read one word at a time.

@@ -2,12 +2,13 @@
 //! where they are and how much they count.
 
 use super::cursor::ScoredMeta;
-use super::expand::{expand_everywhere, expand_weighed, Pattern, Searched};
+use super::expand::{expand_everywhere, expand_weighed, Lookup, Pattern, Searched};
 use super::many::Weights;
 use super::parts::{Mark, Shown};
 use super::scorers::{MAX_BOOSTED_TERMS, PROXIMITY_SHARE};
 use super::{customer_idfs, lookup_terms_across_segments};
 use crate::analyzer::{lowercase, Analyzer};
+use crate::clock::Clock;
 use crate::combined::{in_fields, text_of};
 use crate::doc::{FieldMask, FieldWeights, QueryKind};
 use crate::memtable::L0Memtable;
@@ -65,6 +66,7 @@ pub(super) enum Plan {
 pub(super) struct Planner<'a> {
     pub(super) segments: &'a [Arc<MmapSegment>],
     pub(super) l0: &'a L0Memtable,
+    pub(super) clock: &'a Clock,
     pub(super) schema: &'a IndexSchema,
     pub(super) analyzer: Analyzer,
     pub(super) documents: u32,
@@ -192,6 +194,7 @@ impl Planner<'_> {
     fn look_up_patterns(&self, query: &QueryKind) -> Patterns {
         let mut asked: Vec<_> = different_patterns(query).into_iter().enumerate().collect();
         let mut out = Patterns::default();
+        let look = Lookup::new(self.clock);
         while let Some(&(_, (_, fields))) = asked.first() {
             let (same, others): (Vec<_>, Vec<_>) =
                 asked.into_iter().partition(|(_, a)| a.1 == fields);
@@ -201,13 +204,22 @@ impl Planner<'_> {
                 let mut found = if let Some(counted) = self.counted {
                     let places = same.iter().map(|(n, _)| counted.stems.of_pattern[*n].clone());
                     let places: Vec<Vec<usize>> = places.collect();
-                    expand_weighed(self.segments, self.l0, counted, &places, false, fields)
+                    expand_weighed(
+                        self.segments,
+                        self.l0,
+                        look.clock,
+                        counted,
+                        &places,
+                        false,
+                        fields,
+                    )
                 } else {
                     let patterns: Vec<_> =
                         same.iter().map(|(_, (a, _))| a.pattern(self.analyzer)).collect();
                     expand_everywhere(
                         self.segments,
                         self.l0,
+                        &look,
                         &patterns,
                         false,
                         fields,
@@ -263,7 +275,9 @@ impl Planner<'_> {
         if let Some(counted) = self.counted {
             idfs = counted.of(&stems);
         } else if let Some(customer) = self.customer {
-            idfs = customer_idfs(self.segments, self.l0, customer, &stems, |seg, i| found[seg][i]);
+            idfs = customer_idfs(self.segments, self.l0, self.clock, customer, &stems, |seg, i| {
+                found[seg][i]
+            });
         }
         if self.keep && part.scored {
             let words = stems.iter().cloned().zip(idfs.iter().copied());

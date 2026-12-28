@@ -4,6 +4,7 @@
 mod tests;
 
 use crate::checked::whole;
+use crate::clock::Clock;
 use crate::doc::{CompleteRequest, Completions, SearchRequest, SearchResponse, MAX_COMPLETIONS};
 use crate::mapping::DocMapper;
 use crate::query::{complete, execute_corrected, Part};
@@ -77,7 +78,7 @@ impl<'a> SeveralIndexes<'a> {
         whole(|| {
             let now = self.now()?;
             let keys = self.mapper().has_string_ids();
-            execute_corrected(&self.parts(&now), self.schema(), req, keys, false)
+            execute_corrected(&self.parts(&now, &req.clock()), self.schema(), req, keys, false)
         })
     }
 
@@ -86,14 +87,17 @@ impl<'a> SeveralIndexes<'a> {
         whole(|| {
             let now = self.now()?;
             let limit = req.limit.clamp(1, MAX_COMPLETIONS);
-            let parts = self.parts(&now);
+            let clock = req.clock();
+            let parts = self.parts(&now, &clock);
             let completions = complete(&parts, self.schema(), &req.q, &req.filter, limit)?;
             Ok(Completions { completions })
         })
     }
 
-    fn parts<'b>(&'b self, now: &'b [Arc<EngineSnapshot>]) -> Vec<Part<'b>> {
-        let named = self.names.iter().zip(now);
-        named.map(|(name, s)| Part::new(Some(name), &s.segments, &s.tombstones, &s.l0)).collect()
+    fn parts<'b>(&'b self, now: &'b [Arc<EngineSnapshot>], clock: &'b Clock) -> Vec<Part<'b>> {
+        let part = |(name, s): (&&'b str, &'b Arc<EngineSnapshot>)| {
+            Part::new(Some(*name), &s.segments, &s.tombstones, &s.l0, clock)
+        };
+        self.names.iter().zip(now).map(part).collect()
     }
 }

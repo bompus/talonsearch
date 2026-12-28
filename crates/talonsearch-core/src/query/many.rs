@@ -13,16 +13,16 @@
 //! also be on another server.
 
 use super::counts::rank_and_match;
-use super::expand::{stems_of, Pattern, Searched};
+use super::expand::{stems_of, Lookup, Pattern, Searched};
 use super::filter::merge_into_opt_facets;
 use super::plan;
 use super::profile::{Instant, Recorder};
-use super::sorted::Only;
 use super::{
     effective_sort, rank, read_hits, CustomerRange, HighlightMode, InternalHit, Part, Ranked,
     SearchedWords,
 };
 use crate::analyzer::{lowercase, Analyzer};
+use crate::clock::{Clock, Ticks};
 use crate::codec::idf;
 use crate::doc::{
     FacetCounts, QueryKind, SearchHit, SearchProfile, SearchRequest, SearchResponse, SortBy,
@@ -76,10 +76,12 @@ pub(super) struct StemList {
 }
 
 impl StemList {
-    pub(super) fn of(mut stems: Vec<&str>) -> Self {
-        order(&mut stems);
+    pub(super) fn of(mut stems: Vec<&str>, clock: &Clock) -> Self {
+        order(&mut stems, clock);
+        let ticks = Ticks::new(clock);
         let mut list = Self::default();
         for stem in stems {
+            ticks.tick(1);
             list.push(stem);
         }
         list
@@ -98,30 +100,41 @@ impl StemList {
 }
 
 /// Puts stems in order, each once. Quickest for several lists that are in order already.
-fn order(stems: &mut Vec<&str>) {
-    stems.par_sort();
+fn order(stems: &mut Vec<&str>, clock: &Clock) {
+    stems.par_sort_by(clock.counted(|a: &&str, b: &&str| a.cmp(b)));
     stems.dedup();
 }
 
 impl Stems {
     /// Joins what each index says that each pattern stands for.
-    fn join(found: &[Vec<StemList>], patterns: usize) -> Self {
+    fn join(found: &[Vec<StemList>], patterns: usize, clock: &Clock) -> Self {
+        let ticks = Ticks::new(clock);
         let of = |pattern: usize| {
+            ticks.look();
             let mut stems: Vec<&str> =
                 found.iter().flat_map(|index| index[pattern].iter()).collect();
-            order(&mut stems);
+            order(&mut stems, clock);
             stems
         };
         let of_pattern: Vec<Vec<&str>> = (0..patterns).map(of).collect();
         let mut all = of_pattern.concat();
-        order(&mut all);
+        order(&mut all, clock);
+        ticks.look();
         // Both are in order, so each stem is found after the one before.
         let places = |stems: &Vec<&str>| {
             let mut rest = all.iter().enumerate();
-            stems.iter().filter_map(|stem| Some(rest.find(|(_, s)| *s == stem)?.0)).collect()
+            let place = |stem| {
+                ticks.tick(1);
+                Some(rest.find(|(_, s)| *s == stem)?.0)
+            };
+            stems.iter().filter_map(place).collect()
         };
         let of_pattern = of_pattern.iter().map(places).collect();
-        Self { all: all.into_iter().map(str::to_owned).collect(), of_pattern }
+        let owned = |stem: &str| {
+            ticks.tick(1);
+            stem.to_owned()
+        };
+        Self { all: all.into_iter().map(owned).collect(), of_pattern }
     }
 }
 
@@ -190,13 +203,13 @@ fn sent<T: Serialize + serde::de::DeserializeOwned>(what: T) -> T {
 }
 
 /// Runs a step in each index.
-fn in_each<P: Copy + Sync, T: Send>(
-    parts: &[P],
+fn in_each<T: Send>(
+    parts: &[Part<'_>],
     parallel: bool,
-    run: impl Fn(P) -> T + Sync,
+    run: impl Fn(Part<'_>) -> T + Sync,
 ) -> Vec<T> {
     if parallel {
-        parts.par_iter().map(|&part| run(part)).collect()
+        parts.par_iter().map(|&part| part.clock.thread(|| run(part))).collect()
     } else {
         parts.iter().map(|&part| run(part)).collect()
     }
@@ -234,10 +247,11 @@ const fn is_planned(query: &QueryKind) -> bool {
 /// The stems of its whole words, and those that each of its patterns stands for in any index.
 fn stems_of_tree(parts: &[Part<'_>], schema: &IndexSchema, query: &QueryKind) -> Stems {
     let patterns = plan::different_patterns(query);
+    let Some(look) = parts.first().map(|p| Lookup::new(p.clock)) else { return Stems::default() };
     let mut found = in_each(parts, true, |p| {
         let of = |(asked, fields): &(plan::Asked, _)| {
             let pattern = asked.pattern(Analyzer::new(schema.stemmer));
-            stems_of(p.segments, p.l0, &[pattern], *fields)
+            stems_of(p.segments, p.l0, &look, &[pattern], *fields)
         };
         sent(patterns.iter().flat_map(of).collect::<Vec<StemList>>())
     });
@@ -248,9 +262,9 @@ fn stems_of_tree(parts: &[Part<'_>], schema: &IndexSchema, query: &QueryKind) ->
         lists.push(StemList::default());
     }
     if let Some(list) = found.first_mut().and_then(|lists| lists.last_mut()) {
-        *list = StemList::of(words.iter().map(String::as_str).collect());
+        *list = StemList::of(words.iter().map(String::as_str).collect(), look.clock);
     }
-    let mut stems = Stems::join(&found, patterns.len() + 1);
+    let mut stems = Stems::join(&found, patterns.len() + 1, look.clock);
     stems.of_pattern.pop();
     stems
 }
@@ -282,8 +296,10 @@ fn stems_of_patterns(parts: &[Part<'_>], schema: &IndexSchema, query: &QueryKind
         _ => vec![Pattern::Parts(&words)],
     };
     let fields = query.field_mask();
-    let found = in_each(parts, true, |p| sent(stems_of(p.segments, p.l0, &patterns, fields)));
-    Stems::join(&found, patterns.len())
+    let Some(look) = parts.first().map(|p| Lookup::new(p.clock)) else { return Stems::default() };
+    let found =
+        in_each(parts, true, |p| sent(stems_of(p.segments, p.l0, &look, &patterns, fields)));
+    Stems::join(&found, patterns.len(), look.clock)
 }
 
 /// For a search for any one of several parts of words, the first of them that each stem of `searched`
@@ -303,8 +319,12 @@ pub(super) fn parts_of_stems(
     }
     // Where each stem is in the dictionary of each segment, in order. No huge word is marked by its stem.
     let known = searched.iter().enumerate().filter(|(_, s)| s.stem.len() <= STRETCH);
+    let Some(ticks) = parts.first().map(|part| Ticks::new(part.clock)) else { return Vec::new() };
     let places = |seg: &Arc<MmapSegment>| -> Vec<(u32, usize)> {
-        let find = |(at, s): (usize, &Searched)| Some((seg.dict().lookup_term(&s.stem)?.0, at));
+        let find = |(at, s): (usize, &Searched)| {
+            ticks.tick(1);
+            Some((seg.dict().lookup_term(&s.stem)?.0, at))
+        };
         known.clone().filter_map(find).collect()
     };
     let places: Vec<Vec<_>> = parts.iter().flat_map(|p| p.segments).map(places).collect();
@@ -315,9 +335,11 @@ pub(super) fn parts_of_stems(
         let mut add = |at: usize| of[at] = of[at].min(number);
         for part in parts {
             let pattern = Pattern::Parts(std::slice::from_ref(needle));
-            let (tids, in_memory) = pattern.matches(part.segments, part.l0, field_mask);
+            let (tids, in_memory) =
+                pattern.matches(part.segments, part.l0, field_mask, &Lookup::new(part.clock));
             for (tids, places) in tids.into_iter().zip(&mut places) {
                 for tid in tids {
+                    ticks.tick(1);
                     if let Ok(i) = places.binary_search_by_key(&tid, |place| place.0) {
                         add(places[i].1);
                     }
@@ -334,22 +356,25 @@ pub(super) fn parts_of_stems(
 }
 
 fn count(part: Part<'_>, customer: Option<u32>, stems: &[String]) -> Counts {
-    let Part { segments, l0, .. } = part;
+    let Part { segments, l0, clock, .. } = part;
+    let ticks = Ticks::new(clock);
     let Some(customer) = customer else {
         let with = |stem: &String| {
+            ticks.tick(1);
             let saved = segments.iter().filter_map(|s| s.dict().lookup_term(stem));
             saved.map(|(_, meta)| u64::from(meta.df)).sum::<u64>() + u64::from(l0.term_df(stem))
         };
         let documents = u64::from(part.live_docs());
         return Counts { documents, with: stems.iter().map(with).collect() };
     };
-    let (docs, with) = l0.customer_counts(customer, stems);
+    let (docs, with) = l0.customer_counts(customer, stems, clock);
     let mut counts =
         Counts { documents: u64::from(docs), with: with.into_iter().map(u64::from).collect() };
     for seg in segments {
         let Some((range, docs)) = CustomerRange::of(seg, customer) else { continue };
         counts.documents += u64::from(docs);
         for (n, stem) in counts.with.iter_mut().zip(stems) {
+            ticks.tick(1);
             let found = seg.dict().lookup_term(stem);
             *n += found.map_or(0, |(tid, meta)| u64::from(range.df(tid, meta)));
         }
@@ -442,7 +467,7 @@ pub(super) fn search(
     let count = |part: &Part<'_>| sent(count(*part, customer, &stems.all));
     // Added up as they come, because each is as long as the list of stems.
     let counts = if many {
-        parts.par_iter().map(count).reduce_with(Counts::add)
+        parts.par_iter().map(|part| part.clock.thread(|| count(part))).reduce_with(Counts::add)
     } else {
         parts.iter().map(count).reduce(Counts::add)
     };
@@ -467,6 +492,7 @@ pub(super) fn search(
                 rank(p, schema, req, Some(&weights), 0, limit, recorder.as_ref())
             },
             |req| rank(p, schema, req, Some(&weights), 0, 1, None),
+            p.clock,
         );
         let matched = *ranked.matched.take().unwrap_or_default();
         ((ranked, recorder.map(|r| r.finish(p.l0.len()))), (matched, to_count))
@@ -480,12 +506,13 @@ pub(super) fn search(
     } else {
         let scored = super::sorted::scored(req);
         sorted = super::sorted::page(parts, &matched, req, offset, limit, &|only, count| {
-            let restricted: Vec<(Part<'_>, &Only)> = parts.iter().copied().zip(only).collect();
-            let ranked = in_each(&restricted, parallel, |(part, only)| {
-                let part = Part { only: Some(only), ..part };
+            let only = parts.iter().zip(only);
+            let parts: Vec<_> =
+                only.map(|(&part, only)| Part { only: Some(only), ..part }).collect();
+            let ranked = in_each(&parts, parallel, |part| {
                 (rank(part, schema, &scored, Some(&weights), 0, count, None), None)
             });
-            best(parts, &ranked, SortBy::Relevance, 0, count, has_own)
+            best(&parts, &ranked, SortBy::Relevance, 0, count, has_own)
         });
         sorted.iter().map(|sorted| (sorted.index, sorted.hit)).collect()
     };
@@ -520,7 +547,7 @@ pub(super) fn search(
         own.push(read.into_iter().peekable());
         total_hits += ranked.total_hits;
         if let Some(counts) = ranked.facets {
-            merge_into_opt_facets(&mut facets, counts);
+            merge_into_opt_facets(&mut facets, counts, parts[index].clock);
         }
         profiles.extend(profile);
     }

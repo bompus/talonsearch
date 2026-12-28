@@ -2,7 +2,8 @@
 
 use crate::{
     bad_search, parse_get_search_query, percent_decode, push_cors, refuse, refuse_other_options,
-    write_failed, write_json_err, ConnGuard, HttpReply, IndexRegistry, Served, INDEX_DAMAGED,
+    write_failed, write_json_err, write_unanswered, ConnGuard, HttpReply, IndexRegistry, Served,
+    INDEX_DAMAGED,
 };
 use std::io::{ErrorKind, Write};
 use std::sync::atomic::Ordering;
@@ -10,7 +11,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use talonsearch_core::{DocMapper, IdsRequest, MatchingIds, SearchRequest};
 
-const OPTIONS: &str = "q, tenant_id, status, category, year_min, year_max, limit, correct_typos, strict_syntax, w_title, w_code, w_body";
+const OPTIONS: &str = "q, tenant_id, status, category, year_min, year_max, limit, correct_typos, strict_syntax, search_timeout_ms, w_title, w_code, w_body";
 /// An answer up to this size is sent like any other. Of a larger one, only so much is made at a time.
 const PIECE: usize = 64 * 1024;
 /// Large answers under way at once. Each keeps a bit for every document, and the files of its state of
@@ -126,14 +127,18 @@ pub(crate) fn dispatch(
         }
     };
     let started = Instant::now();
+    req.deadline = Some(reg.deadline());
     let mut found = match index.search_ids(&req, limit) {
         Ok(found) => found,
-        Err(e) => return write_failed(out, INDEX_DAMAGED, &e),
+        Err(e) => {
+            reg.slow.add(name, &req, started.elapsed(), Err(&e));
+            return write_unanswered(reg, out, &e);
+        }
     };
     let took = started.elapsed();
     index.times.add(&req.query, took);
     req.limit = found.left() as usize;
-    reg.slow.add(name, &req, took, found.total());
+    reg.slow.add(name, &req, took, Ok(found.total()));
 
     let is_packed = accepted.is_packed() && !found.are_texts();
     let mut length = 0;

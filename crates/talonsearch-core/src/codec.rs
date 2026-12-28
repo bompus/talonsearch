@@ -1,5 +1,6 @@
 use crate::block_zstd::{fill, make_room, unpack, Buffer, UnpackDict};
 use crate::checked::Checked;
+use crate::clock::{Ticks, LONG};
 use crate::dict::TermMeta;
 use crate::query::profile::count_position_block;
 use crate::schema::IndexSchema;
@@ -1261,7 +1262,8 @@ pub fn prepare_block_positions(
 }
 
 /// Ensures `cache.deltas` is decoded through `needed_end`, decoding only needed chunks/varints.
-#[inline]
+#[expect(clippy::inline_always, reason = "with two callers it is a call in the hot one")]
+#[inline(always)]
 fn ensure_deltas_decoded(
     bp: BitPacker4x,
     positions_mmap: &[u8],
@@ -1293,6 +1295,32 @@ fn ensure_deltas_decoded(
         decoded += 1;
     }
     cache.stream_cursor = c;
+}
+
+/// `extract_doc_positions` for a block with a long document, whose places are read a part at a time.
+#[cold]
+#[inline(never)]
+pub(crate) fn extract_long(
+    bp: BitPacker4x,
+    positions_mmap: &[u8],
+    cache: &mut DecodedPosBlock,
+    local_idx: usize,
+    out: &mut Vec<u32>,
+    ticks: &Ticks<'_>,
+) {
+    // A block in which each document has one place has no offsets.
+    let end =
+        if cache.all_single { local_idx + 1 } else { cache.doc_offsets[local_idx + 1] as usize };
+    let end = end.min(cache.total_positions);
+    while cache.deltas.len() < end {
+        ticks.look();
+        let part = end.min(cache.deltas.len() + LONG);
+        ensure_deltas_decoded(bp, positions_mmap, cache, part);
+    }
+    extract_doc_positions(bp, positions_mmap, cache, local_idx, out);
+    if out.len() > LONG {
+        ticks.look();
+    }
 }
 
 #[inline]

@@ -3,10 +3,10 @@
 //! phrase can be. All of this goes over a stretch of documents at a time.
 
 use super::combined::{List, Weigh, STRETCH};
+use super::PLACES_STEPS;
+use crate::clock::Ticks;
 use crate::codec::bm25f_score_from_qtf;
-use crate::memtable::{
-    bm25f_weighted_score, count_field_tfs, match_exact_phrase, match_phrase_with_slop,
-};
+use crate::memtable::{bm25f_weighted_score, count_field_tfs, find_phrase};
 
 const DOCS: usize = STRETCH as usize;
 /// Places of words that a phrase keeps at once, with 16 bytes for each, and entries of the tables that
@@ -86,15 +86,18 @@ struct Places {
 
 impl Places {
     /// Puts what was found in the order of the documents and places.
-    fn sort(&mut self, docs: usize) {
+    fn sort(&mut self, docs: usize, ticks: &Ticks<'_>) {
         self.ends.clear();
         self.ends.resize(docs + 1, 0);
         self.best.clear();
         self.best.resize(docs, 0.0);
-        for &(at, _, score) in &self.found {
-            self.ends[usize::from(at) + 1] += 1;
-            let best = &mut self.best[usize::from(at)];
-            *best = best.max(score);
+        for some in self.found.chunks(MOST_PLACES) {
+            ticks.tick_list(some.len() as u32);
+            for &(at, _, score) in some {
+                self.ends[usize::from(at) + 1] += 1;
+                let best = &mut self.best[usize::from(at)];
+                *best = best.max(score);
+            }
         }
         for at in 0..docs {
             self.ends[at + 1] += self.ends[at];
@@ -102,14 +105,17 @@ impl Places {
         self.sorted.clear();
         self.sorted.resize(self.found.len(), 0);
         // Each end is a start here, and moves to the end as places are put down.
-        for &(at, place, _) in &self.found {
-            let to = &mut self.ends[usize::from(at)];
-            self.sorted[*to as usize] = place;
-            *to += 1;
+        for some in self.found.chunks(MOST_PLACES) {
+            ticks.tick_list(some.len() as u32);
+            for &(at, place, _) in some {
+                let to = &mut self.ends[usize::from(at)];
+                self.sorted[*to as usize] = place;
+                *to += 1;
+            }
         }
         for at in 0..docs {
             let (start, end) = self.range(at);
-            self.sorted[start..end].sort_unstable();
+            ticks.sort(&mut self.sorted[start..end], u32::cmp);
         }
         // After one very large document its room is given back.
         self.found.clear();
@@ -215,6 +221,7 @@ impl<'a, L: List> CutPhrase<'a, L> {
         (from, to): (usize, usize),
         weigh: Weigh,
         buffer: &mut Vec<u32>,
+        ticks: &Ticks<'_>,
     ) -> bool {
         let (first, asked, ranks) = (self.rank(from), &self.asked, &self.ranks);
         let docs = if to < DOCS {
@@ -231,7 +238,8 @@ impl<'a, L: List> CutPhrase<'a, L> {
                 if !fits {
                     return;
                 }
-                list.places(buffer);
+                ticks.tick(PLACES_STEPS);
+                list.places(buffer, ticks);
                 fits = buffer.len() <= left;
                 if !fits {
                     return;
@@ -254,7 +262,7 @@ impl<'a, L: List> CutPhrase<'a, L> {
             }
         }
         // Slots that share the places of another keep none of their own.
-        self.order.iter().for_each(|&slot| self.places[slot].sort(docs));
+        self.order.iter().for_each(|&slot| self.places[slot].sort(docs, ticks));
         #[cfg(test)]
         if docs > 1 {
             let kept = |p: &Places| p.sorted.len() + p.ends.capacity() + p.best.capacity();
@@ -265,7 +273,13 @@ impl<'a, L: List> CutPhrase<'a, L> {
     }
 
     /// Finds all matches in the stretch that has `doc`.
-    pub(super) fn read(&mut self, doc: u32, weigh: Weigh, buffer: &mut Vec<u32>) {
+    pub(super) fn read(
+        &mut self,
+        doc: u32,
+        weigh: Weigh,
+        buffer: &mut Vec<u32>,
+        ticks: &Ticks<'_>,
+    ) {
         let start = doc / STRETCH * STRETCH;
         if start == self.start {
             return;
@@ -279,6 +293,7 @@ impl<'a, L: List> CutPhrase<'a, L> {
                 if *next >= start + STRETCH {
                     continue;
                 }
+                ticks.tick(PLACES_STEPS);
                 let mut any = false;
                 let mut list = (self.slots[slot].open)(word);
                 let stopped = self.seen.each_of(&mut list, start, (0, DOCS), |_, at| {
@@ -316,8 +331,8 @@ impl<'a, L: List> CutPhrase<'a, L> {
             Some(from).filter(|&at| at < DOCS).and_then(|at| self.asked.first_from(at))
         {
             let to = self.end_of(first, docs);
-            if self.read_places(&used, (first, to), weigh, buffer) {
-                self.match_places((first, to));
+            if self.read_places(&used, (first, to), weigh, buffer, ticks) {
+                self.match_places((first, to), ticks);
                 from = to;
                 docs = most.min(docs * 2);
             } else {
@@ -327,12 +342,13 @@ impl<'a, L: List> CutPhrase<'a, L> {
     }
 
     /// Leaves the documents `from..to` in which the words stand together, with their scores.
-    fn match_places(&mut self, (from, to): (usize, usize)) {
+    fn match_places(&mut self, (from, to): (usize, usize), ticks: &Ticks<'_>) {
         let mut slices: Vec<&[u32]> = Vec::with_capacity(self.same.len());
         let mut at = self.asked.first_from(from);
         let mut number = 0;
         while let Some(here) = at.filter(|&here| here < to) {
             at = if here + 1 < DOCS { self.asked.first_from(here + 1) } else { None };
+            ticks.tick(PLACES_STEPS);
             let mut score = 0.0f32;
             slices.clear();
             for &slot in &self.same {
@@ -343,10 +359,8 @@ impl<'a, L: List> CutPhrase<'a, L> {
             number += 1;
             let found = if slices.iter().any(|s| s.is_empty()) {
                 None
-            } else if self.slop == 0 {
-                match_exact_phrase(&slices)
             } else {
-                match_phrase_with_slop(&slices, self.slop)
+                find_phrase(&slices, self.slop, ticks)
             };
             match found {
                 Some((in_title, _)) => {

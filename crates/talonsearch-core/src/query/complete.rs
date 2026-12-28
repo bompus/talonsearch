@@ -8,13 +8,14 @@ use super::cursor::{PostingCursor, ScoredMeta};
 use super::filter::resolve_filter_cached;
 use super::{Part, PARALLEL_SEG_THRESHOLD};
 use crate::analyzer::{
-    irregular_singulars, is_irregular_plural, lowercase, with_lower, words, Analyzer,
+    for_each_token_span, irregular_singulars, is_irregular_plural, lowercase, with_lower, Analyzer,
 };
+use crate::clock::{Clock, Ticks};
 use crate::dict::{TermMeta, TermStringCache};
 use crate::doc::{DocInput, FieldMask, FilterSpec, MAX_QUERY_BYTES};
 use crate::fold::{in_word, is_mark, shown, with_ending};
 use crate::mapping::DocMapper;
-use crate::memtable::{L0Memtable, TableFilter};
+use crate::memtable::TableFilter;
 use crate::schema::{IndexSchema, StemmerMode};
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
 use crate::text_query;
@@ -31,6 +32,11 @@ use std::sync::Arc;
 const MAX_WORDS: u32 = 65_536;
 /// Documents of a word that are looked at to count it. More are estimated from these.
 const STEPS: usize = 256;
+/// Bytes of the longest word that is shown. A text without spaces can be one word of many MB, which nobody means
+/// by its first letters.
+const LONGEST: usize = 1 << 16;
+/// What such a count is for the clock.
+const COUNT_STEPS: u32 = 8;
 /// Most words that one segment names, and most times in one call that a segment counts a word that it has
 /// not named. Codes that are each in one document would otherwise all be compared.
 const MOST_NAMED: usize = 512;
@@ -50,14 +56,19 @@ const MEMORY: usize = usize::MAX;
 type Found = (String, f64, Vec<Place>);
 
 /// The documents of a segment that the filter allows and that are not deleted.
-fn allowed(seg: &MmapSegment, filter: &FilterSpec, deleted: &SegmentTombstones) -> RoaringBitmap {
+fn allowed(
+    seg: &MmapSegment,
+    filter: &FilterSpec,
+    deleted: &SegmentTombstones,
+    ticks: &Ticks<'_>,
+) -> RoaringBitmap {
     let range = |first, end| {
         let mut docs = RoaringBitmap::new();
         docs.insert_range(first..end);
         docs
     };
     let all = || range(0, seg.meta.doc_count);
-    let docs = match resolve_filter_cached(seg, filter) {
+    let docs = match resolve_filter_cached(seg, filter, ticks) {
         None => all(),
         Some(CachedFilter::Empty) => RoaringBitmap::new(),
         Some(CachedFilter::Range(first, last)) => range(first, last + 1),
@@ -107,6 +118,7 @@ struct Words<'a> {
     /// The first `named` have been told, the most common first.
     counted: Vec<(f64, u32, Vec<u32>)>,
     named: usize,
+    clock: &'a Clock,
 }
 
 impl<'a> Words<'a> {
@@ -117,6 +129,7 @@ impl<'a> Words<'a> {
         allowed: RoaringBitmap,
         starts: &[String],
         short: &[String],
+        clock: &'a Clock,
     ) -> Self {
         let mut all = Vec::new();
         if !allowed.is_empty() {
@@ -130,7 +143,7 @@ impl<'a> Words<'a> {
             }
             all.sort_unstable_by(|a, b| b.cmp(a));
         }
-        Self { at, seg, allowed, all, next: 0, counted: Vec::new(), named: 0 }
+        Self { at, seg, allowed, all, next: 0, counted: Vec::new(), named: 0, clock }
     }
 
     /// Tells more words, until the `want` most common are known.
@@ -149,6 +162,7 @@ impl<'a> Words<'a> {
                 best.peek().map_or(0.0, |n| n.0 .0)
             }
         };
+        let ticks = Ticks::new(self.clock);
         let mut least = self.counted.iter().fold(0.0, |_, w| add(w.0));
         while let Some(&(docs, tid)) = self.all.get(self.next) {
             // Neither this word nor any after it is in more documents.
@@ -156,6 +170,7 @@ impl<'a> Words<'a> {
                 break;
             }
             self.next += 1;
+            ticks.tick(COUNT_STEPS);
             let (n, places) = count(self.seg, &self.allowed, self.seg.dict().term_meta(tid));
             if n > 0.0 {
                 least = add(n);
@@ -236,7 +251,7 @@ impl Known {
 /// The same of the documents in memory, all of them.
 fn in_memory(
     index: usize,
-    l0: &L0Memtable,
+    &Part { l0, clock, .. }: &Part<'_>,
     filter: &FilterSpec,
     starts: &[String],
     short: &[String],
@@ -249,10 +264,18 @@ fn in_memory(
             || short.binary_search_by(|s| s.as_str().cmp(stem)).is_ok()
     };
     let mut found = Vec::new();
+    let ticks = Ticks::new(clock);
     for part in l0.read().iter() {
-        let filter = TableFilter::new(part, filter);
+        let filter = TableFilter::new(part, filter, &ticks);
+        let is_asked = |stem: &str| {
+            ticks.tick(1);
+            is_asked(stem)
+        };
         for (stem, docs) in part.postings.iter().filter(|(stem, _)| is_asked(stem)) {
-            let allowed = |&d: &u32| part.allows(d, &filter);
+            let allowed = |&d: &u32| {
+                ticks.tick(1);
+                part.allows(d, &filter)
+            };
             let docs = docs.iter().map(|&p| p.local_idx()).filter(allowed);
             let slots = docs.clone().map(|d| part.base + d);
             let places: Vec<Place> = slots.take(PLACES).map(|slot| (index, MEMORY, slot)).collect();
@@ -267,27 +290,42 @@ fn in_memory(
 /// For each stem, the words in some texts that start with what was typed, and how often.
 type Forms = FxHashMap<String, FxHashMap<String, u32>>;
 
-fn read_forms(doc: &DocInput, typed: &str, analyzer: Analyzer, forms: &mut Forms) {
+fn read_forms(
+    doc: &DocInput,
+    typed: &str,
+    analyzer: Analyzer,
+    forms: &mut Forms,
+    ticks: &Ticks<'_>,
+) {
     for text in [&doc.title, &doc.code, &doc.body] {
-        for written in words(text) {
+        for_each_token_span(text, ticks, |_, start, end| {
+            let written = &text[start..end];
+            if written.len() > LONGEST {
+                return true;
+            }
             with_lower(written, |word| {
                 if word.len() > typed.len() && word.starts_with(typed) {
                     let known = forms.entry(analyzer.stem_lower(word).into_owned()).or_default();
                     *known.entry(shown(written)).or_default() += 1;
                 }
             });
-        }
+            true
+        });
     }
 }
 
 /// The words of an index that start with `typed`, as they are spelled there. Each segment gives those of
 /// about `MAX_WORDS` words at most.
 fn spelled_from(parts: &[Part<'_>], typed: &str) -> Vec<String> {
-    let mut found: Vec<String> =
-        parts.iter().flat_map(|part| part.l0.words(|word| word.starts_with(typed))).collect();
-    for infix in parts.iter().flat_map(|part| part.segments).map(|segment| segment.infix()) {
+    let mut found: Vec<String> = parts
+        .iter()
+        .flat_map(|part| part.l0.words(part.clock, |word| word.starts_with(typed)))
+        .collect();
+    let segments = parts.iter().flat_map(|p| p.segments.iter().map(|s| (s, Ticks::new(p.clock))));
+    for (infix, ticks) in segments.map(|(s, ticks)| (s.infix(), ticks)) {
         let before = found.len();
         for block in infix.blocks_with_prefix(typed.as_bytes()) {
+            ticks.tick(1);
             infix.for_each_in_block(block, typed.len()..usize::MAX, |word, _| {
                 if word.starts_with(typed.as_bytes()) {
                     found.extend(std::str::from_utf8(word).map(str::to_owned));
@@ -329,6 +367,7 @@ pub(crate) fn complete<'a>(
     limit: usize,
 ) -> io::Result<Vec<String>> {
     parts.iter().flat_map(|p| p.segments).try_for_each(|s| s.check_filter(filter))?;
+    let Some(clock) = parts.first().map(|p| p.clock) else { return Ok(Vec::new()) };
     let before = q.trim_end_matches(in_word);
     let written = &q[before.len()..];
     // A letter with its marks can take several times the bytes of the plain one.
@@ -390,19 +429,26 @@ pub(crate) fn complete<'a>(
     let mut want = limit * 2;
     let start =
         |&(at, seg, deleted): &((usize, usize), &'a Arc<MmapSegment>, &SegmentTombstones)| {
-            let mut words = Words::new(at, seg, allowed(seg, filter, deleted), &starts, &short);
+            let mut words = Words::new(
+                at,
+                seg,
+                allowed(seg, filter, deleted, &Ticks::new(clock)),
+                &starts,
+                &short,
+                clock,
+            );
             let named = words.name(want);
             (words, named)
         };
     let many = segments.len() >= PARALLEL_SEG_THRESHOLD;
     let (mut segments, mut named): (Vec<Words<'_>>, Vec<Vec<Found>>) = if many {
-        segments.par_iter().map(start).unzip()
+        segments.par_iter().map(|x| clock.thread(|| start(x))).unzip()
     } else {
         segments.iter().map(start).unzip()
     };
     let mut all: FxHashMap<String, Known> = FxHashMap::default();
     for (p, part) in parts.iter().enumerate() {
-        for (stem, n, places) in in_memory(p, part.l0, filter, &starts, &short) {
+        for (stem, n, places) in in_memory(p, part, filter, &starts, &short) {
             all.entry(stem).or_default().add(n, places);
         }
     }
@@ -473,14 +519,16 @@ pub(crate) fn complete<'a>(
         }
         debug_assert!(counts <= MOST_COUNTS);
         let count = |(stem, known, left): &mut (&String, &mut Known, Vec<usize>)| {
+            let ticks = Ticks::new(clock);
             for i in left.drain(..) {
+                ticks.tick(COUNT_STEPS);
                 let (n, places) = segments[i].count(stem);
                 known.segments.push(i);
                 known.add(n, places);
             }
         };
         if ask.iter().map(|(_, _, left)| left.len()).sum::<usize>() >= PARALLEL_COUNTS {
-            ask.par_iter_mut().for_each(count);
+            ask.par_iter_mut().for_each(|x| clock.thread(|| count(x)));
         } else {
             ask.iter_mut().for_each(count);
         }
@@ -507,12 +555,14 @@ pub(crate) fn complete<'a>(
                 if others.contains(stem) || forms.get(stem).is_some_and(fits) {
                     break;
                 }
+                let ticks = Ticks::new(clock);
+                ticks.look();
                 let doc = match parts[index].segments.get(segment) {
                     Some(segment) => Some(segment.get_doc_by_internal_id(doc)?),
                     None => parts[index].l0.doc_at(doc),
                 };
                 if let Some(doc) = doc {
-                    read_forms(&doc, &typed, analyzer, &mut forms);
+                    read_forms(&doc, &typed, analyzer, &mut forms, &ticks);
                 }
             }
             // One with the accents that were typed, of those the most common form, and of two equally
@@ -534,7 +584,7 @@ pub(crate) fn complete<'a>(
         want = (want * 4).min(MOST_NAMED);
         let name = |words: &mut Words<'_>| words.name(want);
         named = if many {
-            segments.par_iter_mut().map(name).collect()
+            segments.par_iter_mut().map(|x| clock.thread(|| name(x))).collect()
         } else {
             segments.iter_mut().map(name).collect()
         };

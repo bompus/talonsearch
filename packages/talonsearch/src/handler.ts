@@ -697,6 +697,11 @@ export function createTalonHandler(
       if (err instanceof BadRequestError) {
         return jsonResponse(400, { ok: false, code: err.code, error: err.message }, corsOrigin);
       }
+      // Of an index here or of a server. The caller can ask for less and gets an answer then.
+      if (err instanceof Error && "code" in err && err.code === "search_timeout") {
+        const error = err instanceof TalonHttpError ? err.detail : err.message;
+        return jsonResponse(503, { ok: false, code: err.code, error }, corsOrigin);
+      }
       if (err instanceof TalonHttpError && err.status >= 400 && err.status < 500) {
         return jsonResponse(
           err.status,

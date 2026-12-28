@@ -19,23 +19,24 @@ mod plan;
 pub(crate) mod profile;
 mod scorers;
 mod sorted;
+#[cfg(test)]
+mod stop_tests;
 mod suggest;
 
 pub(crate) use complete::complete;
 pub(crate) use filter::add_live_ids;
-pub use filter::build_filter_bitmap;
 pub use ids::{pack_json, push_number, MatchingIds};
 pub use pages::{HitPages, IndexState};
-pub(crate) use scorers::{ScoreWindow, WINDOW, WINDOW_LAST};
+pub(crate) use scorers::{ScoreWindow, PLACES_STEPS, WINDOW, WINDOW_LAST, WINDOW_STEPS};
 
 use self::counts::{count, rank_and_match, Matched};
 use self::cursor::{
     just_below, Cutoff, InternalHit, PostingCursor, ScoredDoc, ScoredMeta, SharedBest,
 };
-use self::expand::{expand_everywhere, expand_weighed, Expanded, Pattern, Searched};
+use self::expand::{expand_everywhere, expand_weighed, Expanded, Lookup, Pattern, Searched};
 use self::filter::{build_excluded_bitmap, compute_facets, merge_facets, resolve_filter_cached};
 use self::many::Weights;
-use self::marks::Marks;
+use self::marks::{with_stem, Marks};
 use self::phrase::search_l1_phrase_scored;
 use self::profile::{Instant, Recorder};
 use self::scorers::{
@@ -43,8 +44,9 @@ use self::scorers::{
     search_l1_terms_general,
 };
 use self::sorted::{Only, SortedHit};
-use crate::analyzer::{lowercase, Analyzer};
+use crate::analyzer::{for_each_token_span, lowercase, Analyzer};
 use crate::checked::whole;
+use crate::clock::{Clock, Ticks, LONG};
 use crate::codec::{bm25f_score_from_qtf, from_whole_score, idf, pack_bm25f_tf, whole_score};
 use crate::combined::{change_words, simplified};
 use crate::dict::TermMeta;
@@ -127,6 +129,7 @@ const PARALLEL_SEG_THRESHOLD: usize = 4;
 fn run_segments_scored<F>(
     segments: &[Arc<MmapSegment>],
     tombstones: &[SegmentTombstones],
+    clock: &Clock,
     filter: &FilterSpec,
     exclude_stems: &[String],
     fetch_limit: usize,
@@ -164,7 +167,7 @@ fn run_segments_scored<F>(
         }
         let resolved = match only.map(|only| &only.segments[seg_idx]) {
             None if allows_all => None,
-            None => resolve_filter_cached(seg, filter),
+            None => resolve_filter_cached(seg, filter, start.ticks),
             Some(only) if only.is_empty() => Some(CachedFilter::Empty),
             Some(only) => Some(CachedFilter::Bitmap(Arc::new(only.clone()))),
         };
@@ -193,7 +196,8 @@ fn run_segments_scored<F>(
         let merged_ts_owned = if exclude_stems.is_empty() {
             None
         } else {
-            let excl = build_excluded_bitmap(seg, exclude_stems, filter_bm, filter_range);
+            let excl =
+                build_excluded_bitmap(seg, exclude_stems, filter_bm, filter_range, start.ticks);
             (!excl.is_empty()).then(|| base_ts.with_union_bitmap(&excl))
         };
         let active_ts = merged_ts_owned.as_ref().unwrap_or(base_ts);
@@ -207,7 +211,7 @@ fn run_segments_scored<F>(
             start,
             need_facets.then_some(&mut facet_bm),
         );
-        let seg_hits: Vec<InternalHit> = scored
+        let mut seg_hits: Vec<InternalHit> = scored
             .into_iter()
             .map(|sd| InternalHit {
                 ext_id: seg.external_id(sd.doc_id),
@@ -215,12 +219,18 @@ fn run_segments_scored<F>(
                 seg_idx,
                 internal_doc: sd.doc_id,
                 body_pos: sd.body_pos,
-                sort_year: if need_sort_year { seg.year(sd.doc_id) } else { 0 },
+                sort_year: 0,
             })
             .collect();
+        if need_sort_year {
+            let years = seg.years(seg_hits.iter().map(|hit| hit.internal_doc), start.ticks);
+            seg_hits.iter_mut().zip(years).for_each(|(hit, year)| hit.sort_year = year);
+        }
         let seg_facets = facet_bm.map(|docs| {
+            // Goes through what was found once.
+            start.ticks.tick_list(seg.meta.doc_count);
             Box::new(FoundIn {
-                built_in: built_in.then(|| compute_facets(seg, &docs, filter)),
+                built_in: built_in.then(|| compute_facets(seg, &docs, filter, start.ticks)),
                 docs: matched.then_some(docs),
             })
         });
@@ -252,8 +262,10 @@ fn run_segments_scored<F>(
             .enumerate()
             .map(|(seg_idx, (seg, ts))| {
                 let live = can_share_threshold.then_some(&best);
-                let start = Cutoff { at_start: 0.0, live };
-                let (seg_hits, seg_total, seg_facets) = run_one(seg_idx, seg, ts, start);
+                let ticks = Ticks::new(clock);
+                let start = Cutoff { at_start: 0.0, live, ticks: &ticks };
+                let (seg_hits, seg_total, seg_facets) =
+                    clock.thread(|| run_one(seg_idx, seg, ts, start));
                 if can_share_threshold && fetch_limit > 0 && seg_hits.len() >= fetch_limit {
                     best.raise(seg_hits[fetch_limit - 1].score);
                 }
@@ -264,7 +276,7 @@ fn run_segments_scored<F>(
             *total_hits += seg_total;
             all_hits.append(&mut seg_hits);
             if let Some(found) = seg_facets {
-                merged_facets.add_segment(seg_idx, *found);
+                merged_facets.add_segment(seg_idx, *found, clock);
             }
         }
         if let Some(r) = recorder {
@@ -273,19 +285,21 @@ fn run_segments_scored<F>(
         return;
     }
 
+    let ticks = Ticks::new(clock);
     let mut running_thr = RunningThreshold::new(if can_share_threshold { fetch_limit } else { 0 });
     for (seg_idx, (seg, ts)) in segments.iter().zip(tombstones).enumerate() {
         // Just under the last kept score: a doc that equals it can still rank first in its place.
         let at_start = if can_share_threshold { running_thr.lower_bound() } else { 0.0 };
         let (mut seg_hits, seg_total, seg_facets) =
-            run_one(seg_idx, seg, ts, Cutoff { at_start, live: None });
+            run_one(seg_idx, seg, ts, Cutoff { at_start, live: None, ticks: &ticks });
         *total_hits += seg_total;
-        if can_share_threshold {
+        // After the last segment, nobody asks for it.
+        if can_share_threshold && seg_idx + 1 < segments.len() {
             running_thr.push_hits(&seg_hits);
         }
         all_hits.append(&mut seg_hits);
         if let Some(found) = seg_facets {
-            merged_facets.add_segment(seg_idx, *found);
+            merged_facets.add_segment(seg_idx, *found, clock);
         }
     }
     if let Some(r) = recorder {
@@ -357,18 +371,23 @@ impl<'a> CustomerRange<'a> {
 fn customer_idfs(
     segments: &[Arc<MmapSegment>],
     l0: &L0Memtable,
+    clock: &Clock,
     customer: u32,
     stems: &[String],
     found: impl Fn(usize, usize) -> Option<(u32, TermMeta)> + Sync,
 ) -> Vec<f32> {
-    let (mut all, mut dfs) = l0.customer_counts(customer, stems);
+    let (mut all, mut dfs) = l0.customer_counts(customer, stems, clock);
     let count = |(si, seg): (usize, &Arc<MmapSegment>)| {
         let (range, docs) = CustomerRange::of(seg, customer)?;
-        let df = |i| found(si, i).map_or(0, |(tid, meta)| range.df(tid, meta));
+        let ticks = Ticks::new(clock);
+        let df = |i| {
+            ticks.tick(1);
+            found(si, i).map_or(0, |(tid, meta)| range.df(tid, meta))
+        };
         Some((docs, (0..stems.len()).map(df).collect::<Vec<_>>()))
     };
     let counts: Vec<_> = if segments.len() * stems.len() >= 32 {
-        segments.par_iter().enumerate().with_min_len(4).map(count).collect()
+        segments.par_iter().enumerate().with_min_len(4).map(|x| clock.thread(|| count(x))).collect()
     } else {
         segments.iter().enumerate().map(count).collect()
     };
@@ -391,6 +410,8 @@ pub(crate) struct Part<'a> {
     pub(crate) l0_excluded: Option<&'a FxHashSet<u32>>,
     /// The only documents that a search looks at. They have to pass its filter.
     pub(crate) only: Option<&'a Only>,
+    /// Says when the search has to be done.
+    pub(crate) clock: &'a Clock,
 }
 
 impl<'a> Part<'a> {
@@ -399,8 +420,9 @@ impl<'a> Part<'a> {
         segments: &'a [Arc<MmapSegment>],
         tombstones: &'a [SegmentTombstones],
         l0: &'a L0Memtable,
+        clock: &'a Clock,
     ) -> Self {
-        Self { name, segments, tombstones, l0, l0_excluded: None, only: None }
+        Self { name, segments, tombstones, l0, l0_excluded: None, only: None, clock }
     }
 
     fn live_docs(&self) -> u32 {
@@ -476,7 +498,8 @@ pub fn execute_search_multi(
     req: &SearchRequest,
     keys: bool,
 ) -> io::Result<SearchResponse> {
-    let part = [Part::new(None, segments, tombstones, l0)];
+    let clock = req.clock();
+    let part = [Part::new(None, segments, tombstones, l0, &clock)];
     whole(|| execute_corrected(&part, schema, req, keys, false))
 }
 
@@ -546,7 +569,8 @@ pub fn execute_search_multi_unclamped(
     req: &SearchRequest,
     keys: bool,
 ) -> io::Result<SearchResponse> {
-    let part = [Part::new(None, segments, tombstones, l0)];
+    let clock = req.clock();
+    let part = [Part::new(None, segments, tombstones, l0, &clock)];
     whole(|| execute_corrected(&part, schema, req, keys, true))
 }
 
@@ -596,6 +620,7 @@ fn execute_search_multi_inner(
                     *require_all,
                     *field_mask,
                     limit.min(documents(segments, l0)),
+                    part.clock,
                 ));
             }
         }
@@ -639,6 +664,7 @@ fn rank_with_own(
             rank(part, schema, req, None, offset, limit, recorder)
         },
         |req| rank(part, schema, req, None, 0, 1, None),
+        part.clock,
     );
     let matched = [*ranked.matched.take().unwrap_or_default()];
     let counts = count(&[part], to_count.as_ref().map_or(&matched, std::slice::from_ref), req);
@@ -724,9 +750,9 @@ struct Gathered<'a> {
 
 impl Gathered<'_> {
     #[inline(never)]
-    fn add_segment(&mut self, at: usize, found: FoundIn) {
+    fn add_segment(&mut self, at: usize, found: FoundIn, clock: &Clock) {
         if let (Some(sum), Some(counts)) = (&mut self.built_in, found.built_in) {
-            merge_facets(sum, counts);
+            merge_facets(sum, counts, &Ticks::new(clock));
         }
         if let (Some(matched), Some(docs)) = (&mut self.matched, found.docs) {
             matched.segments.push((at, docs));
@@ -741,9 +767,9 @@ impl Gathered<'_> {
         })
     }
 
-    fn add_memory(&mut self, found: L0Counts) {
+    fn add_memory(&mut self, found: L0Counts, clock: &Clock) {
         if let (Some(sum), Some(counts)) = (&mut self.built_in, found.built_in) {
-            merge_facets(sum, counts);
+            merge_facets(sum, counts, &Ticks::new(clock));
         }
         if let (Some(matched), Some(slots)) = (&mut self.matched, found.slots) {
             matched.slots = slots;
@@ -808,7 +834,7 @@ fn rank(
     limit: usize,
     recorder: Option<&Recorder>,
 ) -> Ranked {
-    let Part { segments, tombstones, l0, l0_excluded, .. } = part;
+    let Part { segments, tombstones, l0, l0_excluded, clock, .. } = part;
     // Scorers make room for this many hits, and a caller can ask for any number. More than all documents,
     // because writes go on: a batch can come in, and a replaced document is in two places for a moment.
     let most = documents(segments, l0) + 2 * HUGE_BATCH_DOCS;
@@ -879,7 +905,7 @@ fn rank(
             if let Some(weights) = weights {
                 global_idfs = weights.of(&flat_stems);
             } else if let Some(customer) = req.filter.one_customer() {
-                global_idfs = customer_idfs(segments, l0, customer, &flat_stems, |s, i| {
+                global_idfs = customer_idfs(segments, l0, clock, customer, &flat_stems, |s, i| {
                     cached_seg_metas[s][i]
                 });
             }
@@ -918,6 +944,7 @@ fn rank(
             run_segments_scored(
                 segments,
                 tombstones,
+                clock,
                 &req.filter,
                 &exclude_stems,
                 fetch_limit,
@@ -957,6 +984,7 @@ fn rank(
                             filter_range,
                             ts,
                             fetch_limit,
+                            start.ticks,
                             facet_bm_out,
                         )
                     } else {
@@ -1032,6 +1060,7 @@ fn rank(
                     let groups: Vec<Vec<usize>> =
                         groups.iter().map(|g| g.iter().filter_map(at).collect()).collect();
                     l0.search_synonym_and(
+                        clock,
                         &groups,
                         &flat_stems,
                         Some(&global_idfs),
@@ -1046,6 +1075,7 @@ fn rank(
                     )
                 } else {
                     l0.search_terms(
+                        clock,
                         &flat_stems,
                         Some(&global_idfs),
                         *require_all && !has_syn,
@@ -1064,7 +1094,7 @@ fn rank(
                 all_hits
                     .extend(l0_hits.into_iter().map(|h| in_memory_like_segments(h, custom_sort)));
                 if let Some(fc) = l0_fc {
-                    merged_facets.add_memory(fc);
+                    merged_facets.add_memory(fc, clock);
                 }
             }
             (flat_stems, HighlightMode::Terms, *highlight)
@@ -1076,6 +1106,7 @@ fn rank(
             let planner = plan::Planner {
                 segments,
                 l0,
+                clock,
                 schema,
                 analyzer,
                 documents: total_corpus_docs,
@@ -1093,6 +1124,7 @@ fn rank(
             run_segments_scored(
                 segments,
                 tombstones,
+                clock,
                 &req.filter,
                 &exclude_stems,
                 fetch_limit,
@@ -1124,6 +1156,7 @@ fn rank(
                 let mut l0_fc = merged_facets.for_memory();
                 let (l0_hits, l0_total) = combined::search_memory(
                     l0,
+                    clock,
                     &plan,
                     &req.filter,
                     l0_exclude,
@@ -1134,7 +1167,7 @@ fn rank(
                 total_hits += l0_total;
                 all_hits.extend(l0_hits.into_iter().map(|h| in_memory_like_segments(h, !by_score)));
                 if let Some(fc) = l0_fc {
-                    merged_facets.add_memory(fc);
+                    merged_facets.add_memory(fc, clock);
                 }
             }
             if planner.keep {
@@ -1154,7 +1187,8 @@ fn rank(
                 if let Some(weights) = weights {
                     idfs = weights.of(&stems);
                 } else if let Some(customer) = req.filter.one_customer() {
-                    idfs = customer_idfs(segments, l0, customer, &stems, |s, i| per_seg[s][i]);
+                    idfs =
+                        customer_idfs(segments, l0, clock, customer, &stems, |s, i| per_seg[s][i]);
                 }
                 (Some(idfs), per_seg)
             };
@@ -1167,6 +1201,7 @@ fn rank(
                 run_segments_scored(
                     segments,
                     tombstones,
+                    clock,
                     &req.filter,
                     &exclude_stems,
                     fetch_limit,
@@ -1204,6 +1239,7 @@ fn rank(
                 if !l0_empty {
                     let mut l0_fc = merged_facets.for_memory();
                     let (l0_hits, l0_total) = l0.search_phrase(
+                        clock,
                         &stems,
                         *slop,
                         *field_mask,
@@ -1219,7 +1255,7 @@ fn rank(
                     total_hits += l0_total;
                     all_hits.extend(l0_hits.into_iter().map(InternalHit::in_memory));
                     if let Some(fc) = l0_fc {
-                        merged_facets.add_memory(fc);
+                        merged_facets.add_memory(fc, clock);
                     }
                 }
             }
@@ -1231,6 +1267,7 @@ fn rank(
             execute_expanded_multi(
                 segments,
                 tombstones,
+                clock,
                 l0,
                 weights,
                 bp,
@@ -1259,6 +1296,7 @@ fn rank(
             execute_expanded_multi(
                 segments,
                 tombstones,
+                clock,
                 l0,
                 weights,
                 bp,
@@ -1292,6 +1330,7 @@ fn rank(
                     execute_expanded_multi(
                         segments,
                         tombstones,
+                        clock,
                         l0,
                         weights,
                         bp,
@@ -1316,6 +1355,7 @@ fn rank(
                     execute_infix_and_multi(
                         segments,
                         tombstones,
+                        clock,
                         l0,
                         weights,
                         bp,
@@ -1345,6 +1385,7 @@ fn rank(
             execute_expanded_multi(
                 segments,
                 tombstones,
+                clock,
                 l0,
                 weights,
                 bp,
@@ -1373,6 +1414,7 @@ fn rank(
             run_segments_scored(
                 segments,
                 tombstones,
+                clock,
                 &req.filter,
                 &exclude_stems,
                 fetch_limit,
@@ -1384,7 +1426,7 @@ fn rank(
                 &mut total_hits,
                 &mut merged_facets,
                 recorder,
-                |_seg_idx, seg, ts, filter_bm, filter_range, _thr, facet_bm_out| {
+                |_seg_idx, seg, ts, filter_bm, filter_range, start, facet_bm_out| {
                     search_l1_match_all(
                         seg,
                         req.sort_by,
@@ -1393,12 +1435,14 @@ fn rank(
                         ts,
                         fetch_limit,
                         facet_bm_out,
+                        start.ticks,
                     )
                 },
             );
             if !l0_empty {
                 let mut l0_fc = merged_facets.for_memory();
                 let (l0_hits, l0_total) = l0.search_match_all(
+                    clock,
                     &req.filter,
                     l0_exclude,
                     req.sort_by,
@@ -1408,7 +1452,7 @@ fn rank(
                 total_hits += l0_total;
                 all_hits.extend(l0_hits.into_iter().map(InternalHit::in_memory));
                 if let Some(fc) = l0_fc {
-                    merged_facets.add_memory(fc);
+                    merged_facets.add_memory(fc, clock);
                 }
             }
             (Vec::new(), HighlightMode::Terms, false)
@@ -1547,7 +1591,9 @@ fn order_equal<K: Ord + Copy>(
 #[cold]
 #[inline(never)]
 fn order_equal_with_own(part: Part<'_>, hits: &mut [InternalHit], need: usize) {
+    let ticks = Ticks::new(part.clock);
     let key = |h: &InternalHit| {
+        ticks.tick(1);
         let (tenant, status, year, id) = part.canonical_key(h).0;
         ((tenant, status, year, part.own_key(h), id), 0)
     };
@@ -1576,7 +1622,7 @@ fn read_hits(
     page: &[InternalHit],
     words: &SearchedWords,
 ) -> io::Result<Vec<SearchHit>> {
-    let Part { segments, l0, .. } = part;
+    let Part { segments, l0, clock, .. } = part;
     let SearchedWords { highlight_stems, pattern_stems, combined, .. } = words;
     let SearchedWords { highlight_mode, want_highlight, total_corpus_docs, .. } = *words;
     let mut hits: Vec<SearchHit> = page
@@ -1595,6 +1641,7 @@ fn read_hits(
 
     let (pre, post) = (req.highlight_pre.as_deref(), req.highlight_post.as_deref());
     let snippet = SnippetOpts::new(pre, post, req.snippet_chars);
+    let ticks = &Ticks::new(clock);
     let marks = Marks::new(
         highlight_stems,
         pattern_stems,
@@ -1603,6 +1650,7 @@ fn read_hits(
         req,
         schema.stemmer,
         snippet,
+        ticks,
     );
 
     // Deferred post-merge highlighting, doc hydration & explanation: touches ONLY the final
@@ -1623,7 +1671,9 @@ fn read_hits(
             if let Some(known) = &words.idfs {
                 idfs.clone_from(known);
             } else if let Some(customer) = req.filter.one_customer() {
-                idfs = customer_idfs(segments, l0, customer, highlight_stems, |s, i| found[s][i]);
+                idfs = customer_idfs(segments, l0, clock, customer, highlight_stems, |s, i| {
+                    found[s][i]
+                });
             }
             let stems = highlight_stems.iter().cloned().zip(idfs);
             words_of_terms = stems.map(|(stem, idf)| Searched { stem, idf, patterns: 0 }).collect();
@@ -1634,7 +1684,8 @@ fn read_hits(
         let explained_at: FxHashMap<&str, usize> =
             explained.iter().enumerate().map(|(i, s)| (s.stem.as_str(), i)).collect();
         let marker = combined.as_ref().filter(|_| want_highlight);
-        let marker = marker.map(|c| parts::Marker::new(&c.shown, req, schema.stemmer, snippet));
+        let marker =
+            marker.map(|c| parts::Marker::new(&c.shown, req, schema.stemmer, snippet, ticks));
         let want_marks = marker.is_some() || (want_highlight && !highlight_stems.is_empty());
         let marked = |title: &str, code: &str, body: &str, at: Option<u32>| match &marker {
             Some(marker) => marker.of(title, code, body),
@@ -1643,8 +1694,10 @@ fn read_hits(
         let of_parts = combined
             .as_ref()
             .filter(|_| req.explain)
-            .map_or_else(Vec::new, |c| c.explain(segments, l0, page));
+            .map_or_else(Vec::new, |c| c.explain(segments, l0, clock, page));
+        // A text can be long, so each document is a look of its own.
         let hydrate_one = |i: usize| -> io::Result<ReadDoc> {
+            ticks.look();
             let h = &page[i];
             let include_doc = req.include_docs && req.only_doc.is_none_or(|id| id == h.ext_id);
             let seg = segments.get(h.seg_idx);
@@ -1695,6 +1748,7 @@ fn read_hits(
                     req.field_weights,
                     averages,
                     Analyzer::new(schema.stemmer),
+                    ticks,
                 )
             });
             Ok((marked, include_doc.then_some(doc), explanation))
@@ -1743,15 +1797,27 @@ fn build_hit_explanation(
     field_weights: Option<FieldWeights>,
     [avgdl_title, avgdl_code, avgdl_body]: [f32; 3],
     analyzer: Analyzer,
+    ticks: &Ticks<'_>,
 ) -> ScoreExplain {
     let mut counts = vec![[0u32; 3]; searched.len()];
     let mut field_lens = [0u16; 3];
+    let longest = searched.iter().map(|s| s.stem.len()).max().unwrap_or(0);
     for (field, text) in [&doc.title, &doc.code, &doc.body].into_iter().enumerate() {
-        analyzer.tokenize_for_each(text, |_surf, stem, _pos| {
+        let mut count = |at: Option<usize>| {
             field_lens[field] = field_lens[field].saturating_add(1);
-            if let Some(&at) = searched_at.get(stem) {
+            if let Some(at) = at {
                 counts[at][field] += 1;
             }
+        };
+        if text.len() <= LONG {
+            analyzer.tokenize_for_each(text, |_, stem, _| count(searched_at.get(stem).copied()));
+            continue;
+        }
+        for_each_token_span(text, ticks, |_, start, end| {
+            count(with_stem(analyzer, &text[start..end], longest, |stem| {
+                searched_at.get(stem).copied()
+            }));
+            true
         });
     }
     let explain_in = |s: &Searched, wanted: [bool; 3]| {
@@ -1858,10 +1924,11 @@ fn execute_single_term_fast(
     require_all: bool,
     field_mask: FieldMask,
     limit: usize,
+    clock: &Clock,
 ) -> SearchResponse {
     let bp = BitPacker4x::new();
     let analyzer = Analyzer::new(schema.stemmer);
-    let resolved = resolve_filter_cached(seg, &req.filter);
+    let resolved = resolve_filter_cached(seg, &req.filter, &Ticks::new(clock));
     if matches!(resolved, Some(CachedFilter::Empty)) || seg.meta.doc_count == 0 {
         return SearchResponse {
             hits: Vec::new(),
@@ -1912,7 +1979,7 @@ fn execute_single_term_fast(
             filter_range,
             active_ts,
             limit,
-            Cutoff::NONE,
+            Cutoff { at_start: 0.0, live: None, ticks: &Ticks::new(clock) },
             req.need_exact_total,
             false,
             req.need_facets.then_some(&mut matched_bitmap_for_facets),
@@ -1936,10 +2003,9 @@ fn execute_single_term_fast(
     };
 
     let facets = if req.need_facets {
-        Some(
-            matched_bitmap_for_facets
-                .map_or_else(FacetCounts::default, |bm| compute_facets(seg, &bm, &req.filter)),
-        )
+        Some(matched_bitmap_for_facets.map_or_else(FacetCounts::default, |bm| {
+            compute_facets(seg, &bm, &req.filter, &Ticks::new(clock))
+        }))
     } else {
         None
     };
@@ -1960,6 +2026,7 @@ fn in_memory_like_segments(hit: L0Hit, custom_sort: bool) -> InternalHit {
 fn execute_expanded_multi(
     segments: &[Arc<MmapSegment>],
     tombstones: &[SegmentTombstones],
+    clock: &Clock,
     l0: &L0Memtable,
     weights: Option<&Weights>,
     bp: BitPacker4x,
@@ -1988,16 +2055,24 @@ fn execute_expanded_multi(
     let can_share_thr = !need_exact_total && !need_facets && !custom_sort;
     let single_clean = segments.len() == 1 && l0.is_empty() && weights.is_none();
 
+    let look = Lookup::new(clock);
     let n = total_corpus_docs.max(1);
     let keep = stems_out.is_some();
     let mut expanded =
         (!single_clean || keep || filter.one_customer().is_some()).then(|| match weights {
-            Some(weights) => {
-                expand_weighed(segments, l0, weights, &weights.stems.of_pattern, true, field_mask)
-            }
+            Some(weights) => expand_weighed(
+                segments,
+                l0,
+                look.clock,
+                weights,
+                &weights.stems.of_pattern,
+                true,
+                field_mask,
+            ),
             None => expand_everywhere(
                 segments,
                 l0,
+                &look,
                 &[pattern],
                 true,
                 field_mask,
@@ -2013,6 +2088,7 @@ fn execute_expanded_multi(
     run_segments_scored(
         segments,
         tombstones,
+        clock,
         filter,
         exclude_stems,
         fetch_limit,
@@ -2029,7 +2105,7 @@ fn execute_expanded_multi(
             let metas: &[ScoredMeta] = if let Some(e) = &expanded {
                 e.segments[seg_idx].first().map_or(&[], Vec::as_slice)
             } else {
-                let tids = pattern.tids_in(seg, field_mask);
+                let tids = pattern.tids_in(seg, field_mask, &look);
                 if tids.is_empty() {
                     return (Vec::new(), 0);
                 }
@@ -2089,6 +2165,7 @@ fn execute_expanded_multi(
     {
         let mut l0_fc = merged_facets.for_memory();
         let (l0_hits, l0_total) = l0.search_terms(
+            clock,
             &memory_stems,
             Some(&memory_idfs),
             false,
@@ -2105,7 +2182,7 @@ fn execute_expanded_multi(
         *total_hits += l0_total;
         all_hits.extend(l0_hits.into_iter().map(|h| in_memory_like_segments(h, custom_sort)));
         if let Some(fc) = l0_fc {
-            merged_facets.add_memory(fc);
+            merged_facets.add_memory(fc, clock);
         }
     }
 }
@@ -2116,6 +2193,7 @@ fn execute_expanded_multi(
 fn execute_infix_and_multi(
     segments: &[Arc<MmapSegment>],
     tombstones: &[SegmentTombstones],
+    clock: &Clock,
     l0: &L0Memtable,
     weights: Option<&Weights>,
     bp: BitPacker4x,
@@ -2138,6 +2216,7 @@ fn execute_infix_and_multi(
     let custom_sort = sort_by != SortBy::Relevance;
     let need_sort_year = matches!(sort_by, SortBy::YearDesc | SortBy::YearAsc);
     let single_clean = segments.len() == 1 && l0.is_empty() && weights.is_none();
+    let look = Lookup::new(clock);
     let n = total_corpus_docs.max(1);
 
     let patterns: Vec<Pattern<'_>> =
@@ -2145,12 +2224,19 @@ fn execute_infix_and_multi(
     let keep = stems_out.is_some();
     let mut expanded =
         (!single_clean || keep || filter.one_customer().is_some()).then(|| match weights {
-            Some(weights) => {
-                expand_weighed(segments, l0, weights, &weights.stems.of_pattern, true, field_mask)
-            }
+            Some(weights) => expand_weighed(
+                segments,
+                l0,
+                look.clock,
+                weights,
+                &weights.stems.of_pattern,
+                true,
+                field_mask,
+            ),
             None => expand_everywhere(
                 segments,
                 l0,
+                &look,
                 &patterns,
                 true,
                 field_mask,
@@ -2166,6 +2252,7 @@ fn execute_infix_and_multi(
     run_segments_scored(
         segments,
         tombstones,
+        clock,
         filter,
         exclude_stems,
         fetch_limit,
@@ -2177,14 +2264,14 @@ fn execute_infix_and_multi(
         total_hits,
         merged_facets,
         recorder,
-        |seg_idx, seg, ts, filter_bm, filter_range, _thr, facet_bm_out| {
+        |seg_idx, seg, ts, filter_bm, filter_range, start, facet_bm_out| {
             let local_groups: Vec<Vec<ScoredMeta>>;
             let groups: &[Vec<ScoredMeta>] = if let Some(e) = &expanded {
                 &e.segments[seg_idx]
             } else {
                 let mut built = Vec::with_capacity(patterns.len());
                 for pattern in &patterns {
-                    let tids = pattern.tids_in(seg, field_mask);
+                    let tids = pattern.tids_in(seg, field_mask, &look);
                     if tids.is_empty() {
                         return (Vec::new(), 0);
                     }
@@ -2214,6 +2301,7 @@ fn execute_infix_and_multi(
                 filter_range,
                 ts,
                 fetch_limit,
+                start.ticks,
                 facet_bm_out,
             )
         },
@@ -2224,6 +2312,7 @@ fn execute_infix_and_multi(
     {
         let mut l0_fc = merged_facets.for_memory();
         let (l0_hits, l0_total) = l0.search_synonym_and(
+            clock,
             &in_memory,
             &memory_stems,
             Some(&memory_idfs),
@@ -2239,7 +2328,7 @@ fn execute_infix_and_multi(
         *total_hits += l0_total;
         all_hits.extend(l0_hits.into_iter().map(|h| in_memory_like_segments(h, custom_sort)));
         if let Some(fc) = l0_fc {
-            merged_facets.add_memory(fc);
+            merged_facets.add_memory(fc, clock);
         }
     }
 }

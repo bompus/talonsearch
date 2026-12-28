@@ -70,6 +70,20 @@ impl OwnFilter {
         (&self.name, self.kind)
     }
 
+    /// Steps of a search to compare a document with it.
+    pub(crate) fn steps(&self) -> u32 {
+        // `all` looks for each value in the document, the others for each value of that in the list.
+        1 + if self.how == How::All { (self.count() / 16) as u32 } else { 0 }
+    }
+
+    /// How many values or ranges it names.
+    fn count(&self) -> usize {
+        match &self.wanted {
+            Wanted::Texts(texts) => texts.len(),
+            Wanted::Numbers(spans) => spans.len(),
+        }
+    }
+
     /// About how much memory it takes.
     pub(crate) fn size(&self) -> usize {
         let wanted = match &self.wanted {
@@ -136,6 +150,15 @@ impl Check {
             });
         }
         Self { how: filter.how, spans }
+    }
+
+    /// Steps of a search to compare a document with it. None when it only goes through the values of that.
+    pub(super) fn steps(&self) -> u32 {
+        if self.wants_all() {
+            (self.spans.len() / 16) as u32
+        } else {
+            0
+        }
     }
 
     /// For a field that is not there. No document passes.
@@ -231,10 +254,7 @@ impl Reading<'_> {
                     if matches!(value, Value::Array(list) if list.is_empty()) {
                         return Err("needs at least one value in `all`".to_owned());
                     }
-                    let count = match &all.wanted {
-                        Wanted::Texts(texts) => texts.len(),
-                        Wanted::Numbers(spans) => spans.len(),
-                    };
+                    let count = all.count();
                     // Each is a look of its own, and no document has more.
                     if count > MAX_VALUES_PER_FIELD {
                         return Err(format!(

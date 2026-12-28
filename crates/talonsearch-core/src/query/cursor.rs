@@ -1,10 +1,11 @@
 use super::profile::count_doc_block;
 use crate::checked::Checked;
+use crate::clock::{Ticks, LONG};
 use crate::codec::{
-    bm25f_score_from_qtf, decode_block_docs, decode_block_tfs, extract_doc_positions, idf,
-    prepare_checked_positions, skip_entries_count, skip_table_bytes, BlockHeader, DecodedPosBlock,
-    BLOCK_LEN, POS_LEN_MASK, POS_TAG_BODY_SINGLE, POS_TAG_MIXED_SINGLE, SKIP_ENTRY_BYTES,
-    SKIP_STRIDE, STRIDE_HAS_TITLE, STRIDE_MAX_QTF_MASK, TF_SAT_LUT,
+    bm25f_score_from_qtf, decode_block_docs, decode_block_tfs, extract_doc_positions, extract_long,
+    idf, prepare_checked_positions, skip_entries_count, skip_table_bytes, BlockHeader,
+    DecodedPosBlock, BLOCK_LEN, POS_LEN_MASK, POS_TAG_BODY_SINGLE, POS_TAG_MIXED_SINGLE,
+    SKIP_ENTRY_BYTES, SKIP_STRIDE, STRIDE_HAS_TITLE, STRIDE_MAX_QTF_MASK, TF_SAT_LUT,
 };
 use crate::dict::TermMeta;
 use crate::memtable::L0Hit;
@@ -311,6 +312,11 @@ impl<'a> PostingCursor<'a> {
         }
     }
 
+    /// About how many documents the list has.
+    pub(super) const fn documents(&self) -> u32 {
+        self.block_count.saturating_mul(BLOCK_LEN as u32)
+    }
+
     #[inline]
     pub(super) fn current_doc(&self) -> u32 {
         self.cur_doc
@@ -359,13 +365,15 @@ impl<'a> PostingCursor<'a> {
         pos_cache.doc_offsets[self.pos_in_block + 1] - pos_cache.doc_offsets[self.pos_in_block]
     }
 
-    #[inline]
+    #[expect(clippy::inline_always, reason = "its callers are the hot loops of the scorers")]
+    #[inline(always)]
     pub(super) fn current_positions(
         &mut self,
         bp: BitPacker4x,
         positions: &Checked,
         pos_cache: &mut DecodedPosBlock,
         out: &mut Vec<u32>,
+        ticks: &Ticks<'_>,
     ) {
         if self.pulsed {
             out.clear();
@@ -382,7 +390,11 @@ impl<'a> PostingCursor<'a> {
             );
             self.cached_pos_block = self.block_idx;
         }
-        extract_doc_positions(bp, positions.raw(), pos_cache, self.pos_in_block, out);
+        if pos_cache.total_positions > LONG {
+            extract_long(bp, positions.raw(), pos_cache, self.pos_in_block, out, ticks);
+        } else {
+            extract_doc_positions(bp, positions.raw(), pos_cache, self.pos_in_block, out);
+        }
     }
 
     #[inline]
@@ -1002,15 +1014,20 @@ const FEW_DOCS: u64 = if cfg!(test) { 1 } else { 16_384 };
 pub(super) struct Cutoff<'a> {
     pub at_start: f32,
     pub live: Option<&'a SharedBest>,
+    /// Every loop of a scorer asks for the score to beat, or ticks itself.
+    pub ticks: &'a Ticks<'a>,
 }
 
 impl Cutoff<'_> {
-    pub(super) const NONE: Self = Self { at_start: 0.0, live: None };
+    /// With no score to beat.
+    pub(super) const fn open(self) -> Self {
+        Self { at_start: 0.0, live: None, ticks: self.ticks }
+    }
 
     /// The same cutoff for a segment with at most this many docs to look at.
     pub(super) fn for_docs(self, docs: u64) -> Self {
         if docs < FEW_DOCS {
-            Self { at_start: self.now(), live: None }
+            Self { at_start: self.score(), live: None, ticks: self.ticks }
         } else {
             self
         }
@@ -1025,6 +1042,13 @@ impl Cutoff<'_> {
     /// first.
     #[inline]
     pub(super) fn now(self) -> f32 {
+        self.ticks.tick(1);
+        self.score()
+    }
+
+    /// The same for a loop that ticks itself.
+    #[inline]
+    pub(super) fn score(self) -> f32 {
         self.live.map_or(self.at_start, |l| {
             let last = f32::from_bits(l.last.0.load(AtomicOrdering::Relaxed));
             self.at_start.max(just_below(last))

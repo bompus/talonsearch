@@ -9,6 +9,7 @@ use super::{
     documents, execute_search_multi_inner, rank, rank_only, read_hits, sort_one, Part,
     SearchedWords,
 };
+use crate::clock::{Clock, Ticks};
 use crate::combined::simplified;
 use crate::doc::{DocInput, QueryKind, SearchHit, SearchRequest, SortBy};
 use crate::memtable::TableFilter;
@@ -96,8 +97,8 @@ impl fmt::Debug for HitPages {
     }
 }
 
-pub(super) fn all_of(snap: &EngineSnapshot) -> Part<'_> {
-    Part::new(None, &snap.segments, &snap.tombstones, &snap.l0)
+pub(super) fn all_of<'a>(snap: &'a EngineSnapshot, clock: &'a Clock) -> Part<'a> {
+    Part::new(None, &snap.segments, &snap.tombstones, &snap.l0, clock)
 }
 
 impl HitPages {
@@ -124,7 +125,7 @@ impl HitPages {
         let mut hits = if req.offset > 0 && req.offset >= documents(&snap.segments, &snap.l0) {
             Vec::new()
         } else {
-            execute_search_multi_inner(all_of(&snap), schema, &req, false, true)?.hits
+            execute_search_multi_inner(all_of(&snap, &req.clock()), schema, &req, false, true)?.hits
         };
         let read = hits.len();
         let left = limit.map(|l| l.saturating_sub(read));
@@ -162,20 +163,28 @@ impl HitPages {
     ) -> io::Result<(Vec<SearchHit>, Option<Self>)> {
         let mut pages =
             Self { snap, req, passed: 0, left: None, size: FIRST_PAGE, rest: Rest::none_yet() };
-        let mut keyed = Vec::new();
+        let (mut keyed, clock) = (Vec::new(), pages.req.clock());
         loop {
-            let found = pages.take(MOST_KEPT, schema);
+            let found = pages.take(MOST_KEPT, schema, &clock);
             if found.is_empty() {
                 break;
             }
             pages.passed += found.len();
             for page in found.chunks(PAGE) {
-                let (part, none) = (all_of(&pages.snap), SearchedWords::none());
+                let (part, none) = (all_of(&pages.snap, &clock), SearchedWords::none());
                 let hits = read_hits(part, schema, &pages.req, false, page, &none)?;
                 keyed.extend(hits.iter().map(key).zip(page.iter().copied()));
             }
         }
-        keyed.sort_by(|(a, _), (b, _)| if descending { b.cmp(a) } else { a.cmp(b) });
+        let ticks = Ticks::new(&clock);
+        keyed.sort_by(|(a, _), (b, _)| {
+            ticks.tick(1);
+            if descending {
+                b.cmp(a)
+            } else {
+                a.cmp(b)
+            }
+        });
         if let Rest::Ranked { hits, .. } = &mut pages.rest {
             *hits = keyed.into_iter().map(|(_, hit)| hit).collect::<Vec<_>>().into_iter();
         }
@@ -186,10 +195,12 @@ impl HitPages {
         mut self,
         schema: &IndexSchema,
     ) -> io::Result<(Vec<SearchHit>, Option<Self>)> {
+        // Each page is a search of its own.
+        let clock = self.req.clock();
         loop {
             let want = self.left.unwrap_or(self.size).min(self.size);
             self.size = (self.size * 2).min(PAGE);
-            let mut page = self.take(want, schema);
+            let mut page = self.take(want, schema, &clock);
             self.passed += page.len();
             if let Some(left) = &mut self.left {
                 *left -= page.len();
@@ -203,7 +214,7 @@ impl HitPages {
                 }
             }
             if self.req.need_scores && has_score(&self.req.query) && !page.is_empty() {
-                let (part, relevance) = (all_of(&self.snap), scored(&self.req));
+                let (part, relevance) = (all_of(&self.snap, &clock), scored(&self.req));
                 let mut hits: Vec<_> = page.iter_mut().map(|hit| (0, hit)).collect();
                 read_scores(&[part], &mut hits, &|only, count| {
                     rank_only(part, schema, &relevance, only, count)
@@ -214,19 +225,20 @@ impl HitPages {
                 Rest::Ranked { words, .. } => words,
                 _ => &none,
             };
-            let hits = read_hits(all_of(&self.snap), schema, &self.req, false, &page, words)?;
+            let part = all_of(&self.snap, &clock);
+            let hits = read_hits(part, schema, &self.req, false, &page, words)?;
             let ended = ended || self.req.only_doc.is_some();
             return Ok((hits, (!ended).then_some(self)));
         }
     }
 
     /// The next `want` hits. Fewer only at the end, or before `Rest::Ranked` ranks more.
-    fn take(&mut self, want: usize, schema: &IndexSchema) -> Vec<InternalHit> {
+    fn take(&mut self, want: usize, schema: &IndexSchema, clock: &Clock) -> Vec<InternalHit> {
         // Without a limit twice as many as all before, so that a search which goes on ranks seldom,
         // and one that stops soon ranks few hits for nothing.
         let more = self.left.unwrap_or(self.passed.saturating_mul(2)).max(want).min(MOST_KEPT);
         if let Rest::After(id) = self.rest {
-            self.rest = Rest::ById(ById::after(id, &self.snap, &self.req));
+            self.rest = Rest::ById(ById::after(id, &self.snap, &self.req, clock));
         }
         let (hits, words, last) = match &mut self.rest {
             Rest::Ranked { hits, words, last } => (hits, words, last),
@@ -234,7 +246,7 @@ impl HitPages {
             Rest::After(_) => return Vec::new(),
         };
         if hits.len() == 0 && !*last {
-            let (part, req, passed) = (all_of(&self.snap), &self.req, self.passed);
+            let (part, req, passed) = (all_of(&self.snap, clock), &self.req, self.passed);
             let mut ranked = if req.sort.is_empty() {
                 rank(part, schema, req, None, passed, more, None)
             } else {
@@ -281,7 +293,8 @@ impl Iterator for Source {
 }
 
 impl ById {
-    fn after(last: u64, snap: &EngineSnapshot, req: &SearchRequest) -> Self {
+    fn after(last: u64, snap: &EngineSnapshot, req: &SearchRequest, clock: &Clock) -> Self {
+        let ticks = &Ticks::new(clock);
         let descending = req.sort_by == SortBy::IdDesc;
         let is_after = |id: u64| if descending { id < last } else { id > last };
         let mut sources = Vec::with_capacity(snap.segments.len() + 1);
@@ -291,11 +304,14 @@ impl ById {
             }
         };
         for (i, (seg, dead)) in snap.segments.iter().zip(&snap.tombstones).enumerate() {
-            let filter = resolve_filter_cached(seg, &req.filter);
+            let filter = resolve_filter_cached(seg, &req.filter, ticks);
             let few = seg.meta.doc_count / 8;
             let live = |d: &u32| !dead.contains(*d) && is_after(seg.external_id(*d));
             let sorted = |docs: &mut dyn Iterator<Item = u32>, most: usize| {
-                Source::List(top_k_by_ext_id(seg, docs, most, !descending).into_iter())
+                Source::List(
+                    top_k_by_ext_id(seg, std::iter::once(docs), most, !descending, ticks)
+                        .into_iter(),
+                )
             };
             match filter {
                 Some(CachedFilter::Empty) => {}
@@ -310,9 +326,12 @@ impl ById {
         }
         let mut in_memory: Vec<IdAndDoc> = Vec::new();
         for part in snap.l0.read().iter() {
-            let filter = TableFilter::new(part, &req.filter);
+            let filter = TableFilter::new(part, &req.filter, ticks);
             let ids = (0..).zip(&part.docs).map(|(place, d)| (d.doc.id, place));
-            let wanted = ids.filter(|&(id, p)| is_after(id) && part.allows(p, &filter));
+            let wanted = ids.filter(|&(id, place)| {
+                ticks.tick(1);
+                is_after(id) && part.allows(place, &filter)
+            });
             in_memory.extend(wanted.map(|(id, place)| (id, part.base + place)));
         }
         in_memory.sort_unstable();
@@ -651,10 +670,9 @@ mod tests {
             }
         }
         let snap = eng.snap.load_full();
-        let mut stems = rustc_hash::FxHashSet::default();
         eng.upsert_live(with(9_999, "policing")).unwrap();
-        snap.l0.collect_infix_stems("licing", parse_query("x", 1).query.field_mask(), &mut stems);
-        assert!(stems.is_empty(), "{stems:?}");
+        let fields = parse_query("x", 1).query.field_mask();
+        snap.l0.stems_with_infix("licing", fields, |stem| panic!("{stem}"));
         drop(eng);
         let _ = std::fs::remove_dir_all(&dir);
     }

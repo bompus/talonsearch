@@ -2312,7 +2312,7 @@ pub(crate) mod tests {
             out.push(serde_json::to_string(&eng.search(&misspelled).unwrap()).unwrap());
         }
         for (q, filter) in [("le", &customer), ("family nur", &open)] {
-            let req = CompleteRequest { q: q.into(), filter: filter.clone(), limit: 5 };
+            let req = CompleteRequest { filter: filter.clone(), ..CompleteRequest::new(q) };
             out.push(format!("{q}: {:?}", eng.complete(&req).unwrap().completions));
         }
         out.extend(

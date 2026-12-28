@@ -273,6 +273,12 @@ export function sendDocs(
   }
 }
 
+/** The error of a search over the binary call, which has only the text of it. */
+export function fastError(text: string): Error {
+  const code = text.includes(" ms (`search_timeout_ms`)") ? { code: "search_timeout" } : {};
+  return Object.assign(new Error(`talonsearch: ${text}`), code);
+}
+
 function readAnswer(raw: string | null): FfiResponse {
   if (!raw) {
     throw new Error("the native library returned nothing");
@@ -423,6 +429,7 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
       !opts.highlight_pre &&
       !opts.highlight_post &&
       opts.snippet_chars === undefined &&
+      opts.search_timeout_ms === undefined &&
       !this.stringIds &&
       isFast &&
       offset === 0 &&

@@ -11,15 +11,18 @@ use super::documents;
 use super::filter::{filter_doc_bounds, select_sorted_docs, DocCollector};
 use super::many::Weights;
 use super::plan::{Look, Part, Plan, Planner};
-use super::scorers::{ScoreWindow, SlotSet, MAX_BOOSTED_TERMS, WINDOW, WINDOW_LAST};
+use super::scorers::{
+    ScoreWindow, SlotSet, MAX_BOOSTED_TERMS, PLACES_STEPS, WINDOW, WINDOW_LAST, WINDOW_STEPS,
+};
 use crate::analyzer::Analyzer;
 use crate::checked::Checked;
+use crate::clock::{Clock, Ticks};
 use crate::codec::{bm25f_score_from_qtf, from_whole_score, whole_score, DecodedPosBlock};
 use crate::doc::{FieldMask, FieldWeights, FilterSpec, QueryKind, SortBy};
 use crate::memtable::{
-    best_weighted_proximity_masked, bm25f_weighted_score, count_field_tfs, has_pair_at_delta,
-    match_exact_phrase, match_phrase_with_slop, FacetCounter, L0Counts, L0Exclude, L0Hit,
-    L0Memtable, L0Part, L0Posting, Page, Wanted,
+    best_weighted_proximity_masked, bm25f_weighted_score, count_field_tfs, find_phrase,
+    has_pair_at_delta, FacetCounter, L0Counts, L0Exclude, L0Hit, L0Memtable, L0Part, L0Posting,
+    Page, Wanted,
 };
 use crate::schema::IndexSchema;
 use crate::segment::{MmapSegment, SegmentTombstones};
@@ -46,7 +49,7 @@ pub(super) trait Word {
     fn tf(&mut self) -> u32;
     fn idf(&self) -> f32;
     /// Where the word is in the document.
-    fn places(&mut self, out: &mut Vec<u32>);
+    fn places(&mut self, out: &mut Vec<u32>, ticks: &Ticks<'_>);
 }
 
 /// The documents of a word, in rising order.
@@ -103,9 +106,9 @@ impl Word for OnDisk<'_> {
         self.cursor.term_idf
     }
 
-    fn places(&mut self, out: &mut Vec<u32>) {
+    fn places(&mut self, out: &mut Vec<u32>, ticks: &Ticks<'_>) {
         let cache = self.cache.get_or_insert_default();
-        self.cursor.current_positions(self.bp, self.positions, cache, out);
+        self.cursor.current_positions(self.bp, self.positions, cache, out, ticks);
     }
 }
 
@@ -162,7 +165,7 @@ impl Word for Once<'_> {
         self.0.term_idf
     }
 
-    fn places(&mut self, out: &mut Vec<u32>) {
+    fn places(&mut self, out: &mut Vec<u32>, _: &Ticks<'_>) {
         out.clear();
         out.push(self.0.meta.pulsed_pos());
     }
@@ -194,9 +197,9 @@ impl Word for InMemory<'_> {
         self.idf
     }
 
-    fn places(&mut self, out: &mut Vec<u32>) {
+    fn places(&mut self, out: &mut Vec<u32>, ticks: &Ticks<'_>) {
         out.clear();
-        out.extend_from_slice(self.part.positions_of(&self.rest[0]));
+        out.extend_from_slice(self.part.places_of(&self.rest[0], ticks));
     }
 }
 
@@ -239,7 +242,7 @@ pub(super) struct Weigh {
 impl Weigh {
     /// The score of a word in the document of its list, unless it is in no field that counts.
     #[inline]
-    fn word(self, list: &mut impl Word, places: &mut Vec<u32>) -> Option<f32> {
+    fn word(self, list: &mut impl Word, places: &mut Vec<u32>, ticks: &Ticks<'_>) -> Option<f32> {
         let tf = list.tf();
         let maybe = match self.fields {
             FieldMask::All | FieldMask::Body => true,
@@ -250,7 +253,7 @@ impl Weigh {
             return None;
         }
         if let Some(weights) = self.weights {
-            list.places(places);
+            list.places(places, ticks);
             let (title, code, body) = count_field_tfs(places);
             let found = places.iter().any(|&p| self.fields.has(p));
             let score = bm25f_weighted_score(list.idf(), title, code, body, weights);
@@ -263,7 +266,7 @@ impl Weigh {
             _ => false,
         };
         if look {
-            list.places(places);
+            list.places(places, ticks);
             if !places.iter().any(|&p| self.fields.has(p)) {
                 return None;
             }
@@ -300,7 +303,7 @@ struct Stretches<'a> {
 }
 
 impl Stretches<'_> {
-    fn read(&mut self, doc: u32, weigh: Weigh, places: &mut Vec<u32>) {
+    fn read(&mut self, doc: u32, weigh: Weigh, places: &mut Vec<u32>, ticks: &Ticks<'_>) {
         let start = doc / STRETCH * STRETCH;
         if start == self.start {
             return;
@@ -320,13 +323,14 @@ impl Stretches<'_> {
         };
         let mut cache = None;
         for (meta, next) in self.metas.iter().zip(&mut self.next) {
+            ticks.tick(1);
             if *next >= end {
                 continue;
             }
             if meta.meta.is_pulsed() {
                 // It is before `start` when nothing asked for the stretch that has it.
                 if let Some(slot) = next.checked_sub(start) {
-                    if let Some(score) = weigh.word(&mut Once(meta), places) {
+                    if let Some(score) = weigh.word(&mut Once(meta), places, ticks) {
                         give(slot as usize, score);
                     }
                 }
@@ -345,7 +349,10 @@ impl Stretches<'_> {
             };
             let mut doc = list.seek(start.max(*next));
             while doc < end {
-                if let Some(score) = weigh.word(&mut list, places) {
+                if weigh.weights.is_some() {
+                    ticks.tick(PLACES_STEPS);
+                }
+                if let Some(score) = weigh.word(&mut list, places, ticks) {
                     give((doc - start) as usize, score);
                 }
                 doc = list.next();
@@ -565,8 +572,8 @@ fn shared_words<'a>(seg: &'a MmapSegment, at: usize, plan: &Plan) -> Shared<'a> 
 }
 
 /// Buffers that are used again for every window.
-#[derive(Default)]
 struct Reader<'a> {
+    ticks: &'a Ticks<'a>,
     spare: Vec<Found>,
     window: ScoreWindow,
     places: Vec<u32>,
@@ -575,7 +582,13 @@ struct Reader<'a> {
     shared: Vec<SharedList<'a>>,
 }
 
-impl Reader<'_> {
+impl<'a> Reader<'a> {
+    fn new(ticks: &'a Ticks<'a>, shared: Vec<SharedList<'a>>) -> Self {
+        let (spare, places, all_places) = (Vec::new(), Vec::new(), Vec::new());
+        let (window, parts) = (ScoreWindow::default(), Vec::new());
+        Self { ticks, spare, window, places, all_places, parts, shared }
+    }
+
     fn take(&mut self) -> Found {
         let mut found = self.spare.pop().unwrap_or_else(Found::new);
         found.seen = SlotSet::default();
@@ -656,12 +669,16 @@ impl Reader<'_> {
         within: &SlotSet,
         cut: f64,
     ) -> Found {
+        self.ticks.tick(WINDOW_STEPS);
         let mut out = self.take();
         match node {
             Node::Nothing => {}
             Node::Everything => within.each(|slot| out.give(slot, 0)),
             Node::Part { lists: Lists::Open { lists, best, near }, weigh } => {
                 for list in &mut *lists {
+                    if weigh.weights.is_some() {
+                        self.ticks.tick(WINDOW_STEPS * PLACES_STEPS);
+                    }
                     self.scan(list, *weigh, *best, base, last, within);
                 }
                 let (window, all) = (&mut self.window, &mut self.all_places);
@@ -675,13 +692,13 @@ impl Reader<'_> {
                         for list in &mut near.lists {
                             list.seek(base + slot as u32);
                         }
-                        score += near.unit * closeness(&mut near.lists, all);
+                        score += near.unit * closeness(&mut near.lists, all, self.ticks);
                     }
                     out.give(slot, whole_score(score));
                 });
             }
             Node::Part { lists: Lists::Stretches(all), weigh } => {
-                all.read(base, *weigh, &mut self.places);
+                all.read(base, *weigh, &mut self.places, self.ticks);
                 let first = (base - all.start) as usize;
                 within.each(|slot| {
                     let at = first + slot;
@@ -691,7 +708,7 @@ impl Reader<'_> {
                 });
             }
             Node::Part { lists: Lists::Cut(phrase), weigh } => {
-                phrase.read(base, *weigh, &mut self.places);
+                phrase.read(base, *weigh, &mut self.places, self.ticks);
                 within.each(|slot| {
                     if let Some(score) = phrase.score(base + slot as u32) {
                         out.give(slot, whole_score(score));
@@ -702,10 +719,14 @@ impl Reader<'_> {
                 lists: Lists::Every { lists, order, same, slop, near, places },
                 weigh,
             } => {
+                let (ticks, steps) = (self.ticks, 1 + lists.len() as u32 / 4);
                 let mut hit = |lists: &mut [L], slot| {
+                    ticks.tick(steps);
                     let score = match slop {
                         None => self.words(lists, *weigh, *near, places, cut),
-                        Some(slop) => phrase(lists, (order, same), *slop, places, *weigh, cut),
+                        Some(slop) => {
+                            phrase(lists, (order, same), *slop, places, *weigh, cut, ticks)
+                        }
                     };
                     if let Some(score) = score {
                         out.give(slot, whole_score(score));
@@ -740,7 +761,7 @@ impl Reader<'_> {
                 let list = &mut shared.list;
                 let mut doc = list.seek(base);
                 while doc <= last {
-                    if let Some(score) = weigh.word(list, &mut self.places) {
+                    if let Some(score) = weigh.word(list, &mut self.places, self.ticks) {
                         shared.found.push(((doc - base) as u16, (list.tf() & 3) as u8, score));
                     }
                     doc = list.next();
@@ -776,7 +797,7 @@ impl Reader<'_> {
                 if tf & bits == bits {
                     self.window.add(slot, bm25f_score_from_qtf(list.idf(), tf), tf);
                 }
-            } else if let Some(score) = weigh.word(list, &mut self.places) {
+            } else if let Some(score) = weigh.word(list, &mut self.places, self.ticks) {
                 if best {
                     self.window.raise(slot, score);
                 } else {
@@ -800,7 +821,7 @@ impl Reader<'_> {
         self.parts.clear();
         let mut fields = 3;
         for list in &mut *lists {
-            self.parts.push(weigh.word(list, &mut self.places)?);
+            self.parts.push(weigh.word(list, &mut self.places, self.ticks)?);
             fields &= list.tf();
         }
         let score = self.parts.iter().sum::<f32>();
@@ -808,7 +829,7 @@ impl Reader<'_> {
         if f64::from(score + unit * (1.0 + fields.count_ones() as f32)) * SLACK <= cut {
             return None;
         }
-        Some(score + unit * closeness(lists, places))
+        Some(score + unit * closeness(lists, places, self.ticks))
     }
 
     fn group<L: List>(
@@ -942,14 +963,14 @@ impl Reader<'_> {
 
 /// How much closeness counts in the document of all `lists`: up to 3 in the title, 2 in the code and 1
 /// in the body.
-fn closeness<L: List>(lists: &mut [L], places: &mut Vec<Vec<u32>>) -> f32 {
+fn closeness<L: List>(lists: &mut [L], places: &mut Vec<Vec<u32>>, ticks: &Ticks<'_>) -> f32 {
     places.resize_with(places.len().max(lists.len()), Vec::new);
     let mut slices = [&[][..]; MAX_BOOSTED_TERMS];
     for ((list, places), slice) in lists.iter_mut().zip(places).zip(&mut slices) {
-        list.places(places);
+        list.places(places, ticks);
         *slice = places;
     }
-    best_weighted_proximity_masked(&slices[..lists.len()], 0b111).unwrap_or(0.0)
+    best_weighted_proximity_masked(&slices[..lists.len()], 0b111, ticks).unwrap_or(0.0)
 }
 
 /// The highest sum that documents of a window have for all `lists`, and the highest closeness.
@@ -999,6 +1020,7 @@ fn phrase<L: List>(
     places: &mut [Vec<u32>],
     weigh: Weigh,
     cut: f64,
+    ticks: &Ticks<'_>,
 ) -> Option<f32> {
     let (mut score, mut flags) = (0.0f32, 3u32);
     for &i in same {
@@ -1022,14 +1044,14 @@ fn phrase<L: List>(
         for &i in same {
             let list = &mut lists[i];
             // Words outside the wanted fields count too.
-            list.places(&mut places[0]);
+            list.places(&mut places[0], ticks);
             let (title, code, body) = count_field_tfs(&places[0]);
             weighted += bm25f_weighted_score(list.idf(), title, code, body, weights);
         }
         score = weighted;
     }
     for (n, &i) in order.iter().enumerate() {
-        lists[i].places(&mut places[i]);
+        lists[i].places(&mut places[i], ticks);
         if !weigh.all_places() {
             places[i].retain(|&p| weigh.has(p));
         }
@@ -1052,8 +1074,7 @@ fn phrase<L: List>(
         many = same.iter().map(|&i| places[i].as_slice()).collect();
         &many
     };
-    let (in_title, _) =
-        if slop == 0 { match_exact_phrase(found) } else { match_phrase_with_slop(found, slop) }?;
+    let (in_title, _) = find_phrase(found, slop, ticks)?;
     Some(if in_title { score * 2.5 } else { score })
 }
 
@@ -1245,7 +1266,7 @@ pub(super) fn search_segment(
     let shared = shared_words(seg, at, plan);
     let (mut root, _) =
         open_plan(plan, &|p| can_match(p, at), &mut |part| open_on_disk(seg, at, part, &shared));
-    let mut reader = Reader { shared: shared.lists, ..Reader::default() };
+    let mut reader = Reader::new(start.ticks, shared.lists);
     let by_score = sort_by == SortBy::Relevance;
     let collect = facet_bm_out.is_some() || !by_score;
     let mut matched = collect.then(|| DocCollector::new(seg, u64::MAX));
@@ -1290,7 +1311,9 @@ pub(super) fn search_segment(
     );
     let matched = matched.map(DocCollector::into_bitmap);
     let docs = match &matched {
-        Some(matched) if !by_score => select_sorted_docs(seg, matched, None, sort_by, limit),
+        Some(matched) if !by_score => {
+            select_sorted_docs(seg, matched, None, sort_by, limit, start.ticks)
+        }
         _ => heap.into_sorted(),
     };
     if let (Some(out), Some(matched)) = (facet_bm_out, matched) {
@@ -1300,8 +1323,10 @@ pub(super) fn search_segment(
 }
 
 /// The best matches in memory, and how many there are.
+#[expect(clippy::too_many_arguments, reason = "as every scorer of a segment")]
 pub(super) fn search_memory(
     l0: &L0Memtable,
+    clock: &Clock,
     plan: &Plan,
     filter: &FilterSpec,
     exclude: L0Exclude<'_>,
@@ -1310,13 +1335,14 @@ pub(super) fn search_memory(
     facets_out: Option<&mut L0Counts>,
 ) -> (Vec<L0Hit>, u64) {
     let tables = l0.read();
+    let ticks = Ticks::new(clock);
     let (mut page, mut total) = (Page::new(&tables, sort_by, limit), 0);
     let mut facets = facets_out.as_deref().map(FacetCounter::new);
     for table in tables.iter() {
         let Some(hi) = (table.docs.len() as u32).checked_sub(1) else { continue };
-        let wanted = Wanted::new(table, filter, exclude, FieldMask::All, None);
+        let wanted = Wanted::new(table, &ticks, filter, exclude, FieldMask::All, None);
         let (mut root, _) = open_plan(plan, &|_| true, &mut |part| open_in_memory(table, part));
-        Reader::default().walk(
+        Reader::new(&ticks, Vec::new()).walk(
             &mut root,
             (0, hi),
             Some,
@@ -1336,7 +1362,7 @@ pub(super) fn search_memory(
         );
     }
     if let (Some(out), Some(facets)) = (facets_out, facets) {
-        facets.finish(out);
+        facets.finish(out, &ticks);
     }
     (page.finish(), total)
 }
@@ -1349,10 +1375,11 @@ pub(super) fn left_out(
     search: &QueryKind,
     counted: Option<&Weights>,
 ) -> (Vec<RoaringBitmap>, FxHashSet<u32>) {
-    let super::Part { segments, l0, .. } = part;
+    let super::Part { segments, l0, clock, .. } = part;
     let planner = Planner {
         segments,
         l0,
+        clock,
         schema,
         analyzer: Analyzer::new(schema.stemmer),
         documents: documents(segments, l0).max(1) as u32,
@@ -1367,7 +1394,8 @@ pub(super) fn left_out(
         if seg.meta.doc_count == 0 {
             return RoaringBitmap::new();
         }
-        let (start, mut left) = (Cutoff::NONE, None);
+        let ticks = &Ticks::new(clock);
+        let (start, mut left) = (Cutoff { at_start: 0.0, live: None, ticks }, None);
         let all = SegmentTombstones::default();
         search_segment(
             seg,
@@ -1386,12 +1414,13 @@ pub(super) fn left_out(
         out.insert_range(0..seg.meta.doc_count);
         out - left.unwrap_or_default()
     };
-    let in_segments = segments.par_iter().enumerate().map(of_segment).collect();
+    let in_segments =
+        segments.par_iter().enumerate().map(|x| clock.thread(|| of_segment(x))).collect();
     let of_table = |t: &L0Part<'_>| t.base..t.base + t.docs.len() as u32;
     let mut in_memory: FxHashSet<u32> = l0.read().iter().flat_map(of_table).collect();
     let (filter, nothing) = (FilterSpec::default(), L0Exclude::Stems(&[]));
     let most = in_memory.len().max(1);
-    let (left, _) = search_memory(l0, &plan, &filter, nothing, SortBy::IdAsc, most, None);
+    let (left, _) = search_memory(l0, clock, &plan, &filter, nothing, SortBy::IdAsc, most, None);
     for hit in left {
         in_memory.remove(&hit.slot);
     }
@@ -1446,6 +1475,7 @@ pub(super) fn score_parts(
     plan: &Plan,
     segments: &[Arc<MmapSegment>],
     l0: &L0Memtable,
+    clock: &Clock,
     page: &[InternalHit],
 ) -> Vec<Vec<(bool, f32)>> {
     let mut parts = Vec::new();
@@ -1454,7 +1484,8 @@ pub(super) fn score_parts(
     // The hits of each segment in the order of its documents, which lists are read in.
     let mut order: Vec<usize> = (0..page.len()).collect();
     order.sort_unstable_by_key(|&i| (page[i].seg_idx, page[i].internal_doc));
-    let mut reader = Reader::default();
+    let ticks = Ticks::new(clock);
+    let mut reader = Reader::new(&ticks, Vec::new());
     let tables = l0.read();
     for hits in order.chunk_by(|&a, &b| page[a].seg_idx == page[b].seg_idx) {
         let at = page[hits[0]].seg_idx;

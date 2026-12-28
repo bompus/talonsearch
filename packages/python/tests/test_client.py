@@ -70,6 +70,7 @@ class TalonPythonClientTest(unittest.TestCase):
             idx.search_ids("mug", filter={"account_id": None})
         with self.assertRaisesRegex(RuntimeError, "did you mean `@name`"):
             idx.search_ids("@nme mug", strict_syntax=True)
+        self.assertEqual(idx.search_ids("mug", search_timeout_ms=0)["total_hits"], 1)
 
     def exercise_mapped(self, idx) -> None:
         self.assertEqual(idx.upsert(MUG), 1)
@@ -97,6 +98,10 @@ class TalonPythonClientTest(unittest.TestCase):
         self.assertNotIn("did_you_mean", idx.search("enamle mug"))
         with self.assertRaisesRegex(RuntimeError, "did you mean `@name`"):
             idx.search("@nme mug", strict_syntax=True)
+        self.assertEqual(idx.search("mug", search_timeout_ms=500), idx.search("mug"))
+        self.assertEqual(idx.complete("mu", search_timeout_ms=0), ["mug"])
+        with self.assertRaisesRegex(RuntimeError, "search_timeout_ms|invalid type"):
+            idx.search("mug", search_timeout_ms="soon")
         with self.assertRaises(RuntimeError):
             idx.search("mug", filter={"account_id": None})
         self.assertEqual(idx.complete("Enamel mu", limit=3, filter={"account_id": 7}), ["Enamel mug"])

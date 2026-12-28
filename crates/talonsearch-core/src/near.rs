@@ -5,6 +5,7 @@
 //! beginning has too many mistakes, all blocks of words that begin so are skipped.
 
 use crate::analyzer::byte_edits_bounded;
+use crate::clock::Ticks;
 use crate::infix::{InfixDict, Spelling};
 use std::ops::Range;
 
@@ -125,12 +126,14 @@ impl InfixDict {
         blocks: Range<usize>,
         word: &[u8],
         most: u8,
+        ticks: &Ticks<'_>,
         each: &mut dyn FnMut(&[u8], Spelling),
     ) {
         let most = most.min(2);
         let edits = usize::from(most);
         let lengths = word.len().saturating_sub(edits)..word.len() + edits + 1;
         let compare = |block: usize, each: &mut dyn FnMut(&[u8], Spelling)| {
+            ticks.tick(3);
             self.for_each_in_block(block, lengths.clone(), |other, spelling| {
                 if byte_edits_bounded(word, other, most).is_some() {
                     each(other, spelling);
@@ -141,6 +144,7 @@ impl InfixDict {
         // A single mistake is seen sooner in the whole word.
         if most < 2 || word.len() + edits > LONGEST {
             for block in blocks {
+                ticks.tick(1);
                 let (start, len) = self.common_start(block);
                 if has_length(block) && (most > 1 || begins_near(&start[..len], word)) {
                     compare(block, each);
@@ -151,6 +155,7 @@ impl InfixDict {
         let mut near = Near::new(word);
         let mut block = blocks.start;
         while block < blocks.end {
+            ticks.tick(1);
             let (start, len) = self.common_start(block);
             let start = &start[..len];
             let read = &near.read[..near.known];
@@ -160,6 +165,7 @@ impl InfixDict {
                 continue;
             }
             if has_length(block) {
+                ticks.tick(3);
                 self.for_each_shared(block, |other, spelling, shared| {
                     near.keep(shared.max(len));
                     if lengths.contains(&other.len()) && near.read(other) && near.is_near() {
@@ -175,6 +181,7 @@ impl InfixDict {
 #[cfg(test)]
 mod tests {
     use crate::analyzer::byte_edits_bounded;
+    use crate::clock::{Clock, Ticks};
     use crate::infix::tests::{open, words};
     use crate::infix::Spelling;
     use crate::schema::StemmerMode;
@@ -192,15 +199,23 @@ mod tests {
             all.insert(word.into_bytes()[n as usize % 6..].to_vec(), Spelling::new(n, true));
         }
         let infix = open(&all, "near_words");
+        let clock = Clock::new(None, None);
+        let ticks = Ticks::new(&clock);
         let mut looked_for: Vec<_> = all.keys().step_by(53).cloned().collect();
         looked_for.extend(all.keys().filter(|word| (58..70).contains(&word.len())).cloned());
         looked_for.extend(["", "b", "eb", "beign05005", "begni0500", "xxbegin14"].map(Vec::from));
         for word in looked_for {
             for most in [1, 2] {
                 let mut found = Vec::new();
-                infix.for_each_near(0..infix.block_count(), &word, most, &mut |near, spelling| {
-                    found.push((near.to_vec(), spelling));
-                });
+                infix.for_each_near(
+                    0..infix.block_count(),
+                    &word,
+                    most,
+                    &ticks,
+                    &mut |near, spelling| {
+                        found.push((near.to_vec(), spelling));
+                    },
+                );
                 let is_near = |other: &[u8]| byte_edits_bounded(&word, other, most).is_some();
                 let want = all.iter().filter(|(other, _)| is_near(other));
                 assert!(found.iter().map(|(w, s)| (w, s)).eq(want), "{word:?} {most}");

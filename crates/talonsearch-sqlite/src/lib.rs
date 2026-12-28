@@ -532,6 +532,8 @@ struct TalonVtab {
     own: Vec<OwnColumn>,
     /// The number of the first of them.
     own_start: c_int,
+    /// Of each search, 2,000 when it is not set.
+    search_timeout_ms: Option<u64>,
     read_only: bool,
     in_tx: bool,
     pending: Pending,
@@ -722,6 +724,7 @@ unsafe fn connect_or_create(
     let mut index_path: Option<PathBuf> = None;
     let mut schema = IndexSchema::default();
     let mut read_only_live = false;
+    let mut search_timeout_ms = None;
 
     for i in 3..argc {
         let raw = CStr::from_ptr(*argv.offset(i as isize)).to_string_lossy();
@@ -755,6 +758,14 @@ unsafe fn connect_or_create(
                     return SQLITE_ERROR;
                 }
             },
+            "search_timeout_ms" => {
+                search_timeout_ms = val.parse::<u64>().ok();
+                if search_timeout_ms.is_none() {
+                    let why = format!("invalid search_timeout_ms '{val}' (expected whole milliseconds, 0 for no limit)");
+                    set_err(a, pz_err, &why);
+                    return SQLITE_ERROR;
+                }
+            }
             other => {
                 set_err(a, pz_err, &format!("unknown talonsearch option: {other}"));
                 return SQLITE_ERROR;
@@ -806,6 +817,7 @@ unsafe fn connect_or_create(
         engine,
         own,
         own_start,
+        search_timeout_ms,
         read_only: read_only_live,
         in_tx: false,
         pending: Pending::default(),
@@ -1363,6 +1375,7 @@ unsafe extern "C" fn x_filter(
             offset: 0,
             include_docs: need_docs,
             highlight: need_marks,
+            search_timeout_ms: vt.search_timeout_ms,
             ..ParsedSearchRequest::default()
         };
         let mut request = match parsed.into_search_request(vt.engine.mapper()) {

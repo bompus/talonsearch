@@ -12,6 +12,8 @@ INSERT INTO docs(rowid, tenant_id, category, status, year, code, title, body)
 SELECT rowid, score, highlighted_title, snippet FROM docs WHERE docs MATCH 'family leave' AND tenant_id = 7 LIMIT 10;
 ```
 
+A search is stopped with an error [after 2 seconds](searching.md#limits) without a row. `search_timeout_ms='5000'` beside `path` changes that for the table, and `'0'` sets no limit. The rows after the first few hundred are found in further searches with the same limit each.
+
 A statement reads the table as it was when it began. Writes before its last row, by this connection or another process, do not add, repeat or skip a row. A join, or `IN` on a column, can read the table more than once, each time as it is then.
 
 Inside a transaction, `WHERE rowid = 42` gives the row as the transaction has it so far. A search, or a condition without a `rowid`, finds what was there before it, until `COMMIT`.

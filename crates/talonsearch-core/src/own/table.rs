@@ -3,6 +3,7 @@
 use super::filter::{Check, OwnFilter};
 use super::values::{empty_key, number_key, read_new, text_key, SortKey, Values};
 use super::{DiskOrder, FieldKind};
+use crate::clock::Ticks;
 use crate::doc::FilterSpec;
 use crate::schema::IndexSchema;
 use crate::segment::ArenaStrMap;
@@ -134,10 +135,17 @@ impl Table {
     }
 
     /// The conditions of a filter for the documents here, each with the place of its field.
-    pub(crate) fn checks(&self, filter: &FilterSpec) -> Vec<(usize, Check)> {
+    pub(crate) fn checks(&self, filter: &FilterSpec, ticks: &Ticks<'_>) -> Vec<(usize, Check)> {
         let check = |own: &OwnFilter| {
+            ticks.tick(1);
             let Some(at) = self.place_of(own.field()) else { return (0, Check::nothing()) };
-            (at, Check::new(own, |text| self.fields[at].texts.get_idx(text)))
+            (
+                at,
+                Check::new(own, |text| {
+                    ticks.tick(1);
+                    self.fields[at].texts.get_idx(text)
+                }),
+            )
         };
         filter.own.iter().map(check).collect()
     }

@@ -21,6 +21,7 @@ fn print_help() {
            --cors-origin <origin>   Enable CORS with Access-Control-Allow-Origin (env: TALONSEARCH_CORS_ORIGIN)\n  \
            --allow-local-import     Allow POST /indexes/:name with local jsonl_path (env: TALONSEARCH_ALLOW_LOCAL_IMPORT)\n  \
            --read-only-live         Open indexes via state.shm read_only_live (while another program writes to them; env: TALONSEARCH_READ_ONLY_LIVE)\n  \
+           --search-timeout-ms <ms>  Stop a search after this long; a request can ask for less (env: TALONSEARCH_SEARCH_TIMEOUT_MS, default: 2000, 0: never)\n  \
            --slow-ms <ms|none>      Keep searches this slow for GET /slow (env: TALONSEARCH_SLOW_MS, default: 100)\n  \
            --slow-words             Keep what was searched for in GET /slow too; it can be personal data (env: TALONSEARCH_SLOW_WORDS)\n  \
            -V, --version            Print version and exit\n  \
@@ -86,6 +87,15 @@ fn slow_ms_or_exit(v: &str, name: &str) -> Option<Duration> {
     Some(Duration::from_millis(ms))
 }
 
+fn timeout_ms_or_exit(v: &str, name: &str) -> u64 {
+    v.parse().unwrap_or_else(|_| {
+        talonsearch_core::log!(
+            "invalid value for {name}: {v} (expected whole milliseconds, 0 for never)"
+        );
+        std::process::exit(2);
+    })
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mut data_dir = PathBuf::from(
@@ -106,6 +116,10 @@ fn main() {
     let mut slow_over = env::var("TALONSEARCH_SLOW_MS")
         .map_or(ServerOptions::default().slow_over, |v| slow_ms_or_exit(&v, "TALONSEARCH_SLOW_MS"));
     let mut slow_words = parse_env_bool("TALONSEARCH_SLOW_WORDS");
+    let mut search_timeout_ms = env::var("TALONSEARCH_SEARCH_TIMEOUT_MS")
+        .map_or(ServerOptions::default().search_timeout_ms, |v| {
+            timeout_ms_or_exit(&v, "TALONSEARCH_SEARCH_TIMEOUT_MS")
+        });
 
     let mut i = 1;
     while i < args.len() {
@@ -141,6 +155,7 @@ fn main() {
                 read_only_live = parse_cli_bool(inline_val, "--read-only-live");
             }
             "--slow-ms" => slow_over = slow_ms_or_exit(&take_val("--slow-ms"), "--slow-ms"),
+            "--search-timeout-ms" => search_timeout_ms = timeout_ms_or_exit(&take_val(flag), flag),
             "--slow-words" => slow_words = parse_cli_bool(inline_val, "--slow-words"),
             "--version" | "-V" => {
                 println!(
@@ -178,6 +193,7 @@ fn main() {
         allow_local_import,
         read_only_live,
         slow_over,
+        search_timeout_ms,
         slow_words,
         managed: Vec::new(),
         until_open: Vec::new(),

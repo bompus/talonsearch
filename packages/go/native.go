@@ -449,7 +449,7 @@ func (idx *TalonNativeIndex) Search(query string, opts *SearchOptions) (*SearchR
 	}
 	hasExtendedFilter := o.Filter != nil && (strings.IndexByte(o.Filter.Status, 0) >= 0 || strings.IndexByte(o.Filter.Category, 0) >= 0 || o.Filter.TenantIDs != nil || o.Filter.Statuses != nil || o.Filter.ExcludeStatuses != nil || o.Filter.Categories != nil || o.Filter.ExcludeCategories != nil || len(o.Filter.Fields) > 0)
 	sort, canSort := fastSorts[o.SortBy]
-	hasExtendedOpts := o.Explain || o.Profile || o.CorrectTypos || o.SuggestSpelling || o.StrictSyntax || o.FieldWeights != nil || !canSort || o.Facets != nil || o.Sort != nil || o.After != nil || len(o.ExcludeTerms) > 0 || o.HighlightPre != "" || o.HighlightPost != "" || o.SnippetChars > 0 || hasExtendedFilter || idx.stringIDs
+	hasExtendedOpts := o.Explain || o.Profile || o.CorrectTypos || o.SuggestSpelling || o.StrictSyntax || o.SearchTimeoutMS != nil || o.FieldWeights != nil || !canSort || o.Facets != nil || o.Sort != nil || o.After != nil || len(o.ExcludeTerms) > 0 || o.HighlightPre != "" || o.HighlightPost != "" || o.SnippetChars > 0 || hasExtendedFilter || idx.stringIDs
 	if lim <= fastMaxLimit && off == 0 && !o.NeedFacets && !o.Highlight && !o.IncludeDocs && !hasExtendedOpts {
 		idx.mu.RLock()
 		defer idx.mu.RUnlock()

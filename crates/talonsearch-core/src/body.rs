@@ -99,6 +99,8 @@ pub struct SearchBody {
     /// Only for `q`: a structured search has no syntax that could be wrong.
     #[serde(default)]
     strict_syntax: bool,
+    #[serde(default)]
+    search_timeout_ms: Option<u64>,
 }
 
 impl SearchBody {
@@ -147,6 +149,8 @@ impl SearchBody {
                     typed: None,
                     only_doc: None,
                     need_scores: false,
+                    search_timeout_ms: self.search_timeout_ms,
+                    deadline: None,
                     refused: None,
                 };
                 req.check_size()?;
@@ -184,6 +188,7 @@ impl SearchBody {
             correct_typos: self.correct_typos,
             suggest_spelling: self.suggest_spelling,
             strict_syntax: self.strict_syntax,
+            search_timeout_ms: self.search_timeout_ms,
         }
         .into_search_request(mapper)
     }
@@ -201,6 +206,8 @@ pub struct CompleteBody {
     /// As for a search.
     #[serde(default)]
     unset_filters: Vec<String>,
+    #[serde(default)]
+    search_timeout_ms: Option<u64>,
 }
 
 impl CompleteBody {
@@ -210,6 +217,7 @@ impl CompleteBody {
             return Err(missing_tenant(k));
         }
         let asked = CompleteRequest { filter: self.filter, ..CompleteRequest::new(&self.q) };
-        Ok(CompleteRequest { limit: self.limit.unwrap_or(asked.limit), ..asked })
+        let search_timeout_ms = self.search_timeout_ms;
+        Ok(CompleteRequest { limit: self.limit.unwrap_or(asked.limit), search_timeout_ms, ..asked })
     }
 }

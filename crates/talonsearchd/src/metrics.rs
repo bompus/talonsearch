@@ -5,10 +5,13 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::fmt::Write;
+use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use talonsearch_core::own::OwnFilter;
-use talonsearch_core::{FieldMask, FilterSpec, IndexSizes, QueryKind, SearchRequest, SortBy};
+use talonsearch_core::{
+    is_search_timeout, FieldMask, FilterSpec, IndexSizes, QueryKind, SearchRequest, SortBy,
+};
 
 const KINDS: [&str; 8] =
     ["terms", "phrase", "prefix", "infix", "infix_terms", "fuzzy", "match_all", "combined"];
@@ -86,6 +89,9 @@ struct SlowSearch {
     correct_typos: bool,
     suggest_spelling: bool,
     total_hits: u64,
+    /// It was ended because its time was up.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stopped: bool,
 }
 
 pub(crate) struct SlowLog {
@@ -132,8 +138,15 @@ impl SlowLog {
         Self { over, with_words, kept: Mutex::new(VecDeque::new()) }
     }
 
-    pub(crate) fn add(&self, index: &str, req: &SearchRequest, took: Duration, total_hits: u64) {
-        if self.over.is_none_or(|over| took < over) {
+    pub(crate) fn add(
+        &self,
+        index: &str,
+        req: &SearchRequest,
+        took: Duration,
+        found: Result<u64, &io::Error>,
+    ) {
+        let stopped = found.is_err_and(is_search_timeout);
+        if self.over.is_none_or(|over| took < over) || (found.is_err() && !stopped) {
             return;
         }
         let mut slow = SlowSearch {
@@ -157,7 +170,8 @@ impl SlowLog {
             highlight: req.query.highlights(),
             correct_typos: req.correct_typos,
             suggest_spelling: req.suggest_spelling,
-            total_hits,
+            total_hits: found.unwrap_or(0),
+            stopped,
         };
         let mut kept = self.kept.lock();
         // Read with the lock held, so that the entries are in order.
@@ -322,7 +336,12 @@ mod tests {
         };
         let log = SlowLog::new(Some(Duration::from_millis(5)), false);
         for i in 0..200 {
-            log.add("a", &req("secret"), Duration::from_millis(if i % 2 == 0 { 4 } else { 5 }), i);
+            log.add(
+                "a",
+                &req("secret"),
+                Duration::from_millis(if i % 2 == 0 { 4 } else { 5 }),
+                Ok(i),
+            );
         }
         let v = read(&log);
         assert_eq!(v["searches"].as_array().unwrap().len(), 100);
@@ -330,7 +349,7 @@ mod tests {
         assert_eq!(v["searches"][0]["filters"], serde_json::json!(["tenant_id"]));
         assert!(!v.to_string().contains("secret"));
         for _ in 0..200 {
-            log.add("a", &req("secret"), Duration::from_secs(1), 0);
+            log.add("a", &req("secret"), Duration::from_secs(1), Ok(0));
         }
         assert_eq!(read(&log)["searches"].as_array().unwrap().len(), SLOW_KEPT);
 
@@ -340,19 +359,19 @@ mod tests {
         let filter = serde_json::json!({ "price": { "min": 1, "not": 7 }, "brand": "private" });
         let filter = mapper.read_filter(filter).unwrap();
         let own = SearchRequest { filter, ..SearchRequest::default() };
-        log.add("a", &own, Duration::from_secs(1), 0);
+        log.add("a", &own, Duration::from_secs(1), Ok(0));
         assert_eq!(read(&log)["searches"][0]["filters"], serde_json::json!(["brand", "price"]));
         assert!(!read(&log).to_string().contains("private"));
 
         let log = SlowLog::new(Some(Duration::ZERO), true);
-        log.add("a", &req("shown"), Duration::ZERO, 0);
+        log.add("a", &req("shown"), Duration::ZERO, Ok(0));
         assert!(read(&log)["searches"][0]["query"].as_str().unwrap().contains("shown"));
         // However long the query was, little of it is kept.
-        log.add("a", &req(&"é".repeat(1 << 20)), Duration::ZERO, 0);
+        log.add("a", &req(&"é".repeat(1 << 20)), Duration::ZERO, Ok(0));
         let kept = read(&log)["searches"][0]["query"].as_str().unwrap().len();
         assert!((SLOW_QUERY_BYTES - 4..SLOW_QUERY_BYTES + 4).contains(&kept), "{kept}");
         let off = SlowLog::new(None, true);
-        off.add("a", &req("x"), Duration::from_secs(9), 0);
+        off.add("a", &req("x"), Duration::from_secs(9), Ok(0));
         assert_eq!(read(&off), serde_json::json!({ "slow_ms": null, "searches": [] }));
     }
 }

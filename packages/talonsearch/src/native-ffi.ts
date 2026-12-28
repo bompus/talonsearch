@@ -3,6 +3,7 @@ import type { Pointer } from "bun:ffi";
 import {
   cstr,
   encodeCStringInto,
+  fastError,
   keepAlive,
   type NativeBackend,
   type NativeBuildInfo,
@@ -168,7 +169,7 @@ export function loadBunBackend(ffi: BunFfi, resolvedPath: string): NativeBackend
         if (count === 0) {
           const errPtr = syms.talon_last_error();
           if (errPtr) {
-            throw new Error(`talonsearch: ${new CString(errPtr).toString()}`);
+            throw fastError(new CString(errPtr).toString());
           }
         }
         return count;

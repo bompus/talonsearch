@@ -3,6 +3,7 @@
 
 use super::{SeveralIndexes, MAX_INDEXES};
 use crate::analyzer::Analyzer;
+use crate::clock::Clock;
 use crate::doc::{
     CompleteRequest, Completions, DocInput, FieldMask, FieldWeights, FilterSpec, QueryKind,
     SearchRequest, SearchResponse, SortBy, MAX_COMPLETIONS,
@@ -523,7 +524,8 @@ fn several_indexes_answer_as_one_with_their_segments() {
         let segments: Vec<_> = now.iter().flat_map(|s| &s.segments).cloned().collect();
         let tombstones: Vec<_> = now.iter().flat_map(|s| &s.tombstones).cloned().collect();
         let l0: &L0Memtable = &now[3].l0;
-        let one = [Part::new(None, &segments, &tombstones, l0)];
+        let clock = Clock::new(Some(0), None);
+        let one = [Part::new(None, &segments, &tombstones, l0, &clock)];
         for _ in 0..150 {
             let req = rng.request();
             let got = all.search(&req).unwrap();

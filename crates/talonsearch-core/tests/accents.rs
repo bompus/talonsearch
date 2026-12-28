@@ -6,8 +6,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use talonsearch_core::parser::parse_query;
 use talonsearch_core::{
-    CompleteRequest, DocInput, FieldMask, FilterSpec, IndexSchema, QueryKind, SearchRequest,
-    TalonEngine,
+    CompleteRequest, DocInput, FieldMask, IndexSchema, QueryKind, SearchRequest, TalonEngine,
 };
 
 struct TempDir(PathBuf);
@@ -95,8 +94,7 @@ fn a_correction_names_the_word_as_typed_and_as_documents_write_it() {
 }
 
 fn complete(engine: &TalonEngine, typed: &str) -> Vec<String> {
-    let (q, filter) = (typed.to_owned(), FilterSpec::default());
-    engine.complete(&CompleteRequest { q, filter, limit: 5 }).unwrap().completions
+    engine.complete(&CompleteRequest::new(typed)).unwrap().completions
 }
 
 #[test]

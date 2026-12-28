@@ -39,6 +39,7 @@ pub(crate) struct Config {
     pub cors_origin: Option<String>,
     pub slow_over: Option<Duration>,
     pub slow_words: bool,
+    pub search_timeout_ms: u64,
     pub indexes: Vec<IndexConfig>,
 }
 
@@ -224,12 +225,18 @@ impl Config {
             Some(Value::Bool(b)) => b,
             Some(_) => return Err(fail("`slow_words` must be true or false")),
         };
+        let search_timeout_ms = match top.remove("search_timeout_ms") {
+            None | Some(Value::Null) => talonsearchd::ServerOptions::default().search_timeout_ms,
+            Some(v) => v.as_u64().ok_or_else(|| {
+                fail("`search_timeout_ms` must be a whole number of milliseconds, 0 for no limit")
+            })?,
+        };
         let Some(Value::Object(raw_indexes)) = top.remove("indexes") else {
             return Err(fail("needs an `indexes` object"));
         };
         if let Some(k) = top.keys().next() {
             return Err(fail(format!(
-                "unknown setting `{k}`; settings are data_dir, http, http_unix, cors_origin, slow_ms, slow_words, indexes"
+                "unknown setting `{k}`; settings are data_dir, http, http_unix, cors_origin, slow_ms, slow_words, search_timeout_ms, indexes"
             )));
         }
         let mut indexes = Vec::with_capacity(raw_indexes.len());
@@ -263,6 +270,7 @@ impl Config {
             cors_origin,
             slow_over,
             slow_words,
+            search_timeout_ms,
             indexes,
         })
     }
@@ -804,6 +812,13 @@ mod tests {
         assert_eq!(c.data_dir, Path::new("/srv/app/data"));
         assert!(c.http.is_none());
         assert_eq!((c.slow_over, c.slow_words), (Some(Duration::from_millis(100)), false));
+        assert_eq!(c.search_timeout_ms, 2_000);
+        let timeout = |v: &str| {
+            let read = parse(&format!(r#"{{"search_timeout_ms": {v}, "indexes": {{}}}}"#));
+            read.map(|c| c.search_timeout_ms).map_err(|e| e.to_string())
+        };
+        assert_eq!((timeout("0"), timeout("750")), (Ok(0), Ok(750)));
+        assert!(timeout("\"none\"").unwrap_err().contains("whole number of milliseconds"));
         let slow = |v: &str| {
             parse(&format!(r#"{{"slow_ms": {v}, "slow_words": true, "indexes": {{}}}}"#))
                 .map(|c| (c.slow_over, c.slow_words))

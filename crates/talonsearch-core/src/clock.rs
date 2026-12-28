@@ -1,0 +1,325 @@
+//! When a search has to be done. Every step of it gets the same [`Clock`], and stops there once the time
+//! is up, with an error and never with a part of the answer.
+
+use crate::checked::{noting, stop, Damaged};
+use roaring::RoaringBitmap;
+use std::cell::Cell;
+use std::cmp::Ordering;
+use std::fmt;
+use std::io::{self, ErrorKind};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+#[cfg(test)]
+mod tests;
+
+/// How long a search can take when nobody says otherwise, in ms.
+pub const DEFAULT_SEARCH_TIMEOUT_MS: u64 = 2_000;
+/// Steps between two looks at the clock. One is about as long as reading a list of a few documents, so
+/// this is a millisecond or two, and most searches are done before the first look.
+const STEPS: u32 = 1_024;
+/// So many places of a word in one document make it a long one, which is read and compared with looks at the
+/// clock in between.
+pub(crate) const LONG: usize = if cfg!(test) { 4 } else { 1 << 16 };
+/// The turns of a short loop between two looks.
+pub(crate) const TURNS: usize = if cfg!(test) { 4 } else { 4_096 };
+
+/// Documents that are read between two looks where to count each would be too much, and what they are for the
+/// clock.
+pub(crate) const PIECE: u32 = if cfg!(test) { 16 } else { 1 << 16 };
+pub(crate) const PIECE_STEPS: u32 = 256;
+
+/// `docs` in parts of `PIECE`.
+pub(crate) fn in_pieces(docs: &RoaringBitmap) -> impl Iterator<Item = roaring::bitmap::Iter<'_>> {
+    let whole = docs.len() <= u64::from(PIECE);
+    let parts = if whole { 0 } else { docs.max().unwrap_or(0) / PIECE + 1 };
+    let of = |n| docs.range(n * PIECE..=n * PIECE + (PIECE - 1));
+    whole.then(|| docs.iter()).into_iter().chain((0..parts).map(of))
+}
+
+/// When a whole request has to be answered, which can be several searches.
+#[derive(Debug, Clone, Default)]
+pub struct Deadline {
+    /// The moment, and the limit in ms that it comes from. `None` when there is no limit.
+    until: Option<(Instant, u64)>,
+    #[cfg(test)]
+    looks: Option<std::sync::Arc<tests::Looks>>,
+}
+
+impl Deadline {
+    /// So many ms from now. There is no limit with 0, and none in WebAssembly, which has no clock.
+    pub fn after(ms: u64) -> Self {
+        let has_limit = ms > 0 && !cfg!(target_family = "wasm");
+        // A limit that no clock can show is none.
+        let until =
+            has_limit.then(|| Instant::now().checked_add(Duration::from_millis(ms))).flatten();
+        Self {
+            until: until.map(|until| (until, ms)),
+            #[cfg(test)]
+            looks: None,
+        }
+    }
+}
+
+/// The clock of one search, which all its steps and threads share.
+pub(crate) struct Clock {
+    /// The limit of this search in ms, 0 for none.
+    ms: u64,
+    whole: Deadline,
+    until: OnceLock<Option<(Instant, u64)>>,
+    /// The damage that a thread of the search has found.
+    damaged: OnceLock<Damaged>,
+}
+
+impl Clock {
+    /// Of a search with its own `timeout`, as a part of a request with a `whole` deadline or alone.
+    pub(crate) fn new(timeout: Option<u64>, whole: Option<&Deadline>) -> Self {
+        let ms = timeout.unwrap_or(if whole.is_some() { 0 } else { DEFAULT_SEARCH_TIMEOUT_MS });
+        let whole = whole.cloned().unwrap_or_default();
+        Self { ms, whole, until: OnceLock::new(), damaged: OnceLock::new() }
+    }
+
+    /// Runs what one of several threads does for the search. When it finds a damaged file, that is the error
+    /// of the search, also if the time of another thread is up after that.
+    pub(crate) fn thread<T>(&self, run: impl FnOnce() -> T) -> T {
+        noting(|why| drop(self.damaged.set(why)), run)
+    }
+
+    /// `order` with looks at the clock, for a sort on several threads.
+    pub(crate) fn counted<T, F: Fn(&T, &T) -> Ordering + Sync>(
+        &self,
+        order: F,
+    ) -> impl Fn(&T, &T) -> Ordering + Sync + use<'_, T, F> {
+        move |a, b| {
+            let n = COMPARED.get();
+            COMPARED.set(n.wrapping_add(1));
+            if n % TURNS == TURNS - 1 {
+                Ticks::new(self).look();
+            }
+            order(a, b)
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        #[cfg(test)]
+        if self.whole.looks.is_some() {
+            return true;
+        }
+        self.whole.until.is_some() || matches!(self.until.get(), Some(Some(_)))
+    }
+
+    /// Ends the search, whose time is up.
+    fn end(&self, ms: u64) -> ! {
+        if let Some(why) = self.damaged.get() {
+            why.clone().stop();
+        }
+        stop(Stopped::Time(ms).into())
+    }
+
+    /// Ends the search when its time is up. The time starts with the first look, which comes so soon that it
+    /// makes no difference, and a search too small for a look needs no clock.
+    #[cold]
+    #[inline(never)]
+    fn look(&self) {
+        let start = || {
+            let own = Deadline::after(self.ms).until;
+            [own, self.whole.until].into_iter().flatten().min()
+        };
+        if let Some((until, ms)) = *self.until.get_or_init(start) {
+            if Instant::now() >= until {
+                self.end(ms);
+            }
+        }
+    }
+}
+
+thread_local! {
+    /// How often a sort of several threads compared something in this one.
+    static COMPARED: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Counts the steps of one thread of a search.
+pub(crate) struct Ticks<'a> {
+    clock: &'a Clock,
+    left: Cell<u32>,
+}
+
+impl<'a> Ticks<'a> {
+    /// Looks at the clock when the time is running. A request can have so many small searches, or a search so
+    /// many small segments, that none of them has a look of its own.
+    pub(crate) fn new(clock: &'a Clock) -> Self {
+        let ticks = Self { clock, left: Cell::new(STEPS - 1) };
+        if clock.is_running() {
+            ticks.look();
+        }
+        ticks
+    }
+
+    /// Goes on by `steps`, and ends the search when its time is up.
+    #[inline]
+    pub(crate) fn tick(&self, steps: u32) {
+        #[cfg(test)]
+        if let Some(looks) = &self.clock.whole.looks {
+            if looks.is_last() {
+                self.clock.end(0);
+            }
+        }
+        let (left, is_over) = self.left.get().overflowing_sub(steps);
+        self.left.set(left);
+        if is_over {
+            self.start_again();
+        }
+    }
+
+    /// Apart from `tick`, which is in the hottest loops.
+    #[cold]
+    #[inline(never)]
+    fn start_again(&self) {
+        self.left.set(STEPS - 1);
+        self.clock.look();
+    }
+
+    /// The same in turn `n` of a loop that does very little in each.
+    #[inline]
+    pub(crate) fn turn(&self, n: usize) {
+        if n % TURNS == TURNS - 1 {
+            self.look();
+        }
+    }
+
+    /// The same with a look at the clock in any case, for work that is long in itself.
+    pub(crate) fn look(&self) {
+        self.tick(STEPS);
+    }
+
+    /// Sorts a list with looks at the clock when it is a long one.
+    pub(crate) fn sort<T>(&self, list: &mut [T], order: impl Fn(&T, &T) -> Ordering) {
+        if list.len() <= LONG {
+            list.sort_unstable_by(order);
+        } else {
+            list.sort_unstable_by(|a, b| {
+                self.tick(1);
+                order(a, b)
+            });
+        }
+    }
+
+    /// Puts those before the others that are the first `count` in order, with looks at the clock when the list
+    /// is a long one.
+    pub(crate) fn select<T>(
+        &self,
+        list: &mut [T],
+        count: usize,
+        order: impl Fn(&T, &T) -> Ordering,
+    ) {
+        if list.len() <= LONG {
+            list.select_nth_unstable_by(count, order);
+        } else {
+            list.select_nth_unstable_by(count, |a, b| {
+                self.tick(1);
+                order(a, b)
+            });
+        }
+    }
+
+    /// The first `limit` of a list in order, with looks at the clock when it is a long one.
+    pub(crate) fn first<T>(
+        &self,
+        mut list: Vec<T>,
+        limit: usize,
+        order: impl Fn(&T, &T) -> Ordering,
+    ) -> Vec<T> {
+        if list.len() > limit {
+            self.select(&mut list, limit, &order);
+            list.truncate(limit);
+        }
+        self.sort(&mut list, order);
+        list
+    }
+
+    /// The items of a loop that does very little for each, with looks in between.
+    #[inline]
+    pub(crate) fn each<'t, I: Iterator>(
+        &'t self,
+        items: I,
+    ) -> impl Iterator<Item = I::Item> + use<'t, 'a, I> {
+        items.enumerate().map(|(n, item)| {
+            self.turn(n);
+            item
+        })
+    }
+
+    /// `docs` in parts, with a look before each now and then.
+    pub(crate) fn pieces<'t, 'd>(
+        &'t self,
+        docs: &'d RoaringBitmap,
+    ) -> impl Iterator<Item = roaring::bitmap::Iter<'d>> + use<'t, 'a, 'd> {
+        in_pieces(docs).inspect(|_| self.tick(PIECE_STEPS))
+    }
+
+    /// The same before reading a list with so many documents.
+    #[inline]
+    pub(crate) fn tick_list(&self, documents: u32) {
+        self.tick(1 + documents / 1_024);
+    }
+}
+
+/// Why a search was ended before it had its answer.
+#[derive(Debug, Clone)]
+pub(crate) enum Stopped {
+    /// It took longer than so many ms.
+    Time(u64),
+    /// This pattern, with those before it, stands for too many words.
+    Words(String),
+}
+
+/// The words that all patterns of a search can stand for together, counted in each segment that has them.
+/// They are kept in memory, which a limit of time does not bound.
+pub(crate) const MOST_WORDS: usize = if cfg!(test) { 20_000 } else { 2_000_000 };
+/// Letters of the pattern that an answer names.
+const SHOWN: usize = 60;
+
+impl fmt::Display for Stopped {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Time(ms) => write!(
+                f,
+                "the search was stopped, as it took longer than {ms} ms (`search_timeout_ms`); use rarer words, shorter phrases, fewer parts, or more letters before or after `*`"
+            ),
+            Self::Words(pattern) => {
+                let cut: String = pattern.chars().take(SHOWN).collect();
+                let dots = if cut.len() < pattern.len() { "..." } else { "" };
+                write!(
+                    f,
+                    "invalid search: its patterns stand for more than {MOST_WORDS} words, up to `{cut}{dots}`; write more letters, or fewer patterns"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for Stopped {}
+
+impl From<Stopped> for io::Error {
+    fn from(why: Stopped) -> Self {
+        let kind = match why {
+            Stopped::Time(_) => ErrorKind::TimedOut,
+            Stopped::Words(_) => ErrorKind::InvalidInput,
+        };
+        Self::new(kind, why)
+    }
+}
+
+fn stopped(e: &io::Error) -> Option<&Stopped> {
+    e.get_ref()?.downcast_ref()
+}
+
+/// Whether a search was ended because its time was up.
+pub fn is_search_timeout(e: &io::Error) -> bool {
+    matches!(stopped(e), Some(Stopped::Time(_)))
+}
+
+/// Whether a search was ended because its patterns stand for too many words.
+pub fn is_search_too_large(e: &io::Error) -> bool {
+    matches!(stopped(e), Some(Stopped::Words(_)))
+}

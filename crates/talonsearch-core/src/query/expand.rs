@@ -3,6 +3,8 @@ use super::many::{StemList, Weights};
 use super::CustomerRange;
 use super::PARALLEL_SEG_THRESHOLD;
 use crate::analyzer::{byte_edits_bounded, Analyzer};
+use crate::checked::stop;
+use crate::clock::{Clock, Stopped, Ticks, MOST_WORDS};
 use crate::codec::idf;
 use crate::dict::TermStringCache;
 use crate::doc::FieldMask;
@@ -11,6 +13,7 @@ use crate::memtable::L0Memtable;
 use crate::segment::MmapSegment;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 use std::sync::Arc;
 
 /// Below this many words, a step over the lists of all segments takes less time than waking
@@ -18,6 +21,71 @@ use std::sync::Arc;
 const PARALLEL_WORDS: usize = 2048;
 /// The same for counting the documents of one customer, which reads the list of each word.
 const PARALLEL_COUNTS: usize = 64;
+/// A word with this many bytes or more has looks at the clock in it.
+const LONG_WORD: usize = if cfg!(test) { 32 } else { 1 << 16 };
+/// Words in memory that are counted together.
+const AT_ONCE: usize = 256;
+
+/// What the patterns of one search share while the words are looked for that they stand for.
+pub(super) struct Lookup<'a> {
+    pub(super) clock: &'a Clock,
+    /// How many more words they can stand for. All segments that are looked at at the same time take from it.
+    left: AtomicIsize,
+    /// Words of memory that were kept.
+    #[cfg(test)]
+    kept: std::sync::atomic::AtomicUsize,
+}
+
+impl<'a> Lookup<'a> {
+    pub(super) const fn new(clock: &'a Clock) -> Self {
+        Self {
+            clock,
+            left: AtomicIsize::new(MOST_WORDS as isize),
+            #[cfg(test)]
+            kept: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    /// Ends the search when these are too many words.
+    fn take(&self, words: usize, pattern: Pattern<'_>) {
+        let words = words.cast_signed();
+        if words > 0 && self.left.fetch_sub(words, Relaxed) < words {
+            stop(Stopped::Words(pattern.text()).into());
+        }
+    }
+}
+
+/// The stem of each word that matches in one segment.
+struct Collected<'a> {
+    tids: Vec<u32>,
+    /// How many of them were counted.
+    counted: usize,
+    pattern: Pattern<'a>,
+    look: &'a Lookup<'a>,
+    ticks: &'a Ticks<'a>,
+}
+
+impl Collected<'_> {
+    /// Counts the words when there are some more. Call it before each block.
+    #[inline]
+    fn next_block(&mut self) {
+        self.ticks.tick(4);
+        self.count_some();
+    }
+
+    #[inline]
+    fn count_some(&mut self) {
+        if self.tids.len() >= self.counted + AT_ONCE {
+            self.count();
+        }
+    }
+
+    /// Counts the words since the last call.
+    fn count(&mut self) {
+        let new = self.tids.len() - std::mem::replace(&mut self.counted, self.tids.len());
+        self.look.take(new, self.pattern);
+    }
+}
 
 /// What a word must look like to match. All text is in lowercase.
 #[derive(Clone, Copy)]
@@ -35,25 +103,44 @@ pub(super) enum Pattern<'a> {
 }
 
 impl Pattern<'_> {
-    /// The stems, in order, of the words in one segment that match.
-    pub(super) fn tids_in(self, seg: &MmapSegment, field_mask: FieldMask) -> Vec<u32> {
+    /// How it is typed.
+    pub(super) fn text(self) -> String {
         match self {
-            Self::Prefix(prefix) => resolve_prefix_tids(seg, prefix, field_mask),
-            Self::End(end) => resolve_end_tids(seg, end.as_bytes(), field_mask),
-            Self::Parts([part]) => resolve_infix_tids(seg, part, field_mask),
+            Self::Prefix(start) => format!("{start}*"),
+            Self::End(end) => format!("\"*{end}\""),
             Self::Parts(parts) => {
-                let mut tids = Vec::new();
+                parts.iter().map(|part| format!("*{part}*")).collect::<Vec<_>>().join(" OR ")
+            }
+            Self::Typo { word, max_dist, .. } => format!("{word}~{max_dist}"),
+        }
+    }
+
+    /// The stems, in order, of the words in one segment that match.
+    pub(super) fn tids_in(
+        self,
+        seg: &MmapSegment,
+        field_mask: FieldMask,
+        look: &Lookup<'_>,
+    ) -> Vec<u32> {
+        let ticks = &Ticks::new(look.clock);
+        let mut out = Collected { tids: Vec::new(), counted: 0, pattern: self, look, ticks };
+        match self {
+            Self::Prefix(prefix) => resolve_prefix_tids(seg, prefix, field_mask, &mut out),
+            Self::End(end) => resolve_end_tids(seg, end.as_bytes(), field_mask, &mut out),
+            Self::Parts(parts) => {
                 for part in parts {
-                    tids.extend(resolve_infix_tids(seg, part, field_mask));
+                    resolve_infix_tids(seg, part, field_mask, &mut out);
                 }
-                tids.sort_unstable();
-                tids.dedup();
-                tids
             }
             Self::Typo { word, max_dist, analyzer } => {
-                resolve_fuzzy_tids(seg, analyzer, word, max_dist, field_mask)
+                resolve_fuzzy_tids(seg, analyzer, word, max_dist, field_mask, &mut out);
             }
         }
+        out.count();
+        let mut tids = out.tids;
+        tids.sort_unstable();
+        tids.dedup();
+        tids
     }
 
     /// `tids_in` for every segment, and the stems of the words in memory that match.
@@ -62,33 +149,53 @@ impl Pattern<'_> {
         segments: &[Arc<MmapSegment>],
         l0: &L0Memtable,
         field_mask: FieldMask,
+        look: &Lookup<'_>,
     ) -> (Vec<Vec<u32>>, FxHashSet<String>) {
         let many = segments.len() >= PARALLEL_SEG_THRESHOLD;
         let mut in_memory = FxHashSet::default();
+        let (ticks, mut new) = (&Ticks::new(look.clock), 0);
+        let found = |stem: &str| {
+            new += 1;
+            if new == AT_ONCE {
+                look.take(std::mem::take(&mut new), self);
+                ticks.tick(AT_ONCE as u32);
+            }
+            if !in_memory.contains(stem) {
+                in_memory.insert(stem.to_owned());
+                #[cfg(test)]
+                look.kept.fetch_add(1, Relaxed);
+            }
+        };
         match self {
-            Self::Prefix(prefix) => l0.collect_prefix_stems(prefix, field_mask, &mut in_memory),
-            Self::End(end) => l0.collect_end_stems(end, field_mask, &mut in_memory),
+            Self::Prefix(prefix) => l0.stems_with_prefix(prefix, field_mask, found),
+            Self::End(end) => l0.stems_with_end(end, field_mask, ticks, found),
             Self::Parts(parts) => {
+                let mut found = found;
                 for part in parts {
-                    l0.collect_infix_stems(part, field_mask, &mut in_memory);
+                    l0.stems_with_infix(part, field_mask, &mut found);
                 }
             }
             Self::Typo { word, max_dist, analyzer } => {
-                l0.collect_fuzzy_stems(word, max_dist, field_mask, &mut in_memory);
+                l0.stems_near(word, max_dist, field_mask, ticks, found);
                 in_memory.insert(analyzer.stem_lower(word).into_owned());
             }
         }
-        (for_each_segment(segments, many, |_, seg| self.tids_in(seg, field_mask)), in_memory)
+        look.take(new, self);
+        let tids = for_each_segment(segments, many, look.clock, |_, seg| {
+            self.tids_in(seg, field_mask, look)
+        });
+        (tids, in_memory)
     }
 }
 
 fn for_each_segment<T: Send>(
     segments: &[Arc<MmapSegment>],
     parallel: bool,
+    clock: &Clock,
     run: impl Fn(usize, &MmapSegment) -> T + Sync,
 ) -> Vec<T> {
     if parallel {
-        segments.par_iter().enumerate().map(|(i, seg)| run(i, seg)).collect()
+        segments.par_iter().enumerate().map(|(i, seg)| clock.thread(|| run(i, seg))).collect()
     } else {
         segments.iter().enumerate().map(|(i, seg)| run(i, seg)).collect()
     }
@@ -173,6 +280,7 @@ fn in_fields(seg: &MmapSegment, tid: u32, field_mask: FieldMask) -> bool {
 pub(super) fn expand_everywhere(
     segments: &[Arc<MmapSegment>],
     l0: &L0Memtable,
+    look: &Lookup<'_>,
     patterns: &[Pattern<'_>],
     each: bool,
     field_mask: FieldMask,
@@ -182,7 +290,7 @@ pub(super) fn expand_everywhere(
 ) -> Expanded {
     let mut matches = Vec::with_capacity(patterns.len());
     for pattern in patterns {
-        let (tids, in_memory) = pattern.matches(segments, l0, field_mask);
+        let (tids, in_memory) = pattern.matches(segments, l0, field_mask, look);
         // The others need no look.
         if each && in_memory.is_empty() && tids.iter().all(Vec::is_empty) {
             return Expanded {
@@ -199,7 +307,7 @@ pub(super) fn expand_everywhere(
     let many = segments.len() >= PARALLEL_SEG_THRESHOLD;
     // A search can stand for every word of an index, so nothing here is larger than it has to be.
     let (texts, found): (Vec<String>, Vec<Vec<Found>>) =
-        for_each_segment(segments, many && words > PARALLEL_WORDS, |i, seg| {
+        for_each_segment(segments, many && words > PARALLEL_WORDS, look.clock, |i, seg| {
             // Many patterns can stand for one stem. It is read once, in the order of the dictionary.
             let mut tids: Vec<u32> =
                 matches.iter().flat_map(|(tids, _)| &tids[i]).copied().collect();
@@ -209,8 +317,10 @@ pub(super) fn expand_everywhere(
             }
             let mut text = String::new();
             let mut cache = TermStringCache::default();
+            let ticks = Ticks::new(look.clock);
             let found = tids.into_iter().map(|tid| {
                 let stem = seg.dict().get_term_cached(tid, &mut cache);
+                ticks.tick(1 + (stem.len() / 1024) as u32);
                 text.push_str(stem);
                 (tid, stem.len() as u32)
             });
@@ -220,6 +330,7 @@ pub(super) fn expand_everywhere(
         .into_iter()
         .unzip();
 
+    let ticks = Ticks::new(look.clock);
     let mut stems = Stems { of_pattern: vec![Vec::new(); patterns.len()], ..Stems::default() };
     // For each segment, the number and the term ID of its stems.
     let mut in_segments: Vec<Vec<(u32, u32)>> = Vec::with_capacity(segments.len());
@@ -227,11 +338,13 @@ pub(super) fn expand_everywhere(
         let mut here = Vec::with_capacity(found.len());
         let mut start = 0;
         for (tid, len) in found {
+            ticks.tick(1);
             let end = start + len as usize;
             here.push((stems.add(&text[start..end]) as u32, tid));
             start = end;
         }
         for (pattern, (tids, _)) in matches.iter().enumerate() {
+            ticks.tick_list(here.len() as u32);
             let mut all = here.iter();
             for tid in &tids[i] {
                 // Both are in the order of the dictionary.
@@ -244,6 +357,7 @@ pub(super) fn expand_everywhere(
     }
     for (pattern, (_, in_memory)) in matches.iter().enumerate() {
         for text in in_memory {
+            ticks.tick(1);
             let number = stems.add(text);
             stems.mark(number, pattern);
         }
@@ -252,18 +366,21 @@ pub(super) fn expand_everywhere(
     let count = stems.texts.len();
     let missing: usize = in_segments.iter().map(|here| count - here.len()).sum();
     if missing > 0 {
-        let others = for_each_segment(segments, many && missing > PARALLEL_WORDS, |i, seg| {
-            let mut known = vec![false; count];
-            for &(number, _) in &in_segments[i] {
-                known[number as usize] = true;
-            }
-            let unknown = (0..count).filter(|&number| !known[number]);
-            let found = unknown.filter_map(|number| {
-                let (tid, _) = seg.dict().lookup_term(stems.texts[number])?;
-                Some((number as u32, tid))
+        let others =
+            for_each_segment(segments, many && missing > PARALLEL_WORDS, look.clock, |i, seg| {
+                let mut known = vec![false; count];
+                for &(number, _) in &in_segments[i] {
+                    known[number as usize] = true;
+                }
+                let unknown = (0..count).filter(|&number| !known[number]);
+                let ticks = Ticks::new(look.clock);
+                let found = unknown.filter_map(|number| {
+                    ticks.tick(1);
+                    let (tid, _) = seg.dict().lookup_term(stems.texts[number])?;
+                    Some((number as u32, tid))
+                });
+                found.collect::<Vec<_>>()
             });
-            found.collect::<Vec<_>>()
-        });
         for (here, others) in in_segments.iter_mut().zip(others) {
             if !others.is_empty() {
                 here.extend(others);
@@ -273,6 +390,7 @@ pub(super) fn expand_everywhere(
     }
     for (seg, here) in segments.iter().zip(&in_segments) {
         for &(number, tid) in here {
+            ticks.tick(1);
             let df = &mut stems.dfs[number as usize];
             *df = df.saturating_add(seg.dict().term_meta(tid).df);
         }
@@ -281,6 +399,7 @@ pub(super) fn expand_everywhere(
     let mut from_memory: Vec<usize> = Vec::new();
     if !l0.is_empty() {
         for (number, text) in stems.texts.iter().enumerate() {
+            ticks.tick(1);
             let df = l0.term_df(text);
             if df > 0 {
                 stems.dfs[number] = stems.dfs[number].saturating_add(df);
@@ -288,16 +407,21 @@ pub(super) fn expand_everywhere(
             }
         }
         // Also in the order of a dictionary, so that sums round the same way.
-        from_memory.sort_unstable_by_key(|&number| stems.texts[number]);
+        ticks.sort(&mut from_memory, |&a, &b| stems.texts[a].cmp(stems.texts[b]));
     }
     if let Some(customer) = customer {
-        (total_docs, stems.dfs) = l0.customer_counts(customer, &stems.texts);
+        (total_docs, stems.dfs) = l0.customer_counts(customer, &stems.texts, look.clock);
         let words: usize = in_segments.iter().map(Vec::len).sum();
-        let counts = for_each_segment(segments, many && words > PARALLEL_COUNTS, |i, seg| {
-            let (range, docs) = CustomerRange::of(seg, customer)?;
-            let df = |&(_, tid): &(u32, u32)| range.df(tid, seg.dict().term_meta(tid));
-            Some((docs, in_segments[i].iter().map(df).collect::<Vec<_>>()))
-        });
+        let counts =
+            for_each_segment(segments, many && words > PARALLEL_COUNTS, look.clock, |i, seg| {
+                let (range, docs) = CustomerRange::of(seg, customer)?;
+                let ticks = Ticks::new(look.clock);
+                let df = |&(_, tid): &(u32, u32)| {
+                    ticks.tick(1);
+                    range.df(tid, seg.dict().term_meta(tid))
+                };
+                Some((docs, in_segments[i].iter().map(df).collect::<Vec<_>>()))
+            });
         for (here, found) in in_segments.iter().zip(counts) {
             let Some((docs, dfs)) = found else { continue };
             total_docs += docs;
@@ -312,18 +436,22 @@ pub(super) fn expand_everywhere(
     let mut all_stems = Vec::new();
     if keep_stems {
         let of = |number| {
+            ticks.tick(1);
             let bits = (0..patterns.len().min(64)).filter(|&p| stems.is_of(number, p));
             bits.fold(0, |all, p| all | 1 << p)
         };
         all_stems.extend(stems.texts.iter().zip(&idfs).enumerate().map(
             |(number, (&stem, &idf))| Searched { stem: stem.to_owned(), idf, patterns: of(number) },
         ));
-        all_stems.sort_unstable_by(|a, b| a.stem.cmp(&b.stem));
+        ticks.sort(&mut all_stems, |a: &Searched, b| a.stem.cmp(&b.stem));
     }
     let lists_of = |(seg, mut here): (&Arc<MmapSegment>, Vec<(u32, u32)>)| {
         // The word that matches can be in a title elsewhere, and the stem only in bodies here.
+        let ticks = Ticks::new(look.clock);
+        ticks.tick_list(here.len() as u32);
         here.retain(|&(_, tid)| in_fields(seg, tid, field_mask));
         let of = |pattern| -> Vec<ScoredMeta> {
+            ticks.tick_list(here.len() as u32);
             here.iter()
                 .map(|&(number, tid)| (number as usize, tid))
                 .filter(|&(number, _)| stems.is_of(number, pattern))
@@ -340,15 +468,17 @@ pub(super) fn expand_everywhere(
     };
     let words: usize = in_segments.iter().map(Vec::len).sum();
     let segments = if many && words * patterns.len() > PARALLEL_WORDS {
-        segments.par_iter().zip(in_segments).map(lists_of).collect()
+        segments.par_iter().zip(in_segments).map(|x| look.clock.thread(|| lists_of(x))).collect()
     } else {
         segments.iter().zip(in_segments).map(lists_of).collect()
     };
+    let in_memory = |pattern| {
+        ticks.tick_list(from_memory.len() as u32);
+        (0..from_memory.len()).filter(|&i| stems.is_of(from_memory[i], pattern)).collect()
+    };
     Expanded {
         segments,
-        in_memory: (0..patterns.len())
-            .map(|p| (0..from_memory.len()).filter(|&i| stems.is_of(from_memory[i], p)).collect())
-            .collect(),
+        in_memory: (0..patterns.len()).map(in_memory).collect(),
         memory_stems: from_memory.iter().map(|&n| stems.texts[n].to_owned()).collect(),
         memory_idfs: from_memory.iter().map(|&number| idfs[number]).collect(),
         stems: all_stems,
@@ -359,26 +489,29 @@ pub(super) fn expand_everywhere(
 pub(super) fn stems_of(
     segments: &[Arc<MmapSegment>],
     l0: &L0Memtable,
+    look: &Lookup<'_>,
     patterns: &[Pattern<'_>],
     field_mask: FieldMask,
 ) -> Vec<StemList> {
     let many = segments.len() >= PARALLEL_SEG_THRESHOLD;
     let of = |pattern: &Pattern<'_>| {
-        let (tids, in_memory) = pattern.matches(segments, l0, field_mask);
+        let (tids, in_memory) = pattern.matches(segments, l0, field_mask, look);
         let words: usize = tids.iter().map(Vec::len).sum();
-        let mut lists = for_each_segment(segments, many && words > PARALLEL_WORDS, |i, seg| {
-            let mut cache = TermStringCache::default();
-            let mut list = StemList::default();
-            for &tid in &tids[i] {
-                list.push(seg.dict().get_term_cached(tid, &mut cache));
-            }
-            list
-        });
+        let mut lists =
+            for_each_segment(segments, many && words > PARALLEL_WORDS, look.clock, |i, seg| {
+                let mut cache = TermStringCache::default();
+                let mut list = StemList::default();
+                for &tid in Ticks::new(look.clock).each(tids[i].iter()) {
+                    list.push(seg.dict().get_term_cached(tid, &mut cache));
+                }
+                list
+            });
         if let ([list], true) = (&mut *lists, in_memory.is_empty()) {
             return std::mem::take(list);
         }
         let saved = lists.iter().flat_map(StemList::iter);
-        StemList::of(saved.chain(in_memory.iter().map(String::as_str)).collect())
+        let stems = saved.chain(in_memory.iter().map(String::as_str)).collect();
+        StemList::of(stems, look.clock)
     };
     patterns.iter().map(of).collect()
 }
@@ -389,6 +522,7 @@ pub(super) fn stems_of(
 pub(super) fn expand_weighed(
     segments: &[Arc<MmapSegment>],
     l0: &L0Memtable,
+    clock: &Clock,
     weights: &Weights,
     of_pattern: &[Vec<usize>],
     each: bool,
@@ -405,15 +539,18 @@ pub(super) fn expand_weighed(
     }
     let words = wanted.len() * segments.len();
     let many = segments.len() >= PARALLEL_SEG_THRESHOLD && words > PARALLEL_WORDS;
-    let segments = for_each_segment(segments, many, |_, seg| {
+    let segments = for_each_segment(segments, many, clock, |_, seg| {
         // Only what is here, because the other indexes can have many more.
+        let ticks = Ticks::new(clock);
         let find = |&number: &usize| {
+            ticks.tick(1);
             let (tid, meta) = seg.dict().lookup_term(&texts[number])?;
             let counts = in_fields(seg, tid, field_mask);
             counts.then(|| (number, ScoredMeta::with_global_idf(tid, meta, weights.idfs[number])))
         };
         let here: Vec<(usize, ScoredMeta)> = wanted.iter().filter_map(find).collect();
         let of = |places: &Vec<usize>| {
+            ticks.tick_list(here.len() as u32);
             // Both are in order.
             let mut rest = places.iter().copied().peekable();
             let is_of = |&&(number, _): &&(usize, ScoredMeta)| {
@@ -431,7 +568,11 @@ pub(super) fn expand_weighed(
     });
     let mut from_memory: Vec<usize> = Vec::new();
     if !l0.is_empty() {
-        from_memory.extend(wanted.iter().copied().filter(|&i| l0.term_df(&texts[i]) > 0));
+        let ticks = Ticks::new(clock);
+        from_memory.extend(wanted.iter().copied().filter(|&i| {
+            ticks.tick(1);
+            l0.term_df(&texts[i]) > 0
+        }));
     }
     let places = |of: &Vec<usize>| {
         of.iter().filter_map(|i| from_memory.binary_search(i).ok()).collect::<Vec<_>>()
@@ -445,34 +586,36 @@ pub(super) fn expand_weighed(
     }
 }
 
-fn resolve_prefix_tids(seg: &MmapSegment, prefix: &str, field_mask: FieldMask) -> Vec<u32> {
+fn resolve_prefix_tids(
+    seg: &MmapSegment,
+    prefix: &str,
+    field_mask: FieldMask,
+    out: &mut Collected<'_>,
+) {
     let infix = seg.infix();
-    let mut tids = Vec::with_capacity(64);
     if prefix.is_empty() {
-        return tids;
+        return;
     }
     for block in infix.blocks_with_prefix(prefix.as_bytes()) {
+        out.next_block();
         infix.for_each_in_block(block, prefix.len()..usize::MAX, |word, spelling| {
             if word.starts_with(prefix.as_bytes()) && is_in(field_mask, spelling) {
-                tids.push(spelling.term());
+                out.tids.push(spelling.term());
             }
         });
     }
-    tids.sort_unstable();
-    tids.dedup();
-    tids
 }
 
-fn resolve_end_tids(seg: &MmapSegment, end: &[u8], field_mask: FieldMask) -> Vec<u32> {
-    let mut tids: Vec<u32> = Vec::new();
+fn resolve_end_tids(seg: &MmapSegment, end: &[u8], field_mask: FieldMask, out: &mut Collected<'_>) {
     if end.is_empty() {
-        return tids;
+        return;
     }
     let infix = seg.infix();
     let mut find_in = |block: usize| {
+        out.next_block();
         infix.for_each_in_block(block, end.len()..usize::MAX, |word, spelling| {
             if word.ends_with(end) && is_in(field_mask, spelling) {
-                tids.push(spelling.term());
+                out.tids.push(spelling.term());
             }
         });
     };
@@ -485,9 +628,6 @@ fn resolve_end_tids(seg: &MmapSegment, end: &[u8], field_mask: FieldMask) -> Vec
         // No table says which blocks have a single letter.
         (0..infix.block_count()).for_each(find_in);
     }
-    tids.sort_unstable();
-    tids.dedup();
-    tids
 }
 
 fn is_in(field_mask: FieldMask, spelling: Spelling) -> bool {
@@ -505,23 +645,45 @@ fn contains(word: &[u8], needle: &[u8]) -> bool {
             .any(|(i, &b)| b == first && word[i + 1..].starts_with(rest))
 }
 
-fn resolve_infix_tids(seg: &MmapSegment, needle: &str, field_mask: FieldMask) -> Vec<u32> {
-    let mut tids: Vec<u32> = Vec::new();
+/// The same for a word that is not shorter than `needle` and can have millions of letters.
+#[inline(never)]
+fn long_contains(word: &[u8], needle: &[u8], ticks: &Ticks<'_>) -> bool {
+    let (first, rest) = (needle[0], &needle[1..]);
+    word[..=word.len() - needle.len()].chunks(LONG_WORD).enumerate().any(|(n, starts)| {
+        ticks.look();
+        let fits = |i: usize| word[n * LONG_WORD + i + 1..].starts_with(rest);
+        starts.iter().enumerate().any(|(i, &b)| b == first && fits(i))
+    })
+}
+
+fn resolve_infix_tids(
+    seg: &MmapSegment,
+    needle: &str,
+    field_mask: FieldMask,
+    out: &mut Collected<'_>,
+) {
     if needle.len() < 2 {
-        return tids;
+        return;
     }
 
-    let (infix, needle) = (seg.infix(), needle.as_bytes());
+    let (infix, needle, ticks) = (seg.infix(), needle.as_bytes(), out.ticks);
     for block in infix.blocks_with(needle, field_mask.is_title_or_code()) {
-        infix.for_each_in_block(block as usize, needle.len()..usize::MAX, |word, spelling| {
+        out.next_block();
+        let (block, lengths) = (block as usize, needle.len()..usize::MAX);
+        if infix.has_length(block, LONG_WORD, usize::MAX) {
+            infix.for_each_in_block(block, lengths, |word, spelling| {
+                if is_in(field_mask, spelling) && long_contains(word, needle, ticks) {
+                    out.tids.push(spelling.term());
+                }
+            });
+            continue;
+        }
+        infix.for_each_in_block(block, lengths, |word, spelling| {
             if is_in(field_mask, spelling) && contains(word, needle) {
-                tids.push(spelling.term());
+                out.tids.push(spelling.term());
             }
         });
     }
-    tids.sort_unstable();
-    tids.dedup();
-    tids
 }
 
 fn resolve_fuzzy_tids(
@@ -530,30 +692,40 @@ fn resolve_fuzzy_tids(
     lower: &str,
     max_dist: u8,
     field_mask: FieldMask,
-) -> Vec<u32> {
+    out: &mut Collected<'_>,
+) {
     let max_dist = max_dist.min(2);
-    let mut tids: Vec<u32> = Vec::new();
 
     analyzer.with_stem_lower(lower, |stem| {
         if let Some((tid, _)) = seg.dict().lookup_term(stem) {
-            tids.push(tid);
+            out.tids.push(tid);
         }
     });
+    // The word itself is found again below if it is here.
+    out.counted = out.tids.len();
 
-    let (infix, bytes) = (seg.infix(), lower.as_bytes());
-    let mut find = |_: &[u8], spelling: Spelling| {
+    let (infix, bytes, ticks) = (seg.infix(), lower.as_bytes(), out.ticks);
+    let first = (bytes.len() / 3).min(3);
+    let mut swapped = bytes.to_vec();
+    if first > 0 {
+        swapped.swap(first - 1, first);
+    }
+    let mut seen = false;
+    let mut find = |word: &[u8], spelling: Spelling| {
         if is_in(field_mask, spelling) {
-            tids.push(spelling.term());
+            seen |= word == swapped;
+            out.tids.push(spelling.term());
+            out.count_some();
         }
     };
     if max_dist == 1 && bytes.len() > 2 {
         // One mistake is either after the first letters, or it leaves all the other letters in place,
         // or it swaps the two between them.
-        let first = (bytes.len() / 3).min(3);
         let same_start = infix.blocks_with_prefix(&bytes[..first]);
-        infix.for_each_near(same_start.clone(), bytes, 1, &mut find);
+        infix.for_each_near(same_start.clone(), bytes, 1, ticks, &mut find);
         for block in infix.blocks_with(&bytes[first..], field_mask.is_title_or_code()) {
             if !same_start.contains(&(block as usize)) {
+                ticks.tick(4);
                 infix.for_each_in_block(
                     block as usize,
                     bytes.len() - 1..bytes.len() + 2,
@@ -565,13 +737,89 @@ fn resolve_fuzzy_tids(
                 );
             }
         }
-        let mut swapped = bytes.to_vec();
-        swapped.swap(first - 1, first);
-        infix.lookup(&swapped).into_iter().for_each(|s| find(&swapped, s));
+        // It can be in a block of the others.
+        if !seen {
+            let swapped = infix.lookup(&swapped).filter(|&s| is_in(field_mask, s));
+            out.tids.extend(swapped.map(Spelling::term));
+        }
     } else {
-        infix.for_each_near(0..infix.block_count(), bytes, max_dist, &mut find);
+        infix.for_each_near(0..infix.block_count(), bytes, max_dist, ticks, &mut find);
     }
-    tids.sort_unstable();
-    tids.dedup();
-    tids
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checked::whole;
+    use crate::schema::{IndexSchema, StemmerMode};
+    use crate::{DocInput, TalonEngine};
+
+    fn engine(name: &str, body: String) -> TalonEngine {
+        let dir = std::env::temp_dir().join(format!("talon_words_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+        engine.upsert_batch_live(vec![DocInput { id: 1, body, ..DocInput::default() }]).unwrap();
+        // Nothing is written after this.
+        std::fs::remove_dir_all(&dir).unwrap();
+        engine
+    }
+
+    /// The word itself is looked for as well, also if no word is like it.
+    #[test]
+    fn a_word_counts_once_in_memory_and_in_a_segment() {
+        let dir = std::env::temp_dir().join(format!("talon_words_once_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+        let body = "mug llama leaving cup cap tea eta".to_owned();
+        engine.upsert_batch_live(vec![DocInput { id: 1, body, ..DocInput::default() }]).unwrap();
+        let analyzer = Analyzer::new(StemmerMode::English);
+        let clock = Clock::new(Some(0), None);
+        for place in ["memory", "a segment"] {
+            let snap = engine.snap.load_full();
+            for (word, max_dist, words) in [
+                ("mug", 1, 1),
+                ("mug", 2, 2),
+                ("llama", 1, 1),
+                ("leaving", 1, 1),
+                ("leavin", 1, 1),
+                ("cup", 1, 2),
+                ("leave", 1, 0),
+                ("tea", 1, 2),
+                ("eta", 1, 2),
+            ] {
+                let look = Lookup::new(&clock);
+                let pattern = Pattern::Typo { word, max_dist, analyzer };
+                pattern.matches(&snap.segments, &snap.l0, FieldMask::All, &look);
+                let taken = MOST_WORDS as isize - look.left.load(Relaxed);
+                assert_eq!(taken, words, "{word}~{max_dist} in {place}");
+            }
+            engine.flush_l0(1).unwrap();
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Each could keep as many as are allowed for all of them before it counts them.
+    #[test]
+    fn indexes_in_memory_share_the_words_that_they_keep() {
+        const EACH: usize = MOST_WORDS / 4 * 3;
+        let words = (0..EACH).map(|n| format!("co{n}")).collect::<Vec<_>>().join(" ");
+        let engines = ["a", "b"].map(|name| engine(name, words.clone()));
+        let clock = Clock::new(Some(0), None);
+        let look = Lookup::new(&clock);
+        let most = |engine: &TalonEngine| {
+            let snap = engine.snap.load_full();
+            let error = whole(|| {
+                Pattern::Prefix("co").matches(&[], &snap.l0, FieldMask::All, &look);
+                Ok(())
+            });
+            error.is_err()
+        };
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        // Neither is done before both have begun.
+        let (a, b) = pool.install(|| rayon::join(|| most(&engines[0]), || most(&engines[1])));
+        assert!(a || b);
+        let kept = look.kept.load(Relaxed);
+        assert!(kept <= MOST_WORDS + 2 * AT_ONCE, "{kept}");
+    }
 }

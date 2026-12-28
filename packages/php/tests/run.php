@@ -62,6 +62,8 @@ function exerciseMapped(callable $call, string $label): void
         $refused = $e->getMessage();
     }
     assertTrue(str_contains($refused, 'did you mean `@name`?'), "{$label}: strict syntax");
+    assertTrue($call('search', 'mug', ['search_timeout_ms' => 500]) === $call('search', 'mug'), "{$label}: a limit of time");
+    assertTrue($call('searchIds', 'mug', ['search_timeout_ms' => 0])['total_hits'] === 1 && $call('complete', 'mu', ['search_timeout_ms' => 0]) === ['mug'], "{$label}: no limit of time");
     assertTrue($call('complete', 'Enamel mu', ['limit' => 3, 'filter' => ['account_id' => 7]]) === ['Enamel mug'], "{$label}: complete");
     assertTrue($call('complete', 'Enamel mu', ['filter' => ['account_id' => 8]]) === [] && $call('complete', 'mu', ['filter' => []]) === ['mug'], "{$label}: complete with a filter");
     assertTrue(str_contains($message(fn() => $call('complete', 'mu', ['limt' => 3])), 'complete: unknown option `limt`; did you mean `limit`?'), "{$label}: unknown option in complete");

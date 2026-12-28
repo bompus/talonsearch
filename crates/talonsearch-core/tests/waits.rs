@@ -23,8 +23,10 @@ fn searches_in_memory_go_on_beside_writes_and_other_searches() {
         engine.mapper().docs_from_value(docs).unwrap()
     };
     engine.upsert(docs(0..3_000)).unwrap();
+    // No time limit: a search that waits for the pool can take on another of the loops below, which ends with the test.
     let mut asked = json!({
         "query": "mug", "facets": ["tags"], "sort": ["-tags"], "filter": { "tags": { "not": 1 } },
+        "search_timeout_ms": 0,
     });
     engine.mapper().rewrite_search(&mut asked).unwrap();
     let asked: ParsedSearchRequest = serde_json::from_value(asked).unwrap();

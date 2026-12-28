@@ -99,7 +99,7 @@ final class TalonHttpClient
      * with `-` for the largest first. A full page has `next` when `sort` ends
      * with `id`: `after` takes it for the page after it, which can be empty.
      *
-     * @param array<string, mixed> $options limit, offset, filter, need_exact_total, need_facets, facets, sort, after, enable_proximity_boost, highlight, include_docs, correct_typos, suggest_spelling, strict_syntax
+     * @param array<string, mixed> $options limit, offset, filter, need_exact_total, need_facets, facets, sort, after, enable_proximity_boost, highlight, include_docs, correct_typos, suggest_spelling, strict_syntax, search_timeout_ms (2000 when left out, 0 for no limit)
      * @return array<string, mixed>
      */
     public function search(string $index, string $query, array $options = []): array
@@ -151,7 +151,7 @@ final class TalonHttpClient
      * A number above PHP_INT_MAX comes as text.
      *
      * @param string|array<string, mixed> $query a search as text, or a structured one: `['kind' => ...]`
-     * @param array<string, mixed> $options filter, exclude_terms, field_weights, correct_typos, strict_syntax, limit
+     * @param array<string, mixed> $options filter, exclude_terms, field_weights, correct_typos, strict_syntax, limit, search_timeout_ms
      * @return array{ids: list<int|string>, total_hits: int, corrected?: list<array{word: string, taken_for: string}>}
      */
     public function searchIds(string $index, string|array $query, array $options = []): array
@@ -168,7 +168,7 @@ final class TalonHttpClient
      * Completes the last word of a search while someone types it: `annual le` to `annual leave`.
      * Returns whole searches, the best first.
      *
-     * @param array<string, mixed> $options limit (5 when left out, 20 at most), filter
+     * @param array<string, mixed> $options limit (5 when left out, 20 at most), filter, search_timeout_ms
      * @return list<string>
      */
     public function complete(string $index, string $query, array $options = []): array
@@ -199,7 +199,7 @@ final class TalonHttpClient
      * Completes the last word of a search from several indexes. See `complete`.
      *
      * @param list<string> $indexes
-     * @param array<string, mixed> $options limit (5 when left out, 20 at most), filter
+     * @param array<string, mixed> $options limit (5 when left out, 20 at most), filter, search_timeout_ms
      * @return list<string>
      */
     public function completeIndexes(array $indexes, string $query, array $options = []): array

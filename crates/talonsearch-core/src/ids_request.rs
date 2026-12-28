@@ -33,6 +33,8 @@ pub struct IdsRequest {
     /// The most IDs to return. All without it.
     #[serde(default)]
     pub limit: Option<u64>,
+    #[serde(default)]
+    pub search_timeout_ms: Option<u64>,
 }
 
 impl IdsRequest {
@@ -58,6 +60,7 @@ impl IdsRequest {
             exclude_terms: self.exclude_terms,
             field_weights: self.field_weights,
             correct_typos: self.correct_typos,
+            search_timeout_ms: self.search_timeout_ms,
             ..ParsedSearchRequest::default()
         };
         let request = match (self.q, self.query) {
@@ -77,6 +80,7 @@ impl IdsRequest {
                     exclude_terms: parsed.exclude_terms,
                     field_weights: parsed.field_weights,
                     correct_typos: parsed.correct_typos,
+                    search_timeout_ms: parsed.search_timeout_ms,
                     ..SearchRequest::default()
                 };
                 request.check_size()?;

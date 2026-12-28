@@ -8,14 +8,25 @@ use crate::checked::Checked;
 use crate::codec::{bm25f_score_from_qtf, DecodedPosBlock};
 use crate::dict::TermMeta;
 use crate::doc::{FieldMask, FieldWeights, SortBy};
-use crate::memtable::{
-    bm25f_weighted_score, count_field_tfs, has_pair_at_delta, match_exact_phrase,
-    match_phrase_with_slop,
-};
+use crate::memtable::{bm25f_weighted_score, count_field_tfs, find_phrase, has_pair_at_delta};
 use crate::segment::{MmapSegment, SegmentTombstones};
 use bitpacking::BitPacker4x;
 use roaring::RoaringBitmap;
 use rustc_hash::FxHashMap;
+
+/// Leaves out the places in fields that do not count.
+#[expect(clippy::inline_always, reason = "a call for each word of a document is slower")]
+#[inline(always)]
+fn keep_wanted(places: &mut Vec<u32>, mask: FieldMask, weights: Option<FieldWeights>) {
+    if mask != FieldMask::All || weights.is_some() {
+        places.retain(|&p| mask.has(p) && weights.is_none_or(|fw| fw.has(p)));
+    }
+}
+
+/// Whether a phrase holds a word more than once.
+fn repeats_a_word(stems: &[String]) -> bool {
+    stems.iter().enumerate().any(|(i, stem)| stems[..i].contains(stem))
+}
 
 #[expect(
     clippy::too_many_arguments,
@@ -64,7 +75,7 @@ pub(super) fn search_l1_phrase_scored(
         need_exact_total || facet_bm_out.is_some() || custom_sort || field_weights.is_some();
     let non_title_max: f32 = metas.iter().map(|sm| sm.max_score).sum();
     let max_possible_score: f32 = non_title_max * 2.5;
-    let start = if need_all_matches { Cutoff::NONE } else { start.for_lists(&metas) };
+    let start = if need_all_matches { start.open() } else { start.for_lists(&metas) };
     let mut threshold = start.now();
     if threshold > 0.0 && max_possible_score <= threshold {
         return (Vec::new(), 0);
@@ -83,6 +94,12 @@ pub(super) fn search_l1_phrase_scored(
     };
     df_order.sort_unstable_by_key(|&i| metas[i].meta.df);
 
+    let repeats = repeats_a_word(stems);
+    // Of the same words only the first is read, as the places in a long document take much memory.
+    let first_of = |i: usize| metas[..i].iter().position(|m| m.tid == metas[i].tid).unwrap_or(i);
+    let same: Vec<usize> =
+        if repeats { (0..metas.len()).map(first_of).collect() } else { Vec::new() };
+
     let bounds = filter_doc_bounds(filter_bm, filter_range);
     let hi_bound = bounds.map_or(u32::MAX, |(_, hi)| hi);
 
@@ -99,11 +116,6 @@ pub(super) fn search_l1_phrase_scored(
     let mut facet_acc = (facet_bm_out.is_some() || custom_sort).then(RoaringBitmap::new);
     let mut custom_scores: FxHashMap<u32, f32> = FxHashMap::default();
 
-    let keep_wanted = |positions: &mut Vec<u32>| {
-        if field_mask != FieldMask::All || field_weights.is_some() {
-            positions.retain(|&p| field_mask.has(p) && field_weights.is_none_or(|fw| fw.has(p)));
-        }
-    };
     let mut run_phrase_pass = |title_only: bool,
                                skip_all_title: bool,
                                pos_caches: &mut [DecodedPosBlock],
@@ -142,6 +154,13 @@ pub(super) fn search_l1_phrase_scored(
             &df_order[..]
         };
         let pass_rarest = pass_order[0];
+        let different: Vec<usize>;
+        let to_read = if repeats {
+            different = pass_order.iter().copied().filter(|&k| same[k] == k).collect();
+            &different[..]
+        } else {
+            pass_order
+        };
 
         let mut cursor_buf = CursorBuf::from_metas(postings_ref, active_metas, bounds, bp);
         let cursors = cursor_buf.as_mut_slice();
@@ -172,8 +191,14 @@ pub(super) fn search_l1_phrase_scored(
         // A doc from the title pass can hold the place of an equal one that comes before it.
         let cut = |t: f32| if skip_all_title { just_below(t) } else { t };
 
+        let mut turns = 32u32;
         'outer: loop {
-            threshold = threshold.max(start.now());
+            turns -= 1;
+            if turns == 0 {
+                turns = 32;
+                start.ticks.tick(32 + 8 * metas.len() as u32);
+            }
+            threshold = threshold.max(start.score());
             let has_cutoff = threshold > 0.0;
             if threshold.to_bits() != applied.to_bits() {
                 applied = threshold;
@@ -340,67 +365,67 @@ pub(super) fn search_l1_phrase_scored(
 
                     if competitive {
                         let mut pair_ok = true;
-                        if slop == 0 && pass_order.len() >= 3 {
-                            let a = pass_order[0];
-                            let b = pass_order[1];
+                        if slop == 0 && to_read.len() >= 3 {
+                            let a = to_read[0];
+                            let b = to_read[1];
                             cursors[a].current_positions(
                                 bp,
                                 positions_ref,
                                 &mut pos_caches[a],
                                 &mut pos_scratch[a],
+                                start.ticks,
                             );
-                            keep_wanted(&mut pos_scratch[a]);
+                            keep_wanted(&mut pos_scratch[a], field_mask, field_weights);
                             cursors[b].current_positions(
                                 bp,
                                 positions_ref,
                                 &mut pos_caches[b],
                                 &mut pos_scratch[b],
+                                start.ticks,
                             );
-                            keep_wanted(&mut pos_scratch[b]);
+                            keep_wanted(&mut pos_scratch[b], field_mask, field_weights);
                             let delta = (b as i32) - (a as i32);
                             pair_ok = has_pair_at_delta(&pos_scratch[a], &pos_scratch[b], delta);
                             if pair_ok {
-                                for &k in &pass_order[2..] {
+                                for &k in &to_read[2..] {
                                     cursors[k].current_positions(
                                         bp,
                                         positions_ref,
                                         &mut pos_caches[k],
                                         &mut pos_scratch[k],
+                                        start.ticks,
                                     );
-                                    keep_wanted(&mut pos_scratch[k]);
+                                    keep_wanted(&mut pos_scratch[k], field_mask, field_weights);
                                 }
                             }
                         } else {
-                            for &k in pass_order {
+                            for &k in to_read {
                                 cursors[k].current_positions(
                                     bp,
                                     positions_ref,
                                     &mut pos_caches[k],
                                     &mut pos_scratch[k],
+                                    start.ticks,
                                 );
-                                keep_wanted(&mut pos_scratch[k]);
+                                keep_wanted(&mut pos_scratch[k], field_mask, field_weights);
                             }
                         }
 
                         if pair_ok {
-                            let matched = if stems.len() <= 16 {
+                            let matched = if repeats {
+                                let slices: Vec<&[u32]> =
+                                    same.iter().map(|&k| pos_scratch[k].as_slice()).collect();
+                                find_phrase(&slices, slop, start.ticks)
+                            } else if stems.len() <= 16 {
                                 let mut slices = [&[][..]; 16];
                                 for i in 0..stems.len() {
                                     slices[i] = pos_scratch[i].as_slice();
                                 }
-                                if slop == 0 {
-                                    match_exact_phrase(&slices[..stems.len()])
-                                } else {
-                                    match_phrase_with_slop(&slices[..stems.len()], slop)
-                                }
+                                find_phrase(&slices[..stems.len()], slop, start.ticks)
                             } else {
                                 let slices: Vec<&[u32]> =
                                     pos_scratch[..stems.len()].iter().map(Vec::as_slice).collect();
-                                if slop == 0 {
-                                    match_exact_phrase(&slices)
-                                } else {
-                                    match_phrase_with_slop(&slices, slop)
-                                }
+                                find_phrase(&slices, slop, start.ticks)
                             };
                             if let Some((in_title, first_body_pos)) = matched {
                                 total_hits += 1;
@@ -410,14 +435,19 @@ pub(super) fn search_l1_phrase_scored(
                                 if let Some(fw) = field_weights {
                                     score = 0.0;
                                     for (k, c) in cursors.iter_mut().enumerate() {
-                                        // Again, because words outside the wanted fields count too.
-                                        c.current_positions(
-                                            bp,
-                                            positions_ref,
-                                            &mut pos_caches[k],
-                                            &mut pos_scratch[k],
-                                        );
-                                        let (title, code, body) = count_field_tfs(&pos_scratch[k]);
+                                        let from = if repeats { same[k] } else { k };
+                                        if from == k {
+                                            // Again, because words outside the wanted fields count too.
+                                            c.current_positions(
+                                                bp,
+                                                positions_ref,
+                                                &mut pos_caches[k],
+                                                &mut pos_scratch[k],
+                                                start.ticks,
+                                            );
+                                        }
+                                        let (title, code, body) =
+                                            count_field_tfs(&pos_scratch[from]);
                                         score +=
                                             bm25f_weighted_score(c.term_idf, title, code, body, fw);
                                     }
@@ -493,7 +523,7 @@ pub(super) fn search_l1_phrase_scored(
 
     let out = if custom_sort {
         let bm = facet_acc.as_ref().unwrap();
-        select_sorted_docs(seg, bm, Some(&custom_scores), sort_by, limit)
+        select_sorted_docs(seg, bm, Some(&custom_scores), sort_by, limit, start.ticks)
     } else {
         heap.into_sorted()
     };

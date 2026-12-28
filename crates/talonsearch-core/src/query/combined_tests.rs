@@ -14,6 +14,7 @@ use crate::schema::{IndexSchema, StemmerMode};
 use crate::TalonEngine;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 const WORDS: [&str; 24] = [
     "red", "mug", "mugs", "policy", "policies", "paid", "leave", "leaving", "health", "healthy",
@@ -29,17 +30,17 @@ fn all_words() -> impl Iterator<Item = &'static str> {
     WORDS.into_iter().chain(RARE)
 }
 
-struct Random(u64);
+pub(super) struct Random(pub(super) u64);
 
 impl Random {
-    fn below(&mut self, n: usize) -> usize {
+    pub(super) fn below(&mut self, n: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         (self.0 >> 8) as usize % n
     }
 
-    fn one<T: Clone>(&mut self, of: &[T]) -> T {
+    pub(super) fn one<T: Clone>(&mut self, of: &[T]) -> T {
         of[self.below(of.len())].clone()
     }
 
@@ -53,7 +54,7 @@ impl Random {
         (0..=self.below(most)).map(|_| self.word()).collect()
     }
 
-    fn doc(&mut self, id: u64) -> DocInput {
+    pub(super) fn doc(&mut self, id: u64) -> DocInput {
         DocInput {
             id,
             tenant_id: self.below(3) as u32,
@@ -67,7 +68,7 @@ impl Random {
         }
     }
 
-    fn part(&mut self) -> QueryKind {
+    pub(super) fn part(&mut self) -> QueryKind {
         let field_mask = self.one(&[
             FieldMask::All,
             FieldMask::All,
@@ -157,6 +158,56 @@ impl Random {
             }
         }
     }
+
+    pub(super) fn request(&mut self) -> SearchRequest {
+        let filter = match self.below(8) {
+            0 => FilterSpec { tenant_id: Some(1), ..FilterSpec::default() },
+            1 => FilterSpec { exclude_statuses: Some(vec!["old".into()]), ..FilterSpec::default() },
+            2 => FilterSpec {
+                statuses: Some(vec!["live".into()]),
+                year_min: Some(2021),
+                ..FilterSpec::default()
+            },
+            3 => FilterSpec { tenant_ids: Some(vec![0, 2]), ..FilterSpec::default() },
+            // Its documents come last.
+            4 => FilterSpec { tenant_id: Some(2), ..FilterSpec::default() },
+            _ => FilterSpec::default(),
+        };
+        let weights = [
+            FieldWeights { title: 1.0, code: 0.0, body: 2.0 },
+            FieldWeights { title: 5.0, code: 1.0, body: 0.0 },
+            FieldWeights { title: 0.0, code: 0.0, body: 1.0 },
+        ];
+        let sorts = [SortBy::YearDesc, SortBy::YearAsc, SortBy::IdAsc, SortBy::IdDesc];
+        let mut query = self.tree(0);
+        // The rare words with documents that come after them.
+        let only_last = filter.tenant_id == Some(2);
+        if only_last && self.below(2) == 0 {
+            let start = QueryKind::Prefix {
+                prefix: "x".to_owned(),
+                field_mask: FieldMask::All,
+                highlight: false,
+            };
+            query = QueryKind::Combined {
+                all: vec![],
+                any: vec![start, self.part(), self.part()],
+                none: vec![],
+                prefer: vec![query],
+                highlight: false,
+            };
+        }
+        SearchRequest {
+            query,
+            filter,
+            exclude_terms: if self.below(6) == 0 { vec![self.word()] } else { Vec::new() },
+            field_weights: (self.below(4) == 0).then(|| self.one(&weights)),
+            sort_by: if self.below(5) == 0 { self.one(&sorts) } else { SortBy::Relevance },
+            offset: self.one(&[0, 0, 0, 3]),
+            limit: self.one(&[1, 5, 20, 1000]),
+            enable_proximity_boost: self.below(3) > 0,
+            ..SearchRequest::default()
+        }
+    }
 }
 
 fn phrase_of(terms: Vec<String>) -> QueryKind {
@@ -181,9 +232,12 @@ fn has_phrase(text: &[String], slots: &[FxHashSet<String>], slop: u32) -> bool {
     })
 }
 
-struct World {
-    dir: std::path::PathBuf,
-    engine: TalonEngine,
+/// How many were made, for their names.
+static WORLDS: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) struct World {
+    pub(super) dir: std::path::PathBuf,
+    pub(super) engine: TalonEngine,
     docs: BTreeMap<u64, DocInput>,
     synonyms: bool,
 }
@@ -196,10 +250,17 @@ impl Drop for World {
 
 impl World {
     /// `segments` and then some documents in memory, a few of which replace others.
-    fn new(seed: u64, stemmer: StemmerMode, segments: usize, each: u64, in_memory: u64) -> Self {
+    pub(super) fn new(
+        seed: u64,
+        stemmer: StemmerMode,
+        segments: usize,
+        each: u64,
+        in_memory: u64,
+    ) -> Self {
         let random = &mut Random(seed);
-        let dir =
-            std::env::temp_dir().join(format!("talon_combined_{seed}_{}", std::process::id()));
+        // Two can have the same documents.
+        let name = [std::process::id() as usize, WORLDS.fetch_add(1, Relaxed)];
+        let dir = std::env::temp_dir().join(format!("talon_combined_{}_{}", name[0], name[1]));
         let _ = std::fs::remove_dir_all(&dir);
         let synonyms = seed % 2 == 0;
         let mut schema = IndexSchema { stemmer, ..IndexSchema::default() };
@@ -616,53 +677,7 @@ fn compare(world: &World, seed: u64, trees: usize) {
     let random = &mut Random(seed * 31 + 7);
     let mut with_hits = 0;
     for _ in 0..trees {
-        let filter = match random.below(8) {
-            0 => FilterSpec { tenant_id: Some(1), ..FilterSpec::default() },
-            1 => FilterSpec { exclude_statuses: Some(vec!["old".into()]), ..FilterSpec::default() },
-            2 => FilterSpec {
-                statuses: Some(vec!["live".into()]),
-                year_min: Some(2021),
-                ..FilterSpec::default()
-            },
-            3 => FilterSpec { tenant_ids: Some(vec![0, 2]), ..FilterSpec::default() },
-            // Its documents come last.
-            4 => FilterSpec { tenant_id: Some(2), ..FilterSpec::default() },
-            _ => FilterSpec::default(),
-        };
-        let weights = [
-            FieldWeights { title: 1.0, code: 0.0, body: 2.0 },
-            FieldWeights { title: 5.0, code: 1.0, body: 0.0 },
-            FieldWeights { title: 0.0, code: 0.0, body: 1.0 },
-        ];
-        let sorts = [SortBy::YearDesc, SortBy::YearAsc, SortBy::IdAsc, SortBy::IdDesc];
-        let mut query = random.tree(0);
-        // The rare words with documents that come after them.
-        let only_last = filter.tenant_id == Some(2);
-        if only_last && random.below(2) == 0 {
-            let start = QueryKind::Prefix {
-                prefix: "x".to_owned(),
-                field_mask: FieldMask::All,
-                highlight: false,
-            };
-            query = QueryKind::Combined {
-                all: vec![],
-                any: vec![start, random.part(), random.part()],
-                none: vec![],
-                prefer: vec![query],
-                highlight: false,
-            };
-        }
-        let req = SearchRequest {
-            query,
-            filter,
-            exclude_terms: if random.below(6) == 0 { vec![random.word()] } else { Vec::new() },
-            field_weights: (random.below(4) == 0).then(|| random.one(&weights)),
-            sort_by: if random.below(5) == 0 { random.one(&sorts) } else { SortBy::Relevance },
-            offset: random.one(&[0, 0, 0, 3]),
-            limit: random.one(&[1, 5, 20, 1000]),
-            enable_proximity_boost: random.below(3) > 0,
-            ..SearchRequest::default()
-        };
+        let req = random.request();
         if req.check_size().is_ok() {
             with_hits += usize::from(world.check(&req) > 1);
         }

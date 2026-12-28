@@ -1,10 +1,11 @@
 use crate::analyzer::{damerau_levenshtein_bounded, Analyzer};
+use crate::clock::{Clock, Ticks, LONG, TURNS};
 use crate::codec::{bm25f_score_from_qtf, from_whole_score, idf, pack_bm25f_tf, whole_score};
 use crate::doc::{DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, SortBy};
 use crate::own::order::{Order as SortOrder, SortValue, TableOrder};
 use crate::own::tally::Tally;
 use crate::own::{Check, FieldKind, OwnCount, SortKey, Table};
-use crate::query::{ScoreWindow, WINDOW, WINDOW_LAST};
+use crate::query::{ScoreWindow, WINDOW, WINDOW_LAST, WINDOW_STEPS};
 use crate::schema::IndexSchema;
 use crate::segment::pack_status_key;
 use crc32fast::Hasher as Crc32;
@@ -150,6 +151,15 @@ impl L0Inner {
         &self.positions[at + 1..][..self.positions[at] as usize]
     }
 
+    /// The same with a look at the clock before a long list.
+    pub(crate) fn places_of<'a>(&'a self, p: &'a L0Posting, ticks: &Ticks<'_>) -> &'a [u32] {
+        let places = self.positions_of(p);
+        if places.len() > LONG {
+            ticks.look();
+        }
+        places
+    }
+
     /// Marks a replaced or deleted document; returns `true` iff it was live.
     fn retire(&mut self, slot: u32) -> bool {
         let entry = &mut self.docs[slot as usize];
@@ -174,12 +184,15 @@ pub(crate) struct TableFilter<'a> {
     /// `None` when it allows every document.
     filter: Option<&'a FilterSpec>,
     own: Vec<(usize, Check)>,
+    /// Of asking whether it allows one.
+    steps: u32,
+    ticks: &'a Ticks<'a>,
 }
 
 impl<'a> TableFilter<'a> {
-    pub(crate) fn new(table: &L0Inner, filter: &'a FilterSpec) -> Self {
-        let own = if filter.own.is_empty() { Vec::new() } else { table.own.checks(filter) };
-        Self { filter: (!filter.is_empty()).then_some(filter), own }
+    pub(crate) fn new(table: &L0Inner, filter: &'a FilterSpec, ticks: &'a Ticks<'a>) -> Self {
+        let own = if filter.own.is_empty() { Vec::new() } else { table.own.checks(filter, ticks) };
+        Self { filter: (!filter.is_empty()).then_some(filter), own, steps: filter.steps(), ticks }
     }
 
     /// Whether it allows the document at a place in the table it was made for.
@@ -196,6 +209,10 @@ impl<'a> TableFilter<'a> {
     /// A call of its own, or `allows` gets too large to be inlined into the loops over documents.
     #[inline(never)]
     fn passes(&self, filter: &FilterSpec, table: &L0Inner, place: u32) -> bool {
+        // The list of the word had a look, unless there is much to compare for each document.
+        if self.steps > 1 {
+            self.ticks.tick(self.steps);
+        }
         filter.matches_built_in(&table.docs[place as usize].doc)
             && table.own.passes(place, &self.own)
     }
@@ -246,26 +263,31 @@ impl Surfaces {
         }
     }
 
-    /// Calls `found` with the number of each of the first `seen` words that has `letters`, where a zero
-    /// byte stands for the start of a word.
-    fn for_each_with(&self, letters: &str, seen: usize, mut found: impl FnMut(usize)) {
+    /// The number of each of the first `seen` words that has `letters`, where a zero byte stands for the
+    /// start of a word.
+    fn with<'s>(&'s self, letters: &'s str, seen: usize) -> impl Iterator<Item = usize> + 's {
         let finder = memmem::Finder::new(letters);
         let end = seen.checked_sub(1).map_or(0, |last| self.words[last].end);
         let mut from = 0;
-        while let Some(at) = finder.find(&self.text.as_bytes()[from..end]) {
+        std::iter::from_fn(move || {
+            let at = finder.find(&self.text.as_bytes()[from..end])?;
             let n = self.words.partition_point(|w| w.end <= from + at);
-            found(n);
             from = self.words[n].end;
-        }
+            Some(n)
+        })
     }
 
-    /// Adds the stem of a word, if the word was in a field that is searched after the change `last`.
-    fn collect(&self, n: usize, field_mask: FieldMask, last: u32, out: &mut FxHashSet<String>) {
-        if (!field_mask.is_title_or_code() || self.words[n].titled <= last)
-            && !out.contains(self.stem(n))
-        {
-            out.insert(self.stem(n).to_owned());
-        }
+    /// Calls `found` with the stem of each of these words, but for those that were in no field that is searched
+    /// after the change `last`.
+    fn stems_of(
+        &self,
+        words: impl Iterator<Item = usize>,
+        field_mask: FieldMask,
+        last: u32,
+        found: &mut impl FnMut(&str),
+    ) {
+        let is_in = |n: &usize| !field_mask.is_title_or_code() || self.words[*n].titled <= last;
+        words.filter(is_in).for_each(|n| found(self.stem(n)));
     }
 }
 
@@ -1291,12 +1313,14 @@ impl L0Memtable {
         &self,
         customer: u32,
         stems: &[S],
+        clock: &Clock,
     ) -> (u32, Vec<u32>) {
         let none = || (0, vec![0; stems.len()]);
         if self.is_empty() {
             return none();
         }
         let (mut all, mut with) = none();
+        let ticks = Ticks::new(clock);
         for part in self.read().iter() {
             let here = part.count_of(customer);
             if here == 0 {
@@ -1308,6 +1332,7 @@ impl L0Memtable {
             };
             for (n, stem) in with.iter_mut().zip(stems) {
                 let list = part.postings.get(stem.as_ref()).map_or(&[][..], Vec::as_slice);
+                ticks.tick_list(list.len() as u32);
                 *n += list.iter().filter(theirs).count() as u32;
             }
         }
@@ -1466,8 +1491,11 @@ impl L0Memtable {
     /// The IDs of the documents that `filter` allows.
     pub fn live_ids(&self, filter: &FilterSpec) -> Vec<u64> {
         let mut ids = Vec::new();
+        // A job that writes, and no search.
+        let clock = Clock::new(Some(0), None);
+        let ticks = Ticks::new(&clock);
         for part in self.read().iter() {
-            let filter = TableFilter::new(part, filter);
+            let filter = TableFilter::new(part, filter, &ticks);
             let allowed = (0..).zip(&part.docs).filter(|&(place, _)| part.allows(place, &filter));
             ids.extend(allowed.map(|(_, d)| d.doc.id));
         }
@@ -1475,10 +1503,13 @@ impl L0Memtable {
     }
 
     /// Those of `slots`, which a search found, whose own fields pass `filter`.
-    pub(crate) fn passing(&self, slots: &[u32], filter: &FilterSpec) -> Vec<u32> {
+    pub(crate) fn passing(&self, slots: &[u32], filter: &FilterSpec, clock: &Clock) -> Vec<u32> {
+        let (ticks, steps) = (Ticks::new(clock), filter.steps());
         let parts = self.read();
-        let checks: Vec<_> = parts.iter().map(|part| (part, part.own.checks(filter))).collect();
+        let checks: Vec<_> =
+            parts.iter().map(|part| (part, part.own.checks(filter, &ticks))).collect();
         let passes = |&slot: &u32| {
+            ticks.tick(steps);
             let at = checks.iter().rev().find(|(part, _)| part.base <= slot);
             at.is_some_and(|(part, checks)| part.own.passes(slot - part.base, checks))
         };
@@ -1491,19 +1522,30 @@ impl L0Memtable {
         slots: &[u32],
         order: SortOrder<'_>,
         values: &[SortValue],
+        clock: &Clock,
     ) -> Vec<u32> {
+        let ticks = Ticks::new(clock);
         let tables = self.read();
         let equal = tables.places_of(slots).flat_map(|(part, places)| {
-            let equal = TableOrder::new(&part.own, order, values).equal(&places);
+            let equal = TableOrder::new(&part.own, order, values, &ticks).equal(&places);
             equal.into_iter().map(|place| part.base + place)
         });
         equal.collect()
     }
 
     /// Counts an own field in the documents in `slots`, once for each table.
-    pub(crate) fn tally(&self, slots: &[u32], wanted: &OwnCount) -> Vec<Tally<'static>> {
+    pub(crate) fn tally(
+        &self,
+        slots: &[u32],
+        wanted: &OwnCount,
+        clock: &Clock,
+    ) -> Vec<Tally<'static>> {
+        let ticks = Ticks::new(clock);
         let tables = self.read();
-        tables.places_of(slots).map(|(part, p)| Tally::of_table(&part.own, &p, wanted)).collect()
+        let of_table = |(part, places): (&L0Part<'_>, Vec<u32>)| {
+            Tally::of_table(&part.own, &places, wanted, &ticks)
+        };
+        tables.places_of(slots).map(of_table).collect()
     }
 
     pub(crate) fn live_docs(&self) -> Vec<Arc<DocInput>> {
@@ -1529,8 +1571,9 @@ impl L0Memtable {
         clippy::too_many_arguments,
         reason = "L0 term scorer with global IDFs, field weights, proximity boost, exclusions and optional facets"
     )]
-    pub fn search_terms(
+    pub(crate) fn search_terms(
         &self,
+        clock: &Clock,
         stems: &[String],
         term_idfs: Option<&[f32]>,
         require_all: bool,
@@ -1548,15 +1591,17 @@ impl L0Memtable {
             return (Vec::new(), 0);
         }
         let parts = self.read();
+        let ticks = Ticks::new(clock);
         let do_prox = enable_proximity_boost && (2..=16).contains(&stems.len());
         let (mut page, mut total) = (Page::new(&parts, sort_by, limit), 0u64);
         let mut facets = facets_out.as_deref().map(FacetCounter::new);
         for part in parts.iter() {
-            let wanted = Wanted::new(part, filter, exclude, field_mask, field_weights);
+            let wanted = Wanted::new(part, &ticks, filter, exclude, field_mask, field_weights);
             let list = |(i, stem): (usize, &String)| {
                 let list = part.postings.get(stem)?;
                 let known = term_idfs.and_then(|idfs| idfs.get(i).copied());
                 let new = || idf(total_corpus_docs.max(1), parts.live_df(stem));
+                ticks.tick_list(list.len() as u32);
                 Some((list.as_slice(), known.unwrap_or_else(new)))
             };
             let lists: Vec<Rest<'_>> = stems.iter().enumerate().filter_map(list).collect();
@@ -1580,10 +1625,11 @@ impl L0Memtable {
                     positions.clear();
                     for (list, _) in &lists {
                         if let Ok(i) = list.binary_search_by_key(&place, |p| p.local_idx()) {
-                            positions.push(part.positions_of(&list[i]));
+                            positions.push(part.places_of(&list[i], &ticks));
                         }
                     }
-                    if let Some(factor) = best_weighted_proximity_masked(&positions, 0b111) {
+                    if let Some(factor) = best_weighted_proximity_masked(&positions, 0b111, &ticks)
+                    {
                         score += near * factor;
                     }
                 }
@@ -1613,6 +1659,7 @@ impl L0Memtable {
             let mut rest = lists.clone();
             let mut window = ScoreWindow::default();
             while let Some(base) = next_window(rest.iter()) {
+                ticks.tick(WINDOW_STEPS);
                 for list in &mut rest {
                     let idf = list.1;
                     for &p in take_window(list, base) {
@@ -1625,7 +1672,7 @@ impl L0Memtable {
             }
         }
         if let (Some(out), Some(facets)) = (facets_out, facets) {
-            facets.finish(out);
+            facets.finish(out, &ticks);
         }
         (page.finish(), total)
     }
@@ -1636,8 +1683,9 @@ impl L0Memtable {
         clippy::too_many_arguments,
         reason = "L0 synonym-group AND scorer matching L1 semantics"
     )]
-    pub fn search_synonym_and(
+    pub(crate) fn search_synonym_and(
         &self,
+        clock: &Clock,
         groups: &[Vec<usize>],
         flat_stems: &[String],
         term_idfs: Option<&[f32]>,
@@ -1653,15 +1701,17 @@ impl L0Memtable {
         if self.is_empty() || groups.is_empty() {
             return (Vec::new(), 0);
         }
+        let ticks = Ticks::new(clock);
         let parts = self.read();
         let (mut page, mut total) = (Page::new(&parts, sort_by, limit), 0u64);
         let mut facets = facets_out.as_deref().map(FacetCounter::new);
         for part in parts.iter() {
-            let wanted = Wanted::new(part, filter, exclude, field_mask, field_weights);
+            let wanted = Wanted::new(part, &ticks, filter, exclude, field_mask, field_weights);
             let list = |&i: &usize| {
                 let list = part.postings.get(&flat_stems[i])?;
                 let known = term_idfs.and_then(|idfs| idfs.get(i).copied());
                 let new = || idf(total_corpus_docs.max(1), parts.live_df(&flat_stems[i]));
+                ticks.tick_list(list.len() as u32);
                 Some((list.as_slice(), known.unwrap_or_else(new)))
             };
             let mut lists: Vec<Vec<Rest<'_>>> =
@@ -1676,6 +1726,7 @@ impl L0Memtable {
             while let Some(base) = next_window(lists.iter().flatten()) {
                 for (before, group) in lists.iter_mut().enumerate() {
                     for list in group {
+                        ticks.tick(1);
                         let idf = list.1;
                         for &p in take_window(list, base) {
                             let slot = (p.local_idx() - base) as usize;
@@ -1705,14 +1756,15 @@ impl L0Memtable {
             }
         }
         if let (Some(out), Some(facets)) = (facets_out, facets) {
-            facets.finish(out);
+            facets.finish(out, &ticks);
         }
         (page.finish(), total)
     }
 
     #[expect(clippy::too_many_arguments, reason = "L0 phrase scorer with slop and exclusions")]
-    pub fn search_phrase(
+    pub(crate) fn search_phrase(
         &self,
+        clock: &Clock,
         stems: &[String],
         slop: u32,
         field_mask: FieldMask,
@@ -1729,18 +1781,19 @@ impl L0Memtable {
             return (Vec::new(), 0);
         }
         let field_weights = field_weights.map(FieldWeights::sanitized);
+        let ticks = Ticks::new(clock);
         let parts = self.read();
         let (mut page, mut total) = (Page::new(&parts, sort_by, limit), 0u64);
         let mut facets = facets_out.as_deref().map(FacetCounter::new);
         'parts: for guard in parts.iter() {
             let score_of = |idf: f32, p: &L0Posting| match field_weights {
                 Some(fw) => {
-                    let (title, code, body) = count_field_tfs(guard.positions_of(p));
+                    let (title, code, body) = count_field_tfs(guard.places_of(p, &ticks));
                     bm25f_weighted_score(idf, title, code, body, fw)
                 }
                 None => bm25f_score_from_qtf(idf, p.packed_tf()),
             };
-            let wanted = Wanted::new(guard, filter, exclude, field_mask, field_weights);
+            let wanted = Wanted::new(guard, &ticks, filter, exclude, field_mask, field_weights);
             let mut lists: Vec<&[L0Posting]> = Vec::with_capacity(stems.len());
             let mut idfs: Vec<f32> = Vec::with_capacity(stems.len());
             let n_docs = total_corpus_docs.max(1);
@@ -1748,6 +1801,7 @@ impl L0Memtable {
                 let Some(pl) = guard.postings.get(st) else {
                     continue 'parts;
                 };
+                ticks.tick_list(pl.len() as u32);
                 lists.push(pl.as_slice());
                 let tidf = term_idfs
                     .and_then(|s| s.get(si).copied())
@@ -1756,7 +1810,9 @@ impl L0Memtable {
             }
             let mut cursors = vec![0usize; lists.len()];
             let mut term_pos: Vec<&[u32]> = Vec::with_capacity(stems.len());
+            let steps = 1 + lists.len() as u32 / 8;
             for p0 in lists[0] {
+                ticks.tick(steps);
                 let target = p0.local_idx();
                 if !wanted.allows(target) {
                     continue;
@@ -1764,7 +1820,7 @@ impl L0Memtable {
                 let mut matched = true;
                 let mut score = score_of(idfs[0], p0);
                 term_pos.clear();
-                term_pos.push(guard.positions_of(p0));
+                term_pos.push(guard.places_of(p0, &ticks));
 
                 for i in 1..lists.len() {
                     let pl = lists[i];
@@ -1774,7 +1830,7 @@ impl L0Memtable {
                     }
                     if *c < pl.len() && pl[*c].local_idx() == target {
                         score += score_of(idfs[i], &pl[*c]);
-                        term_pos.push(guard.positions_of(&pl[*c]));
+                        term_pos.push(guard.places_of(&pl[*c], &ticks));
                     } else {
                         matched = false;
                         break;
@@ -1782,7 +1838,7 @@ impl L0Memtable {
                 }
                 if matched {
                     let found = if field_mask == FieldMask::All && field_weights.is_none() {
-                        match_phrase_with_slop(&term_pos, slop)
+                        find_phrase(&term_pos, slop, &ticks)
                     } else {
                         let has = |p| field_mask.has(p) && field_weights.is_none_or(|fw| fw.has(p));
                         // A word that the phrase repeats has one list, which is copied once.
@@ -1793,7 +1849,7 @@ impl L0Memtable {
                         }
                         let slices: Vec<&[u32]> =
                             term_pos.iter().map(|at| wanted[&at.as_ptr()].as_slice()).collect();
-                        match_phrase_with_slop(&slices, slop)
+                        find_phrase(&slices, slop, &ticks)
                     };
                     if let Some((in_title, first_body_pos)) = found {
                         total += 1;
@@ -1808,13 +1864,14 @@ impl L0Memtable {
             }
         }
         if let (Some(out), Some(facets)) = (facets_out, facets) {
-            facets.finish(out);
+            facets.finish(out, &ticks);
         }
         (page.finish(), total)
     }
 
-    pub fn search_match_all(
+    pub(crate) fn search_match_all(
         &self,
+        clock: &Clock,
         filter: &FilterSpec,
         exclude: L0Exclude<'_>,
         sort_by: SortBy,
@@ -1824,13 +1881,15 @@ impl L0Memtable {
         if self.is_empty() {
             return (Vec::new(), 0);
         }
+        let ticks = Ticks::new(clock);
         let parts = self.read();
         let sort_by = if sort_by == SortBy::Relevance { SortBy::IdAsc } else { sort_by };
         let (mut page, mut total) = (Page::new(&parts, sort_by, limit), 0u64);
         let mut facets = facets_out.as_deref().map(FacetCounter::new);
         for part in parts.iter() {
-            let wanted = Wanted::new(part, filter, exclude, FieldMask::All, None);
+            let wanted = Wanted::new(part, &ticks, filter, exclude, FieldMask::All, None);
             for (place, entry) in (0..).zip(&part.docs) {
+                ticks.turn(place as usize);
                 if wanted.allows(place) {
                     total += 1;
                     if let Some(facets) = &mut facets {
@@ -1841,90 +1900,92 @@ impl L0Memtable {
             }
         }
         if let (Some(out), Some(facets)) = (facets_out, facets) {
-            facets.finish(out);
+            facets.finish(out, &ticks);
         }
         (page.finish(), total)
     }
 
-    pub fn collect_prefix_stems(
+    /// The four of these call `found` with the stem of each word, which can be the stem of others too.
+    pub(crate) fn stems_with_prefix(
         &self,
         prefix: &str,
         field_mask: FieldMask,
-        out: &mut FxHashSet<String>,
+        mut found: impl FnMut(&str),
     ) {
-        if self.is_empty() || prefix.is_empty() {
-            return;
-        }
-        if prefix.contains('\0') {
+        if self.is_empty() || prefix.is_empty() || prefix.contains('\0') {
             return;
         }
         let start = format!("\0{prefix}");
         for part in self.read().iter() {
-            part.surfaces.for_each_with(&start, part.seen_words, |n| {
-                part.surfaces.collect(n, field_mask, part.last_gone, out);
-            });
+            let words = part.surfaces.with(&start, part.seen_words);
+            part.surfaces.stems_of(words, field_mask, part.last_gone, &mut found);
         }
     }
 
-    /// Adds the stems of the words that end with `end`.
-    pub(crate) fn collect_end_stems(
+    pub(crate) fn stems_with_end(
         &self,
         end: &str,
         field_mask: FieldMask,
-        out: &mut FxHashSet<String>,
+        ticks: &Ticks<'_>,
+        mut found: impl FnMut(&str),
     ) {
         if self.is_empty() || end.is_empty() {
             return;
         }
         for part in self.read().iter() {
             let words = &part.surfaces;
-            for n in (0..part.seen_words).filter(|&n| words.word(n).ends_with(end)) {
-                words.collect(n, field_mask, part.last_gone, out);
-            }
+            let fits = |n: &usize| {
+                ticks.turn(*n);
+                words.word(*n).ends_with(end)
+            };
+            let fits = (0..part.seen_words).filter(fits);
+            words.stems_of(fits, field_mask, part.last_gone, &mut found);
         }
     }
 
-    /// Adds the stems of the words that contain `needle`, which has two bytes or more.
-    pub fn collect_infix_stems(
+    /// Of the words that contain `needle`, which has two bytes or more.
+    pub(crate) fn stems_with_infix(
         &self,
         needle: &str,
         field_mask: FieldMask,
-        out: &mut FxHashSet<String>,
+        mut found: impl FnMut(&str),
     ) {
         if self.is_empty() || needle.len() < 2 || needle.contains('\0') {
             return;
         }
         for part in self.read().iter() {
-            part.surfaces.for_each_with(needle, part.seen_words, |n| {
-                part.surfaces.collect(n, field_mask, part.last_gone, out);
-            });
+            let words = part.surfaces.with(needle, part.seen_words);
+            part.surfaces.stems_of(words, field_mask, part.last_gone, &mut found);
         }
     }
 
-    pub fn collect_fuzzy_stems(
+    pub(crate) fn stems_near(
         &self,
         lower: &str,
         max_dist: u8,
         field_mask: FieldMask,
-        out: &mut FxHashSet<String>,
+        ticks: &Ticks<'_>,
+        mut found: impl FnMut(&str),
     ) {
         if self.is_empty() {
             return;
         }
         for part in self.read().iter() {
             let words = &part.surfaces;
-            for n in 0..part.seen_words {
-                if damerau_levenshtein_bounded(lower, words.word(n), max_dist).is_some() {
-                    words.collect(n, field_mask, part.last_gone, out);
-                }
-            }
+            let is_near = |n: &usize| {
+                ticks.tick(1);
+                damerau_levenshtein_bounded(lower, words.word(*n), max_dist).is_some()
+            };
+            let near = (0..part.seen_words).filter(is_near);
+            words.stems_of(near, field_mask, part.last_gone, &mut found);
         }
     }
 
     /// The words that `wanted` picks, also those of documents that were replaced or deleted.
-    pub(crate) fn words(&self, wanted: impl Fn(&str) -> bool) -> Vec<String> {
-        let parts = self.read();
+    pub(crate) fn words(&self, clock: &Clock, wanted: impl Fn(&str) -> bool) -> Vec<String> {
+        let (parts, ticks) = (self.read(), Ticks::new(clock));
         let words = parts.iter().flat_map(|p| (0..p.seen_words).map(|n| p.surfaces.word(n)));
+        let words = words.inspect(|_| ticks.tick(1));
         words.filter(|w| wanted(w)).map(str::to_owned).collect()
     }
 }
@@ -2151,22 +2212,23 @@ impl<'a> FacetCounter<'a> {
     }
 
     /// In order, without the documents that have no value.
-    pub(crate) fn finish(self, out: &mut L0Counts) {
+    pub(crate) fn finish(self, out: &mut L0Counts, ticks: &Ticks<'_>) {
         fn sorted<K: Ord + Default, T>(
             counts: FxHashMap<K, u64>,
             own: impl Fn(K) -> T,
+            ticks: &Ticks<'_>,
         ) -> Vec<(T, u64)> {
             let mut counts: Vec<(K, u64)> =
                 counts.into_iter().filter(|(k, _)| *k != K::default()).collect();
-            counts.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            ticks.sort(&mut counts, |a, b| a.0.cmp(&b.0));
             counts.into_iter().map(|(k, n)| (own(k), n)).collect()
         }
         out.slots = self.slots;
         out.built_in = self.built_in.then(|| FacetCounts {
-            tenants: sorted(self.tenants, |k| k),
-            statuses: sorted(self.statuses, str::to_owned),
-            categories: sorted(self.categories, str::to_owned),
-            years: sorted(self.years, |k| k),
+            tenants: sorted(self.tenants, |k| k, ticks),
+            statuses: sorted(self.statuses, str::to_owned, ticks),
+            categories: sorted(self.categories, str::to_owned, ticks),
+            years: sorted(self.years, |k| k, ticks),
         });
     }
 }
@@ -2174,6 +2236,7 @@ impl<'a> FacetCounter<'a> {
 /// What a search asks of each document in one table.
 pub(crate) struct Wanted<'a> {
     part: &'a L0Part<'a>,
+    ticks: &'a Ticks<'a>,
     /// `None` when all are.
     live: Option<Live<'a>>,
     filter: TableFilter<'a>,
@@ -2185,6 +2248,7 @@ pub(crate) struct Wanted<'a> {
 impl<'a> Wanted<'a> {
     pub(crate) fn new(
         part: &'a L0Part<'a>,
+        ticks: &'a Ticks<'a>,
         filter: &'a FilterSpec,
         exclude: L0Exclude<'_>,
         field_mask: FieldMask,
@@ -2192,8 +2256,9 @@ impl<'a> Wanted<'a> {
     ) -> Self {
         Self {
             part,
+            ticks,
             live: (part.len() != part.docs.len()).then(|| part.live()),
-            filter: TableFilter::new(part, filter),
+            filter: TableFilter::new(part, filter, ticks),
             excluded: part.excluded(exclude),
             field_mask,
             field_weights: field_weights.map(FieldWeights::sanitized),
@@ -2209,9 +2274,11 @@ impl<'a> Wanted<'a> {
     }
 
     /// The score of a word in a document, unless the document or the field it is in is not wanted.
-    #[inline]
+    #[expect(clippy::inline_always, reason = "asked for each document in memory, and else a call")]
+    #[inline(always)]
     fn score(&self, p: L0Posting, term_idf: f32) -> Option<f32> {
-        let in_field = |field| self.part.positions_of(&p).iter().any(|&at| at & 3 == field);
+        let in_field =
+            |field| self.part.places_of(&p, self.ticks).iter().any(|&at| at & 3 == field);
         let in_fields = match self.field_mask {
             FieldMask::All => true,
             FieldMask::TitleAndCode => p.packed_tf() & 1 != 0,
@@ -2225,7 +2292,7 @@ impl<'a> Wanted<'a> {
         let Some(weights) = self.field_weights else {
             return Some(bm25f_score_from_qtf(term_idf, p.packed_tf()));
         };
-        let (title, code, body) = count_field_tfs(self.part.positions_of(&p));
+        let (title, code, body) = count_field_tfs(self.part.places_of(&p, self.ticks));
         let score = bm25f_weighted_score(term_idf, title, code, body, weights);
         (score > 0.0).then_some(score)
     }
@@ -2566,13 +2633,50 @@ pub fn bm25f_weighted_score(
     }
 }
 
+/// Whether the words of a phrase stand together at these places, with at most `slop` words in between: whether
+/// they do so in the title, and the first such place in the body.
+#[expect(clippy::inline_always, reason = "with several callers it is a call in each")]
+#[inline(always)]
+pub(crate) fn find_phrase(
+    places: &[&[u32]],
+    slop: u32,
+    ticks: &Ticks<'_>,
+) -> Option<(bool, Option<u32>)> {
+    if places[0].len() * places.len() <= TURNS {
+        return if slop == 0 {
+            match_exact_phrase(places)
+        } else {
+            match_phrase_with_slop(places, slop)
+        };
+    }
+    find_in_long(places, slop, ticks)
+}
+
+/// The same in a long document, a part of the places of one word at a time.
+#[cold]
+#[inline(never)]
+fn find_in_long(places: &[&[u32]], slop: u32, ticks: &Ticks<'_>) -> Option<(bool, Option<u32>)> {
+    let lead = if slop == 0 { shortest(places) } else { 0 };
+    let mut found: Option<(bool, Option<u32>)> = None;
+    let mut part = places.to_vec();
+    for few in places[lead].chunks((TURNS / places.len()).max(1)) {
+        ticks.look();
+        part[lead] = few;
+        if let Some((in_title, first)) = match_phrase_with_slop(&part, slop) {
+            let before = found.unwrap_or_default();
+            found = Some((before.0 || in_title, before.1.or(first)));
+        }
+        if let Some((true, Some(_))) = found {
+            break;
+        }
+    }
+    found
+}
+
 /// Phrase matcher supporting optional ordered token slop (`max_slop == 0` delegates directly to
 /// `match_exact_phrase` with zero overhead). Returns `Some((matched_in_title, first_body_pos))`.
 #[inline]
-pub fn match_phrase_with_slop(
-    term_positions: &[&[u32]],
-    max_slop: u32,
-) -> Option<(bool, Option<u32>)> {
+fn match_phrase_with_slop(term_positions: &[&[u32]], max_slop: u32) -> Option<(bool, Option<u32>)> {
     let max_slop = max_slop.min(32);
     if max_slop == 0 || term_positions.len() <= 1 {
         return match_exact_phrase(term_positions);
@@ -2649,7 +2753,7 @@ pub fn match_phrase_with_slop(
 /// Single-pass exact consecutive phrase matcher over `(pos << 2) | field_id` arrays.
 /// Returns `Some((matched_in_title, first_body_token_pos))` if an exact phrase occurs in any field.
 #[inline]
-pub fn match_exact_phrase(term_positions: &[&[u32]]) -> Option<(bool, Option<u32>)> {
+fn match_exact_phrase(term_positions: &[&[u32]]) -> Option<(bool, Option<u32>)> {
     if term_positions.is_empty() {
         return None;
     }
@@ -2672,15 +2776,8 @@ pub fn match_exact_phrase(term_positions: &[&[u32]]) -> Option<(bool, Option<u32
     }
 
     // Drive matching from the shortest position list to minimize binary searches.
-    let mut drive_idx = 0usize;
-    let mut min_len = term_positions[0].len();
-    for (i, &pl) in term_positions.iter().enumerate().skip(1) {
-        if pl.len() < min_len {
-            min_len = pl.len();
-            drive_idx = i;
-        }
-    }
-    if min_len == 0 {
+    let drive_idx = shortest(term_positions);
+    if term_positions[drive_idx].is_empty() {
         return None;
     }
 
@@ -2726,6 +2823,18 @@ pub fn match_exact_phrase(term_positions: &[&[u32]]) -> Option<(bool, Option<u32
     matched.then_some((in_title, first_body))
 }
 
+/// The number of the first of the shortest lists.
+#[inline]
+fn shortest(lists: &[&[u32]]) -> usize {
+    let mut shortest = 0;
+    for (i, list) in lists.iter().enumerate().skip(1) {
+        if list.len() < lists[shortest].len() {
+            shortest = i;
+        }
+    }
+    shortest
+}
+
 /// Fast membership check in a sorted position list (linear scan avoids binary-search branch
 /// misprediction on the ~95% of posting position lists with `<= 8` entries).
 #[inline]
@@ -2743,9 +2852,13 @@ fn contains_sorted(slice: &[u32], target: u32) -> bool {
 }
 
 /// Fast pairwise adjacency check (`pos_a + delta == pos_b` in the same field) used to prune
-/// non-adjacent phrase candidates before decompressing remaining terms' position blocks.
+/// non-adjacent phrase candidates before decompressing remaining terms' position blocks. A long list
+/// is left to `find_phrase`, which looks at the clock.
 #[inline]
-pub fn has_pair_at_delta(pos_a: &[u32], pos_b: &[u32], delta: i32) -> bool {
+pub(crate) fn has_pair_at_delta(pos_a: &[u32], pos_b: &[u32], delta: i32) -> bool {
+    if pos_a.len() > TURNS {
+        return true;
+    }
     for &pa in pos_a {
         let field = pa & 3;
         let p = pa >> 2;
@@ -2767,7 +2880,8 @@ pub fn has_pair_at_delta(pos_a: &[u32], pos_b: &[u32], delta: i32) -> bool {
 }
 
 /// Register-only 2-term proximity merge (zero stack arrays; hot path for 2-term OR and AND).
-#[inline]
+#[expect(clippy::inline_always, reason = "with two callers it is a call in the hot one")]
+#[inline(always)]
 fn best_weighted_proximity_2(a: &[u32], b: &[u32], allowed_fields: u8) -> Option<f32> {
     let field_weights = [3.0f32, 2.0f32, 1.0f32];
     let mut best_factor = 0.0f32;
@@ -2833,15 +2947,31 @@ fn best_weighted_proximity_2(a: &[u32], b: &[u32], allowed_fields: u8) -> Option
     (best_factor > 0.0).then_some(best_factor)
 }
 
+/// The same with a look at the clock for each field.
+#[cold]
+#[inline(never)]
+fn closest_in_long(a: &[u32], b: &[u32], allowed_fields: u8, ticks: &Ticks<'_>) -> Option<f32> {
+    let in_field = |field: u8| {
+        ticks.look();
+        best_weighted_proximity_2(a, b, allowed_fields & (1 << field))
+    };
+    (0..3).filter_map(in_field).max_by(f32::total_cmp)
+}
+
 /// Internal field-masked proximity scorer (`bit 0 = title`, `bit 1 = code`, `bit 2 = body`) that
 /// skips fields ruled out by packed-TF flags and exits early on the maximum `3.0` title factor.
-pub fn best_weighted_proximity_masked(
+pub(crate) fn best_weighted_proximity_masked(
     term_positions: &[&[u32]],
     allowed_fields: u8,
+    ticks: &Ticks<'_>,
 ) -> Option<f32> {
     let n = term_positions.len();
     if n == 2 {
-        return best_weighted_proximity_2(term_positions[0], term_positions[1], allowed_fields);
+        let (a, b) = (term_positions[0], term_positions[1]);
+        if a.len() + b.len() <= LONG {
+            return best_weighted_proximity_2(a, b, allowed_fields);
+        }
+        return closest_in_long(a, b, allowed_fields, ticks);
     }
     if !(2..=16).contains(&n) {
         return None;
@@ -2857,6 +2987,9 @@ pub fn best_weighted_proximity_masked(
         let mut ptrs = [0usize; 16];
         let mut all_present = true;
         for (i, &pl) in term_positions.iter().enumerate() {
+            if pl.len() > LONG {
+                ticks.look();
+            }
             let mut p = 0usize;
             while p < pl.len() && (pl[p] & 3) != field {
                 p += 1;
@@ -2872,7 +3005,8 @@ pub fn best_weighted_proximity_masked(
         }
 
         let mut min_span = u32::MAX;
-        loop {
+        for turn in 1usize.. {
+            ticks.turn(turn);
             let mut min_val = u32::MAX;
             let mut max_val = 0u32;
             let mut min_i = 0usize;
@@ -3063,26 +3197,22 @@ mod tests {
             words.add(word, word.get(..2).unwrap_or(word), LIVE);
         }
         let found = |letters| {
-            let mut found = Vec::new();
-            words.for_each_with(letters, words.words.len(), |n| found.push(words.word(n)));
-            found
+            words.with(letters, words.words.len()).map(|n| words.word(n)).collect::<Vec<_>>()
         };
         assert_eq!(found("ing"), ["leaving", "ing", "ingots", "singing"]);
         assert_eq!(found("\0ing"), ["ing", "ingots"]);
         assert_eq!(found("\0le"), ["leaving", "leave", "le"]);
         assert_eq!(found("ü"), ["zürich"]);
         assert_eq!(found("gi"), ["singing"]);
-        let mut early = Vec::new();
-        words.for_each_with("ing", 1, |n| early.push(words.word(n)));
-        assert_eq!(early, ["leaving"]);
-        words.for_each_with("ing", 0, |n| early.push(words.word(n)));
-        assert_eq!(early.len(), 1);
+        assert!(words.with("ing", 1).eq([0]) && words.with("ing", 0).next().is_none());
         assert!(found("gin").len() == 1 && found("eves").is_empty() && found("xx").is_empty());
-        let mut stems = FxHashSet::default();
-        words.for_each_with("ing", words.words.len(), |n| {
-            words.collect(n, FieldMask::Title, 0, &mut stems);
-        });
+        let stems = |fields| {
+            let (with, mut stems) = (words.with("ing", words.words.len()), Vec::new());
+            words.stems_of(with, fields, 0, &mut |stem| stems.push(stem.to_owned()));
+            stems
+        };
+        assert_eq!(stems(FieldMask::All), ["le", "in", "in", "si"]);
         // The others are only in a body.
-        assert_eq!(stems, ["le", "in"].map(str::to_owned).into_iter().collect());
+        assert_eq!(stems(FieldMask::Title), ["le", "in"]);
     }
 }

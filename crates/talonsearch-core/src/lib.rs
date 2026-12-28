@@ -35,6 +35,7 @@ mod answer;
 mod block_zstd;
 mod body;
 mod checked;
+mod clock;
 pub mod codec;
 mod column;
 pub mod combined;
@@ -113,6 +114,9 @@ pub use crate::answer::write_answer;
 pub use crate::block_zstd::frames::{unpack_frames, FramePacker};
 pub use crate::body::{CompleteBody, SearchBody};
 pub use crate::checked::is_damaged;
+pub use crate::clock::{
+    is_search_timeout, is_search_too_large, Deadline, DEFAULT_SEARCH_TIMEOUT_MS,
+};
 pub use crate::doc::{
     CompleteRequest, Completions, Correction, DocInput, FacetCounts, FieldMask, FieldWeights,
     FilterSpec, NoHits, ParsedSearchRequest, PartExplain, QueryKind, ScoreExplain, SearchHit,
@@ -1797,7 +1801,7 @@ impl EngineCore {
             let (schema, limit) = (&self.schema, req.limit.clamp(1, doc::MAX_COMPLETIONS));
             Ok(Completions {
                 completions: query::complete(
-                    &[query::Part::new(None, &s.segments, &s.tombstones, &s.l0)],
+                    &[query::Part::new(None, &s.segments, &s.tombstones, &s.l0, &req.clock())],
                     schema,
                     &req.q,
                     &req.filter,

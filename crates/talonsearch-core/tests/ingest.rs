@@ -1769,6 +1769,48 @@ fn a_profile_adds_up_and_changes_no_result() {
     }
 }
 
+/// The places of a word in a long document take much memory, so a phrase reads those of a word that it
+/// repeats once. It finds the same documents as in memory.
+#[test]
+fn a_phrase_reads_a_word_that_it_repeats_once() {
+    let dir = TempDir::new("repeated_words");
+    let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
+    let texts = ["row row row your boat", "row your row row boat", "your boat row row row row row"];
+    let docs = (0..90).map(|i| doc(i, 1, &format!("{} {}", texts[i as usize % 3], "x ".repeat(3))));
+    let seas = |n: usize| format!("{}deep {}", "sea ".repeat(n), "sea ".repeat(n));
+    let docs = docs.chain([doc(90, 1, &seas(17)), doc(91, 1, &seas(9)), doc(92, 1, &seas(10))]);
+    eng.upsert(docs.collect()).unwrap();
+    let long = format!("\"{}your boat\"~20", "row ".repeat(20));
+    // More words than there is room for without a list of their places on the heap.
+    let more = format!("\"{}\"", seas(10).trim());
+    let asked = [
+        ("\"row row row\"", 60, 1),
+        ("\"row row row your boat\"", 30, 3),
+        ("\"row your row row boat\"", 30, 3),
+        ("\"boat row row row row row\"", 30, 2),
+        ("\"row row your boat\"~2", 30, 3),
+        (&long, 0, 3),
+        (&more, 2, 2),
+    ];
+    let run = |q: &str, more: &Value| {
+        let mut req = json!({ "q": q, "profile": true, "need_exact_total": true, "limit": 90 });
+        req.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let req: ParsedSearchRequest = serde_json::from_value(req).unwrap();
+        let mut found = eng.search(&req.into_search_request(eng.mapper()).unwrap()).unwrap();
+        let profile = found.profile.take().unwrap();
+        (found.total_hits, found.hits.iter().map(|hit| hit.id).collect::<Vec<_>>(), profile)
+    };
+    let ways = [json!({}), json!({ "field_weights": { "title": 2.0, "code": 1.0, "body": 1.0 } })];
+    let all = || asked.iter().flat_map(|a| ways.iter().map(move |way| (a, way)));
+    let in_memory: Vec<_> = all().map(|((q, ..), way)| run(q, way).1).collect();
+    eng.flush_l0(1).unwrap();
+    for (((q, total, words), way), before) in all().zip(in_memory) {
+        let (found, ids, profile) = run(q, way);
+        assert_eq!((found, &ids), (*total, &before), "{q} {way}");
+        assert_eq!(profile.segments[0].position_blocks, *words, "{q} {way}");
+    }
+}
+
 #[test]
 fn searches_that_run_together_keep_their_own_counts() {
     let dir = TempDir::new("profile_parallel");

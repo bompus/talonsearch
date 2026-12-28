@@ -1,6 +1,6 @@
 # Finding slow searches
 
-1. `GET /slow` lists the last 128 searches that took 100 ms or longer, newest first: when, which index, how long, the kind of query, how many words, which filters and options. Change the limit with `--slow-ms` (`TALONSEARCH_SLOW_MS`) of `talonsearchd`, or turn it off with `--slow-ms none`. `talonsearch serve` reads `slow_ms` (a number, or `"none"`) and `slow_words` (`true` or `false`) from `talonsearch.json` instead.
+1. `GET /slow` lists the last 128 searches that took 100 ms or longer, newest first: when, which index, how long, the kind of query, how many words, which filters and options. One that was [stopped](searching.md#limits) has `"stopped": true`. Change the limit with `--slow-ms` (`TALONSEARCH_SLOW_MS`) of `talonsearchd`, or turn it off with `--slow-ms none`. `talonsearch serve` reads `slow_ms` (a number, or `"none"`) and `slow_words` (`true` or `false`) from `talonsearch.json` instead.
 2. Run such a search again with `profile: true` to see where the time goes.
 3. `GET /metrics` gives totals in the format of Prometheus: search times by index and kind of query, refused searches, documents, segments, documents still in memory, and how often background work ran and failed.
 

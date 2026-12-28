@@ -1,3 +1,4 @@
+use crate::clock::{Ticks, LONG};
 use crate::fold::{self, in_word};
 use crate::schema::StemmerMode;
 use rust_stemmers::{Algorithm, Stemmer};
@@ -555,8 +556,17 @@ const fn alphanumeric(eight: u64) -> u64 {
 /// Walks alphanumeric token byte spans `(tok_idx, start_byte, end_byte)` in `text` (fast ASCII
 /// path + Unicode fallback), stopping early if `cb` returns `false`.
 #[inline]
-pub(crate) fn for_each_token_span(text: &str, mut cb: impl FnMut(usize, usize, usize) -> bool) {
+pub(crate) fn for_each_token_span(
+    text: &str,
+    ticks: &Ticks<'_>,
+    mut cb: impl FnMut(usize, usize, usize) -> bool,
+) {
+    // It took a while to unpack.
+    if text.len() > LONG {
+        ticks.look();
+    }
     let mut tok_idx = 0usize;
+    let mut next = LONG;
     if text.is_ascii() {
         // Eight bytes at a time: where a word starts or ends, a letter or digit has another sign beside it.
         let (eights, rest) = text.as_bytes().as_chunks::<8>();
@@ -571,6 +581,10 @@ pub(crate) fn for_each_token_span(text: &str, mut cb: impl FnMut(usize, usize, u
                 let at = n * 8 + turns.trailing_zeros() as usize / 8;
                 turns &= turns - 1;
                 if in_tok {
+                    if at >= next {
+                        next = at + LONG;
+                        ticks.look();
+                    }
                     if !cb(tok_idx, start, at) {
                         return;
                     }
@@ -584,6 +598,11 @@ pub(crate) fn for_each_token_span(text: &str, mut cb: impl FnMut(usize, usize, u
         let mut in_tok = false;
         let mut s = 0usize;
         for (bi, ch) in text.char_indices() {
+            // All of a long text can be one word.
+            if bi >= next {
+                next = bi + LONG;
+                ticks.look();
+            }
             if ch.is_alphanumeric() || (in_tok && in_word(ch)) {
                 if !in_tok {
                     s = bi;
@@ -621,6 +640,7 @@ pub(crate) fn with_lower<R>(token: &str, f: impl FnOnce(&str) -> R) -> R {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::Clock;
 
     /// Every order of three pieces, so each stands first, last, beside a letter and beside a space.
     #[test]
@@ -753,9 +773,10 @@ mod tests {
                 _ => {}
             }
         }
+        let clock = Clock::new(Some(0), None);
         for stop in 1..=want.len() + 1 {
             let mut found = Vec::new();
-            for_each_token_span(text, |n, from, to| {
+            for_each_token_span(text, &Ticks::new(&clock), |n, from, to| {
                 found.push((n, from, to));
                 found.len() < stop
             });

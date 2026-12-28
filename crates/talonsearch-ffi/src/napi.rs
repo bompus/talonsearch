@@ -166,7 +166,13 @@ unsafe fn fns() -> &'static NapiFns {
 unsafe fn throw_msg(env: NapiEnv, msg: &str) -> NapiValue {
     let clean =
         CString::new(msg.replace('\0', " ")).unwrap_or_else(|_| c"talonsearch error".to_owned());
-    (fns().throw_error)(env, ptr::null(), clean.as_ptr());
+    // The only error that a program has to tell from others by its code here.
+    let code = if msg.contains(" ms (`search_timeout_ms`)") {
+        c"search_timeout".as_ptr()
+    } else {
+        ptr::null()
+    };
+    (fns().throw_error)(env, code, clean.as_ptr());
     ptr::null_mut()
 }
 

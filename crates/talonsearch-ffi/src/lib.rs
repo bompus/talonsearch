@@ -18,9 +18,9 @@ use talonsearch_core::parser::parse_query_for;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::{
-    default_threads, is_damaged, pack_json, read_json, spelling_hint, write_answer, CompleteBody,
-    DocMapper, DocPatch, DocRef, IdsRequest, IndexSizes, Mapped, MatchingIds, SearchBody,
-    SeveralIndexes, SyncReport, TalonEngine,
+    default_threads, is_damaged, is_search_timeout, is_search_too_large, pack_json, read_json,
+    spelling_hint, write_answer, CompleteBody, DocMapper, DocPatch, DocRef, IdsRequest, IndexSizes,
+    Mapped, MatchingIds, SearchBody, SeveralIndexes, SyncReport, TalonEngine,
 };
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -271,7 +271,17 @@ fn answer_complete(completed: std::io::Result<Completions>) -> FfiResponse {
 
 /// The answer with what was read, or the error of a stored document that cannot be read.
 fn found<T>(read: std::io::Result<T>, answer: impl FnOnce(T) -> FfiResponse) -> FfiResponse {
-    read.map_or_else(|e| FfiResponse::err_code("index_damaged", e), answer)
+    read.map_or_else(unanswered, answer)
+}
+
+/// Why there is no answer: the search was stopped, or a part of the index cannot be read.
+fn unanswered(e: std::io::Error) -> FfiResponse {
+    let code = match () {
+        () if is_search_timeout(&e) => "search_timeout",
+        () if is_search_too_large(&e) => "invalid_request",
+        () => "index_damaged",
+    };
+    FfiResponse::err_code(code, e)
 }
 
 fn ok_sync(report: SyncReport) -> FfiResponse {
@@ -526,7 +536,7 @@ pub(crate) fn search_ids_packed(engine: &TalonEngine, raw: &str) -> Vec<u64> {
         Ok((request, limit)) => {
             match engine.search_ids(&request, limit).and_then(MatchingIds::into_packed) {
                 Ok(ids) => return ids,
-                Err(e) => FfiResponse::err_code("index_damaged", e),
+                Err(e) => unanswered(e),
             }
         }
         Err(e) => FfiResponse::err_code("invalid_request", spelling_hint(&e).unwrap_or(e)),

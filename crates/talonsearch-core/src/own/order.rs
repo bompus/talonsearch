@@ -15,6 +15,7 @@ use super::table::{Field, Table};
 use super::tally::Found;
 use super::FieldKind;
 use crate::analyzer::lowercase;
+use crate::clock::{Clock, Ticks};
 use crate::column::BLOCK;
 use crate::segment::MmapSegment;
 use roaring::RoaringBitmap;
@@ -292,7 +293,7 @@ impl SortColumn<'_> {
     }
 
     /// The key that a value has or would have here.
-    fn key_of(&self, value: &SortValue) -> f64 {
+    fn key_of(&self, value: &SortValue, ticks: &Ticks<'_>) -> f64 {
         let rank = match value {
             SortValue::None => return NO_VALUE,
             SortValue::Number(number) => *number,
@@ -303,6 +304,7 @@ impl SortColumn<'_> {
                     // They are in no order, so all are compared.
                     let (mut before, mut equal) = (f64::NEG_INFINITY, None);
                     for place in 0..count {
+                        ticks.tick(1);
                         match lower(place).as_str().cmp(text) {
                             Ordering::Less => before = before.max(ranks.get(place)),
                             Ordering::Equal => equal = Some(ranks.get(place)),
@@ -324,15 +326,17 @@ pub(crate) struct SegmentOrder<'a> {
     pub(crate) seg: &'a MmapSegment,
     order: Order<'a>,
     columns: Vec<SortColumn<'a>>,
+    ticks: Ticks<'a>,
 }
 
 impl<'a> SegmentOrder<'a> {
     /// `None` when a field cannot be read.
-    pub(crate) fn new(seg: &'a MmapSegment, order: Order<'a>) -> Option<Self> {
+    pub(crate) fn new(seg: &'a MmapSegment, order: Order<'a>, clock: &'a Clock) -> Option<Self> {
         let column = |(field, descending)| {
             Some(SortColumn { column: seg.own()?.column_of(field)?, descending })
         };
-        Some(Self { seg, order, columns: order.fields().map(column).collect::<Option<_>>()? })
+        let columns = order.fields().map(column).collect::<Option<_>>()?;
+        Some(Self { seg, order, columns, ticks: Ticks::new(clock) })
     }
 
     fn tie(&self, doc: u32) -> u64 {
@@ -351,7 +355,7 @@ impl<'a> SegmentOrder<'a> {
 
     /// The first `count` of the documents that were found, in order.
     pub(crate) fn first(&self, found: &Found<'_>, count: usize) -> Vec<u32> {
-        let after = self.order.after(|at, value| self.columns[at].key_of(value));
+        let after = self.order.after(|at, value| self.columns[at].key_of(value, &self.ticks));
         let Some(first) = self.columns.first() else {
             return self.first_by_tie(&found.docs, count, after);
         };
@@ -364,12 +368,14 @@ impl<'a> SegmentOrder<'a> {
             self.offer_blocks(first, found.words(), &mut best);
         } else {
             let mut reader = first.column.reader();
-            for doc in found.docs.iter() {
-                let value = first.deciding(reader.read(doc));
-                let key =
-                    value.map_or(NO_VALUE, |value| directed(first.rank(value), first.descending));
-                if key <= best.limit() {
-                    best.offer(self.entry(doc, &[key]));
+            for docs in self.ticks.pieces(&found.docs) {
+                for doc in docs {
+                    let value = first.deciding(reader.read(doc));
+                    let key = value
+                        .map_or(NO_VALUE, |value| directed(first.rank(value), first.descending));
+                    if key <= best.limit() {
+                        best.offer(self.entry(doc, &[key]));
+                    }
                 }
             }
         }
@@ -386,27 +392,31 @@ impl<'a> SegmentOrder<'a> {
         if self.seg.docids_monotonic() {
             let docs = docs.iter();
             return if descending {
-                docs.rev().filter(is_after).take(count).collect()
+                self.ticks.each(docs.rev()).filter(is_after).take(count).collect()
             } else {
-                docs.filter(is_after).take(count).collect()
+                self.ticks.each(docs).filter(is_after).take(count).collect()
             };
         }
         // With many documents, going through all in the order of their IDs meets enough of them sooner
         // than reading the ID of each.
         let len = docs.len();
         if after.is_none() && (count as u64).min(len) * (all as u64) < len * len {
-            let in_order =
-                (0..all).map(|n| self.seg.doc_at_id_rank(if descending { all - 1 - n } else { n }));
+            let in_order = self
+                .ticks
+                .each(0..all)
+                .map(|n| self.seg.doc_at_id_rank(if descending { all - 1 - n } else { n }));
             return in_order.filter(|&doc| docs.contains(doc)).take(count).collect();
         }
         let mut heap: BinaryHeap<(u64, u32)> = BinaryHeap::with_capacity(count.min(4096) + 1);
-        for doc in docs.iter().filter(is_after) {
-            let tie = self.tie(doc);
-            if heap.len() < count {
-                heap.push((tie, doc));
-            } else if let Some(mut last) = heap.peek_mut() {
-                if tie < last.0 {
-                    *last = (tie, doc);
+        for docs in self.ticks.pieces(docs) {
+            for doc in docs.filter(is_after) {
+                let tie = self.tie(doc);
+                if heap.len() < count {
+                    heap.push((tie, doc));
+                } else if let Some(mut last) = heap.peek_mut() {
+                    if tie < last.0 {
+                        *last = (tie, doc);
+                    }
                 }
             }
         }
@@ -431,13 +441,16 @@ impl<'a> SegmentOrder<'a> {
                 out.extend(self.first_by_tie(docs, left, after));
             } else {
                 let mut best = Best::new(left, after);
-                docs.iter().for_each(|doc| best.offer(self.entry(doc, &[key])));
+                for docs in self.ticks.pieces(docs) {
+                    docs.for_each(|doc| best.offer(self.entry(doc, &[key])));
+                }
                 out.extend(docs_of(best));
             }
             out.len() < count
         };
         let mut left = true;
         first.column.for_each_set_until(first.descending, |value, set| {
+            self.ticks.tick_list(set.len() as u32 / 2);
             let key = directed(value, first.descending);
             if key >= begins_at {
                 left = add(key, &found.words().docs_in(set));
@@ -459,7 +472,7 @@ impl<'a> SegmentOrder<'a> {
         let begins_at = best.after.map_or(f64::NEG_INFINITY, |begin| begin.after.keys[0]);
         let mut values = [0.0; BLOCK];
         let mut without = Vec::new();
-        for block in 0..column.values.block_count() {
+        for block in self.ticks.each(0..column.values.block_count()) {
             let found = words.block(block);
             let mut wanted = found & column.present_in(block);
             if found != wanted {
@@ -487,7 +500,7 @@ impl<'a> SegmentOrder<'a> {
         if best.limit() < NO_VALUE {
             return;
         }
-        for (block, mut docs) in without {
+        for (block, mut docs) in self.ticks.each(without.into_iter()) {
             while docs != 0 {
                 let doc = (block * BLOCK) as u32 + docs.trailing_zeros();
                 docs &= docs - 1;
@@ -516,7 +529,7 @@ impl<'a> SegmentOrder<'a> {
         let mut checks = Vec::new();
         let mut keys = Vec::new();
         for (column, value) in self.columns.iter().zip(values) {
-            let key = column.key_of(value);
+            let key = column.key_of(value, &self.ticks);
             keys.push(key);
             // Which of several values decides is only known for one document after another.
             if column.column.ends.is_some() {
@@ -526,22 +539,24 @@ impl<'a> SegmentOrder<'a> {
             let check = if *value == SortValue::None {
                 Check::without_value()
             } else if let Some(ranks) = column.column.ranks() {
-                let places =
-                    (0..ranks.len()).filter(|&at| ranks.get(at).to_bits() == rank.to_bits());
+                let places = self
+                    .ticks
+                    .each(0..ranks.len())
+                    .filter(|&at| ranks.get(at).to_bits() == rank.to_bits());
                 Check::any_of(places.map(|at| (at as f64, at as f64)).collect())
             } else {
                 Check::any_of(vec![(rank, rank)])
             };
             checks.push((column.column, check));
         }
-        let found = narrow_by(self.seg.meta.doc_count, checks, Some(docs.clone()));
+        let found = narrow_by(self.seg.meta.doc_count, checks, Some(docs.clone()), &self.ticks);
         if self.columns.iter().all(|column| column.column.ends.is_none()) {
             return found;
         }
         let is_equal = |doc: &u32| {
             self.columns.iter().zip(&keys).all(|(c, key)| c.key(*doc).to_bits() == key.to_bits())
         };
-        found.iter().filter(is_equal).collect()
+        self.ticks.each(found.iter()).filter(is_equal).collect()
     }
 }
 
@@ -558,26 +573,36 @@ pub(crate) struct TableOrder<'a> {
     ranks: Vec<Vec<f64>>,
     /// The keys of the values that the caller looks for.
     keys: [f64; super::MAX_SORTS],
+    ticks: &'a Ticks<'a>,
 }
 
 impl<'a> TableOrder<'a> {
     /// `wanted` has a value for each field, or nothing.
-    pub(crate) fn new(table: &'a Table, order: Order<'a>, wanted: &[SortValue]) -> Self {
+    pub(crate) fn new(
+        table: &'a Table,
+        order: Order<'a>,
+        wanted: &[SortValue],
+        ticks: &'a Ticks<'a>,
+    ) -> Self {
         #[cfg(test)]
         READS.set((READS.get().0 + 1, READS.get().1));
         let (mut ranks, mut keys) = (Vec::new(), [0.0; super::MAX_SORTS]);
         for (at, (field, descending)) in order.fields().enumerate() {
             let texts = table.field(field).filter(|field| field.kind == FieldKind::Text);
             let lower: Vec<String> = texts.map_or_else(Vec::new, |field| {
-                (0..field.texts.len()).map(|at| lowercase(field.texts.text(at))).collect()
+                let lower = |at| {
+                    ticks.tick(1);
+                    lowercase(field.texts.text(at))
+                };
+                (0..field.texts.len()).map(lower).collect()
             });
-            let of_field = ranks_of(&lower);
+            let of_field = ranks_of(&lower, |texts| ticks.sort(texts, Ord::cmp));
             if let Some(value) = wanted.get(at) {
                 keys[at] = key_of(value, &lower, &of_field, descending);
             }
             ranks.push(of_field);
         }
-        Self { table, order, ranks, keys }
+        Self { table, order, ranks, keys, ticks }
     }
 
     /// The fields of the order. `None` when the table has not all of them: as in a segment, no document of
@@ -619,7 +644,7 @@ impl<'a> TableOrder<'a> {
     pub(crate) fn first(&self, places: &[u32], count: usize, id: impl Fn(u32) -> u64) -> Vec<u32> {
         let mut best = Best::new(count, self.order.after(|at, _| self.keys[at]));
         let Some(fields) = self.fields() else { return Vec::new() };
-        for &place in places {
+        for &place in self.ticks.each(places.iter()) {
             let mut keys = [0.0; super::MAX_SORTS];
             if let Some(&(first, descending)) = fields.first() {
                 keys[0] = self.key(0, first, place, descending);
@@ -646,7 +671,7 @@ impl<'a> TableOrder<'a> {
                 self.key(at, field, place, descending).to_bits() == self.keys[at].to_bits()
             })
         };
-        places.iter().copied().filter(is_equal).collect()
+        self.ticks.each(places.iter().copied()).filter(is_equal).collect()
     }
 }
 
@@ -687,10 +712,10 @@ pub(crate) fn values_in(table: &Table, order: Order<'_>, place: u32) -> Vec<Sort
     order.fields().map(value).collect()
 }
 
-/// The place of each text in the alphabet, from 0 on. Equal ones have the same.
-pub(super) fn ranks_of(texts: &[String]) -> Vec<f64> {
+/// The place of each text in the alphabet, from 0 on. Equal ones have the same. `sort` puts texts in order.
+pub(super) fn ranks_of(texts: &[String], sort: impl FnOnce(&mut [(&str, u64)])) -> Vec<f64> {
     let mut order: Vec<(&str, u64)> = texts.iter().map(String::as_str).zip(0..).collect();
-    order.sort_unstable();
+    sort(&mut order);
     let mut ranks = vec![0.0; texts.len()];
     for (rank, same) in order.chunk_by(|a, b| a.0 == b.0).enumerate() {
         for &(_, at) in same {

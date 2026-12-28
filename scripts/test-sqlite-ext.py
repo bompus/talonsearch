@@ -878,8 +878,17 @@ def main() -> int:
         con2.enable_load_extension(True)
         con2.load_extension(str(lib))
         con2.execute(
-            f"CREATE VIRTUAL TABLE docs_ro USING talonsearch(path='{idx}', mode='ro_live')"
+            f"CREATE VIRTUAL TABLE docs_ro USING talonsearch(path='{idx}', mode='ro_live', "
+            "search_timeout_ms='0')"
         )
+        try:
+            con2.execute(
+                f"CREATE VIRTUAL TABLE wrong USING talonsearch(path='{idx}', mode='ro_live', "
+                "search_timeout_ms='soon')"
+            )
+            raise AssertionError("a limit that is no number passed")
+        except sqlite3.OperationalError as e:
+            assert "whole milliseconds" in str(e), e
         assert con2.execute("SELECT rowid FROM docs_ro WHERE docs_ro MATCH 'shm'").fetchall() == []
 
         # A write after the search, before the columns are read, must not change the row: it keeps

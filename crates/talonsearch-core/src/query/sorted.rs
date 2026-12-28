@@ -11,6 +11,7 @@
 use super::cursor::InternalHit;
 use super::plan::has_score;
 use super::{Matched, Part};
+use crate::clock::Ticks;
 use crate::doc::{SearchRequest, SortBy};
 use crate::mapping::MAX_JS_INTEGER;
 use crate::memtable::{L0Exclude, L0Memtable};
@@ -199,9 +200,10 @@ impl Eq for Head<'_> {}
 
 /// The first `count` hits. Only the last has values.
 fn first(parts: &[Part<'_>], found: &[Matched], order: Order<'_>, count: usize) -> Vec<SortedHit> {
+    let Some(clock) = parts.first().map(|part| part.clock) else { return Vec::new() };
     let of_segment = |(index, at, docs): (usize, usize, &RoaringBitmap)| {
         let seg = &parts[index].segments[at];
-        let in_order = SegmentOrder::new(seg, Order { index, ..order })?;
+        let in_order = SegmentOrder::new(seg, Order { index, ..order }, clock)?;
         let found = Found::new(Cow::Borrowed(docs), seg.meta.doc_count);
         let first = in_order.first(&found, count.min(docs.len() as usize)).into_iter();
         Some((index, List::Segment(in_order, at, first)))
@@ -216,6 +218,7 @@ fn first(parts: &[Part<'_>], found: &[Matched], order: Order<'_>, count: usize) 
     let mut lists: Vec<(usize, List<'_>)> = if docs < PARALLEL_DOCS {
         segments.into_iter().filter_map(of_segment).collect()
     } else {
+        let of_segment = |segment| clock.thread(|| of_segment(segment));
         segments.into_par_iter().filter_map(of_segment).collect()
     };
     let after = order.values_after();
@@ -224,9 +227,11 @@ fn first(parts: &[Part<'_>], found: &[Matched], order: Order<'_>, count: usize) 
             continue;
         }
         let order = Order { index, ..order };
+        let ticks = Ticks::new(clock);
         for (table, places) in part.l0.read().places_of(&matched.slots) {
             let id = |place: u32| table.docs[place as usize].doc.id;
-            let mut first = TableOrder::new(&table.own, order, &after).first(&places, count, id);
+            let in_order = TableOrder::new(&table.own, order, &after, &ticks);
+            let mut first = in_order.first(&places, count, id);
             for place in &mut first {
                 *place += table.base;
             }
@@ -239,7 +244,9 @@ fn first(parts: &[Part<'_>], found: &[Matched], order: Order<'_>, count: usize) 
     let mut heads: BinaryHeap<Head<'_>> =
         lists.iter_mut().enumerate().filter_map(|(at, list)| head(at, list)).collect();
     let mut out: Vec<SortedHit> = Vec::new();
+    let ticks = Ticks::new(clock);
     while out.len() < count {
+        ticks.tick(1);
         let Some(mut next) = heads.peek_mut() else { break };
         let list = next.list;
         let Head { index, hit, values, .. } = match head(list, &mut lists[list]) {
@@ -320,11 +327,11 @@ fn order_equal_ones(
         for (index, ((part, matched), only)) in parts.iter().zip(found).zip(&mut only).enumerate() {
             let order = Order { index, ..order };
             for (at, docs) in &matched.segments {
-                if let Some(in_order) = SegmentOrder::new(&part.segments[*at], order) {
+                if let Some(in_order) = SegmentOrder::new(&part.segments[*at], order, part.clock) {
                     only.segments[*at] = in_order.equal(&values, docs);
                 }
             }
-            only.slots.extend(part.l0.equal_in_order(&matched.slots, order, &values));
+            only.slots.extend(part.l0.equal_in_order(&matched.slots, order, &values, part.clock));
         }
         hits.truncate(last.start);
         let best = by_relevance(&only, page.end - last.start).into_iter();
@@ -343,7 +350,7 @@ pub(super) fn read_values(last: &mut SortedHit, part: &Part<'_>, req: &SearchReq
     }
     let (order, doc) = (order_of(req), last.hit.internal_doc);
     let read = if let Some(seg) = part.segments.get(last.hit.seg_idx) {
-        SegmentOrder::new(seg, order).map(|own| own.values(doc))
+        SegmentOrder::new(seg, order, part.clock).map(|own| own.values(doc))
     } else {
         let tables = part.l0.read();
         let found = tables.at(doc);

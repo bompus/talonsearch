@@ -1,4 +1,5 @@
 use crate::analyzer::lowercase;
+use crate::clock::{Clock, Deadline};
 use crate::combined;
 use crate::mapping::{try_parse_extra, DocMapper};
 use crate::own::{After, Few, FieldCounts, OwnCount, OwnFilter, OwnSort};
@@ -258,6 +259,15 @@ impl FilterSpec {
             && self.exclude_categories.is_none()
             && self.year_min.is_none()
             && self.year_max.is_none()
+    }
+
+    /// Steps of a search to look for the values of a document in the lists of this filter.
+    pub(crate) fn steps(&self) -> u32 {
+        let texts =
+            [&self.statuses, &self.exclude_statuses, &self.categories, &self.exclude_categories];
+        let texts = texts.into_iter().flatten().map(Vec::len).sum::<usize>();
+        let values = texts + self.tenant_ids.as_ref().map_or(0, Vec::len);
+        1 + (values / 256) as u32 + self.own.iter().map(OwnFilter::steps).sum::<u32>()
     }
 
     /// Evaluates every predicate in this `FilterSpec` against a single document. One with extra fields that
@@ -530,6 +540,13 @@ pub struct SearchRequest {
     /// read page by page, with [`first_hits`](crate::TalonEngine::first_hits).
     #[serde(skip)]
     pub need_scores: bool,
+    /// The most ms that the search can take. Then it is stopped with an error (see
+    /// [`crate::is_search_timeout`]). 0 for no limit, and 2,000 when left out.
+    #[serde(default)]
+    pub search_timeout_ms: Option<u64>,
+    /// When the whole request has to be answered that this search is a part of.
+    #[serde(skip)]
+    pub deadline: Option<Deadline>,
     /// Why the text that it was read from is too large to be a search. It finds nothing, and
     /// `check_size` gives this error.
     #[serde(skip)]
@@ -568,6 +585,8 @@ impl Default for SearchRequest {
             typed: None,
             only_doc: None,
             need_scores: false,
+            search_timeout_ms: None,
+            deadline: None,
             refused: None,
         }
     }
@@ -582,6 +601,10 @@ impl SearchRequest {
     #[inline]
     pub fn effective_offset(&self) -> usize {
         self.offset.min(MAX_SEARCH_OFFSET)
+    }
+
+    pub(crate) fn clock(&self) -> Clock {
+        Clock::new(self.search_timeout_ms, self.deadline.as_ref())
     }
 
     /// Refuses a search that asks for so much at once that it could keep a core busy for minutes,
@@ -646,6 +669,11 @@ pub struct CompleteRequest {
     pub filter: FilterSpec,
     #[serde(default = "default_completions")]
     pub limit: usize,
+    /// As for a search.
+    #[serde(default)]
+    pub search_timeout_ms: Option<u64>,
+    #[serde(skip)]
+    pub deadline: Option<Deadline>,
 }
 
 const fn default_completions() -> usize {
@@ -654,7 +682,17 @@ const fn default_completions() -> usize {
 
 impl CompleteRequest {
     pub fn new(q: &str) -> Self {
-        Self { q: q.to_owned(), filter: FilterSpec::default(), limit: default_completions() }
+        Self {
+            q: q.to_owned(),
+            filter: FilterSpec::default(),
+            limit: default_completions(),
+            search_timeout_ms: None,
+            deadline: None,
+        }
+    }
+
+    pub(crate) fn clock(&self) -> Clock {
+        Clock::new(self.search_timeout_ms, self.deadline.as_ref())
     }
 }
 
@@ -723,6 +761,9 @@ pub struct ParsedSearchRequest {
     /// Refuses a `query` with a sign that has no effect, such as `@titel mug` or an open quote.
     #[serde(default)]
     pub strict_syntax: bool,
+    /// As in [`SearchRequest`].
+    #[serde(default)]
+    pub search_timeout_ms: Option<u64>,
 }
 
 impl Default for ParsedSearchRequest {
@@ -751,6 +792,7 @@ impl Default for ParsedSearchRequest {
             correct_typos: false,
             suggest_spelling: false,
             strict_syntax: false,
+            search_timeout_ms: None,
         }
     }
 }
@@ -791,6 +833,7 @@ impl ParsedSearchRequest {
         req.profile = self.profile;
         req.correct_typos = self.correct_typos;
         req.suggest_spelling = self.suggest_spelling;
+        req.search_timeout_ms = self.search_timeout_ms;
         req.typed = self.suggest_spelling.then_some(self.query);
         if self.highlight {
             req.query.set_highlight(true);
@@ -866,6 +909,20 @@ pub struct FacetCounts {
     pub statuses: Vec<(String, u64)>,
     pub categories: Vec<(String, u64)>,
     pub years: Vec<(u32, u64)>,
+}
+
+/// Freeing millions of texts takes longer than a search may go on after its time, so another thread does it.
+impl Drop for FacetCounts {
+    fn drop(&mut self) {
+        const MANY: usize = 1 << 20;
+        for texts in [&mut self.statuses, &mut self.categories] {
+            if texts.len() >= MANY {
+                let texts = std::mem::take(texts);
+                // Without a new thread, this one does it.
+                let _ = std::thread::Builder::new().spawn(move || drop(texts));
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

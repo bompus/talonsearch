@@ -1,6 +1,7 @@
 //! Cuts the best piece out of a text, at whole words, and marks what was found in it.
 
 use crate::analyzer::push_indexed;
+use crate::clock::Ticks;
 use crate::fold::is_mark;
 use std::collections::VecDeque;
 
@@ -439,7 +440,13 @@ impl<'a> Parts<'a> {
 
     /// Calls `out` for every place in `word` where one of them starts, or only for its start, with the
     /// letters as they are written. A text without spaces can be one word, so it is read in stretches.
-    pub(crate) fn find_in(&self, word: &str, only_start: bool, mut out: impl FnMut(Found)) {
+    pub(crate) fn find_in(
+        &self,
+        word: &str,
+        only_start: bool,
+        ticks: &Ticks<'_>,
+        mut out: impl FnMut(Found),
+    ) {
         let longest = self.of.first().map_or(0, |(_, part)| part.len());
         let mut here = Stretch::default();
         let (mut from, mut before) = (0, None);
@@ -453,6 +460,7 @@ impl<'a> Parts<'a> {
                     if only_start {
                         break;
                     }
+                    ticks.look();
                     from = here.search(self, from, len - longest, at, &mut out);
                     from = here.forget(from);
                 }
@@ -536,6 +544,7 @@ fn last_cut(text: &str, lowest: usize, most: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::Clock;
 
     /// Numbers that look random and are the same in every run.
     struct Dice(u64);
@@ -641,7 +650,8 @@ mod tests {
     fn some_words(text: &str, dice: &mut Dice) -> Vec<Found> {
         let mut found = Vec::new();
         let one_in = 1 + dice.below(12);
-        crate::analyzer::for_each_token_span(text, |_, start, end| {
+        let clock = Clock::new(Some(0), None);
+        crate::analyzer::for_each_token_span(text, &Ticks::new(&clock), |_, start, end| {
             if dice.below(one_in) == 0 {
                 found.push((start, end, dice.below(3)));
             }
@@ -788,6 +798,8 @@ mod tests {
             ("か\u{3099}", "が"),
             ("B", "b"),
         ];
+        let clock = Clock::new(Some(0), None);
+        let ticks = &Ticks::new(&clock);
         let mut dice = Dice(4);
         let mut found_in_all = 0;
         for round in 0..60 {
@@ -819,11 +831,11 @@ mod tests {
             }
             let mut found = Vec::new();
             let all = Parts::new(parts.iter().map(String::as_str).enumerate());
-            all.find_in(&word, false, |f| found.push((f.0, f.1)));
+            all.find_in(&word, false, ticks, |f| found.push((f.0, f.1)));
             assert!(found == want, "round {round}: {} and {}", found.len(), want.len());
             found_in_all += found.len();
             found.clear();
-            all.find_in(&word, true, |f| found.push((f.0, f.1)));
+            all.find_in(&word, true, ticks, |f| found.push((f.0, f.1)));
             assert_eq!(found, want.into_iter().filter(|f| f.0 == 0).collect::<Vec<_>>());
         }
         assert!(found_in_all > 10_000, "{found_in_all}");
@@ -833,6 +845,8 @@ mod tests {
     /// however many there are.
     #[test]
     fn signs_that_are_not_indexed_change_no_place() {
+        let clock = Clock::new(Some(0), None);
+        let ticks = &Ticks::new(&clock);
         let is_dropped = |c: &char| {
             let mut out = "a".to_owned();
             push_indexed(&mut out, *c);
@@ -845,7 +859,7 @@ mod tests {
             for count in [1, 2, 3, 70] {
                 let between = c.to_string().repeat(count);
                 let mut found = Vec::new();
-                parts.find_in(&format!("ab{between}ab"), false, |f| found.push((f.0, f.1)));
+                parts.find_in(&format!("ab{between}ab"), false, ticks, |f| found.push((f.0, f.1)));
                 let belongs = cut_between('b', c) == Cut::Never;
                 let ends = if belongs { 2 + between.len() } else { 2 };
                 let second = 2 + between.len();

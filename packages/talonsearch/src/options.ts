@@ -85,6 +85,7 @@ const SHARED = {
   profile: true,
   correct_typos: true,
   suggest_spelling: true,
+  search_timeout_ms: true,
 } as const;
 const SEARCH = namesOf<SimpleSearchOptions>({
   highlight: true,
@@ -92,7 +93,11 @@ const SEARCH = namesOf<SimpleSearchOptions>({
   strict_syntax: true,
 });
 export const SEARCH_OPTIONS = Object.keys(SEARCH) as (keyof SimpleSearchOptions)[];
-const COMPLETE = namesOf<CompleteOptions>({ limit: true, filter: true });
+const COMPLETE = namesOf<CompleteOptions>({
+  limit: true,
+  filter: true,
+  search_timeout_ms: true,
+});
 const IDS = namesOf<IdsOptions>({
   filter: true,
   exclude_terms: true,
@@ -100,6 +105,7 @@ const IDS = namesOf<IdsOptions>({
   correct_typos: true,
   strict_syntax: true,
   limit: true,
+  search_timeout_ms: true,
 });
 const STRUCTURED = namesOf<SearchRequest>({ query: true, ...SHARED });
 const HTTP_REQUEST = namesOf<SearchRequest & SimpleSearchOptions & { q: string }>({

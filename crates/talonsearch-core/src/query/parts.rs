@@ -7,6 +7,7 @@ use super::marks::{is_marked_whole, marked, with_stem, MAX_SLOP};
 use super::plan::Plan;
 use super::Marked;
 use crate::analyzer::{for_each_token_span, with_lower, Analyzer};
+use crate::clock::{Clock, Ticks};
 use crate::doc::{
     FieldMask, FieldWeights, PartExplain, SearchRequest, TermExplain, MAX_PHRASE_WORDS,
 };
@@ -78,6 +79,7 @@ pub(super) struct Marker<'a> {
     count: usize,
     /// Bytes of the longest stem that a huge word is compared with.
     longest: usize,
+    ticks: &'a Ticks<'a>,
 }
 
 /// Words that are read before the phrases among them are looked for. Longer than any phrase, so that each
@@ -100,6 +102,7 @@ impl<'a> Marker<'a> {
         req: &SearchRequest,
         stemmer: StemmerMode,
         opts: SnippetOpts<'a>,
+        ticks: &'a Ticks<'a>,
     ) -> Self {
         let weights = req.field_weights.map(FieldWeights::sanitized);
         let mut stems: FxHashMap<&str, Vec<_>> = FxHashMap::default();
@@ -166,6 +169,7 @@ impl<'a> Marker<'a> {
             numbers,
             places,
             count,
+            ticks,
         }
     }
 
@@ -194,12 +198,13 @@ impl<'a> Marker<'a> {
         let mut at = |(from, to, number)| out((start + from, start + to, number));
         if word.len() > STRETCH {
             // One for each place, which is the longest.
-            Parts::new(of(true)).find_in(word, true, &mut at);
-            return Parts::new(of(false)).find_in(word, false, &mut at);
+            Parts::new(of(true)).find_in(word, true, self.ticks, &mut at);
+            return Parts::new(of(false)).find_in(word, false, self.ticks, &mut at);
         }
         let mut found: Vec<Found> = Vec::new();
         for (only_start, one) in of(true).map(|p| (true, p)).chain(of(false).map(|p| (false, p))) {
-            Parts::new(std::iter::once(one)).find_in(word, only_start, |f| found.push(f));
+            let part = Parts::new(std::iter::once(one));
+            part.find_in(word, only_start, self.ticks, |f| found.push(f));
         }
         sort(&mut found);
         found.into_iter().for_each(at);
@@ -242,7 +247,7 @@ impl<'a> Marker<'a> {
         let mut free = vec![0; self.shown.len()];
         // The word that the last piece ended with, and where it starts.
         let mut before = (0, 0);
-        for_each_token_span(text, |at, start, end| {
+        for_each_token_span(text, self.ticks, |at, start, end| {
             if at == before.0 + PIECE {
                 self.phrases(&mut places, before.0, field, &mut free, &mut marks);
                 self.give(text, field, &mut marks, before.1, out);
@@ -383,9 +388,10 @@ impl Combined {
         &self,
         segments: &[Arc<MmapSegment>],
         l0: &L0Memtable,
+        clock: &Clock,
         page: &[InternalHit],
     ) -> Vec<Vec<PartExplain>> {
-        let scores = score_parts(&self.plan, segments, l0, page);
+        let scores = score_parts(&self.plan, segments, l0, clock, page);
         let of_hit = |scores: Vec<(bool, f32)>| {
             let parts = self.shown.iter().zip(scores);
             parts

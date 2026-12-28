@@ -217,6 +217,9 @@ type SearchOptions struct {
 	// "mug AND". The error says where it is and what to write. For searches that a program writes, not for
 	// what people type.
 	StrictSyntax bool `json:"strict_syntax,omitempty"`
+	// SearchTimeoutMS stops the search with an error after so many milliseconds: 2,000 when it is nil. No limit
+	// when it points to 0. A server has a limit of its own, and a search can ask it for less but not for more.
+	SearchTimeoutMS *uint64 `json:"search_timeout_ms,omitempty"`
 }
 
 // Facet is what to count of a field in Schema.Filters. With only a Field, its 10 most common values.
@@ -265,6 +268,8 @@ type CompleteOptions struct {
 	// Limit is how many completions to return: 5 when it is 0, and 20 at most.
 	Limit  int         `json:"limit,omitempty"`
 	Filter *FilterSpec `json:"filter,omitempty"`
+	// SearchTimeoutMS does what it does in SearchOptions.
+	SearchTimeoutMS *uint64 `json:"search_timeout_ms,omitempty"`
 }
 
 type completeRequest struct {

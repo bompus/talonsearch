@@ -5,8 +5,7 @@
 
 use crate::{
     mapper_for, method_not_allowed, parse_complete_body, parse_http_search_body, refuse,
-    spelling_hint, write_failed, write_found, write_json_err, HttpReply, IndexRegistry,
-    INDEX_DAMAGED,
+    spelling_hint, write_found, write_json_err, write_unanswered, HttpReply, IndexRegistry,
 };
 use serde::de::{Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -14,7 +13,7 @@ use serde_json::value::RawValue;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::time::Instant;
-use talonsearch_core::{SeveralIndexes, MAX_INDEXES};
+use talonsearch_core::{CompleteRequest, SearchRequest, SeveralIndexes, MAX_INDEXES};
 
 /// The index that their times are under in `GET /metrics`. It cannot be the name of an index.
 pub(crate) const NAME: &str = "*";
@@ -169,23 +168,25 @@ pub(crate) fn dispatch(
         let mapper = &mapper_for(indexes.mapper(), js_numbers);
         if path == "/complete" {
             let asked = parse_complete_body(&rest, mapper)?;
+            let asked = CompleteRequest { deadline: Some(reg.deadline()), ..asked };
             return Ok(match indexes.complete(&asked) {
                 Ok(found) => {
                     let _ = serde_json::to_writer(&mut *out, &found);
                     ("200 OK", None)
                 }
-                Err(e) => write_failed(out, INDEX_DAMAGED, &e),
+                Err(e) => write_unanswered(reg, out, &e),
             });
         }
         let req = parse_http_search_body(&rest, mapper)?;
+        let req = SearchRequest { deadline: Some(reg.deadline()), ..req };
         let started = Instant::now();
         let found = indexes.search(&req);
         let took = started.elapsed();
-        if let Ok(found) = &found {
+        reg.slow.add(&names.join(","), &req, took, found.as_ref().map(|found| found.total_hits));
+        if found.is_ok() {
             reg.several.add(&req.query, took);
-            reg.slow.add(&names.join(","), &req, took, found.total_hits);
         }
-        Ok(write_found(out, found, mapper))
+        Ok(write_found(reg, out, found, mapper))
     });
     match answered {
         Ok(reply) => reply,
