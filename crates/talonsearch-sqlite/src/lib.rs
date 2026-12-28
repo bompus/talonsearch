@@ -23,17 +23,21 @@ use crate::sys::{
     SQLITE_READONLY, SQLITE_UTF8,
 };
 use serde_json::{json, Map, Number, Value};
+use std::cmp::Reverse;
 use std::collections::HashMap;
+use std::error::Error;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, Ordering};
-use talonsearch_core::doc::{DocInput, FilterSpec, ParsedSearchRequest, SearchHit, SortBy};
+use talonsearch_core::doc::{
+    DocInput, FilterSpec, ParsedSearchRequest, SearchHit, SearchRequest, SortBy,
+};
 use talonsearch_core::own::OwnSort;
 use talonsearch_core::schema::{IndexSchema, StemmerMode};
 use talonsearch_core::{
-    read_json_object, with_all_digits, DocMapper, FieldKind, HitPages, TalonEngine,
+    read_json_object, with_all_digits, DocMapper, FieldKind, HitPages, IndexState, TalonEngine,
 };
 
 static SQLITE_API: AtomicPtr<sqlite3_api_routines> = AtomicPtr::new(ptr::null_mut());
@@ -164,6 +168,9 @@ const TAG_OWN_FROM: u8 = b'A';
 const TAG_OWN_TO: u8 = b'Z';
 const TAG_OWN_NULL: u8 = b'U';
 const TAG_OWN_NOT_NULL: u8 = b'V';
+/// After those with a value: the own column that the rows come in the order of.
+const TAG_OWN_ORDER: u8 = b'S';
+const TAG_OWN_ORDER_DESC: u8 = b'D';
 const TAG_LIMIT: u8 = b'k';
 /// The rows to leave out here, and those that SQLite leaves out itself.
 const TAG_OFFSET: u8 = b'p';
@@ -497,6 +504,98 @@ struct TalonCursor {
     /// The hits after `hits`, if there are more. Holds the state of the index that the statement reads,
     /// so it goes as soon as the last row is read or the statement ends.
     more: Option<HitPages>,
+    /// The search for the hits after those, if it is another one.
+    then: Option<(IndexState, SearchRequest)>,
+}
+
+impl TalonCursor {
+    /// Finds the first rows. `own` has what own columns are compared with, `order` the one that SQLite wants
+    /// the rows in the order of, and whether from the last on.
+    fn search(
+        &mut self,
+        vt: &TalonVtab,
+        mut request: SearchRequest,
+        limit: Option<usize>,
+        mut own: Vec<(u8, usize, Value)>,
+        order: Option<(&OwnColumn, bool)>,
+    ) -> Result<(), Box<dyn Error>> {
+        let state = vt.engine.state()?;
+        let has_lists = |own: &OwnColumn| state.has_several(&own.name, own.kind);
+        let ask = |own: &OwnColumn, asked: Value| {
+            vt.engine.mapper().read_filter(json!({ &own.name: asked })).map(|filter| filter.own)
+        };
+        // A row with several values shows a text that comes after every number and date.
+        let mut has_end = Vec::new();
+        own.sort_by_key(|&(tag, ..)| tag == TAG_OWN_FROM);
+        for (tag, at, value) in own {
+            let own = vt.own.get(at).ok_or("no such column")?;
+            let asked = match (tag, vt.comparable(own, value)) {
+                (TAG_OWN_NULL, _) => json!({ "exists": false }),
+                (TAG_OWN_NOT_NULL, _) => json!({ "exists": true }),
+                (TAG_OWN_EQ, Some(value)) => value,
+                (TAG_OWN_TO, Some(value)) => {
+                    has_end.push(at);
+                    json!({ "max": value })
+                }
+                (TAG_OWN_FROM, Some(value)) if has_end.contains(&at) || !has_lists(own) => {
+                    json!({ "min": value })
+                }
+                _ => continue,
+            };
+            // An error is for a value that no row has, such as an empty text. SQLite can compare with it.
+            if let Ok(asked) = ask(own, asked) {
+                request.filter.own.extend(asked);
+            }
+        }
+        if let Some((own, descending)) = order {
+            let sign = if descending { "-" } else { "" };
+            request.sort =
+                vt.engine.mapper().read_sort(&json!([format!("{sign}{}", own.name)]))?.into();
+            if !descending && !has_lists(own) {
+                // SQL has the rows without a value first, the index has them last.
+                let mut then = request.clone();
+                then.filter.own.extend(ask(own, json!({ "exists": true }))?);
+                self.then = Some((state.clone(), then));
+                request.filter.own.extend(ask(own, json!({ "exists": false }))?);
+            }
+        }
+        // A list that came after SQLite made its plan. The index has another place for it.
+        let late = order.filter(|(own, _)| has_lists(own));
+        (self.hits, self.more) = vt.engine.first_hits_in(state, request, limit)?;
+        self.read_on(&vt.engine)?;
+        let Some((own, descending)) = late else { return Ok(()) };
+        while let Some(more) = self.more.take() {
+            let (hits, more) = vt.engine.next_hits(more)?;
+            self.hits.extend(hits);
+            self.more = more;
+        }
+        // SQL has nothing first, then numbers and dates, which are in order, and then the texts of lists.
+        let place = |hit: &SearchHit| match hit.doc.as_ref().map(|doc| vt.own_value(doc, own)) {
+            None | Some(Value::Null) => String::new(),
+            Some(Value::String(text)) if text.starts_with('[') => text,
+            Some(_) => "0".to_owned(),
+        };
+        if descending {
+            self.hits.sort_by_cached_key(|hit| Reverse(place(hit)));
+        } else {
+            self.hits.sort_by_cached_key(place);
+        }
+        Ok(())
+    }
+
+    /// Reads on until there are hits, or nothing is left.
+    fn read_on(&mut self, engine: &TalonEngine) -> std::io::Result<()> {
+        while self.hits.is_empty() {
+            (self.hits, self.more) = if let Some(more) = self.more.take() {
+                engine.next_hits(more)?
+            } else if let Some((state, request)) = self.then.take() {
+                engine.first_hits_in(state, request, None)?
+            } else {
+                break;
+            };
+        }
+        Ok(())
+    }
 }
 
 impl TalonVtab {
@@ -879,17 +978,31 @@ unsafe extern "C" fn x_best_index(vtab: *mut sqlite3_vtab, info: *mut sqlite3_in
                 (-1, true) => Some(IDX_SORT_ID_DESC),
                 _ => None,
             };
+            // The order of the index is that of SQL where every row shows a number, a date or nothing. When
+            // SQLite reads many rows, for want of a limit or for conditions of its own, it is faster to sort them.
+            let limits = c_int::from(limit_idx.is_some()) + c_int::from(offset_idx.is_some());
+            let own_sort = vt.own(ob.iColumn).filter(|(_, own)| {
+                limit_idx.is_some()
+                    && argc + limits == info.nConstraint
+                    && own.kind != FieldKind::Text
+                    && vt.engine.state().is_ok_and(|s| !s.has_several(&own.name, own.kind))
+            });
             if let Some(code) = consumed_sort {
                 info.orderByConsumed = 1;
                 idx_num |= (code << IDX_SORT_SHIFT) & IDX_SORT_MASK;
+            } else if let Some((at, _)) = own_sort {
+                info.orderByConsumed = 1;
+                plan.push((if ob.desc == 0 { TAG_OWN_ORDER } else { TAG_OWN_ORDER_DESC }, at));
             }
         }
 
         // Only push LIMIT/OFFSET down when every WHERE constraint is enforced by us,
         // ORDER BY is absent or natively satisfied, and we are not scanning for a single rowid
-        // inside a MATCH query.
-        let can_push_limit =
-            all_where_omitted && !has_rowid && (info.nOrderBy == 0 || info.orderByConsumed != 0);
+        // inside a MATCH query. The order of an own column can take two searches.
+        let can_push_limit = all_where_omitted
+            && plan.len() == argc as usize
+            && !has_rowid
+            && (info.nOrderBy == 0 || info.orderByConsumed != 0);
         if can_push_limit {
             if let Some(li) = limit_idx {
                 let usage = &mut *info.aConstraintUsage.offset(li as isize);
@@ -932,6 +1045,7 @@ unsafe extern "C" fn x_open(
             hits: Vec::new(),
             pos: 0,
             more: None,
+            then: None,
         });
         *pp_cursor = Box::into_raw(cur).cast::<sqlite3_vtab_cursor>();
         SQLITE_OK
@@ -965,6 +1079,7 @@ unsafe extern "C" fn x_filter(
         cur.hits.clear();
         cur.pos = 0;
         cur.more = None;
+        cur.then = None;
 
         let plan = if idx_str.is_null() {
             Vec::new()
@@ -1169,28 +1284,6 @@ unsafe extern "C" fn x_filter(
             }
         }
 
-        // A row with several values shows a text that comes after every number and date.
-        let mut has_end = Vec::new();
-        own.sort_by_key(|&(tag, ..)| tag == TAG_OWN_FROM);
-        for (tag, at, value) in own {
-            let Some(own) = vt.own.get(at) else { return SQLITE_ERROR };
-            let asked = match (tag, vt.comparable(own, value)) {
-                (TAG_OWN_NULL, _) => json!({ "exists": false }),
-                (TAG_OWN_NOT_NULL, _) => json!({ "exists": true }),
-                (TAG_OWN_EQ, Some(value)) => value,
-                (TAG_OWN_TO, Some(value)) => {
-                    has_end.push(at);
-                    json!({ "max": value })
-                }
-                (TAG_OWN_FROM, Some(value)) if has_end.contains(&at) => json!({ "min": value }),
-                _ => continue,
-            };
-            // An error is for a value that no row has, such as an empty text. SQLite can compare with it.
-            if let Ok(asked) = vt.engine.mapper().read_filter(json!({ &own.name: asked })) {
-                filter.own.extend(asked.own);
-            }
-        }
-
         if (idx_num & IDX_BY_ROWID) != 0 {
             if let Some(id) = rowid_lookup {
                 let doc = match vt.engine.get_doc(id) {
@@ -1231,6 +1324,9 @@ unsafe extern "C" fn x_filter(
             }
         }
 
+        // One row has no order.
+        let order = plan.get(argc as usize).filter(|_| rowid_lookup.is_none());
+        let order = order.and_then(|&(tag, at)| Some((vt.own.get(at)?, tag == TAG_OWN_ORDER_DESC)));
         let need_marks = (idx_num & IDX_NEED_MARKS) != 0;
         // Read with the search, so that a row's columns, score and snippet are of one version.
         let need_docs = (idx_num & IDX_NEED_DOCS) != 0;
@@ -1260,12 +1356,9 @@ unsafe extern "C" fn x_filter(
         request.only_doc = rowid_lookup;
         request.offset = pushed_offset;
         let limit = pushed_limit.map(|l| l.saturating_add(rows_sqlite_skips));
-        match vt.engine.first_hits(request, limit) {
-            Ok(page) => (cur.hits, cur.more) = page,
-            Err(e) => {
-                set_vtab_err(a, cur.base.pVtab, &e.to_string());
-                return SQLITE_ERROR;
-            }
+        if let Err(e) = cur.search(vt, request, limit, own, order) {
+            set_vtab_err(a, cur.base.pVtab, &e.to_string());
+            return SQLITE_ERROR;
         }
         SQLITE_OK
     }))
@@ -1277,19 +1370,13 @@ unsafe extern "C" fn x_next(cursor: *mut sqlite3_vtab_cursor) -> c_int {
         let cur = &mut *cursor.cast::<TalonCursor>();
         cur.pos += 1;
         if cur.pos >= cur.hits.len() {
-            if let Some(more) = cur.more.take() {
-                let vt = &*cur.base.pVtab.cast::<TalonVtab>();
-                cur.pos = 0;
-                match vt.engine.next_hits(more) {
-                    Ok(page) => (cur.hits, cur.more) = page,
-                    Err(e) => {
-                        cur.hits = Vec::new();
-                        if let Some(a) = api() {
-                            set_vtab_err(a, cur.base.pVtab, &e.to_string());
-                        }
-                        return SQLITE_ERROR;
-                    }
+            let vt = &*cur.base.pVtab.cast::<TalonVtab>();
+            (cur.hits, cur.pos) = (Vec::new(), 0);
+            if let Err(e) = cur.read_on(&vt.engine) {
+                if let Some(a) = api() {
+                    set_vtab_err(a, cur.base.pVtab, &e.to_string());
                 }
+                return SQLITE_ERROR;
             }
         }
         SQLITE_OK

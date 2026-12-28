@@ -10,9 +10,10 @@ use super::{
 use crate::combined::simplified;
 use crate::doc::{QueryKind, SearchHit, SearchRequest, SortBy};
 use crate::memtable::TableFilter;
+use crate::own::FieldKind;
 use crate::schema::IndexSchema;
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
-use crate::{EngineCore, EngineSnapshot};
+use crate::EngineSnapshot;
 use std::cmp::Reverse;
 use std::fmt;
 use std::io;
@@ -41,6 +42,28 @@ pub struct HitPages {
     rest: Rest,
 }
 
+/// One state of an index, for searches that belong together. As [`HitPages`], it keeps this state in memory and
+/// on disk.
+#[derive(Clone)]
+pub struct IndexState(pub(crate) Arc<EngineSnapshot>);
+
+impl fmt::Debug for IndexState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IndexState").finish_non_exhaustive()
+    }
+}
+
+impl IndexState {
+    /// Whether a document has more than one value in a field in `filters`, without a look at them. It can be one
+    /// that was deleted, until it is merged away.
+    pub fn has_several(&self, name: &str, kind: FieldKind) -> bool {
+        let in_segment = |seg: &Arc<MmapSegment>| {
+            seg.meta.doc_count > 0 && seg.own().is_none_or(|own| own.has_several((name, kind)))
+        };
+        self.0.segments.iter().any(in_segment) || self.0.l0.has_several((name, kind))
+    }
+}
+
 /// Where the next hits come from.
 enum Rest {
     /// All documents in the order of their IDs, after this one. `ById` when they are needed.
@@ -66,11 +89,11 @@ pub(super) fn all_of(snap: &EngineSnapshot) -> Part<'_> {
 
 impl HitPages {
     pub(crate) fn first(
-        engine: &EngineCore,
+        IndexState(snap): IndexState,
+        schema: &IndexSchema,
         mut req: SearchRequest,
         limit: Option<usize>,
     ) -> io::Result<(Vec<SearchHit>, Option<Self>)> {
-        let schema = engine.schema();
         if let Some(simpler) = simplified(&req) {
             req = simpler;
         }
@@ -79,7 +102,6 @@ impl HitPages {
         if limit == Some(0) {
             return Ok((Vec::new(), None));
         }
-        let snap = engine.snap.load_full();
         let mut hits = if req.offset > 0 && req.offset >= documents(&snap.segments, &snap.l0) {
             Vec::new()
         } else {

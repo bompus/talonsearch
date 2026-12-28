@@ -3,7 +3,7 @@ use crate::codec::{bm25f_score_from_qtf, from_whole_score, idf, pack_bm25f_tf, w
 use crate::doc::{DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, SortBy};
 use crate::own::order::{Order as SortOrder, SortValue, TableOrder};
 use crate::own::tally::Tally;
-use crate::own::{Check, OwnCount, SortKey, Table};
+use crate::own::{Check, FieldKind, OwnCount, SortKey, Table};
 use crate::query::{ScoreWindow, WINDOW, WINDOW_LAST};
 use crate::schema::IndexSchema;
 use crate::segment::pack_status_key;
@@ -1439,6 +1439,11 @@ impl L0Memtable {
         let tables = self.read();
         let found = tables.at(slot);
         found.map_or_else(SortKey::default, |(part, place)| part.own.sort_key(place as u32))
+    }
+
+    /// Whether a document has more than one value in an own field.
+    pub(crate) fn has_several(&self, field: (&str, FieldKind)) -> bool {
+        self.read().iter().any(|part| part.own.has_several(field))
     }
 
     /// The caller's string ID of the document in a slot.

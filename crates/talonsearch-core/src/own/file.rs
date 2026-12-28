@@ -331,6 +331,11 @@ impl OwnFile {
         })
     }
 
+    /// Whether a document has more than one value in a field, or there is no such field.
+    pub(crate) fn has_several(&self, field: (&str, FieldKind)) -> bool {
+        self.place_of(field).is_none_or(|at| self.parts[at][Is::Ends as usize].is_some())
+    }
+
     /// The field with a name and a kind.
     pub(super) fn column_of(&self, field: (&str, FieldKind)) -> Option<OwnColumn<'_>> {
         self.field(self.place_of(field)?)

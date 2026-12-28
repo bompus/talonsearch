@@ -27,6 +27,7 @@ pub(super) struct Field {
     pub(super) values: Vec<f64>,
     /// Where those of each document end.
     pub(super) ends: Vec<u32>,
+    has_several: bool,
 }
 
 impl Field {
@@ -50,6 +51,7 @@ impl Table {
                 texts: ArenaStrMap::with_capacity(0),
                 values: Vec::new(),
                 ends: Vec::new(),
+                has_several: false,
             };
             self.fields = fields.map(new).collect();
         }
@@ -61,6 +63,10 @@ impl Table {
 
     pub(super) fn field(&self, wanted: (&str, FieldKind)) -> Option<&Field> {
         self.place_of(wanted).map(|at| &self.fields[at])
+    }
+
+    pub(crate) fn has_several(&self, field: (&str, FieldKind)) -> bool {
+        self.field(field).is_some_and(|field| field.has_several)
     }
 
     /// Whether own fields decide where a document goes among equal ones.
@@ -99,6 +105,8 @@ impl Table {
         });
         for field in &mut self.fields {
             // Leaves room for the longest document that can follow.
+            let before = field.ends.last().map_or(0, |end| *end as usize);
+            field.has_several |= field.values.len() > before + 1;
             is_full |= field.values.len() > (u32::MAX / 2) as usize || field.texts.is_full();
             field.ends.push(field.values.len() as u32);
         }
@@ -120,6 +128,7 @@ impl Table {
             } else {
                 field.values.extend_from_slice(&new.values);
             }
+            field.has_several |= new.has_several;
             field.ends.extend(new.ends.iter().map(|end| base + end));
         }
     }

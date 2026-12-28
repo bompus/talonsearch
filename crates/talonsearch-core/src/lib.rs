@@ -138,7 +138,7 @@ use crate::maintenance::{Built, Maintenance, NextSegments, Tail};
 use crate::memtable::{read_wal, L0Memtable};
 use crate::parser::parse_query_for;
 use crate::query::execute_search_multi;
-pub use crate::query::{pack_json, push_number, HitPages, MatchingIds};
+pub use crate::query::{pack_json, push_number, HitPages, IndexState, MatchingIds};
 use crate::segment::{
     build_empty_segment, build_segment_from_docs, build_segments_from_jsonl, remove_segment_dir,
     MmapSegment, SegmentTombstones, DICT_SAMPLE_BLOCKS,
@@ -1715,10 +1715,23 @@ impl EngineCore {
         req: SearchRequest,
         limit: Option<usize>,
     ) -> std::io::Result<(Vec<SearchHit>, Option<HitPages>)> {
-        whole(|| {
-            self.maybe_refresh_reader()?;
-            HitPages::first(self, req, limit)
-        })
+        self.first_hits_in(self.state()?, req, limit)
+    }
+
+    /// As [`first_hits`](Self::first_hits), from a state of this index.
+    pub fn first_hits_in(
+        &self,
+        state: IndexState,
+        req: SearchRequest,
+        limit: Option<usize>,
+    ) -> std::io::Result<(Vec<SearchHit>, Option<HitPages>)> {
+        whole(|| HitPages::first(state, &self.schema, req, limit))
+    }
+
+    /// The index as it is now.
+    pub fn state(&self) -> std::io::Result<IndexState> {
+        whole(|| self.maybe_refresh_reader())?;
+        Ok(IndexState(self.snap.load_full()))
     }
 
     /// Finds the IDs of all documents that `req` matches, `limit` of them at most when there is one. They

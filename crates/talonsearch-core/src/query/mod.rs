@@ -25,7 +25,7 @@ pub(crate) use complete::complete;
 pub(crate) use filter::add_live_ids;
 pub use filter::build_filter_bitmap;
 pub use ids::{pack_json, push_number, MatchingIds};
-pub use pages::HitPages;
+pub use pages::{HitPages, IndexState};
 pub(crate) use scorers::{ScoreWindow, WINDOW, WINDOW_LAST};
 
 use self::counts::{count, rank_and_match, Matched};
