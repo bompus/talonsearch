@@ -9,6 +9,7 @@ talonsearchd \
 ```
 
 - **No built-in authentication:** `talonsearchd` binds `127.0.0.1` by default ([not in the Docker image](install.md#the-server-in-docker)) and exposes index/document write routes without auth. Keep it on loopback or a local Unix socket, or put `talonsearch/handler` or an authenticated reverse proxy in front ([SECURITY.md](../SECURITY.md)).
+- **Pages of other sites are refused:** a web page can send requests to a server on the machine of whoever opens it, so `talonsearchd` checks where they come from. [Which requests it answers](#web-pages-and-proxies), and what to set for a proxy.
 - Start with `--read-only-live` (`TALONSEARCH_READ_ONLY_LIVE=1`) when serving an index directory that `talonsearch serve` or another program writes to (avoids `writer.lock` conflict and syncs live via `state.shm`).
 - **A field named twice** in an object of a JSON body is refused with `400`, also inside `filter` and in documents. The error names the field and its line and column. So a filter that your program puts into a body cannot be replaced by a second one after it.
 - HTTP limits: `64 MiB` max body for requests that write, `4 MiB` for those that only ask, such as searches and `documents/get` (a filter with 100,000 customers takes about 1; larger ones get `413` with the code `payload_too_large`), `64 KiB` max headers, `10 s` for the headers of a request from its first byte, at least `512 KiB` of a body every `15 s` or the rest of it (slower ones get `408` with the code `request_too_slow`), `30 s` write timeout, up to `10,000` concurrent idle keep-alive sockets on Unix (`1,024` on Windows); `Transfer-Encoding: chunked` returns `501` (send `Content-Length`). Error JSON always includes `{"ok":false,"code":"<machine_code>","error":"<message>"}`.
@@ -47,6 +48,43 @@ Options have the same names in a query string and in a JSON body. Every other na
 | `POST /indexes/:name/persist`              | Return once every write that finished before the call survives a power loss                                                                                                                                                                                                                                                                                                                                        |
 | `POST /indexes/:name/flush`                | Flush L0 memtable into a new immutable sorted segment in `O(N_L0)` time (optional `{ "threads": N }`)                                                                                                                                                                                                                                                                                                              |
 | `POST /indexes/:name/compact`              | Compact all segments + L0 WAL into wave-bounded segments (one segment up to `400,000` docs, multiple `400,000`-doc waves above that; optional `{ "threads": N }`)                                                                                                                                                                                                                                                  |
+
+## Web pages and proxies
+
+A web page can send requests to every server that the browser's machine reaches, also to one on `127.0.0.1`. So over TCP the server refuses what a page of another site sends. Programs such as `curl`, the clients and `talonsearch/handler` send no `Origin`, so nothing changes for them. Neither check applies to a Unix socket, which no browser reaches.
+
+| Header   | Answered                                                                                                                        | Otherwise                        |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------- | -------------------------------- |
+| `Origin` | None, the one in `cors_origin`, any when that is `*`, or the site that `Host` names                                             | `403`, code `origin_not_allowed` |
+| `Host`   | None, `localhost` and names that end in `.localhost`, IP addresses, the host of `cors_origin`, and the names in `allowed_hosts` | `403`, code `host_not_allowed`   |
+
+`Host` is checked when the server listens on a loopback address such as `127.0.0.1`, or when `allowed_hosts` is set. On another address without that setting, **every name is answered**, so set it there when people with browsers can reach the server.
+
+| Setting         | In `talonsearch.json`                 | `talonsearchd`                              | Environment                                |
+| --------------- | ------------------------------------- | ------------------------------------------- | ------------------------------------------ |
+| `cors_origin`   | `"https://app.example.com"`, one site | `--cors-origin https://app.example.com`     | `TALONSEARCH_CORS_ORIGIN`                  |
+| `allowed_hosts` | `["search.example.com", "search"]`    | `--allowed-hosts search.example.com,search` | `TALONSEARCH_ALLOWED_HOSTS`, the same text |
+
+**Behind a proxy:** nginx sends the address in `proxy_pass` as `Host`, not the one that the browser asked for. When the pages of `https://app.example.com` search through it, set `cors_origin` to `https://app.example.com`. Nothing in nginx has to change:
+
+```nginx
+location /talonsearch/ {
+    proxy_pass http://127.0.0.1:7700/;
+}
+```
+
+For pages of several sites, have nginx pass on the name instead, and list the names in `allowed_hosts`. `$http_host` has the port too, which `$host` leaves out:
+
+```nginx
+location /talonsearch/ {
+    proxy_pass http://127.0.0.1:7700/;
+    proxy_set_header Host $http_host;
+}
+```
+
+Proxies that pass on `Host` by themselves, such as Caddy, need only `allowed_hosts`. The name of an `upstream` block of nginx is a `Host` too, so list it, or add the line above.
+
+These checks are no login. A proxy that lets visitors in still has to keep them from the routes that write.
 
 ## All matching IDs
 

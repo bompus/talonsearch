@@ -18,7 +18,8 @@ fn print_help() {
            --data-dir <dir>         Index storage directory (env: TALONSEARCH_DATA_DIR, default: ./talonsearch-data)\n  \
            --http <addr|none>       TCP listen address or 'none' (env: TALONSEARCH_HTTP, default: 127.0.0.1:7700)\n  \
            --http-unix <path>       Unix domain socket path (env: TALONSEARCH_HTTP_UNIX)\n  \
-           --cors-origin <origin>   Enable CORS with Access-Control-Allow-Origin (env: TALONSEARCH_CORS_ORIGIN)\n  \
+           --cors-origin <origin>   Site whose pages may send requests, or * for all (env: TALONSEARCH_CORS_ORIGIN)\n  \
+           --allowed-hosts <names>  Names of this server besides localhost, separated by commas (env: TALONSEARCH_ALLOWED_HOSTS)\n  \
            --allow-local-import     Allow POST /indexes/:name with local jsonl_path (env: TALONSEARCH_ALLOW_LOCAL_IMPORT)\n  \
            --read-only-live         Open indexes via state.shm read_only_live (while another program writes to them; env: TALONSEARCH_READ_ONLY_LIVE)\n  \
            --search-timeout-ms <ms>  Stop a search after this long; a request can ask for less (env: TALONSEARCH_SEARCH_TIMEOUT_MS, default: 2000, 0: never)\n  \
@@ -96,6 +97,14 @@ fn timeout_ms_or_exit(v: &str, name: &str) -> u64 {
     })
 }
 
+fn names_or_exit(v: &str) -> Vec<String> {
+    let names = v.split(',').filter(|name| !name.trim().is_empty());
+    names.map(talonsearchd::host_name).collect::<Result<_, _>>().unwrap_or_else(|why| {
+        talonsearch_core::log!("{why}");
+        std::process::exit(2);
+    })
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     let mut data_dir = PathBuf::from(
@@ -110,6 +119,8 @@ fn main() {
         env::var("TALONSEARCH_HTTP_UNIX").ok().filter(|s| !s.is_empty()).map(PathBuf::from);
     let mut cors_origin: Option<String> =
         env::var("TALONSEARCH_CORS_ORIGIN").ok().filter(|s| !s.is_empty());
+    let mut allowed_hosts =
+        env::var("TALONSEARCH_ALLOWED_HOSTS").map_or_else(|_| Vec::new(), |v| names_or_exit(&v));
     let mut allow_local_import = parse_env_bool("TALONSEARCH_ALLOW_LOCAL_IMPORT");
     let mut read_only_live = parse_env_bool("TALONSEARCH_READ_ONLY_LIVE");
 
@@ -148,6 +159,7 @@ fn main() {
                 http_unix = Some(PathBuf::from(take_val(flag)));
             }
             "--cors-origin" => cors_origin = Some(take_val("--cors-origin")),
+            "--allowed-hosts" => allowed_hosts = names_or_exit(&take_val(flag)),
             "--allow-local-import" => {
                 allow_local_import = parse_cli_bool(inline_val, "--allow-local-import");
             }
@@ -190,6 +202,7 @@ fn main() {
         http_addr,
         http_unix,
         cors_origin,
+        allowed_hosts,
         allow_local_import,
         read_only_live,
         slow_over,

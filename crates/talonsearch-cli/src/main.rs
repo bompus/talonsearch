@@ -1226,6 +1226,7 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
         http_addr: cfg.http.clone(),
         http_unix: cfg.http_unix.clone(),
         cors_origin: cfg.cors_origin.clone(),
+        allowed_hosts: cfg.allowed_hosts.clone(),
         managed,
         until_open: locks,
         slow_over: cfg.slow_over,

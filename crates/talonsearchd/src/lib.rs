@@ -4,11 +4,14 @@ mod ids;
 mod lists;
 mod metrics;
 mod several;
+mod sites;
 #[cfg(test)]
 mod slow;
 
 pub use crate::ids::parse_http_ids_body;
 use crate::lists::TooLong;
+pub use crate::sites::host_name;
+use crate::sites::{Sender, Sites};
 
 use crate::metrics::{SearchTimes, SlowLog};
 use arc_swap::ArcSwap;
@@ -168,6 +171,8 @@ struct IndexRegistry {
     read_only_live: bool,
     managed: Vec<ManagedIndex>,
     cors_origin: Option<String>,
+    /// For TCP. No browser reaches a Unix socket.
+    sites: Sites,
     indexes: ArcSwap<FxHashMap<String, Arc<Served>>>,
     /// Why some of the indexes are not served: a file that opening them needs is damaged.
     damaged: Mutex<FxHashMap<String, String>>,
@@ -293,6 +298,7 @@ impl IndexRegistry {
             read_only_live,
             managed,
             cors_origin,
+            sites: Sites::default(),
             indexes: ArcSwap::from_pointee(map),
             damaged: Mutex::new(damaged),
             outdated: Mutex::new(outdated),
@@ -1036,6 +1042,7 @@ struct ManagedConn {
 
 struct WorkerScratch {
     req_line: Vec<u8>,
+    sender: Sender,
     hline: Vec<u8>,
     body: Vec<u8>,
     json_buf: Vec<u8>,
@@ -1048,6 +1055,7 @@ impl WorkerScratch {
     fn new() -> Self {
         Self {
             req_line: Vec::with_capacity(256),
+            sender: Sender::default(),
             hline: Vec::with_capacity(256),
             body: Vec::with_capacity(4096),
             json_buf: Vec::with_capacity(4096),
@@ -1769,6 +1777,8 @@ fn serve_one_http_request(
         let (mut js_numbers, mut accepted) = (false, ids::Accepted::default());
         let mut close_conn = version.eq_ignore_ascii_case("HTTP/1.0");
         let mut total_hdr_bytes = s.req_line.len();
+        let is_tcp = matches!(reader.get_ref(), ConnStream::Tcp(_));
+        s.sender.clear();
 
         loop {
             let hdr_res = head.read_line(reader, &mut s.hline, false);
@@ -1818,6 +1828,9 @@ fn serve_one_http_request(
             if h.is_empty() {
                 break;
             }
+            if is_tcp && s.sender.repeated_host(h) {
+                continue;
+            }
             if let Some((k, v)) = h.split_once(':') {
                 let val = v.trim();
                 if k.eq_ignore_ascii_case("content-length") {
@@ -1849,10 +1862,28 @@ fn serve_one_http_request(
                             close_conn = false;
                         }
                     }
+                } else if is_tcp {
+                    s.sender.takes(k, val);
                 }
             }
         }
 
+        if let Some((status, code, why)) = reg.sites.refuses(&mut s.sender) {
+            send_err_close(
+                reader.get_mut(),
+                &mut s.json_buf,
+                &mut s.head,
+                cors,
+                status,
+                code,
+                &why,
+            );
+            if !expect_continue {
+                let left = content_length.unwrap_or(0);
+                discard_body(reader, left.min(MAX_HTTP_BODY_BYTES));
+            }
+            return ServeOutcome::Close;
+        }
         if bad_content_length {
             send_err_close(
                 reader.get_mut(),
@@ -2815,7 +2846,11 @@ pub struct ServerOptions {
     /// TCP listen address, or `None` for no TCP listener.
     pub http_addr: Option<String>,
     pub http_unix: Option<PathBuf>,
+    /// The site whose pages may send requests, such as `https://app.example.com`, or `*` for all.
     pub cors_origin: Option<String>,
+    /// Names by which clients reach the server over TCP, besides `localhost` and addresses. Any name will
+    /// do when this is empty and the address can be reached from other machines.
+    pub allowed_hosts: Vec<String>,
     pub allow_local_import: bool,
     /// Serve every index read-only, following another process's writes.
     pub read_only_live: bool,
@@ -2839,6 +2874,7 @@ impl Default for ServerOptions {
             http_addr: Some("127.0.0.1:7700".to_owned()),
             http_unix: None,
             cors_origin: None,
+            allowed_hosts: Vec::new(),
             allow_local_import: false,
             read_only_live: false,
             slow_over: Some(Duration::from_millis(100)),
@@ -2955,6 +2991,7 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
         http_addr,
         http_unix,
         cors_origin,
+        allowed_hosts,
         allow_local_import,
         read_only_live,
         slow_over,
@@ -2981,18 +3018,24 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
         allow_local_import,
         read_only_live,
         managed,
-        cors_origin,
+        cors_origin.clone(),
         SlowLog::new(slow_over, slow_words),
     )?;
     reg.search_timeout_ms = search_timeout_ms;
-    let reg = Arc::new(reg);
     drop(until_open);
+    // Nothing is served before every address is taken.
+    let tcp = http_addr.as_deref().map(listen_tcp).transpose()?;
+    let is_local = match &tcp {
+        Some(listener) => listener.local_addr()?.ip().to_canonical().is_loopback(),
+        None => false,
+    };
+    reg.sites = Sites::new(cors_origin, &allowed_hosts, is_local)
+        .map_err(|why| std::io::Error::new(ErrorKind::InvalidInput, why))?;
+    let reg = Arc::new(reg);
     let to_upgrade = Arc::clone(&reg);
     let mut joins = Vec::new();
     let mut listeners_desc = Vec::new();
 
-    // Nothing is served before every address is taken.
-    let tcp = http_addr.as_deref().map(listen_tcp).transpose()?;
     // The address in use, which tells the port when port 0 left the choice to the system.
     if let Some(listener) = &tcp {
         listeners_desc.push(format!("http://{}", listener.local_addr()?));

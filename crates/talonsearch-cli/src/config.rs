@@ -34,12 +34,16 @@ pub(crate) fn lock(file: &File, shared: bool, busy: &str) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::WouldBlock, busy))
 }
 
+const HOSTS_ARE_A_LIST: &str =
+    "`allowed_hosts` must be a list of names, such as [\"search.example.com\"]";
+
 #[derive(Debug)]
 pub(crate) struct Config {
     pub data_dir: PathBuf,
     pub http: Option<String>,
     pub http_unix: Option<PathBuf>,
     pub cors_origin: Option<String>,
+    pub allowed_hosts: Vec<String>,
     pub slow_over: Option<Duration>,
     pub slow_words: bool,
     pub search_timeout_ms: u64,
@@ -226,6 +230,17 @@ impl Config {
         let http = text("http")?.unwrap_or_else(|| "127.0.0.1:7700".to_owned());
         let http_unix = text("http_unix")?.map(|p| base.join(p));
         let cors_origin = text("cors_origin")?;
+        let allowed_hosts = match top.remove("allowed_hosts") {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(names)) => names
+                .iter()
+                .map(|name| {
+                    let name = name.as_str().ok_or_else(|| fail(HOSTS_ARE_A_LIST))?;
+                    talonsearchd::host_name(&expand_env(name)?).map_err(fail)
+                })
+                .collect::<io::Result<_>>()?,
+            Some(_) => return Err(fail(HOSTS_ARE_A_LIST)),
+        };
         let slow_over = match top.remove("slow_ms") {
             None | Some(Value::Null) => talonsearchd::ServerOptions::default().slow_over,
             Some(Value::String(s)) if s == "none" => None,
@@ -249,7 +264,7 @@ impl Config {
         };
         if let Some(k) = top.keys().next() {
             return Err(fail(format!(
-                "unknown setting `{k}`; settings are data_dir, http, http_unix, cors_origin, slow_ms, slow_words, search_timeout_ms, indexes"
+                "unknown setting `{k}`; settings are data_dir, http, http_unix, cors_origin, allowed_hosts, slow_ms, slow_words, search_timeout_ms, indexes"
             )));
         }
         let mut indexes = Vec::with_capacity(raw_indexes.len());
@@ -287,6 +302,7 @@ impl Config {
             http: (http != "none").then_some(http),
             http_unix,
             cors_origin,
+            allowed_hosts,
             slow_over,
             slow_words,
             search_timeout_ms,
@@ -872,6 +888,8 @@ mod tests {
         for (json, want) in [
             (r#"{"indexs": {}}"#, "needs an `indexes` object"),
             (r#"{"port": 1, "indexes": {}}"#, "unknown setting `port`"),
+            (r#"{"allowed_hosts": "a.example", "indexes": {}}"#, "must be a list of names"),
+            (r#"{"allowed_hosts": ["https://a.example"], "indexes": {}}"#, "is not one"),
             (r#"{"indexes": {}, "indexes": {}}"#, "duplicate field `indexes` at line 1"),
             (r#"{"indexes": {"a": {"fields": {"a": "id", "a": "id"}}}}"#, "duplicate field `a`"),
             (r#"{"indexes": {"a": {"feilds": {}}}}"#, "index `a`: unknown setting `feilds`"),

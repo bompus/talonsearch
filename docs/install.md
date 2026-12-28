@@ -122,6 +122,7 @@ The indexes are in the volume `talonsearch`.
 - `-p 127.0.0.1:7700:7700` lets in only programs on this machine. `-p 7700:7700` lets in your whole network.
 - Other containers on the same Docker network can always reach it, with or without `-p`. That is why it gets a network of its own here. Add only your app to it.
 - With `--network host` it listens on every address of the machine. Add `-e TALONSEARCH_HTTP=127.0.0.1:7700` there.
+- If a browser runs on this machine, add `-e TALONSEARCH_ALLOWED_HOSTS=talonsearch`, with the names by which your other containers reach the server, separated by commas. In a container the server needs that list to [keep out pages of other sites](http-api.md#web-pages-and-proxies) fully.
 
 ## Remove it
 

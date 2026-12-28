@@ -170,7 +170,7 @@ async function askWithoutReading(): Promise<net.Socket> {
   const socket = net.connect(Number(address.split(":")[1]), "127.0.0.1");
   socket.pause();
   await new Promise<void>((resolve) => socket.once("connect", resolve));
-  socket.write("GET /indexes/big/ids?q=* HTTP/1.1\r\nHost: a\r\n\r\n");
+  socket.write("GET /indexes/big/ids?q=* HTTP/1.1\r\nHost: localhost\r\n\r\n");
   return socket;
 }
 
