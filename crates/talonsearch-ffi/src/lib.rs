@@ -86,7 +86,7 @@ fn not_null<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
 /// Refuses unknown fields, because it does not see that one of them is repeated.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
-pub enum FfiCommand {
+pub(crate) enum FfiCommand {
     Search {
         request: SearchRequest,
     },
@@ -146,7 +146,7 @@ pub enum FfiCommand {
 }
 
 #[derive(Debug, Serialize)]
-pub struct FfiResponse {
+pub(crate) struct FfiResponse {
     pub ok: bool,
     /// [`to_json`] writes it.
     #[serde(skip)]
@@ -370,7 +370,7 @@ fn read_mapped_command(mapper: &DocMapper, mut v: Value) -> Result<FfiCommand, S
     }
 }
 
-pub fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse {
+pub(crate) fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse {
     match cmd {
         FfiCommand::Search { request } => {
             answer_search(engine.mapper(), Ok(request), |r| engine.search(r))
