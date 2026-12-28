@@ -207,8 +207,8 @@ function sectionText(s: Section): string[] {
   return [s.section_title, ...s.paragraphs, ...(s.subsections ?? []).flatMap(sectionText)];
 }
 
-function readReports(folder: string): Doc[] {
-  return ["crs-test", "crs-valid", "gao-test", "gao-valid"].flatMap((part) =>
+export function readReports(folder: string): Collection {
+  const docs = ["crs-test", "crs-valid", "gao-test", "gao-valid"].flatMap((part) =>
     lines(path.join(folder, `reports-${part}.jsonl`)).map((line) => {
       const row = JSON.parse(line) as Report;
       const sections = row.report ?? (row.reports ? [row.reports] : []);
@@ -222,17 +222,22 @@ function readReports(folder: string): Doc[] {
       };
     }),
   );
+  return { name: "reports", docs, judged: [], words: number(docs) };
 }
 
 export function readCollections(folder: string): Collection[] {
   const scifact = { docs: [] as Doc[], judged: [] as Judged[] };
   addBeir(folder, "scifact", ["train", "test"], 0, scifact);
-  const forums = { docs: [] as Doc[], judged: [] as Judged[] };
-  FORUMS.forEach((forum, i) => addBeir(folder, forum, ["test"], i + 1, forums));
-  const reports = { docs: readReports(folder), judged: [] as Judged[] };
-  return Object.entries({ scifact, forums, reports }).map(([name, c]) => ({
-    name,
-    ...c,
-    words: number(c.docs),
-  }));
+  return [
+    { name: "scifact", ...scifact, words: number(scifact.docs) },
+    readForums(folder, FORUMS, "forums"),
+    readReports(folder),
+  ];
+}
+
+/** Some forums as one collection, in which each is a customer. */
+export function readForums(folder: string, forums: readonly string[], name: string): Collection {
+  const all = { docs: [] as Doc[], judged: [] as Judged[] };
+  forums.forEach((forum, i) => addBeir(folder, forum, ["test"], i + 1, all));
+  return { name, ...all, words: number(all.docs) };
 }

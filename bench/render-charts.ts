@@ -2,6 +2,7 @@
 // and the comparison tables, from `bench/results/compare-10m.json` and `scaling-10m.json`.
 import fs from "node:fs";
 import path from "node:path";
+import { esc, FONT, PALETTES } from "./chart-style.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 
@@ -89,54 +90,6 @@ const scaling = JSON.parse(
   threads: number;
   tiers: ScalingTier[];
 };
-
-interface Palette {
-  bg: string;
-  panel: string;
-  border: string;
-  text: string;
-  muted: string;
-  accent: string;
-  /** Bars and lines of the other engines. */
-  others: string;
-  accent2: string;
-  warn: string;
-  barBg: string;
-  grid: string;
-}
-
-const PALETTES: Record<"dark" | "light", Palette> = {
-  dark: {
-    bg: "#0d1117",
-    panel: "#161b22",
-    border: "#30363d",
-    text: "#e6edf3",
-    muted: "#9198a1",
-    accent: "#2dd4bf",
-    others: "#6e7681",
-    accent2: "#58a6ff",
-    warn: "#f0883e",
-    barBg: "#21262d",
-    grid: "#30363d",
-  },
-  light: {
-    bg: "#ffffff",
-    panel: "#f6f8fa",
-    border: "#d0d7de",
-    text: "#1f2328",
-    muted: "#59636e",
-    accent: "#0f766e",
-    others: "#6e7681",
-    accent2: "#0969da",
-    warn: "#bc4c00",
-    barBg: "#eaeef2",
-    grid: "#d8dee4",
-  },
-};
-
-function esc(s: string): string {
-  return s.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
-}
 
 /** Every saved size is in MiB, whatever its field is called. */
 function mib(v: number): string {
@@ -257,8 +210,6 @@ ${body}
 </svg>
 `;
 }
-
-const FONT = "ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif";
 
 /** Every query type for every engine, with the time in each cell and a color for how long it is. */
 function makeQueriesSvg(theme: "dark" | "light", docs: number): string {

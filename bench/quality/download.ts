@@ -5,10 +5,10 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-interface Source {
+export interface Source {
   /** Name in the texts folder. */
   file: string;
-  /** Data set, revision and path on huggingface.co. */
+  /** Data set, revision and path on huggingface.co, or a full URL. */
   from: string;
   sha256: string;
 }
@@ -78,7 +78,7 @@ const FORUM_FILES: Record<(typeof FORUMS)[number], [revision: string, ...sums: s
 const SCIFACT = "mteb/scifact/resolve/cf10ab6856b15b0e670ef8ae5dae4e266c12d035";
 const REPORTS = "launch/gov_report/resolve/32feeaede49fed993aef070bc4da09263fd0429a/data";
 
-const SOURCES: Source[] = [
+export const SOURCES: Source[] = [
   {
     file: "scifact-corpus.jsonl",
     from: `${SCIFACT}/corpus.jsonl`,
@@ -145,8 +145,8 @@ function sha256(file: string): string {
 }
 
 /** Throws unless every text is in `folder` with its recorded checksum. */
-export function checkTexts(folder: string): void {
-  for (const s of SOURCES) {
+export function checkTexts(folder: string, sources = SOURCES): void {
+  for (const s of sources) {
     const file = path.join(folder, s.file);
     if (!fs.existsSync(file) || sha256(file) !== s.sha256) {
       throw new Error(
@@ -161,7 +161,8 @@ async function download(folder: string, s: Source): Promise<void> {
   if (fs.existsSync(file) && sha256(file) === s.sha256) {
     return;
   }
-  const res = await fetch(`https://huggingface.co/datasets/${s.from}`, {
+  const url = s.from.startsWith("https:") ? s.from : `https://huggingface.co/datasets/${s.from}`;
+  const res = await fetch(url, {
     signal: AbortSignal.timeout(600_000),
   });
   if (!res.ok) {
@@ -178,10 +179,10 @@ async function download(folder: string, s: Source): Promise<void> {
   console.log(`${s.file} ${fs.statSync(file).size} bytes`);
 }
 
-if (import.meta.main) {
-  const folder = textsFolder(process.argv.slice(2));
+/** Downloads what is not in `folder` yet, four files at a time. */
+export async function downloadAll(folder: string, sources = SOURCES): Promise<void> {
   fs.mkdirSync(folder, { recursive: true });
-  const waiting = [...SOURCES];
+  const waiting = [...sources];
   await Promise.all(
     Array.from({ length: 4 }, async () => {
       for (let s = waiting.shift(); s; s = waiting.shift()) {
@@ -189,6 +190,10 @@ if (import.meta.main) {
       }
     }),
   );
-  checkTexts(folder);
-  console.log(`${SOURCES.length} files are ready in ${folder}`);
+  checkTexts(folder, sources);
+  console.log(`${sources.length} files are ready in ${folder}`);
+}
+
+if (import.meta.main) {
+  await downloadAll(textsFolder(process.argv.slice(2)));
 }

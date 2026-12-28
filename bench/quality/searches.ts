@@ -35,7 +35,7 @@ export function rngFor(name: string): Rng {
   };
 }
 
-function shuffled<T>(items: Iterable<T>, rng: Rng): T[] {
+export function shuffled<T>(items: Iterable<T>, rng: Rng): T[] {
   const out = [...items];
   for (let i = out.length - 1; i > 0; i--) {
     const j = Math.floor(rng() * (i + 1));
@@ -54,8 +54,12 @@ class Maker {
   /** Documents with enough words and no exact copy. */
   private readonly usable: number[];
 
-  constructor(c: Collection) {
+  /** The most searches of a kind. */
+  private readonly most: number;
+
+  constructor(c: Collection, most: number) {
     this.c = c;
+    this.most = most;
     this.w = c.words;
     const copies = new Map<string, number>();
     const texts = c.docs.map((doc) => Bun.hash(`${doc.title}\n${doc.body}`).toString());
@@ -149,7 +153,7 @@ class Maker {
       const search = make(d, rng);
       if (search) {
         out.push(search);
-        if (out.length === PER_KIND) {
+        if (out.length === this.most) {
           break;
         }
       }
@@ -437,7 +441,7 @@ class Maker {
     const out = { joined: [] as Search[], apart: [] as Search[] };
     /** `is` as the document writes it, `asked` as the search does. */
     const add = (list: Search[], docs: number[], is: string, asked: string) => {
-      for (const d of list.length < PER_KIND ? shuffled(docs, rng) : []) {
+      for (const d of list.length < this.most ? shuffled(docs, rng) : []) {
         const parts = [...split(is), ...split(asked)];
         const rest = this.some(this.typical(d), 1 + Math.floor(rng() * 2), rng, parts);
         if (rest.length > 0) {
@@ -540,8 +544,8 @@ class Maker {
 }
 
 /** Every kind of search for a collection, by name. */
-export function makeSearches(c: Collection): Record<string, Search[]> {
-  const m = new Maker(c);
+export function makeSearches(c: Collection, most = PER_KIND): Record<string, Search[]> {
+  const m = new Maker(c, most);
   const { title, body } = m.titleAndBody();
   const { joined, apart } = m.joinedAndApart();
   const hasCustomers = c.docs.some((d) => d.customer > 0);
