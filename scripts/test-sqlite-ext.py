@@ -479,6 +479,9 @@ def check_operands(con: sqlite3.Connection, tmp: str) -> None:
         "INSERT INTO ours(rowid, tenant_id) VALUES (900, 'acme')",
         "INSERT INTO ours(rowid, year) VALUES (900, 2026.5)",
         "INSERT INTO ours(rowid, year) VALUES (900, 'soon')",
+        "INSERT INTO ours(rowid, year) VALUES (900, '2026abc')",
+        "INSERT INTO ours(rowid, year) VALUES (900, '7 days')",
+        "INSERT INTO ours(rowid, year) VALUES (900, x'323032362d3033')",
     ):
         try:
             con.execute(sql)

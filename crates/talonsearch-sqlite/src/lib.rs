@@ -33,6 +33,7 @@ use std::sync::atomic::{AtomicPtr, Ordering};
 use talonsearch_core::doc::{
     DocInput, FilterSpec, ParsedSearchRequest, SearchHit, SearchRequest, SortBy,
 };
+use talonsearch_core::mapping::iso_year;
 use talonsearch_core::own::OwnSort;
 use talonsearch_core::schema::{IndexSchema, StemmerMode};
 use talonsearch_core::{
@@ -310,7 +311,9 @@ unsafe fn number_to_write(
     let number = match i64::try_from(from) {
         Ok(number) if from == to => number,
         // Of a date in `year`, the year.
-        Err(_) if name == "year" && (a.value_int64)(val) > 0 => (a.value_int64)(val),
+        Err(_) if name == "year" && (a.value_type)(val) == SQLITE_TEXT => {
+            iso_year(&val_to_json(a, val)).map_or(-1, i64::from)
+        }
         _ => -1,
     };
     if (0..=most).contains(&number) {

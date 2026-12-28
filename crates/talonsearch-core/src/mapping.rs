@@ -258,7 +258,7 @@ fn u32_of(name: &str, v: &Value) -> Result<u32, String> {
 }
 
 /// The year of an ISO date or timestamp such as `2026-03-01T09:00:00Z`.
-fn iso_year(v: &Value) -> Option<u32> {
+pub fn iso_year(v: &Value) -> Option<u32> {
     let b = v.as_str()?.trim().as_bytes();
     (b.len() >= 7
         && b[..4].iter().all(u8::is_ascii_digit)
