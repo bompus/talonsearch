@@ -55,6 +55,17 @@ impl Part {
         }
     }
 
+    /// Whether it only leaves out.
+    fn only_excludes(&self) -> bool {
+        match self {
+            Self::Group(list) => {
+                let mut parts = list.sides.iter().flat_map(|side| &side.1);
+                !self.is_everything() && parts.all(|p| p.is_everything() || p.only_excludes())
+            }
+            _ => false,
+        }
+    }
+
     fn finds(&self, doc: &Doc) -> bool {
         let any = |fields: &Fields, fits: &dyn Fn(&str) -> bool| {
             let searched = doc.0.iter().zip(fields).filter(|(_, searched)| **searched);
@@ -265,7 +276,7 @@ impl Reader<'_> {
                 vec![Part::Group(self.list(field, true)?)]
             } else {
                 let parts = self.parts(field.fields)?;
-                field.used |= !parts.is_empty();
+                field.used |= !parts.is_empty() && !parts[0].is_everything();
                 parts
             };
             if parts.is_empty() {
@@ -273,6 +284,9 @@ impl Reader<'_> {
                 continue;
             }
             if parts[0].is_everything() {
+                if star {
+                    return Err("a second `*`");
+                }
                 star = true;
             } else {
                 has_words = true;
@@ -285,6 +299,11 @@ impl Reader<'_> {
         }
         if own.is_some_and(|field| !field.used) {
             return Err("fields that [...] have no word of their own");
+        }
+        // "Documents with [a word] come higher", which a group that only leaves out has not.
+        let is_weak = list.sides.is_empty() && !side.0 && side.1.iter().any(Part::must_be_there);
+        if is_weak && side.1.iter().any(Part::only_excludes) {
+            return Err("a group of only exclusions beside a phrase");
         }
         if star && has_words {
             return Err("`*` beside words");
@@ -366,6 +385,9 @@ impl Reader<'_> {
             }
         }
         let mut fields = [false; 3];
+        if in_list && name.split(',').any(|name| name.trim().is_empty()) {
+            return Err("a comma without a field");
+        }
         for name in name.split([',', ' ']).filter(|name| !in_list || !name.is_empty()) {
             let at = ["title", "code", "body"].iter().position(|f| *f == name);
             fields[at.ok_or("fields that do not exist")?] = true;
@@ -424,7 +446,7 @@ impl Reader<'_> {
                 return Err("32 at most");
             }
         }
-        if !self.is_at_end_of_word() {
+        if self.next().is_some_and(|c| c.is_alphanumeric() || "\"*~@(-".contains(c)) {
             return Err("something right behind a phrase");
         }
         let inner = plain(inner.trim());
@@ -442,7 +464,9 @@ impl Reader<'_> {
         let is_typo = |word: &str| {
             let (word, most) = word.split_once('~').unwrap_or_default();
             let word = word.trim_start_matches(|c: char| !c.is_alphanumeric());
-            !word.is_empty() && word.chars().all(char::is_alphanumeric) && matches!(most, "1" | "2")
+            // "`10~20` is a range".
+            let is_number = word.chars().all(|c| c.is_ascii_digit());
+            !is_number && word.chars().all(char::is_alphanumeric) && matches!(most, "1" | "2")
         };
         if left.split_whitespace().any(is_typo) {
             return Err("a typo in quotes");
@@ -450,6 +474,9 @@ impl Reader<'_> {
         let words: Vec<String> = words_of(left);
         if words.is_empty() {
             return Err("quotes with no word");
+        }
+        if words.len() == 1 && between > 0 {
+            return Err("`\"mug\"~3`");
         }
         if cut == [true, true] && words.len() == 1 && words[0].len() < 2 {
             return Err("`*a*`");
@@ -565,6 +592,8 @@ impl Random {
             "\"*ed mu*\"",
             "\"blue\"",
             "\"tin bl*\"",
+            "\"10~20 mug\"",
+            "\"red mug\", tin",
             "*",
         ])
     }
@@ -602,6 +631,9 @@ impl Random {
         if deep > 0 && self.below(3) == 0 {
             let space = self.one(&["", "", " "]);
             return format!("({space}{}{space})", self.list(deep - 1));
+        }
+        if self.below(20) == 0 {
+            return self.one(&["(-blue)", "(* -mu*)", "((-tin))"]).to_owned();
         }
         self.part().to_owned()
     }

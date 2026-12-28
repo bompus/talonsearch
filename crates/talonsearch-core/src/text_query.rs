@@ -216,11 +216,12 @@ impl<'q> Lexer<'q, '_> {
             let why = "in quotes, `*` works at the start of the first word and at the end of the last, as in `\"*foo bar*\"`";
             self.note(&rest[..len], why);
         }
-        // `word~1`, `word~` and `~word` look for typos outside of quotes.
+        // `word~1`, `word~` and `~word` look for typos outside of quotes. `10~20` is a range.
         let is_typo = |w: &&str| {
             let is_number = |n: &str| n.bytes().all(|b| b.is_ascii_digit());
             w.split_once('~').is_some_and(|(word, n)| {
-                (word.is_empty() && is_word(n) && !is_number(n)) || (is_word(word) && is_number(n))
+                (word.is_empty() && is_word(n) && !is_number(n))
+                    || (is_word(word) && !is_number(word) && is_number(n))
             })
         };
         let bare = |w: &'q str| w.trim_matches(|c: char| c != '~' && !in_word(c));
@@ -247,9 +248,7 @@ impl<'q> Lexer<'q, '_> {
             }
         }
         let behind = &rest[len..];
-        if !behind.is_empty()
-            && !behind.starts_with(|c: char| c.is_whitespace() || "|)".contains(c))
-        {
+        if behind.starts_with(|c| in_word(c) || "\"*~@(-".contains(c)) {
             self.note(behind, "put a space behind the phrase");
         }
         self.push(Sign::Phrase { inner, slop, open }, len);
@@ -306,6 +305,9 @@ impl<'q> Lexer<'q, '_> {
                 self.note(rest, "`@` needs the name of a field, as in `@title mug`");
             }
             return false;
+        }
+        if grouped && names.split(',').any(|name| name.trim().is_empty()) {
+            self.note(names, "the name of a field is missing beside a comma");
         }
         if found[2] && found[0] != found[1] {
             let why = "a search is in one field, in title and code together, or in all";
@@ -490,6 +492,8 @@ struct List<'q> {
     last: Last,
     /// The sign of the first exclusion.
     not: Option<&'q str>,
+    /// The first group that has only exclusions.
+    only_not: Option<&'q str>,
 }
 
 impl<'q> List<'q> {
@@ -504,6 +508,7 @@ impl<'q> List<'q> {
             waiting: None,
             last: Last::Nothing,
             not: None,
+            only_not: None,
         }
     }
 }
@@ -648,6 +653,14 @@ impl<'q> Reader<'q> {
         }
     }
 
+    /// `*`, or a group that finds everything.
+    fn star(&mut self, text: &'q str) {
+        if self.list().star.is_some() {
+            return self.note(text, "one `*` finds everything already");
+        }
+        self.list().star = Some(text);
+    }
+
     /// Something is looked for in the field that holds here.
     fn use_field(&mut self) {
         if let Some(at) = self.list().field {
@@ -681,10 +694,7 @@ impl<'q> Reader<'q> {
                 self.lists.push(List::new(fields, field, text));
             }
             Sign::Close => self.close(),
-            Sign::Star if !excluded => {
-                self.list().star.get_or_insert(text);
-                self.use_field();
-            }
+            Sign::Star if !excluded => self.star(text),
             _ => {
                 if let Some(item) = self.item(sign, text, fields, excluded) {
                     if !excluded {
@@ -764,6 +774,9 @@ impl<'q> Reader<'q> {
                 let first = Some(first).filter(|first| !first.is_empty());
                 let mut terms: Vec<String> =
                     first.into_iter().chain(words(rest)).map(as_typed).collect();
+                if terms.len() == 1 && slop > 0 {
+                    self.note(text, "a phrase of one word has no words in between");
+                }
                 let tree = match (terms.len(), open_start, open_end) {
                     (0, ..) => {
                         self.note(text, "it has no word to search for");
@@ -826,11 +839,17 @@ impl<'q> Reader<'q> {
         let not = list.not.filter(|_| has_and && list.runs.len() > 1);
         let has_items = list.runs.iter().any(|run| !run.items.is_empty());
         let star = list.star.filter(|_| has_items);
+        let is_required = list.runs.iter().flat_map(|run| &run.items).any(Item::is_required);
+        let only_not = list.only_not.filter(|_| is_required && !has_and && list.runs.len() == 1);
         if let Some((_, text)) = list.waiting.take() {
             self.note(text, "it needs a word after it; in lower case it is a word");
         }
         if let Some(star) = star {
             self.note(star, "`*` finds everything only alone or before excluded words");
+        }
+        if let Some(group) = only_not {
+            let why = "beside a phrase or a part of a word this group does nothing; exclude without parentheses, or put AND before it";
+            self.note(group, why);
         }
         if let Some(text) = not {
             let why = "beside AND and OR it is not clear what this is left out of, which is all results; put what it belongs to in parentheses";
@@ -843,12 +862,13 @@ impl<'q> Reader<'q> {
         let Some(list) = self.lists.pop() else { return };
         let open = list.open;
         let required = list.runs.iter().flat_map(|r| &r.items).any(Item::is_required);
-        self.put(match finish(list) {
+        let found = finish(list);
+        if found.as_ref().is_some_and(only_excludes) {
+            self.list().only_not.get_or_insert(open);
+        }
+        self.put(match found {
             None => return self.note(open, NOTHING_INSIDE),
-            Some(QueryKind::MatchAll) => {
-                self.list().star.get_or_insert(open);
-                return;
-            }
+            Some(QueryKind::MatchAll) => return self.star(open),
             Some(QueryKind::Terms { terms, require_all, field_mask, .. })
                 if !require_all || terms.len() == 1 =>
             {
@@ -860,6 +880,11 @@ impl<'q> Reader<'q> {
             Some(tree) => Item::Other { tree, required },
         });
     }
+}
+
+/// Whether a group only leaves out documents, and so adds nothing to any score.
+fn only_excludes(group: &QueryKind) -> bool {
+    matches!(group, QueryKind::Combined { all, any, .. } if all.iter().chain(any).all(only_excludes))
 }
 
 /// What a list means, `None` when it has nothing to look for.
@@ -967,7 +992,7 @@ fn read_by<'q>(text: &'q str, names: &dyn FieldNames, direct: bool) -> Read<'q> 
     }
     reader.end();
     if let Some(field) = reader.fields.iter().find(|f| !f.1).map(|f| f.0) {
-        reader.note(field, "there is nothing to search for in the field; add a word, or `*`");
+        reader.note(field, "there is nothing to search for in the field; add a word");
     }
     let mut whole = reader.lists.remove(0);
     let mut exclude_terms = Vec::new();
@@ -1325,7 +1350,6 @@ mod tests {
             "this and that or not",
             "@title mug",
             "@Title mug",
-            "@title *",
             "@title_and_code mug",
             "@(title,code) mug",
             "@(title, code) *ueen*",
@@ -1348,6 +1372,13 @@ mod tests {
             "handbook -(staff memo)",
             "pre- and post? AND leave",
             "note:mug -e-mail",
+            "\"10~20 mg\"",
+            "\"2024~2025\"",
+            "\"paid leave\", final",
+            "(\"paid leave\", final).",
+            "\"paid leave\" AND (-draft)",
+            "\"paid leave\" OR (-draft)",
+            "\"paid leave\" (nurse -draft)",
         ] {
             assert_eq!(check(query, &mapper), Ok(()), "{query}");
         }
@@ -1455,6 +1486,20 @@ mod tests {
             ("mug *", "*", 5, "before excluded words"),
             ("\"?\" mug", "\"?\"", 1, "no word to search for"),
             ("?!", "?!", 1, "no word"),
+            ("\"paid leave\" (-draft)", "(", 14, "does nothing"),
+            ("*and* (-draft)", "(", 7, "does nothing"),
+            ("\"paid leave\" (* -draft)", "(", 14, "does nothing"),
+            ("((* -draft) -red) \"a b\"", "(", 1, "does nothing"),
+            ("((-draft)) (x \"a b\")", "(", 1, "does nothing"),
+            ("@title *", "@title", 1, "nothing to search for"),
+            ("@title (* -draft)", "@title", 1, "`-(@title draft)`"),
+            ("\"mug\"~3", "\"mug\"~3", 1, "no words in between"),
+            ("red -\"*mug*\"~3", "\"*mug*\"~3", 6, "no words in between"),
+            ("* *", "*", 3, "one `*`"),
+            ("(*) * -red", "*", 5, "one `*`"),
+            ("\"paid leave\"final", "final", 13, "a space behind the phrase"),
+            ("@(title,) mug", "title,", 3, "missing"),
+            ("@(title, ,code) mug", "title, ,code", 3, "missing"),
         ] {
             let error = check(query, &mapper).expect_err(query);
             let start = format!("invalid search: `{piece}` at character {at}: ");
