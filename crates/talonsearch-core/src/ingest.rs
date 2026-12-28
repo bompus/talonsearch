@@ -43,8 +43,9 @@ impl io::Write for UpTo<'_> {
     }
 }
 
-pub(crate) fn key_clash(a: &str, b: &str) -> io::Error {
-    invalid_input(format!("IDs {a:?} and {b:?} have the same hash; change one of them"))
+/// Names only the ID that was to be written: the other one can belong to someone else.
+pub(crate) fn key_clash(id: &str) -> io::Error {
+    invalid_input(format!("the ID {id:?} has the same hash as that of another document; change it"))
 }
 
 fn sync_not_found() -> io::Error {
@@ -159,13 +160,13 @@ impl EngineCore {
             }
             if let Some(prev) = batch.insert(d.id, &d.key) {
                 if prev != d.key {
-                    return Err(key_clash(prev, &d.key));
+                    return Err(key_clash(&d.key));
                 }
             }
         }
         let snap = self.snap.load();
         let same = |key: Option<String>, d: &DocInput| match key {
-            Some(key) if key != d.key => Err(key_clash(&key, &d.key)),
+            Some(key) if key != d.key => Err(key_clash(&d.key)),
             _ => Ok(()),
         };
         // Writing a document again is how one that cannot be read gets whole.
@@ -388,7 +389,7 @@ impl EngineCore {
             for d in &last {
                 if let Some(h) = s.held.as_ref().and_then(|h| h.get(&d.id)) {
                     if h.key != d.key {
-                        return Err(key_clash(&h.key, &d.key));
+                        return Err(key_clash(&d.key));
                     }
                 }
             }

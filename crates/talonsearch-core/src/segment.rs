@@ -1325,7 +1325,7 @@ fn drop_replaced<R: ReadLines>(
         [left_out @ .., last] if !left_out.is_empty() => {
             let last = check(last)?;
             left_out.par_iter().try_for_each(|key| match check(key)? {
-                key if key != last => Err(crate::ingest::key_clash(&key, &last)),
+                key if key != last => Err(crate::ingest::key_clash(&key)),
                 _ => Ok(()),
             })
         }
@@ -1732,7 +1732,7 @@ pub fn build_segment_from_docs_with_older_dict<D: Borrow<DocInput> + Sync>(
         let kept: FxHashMap<u64, &str> = newest.iter().map(numbered).collect();
         for (number, old) in replaced.iter().map(numbered) {
             if kept[&number] != old {
-                return Err(crate::ingest::key_clash(old, kept[&number]));
+                return Err(crate::ingest::key_clash(old));
             }
         }
     }

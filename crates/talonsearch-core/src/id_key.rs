@@ -183,7 +183,7 @@ mod tests {
         };
         let both = [doc("x-1", "old"), doc("x-2", "mug"), doc("x-1", "new")];
         let e = build("both", &both).unwrap_err().to_string();
-        assert!(e.contains("have the same hash"), "{e}");
+        assert!(e.contains("has the same hash"), "{e}");
         let again = [doc("x-1", "old"), doc("x-1", "older"), doc("x-1", "new")];
         assert_eq!(build("again", &again).unwrap().doc_count, 1);
         let kept = MmapSegment::open(&dir.0.join("again")).unwrap();
@@ -317,11 +317,43 @@ mod tests {
             let why = built.map(|(_, meta)| meta.doc_count).map_err(|e| e.to_string());
             if ids.contains(&other) {
                 let why = why.unwrap_err();
-                assert!(why.contains("have the same hash; change one of them"), "{ids:?}: {why}");
+                assert!(
+                    why.contains("has the same hash as that of another document"),
+                    "{ids:?}: {why}"
+                );
             } else {
                 assert_eq!(why, Ok(2));
             }
         }
+    }
+
+    #[test]
+    fn an_error_about_an_id_names_no_document_that_was_there() {
+        let dir = Dir::new("id_clash");
+        let eng = TalonEngine::create_with_key(&dir.0, schema(), Some(IdKey::BY_LENGTH)).unwrap();
+        let doc = |key: &str| DocInput {
+            id: IdKey::BY_LENGTH.number_of(key),
+            key: key.into(),
+            ..DocInput::default()
+        };
+        let others: Vec<_> = (20..420).map(|len| doc(&"x".repeat(len))).collect();
+        for in_segment in [false, true] {
+            eng.upsert(vec![doc("their secret")]).unwrap();
+            if in_segment {
+                eng.compact(1).unwrap();
+            }
+            for more in [0, 400] {
+                let docs = others.iter().take(more).cloned().chain([doc("my own clash")]).collect();
+                let e = eng.upsert(docs).unwrap_err().to_string();
+                assert!(e.contains("my own clash") && !e.contains("their secret"), "{e}");
+            }
+        }
+        let e = eng.upsert(vec![doc("first"), doc("other")]).unwrap_err().to_string();
+        assert!(e.contains("other") && !e.contains("first"), "{e}");
+        let token = eng.sync_begin_held(crate::FilterSpec::default()).unwrap();
+        eng.sync_put(&token, vec![doc("a-sync")]).unwrap();
+        let e = eng.sync_put(&token, vec![doc("b-sync")]).unwrap_err().to_string();
+        assert!(e.contains("b-sync") && !e.contains("a-sync"), "{e}");
     }
 
     /// The published values are for the key 00 01 .. 0f and the texts 00, 00 01, and so on.

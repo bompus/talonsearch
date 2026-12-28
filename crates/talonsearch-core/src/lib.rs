@@ -763,7 +763,7 @@ impl TalonEngine {
         Self::create_with_key(root_dir, schema, id_key)
     }
 
-    fn create_with_key(
+    pub(crate) fn create_with_key(
         root_dir: &Path,
         schema: IndexSchema,
         id_key: Option<IdKey>,
@@ -846,7 +846,7 @@ impl TalonEngine {
                                         newer.key_by_internal_id(d)?,
                                     );
                                     if old != new {
-                                        return Err(ingest::key_clash(&old, &new));
+                                        return Err(ingest::key_clash(&new));
                                     }
                                 }
                                 tomb.insert(old_internal);
