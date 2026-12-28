@@ -17,7 +17,12 @@ function namesOf<T>(names: Record<keyof T, true>): Names {
   return Object.assign(Object.create(null), names) as Names;
 }
 
-const SCHEMA = namesOf<IndexSchema>({ fields: true, language: true, synonyms: true });
+const SCHEMA = namesOf<IndexSchema>({
+  fields: true,
+  language: true,
+  synonyms: true,
+  typed_words_first: true,
+});
 const SYNC = namesOf<SyncOptions>({ filter: true, allowEmpty: true });
 const HANDLER = namesOf<TalonHandlerOptions>({
   authorize: true,

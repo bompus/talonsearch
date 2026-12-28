@@ -5,6 +5,7 @@
 - **Query operators:** default OR with proximity, `AND`, `OR`, exclusion (`-term` / `NOT`), parentheses, field scopes (`@name`, `@(name,sku)`), and match-all (an empty text or `*`), also between phrases, prefixes, substrings and typos.
 - **Phrases, prefixes, substrings, and typos:** exact and slop phrases (`"a b"~3`), prefix (`pol*`), single and multi-term infix (`*sub*`, `*ab*|*cd*`, `*ab* *cd*`), edit-distance 1–2 fuzzy (`term~1`), [typing mistakes](#allowing-typing-mistakes) in any word (`allow_typos: true`), and "Did you mean" (`suggest_spelling: true`).
 - **18 stemmer languages + synonyms:** Snowball stemmers for European, Arabic, Tamil, and Turkish languages, plus `"none"` for exact SKU/admin matching and query-time synonyms.
+- **The form that was typed can count more:** with the setting [`typed_words_first`](fields.md#other-settings), `running` ranks documents with `running` above those with only `runs`.
 - **Accents make no difference:** `jose` finds `José`, and `josé` finds `Jose`. See [Accents](#accents).
 - **Your own fields** to [filter](fields.md#filtering), [count](#counting-values) and [sort](#sorting-and-pages) by: texts, numbers, dates and yes/no.
 - **Snippets, hydration, and explanations:** [the best part of the text and the whole title with their matches marked](#snippets-and-highlighted-titles) (`highlight: true`), one-round-trip `include_docs: true`, [pages](#sorting-and-pages), and `explain: true` score breakdowns.

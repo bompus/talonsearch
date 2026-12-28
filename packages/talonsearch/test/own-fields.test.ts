@@ -68,6 +68,31 @@ describe("fields of one's own", () => {
     return found;
   };
 
+  test("typed_words_first ranks the form that was typed first", async () => {
+    const forms = [
+      { id: 1, title: "jumps" },
+      { id: 2, title: "jumping" },
+    ];
+    const typed: IndexSchema = { typed_words_first: true };
+    const embedded = TalonNativeIndex.createEmpty<AnyDoc>(path.join(dir, "typed_first"), {
+      schema: typed,
+    });
+    try {
+      await client.createIndex("typed", { schema: typed });
+      embedded.upsert(forms);
+      await client.upsert("typed", forms);
+      for (const [q, wanted] of [
+        ["jumps", [1, 2]],
+        ["Jumping", [2, 1]],
+      ] as const) {
+        expect(ids(embedded.search(q))).toEqual([...wanted]);
+        expect(ids(await client.search("typed", q))).toEqual([...wanted]);
+      }
+    } finally {
+      embedded.close();
+    }
+  });
+
   test("filter, count and order the hits", async () => {
     for (const [filter, wanted] of [
       [{ price: { min: 5, max: 20 } }, [1, 2]],

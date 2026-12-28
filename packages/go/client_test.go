@@ -95,9 +95,10 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 
 	if _, err := tcp.CreateIndex(ctx, "articles", &CreateIndexOptions{
 		Schema: &Schema{
-			Fields:   articleFields,
-			Language: "english",
-			Synonyms: [][]string{{"writeup", "disciplinary"}},
+			Fields:          articleFields,
+			Language:        "english",
+			Synonyms:        [][]string{{"writeup", "disciplinary"}},
+			TypedWordsFirst: true,
 		},
 	}); err != nil {
 		t.Fatalf("CreateIndex failed: %v", err)

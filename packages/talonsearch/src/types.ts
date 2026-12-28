@@ -146,6 +146,8 @@ export interface IndexSchema<L extends FieldList = FieldList> {
   language?: Language;
   /** Groups of words that a search takes for each other. */
   synonyms?: string[][];
+  /** Ranks documents with a word just as it was typed above those with another form of it. Off if not set. */
+  typed_words_first?: boolean;
 }
 
 /** A value to filter by. A date is text such as `"2026-03-01"`, or a `Date`. */

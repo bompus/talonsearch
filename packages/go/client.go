@@ -47,6 +47,8 @@ type Schema struct {
 	Language string `json:"language,omitempty"`
 	// Synonyms are groups of words that a search takes for each other.
 	Synonyms [][]string `json:"synonyms,omitempty"`
+	// TypedWordsFirst ranks documents with a word just as it was typed above those with another form of it.
+	TypedWordsFirst bool `json:"typed_words_first,omitempty"`
 }
 
 // Fields lists the fields of your documents. Similar documents lie next to each other on disk, by the first
