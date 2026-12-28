@@ -189,14 +189,19 @@ def check_own_fields(con: sqlite3.Connection, tmp: str) -> None:
         ("sort_by = 'price' AND price IS NOT NULL", [1, 2]),
         ("made_at > '2031-01-01' AND made_at < '2031-01-02'", [2]),
         ("made_at = '2031-01-01'", []),
+        ("goods MATCH 'mayn'", []),
+        ("goods MATCH 'mayn' AND allow_typos = 1", [1]),
+        ("goods MATCH 'mayn' AND allow_typos = 0", []),
+        ("goods MATCH 'mayn' AND allow_typos = NULL", []),
     ):
         assert ids(where) == want, (where, ids(where))
-    try:
-        ids("sort_by = 'prise'")
-    except sqlite3.Error as e:
-        assert "`prise`" in str(e), e
-    else:
-        raise AssertionError("an order by a field that is not there is taken")
+    for where in ("sort_by = 'prise'", "goods MATCH 'mug' AND allow_typos = 'yess'"):
+        try:
+            ids(where)
+        except sqlite3.Error as e:
+            assert where.split("'")[-2] in str(e), e
+        else:
+            raise AssertionError(f"taken: {where}")
     con.execute("DROP TABLE goods")
     con.execute("DROP TABLE plain")
 

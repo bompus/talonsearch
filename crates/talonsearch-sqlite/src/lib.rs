@@ -42,13 +42,14 @@ use talonsearch_core::{
 static SQLITE_API: AtomicPtr<sqlite3_api_routines> = AtomicPtr::new(ptr::null_mut());
 
 /// The hidden columns, which come after those of the fields.
-const HIDDEN: [(&str, &str); 6] = [
+const HIDDEN: [(&str, &str); 7] = [
     ("query", "TEXT"),
     ("score", "REAL"),
     ("snippet", "TEXT"),
     ("filter", "TEXT"),
     ("sort_by", "TEXT"),
     ("highlighted_title", "TEXT"),
+    ("allow_typos", "INTEGER"),
 ];
 const COL_QUERY: usize = 0;
 const COL_SCORE: usize = 1;
@@ -56,8 +57,9 @@ const COL_SNIPPET: usize = 2;
 const COL_FILTER: usize = 3;
 const COL_SORT_BY: usize = 4;
 const COL_HIGHLIGHTED_TITLE: usize = 5;
+const COL_ALLOW_TYPOS: usize = 6;
 /// `WHERE docs MATCH ..` needs a column with the name of the table.
-const COL_TABLE_MATCH: usize = 6;
+const COL_TABLE_MATCH: usize = 7;
 /// SQLite's names of the ID, which a column would hide.
 const ROW_IDS: [&str; 3] = ["rowid", "_rowid_", "oid"];
 
@@ -142,6 +144,7 @@ const TAG_ROWID: u8 = b'r';
 const TAG_CUSTOMER: u8 = b't';
 const TAG_FILTER_JSON: u8 = b'f';
 const TAG_SORT_BY: u8 = b'o';
+const TAG_ALLOW_TYPOS: u8 = b'n';
 /// Rows that these leave out cannot match. SQLite compares the others with what their column shows.
 const TAG_OWN_EQ: u8 = b'E';
 const TAG_OWN_FROM: u8 = b'A';
@@ -828,6 +831,7 @@ unsafe extern "C" fn x_best_index(vtab: *mut sqlite3_vtab, info: *mut sqlite3_in
                 }
                 (_, Some(COL_FILTER)) if is_equal => Some((TAG_FILTER_JSON, 0)),
                 (_, Some(COL_SORT_BY)) if is_equal => Some((TAG_SORT_BY, 0)),
+                (_, Some(COL_ALLOW_TYPOS)) if is_equal => Some((TAG_ALLOW_TYPOS, 0)),
                 (None, None) if is_equal => Some((TAG_ROWID, 0)),
                 (None, None) if is_match && !has_query => Some((TAG_QUERY, 0)),
                 _ => None,
@@ -990,6 +994,7 @@ unsafe extern "C" fn x_filter(
         let mut query = String::new();
         let mut rowid_lookup: Option<u64> = None;
         let mut filter = FilterSpec::default();
+        let mut allow_typos = false;
         let mut pushed_limit: Option<usize> = None;
         let mut pushed_offset: usize = 0;
         let mut rows_sqlite_skips: usize = 0;
@@ -1036,8 +1041,8 @@ unsafe extern "C" fn x_filter(
             }
             if is_null_val(a, val) {
                 // In SQL, NULL in MATCH / = / < / <= / > / >= evaluates to UNKNOWN (0 rows),
-                // while NULL LIMIT / OFFSET / sort_by means empty or default.
-                if tag == TAG_SORT_BY {
+                // while NULL LIMIT / OFFSET / sort_by / allow_typos means empty or default.
+                if matches!(tag, TAG_SORT_BY | TAG_ALLOW_TYPOS) {
                     continue;
                 }
                 return SQLITE_OK;
@@ -1079,6 +1084,15 @@ unsafe extern "C" fn x_filter(
                 TAG_OWN_EQ | TAG_OWN_FROM | TAG_OWN_TO if (a.value_type)(val) == SQLITE_BLOB => {}
                 TAG_OWN_EQ | TAG_OWN_FROM | TAG_OWN_TO => own.push((tag, at, val_to_json(a, val))),
                 TAG_SORT_BY => sort_by = Some(val_to_string(a, val)),
+                TAG_ALLOW_TYPOS => {
+                    let Some(given @ (0 | 1)) = whole_number(a, val) else {
+                        let given = val_to_string(a, val);
+                        let why = format!("`allow_typos` has to be 0 or 1, but it is `{given}`");
+                        set_vtab_err(a, cur.base.pVtab, &why);
+                        return SQLITE_ERROR;
+                    };
+                    allow_typos = given == 1;
+                }
                 TAG_LIMIT => {
                     // A negative limit means none.
                     match (a.value_int64)(val) {
@@ -1162,6 +1176,7 @@ unsafe extern "C" fn x_filter(
             offset: 0,
             include_docs: need_docs,
             highlight: need_marks,
+            allow_typos,
             search_timeout_ms: vt.search_timeout_ms,
             ..ParsedSearchRequest::default()
         };

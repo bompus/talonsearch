@@ -18,6 +18,7 @@ SELECT rowid, name, score, highlighted_title, snippet FROM products
 - **Columns:** your fields, and the ID as `rowid`. An index with text IDs cannot be opened here.
 - **What a search has beside them:** `score`, `highlighted_title` and `snippet`, which are only made when you select them.
 - **Filters:** `=`, `IN`, `<`, `>` and `BETWEEN` on a `filter`, `number`, `date` or the `customer` are looked up in the index. For what only the engine can do, write the [filter](fields.md#filtering) as JSON, and the [order](searching.md#sorting-and-pages) as `sort_by`: `WHERE products MATCH 'mugs' AND filter = '{"brand": {"not": "Acme"}}' AND sort_by = '-price'`.
+- **Typing mistakes:** `WHERE products MATCH 'enamle mug' AND allow_typos = 1` also finds [similar words](searching.md#allowing-typing-mistakes).
 - **Writes** are part of the transaction, and the table can be joined with others.
 
 A search is stopped with an error [after 2 seconds](searching.md#limits) without a row. `search_timeout_ms='5000'` beside `path` changes that for the table, and `'0'` sets no limit. The rows after the first few hundred are found in further searches with the same limit each.
@@ -48,4 +49,4 @@ SELECT rowid, title FROM goods WHERE goods MATCH 'mug' AND filter = '{"brand": "
 - **Order.** `ORDER BY` one number or date with a `LIMIT` takes the order from the index, which is much faster, if no document has several values in that field and the index looks up all conditions. It needs SQLite 3.38. Otherwise, for a text and for more than one column, SQLite reads every row that matches first. `sort_by = '-price,id'` always takes the order from the index. Rows without a price then come last.
 - **Speed.** The index looks up `=`, `IN`, `<`, `<=`, `BETWEEN` and `IS NULL`. It looks up `>` and `>=` without an upper end only when no document has several values in that field, because a text such as `[5,8]` is greater than every number in SQL. Otherwise add an upper end, or use `filter`: `{"price": {"min": 10}}`.
 - **`UPDATE`** changes the columns that it names. The others stay as they were sent.
-- **Names.** SQLite does not tell capitals apart. A field whose name is taken, such as `Score`, `filter` or `rowid`, has no column, and the table is then read-only.
+- **Names.** SQLite does not tell capitals apart. A field whose name is taken, such as `Score`, `filter`, `allow_typos` or `rowid`, has no column, and the table is then read-only.
