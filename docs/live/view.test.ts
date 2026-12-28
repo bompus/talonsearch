@@ -26,6 +26,15 @@ test.each([
   expect([...note.matchAll(/“(.*?)”/g)].map(([, word]) => word!)).toEqual(missing);
 });
 
+test.each([
+  ["blankte", "in a document."],
+  // `blankte` alone is corrected to `blanket`, which no document has with `mugs`.
+  ["mugs blankte", "in a document together with the other words."],
+])("says why it leaves the long word in %p", (q, why) => {
+  const { note } = ask(engine({}), { q, filter: {}, sort: "", correct_typos: true }, {}, 1);
+  expect(note).toEndWith(why);
+});
+
 test.each<[Schema["fields"], Record<string, unknown>, string]>([
   [{ title: "name" }, { name: "Enamel mug" }, "Enamel mug"],
   // The engine keeps `kind`, a filter, but not `name`, so it gives the text of both.

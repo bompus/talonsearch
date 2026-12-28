@@ -53,7 +53,8 @@ export function ask(engine: Engine, search: Search, schema: Schema, documents: n
 /** Why `correct_typos` left words as they are. Its rules are in docs/searching.md. */
 function uncorrected(engine: Engine, { q }: Search, found: Found, filtered: boolean): string {
   const corrected = new Set(found.corrected?.map(({ word }) => word));
-  const missing = plainWords(q).filter(
+  const words = plainWords(q);
+  const missing = words.filter(
     (word) => !corrected.has(word) && engine.search({ q: word, limit: 1 }).total_hits === 0,
   );
   const listed = (words: string[]) => words.map((word) => `“${word}”`).join(", ");
@@ -66,9 +67,10 @@ function uncorrected(engine: Engine, { q }: Search, found: Found, filtered: bool
     );
   }
   if (long.length > 0) {
-    const where = filtered ? "that the filters allow " : "";
+    const allowed = filtered ? " that the filters allow" : "";
+    const together = words.length > 1 ? " together with the other words" : "";
     notes.push(
-      `Not in any document: ${listed(long)}. No word ${where}is close enough to correct it.`,
+      `Not in any document: ${listed(long)}. A word is only corrected to a similar one in a document${allowed}${together}.`,
     );
   }
   if (notes.length === 0 && corrected.size === 0) {
