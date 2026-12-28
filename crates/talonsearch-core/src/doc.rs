@@ -449,11 +449,46 @@ pub struct SearchRequest {
     /// The most ms that the search can take. Then it is stopped with an error (see
     /// [`crate::is_search_timeout`]). 0 for no limit, and 2,000 when left out.
     pub search_timeout_ms: Option<u64>,
-    /// When the whole request has to be answered that this search is a part of.
+    /// When the whole request has to be answered that this search is a part of, and how large the answer
+    /// can be.
     pub deadline: Option<Deadline>,
     /// Why the text that it was read from is too large to be a search. It finds nothing, and
     /// `check_size` gives this error.
     pub refused: Option<String>,
+}
+
+impl SearchHit {
+    /// About how many bytes the texts of this hit take in an answer.
+    pub(crate) fn text_bytes(&self) -> usize {
+        let len = |text: &Option<String>| text.as_ref().map_or(0, String::len);
+        let doc = self.doc.as_ref().map_or(0, |d| {
+            let texts = [&d.category, &d.status, &d.title, &d.code, &d.body, &d.key, &d.extra];
+            128 + texts.into_iter().map(String::len).sum::<usize>()
+        });
+        let explanation = self.explanation.as_ref().map_or(0, |e| {
+            let terms = e.terms.iter().map(|t| 100 + t.term.len()).sum::<usize>();
+            128 + terms + e.parts.iter().map(|p| 48 + p.part.len()).sum::<usize>()
+        });
+        let own = [&self.index, &self.key, &self.snippet, &self.highlighted_title].map(len);
+        64 + own.iter().sum::<usize>() + doc + explanation
+    }
+}
+
+/// About how many bytes one field's facet counts take in an answer.
+pub(crate) fn field_count_bytes(counts: &FieldCounts) -> usize {
+    let text = |value: &Value| 28 + value.as_str().map_or(8, str::len);
+    let values = counts.values.iter().flatten().map(|v| text(&v.value)).sum::<usize>();
+    values + 64 * (1 + counts.ranges.as_ref().map_or(0, Vec::len))
+}
+
+impl SearchResponse {
+    /// About how many bytes the built-in facet counts take in an answer.
+    pub(crate) fn built_in_facet_bytes(&self) -> usize {
+        self.facets.as_ref().map_or(0, |f| {
+            let texts = f.statuses.iter().chain(&f.categories).map(|(text, _)| 8 + text.len());
+            texts.sum::<usize>() + 16 * (f.tenants.len() + f.years.len())
+        })
+    }
 }
 
 impl Default for SearchRequest {

@@ -255,6 +255,8 @@ the search was stopped, as it took longer than 2000 ms (`search_timeout_ms`); us
 - **The whole request counts,** with facets, snippets, corrected words, several indexes and all searches of an `msearch`. In the same process, each search of an `msearch` has its own time. For `searchIds` it is the time to find the matches, not to send them: all IDs of 10 million documents are found in about 0.1 seconds.
 - **The code is `search_timeout`,** with the status `503` over HTTP. Clients do not send the search again.
 
+**An answer of a server has at most 16 MiB** of documents, snippets, explanations and counts, for all searches of an `msearch` together. Beyond that the whole request gets `413` with the code `answer_too_large`. Ask for fewer hits, or leave out `include_docs` and read the documents that you show with `documents/get`. One document alone can have more, and [all matching IDs](#all-matching-ids-for-your-database) have no such limit. In your own process there is none either.
+
 ## Correcting misspelled words
 
 `correct_typos: true` corrects misspelled words, such as `atendance` in `atendance policy` or `"paid leave" atendance`. It is off unless a search asks for it.

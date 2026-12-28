@@ -164,6 +164,7 @@ String syntax (`q`):
 - A field scope holds until the next `@field` or the closing parenthesis: `@title handbook AND @text california`. Excluded parts are looked for in every field; `-(@title draft)` looks only in the title
 - Match-all (filter / facet / sort only): an empty text or `*`
 - Limits per search, refused with an error beyond them: `1,024` words or substrings (excluded words count), 256 KiB of text, `8,192` words and signs together, `256` words in a phrase, `64` substrings required together (`*ab* *cd*`), and with several parts `32` parts, groups `8` deep (beside other parts, a cut end of a phrase counts as one, with 2–3 letters as 4, with one letter as 8) and `256` words in all phrases. All patterns together stand for `2,000,000` words at most
+- Size: an answer of a server has at most 16 MiB of documents, snippets, explanations and counts, all searches of an `msearch` together. Beyond that: `413`, code `answer_too_large`. Lower `limit`, or leave out `include_docs`.
 - Time: a search is stopped after `search_timeout_ms` (2,000; `0` for none) with the error code `search_timeout` (HTTP `503`), never with partial hits. It ends at the latest 100 ms late, and an answer that is a little late is still given. A server caps it with `--search-timeout-ms` for the whole request, `msearch` included. Do not retry it unchanged: use rarer words, shorter phrases or more letters beside `*`
 
 Structured `QueryKind` (`kind` is lowercase, NOT `type`):

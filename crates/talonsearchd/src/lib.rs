@@ -46,10 +46,10 @@ use talonsearch_core::own_file::open_or_create;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::{
-    default_threads, delete_index, is_damaged, is_search_timeout, meant_option, push_number,
-    read_asked, read_json, read_json_object, spelling_hint, write_answer, ArrivingBatch,
-    CompleteBody, Deadline, DocMapper, DocPatch, DocRef, Mapped, SearchBody, SearchResponse,
-    SyncReport, TalonEngine, DEFAULT_SEARCH_TIMEOUT_MS,
+    default_threads, delete_index, is_answer_too_large, is_damaged, is_search_timeout,
+    meant_option, push_number, read_asked, read_json, read_json_object, spelling_hint,
+    write_answer, ArrivingBatch, CompleteBody, Deadline, DocMapper, DocPatch, DocRef, Mapped,
+    SearchBody, SearchResponse, SyncReport, TalonEngine, DEFAULT_SEARCH_TIMEOUT_MS,
 };
 
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -58,9 +58,10 @@ const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
 const MAX_QUESTION_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_MSEARCH_BATCH: usize = 128;
-/// Documents that one call gets by their IDs, and bytes of their JSON together.
+/// Documents that one call gets by their IDs.
 const MAX_GET_DOCS: usize = 1000;
-const MAX_GET_BYTES: usize = 16 * 1024 * 1024;
+/// For the texts of an answer, which is in memory as a whole. One document alone can have more.
+const MAX_ANSWER_BYTES: usize = 16 * 1024 * 1024;
 const GET_OPTIONS: &str = "q, limit, offset, need_exact_total, facets, sort, weights, enable_proximity_boost, highlight, highlight_pre, highlight_post, snippet_chars, include_docs, explain, profile, correct_typos, suggest_spelling, strict_syntax, search_timeout_ms";
 const COMPLETE_OPTIONS: &str = "q, limit, search_timeout_ms";
 
@@ -312,9 +313,10 @@ impl IndexRegistry {
         })
     }
 
-    /// When a request that comes in now has to be answered. All its searches share it.
+    /// When a request that comes in now has to be answered, and how large the answer can be. All its searches
+    /// share it.
     fn deadline(&self) -> Deadline {
-        Deadline::after(self.search_timeout_ms)
+        Deadline::after(self.search_timeout_ms).with_most_bytes(MAX_ANSWER_BYTES)
     }
 
     /// Answers one search, unless it could not be read.
@@ -328,7 +330,20 @@ impl IndexRegistry {
     ) -> HttpReply {
         match asked {
             Ok(req) => {
-                let req = SearchRequest { deadline: Some(self.deadline()), ..req };
+                // A single hit may use the whole allowance. Facets can add a separate charge.
+                let deadline = if req.need_facets
+                    || !req.facets.is_empty()
+                    || (req.limit > 1
+                        && (req.include_docs
+                            || req.explain
+                            || req.query.highlights()
+                            || mapper.has_string_ids()))
+                {
+                    self.deadline()
+                } else {
+                    Deadline::after(self.search_timeout_ms)
+                };
+                let req = SearchRequest { deadline: Some(deadline), ..req };
                 let found = self.search_with(|req| index.search(req), name, index, &req);
                 write_found(self, out, found, mapper)
             }
@@ -2044,6 +2059,8 @@ fn bad_document(json_buf: &mut Vec<u8>, msg: &str) -> HttpReply {
 /// Reports a failed engine write, blaming the request only when the engine did.
 /// The `code` of an answer that needs a part of the index which cannot be read.
 const INDEX_DAMAGED: &str = "index_damaged";
+/// The `code` of an answer that has more than `MAX_ANSWER_BYTES`.
+const ANSWER_TOO_LARGE: &str = "answer_too_large";
 
 fn write_found(
     reg: &IndexRegistry,
@@ -2065,6 +2082,11 @@ fn write_unanswered(reg: &IndexRegistry, json_buf: &mut Vec<u8>, e: &std::io::Er
     if e.kind() == ErrorKind::InvalidInput && !is_damaged(e) {
         write_json_err(json_buf, "invalid_query", &e.to_string());
         return refuse(reg);
+    }
+    if is_answer_too_large(e) {
+        write_json_err(json_buf, ANSWER_TOO_LARGE, &e.to_string());
+        reg.refused.fetch_add(1, Ordering::Relaxed);
+        return ("413 Payload Too Large", None);
     }
     write_failed(json_buf, INDEX_DAMAGED, e)
 }
@@ -2721,16 +2743,16 @@ fn dispatch_http(
                 }
             };
             json_buf.extend_from_slice(b"{\"ok\":true,\"docs\":");
-            match eng.write_refs(&ids, MAX_GET_BYTES, json_buf) {
+            match eng.write_refs(&ids, MAX_ANSWER_BYTES, json_buf) {
                 Ok(true) => {
                     json_buf.push(b'}');
                     ("200 OK", None)
                 }
                 Ok(false) => {
-                    let most = MAX_GET_BYTES >> 20;
+                    let most = MAX_ANSWER_BYTES >> 20;
                     write_json_err(
                         json_buf,
-                        "answer_too_large",
+                        ANSWER_TOO_LARGE,
                         &format!("the JSON of these documents has more than {most} MiB; get fewer of them in one call"),
                     );
                     ("413 Payload Too Large", None)
@@ -3765,6 +3787,140 @@ mod tests {
             let search = read_query_string::<SearchBody>(&qs, &mapper, GET_OPTIONS).unwrap();
             assert_eq!(search.into_search_request(&mapper).unwrap().search_timeout_ms, want);
         }
+    }
+
+    #[test]
+    fn no_route_answers_with_more_than_the_limit() {
+        let dir = std::env::temp_dir().join(format!("talon_answer_size_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let schema = serde_json::from_str(
+            r#"{"fields":{"id":"id","title":"title","body":"text","note":"filter"}}"#,
+        )
+        .unwrap();
+        let engine = TalonEngine::create_empty(&dir.join("a"), schema).unwrap();
+        let doc = |id: usize| {
+            let long = format!("mug {id} {}", "tea ".repeat(5_000));
+            serde_json::json!({ "id": id, "title": long, "body": long, "note": &long[..4_000] })
+        };
+        let docs = serde_json::to_vec(&(1..=1000).map(doc).collect::<Vec<_>>()).unwrap();
+        engine.upsert(engine.mapper().parse_docs(&docs).unwrap()).unwrap();
+        engine.flush_l0(1).unwrap();
+        drop(engine);
+        let slow = SlowLog::new(None, false);
+        let mut reg =
+            IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow).unwrap();
+        reg.search_timeout_ms = 0;
+        let ask = |path: &str, body: Value| {
+            let (body, mut out) = (serde_json::to_vec(&body).unwrap(), Vec::new());
+            let plain = (false, ids::Accepted::default());
+            let reply = dispatch_http("POST", path, "", &body, plain, &reg, &mut out, &mut None);
+            (reply.0, out)
+        };
+        let many = |options: Value| {
+            let mut one = serde_json::json!({ "q": "mug" });
+            one.as_object_mut().unwrap().extend(options.as_object().unwrap().clone());
+            one
+        };
+        let docs = serde_json::json!({ "limit": 1000, "include_docs": true });
+        let titles = serde_json::json!({ "limit": 1000, "highlight": true });
+        let counts =
+            serde_json::json!({ "limit": 1, "facets": [{ "field": "note", "limit": 1000 }] });
+        let mut refused = 0;
+        for (path, body) in [
+            ("/indexes/a/search", many(docs.clone())),
+            ("/indexes/a/search", many(titles)),
+            ("/search", {
+                let mut both = many(docs);
+                both["indexes"] = serde_json::json!(["a"]);
+                both
+            }),
+            ("/indexes/a/msearch", vec![many(counts.clone()); 128].into()),
+        ] {
+            let (status, out) = ask(path, body);
+            let said = String::from_utf8_lossy(&out[..out.len().min(500)]);
+            assert_eq!(status, "413 Payload Too Large", "{path}: {said}");
+            assert!(said.contains(r#""code":"answer_too_large""#), "{said}");
+            assert!(said.contains("more than 16 MiB; ask for fewer hits"), "{said}");
+            refused += 1;
+            assert_eq!(reg.refused.load(Ordering::Relaxed), refused, "{path}");
+        }
+        let few = serde_json::json!({ "limit": 100, "include_docs": true });
+        for body in [many(few), many(counts)] {
+            assert_eq!(ask("/indexes/a/search", body).0, "200 OK");
+        }
+        // No texts, however many hits.
+        let plain = vec![many(serde_json::json!({ "limit": 1000 })); 128];
+        assert_eq!(ask("/indexes/a/msearch", plain.into()).0, "200 OK");
+        drop(reg);
+
+        // Facet counts alone must still be refused when they exceed 16 MiB even with no hydrated hits.
+        let facet_schema = serde_json::from_str(
+            r#"{"fields":{"id":"id","title":"title","body":"text","f1":"filter","f2":"filter","f3":"filter","f4":"filter","f5":"filter"}}"#,
+        )
+        .unwrap();
+        let facet_eng = TalonEngine::create_empty(&dir.join("facets"), facet_schema).unwrap();
+        let pad = "v".repeat(3_900);
+        let facet_docs: Vec<_> = (1..=1000)
+            .map(|id| {
+                let v = format!("{id:04}_{pad}");
+                serde_json::json!({
+                    "id": id,
+                    "title": "mug",
+                    "f1": v, "f2": v, "f3": v, "f4": v, "f5": v
+                })
+            })
+            .collect();
+        let bytes = serde_json::to_vec(&facet_docs).unwrap();
+        facet_eng.upsert(facet_eng.mapper().parse_docs(&bytes).unwrap()).unwrap();
+        facet_eng.flush_l0(1).unwrap();
+        // A single >16 MiB document without facets is still allowed.
+        let huge = serde_json::to_vec(&serde_json::json!({
+            "id": 9999,
+            "title": "giant",
+            "body": "x".repeat(17 << 20),
+        }))
+        .unwrap();
+        facet_eng.upsert(facet_eng.mapper().parse_docs(&huge).unwrap()).unwrap();
+        drop(facet_eng);
+        let slow2 = SlowLog::new(None, false);
+        let mut reg2 =
+            IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow2).unwrap();
+        reg2.search_timeout_ms = 0;
+        let ask2 = |path: &str, body: Value| {
+            let (body, mut out) = (serde_json::to_vec(&body).unwrap(), Vec::new());
+            let plain = (false, ids::Accepted::default());
+            let reply = dispatch_http("POST", path, "", &body, plain, &reg2, &mut out, &mut None);
+            (reply.0, out)
+        };
+        let big_facets = serde_json::json!({
+            "q": "mug",
+            "limit": 1,
+            "include_docs": false,
+            "facets": [
+                { "field": "f1", "limit": 1000 },
+                { "field": "f2", "limit": 1000 },
+                { "field": "f3", "limit": 1000 },
+                { "field": "f4", "limit": 1000 },
+                { "field": "f5", "limit": 1000 }
+            ]
+        });
+        for (path, body) in [
+            ("/indexes/facets/search", big_facets.clone()),
+            ("/search", {
+                let mut m = big_facets;
+                m["indexes"] = serde_json::json!(["facets"]);
+                m
+            }),
+        ] {
+            let (status, out) = ask2(path, body);
+            let said = String::from_utf8_lossy(&out[..out.len().min(500)]);
+            assert_eq!(status, "413 Payload Too Large", "{path}: {said}");
+            assert!(said.contains(r#""code":"answer_too_large""#), "{said}");
+        }
+        let giant_req = serde_json::json!({ "q": "giant", "limit": 1, "include_docs": true });
+        assert_eq!(ask2("/indexes/facets/search", giant_req).0, "200 OK");
+        drop(reg2);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

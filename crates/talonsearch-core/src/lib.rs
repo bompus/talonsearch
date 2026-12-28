@@ -123,7 +123,8 @@ pub use crate::block_zstd::frames::{unpack_frames, FramePacker};
 pub use crate::body::{CompleteBody, SearchBody};
 pub use crate::checked::is_damaged;
 pub use crate::clock::{
-    is_search_timeout, is_search_too_large, Deadline, DEFAULT_SEARCH_TIMEOUT_MS,
+    is_answer_too_large, is_search_timeout, is_search_too_large, Deadline,
+    DEFAULT_SEARCH_TIMEOUT_MS,
 };
 pub use crate::doc::{
     CompleteRequest, Completions, Correction, DocInput, FacetCounts, FieldMask, FieldWeights,

@@ -7,7 +7,8 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 use std::fmt;
 use std::io::{self, ErrorKind};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
@@ -40,13 +41,21 @@ pub(crate) fn in_pieces(docs: &RoaringBitmap) -> impl Iterator<Item = roaring::b
     whole.then(|| docs.iter()).into_iter().chain((0..parts).map(of))
 }
 
-/// When a whole request has to be answered, which can be several searches.
+/// When a whole request has to be answered, which can be several searches, and how large the answer can be.
 #[derive(Debug, Clone, Default)]
 pub struct Deadline {
     /// The moment, and the limit in ms that it comes from. `None` when there is no limit.
     until: Option<(Instant, u64)>,
+    room: Option<Arc<Room>>,
     #[cfg(test)]
-    looks: Option<std::sync::Arc<tests::Looks>>,
+    looks: Option<Arc<tests::Looks>>,
+}
+
+/// The bytes that the texts of an answer can have, and those they have so far.
+#[derive(Debug)]
+struct Room {
+    most: usize,
+    used: AtomicUsize,
 }
 
 impl Deadline {
@@ -58,9 +67,18 @@ impl Deadline {
             has_limit.then(|| Instant::now().checked_add(Duration::from_millis(ms))).flatten();
         Self {
             until: until.map(|until| (until, ms)),
+            room: None,
             #[cfg(test)]
             looks: None,
         }
+    }
+
+    /// The same for an answer whose documents, snippets, explanations and counts have at most so many bytes
+    /// together. The first of them can have more, so that there is an answer with any one document. An answer
+    /// that gets larger is an error (see [`is_answer_too_large`]) before the next document is read.
+    #[must_use]
+    pub fn with_most_bytes(self, most: usize) -> Self {
+        Self { room: Some(Arc::new(Room { most, used: AtomicUsize::new(0) })), ..self }
     }
 }
 
@@ -111,12 +129,41 @@ impl Clock {
         self.whole.until.is_some() || matches!(self.until.get(), Some(Some(_)))
     }
 
-    /// Ends the search, whose time is up.
-    fn end(&self, ms: u64) -> ! {
+    fn end(&self, stopped: Stopped) -> ! {
         if let Some(why) = self.damaged.get() {
             why.clone().stop();
         }
-        stop(Stopped::Time(ms).into())
+        stop(stopped.into())
+    }
+
+    /// Counts so many bytes for a hit of the answer, allowing the first hit to exceed the limit.
+    pub(crate) fn takes(&self, bytes: impl FnOnce() -> usize) {
+        self.charge(bytes, true);
+    }
+
+    /// Counts so many bytes strictly, ending even when nothing was counted before.
+    pub(crate) fn takes_strict(&self, bytes: impl FnOnce() -> usize) {
+        self.charge(bytes, false);
+    }
+
+    /// Ends before reading the next document when the request has already reached its byte limit.
+    pub(crate) fn check_room(&self) {
+        if let Some(Room { most, used }) = self.whole.room.as_deref() {
+            let used = used.load(Relaxed);
+            if used > 0 && used >= *most {
+                self.end(Stopped::Large(*most));
+            }
+        }
+    }
+
+    fn charge(&self, bytes: impl FnOnce() -> usize, allow_first: bool) {
+        if let Some(Room { most, used }) = self.whole.room.as_deref() {
+            let bytes = bytes();
+            let before = used.fetch_add(bytes, Relaxed);
+            if (!allow_first || before > 0) && bytes > 0 && before.saturating_add(bytes) > *most {
+                self.end(Stopped::Large(*most));
+            }
+        }
     }
 
     /// Ends the search when its time is up. The time starts with the first look, which comes so soon that it
@@ -130,7 +177,7 @@ impl Clock {
         };
         if let Some((until, ms)) = *self.until.get_or_init(start) {
             if Instant::now() >= until {
-                self.end(ms);
+                self.end(Stopped::Time(ms));
             }
         }
     }
@@ -164,7 +211,7 @@ impl<'a> Ticks<'a> {
         #[cfg(test)]
         if let Some(looks) = &self.clock.whole.looks {
             if looks.is_last() {
-                self.clock.end(0);
+                self.clock.end(Stopped::Time(0));
             }
         }
         let (left, is_over) = self.left.get().overflowing_sub(steps);
@@ -283,6 +330,8 @@ pub(crate) enum Stopped {
     Time(u64),
     /// This pattern, with those before it, stands for too many words.
     Words(String),
+    /// The answer has more than so many bytes.
+    Large(usize),
 }
 
 /// The words that all patterns of a search can stand for together, counted in each segment that has them.
@@ -297,6 +346,11 @@ impl fmt::Display for Stopped {
             Self::Time(ms) => write!(
                 f,
                 "the search was stopped, as it took longer than {ms} ms (`search_timeout_ms`); use rarer words, shorter phrases, fewer parts, or more letters before or after `*`"
+            ),
+            Self::Large(most) => write!(
+                f,
+                "the answer has more than {} MiB; ask for fewer hits with `limit`, leave out `include_docs`, `explain` or `facets`, or put fewer searches into one request",
+                most >> 20
             ),
             Self::Words(pattern) => {
                 let cut: String = pattern.chars().take(SHOWN).collect();
@@ -317,6 +371,7 @@ impl From<Stopped> for io::Error {
         let kind = match why {
             Stopped::Time(_) => ErrorKind::TimedOut,
             Stopped::Words(_) => ErrorKind::InvalidInput,
+            Stopped::Large(_) => ErrorKind::FileTooLarge,
         };
         Self::new(kind, why)
     }
@@ -329,6 +384,11 @@ fn stopped(e: &io::Error) -> Option<&Stopped> {
 /// Whether a search was ended because its time was up.
 pub fn is_search_timeout(e: &io::Error) -> bool {
     matches!(stopped(e), Some(Stopped::Time(_)))
+}
+
+/// Whether a search was ended because the answer of its request has more bytes than it may.
+pub fn is_answer_too_large(e: &io::Error) -> bool {
+    matches!(stopped(e), Some(Stopped::Large(_)))
 }
 
 /// Whether a search was ended because its patterns stand for too many words.

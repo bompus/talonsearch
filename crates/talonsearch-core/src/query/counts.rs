@@ -181,6 +181,7 @@ pub(super) fn count(
             },
             clock,
         );
+        clock.takes_strict(|| crate::doc::field_count_bytes(&counts));
         (wanted.name.clone(), counts)
     };
     Some(if req.facets.len() == 1 || found.iter().map(Matched::len).sum::<u64>() < PARALLEL_DOCS {

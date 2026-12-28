@@ -51,7 +51,7 @@ use crate::codec::{bm25f_score_from_qtf, from_whole_score, idf, pack_bm25f_tf, w
 use crate::combined::{change_words, simplified};
 use crate::dict::TermMeta;
 use crate::doc::{
-    Correction, DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, PartExplain, QueryKind,
+    Correction, DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, QueryKind,
     ScoreExplain, SearchHit, SearchRequest, SearchResponse, SortBy, TermExplain, MAX_SEARCH_LIMIT,
 };
 use crate::keyed::{KeyedMap, KeyedSet, KeyedState};
@@ -579,6 +579,9 @@ pub(crate) fn execute_corrected(
     let req = simpler.as_ref().unwrap_or(req);
     let search = |req: &SearchRequest| search_parts(parts, schema, req, keys, unclamped);
     let explained = |req: &SearchRequest, found: SearchResponse| {
+        if let Some(part) = parts.first() {
+            part.clock.takes_strict(|| found.built_in_facet_bytes());
+        }
         let nothing = req.explain && found.total_hits == 0;
         // Without the text IDs, which are in the stored documents.
         let count = |r| Ok(search_parts(parts, schema, &r, false, false)?.total_hits);
@@ -1871,7 +1874,7 @@ fn read_hits(
         let of_parts = combined
             .as_ref()
             .filter(|_| req.explain)
-            .map_or_else(Vec::new, |c| c.explain(segments, l0, clock, page));
+            .map_or_else(Vec::new, |c| c.explain_scores(segments, l0, clock, page));
         // A text can be long, so each document is a look of its own.
         let hydrate_one = |i: usize| -> io::Result<ReadDoc> {
             ticks.look();
@@ -1912,7 +1915,7 @@ fn read_hits(
                 let total_score = if is_scored {
                     h.score
                 } else {
-                    from_whole_score(of_parts[i].iter().map(|p| whole_score(p.score)).sum())
+                    from_whole_score(of_parts[i].iter().map(|&(_, score)| whole_score(score)).sum())
                 };
                 build_hit_explanation(
                     &doc,
@@ -1939,6 +1942,7 @@ fn read_hits(
         };
         InternalHit::by_segment(&mut order, page);
         for i in order {
+            clock.check_room();
             let (marked, doc_out, exp) = hydrate_one(i)?;
             if keys {
                 let InternalHit { seg_idx, internal_doc, .. } = page[i];
@@ -1951,9 +1955,12 @@ fn read_hits(
             (hits[i].snippet, hits[i].highlighted_title) = marked;
             hits[i].doc = doc_out;
             hits[i].explanation = exp;
-            if let (Some(e), Some(parts)) = (&mut hits[i].explanation, of_parts.get(i)) {
-                e.parts.clone_from(parts);
+            if let (Some(e), Some(c), Some(scores)) =
+                (&mut hits[i].explanation, combined.as_ref(), of_parts.get(i))
+            {
+                e.parts = c.part_explains(scores);
             }
+            clock.takes(|| hits[i].text_bytes());
         }
         if keys {
             hits.retain(|h| h.key.is_some());
@@ -1969,7 +1976,7 @@ fn build_hit_explanation(
     searched: &[Searched],
     searched_at: &KeyedMap<&str, usize>,
     field_mask: FieldMask,
-    combined: Option<(&parts::Combined, &[PartExplain])>,
+    combined: Option<(&parts::Combined, &[(bool, f32)])>,
     schema: &IndexSchema,
     field_weights: Option<FieldWeights>,
     [avgdl_title, avgdl_code, avgdl_body]: [f32; 3],

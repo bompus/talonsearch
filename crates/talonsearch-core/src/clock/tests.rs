@@ -1,8 +1,7 @@
 //! A count of looks in place of the time. `query/stop_tests.rs` ends searches with it.
 
 use super::*;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 /// Counts the looks of a search and ends it at one of them.
 #[derive(Debug)]
@@ -22,7 +21,7 @@ impl Deadline {
     /// Ends a search at this look, the first is 0, and never at one that it does not have.
     pub(crate) fn at_look(stop_at: u64) -> (Self, Arc<Looks>) {
         let looks = Arc::new(Looks { count: AtomicU64::new(0), stop_at });
-        (Self { until: None, looks: Some(Arc::clone(&looks)) }, looks)
+        (Self { looks: Some(Arc::clone(&looks)), ..Self::default() }, looks)
     }
 }
 

@@ -354,13 +354,13 @@ impl Combined {
     /// they were found in.
     pub(super) fn contributions(
         &self,
-        parts: &[PartExplain],
+        parts: &[(bool, f32)],
         explain: impl Fn(&Searched, [bool; 3]) -> Option<TermExplain>,
     ) -> (Vec<TermExplain>, f32, [bool; 3]) {
         let (mut terms, mut sum, mut found) = (Vec::new(), 0.0, [false; 3]);
         let mut seen = KeyedSet::default();
         let better = |a: &TermExplain, b: &TermExplain| a.score.total_cmp(&b.score);
-        for (shown, _) in self.shown.iter().zip(parts).filter(|(_, p)| p.score > 0.0) {
+        for (shown, _) in self.shown.iter().zip(parts).filter(|(_, &(_, score))| score > 0.0) {
             let fields = [0, 1, 2].map(|f| shown.fields.has(f));
             for words in shown.places() {
                 let words = words.iter().filter_map(|word| explain(word, fields));
@@ -384,21 +384,23 @@ impl Combined {
         (terms, sum, found)
     }
 
-    /// What each part gave to each hit of a page.
-    pub(super) fn explain(
+    /// Compact per-part match and score results for each hit of a page.
+    pub(super) fn explain_scores(
         &self,
         segments: &[Arc<MmapSegment>],
         l0: &L0Memtable,
         clock: &Clock,
         page: &[InternalHit],
-    ) -> Vec<Vec<PartExplain>> {
-        let scores = score_parts(&self.plan, segments, l0, clock, page);
-        let of_hit = |scores: Vec<(bool, f32)>| {
-            let parts = self.shown.iter().zip(scores);
-            parts
-                .map(|(s, (matched, score))| PartExplain { part: s.text.clone(), matched, score })
-                .collect()
-        };
-        scores.into_iter().map(of_hit).collect()
+    ) -> Vec<Vec<(bool, f32)>> {
+        score_parts(&self.plan, segments, l0, clock, page)
+    }
+
+    /// Materializes `PartExplain` entries for a single hit right before accounting its answer bytes.
+    pub(super) fn part_explains(&self, scores: &[(bool, f32)]) -> Vec<PartExplain> {
+        self.shown
+            .iter()
+            .zip(scores)
+            .map(|(s, &(matched, score))| PartExplain { part: s.text.clone(), matched, score })
+            .collect()
     }
 }
