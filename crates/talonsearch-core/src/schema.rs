@@ -304,8 +304,8 @@ impl IndexSchema {
         if all.iter().flat_map(|s| &s.0).chain(&self.stored).any(String::is_empty) {
             return Err("field names in `fields` and `stored` cannot be empty".to_owned());
         }
-        let searched = [("title", &f.title), ("code", &f.code), ("body", &f.body)];
-        let searched: Vec<&str> = searched
+        let searched_fields = [("title", &f.title), ("code", &f.code), ("body", &f.body)];
+        let searched: Vec<&str> = searched_fields
             .iter()
             .flat_map(|(own, src)| match src.0.as_slice() {
                 [] => vec![*own],
@@ -329,6 +329,14 @@ impl IndexSchema {
             // The value is compared as it was sent, but a caller knows what a reader sees of it.
             if self.html.iter().any(|html| html == name) {
                 return Some("a field in `html` cannot be one to filter by; add its plain text to your documents under another name".to_owned());
+            }
+            // Documents show the joined text under this name, which no filter would find.
+            let joined = searched_fields.iter().find(|(slot, _)| *slot == name);
+            let kept = |src: &String| self.stored.contains(src) || self.filters.find(src).is_some();
+            if joined.is_some_and(|(_, src)| src.0.len() > 1 && !src.0.iter().all(kept)) {
+                return Some(format!(
+                    "documents show the fields that `fields.{name}` joins under this name; add them all to `stored`, or rename this one in your data"
+                ));
             }
             let is_known = FILTER_KEYS.contains(&name) || filters.iter().any(known);
             is_known.then(|| format!("searches can filter by `{name}` already; leave it out here"))

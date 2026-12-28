@@ -660,7 +660,8 @@ impl DocMapper {
     ) -> Result<(), String> {
         self.check_known(patch)?;
         self.check_own(patch)?;
-        let mut extra = parse_extra(&doc.extra);
+        let mut extra = try_parse_extra(&doc.extra)
+            .ok_or("its stored fields cannot be read, so an update would lose them; send the whole document")?;
         for (k, v) in patch {
             if self.keeps(k) {
                 extra.insert(k.clone(), v.clone());

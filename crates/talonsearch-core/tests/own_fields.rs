@@ -616,6 +616,18 @@ fn settings_that_cannot_work_are_refused_by_name() {
     let html = r#"{"fields": {"body": "about"}, "html": ["about"], "filters": {"about": "text"}}"#;
     let html = serde_json::from_str::<IndexSchema>(html).unwrap().validate().unwrap_err();
     assert!(html.starts_with("`filters.about`: a field in `html` cannot be"), "{html}");
+    // A reader would see a joined text under a name whose filter does not find it.
+    let joined = |rest: &str| {
+        let schema = format!(
+            r#"{{"fields": {{"body": ["summary", "about"]}}, "filters": {{"body": "text"}}{rest}}}"#
+        );
+        serde_json::from_str::<IndexSchema>(&schema).unwrap().validate()
+    };
+    for some in ["", r#", "stored": ["about"]"#] {
+        let error = joined(some).unwrap_err();
+        assert!(error.contains("`filters.body`: documents show the fields"), "{error}");
+    }
+    assert_eq!(joined(r#", "stored": ["about", "summary"]"#), Ok(()));
     // A field that is searched can also be one to filter by.
     assert_eq!(read(r#"{"title": "text", "brand": "text"}"#), Ok(()));
 }
@@ -1178,7 +1190,12 @@ fn a_document_that_cannot_be_read_whole_is_outside_every_filter() {
     let other = json!([{"id": 1, "title": "Cup", "brand": "x"}]);
     let e = engine.sync_put(&sync, engine.mapper().docs_from_value(other).unwrap()).unwrap_err();
     assert!(e.to_string().contains("outside this sync's scope"), "{e}");
-    assert_eq!(engine.get_doc(1).unwrap().unwrap().title, "Mug");
+    // A part of a document leaves out what it does not name, so the rest has to be read first.
+    let part = engine.mapper().parse_patches(br#"[{"id": 1, "title": "Cup"}]"#).unwrap();
+    let e = engine.update(&part).unwrap_err();
+    assert!(e.to_string().contains("send the whole document"), "{e}");
+    let kept = engine.get_doc(1).unwrap().unwrap();
+    assert_eq!((kept.title, kept.extra), (doc.title, doc.extra));
 }
 
 /// As floats, which JSON readers make of whole numbers above 64 bits, these are all the same.
