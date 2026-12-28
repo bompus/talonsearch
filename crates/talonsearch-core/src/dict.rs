@@ -3,7 +3,7 @@ use crate::codec::{read_varint, unpack_part, write_varint, BLOCK_LEN, TF_SAT_LUT
 use crate::infix::{NewInfixDict, Spelling};
 use rayon::prelude::*;
 use std::cmp::Ordering;
-use std::io::{self, Cursor, Read};
+use std::io::{self, Read};
 use std::sync::OnceLock;
 use zstd::bulk::Compressor;
 
@@ -574,14 +574,21 @@ pub(crate) fn read_varint_stream<R: Read>(r: &mut R) -> io::Result<u32> {
     }
 }
 
-fn read_fc_stream<R: Read>(r: &mut R) -> io::Result<FrontCodedStrings> {
-    let (count, block_offsets, data) = read_fc_parts(r)?;
-    Ok(FrontCodedStrings::from_raw(count, block_offsets, data))
+/// A part of a damaged file says that it has more than there is. Nothing is reserved for it.
+fn too_many(what: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("it says that it has more {what} than it has"),
+    )
 }
 
-fn read_fc_parts<R: Read>(r: &mut R) -> io::Result<(u32, Vec<u32>, Vec<u8>)> {
+fn read_fc(r: &mut &[u8]) -> io::Result<FrontCodedStrings> {
     let count = read_u32_stream(r)?;
     let n_off = read_u32_stream(r)? as usize;
+    // Each takes a byte at least.
+    if n_off > r.len() {
+        return Err(too_many("blocks of words"));
+    }
     let mut block_offsets = Vec::with_capacity(n_off);
     let mut acc = 0u32;
     for _ in 0..n_off {
@@ -591,9 +598,12 @@ fn read_fc_parts<R: Read>(r: &mut R) -> io::Result<(u32, Vec<u32>, Vec<u8>)> {
         block_offsets.push(acc);
     }
     let dlen = read_u32_stream(r)? as usize;
-    let mut data = vec![0u8; dlen];
-    r.read_exact(&mut data)?;
-    Ok((count, block_offsets, data))
+    let data = r.split_off(..dlen).ok_or_else(|| too_many("letters"))?;
+    // The last offset is the end of the last block.
+    if (count as usize).div_ceil(FC_BLOCK) != n_off.saturating_sub(1) || count as usize > dlen {
+        return Err(too_many("words"));
+    }
+    Ok(FrontCodedStrings::from_raw(count, block_offsets, data.to_vec()))
 }
 
 #[derive(Debug)]
@@ -606,9 +616,12 @@ struct DictChunk {
 impl DictChunk {
     fn decode_zstd(comp: &[u8]) -> io::Result<Self> {
         let raw = unpack_part(comp)?;
-        let mut r = Cursor::new(raw.as_slice());
-        let terms = read_fc_stream(&mut r)?;
+        let mut r = raw.as_slice();
+        let terms = read_fc(&mut r)?;
         let cnt = terms.len();
+        if cnt > r.len() / (TermMeta::BYTES + 3) {
+            return Err(too_many("words"));
+        }
         let mut term_metas = Vec::with_capacity(cnt);
         let mut mbuf = [0u8; TermMeta::BYTES];
         for _ in 0..cnt {
@@ -794,8 +807,11 @@ pub struct NewTermDict {
 
 fn decode_title_metas_zstd(comp: &[u8]) -> io::Result<Vec<(u32, TermMeta)>> {
     let raw = unpack_part(comp)?;
-    let mut r = Cursor::new(raw.as_slice());
+    let mut r = raw.as_slice();
     let title_len = read_u32_stream(&mut r)? as usize;
+    if title_len > r.len() / (TermMeta::BYTES + 1) {
+        return Err(too_many("words of titles"));
+    }
     let mut title_metas = Vec::with_capacity(title_len);
     let mut acc_tid = 0u32;
     let mut mbuf = [0u8; TermMeta::BYTES];

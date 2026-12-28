@@ -2920,7 +2920,9 @@ fn read_roaring_map<K: RoaringKey>(
     is_wanted: bool,
 ) -> io::Result<KeyedMap<K, RoaringBitmap>> {
     let n = read_u32_checked(buf, cur)? as usize;
-    let mut m = KeyedMap::with_capacity_and_hasher(n, KeyedState::default());
+    // Each has two lengths, or a number and a length. A damaged count must not reserve gigabytes.
+    let most = (buf.len() - *cur) / 8;
+    let mut m = KeyedMap::with_capacity_and_hasher(n.min(most), KeyedState::default());
     for _ in 0..n {
         let k = K::read_key(buf, cur)?;
         let sz = read_u32_checked(buf, cur)? as usize;
@@ -3093,6 +3095,9 @@ impl SortRuns {
         (self.keys[next - 1], self.firsts.get(next).copied().unwrap_or(u32::MAX))
     }
 }
+
+/// Documents that one block can have. It says how many in a byte.
+const MOST_IN_BLOCK: usize = u8::MAX as usize;
 
 struct MmapDocstoreIndex {
     file: Checked,
@@ -3659,6 +3664,15 @@ impl StoredSegment {
             Err(e) => return Err(e),
         };
         let docstore_idx = MmapDocstoreIndex::open(open("docstore.idx")?)?;
+        // Searches make room for as many documents as this says. IDs that follow each other are not in the file,
+        // so only the blocks show that there are so many.
+        let of_block = match meta.docstore_block_size {
+            0 => DOC_STORE_BLOCK_SIZE,
+            size => usize::from(size).min(MOST_IN_BLOCK),
+        };
+        if docids_count.div_ceil(of_block) > docstore_idx.count {
+            return Err(docstore_idx.file.why("it has too few blocks for the documents").into());
+        }
 
         Ok(Self {
             seg_id: NEXT_SEGMENT_ID.fetch_add(1, Ordering::Relaxed),

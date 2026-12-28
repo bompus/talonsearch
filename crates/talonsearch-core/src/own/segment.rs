@@ -244,7 +244,9 @@ impl Found {
         let blocks = if span.is_empty() {
             0..0
         } else {
-            at(span.start) / BLOCK..at(span.end).div_ceil(BLOCK)
+            // An end that is wrong in a file without checksums must not reserve gigabytes.
+            let end = at(span.end).div_ceil(BLOCK).min(column.values.block_count());
+            (at(span.start) / BLOCK).min(end)..end
         };
         Self { words: vec![0; blocks.len() * 2], blocks }
     }

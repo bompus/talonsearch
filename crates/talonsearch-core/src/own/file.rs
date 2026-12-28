@@ -469,6 +469,36 @@ impl OwnFile {
             for part in self.parts[at].iter().flatten() {
                 self.file.slice(part.start, part.len());
             }
+            let column = |is: Is| {
+                let range = self.parts[at][is as usize].clone()?;
+                Some(Column::open(&self.file.raw()[range]).unwrap_or_else(|| {
+                    self.file.why("a field column has a count that does not fit its bytes").stop()
+                }))
+            };
+            for is in [Is::TextEnds, Is::SetEnds, Is::SetValues, Is::Ranks] {
+                let _ = column(is);
+            }
+            let values =
+                column(Is::Values).unwrap_or_else(|| self.file.why("a field has no values").stop());
+            // Room is made for the values between two ends.
+            if let Some(ends) = column(Is::Ends) {
+                let mut prev = 0.0f64;
+                let max = values.len() as f64;
+                let mut ok = ends.len() == self.docs as usize;
+                for block in 0..ends.block_count() {
+                    let (lo, hi) = ends.bounds(block);
+                    if !lo.is_finite() || !hi.is_finite() || prev > lo || lo > hi || hi > max {
+                        ok = false;
+                        break;
+                    }
+                    prev = hi;
+                }
+                if !ok || prev < max {
+                    self.file.why("it says that its documents have more values than it has").stop();
+                }
+            } else if values.len() != self.docs as usize {
+                self.file.why("a field has a wrong number of values").stop();
+            }
         };
         Some(self.is_right.get(at)?.get_or_init(read))
     }
@@ -482,7 +512,9 @@ impl OwnFile {
         let (values, doc) = (column(Is::Values)?, doc as usize);
         if let Some(ends) = column(Is::Ends) {
             let of_doc = part_of(ends, doc);
-            return Some(number_key((!of_doc.is_empty()).then(|| values.get(of_doc.end - 1))));
+            let end = of_doc.end.min(values.len());
+            let start = of_doc.start.min(end);
+            return Some(number_key((start < end).then(|| values.get(end - 1))));
         }
         let has_value = |bits: &[u8]| bits[doc / 8] >> (doc % 8) & 1 == 1;
         Some(number_key(part(Is::Present).is_none_or(has_value).then(|| values.get(doc))))
@@ -677,8 +709,9 @@ impl<'a> OwnColumn<'a> {
         let doc = doc as usize;
         if let Some(ends) = self.ends {
             let of_doc = part_of(ends, doc);
-            return (!of_doc.is_empty())
-                .then(|| (self.values.get(of_doc.start), self.values.get(of_doc.end - 1)));
+            let end = of_doc.end.min(self.values.len());
+            let start = of_doc.start.min(end);
+            return (start < end).then(|| (self.values.get(start), self.values.get(end - 1)));
         }
         self.has_value(doc).then(|| (self.values.get(doc), self.values.get(doc)))
     }
@@ -704,6 +737,8 @@ impl DocReader<'_> {
         if let Some(ends) = &mut self.ends {
             let start = doc.checked_sub(1).map_or(0.0, |before| ends.get(before)) as usize;
             let end = ends.get(doc) as usize;
+            // An end that is wrong in a file without checksums must not reserve gigabytes.
+            let end = end.min(self.column.values.len());
             self.of_doc.extend((start..end).map(|at| self.values.get(at)));
         } else if self.column.has_value(doc) {
             self.of_doc.push(self.values.get(doc));

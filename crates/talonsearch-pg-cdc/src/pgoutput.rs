@@ -235,7 +235,8 @@ pub fn decode_pgoutput(payload: &[u8]) -> Result<PgOutputMsg, DecodeError> {
         b'T' => {
             let nrels = c.read_u32()? as usize;
             let _opts = c.read_u8()?;
-            let mut rel_ids = Vec::with_capacity(nrels);
+            // As many as the message has bytes for, whatever it says.
+            let mut rel_ids = Vec::with_capacity(nrels.min((c.buf.len() - c.pos) / 4));
             for _ in 0..nrels {
                 rel_ids.push(c.read_u32()?);
             }
