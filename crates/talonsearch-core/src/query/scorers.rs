@@ -1277,12 +1277,14 @@ pub(super) fn search_l1_metas_scored(
             &mut facet_bm_out,
         )
     } else if !require_all {
-        // Block skipping compares every list's bound at every step, so with more than a few words
-        // (measured at 200,000 and 3 million docs) reading all the matches is faster.
+        // Skipping looks at a bound of every list in each window, so short lists, and those of very many
+        // words, are read whole.
+        let postings = metas.iter().map(|m| u64::from(m.meta.df)).sum::<u64>();
         if need_exact_total
             || field_mask == FieldMask::TitleAndCode
             || facet_bm_out.is_some()
             || metas.len() > MAX_SKIPPING_TERMS
+            || (metas.len() > 2 && postings <= SMALL_OR_POSTINGS)
         {
             search_or_exact(
                 seg,
@@ -1311,7 +1313,7 @@ pub(super) fn search_l1_metas_scored(
                 inline_2_prox,
             )
         } else {
-            search_or_bmw(seg, bp, metas, filter_bm, filter_range, tombstones, limit, base_start)
+            search_or_best(seg, bp, metas, filter_bm, filter_range, tombstones, limit, base_start)
         }
     } else if metas.len() == 2
         && !need_exact_total
@@ -2401,8 +2403,11 @@ pub(super) fn search_or_bmw_2(
     (heap.into_sorted(), eval_count)
 }
 
-#[expect(clippy::too_many_arguments, reason = "internal BMW multi-term scorer")]
-pub(super) fn search_or_bmw(
+/// The best docs of an OR, a window of docs at a time. In each window, the words with the lowest
+/// bounds that cannot reach the cutoff together are only looked up for docs that another word found
+/// and that could still get in with them. Counts the docs that were scored.
+#[expect(clippy::too_many_arguments, reason = "internal multi-term scorer")]
+pub(super) fn search_or_best(
     seg: &MmapSegment,
     bp: BitPacker4x,
     metas: &[ScoredMeta],
@@ -2413,162 +2418,147 @@ pub(super) fn search_or_bmw(
     start: Cutoff<'_>,
 ) -> (Vec<ScoredDoc>, u64) {
     let mut threshold = start.now();
-    if threshold > 0.0 && metas.iter().map(|sm| sm.max_score).sum::<f32>() <= threshold {
-        return (Vec::new(), 0);
-    }
-    let total_terms = metas.len();
     let has_tombstones = !tombstones.is_empty();
-    let bounds = filter_doc_bounds(filter_bm, filter_range);
-    let hi_bound = bounds.map_or(u32::MAX, |(_, hi)| hi);
-    let mut cursors: Vec<PostingCursor<'_>> = metas
-        .iter()
-        .map(|&sm| {
-            let mut c = PostingCursor::new(&seg.postings, sm);
-            if let Some((lo, _)) = bounds {
-                c.advance_to(bp, lo);
-            }
-            c
-        })
-        .filter(|c| !c.exhausted && c.current_doc() <= hi_bound)
-        .collect();
-    if cursors.is_empty() {
-        return (Vec::new(), 0);
-    }
-    // Store compact `(cur_doc, cursor_idx)` pairs (8 bytes each) so insertion-sort stays inside
-    // L1 cache instead of striding across 1.2 KB `PostingCursor` structs on broad prefix/infix ORs.
-    let mut order: Vec<(u32, u32)> =
-        cursors.iter().enumerate().map(|(i, c)| (c.current_doc(), i as u32)).collect();
-    order.sort_unstable_by_key(|&(d, _)| d);
-
+    let (mut from, hi_bound) =
+        filter_doc_bounds(filter_bm, filter_range).unwrap_or((0, u32::MAX - 1));
+    let n = metas.len();
+    let open = || metas.iter().map(|&sm| PostingCursor::new(&seg.postings, sm)).collect();
+    // One reader of each word goes through whole windows, the other from one promising doc to the next.
+    let (mut scans, mut looks): (Vec<PostingCursor<'_>>, Vec<PostingCursor<'_>>) = (open(), open());
     let mut heap = TopK::new(limit);
-    let mut eval_count = 0u64;
-    let mut matched: Vec<(u32, f32)> = Vec::with_capacity(total_terms);
-    // Track how many prefix slots in `order` were modified on the previous iteration so we
-    // re-insert only those slots into the already-sorted tail instead of scanning all K slots.
-    let mut dirty_prefix = 0usize;
-
-    loop {
-        if dirty_prefix > 0 {
-            let cap = dirty_prefix.min(order.len());
-            for idx in (0..cap).rev() {
-                let key = order[idx];
-                let mut j = idx;
-                while j + 1 < order.len() && order[j + 1].0 < key.0 {
-                    order[j] = order[j + 1];
-                    j += 1;
-                }
-                order[j] = key;
+    let mut window = ScoreWindow::default();
+    let mut scored = 0u64;
+    let mut bounds: Vec<(f32, usize)> = Vec::with_capacity(n);
+    let is_enough = |most: f64, threshold: f32| threshold <= 0.0 || sum_bound(most, n) > threshold;
+    // Scores a doc that has `most` at most. `left` are the words that were not read, lowest bound first.
+    let mut look_up = |doc: u32, mut most: f64, mut left: &[(f32, usize)], threshold: &mut f32| {
+        if !doc_passes_filter(doc, filter_bm, filter_range, has_tombstones, tombstones) {
+            return;
+        }
+        while let Some((&(bound, i), others)) = left.split_last() {
+            left = others;
+            most -= f64::from(bound);
+            if looks[i].advance_to(bp, doc) == doc {
+                most += f64::from(looks[i].current_score(bp));
+            }
+            if !is_enough(most, *threshold) {
+                return;
             }
         }
-        while order.last().is_some_and(|&(d, _)| d == u32::MAX || d > hi_bound) {
-            order.pop();
+        // In the order of the words, since the last bits of a sum depend on its order.
+        let (mut score, mut matched) = (0.0f32, 0);
+        for look in &mut looks {
+            if look.advance_to(bp, doc) == doc {
+                score += look.current_score(bp);
+                matched += 1;
+            }
         }
-        if order.is_empty() {
+        scored += 1;
+        push_top_k(&mut heap, threshold, limit, doc, score, None, matched == n);
+        // A doc with every word may have been offered before, with its bonus.
+        if matched < n {
+            start.offer(score);
+        }
+    };
+    while from <= hi_bound {
+        // The next window that has any of the words.
+        let next = |list: &mut PostingCursor<'_>| {
+            let (_, end) = list.shallow_seek_block_max(from);
+            if end == u32::MAX {
+                end
+            } else {
+                list.shallow_block(from).first_doc.max(from)
+            }
+        };
+        let first = scans.iter_mut().map(next).min().unwrap_or(u32::MAX);
+        if first > hi_bound {
             break;
         }
-
+        let base = first & !WINDOW_LAST;
+        let last = hi_bound.min(base + WINDOW_LAST);
+        bounds.clear();
+        for (i, list) in scans.iter_mut().enumerate() {
+            let (mut most, mut at) = (0.0f32, first);
+            while at <= last {
+                let (block_most, end) = list.shallow_seek_block_max(at);
+                if end == u32::MAX || list.shallow_block(at).first_doc > last {
+                    break;
+                }
+                most = most.max(block_most);
+                at = end + 1;
+            }
+            if most > 0.0 {
+                bounds.push((most, i));
+            }
+        }
+        bounds.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         threshold = threshold.max(start.now());
-        let has_cutoff = threshold > 0.0;
-        // Bounds and scores add the same terms in different orders, so they round differently.
-        let cutoff = just_below(threshold);
-        let mut upper = 0.0f32;
-        let mut pivot_pos = None;
-        for (pos, &(_, ci)) in order.iter().enumerate() {
-            upper += cursors[ci as usize].term_max_score;
-            if upper > cutoff || !has_cutoff {
-                pivot_pos = Some(pos);
+        let (mut rest, mut skipped) = (0.0f64, 0);
+        for &(most, _) in &bounds {
+            let with = rest + f64::from(most);
+            if is_enough(with, threshold) {
                 break;
             }
+            (rest, skipped) = (with, skipped + 1);
         }
-        let Some(p) = pivot_pos else {
-            break;
-        };
-
-        let pivot_doc = order[p].0;
-        if pivot_doc == u32::MAX || pivot_doc > hi_bound {
-            break;
-        }
-
-        let mut p_end = p;
-        while p_end + 1 < order.len() && order[p_end + 1].0 == pivot_doc {
-            p_end += 1;
-        }
-
-        let mut block_max_sum = 0.0f32;
-        let mut min_block_end = u32::MAX;
-        for &(cd, ci_u32) in &order[..=p_end] {
-            let ci = ci_u32 as usize;
-            let (bmax, bend) = if cd == pivot_doc {
-                (cursors[ci].hdr.block_max_score(cursors[ci].term_idf), cursors[ci].hdr.last_doc)
-            } else {
-                cursors[ci].shallow_seek_block_max(pivot_doc)
-            };
-            block_max_sum += bmax;
-            if bend < min_block_end {
-                min_block_end = bend;
+        from = last + 1;
+        let (left, read) = bounds.split_at(skipped);
+        if let &[(_, i)] = read {
+            let list = &mut scans[i];
+            let mut doc = list.advance_to(bp, first);
+            while doc <= last {
+                let block = f64::from(list.hdr.block_max_score(list.term_idf));
+                if !is_enough(block + rest, threshold) {
+                    doc = list.advance_to(bp, list.hdr.last_doc.saturating_add(1));
+                    continue;
+                }
+                let most = f64::from(list.current_score(bp)) + rest;
+                if is_enough(most, threshold) {
+                    look_up(doc, most, left, &mut threshold);
+                }
+                doc = list.next_doc(bp);
             }
-        }
-
-        if has_cutoff && block_max_sum <= cutoff {
-            let next_target = if p_end + 1 < order.len() {
-                (min_block_end.saturating_add(1)).min(order[p_end + 1].0)
-            } else {
-                min_block_end.saturating_add(1)
-            };
-            let target = next_target.max(pivot_doc.saturating_add(1));
-            for slot in &mut order[..=p_end] {
-                let ci = slot.1 as usize;
-                slot.0 = cursors[ci].advance_to(bp, target);
-            }
-            dirty_prefix = p_end + 1;
             continue;
         }
-
-        if order[0].0 == pivot_doc {
-            let passes =
-                doc_passes_filter(pivot_doc, filter_bm, filter_range, has_tombstones, tombstones);
-            matched.clear();
-            for slot in &mut order[..=p_end] {
-                if slot.0 == pivot_doc {
-                    let c = &mut cursors[slot.1 as usize];
-                    if passes {
-                        let qtf = c.current_packed_tf(bp);
-                        matched.push((slot.1, bm25f_score_from_qtf(c.term_idf, qtf)));
-                    }
-                    c.next_doc(bp);
-                    slot.0 = c.current_doc();
+        for &(_, i) in read {
+            let list = &mut scans[i];
+            let mut doc = list.advance_to(bp, first);
+            while doc <= last {
+                let slot = (doc - base) as usize;
+                window.seen.insert(slot);
+                window.scores[slot] += list.current_score(bp);
+                doc = list.next_doc(bp);
+            }
+        }
+        for (at, scores) in window.scores.as_chunks_mut::<64>().0.iter_mut().enumerate() {
+            let seen = std::mem::take(&mut window.seen.0[at]);
+            if seen == 0 {
+                continue;
+            }
+            let mut promising = seen;
+            // To look at all scores at once pays off for more than a few.
+            if seen.count_ones() > 8 {
+                // What the words that were read have to reach. A little lower, as it is rounded.
+                let least =
+                    (f64::from(threshold) * 1e-6f64.mul_add(-(n as f64), 1.0) - rest) as f32;
+                let mut high = 0u64;
+                for (bit, score) in scores.iter().enumerate() {
+                    high |= u64::from(*score >= least) << bit;
+                }
+                promising &= high;
+            }
+            while promising != 0 {
+                let slot = promising.trailing_zeros() as usize;
+                promising &= promising - 1;
+                let most = f64::from(scores[slot]) + rest;
+                if is_enough(most, threshold) {
+                    look_up(base + (at * 64 + slot) as u32, most, left, &mut threshold);
                 }
             }
-            dirty_prefix = p_end + 1;
-            if passes {
-                // `order` depends on what was skipped before. Adding in term order gives a doc the
-                // same score every time.
-                matched.sort_unstable_by_key(|&(term, _)| term);
-                let score: f32 = matched.iter().map(|&(_, part)| part).sum();
-                let matched_terms = matched.len();
-                eval_count += 1;
-                push_top_k(
-                    &mut heap,
-                    &mut threshold,
-                    limit,
-                    pivot_doc,
-                    score,
-                    None,
-                    matched_terms == total_terms,
-                );
-                // A doc with every word may have been offered before, with its bonus.
-                if matched_terms < total_terms {
-                    start.offer(score);
-                }
-            }
-        } else {
-            let ci = order[0].1 as usize;
-            order[0].0 = cursors[ci].advance_to(bp, pivot_doc);
-            dirty_prefix = 1;
+            scores.fill(0.0);
         }
     }
-
-    (heap.into_sorted(), eval_count)
+    (heap.into_sorted(), scored)
 }
 
 /// One score for every doc of a segment. A window needs a reader for each list at the same time, and
@@ -2608,8 +2598,8 @@ impl SegmentScores {
     }
 }
 
-/// An OR of more words than this is scored in full, a window at a time.
-const MAX_SKIPPING_TERMS: usize = 5;
+/// An OR of more words than this is scored in full.
+const MAX_SKIPPING_TERMS: usize = 64;
 
 /// Docs scored together by [`ScoreWindow`]. Its arrays stay inside the CPU's first-level cache.
 pub(crate) const WINDOW: usize = 4096;
@@ -3255,4 +3245,87 @@ pub(super) fn search_and(
         *slot = Some(bm);
     }
     (heap.into_sorted(), total_hits)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::doc::FilterSpec;
+    use crate::schema::StemmerMode;
+    use crate::{DocInput, FieldMask, IndexSchema, QueryKind, SearchRequest, TalonEngine};
+
+    /// Numbers that look random, the same in each run.
+    struct Numbers(u64);
+
+    impl Numbers {
+        fn below(&mut self, n: u64) -> u64 {
+            self.0 = self.0.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_889);
+            (self.0 >> 33) % n
+        }
+
+        /// The first word is in many texts, and each later one in fewer.
+        fn words(&mut self, count: usize) -> Vec<String> {
+            let mut word =
+                || format!("w{}", self.below(90) * self.below(90) * self.below(90) / 8100);
+            (0..count).map(|_| word()).collect()
+        }
+    }
+
+    #[test]
+    fn skipping_finds_what_reading_every_list_finds() {
+        let dir = std::env::temp_dir().join(format!("talon_or_best_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let schema = IndexSchema { stemmer: StemmerMode::None, ..IndexSchema::default() };
+        let engine = TalonEngine::create_empty(&dir, schema).unwrap();
+        let mut numbers = Numbers(7);
+        let mut docs = Vec::new();
+        for id in 1..=14_000 {
+            // Long runs of short texts and of long ones, so that windows differ in what they can reach.
+            let length = if id / 3000 % 2 == 0 { 4 } else { 14 };
+            let title = numbers.words(if id % 5 == 0 { 2 } else { 0 }).join(" ");
+            let mut body = numbers.words(length).join(" ");
+            if id / 60 % 17 == 0 {
+                // Words in a text many times, so that few blocks reach what their list can reach.
+                body = [body.as_str(); 9].join(" ");
+            }
+            let year = 2000 + (id % 20) as u32;
+            docs.push(DocInput { id, year, title, body, ..DocInput::default() });
+        }
+        let last = docs.split_off(13_500);
+        let second = docs.split_off(9_000);
+        for docs in [docs, second] {
+            engine.upsert_batch_live(docs).unwrap();
+            engine.flush_l0(2).unwrap();
+        }
+        engine.upsert_batch_live(last).unwrap();
+        for id in (1..14_000).step_by(17) {
+            engine.delete_live(id).unwrap();
+        }
+        for (at, count) in [3, 3, 3, 4, 5, 6, 9, 20, 40, 64, 70].repeat(12).into_iter().enumerate()
+        {
+            let terms = numbers.words(count);
+            for enable_proximity_boost in [false, true] {
+                let search = |need_exact_total| {
+                    let query = QueryKind::Terms {
+                        terms: terms.clone(),
+                        require_all: false,
+                        field_mask: FieldMask::All,
+                        highlight: false,
+                    };
+                    let year_min = (at % 5 == 0).then_some(2012);
+                    let req = SearchRequest {
+                        query,
+                        filter: FilterSpec { year_min, ..FilterSpec::default() },
+                        limit: [1, 20, 5, 300][at % 4],
+                        enable_proximity_boost,
+                        need_exact_total,
+                        ..SearchRequest::default()
+                    };
+                    let hits = engine.search(&req).unwrap().hits;
+                    hits.iter().map(|h| (h.id, h.score.to_bits())).collect::<Vec<_>>()
+                };
+                assert_eq!(search(false), search(true), "{terms:?} {enable_proximity_boost}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
