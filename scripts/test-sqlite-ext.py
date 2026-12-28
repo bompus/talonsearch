@@ -73,18 +73,18 @@ def check_own_fields(con: sqlite3.Connection, tmp: str) -> None:
     with TalonNativeIndex.open_or_create(f"{tmp}/goods", schema={"filters": OWN}) as index:
         index.upsert(list(docs.values()))
     con.execute(f"CREATE VIRTUAL TABLE goods USING talonsearch(path='{tmp}/goods')")
-    con.execute(PLAIN)
-    con.execute(f"INSERT INTO plain SELECT rowid, {SHOWN} FROM goods")
+    fill_plain(con)
 
     def seen(name: str) -> object:
         """What a row shows, or a part of a text."""
         shown = con.execute(f"SELECT {name} FROM plain WHERE id = ?", [rng.randrange(1500)]).fetchone()[0]
-        cut = isinstance(shown, str) and rng.random() < 0.4
-        return shown[: rng.randrange(len(shown) + 1)] if cut else shown
+        if isinstance(shown, str):
+            shown = shown[: rng.randrange(len(shown) + 1)] if rng.random() < 0.4 else shown
+        return shown
 
     def other() -> object:
         return rng.choice(
-            [None, "", "[", "soon", "cheap", "5", 5, 5.0, "7.5", 2**53 + 1, 2**62, 1e300, float("inf"), 0, 1, 2, b"Acme"]
+            [None, "", "[", "soon", "cheap", "5", 5, 5.0, "7.5", 2**53 + 1, 2**62, 1e300, float("inf"), 0, 1, 2, b"5"]
             + ["2025", "2025-03", "2025-03-01T01:00", "2025-03-01T01:00:00+02:00", "2025-03-01 01:00:00"]
         )
 
@@ -124,9 +124,11 @@ def check_own_fields(con: sqlite3.Connection, tmp: str) -> None:
         tail = rng.choice(["", " LIMIT 7", f" LIMIT 20 OFFSET {rng.randrange(50)}"])
         word = rng.random() < 0.3
         sql = f"SELECT {{id}}, * FROM {{table}} WHERE {{word}} AND ({joined}{{more}}) ORDER BY {order}{tail}"
-        sql = sql.replace("*", "title, price, brand, made_at, in_stock", 1)
-        ours = {"id": "rowid", "table": "goods", "word": "goods MATCH 'mug'" if word else "1"}
+        marks = rng.choice(["", ", {score}", ", {score}, highlighted_title, snippet" if word else ""])
+        sql = sql.replace("*", "title, price, brand, made_at, in_stock" + marks, 1)
+        ours = {"id": "rowid", "table": "goods", "word": "goods MATCH 'mug'" if word else "1", "score": "score"}
         theirs = {"id": "id", "table": "plain", "word": "title LIKE '%mug%'" if word else "1"}
+        theirs["score"] = "score" if word else "1.0"
         want = con.execute(sql.format(**theirs, more=""), args).fetchall()
         # The second is for SQLite alone: no index can answer it.
         for more in ("", " OR length(title) = 999"):
@@ -180,9 +182,18 @@ def check_own_fields(con: sqlite3.Connection, tmp: str) -> None:
 
 PLAIN = (
     "CREATE TABLE plain(id INTEGER PRIMARY KEY, title TEXT, price NUMERIC, brand TEXT, made_at TEXT, "
-    "in_stock INTEGER, category TEXT, status TEXT)"
+    "in_stock INTEGER, category TEXT, status TEXT, score REAL, highlighted_title TEXT, snippet TEXT)"
 )
 SHOWN = "title, price, brand, made_at, in_stock, category, status"
+
+
+def fill_plain(con: sqlite3.Connection) -> None:
+    """Makes an ordinary table of what the columns of `goods` show, with what a search by relevance says."""
+    con.execute("DROP TABLE IF EXISTS plain")
+    con.execute(PLAIN)
+    con.execute(f"INSERT INTO plain(id, {SHOWN}) SELECT rowid, {SHOWN} FROM goods")
+    found = con.execute("SELECT score, highlighted_title, snippet, rowid FROM goods WHERE goods MATCH 'mug'").fetchall()
+    con.executemany("UPDATE plain SET score = ?, highlighted_title = ?, snippet = ? WHERE id = ?", found)
 
 
 def check_order_and_lower_ends(con: sqlite3.Connection, tmp: str, lists: bool, empty: bool, place: str) -> None:
@@ -199,8 +210,7 @@ def check_order_and_lower_ends(con: sqlite3.Connection, tmp: str, lists: bool, e
         if place == "disk":
             index.flush()
     con.execute(f"CREATE VIRTUAL TABLE goods USING talonsearch(path='{path}')")
-    con.execute(PLAIN)
-    con.execute(f"INSERT INTO plain SELECT rowid, {SHOWN} FROM goods")
+    fill_plain(con)
     columns = ["price", "made_at", "in_stock"]
 
     def in_order(sql: str) -> bool:
@@ -246,7 +256,8 @@ def check_order_and_lower_ends(con: sqlite3.Connection, tmp: str, lists: bool, e
         everything = "WHERE " + " AND ".join(parts) if parts else ""
         way = rng.choice(["", " ASC", " DESC", " DESC", " NULLS LAST", " DESC NULLS FIRST"])
         tail = rng.choice(["", " LIMIT 7", " LIMIT 300", f" LIMIT 20 OFFSET {rng.randrange(400)}"])
-        sql = f"SELECT {{id}}, {SHOWN} FROM {{table}} {everything} ORDER BY {name}{way}{tail}"
+        marks = ", score, highlighted_title, snippet" if "{word}" in parts and rng.random() < 0.5 else ""
+        sql = f"SELECT {{id}}, {SHOWN}{marks} FROM {{table}} {everything} ORDER BY {name}{way}{tail}"
         asked.append((sql, args, 2 + ["price", "brand", "made_at", "in_stock"].index(name)))
         compare(*asked[-1])
         where = where or "1"
@@ -260,11 +271,37 @@ def check_order_and_lower_ends(con: sqlite3.Connection, tmp: str, lists: bool, e
         for sql, args, by in late:
             compare(sql, args, by)
         con.execute(f"INSERT INTO goods(rowid, {SHOWN}) VALUES (?, 'mug', ?, ?, ?, ?, 'Acme', 'Acme')", [2000 + i, *row])
-        con.execute(f"INSERT INTO plain SELECT rowid, {SHOWN} FROM goods WHERE rowid = ?", [2000 + i])
+        fill_plain(con)
         for sql, args, by in late:
             compare(sql, args, by)
     con.execute("DROP TABLE goods")
     con.execute("DROP TABLE plain")
+
+
+def check_marks(con: sqlite3.Connection, tmp: str) -> None:
+    """The score and the marks of a hit are the same in every order, also on later pages."""
+    path = f"{tmp}/marks"
+    with TalonNativeIndex.open_or_create(path, schema={"filters": OWN}) as index:
+        docs = [{"id": i, "title": "mug " * (i % 3 + 1), "body": "cup " * (i % 7), "year": i % 9, "price": i % 50} for i in range(1500)]
+        index.upsert(docs[:900])
+        index.flush()
+        index.upsert(docs[900:])
+    con.execute(f"CREATE VIRTUAL TABLE marks USING talonsearch(path='{path}')")
+    for query in ("mug", "mug cup", '"mug mug"', "mu*", "mug -cup", "*"):
+        rows = "SELECT rowid, score, highlighted_title, snippet FROM marks WHERE marks MATCH ?"
+        want = {row[0]: row for row in con.execute(rows, [query])}
+        assert len(want) > 200 and (query == "*" or len({row[1] for row in want.values()}) > 1), query
+        orders = [f" ORDER BY {name}{way}{tail}" for name in ("price", "year", "rowid") for way in ("", " DESC") for tail in ("", " LIMIT 900")]
+        orders += [f" AND sort_by = '{by}'" for by in ("price", "-price,id", "id", "year_desc", "year_asc", "id_asc", "id_desc")]
+        for order in orders:
+            got = con.execute(rows + order, [query]).fetchall()
+            assert len(got) == min(len(want), 900 if "LIMIT" in order else 1500), (query, order)
+            for row in got:
+                assert row == want[row[0]], (query, order, row, want[row[0]])
+        for order in ("", " ORDER BY price", " ORDER BY year LIMIT 5", " ORDER BY rowid", " AND sort_by = 'year_desc'"):
+            one = max(want)
+            assert con.execute(f"{rows} AND rowid = {one}{order}", [query]).fetchall() == [want[one]], (query, order)
+    con.execute("DROP TABLE marks")
 
 
 def check_taken_names(con: sqlite3.Connection, tmp: str) -> None:
@@ -392,6 +429,7 @@ def main() -> int:
         check_own_fields(con, tmp)
         for lists, empty, place in itertools.product((False, True), (False, True), ("memory", "both", "disk")):
             check_order_and_lower_ends(con, tmp, lists, empty, place)
+        check_marks(con, tmp)
         check_taken_names(con, tmp)
         check_updates(con, tmp)
 

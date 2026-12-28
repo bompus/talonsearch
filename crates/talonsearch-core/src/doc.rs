@@ -526,6 +526,10 @@ pub struct SearchRequest {
     /// With `include_docs`, reads only this hit's document. For programs that embed the engine.
     #[serde(skip)]
     pub only_doc: Option<u64>,
+    /// Gives hits in another order than relevance their scores too, which are 1 otherwise. For programs that
+    /// read page by page, with [`first_hits`](crate::TalonEngine::first_hits).
+    #[serde(skip)]
+    pub need_scores: bool,
     /// Why the text that it was read from is too large to be a search. It finds nothing, and
     /// `check_size` gives this error.
     #[serde(skip)]
@@ -563,6 +567,7 @@ impl Default for SearchRequest {
             suggest_spelling: false,
             typed: None,
             only_doc: None,
+            need_scores: false,
             refused: None,
         }
     }

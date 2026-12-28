@@ -146,6 +146,7 @@ impl SearchBody {
                     suggest_spelling: self.suggest_spelling,
                     typed: None,
                     only_doc: None,
+                    need_scores: false,
                     refused: None,
                 };
                 req.check_size()?;

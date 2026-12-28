@@ -3,9 +3,11 @@
 
 use super::cursor::InternalHit;
 use super::filter::{resolve_filter_cached, top_k_by_ext_id};
-use super::sorted::unsorted;
+use super::plan::has_score;
+use super::sorted::{read_scores, scored, unsorted};
 use super::{
-    documents, execute_search_multi_inner, rank, read_hits, sort_one, Part, SearchedWords,
+    documents, execute_search_multi_inner, rank, rank_only, read_hits, sort_one, Part,
+    SearchedWords,
 };
 use crate::combined::simplified;
 use crate::doc::{QueryKind, SearchHit, SearchRequest, SortBy};
@@ -77,6 +79,12 @@ enum Rest {
     },
 }
 
+impl Rest {
+    fn none_yet() -> Self {
+        Self::Ranked { hits: Vec::new().into_iter(), words: SearchedWords::none(), last: false }
+    }
+}
+
 impl fmt::Debug for HitPages {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HitPages").field("passed", &self.passed).finish_non_exhaustive()
@@ -102,6 +110,13 @@ impl HitPages {
         if limit == Some(0) {
             return Ok((Vec::new(), None));
         }
+        req.need_scores &=
+            has_score(&req.query) && !(req.sort.is_empty() && req.sort_by == SortBy::Relevance);
+        if req.need_scores {
+            let rest = Rest::none_yet();
+            let (passed, size) = (req.offset, req.limit);
+            return Self { snap, req, passed, left: limit, size, rest }.next(schema);
+        }
         let mut hits = if req.offset > 0 && req.offset >= documents(&snap.segments, &snap.l0) {
             Vec::new()
         } else {
@@ -123,11 +138,7 @@ impl HitPages {
             && req.exclude_terms.is_empty()
             && req.sort.is_empty()
             && !matches!(req.sort_by, SortBy::YearAsc | SortBy::YearDesc);
-        let rest = if by_id {
-            Rest::After(after)
-        } else {
-            Rest::Ranked { hits: Vec::new().into_iter(), words: SearchedWords::none(), last: false }
-        };
+        let rest = if by_id { Rest::After(after) } else { Rest::none_yet() };
         let passed = req.offset.saturating_add(read);
         let size = (read * 2).min(PAGE);
         let pages = Self { snap, req, passed, left, size, rest };
@@ -157,6 +168,13 @@ impl HitPages {
                     continue;
                 }
             }
+            if self.req.need_scores && !page.is_empty() {
+                let (part, relevance) = (all_of(&self.snap), scored(&self.req));
+                let mut hits: Vec<_> = page.iter_mut().map(|hit| (0, hit)).collect();
+                read_scores(&[part], &mut hits, &|only, count| {
+                    rank_only(part, schema, &relevance, only, count)
+                });
+            }
             let none = SearchedWords::none();
             let words = match &self.rest {
                 Rest::Ranked { words, .. } => words,
@@ -172,7 +190,7 @@ impl HitPages {
     fn take(&mut self, want: usize, schema: &IndexSchema) -> Vec<InternalHit> {
         // Without a limit twice as many as all before, so that a search which goes on ranks seldom,
         // and one that stops soon ranks few hits for nothing.
-        let more = self.left.unwrap_or(self.passed.saturating_mul(2)).min(MOST_KEPT);
+        let more = self.left.unwrap_or(self.passed.saturating_mul(2)).max(want).min(MOST_KEPT);
         if let Rest::After(id) = self.rest {
             self.rest = Rest::ById(ById::after(id, &self.snap, &self.req));
         }

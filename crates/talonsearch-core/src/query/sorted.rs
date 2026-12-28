@@ -111,14 +111,25 @@ pub(super) fn page(
     hits.truncate(end);
     hits.drain(..offset.min(hits.len()));
     if req.explain && order.has_scores {
-        let scored = by_relevance(&only(parts, &hits), hits.len());
-        let scores: FxHashMap<_, _> =
-            scored.iter().map(|(index, hit)| (place(*index, hit), hit.score)).collect();
-        for SortedHit { index, hit, .. } in &mut hits {
-            hit.score = scores.get(&place(*index, hit)).copied().unwrap_or(hit.score);
-        }
+        let mut hits: Vec<_> =
+            hits.iter_mut().map(|sorted| (sorted.index, &mut sorted.hit)).collect();
+        read_scores(parts, &mut hits, by_relevance);
     }
     hits
+}
+
+/// Gives hits of any order their scores, by a search that looks at no other documents.
+pub(super) fn read_scores(
+    parts: &[Part<'_>],
+    hits: &mut [(usize, &mut InternalHit)],
+    by_relevance: &ByRelevance<'_>,
+) {
+    let scored = by_relevance(&only(parts, hits.iter().map(|(at, hit)| (*at, &**hit))), hits.len());
+    let scores: FxHashMap<_, _> =
+        scored.iter().map(|(index, hit)| (place(*index, hit), hit.score)).collect();
+    for (index, hit) in hits {
+        hit.score = scores.get(&place(*index, hit)).copied().unwrap_or(hit.score);
+    }
 }
 
 /// The first documents of one segment or of one table in memory. They are few numbers, and their texts are
@@ -278,6 +289,7 @@ fn order_equal_ones(
     let last = groups.pop_if(|group| group.end == hits.len() && hits.len() > page.end);
     if !groups.is_empty() {
         let wanted = groups.iter().flat_map(|group| &hits[group.clone()]);
+        let wanted = wanted.map(|sorted| (sorted.index, &sorted.hit));
         let count = groups.iter().map(std::ops::Range::len).sum();
         // The place of each in the order of relevance.
         let ranked: FxHashMap<(usize, usize, u32), usize> =
@@ -341,13 +353,16 @@ pub(super) fn read_values(last: &mut SortedHit, part: &Part<'_>, req: &SearchReq
 }
 
 /// The documents of some hits and no others.
-fn only<'a>(parts: &[Part<'_>], hits: impl IntoIterator<Item = &'a SortedHit>) -> Vec<Only> {
+fn only<'a>(
+    parts: &[Part<'_>],
+    hits: impl IntoIterator<Item = (usize, &'a InternalHit)>,
+) -> Vec<Only> {
     let mut only = only_none(parts);
-    for SortedHit { index, hit, .. } in hits {
+    for (index, hit) in hits {
         if hit.seg_idx == MEMORY {
-            only[*index].slots.insert(hit.internal_doc);
+            only[index].slots.insert(hit.internal_doc);
         } else {
-            only[*index].segments[hit.seg_idx].insert(hit.internal_doc);
+            only[index].segments[hit.seg_idx].insert(hit.internal_doc);
         }
     }
     only

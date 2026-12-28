@@ -139,6 +139,7 @@ fn has_table_column(table_name: &str) -> bool {
 const IDX_NEED_DOCS: c_int = 1 << 0;
 const IDX_NEED_MARKS: c_int = 1 << 1;
 const IDX_BY_ROWID: c_int = 1 << 2;
+const IDX_NEED_SCORES: c_int = 1 << 7;
 const IDX_SORT_SHIFT: c_int = 3;
 const IDX_SORT_MASK: c_int = 0b111 << IDX_SORT_SHIFT;
 const IDX_SORT_RELEVANCE: c_int = 0;
@@ -843,6 +844,9 @@ unsafe extern "C" fn x_best_index(vtab: *mut sqlite3_vtab, info: *mut sqlite3_in
         if (info.colUsed & (1u64 << COL_SNIPPET | 1u64 << COL_HIGHLIGHTED_TITLE)) != 0 {
             idx_num |= IDX_NEED_MARKS;
         }
+        if (info.colUsed & (1u64 << COL_SCORE)) != 0 {
+            idx_num |= IDX_NEED_SCORES;
+        }
 
         let mut plan: Vec<(u8, usize)> = Vec::new();
         let mut argc = 0i32;
@@ -1333,6 +1337,7 @@ unsafe extern "C" fn x_filter(
         // One row has no order.
         if rowid_lookup.is_some() {
             sort.clear();
+            sort_by = SortBy::Relevance;
         }
         let parsed = ParsedSearchRequest {
             query: if query.trim().is_empty() { "*".to_owned() } else { query },
@@ -1354,6 +1359,7 @@ unsafe extern "C" fn x_filter(
         };
         // A lookup by row ID passes other hits on the way, and needs none of their documents.
         request.only_doc = rowid_lookup;
+        request.need_scores = (idx_num & IDX_NEED_SCORES) != 0;
         request.offset = pushed_offset;
         let limit = pushed_limit.map(|l| l.saturating_add(rows_sqlite_skips));
         if let Err(e) = cur.search(vt, request, limit, own, order) {

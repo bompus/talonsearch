@@ -661,11 +661,21 @@ fn sort_one(
     limit: usize,
 ) -> Vec<SortedHit> {
     let scored = sorted::scored(req);
-    sorted::page(&[part], matched, req, offset, limit, &|only, count| {
-        let part = Part { only: Some(&only[0]), ..part };
-        let ranked = rank(part, schema, &scored, None, 0, count, None);
-        ranked.hits.into_iter().map(|hit| (0, hit)).collect()
-    })
+    let by_relevance = |only: &[Only], count: usize| rank_only(part, schema, &scored, only, count);
+    sorted::page(&[part], matched, req, offset, limit, &by_relevance)
+}
+
+/// The search by relevance `scored` in a few documents of one index.
+fn rank_only(
+    part: Part<'_>,
+    schema: &IndexSchema,
+    scored: &SearchRequest,
+    only: &[Only],
+    count: usize,
+) -> Vec<(usize, InternalHit)> {
+    let part = Part { only: Some(&only[0]), ..part };
+    let ranked = rank(part, schema, scored, None, 0, count, None);
+    ranked.hits.into_iter().map(|hit| (0, hit)).collect()
 }
 
 /// What `after` takes for the page after `sorted`. A document in memory whose text ID is gone cannot say it.
