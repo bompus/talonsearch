@@ -196,12 +196,7 @@ class LiveSearch extends HTMLElement {
       if (kind === "sort") {
         wanted.sort = value;
       } else if (value !== "") {
-        wanted.filter[field] =
-          kind === "number"
-            ? { max: Number(value) }
-            : kind === "boolean"
-              ? value === "true"
-              : value;
+        wanted.filter[field] = kind === "number" ? { max: Number(value) } : value;
       }
     }
     return wanted;

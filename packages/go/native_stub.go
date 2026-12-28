@@ -72,7 +72,7 @@ func (*TalonNativeIndex) UpdateMany(any) (*UpdateReport, error) {
 func (*TalonNativeIndex) Sync(any, *SyncOptions) (*SyncReport, error) {
 	return nil, errNativeRequiresCGO
 }
-func (*TalonNativeIndex) BeginSync(*FilterSpec) (*NativeSyncSession, error) {
+func (*TalonNativeIndex) BeginSync(Filter) (*NativeSyncSession, error) {
 	return nil, errNativeRequiresCGO
 }
 

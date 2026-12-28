@@ -11,7 +11,7 @@ use crate::infix::InfixDict;
 use crate::maintenance::with_own_threads;
 use crate::memtable::{canonical_key, CanonicalKey};
 use crate::own::file::OwnFile;
-use crate::own::{self, sort_key_of, SortKey, Table};
+use crate::own::{self, sort_key_of, DiskOrder, SortKey, Table};
 use crate::schema::IndexSchema;
 use crate::source::Waves;
 use parking_lot::{Mutex, RwLock};
@@ -306,9 +306,6 @@ pub struct SegmentMeta {
     /// How many own fields the segment has, which are in `fields.bin`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub own_fields: u32,
-    /// Whether some of them order the documents on disk.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(crate) own_order: bool,
 }
 
 #[expect(clippy::trivially_copy_pass_by_ref, reason = "serde passes a reference")]
@@ -345,19 +342,20 @@ impl ChunkPosting {
     }
 }
 
+/// As JSON, a document of an index without settings.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DocInputBorrowed<'a> {
     id: u64,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(skip)]
     tenant_id: u32,
-    #[serde(default, borrow, deserialize_with = "deserialize_null_default")]
+    #[serde(skip)]
     category: Cow<'a, str>,
-    #[serde(default, borrow, deserialize_with = "deserialize_null_default")]
+    #[serde(skip)]
     status: Cow<'a, str>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(skip)]
     year: u32,
-    #[serde(default, borrow, deserialize_with = "deserialize_null_default")]
+    #[serde(skip)]
     code: Cow<'a, str>,
     #[serde(default, borrow, deserialize_with = "deserialize_null_default")]
     title: Cow<'a, str>,
@@ -884,7 +882,7 @@ fn empty_segment(index_dir: &Path, schema: &IndexSchema) -> io::Result<SegmentMe
         &mut FxHashMap::default(),
         &mut FxHashMap::default(),
     )?;
-    if !schema.filters.is_empty() {
+    if !schema.fields.own.is_empty() {
         own::file::write(index_dir, schema, 0, Vec::new())?;
     }
     let (term_dict, infix_dict) = build_dicts(&[], &[], &[]);
@@ -897,12 +895,11 @@ fn empty_segment(index_dir: &Path, schema: &IndexSchema) -> io::Result<SegmentMe
         avgdl_body: 40.0,
         unique_stems: 0,
         unique_surfaces: 0,
-        docstore_block_size: schema.normalized_docstore_block_size() as u16,
+        docstore_block_size: DOC_STORE_BLOCK_SIZE as u16,
         raw_bytes: 0,
         word_rules: WORD_RULES,
         has_sums: true,
-        own_fields: schema.filters.len() as u32,
-        own_order: !schema.disk_order.is_empty(),
+        own_fields: schema.fields.own.len() as u32,
     };
     fs::write(
         index_dir.join("meta.json"),
@@ -942,7 +939,7 @@ pub fn build_segments_from_jsonl(
         fs::create_dir_all(&dir)?;
         let lines = waves.current();
         let learn = || {
-            let block_size = schema.normalized_docstore_block_size();
+            let block_size = DOC_STORE_BLOCK_SIZE;
             let learned = train_docstore_dict_from_jsonl(lines, block_size);
             let ready = (!learned.is_empty()).then(|| PackDict::new(&learned));
             (learned, ready)
@@ -1015,7 +1012,7 @@ fn merge_sort_keys(
         keys.retain(|_| keep.next().unwrap_or(true));
     }
     drop(seen_ids);
-    keys.par_sort_unstable_by_key(|k| (k.tenant_id, k.status_key, k.year_rev, k.ext_id));
+    keys.par_sort_unstable_by_key(|k| k.ext_id);
     Ok(keys)
 }
 
@@ -1028,7 +1025,7 @@ fn split_wave(
     threads: usize,
     dict: Option<&PackDict>,
 ) -> io::Result<Vec<ChunkOutput>> {
-    let chunks = partition_count(keys.len(), threads, schema.normalized_docstore_block_size());
+    let chunks = partition_count(keys.len(), threads, DOC_STORE_BLOCK_SIZE);
     pool.install(|| {
         let read = |&(from, to)| process_chunk_sorted_lines(data, &keys[from..to], schema, dict);
         // The first error in the order of the chunks, whichever thread ends first.
@@ -1150,7 +1147,7 @@ fn write_segment(
     // `positions.bin`). A build does one after the other, so that only one of the two tables of
     // sorted words is in memory. In a merge of lists, reading them tells which spellings stay.
     let num_s = (threads * 2).clamp(16, 64);
-    let block_size = schema.normalized_docstore_block_size();
+    let block_size = DOC_STORE_BLOCK_SIZE;
     let mut io_res: io::Result<()> = Ok(());
     let mut own_res: io::Result<()> = Ok(());
     let own: Vec<Table> =
@@ -1166,7 +1163,7 @@ fn write_segment(
         let terms_slot = &mut terms_res;
         let surf_slot = &mut sorted_surfaces;
 
-        if !schema.filters.is_empty() {
+        if !schema.fields.own.is_empty() {
             let own_slot = &mut own_res;
             s.spawn(move |_| {
                 *own_slot = own::file::write(index_dir, schema, global_docs, own);
@@ -1278,8 +1275,7 @@ fn write_segment(
         raw_bytes,
         word_rules: WORD_RULES,
         has_sums: true,
-        own_fields: schema.filters.len() as u32,
-        own_order: !schema.disk_order.is_empty(),
+        own_fields: schema.fields.own.len() as u32,
     };
     fs::write(
         index_dir.join("meta.json"),
@@ -1339,12 +1335,12 @@ pub fn build_segment_from_docs_with_older_dict<D: Borrow<DocInput> + Sync>(
     }
     drop(seen_ids);
     pool.install(|| {
-        if schema.disk_order.is_empty() {
+        let order_by = schema.fields.disk_places();
+        if order_by == DiskOrder::default() {
             order.par_sort_unstable_by_key(|&(t, st, yr, id, _)| (t, st, yr, id));
             return;
         }
-        let order_by = schema.disk_places();
-        let key = |doc: &D| sort_key_of(&schema.filters, order_by, &doc.borrow().extra);
+        let key = |doc: &D| sort_key_of(&schema.fields.own, order_by, &doc.borrow().extra);
         let own: Vec<SortKey> = docs.par_iter().map(key).collect();
         order.par_sort_unstable_by_key(|&(t, st, yr, id, idx)| (t, st, yr, own[idx], id));
     });
@@ -1416,7 +1412,7 @@ fn build_ordered<'a, I>(
 where
     I: Iterator<Item = io::Result<DocInputBorrowed<'a>>>,
 {
-    let block_size = schema.normalized_docstore_block_size();
+    let block_size = DOC_STORE_BLOCK_SIZE;
     let zstd_dict = learn_dict(total, &read, index_dir, block_size, older_dict)?;
     let docstore_cdict = (!zstd_dict.is_empty()).then(|| PackDict::new(&zstd_dict));
 
@@ -1463,7 +1459,7 @@ fn texts_of(segments: &[Arc<MmapSegment>]) -> Vec<&StoredSegment> {
     segments.iter().map(|segment| &***segment).collect()
 }
 
-/// The live documents of some blocks, in their order, and with `disk_order` the key of each.
+/// The live documents of some blocks, in their order, and the key of each when own fields order the disk.
 fn read_merge_keys(
     pool: &rayon::ThreadPool,
     schema: &IndexSchema,
@@ -1473,7 +1469,7 @@ fn read_merge_keys(
     blocks: Range<usize>,
 ) -> io::Result<(Vec<MergeKey>, Vec<SortKey>)> {
     let seg = &sources[source];
-    let order = schema.disk_places();
+    let order = schema.fields.disk_places();
     let of_block = |block: usize| {
         let base = (block * seg.docstore_block_size()) as u32;
         let is_live = |slot: usize| dead.is_none_or(|ts| !ts.contains(base + slot as u32));
@@ -1496,8 +1492,8 @@ fn read_merge_keys(
             source: source as u32,
             doc: base + slot as u32,
         };
-        let keyed = if schema.disk_order.is_empty() { &[] } else { &docs[..] };
-        let key_of = |d: &DocInput| sort_key_of(&schema.filters, order, &d.extra);
+        let keyed = if order == DiskOrder::default() { &[] } else { &docs[..] };
+        let key_of = |d: &DocInput| sort_key_of(&schema.fields.own, order, &d.extra);
         let own: Vec<_> = keyed.iter().map(key_of).collect();
         io::Result::Ok((docs.into_iter().zip(places).map(key).collect::<Vec<_>>(), own))
     };
@@ -1633,7 +1629,7 @@ fn into_waves(
         rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(io::Error::other)?;
 
     let mut wave: Vec<MergeKey> = Vec::with_capacity(est_total.min(COMPACT_WAVE_MAX_DOCS));
-    // The keys of its own fields for each of `wave`, or nothing without `disk_order`.
+    // The keys of its own fields for each of `wave`, or nothing when none orders the disk.
     let mut wave_own: Vec<SortKey> = Vec::new();
     let mut wave_bytes = 0usize;
     let mut emitted: Vec<String> = Vec::new();
@@ -1931,23 +1927,14 @@ impl<'a> ShardWriter<'a> {
 
 #[derive(Debug, Clone, Copy)]
 struct SortLineKey {
-    tenant_id: u32,
-    status_key: u64,
-    year_rev: u32,
     ext_id: u64,
     start: usize,
     end: usize,
 }
 
 #[derive(Deserialize)]
-struct SortKeyBorrowed<'a> {
+struct IdOfLine {
     id: u64,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    tenant_id: u32,
-    #[serde(default, borrow, deserialize_with = "deserialize_null_default")]
-    status: Cow<'a, str>,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
-    year: u32,
 }
 
 #[inline]
@@ -1962,161 +1949,12 @@ pub fn pack_status_key(s: &str) -> u64 {
     }
 }
 
-/// Fast zero-allocation ASCII JSON prefix scanner for `(ext_id, tenant_id, status_key, year)`.
-/// Stops immediately once all 4 sort keys are found (skipping ~85% of each line's `body` text).
-/// Returns `None` on escaped strings, nested structures, or missing keys so the caller falls back
-/// to full `serde_json::from_slice::<SortKeyBorrowed>`.
-#[inline]
-fn fast_extract_sort_key(line: &[u8]) -> Option<(u64, u32, u64, u32)> {
-    let n = line.len();
-    let mut i = 0usize;
-    while i < n && line[i].is_ascii_whitespace() {
-        i += 1;
-    }
-    if i >= n || line[i] != b'{' {
-        return None;
-    }
-    i += 1;
-    let mut id: Option<u64> = None;
-    let mut tenant_id: Option<u32> = None;
-    let mut status_key: Option<u64> = None;
-    let mut year: Option<u32> = None;
-
-    while i < n {
-        while i < n && (line[i].is_ascii_whitespace() || line[i] == b',') {
-            i += 1;
-        }
-        if i >= n || line[i] == b'}' {
-            break;
-        }
-        if line[i] != b'"' {
-            return None;
-        }
-        i += 1;
-        let kstart = i;
-        while i < n && line[i] != b'"' {
-            if line[i] == b'\\' {
-                return None;
-            }
-            i += 1;
-        }
-        if i >= n {
-            return None;
-        }
-        let key = &line[kstart..i];
-        i += 1;
-        while i < n && line[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= n || line[i] != b':' {
-            return None;
-        }
-        i += 1;
-        while i < n && line[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= n {
-            return None;
-        }
-        match key {
-            b"id" => {
-                let mut v = 0u64;
-                let dstart = i;
-                while i < n && line[i].is_ascii_digit() {
-                    v = v.checked_mul(10)?.checked_add(u64::from(line[i] - b'0'))?;
-                    i += 1;
-                }
-                if i == dstart {
-                    return None;
-                }
-                id = Some(v);
-            }
-            b"tenant_id" => {
-                if line[i..].starts_with(b"null") {
-                    i += 4;
-                    tenant_id = Some(0);
-                } else {
-                    let mut v = 0u32;
-                    let dstart = i;
-                    while i < n && line[i].is_ascii_digit() {
-                        v = v.checked_mul(10)?.checked_add(u32::from(line[i] - b'0'))?;
-                        i += 1;
-                    }
-                    if i == dstart {
-                        return None;
-                    }
-                    tenant_id = Some(v);
-                }
-            }
-            b"year" => {
-                if line[i..].starts_with(b"null") {
-                    i += 4;
-                    year = Some(0);
-                } else {
-                    let mut v = 0u32;
-                    let dstart = i;
-                    while i < n && line[i].is_ascii_digit() {
-                        v = v.checked_mul(10)?.checked_add(u32::from(line[i] - b'0'))?;
-                        i += 1;
-                    }
-                    if i == dstart {
-                        return None;
-                    }
-                    year = Some(v);
-                }
-            }
-            b"status" => {
-                if line[i..].starts_with(b"null") {
-                    i += 4;
-                    status_key = Some(0);
-                } else if line[i] == b'"' {
-                    i += 1;
-                    let vstart = i;
-                    while i < n && line[i] != b'"' {
-                        if line[i] == b'\\' {
-                            return None;
-                        }
-                        i += 1;
-                    }
-                    if i >= n {
-                        return None;
-                    }
-                    let s = std::str::from_utf8(&line[vstart..i]).ok()?;
-                    status_key = Some(pack_status_key(s));
-                    i += 1;
-                } else {
-                    return None;
-                }
-            }
-            _ => {
-                // Skip simple string / number / literal values; bail to serde on nested objects/arrays.
-                if line[i] == b'"' {
-                    i += 1;
-                    while i < n && line[i] != b'"' {
-                        if line[i] == b'\\' {
-                            i += 2;
-                            continue;
-                        }
-                        i += 1;
-                    }
-                    if i >= n {
-                        return None;
-                    }
-                    i += 1;
-                } else if line[i] == b'{' || line[i] == b'[' {
-                    return None;
-                } else {
-                    while i < n && line[i] != b',' && line[i] != b'}' {
-                        i += 1;
-                    }
-                }
-            }
-        }
-        if let (Some(ext_id), Some(t), Some(sk), Some(y)) = (id, tenant_id, status_key, year) {
-            return Some((ext_id, t, sk, y));
-        }
-    }
-    None
+/// The ID of a line that begins with it. Of any other line, serde reads it.
+fn leading_id(line: &[u8]) -> Option<u64> {
+    let digits = line.strip_prefix(br#"{"id":"#)?.trim_ascii_start();
+    let end = digits.iter().position(|b| !b.is_ascii_digit())?;
+    let is_whole = matches!(digits[end], b',' | b'}' | b' ');
+    std::str::from_utf8(&digits[..end]).ok().filter(|_| is_whole)?.parse().ok()
 }
 
 fn extract_sort_keys_slice(data: &[u8], start: usize, end: usize) -> io::Result<Vec<SortLineKey>> {
@@ -2130,28 +1968,11 @@ fn extract_sort_keys_slice(data: &[u8], start: usize, end: usize) -> io::Result<
         let line = &data[pos..line_end];
         let next_pos = if line_end < end { line_end + 1 } else { end };
         if !line.is_empty() && !line.iter().all(|&b| b <= b' ') {
-            let (ext_id, tenant_id, status_key, year) =
-                if let Some(fast) = fast_extract_sort_key(line) {
-                    fast
-                } else {
-                    let sk: SortKeyBorrowed<'_> = serde_json::from_slice(line).map_err(|e| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            format!(
-                            "invalid JSONL document (expected numeric `id` and string fields): {e}"
-                        ),
-                        )
-                    })?;
-                    (sk.id, sk.tenant_id, pack_status_key(sk.status.as_ref()), sk.year)
-                };
-            keys.push(SortLineKey {
-                tenant_id,
-                status_key,
-                year_rev: u32::MAX - year,
-                ext_id,
-                start: pos,
-                end: line_end,
-            });
+            let ext_id = match leading_id(line) {
+                Some(id) => id,
+                None => serde_json::from_slice::<IdOfLine>(line).map_err(wrong_line)?.id,
+            };
+            keys.push(SortLineKey { ext_id, start: pos, end: line_end });
         }
         pos = next_pos;
     }
@@ -2176,10 +1997,12 @@ fn partition_count(total: usize, threads: usize, align: usize) -> Vec<(usize, us
 }
 
 fn parse_line<'a>(data: &'a [u8], key: &SortLineKey) -> io::Result<DocInputBorrowed<'a>> {
-    serde_json::from_slice(&data[key.start..key.end]).map_err(|e| {
-        let why = format!("invalid JSONL document (expected numeric `id` and string fields): {e}");
-        io::Error::new(io::ErrorKind::InvalidData, why)
-    })
+    serde_json::from_slice(&data[key.start..key.end]).map_err(wrong_line)
+}
+
+fn wrong_line(e: serde_json::Error) -> io::Error {
+    let why = format!("invalid JSONL document (expected numeric `id` and texts): {e}");
+    io::Error::new(io::ErrorKind::InvalidData, why)
 }
 
 fn process_chunk_sorted_lines(
@@ -2206,7 +2029,7 @@ struct DocPacker<'c, 'a> {
 impl<'c, 'a> DocPacker<'c, 'a> {
     /// For `count` documents.
     fn new(count: usize, schema: &'c IndexSchema, dict: Option<&'c PackDict>) -> Self {
-        let block_size = schema.normalized_docstore_block_size();
+        let block_size = DOC_STORE_BLOCK_SIZE;
         let docs = ChunkDocs {
             doc_ids: Vec::with_capacity(count),
             docstore_bytes: Vec::with_capacity(count * 32),
@@ -2215,7 +2038,7 @@ impl<'c, 'a> DocPacker<'c, 'a> {
             statuses: FxHashMap::default(),
             categories: FxHashMap::default(),
             years: FxHashMap::default(),
-            own: (!schema.filters.is_empty()).then(Box::default),
+            own: (!schema.fields.own.is_empty()).then(Box::default),
         };
         Self {
             docs,
@@ -2277,7 +2100,7 @@ fn process_chunk_docs<'a, I>(
 where
     I: Iterator<Item = io::Result<DocInputBorrowed<'a>>>,
 {
-    let analyzer = Analyzer::new(schema.stemmer);
+    let analyzer = Analyzer::new(schema.language);
     let mut packer = DocPacker::new(count, schema, docstore_cdict);
     let mut lens = Vec::with_capacity(count);
 
@@ -3395,9 +3218,7 @@ impl MmapSegment {
 
     /// The own fields that order a document among those that are equal without them.
     pub(crate) fn own_key(&self, internal_doc: u32) -> SortKey {
-        // Without an order, the hits do not depend on that file.
-        let own = self.meta.own_order.then(|| self.own()).flatten();
-        own.map_or_else(SortKey::default, |own| own::segment::sort_key(own, internal_doc))
+        self.own().map_or_else(SortKey::default, |own| own::segment::sort_key(own, internal_doc))
     }
 
     /// Looks up a previously resolved filter in this segment's O(1) read-shared bounded cache.

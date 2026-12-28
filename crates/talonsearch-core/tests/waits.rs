@@ -14,7 +14,9 @@ use talonsearch_core::{ParsedSearchRequest, SeveralIndexes, TalonEngine};
 fn searches_in_memory_go_on_beside_writes_and_other_searches() {
     let dir = std::env::temp_dir().join(format!("talon_waits_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let schema = serde_json::from_value(json!({ "filters": { "tags": "text" } })).unwrap();
+    let schema =
+        serde_json::from_value(json!({ "fields": { "title": "title", "tags": "filter" } }))
+            .unwrap();
     let engine = Arc::new(TalonEngine::create_empty(&dir, schema).unwrap());
     let docs = |ids: std::ops::Range<usize>| {
         let tags = |id: usize| (0..25).map(|n| (id * 7 + n * 131) % 4_000).collect::<Vec<_>>();

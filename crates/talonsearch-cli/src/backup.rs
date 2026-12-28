@@ -14,7 +14,7 @@
 //! A segment never changes, so it is stored once however many backups have it, and every backup is
 //! complete by itself. The list is written last: without it there is no backup.
 
-use crate::config::{changed_settings, fail, in_use, lock, refuse_foreign, Config, IndexConfig};
+use crate::config::{fail, in_use, lock, refuse_foreign, Config, IndexConfig};
 use crate::db::forget_position;
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
@@ -842,11 +842,9 @@ fn fill(next: &Path, store: &Store, backup: &Backup, idx: &IndexConfig) -> io::R
             found.documents, backup.documents
         )));
     }
-    let changed = changed_settings(&found.schema, &idx.schema);
-    if !changed.is_empty() {
+    if let Some(changed) = found.schema.differs_in(&idx.schema) {
         return Err(fail(format!(
-            "the backup was made with a different {}; put that setting back, or build the index again",
-            changed.join(", ")
+            "the backup was made with a different setting `{changed}`; put that setting back, or build the index again"
         )));
     }
     sync_dir(next)

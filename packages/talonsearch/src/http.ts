@@ -3,15 +3,16 @@ import { readIds } from "./ids.ts";
 import {
   checkClientOptions,
   checkCompleteOptions,
-  checkHttpRequest,
   checkIdsOptions,
   checkIndexOptions,
+  checkRequest,
   checkSearchOptions,
 } from "./options.ts";
 import type {
   CompleteOptions,
   DocId,
   DocInput,
+  FieldList,
   IdsOptions,
   IdsQuery,
   IndexesSearchResponse,
@@ -501,8 +502,10 @@ export class TalonHttpClient {
   }
 
   /** Binds this client to one index, so calls read `products.upsert(rows)`. */
-  index<D extends object = DocInput, Id extends DocId = number>(name: string): TalonIndex<D, Id> {
-    return new TalonIndex<D, Id>(this, name);
+  index<D extends object = DocInput, Id extends DocId = number, L extends FieldList = FieldList>(
+    name: string,
+  ): TalonIndex<D, Id, L> {
+    return new TalonIndex<D, Id, L>(this, name);
   }
 
   /**
@@ -567,10 +570,10 @@ export class TalonHttpClient {
    * Nothing is deleted unless every document arrives, and an empty input is refused unless
    * `allowEmpty`. Pass `filter` to limit which documents may be deleted.
    */
-  async sync<D extends object = DocInput>(
+  async sync<D extends object = DocInput, L extends FieldList = FieldList>(
     index: string,
     docs: Iterable<D> | AsyncIterable<D>,
-    opts: SyncOptions = {},
+    opts: SyncOptions<L> = {},
   ): Promise<SyncReport> {
     const base = `/indexes/${encodeURIComponent(index)}/sync`;
     const { sync_id } = await this.requestJson<{ sync_id: string }>("POST", base, {
@@ -671,10 +674,10 @@ export class TalonHttpClient {
     return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/compact`, opts ?? {});
   }
 
-  async search<D = DocInput, Id extends DocId = number>(
+  async search<D = DocInput, Id extends DocId = number, L extends FieldList = FieldList>(
     index: string,
     query: string,
-    opts?: SimpleSearchOptions,
+    opts?: SimpleSearchOptions<L>,
   ): Promise<SearchResponse<D, Id>> {
     checkSearchOptions(opts);
     return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/search`, {
@@ -683,11 +686,11 @@ export class TalonHttpClient {
     });
   }
 
-  async searchStructured<D = DocInput, Id extends DocId = number>(
+  async searchStructured<D = DocInput, Id extends DocId = number, L extends FieldList = FieldList>(
     index: string,
-    req: SearchRequest,
+    req: SearchRequest<L>,
   ): Promise<SearchResponse<D, Id>> {
-    checkHttpRequest(req);
+    checkRequest(req);
     return this.requestJson(
       "POST",
       `/indexes/${encodeURIComponent(index)}/search`,
@@ -695,11 +698,11 @@ export class TalonHttpClient {
     );
   }
 
-  async msearch<D = DocInput, Id extends DocId = number>(
+  async msearch<D = DocInput, Id extends DocId = number, L extends FieldList = FieldList>(
     index: string,
-    requests: MultiSearchItem[],
+    requests: MultiSearchItem<L>[],
   ): Promise<{ results: SearchResponse<D, Id>[] }> {
-    requests.forEach(checkHttpRequest);
+    requests.forEach(checkRequest);
     return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/msearch`, {
       requests: requests.map(searchBody),
     });
@@ -709,10 +712,10 @@ export class TalonHttpClient {
    * Finds the IDs of all documents that a search matches, for a database that filters, sorts and pages
    * them itself. Takes a search as text or a structured one. They are not ranked: numbers rise.
    */
-  async searchIds<Id extends DocId = number>(
+  async searchIds<Id extends DocId = number, L extends FieldList = FieldList>(
     index: string,
     query: string | IdsQuery,
-    opts?: IdsOptions,
+    opts?: IdsOptions<L>,
   ): Promise<MatchingIds<Id>> {
     checkIdsOptions(opts);
     const search = typeof query === "string" ? { q: query } : { query };
@@ -733,7 +736,11 @@ export class TalonHttpClient {
    * Completes the last word of a search while someone types it: `annual le` to `annual leave`.
    * Returns whole searches, the best first.
    */
-  async complete(index: string, query: string, opts?: CompleteOptions): Promise<string[]> {
+  async complete<L extends FieldList = FieldList>(
+    index: string,
+    query: string,
+    opts?: CompleteOptions<L>,
+  ): Promise<string[]> {
     checkCompleteOptions(opts);
     const route = `/indexes/${encodeURIComponent(index)}/complete`;
     const body = { q: query, ...searchBody(opts ?? {}) };
@@ -768,16 +775,6 @@ export class TalonHttpClient {
 }
 
 /**
- * Checks the field `id`. This client does not know the schema, which may name another ID field; the
- * server checks that one. `id` can then be null, and where it is the ID the server refuses null.
- */
-function assertIdField(doc: { id?: unknown }): void {
-  if (doc.id !== null) {
-    assertDocId(doc.id);
-  }
-}
-
-/**
  * Sends one batch after the other. While the server works on one, the text of the next is made, which is
  * sent only if the one before it succeeded.
  */
@@ -806,7 +803,7 @@ async function sendBatches(docs: object, send: (batch: string) => Promise<unknow
 
 async function* jsonBatches(docs: object, reading: { stopped: boolean }): AsyncGenerator<string> {
   if (Array.isArray(docs)) {
-    yield* arrayBatches(docs as object[], assertIdField);
+    yield* arrayBatches(docs as object[]);
     return;
   }
   const batches = takeBatches();
@@ -816,7 +813,6 @@ async function* jsonBatches(docs: object, reading: { stopped: boolean }): AsyncG
     if (reading.stopped) {
       return;
     }
-    assertIdField(doc);
     const full = batches.add(doc);
     if (full !== undefined) {
       yield full;
@@ -828,8 +824,15 @@ async function* jsonBatches(docs: object, reading: { stopped: boolean }): AsyncG
   }
 }
 
-/** One index on a `TalonHttpClient`, typed by your document. Create it with `client.index(name)`. */
-export class TalonIndex<D extends object = DocInput, Id extends DocId = number> {
+/**
+ * One index on a `TalonHttpClient`, typed by your document, its ID and the list of its fields. Create it
+ * with `client.index(name)`.
+ */
+export class TalonIndex<
+  D extends object = DocInput,
+  Id extends DocId = number,
+  L extends FieldList = FieldList,
+> {
   readonly client: TalonHttpClient;
   readonly name: string;
 
@@ -856,7 +859,7 @@ export class TalonIndex<D extends object = DocInput, Id extends DocId = number> 
   }
 
   /** Makes the index match `docs` exactly. See `TalonHttpClient.sync`. */
-  sync(docs: Iterable<D> | AsyncIterable<D>, opts?: SyncOptions): Promise<SyncReport> {
+  sync(docs: Iterable<D> | AsyncIterable<D>, opts?: SyncOptions<L>): Promise<SyncReport> {
     return this.client.sync(this.name, docs, opts);
   }
 
@@ -877,25 +880,25 @@ export class TalonIndex<D extends object = DocInput, Id extends DocId = number> 
     return this.client.getDocs<D>(this.name, ids);
   }
 
-  search(query: string, opts?: SimpleSearchOptions): Promise<SearchResponse<D, Id>> {
-    return this.client.search<D, Id>(this.name, query, opts);
+  search(query: string, opts?: SimpleSearchOptions<L>): Promise<SearchResponse<D, Id>> {
+    return this.client.search<D, Id, L>(this.name, query, opts);
   }
 
-  searchStructured(req: SearchRequest): Promise<SearchResponse<D, Id>> {
-    return this.client.searchStructured<D, Id>(this.name, req);
+  searchStructured(req: SearchRequest<L>): Promise<SearchResponse<D, Id>> {
+    return this.client.searchStructured<D, Id, L>(this.name, req);
   }
 
-  msearch(requests: MultiSearchItem[]): Promise<{ results: SearchResponse<D, Id>[] }> {
-    return this.client.msearch<D, Id>(this.name, requests);
+  msearch(requests: MultiSearchItem<L>[]): Promise<{ results: SearchResponse<D, Id>[] }> {
+    return this.client.msearch<D, Id, L>(this.name, requests);
   }
 
   /** Finds the IDs of all documents that a search matches. See `TalonHttpClient.searchIds`. */
-  searchIds(query: string | IdsQuery, opts?: IdsOptions): Promise<MatchingIds<Id>> {
-    return this.client.searchIds<Id>(this.name, query, opts);
+  searchIds(query: string | IdsQuery, opts?: IdsOptions<L>): Promise<MatchingIds<Id>> {
+    return this.client.searchIds<Id, L>(this.name, query, opts);
   }
 
   /** Completes the last word of a search while someone types it. See `TalonHttpClient.complete`. */
-  complete(query: string, opts?: CompleteOptions): Promise<string[]> {
+  complete(query: string, opts?: CompleteOptions<L>): Promise<string[]> {
     return this.client.complete(this.name, query, opts);
   }
 

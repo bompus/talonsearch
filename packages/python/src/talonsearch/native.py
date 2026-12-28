@@ -25,13 +25,7 @@ from ._batch import (
 _FAST_MAX_LIMIT = 256
 _FLAG_EXACT_TOTAL = 1
 _FLAG_PROXIMITY = 2
-_FLAG_HAS_TENANT = 4
-_FLAG_HAS_YEAR_MIN = 8
-_FLAG_HAS_YEAR_MAX = 16
-# In the bits above the flags.
-_FAST_SORTS = {"relevance": 0, "id_asc": 32, "id_desc": 64, "year_desc": 96, "year_asc": 128}
-_FAST_NUMBERS = frozenset({"tenant_id", "year_min", "year_max"})
-_FAST_TEXTS = frozenset({"status", "category"})
+_FLAG_HAS_CUSTOMER = 4
 
 _LIB_CACHE: dict[str, ctypes.CDLL] = {}
 
@@ -114,21 +108,17 @@ def _load_library(explicit_path: str | None) -> ctypes.CDLL:
     lib.talon_open_read_only_live.argtypes = [c_char_p]
     lib.talon_open_read_only_live.restype = c_void_p
 
-    lib.talon_search_fast.argtypes = [
+    lib.talon_search_customer.argtypes = [
         c_void_p,
         c_char_p,
         c_u32,
         c_u32,
         c_u32,
-        c_u32,
-        c_u32,
-        c_char_p,
-        c_char_p,
         c_u64_p,
         c_f32_p,
         c_u64_p,
     ]
-    lib.talon_search_fast.restype = c_u32
+    lib.talon_search_customer.restype = c_u32
 
     # Keep raw pointer (c_void_p) so talon_free_str always receives the exact heap pointer.
     lib.talon_exec_json.argtypes = [c_void_p, c_char_p]
@@ -159,17 +149,12 @@ def _load_library(explicit_path: str | None) -> ctypes.CDLL:
     return lib
 
 
-def _is_fast_filter(flt: Any) -> bool:
-    """Whether the binary call can say exactly this. The engine reads any other filter as JSON."""
-    if not isinstance(flt, dict):
-        return False
-    for key, val in flt.items():
-        if key in _FAST_NUMBERS:
-            if type(val) is not int or not 0 <= val <= 0xFFFF_FFFF:
-                return False
-        elif key not in _FAST_TEXTS or type(val) is not str or "\x00" in val:
-            return False
-    return True
+def _name_with(fields: Mapping[str, Any], word: str) -> str | None:
+    """The field that has this word in the settings of the index."""
+    for name, given in fields.items():
+        if word in (given["is"] if isinstance(given, dict) else given).split():
+            return name
+    return None
 
 
 def _take_answer(lib: ctypes.CDLL, ptr: int | None) -> dict[str, Any]:
@@ -196,8 +181,9 @@ class TalonNativeIndex:
         self._fast_ids = (ctypes.c_uint64 * _FAST_MAX_LIMIT)()
         self._fast_scores = (ctypes.c_float * _FAST_MAX_LIMIT)()
         self._fast_total = ctypes.c_uint64(0)
-        schema = self._exec_json({"op": "stats"}).get("schema") or {}
-        self._string_ids = schema.get("id_type") == "string"
+        fields = self._exec_json({"op": "stats"})["schema"]["fields"]
+        self._has_text_ids = _name_with(fields, "text_id") is not None
+        self._customer = _name_with(fields, "customer")
 
     def __copy__(self) -> TalonNativeIndex:
         raise TypeError("TalonNativeIndex cannot be copied")
@@ -343,10 +329,8 @@ class TalonNativeIndex:
         offset: int = 0,
         filter: dict[str, Any] | None = None,
         exclude_terms: list[str] | None = None,
-        field_weights: dict[str, float] | None = None,
-        sort_by: str | None = None,
+        weights: dict[str, float] | None = None,
         need_exact_total: bool = False,
-        need_facets: bool = False,
         facets: list[str | dict[str, Any]] | None = None,
         sort: str | list[str] | None = None,
         after: list[Any] | None = None,
@@ -365,116 +349,20 @@ class TalonNativeIndex:
     ) -> dict[str, Any]:
         """Search as text.
 
-        ``facets`` counts the values of fields in ``filters`` of the index: ``["brand", {"field": "price",
-        "buckets": [10, 50]}]``, answered in ``counts``. ``sort`` orders the hits by them: ``["-price",
-        "id"]``, with ``-`` for the largest first. A full page
+        ``facets`` counts the values of a ``filter``, ``number`` or ``date``: ``["brand", {"field":
+        "price", "buckets": [10, 50]}]``, answered in ``facets``. ``sort`` orders the hits by them:
+        ``["-price", "id"]``, with ``-`` for the largest first. A full page
         has ``next`` when ``sort`` ends with ``id``: ``after`` takes it for the page after it, which can be
         empty.
         """
-        h = self._require_handle()
+        self._require_handle()
         if "\x00" in query:
             raise ValueError("query must not contain NUL bytes")
-        lim = max(1, int(limit))
-        off = max(0, int(offset))
-        flt = {} if filter is None else filter
-        fast_sort = _FAST_SORTS.get("relevance" if sort_by is None else sort_by)
-        if (
-            lim <= _FAST_MAX_LIMIT
-            and off == 0
-            and not need_facets
-            and facets is None
-            and sort is None
-            and after is None
-            and not highlight
-            and not include_docs
-            and not explain
-            and not profile
-            and not correct_typos
-            and not suggest_spelling
-            and not strict_syntax
-            and not exclude_terms
-            and field_weights is None
-            and fast_sort is not None
-            and highlight_pre is None
-            and highlight_post is None
-            and snippet_chars is None
-            and search_timeout_ms is None
-            # The binary call returns integer IDs.
-            and not self._string_ids
-            and _is_fast_filter(flt)
-        ):
-            has_tenant = "tenant_id" in flt
-            has_year_min = "year_min" in flt
-            has_year_max = "year_max" in flt
-            flags = (
-                fast_sort
-                | (_FLAG_EXACT_TOTAL if need_exact_total else 0)
-                | (_FLAG_PROXIMITY if enable_proximity_boost else 0)
-                | (_FLAG_HAS_TENANT if has_tenant else 0)
-                | (_FLAG_HAS_YEAR_MIN if has_year_min else 0)
-                | (_FLAG_HAS_YEAR_MAX if has_year_max else 0)
-            )
-            tenant_id = flt.get("tenant_id", 0)
-            year_min = flt.get("year_min", 0)
-            year_max = flt.get("year_max", 0)
-            st = flt.get("status")
-            cat = flt.get("category")
-            with self._lock:
-                h = self._require_handle()
-                n = self._lib.talon_search_fast(
-                    h,
-                    query.encode("utf-8"),
-                    lim,
-                    flags,
-                    tenant_id,
-                    year_min,
-                    year_max,
-                    st.encode("utf-8") if st is not None else None,
-                    cat.encode("utf-8") if cat is not None else None,
-                    self._fast_ids,
-                    self._fast_scores,
-                    ctypes.byref(self._fast_total),
-                )
-                if n == 0:
-                    err = self._lib.talon_last_error()
-                    if err:
-                        raise RuntimeError(f"talon_search_fast failed: {err.decode('utf-8', errors='replace')}")
-                hits = [
-                    {"id": int(self._fast_ids[i]), "score": float(self._fast_scores[i])}
-                    for i in range(n)
-                ]
-                total = int(self._fast_total.value)
-            return {"hits": hits, "total_hits": total}
-
-        cmd: dict[str, Any] = {
-            "op": "search_parsed",
-            "q": query,
-            "limit": lim,
-            "offset": off,
-        }
-        # Only what the caller turned on, as reading each option takes time.
-        flags = {
-            "need_exact_total": need_exact_total,
-            "need_facets": need_facets,
-            "highlight": highlight,
-            "include_docs": include_docs,
-            "explain": explain,
-            "profile": profile,
-            "correct_typos": correct_typos,
-            "suggest_spelling": suggest_spelling,
-            "strict_syntax": strict_syntax,
-        }
-        cmd.update((name, value) for name, value in flags.items() if value)
-        if not enable_proximity_boost:
-            cmd["enable_proximity_boost"] = enable_proximity_boost
-        if filter is not None:
-            cmd["filter"] = flt
-        if exclude_terms:
-            cmd["exclude_terms"] = exclude_terms
-        if field_weights is not None:
-            cmd["field_weights"] = field_weights
+        limit = max(1, int(limit))
         others = {
-            "sort_by": sort_by,
+            "filter": filter,
+            "exclude_terms": exclude_terms or None,
+            "weights": weights,
             "facets": facets,
             "sort": sort,
             "after": after,
@@ -482,9 +370,65 @@ class TalonNativeIndex:
             "highlight_post": highlight_post,
             "snippet_chars": snippet_chars,
             "search_timeout_ms": search_timeout_ms,
+            "offset": max(0, int(offset)) or None,
+            "highlight": highlight or None,
+            "include_docs": include_docs or None,
+            "explain": explain or None,
+            "profile": profile or None,
+            "correct_typos": correct_typos or None,
+            "suggest_spelling": suggest_spelling or None,
+            "strict_syntax": strict_syntax or None,
         }
-        cmd.update((name, value) for name, value in others.items() if value is not None)
-        return self._exec_json(cmd)["search"]
+        given = {name: value for name, value in others.items() if value is not None}
+        customer = self._only_customer(given)
+        # The call without JSON returns numbers as IDs.
+        if limit <= _FAST_MAX_LIMIT and not self._has_text_ids and customer is not None:
+            flags = (
+                (_FLAG_EXACT_TOTAL if need_exact_total else 0)
+                | (_FLAG_PROXIMITY if enable_proximity_boost else 0)
+                | (_FLAG_HAS_CUSTOMER if given.get("filter") else 0)
+            )
+            with self._lock:
+                n = self._lib.talon_search_customer(
+                    self._require_handle(),
+                    query.encode("utf-8"),
+                    limit,
+                    flags,
+                    customer,
+                    self._fast_ids,
+                    self._fast_scores,
+                    ctypes.byref(self._fast_total),
+                )
+                if n == 0:
+                    err = self._lib.talon_last_error()
+                    if err:
+                        raise RuntimeError(f"talon_search_customer failed: {err.decode('utf-8', errors='replace')}")
+                hits = [
+                    {"id": int(self._fast_ids[i]), "score": float(self._fast_scores[i])}
+                    for i in range(n)
+                ]
+                total = int(self._fast_total.value)
+            return {"hits": hits, "total_hits": total}
+
+        command = {
+            "op": "search",
+            "q": query,
+            "limit": limit,
+            "need_exact_total": need_exact_total,
+            "enable_proximity_boost": enable_proximity_boost,
+            **given,
+        }
+        return self._exec_json(command)["search"]
+
+    def _only_customer(self, given: dict[str, Any]) -> int | None:
+        """The customer when a search asks for nothing else, 0 when for nothing, and otherwise none."""
+        if not given:
+            return 0
+        flt = given.get("filter")
+        if self._customer is None or len(given) > 1 or not isinstance(flt, dict) or list(flt) != [self._customer]:
+            return 0 if given == {"filter": {}} else None
+        value = flt[self._customer]
+        return value if type(value) is int and 0 <= value <= 0xFFFF_FFFF else None
 
     def search_structured(self, request: dict[str, Any]) -> dict[str, Any]:
         """Run a search given as a dict, such as ``{"query": {"kind": "phrase", "terms": [...]}}``.
@@ -492,7 +436,7 @@ class TalonNativeIndex:
         ``{"kind": "combined", "all": [...], "any": [...], "none": [...], "prefer": [...]}`` puts
         queries of any kind together. ``docs/searching.md`` lists the kinds.
         """
-        return self._exec_json({"op": "search", "request": request})["search"]
+        return self._exec_json({**request, "op": "search"})["search"]
 
     def msearch(self, requests: list[dict[str, Any]]) -> dict[str, Any]:
         results: list[dict[str, Any]] = []
@@ -588,7 +532,7 @@ class TalonNativeIndex:
         *,
         filter: dict[str, Any] | None = None,
         exclude_terms: list[str] | None = None,
-        field_weights: dict[str, float] | None = None,
+        weights: dict[str, float] | None = None,
         correct_typos: bool = False,
         strict_syntax: bool = False,
         limit: int | None = None,
@@ -604,7 +548,7 @@ class TalonNativeIndex:
             query,
             filter,
             exclude_terms,
-            field_weights,
+            weights,
             correct_typos,
             strict_syntax,
             limit,

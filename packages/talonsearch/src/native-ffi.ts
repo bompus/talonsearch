@@ -34,17 +34,13 @@ export function loadBunBackend(ffi: BunFfi, resolvedPath: string): NativeBackend
     talon_open: { args: [FFIType.cstring], returns: FFIType.ptr },
     talon_upgrade: { args: [FFIType.cstring], returns: FFIType.ptr },
     talon_open_read_only_live: { args: [FFIType.cstring], returns: FFIType.ptr },
-    talon_search_fast: {
+    talon_search_customer: {
       args: [
         FFIType.ptr,
         FFIType.cstring,
         FFIType.u32,
         FFIType.u32,
         FFIType.u32,
-        FFIType.u32,
-        FFIType.u32,
-        FFIType.ptr,
-        FFIType.ptr,
         FFIType.ptr,
         FFIType.ptr,
         FFIType.ptr,
@@ -127,44 +123,24 @@ export function loadBunBackend(ffi: BunFfi, resolvedPath: string): NativeBackend
       const totalPtr = ptr(outTotal);
       // Their addresses are taken once, so they must never move. Bun may move the memory of a small
       // typed array, but not of one made over its own ArrayBuffer.
-      const queryScratch = new Uint8Array(new ArrayBuffer(512));
-      const statusScratch = new Uint8Array(new ArrayBuffer(128));
-      const categoryScratch = new Uint8Array(new ArrayBuffer(128));
-      const queryScratchPtr = ptr(queryScratch);
-      const statusScratchPtr = ptr(statusScratch);
-      const categoryScratchPtr = ptr(categoryScratch);
-      return (query, limit, flags, tenantId, yearMin, yearMax, status, category) => {
-        const qBuf = encodeCStringInto(query, queryScratch);
-        const qPtr = qBuf === queryScratch ? queryScratchPtr : ptr(qBuf);
-        let stPtr: Pointer | null = null;
-        let stBuf: Uint8Array = statusScratch;
-        if (status !== null) {
-          stBuf = encodeCStringInto(status, statusScratch);
-          stPtr = stBuf === statusScratch ? statusScratchPtr : ptr(stBuf);
-        }
-        let catPtr: Pointer | null = null;
-        let catBuf: Uint8Array = categoryScratch;
-        if (category !== null) {
-          catBuf = encodeCStringInto(category, categoryScratch);
-          catPtr = catBuf === categoryScratch ? categoryScratchPtr : ptr(catBuf);
-        }
-        const count = syms.talon_search_fast(
+      const scratch = new Uint8Array(new ArrayBuffer(512));
+      const scratchPtr = ptr(scratch);
+      return (query, limit, flags, customer) => {
+        const text = encodeCStringInto(query, scratch);
+        const textPtr = text === scratch ? scratchPtr : ptr(text);
+        const count = syms.talon_search_customer(
           h,
-          qPtr,
+          textPtr,
           limit,
           flags,
-          tenantId,
-          yearMin,
-          yearMax,
-          stPtr,
-          catPtr,
+          customer,
           idsPtr,
           scoresPtr,
           totalPtr,
         );
-        // Text too long for the kept buffers is in temporary ones.
-        if (qBuf !== queryScratch || stBuf !== statusScratch || catBuf !== categoryScratch) {
-          keepAlive(qBuf, stBuf, catBuf);
+        // Text too long for the kept buffer is in a temporary one.
+        if (text !== scratch) {
+          keepAlive(text);
         }
         if (count === 0) {
           const errPtr = syms.talon_last_error();

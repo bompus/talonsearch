@@ -313,7 +313,8 @@ mod tests {
     use serde_json::{json, Value};
 
     fn read(query: Value) -> SearchRequest {
-        serde_json::from_value(json!({ "query": query })).unwrap()
+        let query = serde_json::from_value(query).unwrap();
+        SearchRequest { query, ..SearchRequest::default() }
     }
 
     fn words(n: usize) -> Vec<String> {

@@ -15,13 +15,16 @@ export const searchHandler = createTalonHandler(
   { client, index: "articles" },
   {
     maxLimit: 50,
+    filterFields: ["category", "published"], // what a visitor may filter by
+    facetFields: ["category"], // and see the counts of
+    sortFields: ["published"],
     async authorize(req) {
-      // The tenant comes from a session that you have checked, never from what the caller sends.
+      // The customer comes from a session that you have checked, never from what the caller sends.
       const session = await readSession(req.headers.get("cookie"));
       if (!session) {
         return new Response(JSON.stringify({ ok: false, error: "unauthorized" }), { status: 401 });
       }
-      return { tenant_id: session.tenantId, status: "active" };
+      return { account_id: session.accountId, status: "active" };
     },
   },
 );
@@ -29,6 +32,8 @@ export const searchHandler = createTalonHandler(
 // Elysia:  app.all("/api/search", ({ request }) => searchHandler(request));
 // Next.js: export const GET = searchHandler; export const POST = searchHandler;
 ```
+
+A visitor can search, and nothing else, until you name fields in `filterFields`, `facetFields` and `sortFields`. What `authorize` returns always wins over a visitor's filter. A field that `authorize` filters by is never counted, because its counts would show what the filter hides.
 
 ## Express, Fastify and `node:http`
 
@@ -40,7 +45,7 @@ import { createTalonNodeHandler } from "talonsearch/handler";
 const client = new TalonHttpClient({ baseUrl: "http://127.0.0.1:7700" });
 const handler = createTalonNodeHandler(
   { client, index: "articles" },
-  { authorize: () => ({ tenant_id: 7 }) },
+  { authorize: () => ({ account_id: 7 }) },
 );
 
 http.createServer((req, res) => void handler(req, res)).listen(3000);

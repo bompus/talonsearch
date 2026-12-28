@@ -10,7 +10,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { generateProtocolV2Corpus } from "./corpus.ts";
+import { CORPUS_FIELDS, generateProtocolV2Corpus } from "./corpus.ts";
 import { ensureReleaseNative } from "./measure.ts";
 import { hasOwnTemp, runInOwnTemp } from "../scripts/own-temp.ts";
 
@@ -27,24 +27,39 @@ const usesMoreMemory = (then: number, now: number) => now > then * 1.05 && now >
 const OWN_DOCS = 300_000;
 const LINES_OF_ONE_ID = 3_000_000;
 const OWN_FIELDS = {
+  fields: { name: "title", brand: "filter", price: "number", in_stock: "filter" },
+};
+const OWN_FIELDS_BEFORE_LIST = {
   fields: { title: "name" },
   filters: { brand: "text", price: "number", in_stock: "boolean" },
 };
 const ownLibrary = path.resolve(import.meta.dir, "../target/release/libtalonsearch_ffi.so");
 
-const SEARCHES: Record<string, object> = {
-  "one word": { query: "overtime" },
-  "one rare word": { query: "subpoena" },
-  "two words": { query: "registered nurse" },
-  "either of two words": { query: "family | leave" },
-  phrase: { query: '"paid family leave"' },
-  "part of a word": { query: "@(title,code) *ueen*" },
-  typo: { query: "reimbursment~1" },
-  filter: { query: "handbook", filter: { tenant_id: 7, status: "active", year_min: 2023 } },
-  "newest first": { query: "overtime", sort_by: "year_desc" },
-  "with documents": { query: "overtime", include_docs: true },
-  "with highlights": { query: "registered nurse", highlight: true },
+type Search = { q: string; filter?: { year: object } & Record<string, unknown>; sort?: string[] };
+const SEARCHES: Record<string, Search & Record<string, unknown>> = {
+  "one word": { q: "overtime" },
+  "one rare word": { q: "subpoena" },
+  "two words": { q: "registered nurse" },
+  "either of two words": { q: "family | leave" },
+  phrase: { q: '"paid family leave"' },
+  "part of a word": { q: "@(title,code) *ueen*" },
+  typo: { q: "reimbursment~1" },
+  filter: { q: "handbook", filter: { tenant_id: 7, status: "active", year: { min: 2023 } } },
+  "newest first": { q: "overtime", sort: ["-year", "id"] },
+  "with documents": { q: "overtime", include_docs: true },
+  "with highlights": { q: "registered nurse", highlight: true },
 };
+
+function beforeList({ q, filter, sort, ...others }: Search): object {
+  const { year, ...builtIn } = filter ?? {};
+  return {
+    op: "search_parsed",
+    query: q,
+    filter: { ...builtIn, ...(year && { year_min: 2023 }) },
+    ...(sort && { sort_by: "year_desc" }),
+    ...others,
+  };
+}
 
 // Counts around the calls only: what JavaScript does differs from run to run.
 const COUNTER = `
@@ -107,6 +122,28 @@ function check(command: object, answer: Pointer | null): void {
   }
 }
 
+type Library = ReturnType<typeof load>;
+
+/** Builds an index. A library from before the list of fields has those of the corpus built in, and other names for
+ * what a search asks. */
+function build(
+  talon: Library,
+  file: Buffer,
+  place: Buffer,
+  threads: number,
+  settings: object | null,
+  before: object | null,
+): { index: Pointer | null; isBeforeList: boolean } {
+  const as = (form: object | null) => {
+    const json = form && text(JSON.stringify(form));
+    return talon.talon_build_and_open(file, place, json, threads) as Pointer | null;
+  };
+  const index = as(settings);
+  return index || !settings
+    ? { index, isBeforeList: false }
+    : { index: as(before), isBeforeList: true };
+}
+
 /** The instructions of every row with one library, in a process of its own on one core, so with one thread. */
 function countAll(library: string, dir: string): Record<string, number> {
   const source = path.join(dir, "counter.c");
@@ -123,7 +160,15 @@ function countAll(library: string, dir: string): Record<string, number> {
   }
   const talon = load(library);
   const corpus = path.join(dir, "corpus.jsonl");
-  const index = talon.talon_build_and_open(text(corpus), text(path.join(dir, "index")), null, 1);
+  const place = text(path.join(dir, "index"));
+  const { index, isBeforeList } = build(
+    talon,
+    text(corpus),
+    place,
+    1,
+    { fields: CORPUS_FIELDS },
+    null,
+  );
   if (!index) {
     throw new Error(`${library} cannot build an index`);
   }
@@ -148,7 +193,7 @@ function countAll(library: string, dir: string): Record<string, number> {
   }
   const counts: Record<string, number> = {};
   for (const [name, search] of Object.entries(SEARCHES)) {
-    counts[name] = count({ op: "search_parsed", ...search }, 300);
+    counts[name] = count(isBeforeList ? beforeList(search) : { op: "search", ...search }, 300);
   }
   counts["write"] = count({ op: "upsert", docs }, 1);
   counts["merge"] = count({ op: "compact" }, 1);
@@ -169,9 +214,11 @@ function work(row: string, library: string, dir: string): void {
   const talon = load(library);
   const place = text(path.join(dir, "index"));
   const file = row === "prepare" ? "corpus" : IMPORTS[row];
-  const settings = row.includes("own") ? text(JSON.stringify(OWN_FIELDS)) : null;
+  const forms: [object | null, object | null] = row.includes("own")
+    ? [OWN_FIELDS, OWN_FIELDS_BEFORE_LIST]
+    : [file === "corpus" ? { fields: CORPUS_FIELDS } : null, null];
   const index = file
-    ? talon.talon_build_and_open(text(path.join(dir, `${file}.jsonl`)), place, settings, THREADS)
+    ? build(talon, text(path.join(dir, `${file}.jsonl`)), place, THREADS, ...forms).index
     : talon.talon_open(place);
   if (!index) {
     throw new Error(`${library} cannot ${file ? "build" : "open"} an index`);
@@ -189,9 +236,11 @@ function work(row: string, library: string, dir: string): void {
     }
     exec({ op: "upsert", docs: docs.splice(0, SMALL) });
   } else if (row === "searches") {
+    const settings = fs.readFileSync(path.join(dir, "index/schema.json"), "utf8");
+    const isBeforeList = !settings.includes('"customer"');
     for (let i = 0; i < 20; i++) {
       for (const search of Object.values(SEARCHES)) {
-        exec({ op: "search_parsed", ...search });
+        exec(isBeforeList ? beforeList(search) : { op: "search", ...search });
       }
     }
   } else if (row === "merge of all") {

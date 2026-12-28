@@ -93,7 +93,7 @@ pub(crate) fn read_sort(
         let Some((_, kind)) = fields.find(name) else {
             let names = fields.iter().map(|(name, _)| name).chain(["id", "relevance"]);
             return Err(format!(
-                "`sort` names `{name}`, which is not in `filters`; it takes {}, with `-` before a name for the other direction",
+                "`sort` names `{name}`, which is no field to sort by; it takes {}, with `-` before a name for the other direction",
                 names.collect::<Vec<_>>().join(", ")
             ));
         };

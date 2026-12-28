@@ -87,10 +87,18 @@ pub struct LeftOut {
     pub documents: u64,
 }
 
+/// A text of a field as its documents have it. Yes and no are texts too.
+pub(crate) fn text_value(text: &str) -> Value {
+    match text {
+        "true" => Value::Bool(true),
+        "false" => Value::Bool(false),
+        _ => Value::from(text),
+    }
+}
+
 /// A number of a field as its documents have it.
 pub(crate) fn to_value(kind: FieldKind, number: f64) -> Value {
     match kind {
-        FieldKind::Boolean => Value::Bool(number > 0.0),
         FieldKind::Date => Value::String(iso_text(number)),
         // So that 5 is not written as 5.0, and 2^63 not in fewer digits than it has. All fit in 64 bits.
         _ if number.fract() == 0.0 && number < 0.0 => Value::from(number as i64),
@@ -143,12 +151,9 @@ fn read_count(fields: &OwnFields, given: &Value, js: bool) -> Result<OwnCount, S
     let Some((_, kind)) = fields.find(name) else {
         let names: Vec<&str> = fields.iter().map(|(name, _)| name).collect();
         return Err(if names.is_empty() {
-            format!("facet `{name}`: this index has no fields in `filters`, which are the ones to count")
+            format!("facet `{name}`: the index has no `filter`, `number` or `date` in `fields`, which are the ones to count")
         } else {
-            format!(
-                "facet `{name}` is not in `filters`; the fields to count are {}",
-                names.join(", ")
-            )
+            format!("facet `{name}` is no field to count; those are {}", names.join(", "))
         });
     };
     let mut count = OwnCount { name: name.clone(), kind, limit: DEFAULT_COUNTS, by: By::Value };
@@ -193,7 +198,7 @@ fn read_count(fields: &OwnFields, given: &Value, js: bool) -> Result<OwnCount, S
                 let more = match kind {
                     FieldKind::Date => ", `buckets` or `every`",
                     FieldKind::Number => " or `buckets`",
-                    _ => "",
+                    FieldKind::Text => "",
                 };
                 return Err(format!("facet `{name}` takes `field`, `limit`{more}, not `{key}`"));
             }

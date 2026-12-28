@@ -227,7 +227,7 @@ mod tests {
     fn a_mistake_is_found_wherever_it_is() {
         let dir = std::env::temp_dir().join(format!("talon_near_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let schema = IndexSchema { stemmer: StemmerMode::None, ..IndexSchema::default() };
+        let schema = IndexSchema { language: StemmerMode::None, ..IndexSchema::default() };
         let engine = TalonEngine::create_empty(&dir, schema).unwrap();
         let mut all = BTreeSet::new();
         for word in ["cat", "lamp", "horse", "castle", "kitchen", "mountain", "chocolate", "жираф"]

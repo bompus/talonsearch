@@ -2,7 +2,7 @@
 //! are most of an answer, and few of their bytes need a look of their own.
 
 use crate::doc::{DocInput, SearchHit, SearchResponse};
-use crate::mapping::DocMapper;
+use crate::mapping::{DocMapper, Sent};
 use crate::query::push_number;
 use serde::Serialize;
 
@@ -12,7 +12,8 @@ pub fn write_answer(out: &mut Vec<u8>, answer: &SearchResponse, mapper: &DocMapp
     let SearchResponse {
         hits,
         total_hits,
-        facets,
+        // Only for this program.
+        facets: _,
         counts,
         next,
         profile,
@@ -29,8 +30,7 @@ pub fn write_answer(out: &mut Vec<u8>, answer: &SearchResponse, mapper: &DocMapp
         write_hit(out, hit, mapper);
     }
     write_number(out, "],\"total_hits\":", *total_hits);
-    write_some(out, ",\"facets\":", facets.as_ref());
-    write_some(out, ",\"counts\":", counts.as_ref());
+    write_some(out, ",\"facets\":", counts.as_ref());
     write_some(out, ",\"next\":", next.as_ref());
     write_some(out, ",\"profile\":", profile.as_ref());
     write_some(out, ",\"corrected\":", Some(corrected).filter(|words| !words.is_empty()));
@@ -42,9 +42,10 @@ pub fn write_answer(out: &mut Vec<u8>, answer: &SearchResponse, mapper: &DocMapp
 /// About how many bytes a hit takes, so that the answer rarely has to move.
 fn room(hit: &SearchHit) -> usize {
     let len = |text: &Option<String>| text.as_ref().map_or(0, |text| text.len() + 24);
-    let doc = hit.doc.as_ref().map_or(0, |d| {
-        128 + d.category.len() + d.status.len() + d.title.len() + d.code.len() + d.body.len()
-    });
+    let doc = hit
+        .doc
+        .as_ref()
+        .map_or(0, |d| 128 + d.title.len() + d.code.len() + d.body.len() + d.extra.len());
     64 + len(&hit.index) + len(&hit.key) + len(&hit.snippet) + len(&hit.highlighted_title) + doc
 }
 
@@ -56,12 +57,8 @@ fn write_hit(out: &mut Vec<u8>, hit: &SearchHit, mapper: &DocMapper) {
         out.push(b',');
     }
     match key {
-        // With names of its own, an index knows a document by the ID of the caller alone.
-        Some(key) if !mapper.is_plain() => write_text(out, "\"id\":", key),
-        _ => write_number(out, "\"id\":", *id),
-    }
-    if let Some(key) = key.as_ref().filter(|_| mapper.is_plain()) {
-        write_text(out, ",\"key\":", key);
+        Some(key) => write_text(out, "\"id\":", key),
+        None => write_number(out, "\"id\":", *id),
     }
     out.extend_from_slice(b",\"score\":");
     write_value(out, score);
@@ -73,28 +70,27 @@ fn write_hit(out: &mut Vec<u8>, hit: &SearchHit, mapper: &DocMapper) {
     }
     if let Some(doc) = doc {
         out.extend_from_slice(b",\"doc\":");
-        if mapper.is_plain() {
-            write_doc(out, doc);
-        } else {
-            write_value(out, &mapper.write_doc(doc));
-        }
+        write_doc(out, doc, mapper);
     }
     write_some(out, ",\"explanation\":", explanation.as_ref());
     out.push(b'}');
 }
 
-fn write_doc(out: &mut Vec<u8>, doc: &DocInput) {
-    // The last two are not for the caller.
-    let DocInput { id, tenant_id, category, status, year, code, title, body, key: _, extra: _ } =
-        doc;
-    write_number(out, "{\"id\":", *id);
-    write_number(out, ",\"tenant_id\":", u64::from(*tenant_id));
-    write_text(out, ",\"category\":", category);
-    write_text(out, ",\"status\":", status);
-    write_number(out, ",\"year\":", u64::from(*year));
-    write_text(out, ",\"code\":", code);
-    write_text(out, ",\"title\":", title);
-    write_text(out, ",\"body\":", body);
+fn write_doc(out: &mut Vec<u8>, doc: &DocInput, mapper: &DocMapper) {
+    out.push(b'{');
+    let mut before = "";
+    mapper.each_sent(doc, |name, sent| {
+        write_text(out, before, name);
+        before = ",";
+        match sent {
+            Sent::Number(number) => write_number(out, ":", number),
+            Sent::Text(text) => write_text(out, ":", text),
+            Sent::Other(value) => {
+                out.push(b':');
+                write_value(out, value);
+            }
+        }
+    });
     out.push(b'}');
 }
 
@@ -305,10 +301,9 @@ mod tests {
         const PARTS: usize = 1 << 13;
         let mappers = [
             "{}",
-            r#"{"id_type":"string"}"#,
-            r#"{"fields":{"status":"state"},"unknown_fields":"store"}"#,
-            r#"{"id_type":"string","fields":{"id":"sku","status":"state"}}"#,
-            r#"{"filters":{"color":"text"}}"#,
+            r#"{"fields":{"id":"text_id","title":"title","text":"text"}}"#,
+            r#"{"fields":{"id":"id","shop":"customer","state":"filter","color":"text filter","text":"html"}}"#,
+            r#"{"fields":{"sku":"text_id","title":"title html","\"code\"":"code","color":"filter","price":"number"}}"#,
         ]
         .map(|schema| Arc::new(DocMapper::new(&serde_json::from_str(schema).unwrap())));
         let both = |inner: SearchResponse| {

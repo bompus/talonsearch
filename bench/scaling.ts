@@ -10,7 +10,8 @@ import os from "node:os";
 import path from "node:path";
 import { TalonHttpClient } from "../packages/talonsearch/src/http.ts";
 import { TalonNativeIndex } from "../packages/talonsearch/src/native-bun.ts";
-import { generateProtocolV2Corpus } from "./corpus.ts";
+import type { AnyDoc } from "../packages/talonsearch/src/types.ts";
+import { CORPUS_FIELDS, generateProtocolV2Corpus } from "./corpus.ts";
 import {
   dirSizeBytes,
   dropFromCache,
@@ -66,7 +67,7 @@ function medians<K extends string>(rounds: Record<K, number>[]): Record<K, numbe
 
 /** One round of searches in this process. */
 function searchRound(idxDir: string, docs: number) {
-  const native = TalonNativeIndex.open(idxDir);
+  const native = TalonNativeIndex.open<AnyDoc>(idxDir);
   const qWarm = () => native.search("overtime");
   let freshSeq = 0;
   const embeddedUs = {
@@ -78,7 +79,7 @@ function searchRound(idxDir: string, docs: number) {
     Q6_rare: measureP50Us(() => native.search("subpoena", { need_exact_total: true })),
     Q7_acl: measureP50Us(() =>
       native.search("handbook", {
-        filter: { tenant_id: 7, status: "active", year_min: 2023 },
+        filter: { tenant_id: 7, status: "active", year: { min: 2023 } },
         need_exact_total: true,
       }),
     ),
@@ -149,7 +150,7 @@ async function serverRound(tmp: string, dataDir: string) {
       Q4_phrase: await measureAsyncP50Us(() => http.search("bench", '"paid family leave"')),
       Q7_acl: await measureAsyncP50Us(() =>
         http.search("bench", "handbook", {
-          filter: { tenant_id: 7, status: "active", year_min: 2023 },
+          filter: { tenant_id: 7, status: "active", year: { min: 2023 } },
           need_exact_total: true,
         }),
       ),
@@ -182,8 +183,9 @@ async function runTier(docs: number, label: string) {
 
     const dataDir = path.join(tmp, "data");
     const idxDir = path.join(dataDir, "bench");
+    const schema = { fields: CORPUS_FIELDS };
     const t0 = performance.now();
-    const native = TalonNativeIndex.buildAndOpen(jsonl, idxDir, { threads });
+    const native = TalonNativeIndex.buildAndOpen(jsonl, idxDir, { schema, threads });
     let buildSec = Number(((performance.now() - t0) / 1000).toFixed(3));
     const stats = native.stats();
     const diskBytes = dirSizeBytes(idxDir);
@@ -195,7 +197,7 @@ async function runTier(docs: number, label: string) {
     for (let i = 1; i < BUILDS; i++) {
       const again = path.join(tmp, "again");
       const t1 = performance.now();
-      const other = TalonNativeIndex.buildAndOpen(jsonl, again, { threads });
+      const other = TalonNativeIndex.buildAndOpen(jsonl, again, { schema, threads });
       buildSecs.push(Number(((performance.now() - t1) / 1000).toFixed(3)));
       other.close();
       fs.rmSync(again, { recursive: true });

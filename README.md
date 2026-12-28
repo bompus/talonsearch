@@ -26,18 +26,10 @@ Run it inside your app or as a small server. It can fill itself from PostgreSQL,
 ```ts
 import { TalonNativeIndex } from "talonsearch/native"; // Bun or Node.js 24; compile it first for Node.js 22
 
-type Product = {
-  id: number;
-  name: string;
-  description: string;
-  account_id: number;
-  price: number;
-};
-
-using products = TalonNativeIndex.openOrCreate<Product>("./products", {
+using products = TalonNativeIndex.openOrCreate("./products", {
   schema: {
-    fields: { title: "name", body: "description", tenant_id: "account_id" },
-    stored: ["price"],
+    // Every field of your documents, and what it is.
+    fields: { name: "title", description: "text", price: "number", account_id: "customer" },
   },
 });
 
@@ -46,7 +38,10 @@ products.upsert([
 ]);
 products.update(1, { price: 9 }); // changes only the price
 
-const found = products.search("mugs", { filter: { account_id: 7 }, include_docs: true });
+const found = products.search("mugs", {
+  filter: { account_id: 7, price: { max: 20 } },
+  include_docs: true,
+});
 console.log(found.hits[0]?.doc?.name); // Enamel mug
 ```
 
@@ -87,8 +82,7 @@ The example at the top is TypeScript. The other languages do the same with the s
 from talonsearch import TalonNativeIndex
 
 schema = {
-    "fields": {"title": "name", "body": "description", "tenant_id": "account_id"},
-    "stored": ["price"],
+    "fields": {"name": "title", "description": "text", "price": "number", "account_id": "customer"},
 }
 mug = {"id": 1, "name": "Enamel mug", "description": "For camping", "account_id": 7, "price": 9}
 
@@ -100,8 +94,7 @@ with TalonNativeIndex.open_or_create("./products", schema=schema) as products:
 
 ```php
 $products = TalonSearch\TalonNativeIndex::openOrCreate('./products', [
-    'fields' => ['title' => 'name', 'body' => 'description', 'tenant_id' => 'account_id'],
-    'stored' => ['price'],
+    'fields' => ['name' => 'title', 'description' => 'text', 'price' => 'number', 'account_id' => 'customer'],
 ]);
 $products->upsert(['id' => 1, 'name' => 'Enamel mug', 'description' => 'For camping', 'account_id' => 7, 'price' => 9]);
 $found = $products->search('mugs', ['filter' => ['account_id' => 7], 'include_docs' => true]);
@@ -109,8 +102,10 @@ $found = $products->search('mugs', ['filter' => ['account_id' => 7], 'include_do
 
 ```go
 products, err := talonsearch.OpenOrCreateNative("./products", &talonsearch.NativeOptions{Schema: &talonsearch.Schema{
-	Fields: &talonsearch.FieldMap{Title: talonsearch.Sources{"name"}, Body: talonsearch.Sources{"description"}, TenantID: "account_id"},
-	Stored: []string{"price"},
+	Fields: talonsearch.Fields{
+		{Name: "name", Is: "title"}, {Name: "description", Is: "text"},
+		{Name: "price", Is: "number"}, {Name: "account_id", Is: "customer"},
+	},
 }})
 if err != nil {
 	log.Fatal(err)
@@ -121,7 +116,7 @@ if _, err := products.Upsert(mug); err != nil {
 	log.Fatal(err)
 }
 found, err := products.Search("mugs", &talonsearch.SearchOptions{
-	Filter:      &talonsearch.FilterSpec{Fields: map[string]any{"account_id": 7}},
+	Filter:      talonsearch.Filter{"account_id": 7},
 	IncludeDocs: true,
 })
 if err != nil {
@@ -131,7 +126,7 @@ fmt.Println(len(found.Hits)) // 1
 ```
 
 ```sql
-CREATE VIRTUAL TABLE notes USING talonsearch(path='./notes'); -- in SQLite
+CREATE VIRTUAL TABLE products USING talonsearch(path='./products'); -- in SQLite
 ```
 
 ### As a server, filled from your database
@@ -142,8 +137,13 @@ Describe your indexes in `talonsearch.json`. `talonsearch init` drafts one from 
 {
   "indexes": {
     "products": {
-      "fields": { "title": "name", "body": ["summary", "description"], "tenant_id": "account_id" },
-      "stored": ["price"],
+      "fields": {
+        "name": "title",
+        "summary": "text",
+        "description": "text",
+        "price": "number",
+        "account_id": "customer"
+      },
       "source": { "url": "$DATABASE_URL", "table": "products", "soft_delete": "deleted_at" }
     }
   }
@@ -200,7 +200,7 @@ The same calls work in every language, over HTTP and in process ([how each langu
 
 ### Your fields
 
-Every index has three searched fields (`title`, `code`, `body`) and an `id`. The `fields` setting maps yours onto them, and searches and results then use your names. `filters` names the texts, numbers, dates and yes/no values of your own to filter, count and sort by, such as `"price": "number"`. `tenant_id` keeps customers apart. `stored` keeps extra fields to return with results, and `"id_type": "string"` accepts UUIDs. [Your fields](docs/fields.md) covers every setting.
+One list says what each field of your documents is: a `title`, `code`, `text` or `html` to search, a `filter`, `number` or `date` to filter, count and sort by, the `customer` it belongs to, or something to `keep` and show. `text_id` is for IDs that are texts, such as UUIDs. Searches, filters and results use your names. [Your fields](docs/fields.md) has the whole list.
 
 ## Ways to run it
 
@@ -223,7 +223,7 @@ Every index has three searched fields (`title`, `code`, `body`) and an `id`. The
 
 ## Search features
 
-- Ranking that weighs title, code and body, and favors words that appear close together
+- Ranking that counts a match in a title or a product code for more, and favors words that appear close together
 - `AND`, exclusions, exact and loose phrases, prefixes, substrings, typo matching, correction of misspelled words, and "Did you mean"
 - Word forms in 18 languages, and synonyms
 - Filters, counts and sorting by any of your fields: texts, numbers, dates, yes/no values, and lists of them

@@ -2,12 +2,13 @@ use crate::analyzer::lowercase;
 use crate::clock::{Clock, Deadline};
 use crate::combined;
 use crate::mapping::{try_parse_extra, DocMapper};
-use crate::own::{After, Few, FieldCounts, OwnCount, OwnFilter, OwnSort};
+use crate::own::inner::MADE_HERE;
+use crate::own::{self, After, Few, FieldCounts, OwnCount, OwnFilter, OwnSort};
 use crate::parser::request_of;
 use crate::text_query;
 use rustc_hash::FxHashSet;
-use serde::de::value::MapAccessDeserializer;
 use serde::de::{Error, MapAccess, Visitor};
+use serde::ser::SerializeMap;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -41,38 +42,30 @@ pub fn missing_tenant(key: &str) -> String {
     format!("filter `{key}` has no value; leave the key out to cover every tenant")
 }
 
-fn given_tenant<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
-    let v = Option::deserialize(d)?;
-    v.map(Some).ok_or_else(|| D::Error::custom(missing_tenant("tenant_id")))
-}
-
-fn given_tenants<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u32>>, D::Error> {
-    let v = Option::deserialize(d)?;
-    v.map(Some).ok_or_else(|| D::Error::custom(missing_tenant("tenant_ids")))
-}
-
+/// A document as the engine has it. Its JSON is that of the log; [`DocMapper`] reads and writes what a
+/// caller sees.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DocInput {
     pub id: u64,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default)]
     pub tenant_id: u32,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default)]
     pub category: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default)]
     pub status: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default)]
     pub year: u32,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default)]
     pub code: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default)]
     pub title: String,
-    #[serde(default, deserialize_with = "deserialize_null_default")]
+    #[serde(default)]
     pub body: String,
-    /// Caller's string ID on `id_type: "string"` indexes (`id` holds its hash); empty otherwise.
+    /// The caller's ID when it is a text (`id` holds its hash); empty otherwise.
     #[serde(skip)]
     pub key: String,
-    /// JSON object of the index's stored extra fields; empty when there are none.
+    /// JSON object of the fields that the others do not give back as they were sent; empty when there are none.
     #[serde(skip)]
     pub extra: String,
 }
@@ -85,6 +78,7 @@ pub enum FieldMask {
     TitleAndCode,
     Title,
     Code,
+    #[serde(rename = "text")]
     Body,
 }
 
@@ -119,26 +113,12 @@ pub enum SortBy {
     IdDesc,
 }
 
-/// Optional query-time per-field BM25F weights overriding index-time defaults (Sphinx/ES-style).
+/// How much a word counts by where it is found.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct FieldWeights {
-    #[serde(default = "default_fw_title")]
     pub title: f32,
-    #[serde(default = "default_fw_code")]
     pub code: f32,
-    #[serde(default = "default_fw_body")]
     pub body: f32,
-}
-
-const fn default_fw_title() -> f32 {
-    3.0
-}
-const fn default_fw_code() -> f32 {
-    2.5
-}
-const fn default_fw_body() -> f32 {
-    1.0
 }
 
 impl Default for FieldWeights {
@@ -148,19 +128,6 @@ impl Default for FieldWeights {
 }
 
 impl FieldWeights {
-    pub fn validate(&self) -> Result<(), &'static str> {
-        if !self.title.is_finite() || self.title < 0.0 {
-            return Err("field_weights.title must be a finite non-negative number");
-        }
-        if !self.code.is_finite() || self.code < 0.0 {
-            return Err("field_weights.code must be a finite non-negative number");
-        }
-        if !self.body.is_finite() || self.body < 0.0 {
-            return Err("field_weights.body must be a finite non-negative number");
-        }
-        Ok(())
-    }
-
     #[inline]
     #[must_use]
     pub fn sanitized(self) -> Self {
@@ -179,44 +146,47 @@ impl FieldWeights {
     }
 }
 
-/// In JSON, every field but the tenant can be `null`, which means the same as leaving it out.
+/// Which documents a search looks at. [`DocMapper::read_filter`] makes it from the caller's names. As JSON it
+/// goes only from one step of this process to the next, so it has the number that `own::inner` explains.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields, remote = "Self")]
+#[serde(default, remote = "Self")]
 pub struct FilterSpec {
-    #[serde(default, deserialize_with = "given_tenant", skip_serializing_if = "Option::is_none")]
     pub tenant_id: Option<u32>,
-    #[serde(default, deserialize_with = "given_tenants", skip_serializing_if = "Option::is_none")]
     pub tenant_ids: Option<Vec<u32>>,
-    #[serde(default)]
     pub status: Option<String>,
-    #[serde(default)]
     pub statuses: Option<Vec<String>>,
-    #[serde(default)]
     pub exclude_statuses: Option<Vec<String>>,
-    #[serde(default)]
     pub category: Option<String>,
-    #[serde(default)]
     pub categories: Option<Vec<String>>,
-    #[serde(default)]
     pub exclude_categories: Option<Vec<String>>,
-    #[serde(default)]
     pub year_min: Option<u32>,
-    #[serde(default)]
     pub year_max: Option<u32>,
     /// Conditions on the caller's own fields. [`DocMapper::read_filter`] makes them.
-    #[serde(default, skip_serializing_if = "Few::is_empty", with = "crate::own::inner")]
+    #[serde(with = "own::few")]
     pub own: Few<OwnFilter>,
 }
 
 impl Serialize for FilterSpec {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        Self::serialize(self, s)
+        #[derive(Serialize)]
+        struct Made<'a> {
+            by: u64,
+            #[serde(with = "FilterSpec")]
+            filter: &'a FilterSpec,
+        }
+        if self.is_empty() {
+            return s.serialize_map(Some(0))?.end();
+        }
+        Made { by: *MADE_HERE, filter: self }.serialize(s)
     }
 }
 
-/// Serde also takes an array for a struct. Then `[]` would mean no filter, and `[7]` a tenant.
+/// Takes `{}` too, as a caller may send it for no filter. Every other object must be one that was made here: a
+/// field of the caller can have any name, also `by` or `filter`.
 impl<'de> Deserialize<'de> for FilterSpec {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Made(#[serde(with = "FilterSpec")] FilterSpec);
         struct Object;
         impl<'de> Visitor<'de> for Object {
             type Value = FilterSpec;
@@ -225,8 +195,18 @@ impl<'de> Deserialize<'de> for FilterSpec {
                 f.write_str("an object of filters")
             }
 
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<FilterSpec, A::Error> {
-                FilterSpec::deserialize(MapAccessDeserializer::new(map))
+            // Serde also takes an array for a struct. Then `[]` would mean no filter.
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<FilterSpec, A::Error> {
+                let Some(first) = map.next_key::<String>()? else {
+                    return Ok(FilterSpec::default());
+                };
+                if first == "by"
+                    && map.next_value::<u64>()? == *MADE_HERE
+                    && map.next_key::<String>()?.as_deref() == Some("filter")
+                {
+                    return map.next_value().map(|Made(filter)| filter);
+                }
+                Err(A::Error::custom(format!("unknown filter field `{first}`")))
             }
         }
         d.deserialize_map(Object)
@@ -485,9 +465,14 @@ pub struct SearchRequest {
     pub filter: FilterSpec,
     #[serde(default)]
     pub exclude_terms: Vec<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        rename = "weights",
+        skip_serializing_if = "Option::is_none",
+        with = "own::inner::one"
+    )]
     pub field_weights: Option<FieldWeights>,
-    #[serde(default)]
+    #[serde(skip)]
     pub sort_by: SortBy,
     #[serde(default = "default_limit")]
     pub limit: usize,
@@ -495,7 +480,7 @@ pub struct SearchRequest {
     pub offset: usize,
     #[serde(default)]
     pub need_exact_total: bool,
-    #[serde(default)]
+    #[serde(skip)]
     pub need_facets: bool,
     /// Own fields whose values are counted. [`DocMapper::rewrite_search`] makes them.
     #[serde(default, skip_serializing_if = "Few::is_empty", with = "crate::own::inner")]
@@ -538,7 +523,6 @@ pub struct SearchRequest {
     pub only_doc: Option<u64>,
     /// Gives hits in another order than relevance their scores too, which are 1 otherwise. For programs that
     /// read page by page, with [`first_hits`](crate::TalonEngine::first_hits).
-    #[serde(skip)]
     pub need_scores: bool,
     /// The most ms that the search can take. Then it is stopped with an error (see
     /// [`crate::is_search_timeout`]). 0 for no limit, and 2,000 when left out.
@@ -716,13 +700,18 @@ pub struct ParsedSearchRequest {
     pub filter: FilterSpec,
     #[serde(default)]
     pub exclude_terms: Vec<String>,
-    #[serde(default)]
+    #[serde(
+        default,
+        rename = "weights",
+        skip_serializing_if = "Option::is_none",
+        with = "own::inner::one"
+    )]
     pub field_weights: Option<FieldWeights>,
-    #[serde(default)]
+    #[serde(skip)]
     pub sort_by: SortBy,
     #[serde(default)]
     pub need_exact_total: bool,
-    #[serde(default)]
+    #[serde(skip)]
     pub need_facets: bool,
     /// Own fields whose values are counted. [`DocMapper::rewrite_search`] makes them.
     #[serde(default, skip_serializing_if = "Few::is_empty", with = "crate::own::inner")]
@@ -856,6 +845,7 @@ pub struct TermExplain {
     pub idf: f32,
     pub tf_title: u32,
     pub tf_code: u32,
+    #[serde(rename = "tf_text")]
     pub tf_body: u32,
     pub score: f32,
 }
@@ -887,7 +877,7 @@ pub struct SearchHit {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index: Option<String>,
     pub id: u64,
-    /// Caller's string ID on `id_type: "string"` indexes.
+    /// The caller's ID when it is a text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     pub score: f32,
@@ -929,10 +919,10 @@ impl Drop for FacetCounts {
 pub struct SearchResponse {
     pub hits: Vec<SearchHit>,
     pub total_hits: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(skip)]
     pub facets: Option<FacetCounts>,
     /// The counts that the request asked for in `facets`, by field.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, rename = "facets", skip_serializing_if = "Option::is_none")]
     pub counts: Option<BTreeMap<String, FieldCounts>>,
     /// What `after` takes for the page after this one: the values that `sort` took of the last hit, and in a
     /// search of several indexes the number of its index. Numbers beyond 2^53 are texts, as JavaScript would
@@ -967,9 +957,9 @@ pub struct NoHits {
     /// How many documents the search finds without its excluded words, when it has any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub without_excluded: Option<u64>,
-    /// The caller's names of the fields that were searched.
+    /// The fields that were searched.
     pub fields: Vec<String>,
-    /// Fields that are only stored, so no search looks in them.
+    /// Fields that a search does not look in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_searched: Vec<String>,
 }
@@ -1109,27 +1099,22 @@ mod tests {
     #[test]
     fn the_inner_form_of_own_filters_is_refused_from_outside() {
         let read = |json: &str| serde_json::from_str::<FilterSpec>(json).map_err(|e| e.to_string());
-        let schema = r#"{"filters": {"price": "number"}}"#;
+        let schema = r#"{"fields": {"price": "number"}}"#;
         let mapper = DocMapper::new(&serde_json::from_str(schema).unwrap());
         let filter = mapper.read_filter(serde_json::json!({ "price": 1 })).unwrap();
+        let own = serde_json::to_string(&*filter.own).unwrap();
         for json in [
             r#"{"own":[]}"#.to_owned(),
-            r#"{"own":{}}"#.to_owned(),
-            r#"{"own":{"made_by":1,"conditions":[]}}"#.to_owned(),
-            format!(r#"{{"own":{}}}"#, serde_json::to_string(&*filter.own).unwrap()),
+            r#"{"tenant_id":1}"#.to_owned(),
+            format!(r#"{{"filter":{{"own":{own}}}}}"#),
+            format!(r#"{{"by":1,"filter":{{"own":{own}}}}}"#),
+            r#"{"by":1,"filter":{"tenant_id":7}}"#.to_owned(),
         ] {
             let error = read(&json).unwrap_err();
-            assert!(error.contains("unknown field `own`"), "{json}: {error}");
+            assert!(error.contains("unknown f"), "{json}: {error}");
         }
         // Within a program it goes from one step to the next.
         assert_eq!(read(&serde_json::to_string(&filter).unwrap()), Ok(filter));
         assert_eq!(read("{}"), Ok(FilterSpec::default()));
-    }
-
-    #[test]
-    fn doc_input_rejects_unknown_fields() {
-        let err = serde_json::from_str::<DocInput>(r#"{"id":1,"title":"Hello","author":"Alice"}"#)
-            .unwrap_err();
-        assert!(err.to_string().contains("unknown field"), "unexpected error: {err}");
     }
 }

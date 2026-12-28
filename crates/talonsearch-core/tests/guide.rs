@@ -694,7 +694,7 @@ fn found(engine: &TalonEngine, query: &str, strict_syntax: bool) -> Result<BTree
 fn index(name: &str) -> (std::path::PathBuf, TalonEngine, Vec<Doc>) {
     let dir = std::env::temp_dir().join(format!("talon_guide_{name}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let schema = IndexSchema { stemmer: StemmerMode::None, ..IndexSchema::default() };
+    let schema = IndexSchema { language: StemmerMode::None, ..IndexSchema::default() };
     let engine = TalonEngine::create_empty(&dir, schema).unwrap();
     let random = &mut Random(7);
     let mut text = |most: usize| -> Vec<String> {

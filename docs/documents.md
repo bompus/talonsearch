@@ -11,23 +11,22 @@
 - **Many documents:** pass a list or anything you can loop over, such as a generator over a database cursor. TypeScript over HTTP also takes async iterables; Go takes slices, and `BeginSync` for streaming. Large inputs are sent in batches. Each batch is written completely or not at all, also when the program or the computer stops halfway.
 - **You don't choose a write path:** small batches go through the write-ahead log and large ones become an index segment directly. `flush` and `compact` exist for benchmarks and special cases.
 - **Writes that must survive a power loss:** a finished write survives a crash of the program, but a power loss can undo the last few seconds. Call `persist()` (Go: `Persist`) after a write that matters. It returns once everything written before it is on disk. Calls that arrive together share one disk sync, and other writes and searches go on meanwhile. `sync` does this on its own when it finishes.
-- **Updating a joined field:** to change one part, send every part, or list the parts in `stored` so the engine can rebuild the text.
 
 ## The calls in each language
 
-| Operation               | TypeScript                      | Python                          | PHP                                 | Go                                                     |
-| ----------------------- | ------------------------------- | ------------------------------- | ----------------------------------- | ------------------------------------------------------ |
-| Open or create          | `openOrCreate(dir, { schema })` | `open_or_create(dir, schema=…)` | `openOrCreate($dir, $schema)`       | `OpenOrCreateNative(dir, &NativeOptions{Schema: …})`   |
-| Build from a file       | `buildAndOpen(file, dir, {…})`  | `build_and_open(file, dir, …)`  | `buildAndOpen($file, $dir, …)`      | `BuildAndOpenNative(file, dir, &NativeOptions{…})`     |
-| Open from the config    | `fromConfig(name)`              | `from_config(name)`             | `fromConfig($name)`                 | `OpenFromConfig(name, "talonsearch.json")`             |
-| The same, for reading   | `{ readOnly: true }`            | `read_only=True`                | `readOnly: true`                    | `OpenReadOnlyFromConfig(name, "talonsearch.json")`     |
-| Update one              | `update(id, changes)`           | `update(id, changes)`           | `update($id, $changes)`             | `Update(id, changes)`                                  |
-| Update many             | `update(docs)`                  | `update(docs)`                  | `update($docs)`                     | `UpdateMany(docs)`                                     |
-| Sync                    | `sync(docs)`                    | `sync(docs)`                    | `sync($docs)`                       | `Sync(docs, nil)`                                      |
-| Sync one customer       | `{ filter: {…} }`               | `filter={…}`                    | `filter: […]`                       | `&SyncOptions{Filter: &FilterSpec{…}}`                 |
-| Let a sync empty it     | `{ allowEmpty: true }`          | `allow_empty=True`              | `allowEmpty: true`                  | `&SyncOptions{AllowEmpty: true}`                       |
-| Count facets            | `{ need_facets: true }`         | `need_facets=True`              | `['need_facets' => true]`           | `&SearchOptions{NeedFacets: true}`                     |
-| Filter on your own name | `{ filter: { account_id: 7 } }` | `filter={"account_id": 7}`      | `['filter' => ['account_id' => 7]]` | `&FilterSpec{Fields: map[string]any{"account_id": 7}}` |
+| Operation               | TypeScript                      | Python                          | PHP                                 | Go                                                   |
+| ----------------------- | ------------------------------- | ------------------------------- | ----------------------------------- | ---------------------------------------------------- |
+| Open or create          | `openOrCreate(dir, { schema })` | `open_or_create(dir, schema=…)` | `openOrCreate($dir, $schema)`       | `OpenOrCreateNative(dir, &NativeOptions{Schema: …})` |
+| Build from a file       | `buildAndOpen(file, dir, {…})`  | `build_and_open(file, dir, …)`  | `buildAndOpen($file, $dir, …)`      | `BuildAndOpenNative(file, dir, &NativeOptions{…})`   |
+| Open from the config    | `fromConfig(name)`              | `from_config(name)`             | `fromConfig($name)`                 | `OpenFromConfig(name, "talonsearch.json")`           |
+| The same, for reading   | `{ readOnly: true }`            | `read_only=True`                | `readOnly: true`                    | `OpenReadOnlyFromConfig(name, "talonsearch.json")`   |
+| Update one              | `update(id, changes)`           | `update(id, changes)`           | `update($id, $changes)`             | `Update(id, changes)`                                |
+| Update many             | `update(docs)`                  | `update(docs)`                  | `update($docs)`                     | `UpdateMany(docs)`                                   |
+| Sync                    | `sync(docs)`                    | `sync(docs)`                    | `sync($docs)`                       | `Sync(docs, nil)`                                    |
+| Sync one customer       | `{ filter: {…} }`               | `filter={…}`                    | `filter: […]`                       | `&SyncOptions{Filter: Filter{…}}`                    |
+| Let a sync empty it     | `{ allowEmpty: true }`          | `allow_empty=True`              | `allowEmpty: true`                  | `&SyncOptions{AllowEmpty: true}`                     |
+| Count the values of one | `{ facets: ["brand"] }`         | `facets=["brand"]`              | `['facets' => ['brand']]`           | `&SearchOptions{Facets: []Facet{{Field: "brand"}}}`  |
+| Filter by a field       | `{ filter: { account_id: 7 } }` | `filter={"account_id": 7}`      | `['filter' => ['account_id' => 7]]` | `&SearchOptions{Filter: Filter{"account_id": 7}}`    |
 
 Over HTTP the calls that write or search are the same, with the index name first, and in Go a context before it. In TypeScript, `client.index(name)` leaves out the name.
 

@@ -1,10 +1,10 @@
-//! Turns database rows into documents through the target index's field mapping.
+//! Turns database rows into documents of an index.
 
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::io;
 use std::sync::Arc;
-use talonsearch_core::{changed_number, with_all_digits, DocInput, DocMapper, DocPatch, DocRef};
+use talonsearch_core::{changed_number, with_all_digits, DocInput, DocMapper, DocRef, FieldKind};
 
 /// One followed table (`schema.table`).
 #[derive(Debug, Clone, Default)]
@@ -79,7 +79,7 @@ impl ColumnKind {
             Self::Bool => match text {
                 "t" | "true" | "1" => Some(Value::Bool(true)),
                 "f" | "false" | "0" => Some(Value::Bool(false)),
-                _ => None,
+                _ => return Self::Number.value(text),
             },
             Self::Number => {
                 // A database keeps more digits than a number here. As text they stay.
@@ -150,14 +150,30 @@ impl RowReader {
         have: &[Column],
         ignore_case: bool,
     ) -> io::Result<Vec<Column>> {
-        let layout = self.layout(label, have, ignore_case)?;
-        let mut out: Vec<Column> = layout.cols.into_iter().map(|(_, c)| c).collect();
+        let layout = self.places(label, have, ignore_case)?;
+        let mut out: Vec<Column> = layout.cols.iter().map(|(i, _)| have[*i].clone()).collect();
         if let Some(i) = layout.soft_delete {
             if !out.iter().any(|c| c.name == have[i].name) {
                 out.push(have[i].clone());
             }
         }
         Ok(out)
+    }
+
+    /// Fails when the IDs of the index are numbers and its column has texts. Some of them could look like
+    /// numbers, and the first that does not may come long after the first copy.
+    pub fn check_id(&self, label: &str, kind: ColumnKind) -> io::Result<()> {
+        if self.mapper.has_string_ids() || kind == ColumnKind::Number {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "{label}: the column `{}` is not a number; {}",
+                self.id_name(),
+                self.mapper.text_id_hint()
+            ),
+        ))
     }
 
     /// Name of the ID column.
@@ -167,6 +183,12 @@ impl RowReader {
 
     /// Finds this reader's columns in a row layout. `label` names the table or query in errors.
     pub fn layout(&self, label: &str, have: &[Column], ignore_case: bool) -> io::Result<RowLayout> {
+        let layout = self.places(label, have, ignore_case)?;
+        self.check_id(label, have[layout.id].kind)?;
+        Ok(layout)
+    }
+
+    fn places(&self, label: &str, have: &[Column], ignore_case: bool) -> io::Result<RowLayout> {
         let find = |name: &str| {
             have.iter().position(|c| {
                 if ignore_case {
@@ -184,11 +206,18 @@ impl RowReader {
         for (name, required) in &self.wanted {
             match find(name) {
                 Some(i) => {
-                    // An ID keeps its exact text, which deletes and updates arrive with.
-                    let as_text = name == self.mapper.id_name();
                     let kind = match have[i].kind {
-                        _ if as_text => ColumnKind::Text,
-                        ColumnKind::Text if self.mapper.is_filter(name) => ColumnKind::TextOrList,
+                        // An ID keeps its exact text, which deletes and updates arrive with.
+                        _ if name == self.mapper.id_name() => ColumnKind::Text,
+                        ColumnKind::Text if self.mapper.kind_of(name).is_some() => {
+                            ColumnKind::TextOrList
+                        }
+                        // MySQL has `tinyint(1)` for yes and no, and for small numbers.
+                        ColumnKind::Bool
+                            if self.mapper.kind_of(name) == Some(FieldKind::Number) =>
+                        {
+                            ColumnKind::Number
+                        }
                         kind => kind,
                     };
                     cols.push((i, Column { name: name.clone(), kind }));
@@ -197,12 +226,13 @@ impl RowReader {
                 None => {}
             }
         }
-        let id_name = self.mapper.id_name();
+        let id = self.mapper.id_name();
+        let id = find(id).ok_or_else(|| missing(id))?;
         let soft_delete = match &self.soft_delete_col {
             Some(c) => Some(find(c).ok_or_else(|| missing(c))?),
             None => None,
         };
-        Ok(RowLayout { id: find(id_name).ok_or_else(|| missing(id_name))?, cols, soft_delete })
+        Ok(RowLayout { id, cols, soft_delete })
     }
 
     /// `true` when the row is marked deleted. `cell` returns a column's text, or `None` for NULL.
@@ -270,14 +300,8 @@ impl RowReader {
     ) -> io::Result<DocInput> {
         let row = Self::row_map(layout, cell, unchanged);
         let id = row.get(self.mapper.id_name()).cloned().unwrap_or(Value::Null);
-        let (new_id, key) = self.mapper.parse_id(&id).map_err(invalid)?;
-        let patch = DocPatch { id: new_id, key, fields: row };
         let mut doc = prev.clone();
-        self.mapper
-            .apply_patch(&mut doc, &patch.fields)
-            .map_err(|e| invalid(format!("row {id}: {e}")))?;
-        doc.id = patch.id;
-        doc.key = patch.key;
+        self.mapper.apply_row(&mut doc, &row).map_err(|e| invalid(format!("row {id}: {e}")))?;
         Ok(doc)
     }
 }
@@ -318,10 +342,34 @@ mod tests {
         }
     }
 
+    /// A row whose ID changed is searched by the new one, also when a large value is not sent.
+    #[test]
+    fn a_changed_id_is_changed_wherever_it_is() {
+        for (words, old, new) in [("id code", "1700", "1800"), ("text_id title", "ab", "cd")] {
+            let schema = json!({ "fields": { "id": words, "body": "text", "shop": "customer" } });
+            let schema: IndexSchema = serde_json::from_value(schema).unwrap();
+            let mapper = Arc::new(DocMapper::new(&schema));
+            let reader = RowReader::for_index(&mapper, None);
+            let kind = |name| if name == "body" { ColumnKind::Text } else { ColumnKind::Number };
+            let columns = ["id", "body", "shop"].map(|n| Column { name: n.into(), kind: kind(n) });
+            let layout = reader.layout("t", &columns, false).unwrap();
+            let row = |id, body| [Some(id), Some(body), Some("7")];
+            let read = |row: [Option<&str>; 3]| {
+                reader.read_doc(&layout, |i| row[i].map(|v| Cow::Owned(v.to_owned()))).unwrap()
+            };
+            let changed = row(new, "");
+            let cell = |i: usize| changed[i].map(|v| Cow::Owned(v.to_owned()));
+            let before = read(row(old, "long"));
+            let after = reader.read_partial(&layout, cell, |i| i == 1, &before).unwrap();
+            assert_eq!(after, read(row(new, "long")), "{words}");
+            assert!([&after.code, &after.title].contains(&&new.to_owned()), "{after:?}");
+        }
+    }
+
     /// Own fields are read from a table as every other field, in the kinds that databases have.
     #[test]
     fn own_fields_of_a_row_are_read_by_their_kind() {
-        let schema = r#"{"filters": {"price": "number", "tags": "text", "sold_at": "date", "sale": "boolean"}}"#;
+        let schema = r#"{"fields": {"price": "number", "tags": "filter", "sold_at": "date", "sale": "filter"}}"#;
         let schema: IndexSchema = serde_json::from_str(schema).unwrap();
         let reader = RowReader::for_index(&Arc::new(DocMapper::new(&schema)), None);
         let column = |(name, kind): (&str, ColumnKind)| Column { name: name.to_owned(), kind };
@@ -370,6 +418,33 @@ mod tests {
             .contains("no column `tags`"));
     }
 
+    /// Otherwise a text that is no number would stop the first copy at any row, or a change long after it.
+    #[test]
+    fn a_column_of_texts_is_refused_as_the_id_of_an_index_with_numbers() {
+        let layout = |fields: &str, kind| -> Result<ColumnKind, String> {
+            let schema: IndexSchema = serde_json::from_str(fields).unwrap();
+            let reader = RowReader::for_index(&Arc::new(DocMapper::new(&schema)), None);
+            let column = |name: &str, kind| Column { name: name.to_owned(), kind };
+            let columns = [column("uuid", kind), column("id", kind), column("n", ColumnKind::Bool)];
+            // A selection of the columns has their kinds.
+            let selected = reader.select_list("app.t", &columns, false).unwrap();
+            let layout = reader.layout("app.t", &selected, false).map_err(|e| e.to_string())?;
+            let (_, n) = layout.cols.into_iter().find(|(_, c)| c.name == "n").unwrap();
+            Ok(n.kind)
+        };
+        let number = r#"{"fields": {"uuid": "id", "n": "number"}}"#;
+        assert_eq!(layout(number, ColumnKind::Number), Ok(ColumnKind::Number));
+        assert_eq!(
+            layout(number, ColumnKind::Text).unwrap_err(),
+            r#"app.t: the column `uuid` is not a number; for text IDs, write "uuid": "text_id" in `fields`"#
+        );
+        let plain = layout("{}", ColumnKind::Text).unwrap_err();
+        assert!(plain.contains(r#""id": "text_id", "title": "title", "body": "text""#), "{plain}");
+        let text = r#"{"fields": {"uuid": "text_id", "n": "filter"}}"#;
+        for kind in [ColumnKind::Text, ColumnKind::Number] {
+            assert_eq!(layout(text, kind), Ok(ColumnKind::Bool));
+        }
+    }
     /// What a database sends becomes the number that it has, or stays a text for the index to refuse.
     #[test]
     fn a_number_of_a_database_never_becomes_another_one() {

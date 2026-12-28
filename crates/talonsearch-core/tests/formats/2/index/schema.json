@@ -1,0 +1,21 @@
+{
+  "fields": {
+    "sku": "text_id",
+    "name": "title",
+    "summary": "text",
+    "notes": "text",
+    "account": "customer",
+    "kind": "filter",
+    "state": "filter",
+    "made": "date",
+    "price": "number",
+    "tags": "filter"
+  },
+  "language": "french",
+  "synonyms": [
+    [
+      "tasse",
+      "mug"
+    ]
+  ]
+}

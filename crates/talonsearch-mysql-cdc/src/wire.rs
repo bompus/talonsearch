@@ -4,7 +4,7 @@
 //! `COM_REGISTER_SLAVE` + `COM_BINLOG_DUMP` row-based CDC streaming.
 
 use crate::binlog::MYSQL_TYPE_BIT;
-use crate::{mysql_kind, BinlogCheckpoint, MysqlCdcProcessor};
+use crate::{mysql_kind, mysql_kind_by_name, BinlogCheckpoint, MysqlCdcProcessor};
 use ring::digest;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
@@ -14,7 +14,7 @@ use talonsearch_cdc_common::followed::{OnRow, ReadRows};
 use talonsearch_cdc_common::net::DbStream;
 use talonsearch_cdc_common::ops::{COMPACT_EVERY, SAVE_EVERY};
 use talonsearch_cdc_common::{
-    connect_tcp, default_cdc_threads, is_connection_error, parse_db_url, Column,
+    connect_tcp, default_cdc_threads, is_connection_error, parse_db_url, Column, ColumnKind,
 };
 pub use talonsearch_cdc_common::{ParsedDbUrl as ParsedMysqlUrl, SslMode};
 
@@ -701,8 +701,13 @@ fn parse_column_def(pkt: &[u8]) -> io::Result<(Column, u8)> {
     }
     // org_name (lenenc), then 0x0c, charset (2), length (4) and the type byte.
     let (len, consumed) = read_lenenc_slice(&pkt[pos..])?;
-    let type_byte = pkt.get(pos + consumed + len as usize + 7).copied().unwrap_or(253);
-    Ok((Column { name, kind: mysql_kind(type_byte) }, type_byte))
+    let at = pos + consumed + len as usize;
+    let type_byte = pkt.get(at + 7).copied().unwrap_or(253);
+    // After the type come the flags, of which 32 is `unsigned`.
+    let is_bool =
+        matches!(pkt.get(at + 3..at + 9), Some([1, 0, 0, 0, 1, flags]) if flags & 32 == 0);
+    let kind = if is_bool { ColumnKind::Bool } else { mysql_kind(type_byte) };
+    Ok((Column { name, kind }, type_byte))
 }
 
 /// A `BIT` comes as bytes, and becomes the number that the binlog has for it.
@@ -960,13 +965,13 @@ fn introspect_table_columns(
                 let mut labels = Vec::with_capacity(rows.len());
                 let mut charsets = Vec::new();
                 let label = format!("{schema}.{table}");
-                let id_name = processor.targets.table(&label).map(|(r, _)| r.id_name().to_owned());
+                let reader = processor.targets.table(&label).map(|(reader, _)| reader.clone());
                 for r in rows {
                     let cname = r.first().and_then(Clone::clone).unwrap_or_default();
                     let raw_type = r.get(1).and_then(|o| o.as_deref()).unwrap_or("");
                     let ctype_low = raw_type.to_ascii_lowercase();
-                    let is_id = id_name.as_ref().is_some_and(|id| id.eq_ignore_ascii_case(&cname));
-                    if is_id && ctype_low.starts_with("binary") {
+                    let id = reader.as_ref().filter(|r| r.id_name().eq_ignore_ascii_case(&cname));
+                    if id.is_some() && ctype_low.starts_with("binary") {
                         // The binlog leaves zero bytes at the end out, and a query does not.
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidInput,
@@ -974,6 +979,9 @@ fn introspect_table_columns(
                                 "{label}: the ID column {cname} is {raw_type}, whose values differ between a copy and a change; use a column of another type, such as varbinary or varchar"
                             ),
                         ));
+                    }
+                    if let Some(reader) = id {
+                        reader.check_id(&label, mysql_kind_by_name(raw_type))?;
                     }
                     if let Some(charset) = r.get(2).cloned().flatten() {
                         charsets.push((cname.to_lowercase(), charset));

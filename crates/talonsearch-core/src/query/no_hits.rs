@@ -3,6 +3,7 @@
 use crate::analyzer::lowercase;
 use crate::combined::{in_fields, text_of, Lists};
 use crate::doc::{FieldMask, FieldWeights, NoHits, QueryKind, SearchRequest, WordCount};
+use crate::fields::Group;
 use crate::schema::IndexSchema;
 use rustc_hash::FxHashSet;
 use std::io;
@@ -43,30 +44,21 @@ pub(super) fn explain(
     let excludes = has_none || !req.exclude_terms.is_empty();
     let without_excluded = (excludes && documents > 0).then(|| count(ask(wanted))).transpose()?;
 
-    let weights = req.field_weights.map(FieldWeights::sanitized);
-    let f = &schema.fields;
-    let fields: Vec<String> = [
-        ("title", &f.title, weights.map(|w| w.title)),
-        ("code", &f.code, weights.map(|w| w.code)),
-        ("body", &f.body, weights.map(|w| w.body)),
-    ]
-    .into_iter()
-    .zip(0..)
-    .filter(|((_, _, weight), place)| field_mask.has(*place) && weight.is_none_or(|w| w > 0.0))
-    .flat_map(
-        |((name, sources, _), _)| {
-            if sources.is_empty() {
-                vec![name.to_owned()]
-            } else {
-                sources.0.clone()
-            }
-        },
-    )
-    .collect();
-
-    // A field can be stored under its own name and be part of a text that is searched.
-    let in_text = |name: &String| [&f.title, &f.code, &f.body].iter().any(|s| s.0.contains(name));
-    let not_searched = schema.stored.iter().filter(|name| !in_text(name)).cloned().collect();
+    let mut weights = req.field_weights.map(FieldWeights::sanitized);
+    let fields: Vec<String> = Group::ALL
+        .into_iter()
+        .zip(0..)
+        .filter(|(_, place)| field_mask.has(*place))
+        .filter(|(group, _)| weights.as_mut().is_none_or(|w| *group.weight(w) > 0.0))
+        .flat_map(|(group, _)| schema.fields.group(group))
+        .map(|(name, _)| name.to_owned())
+        .collect();
+    let not_searched = schema
+        .fields
+        .iter()
+        .filter(|(_, role)| role.group.is_none() && !role.is_id && !role.is_customer)
+        .map(|(name, _)| name.to_owned())
+        .collect();
 
     let missing: Vec<&str> =
         words.iter().filter(|w| w.documents == 0).map(|w| w.word.as_str()).collect();
@@ -251,8 +243,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("talon_no_hits_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let schema = json!({
-            "fields": { "title": "name", "body": ["about", "use"], "tenant_id": "account" },
-            "stored": ["price", "use"],
+            "fields": {
+                "id": "id", "name": "title", "about": "text", "use": "text", "account": "customer", "price": "keep",
+            },
             "synonyms": [["lantern", "lamp"]],
         });
         let schema: IndexSchema = serde_json::from_value(schema).unwrap();
@@ -283,14 +276,14 @@ mod tests {
             assert_eq!(
                 ask("mug AND hiking -tea", one.clone(), true),
                 json!({
-                    "reason": "no document that the filter allows has `hiking` in name, code, about, use",
+                    "reason": "no document that the filter allows has `hiking` in name, about, use",
                     "documents": 2,
                     "words": [
                         { "word": "mug", "documents": 2 },
                         { "word": "hiking", "documents": 0 },
                     ],
                     "without_excluded": 0,
-                    "fields": ["name", "code", "about", "use"],
+                    "fields": ["name", "about", "use"],
                     "not_searched": ["price"],
                 })
             );
@@ -299,10 +292,7 @@ mod tests {
             assert_eq!(secret["words"], json!([{ "word": "secret", "documents": 0 }]));
             assert_eq!(secret["documents"], 2);
             for (q, reason) in [
-                (
-                    "hiking camping",
-                    "no document has `hiking` or `camping` in name, code, about, use",
-                ),
+                ("hiking camping", "no document has `hiking` or `camping` in name, about, use"),
                 ("@name coffee", "no document has `coffee` in name"),
                 (
                     "\"mug red\"",
@@ -312,12 +302,12 @@ mod tests {
                 ("*ed* *lue*", "no document has all the words together"),
                 ("mug hiking -red -blue", "every document that matches has an excluded word"),
                 ("* -mug -lamp", "every document that matches has an excluded word"),
-                ("hik*", "no document has `hik*` in name, code, about, use"),
-                ("*iki*", "no document has `*iki*` in name, code, about, use"),
-                ("hiking~1", "no document has `hiking~1` in name, code, about, use"),
+                ("hik*", "no document has `hik*` in name, about, use"),
+                ("*iki*", "no document has `*iki*` in name, about, use"),
+                ("hiking~1", "no document has `hiking~1` in name, about, use"),
                 ("?!", "the search has no word to look for"),
                 ("\"\"", "the search has no word to look for"),
-                ("\"lantern\"", "no document has `lantern` in name, code, about, use"),
+                ("\"lantern\"", "no document has `lantern` in name, about, use"),
             ] {
                 assert_eq!(ask(q, json!({}), true)["reason"], reason, "{q}");
             }
@@ -326,7 +316,7 @@ mod tests {
             for (query, reason, without) in [
                 (
                     json!({ "all": [terms(json!(["mug"])), part("phrase", "terms", json!(["red", "tea"]))] }),
-                    "no document has `\"red tea\"` in name, code, about, use",
+                    "no document has `\"red tea\"` in name, about, use",
                     Value::Null,
                 ),
                 (
@@ -336,12 +326,12 @@ mod tests {
                 ),
                 (
                     json!({ "any": [terms(json!(["hiking", "tent"])), part("infix", "needle", json!("zz"))] }),
-                    "no document has `hiking` or `tent` or `*zz*` in name, code, about, use",
+                    "no document has `hiking` or `tent` or `*zz*` in name, about, use",
                     Value::Null,
                 ),
                 (
                     json!({ "all": [{ "kind": "terms", "terms": ["coffee"], "field_mask": "title" }, terms(json!(["mug"]))] }),
-                    "no document has `@title coffee` in name, code, about, use",
+                    "no document has `@title coffee` in name, about, use",
                     Value::Null,
                 ),
                 (
@@ -352,8 +342,8 @@ mod tests {
             ] {
                 let mut query = query;
                 query["kind"] = json!("combined");
-                let asked = json!({ "query": query, "explain": true });
-                let asked: SearchRequest = serde_json::from_value(asked).unwrap();
+                let query = serde_json::from_value(query).unwrap();
+                let asked = SearchRequest { query, explain: true, ..SearchRequest::default() };
                 asked.check_size().unwrap();
                 let why = serde_json::to_value(engine.search(&asked).unwrap().no_hits).unwrap();
                 assert_eq!(why["reason"], reason, "{asked:?}");

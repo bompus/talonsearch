@@ -46,7 +46,9 @@ fn a_long_way_into_an_order_takes_little_memory() {
     for is_same in [true, false] {
         let engines: Vec<TalonEngine> = (0..4)
             .map(|index| {
-                let schema = serde_json::from_value(json!({ "filters": { "brand": "text" } }));
+                let schema = serde_json::from_value(
+                    json!({ "fields": { "title": "title", "brand": "filter" } }),
+                );
                 let path = dir.join(format!("{is_same}-{index}"));
                 let engine = TalonEngine::create_empty(&path, schema.unwrap()).unwrap();
                 let brand = |id: u64| {

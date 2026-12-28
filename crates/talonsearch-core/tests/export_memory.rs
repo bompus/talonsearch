@@ -3,7 +3,7 @@
 #![cfg(target_os = "linux")]
 
 use std::io::Write;
-use talonsearch_core::{DocInput, IndexSchema, StoredDocs, TalonEngine};
+use talonsearch_core::{DocInput, FieldList, IndexSchema, StoredDocs, TalonEngine};
 
 /// The process's own memory now, in MiB.
 fn own_memory() -> usize {
@@ -35,7 +35,10 @@ impl Write for Counter {
 fn texts_that_pack_well_are_not_all_unpacked_at_once() {
     let dir = std::env::temp_dir().join(format!("talon_export_memory_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let schema = IndexSchema { stored: vec!["log".into()], ..IndexSchema::default() };
+    let schema = IndexSchema {
+        fields: FieldList::new([("title", "title"), ("log", "keep")]).unwrap(),
+        ..IndexSchema::default()
+    };
     let eng = TalonEngine::create_empty(&dir, schema).unwrap();
     let doc = |id: u64, kib: usize| DocInput {
         id,

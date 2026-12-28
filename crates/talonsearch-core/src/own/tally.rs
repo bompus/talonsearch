@@ -4,7 +4,9 @@
 //! picks what the answer lists, so every count is that of all documents.
 
 use super::bits::{len, Words};
-use super::counts::{to_value, By, FieldCounts, LeftOut, OwnCount, RangeCount, ValueCount};
+use super::counts::{
+    text_value, to_value, By, FieldCounts, LeftOut, OwnCount, RangeCount, ValueCount,
+};
 use super::file::OwnColumn;
 use super::filter::OwnFilter;
 use super::segment::narrow;
@@ -639,8 +641,9 @@ pub(crate) fn finish(
             shown_sum = top.iter().map(|k| k.1).sum::<u64>();
             let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
             shown = OwnFilter::any_text(wanted, top.iter().map(|k| text(k.0)));
-            let list =
-                top.iter().map(|(t, count)| ValueCount { value: text(t).into(), count: *count });
+            let list = top
+                .iter()
+                .map(|(t, count)| ValueCount { value: text_value(&text(t)), count: *count });
             counts.values = Some(list.collect());
         }
         By::Value => {

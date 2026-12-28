@@ -10,17 +10,13 @@ final class JsonBatches
     private const MAX_DOCS = 20_000;
     private const MAX_BYTES = 16 * 1024 * 1024;
     private const SEARCH_OPTIONS = [
-        'limit', 'offset', 'filter', 'exclude_terms', 'field_weights', 'sort_by', 'need_exact_total',
-        'need_facets', 'facets', 'sort', 'after', 'enable_proximity_boost', 'highlight', 'include_docs', 'highlight_pre',
+        'limit', 'offset', 'filter', 'exclude_terms', 'weights', 'need_exact_total', 'facets',
+        'sort', 'after', 'enable_proximity_boost', 'highlight', 'include_docs', 'highlight_pre',
         'highlight_post', 'snippet_chars', 'explain', 'profile', 'correct_typos',
         'suggest_spelling', 'strict_syntax', 'search_timeout_ms',
     ];
-    private const IDS_OPTIONS = ['filter', 'exclude_terms', 'field_weights', 'correct_typos', 'strict_syntax', 'limit', 'search_timeout_ms'];
+    private const IDS_OPTIONS = ['filter', 'exclude_terms', 'weights', 'correct_typos', 'strict_syntax', 'limit', 'search_timeout_ms'];
     private const COMPLETE_OPTIONS = ['limit', 'filter', 'search_timeout_ms'];
-    private const FILTERS = [
-        'tenant_id', 'tenant_ids', 'status', 'statuses', 'exclude_statuses', 'category', 'categories',
-        'exclude_categories', 'year_min', 'year_max',
-    ];
 
     /**
      * Yields JSON arrays small enough for one request. Accepts one document (an array with string
@@ -155,9 +151,7 @@ final class JsonBatches
     {
         foreach ($options as $name => $_) {
             if (!in_array($name, $known, true)) {
-                $hint = in_array($name, self::FILTERS, true)
-                    ? "write it as ['filter' => ['{$name}' => ...]]"
-                    : self::closestOption((string) $name, $known);
+                $hint = self::closestOption((string) $name, $known);
                 throw new \InvalidArgumentException("{$call}: unknown option `{$name}`; {$hint}");
             }
         }
@@ -186,7 +180,7 @@ final class JsonBatches
         }
         return $best !== null
             ? "did you mean `{$best}`?"
-            : 'the options are ' . implode(', ', $options);
+            : 'the options are ' . implode(', ', $options) . '; a field to filter by goes into `filter`';
     }
 
     /** @param int|string|iterable<int|string> $ids @return list<int|string> */

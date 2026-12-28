@@ -7,7 +7,11 @@ import os from "node:os";
 import path from "node:path";
 import { TalonHttpClient } from "../packages/talonsearch/src/http.ts";
 import { TalonNativeIndex } from "../packages/talonsearch/src/native.ts";
-import type { SearchResponse, SimpleSearchOptions } from "../packages/talonsearch/src/types.ts";
+import type {
+  IndexSchema,
+  SearchResponse,
+  SimpleSearchOptions,
+} from "../packages/talonsearch/src/types.ts";
 import { addressOf } from "../packages/talonsearch/test/address.ts";
 
 const ROOT = path.resolve(import.meta.dir, "..");
@@ -32,7 +36,10 @@ const DOCS = [
   { id: 5, title: "हिन दी", body: "கல லூரி co operate" },
   { id: 6, title: "co\u00ADoperate", body: "" },
 ];
-const SCHEMA = { synonyms: [["café", "bistró"]] };
+const SCHEMA: IndexSchema = {
+  fields: { title: "title", code: "code", body: "text", status: "filter" },
+  synonyms: [["café", "bistró"]],
+};
 
 type Search = [q: string, options: SimpleSearchOptions, ids: number[]];
 const ACCENTED = [1, 2, 3];

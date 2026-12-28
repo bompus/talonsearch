@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
-use talonsearch_cdc_common::followed::{inner_query, require_same_text, Gate};
+use talonsearch_cdc_common::followed::{inner_query, Gate};
 use talonsearch_cdc_common::{write_atomic_file, Column, RowLayout, RowReader, TableMapping};
 use talonsearch_core::mapping::xxh64;
 use talonsearch_core::{
@@ -346,9 +346,6 @@ impl Database {
                 return Ok(());
             }
             let doc = reader.read_doc(layout, cell)?;
-            if src.follow.is_some() {
-                require_same_text(&doc, cell(layout.id_index()).as_deref(), self.dialect())?;
-            }
             if !has_unique_ids && !ids.insert(doc.id) {
                 let id = if doc.key.is_empty() { doc.id.to_string() } else { doc.key };
                 return Err(fail(format!(
@@ -378,7 +375,7 @@ impl Database {
                  ORDER BY 1, 2, a.attnum"
             }
             Self::Mysql(_) => {
-                "SELECT c.TABLE_SCHEMA, c.TABLE_NAME, c.COLUMN_NAME, c.DATA_TYPE, c.COLUMN_KEY = 'PRI' \
+                "SELECT c.TABLE_SCHEMA, c.TABLE_NAME, c.COLUMN_NAME, c.COLUMN_TYPE, c.COLUMN_KEY = 'PRI' \
                  FROM INFORMATION_SCHEMA.COLUMNS c JOIN INFORMATION_SCHEMA.TABLES t \
                  ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME \
                  WHERE c.TABLE_SCHEMA = DATABASE() AND t.TABLE_TYPE = 'BASE TABLE' \

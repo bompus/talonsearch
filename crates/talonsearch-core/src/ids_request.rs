@@ -1,8 +1,9 @@
 //! How a caller asks for the IDs of all matching documents, over HTTP and through the C library.
 
-use crate::doc::{missing_tenant, FieldWeights, FilterSpec, ParsedSearchRequest, QueryKind};
+use crate::doc::{FieldWeights, FilterSpec, ParsedSearchRequest, QueryKind};
 use crate::json::read_json;
 use crate::mapping::DocMapper;
+use crate::own;
 use crate::SearchRequest;
 use serde::Deserialize;
 
@@ -24,7 +25,7 @@ pub struct IdsRequest {
     pub unset_filters: Vec<String>,
     #[serde(default)]
     pub exclude_terms: Vec<String>,
-    #[serde(default)]
+    #[serde(default, rename = "weights", with = "own::inner::one")]
     pub field_weights: Option<FieldWeights>,
     #[serde(default)]
     pub correct_typos: bool,
@@ -48,12 +49,7 @@ impl IdsRequest {
     /// The search and the most IDs to return, for [`crate::EngineCore::search_ids`]. An error says why it is
     /// refused.
     pub fn into_search(self, mapper: &DocMapper) -> Result<(SearchRequest, Option<u64>), String> {
-        if let Some(k) = self.unset_filters.iter().find(|k| mapper.is_tenant_filter(k)) {
-            return Err(missing_tenant(k));
-        }
-        if let Some(weights) = &self.field_weights {
-            weights.validate().map_err(str::to_owned)?;
-        }
+        mapper.refuse_unset_filters(&self.unset_filters)?;
         let parsed = ParsedSearchRequest {
             strict_syntax: self.strict_syntax,
             filter: self.filter,

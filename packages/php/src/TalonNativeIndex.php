@@ -18,13 +18,9 @@ final class TalonNativeIndex
     private const FAST_MAX_LIMIT = 256;
     private const FLAG_EXACT_TOTAL = 1;
     private const FLAG_PROXIMITY = 2;
-    private const FLAG_HAS_TENANT = 4;
-    private const FLAG_HAS_YEAR_MIN = 8;
-    private const FLAG_HAS_YEAR_MAX = 16;
-    /** In the bits above the flags. */
-    private const FAST_SORTS = ['relevance' => 0, 'id_asc' => 32, 'id_desc' => 64, 'year_desc' => 96, 'year_asc' => 128];
-    private const FAST_NUMBERS = ['tenant_id' => true, 'year_min' => true, 'year_max' => true];
-    private const FAST_TEXTS = ['status' => true, 'category' => true];
+    private const FLAG_HAS_CUSTOMER = 4;
+    /** What a search without JSON can say. */
+    private const FAST_OPTIONS = ['limit', 'filter', 'need_exact_total', 'enable_proximity_boost'];
 
     private const CDEF = <<<'C'
         typedef struct TalonEngine TalonEngine;
@@ -34,16 +30,12 @@ final class TalonNativeIndex
         TalonEngine* talon_open(const char* index_dir);
         TalonEngine* talon_upgrade(const char* index_dir);
         TalonEngine* talon_open_read_only_live(const char* index_dir);
-        uint32_t talon_search_fast(
+        uint32_t talon_search_customer(
             TalonEngine* handle,
             const char* query,
             uint32_t limit,
             uint32_t flags,
-            uint32_t tenant_id,
-            uint32_t year_min,
-            uint32_t year_max,
-            const char* status,
-            const char* category,
+            uint32_t customer,
             uint64_t* out_ids,
             float* out_scores,
             uint64_t* out_total
@@ -67,7 +59,9 @@ final class TalonNativeIndex
     private CData $fastIds;
     private CData $fastScores;
     private CData $fastTotal;
-    private bool $stringIds;
+    private bool $hasTextIds;
+    /** The field that keeps customers apart. */
+    private ?string $customer;
 
     private function __construct(FFI $ffi, CData $handle)
     {
@@ -76,7 +70,9 @@ final class TalonNativeIndex
         $this->fastIds = $ffi->new('uint64_t[' . self::FAST_MAX_LIMIT . ']');
         $this->fastScores = $ffi->new('float[' . self::FAST_MAX_LIMIT . ']');
         $this->fastTotal = $ffi->new('uint64_t[1]');
-        $this->stringIds = ($this->stats()['schema']['id_type'] ?? null) === 'string';
+        $fields = $this->stats()['schema']['fields'];
+        $this->hasTextIds = self::nameWith($fields, 'text_id') !== null;
+        $this->customer = self::nameWith($fields, 'customer');
     }
 
     public function __destruct()
@@ -227,85 +223,37 @@ final class TalonNativeIndex
     }
 
     /**
-     * `facets` counts the values of fields in `filters` of the index, such as `['brand', ['field' => 'price',
-     * 'buckets' => [10, 50]]]`, answered in `counts`. `sort` orders the hits by them: `['-price', 'id']`,
+     * `facets` counts the values of a `filter`, `number` or `date`, such as `['brand', ['field' => 'price',
+     * 'buckets' => [10, 50]]]`, answered in `facets`. `sort` orders the hits by them: `['-price', 'id']`,
      * with `-` for the largest first. A full page has `next` when `sort` ends
      * with `id`: `after` takes it for the page after it, which can be empty.
      *
-     * @param array<string, mixed> $options limit, offset, filter, need_exact_total, need_facets, facets, sort, after, enable_proximity_boost, highlight, include_docs, correct_typos, suggest_spelling, strict_syntax, search_timeout_ms (2000 when left out, 0 for no limit)
-     * @return array{hits: list<array<string, mixed>>, total_hits: int, facets?: array<string, mixed>|null, corrected?: list<array{word: string, taken_for: string}>, did_you_mean?: string, no_hits?: array<string, mixed>}
+     * @param array<string, mixed> $options limit, offset, filter, weights, need_exact_total, facets, sort, after, enable_proximity_boost, highlight, include_docs, correct_typos, suggest_spelling, strict_syntax, search_timeout_ms (2000 when left out, 0 for no limit)
+     * @return array{hits: list<array<string, mixed>>, total_hits: int, facets?: array<string, mixed>, corrected?: list<array{word: string, taken_for: string}>, did_you_mean?: string, no_hits?: array<string, mixed>}
      */
     public function search(string $query, array $options = []): array
     {
         $h = $this->requireHandle();
         JsonBatches::checkSearchOptions($options);
-        $limit = max(1, (int) ($options['limit'] ?? 20));
-        $offset = max(0, (int) ($options['offset'] ?? 0));
-        $rawFilter = $options['filter'] ?? null;
-        if ($rawFilter !== null && !is_array($rawFilter)) {
+        if (isset($options['filter']) && !is_array($options['filter'])) {
             throw new InvalidArgumentException('filter must be an associative array');
         }
-        /** @var array<string, mixed> $filter */
-        $filter = $rawFilter ?? [];
         if (str_contains($query, "\0")) {
             throw new InvalidArgumentException('query must not contain NUL bytes');
         }
-        $needExact = (bool) ($options['need_exact_total'] ?? false);
-        $needFacets = (bool) ($options['need_facets'] ?? false);
-        $proximity = (bool) ($options['enable_proximity_boost'] ?? true);
-        $highlight = (bool) ($options['highlight'] ?? false);
-        $includeDocs = (bool) ($options['include_docs'] ?? false);
-        $explain = (bool) ($options['explain'] ?? false);
-        $profile = (bool) ($options['profile'] ?? false);
-        $correctTypos = (bool) ($options['correct_typos'] ?? false);
-        $suggestSpelling = (bool) ($options['suggest_spelling'] ?? false);
-        $strictSyntax = (bool) ($options['strict_syntax'] ?? false);
-        $sort = self::FAST_SORTS[(string) ($options['sort_by'] ?? 'relevance')] ?? null;
-        // The binary fast path returns only integer IDs.
-        $hasExtendedFilter = $this->stringIds || !self::isFastFilter($filter);
-        $hasExtendedOpts = $explain
-            || $profile
-            || $correctTypos
-            || $suggestSpelling
-            || $strictSyntax
-            || isset($options['field_weights'])
-            || isset($options['facets'])
-            || isset($options['sort'])
-            || isset($options['after'])
-            || $sort === null
-            || !empty($options['exclude_terms'])
-            || isset($options['highlight_pre'])
-            || isset($options['highlight_post'])
-            || isset($options['snippet_chars'])
-            || isset($options['search_timeout_ms'])
-            || $hasExtendedFilter;
-
-        if ($limit <= self::FAST_MAX_LIMIT && $offset === 0 && !$needFacets && !$highlight && !$includeDocs && !$hasExtendedOpts) {
-            $hasTenant = isset($filter['tenant_id']);
-            $hasYearMin = isset($filter['year_min']);
-            $hasYearMax = isset($filter['year_max']);
-            $flags = $sort
-                | ($needExact ? self::FLAG_EXACT_TOTAL : 0)
-                | ($proximity ? self::FLAG_PROXIMITY : 0)
-                | ($hasTenant ? self::FLAG_HAS_TENANT : 0)
-                | ($hasYearMin ? self::FLAG_HAS_YEAR_MIN : 0)
-                | ($hasYearMax ? self::FLAG_HAS_YEAR_MAX : 0);
-            $tenantId = $filter['tenant_id'] ?? 0;
-            $yearMin = $filter['year_min'] ?? 0;
-            $yearMax = $filter['year_max'] ?? 0;
-            $status = $filter['status'] ?? null;
-            $category = $filter['category'] ?? null;
-
-            $n = (int) $this->ffi->talon_search_fast(
+        $given = JsonBatches::dropEmptyFilter(array_filter($options, static fn(mixed $v): bool => $v !== null));
+        $given['limit'] = max(1, (int) ($given['limit'] ?? 20));
+        $customer = $this->fastCustomer($given);
+        if ($customer !== null) {
+            $flags = (($given['need_exact_total'] ?? false) ? self::FLAG_EXACT_TOTAL : 0)
+                | (($given['enable_proximity_boost'] ?? true) ? self::FLAG_PROXIMITY : 0)
+                | (isset($given['filter']) ? self::FLAG_HAS_CUSTOMER : 0);
+            $n = (int) $this->ffi->talon_search_customer(
                 $h,
                 $query,
-                $limit,
+                $given['limit'],
                 $flags,
-                $tenantId,
-                $yearMin,
-                $yearMax,
-                $status,
-                $category,
+                $customer,
                 $this->fastIds,
                 $this->fastScores,
                 $this->fastTotal,
@@ -313,7 +261,7 @@ final class TalonNativeIndex
             if ($n === 0) {
                 $err = $this->ffi->talon_last_error();
                 if ($err !== null && $err !== '') {
-                    throw new RuntimeException("talon_search_fast failed: {$err}");
+                    throw new RuntimeException("talon_search_customer failed: {$err}");
                 }
             }
             $hits = [];
@@ -329,37 +277,48 @@ final class TalonNativeIndex
             ];
         }
 
-        $cmd = [
-            'op' => 'search_parsed',
-            'q' => $query,
-            'limit' => $limit,
-            'offset' => $offset,
-        ];
-        // Only what the caller turned on, as reading each option takes time.
-        $cmd += array_filter([
-            'need_exact_total' => $needExact,
-            'need_facets' => $needFacets,
-            'highlight' => $highlight,
-            'include_docs' => $includeDocs,
-            'explain' => $explain,
-            'profile' => $profile,
-            'correct_typos' => $correctTypos,
-            'suggest_spelling' => $suggestSpelling,
-            'strict_syntax' => $strictSyntax,
-        ]);
-        if (!$proximity) {
-            $cmd['enable_proximity_boost'] = false;
-        }
-        if ($filter !== []) {
-            $cmd['filter'] = $filter;
-        }
-        foreach (['exclude_terms', 'field_weights', 'sort_by', 'facets', 'sort', 'after', 'highlight_pre', 'highlight_post', 'snippet_chars', 'search_timeout_ms'] as $optKey) {
-            if (array_key_exists($optKey, $options) && $options[$optKey] !== null) {
-                $cmd[$optKey] = $options[$optKey];
+        /** @var array{hits: list<array<string, mixed>>, total_hits: int, facets?: array<string, mixed>, corrected?: list<array{word: string, taken_for: string}>, did_you_mean?: string, no_hits?: array<string, mixed>} */
+        return $this->execJson(['op' => 'search', 'q' => $query] + $given)['search'];
+    }
+
+    /**
+     * The customer that a search is for, 0 when it names none, and null when it needs JSON.
+     *
+     * @param array<string, mixed> $given
+     */
+    private function fastCustomer(array $given): ?int
+    {
+        foreach ($given as $name => $value) {
+            // An option that is off changes nothing.
+            if ($value !== false && !in_array($name, self::FAST_OPTIONS, true)) {
+                return null;
             }
         }
-        /** @var array{hits: list<array<string, mixed>>, total_hits: int, facets?: array<string, mixed>|null, corrected?: list<array{word: string, taken_for: string}>, did_you_mean?: string, no_hits?: array<string, mixed>} */
-        return $this->execJson($cmd)['search'];
+        // The call without JSON returns numbers as IDs.
+        if ($given['limit'] > self::FAST_MAX_LIMIT || $this->hasTextIds) {
+            return null;
+        }
+        $filter = $given['filter'] ?? [];
+        if ($filter === []) {
+            return 0;
+        }
+        $customer = count($filter) === 1 && $this->customer !== null ? $filter[$this->customer] ?? null : null;
+        return is_int($customer) && $customer >= 0 && $customer <= 4294967295 ? $customer : null;
+    }
+
+    /**
+     * The field that has this word in the settings of the index.
+     *
+     * @param array<string, string|array{is: string}> $fields
+     */
+    private static function nameWith(array $fields, string $word): ?string
+    {
+        foreach ($fields as $name => $given) {
+            if (in_array($word, explode(' ', is_array($given) ? $given['is'] : $given), true)) {
+                return (string) $name;
+            }
+        }
+        return null;
     }
 
     /**
@@ -371,7 +330,7 @@ final class TalonNativeIndex
      */
     public function searchStructured(array $request): array
     {
-        return $this->execJson(['op' => 'search', 'request' => JsonBatches::dropEmptyFilter($request)])['search'];
+        return $this->execJson(['op' => 'search'] + JsonBatches::dropEmptyFilter($request))['search'];
     }
 
     /**
@@ -400,7 +359,7 @@ final class TalonNativeIndex
      * A number above PHP_INT_MAX comes as text.
      *
      * @param string|array<string, mixed> $query a search as text, or a structured one: `['kind' => ...]`
-     * @param array<string, mixed> $options filter, exclude_terms, field_weights, correct_typos, strict_syntax, limit, search_timeout_ms
+     * @param array<string, mixed> $options filter, exclude_terms, weights, correct_typos, strict_syntax, limit, search_timeout_ms
      * @return array{ids: list<int|string>, total_hits: int, corrected?: list<array{word: string, taken_for: string}>}
      */
     public function searchIds(string|array $query, array $options = []): array
@@ -683,24 +642,6 @@ final class TalonNativeIndex
             throw new RuntimeException("TalonNativeIndex::{$op} failed: {$msg}");
         }
         return new self($ffi, $handle);
-    }
-
-    /**
-     * Whether the binary call can say exactly this. The engine reads any other filter as JSON.
-     *
-     * @param array<mixed> $filter
-     */
-    private static function isFastFilter(array $filter): bool
-    {
-        foreach ($filter as $key => $val) {
-            $isFast = isset(self::FAST_NUMBERS[$key])
-                ? is_int($val) && $val >= 0 && $val <= 4294967295
-                : isset(self::FAST_TEXTS[$key]) && is_string($val) && !str_contains($val, "\0");
-            if (!$isFast) {
-                return false;
-            }
-        }
-        return true;
     }
 
     private static function loadLibrary(?string $explicitPath): FFI

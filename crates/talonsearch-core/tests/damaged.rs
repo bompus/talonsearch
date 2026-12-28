@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use talonsearch_core::{
     CompleteRequest, DocInput, DocRef, FilterSpec, IdsRequest, IndexSchema, ParsedSearchRequest,
-    SearchRequest, SeveralIndexes, TalonEngine,
+    SearchRequest, SeveralIndexes, SortBy, TalonEngine,
 };
 
 /// Two blocks of eight documents. Those of the first have `mug`, those of the second `cup`, and all `all`.
@@ -22,7 +22,7 @@ fn docs(engine: &TalonEngine, texts: bool) -> Vec<DocInput> {
         };
         let filler = (0..200).map(|_| next()).collect::<Vec<_>>().join(" ");
         let body = format!("all saucers {filler}");
-        json!({ "id": id, "tenant_id": n, "title": format!("{word} {n}"), "body": body })
+        json!({ "id": id, "customer": n, "title": format!("{word} {n}"), "body": body })
     };
     let all: Vec<_> = (1..=16).map(doc).collect();
     engine.mapper().parse_docs(json!(all).to_string().as_bytes()).unwrap()
@@ -39,13 +39,20 @@ fn damage_first_block(root: &Path) {
     std::fs::write(segment.join("docstore.bin"), stored).unwrap();
 }
 
+fn schema(texts: bool) -> IndexSchema {
+    serde_json::from_value(json!({
+        "fields": {
+            "id": if texts { "text_id" } else { "id" }, "title": "title", "body": "text", "customer": "customer",
+        },
+    }))
+    .unwrap()
+}
+
 /// An index whose first block is damaged, and its documents.
 fn damaged(name: &str, texts: bool) -> (PathBuf, TalonEngine, Vec<DocInput>) {
     let root = std::env::temp_dir().join(format!("talon_damaged_{name}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    let kind = if texts { "string" } else { "integer" };
-    let schema: IndexSchema = serde_json::from_value(json!({ "id_type": kind })).unwrap();
-    let engine = TalonEngine::create_empty(&root, schema).unwrap();
+    let engine = TalonEngine::create_empty(&root, schema(texts)).unwrap();
     let docs = docs(&engine, texts);
     engine.upsert(docs.clone()).unwrap();
     engine.flush_l0(1).unwrap();
@@ -57,6 +64,7 @@ fn damaged(name: &str, texts: bool) -> (PathBuf, TalonEngine, Vec<DocInput>) {
 
 fn ask(engine: &TalonEngine, mut req: serde_json::Value) -> SearchRequest {
     req["limit"] = json!(50);
+    engine.mapper().rewrite_search(&mut req).unwrap();
     let req: ParsedSearchRequest = serde_json::from_value(req).unwrap();
     req.into_search_request(engine.mapper()).unwrap()
 }
@@ -141,7 +149,7 @@ fn everything_that_needs_a_damaged_document_fails() {
 fn no_filter_is_applied_with_damaged_bitmaps() {
     let root = std::env::temp_dir().join(format!("talon_bitmaps_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    let engine = TalonEngine::create_empty(&root, IndexSchema::default()).unwrap();
+    let engine = TalonEngine::create_empty(&root, schema(false)).unwrap();
     engine.upsert(docs(&engine, false)).unwrap();
     engine.flush_l0(1).unwrap();
     drop(engine);
@@ -151,24 +159,23 @@ fn no_filter_is_applied_with_damaged_bitmaps() {
     bytes[12..].fill(0xff);
     std::fs::write(&file, bytes).unwrap();
     let engine = TalonEngine::open(&root).unwrap();
-    let filter = json!({ "tenant_id": 3 });
     let refused = |got: Option<std::io::Error>, what: &str| {
         let e = got.unwrap_or_else(|| panic!("{what} has an answer"));
         assert!(e.to_string().contains("roaring.bin is damaged"), "{what}: {e}");
     };
-    for more in [
-        json!({ "filter": filter }),
-        json!({ "filter": { "exclude_statuses": ["draft"] } }),
-        json!({ "need_facets": true }),
-        json!({ "sort_by": "year_desc" }),
+    let filter = FilterSpec { tenant_id: Some(3), ..FilterSpec::default() };
+    let drafts = Some(vec!["draft".into()]);
+    let drafts = FilterSpec { exclude_statuses: drafts, ..FilterSpec::default() };
+    let all = || ask(&engine, json!({ "q": "all" }));
+    for (what, req) in [
+        ("customer", SearchRequest { filter: filter.clone(), ..all() }),
+        ("drafts", SearchRequest { filter: drafts, ..all() }),
+        ("facets", SearchRequest { need_facets: true, ..all() }),
+        ("years", SearchRequest { sort_by: SortBy::YearDesc, ..all() }),
     ] {
-        let mut req = more.clone();
-        req["q"] = json!("all");
-        let req = ask(&engine, req);
-        refused(engine.search(&req).err(), &more.to_string());
-        refused(engine.first_hits(req, None).err(), &more.to_string());
+        refused(engine.search(&req).err(), what);
+        refused(engine.first_hits(req, None).err(), what);
     }
-    let filter: FilterSpec = serde_json::from_value(filter).unwrap();
     let asked = IdsRequest { q: Some("all".into()), filter: filter.clone(), ..Default::default() };
     let (req, limit) = asked.into_search(engine.mapper()).unwrap();
     refused(engine.search_ids(&req, limit).err(), "ids");
@@ -177,7 +184,7 @@ fn no_filter_is_applied_with_damaged_bitmaps() {
     // It would delete nothing of what the source no longer has.
     let sync = engine.sync_begin(filter).unwrap();
     refused(engine.sync_commit(&sync, true).err(), "sync");
-    assert_eq!(engine.search(&ask(&engine, json!({ "q": "all" }))).unwrap().hits.len(), 16);
+    assert_eq!(engine.search(&all()).unwrap().hits.len(), 16);
     drop(engine);
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -222,14 +229,17 @@ fn writing_the_documents_again_makes_the_index_whole() {
 fn the_reason_for_no_hits_needs_no_document() {
     for texts in [false, true] {
         let (root, engine, docs) = damaged(&format!("reason_{texts}"), texts);
-        let prefix = json!({
-            "query": { "kind": "prefix", "prefix": "mu", "highlight": true },
-            "exclude_terms": ["mug"], "explain": true,
-        });
+        let prefix = json!({ "kind": "prefix", "prefix": "mu", "highlight": true });
+        let prefix = SearchRequest {
+            query: serde_json::from_value(prefix).unwrap(),
+            exclude_terms: vec!["mug".to_owned()],
+            explain: true,
+            ..SearchRequest::default()
+        };
         let mut asked: Vec<SearchRequest> = ["nonexistent", "mug AND nonexistent", "mug -mug"]
             .map(|q| ask(&engine, json!({ "q": q, "explain": true, "highlight": true })))
             .into();
-        asked.push(serde_json::from_value(prefix).unwrap());
+        asked.push(prefix);
         let reasons = || -> Vec<serde_json::Value> {
             let why = |req| engine.search(req).unwrap().no_hits.unwrap();
             asked.iter().map(|req| serde_json::to_value(why(req)).unwrap()).collect()
@@ -257,7 +267,7 @@ fn the_reason_for_no_hits_needs_no_document() {
 fn a_large_block_with_a_wrong_number_of_documents_is_refused() {
     let root = std::env::temp_dir().join(format!("talon_number_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    let engine = TalonEngine::create_empty(&root, IndexSchema::default()).unwrap();
+    let engine = TalonEngine::create_empty(&root, schema(false)).unwrap();
     let doc = |id: u64| {
         let body = if id == 3 || id == 10 { "- ".repeat(800_000) } else { "small".to_owned() };
         DocInput { id, title: "mug".into(), body, ..DocInput::default() }
@@ -311,8 +321,10 @@ fn copy_all(from: &Path, to: &Path) {
 /// Two segments with deleted documents, and some more in memory.
 fn busy_index(root: &Path, texts: bool) {
     let _ = std::fs::remove_dir_all(root);
-    let kind = if texts { "string" } else { "integer" };
-    let schema = json!({ "id_type": kind, "stored": ["price"] });
+    let schema = json!({ "fields": {
+        "id": if texts { "text_id" } else { "id" }, "title": "title", "body": "text", "customer": "customer",
+        "status": "filter", "year": "number", "category": "filter", "price": "keep",
+    }});
     let engine = TalonEngine::create_empty(root, serde_json::from_value(schema).unwrap()).unwrap();
     let doc = |n: u64, version: u64| {
         let words = ["mug", "cup", "saucer", "teapot", "kettle", "sugar", "spoon"];
@@ -320,7 +332,7 @@ fn busy_index(root: &Path, texts: bool) {
         let (id, status) = (n * 977 % 1009, ["new", "old", "draft"][(n % 3) as usize]);
         json!({
             "id": if texts { json!(format!("k{id}")) } else { json!(id) },
-            "tenant_id": n % 4, "year": 2000 + n % 9, "status": status,
+            "customer": n % 4, "year": 2000 + n % 9, "status": status,
             "category": format!("c{}", n % 5), "title": format!("{} {}", word(n), word(n / 7)),
             "body": format!("a {} and a {} of version {version} with number{n}", word(n / 2), word(n / 3)),
             "price": n,
@@ -365,18 +377,18 @@ fn answers(engine: &TalonEngine) -> Vec<Answer> {
         json!({ "q": "*umbe*" }),
         json!({ "q": "kettel~1" }),
         json!({ "q": "kettel spoon", "correct_typos": true }),
-        json!({ "q": "*", "sort_by": "id_desc", "include_docs": true }),
-        json!({ "q": "version", "sort_by": "year_asc", "need_facets": true }),
-        json!({ "q": "cup", "filter": { "tenant_id": 2, "exclude_statuses": ["draft"] } }),
-        json!({ "q": "spoon", "exclude_terms": ["mug"], "field_weights": { "title": 3, "code": 0, "body": 1 } }),
+        json!({ "q": "*", "sort": ["-id"], "include_docs": true }),
+        json!({ "q": "version", "sort": ["year"], "facets": ["category"] }),
+        json!({ "q": "cup", "filter": { "customer": 2, "status": { "not": "draft" } } }),
+        json!({ "q": "spoon", "exclude_terms": ["mug"], "weights": { "title": 3, "body": 1 } }),
         json!({ "q": "number123", "explain": true, "include_docs": true }),
         json!({ "q": "nothingatall" }),
         // Several parts, and phrases with cut ends.
         json!({ "q": "\"mug and a\" OR sauc* OR kettel~1", "need_exact_total": true }),
         json!({ "q": "(teapot OR *umbe*) AND version -(\"a cup\" sugar)", "highlight": true }),
-        json!({ "q": "@title (spoon AND ke*) @body \"a sugar\"~2", "sort_by": "year_desc" }),
+        json!({ "q": "@title (spoon AND ke*) @body \"a sugar\"~2", "sort": ["-year"] }),
         json!({ "q": "\"*ettle and a sau*\"", "highlight": true, "explain": true }),
-        json!({ "q": "\"*ar and\" AND NOT te*", "filter": { "tenant_id": 1 }, "need_facets": true }),
+        json!({ "q": "\"*ar and\" AND NOT te*", "filter": { "customer": 1 }, "facets": ["status"] }),
         json!({ "q": "(kettel AND cup) OR \"nothing at all\"", "correct_typos": true }),
     ] {
         let mut asked = req.clone();
@@ -394,10 +406,15 @@ fn answers(engine: &TalonEngine) -> Vec<Answer> {
             "prefer": [{ "kind": "terms", "terms": ["version", "3"], "require_all": true }],
             "highlight": true }),
         json!({ "kind": "phrase", "terms": ["up", "and", "a", "s"], "open_start": true, "open_end": true,
-            "field_mask": "body" }),
+            "field_mask": "text" }),
     ] {
-        let req = json!({ "query": query, "limit": 30, "explain": true });
-        let found = engine.search(&serde_json::from_value(req).unwrap());
+        let req = SearchRequest {
+            query: serde_json::from_value(query.clone()).unwrap(),
+            limit: 30,
+            explain: true,
+            ..SearchRequest::default()
+        };
+        let found = engine.search(&req);
         add(query.to_string(), found.map(|r| json(serde_json::to_string(&r))));
     }
     let typed = |q: &str| engine.complete(&CompleteRequest::new(q));
@@ -429,7 +446,8 @@ fn answers(engine: &TalonEngine) -> Vec<Answer> {
     out
 }
 
-fn ask_as(engine: &TalonEngine, req: serde_json::Value) -> SearchRequest {
+fn ask_as(engine: &TalonEngine, mut req: serde_json::Value) -> SearchRequest {
+    engine.mapper().rewrite_search(&mut req).unwrap();
     let req: ParsedSearchRequest = serde_json::from_value(req).unwrap();
     req.into_search_request(engine.mapper()).unwrap()
 }
@@ -438,7 +456,7 @@ fn ask_as(engine: &TalonEngine, req: serde_json::Value) -> SearchRequest {
 fn undamaged(name: &str) -> (PathBuf, PathBuf, Vec<DocInput>) {
     let root = std::env::temp_dir().join(format!("talon_damaged_{name}_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    let engine = TalonEngine::create_empty(&root, IndexSchema::default()).unwrap();
+    let engine = TalonEngine::create_empty(&root, schema(false)).unwrap();
     let docs = docs(&engine, false);
     engine.upsert(docs.clone()).unwrap();
     engine.flush_l0(1).unwrap();
@@ -681,7 +699,7 @@ fn a_missing_file_is_damage_and_a_merge_makes_it_again() {
         let engine = TalonEngine::open(&root).unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(engine.get_doc(3).unwrap().unwrap().title, "mug 3", "{name}");
         let asked = match q {
-            "tenants" => json!({ "q": "*", "filter": { "tenant_id": 3 } }),
+            "tenants" => json!({ "q": "*", "filter": { "customer": 3 } }),
             _ => json!({ "q": q }),
         };
         let said = damage(engine.search(&ask(&engine, asked.clone())), name);

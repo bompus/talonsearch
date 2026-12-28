@@ -132,13 +132,9 @@ struct Changed {
 }
 
 impl Changed {
-    fn note(&mut self, engine: &TalonEngine, dialect: Dialect, id: &str) {
+    fn note(&mut self, engine: &TalonEngine, id: &str) {
         if let Ok(r) = engine.mapper().parse_ref(&Value::from(id)) {
-            if is_other_text(&r, id, dialect) {
-                self.all = true;
-            } else {
-                self.ids.insert(r.id, r.key);
-            }
+            self.ids.insert(r.id, r.key);
         }
     }
 
@@ -206,7 +202,7 @@ impl Followed {
     /// Notes the value of a followed column in a changed row. One that no document can have as its ID
     /// belongs to none.
     pub(crate) fn note(&mut self, value: &str) {
-        self.open.note(&self.of.engine, self.of.dialect, value);
+        self.open.note(&self.of.engine, value);
     }
 
     pub(crate) fn note_all(&mut self) {
@@ -340,7 +336,6 @@ impl Followed {
             };
             let cell = |i: usize| row.get(i).and_then(|v| v.as_deref()).map(Cow::Borrowed);
             let doc = self.reader.read_doc(layout, cell)?;
-            require_same_text(&doc, cell(layout.id_index()).as_deref(), self.of.dialect)?;
             if let Some(other) = found.insert(doc.id, doc) {
                 twice.insert(other.id, other.key);
             }
@@ -403,27 +398,6 @@ pub fn rows_with_ids(query: &str, id_name: &str, ids: &[DocRef], dialect: Dialec
         "SELECT * FROM (\n{query}\n) AS talonsearch_rows WHERE talonsearch_rows.{id_name} IN ({})",
         list.join(", ")
     )
-}
-
-/// Whether PostgreSQL would not find the number that an ID stands for, as with the texts `0007` and `7 `.
-/// MySQL makes a number of the text.
-fn is_other_text(r: &DocRef, text: &str, dialect: Dialect) -> bool {
-    dialect == Dialect::Postgres && r.key.is_empty() && text != r.id.to_string()
-}
-
-/// Fails when the row of a document could not be found again by its ID, `text` in the database.
-pub fn require_same_text(doc: &DocInput, text: Option<&str>, dialect: Dialect) -> io::Result<()> {
-    let r = DocRef { id: doc.id, key: doc.key.clone() };
-    match text.filter(|text| is_other_text(&r, text, dialect)) {
-        None => Ok(()),
-        Some(text) => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "the ID '{text}' is a text that differs from the number {}; set `\"id_type\": \"string\"` on the index",
-                r.id
-            ),
-        )),
-    }
 }
 
 /// A query without the `;` that may end it, which has no place inside another one. Comments after the
@@ -583,8 +557,8 @@ mod tests {
             if self.fails == Some(self.asked.len() - 1) {
                 return Err(io::Error::other("gone"));
             }
-            let column = |name: &str| Column { name: name.to_owned(), kind: ColumnKind::Text };
-            let columns = ["id", "title"].map(column);
+            let column = |(name, kind): (&str, _)| Column { name: name.to_owned(), kind };
+            let columns = [("id", ColumnKind::Number), ("title", ColumnKind::Text)].map(column);
             for id in ids {
                 if let Some(title) = self.titles.get(&id) {
                     on_row(&columns, vec![Some(id.to_string()), Some((*title).to_owned())])?;
@@ -800,8 +774,9 @@ mod tests {
             let name = format!("talon_followed_damaged_{texts}_{}", std::process::id());
             let dir = std::env::temp_dir().join(name);
             let _ = std::fs::remove_dir_all(&dir);
-            let kind = if texts { "string" } else { "integer" };
-            let schema = serde_json::from_value(serde_json::json!({ "id_type": kind })).unwrap();
+            let id = if texts { "text_id" } else { "id" };
+            let fields = serde_json::json!({ "id": id, "title": "title" });
+            let schema = serde_json::from_value(serde_json::json!({ "fields": fields })).unwrap();
             let engine = TalonEngine::create_empty(&dir, schema).unwrap();
             let make = |id: u64| serde_json::json!({ "id": id.to_string(), "title": "first" });
             let docs = engine.mapper().docs_from_value((1..=8).map(make).collect()).unwrap();

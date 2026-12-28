@@ -9,14 +9,13 @@ import { TalonNativeIndex } from "../src/native.ts";
 // JSON can name a field twice, and most readers keep the last value without a word. A program that
 // puts its own filter in front of a visitor's text would then search with the visitor's.
 const INDEXES = {
-  plain: { schema: {}, tenant: "tenant_id", title: "title" },
-  own: {
-    schema: { fields: { tenant_id: "shop", title: "name" }, stored: ["price"] },
-    tenant: "shop",
-    title: "name",
+  numbers: {
+    schema: { fields: { tenant_id: "customer", title: "title" } },
+    tenant: "tenant_id",
+    title: "title",
   },
-  textIds: {
-    schema: { fields: { tenant_id: "shop", title: "name" }, id_type: "string" },
+  texts: {
+    schema: { fields: { id: "text_id", shop: "customer", name: "title", price: "keep" } },
     tenant: "shop",
     title: "name",
   },
@@ -49,7 +48,7 @@ beforeAll(async () => {
   });
   for (const [name, { schema, tenant, title }] of Object.entries(INDEXES)) {
     await send("POST", `/indexes/${name}`, JSON.stringify({ schema }));
-    const id = (n: number) => (name === "textIds" ? `${n}` : n);
+    const id = (n: number) => (name === "texts" ? `${n}` : n);
     const docs = [1, 2].map((n) => ({ id: id(n), [title]: "mug", [tenant]: n }));
     const written = await send("POST", `/indexes/${name}/documents`, JSON.stringify(docs));
     expect(written.status).toBe(200);
@@ -65,7 +64,7 @@ afterAll(() => {
 function requests(name: keyof typeof INDEXES): [string, string, string, string][] {
   const { tenant: t, title } = INDEXES[name];
   const at = `/indexes/${name}`;
-  const id = name === "textIds" ? '"1"' : "1";
+  const id = name === "texts" ? '"1"' : "1";
   const searches: [string, string][] = [
     ['"q":"mug","q":"cup"', "q"],
     [`"q":"mug","filter":{"${t}":1},"filter":{}`, "filter"],
@@ -78,7 +77,7 @@ function requests(name: keyof typeof INDEXES): [string, string, string, string][
     ['"q":"mug","limit":1,"limit":9', "limit"],
   ];
   const options: [string, string][] = [
-    ['"q":"mug","field_weights":{"title":1,"title":2}', "title"],
+    ['"q":"mug","weights":{"title":1,"title":2}', "title"],
     ['"query":{"kind":"terms","terms":["mug"],"terms":["cup"]}', "terms"],
     ['"query":{"kind":"terms","kind":"match_all","terms":["mug"]}', "kind"],
     ['"q":"mug","include_docs":false,"include_docs":true', "include_docs"],
@@ -116,13 +115,8 @@ function requests(name: keyof typeof INDEXES): [string, string, string, string][
     ["POST", `${at}/sync/none`, `[{"id":${id},"${t}":1,"${t}":2}]`, t],
     ["POST", `${at}/compact`, '{"threads":1,"threads":2}', "threads"],
     ["POST", `${at}/flush`, '{"threads":1,"threads":2}', "threads"],
-    ["POST", "/indexes/new", '{"schema":{"stemmer":"none","stemmer":"german"}}', "stemmer"],
-    [
-      "POST",
-      "/indexes/new",
-      '{"schema":{"fields":{"tenant_id":"a","tenant_id":"b"}}}',
-      "tenant_id",
-    ],
+    ["POST", "/indexes/new", '{"schema":{"language":"none","language":"german"}}', "language"],
+    ["POST", "/indexes/new", '{"schema":{"fields":{"shop":"filter","shop":"customer"}}}', "shop"],
     ["POST", "/indexes/new", '{"schema":{},"schema":{}}', "schema"],
   ];
 }
@@ -144,7 +138,7 @@ test("refuses a repeated field on every route, by name and with its place", asyn
 });
 
 test("a search of several indexes names the place in the whole body", async () => {
-  const body = '{"indexes":["plain"],\n"q":"mug",\n"filter":{"tenant_id":1,"tenant_id":2}}';
+  const body = '{"indexes":["numbers"],\n"q":"mug",\n"filter":{"tenant_id":1,"tenant_id":2}}';
   expect((await send("POST", "/search", body)).text).toContain("line 3 column 35");
 });
 
@@ -158,13 +152,16 @@ test("refuses a repeated filter in a query string", async () => {
 });
 
 test("what a visitor repeats does not widen a search route", async () => {
-  const index = TalonNativeIndex.createEmpty(path.join(dir, "route"));
+  const index = TalonNativeIndex.createEmpty(path.join(dir, "route"), {
+    schema: { fields: { title: "title", tenant_id: "customer" } },
+  });
   index.upsert([1, 2].map((id) => ({ id, title: "mug", tenant_id: id })));
   const seen: unknown[] = [];
   const handler = createTalonHandler(index, {
     maxLimit: 5,
+    filterFields: ["tenant_id"],
     authorize: (_req, asked) => {
-      seen.push(asked.filter.tenant_id);
+      seen.push(asked.filter["tenant_id"]);
       return { tenant_id: 1 };
     },
   });

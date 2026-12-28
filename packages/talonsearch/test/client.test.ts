@@ -7,6 +7,7 @@ import { createTalonHandler } from "../src/handler.ts";
 import { TalonHttpClient } from "../src/http.ts";
 import { TalonNativeIndex as BunNativeIndex } from "../src/native-bun.ts";
 import { TalonNativeIndex } from "../src/native.ts";
+import type { AnyDoc, FieldList } from "../src/types.ts";
 import { addressOf } from "./address.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
@@ -58,14 +59,23 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
 
     await http.createIndex("articles", {
       schema: {
-        stemmer: "english",
+        fields: {
+          tenant_id: "customer",
+          category: "filter",
+          status: "filter",
+          year: "number",
+          code: "code",
+          title: "title",
+          body: "text",
+        },
+        language: "english",
         synonyms: [["writeup", "disciplinary"]],
       },
     });
 
     // Hybrid zero-IPC native reader auto-resolves libtalonsearch_ffi and syncs via state.shm!
     const indexDir = path.join(tmpDir, "data/articles");
-    const liveReader = TalonNativeIndex.openReadOnlyLive(indexDir);
+    const liveReader = TalonNativeIndex.openReadOnlyLive<AnyDoc>(indexDir);
 
     try {
       // 1. Batch upsert via HTTP TCP
@@ -93,9 +103,9 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       ]);
       expect(up).toBe(2);
 
-      // 2. Hybrid native reader sees live HTTP writes immediately via zero-JSON talon_search_fast!
+      // 2. Hybrid native reader sees live HTTP writes immediately via zero-JSON talon_search_customer!
       const nativeHit = liveReader.search("family | leave", {
-        filter: { tenant_id: 7, status: "active", year_min: 2024 },
+        filter: { tenant_id: 7, status: "active", year: { min: 2024 } },
         need_exact_total: true,
       });
       expect(nativeHit.hits.length).toBe(1);
@@ -116,7 +126,7 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       const phrase = `"${"family ".repeat(257)}"`;
       const refused = "257 words in one phrase; the most is 256";
       expect(() => liveReader.search(phrase)).toThrow(refused);
-      expect(() => liveReader.search(phrase, { need_facets: true })).toThrow(refused);
+      expect(() => liveReader.search(phrase, { facets: ["status"] })).toThrow(refused);
       const terms = Array.from({ length: 257 }, () => "family");
       const structured = { query: { kind: "phrase" as const, terms } };
       expect(() => liveReader.searchStructured(structured)).toThrow(refused);
@@ -139,8 +149,8 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
         expect(res.profile?.total_ms).toBeGreaterThan(0);
       }
       // `profile` in a query string is a filter where the index has a field of that name.
-      const own = { schema: { fields: { id: "sku", title: "name", tenant_id: "profile" } } };
-      await http.createIndex("own", { schema: { ...own.schema, id_type: "string" } });
+      const fields = { sku: "text_id", name: "title", profile: "customer" } as const;
+      await http.createIndex("own", { schema: { fields } });
       await http.upsert("own", [
         { sku: "a", name: "Mug", profile: 1 },
         { sku: "b", name: "Mug", profile: 2 },
@@ -150,8 +160,8 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       const seen = await http.search("own", "mug", { profile: true });
       expect([seen.total_hits, seen.profile?.memory_docs]).toEqual([2, 2]);
       await http.deleteIndex("own");
-      for (const settings of [{ id_type: "string" as const }, { stored: ["url"] }]) {
-        await http.createIndex("own", { schema: settings });
+      for (const fields of [{ id: "text_id" }, { title: "title", url: "keep" }] as FieldList[]) {
+        await http.createIndex("own", { schema: { fields } });
         const res = await fetch(`http://127.0.0.1:${httpPort}/indexes/own/search?q=mug&profile=1`);
         expect([res.status, await res.json()]).toMatchObject([
           200,
@@ -197,7 +207,7 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
 
       const app = createTalonHandler(liveReader);
       expect((await app(new Request("http://app/search?q=family&profile=1"))).status).toBe(400);
-      for (const query of ["", "&need_facets=1"]) {
+      for (const query of ["", "&highlight=1"]) {
         const res = await app(
           new Request(`http://app/search?q=${encodeURIComponent(phrase)}${query}`),
         );
@@ -234,10 +244,10 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       expect(nStats.l0_docs).toBe(0);
       expect(nStats.segment_count).toBe(1);
 
-      const doc1Http = await http.getDoc("articles", 1);
-      expect(doc1Http?.code).toBe("LAW-001");
+      const doc1Http = await http.getDoc<AnyDoc>("articles", 1);
+      expect(doc1Http?.["code"]).toBe("LAW-001");
       expect(await http.getDoc("articles", 999999)).toBeNull();
-      expect(liveReader.getDoc(1)?.code).toBe("LAW-001");
+      expect(liveReader.getDoc(1)?.["code"]).toBe("LAW-001");
       expect(liveReader.getDoc(999999)).toBeNull();
 
       // Pretty-printed single JSON document with explicit null optional fields
@@ -294,13 +304,15 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
         type Answer = { facets?: object; hits: { snippet?: string }[]; error?: string };
         return [r.status, (await r.json()) as Answer] as const;
       };
-      const long = { need_exact_total: true, need_facets: true, enable_proximity_boost: false };
+      const long = { need_exact_total: true, facets: ["status"], enable_proximity_boost: false };
       const [status, found] = await post({ q: "family", ...long, highlight: true });
       expect(status).toBe(200);
       expect(found.facets).toBeDefined();
       for (const [other, name] of [
         ["exact_total", "need_exact_total"],
-        ["need_facet", "need_facets"],
+        ["need_facets", "facets"],
+        ["sort_by", "sort"],
+        ["field_weights", "weights"],
         ["proximity", "enable_proximity_boost"],
         ["snippets", "highlight"],
       ] as const) {
@@ -377,7 +389,7 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       const only = "`strict_syntax` is for a search as text";
       await expect(http.searchStructured("articles", noText)).rejects.toThrow(only);
       await expect(http.msearch("articles", [noText])).rejects.toThrow(only);
-      expect(() => liveReader.searchStructured(noText)).toThrow("unknown option `strict_syntax`");
+      expect(() => liveReader.searchStructured(noText)).toThrow(only);
       expect(() => liveReader.search("@titel family", strict)).toThrow(slipped);
       expect(liveReader.search("@title family", strict).hits[0]?.id).toBe(1);
       expect(await http.search("articles", "@titel family")).toHaveProperty("hits.0.id", 1);
@@ -400,7 +412,6 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
         ["?q=fam&facets=1", undefined, "unknown query parameter `facets`"],
         ["?q=fam&suggest_spelling=1", undefined, "unknown query parameter `suggest_spelling`"],
         ["?q=fam&limt=1", undefined, "did you mean `limit`?"],
-        ["?q=fam&limit=0", undefined, "must be >= 1"],
         ["", { q: "fam", limt: 1 }, "did you mean `limit`?"],
         ["", { q: "fam", suggest_spelling: true }, "unknown field `suggest_spelling`"],
         ["", { limit: 1 }, "missing field `q`"],
@@ -422,12 +433,11 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
         expect(await refusal(slip)).toContain("did you mean `limit`?");
       }
       expect((await post({ q: "family", filter, limit: 5 }))[0]).toBe(200);
-      // A wrong type is named, not the list beside it. Without such a list, its place is too.
+      // A wrong type is named, not the list beside it.
       const type = 'invalid search JSON: invalid type: string "five", expected usize';
       expect(await refusal({ q: "family", filter, limit: "five" })).toStartWith(
         `${type}. Expected`,
       );
-      expect(await refusal({ q: "family", limit: "five" })).toStartWith(`${type} at line 1 column`);
       // Also when both would have the same text.
       expect(await refusal({ filter, q: ["family"] })).toStartWith(
         "invalid search JSON: invalid type: sequence, expected a string. Expected",
@@ -468,7 +478,7 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       const strange = await refusal({ q: "family", something_else: 5 });
       expect(strange).toContain("expected one of");
       expect(strange).toContain('"infix_terms"');
-      await http.createIndex("mapped", { schema: { fields: { tenant_id: "account_id" } } });
+      await http.createIndex("mapped", { schema: { fields: { account_id: "customer" } } });
       const refusedGet = async (index: string, option: string) => {
         const url = `http://127.0.0.1:${httpPort}/indexes/${index}/search?q=family&${option}`;
         return ((await (await fetch(url)).json()) as { error?: string }).error;
@@ -477,7 +487,9 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
         for (const [slip, right] of [
           ["ofset", "offset"],
           ["exact_total", "need_exact_total"],
-          ["need_facet", "need_facets"],
+          ["sort_by", "sort"],
+          ["need_facets", "facets"],
+          ["field_weights", "weights"],
           ["proximity", "enable_proximity_boost"],
           ["snippets", "highlight"],
           ["query", "q"],
@@ -487,20 +499,11 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
           );
         }
       }
-      for (const [slip, right] of [
-        ["year:desc", "year_desc"],
-        ["year:asc", "year_asc"],
-        ["id:desc", "id_desc"],
-        ["id:asc", "id_asc"],
-      ]) {
-        expect(await refusedGet("articles", `sort_by=${slip}`)).toBe(
-          `invalid \`sort_by\` query parameter "${slip}": did you mean \`${right}\`?`,
-        );
-      }
+      expect(await refusedGet("articles", "sort=year:desc")).toContain("`sort` names `year:desc`");
       expect(await refusedGet("mapped", "account_id=7")).toBeUndefined();
       expect(await refusedGet("mapped", "acount_id=7")).toContain("did you mean `account_id`?");
       expect(await refusedGet("mapped", "something_else=7")).toContain(
-        "unknown filter field `something_else`. Filterable fields are account_id",
+        "unknown query parameter `something_else` (use q, limit",
       );
       await http.deleteIndex("mapped");
 
@@ -517,8 +520,12 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       });
       expect(dupRes.status).toBe(409);
 
-      // Negative limit must safely clamp to 1 instead of wrapping u32!
-      expect(liveReader.search("family", { limit: -5 }).hits.length).toBe(1);
+      for (const limit of [-5, 1.5, NaN]) {
+        expect(() => liveReader.search("family", { limit })).toThrow("expected usize");
+        await expect(http.search("articles", "family", { limit })).rejects.toThrow(
+          "expected usize",
+        );
+      }
 
       // 8. New APIs: GET /, offset, include_docs, getDocs, deleteBatch, native msearch, fail-closed 400s
       const withParameter = await fetch(`${base}/indexes/articles/documents?mode=segment`, {
@@ -605,8 +612,8 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       );
       expect((await raw([3, 4])).status).toBe(413);
       expect((await raw([3])).status).toBe(200);
-      const parts = ["summary", "description"];
-      await http.createIndex("kept", { schema: { fields: { body: parts }, stored: parts } });
+      const parts = { summary: "text", description: "text" } as const;
+      await http.createIndex("kept", { schema: { fields: parts } });
       const kept = [1, 2].map((id) => ({ id, summary: "short", description: "a".repeat(5 << 20) }));
       await http.upsert("kept", kept);
       const both = await fetch(`http://127.0.0.1:${httpPort}/indexes/kept/documents/get`, {

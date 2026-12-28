@@ -46,7 +46,7 @@ fn an_index_opened_by_a_relative_path_stays_the_same_when_the_program_goes_elsew
 
 /// The caller of an upgrade can go elsewhere before it begins.
 fn upgrade_goes_on_there(root: &Path) {
-    let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/formats/1/index");
+    let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/formats/2/index");
     for dir in ["old/index", "old/index/seg_2", "old/index/seg_3", "old/index/seg_4"] {
         std::fs::create_dir_all(root.join(dir)).unwrap();
         for file in std::fs::read_dir(

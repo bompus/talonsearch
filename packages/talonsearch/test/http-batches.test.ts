@@ -78,12 +78,17 @@ test("the text of a batch is never much longer than a request may be", async () 
   }
 });
 
-test("a wrong ID stops its whole batch, and leaves the earlier ones written", async () => {
-  const docs: object[] = many(20_010);
-  docs[20_005] = { id: 1.5 };
+test("a field named `id` that is not the ID can have any value", async () => {
+  // This client does not know which field is the ID. The server does, and checks it.
+  const docs = [
+    { sku: "a", id: { legacy: 7 } },
+    { sku: "b", id: 1.5 },
+    { sku: "c", id: null },
+  ];
   const { client, requests } = recorder();
-  await expect(client.upsert("docs", docs)).rejects.toThrow("safe integer");
-  expect(requests.map((r) => r.length)).toEqual([20_000]);
+  await client.upsert("docs", docs);
+  await client.upsert("docs", new Set(docs));
+  expect(requests as unknown[]).toEqual([docs, docs]);
 });
 
 test("a generator may use one object again and again", async () => {

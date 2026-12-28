@@ -3,22 +3,22 @@
 //! A caller names fields, and [`crate::DocMapper`] makes these forms from that. A caller never writes
 //! them itself. So they carry a number that only this process knows, and without it they are refused.
 
-use super::{After, Few, OwnCount, OwnFilter, OwnSort};
+use super::{After, Few, OwnCount, OwnSort};
+use crate::doc::FieldWeights;
 use serde::de::{DeserializeOwned, Error};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::LazyLock;
 
-static MADE_HERE: LazyLock<u64> = LazyLock::new(|| RandomState::new().hash_one("own"));
+pub(crate) static MADE_HERE: LazyLock<u64> = LazyLock::new(|| RandomState::new().hash_one("own"));
 
 pub trait Inner: Serialize + DeserializeOwned {
     fn refused<E: Error>() -> E;
 }
 
-impl Inner for OwnFilter {
-    /// To a caller, a filter has no such field.
+impl Inner for FieldWeights {
     fn refused<E: Error>() -> E {
-        E::unknown_field("own", &crate::mapping::FILTER_KEYS)
+        E::custom("`weights` takes the names of fields")
     }
 }
 
@@ -61,4 +61,17 @@ pub fn deserialize<'de, T: Inner, D: Deserializer<'de>>(d: D) -> Result<Few<T>, 
     let made = Made::deserialize(d).ok().filter(|made| made.by == *MADE_HERE);
     let list: Option<Vec<T>> = made.and_then(|made| serde_json::from_str(&made.list).ok());
     list.map(Few::from).ok_or_else(T::refused)
+}
+
+/// The same for one or none.
+pub mod one {
+    use super::{Deserializer, Inner, Serializer};
+
+    pub fn serialize<T: Inner, S: Serializer>(one: &Option<T>, s: S) -> Result<S::Ok, S::Error> {
+        super::serialize(one.as_slice(), s)
+    }
+
+    pub fn deserialize<'de, T: Inner, D: Deserializer<'de>>(d: D) -> Result<Option<T>, D::Error> {
+        super::deserialize(d).map(|list| list.into_iter().next())
+    }
 }

@@ -17,7 +17,7 @@ use crate::mapping::MAX_JS_INTEGER;
 use crate::memtable::{L0Exclude, L0Memtable};
 use crate::own::order::{values_in, Order, SegmentOrder, SortValue, TableOrder};
 use crate::own::tally::Found;
-use crate::own::{to_value, Few, OwnSort, SortBy as By};
+use crate::own::{text_value, to_value, Few, OwnSort, SortBy as By};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -64,7 +64,7 @@ impl SortedHit {
             (By::Field(_, kind), Some(SortValue::Number(number))) => {
                 for_javascript(to_value(*kind, *number))
             }
-            (_, Some(SortValue::Text(_, text))) => Value::from(text.clone()),
+            (_, Some(SortValue::Text(_, text))) => text_value(text),
             _ => Value::Null,
         };
         let index = has_several.then(|| Value::from(self.index));

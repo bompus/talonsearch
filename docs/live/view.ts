@@ -12,9 +12,20 @@ export interface Example {
 }
 
 export interface Schema {
-  fields?: Record<string, string | string[]>;
-  filters?: Record<string, string>;
+  fields?: Record<string, string | { is: string }>;
 }
+
+/** The fields that have one of these words. */
+function named({ fields }: Schema, ...words: string[]): string[] {
+  const listed = Object.entries(fields ?? { title: "title", body: "text" });
+  return listed.filter(([, is]) => wordOf(is, words)).map(([name]) => name);
+}
+
+function wordOf(is: string | { is: string }, words: string[]): string | undefined {
+  return (typeof is === "string" ? is : is.is).split(/\s+/).find((word) => words.includes(word));
+}
+
+const COMPARED = ["filter", "number", "date"];
 
 /** What a search found, and what is needed to show it. */
 export interface Answer {
@@ -83,7 +94,7 @@ function uncorrected(engine: Engine, { q }: Search, found: Found, filtered: bool
   return notes.join(" ");
 }
 
-/** What `plainWords` leaves out: phrases, lists of fields such as `@(title,body)`, and what `-` or `NOT` excludes. */
+/** What `plainWords` leaves out: phrases, lists of fields such as `@(title,text)`, and what `-` or `NOT` excludes. */
 const NOT_PLAIN =
   /"[^"]*"?|@\([^)]*\)?|(?<![^\s(|])(?:-|NOT\s+)(?:"[^"]*"?|(?:@\([^)]*\)?:?)?\([^)]*\)?|\S+)/g;
 
@@ -163,9 +174,9 @@ export function offer(): Tree {
 
 function result(hit: Hit, schema: Schema): Tree {
   const doc = hit.doc ?? {};
-  const title = hit.highlighted_title ?? textOf(doc, schema, "title");
-  const snippet = hit.snippet ?? textOf(doc, schema, "body");
-  const facts = Object.keys(schema.filters ?? {})
+  const title = hit.highlighted_title ?? textOf(doc, named(schema, "title"));
+  const snippet = hit.snippet ?? textOf(doc, named(schema, "text", "html"));
+  const facts = named(schema, ...COMPARED)
     .filter((name) => doc[name] != null)
     .map((name) => `${name}: ${[doc[name]].flat().join(", ")}`);
   return [
@@ -177,12 +188,9 @@ function result(hit: Hit, schema: Schema): Tree {
   ];
 }
 
-/** What a document has in the fields that `fields` names for this role. The engine gives several as one text. */
-function textOf(doc: Record<string, unknown>, schema: Schema, role: "title" | "body"): string {
-  const names = [schema.fields?.[role] ?? role].flat();
-  const values = names.length > 1 && doc[role] != null ? [doc[role]] : names.map((n) => doc[n]);
-  return values
-    .filter((value) => value != null)
+function textOf(doc: Record<string, unknown>, names: string[]): string {
+  return names
+    .flatMap((name) => doc[name] ?? [])
     .join(" ")
     .slice(0, 180);
 }
@@ -210,23 +218,17 @@ export function controls(schema: Schema, docs: Record<string, unknown>[], search
   ];
 
   const orders: [string, string][] = [["", "Best match first"]];
-  for (const [name, kind] of Object.entries(schema.filters ?? {})) {
+  for (const name of named(schema, ...COMPARED)) {
+    const kind = wordOf(schema.fields![name]!, COMPARED);
     const label = name.charAt(0).toUpperCase() + name.slice(1);
     const wanted = search.filter[name];
     const chosen = typeof wanted === "object" ? String(wanted.max) : String(wanted ?? "");
-    if (kind === "text") {
+    if (kind === "filter") {
       const values = [...new Set(docs.flatMap((doc) => doc[name] ?? []).map(String))]
         .filter(Boolean)
         .sort((a, b) => a.localeCompare(b));
       const listed = values.map((value): [string, string] => [value, value]);
       add(label, choice(`text:${name}`, chosen, [["", "Any"], ...listed]));
-    } else if (kind === "boolean") {
-      const options: [string, string][] = [
-        ["", "Any"],
-        ["true", "Yes"],
-        ["false", "No"],
-      ];
-      add(label, choice(`boolean:${name}`, chosen, options));
     } else if (kind === "number") {
       const placeholder = middle(docs.map((doc) => doc[name]));
       const typed = {

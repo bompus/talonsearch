@@ -8,9 +8,8 @@ use std::fmt::Write;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use talonsearch_core::own::OwnFilter;
 use talonsearch_core::{
-    is_search_timeout, FieldMask, FilterSpec, IndexSizes, QueryKind, SearchRequest, SortBy,
+    is_search_timeout, DocMapper, FieldMask, IndexSizes, QueryKind, SearchRequest,
 };
 
 const KINDS: [&str; 8] =
@@ -74,8 +73,7 @@ struct SlowSearch {
     /// The filters that were set, without their values.
     filters: Vec<String>,
     excluded_words: usize,
-    sort_by: SortBy,
-    /// Names of own fields that order the hits and whose values are counted.
+    /// The fields that order the hits, and those whose values are counted.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     sort: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -83,7 +81,6 @@ struct SlowSearch {
     limit: usize,
     offset: usize,
     need_exact_total: bool,
-    need_facets: bool,
     include_docs: bool,
     highlight: bool,
     correct_typos: bool,
@@ -112,27 +109,6 @@ fn query_text(q: &QueryKind) -> String {
     text
 }
 
-fn filters_of(f: &FilterSpec) -> Vec<String> {
-    let set = [
-        ("tenant_id", f.tenant_id.is_some()),
-        ("tenant_ids", f.tenant_ids.is_some()),
-        ("status", f.status.is_some()),
-        ("statuses", f.statuses.is_some()),
-        ("exclude_statuses", f.exclude_statuses.is_some()),
-        ("category", f.category.is_some()),
-        ("categories", f.categories.is_some()),
-        ("exclude_categories", f.exclude_categories.is_some()),
-        ("year_min", f.year_min.is_some()),
-        ("year_max", f.year_max.is_some()),
-    ];
-    let built_in = set.into_iter().filter(|(_, on)| *on).map(|(name, _)| name);
-    let mut names: Vec<String> =
-        built_in.chain(f.own.iter().map(OwnFilter::name)).map(str::to_owned).collect();
-    // A range with something left out is two conditions on one field.
-    names.dedup();
-    names
-}
-
 impl SlowLog {
     pub(crate) const fn new(over: Option<Duration>, with_words: bool) -> Self {
         Self { over, with_words, kept: Mutex::new(VecDeque::new()) }
@@ -141,6 +117,7 @@ impl SlowLog {
     pub(crate) fn add(
         &self,
         index: &str,
+        mapper: &DocMapper,
         req: &SearchRequest,
         took: Duration,
         found: Result<u64, &io::Error>,
@@ -157,15 +134,13 @@ impl SlowLog {
             words: req.query.word_count(),
             query: self.with_words.then(|| query_text(&req.query)),
             fields: req.query.field_mask(),
-            filters: filters_of(&req.filter),
+            filters: mapper.names_in_filter(&req.filter),
             excluded_words: req.exclude_terms.len(),
-            sort_by: req.sort_by,
             sort: req.sort.iter().map(ToString::to_string).collect(),
             facets: req.facets.iter().map(|facet| facet.name().to_owned()).collect(),
             limit: req.limit,
             offset: req.offset,
             need_exact_total: req.need_exact_total,
-            need_facets: req.need_facets,
             include_docs: req.include_docs,
             highlight: req.query.highlights(),
             correct_typos: req.correct_typos,
@@ -320,13 +295,15 @@ mod tests {
 
     #[test]
     fn the_slow_log_keeps_the_newest_and_leaves_the_words_out() {
+        let schema = r#"{"fields":{"shop":"customer","brand":"filter","price":"number"}}"#;
+        let mapper = &DocMapper::new(&serde_json::from_str(schema).unwrap());
         let req = |word: &str| SearchRequest {
             query: QueryKind::Prefix {
                 prefix: word.to_owned(),
                 field_mask: FieldMask::Title,
                 highlight: false,
             },
-            filter: FilterSpec { tenant_id: Some(7), ..FilterSpec::default() },
+            filter: mapper.read_filter(serde_json::json!({ "shop": 7 })).unwrap(),
             ..SearchRequest::default()
         };
         let read = |log: &SlowLog| {
@@ -338,6 +315,7 @@ mod tests {
         for i in 0..200 {
             log.add(
                 "a",
+                mapper,
                 &req("secret"),
                 Duration::from_millis(if i % 2 == 0 { 4 } else { 5 }),
                 Ok(i),
@@ -346,32 +324,30 @@ mod tests {
         let v = read(&log);
         assert_eq!(v["searches"].as_array().unwrap().len(), 100);
         assert_eq!(v["searches"][0]["total_hits"], 199);
-        assert_eq!(v["searches"][0]["filters"], serde_json::json!(["tenant_id"]));
+        assert_eq!(v["searches"][0]["filters"], serde_json::json!(["shop"]));
         assert!(!v.to_string().contains("secret"));
         for _ in 0..200 {
-            log.add("a", &req("secret"), Duration::from_secs(1), Ok(0));
+            log.add("a", mapper, &req("secret"), Duration::from_secs(1), Ok(0));
         }
         assert_eq!(read(&log)["searches"].as_array().unwrap().len(), SLOW_KEPT);
 
-        // Own fields too, each once and without what is wanted of them.
-        let schema = serde_json::from_str(r#"{"filters":{"brand":"text","price":"number"}}"#);
-        let mapper = talonsearch_core::DocMapper::new(&schema.unwrap());
+        // Each once, and without what is wanted of them.
         let filter = serde_json::json!({ "price": { "min": 1, "not": 7 }, "brand": "private" });
         let filter = mapper.read_filter(filter).unwrap();
         let own = SearchRequest { filter, ..SearchRequest::default() };
-        log.add("a", &own, Duration::from_secs(1), Ok(0));
+        log.add("a", mapper, &own, Duration::from_secs(1), Ok(0));
         assert_eq!(read(&log)["searches"][0]["filters"], serde_json::json!(["brand", "price"]));
         assert!(!read(&log).to_string().contains("private"));
 
         let log = SlowLog::new(Some(Duration::ZERO), true);
-        log.add("a", &req("shown"), Duration::ZERO, Ok(0));
+        log.add("a", mapper, &req("shown"), Duration::ZERO, Ok(0));
         assert!(read(&log)["searches"][0]["query"].as_str().unwrap().contains("shown"));
         // However long the query was, little of it is kept.
-        log.add("a", &req(&"é".repeat(1 << 20)), Duration::ZERO, Ok(0));
+        log.add("a", mapper, &req(&"é".repeat(1 << 20)), Duration::ZERO, Ok(0));
         let kept = read(&log)["searches"][0]["query"].as_str().unwrap().len();
         assert!((SLOW_QUERY_BYTES - 4..SLOW_QUERY_BYTES + 4).contains(&kept), "{kept}");
         let off = SlowLog::new(None, true);
-        off.add("a", &req("x"), Duration::from_secs(9), Ok(0));
+        off.add("a", mapper, &req("x"), Duration::from_secs(9), Ok(0));
         assert_eq!(read(&off), serde_json::json!({ "slow_ms": null, "searches": [] }));
     }
 }

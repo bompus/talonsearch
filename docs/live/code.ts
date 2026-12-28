@@ -1,7 +1,7 @@
 /** One search, written for each client. */
 export interface Search {
   q: string;
-  filter: Record<string, string | boolean | { max: number }>;
+  filter: Record<string, string | { max: number }>;
   sort: string;
   correct_typos: boolean;
 }
@@ -10,7 +10,6 @@ export interface Search {
 interface Writer {
   text(value: string): string;
   yes: string;
-  no: string;
   map(entries: [string, string][]): string;
 }
 
@@ -21,7 +20,6 @@ const joined = (entries: [string, string][], between: string) =>
 const ts: Writer = {
   text: doubled,
   yes: "true",
-  no: "false",
   map: (entries) =>
     `{ ${joined(
       entries.map(([k, v]) => [/^[A-Za-z_$][\w$]*$/.test(k) ? k : doubled(k), v]),
@@ -31,20 +29,17 @@ const ts: Writer = {
 const python: Writer = {
   text: doubled,
   yes: "True",
-  no: "False",
   map: (entries) => `{${joined(quoted(entries, doubled), ": ")}}`,
 };
 const single = (value: string) => `'${value.replace(/[\\']/g, "\\$&")}'`;
 const php: Writer = {
   text: single,
   yes: "true",
-  no: "false",
   map: (entries) => `[${joined(quoted(entries, single), " => ")}]`,
 };
 const go: Writer = {
   text: doubled,
   yes: "true",
-  no: "false",
   map: (entries) => `map[string]any{${joined(quoted(entries, doubled), ": ")}}`,
 };
 
@@ -55,13 +50,7 @@ function quoted(entries: [string, string][], text: (value: string) => string): [
 function filterIn(writer: Writer, filter: Search["filter"]): string | undefined {
   const entries = Object.entries(filter).map(([name, value]): [string, string] => [
     name,
-    typeof value === "string"
-      ? writer.text(value)
-      : typeof value === "boolean"
-        ? value
-          ? writer.yes
-          : writer.no
-        : writer.map([["max", String(value.max)]]),
+    typeof value === "string" ? writer.text(value) : writer.map([["max", String(value.max)]]),
   ]);
   return entries.length > 0 ? writer.map(entries) : undefined;
 }
@@ -124,7 +113,7 @@ ${options(php, search, (name, value) => `    '${name}' => ${value},`)}
   Go: (search) => {
     const filter = filterIn(go, search.filter);
     const lines = [
-      filter && `Filter: &talonsearch.FilterSpec{Fields: ${filter}},`,
+      filter && `Filter: ${filter},`,
       search.sort && `Sort: []string{${go.text(search.sort)}},`,
       search.correct_typos && "CorrectTypos: true,",
       "Highlight: true,",

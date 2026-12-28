@@ -21,6 +21,7 @@ import {
   timeOnceSec,
   type QueryTiming,
 } from "./common.ts";
+import { CORPUS_FIELDS } from "../corpus.ts";
 import { dirSizeBytes, dropFromCache } from "../measure.ts";
 import { save } from "./finish.ts";
 const RELEASE = path.resolve(import.meta.dir, "../../target/release");
@@ -64,7 +65,7 @@ async function searches(
   await counted("Q5_infix_admin", "@(title,code) *ueen*");
   await counted("Q6_rare_term", "subpoena");
   await counted("Q7_filtered_acl", "handbook", {
-    filter: { tenant_id: 7, status: "active", year_min: 2023 },
+    filter: { tenant_id: 7, status: "active", year: { min: 2023 } },
   });
   await go("Q8_typo_fuzzy", () => s(`${TYPO}~1`));
   await go("Q9_snippet", () =>
@@ -122,7 +123,11 @@ if (process.env.PHASE === "search") {
   process.exit(0);
 }
 const totalSec = await timeOnceSec("build", () => {
-  TalonNativeIndex.buildAndOpen(CORPUS_JSONL, idx, { threads: 12, libPath }).close();
+  TalonNativeIndex.buildAndOpen(CORPUS_JSONL, idx, {
+    schema: { fields: CORPUS_FIELDS },
+    threads: 12,
+    libPath,
+  }).close();
 });
 const b = {
   totalSec,

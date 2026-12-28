@@ -1381,7 +1381,7 @@ pub(super) fn left_out(
         l0,
         clock,
         schema,
-        analyzer: Analyzer::new(schema.stemmer),
+        analyzer: Analyzer::new(schema.language),
         documents: documents(segments, l0).max(1) as u32,
         customer: None,
         weights: None,

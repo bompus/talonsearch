@@ -4,14 +4,20 @@ import os from "node:os";
 import path from "node:path";
 import { TalonHttpClient } from "../src/http.ts";
 import { TalonNativeIndex } from "../src/native.ts";
-import type { QueryKind, SimpleSearchOptions } from "../src/types.ts";
+import type { AnyDoc, Filter, QueryKind, SimpleSearchOptions } from "../src/types.ts";
 
 let dir = "";
-let index: TalonNativeIndex;
+let index: TalonNativeIndex<AnyDoc>;
 
 beforeAll(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "talon_options_"));
-  index = TalonNativeIndex.openOrCreate(path.join(dir, "docs"));
+  const fields = {
+    title: "title",
+    body: "text",
+    category: "filter",
+    tenant_id: "customer",
+  } as const;
+  index = TalonNativeIndex.openOrCreate(path.join(dir, "docs"), { schema: { fields } });
   index.upsert([
     { id: 1, title: "Backpack", body: "A waterproof backpack", category: "outdoor", tenant_id: 7 },
     { id: 2, title: "Mug", body: "An enamel mug", category: "cups", tenant_id: 8 },
@@ -28,11 +34,11 @@ describe("options in the wrong place or misspelled", () => {
     const at = path.join(dir, "new");
     const jsonl = path.join(dir, "docs.jsonl");
     fs.writeFileSync(jsonl, `{"id":1,"title":"Mug","price":9}\n`);
-    const stored = { stored: ["price"] } as object;
-    const place = "unknown option `stored`; write it as { schema: { stored: ... } }";
-    expect(() => TalonNativeIndex.openOrCreate(at, stored)).toThrow(`openOrCreate: ${place}`);
-    expect(() => TalonNativeIndex.createEmpty(at, stored)).toThrow(`createEmpty: ${place}`);
-    expect(() => TalonNativeIndex.buildAndOpen(jsonl, at, stored)).toThrow(place);
+    const fields = { fields: { price: "keep" } } as object;
+    const place = "unknown option `fields`; write it as { schema: { fields: ... } }";
+    expect(() => TalonNativeIndex.openOrCreate(at, fields)).toThrow(`openOrCreate: ${place}`);
+    expect(() => TalonNativeIndex.createEmpty(at, fields)).toThrow(`createEmpty: ${place}`);
+    expect(() => TalonNativeIndex.buildAndOpen(jsonl, at, fields)).toThrow(place);
     expect(() => TalonNativeIndex.openOrCreate(at, { shema: {} } as object)).toThrow(
       "did you mean `schema`?",
     );
@@ -50,8 +56,10 @@ describe("options in the wrong place or misspelled", () => {
     const search = (opts: SimpleSearchOptions) => () => index.search("backpack", opts);
     for (const [wrong, right] of [
       ["facet", "facets"],
-      ["need_facet", "need_facets"],
-      ["needFacets", "need_facets"],
+      ["need_facets", "facets"],
+      ["needFacets", "facets"],
+      ["sort_by", "sort"],
+      ["field_weights", "weights"],
       ["exact_total", "need_exact_total"],
       ["proximity", "enable_proximity_boost"],
       ["highlight_body", "highlight"],
@@ -64,16 +72,13 @@ describe("options in the wrong place or misspelled", () => {
       expect(search({ [wrong]: true })).toThrow(message);
       expect(search({ highlight: true, [wrong]: true })).toThrow(message);
     }
-    expect(search({ tenant_id: 7 } as object)).toThrow(
-      "write it as { filter: { tenant_id: ... } }",
-    );
+    expect(search({ tenant_id: 7 } as object)).toThrow("a field to filter by goes into `filter`");
     expect(search({ toString: 1 } as object)).toThrow("the options are highlight, limit, offset");
     expect(() => index.msearch([{ q: "mug", facet: true } as { q: string }])).toThrow(
       "did you mean `facets`?",
     );
-    expect(index.search("backpack", { limit: 1, need_facets: true }).facets?.categories).toEqual([
-      ["outdoor", 1],
-    ]);
+    const { facets } = index.search("backpack", { limit: 1, facets: ["category"] });
+    expect(facets?.["category"]?.values).toEqual([{ value: "outdoor", count: 1 }]);
   });
 
   test("stop a sync before it can delete anything", async () => {
@@ -83,7 +88,7 @@ describe("options in the wrong place or misspelled", () => {
       "did you mean `allowEmpty`?",
     );
     expect(() => index.sync([{ id: 1 }], { tenant_id: 7 } as object)).toThrow(
-      "write it as { filter: { tenant_id: ... } }",
+      "a field to filter by goes into `filter`",
     );
     expect(index.getDoc(2)?.title).toBe("Mug");
 
@@ -122,13 +127,13 @@ test("the HTTP client refuses unknown options before it sends anything", async (
     right,
   );
   await expect(client.search("docs", "mug", { tenant_id: 7 } as object)).rejects.toThrow(
-    "write it as { filter: { tenant_id: ... } }",
+    "a field to filter by goes into `filter`",
   );
   expect(sent).toEqual([]);
 
   // Over HTTP `query` can be text, and `highlight` can stand beside either kind of query.
   const requests = [
-    { q: "mug", need_facets: true },
+    { q: "mug", facets: ["category"] },
     { query: "mug", highlight: true },
     { query, highlight: true },
   ];
@@ -138,7 +143,7 @@ test("the HTTP client refuses unknown options before it sends anything", async (
 });
 
 test("an option that is null counts as left out", () => {
-  const none = { filter: null, sort_by: null, highlight: null, snippet_chars: null };
+  const none = { filter: null, sort: null, highlight: null, snippet_chars: null };
   const opts = { include_docs: true };
   const { hits } = index.search("backpack", { ...none, ...opts } as object);
   expect(hits).toHaveLength(1);
@@ -155,7 +160,7 @@ test("a member that is not enumerable is refused, as JSON and a spread would los
   const all = [
     hide("filter", { tenant_id: 7 }),
     { filter: hide("tenant_id", 7, { status: "open" }) },
-  ] as { filter?: object }[];
+  ] as SimpleSearchOptions[];
   for (const opts of all) {
     expect(() => index.search("mug", opts)).toThrow(plain);
     expect(() => index.search("mug", hide("filter", opts.filter, { include_docs: true }))).toThrow(
@@ -199,10 +204,9 @@ test("a structured search for part of a word returns snippets", () => {
   for (const query of queries) {
     expect(index.searchStructured({ query }).hits[0]?.snippet).toContain("<mark>backpack</mark>");
   }
-  const query = { kind: "infix", needle: "ackpac" } as const;
-  expect(() =>
-    index.searchStructured({ query, highlight: true } as { query: typeof query }),
-  ).toThrow("write it inside `query`");
+  // It can stand beside the query too.
+  const beside = { query: { kind: "infix", needle: "ackpac" }, highlight: true } as const;
+  expect(index.searchStructured(beside).hits[0]?.snippet).toContain("<mark>backpack</mark>");
 });
 
 test("a phrase can be cut at its ends, in text and in a structured search", () => {
@@ -295,7 +299,7 @@ test("objects of a class are refused everywhere, as what they inherit can go unn
       () => TalonNativeIndex.fromConfig("docs", given),
     );
   }
-  const filter = new Tenant() as object;
+  const filter = new Tenant() as object as Filter;
   const schema = new Wrong() as object;
   refused.push(
     () => client.createIndex("docs", { schema }),

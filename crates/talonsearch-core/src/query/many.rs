@@ -217,7 +217,7 @@ fn in_each<T: Send>(
 
 /// The stems of a search for words. They follow from the search alone.
 fn stems_of_words(schema: &IndexSchema, query: &QueryKind) -> Option<Stems> {
-    let analyzer = Analyzer::new(schema.stemmer);
+    let analyzer = Analyzer::new(schema.language);
     let mut all: Vec<String> = match query {
         QueryKind::Terms { terms, .. } => {
             let words = terms.iter().flat_map(|t| schema.expand_synonyms(&lowercase(t)));
@@ -250,7 +250,7 @@ fn stems_of_tree(parts: &[Part<'_>], schema: &IndexSchema, query: &QueryKind) ->
     let Some(look) = parts.first().map(|p| Lookup::new(p.clock)) else { return Stems::default() };
     let mut found = in_each(parts, true, |p| {
         let of = |(asked, fields): &(plan::Asked, _)| {
-            let pattern = asked.pattern(Analyzer::new(schema.stemmer));
+            let pattern = asked.pattern(Analyzer::new(schema.language));
             stems_of(p.segments, p.l0, &look, &[pattern], *fields)
         };
         sent(patterns.iter().flat_map(of).collect::<Vec<StemList>>())
@@ -290,7 +290,7 @@ fn stems_of_patterns(parts: &[Part<'_>], schema: &IndexSchema, query: &QueryKind
         QueryKind::Fuzzy { max_dist, .. } => vec![Pattern::Typo {
             word: &words[0],
             max_dist: *max_dist,
-            analyzer: Analyzer::new(schema.stemmer),
+            analyzer: Analyzer::new(schema.language),
         }],
         _ if together => words.iter().map(|w| Pattern::Parts(std::slice::from_ref(w))).collect(),
         _ => vec![Pattern::Parts(&words)],
@@ -499,7 +499,7 @@ pub(super) fn search(
     });
     let (mut ranked, matched): (Vec<_>, Vec<_>) = found.into_iter().unzip();
     let (matched, to_count): (Vec<_>, Vec<_>) = matched.into_iter().unzip();
-    let has_own = !schema.disk_order.is_empty();
+    let has_own = !schema.fields.own.is_empty();
     let mut sorted = Vec::new();
     let page = if req.sort.is_empty() {
         best(parts, &ranked, effective_sort(req), offset, limit, has_own)

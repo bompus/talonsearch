@@ -801,4 +801,36 @@ mod tests {
             assert!(run.into_bitmap().iter().eq(first..first + len));
         }
     }
+
+    #[test]
+    fn a_filter_in_the_order_on_disk_finds_one_run_of_documents() {
+        let dir = std::env::temp_dir().join(format!("talon_one_run_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fields = r#"{"fields": {"shop": "customer", "made": "number", "brand": "filter"}}"#;
+        let engine =
+            crate::TalonEngine::create_empty(&dir, serde_json::from_str(fields).unwrap()).unwrap();
+        let docs: Vec<_> = (0..600)
+            .map(|id| serde_json::json!({ "id": id, "shop": id % 3, "brand": if id / 3 % 2 == 0 { "a" } else { "b" }, "made": 2000 + id * 7 % 25 }))
+            .collect();
+        engine
+            .upsert(engine.mapper().parse_docs(&serde_json::to_vec(&docs).unwrap()).unwrap())
+            .unwrap();
+        engine.compact(1).unwrap();
+        let folder = std::fs::read_dir(&dir).unwrap().map(|entry| entry.unwrap().path());
+        let segments: Vec<_> = folder.filter(|path| path.join("meta.json").exists()).collect();
+        let seg = MmapSegment::open(&segments[0]).unwrap();
+        let clock = Clock::new(Some(0), None);
+        let wanted = serde_json::json!({ "shop": 1, "brand": "b", "made": { "min": 2010 } });
+        let filter = engine.mapper().read_filter(wanted).unwrap();
+        let count = docs
+            .iter()
+            .filter(|d| d["shop"] == 1 && d["brand"] == "b" && d["made"].as_u64() >= Some(2010))
+            .count();
+        let found = resolve_filter_cached(&seg, &filter, &Ticks::new(&clock));
+        assert!(
+            matches!(found, Some(CachedFilter::Range(lo, hi)) if (hi - lo) as usize + 1 == count)
+        );
+        drop((seg, engine));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

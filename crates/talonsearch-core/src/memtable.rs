@@ -192,7 +192,8 @@ pub(crate) struct TableFilter<'a> {
 impl<'a> TableFilter<'a> {
     pub(crate) fn new(table: &L0Inner, filter: &'a FilterSpec, ticks: &'a Ticks<'a>) -> Self {
         let own = if filter.own.is_empty() { Vec::new() } else { table.own.checks(filter, ticks) };
-        Self { filter: (!filter.is_empty()).then_some(filter), own, steps: filter.steps(), ticks }
+        let steps = filter.steps();
+        Self { filter: (!filter.is_empty()).then_some(filter), own, steps, ticks }
     }
 
     /// Whether it allows the document at a place in the table it was made for.
@@ -1466,6 +1467,11 @@ impl L0Memtable {
         self.at(slot, DocInput::clone)
     }
 
+    /// Whether a document has more than one value in an own field.
+    pub(crate) fn has_several(&self, field: (&str, FieldKind)) -> bool {
+        self.read().iter().any(|part| part.own.has_several(field))
+    }
+
     /// Where the document in a slot goes among those with equal scores.
     pub(crate) fn canonical_key_at(&self, slot: u32) -> Option<CanonicalKey> {
         self.read().at(slot).map(|(part, place)| part.canonical_key(place as u32))
@@ -1476,11 +1482,6 @@ impl L0Memtable {
         let tables = self.read();
         let found = tables.at(slot);
         found.map_or_else(SortKey::default, |(part, place)| part.own.sort_key(place as u32))
-    }
-
-    /// Whether a document has more than one value in an own field.
-    pub(crate) fn has_several(&self, field: (&str, FieldKind)) -> bool {
-        self.read().iter().any(|part| part.own.has_several(field))
     }
 
     /// The caller's string ID of the document in a slot.
@@ -2018,7 +2019,7 @@ impl L0Hit {
     }
 }
 
-/// Order of documents with equal scores: tenant, status, latest year, ID. With `disk_order` the first own
+/// Order of documents with equal scores: tenant, status, latest year, ID. The first own
 /// fields come before the ID. They are looked at only when all before them is equal, so that a search of
 /// an index without them carries no more than it needs.
 pub(crate) type CanonicalKey = (u32, u64, u32, u64);
@@ -2028,7 +2029,7 @@ pub(crate) fn canonical_key(doc: &DocInput) -> CanonicalKey {
     (doc.tenant_id, pack_status_key(&doc.status), u32::MAX - doc.year, doc.id)
 }
 
-/// The order of two documents with `disk_order`. `own` compares their own fields.
+/// The order of two documents with own fields. `own` compares their own fields.
 pub(crate) fn order_with_own(
     a: &CanonicalKey,
     b: &CanonicalKey,
@@ -2037,7 +2038,7 @@ pub(crate) fn order_with_own(
     (a.0, a.1, a.2).cmp(&(b.0, b.1, b.2)).then_with(own).then_with(|| a.3.cmp(&b.3))
 }
 
-/// The order of two slots with `disk_order`. Apart from the loops that it is called in,
+/// The order of two slots with own fields. Apart from the loops that it is called in,
 /// which are slower with it.
 #[cold]
 #[inline(never)]
@@ -2414,7 +2415,7 @@ impl<'a> Group<'a> {
         Self {
             schema,
             avgdl,
-            analyzer: Analyzer::new(schema.stemmer),
+            analyzer: Analyzer::new(schema.language),
             word_numbers: FxHashMap::with_capacity_and_hasher(words, FxBuildHasher),
             stem_numbers: FxHashMap::with_capacity_and_hasher(words, FxBuildHasher),
             found: Vec::with_capacity(bytes / 6),
@@ -2433,7 +2434,7 @@ impl<'a> Group<'a> {
 
     /// Leaves out own fields that cannot be read, and says so.
     fn add(&mut self, doc: DocInput) -> std::io::Result<()> {
-        let has_own = !self.schema.filters.is_empty();
+        let has_own = !self.schema.fields.own.is_empty();
         let own = if has_own {
             self.own.push(self.schema, [&doc.title, &doc.code, &doc.body], &doc.extra)
         } else {

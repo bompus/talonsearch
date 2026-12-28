@@ -9,7 +9,7 @@ import (
 )
 
 // readIndexConfig reads one index's directory and schema from a talonsearch.json. The schema stays as
-// it is written: a Schema would lose a setting it does not know, and one that is 0.
+// it is written: a Schema would lose a setting it does not know.
 func readIndexConfig(name, configPath string) (string, json.RawMessage, error) {
 	raw, err := os.ReadFile(configPath)
 	if err != nil {

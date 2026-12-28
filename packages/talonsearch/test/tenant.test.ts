@@ -7,19 +7,21 @@ import { createTalonHandler, type TalonHandlerBackend } from "../src/handler.ts"
 import { TalonHttpClient } from "../src/http.ts";
 import { TalonNativeIndex as BunNativeIndex } from "../src/native-bun.ts";
 import { TalonNativeIndex } from "../src/native.ts";
-import type { IndexSchema, QueryKind, SearchResponse } from "../src/types.ts";
+import type { FieldFilter, IndexSchema, QueryKind, SearchResponse } from "../src/types.ts";
 
 // A filter that names the tenant without a value is refused on every way to the engine. The indexes
 // differ in what the tenant is called; "textIds" never takes the binary path of the native clients.
-const OWN = { fields: { tenant_id: "account_id", category: "kind" } };
-const INDEXES: Record<string, { schema: IndexSchema; tenant: string }> = {
-  plain: { schema: {}, tenant: "tenant_id" },
-  own: { schema: OWN, tenant: "account_id" },
-  textIds: { schema: { ...OWN, id_type: "string" }, tenant: "account_id" },
-  oddName: { schema: { fields: { tenant_id: 'Mandant "Nº 1"\n' } }, tenant: 'Mandant "Nº 1"\n' },
+const listed = (tenant: string, id: "id" | "text_id" = "id") => {
+  const fields = { id, title: "title", [tenant]: "customer", kind: "filter", state: "filter" };
+  return { schema: { fields } as IndexSchema, tenant, hasTextIds: id === "text_id" };
+};
+const INDEXES = {
+  numbers: listed("account_id"),
+  textIds: listed("account_id", "text_id"),
+  oddName: listed('Mandant "Nº 1"\n'),
   // Every object has something of this name, which is not a filter.
-  inherited: { schema: { fields: { tenant_id: "constructor" } }, tenant: "constructor" },
-  proto: { schema: { fields: { tenant_id: "__proto__" } }, tenant: "__proto__" },
+  inherited: listed("constructor"),
+  proto: listed("__proto__"),
 };
 const EMPTY: [string, unknown][] = [
   ["undefined", undefined],
@@ -35,14 +37,14 @@ const EMPTY: [string, unknown][] = [
 ];
 const QUERY: QueryKind = { kind: "terms", terms: ["note"] };
 
-type Filter = Record<string, unknown> | undefined;
+type Filter = Record<string, FieldFilter | undefined> | undefined;
 type Call = (filter: Filter) => unknown;
 type Found = SearchResponse<object, string | number>;
 
 /** One document of tenant 7 and one of tenant 8. */
-const docsOf = (schema: IndexSchema, tenant: string) =>
+const docsOf = (hasTextIds: boolean, tenant: string) =>
   [7, 8].map((t) => ({
-    id: schema.id_type === "string" ? `${t}` : t,
+    id: hasTextIds ? `${t}` : t,
     title: "note",
     [tenant]: t,
   })) as { id: number }[];
@@ -72,14 +74,14 @@ beforeAll(async () => {
   client = new TalonHttpClient({ baseUrl: base });
   // Making an index waits for the disk many times, which a busy one makes long: the server makes its own
   // at once, and in the process the second is a copy of the first.
-  const served = Object.entries(INDEXES).map(async ([name, { schema, tenant }]) => {
+  const served = Object.entries(INDEXES).map(async ([name, { schema, tenant, hasTextIds }]) => {
     await client.createIndex(name, { schema });
-    await client.upsert(name, docsOf(schema, tenant));
+    await client.upsert(name, docsOf(hasTextIds, tenant));
   });
-  for (const [name, { schema, tenant }] of Object.entries(INDEXES)) {
+  for (const [name, { schema, tenant, hasTextIds }] of Object.entries(INDEXES)) {
     const [first, second] = [0, 1].map((i) => path.join(dir, `${name}-${i}`)) as [string, string];
     const made = BunNativeIndex.openOrCreate(first, { schema });
-    made.upsert(docsOf(schema, tenant));
+    made.upsert(docsOf(hasTextIds, tenant));
     made.close();
     fs.cpSync(first, second, { recursive: true });
     native[name] = [BunNativeIndex.open(first), TalonNativeIndex.open(second)];
@@ -116,7 +118,7 @@ function inProcess(name: string): Record<string, Call> {
     const via = i === 0 ? "Bun" : "Node";
     calls[`${via} search`] = (filter) => index.search("note", { filter });
     calls[`${via} search, JSON path`] = (filter) =>
-      index.search("note", { filter, need_facets: true });
+      index.search("note", { filter, facets: ["kind"] });
     calls[`${via} structured`] = (filter) => index.searchStructured({ query: QUERY, filter });
     calls[`${via} msearch`] = (filter) => index.msearch([{ q: "note" }, { q: "note", filter }]);
     calls[`${via} msearch, structured`] = (filter) => index.msearch([{ query: QUERY, filter }]);
@@ -164,35 +166,28 @@ async function refusal(call: () => unknown): Promise<string> {
   }
 }
 
-for (const [name, { schema, tenant }] of Object.entries(INDEXES)) {
+for (const [name, { tenant, hasTextIds }] of Object.entries(INDEXES)) {
   test(`${name}: a tenant without a value is refused in every call`, async () => {
     const wrong: string[] = [];
     let tried = 0;
-    for (const key of new Set([tenant, "tenant_id", "tenant_ids"])) {
-      for (const [what, value] of EMPTY) {
-        const calls = {
-          ...inProcess(name),
-          ...overHttp(name),
-          ...completes(name),
-          ...syncs(name),
-        };
-        if ((JSON.stringify(value) as string | undefined) !== undefined) {
-          Object.assign(calls, rawCalls(name));
-        }
-        for (const [label, call] of Object.entries(calls)) {
-          tried++;
-          // Another filter beside it must not hide the missing one.
-          for (const filter of [{ [key]: value }, { status: "", [key]: value }]) {
-            const said = await refusal(() => call(filter));
-            if (!said.includes(`filter \`${key}\` has no value; leave the key out`)) {
-              wrong.push(`${label}, ${key} = ${what}: ${said}`);
-            }
+    for (const [what, value] of EMPTY) {
+      const calls = { ...inProcess(name), ...overHttp(name), ...completes(name), ...syncs(name) };
+      if ((JSON.stringify(value) as string | undefined) !== undefined) {
+        Object.assign(calls, rawCalls(name));
+      }
+      for (const [label, call] of Object.entries(calls)) {
+        tried++;
+        // Another filter beside it must not hide the missing one.
+        for (const filter of [{ [tenant]: value }, { state: "a", [tenant]: value }] as Filter[]) {
+          const said = await refusal(() => call(filter));
+          if (!said.includes(`filter \`${tenant}\` has no value`)) {
+            wrong.push(`${label}, ${what}: ${said}`);
           }
         }
       }
     }
     expect(wrong).toEqual([]);
-    expect(tried).toBeGreaterThan(300);
+    expect(tried).toBeGreaterThan(100);
     // Nothing was deleted by a sync that was refused.
     expect((await client.stats(name)).documents).toBe(2);
     expect(native[name]?.[0]?.stats().documents).toBe(2);
@@ -203,25 +198,27 @@ for (const [name, { schema, tenant }] of Object.entries(INDEXES)) {
       const r = (await call(filter)) as Found & { results?: Found[] };
       return (r.results?.at(-1) ?? r).total_hits;
     };
-    const optional =
-      name === "plain" ? { status: undefined } : { status: undefined, kind: undefined };
+    const optional = { state: undefined, kind: undefined };
     for (const [label, call] of Object.entries({ ...inProcess(name), ...overHttp(name) })) {
       for (const [filter, want] of [
         [undefined, 2],
         [{}, 2],
         [optional, 2],
-        [{ nope: undefined }, 2],
         [{ [tenant]: 7, ...optional }, 1],
-        [{ tenant_id: 7, ...optional }, 1],
-        [{ tenant_ids: [7], ...optional }, 1],
-        [{ tenant_ids: [] }, 0],
+        [{ [tenant]: [7], ...optional }, 1],
+        [{ [tenant]: [] }, 0],
       ] as [Filter, number][]) {
         expect([label, filter, await total(call, filter)]).toEqual([label, filter, want]);
       }
-      if (name !== "plain") {
-        // An explicit null is refused for every filter where the index has names of its own.
-        const said = await refusal(() => call({ category: null }));
-        expect([label, said]).not.toEqual([label, expect.stringContaining("not refused")]);
+      // An explicit null is refused for every filter, and a name that the index does not have without one.
+      for (const filter of [
+        { kind: null },
+        { nope: undefined },
+        { tenant_id: undefined },
+      ] as object[]) {
+        const said = await refusal(() => call(filter as Filter));
+        expect([label, said]).toEqual([label, expect.stringContaining(Object.keys(filter)[0]!)]);
+        expect(said).not.toContain("not refused");
       }
     }
   });
@@ -229,16 +226,15 @@ for (const [name, { schema, tenant }] of Object.entries(INDEXES)) {
   test(`${name}: GET refuses an empty and a repeated tenant`, async () => {
     const get = (qs: string) => async () =>
       answer(await fetch(`${base}/indexes/${name}/search?q=note&${qs}`));
-    for (const key of new Set([tenant, "tenant_id"])) {
-      const k = encodeURIComponent(key);
-      const none = `filter \`${key}\` has no value`;
-      expect(await refusal(get(`${k}=`))).toContain(none);
-      expect(await refusal(get(k))).toContain(none);
-      const twice = `query parameter \`${key}\` is repeated`;
-      expect(await refusal(get(`${k}=7&${k}=8`))).toContain(twice);
-      expect(await get(`${k}=7&status=`)()).toMatchObject({ total_hits: 1 });
-    }
-    expect(await refusal(get("status=a&status=b"))).toContain("`status` is repeated");
+    const k = encodeURIComponent(tenant);
+    const none = `filter \`${tenant}\` has no value`;
+    expect(await refusal(get(`${k}=`))).toContain(none);
+    expect(await refusal(get(k))).toContain(none);
+    const twice = `query parameter \`${tenant}\` is repeated`;
+    expect(await refusal(get(`${k}=7&${k}=8`))).toContain(twice);
+    expect(await get(`${k}=7`)()).toMatchObject({ total_hits: 1 });
+    expect(await refusal(get("state="))).toContain("filter `state` cannot be an empty text");
+    expect(await refusal(get("state=a&state=b"))).toContain("`state` is repeated");
   });
 
   test(`${name}: a search route refuses a caller's tenant without a value`, async () => {
@@ -256,31 +252,31 @@ for (const [name, { schema, tenant }] of Object.entries(INDEXES)) {
       bound: client.index(name),
     };
     for (const [label, backend] of Object.entries(backends)) {
-      const route = createTalonHandler(backend, { filterFields: [tenant] });
+      const route = createTalonHandler(backend, { filterFields: [tenant, "state"] });
       const get = (qs: string) => async () =>
         answer(await route(new Request(`http://x/?q=note${qs}`)));
       const post = (body: object) => async () =>
         answer(
           await route(new Request("http://x/", { method: "POST", body: JSON.stringify(body) })),
         );
-      const said: string[] = [];
-      for (const key of new Set([tenant, "tenant_id"])) {
-        const k = encodeURIComponent(key);
-        const filter = { [key]: null };
-        said.push(
-          await refusal(get(`&${k}=`)),
-          await refusal(get(`&${k}=%20+`)),
-          await refusal(post({ q: "note", filter })),
-          await refusal(post({ query: QUERY, filter })),
-        );
-        expect(await refusal(get(`&${k}=7&${k}=8`))).toContain("is repeated");
-        const wrong = await route(new Request(`http://x/?q=note&${k}=abc`));
-        expect([label, wrong.status]).toEqual([label, 400]);
-        expect([label, await get(`&${k}=7`)()]).toMatchObject([label, { total_hits: 1 }]);
-      }
-      said.push(await refusal(post({ q: "note", filter: { tenant_ids: null } })));
+      const k = encodeURIComponent(tenant);
+      const filter = { [tenant]: null };
+      const said = [
+        await refusal(get(`&${k}=`)),
+        await refusal(get(`&${k}=%20+`)),
+        await refusal(post({ q: "note", filter })),
+        await refusal(post({ query: QUERY, filter })),
+      ];
       expect(said.filter((s) => !s.includes("has no value"))).toEqual([]);
-      expect(await get("&status=&year_min=")()).toMatchObject({ total_hits: 2 });
+      expect(await refusal(get(`&${k}=7&${k}=8`))).toContain("is repeated");
+      const wrong = await route(new Request(`http://x/?q=note&${k}=abc`));
+      expect([label, wrong.status]).toEqual([label, 400]);
+      expect([label, await get(`&${k}=7`)()]).toMatchObject([label, { total_hits: 1 }]);
+      expect(await get("&state=")()).toMatchObject({ total_hits: 2 });
+      // Which fields a caller may filter by is up to the application.
+      expect((await route(new Request("http://x/?q=note&kind=a"))).status).toBe(400);
+      const other = await refusal(post({ q: "note", filter: { kind: "a" } }));
+      expect(other).toContain("this route does not filter by `kind`");
 
       // What authorize returns replaces the caller's value, also one that a loop would not show.
       const hidden = Object.defineProperty({}, tenant, { value: 7 });
@@ -290,7 +286,7 @@ for (const [name, { schema, tenant }] of Object.entries(INDEXES)) {
           authorize: () => decision,
         });
         const url = `http://x/?q=note&${encodeURIComponent(tenant)}=8`;
-        const mine = { total_hits: 1, hits: [{ id: schema.id_type === "string" ? "7" : 7 }] };
+        const mine = { total_hits: 1, hits: [{ id: hasTextIds ? "7" : 7 }] };
         expect(await answer(await strict(new Request(url)))).toMatchObject(mine);
       }
 
@@ -300,7 +296,7 @@ for (const [name, { schema, tenant }] of Object.entries(INDEXES)) {
         for (const decision of [
           { [tenant]: "s3cret" },
           { [tenant]: " " },
-          { statuses: "s3cret" },
+          { kind: { nit: "s3cret" } },
           { title: "s3cret" },
           { noSuchField: 7 },
         ]) {
@@ -334,15 +330,11 @@ test("the server is told which of your filter names had no value, and only those
       return Promise.resolve(Response.json({ hits: [], total_hits: 0, results: [] }));
     }) as unknown as typeof fetch,
   });
-  const filter = { tenant_id: 7, status: undefined, kind: undefined };
+  const filter = { shop: 7, state: undefined, kind: undefined };
   await spy.search("docs", "mug", { filter });
-  await spy.msearch("docs", [{ q: "mug" }, { q: "mug", filter: { status: undefined } }]);
+  await spy.msearch("docs", [{ q: "mug" }, { q: "mug", filter: { shop: 7 } }]);
   expect(sent).toEqual([
-    { q: "mug", filter: { tenant_id: 7 }, unset_filters: ["kind"] },
-    { requests: [{ q: "mug" }, { q: "mug", filter: {} }] },
+    { q: "mug", filter: { shop: 7 }, unset_filters: ["state", "kind"] },
+    { requests: [{ q: "mug" }, { q: "mug", filter: { shop: 7 } }] },
   ]);
-  await expect(spy.search("docs", "mug", { filter: { tenant_id: undefined } })).rejects.toThrow(
-    "filter `tenant_id` has no value",
-  );
-  expect(sent).toHaveLength(2);
 });

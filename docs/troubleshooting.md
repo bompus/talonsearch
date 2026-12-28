@@ -34,17 +34,17 @@ One program writes to an index at a time. While `talonsearch serve` runs, send d
 
 ### `unknown field ...; did you mean ...?`
 
-A document has a field that `talonsearch.json` does not name. The message says which line and which document. If it is a typing mistake, correct it. If you want to keep the field, add it to `fields` or `stored`. To accept all such fields, see [`unknown_fields`](fields.md#mapping-your-names).
+A document has a field that `fields` does not name. The message says which line and which document. If it is a typing mistake, correct it. Otherwise add the field to `fields`, with [the word for what it is](fields.md#the-words): `"keep"` if you only want it back.
 
 ### `missing required field` with `id`
 
-Every document needs an `id` that no other document in the index has. If yours has another name, map it: `"fields": { "id": "uuid" }`.
+Every document needs an `id` that no other document in the index has. If yours has another name, say so: `"fields": { "product_no": "id" }`.
 
 ### `must be a non-negative whole number`
 
-IDs are whole numbers unless the index is made for text. For IDs such as `a-1`, add `"id_type": "string"` to the index, delete its folder in `talonsearch-data`, and import again.
+IDs are whole numbers unless `fields` says otherwise. For IDs such as `a-1`, write `"id": "text_id"` there, delete the folder of the index in `talonsearch-data`, and import again. `is not a number` means the same for the ID column of a table: change `fields`, then run `talonsearch sync <index> --rebuild`.
 
-### `was built with a different ...`
+### `was built with a different setting ...`
 
 You changed a setting in `talonsearch.json` after the index was made, and the message names the setting. Settings are fixed when an index is created. Delete the folder that the message names and import the data again. For an index with a `source`, run `talonsearch sync <index> --rebuild` instead.
 
@@ -57,6 +57,10 @@ talonsearch upgrade products     # or the folder of an index that your program o
 ```
 
 It needs nothing but the index. [Moving to a new version](backups.md#moving-to-a-new-version) says how long it takes, what room it needs, and what a program calls.
+
+### `was made before the format of TalonSearch changed`
+
+This version cannot read the index. Export its documents with the version that made it, and import them with this one: [When the format has changed](backups.md#when-the-format-has-changed). An index with a `source` only needs `talonsearch sync --rebuild <index>`.
 
 ### `was made by an earlier version of TalonSearch and is being built again`
 
@@ -142,19 +146,19 @@ The server has no index with that name. `curl http://127.0.0.1:7700/indexes` lis
 
 ### `unknown filter field ...`, or `unknown query parameter ...`
 
-You can filter on four fields: those that `fields` maps to `tenant_id`, `category`, `status` and `year`. The message lists their names. In a query string, a misspelled option gives one of these messages too.
+You can filter by a `filter`, `number`, `date` or `customer` of [`fields`](fields.md). The message lists their names. In a query string, a misspelled option gives one of these messages too.
 
 ### A document I expect is not found
 
 - Search with [`explain: true`](searching.md#why-a-search-found-nothing). When nothing is found, the response says why.
 - Look at it: `curl http://127.0.0.1:7700/indexes/products/documents/1`. If it is there, the filter or the words do not match it.
-- A field in `stored` is kept but not searched. To find documents by its words, [put it in `title`, `code` or `body`](fields.md#searching-tags).
+- A field is only searched when `fields` calls it a [`title`, `code`, `text` or `html`](fields.md#the-words).
 - A word is found in all its forms, but not by a part of it: `mug` does not find "mugshot". [`mug*` and `*shot*`](searching.md#query-syntax) do.
 
 ### Too many documents are found
 
 - Words are joined with OR, and the documents that have more of them come first. Write `enamel AND mug` to ask for both.
-- After `@`, only `@title`, `@code`, `@body` and your own names for them choose a field. A misspelled one, such as `@nme mug`, is searched as a word. With [`strict_syntax: true`](searching.md#checking-the-syntax) the search is refused instead, and the error names the right field.
+- After `@`, only `@title`, `@code`, `@text` and the [name of a field](searching.md#query-syntax) choose where to search. A misspelled one, such as `@nme mug`, is searched as a word. With [`strict_syntax: true`](searching.md#checking-the-syntax) the search is refused instead, and the error names the right field.
 
 ### Results have only an ID and a score
 

@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! "TLF1", documents, fields, parts                                         4 x u32
-//! the place of each field in `disk_order`, or 65,535                       2 x u16
+//! the places of the fields that order the disk, or 65,535                2 x u16
 //! of each field its kind, the length of its name and its name             u8, u16, UTF-8
 //! of each part its field, what it is and its length                        u16, u16, u64
 //! the parts, one after another
@@ -79,7 +79,7 @@ pub(crate) fn write(
     docs: u32,
     tables: Vec<Table>,
 ) -> io::Result<()> {
-    let kinds: Vec<FieldKind> = schema.filters.iter().map(|(_, kind)| kind).collect();
+    let kinds: Vec<FieldKind> = schema.fields.own.iter().map(|(_, kind)| kind).collect();
     let mut of_fields: Vec<Vec<Field>> = kinds.iter().map(|_| Vec::new()).collect();
     for table in tables {
         for (all, field) in of_fields.iter_mut().zip(table.fields) {
@@ -95,10 +95,10 @@ pub(crate) fn write(
     for number in [docs, kinds.len() as u32, count as u32] {
         head.extend_from_slice(&number.to_le_bytes());
     }
-    for at in schema.disk_places() {
+    for at in schema.fields.disk_places() {
         head.extend_from_slice(&at.map_or(NO_FIELD, |at| at as u16).to_le_bytes());
     }
-    for (name, kind) in schema.filters.iter() {
+    for (name, kind) in schema.fields.own.iter() {
         let len = u16::try_from(name.len()).map_err(io::Error::other)?;
         head.push(kind as u8);
         head.extend_from_slice(&len.to_le_bytes());
@@ -367,8 +367,8 @@ fn part_of(ends: Column<'_>, at: usize) -> Range<usize> {
 
 impl<'a> OwnColumn<'a> {
     pub(super) fn kind(&self) -> FieldKind {
-        let known = FieldKind::ALL.iter().find(|(_, kind)| *kind as u8 == self.kind);
-        known.map_or(FieldKind::Number, |(_, kind)| *kind)
+        let known = FieldKind::ALL.into_iter().find(|kind| *kind as u8 == self.kind);
+        known.unwrap_or(FieldKind::Number)
     }
 
     /// How many different texts there are, in a field of texts.
@@ -534,18 +534,20 @@ impl DocReader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fields::FieldList;
 
-    const KINDS: [(&str, FieldKind); 5] = [
-        ("one", FieldKind::Text),
-        ("several", FieldKind::Text),
-        ("few", FieldKind::Number),
-        ("many", FieldKind::Number),
-        ("none", FieldKind::Date),
+    const KINDS: [(&str, &str); 5] = [
+        ("one", "filter"),
+        ("several", "filter"),
+        ("few", "number"),
+        ("many", "number"),
+        ("none", "date"),
     ];
 
     /// The file of 300 documents.
     fn written(dir: &Path) -> OwnFile {
-        let schema = IndexSchema { filters: KINDS.into(), ..IndexSchema::default() };
+        let schema =
+            IndexSchema { fields: FieldList::new(KINDS).unwrap(), ..IndexSchema::default() };
         let mut tables = [Table::default(), Table::default()];
         for doc in 0..300 {
             let tag = doc % 5;

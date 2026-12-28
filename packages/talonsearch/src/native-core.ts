@@ -1,23 +1,23 @@
 import { existsSync } from "node:fs";
-import { assertDocId, checkTenant, MAX_BATCH_DOCS, syncFilter, tenantFilters } from "./batch.ts";
+import { assertDocId, fieldWith, MAX_BATCH_DOCS, searchBody, syncFilter } from "./batch.ts";
 import { readIndexConfig } from "./config.ts";
 import { readIds } from "./ids.ts";
 import { NO_ROOM, writeJson } from "./json-bytes.ts";
 import {
-  checkHttpRequest,
   checkCompleteOptions,
   checkIdsOptions,
   checkIndexOptions,
+  checkRequest,
   checkSearchOptions,
-  checkSearchRequest,
-  SEARCH_OPTIONS,
 } from "./options.ts";
 import type {
   AnyDoc,
   CompleteOptions,
   DocId,
   DocInput,
-  FilterSpec,
+  DocOf,
+  FieldList,
+  IdOf,
   IdsOptions,
   IdsQuery,
   IndexesSearchResponse,
@@ -60,51 +60,23 @@ const FAST_MAX_LIMIT = 256;
 const MAX_INDEXES = 64;
 const FLAG_EXACT_TOTAL = 1;
 const FLAG_PROXIMITY_BOOST = 2;
-const FLAG_HAS_TENANT = 4;
-const FLAG_HAS_YEAR_MIN = 8;
-const FLAG_HAS_YEAR_MAX = 16;
+const FLAG_HAS_CUSTOMER = 4;
 const MAX_U32 = 0xffff_ffff;
-const FAST_NUMBERS = new Set(["tenant_id", "year_min", "year_max"]);
-const FAST_TEXTS = new Set(["status", "category"]);
 /** High half of the first integer past `Number.MAX_SAFE_INTEGER`. */
 const UNSAFE_HIGH = 0x20_0000;
-/** The flag bits for each sort order. No prototype, so names like `toString` are not found. */
-const FAST_SORTS: Record<string, number | undefined> = Object.assign(Object.create(null), {
-  relevance: 0,
-  id_asc: 32,
-  id_desc: 64,
-  year_desc: 96,
-  year_asc: 128,
-});
+/** What a search without JSON can say. */
+const FAST_OPTIONS = new Set(["limit", "filter", "need_exact_total", "enable_proximity_boost"]);
+/** Options that change nothing when they are false. */
+const OFF_WHEN_FALSE = new Set([
+  "highlight",
+  "include_docs",
+  "explain",
+  "profile",
+  "correct_typos",
+  "suggest_spelling",
+  "strict_syntax",
+]);
 const textEncoder = new TextEncoder();
-
-/**
- * Whether the binary call can say exactly this. The engine reads any other filter as JSON.
- * `checkSearchOptions` has refused all but plain objects before.
- */
-function isFastFilter(filter: object | null | undefined): boolean {
-  let isFast = true;
-  for (const key in filter) {
-    const v = (filter as Record<string, unknown>)[key];
-    if (v === undefined) {
-      continue;
-    }
-    if (typeof v === "string") {
-      if (v.includes("\0")) {
-        throw new RangeError(`filter.${key} must not contain NUL bytes`);
-      }
-      isFast &&= FAST_TEXTS.has(key);
-    } else if (typeof v === "number" && Number.isFinite(v)) {
-      isFast &&= FAST_NUMBERS.has(key) && Number.isInteger(v) && v >= 0 && v <= MAX_U32;
-    } else if (typeof v === "number" || typeof v === "function" || typeof v === "symbol") {
-      // JSON would drop it, or make it null, and the search would find too much.
-      throw new TypeError(`filter.${key} cannot be ${String(v)}`);
-    } else {
-      isFast = false;
-    }
-  }
-  return isFast;
-}
 
 /** Reads the 64-bit integer in `slot`, which the engine writes low half first. */
 function joinHalves(halves: Uint32Array, slot: number, label: string): number {
@@ -122,11 +94,7 @@ export type FastSearchInvoker = (
   query: string,
   limit: number,
   flags: number,
-  tenantId: number,
-  yearMin: number,
-  yearMax: number,
-  status: string | null,
-  category: string | null,
+  customer: number,
 ) => number;
 
 export interface NativeBuildInfo {
@@ -295,7 +263,11 @@ function readAnswer(raw: string | null): FfiResponse {
  * Shared in-process native client core used by both the universal (`talonsearch/native` default)
  * and zero-dynamic-require Bun AOT (`talonsearch/native` `"bun"` condition) entry points.
  */
-export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId = number> {
+export class TalonNativeIndexBase<
+  D extends object = DocInput,
+  Id extends DocId = number,
+  L extends FieldList = FieldList,
+> {
   private readonly backend: NativeBackend;
   private handle: unknown;
   // Over their own ArrayBuffers, because the engine keeps their addresses and Bun may otherwise
@@ -307,21 +279,21 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
   private readonly fastIdHalves = new Uint32Array(this.fastIds.buffer);
   private readonly fastTotalHalves = new Uint32Array(this.fastTotal.buffer);
   private fastSearch: FastSearchInvoker | null;
-  /** The binary fast path returns integer IDs, so string-ID indexes always use JSON. */
-  private readonly stringIds: boolean;
+  /** A search without JSON returns numbers, so an index with text IDs always uses JSON. */
+  private readonly hasTextIds: boolean;
   /** The field that holds the ID of a document. */
   private readonly idField: string;
-  /** The filter keys that name the tenant. */
-  private readonly tenantKeys: string[];
+  /** The field that keeps customers apart. */
+  private readonly customer: string | undefined;
 
   constructor(backend: NativeBackend, handle: unknown) {
     this.backend = backend;
     this.handle = handle;
     this.fastSearch = backend.bindFastSearch(handle, this.fastIds, this.fastScores, this.fastTotal);
-    const schema = this.exec({ op: "stats" }).schema;
-    this.stringIds = schema?.id_type === "string";
-    this.idField = schema?.fields?.id ?? "id";
-    this.tenantKeys = tenantFilters(schema);
+    const fields = this.exec({ op: "stats" }).schema?.fields ?? {};
+    this.hasTextIds = fieldWith(fields, "text_id") !== undefined;
+    this.idField = fieldWith(fields, "id", "text_id") ?? "id";
+    this.customer = fieldWith(fields, "customer");
   }
 
   protected static requireHandle(
@@ -359,10 +331,8 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
       const count = named.length;
       throw new RangeError(`a search takes 1 to ${MAX_INDEXES} indexes; this one names ${count}`);
     }
-    // Refuses values that JSON would drop.
-    isFastFilter(command.filter);
-    named.forEach(([, index]) => checkTenant(command.filter, index.tenantKeys));
-    const text = cstr(JSON.stringify({ ...command, indexes: named.map(([name]) => name) }));
+    const names = named.map(([name]) => name);
+    const text = cstr(JSON.stringify({ ...searchBody(command), indexes: names }));
     // Last, because the caller's `toJSON` or a getter in the request can close an index.
     const { backend } = first[1];
     const handles = named.map(([name, index]) => {
@@ -388,118 +358,80 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
     return { hits, total_hits: joinHalves(this.fastTotalHalves, 0, "total_hits") };
   }
 
-  search(query: string, opts?: SimpleSearchOptions): SearchResponse<D, Id> {
-    if (!this.handle || !this.fastSearch) {
+  /** The answer without JSON, or nothing when this search needs it. */
+  private searchFast(
+    query: string,
+    opts: SimpleSearchOptions<L>,
+  ): SearchResponse<D, Id> | undefined {
+    if (this.hasTextIds || !this.fastSearch) {
+      return undefined;
+    }
+    for (const name in opts) {
+      const v = (opts as Record<string, unknown>)[name];
+      const isOff =
+        v === undefined || (name === "offset" ? v === 0 : v === false && OFF_WHEN_FALSE.has(name));
+      if (!isOff && !FAST_OPTIONS.has(name)) {
+        return undefined;
+      }
+    }
+    const {
+      limit = 20,
+      need_exact_total: exact = false,
+      enable_proximity_boost: near = true,
+    } = opts;
+    if (!Number.isInteger(limit) || limit < 1 || limit > FAST_MAX_LIMIT) {
+      return undefined;
+    }
+    if (typeof exact !== "boolean" || typeof near !== "boolean") {
+      return undefined;
+    }
+    let flags = (exact ? FLAG_EXACT_TOTAL : 0) | (near ? FLAG_PROXIMITY_BOOST : 0);
+    let customer = 0;
+    for (const name in opts.filter) {
+      const v = (opts.filter as Record<string, unknown>)[name];
+      // The engine knows what is wrong with anything else.
+      if (
+        name !== this.customer ||
+        !Number.isInteger(v) ||
+        !(Number(v) >= 0 && Number(v) <= MAX_U32)
+      ) {
+        return undefined;
+      }
+      customer = v as number;
+      flags |= FLAG_HAS_CUSTOMER;
+    }
+    return this.fastResponse(this.fastSearch(query, limit, flags, customer));
+  }
+
+  private searchJson(request: object): SearchResponse<D, Id> {
+    return this.exec({ op: "search", ...searchBody(request) }).search as SearchResponse<D, Id>;
+  }
+
+  search(query: string, opts: SimpleSearchOptions<L> = {}): SearchResponse<D, Id> {
+    if (!this.handle) {
       throw new Error("TalonNativeIndex handle is closed");
     }
     if (query.includes("\0")) {
       throw new RangeError("query must not contain NUL bytes");
     }
-    if (opts === undefined && !this.stringIds) {
-      const count = this.fastSearch(query, 20, FLAG_PROXIMITY_BOOST, 0, 0, 0, null, null);
-      return this.fastResponse(count);
-    }
-    opts ??= {};
     checkSearchOptions(opts);
-    checkTenant(opts.filter, this.tenantKeys);
-    const rawLimit = opts.limit ?? 20;
-    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.trunc(rawLimit)) : 20;
-    const offset =
-      opts.offset && Number.isFinite(opts.offset) ? Math.max(0, Math.trunc(opts.offset)) : 0;
-    const f = opts.filter as FilterSpec | null | undefined;
-    // Before the other options, as it also refuses some values.
-    const isFast = isFastFilter(f);
-    const sort = FAST_SORTS[opts.sort_by ?? "relevance"];
-    if (
-      !opts.need_facets &&
-      opts.facets == null &&
-      opts.sort == null &&
-      opts.after == null &&
-      !opts.highlight &&
-      !opts.include_docs &&
-      !opts.explain &&
-      !opts.profile &&
-      !opts.correct_typos &&
-      !opts.suggest_spelling &&
-      !opts.strict_syntax &&
-      opts.field_weights == null &&
-      sort !== undefined &&
-      (opts.exclude_terms == null ||
-        (Array.isArray(opts.exclude_terms) && opts.exclude_terms.length === 0)) &&
-      !opts.highlight_pre &&
-      !opts.highlight_post &&
-      opts.snippet_chars === undefined &&
-      opts.search_timeout_ms === undefined &&
-      !this.stringIds &&
-      isFast &&
-      offset === 0 &&
-      limit <= FAST_MAX_LIMIT
-    ) {
-      let flags: number = sort;
-      if (opts.need_exact_total) {
-        flags |= FLAG_EXACT_TOTAL;
-      }
-      if (opts.enable_proximity_boost ?? true) {
-        flags |= FLAG_PROXIMITY_BOOST;
-      }
-      let tenantId = 0;
-      let yearMin = 0;
-      let yearMax = 0;
-      if (f?.tenant_id !== undefined) {
-        tenantId = f.tenant_id;
-        flags |= FLAG_HAS_TENANT;
-      }
-      if (f?.year_min !== undefined) {
-        yearMin = f.year_min;
-        flags |= FLAG_HAS_YEAR_MIN;
-      }
-      if (f?.year_max !== undefined) {
-        yearMax = f.year_max;
-        flags |= FLAG_HAS_YEAR_MAX;
-      }
-
-      const count = this.fastSearch(
-        query,
-        limit,
-        flags,
-        tenantId,
-        yearMin,
-        yearMax,
-        f?.status ?? null,
-        f?.category ?? null,
-      );
-
-      return this.fastResponse(count);
+    const found = this.searchFast(query, opts);
+    if (found) {
+      return found;
     }
-
-    // Only what the caller gave, as reading each option takes time. `null` is the same as none.
-    const given: Record<string, unknown> = {};
-    for (const name of SEARCH_OPTIONS) {
-      const value: unknown = opts[name];
-      if (value !== undefined && value !== null) {
-        given[name] = value;
-      }
-    }
-    const r = this.exec({
-      op: "search_parsed",
-      query,
-      ...given,
-      limit,
-      offset,
-    });
-    return (r.search as SearchResponse<D, Id> | undefined) ?? { hits: [], total_hits: 0 };
+    // `null` is the same as none.
+    const given = Object.entries(opts).filter(([, value]) => value !== null);
+    return this.searchJson({ q: query, ...Object.fromEntries(given) });
   }
 
-  searchStructured(request: SearchRequest): SearchResponse<D, Id> {
-    checkSearchRequest(request);
-    checkTenant(request.filter, this.tenantKeys);
-    const r = this.exec({ op: "search", request });
-    return (r.search as SearchResponse<D, Id> | undefined) ?? { hits: [], total_hits: 0 };
+  searchStructured(request: SearchRequest<L>): SearchResponse<D, Id> {
+    checkRequest(request);
+    return this.searchJson(request);
   }
 
-  msearch(requests: MultiSearchItem[]): { results: SearchResponse<D, Id>[] } {
+  msearch(requests: MultiSearchItem<L>[]): { results: SearchResponse<D, Id>[] } {
     // Before the spread below, which leaves out what a class inherits.
-    requests.forEach(checkHttpRequest);
+    requests.forEach(checkRequest);
     const results = requests.map((item) => {
       if ("q" in item) {
         const { q, ...opts } = item;
@@ -514,16 +446,13 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
    * Finds the IDs of all documents that a search matches, for a database that filters, sorts and pages
    * them itself. Takes a search as text or a structured one. They are not ranked: numbers rise.
    */
-  searchIds(query: string | IdsQuery, opts: IdsOptions = {}): MatchingIds<Id> {
+  searchIds(query: string | IdsQuery, opts: IdsOptions<L> = {}): MatchingIds<Id> {
     checkIdsOptions(opts);
-    checkTenant(opts.filter, this.tenantKeys);
-    // Refuses values that JSON would drop.
-    isFastFilter(opts.filter);
     if (!this.handle) {
       throw new Error("TalonNativeIndex handle is closed");
     }
     const search = typeof query === "string" ? { q: query } : { query };
-    const command = cstr(JSON.stringify({ ...search, ...opts }));
+    const command = cstr(JSON.stringify({ ...search, ...searchBody(opts) }));
     return readIds<Id>(this.backend.searchIds(this.handle, command));
   }
 
@@ -531,10 +460,9 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
    * Completes the last word of a search while someone types it: `annual le` to `annual leave`.
    * Returns whole searches, the best first.
    */
-  complete(query: string, opts: CompleteOptions = {}): string[] {
+  complete(query: string, opts: CompleteOptions<L> = {}): string[] {
     checkCompleteOptions(opts);
-    checkTenant(opts.filter, this.tenantKeys);
-    return this.exec({ op: "complete", q: query, ...opts }).completions ?? [];
+    return this.exec({ op: "complete", q: query, ...searchBody(opts) }).completions ?? [];
   }
 
   /** Runs a command for one document or many, in batches. `head` is its JSON up to the documents. */
@@ -595,7 +523,7 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
    * Nothing is deleted unless every document arrives, and an empty input is refused unless
    * `allowEmpty`. Pass `filter` to limit which documents may be deleted.
    */
-  sync(docs: Iterable<D>, opts: SyncOptions = {}): SyncReport {
+  sync(docs: Iterable<D>, opts: SyncOptions<L> = {}): SyncReport {
     const { sync_id: syncId } = this.exec({ op: "sync_begin", filter: syncFilter(opts) });
     const id = JSON.stringify(syncId);
     try {
@@ -686,7 +614,10 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
   }
 }
 
-/** The static methods and constructor of `TalonNativeIndex`, the same for every entry point. */
+/**
+ * The static methods and constructor of `TalonNativeIndex`, the same for every entry point. Those that take
+ * a `schema` know your documents and what a search can ask from its `fields`.
+ */
 export interface NativeIndexClass {
   /** Internal: open an index with one of the static methods instead. */
   new <D extends object = DocInput, Id extends DocId = number>(
@@ -698,11 +629,19 @@ export interface NativeIndexClass {
   /** Return structured native library build provenance (`{ version, git_sha, build_version }`). */
   buildInfo(libPath?: string): NativeBuildInfo;
   /** Create a brand-new empty index (throws if `indexDir` already contains an index). */
+  createEmpty<const L extends FieldList>(
+    indexDir: string,
+    opts: { schema: IndexSchema<L> & { fields: L }; libPath?: string },
+  ): TalonNativeIndexBase<DocOf<L>, IdOf<L>, L>;
   createEmpty<D extends object = DocInput, Id extends DocId = number>(
     indexDir: string,
     opts?: { schema?: IndexSchema; libPath?: string },
   ): TalonNativeIndexBase<D, Id>;
   /** Open an existing index in read-write mode, or create a new empty one if absent. */
+  openOrCreate<const L extends FieldList>(
+    indexDir: string,
+    opts: { schema: IndexSchema<L> & { fields: L }; libPath?: string },
+  ): TalonNativeIndexBase<DocOf<L>, IdOf<L>, L>;
   openOrCreate<D extends object = DocInput, Id extends DocId = number>(
     indexDir: string,
     opts?: { schema?: IndexSchema; libPath?: string },
@@ -715,6 +654,11 @@ export interface NativeIndexClass {
     name: string,
     opts?: { config?: string; readOnly?: boolean; libPath?: string },
   ): TalonNativeIndexBase<D, Id>;
+  buildAndOpen<const L extends FieldList>(
+    jsonlPath: string,
+    indexDir: string,
+    opts: { schema: IndexSchema<L> & { fields: L }; threads?: number; libPath?: string },
+  ): TalonNativeIndexBase<DocOf<L>, IdOf<L>, L>;
   buildAndOpen<D extends object = DocInput, Id extends DocId = number>(
     jsonlPath: string,
     indexDir: string,

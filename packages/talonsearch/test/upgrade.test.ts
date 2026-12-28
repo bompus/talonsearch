@@ -8,12 +8,12 @@ import { TalonNativeIndex } from "../src/native-bun.ts";
 import { BIN, exe, freePort, project, run, tmpDir, until } from "./cli.ts";
 import { PG_BIN, pgCtl, pgInit, pgRun } from "./postgres.ts";
 
-const FORMAT_1 = path.resolve(
+const OLD_INDEX = path.resolve(
   import.meta.dir,
-  "../../../crates/talonsearch-core/tests/formats/1/index",
+  "../../../crates/talonsearch-core/tests/formats/2/index",
 );
 const DAEMON = path.join(path.dirname(BIN), `talonsearchd${exe}`);
-const schema = JSON.parse(fs.readFileSync(path.join(FORMAT_1, "schema.json"), "utf8"));
+const schema = JSON.parse(fs.readFileSync(path.join(OLD_INDEX, "schema.json"), "utf8"));
 const config = (names: string[]) => ({
   data_dir: "data",
   http: "none",
@@ -23,19 +23,19 @@ const config = (names: string[]) => ({
 function old(name: string, ...indexes: string[]): string {
   const dir = project(name, config(indexes));
   for (const index of indexes) {
-    fs.cpSync(FORMAT_1, path.join(dir, "data", index), { recursive: true });
+    fs.cpSync(OLD_INDEX, path.join(dir, "data", index), { recursive: true });
   }
   return dir;
 }
 
-/** Makes an index of this version one of format 1, which has the same files. */
+/** Makes an index of this version one of format 2, which has the same files. */
 function makeOld(dir: string): void {
   for (const name of fs.readdirSync(dir)) {
     const meta = path.join(dir, name, "meta.json");
     if (fs.existsSync(meta)) {
       const text = fs.readFileSync(meta, "utf8");
-      const old = text.replace(/"word_rules": \d+/, '"word_rules": 1');
-      // Which had no checksums. A segment that a killed upgrade has left is old already.
+      const old = text.replace(/"word_rules": \d+/, '"word_rules": 2');
+      // The checksums would be those of the other text. A segment that a killed upgrade has left is old already.
       fs.writeFileSync(meta, old.replace(/,\s*"has_sums": true/, ""));
       fs.rmSync(path.join(dir, name, "sums.bin"), { force: true });
     }
@@ -107,7 +107,7 @@ test("the server builds old indexes again when it starts, and says so", async ()
             return true;
           },
         );
-        const said = `talonsearchd: index '${name}' was made by an earlier version (format 1)`;
+        const said = `talonsearchd: index '${name}' was made by an earlier version (format 2)`;
         expect(log()).toContain(said);
         await until(
           () => `the reader: ${readerLog()}`,
@@ -372,13 +372,15 @@ test("`upgrade` compares the settings as `serve` does", () => {
   const dir = old("up-settings", "one");
   const file = path.join(dir, "talonsearch.json");
   const settings = JSON.parse(fs.readFileSync(file, "utf8"));
-  settings.indexes.one.stemmer = "german";
+  settings.indexes.one.language = "german";
   fs.writeFileSync(file, JSON.stringify(settings));
   const manifest = fs.readFileSync(path.join(dir, "data/one/manifest.json"));
   const refused = run(dir, ["upgrade", "one"]);
   expect([refused.code, refused.err]).toEqual([
     1,
-    expect.stringContaining("talonsearch: index `one` was built with a different stemmer"),
+    expect.stringContaining(
+      "talonsearch: index `one` was built with a different setting `language`",
+    ),
   ]);
   expect(fs.readFileSync(path.join(dir, "data/one/manifest.json"))).toEqual(manifest);
   // A folder has no config to compare with.
@@ -387,7 +389,7 @@ test("`upgrade` compares the settings as `serve` does", () => {
 
 test("`upgrade` does it by hand, for all indexes, some, or a folder", () => {
   const dir = old("up-command", "one", "two");
-  const done = { documents: 71, from_format: 1, format: expect.any(Number), upgraded: true };
+  const done = { documents: 71, from_format: 2, format: expect.any(Number), upgraded: true };
   expect(run(dir, ["upgrade", "two"]).json).toEqual({ indexes: [{ index: "two", ...done }] });
   const all = run(dir, ["upgrade"]);
   expect(all.json.indexes).toEqual([
@@ -395,7 +397,7 @@ test("`upgrade` does it by hand, for all indexes, some, or a folder", () => {
     { ...done, index: "two", from_format: all.json.indexes[1].format, upgraded: false },
   ]);
   const folder = project("up-folder");
-  fs.cpSync(FORMAT_1, path.join(folder, "it's here"), { recursive: true });
+  fs.cpSync(OLD_INDEX, path.join(folder, "it's here"), { recursive: true });
   const refused = run(folder, ["upgrade", "nothing"]);
   expect(refused.code).toBe(1);
   expect(run(folder, ["upgrade", "it's here"]).json.indexes[0]).toMatchObject(done);
@@ -435,8 +437,8 @@ test("a backup that an earlier version made is built again when it is restored",
   const sha256 = (data: string | Uint8Array) =>
     new Bun.CryptoHasher("sha256").update(data).digest("hex");
   const files: Record<string, { size: number; sha256: string }> = {};
-  for (const name of (fs.readdirSync(FORMAT_1, { recursive: true }) as string[]).toSorted()) {
-    const file = path.join(FORMAT_1, name);
+  for (const name of (fs.readdirSync(OLD_INDEX, { recursive: true }) as string[]).toSorted()) {
+    const file = path.join(OLD_INDEX, name);
     if (fs.statSync(file).isFile() && !["state.shm", "writer.lock"].includes(name)) {
       const bytes = fs.readFileSync(file);
       files[name] = { size: bytes.length, sha256: sha256(bytes) };
@@ -486,8 +488,8 @@ test("the end of a log that a power loss has spoiled is left out, and said", () 
 
 test("a program gets an error with the name of the function, which does it", () => {
   const dir = path.join(old("up-library", "one"), "data/one");
-  expect(() => TalonNativeIndex.open(dir)).toThrow(/has format 1.*`upgrade` in the library/);
-  expect(() => TalonNativeIndex.openReadOnlyLive(dir)).toThrow("has format 1");
+  expect(() => TalonNativeIndex.open(dir)).toThrow(/has format 2.*`upgrade` in the library/);
+  expect(() => TalonNativeIndex.openReadOnlyLive(dir)).toThrow("has format 2");
   for (let i = 0; i < 2; i++) {
     const index = TalonNativeIndex.upgrade(dir);
     expect(index.search("creme jose", { limit: 1, need_exact_total: true }).total_hits).toBe(70);

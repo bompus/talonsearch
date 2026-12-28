@@ -7,22 +7,29 @@ import { createTalonHandler, createTalonNodeHandler } from "../src/handler.ts";
 import { TalonHttpClient } from "../src/http.ts";
 import { TalonNativeIndex } from "../src/native.ts";
 import type { TalonHandlerOptions } from "../src/handler.ts";
-import type { SearchResponse } from "../src/types.ts";
+import type { AnyDoc, SearchResponse } from "../src/types.ts";
 
 let tmpDir = "";
-let index: TalonNativeIndex;
+let index: TalonNativeIndex<AnyDoc>;
 
 describe("talonsearch/handler (Fetch + Node adapters)", () => {
   beforeAll(() => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "talon_handler_test_"));
-    index = TalonNativeIndex.createEmpty(path.join(tmpDir, "docs"));
+    const fields = {
+      tenant_id: "customer",
+      category: "filter",
+      status: "filter",
+      code: "code",
+      title: "title",
+      body: "text",
+    } as const;
+    index = TalonNativeIndex.createEmpty(path.join(tmpDir, "docs"), { schema: { fields } });
     index.upsert([
       {
         id: 1,
         tenant_id: 7,
         category: "law",
         status: "active",
-        year: 2025,
         code: "LAW-001",
         title: "Paid Family Leave",
         body: "Tenant 7 paid family leave benefit.",
@@ -32,7 +39,6 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
         tenant_id: 99,
         category: "law",
         status: "active",
-        year: 2025,
         code: "LAW-002",
         title: "Paid Family Leave",
         body: "Tenant 99 confidential paid family leave memo.",
@@ -50,6 +56,8 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
   test("GET, POST simple/structured, maxLimit, CORS, and server-enforced authorize ACL", async () => {
     const handler = createTalonHandler(index, {
       maxLimit: 10,
+      filterFields: ["tenant_id"],
+      facetFields: ["status"],
       corsOrigin: "https://app.example.com",
       authorize(req) {
         const auth = req.headers.get("authorization");
@@ -109,15 +117,16 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     expect(badGet.status).toBe(400);
 
     // 6. Invalid filter type returns 400 instead of silently running unfiltered
-    const badGetFilter = await handler(
+    const open = createTalonHandler(index, { filterFields: ["tenant_id"] });
+    const badGetFilter = await open(
       new Request("http://localhost/search?q=leave&tenant_id=notanumber"),
     );
     expect(badGetFilter.status).toBe(400);
-    const badPostFilter = await handler(
+    const badPostFilter = await open(
       new Request("http://localhost/search", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ q: "leave", filter: { tenant_id: "7" } }),
+        body: JSON.stringify({ q: "leave", filter: { tenant_id: "seven" } }),
       }),
     );
     expect(badPostFilter.status).toBe(400);
@@ -191,7 +200,7 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     }
     expect(await (await ask("q=paid+&complete=true")).json()).toEqual({ completions: [] });
     for (const given of [
-      "q=fam&complete=true&need_facets=1",
+      "q=fam&complete=true&facets=status",
       "q=fam&complete=true&suggest_spelling=1",
       { q: "fam", complete: true, correct_typos: true },
       { q: "fam", complete: true, offset: 1 },
@@ -238,10 +247,10 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     const withDocData = (await withDoc.json()) as SearchResponse;
     expect(withDocData.hits[0]?.doc?.id).toBe(1);
 
-    // 9. GET parity for sort_by, custom snippet tags, field weights, and fail-closed POST types
+    // 9. GET parity for sort, custom snippet tags, and fail-closed POST types
     const getExtended = await handler(
       new Request(
-        "http://localhost/search?q=family&sort_by=id_desc&highlight=true&highlight_pre=[[&highlight_post=]]&w_title=5&w_body=1",
+        "http://localhost/search?q=family&sort=-id&highlight=true&highlight_pre=[[&highlight_post=]]",
       ),
     );
     expect(getExtended.status).toBe(200);
@@ -251,11 +260,11 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     for (const [old, name] of [
       ["query=x", "q"],
       ["exact_total=1", "need_exact_total"],
-      ["need_facet=1", "need_facets"],
+      ["need_facets=1", "facets"],
+      ["sort_by=id_desc", "sort"],
       ["proximity=0", "enable_proximity_boost"],
       ["snippets=1", "highlight"],
-      ["sort_by=year:desc", "year_desc"],
-      ["sort_by=id:asc", "id_asc"],
+      ["facets=state", "status"],
     ] as const) {
       const refused = await handler(new Request(`http://localhost/search?q=family&${old}`));
       expect([refused.status, await refused.json()]).toEqual([
@@ -265,17 +274,17 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     }
     // A visitor can send a name of any length, before authorize() sees the request.
     const long = `limit${"x".repeat(100)}`;
-    for (const search of [`${long}=1`, `sort_by=id_desc${long}`]) {
+    for (const search of [`${long}=1`, `sort=${long}`]) {
       const refused = await handler(new Request(`http://localhost/search?q=family&${search}`));
       expect([refused.status, await refused.json()]).toEqual([
         400,
         expect.objectContaining({ error: expect.not.stringContaining("did you mean") }),
       ]);
     }
-    const oldInBody = await handler(post({ q: "family", need_facet: true }));
+    const oldInBody = await handler(post({ q: "family", need_facets: true }));
     expect(await oldInBody.json()).toMatchObject({
       code: "unknown_field",
-      error: "unknown field `need_facet` in POST body; did you mean `need_facets`?",
+      error: "unknown field `need_facets` in POST body; did you mean `facets`?",
     });
 
     const twoQueries = await handler(post({ q: "family", query: { kind: "match_all" } }));
@@ -284,13 +293,13 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
       expect.objectContaining({ error: "a search takes `q` or `query`, not both" }),
     ]);
 
-    const badGetSort = await handler(new Request("http://localhost/search?q=family&sort_by=bogus"));
+    const badGetSort = await handler(new Request("http://localhost/search?q=family&sort=bogus"));
     expect(badGetSort.status).toBe(400);
     const badPostBool = await handler(
       new Request("http://localhost/search", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ q: "family", need_facets: "true" }),
+        body: JSON.stringify({ q: "family", need_exact_total: "true" }),
       }),
     );
     expect(badPostBool.status).toBe(400);
@@ -302,6 +311,13 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
       }),
     );
     expect(badPostExcl.status).toBe(400);
+    for (const wrong of [{ weights: { title: "5" } }, { snippet_chars: "x" }, { after: 7 }]) {
+      expect((await handler(post({ q: "family", ...wrong }))).status).toBe(400);
+    }
+    const weighted = await handler(
+      post({ q: "family", weights: { title: 0 }, exclude_terms: null }),
+    );
+    expect(weighted.status).toBe(200);
   });
 
   test("a filter field with the name of an option is a filter in a query string", async () => {
@@ -361,7 +377,7 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
       ...[new Map([["tenant_id", 7]]), new OtherResponse(), () => ({ tenant_id: 7 })],
       ...[{ filter: null }, { filter: [] }, { filter: true }, { filter: new Map() }],
       // JSON would drop these or write null, which is no filter at all.
-      ...[{ tenant_id: NaN }, { tenant_ids: [Infinity] }, { filter: { tenant_id: NaN } }],
+      ...[{ tenant_id: NaN }, { tenant_id: [Infinity] }, { filter: { tenant_id: NaN } }],
       ...[{ tenant_id: () => 7 }, { tenant_id: Symbol("7") }],
     ]) {
       expect([decision, await search(decision)]).toEqual([
@@ -401,7 +417,7 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
         [{ status: secret, invalid: null }, none("invalid")],
         // The engine refuses a blank tenant.
         [{ status: secret, tenant_id: " " }, none("tenant_id")],
-        [{ filter: { status: secret, tenant_ids: [""] } }, none("tenant_ids")],
+        [{ filter: { status: secret, tenant_id: [""] } }, none("tenant_id")],
         [{ tenant_id: 7, limit: 5 }, "mixed filter fields"],
         [{ filter: { status: secret }, limit: 0 }, "a `limit` that is no integer >= 1"],
         // Nor does this index have these, or take such values.
@@ -410,9 +426,6 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
         [{ tenant_id: secret }, "a value for filter field `tenant_id` that cannot be used"],
         [{ tenant_id: 7n }, "a value for filter field `tenant_id` that cannot be used"],
         [{ status: { nit: secret } }, "a value for filter field `status` that cannot be used"],
-        [{ status: `${secret}\0` }, "a value for filter field `status` that cannot be used"],
-        [{ category: `${secret}\0` }, "a value for filter field `category` that cannot be used"],
-        [{ status: "x", statuses: secret }, "a value for filter field `statuses` that cannot"],
       ] as const) {
         log.mockClear();
         const handler = createTalonHandler(index, { authorize: () => decision as object });
@@ -427,7 +440,10 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
       }
       // What the caller got wrong is still the caller's to read.
       log.mockClear();
-      const handler = createTalonHandler(index, { authorize: () => ({ status: "active" }) });
+      const handler = createTalonHandler(index, {
+        filterFields: ["tenant_id"],
+        authorize: () => ({ status: "active" }),
+      });
       const res = await handler(new Request("http://localhost/search?q=leave&tenant_id="));
       expect([res.status, await res.text()]).toEqual([
         400,
@@ -564,6 +580,7 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
 
   test("createTalonNodeHandler works over real node:http server", async () => {
     const nodeHandler = createTalonNodeHandler(index, {
+      filterFields: ["tenant_id"],
       authorize: () => ({ tenant_id: 7 }),
     });
     const server = http.createServer((req, res) => {

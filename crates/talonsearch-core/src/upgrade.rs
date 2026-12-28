@@ -418,7 +418,56 @@ mod tests {
     fn formats() -> Vec<PathBuf> {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/formats");
         let found = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
-        found.filter(|path| path.is_dir()).collect()
+        // `1` is from before the list of fields.
+        found.filter(|path| path.is_dir() && !path.ends_with("1")).collect()
+    }
+
+    #[test]
+    fn an_index_from_before_the_list_of_fields_says_how_to_move_it() {
+        type Way = fn(&Path) -> io::Result<()>;
+        let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/formats/1/index");
+        let dir = TempDir::new("before_the_list");
+        let old = dir.0.join("old");
+        copy(&from, &old);
+        assert!(TalonEngine::is_outdated(&old).unwrap());
+        let ways: [(&str, Way); 7] = [
+            ("open", |dir| TalonEngine::open(dir).map(|_| ())),
+            ("open or create", |dir| {
+                TalonEngine::open_or_create(dir, IndexSchema::default()).map(|_| ())
+            }),
+            ("read live", |dir| TalonEngine::open_read_only_live(dir).map(|_| ())),
+            ("settings", |dir| TalonEngine::settings_of(dir).map(|_| ())),
+            ("upgrade", |dir| TalonEngine::upgrade(dir).map(|_| ())),
+            ("open upgraded", |dir| open_upgraded_aloud(dir, "test").map(|_| ())),
+            ("export", |dir| StoredDocs::open(dir).map(|_| ())),
+        ];
+        for (name, way) in ways {
+            let error = way(&old).unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::InvalidData, "{name}");
+            let error = error.to_string();
+            for part in [
+                &crate::quoted(&old),
+                "before the format of TalonSearch changed",
+                "`talonsearch export` of the version that made it",
+                "`talonsearch import` of this version",
+                "`talonsearch sync --rebuild`",
+            ] {
+                assert!(error.contains(part), "{name}: {error}");
+            }
+        }
+        // It is as it was, for the version that can export it.
+        for file in files(&from) {
+            let (from, old) = (from.join(&file), old.join(&file));
+            if from.is_file() {
+                assert_eq!(fs::read(from).unwrap(), fs::read(old).unwrap(), "{file}");
+            } else {
+                assert_eq!(files(&from), files(&old));
+            }
+        }
+        for file in ["schema.json", "manifest.json", "l0.wal"] {
+            let read = |dir: &Path| fs::read(dir.join(file)).unwrap();
+            assert_eq!(read(&from), read(&old), "{file}");
+        }
     }
 
     fn documents(dir: &Path) -> Vec<DocInput> {
@@ -823,7 +872,8 @@ mod tests {
     #[test]
     fn a_text_that_looks_like_html_is_not_cleaned_again() {
         let dir = TempDir::new("html");
-        let schema = IndexSchema { html: vec!["body".into()], ..IndexSchema::default() };
+        let schema: IndexSchema =
+            serde_json::from_str(r#"{"fields": {"title": "title", "body": "html"}}"#).unwrap();
         let eng = TalonEngine::create_empty(&dir.0, schema).unwrap();
         let page = br#"{"id": 1, "body": "<p>write &lt;b&gt;bold&lt;/b&gt; &amp;amp; go</p>"}"#;
         eng.upsert(eng.mapper().parse_docs(page).unwrap()).unwrap();

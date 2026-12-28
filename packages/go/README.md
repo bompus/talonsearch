@@ -3,7 +3,7 @@
 Zero-dependency Go 1.22+ client with two transports:
 
 - **`TalonHttpClient`** (pure Go, `CGO_ENABLED=0` compatible) — persistent keep-alive HTTP/1.1 client over TCP or Unix domain sockets (`WithUnixSocket`).
-- **`TalonNativeIndex`** (zero external deps, runtime `dlopen`/`LoadLibraryA` when `CGO_ENABLED=1`) — in-process search and zero-IPC `OpenReadOnlyLive` (`state.shm`) reader calling `libtalonsearch_ffi` directly via preallocated zero-JSON buffers (`talon_search_fast`) with zero link-time `CGO_LDFLAGS`.
+- **`TalonNativeIndex`** (zero external deps, runtime `dlopen`/`LoadLibraryA` when `CGO_ENABLED=1`) — in-process search and zero-IPC `OpenReadOnlyLive` (`state.shm`) reader calling `libtalonsearch_ffi` directly via preallocated zero-JSON buffers (`talon_search_customer`) with zero link-time `CGO_LDFLAGS`.
 
 ## Install
 
@@ -38,10 +38,9 @@ func searchLive() error {
 		return err
 	}
 	defer live.Close()
-	tenant7 := uint32(7)
 	res, err := live.Search("family | leave", &talonsearch.SearchOptions{
 		Limit:  20,
-		Filter: &talonsearch.FilterSpec{TenantID: &tenant7, Status: "active"},
+		Filter: talonsearch.Filter{"tenant_id": 7, "status": "active"},
 	})
 	if err != nil {
 		return err
@@ -79,7 +78,7 @@ if err != nil {
 rows, err := db.QueryContext(ctx, "SELECT * FROM articles WHERE id = ANY($1) ORDER BY created LIMIT 20", found.IDs)
 ```
 
-This driver is pgx, which takes the slice as an array. On an index with string IDs they are in `found.Keys`. [More about it](https://github.com/bompus/talonsearch/blob/main/docs/searching.md#all-matching-ids-for-your-database).
+This driver is pgx, which takes the slice as an array. On an index with text IDs they are in `found.Keys`. [More about it](https://github.com/bompus/talonsearch/blob/main/docs/searching.md#all-matching-ids-for-your-database).
 
 ## Adding and changing documents
 
@@ -92,4 +91,4 @@ report, err := client.Sync(ctx, "products", allRows, nil)                    // 
 err = client.Delete(ctx, "products", 4, 5)
 ```
 
-`BeginSync` streams documents from a cursor. Create the index with [`Schema.Fields`](https://github.com/bompus/talonsearch/blob/main/docs/fields.md) to use your own field names, then read documents with `GetInto` and `SearchHit.DecodeDoc`.
+`BeginSync` streams documents from a cursor. Create the index with [`Schema.Fields`](https://github.com/bompus/talonsearch/blob/main/docs/fields.md) to say what each field of your documents is, then read documents with `GetInto` and `SearchHit.DecodeDoc`.

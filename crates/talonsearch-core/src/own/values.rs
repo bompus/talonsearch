@@ -35,13 +35,13 @@ fn is_rounded(value: &Value, js: bool) -> bool {
 
 fn rounded(value: &Value) -> String {
     format!(
-        "is {value}, which is beyond {MAX_JS_INTEGER}, so JavaScript may have rounded it; send it as text to a field of the kind \"text\""
+        "is {value}, which is beyond {MAX_JS_INTEGER}, so JavaScript may have rounded it; send it as text to a field that is a `filter`"
     )
 }
 
 fn too_long(written: &str) -> String {
     format!(
-        "is {written}, which has more digits than a number keeps exactly; send it as text to a field of the kind \"text\""
+        "is {written}, which has more digits than a number keeps exactly; make the field a `filter` and send it as text"
     )
 }
 
@@ -65,24 +65,6 @@ fn number(value: &Value) -> Moment {
     // -0 is 0.
     let read = read + 0.0;
     Ok(Some((read, read)))
-}
-
-fn boolean(value: &Value) -> Moment {
-    let is_true = match value {
-        Value::Bool(b) => *b,
-        // Databases without a kind of their own for it send 0 and 1, or a letter.
-        Value::Number(n) if n.as_f64() == Some(1.0) => true,
-        Value::Number(n) if n.as_f64() == Some(0.0) => false,
-        Value::String(s) => match s.trim() {
-            "" => return Ok(None),
-            "true" | "t" | "1" => true,
-            "false" | "f" | "0" => false,
-            _ => return Err(format!("must be true or false, got {value}")),
-        },
-        _ => return Err(format!("must be true or false, got {value}")),
-    };
-    let number = f64::from(u8::from(is_true));
-    Ok(Some((number, number)))
 }
 
 /// Days from 1970 to a date, by the rules that calendars have now.
@@ -304,7 +286,6 @@ pub(super) fn span(kind: FieldKind, value: &Value, js: bool) -> Moment {
     }
     match kind {
         FieldKind::Date => date(value),
-        FieldKind::Boolean => boolean(value),
         _ => number(value),
     }
 }
@@ -371,14 +352,14 @@ pub(crate) fn plain_values(kind: FieldKind, value: &Value) -> Vec<Value> {
             texts.into_iter().map(|t| Value::from(t.into_owned())).collect()
         }
         Ok(Values::Numbers(numbers)) => {
-            let plain = |n| match super::to_value(kind, n) {
+            let plain = |&n| match super::to_value(kind, n) {
                 // Those with thousandths have more characters.
                 Value::String(date) if date.len() == "2026-03-01T09:30:00Z".len() => {
                     date.replace('Z', ".000Z").into()
                 }
                 value => value,
             };
-            numbers.into_iter().map(plain).collect()
+            numbers.iter().map(plain).collect()
         }
         Err(_) => Vec::new(),
     }
@@ -409,7 +390,7 @@ pub(crate) fn read_new(
         places.find_map(|(at, text)| at.filter(|at| !text.is_empty() && seen >> at & 1 == 0));
     missing.and_then(|at| fields.iter().nth(at)).map_or(Ok(()), |(name, _)| {
         Err(format!(
-            "`{name}` has a value but is missing in `extra`, where filters look for it, as it is in `filters`; put it in both"
+            "`{name}` has a value but is missing in `extra`, where filters look for it; put it in both"
         ))
     })
 }
@@ -528,7 +509,7 @@ pub(crate) fn read_extra(
 }
 
 /// Where a document goes among those with the same customer, status and year: by its fields in
-/// `disk_order`. Texts that are equal are together, numbers and dates begin with the largest. All 0
+/// `disk_places`. Texts that are equal are together, numbers and dates begin with the largest. All 0
 /// without that setting.
 pub(crate) type SortKey = [u64; SORTED_BY];
 
@@ -763,10 +744,8 @@ mod tests {
         assert_eq!(read(FieldKind::Text, &list, false), Ok(Values::Texts(texts)));
         let list = json!([3, "1", null, "", 3.0]);
         assert_eq!(read(FieldKind::Number, &list, false), Ok(Values::Numbers(vec![1.0, 3.0])));
-        let list = json!([true, "f", 1, "0"]);
-        assert_eq!(read(FieldKind::Boolean, &list, false), Ok(Values::Numbers(vec![0.0, 1.0])));
         for none in [json!(null), json!(""), json!([]), json!([null, ""])] {
-            for (_, kind) in FieldKind::ALL {
+            for kind in FieldKind::ALL {
                 let count = match read(kind, &none, false).unwrap() {
                     Values::Texts(texts) => texts.len(),
                     Values::Numbers(numbers) => numbers.len(),

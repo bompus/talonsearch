@@ -7,7 +7,7 @@
 use super::{
     learn_dict, partition_count, read_for_merge, write_segment, ArenaStrMap, ChunkDocs, Counts,
     DocPacker, Lists, MergeKey, MmapSegment, OlderDict, SegmentMeta, SegmentTombstones, WordRef,
-    WordTable,
+    WordTable, DOC_STORE_BLOCK_SIZE,
 };
 use crate::analyzer::Analyzer;
 use crate::block_zstd::PackDict;
@@ -56,7 +56,7 @@ pub(super) fn build(
     }
     let texts = super::texts_of(sources);
     let read = |places| read_for_merge(&texts, dead, &keys[places]);
-    let block_size = schema.normalized_docstore_block_size();
+    let block_size = DOC_STORE_BLOCK_SIZE;
     let (words, dict) = pool.join(
         || {
             let words: io::Result<Vec<_>> =

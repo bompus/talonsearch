@@ -169,6 +169,17 @@ function createRng(seed: number): () => number {
   };
 }
 
+/** What the fields of these documents are, for TalonSearch. */
+export const CORPUS_FIELDS = {
+  tenant_id: "customer",
+  status: "filter",
+  year: "number",
+  category: "filter",
+  code: "code",
+  title: "title",
+  body: "text",
+} as const;
+
 export function generateProtocolV2Corpus(
   jsonlPath: string,
   count: number,

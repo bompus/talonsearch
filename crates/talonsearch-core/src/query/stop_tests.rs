@@ -5,14 +5,14 @@ use super::many::StemList;
 use super::HitPages;
 use crate::clock::{is_search_timeout, is_search_too_large, Clock};
 use crate::doc::{
-    CompleteRequest, DocInput, FieldWeights, FilterSpec, ParsedSearchRequest, SearchHit,
-    SearchRequest, SearchResponse, SortBy,
+    CompleteRequest, DocInput, FieldWeights, FilterSpec, SearchHit, SearchRequest, SearchResponse,
+    SortBy,
 };
 use crate::memtable::COUNTED;
 use crate::parser::parse_query;
 use crate::schema::{IndexSchema, StemmerMode};
 use crate::several::SeveralIndexes;
-use crate::{is_damaged, Deadline, TalonEngine};
+use crate::{is_damaged, Deadline, SearchBody, TalonEngine};
 use serde_json::{json, Value};
 use std::io;
 use std::path::PathBuf;
@@ -123,7 +123,7 @@ fn stop_at_looks(engine: &TalonEngine, fresh: &TalonEngine, asked: &[SearchReque
     let more = std::env::var("MORE").map_or(1, |m| m.parse().unwrap());
     let (mut stops, mut most) = (0, 0);
     for req in asked {
-        let text = || serde_json::to_string(req).unwrap();
+        let text = || format!("{req:?}");
         let mut answered = 0;
         for (n, (way, of_fresh)) in ways(engine, req).iter().zip(ways(fresh, req)).enumerate() {
             // One index and several take another `after`.
@@ -196,11 +196,10 @@ impl Own {
         let dir = std::env::temp_dir().join(format!("talon_stop_{name}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let schema = json!({
-            "filters": {
-                "color": "text", "name": "text", "tags": "text", "price": "number", "sizes": "number",
-                "made": "date"
-            },
-            "disk_order": ["color"]
+            "fields": {
+                "id": "id", "title": "title", "body": "text", "code": "code", "color": "filter",
+                "name": "filter", "tags": "filter", "price": "number", "sizes": "number", "made": "date"
+            }
         });
         let engine =
             TalonEngine::create_empty(&dir, serde_json::from_value(schema).unwrap()).unwrap();
@@ -237,11 +236,10 @@ impl Own {
 
     fn request(&self, typed: &str, more: &Value) -> SearchRequest {
         let mut asked = more.clone();
-        asked["query"] = typed.into();
-        let mapper = self.engine.mapper();
-        mapper.rewrite_search(&mut asked).unwrap();
-        let asked: ParsedSearchRequest = serde_json::from_value(asked).unwrap();
-        asked.into_search_request(mapper).unwrap()
+        asked["q"] = typed.into();
+        self.engine.mapper().rewrite_search(&mut asked).unwrap();
+        let asked: SearchBody = serde_json::from_value(asked).unwrap();
+        asked.into_search_request(self.engine.mapper()).unwrap()
     }
 }
 
@@ -256,7 +254,7 @@ fn a_search_of_own_fields_stopped_at_any_look_leaves_nothing_behind() {
             json!({ "filter": { "color": "blue", "tags": { "not": "tag 5" } } }),
             json!({ "filter": { "name": ["Name 4", "name 7", "Name 90"], "price": { "min": 5 } } }),
             json!({ "filter": { "tags": { "all": ["tag 7", "Tag 7"] }, "sizes": [1, 3, 5, 7, 9, 60] } }),
-            json!({ "filter": { "color": { "not": ["red", "blue"] } }, "sort_by": "id_desc" }),
+            json!({ "filter": { "color": { "not": ["red", "blue"] } }, "sort": "-id" }),
             json!({ "facets": ["color", "name", "tags", "price", "sizes"] }),
             json!({ "facets": ["color", { "field": "made", "every": "month" }], "filter": { "color": "red" } }),
             json!({ "facets": [{ "field": "price", "buckets": [10, 1e9] }, { "field": "sizes", "limit": 2 }] }),
@@ -791,8 +789,7 @@ fn a_search_stopped_while_it_checks_files_says_nothing_about_them() {
             }
             for req in &asked {
                 for n in 0..ways(engine, req).len() {
-                    let what =
-                        || format!("{damaged:?} way {n} {}", serde_json::to_string(req).unwrap());
+                    let what = || format!("{damaged:?} way {n} {req:?}");
                     let ask = |engine: &TalonEngine, deadline| {
                         ways(engine, req)[n](deadline).map_err(|e| (is_damaged(&e), e.to_string()))
                     };

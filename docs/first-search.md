@@ -12,14 +12,13 @@ Save this as `talonsearch.json`:
 {
   "indexes": {
     "products": {
-      "fields": { "title": "name", "body": "description", "category": "kind" },
-      "stored": ["price"]
+      "fields": { "name": "title", "description": "text", "kind": "filter", "price": "keep" }
     }
   }
 }
 ```
 
-It makes one index, `products`. `name` and `description` are searched, and a match in `name` counts more. You can filter on `kind`. `price` is only kept, to show with the results.
+It makes one index, `products`, and says what each field is. `name` and `description` are searched, and a match in the title counts more. You can filter by `kind`. `price` is only kept, to show with the results.
 
 ## 2. Load some documents
 
@@ -98,15 +97,14 @@ To search inside your app without a server, stop `talonsearch serve` and open th
 
 ## The words TalonSearch uses
 
-| Word         | Meaning                                                                                   |
-| ------------ | ----------------------------------------------------------------------------------------- |
-| Index        | Documents of one kind that are searched together, such as your products. A folder on disk |
-| Document     | One thing you can find: a product, an article, a ticket. It has an `id`                   |
-| Field        | One part of a document, such as its name                                                  |
-| Stored field | A field that is kept and shown with the results, but not searched                         |
-| Tenant       | One customer among several who share an index. A filter on it keeps their documents apart |
-| Source       | A table or query in your database that fills an index                                     |
-| Segment      | Files that hold part of an index. TalonSearch makes and merges them by itself             |
+| Word     | Meaning                                                                                   |
+| -------- | ----------------------------------------------------------------------------------------- |
+| Index    | Documents of one kind that are searched together, such as your products. A folder on disk |
+| Document | One thing you can find: a product, an article, a ticket. It has an `id`                   |
+| Field    | One part of a document, such as its name                                                  |
+| Customer | One customer among several who share an index. A filter on it keeps their documents apart |
+| Source   | A table or query in your database that fills an index                                     |
+| Segment  | Files that hold part of an index. TalonSearch makes and merges them by itself             |
 
 ## Next
 

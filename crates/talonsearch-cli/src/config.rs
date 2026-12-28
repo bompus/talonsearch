@@ -9,7 +9,9 @@ use std::fs::{self, File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use talonsearch_core::{delete_index, read_json_object, sync_dir, IndexSchema, TalonEngine};
+use talonsearch_core::{
+    delete_index, read_json_object, sync_dir, FieldList, IndexSchema, TalonEngine,
+};
 
 /// How often a query is read, or compared with what was followed.
 const DEFAULT_EVERY: Duration = Duration::from_mins(15);
@@ -186,6 +188,16 @@ pub(crate) fn parse_duration(s: &str) -> io::Result<Duration> {
     }
 }
 
+#[derive(Deserialize)]
+struct Ordered {
+    indexes: BTreeMap<String, Lists>,
+}
+
+#[derive(Deserialize)]
+struct Lists {
+    fields: Option<FieldList>,
+}
+
 impl Config {
     pub(crate) fn load(path: &Path) -> io::Result<Self> {
         let raw = fs::read(path).map_err(|e| {
@@ -260,8 +272,14 @@ impl Config {
             };
             let schema: IndexSchema =
                 serde_json::from_value(Value::Object(o)).map_err(|e| at(e.to_string()))?;
-            schema.validate().map_err(at)?;
             indexes.push(IndexConfig { name, schema, source });
+        }
+        // The objects above have lost the order of their names, and that of the fields means something.
+        let mut ordered: Ordered = serde_json::from_slice(raw)?;
+        for index in &mut indexes {
+            if let Some(fields) = ordered.indexes.remove(&index.name).and_then(|i| i.fields) {
+                index.schema.fields = fields;
+            }
         }
         Ok(Self {
             data_dir,
@@ -492,10 +510,7 @@ impl Config {
     }
 
     fn refuse_changed_settings(&self, idx: &IndexConfig, built: &IndexSchema) -> io::Result<()> {
-        let changed = changed_settings(built, &idx.schema);
-        if changed.is_empty() {
-            return Ok(());
-        }
+        let Some(changed) = built.differs_in(&idx.schema) else { return Ok(()) };
         let dir = self.dir_of(idx);
         let fix = if idx.source.is_some() {
             format!("run `talonsearch sync {} --rebuild` to apply it", idx.name)
@@ -503,9 +518,8 @@ impl Config {
             format!("delete {} and import the data again to apply it", dir.display())
         };
         Err(fail(format!(
-            "index `{}` was built with a different {}; {fix}",
-            idx.name,
-            changed.join(", ")
+            "index `{}` was built with a different setting `{changed}`; {fix}",
+            idx.name
         )))
     }
 }
@@ -556,20 +570,6 @@ pub(crate) fn refuse_foreign(dir: &Path) -> io::Result<()> {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
         _ => Ok(()),
     }
-}
-
-/// The settings that differ. The config must have those that an index was built with.
-pub(crate) fn changed_settings(built: &IndexSchema, wanted: &IndexSchema) -> Vec<String> {
-    let as_map = |s| match serde_json::to_value(s) {
-        Ok(Value::Object(m)) => m,
-        _ => Map::new(),
-    };
-    let (a, b) = (as_map(built), as_map(wanted));
-    let mut keys: Vec<String> =
-        a.keys().chain(b.keys()).filter(|k| a.get(*k) != b.get(*k)).cloned().collect();
-    keys.sort_unstable();
-    keys.dedup();
-    keys
 }
 
 #[cfg(test)]
@@ -791,19 +791,10 @@ mod tests {
     }
 
     #[test]
-    fn only_settings_that_do_something_need_a_rebuild() {
-        let built = IndexSchema::default();
-        let mut wanted = IndexSchema::default();
-        assert_eq!(changed_settings(&built, &wanted), Vec::<String>::new());
-        wanted.stemmer = talonsearch_core::schema::StemmerMode::None;
-        assert_eq!(changed_settings(&built, &wanted), ["stemmer"]);
-    }
-
-    #[test]
     fn reads_indexes_sources_and_relative_paths() {
         let c = parse(
             r#"{"data_dir": "data", "http": "none", "indexes": {
-                "products": {"stemmer": "none", "fields": {"title": "name"}, "stored": ["price"],
+                "products": {"language": "none", "fields": {"name": "title", "size": "number", "price": "number"},
                     "source": {"url": "$SHOP_URL", "table": "products"}},
                 "pages": {"source": {"url": "postgres://h/db", "query": "SELECT 1", "every": "5m"}}
             }}"#,
@@ -827,6 +818,7 @@ mod tests {
         assert_eq!(slow("\"none\"").unwrap(), (None, true));
         assert!(slow("-1").unwrap_err().to_string().contains("whole number"));
         let p = c.index("products").unwrap();
+        assert_eq!(p.schema.fields.names().collect::<Vec<_>>(), ["id", "name", "size", "price"]);
         assert_eq!(p.source.as_ref().unwrap().mode().unwrap(), Mode::Live);
         let q = c.index("pages").unwrap().source.as_ref().unwrap();
         assert_eq!(q.mode().unwrap(), Mode::Poll(Duration::from_secs(300)));
@@ -839,8 +831,9 @@ mod tests {
             (r#"{"indexs": {}}"#, "needs an `indexes` object"),
             (r#"{"port": 1, "indexes": {}}"#, "unknown setting `port`"),
             (r#"{"indexes": {}, "indexes": {}}"#, "duplicate field `indexes` at line 1"),
-            (r#"{"indexes": {"a": {"fields": {"id": "x", "id": "y"}}}}"#, "duplicate field `id`"),
-            (r#"{"indexes": {"a": {"feilds": {}}}}"#, "index `a`: unknown field `feilds`"),
+            (r#"{"indexes": {"a": {"fields": {"a": "id", "a": "id"}}}}"#, "duplicate field `a`"),
+            (r#"{"indexes": {"a": {"feilds": {}}}}"#, "index `a`: unknown setting `feilds`"),
+            (r#"{"indexes": {"a": {"fields": {"a": "titel"}}}}"#, "index `a`: `fields.a` `titel`"),
             (r#"{"indexes": {"a b": {}}}"#, "index `a b`: names are"),
             (r#"{"indexes": {"a": {"source": {"url": "x"}}}}"#, "needs `table` or `query`"),
             (

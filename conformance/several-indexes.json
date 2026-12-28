@@ -2,21 +2,21 @@
   "about": "Searches of several indexes, which every client runs over HTTP and in its own process. `error` is a part of the message. In a process, an index that is not in `indexes` cannot be named, so those cases are for HTTP only.",
   "indexes": {
     "y2025": {
-      "schema": { "fields": { "tenant_id": "shop", "title": "name" } },
+      "schema": { "fields": { "name": "title", "shop": "customer" } },
       "docs": [
         { "id": 1, "name": "overtime report", "shop": 1 },
         { "id": 2, "name": "overtime policy", "shop": 2 }
       ]
     },
     "y2026": {
-      "schema": { "fields": { "tenant_id": "shop", "title": "name" } },
+      "schema": { "fields": { "name": "title", "shop": "customer" } },
       "docs": [
         { "id": 1, "name": "overtime rules", "shop": 1 },
         { "id": 3, "name": "holiday plan", "shop": 2 }
       ]
     },
     "other": {
-      "schema": { "id_type": "string" },
+      "schema": { "fields": { "id": "text_id", "title": "title" } },
       "docs": [{ "id": "a", "title": "overtime" }]
     }
   },
@@ -43,7 +43,7 @@
     {
       "indexes": ["y2025", "y2026"],
       "q": "*",
-      "options": { "offset": 1, "limit": 2, "sort_by": "id_desc" },
+      "options": { "offset": 1, "limit": 2, "sort": ["-id"] },
       "total": 4,
       "hits": [
         ["y2025", 2],
@@ -74,7 +74,7 @@
     {
       "indexes": ["y2025", "y2026"],
       "query": { "kind": "match_all" },
-      "options": { "highlight": true, "sort_by": "id_desc", "limit": 2 },
+      "options": { "highlight": true, "sort": ["-id"], "limit": 2 },
       "total": 4,
       "hits": [
         ["y2026", 3],
@@ -84,7 +84,7 @@
     {
       "indexes": ["y2026"],
       "query": { "kind": "match_all" },
-      "options": { "highlight": false, "strict_syntax": false, "sort_by": "id_desc" },
+      "options": { "highlight": false, "strict_syntax": false, "sort": ["-id"] },
       "hits": [
         ["y2026", 3],
         ["y2026", 1]

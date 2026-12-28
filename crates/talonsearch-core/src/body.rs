@@ -1,9 +1,8 @@
 //! What a program sends to search or to complete a word, for the server and for the library.
 
 use crate::doc::{
-    default_limit, default_proximity_boost, missing_tenant, CompleteRequest, FieldWeights,
-    FilterSpec, ParsedSearchRequest, QueryKind, SearchRequest, SortBy, MAX_SEARCH_LIMIT,
-    MAX_SEARCH_OFFSET,
+    default_limit, default_proximity_boost, CompleteRequest, FieldWeights, FilterSpec,
+    ParsedSearchRequest, QueryKind, SearchRequest, MAX_SEARCH_LIMIT, MAX_SEARCH_OFFSET,
 };
 use crate::mapping::DocMapper;
 use crate::own::{self, After, Few, OwnCount, OwnSort};
@@ -56,20 +55,16 @@ pub struct SearchBody {
     offset: usize,
     #[serde(default)]
     filter: FilterSpec,
-    /// Filter keys that the caller named without a value. JavaScript leaves such keys out of JSON,
-    /// and only the server knows which of them is the tenant.
+    /// Fields that the caller filters by without a value. JavaScript leaves such keys out of JSON, and only
+    /// the index knows which of them is the customer.
     #[serde(default)]
     unset_filters: Vec<String>,
     #[serde(default)]
     exclude_terms: Vec<String>,
-    #[serde(default)]
-    field_weights: Option<FieldWeights>,
-    #[serde(default)]
-    sort_by: SortBy,
+    #[serde(default, with = "own::inner::one")]
+    weights: Option<FieldWeights>,
     #[serde(default)]
     need_exact_total: bool,
-    #[serde(default)]
-    need_facets: bool,
     #[serde(default, with = "own::inner")]
     facets: Few<OwnCount>,
     #[serde(default, with = "own::inner")]
@@ -106,12 +101,7 @@ pub struct SearchBody {
 impl SearchBody {
     /// The search, or why it is refused.
     pub fn into_search_request(self, mapper: &DocMapper) -> Result<SearchRequest, String> {
-        if let Some(k) = self.unset_filters.iter().find(|k| mapper.is_tenant_filter(k)) {
-            return Err(missing_tenant(k));
-        }
-        if let Some(ref fw) = self.field_weights {
-            fw.validate().map_err(str::to_owned)?;
-        }
+        mapper.refuse_unset_filters(&self.unset_filters)?;
         let limit = self.limit.clamp(1, MAX_SEARCH_LIMIT);
         let offset = self.offset.min(MAX_SEARCH_OFFSET);
         let text_q = match (self.q, self.query) {
@@ -128,12 +118,10 @@ impl SearchBody {
                     query: kind,
                     filter: self.filter,
                     exclude_terms: self.exclude_terms,
-                    field_weights: self.field_weights,
-                    sort_by: self.sort_by,
+                    field_weights: self.weights,
                     limit,
                     offset,
                     need_exact_total: self.need_exact_total,
-                    need_facets: self.need_facets,
                     facets: self.facets,
                     sort: self.sort,
                     after: self.after,
@@ -146,12 +134,8 @@ impl SearchBody {
                     profile: self.profile,
                     correct_typos: self.correct_typos,
                     suggest_spelling: self.suggest_spelling,
-                    typed: None,
-                    only_doc: None,
-                    need_scores: false,
                     search_timeout_ms: self.search_timeout_ms,
-                    deadline: None,
-                    refused: None,
+                    ..SearchRequest::default()
                 };
                 req.check_size()?;
                 return Ok(req);
@@ -170,10 +154,8 @@ impl SearchBody {
             offset,
             filter: self.filter,
             exclude_terms: self.exclude_terms,
-            field_weights: self.field_weights,
-            sort_by: self.sort_by,
+            field_weights: self.weights,
             need_exact_total: self.need_exact_total,
-            need_facets: self.need_facets,
             facets: self.facets,
             sort: self.sort,
             after: self.after,
@@ -189,6 +171,7 @@ impl SearchBody {
             suggest_spelling: self.suggest_spelling,
             strict_syntax: self.strict_syntax,
             search_timeout_ms: self.search_timeout_ms,
+            ..ParsedSearchRequest::default()
         }
         .into_search_request(mapper)
     }
@@ -213,11 +196,9 @@ pub struct CompleteBody {
 impl CompleteBody {
     /// What to complete, or why it is refused.
     pub fn into_complete_request(self, mapper: &DocMapper) -> Result<CompleteRequest, String> {
-        if let Some(k) = self.unset_filters.iter().find(|k| mapper.is_tenant_filter(k)) {
-            return Err(missing_tenant(k));
-        }
-        let asked = CompleteRequest { filter: self.filter, ..CompleteRequest::new(&self.q) };
+        mapper.refuse_unset_filters(&self.unset_filters)?;
         let search_timeout_ms = self.search_timeout_ms;
+        let asked = CompleteRequest { filter: self.filter, ..CompleteRequest::new(&self.q) };
         Ok(CompleteRequest { limit: self.limit.unwrap_or(asked.limit), search_timeout_ms, ..asked })
     }
 }

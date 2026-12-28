@@ -404,8 +404,8 @@ pub(crate) fn complete<'a>(
         return Ok(Vec::new());
     }
     let accents = Accents { plain: &typed, typed: shown(written) };
-    let analyzer = Analyzer::new(schema.stemmer);
-    let english = schema.stemmer == StemmerMode::English;
+    let analyzer = Analyzer::new(schema.language);
+    let english = schema.language == StemmerMode::English;
     // Only the word `men` itself has the stem of `man`, and not a longer one like `mental`.
     let stem_of_start =
         |part: &str| (!english || !is_irregular_plural(part)).then(|| analyzer.stem_owned(part));
@@ -428,7 +428,7 @@ pub(crate) fn complete<'a>(
     // In German, the stem of `mueller` has no `e`, and with a `b` behind it, `ausgeue` has one less too.
     // Many other words can start as that stem does, so the words are looked for by their spelling.
     let with_b = format!("{typed}b");
-    if schema.stemmer == StemmerMode::German && with_ending(&with_b, schema.stemmer) != with_b {
+    if schema.language == StemmerMode::German && with_ending(&with_b, schema.language) != with_b {
         short.extend(spelled_from(parts, &typed).iter().map(|word| analyzer.stem_owned(word)));
     }
     let longer = |stem: &String| *stem != typed && stem.chars().count() >= typed.chars().count();

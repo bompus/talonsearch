@@ -2,8 +2,12 @@ import type { Example } from "./view.ts";
 
 export const products: Example = {
   schema: `{
-  "fields": { "title": "name", "body": "description" },
-  "filters": { "kind": "text", "price": "number" }
+  "fields": {
+    "name": "title",
+    "description": "text",
+    "kind": "filter",
+    "price": "number"
+  }
 }`,
   docs: `[
   { "id": 1, "name": "Enamel mug",

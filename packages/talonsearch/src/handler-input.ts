@@ -1,14 +1,6 @@
 /** Reads and checks what a caller sends to a search route: query parameters and JSON bodies. */
-import { missingTenant } from "./batch.ts";
 import { closest } from "./options.ts";
-import type {
-  AnyDoc,
-  Facet,
-  FilterSpec,
-  QueryKind,
-  SimpleSearchOptions,
-  SortValue,
-} from "./types.ts";
+import type { AnyDoc, Facet, Filter, QueryKind } from "./types.ts";
 
 export class BadRequestError extends Error {
   readonly code: string;
@@ -41,36 +33,21 @@ function filterParam(params: URLSearchParams, key: string): string | null {
   return params.get(key);
 }
 
-const GET_FILTERS = new Set(["tenant_id", "year_min", "year_max", "status", "category"]);
-
-// Takes the filter out of `params`, so that a field of the index with the name of an option is only a filter.
+/**
+ * Takes the filters out of a query string, so that a field with the name of an option is only a filter. Only
+ * the names in `filterFields` are filters.
+ */
 export function filterFromParams(
   params: URLSearchParams,
   filterFields: ReadonlySet<string>,
-): FilterSpec {
+): Filter {
   // No prototype, so that a field called `__proto__` is one like the others.
-  const out = Object.create(null) as FilterSpec & AnyDoc;
-  for (const key of ["tenant_id", "year_min", "year_max"] as const) {
-    const raw = filterParam(params, key);
-    if (key === "tenant_id" && raw?.trim() === "") {
-      throw new BadRequestError("invalid_filter", missingTenant(key));
-    }
-    const n = parseStrictUintParam(key, raw);
-    if (n !== undefined) {
-      out[key] = n;
-    }
-  }
-  for (const key of ["status", "category"] as const) {
-    const raw = filterParam(params, key);
-    if (raw) {
-      out[key] = raw;
-    }
-  }
-  for (const key of filterFields) {
-    if (key !== "q" && !GET_FILTERS.has(key) && params.has(key)) {
-      // The backend knows whether this is the tenant. It refuses one that is undefined.
-      out[key] = filterParam(params, key) || undefined;
-      params.delete(key);
+  const out = Object.create(null) as Filter;
+  for (const name of filterFields) {
+    if (name !== "q" && params.has(name)) {
+      // Only the backend knows which field is the customer. It refuses that one when it is undefined.
+      out[name] = filterParam(params, name) || undefined;
+      params.delete(name);
     }
   }
   return out;
@@ -115,70 +92,24 @@ export function clampOffset(raw: unknown): number {
   return n;
 }
 
-const ALLOWED_FILTER_KEYS = new Set([
-  "tenant_id",
-  "tenant_ids",
-  "status",
-  "statuses",
-  "exclude_statuses",
-  "category",
-  "categories",
-  "exclude_categories",
-  "year_min",
-  "year_max",
-]);
-export const ALLOWED_GET_PARAMS = new Set([
-  "q",
-  "limit",
-  "offset",
-  "tenant_id",
-  "status",
-  "category",
-  "year_min",
-  "year_max",
-  "sort_by",
-  "sort",
-  "need_exact_total",
-  "need_facets",
-  "facets",
-  "enable_proximity_boost",
-  "highlight",
-  "highlight_pre",
-  "highlight_post",
-  "snippet_chars",
-  "w_title",
-  "w_code",
-  "w_body",
-  "include_docs",
-  "explain",
-  "correct_typos",
-  "suggest_spelling",
-  "complete",
-]);
+/** Options that are true or false, and what they are when left out. */
+export const SWITCHES = {
+  need_exact_total: false,
+  enable_proximity_boost: true,
+  highlight: false,
+  explain: false,
+  correct_typos: false,
+  suggest_spelling: false,
+} as const;
+const EITHER_WAY = [
+  ...["q", "limit", "offset", "sort", "facets", "include_docs", "complete"],
+  ...["highlight_pre", "highlight_post", "snippet_chars"],
+  ...Object.keys(SWITCHES),
+];
+export const ALLOWED_GET_PARAMS = new Set(EITHER_WAY);
 export const ALLOWED_POST_KEYS = new Set([
-  "q",
-  "query",
-  "limit",
-  "offset",
-  "filter",
-  "exclude_terms",
-  "field_weights",
-  "sort_by",
-  "sort",
-  "after",
-  "need_exact_total",
-  "need_facets",
-  "facets",
-  "enable_proximity_boost",
-  "highlight",
-  "include_docs",
-  "highlight_pre",
-  "highlight_post",
-  "snippet_chars",
-  "explain",
-  "correct_typos",
-  "suggest_spelling",
-  "complete",
+  ...EITHER_WAY,
+  ...["query", "filter", "exclude_terms", "weights", "after"],
 ]);
 /** What a caller can send with `complete`, beside filters. */
 const COMPLETE_KEYS = new Set(["q", "query", "limit", "filter", "complete"]);
@@ -231,29 +162,13 @@ export function checkQuery(query: unknown): asserts query is QueryKind {
 /** Refuses the options of a search, which would do nothing. */
 export function checkCompleteKeys(keys: Iterable<string>, filterFields: ReadonlySet<string>): void {
   for (const key of keys) {
-    if (!COMPLETE_KEYS.has(key) && !ALLOWED_FILTER_KEYS.has(key) && !filterFields.has(key)) {
+    if (!COMPLETE_KEYS.has(key) && !filterFields.has(key)) {
       throw new BadRequestError("invalid_param", `\`complete\` does not take \`${key}\``);
     }
   }
 }
 
-const SORT_ORDERS = ["relevance", "year_desc", "year_asc", "id_asc", "id_desc"] as const;
 const TEXT_ENCODER = new TextEncoder();
-
-export function parseStrictSortBy(raw: unknown): SimpleSearchOptions["sort_by"] {
-  if (raw === undefined || raw === null || raw === "") {
-    return undefined;
-  }
-  const order = SORT_ORDERS.find((o) => o === raw);
-  if (order === undefined) {
-    const near = typeof raw === "string" ? closest(raw, [...SORT_ORDERS]) : undefined;
-    throw new BadRequestError(
-      "invalid_sort_by",
-      `sort_by must be one of ${SORT_ORDERS.join(", ")}${near ? `; did you mean \`${near}\`?` : ""}`,
-    );
-  }
-  return order;
-}
 
 /** Names in a query string, such as `price,-created_at`. */
 export function listParam(raw: string | null): string[] | undefined {
@@ -313,24 +228,12 @@ export function parseSort(raw: unknown, allowed: ReadonlySet<string>): string[] 
       throw new BadRequestError("invalid_param", "`sort` must be an array of names");
     }
     const name = by.replace(/^-/, "");
-    // As in `sort_by`. Both are in every hit anyway.
+    // Both are in every hit anyway.
     if (name !== "id" && by !== "relevance" && !allowed.has(name)) {
       refuseField("sort by", name, "sortFields", allowed);
     }
     return by;
   });
-}
-
-export function parseAfter(raw: unknown): SortValue[] | undefined {
-  if (raw === undefined || raw === null) {
-    return undefined;
-  }
-  const isValue = (v: unknown): boolean =>
-    v === null || ["string", "number", "boolean"].includes(typeof v);
-  if (!Array.isArray(raw) || !raw.every(isValue)) {
-    throw new BadRequestError("invalid_param", "`after` must be the `sort` of a hit");
-  }
-  return raw as SortValue[];
 }
 
 /** Refuses names that are not in `known`, and says which one may be meant. */
@@ -348,20 +251,6 @@ export function checkNames(
   }
 }
 
-export function parseStrictWeightParam(name: string, raw: string | null): number | undefined {
-  if (raw === null || raw === "") {
-    return undefined;
-  }
-  const n = Number(raw);
-  if (!Number.isFinite(n) || n < 0) {
-    throw new BadRequestError(
-      "invalid_field_weights",
-      `invalid \`${name}\`: expected finite non-negative number`,
-    );
-  }
-  return n;
-}
-
 export function parseStrictBoolField(name: string, raw: unknown, fallback: boolean): boolean {
   if (raw === undefined) {
     return fallback;
@@ -372,81 +261,21 @@ export function parseStrictBoolField(name: string, raw: unknown, fallback: boole
   return raw;
 }
 
-export function parseStrictFilterObject(
-  raw: unknown,
-  filterFields: ReadonlySet<string>,
-): FilterSpec {
+export function parseStrictFilterObject(raw: unknown, filterFields: ReadonlySet<string>): Filter {
+  // No prototype, so that a field called `__proto__` is one like the others.
+  const out = Object.create(null) as Filter;
   if (raw === undefined || raw === null) {
-    return {};
+    return out;
   }
   if (typeof raw !== "object" || Array.isArray(raw)) {
     throw new BadRequestError("invalid_filter", "`filter` must be a JSON object");
   }
-  const obj = raw as Record<string, unknown>;
-  for (const key of Object.keys(obj)) {
-    if (!ALLOWED_FILTER_KEYS.has(key) && !filterFields.has(key)) {
-      throw new BadRequestError(
-        "invalid_filter",
-        `unknown filter field \`${key}\` (allowed: tenant_id, tenant_ids, status, statuses, exclude_statuses, category, categories, exclude_categories, year_min, year_max)`,
-      );
+  for (const [name, wanted] of Object.entries(raw)) {
+    if (!filterFields.has(name)) {
+      refuseField("filter by", name, "filterFields", filterFields);
     }
-  }
-  // No prototype, so that a field called `__proto__` is one like the others.
-  const out = Object.create(null) as FilterSpec & AnyDoc;
-  for (const key of filterFields) {
-    if (!ALLOWED_FILTER_KEYS.has(key) && Object.hasOwn(obj, key)) {
-      // The backend knows whether this is the tenant. It refuses one that is undefined.
-      out[key] = obj[key] ?? undefined;
-    }
-  }
-  for (const key of ["tenant_id", "tenant_ids"]) {
-    if (obj[key] === null) {
-      throw new BadRequestError("invalid_filter", missingTenant(key));
-    }
-  }
-  for (const key of ["tenant_id", "year_min", "year_max"] as const) {
-    const val = obj[key];
-    if (val === undefined || val === null) {
-      continue;
-    }
-    if (typeof val !== "number" || !Number.isInteger(val) || val < 0 || val > 0xffff_ffff) {
-      throw new BadRequestError(
-        "invalid_filter",
-        `filter.${key} must be a non-negative 32-bit integer`,
-      );
-    }
-    out[key] = val;
-  }
-  for (const key of ["status", "category"] as const) {
-    const val = obj[key];
-    if (val === undefined || val === null) {
-      continue;
-    }
-    if (typeof val !== "string") {
-      throw new BadRequestError("invalid_filter", `filter.${key} must be a string`);
-    }
-    out[key] = val;
-  }
-  if (obj["tenant_ids"] !== undefined) {
-    if (!Array.isArray(obj["tenant_ids"])) {
-      throw new BadRequestError("invalid_filter", "filter.tenant_ids must be an array of integers");
-    }
-    out.tenant_ids = obj["tenant_ids"].map((v) => {
-      if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > 0xffff_ffff) {
-        throw new BadRequestError("invalid_filter", "filter.tenant_ids must contain u32 integers");
-      }
-      return v;
-    });
-  }
-  for (const key of ["statuses", "exclude_statuses", "categories", "exclude_categories"] as const) {
-    const val = obj[key];
-    if (val === undefined || val === null) {
-      continue;
-    }
-    if (!Array.isArray(val) || !val.every((x) => typeof x === "string")) {
-      throw new BadRequestError("invalid_filter", `filter.${key} must be an array of strings`);
-    }
-    out[key] = val;
+    // The backend refuses a customer that is undefined, and says so.
+    out[name] = (wanted ?? undefined) as Filter[string];
   }
   return out;
 }

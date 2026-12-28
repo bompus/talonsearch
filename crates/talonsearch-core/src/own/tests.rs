@@ -3,7 +3,7 @@
 
 use super::order::READS;
 use crate::{
-    freeze, CompleteRequest, DocInput, DocMapper, FieldKind, FilterSpec, IndexSchema,
+    freeze, CompleteRequest, DocInput, DocMapper, FilterSpec, IndexSchema, Mapped,
     ParsedSearchRequest, SearchHit, SearchRequest, SeveralIndexes, TalonEngine,
 };
 use serde_json::{json, Map, Value};
@@ -67,7 +67,7 @@ impl Field {
         Self {
             // In no order, so that the order of the settings is another one than that of the names.
             name: format!("{}{at}", ["m", "a", "z", "ü \"x\""][rng.below(4)]),
-            kind: ["text", "number", "date", "boolean"][rng.below(4)],
+            kind: ["filter", "number", "date"][rng.below(3)],
             different: [1, 3, 40, 1_500, 1_000_000][rng.below(5)],
             none_in: often[rng.below(4)] + 1,
             several_in: often[rng.below(4)] + 1,
@@ -116,7 +116,8 @@ impl Field {
     fn value(&self, rng: &mut Rng) -> Value {
         let n = rng.below(self.different);
         match self.kind {
-            "text" => match n % 5 {
+            "filter" => match n % 6 {
+                5 => json!(n % 4 == 1),
                 0 => json!(format!("value {n} of a longer kind")),
                 1 => json!(n),
                 2 => json!(format!("Ä{n}")),
@@ -136,7 +137,7 @@ impl Field {
                 2 if n % 11 == 0 => json!(-(n as i64)),
                 _ => json!(n as f64 / 100.0),
             },
-            "date" => {
+            _ => {
                 let seconds = 1_600_000_000 + n as u64 * 977;
                 match rng.below(3) {
                     0 => json!(seconds),
@@ -149,7 +150,6 @@ impl Field {
                     )),
                 }
             }
-            _ => [json!(n % 2 == 0), json!(n % 2), json!(["f", "t"][n % 2])][rng.below(3)].clone(),
         }
     }
 
@@ -208,14 +208,10 @@ fn plain(kind: &str, value: &Value) -> Option<(Plain, Plain)> {
     };
     let numbers = |a: f64, b: f64| Some((Plain::Number(a), Plain::Number(b)));
     match kind {
-        "text" => Some((Plain::Text(written.clone()), Plain::Text(written))),
+        "filter" => Some((Plain::Text(written.clone()), Plain::Text(written))),
         "number" => {
             let n: f64 = written.parse().unwrap();
             numbers(n + 0.0, n + 0.0)
-        }
-        "boolean" => {
-            let n = f64::from(matches!(written.as_str(), "true" | "1" | "t"));
-            numbers(n, n)
         }
         _ if value.is_number() => {
             let n: f64 = written.parse().unwrap();
@@ -269,26 +265,19 @@ fn passes(kind: &str, has: &Value, wanted: &Value) -> bool {
 type Docs = BTreeMap<u64, (Map<String, Value>, DocInput)>;
 
 fn has_all(doc: &Map<String, Value>, fields: &[Field], filter: &Map<String, Value>) -> bool {
-    filter.iter().all(|(name, wanted)| match name.as_str() {
-        "tenant_id" | "status" => doc[name] == *wanted,
-        "year_min" => doc["year"].as_u64() >= wanted.as_u64(),
-        _ => {
-            let kind = fields.iter().find(|f| f.name == *name).unwrap().kind;
-            passes(kind, doc.get(name).unwrap_or(&Value::Null), wanted)
+    filter.iter().all(|(name, wanted)| {
+        if name == "customer" {
+            return doc[name] == *wanted;
         }
+        let kind = fields.iter().find(|f| f.name == *name).unwrap().kind;
+        passes(kind, doc.get(name).unwrap_or(&Value::Null), wanted)
     })
 }
 
 fn random_filter(rng: &mut Rng, fields: &[Field]) -> Map<String, Value> {
     let mut filter = Map::new();
     if rng.one_in(3) {
-        filter.insert("tenant_id".into(), json!(rng.below(4)));
-    }
-    if rng.one_in(6) {
-        filter.insert("status".into(), json!(["open", "done"][rng.below(2)]));
-    }
-    if rng.one_in(6) {
-        filter.insert("year_min".into(), json!(2020 + rng.below(4)));
+        filter.insert("customer".into(), json!(rng.below(4)));
     }
     for _ in 0..rng.below(4) {
         let field = &fields[rng.below(fields.len())];
@@ -304,7 +293,7 @@ fn random_options(rng: &mut Rng) -> Map<String, Value> {
     let spelling = ["correct_typos", "suggest_spelling"][rng.below(2)];
     let options = [
         ("exclude_terms", words[rng.below(3)].clone()),
-        ("field_weights", json!({ "title": 1 + rng.below(9), "body": 0 })),
+        ("weights", json!({ "title": 1 + rng.below(9) })),
         ("enable_proximity_boost", json!(false)),
         ("snippet_chars", json!(24 + rng.below(100))),
         ("highlight_pre", json!("[")),
@@ -335,7 +324,7 @@ fn has_words(doc: &Map<String, Value>, query: &str, options: &Map<String, Value>
 
 fn request(engine: &TalonEngine, query: &str, filter: &Value, sort: &str) -> SearchRequest {
     let wanted = json!({
-        "query": query, "filter": filter, "limit": 1000, "need_exact_total": true, "sort_by": sort,
+        "query": query, "filter": filter, "limit": 1000, "need_exact_total": true, "sort": [sort],
     });
     request_of(engine, wanted)
 }
@@ -371,14 +360,14 @@ fn assert_finds(
         ("*", "relevance"),
         ("common", "relevance"),
         ("rare", "relevance"),
-        ("*", "id_asc"),
-        ("common | rare", "id_desc"),
+        ("*", "id"),
+        ("common | rare", "-id"),
         (COMBINED, "relevance"),
-        (COMBINED, "year_desc"),
+        (COMBINED, "-id"),
     ] {
         let options = random_options(rng);
         let mut asked = json!({
-            "query": query, "filter": given, "limit": 1000, "need_exact_total": true, "sort_by": sort,
+            "query": query, "filter": given, "limit": 1000, "need_exact_total": true, "sort": [sort],
         });
         asked.as_object_mut().unwrap().extend(options.clone());
         let what = asked.to_string();
@@ -436,8 +425,7 @@ fn iso(ms: f64) -> String {
 
 fn shown(kind: &str, value: &Plain) -> Value {
     match value {
-        Plain::Text(text) => json!(text),
-        Plain::Number(n) if kind == "boolean" => json!(*n > 0.0),
+        Plain::Text(text) => text.parse::<bool>().map_or_else(|_| json!(text), Value::from),
         Plain::Number(n) if kind == "date" => json!(iso(*n)),
         Plain::Number(n) if n.fract() == 0.0 && *n >= 0.0 => json!(*n as u64),
         Plain::Number(n) if n.fract() == 0.0 => json!(*n as i64),
@@ -598,7 +586,7 @@ fn assert_counts(
         }
     }
     let word = ["*", "common", "rare", COMBINED][rng.below(4)];
-    let mut wanted = json!({ "query": word, "filter": filter, "facets": facets, "limit": 5, "need_facets": rng.one_in(3), "sort_by": (["relevance", "id_asc", "year_desc"][rng.below(3)]) });
+    let mut wanted = json!({ "query": word, "filter": filter, "facets": facets, "limit": 5, "sort": (["relevance", "id"][rng.below(2)]) });
     let options = random_options(rng);
     wanted.as_object_mut().unwrap().extend(options.clone());
     let asked = wanted.clone();
@@ -613,7 +601,7 @@ fn assert_counts(
             has_words(doc, word, &options) && has_all(doc, fields, &others)
         };
         let right = plain_counts(field, facet, docs.values().map(|(doc, _)| doc).filter(is_found));
-        assert_eq!(found["counts"][&field.name], right, "{asked}");
+        assert_eq!(found["facets"][&field.name], right, "{asked}");
     }
 }
 
@@ -774,7 +762,8 @@ fn brands(dir: &Path, schema: &str, docs: &[Value], on_disk: usize) -> TalonEngi
     engine
 }
 
-const BRANDS: &str = r#"{"filters": {"brand": "text", "price": "number"}}"#;
+const BRANDS: &str =
+    r#"{"fields": {"id": "id", "title": "title", "brand": "filter", "price": "number"}}"#;
 
 /// Two indexes can have the same ID, and with the same values only the index tells the hits apart.
 #[test]
@@ -894,7 +883,7 @@ fn a_long_page_reads_no_texts_but_its_own() {
 #[test]
 fn the_next_page_begins_after_a_text_id() {
     let dir = TempDir::new("text_ids");
-    let schema = r#"{"filters": {"price": "number"}, "id_type": "string"}"#;
+    let schema = r#"{"fields": {"id": "text_id", "title": "title", "price": "number"}}"#;
     let doc = |id: u64| json!({ "id": format!("doc-{id}"), "title": "mug", "price": id / 5 });
     let docs: Vec<Value> = (0..900).map(doc).collect();
     let engine = brands(&dir.at("index"), schema, &docs, 500);
@@ -929,7 +918,6 @@ fn only_a_page_that_another_can_follow_says_how_it_begins() {
         (json!({ "sort": ["price", "id"], "limit": 7 }), json!(null), json!(null)),
         (json!({ "sort": ["price"], "limit": 2 }), json!(null), json!(null)),
         (json!({ "sort": ["price", "relevance"], "limit": 2 }), json!(null), json!(null)),
-        (json!({ "sort_by": "id_desc", "limit": 2 }), json!(null), json!(null)),
         (json!({ "limit": 2 }), json!(null), json!(null)),
     ] {
         for query in ["mug", "*"] {
@@ -978,9 +966,9 @@ fn the_pages_of_every_order_are_together_the_whole_list() {
     let (mut same_ids, mut large) = (0, 0);
     for round in 0..60 {
         let has_text_ids = rng.one_in(2);
-        let ids = if has_text_ids { r#", "id_type": "string""# } else { "" };
+        let ids = if has_text_ids { "text_id" } else { "id" };
         let schema = format!(
-            r#"{{"filters": {{"brand": "text", "price": "number", "at": "date", "new": "boolean"}}{ids}}}"#
+            r#"{{"fields": {{"id": "{ids}", "title": "title", "brand": "filter", "price": "number", "at": "date", "new": "filter"}}}}"#
         );
         // Few different values, so that many hits are equal.
         let doc = |rng: &mut Rng| {
@@ -1092,23 +1080,24 @@ fn compare(a: &Plain, b: &Plain) -> Ordering {
     }
 }
 
-/// `order` says which fields order the documents on disk.
-fn schema(fields: &[Field], order: &[usize]) -> IndexSchema {
-    let filters: Vec<String> =
+/// The settings for documents with a title, a customer and `fields`, as in `{"price": "number"}`.
+fn settings(fields: &str) -> IndexSchema {
+    let more = &fields[1..];
+    let json = format!(r#"{{"fields": {{"title": "title", "customer": "customer", {more}}}"#);
+    serde_json::from_str(&json).unwrap()
+}
+
+fn schema(fields: &[Field]) -> IndexSchema {
+    let fields: Vec<String> =
         fields.iter().map(|f| format!("{}: \"{}\"", json!(f.name), f.kind)).collect();
-    let mut schema: IndexSchema =
-        serde_json::from_str(&format!("{{\"filters\": {{{}}}}}", filters.join(", "))).unwrap();
-    schema.disk_order = order.iter().map(|&at| fields[at].name.clone()).collect();
-    schema
+    settings(&format!("{{{}}}", fields.join(", ")))
 }
 
 fn random_doc(rng: &mut Rng, id: u64, fields: &[Field]) -> Map<String, Value> {
     let mut doc = json!({
         "id": id,
         "title": if rng.one_in(20) { "rare common" } else if rng.one_in(3) { "other" } else { "common" },
-        "tenant_id": rng.below(4),
-        "status": (["open", "done"][rng.below(2)]),
-        "year": 2020 + rng.below(5),
+        "customer": rng.below(4),
     });
     for field in fields {
         if !rng.one_in(9) {
@@ -1143,12 +1132,7 @@ fn round_of_changes(root: &Path, seed: u64) {
     let fields: Vec<Field> = (0..count).map(|at| Field::random(&mut rng, at)).collect();
     std::fs::create_dir_all(root).unwrap();
     let mut docs = Docs::new();
-    let order = match rng.below(4) {
-        0 => vec![],
-        1 if count > 1 => vec![count - 1, 0],
-        _ => vec![rng.below(count)],
-    };
-    let schema = schema(&fields, &order);
+    let schema = schema(&fields);
     let mapper = DocMapper::new(&schema);
     let new = |rng: &mut Rng, docs: &mut Docs, count: usize| -> Vec<u8> {
         let ids = 6_000;
@@ -1246,7 +1230,7 @@ fn round_of_changes(root: &Path, seed: u64) {
     }
     for (id, (doc, _)) in docs.iter().take(50) {
         let hit = engine
-            .search(&request(&engine, "*", &json!({ "tenant_id": doc["tenant_id"] }), "id_asc"))
+            .search(&request(&engine, "*", &json!({ "customer": doc["customer"] }), "id"))
             .unwrap();
         assert!(hit.total_hits > 0);
         let stored = crate::Mapped {
@@ -1270,17 +1254,17 @@ fn round_of_changes(root: &Path, seed: u64) {
     assert_sorted(&mut rng, &reader, &docs, &fields, &filter);
 }
 
-const PRODUCTS: &str = r#"{"filters": {"brand": "text", "tags": "text", "price": "number", "created_at": "date", "in_stock": "boolean"}}"#;
+const PRODUCTS: &str = r#"{"brand": "filter", "tags": "filter", "price": "number", "created_at": "date", "in_stock": "filter"}"#;
 
 fn products(dir: &Path, count: u64) -> TalonEngine {
-    let engine = TalonEngine::create_empty(dir, serde_json::from_str(PRODUCTS).unwrap()).unwrap();
+    let engine = TalonEngine::create_empty(dir, settings(PRODUCTS)).unwrap();
     write(&engine, 0..count);
     engine
 }
 
 fn product(id: u64) -> Value {
     json!({
-        "id": id, "title": format!("thing {id}"), "tenant_id": id % 3, "brand": format!("brand {}", id % 7),
+        "id": id, "title": format!("thing {id}"), "customer": id % 3, "brand": format!("brand {}", id % 7),
         "tags": ([json!(["new"]), json!(["new", "sale"]), json!([])][id as usize % 3]), "price": id as f64 / 4.0,
         "created_at": 1_700_000_000 + id * 1000, "in_stock": id % 2 == 0,
     })
@@ -1296,90 +1280,12 @@ fn count(engine: &TalonEngine, filter: Value) -> u64 {
 }
 
 #[test]
-fn settings_that_cannot_work_are_refused_by_name() {
-    let read = |filters: &str| -> Result<(), String> {
-        let schema =
-            format!(r#"{{"fields": {{"id": "sku", "status": "state"}}, "filters": {filters}}}"#);
-        serde_json::from_str::<IndexSchema>(&schema).map_err(|e| e.to_string())?.validate()
-    };
-    for (filters, wanted) in [
-        (
-            r#"{"price": "float"}"#,
-            r#"`filters.price` takes "text", "number", "date" or "boolean", not "float""#,
-        ),
-        (r#"{"price": 1}"#, "`filters.price` takes"),
-        (r#"{"a": "text", "a": "text"}"#, "`filters` has `a` twice"),
-        (r#"["brand"]"#, "`filters` as an object such as"),
-        (r#"{"": "text"}"#, "cannot be empty"),
-        (r#"{"sku": "text"}"#, "`filters.sku`: `sku` is the ID"),
-        (r#"{"id": "text"}"#, "`filters.id`: `id` is the ID"),
-        (
-            r#"{"tenant_id": "number"}"#,
-            "`filters.tenant_id`: searches can filter by `tenant_id` already",
-        ),
-        (r#"{"tenant_ids": "number"}"#, "`filters.tenant_ids`: searches"),
-        (r#"{"state": "text"}"#, "`filters.state`: searches"),
-        (r#"{"year": "number"}"#, "`filters.year`: searches"),
-        (r#"{"relevance": "number"}"#, "`filters.relevance`"),
-        (r#"{"-price": "number"}"#, "`filters.-price`"),
-    ] {
-        let error = read(filters).unwrap_err();
-        assert!(error.contains(wanted), "{filters}: {error}");
-    }
-    let many = |n: usize| {
-        let fields: Vec<String> = (0..n).map(|i| format!(r#""f{i}": "text""#)).collect();
-        read(&format!("{{{}}}", fields.join(",")))
-    };
-    assert_eq!(many(128), Ok(()));
-    assert!(many(129).unwrap_err().contains("`filters` has more than 128 fields"));
-    // What follows the 129th is not read: it is no JSON.
-    let endless: Vec<String> = (0..129).map(|i| format!(r#""f{i}": "text""#)).collect();
-    let endless = read(&format!("{{{}, then !!", endless.join(","))).unwrap_err();
-    assert!(endless.contains("`filters` has more than 128 fields"), "{endless}");
-    let order = |order: &str| -> Result<(), String> {
-        let schema = format!(
-            r#"{{"filters": {{"brand": "text", "price": "number", "size": "text"}}, "disk_order": {order}}}"#
-        );
-        serde_json::from_str::<IndexSchema>(&schema).unwrap().validate()
-    };
-    assert!(order(r#"["price", "brand"]"#).is_ok() && order("[]").is_ok());
-    for (names, wanted) in [
-        (r#"["pirce"]"#, "`disk_order` names `pirce`, which is not in `filters`; it takes up to 2 of brand, price, size"),
-        (r#"["price", "price"]"#, "`disk_order` names `price` twice"),
-        (r#"["price", "brand", "size"]"#, "`disk_order` has 3 names; the most is 2"),
-    ] {
-        assert_eq!(order(names).unwrap_err(), wanted);
-    }
-    let alone: IndexSchema = serde_json::from_str(r#"{"disk_order": ["price"]}"#).unwrap();
-    assert!(alone.validate().unwrap_err().contains("the index has no `filters`"));
-    // A filter would compare the tags, which no reader sees.
-    let html = r#"{"fields": {"body": "about"}, "html": ["about"], "filters": {"about": "text"}}"#;
-    let html = serde_json::from_str::<IndexSchema>(html).unwrap().validate().unwrap_err();
-    assert!(html.starts_with("`filters.about`: a field in `html` cannot be"), "{html}");
-    // A reader would see a joined text under a name whose filter does not find it.
-    let joined = |rest: &str| {
-        let schema = format!(
-            r#"{{"fields": {{"body": ["summary", "about"]}}, "filters": {{"body": "text"}}{rest}}}"#
-        );
-        serde_json::from_str::<IndexSchema>(&schema).unwrap().validate()
-    };
-    for some in ["", r#", "stored": ["about"]"#] {
-        let error = joined(some).unwrap_err();
-        assert!(error.contains("`filters.body`: documents show the fields"), "{error}");
-    }
-    assert_eq!(joined(r#", "stored": ["about", "summary"]"#), Ok(()));
-    // A field that is searched can also be one to filter by.
-    assert_eq!(read(r#"{"title": "text", "brand": "text"}"#), Ok(()));
-}
-
-#[test]
 fn documents_and_filters_that_do_not_fit_are_refused_by_name() {
     let dir = TempDir::new("refused");
     let engine = products(&dir.at("index"), 10);
     for (doc, wanted) in [
         (json!({"id": 1, "price": "cheap"}), "(id 1): `price` must be a number, got \"cheap\""),
         (json!({"id": 1, "created_at": 2024}), "`created_at` must be a date, got 2024"),
-        (json!({"id": 1, "in_stock": "maybe"}), "`in_stock` must be true or false"),
         (json!({"id": 1, "brand": {"name": "x"}}), "`brand` must be text, not an object"),
         (
             json!({"id": 1, "brand": "x".repeat(4097)}),
@@ -1410,7 +1316,8 @@ fn documents_and_filters_that_do_not_fit_are_refused_by_name() {
         .contains("filter `price` has 4097 different values in `all`; the most is 4096"));
     assert!(refused(json!({"pirce": 1}))
         .contains("unknown filter field `pirce`; did you mean `price`?"));
-    assert!(refused(json!({"title": 1})).contains("cannot filter on `title`; filterable fields are tenant_id, category, status, year, brand, tags, price, created_at, in_stock"));
+    assert!(refused(json!({"title": 1}))
+        .contains("cannot filter by `title`; add `filter`, `number` or `date` to it"));
     assert!(refused(json!({"own": []})).contains("unknown filter field `own`"));
 
     // A program that writes documents without the mapper gets the same answer, and nothing is written.
@@ -1426,34 +1333,21 @@ fn documents_and_filters_that_do_not_fit_are_refused_by_name() {
     assert_eq!((engine.sizes().documents, count(&engine, json!({"price": 0.75}))), (before, 1));
 }
 
-/// A program in Rust can name a field twice, which JSON cannot say.
-#[test]
-fn a_field_that_is_named_twice_leaves_no_index_behind() {
-    let dir = TempDir::new("twice");
-    let create = |fields: [(&str, FieldKind); 2]| {
-        let schema = IndexSchema { filters: fields.into(), ..IndexSchema::default() };
-        TalonEngine::create_empty(&dir.at("index"), schema).map(drop)
-    };
-    let twice = create([("price", FieldKind::Number), ("price", FieldKind::Text)]).unwrap_err();
-    assert!(twice.to_string().contains("`filters` has `price` twice"), "{twice}");
-    create([("price", FieldKind::Number), ("brand", FieldKind::Text)]).unwrap();
-}
-
 /// Many different texts, of which one is so common that its documents fill whole blocks on disk.
 #[test]
 fn counts_of_texts_that_are_stored_together() {
     let dir = TempDir::new("together");
     let field =
-        Field { name: "brand".into(), kind: "text", none_in: 9, ..Field::random(&mut Rng(1), 0) };
+        Field { name: "brand".into(), kind: "filter", none_in: 9, ..Field::random(&mut Rng(1), 0) };
     let fields = [field];
-    let engine = TalonEngine::create_empty(&dir.at("index"), schema(&fields, &[0])).unwrap();
+    let engine = TalonEngine::create_empty(&dir.at("index"), schema(&fields)).unwrap();
     let mut rng = Rng(3);
     let mut docs = Docs::new();
     for id in 0..5_000 {
         let brand =
             if rng.one_in(2) { "the common one".into() } else { rng.below(200).to_string() };
         let title = if rng.one_in(3) { "common" } else { "other" };
-        let doc = json!({ "id": id, "title": title, "brand": brand, "tenant_id": 1, "status": "", "year": 1 });
+        let doc = json!({ "id": id, "title": title, "brand": brand, "customer": 1 });
         let doc = doc.as_object().unwrap().clone();
         let read = engine.mapper().read_doc(&doc).unwrap();
         docs.insert(id, (doc, read));
@@ -1473,14 +1367,17 @@ fn many_equal_values_are_in_the_order_of_the_ids() {
     let dir = TempDir::new("equal");
     let field =
         |name: &str, kind| Field { name: name.into(), kind, ..Field::random(&mut Rng(1), 0) };
-    let fields = [field("price", "number"), field("brand", "text")];
-    let engine = TalonEngine::create_empty(&dir.at("index"), schema(&fields, &[])).unwrap();
+    // No document has the first two, which decide the order on disk.
+    let fields = ["x", "price", "y", "brand"]
+        .map(|name| field(name, if ["x", "brand"].contains(&name) { "filter" } else { "number" }));
+    let fields = [&fields[0], &fields[2], &fields[1], &fields[3]].map(Clone::clone);
+    let engine = TalonEngine::create_empty(&dir.at("index"), schema(&fields)).unwrap();
     let mut rng = Rng(4);
     let mut docs = Docs::new();
     for id in 0..6_000u64 {
         let price = [0.0, 9e6, rng.below(500_000) as f64][rng.below(3)];
         let doc = json!({
-            "id": id * 7 % 6_000, "title": "common", "status": "", "year": 1, "tenant_id": rng.below(9),
+            "id": id * 7 % 6_000, "title": "common", "customer": rng.below(9),
             "price": price, "brand": (["ACME", "Acme", "Bolt", "Core"][rng.below(4)]),
         });
         let doc = doc.as_object().unwrap().clone();
@@ -1520,9 +1417,8 @@ fn many_equal_values_are_in_the_order_of_the_ids() {
 #[test]
 fn accents_do_not_matter_for_the_order_but_make_another_value() {
     let dir = TempDir::new("accents");
-    let schema = r#"{"filters": {"job": "text"}}"#;
-    let engine =
-        TalonEngine::create_empty(&dir.at("index"), serde_json::from_str(schema).unwrap()).unwrap();
+    let schema = settings(r#"{"job": "filter"}"#);
+    let engine = TalonEngine::create_empty(&dir.at("index"), schema).unwrap();
     let jobs = ["Zebra", "Ärzte", "Arzt", "Öl", "Café", "Cafe", "Oper", "Ångström", "cafés"];
     let docs: Vec<Value> =
         (1..).zip(jobs).map(|(id, job)| json!({ "id": id, "title": "x", "job": job })).collect();
@@ -1556,7 +1452,7 @@ fn pages_after_a_hit_stay_whole_while_documents_are_written() {
     {
         let (mut seen, mut after) = (Vec::new(), Value::Null);
         loop {
-            let asked = json!({ "query": "*", "sort": sort, "limit": 150, "after": after, "filter": { "tenant_id": 1 } });
+            let asked = json!({ "query": "*", "sort": sort, "limit": 150, "after": after, "filter": { "customer": 1 } });
             let found = engine.search(&read(&engine, asked)).unwrap();
             seen.extend(found.hits.iter().map(|hit| hit.id));
             let Some(next) = found.next else { break };
@@ -1570,7 +1466,7 @@ fn pages_after_a_hit_stay_whole_while_documents_are_written() {
                 .map(|&id| {
                     let mut doc = product(id + 7);
                     doc["id"] = json!(if id % 2 == 0 { id } else { id + 100_000 });
-                    doc["tenant_id"] = json!(if id % 2 == 0 { 2 } else { 1 });
+                    doc["customer"] = json!(if id % 2 == 0 { 2 } else { 1 });
                     doc
                 })
                 .collect();
@@ -1592,14 +1488,13 @@ fn orders_that_do_not_fit_are_refused_by_name() {
     let dir = TempDir::new("sorts");
     let engine = products(&dir.at("index"), 3);
     for (asked, wanted) in [
-        (json!({ "sort": ["prise"] }), "`sort` names `prise`, which is not in `filters`; it takes brand, tags, price, created_at, in_stock, id, relevance, with `-`"),
+        (json!({ "sort": ["prise"] }), "`sort` names `prise`, which is no field to sort by; it takes brand, tags, price, created_at, in_stock, id, relevance, with `-`"),
         (json!({ "sort": 1 }), "`sort` must be an array of fields, not a number"),
         (json!({ "sort": [["price"]] }), "`sort` takes names of fields, not an array"),
         (json!({ "sort": ["price", "-price"] }), "`sort` has `price` twice"),
         (json!({ "sort": ["id", "price"] }), "`sort` has more after `id`"),
         (json!({ "sort": ["relevance", "price"] }), "`sort` has more after `relevance`"),
         (json!({ "sort": ["-relevance"] }), "not `-relevance`"),
-        (json!({ "sort": ["price"], "sort_by": "id_asc" }), "`sort` or `sort_by`, not both"),
         (json!({ "sort": ["price"], "after": [1] }), "`after` needs a `sort` that ends with `id`"),
         (json!({ "after": [1] }), "`after` needs a `sort`"),
         (json!({ "sort": ["price", "id"], "after": [1] }), "`after` takes the 2 values that the page before has in `next`, got [1]"),
@@ -1627,7 +1522,7 @@ fn facets_that_do_not_fit_are_refused_by_name() {
     };
     for (facets, wanted) in [
         (json!("brand"), "`facets` must be an array of fields, not a string"),
-        (json!(["title"]), "facet `title` is not in `filters`; the fields to count are brand, tags, price, created_at, in_stock"),
+        (json!(["title"]), "facet `title` is no field to count; those are brand, tags, price, created_at, in_stock"),
         (json!([7]), "a facet is the name of a field or an object with `field`"),
         (json!([{ "limit": 3 }]), "a facet needs the name of a field in `field`"),
         (json!(["brand", { "field": "brand" }]), "`facets` has `brand` twice"),
@@ -1644,27 +1539,28 @@ fn facets_that_do_not_fit_are_refused_by_name() {
         assert!(error.contains(wanted), "{facets}: {error}");
     }
     let plain = TalonEngine::create_empty(&dir.at("plain"), IndexSchema::default()).unwrap();
-    assert!(refused(&plain, json!(["brand"])).contains("this index has no fields in `filters`"));
+    assert!(refused(&plain, json!(["brand"]))
+        .contains("the index has no `filter`, `number` or `date` in `fields`"));
 }
 
 #[test]
-fn an_index_opens_only_with_the_same_own_fields_and_order() {
+fn an_index_opens_only_with_the_same_fields() {
     let dir = TempDir::new("reopen");
     let path = dir.at("index");
     drop(products(&path, 5));
-    let open = |filters: &str| {
-        TalonEngine::open_or_create(&path, serde_json::from_str(filters).unwrap()).map(drop)
+    let open = |schema: IndexSchema| TalonEngine::open_or_create(&path, schema).map(drop);
+    open(settings(PRODUCTS)).unwrap();
+    open(IndexSchema::default()).unwrap();
+    let moved = |field: &str| {
+        let rest = PRODUCTS.replace(&format!("{field}, "), "");
+        settings(&rest.replace('}', &format!(", {field}}}")))
     };
-    open(PRODUCTS).unwrap();
-    open("{}").unwrap();
-    let other = open(&PRODUCTS.replace("}}", r#"}, "disk_order": ["price"]}"#)).unwrap_err();
-    assert!(other.to_string().contains("`disk_order`"), "{other}");
-    let other = open(r#"{"filters": {"brand": "text"}}"#).unwrap_err();
-    assert!(other.to_string().contains("`filters`"), "{other}");
-    assert_eq!(
-        TalonEngine::open(&path).unwrap().schema().filters.iter().last(),
-        Some(("in_stock", FieldKind::Boolean))
-    );
+    // Another order changes nothing for an index that is there, unless equal hits come in the order of the field.
+    open(moved(r#""tags": "filter""#)).unwrap();
+    let error = open(moved(r#""brand": "filter""#)).unwrap_err();
+    assert!(error.to_string().contains("other `fields`"), "{error}");
+    let other = open(settings(&PRODUCTS.replace("date", "keep"))).unwrap_err();
+    assert!(other.to_string().contains("other `fields`"), "{other}");
 }
 
 #[test]
@@ -1694,9 +1590,8 @@ fn a_sync_deletes_only_what_its_filter_allows() {
 #[test]
 fn a_range_without_an_end_leaves_out_what_is_below_it() {
     let dir = TempDir::new("open_end");
-    let schema = r#"{"filters": {"n": "number"}}"#;
-    let engine =
-        TalonEngine::create_empty(&dir.at("index"), serde_json::from_str(schema).unwrap()).unwrap();
+    let schema = settings(r#"{"n": "number"}"#);
+    let engine = TalonEngine::create_empty(&dir.at("index"), schema).unwrap();
     let docs: Vec<Value> = (0..128u64)
         .map(|id| json!({ "id": id, "title": "x", "n": if id == 127 { u64::from(u32::MAX) } else { id } }))
         .collect();
@@ -1719,8 +1614,7 @@ fn a_range_without_an_end_leaves_out_what_is_below_it() {
 fn a_filter_that_was_read_for_another_index_looks_at_its_own_field() {
     let dir = TempDir::new("other_index");
     let open = |name: &str, filters: &str| {
-        let schema = format!(r#"{{"filters": {filters}}}"#);
-        TalonEngine::create_empty(&dir.at(name), serde_json::from_str(&schema).unwrap()).unwrap()
+        TalonEngine::create_empty(&dir.at(name), settings(filters)).unwrap()
     };
     let other = open("other", r#"{"price": "number", "stock": "number"}"#);
     let engine = open("index", r#"{"stock": "number", "price": "number"}"#);
@@ -1732,7 +1626,7 @@ fn a_filter_that_was_read_for_another_index_looks_at_its_own_field() {
     engine.upsert(read(&docs)).unwrap();
     let filter = other.mapper().read_filter(json!({ "price": { "max": 9 } })).unwrap();
     let found = |engine: &TalonEngine, filter: &FilterSpec| -> Vec<u64> {
-        let mut req = request(engine, "*", &json!({}), "id_asc");
+        let mut req = request(engine, "*", &json!({}), "id");
         req.filter = filter.clone();
         engine.search(&req).unwrap().hits.iter().map(|hit| hit.id).collect()
     };
@@ -1748,9 +1642,9 @@ fn a_filter_that_was_read_for_another_index_looks_at_its_own_field() {
     // Without such a field nothing passes, not even a condition that only leaves out some.
     let without = other.mapper().read_filter(json!({ "price": { "not": 1 } })).unwrap();
     for (name, filters) in [
-        ("none", "{}"),
+        ("none", r#"{"x": "keep"}"#),
         ("few", r#"{"stock": "number"}"#),
-        ("other_kind", r#"{"stock": "number", "price": "text"}"#),
+        ("other_kind", r#"{"stock": "number", "price": "filter"}"#),
     ] {
         let engine = open(name, filters);
         let docs =
@@ -1773,12 +1667,11 @@ fn a_filter_that_was_read_for_another_index_looks_at_its_own_field() {
 fn a_count_that_was_read_for_another_index_looks_at_its_own_field() {
     let dir = TempDir::new("other_counts");
     let open = |name: &str, filters: &str| {
-        let schema = format!(r#"{{"filters": {filters}}}"#);
-        TalonEngine::create_empty(&dir.at(name), serde_json::from_str(&schema).unwrap()).unwrap()
+        TalonEngine::create_empty(&dir.at(name), settings(filters)).unwrap()
     };
     let other = open("other", r#"{"price": "number", "stock": "number"}"#);
     let highest = |engine: &TalonEngine| {
-        let mut req = request(engine, "*", &json!({}), "id_asc");
+        let mut req = request(engine, "*", &json!({}), "id");
         req.facets = request_of(&other, json!({ "query": "*", "facets": ["price"] })).facets;
         let counts = engine.search(&req).unwrap().counts.unwrap();
         (counts["price"].highest.clone(), counts["price"].without_value)
@@ -1786,7 +1679,7 @@ fn a_count_that_was_read_for_another_index_looks_at_its_own_field() {
     for (name, filters, right) in [
         ("index", r#"{"stock": "number", "price": "number"}"#, (Some(json!(9)), 0)),
         ("few", r#"{"stock": "number"}"#, (None, 10)),
-        ("other_kind", r#"{"price": "text", "stock": "number"}"#, (None, 10)),
+        ("other_kind", r#"{"price": "filter", "stock": "number"}"#, (None, 10)),
     ] {
         let engine = open(name, filters);
         let doc = |id| match name {
@@ -1808,8 +1701,7 @@ fn a_count_that_was_read_for_another_index_looks_at_its_own_field() {
 fn an_order_that_was_read_for_another_index_looks_at_its_own_field() {
     let dir = TempDir::new("other_order");
     let open = |name: &str, filters: &str| {
-        let schema = format!(r#"{{"filters": {filters}}}"#);
-        TalonEngine::create_empty(&dir.at(name), serde_json::from_str(&schema).unwrap()).unwrap()
+        TalonEngine::create_empty(&dir.at(name), settings(filters)).unwrap()
     };
     let other = open("other", r#"{"price": "number", "stock": "number"}"#);
     let asked = request_of(&other, json!({ "query": "*", "sort": ["-price"] }));
@@ -1839,10 +1731,10 @@ fn an_order_that_was_read_for_another_index_looks_at_its_own_field() {
 fn a_count_ignores_no_filter_that_was_read_for_another_kind() {
     let dir = TempDir::new("other_filter");
     let open = |name: &str, kind: &str| {
-        let schema = format!(r#"{{"filters": {{"price": "{kind}"}}}}"#);
-        TalonEngine::create_empty(&dir.at(name), serde_json::from_str(&schema).unwrap()).unwrap()
+        let schema = settings(&format!(r#"{{"price": "{kind}"}}"#));
+        TalonEngine::create_empty(&dir.at(name), schema).unwrap()
     };
-    let (other, engine) = (open("other", "number"), open("index", "text"));
+    let (other, engine) = (open("other", "number"), open("index", "filter"));
     let docs =
         json!([{ "id": 1, "title": "x", "price": 5 }, { "id": 2, "title": "x", "price": 6 }]);
     engine.upsert(engine.mapper().parse_docs(docs.to_string().as_bytes()).unwrap()).unwrap();
@@ -1860,7 +1752,7 @@ fn a_count_ignores_no_filter_that_was_read_for_another_kind() {
 #[test]
 fn large_numbers_with_decimals_are_counted_as_in_memory() {
     let dir = TempDir::new("large_numbers");
-    let schema = serde_json::from_str(r#"{"filters": {"n": "number"}}"#).unwrap();
+    let schema = settings(r#"{"n": "number"}"#);
     let engine = TalonEngine::create_empty(&dir.at("index"), schema).unwrap();
     let number = |id: u32| match id % 65 {
         64 => -37_843_850_976_242.16,
@@ -1884,7 +1776,7 @@ fn large_numbers_with_decimals_are_counted_as_in_memory() {
 #[test]
 fn the_ends_of_every_period_are_dates_too() {
     let dir = TempDir::new("last_year");
-    let schema = serde_json::from_str(r#"{"filters": {"until": "date"}}"#).unwrap();
+    let schema = settings(r#"{"until": "date"}"#);
     let engine = TalonEngine::create_empty(&dir.at("index"), schema).unwrap();
     let read = |until: &str| {
         let doc = json!({ "id": 1, "title": "x", "until": until });
@@ -2032,7 +1924,7 @@ fn whatever_needs_a_damaged_field_fails_and_the_rest_goes_on() {
 #[test]
 fn equal_documents_keep_their_order_in_memory_and_in_segments() {
     let dir = TempDir::new("order");
-    let schema = r#"{"filters": {"x": "text", "brand": "text", "price": "number"}, "disk_order": ["price", "brand"]}"#;
+    let schema = r#"{"brand": "filter", "x": "filter", "price": "number"}"#;
     let ids = |engine: &TalonEngine| -> Vec<u64> {
         let hits = engine.search(&request(engine, "same", &json!({}), "relevance")).unwrap().hits;
         hits.iter().map(|hit| hit.id).collect()
@@ -2041,16 +1933,14 @@ fn equal_documents_keep_their_order_in_memory_and_in_segments() {
     let docs: Vec<Value> = (0..900u64)
         .map(|id| {
             json!({
-                "id": id, "title": "same", "tenant_id": rng.below(2), "status": (["", "open"][rng.below(2)]),
+                "id": id, "title": "same", "customer": rng.below(2),
                 "price": ([json!(null), json!(-1), json!(0.5), json!([3, 7]), json!(5)][rng.below(5)]),
-                "brand": ([json!(null), json!("a long name of a brand"), json!(["b", "a"]), json!("b")][rng.below(4)]),
+                "brand": ([json!(null), json!("a brand"), json!(["b", "a"]), json!("b")][rng.below(4)]),
                 "x": rng.below(100),
             })
         })
         .collect();
-    let open = |name: &str| {
-        TalonEngine::create_empty(&dir.at(name), serde_json::from_str(schema).unwrap()).unwrap()
-    };
+    let open = |name: &str| TalonEngine::create_empty(&dir.at(name), settings(schema)).unwrap();
     let add = |engine: &TalonEngine, docs: &[Value]| {
         engine
             .upsert(engine.mapper().parse_docs(&serde_json::to_vec(docs).unwrap()).unwrap())
@@ -2066,7 +1956,13 @@ fn equal_documents_keep_their_order_in_memory_and_in_segments() {
     };
     let head = |id: u64| {
         let doc = &docs[id as usize];
-        (doc["tenant_id"].as_u64(), doc["status"] != "", place(&doc["price"]))
+        // Of a list, the first in the order of the letters.
+        let brand = match &doc["brand"] {
+            Value::Array(_) => "a",
+            // Those without one are the first.
+            brand => brand.as_str().unwrap_or_default(),
+        };
+        (doc["customer"].as_u64(), brand, place(&doc["price"]))
     };
     assert_eq!(wanted.len(), 900);
     assert!(wanted.windows(2).all(|w| head(w[0]) <= head(w[1])));
@@ -2102,26 +1998,24 @@ fn an_index_without_own_fields_has_no_file_for_them() {
     let root = dir.at("index");
     assert!(!file_of(&root, "fields.bin").exists());
     assert!(!std::fs::read_to_string(file_of(&root, "meta.json")).unwrap().contains("own"));
-    assert!(!std::fs::read_to_string(root.join("schema.json")).unwrap().contains("filters"));
+    assert!(!std::fs::read_to_string(root.join("schema.json")).unwrap().contains("filter"));
 }
 
 #[test]
-fn only_a_disk_order_moves_documents() {
+fn the_first_number_decides_where_documents_lie() {
     let dir = TempDir::new("moves");
     let docs: Vec<Value> =
         (1..=100).map(|id| json!({ "id": id, "title": "x", "price": id * 7 % 10 })).collect();
     let docs = serde_json::to_vec(&docs).unwrap();
     // The size of the IDs, which take no room when they are consecutive.
-    let ids = |name: &str, order: &[&str]| {
-        let filters = [("price", FieldKind::Number)].into();
-        let disk_order = order.iter().map(|&name| name.into()).collect();
-        let schema = IndexSchema { filters, disk_order, ..IndexSchema::default() };
-        let engine = TalonEngine::create_empty(&dir.at(name), schema).unwrap();
+    let ids = |word: &str| {
+        let schema = settings(&format!(r#"{{"price": "{word}"}}"#));
+        let engine = TalonEngine::create_empty(&dir.at(word), schema).unwrap();
         engine.upsert(engine.mapper().parse_docs(&docs).unwrap()).unwrap();
         engine.compact(1).unwrap();
-        std::fs::metadata(file_of(&dir.at(name), "docids.bin")).unwrap().len()
+        std::fs::metadata(file_of(&dir.at(word), "docids.bin")).unwrap().len()
     };
-    assert_eq!((ids("plain", &[]), ids("ordered", &["price"])), (32, 32 + 8 * 100));
+    assert_eq!((ids("keep"), ids("number")), (32, 32 + 8 * 100));
 }
 
 #[test]
@@ -2171,8 +2065,8 @@ fn damage_is_noticed_and_a_merge_repairs_it() {
 fn equal_hits_have_no_order_without_the_field_that_decides_it() {
     let dir = TempDir::new("damaged_order");
     let root = dir.at("index");
-    let schema = r#"{"filters": {"price": "number"}, "disk_order": ["price"]}"#;
-    let engine = TalonEngine::create_empty(&root, serde_json::from_str(schema).unwrap()).unwrap();
+    let schema = settings(r#"{"price": "number"}"#);
+    let engine = TalonEngine::create_empty(&root, schema).unwrap();
     for (id, price) in [(1, 1), (2, 100)] {
         let doc = json!([{ "id": id, "title": "mug", "price": price }]).to_string();
         engine.upsert(engine.mapper().parse_docs(doc.as_bytes()).unwrap()).unwrap();
@@ -2191,28 +2085,7 @@ fn equal_hits_have_no_order_without_the_field_that_decides_it() {
     let engine = TalonEngine::open(&root).unwrap();
     let error = first(&engine, "relevance").unwrap_err();
     assert!(crate::is_damaged(&error), "{error}");
-    assert_eq!(first(&engine, "id_asc").unwrap(), 1);
-}
-
-/// Hits with the same score need the file of the own fields only when those order the disk.
-#[test]
-fn equal_hits_do_without_the_file_of_the_fields_when_it_orders_nothing() {
-    let dir = TempDir::new("no_order");
-    let root = dir.at("index");
-    let schema = serde_json::from_str(r#"{"filters": {"price": "number"}}"#).unwrap();
-    let engine = TalonEngine::create_empty(&root, schema).unwrap();
-    for id in [2, 1] {
-        let doc = json!([{ "id": id, "title": "mug", "price": 1 }]).to_string();
-        engine.upsert(engine.mapper().parse_docs(doc.as_bytes()).unwrap()).unwrap();
-        engine.flush_l0(1).unwrap();
-    }
-    drop(engine);
-    for segment in std::fs::read_dir(&root).unwrap() {
-        let _ = std::fs::remove_file(segment.unwrap().path().join("fields.bin"));
-    }
-    let engine = TalonEngine::open(&root).unwrap();
-    let found = engine.search(&request(&engine, "mug", &json!({}), "relevance")).unwrap();
-    assert_eq!(found.hits.iter().map(|hit| hit.id).collect::<Vec<_>>(), [1, 2]);
+    assert_eq!(first(&engine, "id").unwrap(), 1);
 }
 
 /// A filter on own fields does not need the bitmaps of the built-in ones.
@@ -2236,8 +2109,9 @@ fn a_filter_on_own_fields_goes_on_without_the_bitmaps() {
     std::fs::write(&path, bytes).unwrap();
     let engine = TalonEngine::open(&root).unwrap();
     assert_eq!(counts(&engine), right);
-    let filter = json!({ "in_stock": true, "tenant_id": 1 });
-    assert!(engine.search(&request(&engine, "*", &filter, "relevance")).is_err());
+    let mut request = request(&engine, "*", &json!({ "in_stock": true }), "relevance");
+    request.filter.tenant_id = Some(1);
+    assert!(engine.search(&request).is_err());
 }
 
 /// A filter looks in `extra`, and a returned document shows the built-in field.
@@ -2245,8 +2119,7 @@ fn a_filter_on_own_fields_goes_on_without_the_bitmaps() {
 fn a_built_in_field_that_filters_miss_is_refused() {
     let dir = TempDir::new("built_in");
     let schema = json!({
-        "fields": {"body": "text", "code": ["sku", "ean"]},
-        "filters": {"title": "text", "text": "text", "sku": "text"},
+        "fields": {"title": "title filter", "text": "text filter", "sku": "code filter", "ean": "code"},
     });
     let schema: IndexSchema = serde_json::from_value(schema).unwrap();
     let engine = TalonEngine::create_empty(&dir.at("index"), schema.clone()).unwrap();
@@ -2302,7 +2175,7 @@ fn a_built_in_field_that_filters_miss_is_refused() {
 #[test]
 fn a_document_that_cannot_be_read_whole_is_refused() {
     let dir = TempDir::new("unreadable");
-    let schema = json!({"filters": {"brand": "text"}, "stored": ["more"]});
+    let schema = json!({"fields": {"title": "title", "brand": "filter", "more": "keep"}});
     let schema: IndexSchema = serde_json::from_value(schema).unwrap();
     let engine = TalonEngine::create_empty(&dir.at("index"), schema).unwrap();
     let deep = format!("{}1{}", "[".repeat(200), "]".repeat(200));
@@ -2325,7 +2198,8 @@ fn a_document_that_cannot_be_read_whole_is_refused() {
 #[test]
 fn an_update_never_loses_fields_that_cannot_be_read() {
     let dir = TempDir::new("unreadable-part");
-    let schema: IndexSchema = serde_json::from_value(json!({"stored": ["more"]})).unwrap();
+    let schema: IndexSchema =
+        serde_json::from_value(json!({"fields": {"title": "title", "more": "keep"}})).unwrap();
     let engine = TalonEngine::create_empty(&dir.at("index"), schema).unwrap();
     let extra = r#"{"more": 1e400}"#.to_owned();
     let doc = DocInput { id: 1, title: "Mug".into(), extra, ..DocInput::default() };
@@ -2341,7 +2215,7 @@ fn an_update_never_loses_fields_that_cannot_be_read() {
 #[test]
 fn a_sync_for_a_number_that_no_float_has_deletes_nothing() {
     let dir = TempDir::new("beyond");
-    let schema = serde_json::from_str(r#"{"filters": {"n": "number"}}"#).unwrap();
+    let schema = settings(r#"{"n": "number"}"#);
     let engine = TalonEngine::create_empty(&dir.at("index"), schema).unwrap();
     let doc = br#"[{"id": 1, "title": "x", "n": 9223372036854775808}]"#;
     engine.upsert(engine.mapper().parse_docs(doc).unwrap()).unwrap();
@@ -2381,7 +2255,7 @@ fn a_sync_for_a_number_that_no_float_has_deletes_nothing() {
 /// In a text field the digits count, and those of a large float are not the ones that were sent.
 #[test]
 fn a_large_number_with_a_point_is_no_text_of_another() {
-    let schema = serde_json::from_str(r#"{"filters": {"sku": "text"}}"#).unwrap();
+    let schema = serde_json::from_str(r#"{"fields": {"sku": "filter"}}"#).unwrap();
     let mapper = DocMapper::new(&schema);
     for (sku, is_right) in [
         ("18446744073709551615", true),
@@ -2402,8 +2276,7 @@ fn a_large_number_with_a_point_is_no_text_of_another() {
 /// A field that is only stored takes any float, and comes out with it.
 #[test]
 fn a_field_that_is_only_stored_takes_large_floats() {
-    let schema =
-        serde_json::from_str(r#"{"stored": ["mass"], "filters": {"n": "number"}}"#).unwrap();
+    let schema = serde_json::from_str(r#"{"fields": {"mass": "keep", "n": "number"}}"#).unwrap();
     let mapper = DocMapper::new(&schema);
     for mass in ["1e300", "1.8446744073709552e19", "18446744073709551616", "6.02214076e23"] {
         let docs = format!(r#"[{{"id": 1, "mass": {mass}}}]"#);
@@ -2417,7 +2290,9 @@ fn a_field_that_is_only_stored_takes_large_floats() {
 #[test]
 fn a_document_that_a_program_made_is_refused_when_a_number_would_change() {
     let dir = TempDir::new("made");
-    let schema = serde_json::from_str(r#"{"filters": {"n": "number", "at": "date"}}"#).unwrap();
+    let schema =
+        serde_json::from_str(r#"{"fields": {"title": "title", "n": "number", "at": "date"}}"#)
+            .unwrap();
     let engine = TalonEngine::create_empty(&dir.at("index"), schema).unwrap();
     let docs = |id, extra: &str| {
         vec![DocInput { id, title: "x".into(), extra: extra.into(), ..DocInput::default() }]
@@ -2491,7 +2366,7 @@ fn is_shortened(text: &str) -> bool {
 #[test]
 fn no_way_in_makes_another_number_of_one() {
     let dir = TempDir::new("limits");
-    let schema = serde_json::from_str(r#"{"filters": {"n": "number"}}"#).unwrap();
+    let schema = serde_json::from_str(r#"{"fields": {"title": "title", "n": "number"}}"#).unwrap();
     let engine = TalonEngine::create_empty(&dir.at("index"), schema).unwrap();
     let mapper = engine.mapper();
     let numbers = around_the_limits();
@@ -2505,7 +2380,7 @@ fn no_way_in_makes_another_number_of_one() {
         read.map_err(|e| e.to_string()).and_then(|filter| mapper.read_filter(filter))
     };
     let found = |filter: FilterSpec| -> Vec<u64> {
-        let request = SearchRequest { filter, ..request(&engine, "*", &json!({}), "id_asc") };
+        let request = SearchRequest { filter, ..request(&engine, "*", &json!({}), "id") };
         engine.search(&request).unwrap().hits.iter().map(|hit| hit.id).collect()
     };
     let write = |way: &str, text: &str, id: u64| -> Result<(), String> {
@@ -2552,7 +2427,7 @@ fn no_way_in_makes_another_number_of_one() {
 #[test]
 fn no_way_in_moves_a_moment_over_midnight() {
     let dir = TempDir::new("midnight");
-    let schema = serde_json::from_str(r#"{"filters": {"at": "date"}}"#).unwrap();
+    let schema = serde_json::from_str(r#"{"fields": {"title": "title", "at": "date"}}"#).unwrap();
     let engine = TalonEngine::create_empty(&dir.at("index"), schema).unwrap();
     let mapper = engine.mapper();
     let day = |id| {
@@ -2617,7 +2492,7 @@ fn no_way_in_moves_a_moment_over_midnight() {
 #[test]
 fn numbers_from_blocks_with_other_decimals_are_counted_apart() {
     let dir = TempDir::new("decimals");
-    let schema = serde_json::from_str(r#"{"filters": {"n": "number"}}"#).unwrap();
+    let schema = serde_json::from_str(r#"{"fields": {"title": "title", "n": "number"}}"#).unwrap();
     let engine = TalonEngine::create_empty(&dir.at("index"), schema).unwrap();
     let number = |id: u64| {
         if id < 128 {
@@ -2644,7 +2519,7 @@ fn numbers_from_blocks_with_other_decimals_are_counted_apart() {
 #[test]
 fn large_numbers_in_counts_can_be_sent_back() {
     let dir = TempDir::new("large_counts");
-    let schema = serde_json::from_str(r#"{"filters": {"n": "number"}}"#).unwrap();
+    let schema = serde_json::from_str(r#"{"fields": {"title": "title", "n": "number"}}"#).unwrap();
     let engine = TalonEngine::create_empty(&dir.at("index"), schema).unwrap();
     let numbers = [i64::MIN.into(), json!(-5), 7.into(), json!(1u64 << 63), json!(u64::MAX - 2047)];
     let docs = numbers.iter().zip(1..).map(|(n, id)| json!({ "id": id, "title": "x", "n": n }));
@@ -2673,7 +2548,8 @@ fn large_numbers_in_counts_can_be_sent_back() {
 /// Second 60 would be the first of the next minute, and of a year with five digits.
 #[test]
 fn a_leap_second_is_refused_in_every_zone() {
-    let schema: IndexSchema = serde_json::from_str(r#"{"filters": {"at": "date"}}"#).unwrap();
+    let schema: IndexSchema =
+        serde_json::from_str(r#"{"fields": {"title": "title", "at": "date"}}"#).unwrap();
     let mapper = DocMapper::new(&schema);
     for zone in ["", "Z", "+00:00", "-07:00"] {
         for (second, is_right) in [("59", true), ("59.999", true), ("60", false)] {
@@ -2682,49 +2558,6 @@ fn a_leap_second_is_refused_in_every_zone() {
                 assert_eq!(mapper.read_filter(json!({ "at": at })).is_ok(), is_right, "{at}");
             }
         }
-    }
-}
-
-/// JSON gives the fields of an object no order. The one that matters is that of `disk_order`.
-#[test]
-fn the_order_of_the_names_in_filters_is_no_difference() {
-    let dir = TempDir::new("name_order");
-    let schema = |filters: &str, order: &str| -> IndexSchema {
-        let json = format!(r#"{{"filters": {filters}, "disk_order": {order}}}"#);
-        serde_json::from_str(&json).unwrap()
-    };
-    let (one, order) = (r#"{"price": "number", "brand": "text"}"#, r#"["price", "brand"]"#);
-    let turned = r#"{"brand": "text", "price": "number"}"#;
-    let a = TalonEngine::create_empty(&dir.at("a"), schema(one, order)).unwrap();
-    let b = TalonEngine::create_empty(&dir.at("b"), schema(turned, order)).unwrap();
-    for (engine, id, price) in [(&a, 1, 5), (&b, 2, 6)] {
-        let doc = json!([{ "id": id, "title": "mug", "brand": "x", "price": price }]).to_string();
-        engine.upsert(engine.mapper().parse_docs(doc.as_bytes()).unwrap()).unwrap();
-        engine.flush_l0(1).unwrap();
-    }
-    let both = SeveralIndexes::new(vec![("a", &a), ("b", &b)]).unwrap();
-    let found = both.search(&request(&a, "mug", &json!({ "price": { "min": 6 } }), "relevance"));
-    assert_eq!(found.unwrap().hits[0].id, 2);
-    drop((a, b));
-    let open = |filters: &str, order: &str| {
-        TalonEngine::open_or_create(&dir.at("a"), schema(filters, order)).map(drop)
-    };
-    open(turned, order).unwrap();
-    assert!(open(r#"{"brand": "text", "price": "date"}"#, order).is_err());
-    assert!(open(turned, r#"["brand", "price"]"#).is_err());
-}
-
-#[test]
-fn an_order_on_disk_without_filters_is_refused_for_an_index_that_is_there_too() {
-    let dir = TempDir::new("order_alone");
-    let open = |schema: &str| {
-        let schema = serde_json::from_str(schema).unwrap();
-        TalonEngine::open_or_create(&dir.at("index"), schema).map(drop)
-    };
-    for _ in 0..2 {
-        let refused = open(r#"{"disk_order": ["price"]}"#).unwrap_err().to_string();
-        assert!(refused.contains("the index has no `filters`"), "{refused}");
-        open("{}").unwrap();
     }
 }
 
@@ -2765,4 +2598,177 @@ fn a_refused_write_leaves_the_index_complete() {
     assert_eq!(engine.sizes().documents, 5);
     write(&engine, 5..6);
     assert!(!engine.is_complete("table"));
+}
+
+/// Every pair of fields that a list can have, beside every ID and a customer: each field is all that its words say,
+/// whether its value comes as a text, a number, a list or none, and by whatever way the document comes in.
+#[test]
+fn a_field_is_all_that_its_words_say() {
+    let ids = ["id", "id title", "id code", "text_id", "text_id title", "text_id code"];
+    let mut all = vec!["keep", "html", "title html", "code html"];
+    let (groups, kinds) = (["title", "code", "text"], ["filter", "number", "date"]);
+    all.extend(groups.into_iter().chain(kinds));
+    let both: Vec<String> =
+        groups.iter().flat_map(|group| kinds.map(|kind| format!("{group} {kind}"))).collect();
+    all.extend(both.iter().map(String::as_str));
+    let pairs: Vec<_> = all.iter().flat_map(|a| all.iter().map(move |b| (*a, *b))).collect();
+    let dir = TempDir::new("words");
+    std::thread::scope(|scope| {
+        for (part, pairs) in pairs.chunks(pairs.len().div_ceil(8)).enumerate() {
+            let dir = dir.at(&part.to_string());
+            scope.spawn(move || {
+                for (at, (a, b)) in pairs.iter().enumerate() {
+                    check_words(&dir, [ids[(part + at) % ids.len()], a, b]);
+                    std::fs::remove_dir_all(&dir).unwrap();
+                }
+            });
+        }
+    });
+}
+
+fn check_words(dir: &Path, [id_words, a_words, b_words]: [&str; 3]) {
+    // So that they are dates too.
+    const FIRST: usize = 1_700_000_000;
+    let schema = json!({
+        "fields": { "id": id_words, "shop": "customer", "a": a_words, "b": b_words }
+    });
+    let what = schema.to_string();
+    let schema: IndexSchema = serde_json::from_value(schema).unwrap();
+    let text = |n: usize| json!(n.to_string());
+    // Two documents of customer 7 and one of customer 8 for each way in.
+    let docs = |way: usize| {
+        let id = |n: usize| FIRST + way * 10 + n;
+        let (a, b) = (|n: usize| id(n) + 1_000, |n: usize| id(n) + 2_000);
+        [
+            json!({ "id": text(id(1)), "shop": "7", "a": text(a(1)), "b": b(1) }),
+            json!({ "id": id(2), "shop": 7, "a": a(2), "b": [text(b(2))] }),
+            json!({ "id": id(3), "shop": 8, "a": null, "b": text(b(3)) }),
+        ]
+    };
+    let lines = |docs: &[Value]| docs.iter().map(Value::to_string).collect::<Vec<_>>().join("\n");
+    std::fs::create_dir_all(dir).unwrap();
+    let file = dir.join("docs.jsonl");
+    std::fs::write(&file, lines(&docs(0))).unwrap();
+    let path = dir.join("index");
+    let built = TalonEngine::build_and_open_with_schema(&file, &path, schema, 1);
+    let mut engine = built.unwrap().0;
+    let mapper = std::sync::Arc::clone(engine.mapper());
+    engine.upsert(mapper.parse_docs(&serde_json::to_vec(&docs(1)).unwrap()).unwrap()).unwrap();
+    engine.upsert(mapper.parse_docs(lines(&docs(2)).as_bytes()).unwrap()).unwrap();
+    engine.upsert(mapper.docs_from_value(docs(3).to_vec().into()).unwrap()).unwrap();
+    // The texts of a table.
+    let rows = docs(4).map(|mut doc| {
+        for (_, value) in doc.as_object_mut().unwrap() {
+            let first = value.get(0).unwrap_or(value).clone();
+            *value = if first.is_number() { first.to_string().into() } else { first };
+        }
+        doc
+    });
+    let read = rows.iter().map(|row| {
+        let row = row.as_object().unwrap();
+        mapper
+            .read_text_row(row.keys().map(String::as_str), row.values().map(Value::as_str))
+            .unwrap()
+    });
+    engine.upsert(read.collect()).unwrap();
+    // First of another customer with other values, and then changed.
+    let before = docs(5).map(|mut doc| {
+        let other = json!({ "shop": 9, "a": FIRST + 9_000, "b": FIRST + 9_001 });
+        doc.as_object_mut().unwrap().extend(other.as_object().unwrap().clone());
+        doc
+    });
+    engine.upsert(mapper.docs_from_value(before.to_vec().into()).unwrap()).unwrap();
+    let patches = mapper.parse_patches(&serde_json::to_vec(&docs(5)).unwrap()).unwrap();
+    engine.update(&patches).unwrap();
+    // None of the others was sent, so the sync is over before it deletes them.
+    let token = engine.sync_begin(mapper.read_filter(json!({ "shop": 8 })).unwrap()).unwrap();
+    let sync = |n: usize| mapper.docs_from_value(docs(6)[n].clone()).unwrap();
+    engine.sync_put(&token, sync(2)).unwrap();
+    assert!(engine.sync_put(&token, sync(0)).is_err(), "{what}");
+    engine.sync_abort(&token).unwrap();
+
+    let mut all: Vec<Value> = [0, 1, 2, 3, 5].into_iter().flat_map(docs).collect();
+    all.extend(rows);
+    all.push(docs(6)[2].clone());
+    let id = |doc: &Value| mapper.parse_id(&doc["id"]).unwrap().0;
+    let is_customer =
+        |doc: &Value, shop: u64| [json!(shop), text(shop as usize)].contains(&doc["shop"]);
+    let words = |field: &str| match field {
+        "id" => id_words,
+        "a" => a_words,
+        _ => b_words,
+    };
+    let has = |field: &str, any: &[&str]| words(field).split(' ').any(|word| any.contains(&word));
+    let find = |engine: &TalonEngine, asked: Value| {
+        let mut request = json!({ "limit": 100, "query": "*" });
+        request.as_object_mut().unwrap().extend(asked.as_object().unwrap().clone());
+        let found = engine.search(&request_of(engine, request)).unwrap();
+        found.hits.iter().map(|hit| hit.id).collect::<Vec<u64>>()
+    };
+    for stage in 0..3 {
+        match stage {
+            0 => {}
+            1 => drop(engine.flush_l0(1).unwrap()),
+            _ => {
+                engine.compact(1).unwrap();
+                drop(engine);
+                engine = TalonEngine::open(&path).unwrap();
+            }
+        }
+        let same = |mut found: Vec<u64>, wanted: &dyn Fn(&Value) -> bool, asked: &str| {
+            let mut wanted: Vec<u64> = all.iter().filter(|doc| wanted(doc)).map(id).collect();
+            found.sort_unstable();
+            wanted.sort_unstable();
+            assert_eq!(found, wanted, "{what}, {stage}: {asked}");
+        };
+        for shop in [0, 7, 8, 9] {
+            let found = find(&engine, json!({ "filter": { "shop": shop } }));
+            same(found, &|doc| is_customer(doc, shop), "the customer");
+        }
+        for doc in &all {
+            let stored = engine.get_doc(id(doc)).unwrap().unwrap();
+            let mapped = Mapped { mapper: std::sync::Arc::clone(&mapper), inner: stored };
+            let mut wanted = doc.clone();
+            let number = doc["id"].as_u64().or_else(|| doc["id"].as_str()?.parse().ok()).unwrap();
+            wanted["id"] =
+                if mapper.has_string_ids() { text(number as usize) } else { json!(number) };
+            assert_eq!(serde_json::to_value(mapped).unwrap(), wanted, "{what}, {stage}");
+            for field in ["id", "a", "b"] {
+                let value = doc[field].get(0).unwrap_or(&doc[field]);
+                let word = value.to_string().replace('"', "");
+                let is_searched = has(field, &["title", "code", "text", "html"]);
+                if !value.is_null() {
+                    let asked = json!({ "query": word, "filter": { "shop": doc["shop"] } });
+                    let wanted = |own: &Value| is_searched && id(own) == id(doc);
+                    same(find(&engine, asked), &wanted, &format!("the word of {field}"));
+                }
+                if !has(field, &["filter", "number", "date"]) {
+                    let asked = mapper.read_filter(json!({ field: value }));
+                    assert!(asked.is_err(), "{what}: {field}");
+                } else if !value.is_null() {
+                    let is = |own: &Value| id(own) == id(doc);
+                    let asked = json!({ "filter": { field: word } });
+                    same(find(&engine, asked), &is, &format!("the value of {field}"));
+                    if !has(field, &["filter"]) {
+                        let range = json!({ "filter": { field: { "min": word, "max": word } } });
+                        same(find(&engine, range), &is, &format!("a range of {field}"));
+                    }
+                }
+            }
+        }
+        for field in
+            ["a", "b"].into_iter().filter(|field| has(field, &["filter", "number", "date"]))
+        {
+            let asked = json!({ "filter": { field: { "exists": false } } });
+            same(find(&engine, asked), &|doc| doc[field].is_null(), &format!("no {field}"));
+            let number = |own: &u64| {
+                let doc = all.iter().find(|doc| id(doc) == *own).unwrap();
+                let value = doc[field].get(0).unwrap_or(&doc[field]);
+                value.to_string().replace('"', "").parse::<u64>().unwrap_or(0)
+            };
+            let found = find(&engine, json!({ "sort": [format!("-{field}"), "id"] }));
+            assert_eq!(found.len(), all.len());
+            assert!(found.is_sorted_by(|a, b| number(a) >= number(b)), "{what}: order of {field}");
+        }
+    }
 }

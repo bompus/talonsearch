@@ -30,7 +30,8 @@ beforeAll(async () => {
   base = `http://${address}`;
   http = new TalonHttpClient({ baseUrl: base });
   unix = new TalonHttpClient({ unix: sock });
-  await http.createIndex("a");
+  const fields = { title: "title", code: "code", tenant_id: "customer" } as const;
+  await http.createIndex("a", { schema: { fields } });
   const doc = (i: number) => ({
     id: i * 100_003,
     title: i % 3 === 0 ? "red mug" : "mug",
@@ -61,7 +62,7 @@ test("every client finds all IDs, or as many as it asks for", async () => {
     ["red", { filter: { tenant_id: 1 } }, idsWhere((i) => i % 3 === 0 && i % 2 === 1)],
     [{ kind: "prefix", prefix: "re" }, {}, idsWhere((i) => i % 3 === 0)],
     ["mug", { exclude_terms: ["red"] }, idsWhere((i) => i % 3 !== 0)],
-    ["mug", { field_weights: { title: 0, code: 1, body: 1 } }, []],
+    ["mug", { weights: { title: 0, code: 1 } }, []],
     ["nothing", undefined, []],
     ["mug AND (re* OR nothing)", undefined, idsWhere((i) => i % 3 === 0)],
     [
@@ -107,7 +108,7 @@ test("without a client the answer is JSON", async () => {
   });
   expect(await (await get("q=mug&limit=0")).json()).toEqual({ total_hits: DOCS, ids: [] });
   for (const [query, said] of [
-    ["q=mug&sort_by=id_desc", "unknown query parameter `sort_by`"],
+    ["q=mug&sort=-id", "unknown query parameter `sort`"],
     ["q=mug&limit=-1", "invalid `limit`"],
     ["limit=1", "missing required query parameter `q`"],
   ]) {
@@ -132,9 +133,9 @@ test("a client with an `Accept` of its own gets the same", async () => {
 });
 
 test("options that would do nothing are refused", async () => {
-  const wrong = { sort_by: "id_asc" } as IdsOptions;
-  expect(() => native.searchIds("mug", wrong)).toThrow("searchIds: unknown option `sort_by`");
-  await expect(http.searchIds("a", "mug", wrong)).rejects.toThrow("unknown option `sort_by`");
+  const wrong = { sort: "id" } as IdsOptions;
+  expect(() => native.searchIds("mug", wrong)).toThrow("searchIds: unknown option `sort`");
+  await expect(http.searchIds("a", "mug", wrong)).rejects.toThrow("unknown option `sort`");
   const kinds: IdsQuery[] = [
     { kind: "terms", terms: ["mug"] },
     { kind: "prefix", prefix: "mu" },

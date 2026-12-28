@@ -42,6 +42,7 @@ pub mod combined;
 pub mod dict;
 pub mod doc;
 mod export;
+pub mod fields;
 mod fold;
 pub mod freeze;
 mod html;
@@ -123,15 +124,16 @@ pub use crate::doc::{
     SearchProfile, SearchRequest, SearchResponse, SegmentProfile, SortBy, TermExplain, WordCount,
 };
 pub use crate::export::StoredDocs;
+pub use crate::fields::FieldList;
 pub use crate::ids_request::IdsRequest;
 pub use crate::ingest::{ArrivingBatch, SyncReport, UpdateReport};
 pub use crate::json::{changed_number, read_json, read_json_object, with_all_digits};
 pub use crate::maintenance::{set_memory_sweep, FillThreads, JobStats};
 pub use crate::mapping::{
-    closest, meant_option, spelling_hint, DocMapper, DocPatch, DocRef, Mapped,
+    closest, meant_option, spelling_hint, DocMapper, DocPatch, DocRef, Mapped, PlainDoc,
 };
-pub use crate::own::{FieldCounts, FieldKind, LeftOut, OwnFields, RangeCount, ValueCount};
-pub use crate::schema::{FieldMap, IdType, IndexSchema, Sources, StemmerMode, UnknownFields};
+pub use crate::own::{FieldCounts, FieldKind, LeftOut, RangeCount, ValueCount};
+pub use crate::schema::{IndexSchema, StemmerMode};
 pub use crate::segment::SegmentMeta;
 pub use crate::several::{SeveralIndexes, MAX_INDEXES};
 pub use crate::source::{open_unpacked, unpacked};
@@ -321,7 +323,6 @@ fn aggregate_meta(segments: &[Arc<MmapSegment>], tombstones: &[SegmentTombstones
         word_rules: 0,
         has_sums: false,
         own_fields: segments.first().map_or(0, |s| s.meta.own_fields),
-        own_order: false,
     }
 }
 
@@ -656,7 +657,6 @@ impl TalonEngine {
     /// the table for new ones, and score as they do there.
     #[cfg(target_family = "wasm")]
     pub fn in_memory(schema: IndexSchema) -> std::io::Result<Self> {
-        schema.validate().map_err(invalid_input)?;
         let meta = aggregate_meta(&[], &[]);
         let (l0, _, wal_offset) = L0Memtable::open_with_mode(None, true, 0, &schema, meta.avgdl())?;
         let snapshot = EngineSnapshot {
@@ -692,21 +692,19 @@ impl TalonEngine {
     /// Create a brand-new empty index with the given schema. Fails with `AlreadyExists` if an
     /// index manifest already exists at `root_dir` (use `open_or_create` for idempotent open).
     pub fn create_empty(root_dir: &Path, schema: IndexSchema) -> std::io::Result<Self> {
-        schema.validate().map_err(invalid_input)?;
         let writer_flock = Self::claim_new(root_dir)?;
         build_empty_segment(&root_dir.join("seg_1"), &schema)?;
         Self::bootstrap_and_open(root_dir, schema, vec!["seg_1".to_owned()], writer_flock)
     }
 
     /// Open an existing index in read-write mode, or create a new empty one if absent. Fails when
-    /// `schema` maps documents differently from the existing index.
+    /// `schema` has other `fields` than the existing index; without `fields` it takes those of the index.
     pub fn open_or_create(root_dir: &Path, schema: IndexSchema) -> std::io::Result<Self> {
-        schema.validate().map_err(invalid_input)?;
         if root_dir.join("manifest.json").exists() {
             let eng = Self::open(root_dir)?;
-            if !schema.is_plain() && !schema.same_document_shape(&eng.schema) {
+            if schema.fields.is_given() && schema.fields != eng.schema.fields {
                 return Err(invalid_input(format!(
-                    "index '{}' was created with a different `fields`, `stored`, `html`, `filters`, `disk_order`, `id_type` or `unknown_fields`; rebuild it to change them",
+                    "index '{}' was created with other `fields`; rebuild it to change them",
                     root_dir.display()
                 )));
             }
@@ -724,9 +722,9 @@ impl TalonEngine {
         schema: IndexSchema,
         num_threads: usize,
     ) -> std::io::Result<(Self, SegmentMeta)> {
-        schema.validate().map_err(invalid_input)?;
         let writer_flock = Self::claim_new(root_dir)?;
-        if !schema.is_plain() {
+        // The fast way below only reads whole numbers as IDs and single texts.
+        if schema.fields.is_given() {
             let input = std::io::BufReader::new(source::open_unpacked(jsonl_path)?);
             build_empty_segment(&root_dir.join("seg_1"), &schema)?;
             let eng =
@@ -818,7 +816,6 @@ impl TalonEngine {
         schema: IndexSchema,
         num_threads: usize,
     ) -> std::io::Result<(Self, SegmentMeta)> {
-        schema.validate().map_err(invalid_input)?;
         let writer_flock = Self::claim_new(root_dir)?;
         let meta = build_segment_from_docs(docs, &root_dir.join("seg_1"), &schema, num_threads)?;
         let eng =
@@ -838,9 +835,6 @@ impl TalonEngine {
         let writable = writer_flock.is_some();
         let schema = EngineCore::read_schema(root_dir)?;
         let mapper = DocMapper::new(&schema);
-        if !mapper.is_plain() {
-            schema.validate().map_err(|e| invalid_input(format!("{}: {e}", root_dir.display())))?;
-        }
         let shm_path = root_dir.join("state.shm");
         let (snapshot, shm_writer, shm_reader) = if writable {
             let mut s =
@@ -1112,8 +1106,20 @@ impl EngineCore {
         if !p.exists() {
             return Ok(IndexSchema::default());
         }
-        serde_json::from_slice(&fs::read(&p)?).map_err(|e| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{}: {e}", p.display()))
+        let bytes = fs::read(&p)?;
+        serde_json::from_slice(&bytes).map_err(|e| {
+            let why = if schema::is_from_before_the_list(&bytes) {
+                format!(
+                    "the index in {} was made before the format of TalonSearch changed, and this version cannot read it; \
+                     `talonsearch export` of the version that made it writes its documents to a file, and `talonsearch import` \
+                     of this version makes a new index from them. An index with a `source` is made anew with \
+                     `talonsearch sync --rebuild`",
+                    crate::quoted(root_dir)
+                )
+            } else {
+                format!("{}: {e}", p.display())
+            };
+            std::io::Error::new(std::io::ErrorKind::InvalidData, why)
         })
     }
 
@@ -1540,7 +1546,7 @@ impl EngineCore {
     /// The newest dictionary learned from a full sample of documents, else the newest one, and which
     /// of the two it is.
     fn newest_docstore_dict(&self, cur: &EngineSnapshot) -> Option<(PathBuf, bool)> {
-        let sample = DICT_SAMPLE_BLOCKS * self.schema.normalized_docstore_block_size();
+        let sample = DICT_SAMPLE_BLOCKS * segment::DOC_STORE_BLOCK_SIZE;
         let mut newest = None;
         for (entry, seg) in cur.manifest_segments.iter().zip(&cur.segments).rev() {
             let is_full = seg.meta.doc_count as usize >= sample;
@@ -1945,11 +1951,11 @@ mod tests {
         let (exact_eng, _) = TalonEngine::build_from_docs_with_schema(
             &admin_docs,
             &exact_dir,
-            IndexSchema { stemmer: StemmerMode::None, ..IndexSchema::default() },
+            IndexSchema { language: StemmerMode::None, ..IndexSchema::default() },
             2,
         )
         .unwrap();
-        assert_eq!(exact_eng.schema().stemmer, StemmerMode::None);
+        assert_eq!(exact_eng.schema().language, StemmerMode::None);
         let r_exact = exact_eng
             .search(&SearchRequest {
                 query: QueryKind::Terms {
@@ -2311,8 +2317,22 @@ mod tests {
         )
         .is_err());
 
-        // 7. Unknown filter key must fail serde deserialization (fail-closed)
-        assert!(serde_json::from_str::<FilterSpec>(r#"{"tenant":7}"#).is_err());
+        // 7. A filter that the mapper of the index did not make must fail
+        assert!(serde_json::from_str::<FilterSpec>(r#"{"tenant_id":7}"#).is_err());
+        assert!(serde_json::from_str::<FilterSpec>(r#"{"filter":{"tenant_id":7}}"#).is_err());
+        assert!(serde_json::from_str::<FilterSpec>("{}").unwrap().is_empty());
+        // Not even one without a condition: a field of the caller can have any name.
+        for wrong in [
+            r#"{"by":7}"#,
+            r#"{"by":null}"#,
+            r#"{"by":0,"filter":{}}"#,
+            r#"{"filter":{}}"#,
+            r#"{"filter":{"brand":"Acme"}}"#,
+        ] {
+            assert!(serde_json::from_str::<FilterSpec>(wrong).is_err(), "{wrong}");
+            let value: serde_json::Value = serde_json::from_str(wrong).unwrap();
+            assert!(serde_json::from_value::<FilterSpec>(value).is_err(), "{wrong}");
+        }
         for not_an_object in ["[]", "[7]", "\"\"", "0", "false", "null"] {
             assert!(serde_json::from_str::<FilterSpec>(not_an_object).is_err(), "{not_an_object}");
         }
@@ -2976,7 +2996,7 @@ mod tests {
 
         // 8. Multi-language Snowball stemmer (Spanish: "trabajadores" / "trabajador")
         let es_dir = dir.join("es");
-        let es_schema = IndexSchema { stemmer: StemmerMode::Spanish, ..IndexSchema::default() };
+        let es_schema = IndexSchema { language: StemmerMode::Spanish, ..IndexSchema::default() };
         let (es_eng, _) = TalonEngine::build_from_docs_with_schema(
             &[DocInput {
                 id: 100,
@@ -3453,7 +3473,7 @@ mod tests {
         let (eng, _) = TalonEngine::build_from_docs_with_schema(
             &docs,
             &dir,
-            IndexSchema { stemmer: StemmerMode::None, ..IndexSchema::default() },
+            IndexSchema { language: StemmerMode::None, ..IndexSchema::default() },
             1,
         )
         .unwrap();
@@ -3628,7 +3648,7 @@ mod tests {
             docs[0].title = "zürichqxz".into();
             docs[7].title = format!("{}qxz", "k".repeat(300));
             docs[9].code = "zzyqxz".into();
-            let schema = IndexSchema { stemmer: StemmerMode::None, ..IndexSchema::default() };
+            let schema = IndexSchema { language: StemmerMode::None, ..IndexSchema::default() };
             let (eng, _) =
                 TalonEngine::build_from_docs_with_schema(&docs, &dir, schema, 2).unwrap();
             let four = docs[20].body[..4].to_owned();
@@ -3697,7 +3717,7 @@ mod tests {
         let (eng, _) = TalonEngine::build_from_docs_with_schema(
             &docs,
             &dir,
-            IndexSchema { stemmer: StemmerMode::None, ..IndexSchema::default() },
+            IndexSchema { language: StemmerMode::None, ..IndexSchema::default() },
             1,
         )
         .unwrap();

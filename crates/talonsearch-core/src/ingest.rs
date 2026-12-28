@@ -292,7 +292,7 @@ impl EngineCore {
         held: Option<FxHashMap<u64, DocInput>>,
     ) -> io::Result<String> {
         self.ensure_writable()?;
-        self.schema().filters.check(&scope.own).map_err(invalid_input)?;
+        self.schema().fields.own.check(&scope.own).map_err(invalid_input)?;
         let token =
             format!("{:x}-{:x}", std::process::id(), NEXT_SYNC.fetch_add(1, Ordering::Relaxed));
         let _w = self.write_lock.lock();
@@ -402,10 +402,10 @@ impl EngineCore {
         };
         drop(snap);
         // Before they count as received: a commit deletes what was not.
-        let texts_in = self.schema().texts_in_filters();
+        let texts_in = self.schema().fields.texts_in_filters();
         for doc in &changed {
             let texts = [&*doc.title, &doc.code, &doc.body];
-            own::read_new(&self.schema().filters, texts_in, texts, &doc.extra, |_, _| ())
+            own::read_new(&self.schema().fields.own, texts_in, texts, &doc.extra, |_, _| ())
                 .map_err(invalid_input)?;
         }
         let written = changed.len();

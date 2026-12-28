@@ -31,7 +31,7 @@ for (const end of ["return", "exit", "terminate"]) {
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "talon_node_napi_"));
 try {
   const old = path.join(tmp, "old");
-  fs.cpSync(path.join(root, "crates/talonsearch-core/tests/formats/1/index"), old, {
+  fs.cpSync(path.join(root, "crates/talonsearch-core/tests/formats/2/index"), old, {
     recursive: true,
   });
   assert.throws(() => TalonNativeIndex.open(old, { libPath }), /`upgrade`/);
@@ -43,7 +43,15 @@ try {
   assert.match(TalonNativeIndex.version(libPath), /^\d+\.\d+\.\d+\+.+$/);
   const info = TalonNativeIndex.buildInfo(libPath);
   assert.equal(info.build_version, `${info.version}+${info.git_sha}`);
-  const idx = TalonNativeIndex.openOrCreate(dir, { libPath });
+  const fields = {
+    tenant_id: "customer",
+    status: "filter",
+    year: "number",
+    code: "code",
+    title: "title",
+    body: "text",
+  };
+  const idx = TalonNativeIndex.openOrCreate(dir, { schema: { fields }, libPath });
   const reader = TalonNativeIndex.openReadOnlyLive(dir, { libPath });
 
   // Single-writer OS lock prevents opening a second writable handle on the same directory
@@ -115,12 +123,31 @@ try {
   process.dlopen(mod, libPath);
   const addon = /** @type {{
     openOrCreate: (dir: string, schema: string) => unknown;
-    searchFast: (...args: unknown[]) => number;
+    searchCustomer: (...args: unknown[]) => number;
     execJson: (handle: unknown, command: unknown) => string | null;
     execJsonSeveral: (command: unknown, ...handles: unknown[]) => string | null;
     searchIds: (handle: unknown, command: unknown) => ArrayBuffer;
     close: (handle: unknown) => void;
   }} */ (mod.exports);
+  // A library of another version, in which the same function has another name and other arguments.
+  const load = process.dlopen.bind(process);
+  const otherPath = path.join(tmp, path.basename(libPath));
+  fs.copyFileSync(libPath, otherPath);
+  process.dlopen = (into) => {
+    const { searchCustomer, ...others } = mod.exports;
+    Object.assign(/** @type {{ exports: object }} */ (into).exports, others, {
+      searchFast: searchCustomer,
+    });
+  };
+  try {
+    assert.throws(
+      () => TalonNativeIndex.openOrCreate(path.join(tmp, "other"), { libPath: otherPath }),
+      /expected TalonSearch exports were missing/,
+    );
+  } finally {
+    process.dlopen = load;
+  }
+  assert.equal(fs.existsSync(path.join(tmp, "other")), false);
   const command = Buffer.from('{"op":"stats"}\0');
   assert.throws(() => addon.execJson(123n, command), TypeError);
   assert.throws(() => addon.execJson({}, command), TypeError);
@@ -128,16 +155,12 @@ try {
   const totalBuf = new BigUint64Array(1);
   assert.throws(
     () =>
-      addon.searchFast(
+      addon.searchCustomer(
         ext,
         "family",
         5,
         0,
         0,
-        0,
-        0,
-        "",
-        "",
         new Uint8Array(64),
         new Float32Array(5),
         totalBuf,
@@ -146,16 +169,12 @@ try {
   );
   assert.throws(
     () =>
-      addon.searchFast(
+      addon.searchCustomer(
         ext,
         "family",
         5,
         0,
         0,
-        0,
-        0,
-        "",
-        "",
         new BigUint64Array(5),
         new Uint8Array(64),
         totalBuf,
@@ -164,16 +183,12 @@ try {
   );
   assert.throws(
     () =>
-      addon.searchFast(
+      addon.searchCustomer(
         ext,
         "family",
         5,
         0,
         0,
-        0,
-        0,
-        "",
-        "",
         new BigUint64Array(5),
         new Float32Array(5),
         new Uint8Array(8),

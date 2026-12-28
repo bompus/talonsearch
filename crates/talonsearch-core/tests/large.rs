@@ -29,7 +29,8 @@ fn doc(id: u64, searched: usize, stored: usize) -> DocInput {
 }
 
 fn search(engine: &TalonEngine, query: &str, docs: bool) -> Vec<SearchHit> {
-    let asked = json!({ "q": query, "limit": 50, "sort_by": "id_asc", "include_docs": docs, "highlight": true, "search_timeout_ms": 0 });
+    let mut asked = json!({ "q": query, "limit": 50, "sort": ["id"], "include_docs": docs, "highlight": true, "search_timeout_ms": 0 });
+    engine.mapper().rewrite_search(&mut asked).unwrap();
     let asked: ParsedSearchRequest = serde_json::from_value(asked).unwrap();
     engine.search(&asked.into_search_request(engine.mapper()).unwrap()).unwrap().hits
 }
@@ -102,8 +103,10 @@ fn a_phrase_after_70_000_times_the_same_word_is_found() {
 
 #[test]
 fn documents_of_many_mib_come_back_from_everywhere() {
-    let schema: IndexSchema =
-        serde_json::from_value(json!({ "stored": ["price", "notes"] })).unwrap();
+    let schema: IndexSchema = serde_json::from_value(
+        json!({ "fields": { "title": "title", "body": "text", "price": "keep", "notes": "keep" } }),
+    )
+    .unwrap();
     for (name, mut docs) in [
         ("one", vec![doc(1, 17, 0)]),
         ("one_stored", vec![doc(1, 0, 70)]),

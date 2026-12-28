@@ -642,8 +642,8 @@ impl CdcProcessor {
             .and_then(|prev| rel.reader.read_partial(&rel.layout, value, unchanged, &prev));
         match (kept, &self.fetch_row) {
             (Ok(doc), _) => Ok(Some(doc)),
-            // The index never held the value, or holds it only as part of a joined field. The
-            // row's current state is at least as new as this change.
+            // The index does not have the document, as of a row that was marked deleted. The row's
+            // current state is at least as new as this change.
             (Err(_), Some(fetch)) => {
                 let key = value(rel.layout.id_index()).unwrap_or_default();
                 let mapping = &self.targets.mappings()[rel.mapping];
@@ -715,13 +715,10 @@ mod tests {
         let idx_dir = dir.join("articles");
         let ckpt = dir.join("lsn.checkpoint");
 
-        let engine = Arc::new(
-            TalonEngine::create_empty(
-                &idx_dir,
-                serde_json::from_str(r#"{"fields": {"code": "slug"}}"#).unwrap(),
-            )
-            .unwrap(),
-        );
+        let schema = r#"{"fields": {"title": "title", "slug": "code", "body": "text",
+            "tenant_id": "customer", "category": "filter", "status": "filter", "year": "number"}}"#;
+        let schema: IndexSchema = serde_json::from_str(schema).unwrap();
+        let engine = Arc::new(TalonEngine::create_empty(&idx_dir, schema).unwrap());
         let reader = TalonEngine::open_read_only_live(&idx_dir).unwrap();
 
         let mapping = TableMapping {
@@ -744,7 +741,8 @@ mod tests {
         for col in cols {
             rel.push(0);
             encode_cstr(&mut rel, col);
-            rel.extend_from_slice(&25u32.to_be_bytes());
+            let oid: u32 = if ["id", "tenant_id", "year"].contains(&col) { 20 } else { 25 };
+            rel.extend_from_slice(&oid.to_be_bytes());
             rel.extend_from_slice(&(-1i32).to_be_bytes());
         }
         proc.apply_raw_message(&rel).unwrap();
@@ -946,7 +944,8 @@ mod tests {
             for col in cols {
                 rel.push(0);
                 encode_cstr(&mut rel, col);
-                rel.extend_from_slice(&25u32.to_be_bytes());
+                let oid: u32 = if col == "id" { 20 } else { 25 };
+                rel.extend_from_slice(&oid.to_be_bytes());
                 rel.extend_from_slice(&(-1i32).to_be_bytes());
             }
             rel
@@ -1090,7 +1089,7 @@ mod tests {
         let column = |name: &str| pgoutput::ColumnDef {
             flags: 0,
             name: name.into(),
-            type_oid: 25,
+            type_oid: if name == "id" { 20 } else { 25 },
             type_mod: -1,
         };
         proc.apply_message(PgOutputMsg::Relation {
@@ -1216,7 +1215,7 @@ mod tests {
             let column = |name: &str| pgoutput::ColumnDef {
                 flags: u8::from(name == "id"),
                 name: name.into(),
-                type_oid: 25,
+                type_oid: if name == "id" { 20 } else { 25 },
                 type_mod: -1,
             };
             proc.apply_message(PgOutputMsg::Relation {

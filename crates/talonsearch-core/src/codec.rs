@@ -182,15 +182,15 @@ pub fn pack_bm25f_tf(
     let mut pseudo = 0.0f32;
     if tf_title > 0 {
         let norm = 1.0 - B_TITLE + B_TITLE * (dl_title / avgdl_title.max(1.0));
-        pseudo += schema.weight_title * (tf_title as f32) / norm.max(0.1);
+        pseudo += schema.fields.weights.title * (tf_title as f32) / norm.max(0.1);
     }
     if tf_code > 0 {
         let norm = 1.0 - B_CODE + B_CODE * (dl_code / avgdl_code.max(1.0));
-        pseudo += schema.weight_code * (tf_code as f32) / norm.max(0.1);
+        pseudo += schema.fields.weights.code * (tf_code as f32) / norm.max(0.1);
     }
     if tf_body > 0 {
         let norm = 1.0 - B_BODY + B_BODY * (dl_body / avgdl_body.max(1.0));
-        pseudo += schema.weight_body * (tf_body as f32) / norm.max(0.1);
+        pseudo += schema.fields.weights.body * (tf_body as f32) / norm.max(0.1);
     }
     let q = quantize_pseudo_tf(pseudo);
     let in_title = u32::from(tf_title > 0);

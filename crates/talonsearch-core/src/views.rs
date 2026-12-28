@@ -5,7 +5,7 @@ use crate::doc::{CompleteRequest, DocInput, FilterSpec, SortBy};
 use crate::parser::parse_query;
 use crate::query::{complete, execute_search_multi, Part};
 use crate::{
-    DocMapper, EngineCore, EngineSnapshot, FieldKind, IndexSchema, SearchRequest, TalonEngine,
+    DocMapper, EngineCore, EngineSnapshot, FieldList, IndexSchema, SearchRequest, TalonEngine,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 /// With own fields, which have to be read as of the same moment.
 fn schema() -> IndexSchema {
-    let filters = [("color", FieldKind::Text), ("price", FieldKind::Number)].into();
-    IndexSchema { filters, disk_order: vec!["color".into()], ..IndexSchema::default() }
+    let fields = FieldList::new([("color", "filter"), ("price", "number")]).unwrap();
+    IndexSchema { fields, ..IndexSchema::default() }
 }
 
 struct Dir(PathBuf);

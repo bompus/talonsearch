@@ -198,7 +198,7 @@ fn request(rng: &mut Rng) -> SearchRequest {
 type Read = (DocInput, [BTreeSet<(String, String)>; 3]);
 
 fn read(docs: &[DocInput]) -> Vec<Read> {
-    let analyzer = Analyzer::new(IndexSchema::default().stemmer);
+    let analyzer = Analyzer::new(IndexSchema::default().language);
     let words = |text: &String| {
         let mut out = BTreeSet::new();
         analyzer.tokenize_for_each(text, |word, stem, _| {
@@ -212,7 +212,7 @@ fn read(docs: &[DocInput]) -> Vec<Read> {
 /// What `req` must find, from the texts alone: the documents with a stem of a matching word in the
 /// fields searched, where a word matches if it is in any document's.
 fn expected(docs: &[Read], req: &SearchRequest) -> BTreeSet<u64> {
-    let analyzer = Analyzer::new(IndexSchema::default().stemmer);
+    let analyzer = Analyzer::new(IndexSchema::default().language);
     let (QueryKind::Prefix { field_mask, .. }
     | QueryKind::Infix { field_mask, .. }
     | QueryKind::InfixTerms { field_mask, .. }
@@ -365,7 +365,7 @@ fn plain(terms: Vec<String>, filter: FilterSpec) -> SearchRequest {
 /// The stems that `word` can be taken for, from the texts alone: those of the near words that are in
 /// one document with another word of the search, if a document that the search may see has any.
 fn near_ones(docs: &[Read], terms: &[String], word: &str, filter: &FilterSpec) -> BTreeSet<String> {
-    let analyzer = Analyzer::new(IndexSchema::default().stemmer);
+    let analyzer = Analyzer::new(IndexSchema::default().language);
     let all: BTreeSet<&(String, String)> = docs.iter().flat_map(|d| &d.1).flatten().collect();
     let known = |stem: &String| all.iter().any(|(_, s)| s == stem);
     let stems: Vec<String> = terms.iter().map(|t| analyzer.stem_owned(t)).filter(known).collect();
@@ -852,7 +852,7 @@ fn complete(eng: &TalonEngine, q: &str, filter: &FilterSpec, limit: usize) -> Ve
 #[test]
 fn completes_to_the_words_of_documents_that_count_everywhere() {
     let (mut completed, mut asked) = (0, 0);
-    let analyzer = Analyzer::new(IndexSchema::default().stemmer);
+    let analyzer = Analyzer::new(IndexSchema::default().language);
     for seed in 300..315 {
         let mut rng = Rng(seed);
         let count = 20 + 10 * (seed as usize % 7);
@@ -1166,7 +1166,7 @@ fn completes_no_word_of_absurd_length() {
 #[test]
 fn completes_words_whose_stem_starts_otherwise() {
     let dir = TempDir::new("german");
-    let german = IndexSchema { stemmer: StemmerMode::German, ..IndexSchema::default() };
+    let german = IndexSchema { language: StemmerMode::German, ..IndexSchema::default() };
     let engine = TalonEngine::create_empty(&dir.0, german).unwrap();
     let title = "Häuser und Gärten".to_owned();
     engine.upsert_live(DocInput { id: 1, title, ..DocInput::default() }).unwrap();
@@ -1232,7 +1232,7 @@ fn a_pattern_marks_and_explains_the_words_it_stands_for() {
                 assert_eq!(found.hits.len(), 2);
                 assert_eq!(explained.is_some(), include_docs);
                 if let Some(why) = explained {
-                    assert_eq!(why.matched_fields, ["title", "body"], "{q}");
+                    assert_eq!(why.matched_fields, ["title", "text"], "{q}");
                     let terms: Vec<_> = why
                         .terms
                         .iter()
@@ -1273,12 +1273,12 @@ fn an_explanation_counts_what_the_search_counts() {
             engine.flush_l0(1).unwrap();
         }
         for (q, fields) in [
-            ("@body cat~1", vec!["body"]),
+            ("@body cat~1", vec!["text"]),
             ("@title cat~1", vec!["title"]),
-            ("@body *at*", vec!["body"]),
+            ("@body *at*", vec!["text"]),
             ("@title ca*", vec!["title"]),
-            ("*health* *care*", vec!["body"]),
-            ("*health*|*care*", vec!["body"]),
+            ("*health* *care*", vec!["text"]),
+            ("*health*|*care*", vec!["text"]),
             ("@title red | mug", vec!["title"]),
         ] {
             let query = q.to_owned();

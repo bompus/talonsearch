@@ -96,7 +96,7 @@ impl MatchingIds {
         if req.correct_typos {
             corrected = correct_words(&[all_of(&snap, clock)], schema, req.to_mut())?;
         }
-        let analyzer = Analyzer::new(schema.stemmer);
+        let analyzer = Analyzer::new(schema.language);
         let excluded: Vec<String> =
             req.exclude_terms.iter().map(|t| analyzer.stem_owned(t)).collect();
         let wanted = Wanted::of(&req, schema, segments, l0, clock);
@@ -398,7 +398,7 @@ impl Wanted {
         l0: &L0Memtable,
         clock: &Clock,
     ) -> Self {
-        let analyzer = Analyzer::new(schema.stemmer);
+        let analyzer = Analyzer::new(schema.language);
         let mask = req.query.field_mask();
         let expand = |patterns: &[Pattern<'_>]| {
             let look = Lookup::new(clock);
@@ -871,7 +871,7 @@ fn merge_block(sources: &mut Vec<Source>, out: &mut Vec<u64>) {
 mod tests {
     use super::*;
     use crate::doc::{DocInput, FilterSpec, SearchHit};
-    use crate::schema::IdType;
+    use crate::fields::FieldList;
     use crate::TalonEngine;
     use std::collections::BTreeSet;
     use std::path::PathBuf;
@@ -1057,6 +1057,11 @@ mod tests {
         ids
     }
 
+    fn text_ids() -> IndexSchema {
+        let fields = [("id", "text_id"), ("title", "title"), ("body", "text")];
+        IndexSchema { fields: FieldList::new(fields).unwrap(), ..IndexSchema::default() }
+    }
+
     #[test]
     fn they_are_those_of_all_pages_of_the_search() {
         let synonyms = vec![vec!["leave".to_owned(), "vacation".to_owned(), "holiday".to_owned()]];
@@ -1101,7 +1106,7 @@ mod tests {
 
     #[test]
     fn text_ids_are_those_of_the_search() {
-        let schema = IndexSchema { id_type: IdType::String, ..IndexSchema::default() };
+        let schema = text_ids();
         let (dir, eng) = engine("texts", schema);
         let mut random = Random(9);
         for _ in 0..150 {
@@ -1204,7 +1209,7 @@ mod tests {
     /// Those of the documents in memory, that is. Many answers can be under way for long.
     #[test]
     fn text_ids_are_not_copied_before_they_are_read() {
-        let schema = IndexSchema { id_type: IdType::String, ..IndexSchema::default() };
+        let schema = text_ids();
         let (dir, eng) = engine("not_copied", schema);
         let shares = || Arc::strong_count(&eng.snap.load().l0);
         let (before, req) = (shares(), crate::parser::parse_query("*", 20));

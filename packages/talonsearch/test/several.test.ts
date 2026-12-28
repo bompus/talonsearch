@@ -43,7 +43,7 @@ beforeAll(async () => {
     });
     daemon.once("exit", (code) => reject(new Error(`talonsearchd exited with ${code}`)));
   });
-  const schema = { fields: { tenant_id: "shop", title: "name" } };
+  const schema = { fields: { name: "title", shop: "customer" } };
   for (const index of ["y2025", "y2026", "secret"]) {
     await send("POST", `/indexes/${index}`, { schema });
     const docs = [1, 2].map((shop) => ({ id: shop, name: `overtime ${index}`, shop }));

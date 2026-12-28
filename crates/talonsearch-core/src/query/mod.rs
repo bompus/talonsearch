@@ -56,7 +56,7 @@ use crate::doc::{
 };
 use crate::memtable::{bm25f_weighted_score, CanonicalKey, L0Counts, L0Exclude, L0Hit, L0Memtable};
 use crate::own::{After, FieldCounts, SortKey};
-use crate::schema::{IdType, IndexSchema};
+use crate::schema::IndexSchema;
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
 use crate::snippet::SnippetOpts;
 use crate::{invalid_input, HUGE_BATCH_DOCS};
@@ -778,7 +778,7 @@ fn next_page(
     for last in sorted.iter_mut().rev() {
         let part = &parts[last.index];
         let InternalHit { ext_id, seg_idx, internal_doc, .. } = last.hit;
-        let id = if schema.id_type != IdType::String {
+        let id = if !schema.fields.has_text_ids() {
             Value::from(ext_id)
         } else if let Some(seg) = part.segments.get(seg_idx) {
             seg.key_by_internal_id(internal_doc)?.into()
@@ -906,7 +906,7 @@ fn rank(
     let total_corpus_docs = part.live_docs().max(1);
 
     let bp = BitPacker4x::new();
-    let analyzer = Analyzer::new(schema.stemmer);
+    let analyzer = Analyzer::new(schema.language);
     let exclude_stems: Vec<String> = if req.exclude_terms.is_empty() {
         Vec::new()
     } else {
@@ -1564,7 +1564,7 @@ fn rank(
                     // Everything that ties with the last result of the page can take its place.
                     if equal.windows(2).any(unordered) {
                         let need = fetch_limit - from;
-                        if schema.disk_order.is_empty() {
+                        if schema.fields.own.is_empty() {
                             let key = |h: &InternalHit| part.canonical_key(h);
                             order_equal(equal, need, key, |(a, b, c, _), id| (a, b, c, id));
                         } else {
@@ -1724,7 +1724,7 @@ fn read_hits(
         &words.parts_of_stems,
         highlight_mode,
         req,
-        schema.stemmer,
+        schema.language,
         snippet,
         ticks,
     );
@@ -1761,7 +1761,7 @@ fn read_hits(
             explained.iter().enumerate().map(|(i, s)| (s.stem.as_str(), i)).collect();
         let marker = combined.as_ref().filter(|_| want_highlight);
         let marker =
-            marker.map(|c| parts::Marker::new(&c.shown, req, schema.stemmer, snippet, ticks));
+            marker.map(|c| parts::Marker::new(&c.shown, req, schema.language, snippet, ticks));
         let want_marks = marker.is_some() || (want_highlight && !highlight_stems.is_empty());
         let marked = |title: &str, code: &str, body: &str, at: Option<u32>| match &marker {
             Some(marker) => marker.of(title, code, body),
@@ -1823,7 +1823,7 @@ fn read_hits(
                     schema,
                     req.field_weights,
                     averages,
-                    Analyzer::new(schema.stemmer),
+                    Analyzer::new(schema.language),
                     ticks,
                 )
             });
@@ -1956,7 +1956,7 @@ fn build_hit_explanation(
         found().map(explain_one).filter(|t| t.score > 0.0).collect()
     };
     let base_score: f32 = terms.iter().map(|t| t.score).sum();
-    let matched_fields = ["title", "code", "body"]
+    let matched_fields = ["title", "code", "text"]
         .into_iter()
         .zip(0..)
         .filter(|&(_, f)| {
@@ -2003,7 +2003,7 @@ fn execute_single_term_fast(
     clock: &Clock,
 ) -> SearchResponse {
     let bp = BitPacker4x::new();
-    let analyzer = Analyzer::new(schema.stemmer);
+    let analyzer = Analyzer::new(schema.language);
     let resolved = resolve_filter_cached(seg, &req.filter, &Ticks::new(clock));
     if matches!(resolved, Some(CachedFilter::Empty)) || seg.meta.doc_count == 0 {
         return SearchResponse {

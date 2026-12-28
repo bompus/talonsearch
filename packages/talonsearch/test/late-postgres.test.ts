@@ -36,34 +36,33 @@ describe.skipIf(!PG_BIN)("PostgreSQL, a commit that is not visible yet", () => {
       await done;
     };
   };
-  const slot = (name: string, table: string, more: object = {}): string =>
+  const slot = (name: string, table: string, source: object = {}): string =>
     project(`late-${name}`, {
       ...{ http: "none", http_unix: "s.sock" },
       indexes: {
         [table]: {
-          ...more,
-          source: { url: "$DATABASE_URL", table, slot: name, publication: name },
+          source: { url: "$DATABASE_URL", table, slot: name, publication: name, ...source },
         },
       },
     });
 
   test("is not lost when one row is read for a value that was left out", async () => {
-    exec("CREATE TABLE big (id int PRIMARY KEY, title text, intro text, body text)");
+    exec("CREATE TABLE big (id int PRIMARY KEY, title text, gone bool, body text)");
     exec("ALTER TABLE big ALTER body SET STORAGE EXTERNAL");
-    exec("INSERT INTO big VALUES (1, 'Row', 'before', repeat('long ', 2000))");
-    // Joined, so that one part alone cannot be put in.
-    const at = slot("late_row", "big", { fields: { title: "title", body: ["intro", "body"] } });
+    exec("INSERT INTO big VALUES (1, 'Row', true, repeat('long ', 2000))");
+    // The index does not have the row, so the text that did not change has to be read.
+    const at = slot("late_row", "big", { soft_delete: "gone" });
     const p = start("talonsearch", ["serve"], at, url);
     const body = () =>
       String(documents(path.join(at, "talonsearch-data/big"))["1"]?.["body"]).slice(0, 5);
     try {
       await p.says("following changes");
-      const release = await hold("UPDATE big SET intro = 'after'");
+      const release = await hold("UPDATE big SET gone = false");
       await Bun.sleep(1000);
       await release();
-      exec("INSERT INTO big VALUES (2, 'Then', '', '')");
+      exec("INSERT INTO big VALUES (2, 'Then', false, '')");
       await until(p.log, async () => titles(at, "big").includes("Then"));
-      expect(body()).toBe("after");
+      expect(body()).toBe("long ");
     } finally {
       await wait(false);
       await p.stop();
@@ -173,36 +172,34 @@ describe.skipIf(!PG_BIN)("PostgreSQL, a commit that is not visible yet", () => {
   }, 60_000);
 
   test("counts as no copy of the data when it becomes a standby, and says so", async () => {
-    exec("CREATE TABLE turned (id int PRIMARY KEY, title text, intro text, body text)");
+    exec("CREATE TABLE turned (id int PRIMARY KEY, title text, gone bool, body text)");
     exec("CREATE TABLE unfollowed (n int)");
     exec("ALTER TABLE turned ALTER body SET STORAGE EXTERNAL");
-    exec("INSERT INTO turned VALUES (1, 'Row', 'before', repeat('long ', 2000))");
-    const at = slot("late_turned", "turned", {
-      fields: { title: "title", body: ["intro", "body"] },
-    });
+    exec("INSERT INTO turned VALUES (1, 'Row', true, repeat('long ', 2000))");
+    const at = slot("late_turned", "turned", { soft_delete: "gone" });
     const p = start("talonsearch", ["serve"], at, url);
     const times = (text: string): number => p.log().split(text).length - 1;
     try {
       let round = 0;
       for (const [index, change] of [
         // The server releases these by three different positions of a standby.
-        ["Two", "INSERT INTO turned VALUES (2, 'Two', '', '')"],
+        ["Two", "INSERT INTO turned VALUES (2, 'Two', false, '')"],
         [undefined, "INSERT INTO unfollowed VALUES (1)"],
         [
           "Three",
-          "SET synchronous_commit = remote_write; INSERT INTO turned VALUES (3, 'Three', '', '')",
+          "SET synchronous_commit = remote_write; INSERT INTO turned VALUES (3, 'Three', false, '')",
         ],
         [
           "Four",
-          "SET synchronous_commit = remote_apply; INSERT INTO turned VALUES (4, 'Four', '', '')",
+          "SET synchronous_commit = remote_apply; INSERT INTO turned VALUES (4, 'Four', false, '')",
         ],
         // This one needs the row itself, which nobody sees before the commit has ended.
-        [undefined, "UPDATE turned SET intro = 'after' WHERE id = 1"],
+        [undefined, "UPDATE turned SET gone = false WHERE id = 1"],
       ] as const) {
         round++;
         await until(p.log, async () => times("following changes") === round);
         // So that it has told the server a position, which makes it a standby that counts.
-        exec(`INSERT INTO turned VALUES (${100 + round}, 'Before ${round}', '', '')`);
+        exec(`INSERT INTO turned VALUES (${100 + round}, 'Before ${round}', false, '')`);
         const confirmed = `SELECT confirmed_flush_lsn > '${exec("SELECT pg_current_wal_lsn()")}'::pg_lsn - 200 FROM pg_replication_slots WHERE slot_name = 'late_turned'`;
         await until("the position", async () => exec(confirmed) === "t");
         await standbys("*");
@@ -221,7 +218,7 @@ describe.skipIf(!PG_BIN)("PostgreSQL, a commit that is not visible yet", () => {
         }
       }
       const body = () => documents(path.join(at, "talonsearch-data/turned"))["1"]?.["body"];
-      await until(p.log, async () => String(body()).startsWith("after"));
+      await until(p.log, async () => String(body()).startsWith("long"));
     } finally {
       await standbys("");
       await p.stop();

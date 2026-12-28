@@ -3,7 +3,7 @@
 Zero-dependency PHP 8.1+ client for [TalonSearch](https://github.com/bompus/talonsearch) with two transports:
 
 - **`TalonHttpClient`** (`ext-curl`) — persistent keep-alive HTTP/1.1 client supporting both TCP and Unix domain sockets (`CURLOPT_UNIX_SOCKET_PATH`), ideal for PHP-FPM or shared hosts where `ext-ffi` is disabled.
-- **`TalonNativeIndex`** (`ext-ffi`) — in-process search and zero-IPC `openReadOnlyLive` (`state.shm`) reader calling `libtalonsearch_ffi` directly via preallocated zero-JSON C buffers (`talon_search_fast`), ideal for FrankenPHP, Laravel Octane, Swoole, or CLI workers.
+- **`TalonNativeIndex`** (`ext-ffi`) — in-process search and zero-IPC `openReadOnlyLive` (`state.shm`) reader calling `libtalonsearch_ffi` directly via preallocated zero-JSON C buffers (`talon_search_customer`), ideal for FrankenPHP, Laravel Octane, Swoole, or CLI workers.
 
 ## Install
 
@@ -21,16 +21,18 @@ $client = new TalonHttpClient(
     unixSocket: '/tmp/talonsearch.sock', // omit for TCP http://127.0.0.1:7700
 );
 
-$client->createIndex('articles', ['schema' => ['stemmer' => 'english']]);
+$client->createIndex('articles', ['schema' => ['fields' => [
+    'title' => 'title', 'body' => 'text', 'status' => 'filter', 'tenant_id' => 'customer',
+]]]);
 $client->upsert('articles', [
-    ['id' => 1, 'tenant_id' => 7, 'status' => 'active', 'year' => 2026, 'title' => 'Paid Family Leave', 'body' => '...'],
+    ['id' => 1, 'tenant_id' => 7, 'status' => 'active', 'title' => 'Paid Family Leave', 'body' => '...'],
 ]);
 $res = $client->search('articles', '"paid family leave"', [
     'limit' => 20,
     'filter' => ['tenant_id' => 7, 'status' => 'active'],
     'highlight' => true,
 ]);
-$res['hits'][0]['highlighted_title']; // <mark>Paid Family Leave</mark>, and the best part of the body in 'snippet'
+$res['hits'][0]['highlighted_title']; // <mark>Paid Family Leave</mark>, and the best part of the text in 'snippet'
 ```
 
 ### In-process & zero-IPC live reader (`ext-ffi`)
@@ -67,4 +69,4 @@ $client->sync('products', $allRows);              // the index now matches exact
 $client->delete('products', [4, 5]);
 ```
 
-Create the index with [`fields`](https://github.com/bompus/talonsearch/blob/main/docs/fields.md) to use your own field names. Without Composer, load every file in `packages/php/src/`.
+Create the index with [`fields`](https://github.com/bompus/talonsearch/blob/main/docs/fields.md) to say what each field of your documents is. Without Composer, load every file in `packages/php/src/`.

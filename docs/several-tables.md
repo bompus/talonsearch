@@ -12,13 +12,14 @@ You need the `talonsearch` command ([install it](install.md)) on a computer that
 {
   "indexes": {
     "site": {
-      "fields": { "body": ["body", "more"] },
-      "html": ["title", "body"],
+      "fields": { "title": "title html", "code": "code", "body": "html", "more": "text" },
       "source": { "url": "$DATABASE_URL", "table": "site_search" }
     }
   }
 }
 ```
+
+`fields` says [what each column of the view is](fields.md).
 
 **3. Look, then start.** Use the address of your database. For WordPress, its parts are in `wp-config.php`.
 
@@ -42,7 +43,7 @@ To change the time between two readings, put `"every": "10s"` beside `table`. Th
 
 ```sql
 CREATE VIEW site_search AS
-SELECT p.ID AS id, p.post_title AS title, p.post_content AS body,
+SELECT p.ID AS id, p.post_title AS title, p.post_name AS code, p.post_content AS body,
   (SELECT GROUP_CONCAT(t.name SEPARATOR ' ') FROM wp_term_relationships r
     JOIN wp_term_taxonomy x ON x.term_taxonomy_id = r.term_taxonomy_id
     JOIN wp_terms t ON t.term_id = x.term_id
@@ -51,7 +52,7 @@ FROM wp_posts p
 WHERE p.post_type IN ('post', 'page') AND p.post_status = 'publish' AND p.post_password = ''
 ```
 
-For custom fields, add this line before `FROM wp_posts`, with a comma before it, and put `fields` into `body` in step 2:
+For custom fields, add this line before `FROM wp_posts`, with a comma before it, and add `"fields": "text"` to `fields` in step 2:
 
 ```sql
   (SELECT GROUP_CONCAT(m.meta_value SEPARATOR ' ') FROM wp_postmeta m

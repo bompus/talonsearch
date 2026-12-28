@@ -1,0 +1,13 @@
+{
+  "doc_count": 15,
+  "avgdl_title": 2.4666667,
+  "avgdl_code": 0.0,
+  "avgdl_body": 11.066667,
+  "unique_stems": 33,
+  "unique_surfaces": 33,
+  "docstore_block_size": 8,
+  "raw_bytes": 4916,
+  "word_rules": 2,
+  "has_sums": true,
+  "own_fields": 5
+}

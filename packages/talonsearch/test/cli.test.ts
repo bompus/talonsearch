@@ -14,7 +14,7 @@ describe("backup and restore", () => {
     data_dir: "data",
     http: "none",
     http_unix: "s.sock",
-    indexes: { notes: { stemmer: "none" }, other: {} },
+    indexes: { notes: { language: "none" }, other: {} },
   };
   const rows = (from: number, to: number, word: string): string =>
     Array.from({ length: to - from }, (_, i) =>
@@ -436,14 +436,14 @@ describe("backup and restore", () => {
       fs.mkdirSync(index, { mode: 0o755 });
       expect(restored()).toBe("");
     }
-    const save = (stemmer: string): void =>
+    const save = (language: string): void =>
       fs.writeFileSync(
         path.join(dir, "talonsearch.json"),
-        JSON.stringify({ ...config, indexes: { notes: { stemmer } } }),
+        JSON.stringify({ ...config, indexes: { notes: { language } } }),
       );
     save("english");
     expect(run(dir, ["restore", "notes", "saved", "--force"]).err).toContain(
-      "made with a different stemmer",
+      "made with a different setting `language`",
     );
     save("none");
     expect(total(dir, "good")).toBe(299);
@@ -491,9 +491,13 @@ describe("talonsearch command", () => {
       JSON.stringify({
         indexes: {
           products: {
-            fields: { id: "sku", title: "name", body: ["summary", "notes"] },
-            stored: ["price"],
-            id_type: "string",
+            fields: {
+              sku: "text_id",
+              name: "title",
+              summary: "text",
+              notes: "text",
+              price: "keep",
+            },
           },
         },
       }),
@@ -506,7 +510,7 @@ describe("talonsearch command", () => {
       index: "products",
       written: 2,
     });
-    const hit = run(dir, ["search", "products", "@summary camping"]).json.hits[0];
+    const hit = run(dir, ["search", "products", "@text camping"]).json.hits[0];
     expect(hit.id).toBe("m-1");
     expect(hit.doc.price).toBe("12.50");
     expect(run(dir, ["ids", "products", "mug | plate"]).out.split("\n").toSorted()).toEqual([
@@ -516,7 +520,7 @@ describe("talonsearch command", () => {
     ]);
     const one = run(dir, ["ids", "products", "mug | plate", "--limit", "1"]);
     expect([one.code, one.out.length, one.err]).toEqual([0, 4, expect.stringContaining("1 of 2")]);
-    const asked = '{"q":"camping","field_weights":{"name":0}}';
+    const asked = '{"q":"camping","weights":{"name":0}}';
     expect(run(dir, ["ids", "products", "--request", "-"], {}, asked).out).toBe("m-1\n");
 
     fs.writeFileSync(path.join(dir, "p.jsonl"), '{"sku":"m-1","name":"Enamel Mug XL"}\n');
@@ -572,8 +576,10 @@ describe("talonsearch command", () => {
     const dir = project("changed", { indexes: { a: {} } });
     fs.writeFileSync(path.join(dir, "a.jsonl"), '{"id":1,"title":"x"}\n');
     expect(run(dir, ["import", "a", "a.jsonl"]).code).toBe(0);
-    project("changed", { indexes: { a: { stemmer: "none" } } });
-    expect(run(dir, ["import", "a", "a.jsonl"]).err).toContain("built with a different stemmer");
+    project("changed", { indexes: { a: { language: "none" } } });
+    expect(run(dir, ["import", "a", "a.jsonl"]).err).toContain(
+      "built with a different setting `language`",
+    );
   });
 
   test("sync without a source names the command for a file, which works", () => {
@@ -592,10 +598,14 @@ describe("talonsearch command", () => {
       http: "127.0.0.1:0",
       indexes: {
         plain: {},
-        mapped: {
-          fields: { id: "sku", title: "name", tenant_id: "account" },
-          stored: ["price"],
-          id_type: "string",
+        listed: {
+          fields: {
+            sku: "text_id",
+            name: "title",
+            account: "customer",
+            status: "filter",
+            price: "keep",
+          },
         },
       },
     });
@@ -605,29 +615,34 @@ describe("talonsearch command", () => {
     const status = (i: number) => (i % 3 === 0 ? "old" : "active");
     save(
       "plain.jsonl",
-      ids.map((id) => ({ id, tenant_id: 1, status: status(id), title: `mug ${id}`, body: "tin" })),
+      ids.map((id) => ({ id, title: `mug ${id}`, body: "tin" })),
     );
     save(
-      "mapped.jsonl",
-      ids.map((i) => ({ sku: `m-${i}`, account: i % 2, name: `mug ${i}`, price: i / 4 })),
+      "listed.jsonl",
+      ids.map((i) => ({
+        sku: `m-${i}`,
+        account: i % 2,
+        status: status(i),
+        name: `mug ${i}`,
+        price: i / 4,
+      })),
     );
-    for (const index of ["plain", "mapped"]) {
+    for (const index of ["plain", "listed"]) {
       expect(run(dir, ["import", index, `${index}.jsonl`]).code).toBe(0);
     }
     const bodies: Record<string, string[]> = {
       plain: [
         '{"q":"mug"}',
-        '{"q":"mug","filter":{"status":"active"},"need_facets":true,"need_exact_total":true,"limit":3}',
-        '{"q":"tin","highlight":true,"include_docs":true,"offset":2,"sort_by":"id_desc"}',
+        '{"q":"tin","highlight":true,"include_docs":true,"offset":2,"sort":"-id"}',
         '{"query":{"kind":"infix","needle":"mu"},"explain":true}',
         '{"q":"mug","limt":3}',
-        '{"q":"mug","filter":{"tenant_id":null}}',
-        '{"q":"mug","unset_filters":["tenant_id"]}',
         '{"limit":3}',
         '{"q":',
         "",
       ],
-      mapped: [
+      listed: [
+        '{"q":"mug","filter":{"status":"active"},"facets":["status"],"need_exact_total":true,"limit":3}',
+        '{"q":"mug","unset_filters":["account"]}',
         '{"q":"@name mug","filter":{"account":1},"include_docs":true}',
         '{"q":"mug","filter":{"acount":1}}',
         '{"q":"mug","filter":{"account":null}}',
@@ -728,7 +743,8 @@ describe("talonsearch command", () => {
   });
 
   test("--help after a command prints its part of the whole help, and an example that runs", () => {
-    const dir = project("help", { indexes: { products: {} } });
+    const fields = { title: "title", status: "filter" };
+    const dir = project("help", { indexes: { products: { fields } } });
     const help = (...words: string[]): string => run(dir, [...words, "--help"]).out;
     const whole = help();
     expect(run(dir, []).out).toBe(whole);
@@ -778,7 +794,7 @@ describe("talonsearch command", () => {
       expect(r.status, `${example}\n${r.stderr}`).toBe(0);
       results[command] = command === "ids" ? r.stdout : JSON.parse(r.stdout);
     }
-    expect(help("import")).toContain("stored values come back as text");
+    expect(help("import")).toContain("values to keep come back as text");
     expect(help("search")).not.toContain("--replace");
     expect(help("restore")).toContain("restore: replace an existing index");
     expect(help("restore")).not.toContain("init: replace");
@@ -789,9 +805,9 @@ describe("talonsearch command", () => {
   });
 });
 
-const FORMAT_1 = path.resolve(
+const OLD_INDEX = path.resolve(
   import.meta.dir,
-  "../../../crates/talonsearch-core/tests/formats/1/index",
+  "../../../crates/talonsearch-core/tests/formats/2/index",
 );
 
 describe("export", () => {
@@ -817,8 +833,8 @@ describe("export", () => {
       http: "none",
       http_unix: "s.sock",
       indexes: {
-        notes: { fields: { id: "key", body: ["text", "tags"] }, id_type: "string", stored: ["n"] },
-        copy: { fields: { id: "key", body: ["text", "tags"] }, id_type: "string", stored: ["n"] },
+        notes: { fields: { key: "text_id", text: "text", tags: "text", n: "keep" } },
+        copy: { fields: { key: "text_id", text: "text", tags: "text", n: "keep" } },
       },
     };
     const dir = project("export", config);
@@ -841,7 +857,10 @@ describe("export", () => {
       const piped = run(dir, ["export", "notes"]);
       expect([piped.code, piped.err]).toEqual([0, "talonsearch: 4999 documents\n"]);
       const plain = run(dir, ["export", "notes", "all.jsonl"]);
-      expect(plain.json).toMatchObject({ documents: 4_999, settings: { id_type: "string" } });
+      expect(plain.json).toMatchObject({
+        documents: 4_999,
+        settings: { fields: { key: "text_id" } },
+      });
       expect(run(dir, ["export", "data/notes", "all.jsonl.zst"]).code).toBe(0);
       const all = fs.readFileSync(path.join(dir, "all.jsonl"), "utf8");
       expect(all).toBe(piped.out);
@@ -850,7 +869,8 @@ describe("export", () => {
       expect(JSON.parse(all.slice(0, all.indexOf("\n")))).toEqual({
         key: expect.any(String),
         n: expect.any(Number),
-        text: expect.stringContaining('and "more"\na b'),
+        text: expect.stringContaining('and "more"'),
+        tags: ["a", "b"],
       });
     } finally {
       const gone = new Promise((done) => server.once("exit", done));
@@ -869,7 +889,7 @@ describe("export", () => {
 
   test("an index of an earlier version comes out as it is, without a config", () => {
     const dir = project("export-old");
-    fs.cpSync(FORMAT_1, path.join(dir, "data/desserts"), { recursive: true });
+    fs.cpSync(OLD_INDEX, path.join(dir, "data/desserts"), { recursive: true });
     const { settings, ...rest } = run(dir, ["export", "data/desserts", "d.jsonl.zst"]).json;
     expect(rest).toEqual({ documents: 71, file: "d.jsonl.zst" });
     const config = { data_dir: "data", indexes: { desserts: settings } };
@@ -877,6 +897,21 @@ describe("export", () => {
     fs.rmSync(path.join(dir, "data/desserts"), { recursive: true });
     expect(run(dir, ["import", "desserts", "d.jsonl.zst"]).json.written).toBe(71);
     expect(run(dir, ["search", "desserts", "creme jose"]).json.total_hits).toBe(70);
+  });
+
+  test("its settings keep the order of the fields, so that phrases and equal hits stay", () => {
+    const fields = { z: "title", a: "title", price: "number", brand: "filter", age: "number" };
+    const make = (name: string, settings: object) =>
+      project(name, { data_dir: "data", indexes: { mugs: settings } });
+    const from = make("export-order", { fields });
+    fs.writeFileSync(path.join(from, "in.jsonl"), '{"id":1,"z":"red","a":"mug","price":1}\n');
+    expect(run(from, ["import", "mugs", "in.jsonl"]).code).toBe(0);
+    const { settings } = run(from, ["export", "mugs", "out.jsonl"]).json;
+    const names = Object.keys(settings.fields).filter((name) => name !== "id");
+    expect(names).toEqual(Object.keys(fields));
+    const to = make("export-order-again", settings);
+    expect(run(to, ["import", "mugs", path.join(from, "out.jsonl")]).code).toBe(0);
+    expect(run(to, ["search", "mugs", '"red mug"']).json.total_hits).toBe(1);
   });
 
   test("names what is damaged, writes the rest, and fails", () => {
@@ -972,7 +1007,7 @@ describe("export", () => {
 });
 
 test("an ID with a line break is refused, as two lines would look like two IDs", () => {
-  const products = { id_type: "string", fields: { id: "sku", title: "name" } };
+  const products = { fields: { sku: "text_id", name: "title" } };
   const dir = project("line-break", { indexes: { products } });
   for (const sku of ["part\n42", "part\r\n42", "part\r"]) {
     fs.writeFileSync(path.join(dir, "p.jsonl"), JSON.stringify({ sku, name: "Kettle" }));

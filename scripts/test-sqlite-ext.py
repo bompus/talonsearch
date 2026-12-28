@@ -34,6 +34,13 @@ def resolve_lib() -> Path:
     return root / "target" / "release" / fname
 
 
+def connect() -> sqlite3.Connection:
+    con = sqlite3.connect(":memory:", isolation_level=None)
+    con.enable_load_extension(True)
+    con.load_extension(str(resolve_lib()))
+    return con
+
+
 def random_docs(rng: random.Random, count: int, lists: bool = True, empty: bool = True) -> dict[int, dict]:
     """Documents with own fields in every form that a client can send. `lists`: some have several values.
     `empty`: some have none."""
@@ -58,19 +65,21 @@ def random_docs(rng: random.Random, count: int, lists: bool = True, empty: bool 
     for i in range(count):
         docs[i] = {"id": i, "title": rng.choice(["mug", "cup", "mug cup"]), "body": f"b{i}"}
         docs[i] |= {name: rng.choice(["Acme", "acme", "acme "]) for name in ("category", "status")}
-        docs[i]["year"] = rng.choice([2024, 2025, "2026-03-01", "2025-06-30T10:00:00Z"])
+        docs[i]["year"] = rng.choice([2024, 2025, 2026.5, "2025"])
         docs[i] |= {name: value(make) for name, make in makers.items() if not empty or rng.random() < 0.95}
     return docs
 
 
-OWN = {"price": "number", "brand": "text", "made_at": "date", "in_stock": "boolean"}
+OWN = {"price": "number", "brand": "filter", "made_at": "date", "in_stock": "filter"}
+OTHERS = {"title": "title", "body": "text", "category": "filter", "status": "filter", "year": "number"}
+FIELDS = {**OTHERS, **OWN}
 
 
 def check_own_fields(con: sqlite3.Connection, tmp: str) -> None:
     """Every query gives what it gives on an ordinary table that has what the columns show."""
     rng = random.Random(1)
     docs = random_docs(rng, 1500)
-    with TalonNativeIndex.open_or_create(f"{tmp}/goods", schema={"filters": OWN}) as index:
+    with TalonNativeIndex.open_or_create(f"{tmp}/goods", schema={"fields": FIELDS}) as index:
         index.upsert(list(docs.values()))
     con.execute(f"CREATE VIRTUAL TABLE goods USING talonsearch(path='{tmp}/goods')")
     fill_plain(con)
@@ -149,14 +158,14 @@ def check_own_fields(con: sqlite3.Connection, tmp: str) -> None:
 
     # What the columns show, and what only the engine finds.
     many = {"price": [9000, 5001, 9000], "brand": ["y", "x"], "made_at": ["2031-01-02", "2031-01-01T01:00:00+01:00"]}
-    with TalonNativeIndex.open_or_create(f"{tmp}/few", schema={"filters": OWN}) as index:
+    with TalonNativeIndex.open_or_create(f"{tmp}/few", schema={"fields": FIELDS}) as index:
         index.upsert({"id": 1, "title": "many", "in_stock": [True, False]} | many)
         index.upsert({"id": 2, "title": "one", "price": ["8000.50"], "brand": "x", "made_at": "2031-01-01"})
         index.upsert({"id": 3, "title": "none", "price": [], "brand": "", "made_at": None})
     con.execute("DROP TABLE goods")
     con.execute(f"CREATE VIRTUAL TABLE goods USING talonsearch(path='{tmp}/few')")
     assert con.execute("SELECT price, brand, made_at, in_stock FROM goods ORDER BY rowid").fetchall() == [
-        ("[5001,9000]", '["x","y"]', '["2031-01-01T00:00:00.000Z","2031-01-02T00:00:00.000Z"]', "[false,true]"),
+        ("[5001,9000]", '["x","y"]', '["2031-01-01T00:00:00.000Z","2031-01-02T00:00:00.000Z"]', '["false","true"]'),
         (8000.5, "x", "2031-01-01T00:00:00.000Z", None),
         (None, None, None, None),
     ]
@@ -183,7 +192,7 @@ def check_own_fields(con: sqlite3.Connection, tmp: str) -> None:
 
 PLAIN = (
     "CREATE TABLE IF NOT EXISTS plain(id INTEGER PRIMARY KEY, title TEXT, price NUMERIC, brand TEXT, made_at TEXT, "
-    "in_stock INTEGER, category TEXT, status TEXT, score REAL, highlighted_title TEXT, snippet TEXT)"
+    "in_stock TEXT, category TEXT, status TEXT, score REAL, highlighted_title TEXT, snippet TEXT)"
 )
 SHOWN = "title, price, brand, made_at, in_stock, category, status"
 
@@ -205,7 +214,7 @@ def check_order_and_lower_ends(con: sqlite3.Connection, tmp: str, lists: bool, e
     rng = random.Random(3)
     path = f"{tmp}/order-{lists}-{empty}-{place}"
     docs = list(random_docs(rng, 900, lists, empty).values())
-    with TalonNativeIndex.open_or_create(path, schema={"filters": OWN}) as index:
+    with TalonNativeIndex.open_or_create(path, schema={"fields": FIELDS}) as index:
         index.upsert(docs[:450])
         if place != "memory":
             index.flush()
@@ -222,10 +231,11 @@ def check_order_and_lower_ends(con: sqlite3.Connection, tmp: str, lists: bool, e
         return "ORDER BY" not in str(plan)
 
     # Older ones do not tell the index of a `LIMIT`.
-    for name in columns if sqlite3.sqlite_version_info >= (3, 38) else []:
+    for name in columns[:2] if sqlite3.sqlite_version_info >= (3, 38) else []:
         for way in ("", " DESC"):
             assert in_order(f"SELECT rowid FROM goods ORDER BY {name}{way} LIMIT 9") != lists, (name, way, place)
     assert not in_order("SELECT rowid FROM goods ORDER BY brand LIMIT 9")
+    assert not in_order("SELECT rowid FROM goods ORDER BY in_stock LIMIT 9")
     assert not in_order("SELECT rowid FROM goods ORDER BY price")
     assert not in_order("SELECT rowid FROM goods WHERE title = 'cup' ORDER BY price LIMIT 9")
     assert not in_order("SELECT rowid FROM goods ORDER BY price NULLS LAST LIMIT 9")
@@ -286,7 +296,7 @@ def check_order_and_lower_ends(con: sqlite3.Connection, tmp: str, lists: bool, e
 def check_marks(con: sqlite3.Connection, tmp: str) -> None:
     """The score and the marks of a hit are the same in every order, also on later pages."""
     path = f"{tmp}/marks"
-    with TalonNativeIndex.open_or_create(path, schema={"filters": OWN}) as index:
+    with TalonNativeIndex.open_or_create(path, schema={"fields": FIELDS}) as index:
         docs = [{"id": i, "title": "mug " * (i % 3 + 1), "body": "cup " * (i % 7), "year": i % 9, "price": i % 50} for i in range(1500)]
         index.upsert(docs[:900])
         index.flush()
@@ -297,13 +307,13 @@ def check_marks(con: sqlite3.Connection, tmp: str) -> None:
         want = {row[0]: row for row in con.execute(rows, [query])}
         assert len(want) > 200 and (query == "*" or len({row[1] for row in want.values()}) > 1), query
         orders = [f" ORDER BY {name}{way}{tail}" for name in ("price", "year", "rowid") for way in ("", " DESC") for tail in ("", " LIMIT 900")]
-        orders += [f" AND sort_by = '{by}'" for by in ("price", "-price,id", "id", "year_desc", "year_asc", "id_asc", "id_desc")]
+        orders += [f" AND sort_by = '{by}'" for by in ("price", "-price,id", "id", "-id", "-year", "relevance")]
         for order in orders:
             got = con.execute(rows + order, [query]).fetchall()
             assert len(got) == min(len(want), 900 if "LIMIT" in order else 1500), (query, order)
             for row in got:
                 assert row == want[row[0]], (query, order, row, want[row[0]])
-        for order in ("", " ORDER BY price", " ORDER BY year LIMIT 5", " ORDER BY rowid", " AND sort_by = 'year_desc'"):
+        for order in ("", " ORDER BY price", " ORDER BY year LIMIT 5", " ORDER BY rowid", " AND sort_by = '-year'"):
             one = max(want)
             assert con.execute(f"{rows} AND rowid = {one}{order}", [query]).fetchall() == [want[one]], (query, order)
     con.execute("DROP TABLE marks")
@@ -316,9 +326,9 @@ def check_quotes(con: sqlite3.Connection, tmp: str) -> None:
     price, size = ('"' + name.replace('"', '""') + '"' for name in names)
     columns = f"{price}, {size}"
     for quote in ("'", '"'):
-        quoted = [quote + text.replace(quote, quote * 2) + quote for text in (path, json.dumps(names))]
+        quoted = [quote + text.replace(quote, quote * 2) + quote for text in (path, json.dumps({"title": "title"} | names))]
         for _ in range(2):
-            con.execute(f"CREATE VIRTUAL TABLE quoted USING talonsearch(path={quoted[0]}, filters={quoted[1]})")
+            con.execute(f"CREATE VIRTUAL TABLE quoted USING talonsearch(path={quoted[0]}, fields={quoted[1]})")
             con.execute(f"INSERT INTO quoted(rowid, title, {columns}) VALUES (1, 'mug', 5, 7)")
             row = con.execute(f"SELECT {columns} FROM quoted WHERE {price} = 5").fetchall()
             assert row == [(5, 7)], row
@@ -328,9 +338,9 @@ def check_quotes(con: sqlite3.Connection, tmp: str) -> None:
 
 def check_taken_names(con: sqlite3.Connection, tmp: str) -> None:
     """A field whose name is taken has no column, and a write would lose its values."""
-    for name in ("code", "RowId", "_rowid_", "oid", "taken"):
+    for name in ("Score", "RowId", "_rowid_", "oid", "taken"):
         path = f"{tmp}/taken-{name}"
-        with TalonNativeIndex.open_or_create(path, schema={"filters": {name: "number"}}) as index:
+        with TalonNativeIndex.open_or_create(path, schema={"fields": {"title": "title", name: "number"}}) as index:
             index.upsert({"id": 1, "title": "mug", name: 77})
         con.execute(f"CREATE VIRTUAL TABLE taken USING talonsearch(path='{path}')")
         assert con.execute("SELECT rowid, oid, title FROM taken WHERE rowid = 1").fetchall() == [(1, 1, "mug")]
@@ -349,9 +359,9 @@ def check_updates(con: sqlite3.Connection, tmp: str) -> None:
     rng = random.Random(2)
     path = f"{tmp}/kept"
     docs = random_docs(rng, 300)
-    docs[1] |= {"brand": ["one"], "year": "2026-03-01"}
+    docs[1] |= {"brand": ["one"], "year": "2026"}
     docs[2] |= {"brand": [], "price": [7]}
-    with TalonNativeIndex.open_or_create(path, schema={"filters": OWN}) as index:
+    with TalonNativeIndex.open_or_create(path, schema={"fields": FIELDS}) as index:
         index.upsert(list(docs.values()))
     con.execute(f"CREATE VIRTUAL TABLE kept USING talonsearch(path='{path}')")
     con.execute("CREATE TABLE more(id INTEGER PRIMARY KEY, brand TEXT)")
@@ -363,7 +373,7 @@ def check_updates(con: sqlite3.Connection, tmp: str) -> None:
         "price": [3, 4.5, None, "[2,1]", "7.25"],
         "brand": ["one", None, '["z","y","z"]', ' ["z"]', "[", " [", "Acme"],
         "made_at": ["2026-03-01", "2026-03-01T10:00:00+02:00", None, '["2026-03-02","2025-01-01"]'],
-        "in_stock": [0, 1, None, "[true,false]", "\n\t[true]"],
+        "in_stock": [0, 1, None, "[true,false]", "\n\t[true]", "true"],
     }
 
     def update(where: str, ids: list[int], given: dict[str, object]) -> None:
@@ -433,17 +443,61 @@ def check_updates(con: sqlite3.Connection, tmp: str) -> None:
         assert index.get_doc(294) is None
 
 
+def check_words(con: sqlite3.Connection, tmp: str) -> None:
+    """A column that is searched and compared, and an ID that is searched and changes."""
+    fields = json.dumps({"sku": "id code", "name": "title", "brand": "text filter"})
+    con.execute(f"CREATE VIRTUAL TABLE goods USING talonsearch(path='{tmp}/words', fields='{fields}')")
+    con.executemany(
+        "INSERT INTO goods(rowid, name, brand) VALUES (?, ?, ?)", [(123, "Mug", "Acme Works"), (200, "Acme", "Bolt")]
+    )
+
+    def ids(where: str) -> list[int]:
+        return [row[0] for row in con.execute(f"SELECT rowid FROM goods WHERE {where} ORDER BY rowid")]
+
+    for where, wanted in (
+        ("brand MATCH 'acme'", [123]),
+        ("brand MATCH 'acme' AND brand = 'Acme Works'", [123]),
+        ("brand MATCH 'acme' AND brand = 'Bolt'", []),
+        ("brand = 'Acme Works'", [123]),
+        ("brand MATCH 'mug'", []),
+        ("name MATCH 'acme'", [200]),
+        ("goods MATCH '123'", [123]),
+    ):
+        assert ids(where) == wanted, (where, ids(where))
+    for change in ("rowid = 456", "rowid = 789, name = 'Cup'"):
+        old = ids("brand = 'Acme Works'")[0]
+        con.execute(f"UPDATE goods SET {change} WHERE rowid = {old}")
+        new = ids("brand = 'Acme Works'")[0]
+        assert new != old and ids(f"goods MATCH '{old}'") == [] and ids(f"goods MATCH '{new}'") == [new], change
+    con.execute("DROP TABLE goods")
+    fields = json.dumps({"name": "text", "brand": "text filter"})
+    con.execute(f"CREATE VIRTUAL TABLE goods USING talonsearch(path='{tmp}/shared', fields='{fields}')")
+    try:
+        ids("brand MATCH 'acme'")
+    except sqlite3.Error as error:
+        assert "a search cannot be in the column `brand` alone" in str(error), error
+    else:
+        raise AssertionError("a search in one of two columns of texts was not refused")
+    con.execute("DROP TABLE goods")
+
+
+OPERANDS = {"title": "title", "tenant_id": "customer", "category": "filter", "status": "filter", "year": "number"}
+
+
 def check_operands(con: sqlite3.Connection, tmp: str) -> None:
-    """Every comparison with a built-in column gives what it gives on an ordinary table."""
+    """Every comparison with the row ID, the customer, a text or a number gives what it gives on an ordinary table."""
     columns = "(id INTEGER PRIMARY KEY, tenant_id INTEGER, category TEXT, status TEXT, year INTEGER)"
-    con.execute(f"CREATE VIRTUAL TABLE ours USING talonsearch(path='{tmp}/operands')")
+    con.execute(f"CREATE VIRTUAL TABLE ours USING talonsearch(path='{tmp}/operands', fields='{json.dumps(OPERANDS)}')")
     con.execute(f"CREATE TABLE theirs{columns}")
     numbers = [0, 1, 2, 3, 2025, 2026, 2027, 2**32 - 1]
     texts = ["", "1", "01", "1.0", "1.5", "2026", "law", "2026abc"]
     for i in range(200):
-        row = (i, numbers[i % 8], texts[i % 7], texts[i % 5], numbers[i // 8 % 8])
+        # A document without a customer is one of customer 0 for the engine, and NULL is not 0 in SQL.
+        customer = None if i % 24 == 0 else numbers[i % 8]
+        row = (i, customer, texts[i % 7], texts[i % 5], numbers[i // 8 % 8])
         con.execute("INSERT INTO ours(rowid, tenant_id, category, status, year) VALUES (?, ?, ?, ?, ?)", row)
-        con.execute("INSERT INTO theirs VALUES (?, ?, ?, ?, ?)", row)
+        # An empty text is no value.
+        con.execute("INSERT INTO theirs VALUES (?, ?, ?, ?, ?)", [None if value == "" else value for value in row])
 
     operands = [None, *numbers, -1, 2**32, 2**63 - 1, -(2**63), *texts, " 2026 ", "2026.5", "1e0", "-1", "soon", b"1", b""]
     operands += [n + part for n in (-1, 0, 1, 2025, 2026, 2**32 - 1) for part in (0.0, 0.5, -0.5)]
@@ -457,6 +511,13 @@ def check_operands(con: sqlite3.Connection, tmp: str) -> None:
             got = con.execute(f"SELECT rowid FROM ours WHERE {way.replace('{}', ours)}{tail}", [value]).fetchall()
             want = con.execute(f"SELECT id FROM theirs WHERE {way.replace('{}', name)}{tail}", [value]).fetchall()
             assert sorted(got) == sorted(want), (ours, way, value, tail, len(got), len(want))
+    asked = ("tenant_id = 0", "tenant_id = 0 AND {} = 8", "tenant_id = 0 AND {} = 24", "tenant_id IN (0, 1)", "tenant_id IS NULL")
+    orders = ("", " ORDER BY {} LIMIT 3", " ORDER BY {} DESC LIMIT 5 OFFSET 4", " ORDER BY {} LIMIT 9 OFFSET 20", " ORDER BY year, {} LIMIT 7")
+    for where, order in itertools.product(asked, orders):
+        sql = "SELECT {}, tenant_id FROM table WHERE " + where + order
+        got = con.execute(sql.replace("{}", "rowid").replace("table", "ours")).fetchall()
+        want = con.execute(sql.replace("{}", "id").replace("table", "theirs")).fetchall()
+        assert (got if order else sorted(got)) == (want if order else sorted(want)), (sql, got, want)
 
     # A column of another table brings its own kind into the comparison.
     con.execute("CREATE TABLE others(a INTEGER, b TEXT, c REAL, d NUMERIC, e)")
@@ -477,7 +538,9 @@ def check_operands(con: sqlite3.Connection, tmp: str) -> None:
         "UPDATE ours SET rowid = 7.5 WHERE rowid = 7",
         "INSERT INTO ours(rowid, tenant_id) VALUES (900, 7.5)",
         "INSERT INTO ours(rowid, tenant_id) VALUES (900, 'acme')",
-        "INSERT INTO ours(rowid, year) VALUES (900, 2026.5)",
+        "INSERT INTO ours(rowid, tenant_id) VALUES (900, '\u00a07')",
+        "INSERT INTO ours(rowid, tenant_id) VALUES (900, '+7')",
+        "INSERT INTO ours(rowid, tenant_id) VALUES (900, '7.0')",
         "INSERT INTO ours(rowid, year) VALUES (900, 'soon')",
         "INSERT INTO ours(rowid, year) VALUES (900, '2026abc')",
         "INSERT INTO ours(rowid, year) VALUES (900, '7 days')",
@@ -489,15 +552,61 @@ def check_operands(con: sqlite3.Connection, tmp: str) -> None:
             pass
         else:
             raise AssertionError(f"expected this to be refused: {sql}")
-    con.execute("INSERT INTO ours(rowid, tenant_id, year) VALUES ('900', 7.0, '2026-03-01')")
+    con.execute("INSERT INTO ours(rowid, tenant_id, year) VALUES ('900', 7.0, '2026')")
     assert con.execute("SELECT rowid, tenant_id, year FROM ours WHERE rowid = 900").fetchall() == [(900, 7, 2026)]
+    con.execute("INSERT INTO theirs(id, tenant_id, year) VALUES (900, 7, 2026)")
+    # Only the rows that are found are changed, also when the engine finds more.
+    for sql in ("UPDATE {} SET status = 'seen' WHERE tenant_id = 0", "DELETE FROM {} WHERE tenant_id = 0"):
+        for table in ("ours", "theirs"):
+            con.execute(sql.format(table))
+        got = con.execute("SELECT rowid, tenant_id, status FROM ours ORDER BY rowid").fetchall()
+        assert got == con.execute("SELECT id, tenant_id, status FROM theirs ORDER BY id").fetchall(), sql
     for table in ("ours", "theirs", "others"):
+        con.execute(f"DROP TABLE {table}")
+    check_customers_of_others(con, tmp)
+
+
+def check_customers_of_others(con: sqlite3.Connection, tmp: str) -> None:
+    """Other programs can send a customer as a text. An empty one is customer 0 for the engine, and a text in SQL."""
+    sent = [0, 7, None, "", "  ", "\t", "0", "00", " 0 ", "7", " 7 ", 0.0, 7.0, "\v7\r"]
+    path = f"{tmp}/customers"
+    with TalonNativeIndex.open_or_create(path, schema={"fields": {"shop": "customer", "name": "title"}}) as index:
+        index.upsert([{"id": i, "shop": shop, "name": "mug"} for i, shop in enumerate(sent)])
+        index.upsert([{"id": len(sent), "name": "mug"}])
+    con.execute(f"CREATE VIRTUAL TABLE ours USING talonsearch(path='{path}')")
+    con.execute("CREATE TABLE theirs(id INTEGER PRIMARY KEY, shop INTEGER)")
+    con.executemany("INSERT INTO theirs VALUES (?, ?)", enumerate([*sent, None]))
+    if sqlite3.sqlite_version_info >= (3, 38):
+        for value in ("7", "'7'", "7.0"):
+            plan = con.execute(f"EXPLAIN QUERY PLAN SELECT rowid FROM ours WHERE ours MATCH 'mug' AND shop = {value} LIMIT 2 OFFSET 1").fetchall()
+            assert "k000" in str(plan), plan  # The index gets the limit.
+    for value in (0, "", 7, "\u00a07", None):
+        sql = "SELECT rowid FROM {} WHERE shop = ? ORDER BY rowid LIMIT 2 OFFSET 1"
+        assert con.execute(sql.format("ours"), (value,)).fetchall() == con.execute(sql.format("theirs"), (value,)).fetchall()
+    terms = ["shop = 0", "shop = '0'", "shop = 7", "shop = ''", "shop = '  '", "shop = '\u00a07'",
+             "shop IN (0, 7)", "shop IN ('', 7, '\u00a07')", "shop IS NULL"]
+    for term in terms:
+        for more in ["", " ORDER BY rowid LIMIT 3 OFFSET 1", *[f" AND rowid = {i}" for i in range(len(sent) + 1)]]:
+            sql = "SELECT rowid FROM {} WHERE " + term + more
+            got = con.execute(sql.format("ours")).fetchall()
+            want = con.execute(sql.format("theirs")).fetchall()
+            assert sorted(got) == sorted(want), (sql, got, want)
+        con.execute("BEGIN")
+        for table in ("ours", "theirs"):
+            con.execute(f"DELETE FROM {table} WHERE {term}")
+        for i in range(len(sent) + 1):
+            sql = "SELECT rowid FROM {} WHERE rowid = ?"
+            assert con.execute(sql.format("ours"), (i,)).fetchall() == con.execute(
+                sql.format("theirs"), (i,)).fetchall(), (term, i)
+        con.execute("ROLLBACK")
+    assert len(con.execute("SELECT rowid FROM ours WHERE ours MATCH 'mug' AND shop = 0").fetchall()) == 5
+    for table in ("ours", "theirs"):
         con.execute(f"DROP TABLE {table}")
 
 
 def check_own_writes(con: sqlite3.Connection, tmp: str) -> None:
     """A row that is looked up by its ID is as this transaction has it so far."""
-    con.execute(f"CREATE VIRTUAL TABLE w USING talonsearch(path='{tmp}/writes')")
+    con.execute(f"CREATE VIRTUAL TABLE w USING talonsearch(path='{tmp}/writes', fields='{json.dumps({"tenant_id": "customer", "title": "title", "body": "text"})}')")
     con.execute("CREATE TABLE ids(id INTEGER)")
     con.execute("INSERT INTO ids VALUES (1), (42)")
     con.execute("INSERT INTO w(rowid, title, tenant_id) VALUES (1, 'old', 7)")
@@ -509,21 +618,21 @@ def check_own_writes(con: sqlite3.Connection, tmp: str) -> None:
     con.execute("INSERT INTO w(rowid, title, tenant_id) VALUES (42, 'new', 8)")
     con.execute("UPDATE w SET body = 'more' WHERE rowid = 42")
     con.execute("UPDATE w SET title = title || '!' WHERE rowid IN (SELECT id FROM ids)")
-    assert row(42) == [("new!", "more", 8)] and row(1) == [("old!", "", 7)]
+    assert row(42) == [("new!", "more", 8)] and row(1) == [("old!", None, 7)]
     assert row(42, " AND tenant_id = 8") == row(42) and row(42, " AND tenant_id = 7") == []
     con.execute("SAVEPOINT a")
     con.execute("DELETE FROM w WHERE rowid = 42")
     con.execute("UPDATE w SET rowid = 2 WHERE rowid = 1")
-    assert (row(42), row(1), row(2)) == ([], [], [("old!", "", 7)])
+    assert (row(42), row(1), row(2)) == ([], [], [("old!", None, 7)])
     con.execute("ROLLBACK TO a")
-    assert (row(42), row(1), row(2)) == ([("new!", "more", 8)], [("old!", "", 7)], [])
+    assert (row(42), row(1), row(2)) == ([("new!", "more", 8)], [("old!", None, 7)], [])
     con.execute("COMMIT")
-    assert con.execute("SELECT rowid, title, body FROM w ORDER BY rowid").fetchall() == [(1, "old!", ""), (42, "new!", "more")]
+    assert con.execute("SELECT rowid, title, body FROM w ORDER BY rowid").fetchall() == [(1, "old!", None), (42, "new!", "more")]
     con.execute("BEGIN")
     con.execute("DELETE FROM w WHERE rowid = 1")
     assert row(1) == []
     con.execute("ROLLBACK")
-    assert row(1) == [("old!", "", 7)]
+    assert row(1) == [("old!", None, 7)]
     con.execute("DROP TABLE w")
     con.execute("DROP TABLE ids")
 
@@ -697,8 +806,8 @@ def check_failed_commits(tmp: str) -> None:
 
 
 def check_own_columns_in_a_transaction(con: sqlite3.Connection, tmp: str) -> None:
-    """Own columns beside built-in ones: neither is rounded, and an UPDATE goes on from the row so far."""
-    con.execute(f"""CREATE VIRTUAL TABLE o USING talonsearch(path='{tmp}/both', filters='{json.dumps(OWN)}')""")
+    """No number of a column is rounded, and an UPDATE goes on from the row so far."""
+    con.execute(f"""CREATE VIRTUAL TABLE o USING talonsearch(path='{tmp}/both', fields='{json.dumps(FIELDS)}')""")
     con.execute("INSERT INTO o(rowid, year, price) VALUES (1, 2026, 1), (2, 2026, 1.5), (3, 2027, 2)")
 
     def ids(where: str) -> list[int]:
@@ -721,7 +830,7 @@ def check_own_columns_in_a_transaction(con: sqlite3.Connection, tmp: str) -> Non
         return con.execute(f"SELECT title, year, price, brand, made_at FROM o WHERE rowid = {i}{more}").fetchall()
 
     con.execute("BEGIN")
-    con.execute("INSERT INTO o(rowid, title, year, price, brand) VALUES (42, 'mug', '2026-03-01', 1.5, '[\"b\",\"a\"]')")
+    con.execute("INSERT INTO o(rowid, title, year, price, brand) VALUES (42, 'mug', '2026', 1.5, '[\"b\",\"a\"]')")
     con.execute("UPDATE o SET price = price + 0.25 WHERE rowid = 42")
     con.execute("UPDATE o SET made_at = '2026-03-01' WHERE rowid = 42 AND price = 1.75")
     con.execute("UPDATE o SET title = 'missed' WHERE rowid = 42 AND price = 1.5")
@@ -734,6 +843,67 @@ def check_own_columns_in_a_transaction(con: sqlite3.Connection, tmp: str) -> Non
     with TalonNativeIndex.open(f"{tmp}/both") as index:
         # The list is as it was sent, not as the column shows it.
         assert index.get_doc(42)["brand"] == ["b", "a"]
+
+
+def check_other_columns(con: sqlite3.Connection, tmp: str) -> None:
+    """Columns that a search cannot compare: texts, HTML and fields that are only kept."""
+    # What SQL shows in another way stays as it was sent when an UPDATE leaves it alone.
+    fields = '{"name": "title", "page": "html", "tag": "text", "note": "text", "extra": "keep", "sku": "code"}'
+    con.execute(f"CREATE VIRTUAL TABLE pages USING talonsearch(path='{tmp}/pages', fields='{fields}')")
+    page = ("One", "<p>big <b>mug</b></p>", '["red","blue"]', "note", '{"a":[1,true]}', "AB-1")
+    con.execute("INSERT INTO pages(rowid, name, page, tag, note, extra, sku) VALUES (1, ?, ?, ?, ?, ?, ?)", page)
+    con.execute("UPDATE pages SET name = 'Two' WHERE rowid = 1")
+    assert con.execute("SELECT * FROM pages WHERE pages MATCH '\"big mug\"'").fetchall() == [("Two", *page[1:])]
+    assert con.execute("SELECT rowid FROM pages WHERE sku MATCH 'AB'").fetchall() == [(1,)]
+    assert con.execute("SELECT rowid FROM pages WHERE pages MATCH '@text blue'").fetchall() == [(1,)]
+    for sql, why in (
+        ("SELECT * FROM pages WHERE page MATCH 'mug'", "a search cannot be in the column `page` alone"),
+        ("SELECT * FROM pages WHERE extra MATCH 'a'", "a search cannot be in the column `extra` alone"),
+        (f"CREATE VIRTUAL TABLE w USING talonsearch(path='{tmp}/w', stemmer='none')", "the options are path, fields, language"),
+        (f"CREATE VIRTUAL TABLE w USING talonsearch(path='{tmp}/w', filters='x')", "the options are path, fields, language"),
+        (f"CREATE VIRTUAL TABLE w USING talonsearch(path='{tmp}/w', fields='{{\"a\": \"numbr\"}}')", "did you mean `number`"),
+    ):
+        try:
+            # After a CREATE that failed, a connection opens its other tables anew.
+            other = connect() if sql.startswith("CREATE") else con
+            other.execute(sql).fetchall()
+        except sqlite3.Error as e:
+            assert why in str(e), e
+        else:
+            raise AssertionError(f"expected this to be refused: {sql}")
+    con.execute("DROP TABLE pages")
+
+    # A table that cannot be made leaves no index behind, so the same path takes the right settings.
+    path, other = f"{tmp}/texts", connect()
+    try:
+        other.execute(f"CREATE VIRTUAL TABLE w USING talonsearch(path='{path}', fields='{{\"sku\": \"text_id\"}}')")
+    except sqlite3.Error as e:
+        assert "SQLite row IDs are whole numbers" in str(e), e
+    else:
+        raise AssertionError("expected text IDs to be refused")
+    assert not os.path.exists(path)
+    other = connect()
+    other.execute(f"CREATE VIRTUAL TABLE w USING talonsearch(path='{path}', fields='{{\"sku\": \"id\"}}')")
+    other.execute("DROP TABLE w")
+
+    path = f"{tmp}/others"
+    fields = {"title": "title", "body": "html", "code": "text", "more": "keep"}
+    more = [{"a": [1, True]}, "[1]", 2.0, True, None]
+    docs = {
+        i: {"id": i, "title": f"t{i}", "body": f"<b>b</b>{i}", "code": [f"c{i}", "x"], "more": more[i % 5]}
+        for i in range(50)
+    }
+    with TalonNativeIndex.open_or_create(path, schema={"fields": fields}) as index:
+        index.upsert(list(docs.values()))
+    con.execute(f"CREATE VIRTUAL TABLE others USING talonsearch(path='{path}')")
+    con.execute("UPDATE others SET title = 'all' WHERE rowid >= 20")
+    con.execute("UPDATE others SET body = 'new' WHERE rowid = 3")
+    con.execute("DROP TABLE others")
+    with TalonNativeIndex.open(path) as index:
+        for i, doc in docs.items():
+            doc |= ({"title": "all"} if i >= 20 else {}) | ({"body": "new"} if i == 3 else {})
+            stored = index.get_doc(i)
+            assert all(stored.get(name) == value for name, value in doc.items()), (stored, doc)
 
 
 def main() -> int:
@@ -759,13 +929,26 @@ def main() -> int:
         check_taken_names(con, tmp)
         check_updates(con, tmp)
         check_operands(con, tmp)
+        check_words(con, tmp)
         check_own_writes(con, tmp)
         check_older_savepoints(con, tmp)
         check_failed_commits(tmp)
         check_own_columns_in_a_transaction(con, tmp)
+        check_other_columns(con, tmp)
 
+        fields = json.dumps(
+            {
+                "tenant_id": "customer",
+                "category": "filter",
+                "status": "filter",
+                "year": "number",
+                "code": "code",
+                "title": "title",
+                "body": "text",
+            }
+        )
         con.execute(
-            f"CREATE VIRTUAL TABLE docs USING talonsearch(path='{idx}', stemmer='english')"
+            f"CREATE VIRTUAL TABLE docs USING talonsearch(path='{idx}', language='english', fields='{fields}')"
         )
         con.execute(
             "INSERT INTO docs(rowid, tenant_id, category, status, year, code, title, body) "
@@ -823,14 +1006,14 @@ def main() -> int:
         assert frows == [(1,)]
 
         jrows = con.execute(
-            "SELECT rowid FROM docs WHERE query = '*' AND filter = '{\"exclude_statuses\":[\"draft\"]}' "
-            "AND sort_by = 'id_desc'"
+            "SELECT rowid FROM docs WHERE query = '*' AND filter = '{\"status\":{\"not\":\"draft\"}}' "
+            "AND sort_by = '-id'"
         ).fetchall()
         assert jrows == [(3,), (1,)]
 
         crows = con.execute(
             "SELECT rowid FROM docs WHERE query = '*' AND tenant_id = 10 "
-            "AND filter = '{\"exclude_statuses\":[\"draft\"]}'"
+            "AND filter = '{\"status\":{\"not\":\"draft\"}}'"
         ).fetchall()
         assert crows == [(1,)], f"expected column filter preserved with JSON filter, got {crows}"
 
@@ -981,18 +1164,14 @@ def main() -> int:
                 rows = con.execute(f"SELECT rowid FROM docs WHERE {match}{where}").fetchall()
                 assert rows == [], f"{match}{where} returned {rows}"
         assert con.execute("SELECT rowid FROM docs WHERE tenant_id = ?", (None,)).fetchall() == []
-        for key in ("tenant_id", "tenant_ids"):
+        for given in (None, "", [None]):
             try:
                 rows = con.execute(
-                    "SELECT rowid FROM docs WHERE filter = ?", (json.dumps({key: None}),)
+                    "SELECT rowid FROM docs WHERE filter = ?", (json.dumps({"tenant_id": given}),)
                 ).fetchall()
-                raise AssertionError(f"a null {key} in `filter` returned {rows}")
+                raise AssertionError(f"the customer {given!r} in `filter` returned {rows}")
             except sqlite3.OperationalError as e:
-                assert f"filter `{key}` has no value" in str(e), e
-        # As over HTTP: what a program leaves empty in its own filter type limits nothing.
-        unset = {"status": None, "statuses": None, "category": None, "categories": None, "year_min": None, "year_max": None}
-        rows = con.execute("SELECT rowid FROM docs WHERE filter = ?", (json.dumps({"tenant_id": 10} | unset),)).fetchall()
-        assert rows and rows == con.execute("SELECT rowid FROM docs WHERE tenant_id = 10").fetchall(), rows
+                assert "filter `tenant_id` has no value" in str(e), e
         assert con.execute("SELECT rowid FROM docs WHERE docs MATCH NULL").fetchall() == []
         assert con.execute(
             "SELECT rowid FROM docs WHERE filter = '{\"tenant_id\":10}' AND tenant_id = 20"
@@ -1090,27 +1269,23 @@ def main() -> int:
         con2.close()
         con.close()
 
-        # An index that maps its own field names is read-only here: every kind of write is refused.
-        mapped = Path(tmp) / "mapped"
-        with TalonNativeIndex.open_or_create(mapped, schema={"fields": {"title": "name"}}) as idx:
-            idx.upsert({"id": 1, "name": "Mug"})
-        con3 = sqlite3.connect(":memory:", isolation_level=None)
-        con3.enable_load_extension(True)
-        con3.load_extension(str(lib))
-        con3.execute(f"CREATE VIRTUAL TABLE m USING talonsearch(path='{mapped}')")
-        for sql in (
-            "DELETE FROM m WHERE rowid = 1",
-            "UPDATE m SET title = 'x' WHERE rowid = 1",
-            "INSERT INTO m(rowid, title) VALUES (2, 'x')",
-        ):
-            try:
-                con3.execute(sql)
-            except sqlite3.Error:
-                pass
-            else:
-                raise AssertionError(f"expected a mapped index to refuse: {sql}")
-        assert con3.execute("SELECT title FROM m WHERE rowid = 1").fetchall() == [("Mug",)]
+        # An index that a client made, whose fields SQL reads and writes by their names.
+        path = Path(tmp) / "mapped"
+        fields = {"nr": "id", "name": "title", "live": "filter"}
+        with TalonNativeIndex.open_or_create(path, schema={"fields": fields}) as idx:
+            idx.upsert({"nr": 1, "name": "Mug", "live": True})
+        con3 = connect()
+        con3.execute(f"CREATE VIRTUAL TABLE m USING talonsearch(path='{path}')")
+        con3.execute("UPDATE m SET name = 'Cup' WHERE rowid = 1")
+        con3.execute("INSERT INTO m(rowid, name, live) VALUES (2, 'Pan', 'false')")
+        assert con3.execute("SELECT rowid, name, live FROM m ORDER BY rowid").fetchall() == [
+            (1, "Cup", "true"),
+            (2, "Pan", "false"),
+        ]
+        assert con3.execute("SELECT rowid FROM m WHERE live = 'true'").fetchall() == [(1,)]
         con3.close()
+        with TalonNativeIndex.open_or_create(path) as idx:
+            assert idx.get_doc(1) == {"nr": 1, "name": "Cup", "live": True}
 
     print(f"SQLite extension tests passed ({ver})")
     return 0

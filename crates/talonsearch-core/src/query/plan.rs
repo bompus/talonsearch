@@ -150,7 +150,7 @@ pub(super) fn different_patterns(query: &QueryKind) -> Vec<(Asked, FieldMask)> {
 
 /// The stems of all whole words of a search.
 pub(super) fn stems_of_words(query: &QueryKind, schema: &IndexSchema, out: &mut Vec<String>) {
-    let analyzer = Analyzer::new(schema.stemmer);
+    let analyzer = Analyzer::new(schema.language);
     match query {
         QueryKind::Terms { terms, .. } => {
             for word in terms.iter().flat_map(|t| schema.expand_synonyms(&lowercase(t))) {

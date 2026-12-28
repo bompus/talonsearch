@@ -45,7 +45,7 @@ COMMANDS:
                              be indexed. Writes nothing
   import <index> <file>      Add documents from .jsonl, .json or .csv, plain or packed
                              with zstd (.jsonl.zst). '-' reads JSONL from stdin.
-                             CSV has no types, so stored values come back as text
+                             CSV has no types, so values to keep come back as text
   export <index> [file]      Write every document as a line of JSON to stdout or a new file, packed with
                              zstd if its name ends with .zst. `import` makes the same index from it.
                              Takes the folder of an index too, also one that an earlier version made
@@ -257,6 +257,14 @@ fn parse_args() -> io::Result<Args> {
     Ok(out)
 }
 
+/// The answer of `export`. A `json!` of the settings would lose the order of their `fields`.
+#[derive(Serialize)]
+struct Exported<'a, F> {
+    documents: u64,
+    file: F,
+    settings: &'a talonsearch_core::IndexSchema,
+}
+
 fn print_json(v: &impl Serialize) {
     let mut out = io::stdout().lock();
     let _ = serde_json::to_writer_pretty(&mut out, v);
@@ -321,8 +329,7 @@ fn cmd_init(args: &Args, path: &Path, tables: &[String]) -> io::Result<()> {
     let mut text = serde_json::to_string_pretty(&draft).map_err(io::Error::other)?;
     text.push('\n');
     fs::write(path, text)?;
-    let names: Vec<&String> =
-        draft["indexes"].as_object().into_iter().flat_map(|m| m.keys()).collect();
+    let names: Vec<&String> = draft.indexes.keys().collect();
     print_json(&json!({"config": path.display().to_string(), "indexes": names}));
     talonsearch_core::log!("Next: edit {}, then run `talonsearch check`", path.display());
     Ok(())
@@ -617,7 +624,7 @@ fn cmd_export(args: &Args, config: &Path, words: &[String]) -> io::Result<()> {
         let written = placed.inspect_err(|_| {
             let _ = fs::remove_file(&part);
         })?;
-        print_json(&json!({"documents": written, "file": file, "settings": docs.schema()}));
+        print_json(&Exported { documents: written, file, settings: docs.schema() });
         written
     };
     if lost == 0 && docs.problems().is_empty() {

@@ -6,6 +6,7 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { TalonNativeIndex } from "../../packages/talonsearch/src/native-bun.ts";
+import type { AnyDoc } from "../../packages/talonsearch/src/types.ts";
 import { nativeLibFilename } from "../../packages/talonsearch/src/native-core.ts";
 import { ensureReleaseNative } from "../measure.ts";
 import { checkTexts, FORUMS, textsFolder } from "./download.ts";
@@ -64,7 +65,7 @@ function checkLoaded(lib: string): void {
   }
 }
 
-function build(c: Collection, folder: string, libPath: string): TalonNativeIndex {
+function build(c: Collection, folder: string, libPath: string): TalonNativeIndex<AnyDoc> {
   const jsonl = path.join(folder, `${c.name}.jsonl`);
   const fd = fs.openSync(jsonl, "w");
   for (let from = 0; from < c.docs.length; from += 2000) {
@@ -80,7 +81,11 @@ function build(c: Collection, folder: string, libPath: string): TalonNativeIndex
     fs.writeSync(fd, `${rows.join("\n")}\n`);
   }
   fs.closeSync(fd);
-  return TalonNativeIndex.buildAndOpen(jsonl, path.join(folder, c.name), { threads: 8, libPath });
+  return TalonNativeIndex.buildAndOpen(jsonl, path.join(folder, c.name), {
+    schema: { fields: { title: "title", body: "text", tenant_id: "customer", year: "number" } },
+    threads: 8,
+    libPath,
+  });
 }
 
 /**

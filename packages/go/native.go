@@ -27,8 +27,7 @@ typedef void* (*fn_build_and_open)(const char*, const char*, const char*, uint32
 typedef void* (*fn_open)(const char*);
 typedef void* (*fn_open_ro_live)(const char*);
 typedef uint32_t (*fn_search_fast)(
-	void*, const char*, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
-	const char*, const char*, uint64_t*, float*, uint64_t*);
+	void*, const char*, uint32_t, uint32_t, uint32_t, uint64_t*, float*, uint64_t*);
 typedef char* (*fn_exec_json)(void*, const char*);
 typedef char* (*fn_exec_json_several)(void* const*, uint32_t, const char*);
 typedef uint64_t* (*fn_search_ids)(void*, const char*, uint64_t*);
@@ -65,7 +64,7 @@ static int talon_load_api(const char* path, talon_api_t* out) {
 	out->open = (fn_open)talon_dlsym(dl, "talon_open");
 	out->upgrade = (fn_open)talon_dlsym(dl, "talon_upgrade");
 	out->open_ro_live = (fn_open_ro_live)talon_dlsym(dl, "talon_open_read_only_live");
-	out->search_fast = (fn_search_fast)talon_dlsym(dl, "talon_search_fast");
+	out->search_fast = (fn_search_fast)talon_dlsym(dl, "talon_search_customer");
 	out->exec_json = (fn_exec_json)talon_dlsym(dl, "talon_exec_json");
 	out->exec_json_several = (fn_exec_json_several)talon_dlsym(dl, "talon_exec_json_several");
 	out->search_ids = (fn_search_ids)talon_dlsym(dl, "talon_search_ids");
@@ -114,9 +113,8 @@ static void* call_open_ro_live(talon_api_t* api, const char* dir, char** err_out
 }
 static uint32_t call_search_fast(
 	talon_api_t* api, void* h, const char* q, uint32_t lim, uint32_t flags,
-	uint32_t tenant, uint32_t ymin, uint32_t ymax, const char* st, const char* cat,
-	uint64_t* out_ids, float* out_scores, uint64_t* out_total, char** err_out) {
-	uint32_t n = api->search_fast(h, q, lim, flags, tenant, ymin, ymax, st, cat, out_ids, out_scores, out_total);
+	uint32_t customer, uint64_t* out_ids, float* out_scores, uint64_t* out_total, char** err_out) {
+	uint32_t n = api->search_fast(h, q, lim, flags, customer, out_ids, out_scores, out_total);
 	if (n == 0 && err_out) {
 		const char* e = api->last_error();
 		if (e && e[0] != '\0') *err_out = talon_strdup(e);
@@ -151,8 +149,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -161,18 +162,11 @@ import (
 )
 
 const (
-	fastMaxLimit   = 256
-	flagExactTotal = 1
-	flagProximity  = 2
-	flagHasTenant  = 4
-	flagHasYearMin = 8
-	flagHasYearMax = 16
+	fastMaxLimit    = 256
+	flagExactTotal  = 1
+	flagProximity   = 2
+	flagHasCustomer = 4
 )
-
-// fastSorts holds each order in the bits above the flags.
-var fastSorts = map[string]uint32{
-	"": 0, "relevance": 0, "id_asc": 32, "id_desc": 64, "year_desc": 96, "year_asc": 128,
-}
 
 var (
 	libMu      sync.Mutex
@@ -201,10 +195,13 @@ var fastScratchPool = sync.Pool{
 // dynamically loaded from `libtalonsearch_ffi` with zero link-time or third-party Go dependencies.
 // Safe for concurrent multi-goroutine reads via RWMutex + pooled scratch buffers.
 type TalonNativeIndex struct {
-	mu        sync.RWMutex
-	api       *C.talon_api_t
-	handle    unsafe.Pointer
-	stringIDs bool
+	mu     sync.RWMutex
+	api    *C.talon_api_t
+	handle unsafe.Pointer
+	// The call without JSON returns numbers as IDs.
+	hasTextIDs bool
+	// The field that keeps customers apart.
+	customer string
 }
 
 type ffiResponse struct {
@@ -330,8 +327,8 @@ func wrapNativeHandle(api *C.talon_api_t, h unsafe.Pointer, errPtr *C.char, op s
 		idx.Close()
 		return nil, err
 	}
-	// The binary fast path returns integer IDs, so string-ID indexes always use JSON.
-	idx.stringIDs = stats.Schema.IDType == "string"
+	idx.hasTextIDs = stats.Schema.Fields.with("text_id") != ""
+	idx.customer = stats.Schema.Fields.with("customer")
 	return idx, nil
 }
 
@@ -431,112 +428,104 @@ func (idx *TalonNativeIndex) Search(query string, opts *SearchOptions) (*SearchR
 	if opts != nil {
 		o = *opts
 	}
-	lim := o.Limit
-	if lim <= 0 {
-		lim = 20
+	if o.Limit <= 0 {
+		o.Limit = 20
 	}
-	off := o.Offset
-	if off < 0 {
-		off = 0
-	}
-	prox := true
-	if o.EnableProximityBoost != nil {
-		prox = *o.EnableProximityBoost
-	}
-
 	if strings.IndexByte(query, 0) >= 0 {
 		return nil, errors.New("query must not contain NUL bytes")
 	}
-	hasExtendedFilter := o.Filter != nil && (strings.IndexByte(o.Filter.Status, 0) >= 0 || strings.IndexByte(o.Filter.Category, 0) >= 0 || o.Filter.TenantIDs != nil || o.Filter.Statuses != nil || o.Filter.ExcludeStatuses != nil || o.Filter.Categories != nil || o.Filter.ExcludeCategories != nil || len(o.Filter.Fields) > 0)
-	sort, canSort := fastSorts[o.SortBy]
-	hasExtendedOpts := o.Explain || o.Profile || o.CorrectTypos || o.SuggestSpelling || o.StrictSyntax || o.SearchTimeoutMS != nil || o.FieldWeights != nil || !canSort || o.Facets != nil || o.Sort != nil || o.After != nil || len(o.ExcludeTerms) > 0 || o.HighlightPre != "" || o.HighlightPost != "" || o.SnippetChars > 0 || hasExtendedFilter || idx.stringIDs
-	if lim <= fastMaxLimit && off == 0 && !o.NeedFacets && !o.Highlight && !o.IncludeDocs && !hasExtendedOpts {
-		idx.mu.RLock()
-		defer idx.mu.RUnlock()
-		if idx.handle == nil {
-			return nil, errors.New("TalonNativeIndex has been closed")
-		}
-		flags := sort
-		if o.NeedExactTotal {
-			flags |= flagExactTotal
-		}
-		if prox {
-			flags |= flagProximity
-		}
-		var tenant, ymin, ymax uint32
-		var cStatus, cCat *C.char
-		if o.Filter != nil {
-			if o.Filter.TenantID != nil {
-				flags |= flagHasTenant
-				tenant = *o.Filter.TenantID
-			}
-			if o.Filter.YearMin != nil {
-				flags |= flagHasYearMin
-				ymin = *o.Filter.YearMin
-			}
-			if o.Filter.YearMax != nil {
-				flags |= flagHasYearMax
-				ymax = *o.Filter.YearMax
-			}
-			if o.Filter.Status != "" {
-				cStatus = C.CString(o.Filter.Status)
-				defer C.free(unsafe.Pointer(cStatus))
-			}
-			if o.Filter.Category != "" {
-				cCat = C.CString(o.Filter.Category)
-				defer C.free(unsafe.Pointer(cCat))
-			}
-		}
-		cQ := C.CString(query)
-		defer C.free(unsafe.Pointer(cQ))
-		buf := fastScratchPool.Get().(*fastScratch)
-		defer fastScratchPool.Put(buf)
-		var total C.uint64_t
-		var cErr *C.char
-		n := int(C.call_search_fast(
-			idx.api,
-			idx.handle,
-			cQ,
-			C.uint32_t(lim),
-			C.uint32_t(flags),
-			C.uint32_t(tenant),
-			C.uint32_t(ymin),
-			C.uint32_t(ymax),
-			cStatus,
-			cCat,
-			(*C.uint64_t)(unsafe.Pointer(&buf.ids[0])),
-			(*C.float)(unsafe.Pointer(&buf.scores[0])),
-			&total,
-			&cErr,
-		))
-		if cErr != nil {
-			msg := C.GoString(cErr)
-			C.free(unsafe.Pointer(cErr))
-			return nil, fmt.Errorf("talon_search_fast failed: %s", msg)
-		}
-		hits := make([]SearchHit, n)
-		for i := 0; i < n; i++ {
-			hits[i] = SearchHit{ID: buf.ids[i], Score: buf.scores[i]}
-		}
-		return &SearchResponse{Hits: hits, TotalHits: uint64(total)}, nil
+	if customer, ok := idx.canSearchFast(o); ok {
+		return idx.searchFast(query, o, customer)
 	}
 
-	o.Limit, o.Offset, o.SnippetChars = lim, off, max(o.SnippetChars, 0)
 	resp, err := idx.execJSON(struct {
 		Op string `json:"op"`
 		Q  string `json:"q"`
 		SearchOptions
-	}{"search_parsed", query, o})
+	}{"search", query, o})
 	if err != nil {
 		return nil, err
 	}
 	return resp.Search, nil
 }
 
+// canSearchFast says whether a search needs no JSON, and for which customer it is.
+func (idx *TalonNativeIndex) canSearchFast(o SearchOptions) (uint32, bool) {
+	filter, limit := o.Filter, o.Limit
+	o.Filter, o.Limit, o.NeedExactTotal, o.EnableProximityBoost = nil, 0, false, nil
+	if idx.hasTextIDs || limit > fastMaxLimit || !reflect.ValueOf(o).IsZero() {
+		return 0, false
+	}
+	if len(filter) == 0 {
+		return 0, true
+	}
+	v := reflect.ValueOf(filter[idx.customer])
+	switch {
+	case len(filter) > 1 || idx.customer == "":
+		return 0, false
+	case v.IsValid() && v.CanUint() && v.Uint() <= math.MaxUint32:
+		return uint32(v.Uint()), true
+	case v.IsValid() && v.CanInt() && v.Int() >= 0 && v.Int() <= math.MaxUint32:
+		return uint32(v.Int()), true
+	}
+	return 0, false
+}
+
+func (idx *TalonNativeIndex) searchFast(query string, o SearchOptions, customer uint32) (*SearchResponse, error) {
+	idx.mu.RLock()
+	defer idx.mu.RUnlock()
+	if idx.handle == nil {
+		return nil, errors.New("TalonNativeIndex has been closed")
+	}
+	flags := uint32(0)
+	if o.NeedExactTotal {
+		flags |= flagExactTotal
+	}
+	if o.EnableProximityBoost == nil || *o.EnableProximityBoost {
+		flags |= flagProximity
+	}
+	if len(o.Filter) > 0 {
+		flags |= flagHasCustomer
+	}
+	cQ := C.CString(query)
+	defer C.free(unsafe.Pointer(cQ))
+	buf := fastScratchPool.Get().(*fastScratch)
+	defer fastScratchPool.Put(buf)
+	var total C.uint64_t
+	var cErr *C.char
+	n := int(C.call_search_fast(
+		idx.api,
+		idx.handle,
+		cQ,
+		C.uint32_t(o.Limit),
+		C.uint32_t(flags),
+		C.uint32_t(customer),
+		(*C.uint64_t)(unsafe.Pointer(&buf.ids[0])),
+		(*C.float)(unsafe.Pointer(&buf.scores[0])),
+		&total,
+		&cErr,
+	))
+	if cErr != nil {
+		msg := C.GoString(cErr)
+		C.free(unsafe.Pointer(cErr))
+		return nil, fmt.Errorf("talon_search_customer failed: %s", msg)
+	}
+	hits := make([]SearchHit, n)
+	for i := 0; i < n; i++ {
+		hits[i] = SearchHit{ID: buf.ids[i], Score: buf.scores[i]}
+	}
+	return &SearchResponse{Hits: hits, TotalHits: uint64(total)}, nil
+}
+
 // SearchStructured executes a structured `SearchRequest` object (`{"query": {"kind": ...}, ...}`).
 // The kind "combined" puts queries of any kind together, in its lists "all", "any", "none" and "prefer".
 func (idx *TalonNativeIndex) SearchStructured(request map[string]any) (*SearchResponse, error) {
-	resp, err := idx.execJSON(map[string]any{"op": "search", "request": request})
+	command := maps.Clone(request)
+	if command == nil {
+		command = map[string]any{}
+	}
+	command["op"] = "search"
+	resp, err := idx.execJSON(command)
 	if err != nil {
 		return nil, err
 	}
@@ -739,7 +728,7 @@ type NativeSyncSession struct {
 }
 
 // BeginSync starts a sync. filter, when set, limits which documents may be deleted.
-func (idx *TalonNativeIndex) BeginSync(filter *FilterSpec) (*NativeSyncSession, error) {
+func (idx *TalonNativeIndex) BeginSync(filter Filter) (*NativeSyncSession, error) {
 	cmd := map[string]any{"op": "sync_begin"}
 	if filter != nil {
 		if err := checkSyncFilter(filter); err != nil {

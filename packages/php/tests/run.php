@@ -46,7 +46,7 @@ function exerciseMapped(callable $call, string $label): void
     $asked = ['sort' => ['-price', 'id'], 'facets' => [['field' => 'price', 'buckets' => [10]]], 'limit' => 1];
     $found = $call('search', 'mug | item', $asked);
     assertTrue($found['next'] === [12.5, $mug['uuid']], "{$label}: sort");
-    assertTrue(array_column($found['counts']['price']['ranges'], 'count') === [0, 1] && $found['counts']['price']['without_value'] === 5, "{$label}: facets");
+    assertTrue(array_column($found['facets']['price']['ranges'], 'count') === [0, 1] && $found['facets']['price']['without_value'] === 5, "{$label}: facets");
     $next = $call('search', 'mug | item', ['after' => $found['next']] + $asked);
     assertTrue($next['next'][0] === null, "{$label}: after");
     assertTrue($call('search', 'mug', ['filter' => ['price' => ['min' => 13]]])['hits'] === [], "{$label}: range");
@@ -79,10 +79,10 @@ function exerciseMapped(callable $call, string $label): void
     assertTrue($call('search', 'mug')['hits'][0]['id'] === $mug['uuid'], "{$label}: default search returns string ID");
     assertTrue($call('search', 'mug', ['filter' => ['account_id' => 8]])['hits'] === [], "{$label}: mapped filter");
     assertTrue(str_contains($message(fn() => $call('search', 'mug', ['filter' => ['account_id' => null]])), 'filter `account_id` has no value'), "{$label}: null filter fails closed");
-    foreach (['need_facet' => 'did you mean `need_facets`?', 'needFacets' => 'did you mean `need_facets`?', 'filters' => 'did you mean `filter`?', 'limt' => 'did you mean `limit`?', 'tenant_id' => "write it as ['filter' => ['tenant_id' => ...]]", 'x' => 'the options are limit, offset'] as $wrong => $hint) {
-        assertTrue(str_contains($message(fn() => $call('search', 'mug', [$wrong => 8])), "unknown option `{$wrong}`; {$hint}"), "{$label}: unknown option {$wrong}");
+    foreach (['need_facets' => 'did you mean `facets`?', 'sort_by' => 'did you mean `sort`?', 'field_weights' => 'did you mean `weights`?', 'filters' => 'did you mean `filter`?', 'limt' => 'did you mean `limit`?', 'tenant_id' => 'a field to filter by goes into `filter`', 'x' => 'the options are limit, offset'] as $wrong => $hint) {
+        assertTrue(str_contains($message(fn() => $call('search', 'mug', [$wrong => 8])), "unknown option `{$wrong}`; ") && str_contains($message(fn() => $call('search', 'mug', [$wrong => 8])), $hint), "{$label}: unknown option {$wrong}");
     }
-    assertTrue(str_contains($message(fn() => $call('msearch', [['q' => 'mug', 'need_facet' => true]])), 'did you mean `need_facets`?'), "{$label}: unknown option in msearch");
+    assertTrue(str_contains($message(fn() => $call('msearch', [['q' => 'mug', 'need_facets' => true]])), 'did you mean `facets`?'), "{$label}: unknown option in msearch");
     $start = ['kind' => 'prefix', 'prefix' => 'enam'];
     $phrase = ['kind' => 'phrase', 'terms' => ['mug', 'enamel']];
     $cut = ['kind' => 'phrase', 'terms' => ['namel', 'mu'], 'open_start' => true, 'open_end' => true];
@@ -91,7 +91,7 @@ function exerciseMapped(callable $call, string $label): void
         $combined = ['kind' => 'combined', 'all' => [$start], 'none' => [$none], 'prefer' => [$phrase]];
         assertTrue(($call('searchStructured', ['query' => $combined])['hits'][0]['id'] ?? null) === $id, "{$label}: combined search");
     }
-    assertTrue(str_contains($message(fn() => $call('searchStructured', ['query' => ['kind' => 'match_all'], 'need_facet' => true])), 'unknown '), "{$label}: unknown option in searchStructured");
+    assertTrue(str_contains($message(fn() => $call('searchStructured', ['query' => ['kind' => 'match_all'], 'need_facets' => true])), 'unknown '), "{$label}: unknown option in searchStructured");
     assertTrue($call('update', $mug['uuid'], ['state' => 'sold']) === ['count' => 1, 'missing' => []], "{$label}: update one");
     assertTrue($call('getDoc', $mug['uuid']) == ['state' => 'sold'] + $mug, "{$label}: update keeps other fields");
     assertTrue($call('update', 'none', ['price' => 1]) === ['count' => 0, 'missing' => ['none']], "{$label}: update missing");
@@ -111,12 +111,9 @@ function exerciseMapped(callable $call, string $label): void
 
 const PRODUCTS = [
     'fields' => [
-        'id' => 'uuid', 'title' => 'name', 'body' => ['summary', 'details'],
-        'tenant_id' => 'account_id', 'status' => 'state',
+        'uuid' => 'text_id', 'name' => 'title', 'summary' => 'text', 'details' => 'text',
+        'account_id' => 'customer', 'state' => 'filter', 'price' => 'number',
     ],
-    'stored' => ['price', 'summary', 'details'],
-    'filters' => ['price' => 'number'],
-    'id_type' => 'string',
 ];
 
 $repoRoot = dirname(__DIR__, 3);
@@ -227,7 +224,11 @@ try {
     );
     $http->createIndex('articles', [
         'schema' => [
-            'stemmer' => 'english',
+            'fields' => [
+                'tenant_id' => 'customer', 'category' => 'filter', 'status' => 'filter', 'year' => 'number',
+                'code' => 'code', 'title' => 'title', 'body' => 'text',
+            ],
+            'language' => 'english',
             'synonyms' => [['writeup', 'disciplinary']],
         ],
     ]);
@@ -388,7 +389,8 @@ try {
 
             // Standalone embedded openOrCreate + single-writer lock verification
             $embDir = $tmpDir . '/embedded';
-            $emb = TalonNativeIndex::openOrCreate($embDir);
+            $customers = ['fields' => ['tenant_id' => 'customer', 'title' => 'title', 'body' => 'text', 'year' => 'number']];
+            $emb = TalonNativeIndex::openOrCreate($embDir, $customers);
             $emb->persist();
             $lockBlocked = false;
             try {
@@ -410,9 +412,9 @@ try {
             foreach ([
                 'FFI' => $emb->searchIds('gigantic')['ids'],
                 'HTTP' => $http->searchIds('articles', 'gigantic')['ids'],
-                'FFI hits without JSON' => $hitIds($emb->search('gigantic', ['sort_by' => 'id_asc'])),
-                'FFI hits with JSON' => $hitIds($emb->search('gigantic', ['sort_by' => 'id_asc', 'limit' => 257])),
-                'HTTP hits' => $hitIds($http->search('articles', 'gigantic', ['sort_by' => 'id_asc'])),
+                'FFI hits without JSON' => $hitIds($emb->search('gigantic')),
+                'FFI hits with JSON' => $hitIds($emb->search('gigantic', ['sort' => 'id'])),
+                'HTTP hits' => $hitIds($http->search('articles', 'gigantic', ['sort' => 'id'])),
                 'FFI documents' => array_column($emb->getDocs($large), 'id'),
                 'HTTP documents' => array_column($http->getDocs('articles', $large), 'id'),
             ] as $where => $got) {
@@ -421,69 +423,45 @@ try {
             $emb->delete($large);
             $http->delete('articles', $large);
 
-            // Up to 256 hits come without JSON.
-            $emb->upsert(array_map(static fn(int $i): array => ['id' => $i, 'title' => 'alpha', 'year' => 2000 + $i * 7 % 5], range(1, 39)));
-            foreach (['id_asc' => 1, 'id_desc' => 39, 'year_desc' => 2, 'year_asc' => 5] as $order => $first) {
-                $fast = $emb->search('alpha', ['sort_by' => $order, 'limit' => 256]);
-                assertTrue($fast === $emb->search('alpha', ['sort_by' => $order, 'limit' => 257]), "FFI {$order} is the same without JSON");
-                assertTrue(count($fast['hits']) === 39 && $fast['hits'][0]['id'] === $first, "FFI {$order}");
-            }
-            $refusal = '';
-            try {
-                $emb->search('alpha', ['sort_by' => 'newest']);
-            } catch (RuntimeException $e) {
-                $refusal = $e->getMessage();
-            }
-            assertTrue(str_contains($refusal, 'unknown variant `newest`'), 'FFI refuses an unknown order');
-
-            // A filter means the same with JSON and without.
+            // A filter means the same with JSON and without, which up to 256 hits come.
             $values = [null, '', ' ', 'active', 'acme', '7', '2024', "a\0b", 0, 7, 2024, -1, 2 ** 32, 1.5, 7.0, NAN, true, false,
                 [], [7], ['active'], [null], ['not' => 'active'], ['min' => 2024], ['min' => null]];
-            $keys = ['tenant_id', 'tenant_ids', 'status', 'statuses', 'category', 'year', 'year_min', 'year_max', 'customer', 'account', 'kind', 'nothing'];
-            foreach ([[], ['title' => 'name', 'tenant_id' => 'account', 'category' => 'customer']] as $n => $fields) {
-                $one = TalonNativeIndex::openOrCreate("{$tmpDir}/filters{$n}", $fields === [] ? null : ['fields' => $fields]);
-                foreach ([['active', 'acme', 7], ['acme', 'active', 8], ['', '', 0], ['true', '7', 1]] as $i => [$status, $category, $tenant]) {
-                    $one->upsert([
-                        'id' => $i,
-                        $fields['title'] ?? 'title' => 'alpha',
-                        $fields['status'] ?? 'status' => $status,
-                        $fields['category'] ?? 'category' => $category,
-                        $fields['tenant_id'] ?? 'tenant_id' => $tenant,
-                        'year' => 2023 + $i % 2,
-                    ]);
+            $listed = ['status' => 'filter', 'title' => 'title', 'year' => 'number'];
+            foreach ([$listed, $listed + ['shop' => 'customer']] as $n => $fields) {
+                $one = TalonNativeIndex::openOrCreate("{$tmpDir}/filters{$n}", ['fields' => $fields]);
+                foreach ([['active', 7], ['acme', 8], ['', 0], ['true', 1]] as $i => [$status, $shop]) {
+                    $doc = ['id' => $i, 'title' => 'alpha', 'status' => $status, 'year' => 2023 + $i % 2, 'shop' => $shop];
+                    $one->upsert(array_intersect_key($doc, ['id' => true] + $fields));
                 }
-                $outcome = static function (mixed $filter, int $limit, string $order) use ($one): mixed {
+                $outcome = static function (mixed $filter, int $limit) use ($one): mixed {
                     try {
-                        $found = $one->search('alpha', ['filter' => $filter, 'limit' => $limit, 'sort_by' => $order]);
+                        $found = $one->search('alpha', ['filter' => $filter, 'limit' => $limit]);
                         // JSON has fewer digits.
                         return [array_map(static fn(array $h): array => [$h['id'], round($h['score'], 5)], $found['hits']), $found['total_hits']];
                     } catch (\Throwable $e) {
                         return $e::class . ': ' . $e->getMessage();
                     }
                 };
-                $filters = [null, [], ['status'], [7], '', 'status', 0, 7, 0.0, false, true, new \stdClass(), new \ArrayObject(['tenant_id' => 7]), ['tenant_id' => 7, 'category' => null], ['status' => 'acme', 'year_min' => null]];
-                foreach ($keys as $key) {
+                $filters = [null, [], ['status'], [7], '', 'status', 0, 7, 0.0, false, true, new \stdClass(), new \ArrayObject(['shop' => 7]), ['shop' => 7, 'status' => null], ['status' => 'acme', 'year' => ['min' => null]]];
+                foreach (['shop', 'status', 'year', 'title', 'nothing'] as $key) {
                     foreach ($values as $value) {
                         $filters[] = [$key => $value];
                     }
                 }
                 foreach ($filters as $filter) {
-                    foreach (['relevance', 'id_asc'] as $order) {
-                        [$fast, $slow] = [$outcome($filter, 256, $order), $outcome($filter, 257, $order)];
-                        assertTrue($fast === $slow, 'FFI filter ' . var_export([$fields, $filter, $order, $fast, $slow], true));
-                    }
+                    [$fast, $slow] = [$outcome($filter, 256), $outcome($filter, 257)];
+                    assertTrue($fast === $slow, 'FFI filter ' . var_export([$fields, $filter, $fast, $slow], true));
                 }
                 foreach ([256, 257] as $limit) {
-                    foreach (['', 'status', 0, 7, 0.0, false, true, new \stdClass(), new \ArrayObject(['tenant_id' => 7])] as $filter) {
-                        assertTrue($outcome($filter, $limit, 'id_asc') === 'InvalidArgumentException: filter must be an associative array', 'FFI refuses a filter that is none');
+                    foreach (['', 'status', 0, 7, 0.0, false, true, new \stdClass(), new \ArrayObject(['shop' => 7])] as $filter) {
+                        assertTrue($outcome($filter, $limit) === 'InvalidArgumentException: filter must be an associative array', 'FFI refuses a filter that is none');
                     }
-                    assertTrue(str_contains((string) json_encode($outcome([7], $limit, 'id_asc')), 'must be an object, not an array'), 'FFI refuses a list as a filter');
+                    assertTrue(str_contains((string) json_encode($outcome([7], $limit)), 'must be an object, not an array'), 'FFI refuses a list as a filter');
                 }
                 $all = ['query' => ['kind' => 'match_all'], 'filter' => []];
                 assertTrue($one->searchStructured($all)['total_hits'] === 4 && $one->msearch([$all])['results'][0]['total_hits'] === 4, 'FFI takes an empty filter');
-                if ($fields !== []) {
-                    assertTrue(str_contains((string) json_encode($outcome(['category' => null], 256, 'relevance')), 'cannot be null'), 'FFI refuses a null filter');
-                }
+                $mine = $outcome(['shop' => 8], 256);
+                assertTrue($n === 0 ? str_contains((string) $mine, 'unknown filter field `shop`') : $mine[1] === 1 && $mine[0][0][0] === 1, 'FFI filters by the customer');
                 $one->close();
             }
 
@@ -502,18 +480,18 @@ try {
                 $badFilterType = true;
             }
             assertTrue($badFilterType, 'FFI rejects non-array filter');
-            $http->createIndex('tenants');
+            $http->createIndex('tenants', ['schema' => $customers]);
             $http->upsert('tenants', ['id' => 1, 'title' => 'embedded']);
             $all = ['query' => ['kind' => 'match_all'], 'filter' => []];
             assertTrue($http->searchStructured('tenants', $all)['total_hits'] === 1, 'HTTP takes an empty filter');
             assertTrue($http->msearch('tenants', [$all])['results'][0]['total_hits'] === 1, 'HTTP takes an empty filter in msearch');
             assertTrue($http->search('tenants', 'embedded', ['filter' => []])['total_hits'] === 1, 'HTTP takes an empty filter in search');
-            $noTenant = static fn(mixed $v, bool $facets): array => ['filter' => ['tenant_id' => $v], 'need_facets' => $facets];
-            foreach ([[null, false], [null, true], ['', false], ['', true]] as [$tenant, $facets]) {
+            $noTenant = static fn(mixed $v, bool $marks): array => ['filter' => ['tenant_id' => $v], 'highlight' => $marks];
+            foreach ([[null, false], [null, true], ['', false], ['', true]] as [$tenant, $marks]) {
                 foreach ([
-                    'FFI search' => fn() => $emb->search('embedded', $noTenant($tenant, $facets)),
+                    'FFI search' => fn() => $emb->search('embedded', $noTenant($tenant, $marks)),
                     'FFI sync' => fn() => $emb->sync([], ['tenant_id' => $tenant], true),
-                    'HTTP search' => fn() => $http->search('tenants', 'embedded', $noTenant($tenant, $facets)),
+                    'HTTP search' => fn() => $http->search('tenants', 'embedded', $noTenant($tenant, $marks)),
                     'HTTP sync' => fn() => $http->sync('tenants', [], ['tenant_id' => $tenant], true),
                 ] as $label => $call) {
                     $refusal = '';
@@ -536,9 +514,9 @@ try {
 
             // An index of an earlier version: `open` names the function, which builds it again.
             $oldDir = $tmpDir . '/old';
-            $format1 = __DIR__ . '/../../../crates/talonsearch-core/tests/formats/1/index';
-            foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($format1, FilesystemIterator::SKIP_DOTS)) as $file) {
-                $to = $oldDir . substr($file->getPathname(), strlen($format1));
+            $oldIndex = __DIR__ . '/../../../crates/talonsearch-core/tests/formats/2/index';
+            foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($oldIndex, FilesystemIterator::SKIP_DOTS)) as $file) {
+                $to = $oldDir . substr($file->getPathname(), strlen($oldIndex));
                 @mkdir(dirname($to), 0777, true);
                 copy($file->getPathname(), $to);
             }
@@ -590,7 +568,7 @@ try {
             $products->close();
 
             $config = $tmpDir . '/talonsearch.json';
-            file_put_contents($config, '{"data_dir": "data", "indexes": {"products": {"fields": {"title": "name"}, "stored": ["price"], "source": {"url": "$X", "table": "t"}}}}');
+            file_put_contents($config, '{"data_dir": "data", "indexes": {"products": {"fields": {"name": "title", "price": "keep"}, "source": {"url": "$X", "table": "t"}}}}');
             $fromConfig = TalonNativeIndex::fromConfig('products', $config);
             $fromConfig->upsert(['id' => 1, 'name' => 'Mug', 'price' => 3]);
             $reader = TalonNativeIndex::fromConfig('products', $config, true);
@@ -616,7 +594,7 @@ try {
             putenv($libBefore === false ? 'TALONSEARCH_LIB_PATH' : "TALONSEARCH_LIB_PATH={$libBefore}");
             $refusal = $refusalOf(static fn() => $emb->getDocs([1, -7]));
             assertTrue(str_contains($refusal, 'got -7'), $refusal);
-            $refusal = $refusalOf(static fn() => $emb->search('leave', ['filter' => ['year_min' => -5]]));
+            $refusal = $refusalOf(static fn() => $emb->search('leave', ['filter' => ['tenant_id' => -5]]));
             assertTrue(str_contains($refusal, 'got -5'), $refusal);
 
             $emb->close();

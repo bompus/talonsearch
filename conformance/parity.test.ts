@@ -44,9 +44,19 @@ describe("TalonSearch conformance suite", () => {
       ];
       fs.writeFileSync(jsonl, `${docs.map((d) => JSON.stringify(d)).join("\n")}\n`);
 
+      const fields = {
+        tenant_id: "customer",
+        category: "filter",
+        status: "filter",
+        year: "number",
+        code: "code",
+        title: "title",
+        body: "text",
+      } as const;
+
       // 1. Stemmed content index
       const eng = TalonNativeIndex.buildAndOpen(jsonl, path.join(tmp, "stemmed"), {
-        schema: { stemmer: "english" },
+        schema: { fields, language: "english" },
         threads: 2,
       });
       try {
@@ -78,14 +88,14 @@ describe("TalonSearch conformance suite", () => {
 
         // ACL filter + facets
         const acl = eng.search("leave", {
-          filter: { tenant_id: 7, status: "active", year_min: 2024 },
+          filter: { tenant_id: 7, status: "active", year: { min: 2024 } },
           need_exact_total: true,
-          need_facets: true,
+          facets: ["status"],
         });
         expect(acl.total_hits).toBe(2);
-        expect(acl.facets?.statuses).toEqual([["active", 2]]);
+        expect(acl.facets?.["status"]?.values).toEqual([{ value: "active", count: 2 }]);
 
-        // Query-time field_weights, prefix, exclusion, single-field scope, phrase slop, IN/NOT-IN, sort_by, custom snippets, explain
+        // Query-time weights, prefix, exclusion, single-field scope, phrase slop, IN/NOT-IN, sort, custom snippets, explain
         const pfx = eng.search("reimb*");
         expect(pfx.hits[0]?.id).toBe(3);
 
@@ -99,7 +109,7 @@ describe("TalonSearch conformance suite", () => {
         expect(slop.hits.map((h) => h.id)).toContain(1);
 
         const bodyHeavy = eng.search("leave", {
-          field_weights: { title: 0, code: 0, body: 10 },
+          weights: { title: 0, code: 0, body: 10 },
           explain: true,
           highlight: true,
           highlight_pre: "[[",
@@ -110,12 +120,12 @@ describe("TalonSearch conformance suite", () => {
         expect(bodyHeavy.hits[0]?.explanation?.terms.length).toBe(1);
 
         const sortedAll = eng.search("", {
-          filter: { tenant_ids: [3, 7], exclude_statuses: ["archived"] },
-          sort_by: "id_desc",
+          filter: { tenant_id: [3, 7], status: { not: "archived" } },
+          sort: "-id",
         });
         expect(sortedAll.hits.map((h) => h.id)).toEqual([2, 1]);
 
-        // Bare MatchAll (`""`) over zero-JSON C-ABI fast path (`talon_search_fast`)
+        // Bare MatchAll (`""`) over zero-JSON C-ABI fast path (`talon_search_customer`)
         const fastMatchAll = eng.search("");
         expect(fastMatchAll.total_hits).toBe(3);
         expect(fastMatchAll.hits.length).toBe(3);
@@ -132,14 +142,14 @@ describe("TalonSearch conformance suite", () => {
         });
         expect(slopClamped.hits.map((h) => h.id)).toContain(1);
 
-        // Empty-string status filter must match consistently (0 hits here) across fast & structured paths
-        expect(eng.search("family", { filter: { status: "" } }).total_hits).toBe(0);
+        expect(() => eng.search("family", { filter: { status: "" } })).toThrow("an empty text");
         expect(() => eng.search("fam\0ily")).toThrow();
 
         // Handler hardening: streaming chunked maxBodyBytes 413, undefined authorize override preservation,
         // strict integer limit and strict offset <= 10000
         const handler = createTalonHandler(eng, {
           maxBodyBytes: 1024,
+          filterFields: ["tenant_id"],
           authorize: () => ({ tenant_id: undefined }),
         });
         const streamBody = new ReadableStream({
@@ -173,9 +183,9 @@ describe("TalonSearch conformance suite", () => {
         eng.close();
       }
 
-      // 2. Non-stemmed exact index (`stemmer: "none"`)
+      // 2. Non-stemmed exact index (`language: "none"`)
       const exact = TalonNativeIndex.buildAndOpen(jsonl, path.join(tmp, "exact"), {
-        schema: { stemmer: "none" },
+        schema: { fields, language: "none" },
         threads: 2,
       });
       try {

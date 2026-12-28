@@ -36,18 +36,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
-use talonsearch_core::doc::{
-    missing_tenant, CompleteRequest, FieldWeights, FilterSpec, ParsedSearchRequest, SearchRequest,
-    SortBy, MAX_SEARCH_LIMIT, MAX_SEARCH_OFFSET,
-};
+use talonsearch_core::doc::{CompleteRequest, FilterSpec, SearchRequest};
 use talonsearch_core::freeze::lock_out_writers;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::{
-    closest, default_threads, delete_index, is_damaged, is_search_timeout, meant_option,
-    push_number, read_json, read_json_object, spelling_hint, write_answer, ArrivingBatch,
-    CompleteBody, Deadline, DocMapper, DocPatch, DocRef, Mapped, SearchBody, SearchResponse,
-    SyncReport, TalonEngine, DEFAULT_SEARCH_TIMEOUT_MS,
+    default_threads, delete_index, is_damaged, is_search_timeout, meant_option, push_number,
+    read_json, read_json_object, spelling_hint, write_answer, ArrivingBatch, CompleteBody,
+    Deadline, DocMapper, DocPatch, DocRef, Mapped, SearchBody, SearchResponse, SyncReport,
+    TalonEngine, DEFAULT_SEARCH_TIMEOUT_MS,
 };
 
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -59,9 +56,8 @@ const MAX_MSEARCH_BATCH: usize = 128;
 /// Documents that one call gets by their IDs, and bytes of their JSON together.
 const MAX_GET_DOCS: usize = 1000;
 const MAX_GET_BYTES: usize = 16 * 1024 * 1024;
-const GET_OPTIONS: &str = "q, tenant_id, status, category, year_min, year_max, sort_by, limit, offset, need_exact_total, need_facets, facets, sort, enable_proximity_boost, highlight, highlight_pre, highlight_post, snippet_chars, include_docs, explain, profile, correct_typos, suggest_spelling, strict_syntax, search_timeout_ms, w_title, w_code, w_body";
-const COMPLETE_OPTIONS: &str =
-    "q, tenant_id, status, category, year_min, year_max, limit, search_timeout_ms";
+const GET_OPTIONS: &str = "q, limit, offset, need_exact_total, facets, sort, weights, enable_proximity_boost, highlight, highlight_pre, highlight_post, snippet_chars, include_docs, explain, profile, correct_typos, suggest_spelling, strict_syntax, search_timeout_ms";
+const COMPLETE_OPTIONS: &str = "q, limit, search_timeout_ms";
 
 fn has_option(options: &str, name: &str) -> bool {
     options.split(", ").any(|o| o == name)
@@ -344,7 +340,8 @@ impl IndexRegistry {
     ) -> std::io::Result<SearchResponse> {
         let started = Instant::now();
         let found = search(req);
-        self.slow.add(name, req, started.elapsed(), found.as_ref().map(|found| found.total_hits));
+        let hits = found.as_ref().map(|found| found.total_hits);
+        self.slow.add(name, index.engine.mapper(), req, started.elapsed(), hits);
         let found = found?;
         index.times.add(&req.query, started.elapsed());
         Ok(found)
@@ -768,11 +765,6 @@ pub fn parse_http_search_body(body: &[u8], mapper: &DocMapper) -> Result<SearchR
     flat.into_search_request(mapper)
 }
 
-fn complete_request(q: &str, filter: FilterSpec, limit: Option<usize>) -> CompleteRequest {
-    let asked = CompleteRequest { filter, ..CompleteRequest::new(q) };
-    CompleteRequest { limit: limit.unwrap_or(asked.limit), ..asked }
-}
-
 /// Reads the body of `POST /indexes/:name/complete`.
 fn parse_complete_body(body: &[u8], mapper: &DocMapper) -> Result<CompleteRequest, String> {
     let body: CompleteBody = parse_search_json(body, mapper, |v| mapper.rewrite_search(v))
@@ -784,47 +776,11 @@ fn parse_complete_body(body: &[u8], mapper: &DocMapper) -> Result<CompleteReques
     body.into_complete_request(mapper)
 }
 
-/// Whether the index has a field of the caller with the name of an option, such as `profile`. In a query
+/// Whether the index has a field to filter by with the name of an option, such as `profile`. In a query
 /// string that is a filter, because a search without it would find more than it should. Such an index takes
 /// the option in a POST body only.
 fn is_own_filter(mapper: &DocMapper, name: &str) -> bool {
-    name != "q" && has_option(GET_OPTIONS, name) && mapper.has_filter(name)
-}
-
-/// Refuses the options of a search that are not in `options`.
-fn refuse_other_options(qs: &str, mapper: &DocMapper, options: &str) -> Result<(), String> {
-    let keys = qs.split('&').map(|pair| pair.split_once('=').map_or(pair, |(k, _)| k));
-    let mut other = keys.filter(|&k| !is_own_filter(mapper, k));
-    match other.find(|&k| has_option(GET_OPTIONS, k) && !has_option(options, k)) {
-        Some(k) => Err(format!("unknown query parameter `{k}` (use {options})")),
-        None => Ok(()),
-    }
-}
-
-/// Reads the query string of `GET /indexes/:name/complete`, whose filters are those of a search.
-fn parse_get_complete_query(qs: &str, mapper: &DocMapper) -> Result<CompleteRequest, String> {
-    refuse_other_options(qs, mapper, COMPLETE_OPTIONS)?;
-    let (mut q, mut has_limit) = (None, false);
-    for pair in qs.split('&').filter(|s| !s.is_empty()) {
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        match k {
-            // With the space at its end, after which there is nothing to complete.
-            "q" => q = Some(percent_decode(v)?),
-            "limit" => has_limit = !v.is_empty() && !is_own_filter(mapper, k),
-            _ => {}
-        }
-    }
-    let search = parse_get_search_query(qs, mapper, COMPLETE_OPTIONS);
-    let Some(q) = q else {
-        // Perhaps it was there under another name.
-        return Err(search.err().filter(|e| e.starts_with("unknown")).unwrap_or_else(|| {
-            "missing required query parameter `q` (example: GET /indexes/<name>/complete?q=overt)"
-                .to_owned()
-        }));
-    };
-    let search = search?;
-    let asked = complete_request(&q, search.filter, has_limit.then_some(search.limit));
-    Ok(CompleteRequest { search_timeout_ms: search.search_timeout_ms, ..asked })
+    name != "q" && mapper.has_filter(name)
 }
 
 fn percent_decode(input: &str) -> Result<String, String> {
@@ -861,23 +817,6 @@ fn percent_decode(input: &str) -> Result<String, String> {
     String::from_utf8(out).map_err(|_| format!("invalid UTF-8 in query parameter {input:?}"))
 }
 
-fn parse_u32_param(name: &str, val: &str) -> Result<u32, String> {
-    val.parse::<u32>()
-        .map_err(|_| format!("invalid `{name}` query parameter {val:?}: expected unsigned integer"))
-}
-
-fn parse_non_neg_f32_param(name: &str, val: &str) -> Result<f32, String> {
-    let parsed = val
-        .parse::<f32>()
-        .map_err(|_| format!("invalid `{name}` query parameter {val:?}: expected float"))?;
-    if !parsed.is_finite() || parsed < 0.0 {
-        return Err(format!(
-            "invalid `{name}` query parameter {val:?}: expected finite non-negative float"
-        ));
-    }
-    Ok(parsed)
-}
-
 fn parse_bool_param(name: &str, val: &str) -> Result<bool, String> {
     if val == "1" || val.eq_ignore_ascii_case("true") {
         Ok(true)
@@ -888,243 +827,79 @@ fn parse_bool_param(name: &str, val: &str) -> Result<bool, String> {
     }
 }
 
-fn add_mapped_filter(f: &mut Map<String, Value>, key: String, val: String) -> Result<(), String> {
-    match f.insert(key.clone(), Value::String(val)) {
-        Some(_) => Err(format!("query parameter `{key}` is repeated")),
-        None => Ok(()),
-    }
-}
-
 /// The fields in `facets` or `sort` of a query string, such as `price,-created_at`.
 fn names_in(list: &str) -> Value {
     list.split(',').map(str::trim).filter(|name| !name.is_empty()).collect()
 }
 
-/// Takes a filter from a query string. With two values for one, a caller could mean either.
-fn set_once<T>(slot: &mut Option<T>, key: &str, val: T) -> Result<(), String> {
-    match slot.replace(val) {
-        Some(_) => Err(format!("query parameter `{key}` is repeated")),
-        None => Ok(()),
-    }
+/// Those in `weights`, such as `name:5,summary:0.5`.
+fn weights_in(list: &str) -> Result<Value, String> {
+    let one = |pair: &str| {
+        let (name, weight) = pair.rsplit_once(':')?;
+        Some((name.trim().to_owned(), weight.trim().parse::<f64>().ok()?.into()))
+    };
+    let all = list.split(',').map(one).collect::<Option<Map<String, Value>>>();
+    all.map(Value::Object).ok_or_else(|| {
+        format!("invalid `weights` query parameter {list:?}: expected names with numbers, such as name:5,summary:0.5")
+    })
 }
 
-/// `options` are those that an error names.
-fn parse_get_search_query(
+/// Reads a query string as the JSON body that asks the same. Whatever is not in `options` is a filter.
+pub(crate) fn read_query_string<T: serde::de::DeserializeOwned>(
     qs: &str,
     mapper: &DocMapper,
     options: &str,
-) -> Result<SearchRequest, String> {
-    let mut mapped_filter = Map::new();
-    let mut q: Option<String> = None;
-    let mut limit = 20usize;
-    let mut offset = 0usize;
-    let mut filter = FilterSpec::default();
-    let mut sort_by = SortBy::Relevance;
-    let mut need_exact_total = false;
-    let mut need_facets = false;
-    let mut facets = Vec::new();
-    let mut sort = Vec::new();
-    let mut enable_proximity_boost = true;
-    let mut highlight = false;
-    let mut include_docs = false;
-    let mut explain = false;
-    let mut profile = false;
-    let mut correct_typos = false;
-    let mut suggest_spelling = false;
-    let mut strict_syntax = false;
-    let mut search_timeout_ms: Option<u64> = None;
-    let mut highlight_pre: Option<String> = None;
-    let mut highlight_post: Option<String> = None;
-    let mut snippet_chars: Option<usize> = None;
-    let mut w_title: Option<f32> = None;
-    let mut w_code: Option<f32> = None;
-    let mut w_body: Option<f32> = None;
-
+) -> Result<T, String> {
+    let (mut asked, mut filter) = (Map::new(), Map::new());
     for pair in qs.split('&').filter(|s| !s.is_empty()) {
-        let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
-        let val = percent_decode(raw_v)?;
-        match raw_k {
-            _ if val.is_empty()
-                && (raw_k == "tenant_id"
-                    || has_option(GET_OPTIONS, raw_k) && mapper.is_tenant_filter(raw_k)) =>
-            {
-                return Err(missing_tenant(raw_k));
-            }
-            "tenant_id" | "status" | "category" | "year_min" | "year_max"
-                if !mapper.is_plain() && !val.is_empty() =>
-            {
-                add_mapped_filter(&mut mapped_filter, raw_k.to_owned(), val)?;
-            }
-            "tenant_id" | "status" | "category" | "year_min" | "year_max" if val.is_empty() => {}
-            _ if is_own_filter(mapper, raw_k) => {
-                add_mapped_filter(&mut mapped_filter, raw_k.to_owned(), val)?;
-            }
-            "q" => q = Some(val),
-            "limit" if !val.is_empty() => {
-                let parsed = val.parse::<usize>().map_err(|_| {
-                    format!("invalid `limit` query parameter {val:?}: expected positive integer")
-                })?;
-                if parsed == 0 {
-                    return Err("invalid `limit` query parameter: must be >= 1".to_owned());
+        let (key, val) = pair.split_once('=').unwrap_or((pair, ""));
+        let (key, val) = (percent_decode(key)?, percent_decode(val)?);
+        if !has_option(options, &key) || is_own_filter(mapper, &key) {
+            mapper.check_filterable(&key).map_err(|why| {
+                if mapper.has_field(&key) || why.contains("did you mean") {
+                    return why;
                 }
-                limit = parsed.clamp(1, MAX_SEARCH_LIMIT);
+                meant_option(&key, options.split(", ")).map_or_else(
+                    || format!("unknown query parameter `{key}` (use {options}, or a field to filter by)"),
+                    |near| format!("unknown query parameter `{key}`; did you mean `{near}`?"),
+                )
+            })?;
+            // With two values for one, a caller could mean either.
+            if filter.insert(key.clone(), val.into()).is_some() {
+                return Err(format!("query parameter `{key}` is repeated"));
             }
-            "offset" if !val.is_empty() => {
-                let parsed = val.parse::<usize>().map_err(|_| {
-                    format!(
-                        "invalid `offset` query parameter {val:?}: expected non-negative integer"
-                    )
-                })?;
-                offset = parsed.min(MAX_SEARCH_OFFSET);
-            }
-            "tenant_id" => {
-                set_once(&mut filter.tenant_id, raw_k, parse_u32_param(raw_k, &val)?)?;
-            }
-            "status" => set_once(&mut filter.status, raw_k, val)?,
-            "category" => set_once(&mut filter.category, raw_k, val)?,
-            "year_min" => {
-                set_once(&mut filter.year_min, raw_k, parse_u32_param(raw_k, &val)?)?;
-            }
-            "year_max" => {
-                set_once(&mut filter.year_max, raw_k, parse_u32_param(raw_k, &val)?)?;
-            }
-            "sort_by" if !val.is_empty() => {
-                sort_by = match val.as_str() {
-                    "relevance" => SortBy::Relevance,
-                    "year_desc" => SortBy::YearDesc,
-                    "year_asc" => SortBy::YearAsc,
-                    "id_asc" => SortBy::IdAsc,
-                    "id_desc" => SortBy::IdDesc,
-                    _ => {
-                        let orders = ["relevance", "year_desc", "year_asc", "id_asc", "id_desc"];
-                        let hint = closest(&val, orders.into_iter()).map_or_else(
-                            || format!("expected {}", orders.join("|")),
-                            |near| format!("did you mean `{near}`?"),
-                        );
-                        return Err(format!("invalid `sort_by` query parameter {val:?}: {hint}"));
-                    }
-                };
-            }
-            "need_exact_total" if !val.is_empty() => {
-                need_exact_total = parse_bool_param(raw_k, &val)?;
-            }
-            "need_facets" if !val.is_empty() => {
-                need_facets = parse_bool_param(raw_k, &val)?;
-            }
-            "facets" => facets = mapper.read_facets(&names_in(&val))?,
-            "sort" => sort = mapper.read_sort(&names_in(&val))?,
-            "enable_proximity_boost" if !val.is_empty() => {
-                enable_proximity_boost = parse_bool_param(raw_k, &val)?;
-            }
-            "highlight" if !val.is_empty() => {
-                highlight = parse_bool_param(raw_k, &val)?;
-            }
-            "include_docs" if !val.is_empty() => {
-                include_docs = parse_bool_param(raw_k, &val)?;
-            }
-            "explain" if !val.is_empty() => {
-                explain = parse_bool_param(raw_k, &val)?;
-            }
-            "correct_typos" if !val.is_empty() => {
-                correct_typos = parse_bool_param(raw_k, &val)?;
-            }
-            "suggest_spelling" if !val.is_empty() => {
-                suggest_spelling = parse_bool_param(raw_k, &val)?;
-            }
-            "strict_syntax" if !val.is_empty() => {
-                strict_syntax = parse_bool_param(raw_k, &val)?;
-            }
-            "search_timeout_ms" if !val.is_empty() => {
-                search_timeout_ms = Some(val.parse::<u64>().map_err(|_| {
-                    format!("invalid `search_timeout_ms` query parameter {val:?}: expected whole milliseconds")
-                })?);
-            }
-            "profile" if !val.is_empty() => {
-                profile = parse_bool_param(raw_k, &val)?;
-            }
-            "highlight_pre" if !val.is_empty() => highlight_pre = Some(val),
-            "highlight_post" if !val.is_empty() => highlight_post = Some(val),
-            "snippet_chars" if !val.is_empty() => {
-                snippet_chars = Some(val.parse::<usize>().map_err(|_| {
-                    format!("invalid `snippet_chars` query parameter {val:?}: expected unsigned integer")
-                })?);
-            }
-            "w_title" if !val.is_empty() => {
-                w_title = Some(parse_non_neg_f32_param("w_title", &val)?);
-            }
-            "w_code" if !val.is_empty() => {
-                w_code = Some(parse_non_neg_f32_param("w_code", &val)?);
-            }
-            "w_body" if !val.is_empty() => {
-                w_body = Some(parse_non_neg_f32_param("w_body", &val)?);
-            }
-            // Without a value, the same as left out.
-            _ if has_option(GET_OPTIONS, raw_k) => {}
-            other if !mapper.is_plain() => {
-                add_mapped_filter(&mut mapped_filter, percent_decode(other)?, val)?;
-            }
-            other => {
-                let hint = meant_option(other, options.split(", ")).map_or_else(
-                    || format!(" (use {options})"),
-                    |c| format!("; did you mean `{c}`?"),
-                );
-                return Err(format!("unknown query parameter `{other}`{hint}"));
-            }
+            continue;
         }
+        // Without a value, the same as left out.
+        if val.is_empty() && key != "q" {
+            continue;
+        }
+        let read = match &*key {
+            "q" | "highlight_pre" | "highlight_post" => val.into(),
+            "facets" | "sort" => names_in(&val),
+            "weights" => weights_in(&val)?,
+            "limit" | "offset" | "snippet_chars" | "search_timeout_ms" => {
+                let unit = if key == "search_timeout_ms" {
+                    "whole milliseconds"
+                } else {
+                    "a whole number"
+                };
+                let wrong = |_| format!("invalid `{key}` query parameter {val:?}: expected {unit}");
+                val.parse::<u64>().map_err(wrong)?.into()
+            }
+            _ => parse_bool_param(&key, &val)?.into(),
+        };
+        asked.insert(key, read);
     }
-    if !sort.is_empty() && sort_by != SortBy::Relevance {
-        return Err("a search takes `sort` or `sort_by`, not both".to_owned());
+    if !asked.contains_key("q") {
+        return Err(
+            "missing required query parameter `q` (example: ?q=overtime&limit=20)".to_owned()
+        );
     }
-    if !mapped_filter.is_empty() {
-        filter = mapper.read_filter(Value::Object(mapped_filter)).map_err(|e| {
-            // No field is near, but an option may be.
-            let bad = e.strip_prefix("unknown filter field `").and_then(|e| e.split_once("`. "));
-            let near = bad.and_then(|(k, _)| Some((k, meant_option(k, options.split(", "))?)));
-            near.map_or(e.clone(), |(k, near)| {
-                format!("unknown query parameter `{k}`; did you mean `{near}`?")
-            })
-        })?;
-    }
-    let query_str = q.map(|s| s.trim().to_owned()).ok_or_else(|| {
-        "missing required query parameter `q` (example: GET /indexes/<name>/search?q=overtime&limit=20)"
-            .to_owned()
-    })?;
-    let field_weights = if w_title.is_some() || w_code.is_some() || w_body.is_some() {
-        Some(FieldWeights {
-            title: w_title.unwrap_or(3.0),
-            code: w_code.unwrap_or(2.5),
-            body: w_body.unwrap_or(1.0),
-        })
-    } else {
-        None
-    };
-    ParsedSearchRequest {
-        query: query_str,
-        limit,
-        offset,
-        filter,
-        exclude_terms: Vec::new(),
-        field_weights,
-        sort_by,
-        need_exact_total,
-        need_facets,
-        facets: facets.into(),
-        sort: sort.into(),
-        after: Vec::new().into(),
-        enable_proximity_boost,
-        highlight,
-        include_docs,
-        highlight_pre,
-        highlight_post,
-        snippet_chars,
-        explain,
-        profile,
-        correct_typos,
-        suggest_spelling,
-        strict_syntax,
-        search_timeout_ms,
-    }
-    .into_search_request(mapper)
+    asked.insert("filter".to_owned(), Value::Object(filter));
+    let mut asked = Value::Object(asked);
+    mapper.rewrite_search(&mut asked)?;
+    serde_json::from_value(asked).map_err(|e| e.to_string())
 }
 
 fn write_json_err(buf: &mut Vec<u8>, code: &str, msg: &str) {
@@ -2652,7 +2427,8 @@ fn dispatch_http(
             ("200 OK", None)
         }
         ("GET", Some("search"), None) => {
-            let asked = parse_get_search_query(query_str, mapper, GET_OPTIONS);
+            let asked = read_query_string::<SearchBody>(query_str, mapper, GET_OPTIONS)
+                .and_then(|asked| asked.into_search_request(mapper));
             reg.answer_search(idx_name, &eng, asked, mapper, json_buf)
         }
         ("POST", Some("search"), None) => {
@@ -2736,7 +2512,8 @@ fn dispatch_http(
         }
         ("GET" | "POST", Some("complete"), None) => {
             let asked = if method == "GET" {
-                parse_get_complete_query(query_str, mapper)
+                read_query_string::<CompleteBody>(query_str, mapper, COMPLETE_OPTIONS)
+                    .and_then(|asked| asked.into_complete_request(mapper))
             } else {
                 parse_complete_body(body, mapper)
             };
@@ -3405,7 +3182,7 @@ mod tests {
     fn a_sync_with_a_filter_on_a_damaged_field_says_so() {
         let dir = std::env::temp_dir().join(format!("talon_damaged_sync_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let schema = serde_json::from_str(r#"{"filters":{"brand":"text"}}"#).unwrap();
+        let schema = serde_json::from_str(r#"{"fields":{"brand":"filter"}}"#).unwrap();
         let index = TalonEngine::create_empty(&dir.join("a"), schema).unwrap();
         index.upsert(index.mapper().parse_docs(br#"[{"id":1,"brand":"x"}]"#).unwrap()).unwrap();
         index.flush_l0(1).unwrap();
@@ -3501,21 +3278,30 @@ mod tests {
     #[test]
     fn a_plain_index_refuses_the_inner_form_of_own_filters() {
         let mapper = DocMapper::new(&IndexSchema::default());
-        let filter = r#""filter":{"own":[]}"#;
-        let search = format!(r#"{{"q":"*",{filter}}}"#);
-        let batch = format!(r#"{{"requests":[{search}]}}"#);
-        for error in [
-            parse_http_search_body(search.as_bytes(), &mapper).unwrap_err(),
-            parse_complete_body(format!(r#"{{"q":"a",{filter}}}"#).as_bytes(), &mapper)
-                .unwrap_err(),
-            parse_search_json::<MultiSearchBody>(batch.as_bytes(), &mapper, |v| {
-                rewrite_msearch(&mapper, v)
-            })
-            .err()
-            .unwrap(),
+        for (inner, name) in [
+            (r#"{"own":[]}"#, "own"),
+            (r#"{"by":7}"#, "by"),
+            (r#"{"filter":{}}"#, "filter"),
+            (r#"{"filter":{"brand":"Acme"}}"#, "filter"),
+            (r#"{"by":7,"filter":{"tenant_id":7}}"#, "by"),
         ] {
-            assert!(error.contains("`own`"), "{error}");
+            let filter = format!(r#""filter":{inner}"#);
+            let search = format!(r#"{{"q":"*",{filter}}}"#);
+            let batch = format!(r#"{{"requests":[{search}]}}"#);
+            for error in [
+                parse_http_search_body(search.as_bytes(), &mapper).unwrap_err(),
+                parse_complete_body(format!(r#"{{"q":"a",{filter}}}"#).as_bytes(), &mapper)
+                    .unwrap_err(),
+                parse_search_json::<MultiSearchBody>(batch.as_bytes(), &mapper, |v| {
+                    rewrite_msearch(&mapper, v)
+                })
+                .err()
+                .unwrap(),
+            ] {
+                assert!(error.contains(&format!("unknown filter field `{name}`")), "{error}");
+            }
         }
+        assert!(parse_http_search_body(br#"{"q":"*","filter":{}}"#, &mapper).is_ok());
     }
 
     /// JavaScript has rounded such a number before it sends it, so it could be the one of another document.
@@ -3523,7 +3309,7 @@ mod tests {
     fn a_number_that_javascript_rounded_is_refused_in_every_search() {
         let dir = std::env::temp_dir().join(format!("talon_js_filter_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let schema = r#"{"filters": {"code": "text"}}"#;
+        let schema = r#"{"fields": {"code": "filter"}}"#;
         drop(TalonEngine::create_empty(&dir.join("a"), serde_json::from_str(schema).unwrap()));
         let slow = SlowLog::new(None, false);
         let reg = IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow).unwrap();
@@ -3561,7 +3347,7 @@ mod tests {
     fn every_way_to_search_takes_facets_and_an_order() {
         let dir = std::env::temp_dir().join(format!("talon_own_http_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let schema = r#"{"filters": {"price": "number", "brand": "text", "sale": "boolean"}}"#;
+        let schema = r#"{"fields": {"title": "title", "price": "number", "brand": "filter", "sale": "filter"}}"#;
         for name in ["a", "b"] {
             let schema = serde_json::from_str(schema).unwrap();
             let index = TalonEngine::create_empty(&dir.join(name), schema).unwrap();
@@ -3604,12 +3390,12 @@ mod tests {
         for found in found {
             assert_eq!(order(&found), [3, 2, 1]);
             let odd = serde_json::json!({ "value": "odd", "count": 2 });
-            assert_eq!(found["counts"]["brand"]["values"][0], odd);
+            assert_eq!(found["facets"]["brand"]["values"][0], odd);
         }
         let both = format!(r#"{{"indexes":["a","b"],"q":"mug",{options}}}"#);
         let both = ask("POST", "/search", "", &both);
         assert_eq!(order(&both), [6, 5, 4, 3, 2, 1]);
-        assert_eq!(both["counts"]["brand"]["values"][1]["count"], 3);
+        assert_eq!(both["facets"]["brand"]["values"][1]["count"], 3);
 
         assert_eq!(
             order(&ask("GET", "/indexes/a/search", "q=mug&brand=odd&sort=price", "")),
@@ -3650,8 +3436,13 @@ mod tests {
 
         for (query, wanted) in [
             ("sort=prise", "`sort` names `prise`"),
-            ("facets=title", "facet `title` is not in `filters`; the fields to count are price"),
-            ("sort=price&sort_by=id_asc", "a search takes `sort` or `sort_by`, not both"),
+            ("facets=title", "facet `title` is no field to count; those are price"),
+            ("sort_by=id", "did you mean `sort`?"),
+            ("weights=title", "expected names with numbers"),
+            ("weights=price:2", "`weights` has `price`"),
+            ("limit=few", "expected a whole number"),
+            ("title=mug", "cannot filter by `title`"),
+            ("tenant_id=1", "unknown query parameter `tenant_id` (use q"),
             ("price=cheap", "filter `price` must be a number"),
         ] {
             let said = ask("GET", "/indexes/a/search", &format!("q=mug&{query}"), "");
@@ -3867,7 +3658,7 @@ mod tests {
             IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow).unwrap()
         };
         let schema = IndexSchema {
-            stemmer: talonsearch_core::StemmerMode::German,
+            language: talonsearch_core::StemmerMode::German,
             ..IndexSchema::default()
         };
         let reg = open();
@@ -3886,7 +3677,7 @@ mod tests {
         assert_eq!(reg.list(), Vec::<String>::new());
         let new = reg.create_or_build("a", schema, None, 1).unwrap();
         assert_eq!(
-            (new.schema().stemmer, new.sizes().documents),
+            (new.schema().language, new.sizes().documents),
             (talonsearch_core::StemmerMode::German, 0)
         );
         drop((reg, new));
@@ -3896,49 +3687,44 @@ mod tests {
     /// A filter that is read as an option would find more than was asked for.
     #[test]
     fn a_field_with_the_name_of_an_option_is_a_filter_in_a_query_string() {
-        let filters = ["q", "tenant_id", "status", "category", "year_min", "year_max"];
-        let names = GET_OPTIONS.split(", ").filter(|name| !filters.contains(name));
-        for name in names {
-            let index = |slot: &str| {
-                let fields = serde_json::json!({ "id": "sku", "title": "name", slot: name });
-                let schema = serde_json::json!({ "fields": fields });
-                DocMapper::new(&serde_json::from_value::<IndexSchema>(schema).unwrap())
-            };
-            let ways = |qs: &str, mapper: &DocMapper| {
-                let mut ways = vec![
-                    parse_get_search_query(qs, mapper, GET_OPTIONS).map(|r| r.filter),
-                    ids::read_query(qs, mapper).map(|(r, _)| r.filter),
-                ];
-                ways.push(parse_get_complete_query(qs, mapper).map(|r| r.filter));
-                ways
-            };
-            let by_category = index("category");
-            let want = FilterSpec { category: Some("7".into()), ..FilterSpec::default() };
-            for found in ways(&format!("q=mug&{name}=7"), &by_category) {
-                assert_eq!(found.as_ref(), Ok(&want), "{name}");
-            }
-            let by_tenant = index("tenant_id");
-            let want = FilterSpec { tenant_id: Some(7), ..FilterSpec::default() };
-            for found in ways(&format!("{name}=7&q=mug"), &by_tenant) {
-                assert_eq!(found.as_ref(), Ok(&want), "{name}");
-            }
-            let schema = serde_json::json!({ "filters": { name: "text" } });
-            let own = DocMapper::new(&serde_json::from_value::<IndexSchema>(schema).unwrap());
-            let want = own.read_filter(serde_json::json!({ name: "7" })).unwrap();
-            assert_eq!(want.own.len(), 1);
-            for found in ways(&format!("q=mug&{name}=7"), &own) {
-                assert_eq!(found.as_ref(), Ok(&want), "{name}");
-            }
-            for found in ways(&format!("q=mug&{name}="), &by_tenant) {
-                assert_eq!(found, Err(missing_tenant(name)), "{name}");
+        let index = |fields: Value| {
+            let schema = serde_json::json!({ "fields": fields });
+            DocMapper::new(&serde_json::from_value::<IndexSchema>(schema).unwrap())
+        };
+        let ways = |qs: &str, mapper: &DocMapper| {
+            let search = read_query_string::<SearchBody>(qs, mapper, GET_OPTIONS)
+                .and_then(|asked| asked.into_search_request(mapper));
+            let ids = read_query_string::<talonsearch_core::IdsRequest>(qs, mapper, ids::OPTIONS)
+                .and_then(|asked| asked.into_search(mapper));
+            let complete = read_query_string::<CompleteBody>(qs, mapper, COMPLETE_OPTIONS)
+                .and_then(|asked| asked.into_complete_request(mapper));
+            [search.map(|r| r.filter), ids.map(|(r, _)| r.filter), complete.map(|r| r.filter)]
+        };
+        for name in GET_OPTIONS.split(", ").filter(|name| *name != "q") {
+            for word in ["filter", "number", "customer"] {
+                let mapper = index(serde_json::json!({ "sku": "id", "name": "title", name: word }));
+                let want = mapper.read_filter(serde_json::json!({ name: "7" })).unwrap();
+                assert!(!want.is_empty());
+                for found in ways(&format!("q=mug&{name}=7"), &mapper) {
+                    assert_eq!(found.as_ref(), Ok(&want), "{name}");
+                }
+                for found in ways(&format!("{name}=&q=mug"), &mapper) {
+                    let is_missing = found
+                        .as_ref()
+                        .is_err_and(|why| *why == talonsearch_core::doc::missing_tenant(name));
+                    assert!(is_missing || word != "customer", "{name}: {found:?}");
+                }
             }
         }
         // A field that no filter asks for takes no option away.
-        let schema = serde_json::json!({ "fields": { "id": "sku", "title": "limit" } });
-        let mapper = DocMapper::new(&serde_json::from_value::<IndexSchema>(schema).unwrap());
-        assert_eq!(parse_get_search_query("q=mug&limit=3", &mapper, GET_OPTIONS).unwrap().limit, 3);
-        assert_eq!(ids::read_query("q=mug&limit=3", &mapper).unwrap().1, Some(3));
-        assert_eq!(parse_get_complete_query("q=mug&limit=3", &mapper).unwrap().limit, 3);
+        let mapper = index(serde_json::json!({ "sku": "id", "limit": "title" }));
+        let search = read_query_string::<SearchBody>("q=mug&limit=3", &mapper, GET_OPTIONS);
+        assert_eq!(search.unwrap().into_search_request(&mapper).unwrap().limit, 3);
+        for (given, want) in [("500", Some(500)), ("0", Some(0)), ("", None)] {
+            let qs = format!("q=mug&search_timeout_ms={given}");
+            let search = read_query_string::<SearchBody>(&qs, &mapper, GET_OPTIONS).unwrap();
+            assert_eq!(search.into_search_request(&mapper).unwrap().search_timeout_ms, want);
+        }
     }
 
     #[test]

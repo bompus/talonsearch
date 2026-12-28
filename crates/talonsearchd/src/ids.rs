@@ -1,9 +1,8 @@
 //! `/indexes/:name/ids`: the IDs of all documents that a search matches.
 
 use crate::{
-    bad_search, is_own_filter, parse_get_search_query, percent_decode, push_cors, refuse,
-    refuse_other_options, write_failed, write_json_err, write_unanswered, ConnGuard, HttpReply,
-    IndexRegistry, Served, INDEX_DAMAGED,
+    bad_search, push_cors, read_query_string, refuse, write_failed, write_json_err,
+    write_unanswered, ConnGuard, HttpReply, IndexRegistry, Served, INDEX_DAMAGED,
 };
 use std::io::{ErrorKind, Write};
 use std::sync::atomic::Ordering;
@@ -11,7 +10,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use talonsearch_core::{DocMapper, IdsRequest, MatchingIds, SearchRequest};
 
-const OPTIONS: &str = "q, tenant_id, status, category, year_min, year_max, limit, correct_typos, strict_syntax, search_timeout_ms, w_title, w_code, w_body";
+pub(crate) const OPTIONS: &str =
+    "q, limit, correct_typos, strict_syntax, search_timeout_ms, weights";
 /// An answer up to this size is sent like any other. Of a larger one, only so much is made at a time.
 const PIECE: usize = 64 * 1024;
 /// Large answers under way at once. Each keeps a bit for every document, and the files of its state of
@@ -67,24 +67,6 @@ impl Accepted {
     }
 }
 
-/// The search, and the most IDs to return.
-type Asked = (SearchRequest, Option<u64>);
-
-pub(crate) fn read_query(qs: &str, mapper: &DocMapper) -> Result<Asked, String> {
-    refuse_other_options(qs, mapper, OPTIONS)?;
-    // Without the limits of a search.
-    let is_limit = |pair: &&str| pair.starts_with("limit=") && !is_own_filter(mapper, "limit");
-    let (limits, others): (Vec<&str>, Vec<&str>) = qs.split('&').partition(is_limit);
-    let limit = limits.last().map(|pair| percent_decode(&pair["limit=".len()..])).transpose()?;
-    let limit = limit.filter(|v| !v.is_empty()).map(|v| {
-        v.parse().map_err(|_| {
-            format!("invalid `limit` query parameter {v:?}: expected unsigned integer")
-        })
-    });
-    let limit = limit.transpose()?;
-    Ok((parse_get_search_query(&others.join("&"), mapper, OPTIONS)?, limit))
-}
-
 /// Reads the body of `POST /indexes/:name/ids`. The error is the text for the caller.
 pub fn parse_http_ids_body(
     body: &[u8],
@@ -117,7 +99,8 @@ pub(crate) fn dispatch(
 ) -> HttpReply {
     let asked = match asked {
         Ok(body) => parse_http_ids_body(body, mapper),
-        Err(query) => read_query(query, mapper),
+        Err(query) => read_query_string::<IdsRequest>(query, mapper, OPTIONS)
+            .and_then(|asked| asked.into_search(mapper)),
     };
     let (mut req, limit) = match asked {
         Ok(asked) => asked,
@@ -131,14 +114,14 @@ pub(crate) fn dispatch(
     let mut found = match index.search_ids(&req, limit) {
         Ok(found) => found,
         Err(e) => {
-            reg.slow.add(name, &req, started.elapsed(), Err(&e));
+            reg.slow.add(name, mapper, &req, started.elapsed(), Err(&e));
             return write_unanswered(reg, out, &e);
         }
     };
     let took = started.elapsed();
     index.times.add(&req.query, took);
     req.limit = found.left() as usize;
-    reg.slow.add(name, &req, took, Ok(found.total()));
+    reg.slow.add(name, mapper, &req, took, Ok(found.total()));
 
     let is_packed = accepted.is_packed() && !found.are_texts();
     let mut length = 0;
@@ -249,7 +232,13 @@ impl Answer {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
-    use talonsearch_core::{DocInput, IdType, IndexSchema, TalonEngine};
+    use talonsearch_core::{DocInput, FieldList, IndexSchema, TalonEngine};
+
+    fn schema(texts: bool) -> IndexSchema {
+        let id = if texts { "text_id" } else { "id" };
+        let fields = [("id", id), ("title", "title"), ("body", "text")];
+        IndexSchema { fields: FieldList::new(fields).unwrap(), ..IndexSchema::default() }
+    }
 
     /// What a client gets: the head, and the body without what goes around its chunks.
     fn read(raw: &[u8]) -> (String, Vec<u8>) {
@@ -419,7 +408,7 @@ mod tests {
         let numbers = Server::new("places", IndexSchema::default(), docs);
         let key = |i| format!("{i:0>500}");
         let docs = (0..300).map(|i| DocInput { id: i, key: key(i), ..DocInput::default() });
-        let schema = IndexSchema { id_type: IdType::String, ..IndexSchema::default() };
+        let schema = schema(true);
         let texts = Server::new("places_texts", schema, docs.collect());
         // 32 bytes come before the IDs.
         let most = (PIECE - 32) / 8;
@@ -484,9 +473,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         // Many bytes that JSON escapes, and numbers that lie between those of other segments.
         let key = |i: u64| format!("{i:0>8}{}", "\u{1}\"".repeat(252));
-        for id_type in [IdType::String, IdType::Integer] {
-            let texts = id_type == IdType::String;
-            let schema = IndexSchema { id_type, ..IndexSchema::default() };
+        for texts in [true, false] {
+            let schema = schema(texts);
             let engine = TalonEngine::create_empty(&dir, schema).unwrap();
             let count = if texts { 700 } else { 9_000 };
             let doc = |i: u64| DocInput {

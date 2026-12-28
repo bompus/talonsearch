@@ -1,4 +1,4 @@
-import { lacksValue, missingTenant } from "./batch.ts";
+import { lacksValue, noFilterValue } from "./batch.ts";
 import {
   ALLOWED_GET_PARAMS,
   ALLOWED_POST_KEYS,
@@ -11,16 +11,14 @@ import {
   facetField,
   filterFromParams,
   listParam,
-  parseAfter,
   parseBoolParam,
   parseFacets,
   parseSort,
   parseStrictBoolField,
   parseStrictFilterObject,
-  parseStrictSortBy,
   parseStrictUintParam,
-  parseStrictWeightParam,
   readBoundedText,
+  SWITCHES,
 } from "./handler-input.ts";
 import { TalonHttpError, type TalonHttpClient } from "./http.ts";
 import { checkHandlerOptions, isPlainObject } from "./options.ts";
@@ -28,12 +26,10 @@ import type {
   AnyDoc,
   CompleteOptions,
   DocId,
-  Facet,
-  FilterSpec,
+  Filter,
   SearchRequest,
   SearchResponse,
   SimpleSearchOptions,
-  SortValue,
 } from "./types.ts";
 
 type AnySearchResponse = SearchResponse<object, DocId>;
@@ -56,33 +52,26 @@ export type TalonHandlerBackend = TalonDirectBackend | TalonHttpBackend;
 export interface TalonAuthorizeInput {
   query?: string;
   request?: SearchRequest;
-  filter: FilterSpec;
+  filter: Filter;
   limit: number;
 }
 
-export type TalonAuthorizeResult =
-  | Response
-  | FilterSpec
-  | AnyDoc
-  | { filter?: FilterSpec | AnyDoc; limit?: number };
+export type TalonAuthorizeResult = Response | AnyDoc | { filter?: AnyDoc; limit?: number };
 
 export interface TalonHandlerOptions {
   /** Maximum `limit` accepted from callers (default `100`). */
   maxLimit?: number;
   /** Default `limit` when omitted by callers (default `20`). */
   defaultLimit?: number;
-  /**
-   * Your own field names that callers may filter on, for indexes created with `fields` or `filters`.
-   * Callers can always use the engine's names (`tenant_id`, `status`, ...).
-   */
+  /** Fields of the index that callers may filter by: none unless you name them. */
   filterFields?: string[];
   /**
-   * Fields in `filters` of the index whose values callers may count with `facets`: none unless you name
+   * Fields of the index whose values callers may count with `facets`: none unless you name
    * them. A count shows which values there are. A field that `authorize` filters by cannot be counted,
    * because a count ignores the filter on its own field.
    */
   facetFields?: string[];
-  /** Fields in `filters` of the index that callers may `sort` by: none unless you name them. */
+  /** Fields of the index that callers may `sort` by: none unless you name them. */
   sortFields?: string[];
   /** Maximum POST JSON body size in bytes (default `65536`). */
   maxBodyBytes?: number;
@@ -94,9 +83,8 @@ export interface TalonHandlerOptions {
    */
   allowIncludeDocs?: boolean;
   /**
-   * Server-side auth / multi-tenant ACL hook. Return a `Response` to reject (e.g. 401/403),
-   * or return a filter / `{ filter, limit }` whose fields override any client-supplied values. Your
-   * own field names work here too. Returning nothing, a field that is `undefined` or `null`, or one
+   * Server-side auth hook that keeps customers apart. Return a `Response` to reject (e.g. 401/403),
+   * or return a filter / `{ filter, limit }` whose fields override any client-supplied values. Returning nothing, a field that is `undefined` or `null`, or one
    * that the index does not have, is an error, so a missing session value cannot turn into an
    * unfiltered search. For that, and when this throws, the caller gets a general 500, and
    * `console.error` the reason. Return `{}` to add no filter.
@@ -160,6 +148,16 @@ function resolveBackend(backend: TalonHandlerBackend): ResolvedBackend {
   };
 }
 
+const SWITCH_LIST = Object.entries(SWITCHES) as [keyof typeof SWITCHES, boolean][];
+const AS_SENT = [
+  "exclude_terms",
+  "weights",
+  "after",
+  "highlight_pre",
+  "highlight_post",
+  "snippet_chars",
+] as const;
+
 const INTERNAL_ERROR = {
   ok: false,
   code: "internal_error",
@@ -176,7 +174,7 @@ const noValue = (key: string): string => `returned no value for filter field \`$
 const badValue = (key: string): string =>
   `returned a value for filter field \`${key}\` that cannot be used`;
 
-function mergeFilter(base: FilterSpec, override: AnyDoc): FilterSpec {
+function mergeFilter(base: Filter, override: AnyDoc): Filter {
   const merged = new Map<string, unknown>(Object.entries(base));
   // Also the properties that a loop would skip: a filter that goes unnoticed widens the search.
   for (const key of Object.getOwnPropertyNames(override)) {
@@ -191,7 +189,7 @@ function mergeFilter(base: FilterSpec, override: AnyDoc): FilterSpec {
     }
     merged.set(key, value);
   }
-  return Object.fromEntries(merged);
+  return Object.fromEntries(merged) as Filter;
 }
 
 function isFilterOverrideWrapper(value: AnyDoc): boolean {
@@ -212,7 +210,7 @@ async function decide(
   input: TalonAuthorizeInput,
   defaultLimit: number,
   maxLimit: number,
-): Promise<Response | { filter: FilterSpec; limit: number; decided: string[] }> {
+): Promise<Response | { filter: Filter; limit: number; decided: string[] }> {
   const { filter: asked, limit: askedLimit } = input;
   try {
     const decision: unknown = await options.authorize?.(req, input);
@@ -247,14 +245,6 @@ async function decide(
   }
 }
 
-const LIST_FILTERS = new Set([
-  "tenant_ids",
-  "statuses",
-  "exclude_statuses",
-  "categories",
-  "exclude_categories",
-]);
-
 /**
  * What is wrong with a filter field that `authorize` set, if that is why the backend refused the
  * search. Only the backend knows the fields of the index. Its text can repeat a value, so it is
@@ -268,26 +258,21 @@ function refusedField(err: unknown, decided: string[]): string | undefined {
   // Only the start: further on, it can repeat what the caller sent.
   const said = text.replace(/^invalid (?:search|completion) JSON: /, "");
   for (const key of decided) {
-    if (said.startsWith(missingTenant(key))) {
+    if (said.startsWith(noFilterValue(key))) {
       return noValue(key);
     }
     const name = `\`${key}\``;
     if (
       said.startsWith(`unknown filter field ${name}`) ||
-      said.startsWith(`cannot filter on ${name}`)
+      said.startsWith(`cannot filter by ${name}`)
     ) {
       return `returned the filter field ${name}, on which this index cannot filter`;
     }
-    if (
-      [`filter ${name} `, `${name} must be `, `filter.${key} must `].some((s) => said.startsWith(s))
-    ) {
+    if (said.startsWith(`filter ${name} `) || said.startsWith(`${name} must be `)) {
       return badValue(key);
     }
   }
-  const lists = decided.filter((key) => LIST_FILTERS.has(key));
-  return lists.length > 0 && said.startsWith("invalid filter: ")
-    ? badValue(lists.join("`, `"))
-    : undefined;
+  return undefined;
 }
 
 function makeHeaders(corsOrigin?: string, extra?: Record<string, string>): Headers {
@@ -357,27 +342,11 @@ export function createTalonHandler(
     try {
       let simpleQuery: string | undefined;
       let structuredReq: SearchRequest | undefined;
-      let filter: FilterSpec;
+      let filter: Filter;
       let limit: number;
-      let offset: number;
-      let needExactTotal: boolean;
-      let needFacets: boolean;
-      let enableProximityBoost: boolean;
-      let highlight: boolean;
       let includeDocs: boolean;
-      let explain = false;
-      let correctTypos = false;
-      let suggestSpelling = false;
-      let complete = false;
-      let sortBy: SimpleSearchOptions["sort_by"];
-      let sort: string[] | undefined;
-      let after: SortValue[] | undefined;
-      let facets: Facet[] | undefined;
-      let fieldWeights: SimpleSearchOptions["field_weights"];
-      let excludeTerms: string[] | undefined;
-      let highlightPre: string | undefined;
-      let highlightPost: string | undefined;
-      let snippetChars: number | undefined;
+      let complete: boolean;
+      const shared: SimpleSearchOptions = {};
 
       if (method === "GET") {
         const params = new URL(req.url, "http://localhost").searchParams;
@@ -402,46 +371,21 @@ export function createTalonHandler(
         // After a space there is nothing to complete.
         simpleQuery = complete ? rawQ : rawQ.trim();
         limit = clampLimit(params.get("limit"), complete ? 5 : defaultLimit, maxLimit);
-        offset = clampOffset(params.get("offset"));
-        sortBy = parseStrictSortBy(params.get("sort_by"));
+        shared.offset = clampOffset(params.get("offset"));
         // On an index with a field of that name, these are filters.
         if (!filterFields.has("sort")) {
-          sort = parseSort(listParam(params.get("sort")), sortFields);
+          shared.sort = parseSort(listParam(params.get("sort")), sortFields);
         }
         if (!filterFields.has("facets")) {
-          facets = parseFacets(listParam(params.get("facets")), facetFields);
+          shared.facets = parseFacets(listParam(params.get("facets")), facetFields);
         }
-        const rawPre = params.get("highlight_pre");
-        if (rawPre !== null && rawPre !== "") {
-          highlightPre = rawPre;
+        shared.highlight_pre = params.get("highlight_pre") || undefined;
+        shared.highlight_post = params.get("highlight_post") || undefined;
+        shared.snippet_chars = parseStrictUintParam("snippet_chars", params.get("snippet_chars"));
+        for (const [name, off] of SWITCH_LIST) {
+          shared[name] = parseBoolParam(name, params.get(name), off);
         }
-        const rawPost = params.get("highlight_post");
-        if (rawPost !== null && rawPost !== "") {
-          highlightPost = rawPost;
-        }
-        snippetChars = parseStrictUintParam("snippet_chars", params.get("snippet_chars"));
-        const wTitle = parseStrictWeightParam("w_title", params.get("w_title"));
-        const wCode = parseStrictWeightParam("w_code", params.get("w_code"));
-        const wBody = parseStrictWeightParam("w_body", params.get("w_body"));
-        if (wTitle !== undefined || wCode !== undefined || wBody !== undefined) {
-          fieldWeights = {
-            ...(wTitle !== undefined ? { title: wTitle } : {}),
-            ...(wCode !== undefined ? { code: wCode } : {}),
-            ...(wBody !== undefined ? { body: wBody } : {}),
-          };
-        }
-        needExactTotal = parseBoolParam("need_exact_total", params.get("need_exact_total"), false);
-        needFacets = parseBoolParam("need_facets", params.get("need_facets"), false);
-        enableProximityBoost = parseBoolParam(
-          "enable_proximity_boost",
-          params.get("enable_proximity_boost"),
-          true,
-        );
-        highlight = parseBoolParam("highlight", params.get("highlight"), false);
         includeDocs = parseBoolParam("include_docs", params.get("include_docs"), false);
-        explain = parseBoolParam("explain", params.get("explain"), false);
-        correctTypos = parseBoolParam("correct_typos", params.get("correct_typos"), false);
-        suggestSpelling = parseBoolParam("suggest_spelling", params.get("suggest_spelling"), false);
       } else {
         const contentLen = Number(req.headers.get("content-length") ?? "0");
         if (Number.isFinite(contentLen) && contentLen > maxBodyBytes) {
@@ -488,80 +432,17 @@ export function createTalonHandler(
           checkCompleteKeys(Object.keys(body), filterFields);
         }
         limit = clampLimit(body["limit"], complete ? 5 : defaultLimit, maxLimit);
-        offset = clampOffset(body["offset"]);
+        shared.offset = clampOffset(body["offset"]);
         filter = parseStrictFilterObject(body["filter"], filterFields);
-        needExactTotal = parseStrictBoolField("need_exact_total", body["need_exact_total"], false);
-        needFacets = parseStrictBoolField("need_facets", body["need_facets"], false);
-        enableProximityBoost = parseStrictBoolField(
-          "enable_proximity_boost",
-          body["enable_proximity_boost"],
-          true,
-        );
-        highlight = parseStrictBoolField("highlight", body["highlight"], false);
+        shared.sort = parseSort(body["sort"], sortFields);
+        shared.facets = parseFacets(body["facets"], facetFields);
+        for (const [name, off] of SWITCH_LIST) {
+          shared[name] = parseStrictBoolField(name, body[name], off);
+        }
         includeDocs = parseStrictBoolField("include_docs", body["include_docs"], false);
-        explain = parseStrictBoolField("explain", body["explain"], false);
-        correctTypos = parseStrictBoolField("correct_typos", body["correct_typos"], false);
-        suggestSpelling = parseStrictBoolField("suggest_spelling", body["suggest_spelling"], false);
-        sortBy = parseStrictSortBy(body["sort_by"]);
-        sort = parseSort(body["sort"], sortFields);
-        after = parseAfter(body["after"]);
-        facets = parseFacets(body["facets"], facetFields);
-        if (body["field_weights"] !== undefined && body["field_weights"] !== null) {
-          if (typeof body["field_weights"] !== "object" || Array.isArray(body["field_weights"])) {
-            throw new BadRequestError("invalid_field_weights", "field_weights must be an object");
-          }
-          const fwObj = body["field_weights"] as Record<string, unknown>;
-          const parsedFw: NonNullable<SimpleSearchOptions["field_weights"]> = {};
-          for (const key of Object.keys(fwObj)) {
-            if (key !== "title" && key !== "code" && key !== "body") {
-              throw new BadRequestError(
-                "invalid_field_weights",
-                `unknown field_weights key ${JSON.stringify(key)}`,
-              );
-            }
-            const v = fwObj[key];
-            if (v !== undefined) {
-              if (typeof v !== "number" || !Number.isFinite(v) || v < 0) {
-                throw new BadRequestError(
-                  "invalid_field_weights",
-                  `field_weights.${key} must be a finite non-negative number`,
-                );
-              }
-              parsedFw[key] = v;
-            }
-          }
-          fieldWeights = parsedFw;
-        }
-        if (body["exclude_terms"] !== undefined && body["exclude_terms"] !== null) {
-          if (
-            !Array.isArray(body["exclude_terms"]) ||
-            !body["exclude_terms"].every((x) => typeof x === "string")
-          ) {
-            throw new BadRequestError("invalid_param", "exclude_terms must be an array of strings");
-          }
-          excludeTerms = body["exclude_terms"];
-        }
-        if (body["highlight_pre"] !== undefined && body["highlight_pre"] !== null) {
-          if (typeof body["highlight_pre"] !== "string") {
-            throw new BadRequestError("invalid_param", "highlight_pre must be a string");
-          }
-          highlightPre = body["highlight_pre"];
-        }
-        if (body["highlight_post"] !== undefined && body["highlight_post"] !== null) {
-          if (typeof body["highlight_post"] !== "string") {
-            throw new BadRequestError("invalid_param", "highlight_post must be a string");
-          }
-          highlightPost = body["highlight_post"];
-        }
-        if (body["snippet_chars"] !== undefined && body["snippet_chars"] !== null) {
-          const sc = body["snippet_chars"];
-          if (typeof sc !== "number" || !Number.isInteger(sc) || sc < 0) {
-            throw new BadRequestError(
-              "invalid_param",
-              "snippet_chars must be a non-negative integer",
-            );
-          }
-          snippetChars = sc;
+        // The index says what is wrong with one of these.
+        for (const name of AS_SENT) {
+          (shared as AnyDoc)[name] = body[name] ?? undefined;
         }
 
         if ((body["q"] ?? null) !== null && (body["query"] ?? null) !== null) {
@@ -583,32 +464,7 @@ export function createTalonHandler(
         ) {
           const rawQ: unknown = body["query"];
           checkQuery(rawQ);
-          const queryCopy = { ...rawQ };
-          if (highlight && queryCopy.kind !== "match_all") {
-            queryCopy.highlight = true;
-          }
-          structuredReq = {
-            query: queryCopy,
-            filter,
-            ...(excludeTerms ? { exclude_terms: excludeTerms } : {}),
-            ...(fieldWeights ? { field_weights: fieldWeights } : {}),
-            ...(sortBy ? { sort_by: sortBy } : {}),
-            ...(sort ? { sort } : {}),
-            ...(after ? { after } : {}),
-            ...(facets ? { facets } : {}),
-            limit,
-            offset,
-            need_exact_total: needExactTotal,
-            need_facets: needFacets,
-            enable_proximity_boost: enableProximityBoost,
-            include_docs: includeDocs,
-            ...(highlightPre !== undefined ? { highlight_pre: highlightPre } : {}),
-            ...(highlightPost !== undefined ? { highlight_post: highlightPost } : {}),
-            ...(snippetChars !== undefined ? { snippet_chars: snippetChars } : {}),
-            explain,
-            correct_typos: correctTypos,
-            suggest_spelling: suggestSpelling,
-          };
+          structuredReq = { query: rawQ, ...shared, filter, limit };
         } else {
           throw new BadRequestError(
             "missing_query",
@@ -649,7 +505,9 @@ export function createTalonHandler(
         ({ filter, limit, decided } = decision);
       }
       // Its count would show what the filter of `authorize` hides.
-      const hidden = facets?.map(facetField).find((name) => decided.includes(name as string));
+      const hidden = shared.facets
+        ?.map(facetField)
+        .find((name) => decided.includes(name as string));
       if (hidden !== undefined) {
         throw new BadRequestError(
           "invalid_param",
@@ -661,31 +519,11 @@ export function createTalonHandler(
         const completions = await resolved.complete(simpleQuery ?? "", { limit, filter });
         return jsonResponse(200, { completions }, corsOrigin);
       }
+      const opts = { ...shared, include_docs: includeDocs, filter, limit };
       const result =
         structuredReq !== undefined
-          ? await resolved.searchStructured({ ...structuredReq, filter, limit, offset })
-          : await resolved.search(simpleQuery ?? "", {
-              limit,
-              offset,
-              filter,
-              ...(excludeTerms ? { exclude_terms: excludeTerms } : {}),
-              ...(fieldWeights ? { field_weights: fieldWeights } : {}),
-              ...(sortBy ? { sort_by: sortBy } : {}),
-              ...(sort ? { sort } : {}),
-              ...(after ? { after } : {}),
-              ...(facets ? { facets } : {}),
-              need_exact_total: needExactTotal,
-              need_facets: needFacets,
-              enable_proximity_boost: enableProximityBoost,
-              highlight,
-              include_docs: includeDocs,
-              ...(highlightPre !== undefined ? { highlight_pre: highlightPre } : {}),
-              ...(highlightPost !== undefined ? { highlight_post: highlightPost } : {}),
-              ...(snippetChars !== undefined ? { snippet_chars: snippetChars } : {}),
-              explain,
-              correct_typos: correctTypos,
-              suggest_spelling: suggestSpelling,
-            });
+          ? await resolved.searchStructured({ ...structuredReq, ...opts })
+          : await resolved.search(simpleQuery ?? "", opts);
       return jsonResponse(200, result, corsOrigin);
     } catch (err) {
       const unusable = err instanceof AuthorizeError ? err.message : refusedField(err, decided);

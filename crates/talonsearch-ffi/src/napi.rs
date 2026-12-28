@@ -8,7 +8,7 @@
 //! Safety guarantees across the JS/Node boundary:
 //! - Engine handles are opaque `napi_external` values wrapping `RwLock<Option<TalonEngine>>` with
 //!   a GC finalizer (impossible to forge from JS, idempotent double-close, no leak on GC).
-//! - `searchFast` verifies exact TypedArray element types (`BigUint64Array` / `Float32Array`) and
+//! - `searchCustomer` verifies exact TypedArray element types (`BigUint64Array` / `Float32Array`) and
 //!   lengths before writing a single byte.
 //! - Every callback catches Rust panics (`catch_unwind`) and turns them into JS exceptions.
 
@@ -447,22 +447,18 @@ unsafe extern "C" fn cb_open_read_only_live(env: NapiEnv, info: NapiCallbackInfo
 
 unsafe extern "C" fn cb_search_fast(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
     guard_napi(env, || {
-        let Some((argv, argc)) = get_args::<12>(env, info) else {
-            return throw_msg(env, "searchFast: invalid arguments");
+        let Some((argv, argc)) = get_args::<8>(env, info) else {
+            return throw_msg(env, "searchCustomer: invalid arguments");
         };
-        if argc < 12 {
-            return throw_msg(env, "searchFast: expected 12 arguments");
+        if argc < 8 {
+            return throw_msg(env, "searchCustomer: expected 8 arguments");
         }
         let Some(ext) = read_external(env, argv[0]) else {
-            return throw_type_msg(env, "searchFast: invalid or forged index handle");
+            return throw_type_msg(env, "searchCustomer: invalid or forged index handle");
         };
         let limit = read_u32(env, argv[2]).unwrap_or(20);
         let flags = read_u32(env, argv[3]).unwrap_or(0);
-        let tenant_id = read_u32(env, argv[4]).unwrap_or(0);
-        let year_min = read_u32(env, argv[5]).unwrap_or(0);
-        let year_max = read_u32(env, argv[6]).unwrap_or(0);
-        let status = read_optional_string(env, argv[7]);
-        let category = read_optional_string(env, argv[8]);
+        let customer = read_u32(env, argv[4]).unwrap_or(0);
 
         let (mut ids_ty, mut scores_ty, mut total_ty) = (-1, -1, -1);
         let (mut ids_len, mut scores_len, mut total_len) = (0usize, 0usize, 0usize);
@@ -470,7 +466,7 @@ unsafe extern "C" fn cb_search_fast(env: NapiEnv, info: NapiCallbackInfo) -> Nap
             (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
         if (fns().get_typedarray_info)(
             env,
-            argv[9],
+            argv[5],
             &mut ids_ty,
             &mut ids_len,
             &mut ids_ptr,
@@ -479,7 +475,7 @@ unsafe extern "C" fn cb_search_fast(env: NapiEnv, info: NapiCallbackInfo) -> Nap
         ) != NAPI_OK
             || (fns().get_typedarray_info)(
                 env,
-                argv[10],
+                argv[6],
                 &mut scores_ty,
                 &mut scores_len,
                 &mut scores_ptr,
@@ -488,7 +484,7 @@ unsafe extern "C" fn cb_search_fast(env: NapiEnv, info: NapiCallbackInfo) -> Nap
             ) != NAPI_OK
             || (fns().get_typedarray_info)(
                 env,
-                argv[11],
+                argv[7],
                 &mut total_ty,
                 &mut total_len,
                 &mut total_ptr,
@@ -496,7 +492,7 @@ unsafe extern "C" fn cb_search_fast(env: NapiEnv, info: NapiCallbackInfo) -> Nap
                 ptr::null_mut(),
             ) != NAPI_OK
         {
-            return throw_type_msg(env, "searchFast: output buffers must be typed arrays");
+            return throw_type_msg(env, "searchCustomer: output buffers must be typed arrays");
         }
         if ids_ty != NAPI_BIGUINT64_ARRAY
             || scores_ty != NAPI_FLOAT32_ARRAY
@@ -504,7 +500,7 @@ unsafe extern "C" fn cb_search_fast(env: NapiEnv, info: NapiCallbackInfo) -> Nap
         {
             return throw_type_msg(
                 env,
-                "searchFast: expected BigUint64Array (outIds), Float32Array (outScores), BigUint64Array (outTotal)",
+                "searchCustomer: expected BigUint64Array (outIds), Float32Array (outScores), BigUint64Array (outTotal)",
             );
         }
         let lim = (limit as usize).clamp(1, FAST_MAX_LIMIT);
@@ -515,12 +511,12 @@ unsafe extern "C" fn cb_search_fast(env: NapiEnv, info: NapiCallbackInfo) -> Nap
             || scores_ptr.is_null()
             || total_ptr.is_null()
         {
-            return throw_msg(env, "searchFast: output typed arrays are too small");
+            return throw_msg(env, "searchCustomer: output typed arrays are too small");
         }
 
         let guard = ext.slot.read();
         let Some(engine) = guard.as_ref() else {
-            return throw_msg(env, "searchFast: TalonNativeIndex has been closed");
+            return throw_msg(env, "searchCustomer: TalonNativeIndex has been closed");
         };
         let ids_slice = std::slice::from_raw_parts_mut(ids_ptr.cast::<u64>(), lim);
         let scores_slice = std::slice::from_raw_parts_mut(scores_ptr.cast::<f32>(), lim);
@@ -532,17 +528,13 @@ unsafe extern "C" fn cb_search_fast(env: NapiEnv, info: NapiCallbackInfo) -> Nap
                 q_str,
                 limit,
                 flags,
-                tenant_id,
-                year_min,
-                year_max,
-                status.as_deref(),
-                category.as_deref(),
+                customer,
                 ids_slice,
                 scores_slice,
                 total_ref,
             )
         }) else {
-            return throw_msg(env, "searchFast: query must be a string");
+            return throw_msg(env, "searchCustomer: query must be a string");
         };
         let count = match count {
             Ok(n) => n,
@@ -731,7 +723,9 @@ pub unsafe extern "C" fn napi_register_module_v1(env: NapiEnv, exports: NapiValu
         (c"open", cb_open),
         (c"upgrade", cb_upgrade),
         (c"openReadOnlyLive", cb_open_read_only_live),
-        (c"searchFast", cb_search_fast),
+        // Like the C function, it gets a new name when its arguments change. The client asks for the name that it
+        // knows, so another version is refused when it is loaded.
+        (c"searchCustomer", cb_search_fast),
         (c"execJson", cb_exec_json),
         (c"execJsonSeveral", cb_exec_json_several),
         (c"searchIds", cb_search_ids),

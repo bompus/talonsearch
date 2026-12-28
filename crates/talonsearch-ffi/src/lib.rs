@@ -10,17 +10,14 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use talonsearch_core::doc::{
-    CompleteRequest, Completions, DocInput, FieldWeights, FilterSpec, ParsedSearchRequest,
-    SearchRequest, SearchResponse, SortBy,
-};
+use talonsearch_core::doc::{Completions, DocInput, FilterSpec, SearchRequest, SearchResponse};
 use talonsearch_core::parser::parse_query_for;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::{
     default_threads, is_damaged, is_search_timeout, is_search_too_large, pack_json, read_json,
     spelling_hint, write_answer, CompleteBody, DocMapper, DocPatch, DocRef, IdsRequest, IndexSizes,
-    Mapped, MatchingIds, SearchBody, SeveralIndexes, SyncReport, TalonEngine,
+    Mapped, MatchingIds, PlainDoc, SearchBody, SeveralIndexes, SyncReport, TalonEngine,
 };
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -84,20 +81,34 @@ fn not_null<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
     T::deserialize(d).map(Some)
 }
 
+/// As [`not_null`]. The documents of an index without settings have three fields, and any other is refused.
+fn plain_doc<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<DocInput>, D::Error> {
+    PlainDoc::deserialize(d).map(|doc| Some(doc.into()))
+}
+
+fn plain_docs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<DocInput>, D::Error> {
+    Vec::<PlainDoc>::deserialize(d).map(|docs| docs.into_iter().map(DocInput::from).collect())
+}
+
+fn some_plain_docs<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<DocInput>>, D::Error> {
+    plain_docs(d).map(Some)
+}
+
 /// Refuses unknown fields, because it does not see that one of them is repeated.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum FfiCommand {
-    Search {
-        request: SearchRequest,
-    },
-    SearchParsed(ParsedSearchRequest),
-    Complete(CompleteRequest),
+    /// The body of the server's `POST /indexes/:name/search`.
+    Search(Box<SearchBody>),
+    /// The body of `POST /indexes/:name/complete`.
+    Complete(CompleteBody),
     /// One `doc`, or many in `docs`. The engine picks the write path for the batch size.
     Upsert {
-        #[serde(default, deserialize_with = "not_null")]
+        #[serde(default, deserialize_with = "plain_doc")]
         doc: Option<DocInput>,
-        #[serde(default, deserialize_with = "not_null")]
+        #[serde(default, deserialize_with = "some_plain_docs")]
         docs: Option<Vec<DocInput>>,
     },
     #[serde(skip)]
@@ -110,6 +121,7 @@ pub(crate) enum FfiCommand {
     },
     SyncPut {
         sync_id: String,
+        #[serde(deserialize_with = "plain_docs")]
         docs: Vec<DocInput>,
     },
     SyncCommit {
@@ -254,9 +266,6 @@ fn answer_search(
         Ok(request) => request,
         Err(msg) => return FfiResponse::err_code("invalid_request", msg),
     };
-    if let Some(Err(msg)) = request.field_weights.as_ref().map(FieldWeights::validate) {
-        return FfiResponse::err_code("invalid_field_weights", msg);
-    }
     found(search(&request), |r| {
         FfiResponse::ok_search(Mapped { mapper: Arc::clone(mapper), inner: r })
     })
@@ -367,14 +376,8 @@ fn read_mapped_command(mapper: &DocMapper, mut v: Value) -> Result<FfiCommand, S
         }
         "get_doc" => Ok(FfiCommand::GetDoc { id: mapper.parse_ref(&take("id")?)? }),
         "get_docs" => Ok(FfiCommand::GetDocs { ids: mapper.parse_ids(&take("ids")?)? }),
-        "search_parsed" | "complete" => {
+        "search" | "complete" => {
             mapper.rewrite_search(&mut v)?;
-            serde_json::from_value(v).map_err(|e| e.to_string())
-        }
-        "search" => {
-            if let Some(r) = v.get_mut("request") {
-                mapper.rewrite_search(r)?;
-            }
             serde_json::from_value(v).map_err(|e| e.to_string())
         }
         _ => serde_json::from_value(v).map_err(|e| e.to_string()),
@@ -383,14 +386,14 @@ fn read_mapped_command(mapper: &DocMapper, mut v: Value) -> Result<FfiCommand, S
 
 pub(crate) fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse {
     match cmd {
-        FfiCommand::Search { request } => {
-            answer_search(engine.mapper(), Ok(request), |r| engine.search(r))
-        }
-        FfiCommand::SearchParsed(req) => {
-            let request = req.into_search_request(engine.mapper());
+        FfiCommand::Search(body) => {
+            let request = body.into_search_request(engine.mapper());
             answer_search(engine.mapper(), request, |r| engine.search(r))
         }
-        FfiCommand::Complete(req) => answer_complete(engine.complete(&req)),
+        FfiCommand::Complete(body) => match body.into_complete_request(engine.mapper()) {
+            Ok(request) => answer_complete(engine.complete(&request)),
+            Err(e) => FfiResponse::err_code("invalid_request", e),
+        },
         FfiCommand::Upsert { doc: Some(_), docs: Some(_) } => {
             FfiResponse::err_code("invalid_request", both("upsert", "doc", "docs"))
         }
@@ -475,6 +478,25 @@ fn read_large_upsert(mapper: &DocMapper, raw: &str) -> Option<FfiCommand> {
     Some(FfiCommand::Upsert { doc: None, docs: Some(docs) })
 }
 
+/// Reads a command for an index without settings, whose documents and IDs need no translation. The other way
+/// explains what is wrong with those that it does not take.
+fn read_plain(mapper: &DocMapper, raw: &str) -> Option<FfiCommand> {
+    let command = serde_json::from_str(raw).ok()?;
+    let is_exact = match &command {
+        FfiCommand::Upsert { doc, docs } => {
+            doc.iter().chain(docs.iter().flatten()).all(|doc| mapper.is_exact(doc.id))
+        }
+        FfiCommand::SyncPut { docs, .. } => docs.iter().all(|doc| mapper.is_exact(doc.id)),
+        FfiCommand::Delete { id, ids } => {
+            id.iter().chain(ids.iter().flatten()).all(|id| mapper.is_exact(id.id))
+        }
+        FfiCommand::GetDoc { id } => mapper.is_exact(id.id),
+        FfiCommand::GetDocs { ids } => ids.iter().all(|id| mapper.is_exact(id.id)),
+        _ => true,
+    };
+    is_exact.then_some(command)
+}
+
 /// The answer as JSON.
 fn to_json(answer: FfiResponse) -> Vec<u8> {
     if let Some(Mapped { mapper, inner }) = answer.search {
@@ -508,7 +530,7 @@ pub extern "C" fn talon_from_javascript() {
 pub(crate) fn exec_json(engine: &TalonEngine, raw: &str) -> Vec<u8> {
     let mapper = caller_mapper(engine.mapper());
     let typed = if mapper.is_plain() {
-        read_large_upsert(mapper, raw).or_else(|| serde_json::from_str::<FfiCommand>(raw).ok())
+        read_large_upsert(mapper, raw).or_else(|| read_plain(mapper, raw))
     } else {
         None
     };
@@ -553,11 +575,7 @@ pub(crate) fn parse_schema_str(raw: Option<&str>) -> Result<IndexSchema, String>
 
 const FLAG_EXACT_TOTAL: u32 = 1;
 const FLAG_PROXIMITY_BOOST: u32 = 2;
-const FLAG_HAS_TENANT: u32 = 4;
-const FLAG_HAS_YEAR_MIN: u32 = 8;
-const FLAG_HAS_YEAR_MAX: u32 = 16;
-/// Three bits: 0 relevance, 1 ID ascending, 2 ID descending, 3 newest year first, 4 oldest first.
-pub(crate) const FLAG_SORT_SHIFT: u32 = 5;
+const FLAG_HAS_CUSTOMER: u32 = 4;
 
 #[expect(clippy::too_many_arguments, reason = "shared zero-JSON search helper for C-ABI and N-API")]
 pub(crate) fn run_search_fast(
@@ -565,11 +583,7 @@ pub(crate) fn run_search_fast(
     q_str: &str,
     limit: u32,
     flags: u32,
-    tenant_id: u32,
-    year_min: u32,
-    year_max: u32,
-    status: Option<&str>,
-    category: Option<&str>,
+    customer: u32,
     out_ids: &mut [u64],
     out_scores: &mut [f32],
     out_total: &mut u64,
@@ -582,23 +596,12 @@ pub(crate) fn run_search_fast(
     let mut req = parse_query_for(q_str, lim, engine.mapper());
     req.need_exact_total = (flags & FLAG_EXACT_TOTAL) != 0;
     req.enable_proximity_boost = (flags & FLAG_PROXIMITY_BOOST) != 0;
-    req.filter = FilterSpec {
-        tenant_id: ((flags & FLAG_HAS_TENANT) != 0).then_some(tenant_id),
-        year_min: ((flags & FLAG_HAS_YEAR_MIN) != 0).then_some(year_min),
-        year_max: ((flags & FLAG_HAS_YEAR_MAX) != 0).then_some(year_max),
-        status: status.map(ToOwned::to_owned),
-        category: category.map(ToOwned::to_owned),
-        ..FilterSpec::default()
-    };
-
-    req.sort_by = match (flags >> FLAG_SORT_SHIFT) & 7 {
-        1 => SortBy::IdAsc,
-        2 => SortBy::IdDesc,
-        3 => SortBy::YearDesc,
-        4 => SortBy::YearAsc,
-        _ => SortBy::Relevance,
-    };
-
+    if (flags & FLAG_HAS_CUSTOMER) != 0 {
+        if engine.schema().fields.customer().is_none() {
+            return Err("this index has no field with the word `customer` to filter by".into());
+        }
+        req.filter.tenant_id = Some(customer);
+    }
     req.check_size()?;
     let resp = engine.search(&req).map_err(|e| e.to_string())?;
     *out_total = resp.total_hits;
@@ -793,25 +796,24 @@ pub unsafe extern "C" fn talon_open_read_only_live(index_dir: *const c_char) -> 
     })
 }
 
+/// When its arguments change, so does its name. A client and a library that do not fit then fail while the client
+/// loads the library, and not in a call.
+///
 /// Zero-JSON binary search fast path writing top-K `(id, score)` directly into caller-owned
-/// buffers (`out_ids`, `out_scores`, `out_total`). Returns hit count written (up to `limit`).
+/// buffers (`out_ids`, `out_scores`, `out_total`). Returns hit count written (up to `limit`). `flags` adds up
+/// 1 for the exact total, 2 for the bonus of words close together, and 4 to search only `customer`.
 ///
 /// # Safety
-/// `handle` must be live; `query` must be valid NUL-terminated UTF-8; `status`/`category` may be null
-/// or valid NUL-terminated UTF-8; `out_ids` and `out_scores` must have capacity >= `limit`; `out_total`
-/// must be valid for writing one `u64`.
+/// `handle` must be live; `query` must be valid NUL-terminated UTF-8; `out_ids` and `out_scores` must have
+/// capacity >= `limit`; `out_total` must be valid for writing one `u64`.
 #[no_mangle]
 #[expect(unsafe_code, reason = "zero-JSON C-ABI fast path writes directly to caller typed arrays")]
-pub unsafe extern "C" fn talon_search_fast(
+pub unsafe extern "C" fn talon_search_customer(
     handle: *mut TalonEngine,
     query: *const c_char,
     limit: u32,
     flags: u32,
-    tenant_id: u32,
-    year_min: u32,
-    year_max: u32,
-    status: *const c_char,
-    category: *const c_char,
+    customer: u32,
     out_ids: *mut u64,
     out_scores: *mut f32,
     out_total: *mut u64,
@@ -825,7 +827,7 @@ pub unsafe extern "C" fn talon_search_fast(
         || out_scores.is_null()
         || out_total.is_null()
     {
-        set_last_error("null pointer passed to talon_search_fast");
+        set_last_error("null pointer passed to talon_search_customer");
         return 0;
     }
     if limit == 0 {
@@ -844,20 +846,6 @@ pub unsafe extern "C" fn talon_search_fast(
                 return 0;
             }
         };
-        let st = match cstr_strict(status) {
-            Ok(s) => s,
-            Err(e) => {
-                set_last_error(e);
-                return 0;
-            }
-        };
-        let cat = match cstr_strict(category) {
-            Ok(s) => s,
-            Err(e) => {
-                set_last_error(e);
-                return 0;
-            }
-        };
         let lim = (limit as usize).clamp(1, FAST_MAX_LIMIT);
         let ids_slice = std::slice::from_raw_parts_mut(out_ids, lim);
         let scores_slice = std::slice::from_raw_parts_mut(out_scores, lim);
@@ -867,11 +855,7 @@ pub unsafe extern "C" fn talon_search_fast(
             q_str,
             limit,
             flags,
-            tenant_id,
-            year_min,
-            year_max,
-            st,
-            cat,
+            customer,
             ids_slice,
             scores_slice,
             &mut *out_total,
@@ -884,7 +868,7 @@ pub unsafe extern "C" fn talon_search_fast(
         n
     } else {
         *out_total = 0;
-        set_last_error("internal panic inside talon_search_fast");
+        set_last_error("internal panic inside talon_search_customer");
         0
     }
 }
@@ -1073,13 +1057,16 @@ pub unsafe extern "C" fn talon_close(handle: *mut TalonEngine) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     /// Every command, on an index without settings and on one with them, which are read in two ways.
     #[test]
     fn a_command_with_a_field_that_it_does_not_know_does_nothing() {
         let dir = std::env::temp_dir().join(format!("talon_ffi_unknown_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        for (name, schema) in [("plain", "{}"), ("own", r#"{"fields":{"status":"state"}}"#)] {
+        for (name, schema) in
+            [("plain", "{}"), ("own", r#"{"fields":{"title":"title","state":"filter"}}"#)]
+        {
             let schema = parse_schema_str(Some(schema)).unwrap();
             let engine = TalonEngine::create_empty(&dir.join(name), schema).unwrap();
             let ask = |command: &str| -> Value {
@@ -1090,13 +1077,7 @@ mod tests {
             let begun = ask(r#"{"op":"sync_begin"}"#);
             let id = begun["sync_id"].as_str().unwrap();
             let commands: Vec<(&str, String, &str, &str)> = vec![
-                (
-                    "search",
-                    r#""request":{"query":{"kind":"match_all"}}"#.into(),
-                    "requst",
-                    "request",
-                ),
-                ("search_parsed", r#""q":"mug""#.into(), "filtr", "filter"),
+                ("search", r#""q":"mug""#.into(), "filtr", "filter"),
                 ("complete", r#""q":"mu""#.into(), "filtr", "filter"),
                 ("upsert", r#""docs":[{"id":3}]"#.into(), "dosc", "doc"),
                 ("update", r#""docs":[{"id":1,"title":"cup"}]"#.into(), "chnges", "changes"),
@@ -1162,18 +1143,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// As over HTTP: a document of an index without settings has an ID, a title and a body.
+    #[test]
+    fn an_index_without_settings_refuses_other_fields_in_every_write() {
+        let dir = std::env::temp_dir().join(format!("talon_ffi_plain_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+        let ask = |command: &str| -> Value {
+            serde_json::from_slice(&exec_json(&engine, command)).unwrap()
+        };
+        let sync = ask(r#"{"op":"sync_begin"}"#)["sync_id"].as_str().unwrap().to_owned();
+        let many = (10..3_000).map(|id| format!(r#",{{"id":{id},"body":"mug"}}"#));
+        let many = many.collect::<Vec<_>>().concat();
+        for field in ["tenant_id", "category", "status", "year", "code", "extra", "key"] {
+            for value in ["7", r#""7""#, "null"] {
+                let doc = format!(r#"{{"id":1,"title":"Mug","{field}":{value}}}"#);
+                for command in [
+                    format!(r#"{{"op":"upsert","doc":{doc}}}"#),
+                    format!(r#"{{"op":"upsert","docs":[{doc}]}}"#),
+                    format!(r#"{{"op":"upsert","docs":[{doc}{many}]}}"#),
+                    format!(r#"{{"op":"sync_put","sync_id":"{sync}","docs":[{doc}]}}"#),
+                    format!(r#"{{"op":"update","docs":[{doc}]}}"#),
+                ] {
+                    let said = ask(&command);
+                    // An update of a document that is not there writes nothing either.
+                    let why = said["error"].as_str().unwrap_or_default();
+                    let is_refused = why.contains(&format!("unknown field `{field}`"));
+                    assert!(is_refused || said["missing"] == json!([1]), "{field}: {said}");
+                }
+            }
+        }
+        assert_eq!(engine.sizes().documents, 0);
+        // What JavaScript may have rounded is refused in the short form of a command too.
+        let mapper = engine.mapper().for_javascript();
+        for id in [1u64 << 53, (1 << 53) - 1] {
+            for command in [
+                format!(r#"{{"op":"upsert","doc":{{"id":{id}}}}}"#),
+                format!(r#"{{"op":"upsert","docs":[{{"id":1}},{{"id":{id}}}]}}"#),
+                format!(r#"{{"op":"sync_put","sync_id":"{sync}","docs":[{{"id":{id}}}]}}"#),
+                format!(r#"{{"op":"delete","id":{id}}}"#),
+                format!(r#"{{"op":"delete","ids":[1,{id}]}}"#),
+                format!(r#"{{"op":"get_doc","id":{id}}}"#),
+                format!(r#"{{"op":"get_docs","ids":[{id}]}}"#),
+            ] {
+                let is_right = id < 1 << 53;
+                assert_eq!(read_plain(mapper, &command).is_some(), is_right, "{command}");
+                let long = read_json(command.as_bytes()).unwrap();
+                assert_eq!(read_mapped_command(mapper, long).is_ok(), is_right, "{command}");
+            }
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn a_plain_index_refuses_the_inner_form_of_own_filters() {
         let dir = std::env::temp_dir().join(format!("talon_ffi_own_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let engine = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
-        for command in [
-            r#"{"op":"search_parsed","query":"*","filter":{"own":[]}}"#,
-            r#"{"op":"complete","q":"a","filter":{"own":[]}}"#,
-            r#"{"op":"sync_begin","filter":{"own":[]}}"#,
+        for (filter, name) in [
+            (r#"{"own":[]}"#, "`own`"),
+            (r#"{"by":7}"#, "`by`"),
+            (r#"{"filter":{}}"#, "`filter`"),
+            (r#"{"filter":{"brand":"Acme"}}"#, "`filter`"),
         ] {
-            let said = String::from_utf8(exec_json(&engine, command)).unwrap();
-            assert!(said.contains(r#""ok":false"#) && said.contains("`own`"), "{said}");
+            for command in
+                [r#""op":"search","q":"*""#, r#""op":"complete","q":"a""#, r#""op":"sync_begin""#]
+            {
+                let command = format!(r#"{{{command},"filter":{filter}}}"#);
+                let said = String::from_utf8(exec_json(&engine, &command)).unwrap();
+                assert!(said.contains(r#""ok":false"#) && said.contains(name), "{said}");
+            }
+            let packed = search_ids_packed(&engine, &format!(r#"{{"q":"*","filter":{filter}}}"#));
+            let said: Vec<u8> = packed.into_iter().flat_map(u64::to_le_bytes).collect();
+            let said = String::from_utf8_lossy(&said);
+            assert!(said.contains(r#""ok":false"#) && said.contains(name), "{said}");
         }
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1183,9 +1227,8 @@ mod tests {
     #[test]
     fn a_command_that_repeats_a_field_is_refused() {
         let dir = std::env::temp_dir().join(format!("talon_ffi_repeated_{}", std::process::id()));
-        for (name, schema, tenant) in
-            [("plain", "{}", "tenant_id"), ("own", r#"{"fields":{"tenant_id":"shop"}}"#, "shop")]
-        {
+        let own = r#"{"fields":{"shop":"customer","title":"title"}}"#;
+        for (name, schema, tenant) in [("plain", "{}", "body"), ("own", own, "shop")] {
             let _ = std::fs::remove_dir_all(dir.join(name));
             let schema = parse_schema_str(Some(schema)).unwrap();
             let engine = TalonEngine::create_empty(&dir.join(name), schema).unwrap();
@@ -1194,15 +1237,10 @@ mod tests {
             assert!(exec_json(&engine, &doc).starts_with(br#"{"ok":true"#));
             let twice = format!(r#"{{"{tenant}":1,"{tenant}":2}}"#);
             for (command, field) in [
-                (format!(r#"{{"op":"search_parsed","query":"mug","filter":{twice}}}"#), tenant),
+                (format!(r#"{{"op":"search","q":"mug","filter":{twice}}}"#), tenant),
+                (r#"{"op":"search","q":"mug","filter":{},"filter":{}}"#.into(), "filter"),
                 (
-                    r#"{"op":"search_parsed","query":"mug","filter":{},"filter":{}}"#.into(),
-                    "filter",
-                ),
-                (
-                    format!(
-                        r#"{{"op":"search","request":{{"query":{{"kind":"match_all"}},"filter":{twice}}}}}"#
-                    ),
+                    format!(r#"{{"op":"search","query":{{"kind":"match_all"}},"filter":{twice}}}"#),
                     tenant,
                 ),
                 (format!(r#"{{"op":"complete","q":"mu","filter":{twice}}}"#), tenant),
@@ -1213,11 +1251,11 @@ mod tests {
                 (format!(r#"{{"op":"update","id":1,"changes":{twice}}}"#), tenant),
                 (
                     format!(
-                        r#"{{"op":"search","request":{{"query":{{"kind":"match_all"}}}},"filter":{{"{tenant}":1}},"filter":{{}}}}"#
+                        r#"{{"op":"search","query":{{"kind":"match_all"}},"filter":{{"{tenant}":1}},"filter":{{}}}}"#
                     ),
                     "filter",
                 ),
-                (r#"{"op":"search_parsed","query":"mug","x":1,"x":2}"#.into(), "x"),
+                (r#"{"op":"search","q":"mug","x":1,"x":2}"#.into(), "x"),
                 (r#"{"op":"complete","q":"mu","x":1,"x":2}"#.into(), "x"),
                 (r#"{"op":"upsert","docs":[],"x":1,"x":2}"#.into(), "x"),
                 (r#"{"op":"sync_put","sync_id":"a","docs":[],"x":1,"x":2}"#.into(), "x"),
@@ -1242,8 +1280,8 @@ mod tests {
                 );
             }
             assert_eq!(engine.sizes().documents, 1);
-            let schema = parse_schema_str(Some(r#"{"fields":{"tenant_id":"a","tenant_id":"b"}}"#));
-            assert!(schema.unwrap_err().contains("duplicate field `tenant_id`"));
+            let schema = parse_schema_str(Some(r#"{"fields":{"a":"text","a":"code"}}"#));
+            assert!(schema.unwrap_err().contains("duplicate field `a`"));
         }
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1280,7 +1318,7 @@ mod tests {
     fn a_sync_with_a_filter_on_a_damaged_field_says_so() {
         let dir = std::env::temp_dir().join(format!("talon_ffi_field_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let schema = serde_json::from_str(r#"{"filters":{"brand":"text"}}"#).unwrap();
+        let schema = serde_json::from_str(r#"{"fields":{"brand":"filter"}}"#).unwrap();
         let engine = TalonEngine::create_empty(&dir, schema).unwrap();
         exec_json(&engine, r#"{"op":"upsert","docs":[{"id":2,"brand":"x"}]}"#);
         engine.flush_l0(1).unwrap();

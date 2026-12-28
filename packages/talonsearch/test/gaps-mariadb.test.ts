@@ -15,12 +15,17 @@ describe.skipIf(!MARIADB_DIR)("MariaDB, rare cases", () => {
   }, 60_000);
   afterAll(() => db.process.kill("SIGKILL"));
 
-  /** `serve` for one table whose columns are all stored. */
+  /** `serve` for one table that has a title and keeps these columns. */
   const served = (table: string, columns: string[]): string =>
     project(`gaps-${table}`, {
       http: "none",
       http_unix: "s.sock",
-      indexes: { [table]: { stored: columns, source: { url: "$DATABASE_URL", table } } },
+      indexes: {
+        [table]: {
+          fields: { title: "title", ...Object.fromEntries(columns.map((name) => [name, "keep"])) },
+          source: { url: "$DATABASE_URL", table },
+        },
+      },
     });
   const titles = (dir: string): unknown[] =>
     Object.values(documents(dir))

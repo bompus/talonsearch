@@ -263,7 +263,7 @@ impl World {
         let dir = std::env::temp_dir().join(format!("talon_combined_{}_{}", name[0], name[1]));
         let _ = std::fs::remove_dir_all(&dir);
         let synonyms = seed % 2 == 0;
-        let mut schema = IndexSchema { stemmer, ..IndexSchema::default() };
+        let mut schema = IndexSchema { language: stemmer, ..IndexSchema::default() };
         if synonyms {
             schema.synonyms = vec![vec!["lamp".into(), "lantern".into()]];
         }
@@ -306,7 +306,7 @@ impl World {
     }
 
     fn analyzer(&self) -> Analyzer {
-        Analyzer::new(self.engine.schema().stemmer)
+        Analyzer::new(self.engine.schema().language)
     }
 
     /// The stems that one word of a search stands for.
@@ -1097,7 +1097,7 @@ fn a_cut_phrase_finds_what_like_finds() {
             .collect();
         let dir = std::env::temp_dir().join(format!("talon_like_{seed}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let schema = IndexSchema { stemmer, ..IndexSchema::default() };
+        let schema = IndexSchema { language: stemmer, ..IndexSchema::default() };
         let engine = TalonEngine::create_empty(&dir, schema).unwrap();
         for part in docs.chunks(1_200) {
             engine.upsert_batch_live(part.to_vec()).unwrap();
@@ -1226,7 +1226,7 @@ fn a_cut_phrase_finds_and_marks_other_forms() {
         let mut none = parse_query("\"*zz leav*\"", 9);
         none.explain = true;
         let why = engine.search(&none).unwrap().no_hits.unwrap();
-        assert_eq!(why.reason, "no document has `*zz` in title, code, body");
+        assert_eq!(why.reason, "no document has `*zz` in title, body");
         assert_eq!(why.words[1].word, "leav*");
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);
@@ -1702,10 +1702,14 @@ fn expanded_searches_give_the_same_answers_with_or_without_workers() {
         engine.ingest_segment_from_docs(part, 1).unwrap();
     }
     for q in ["handbok~1", "*andb*", "pol*", "\"paid leave\""] {
-        let parsed: ParsedSearchRequest = serde_json::from_value(serde_json::json!({
-            "q": q, "profile": true, "limit": 5, "need_exact_total": true, "need_facets": true
-        }))
-        .unwrap();
+        let parsed = ParsedSearchRequest {
+            query: q.to_owned(),
+            profile: true,
+            limit: 5,
+            need_exact_total: true,
+            need_facets: true,
+            ..ParsedSearchRequest::default()
+        };
         let req = parsed.into_search_request(engine.mapper()).unwrap();
         let search = |parallel| {
             super::FORCE_THREADS.set(Some(parallel));

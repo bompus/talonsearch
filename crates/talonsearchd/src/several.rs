@@ -182,7 +182,8 @@ pub(crate) fn dispatch(
         let started = Instant::now();
         let found = indexes.search(&req);
         let took = started.elapsed();
-        reg.slow.add(&names.join(","), &req, took, found.as_ref().map(|found| found.total_hits));
+        let hits = found.as_ref().map(|found| found.total_hits);
+        reg.slow.add(&names.join(","), mapper, &req, took, hits);
         if found.is_ok() {
             reg.several.add(&req.query, took);
         }
@@ -235,8 +236,8 @@ mod tests {
         for (field, first, second) in [
             ("indexes", r#"["b"]"#, r#"["b"]"#),
             ("q", r#""mug""#, r#""cup""#),
-            ("filter", r#"{"tenant_id":1}"#, "{}"),
-            ("unset_filters", r#"["tenant_id"]"#, "[]"),
+            ("filter", r#"{"shop":1}"#, "{}"),
+            ("unset_filters", r#"["shop"]"#, "[]"),
         ] {
             let body = format!(r#"{{"indexes":["a"],"{field}":{first},"{field}":{second}}}"#);
             let why = names_and_rest(body.as_bytes()).unwrap_err();

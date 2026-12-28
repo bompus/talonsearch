@@ -86,8 +86,15 @@ export function databaseSuite(
       expect(drafted.err).toContain("password_hash");
       const file = path.join(dir, "talonsearch.json");
       const config = JSON.parse(fs.readFileSync(file, "utf8"));
-      expect(config.indexes.products.id_type).toBe("string");
-      expect(config.indexes.products.fields.body).toEqual(["description", "summary"]);
+      expect(config.indexes.products.fields).toEqual({
+        id: "text_id",
+        name: "title",
+        summary: "text",
+        description: "text",
+        account_id: "customer",
+        state: "filter",
+        created_at: "date",
+      });
       expect(config.indexes.products.source).toEqual({
         url: "$DATABASE_URL",
         table: "products",
@@ -97,12 +104,12 @@ export function databaseSuite(
 
       const port = await freePort();
       config.http = `127.0.0.1:${port}`;
-      config.indexes.products.stored = ["price", "attrs", "in_stock", "summary", "description"];
-      config.indexes.products.filters = { price: "number", tags: "text", in_stock: "boolean" };
+      const more = { price: "number", attrs: "keep", tags: "filter", in_stock: "filter" };
+      Object.assign(config.indexes.products.fields, more);
       delete config.indexes.notes;
-      config.indexes.notes_big.fields.body = ["intro", "body"];
+      config.indexes.notes_big.fields.intro = "text";
       config.indexes.notes_by_maker = {
-        fields: { body: "maker" },
+        fields: { title: "title", maker: "text" },
         source: {
           url: "$DATABASE_URL",
           query:
@@ -120,7 +127,7 @@ export function databaseSuite(
         name: "Enamel Mug",
         price: 12.5,
         account_id: 7,
-        in_stock: pg ? true : 1,
+        in_stock: true,
       });
       expect(JSON.stringify(check)).not.toContain("secret");
 
@@ -139,7 +146,7 @@ export function databaseSuite(
       });
 
       // A changed setting needs a rebuild, which swaps in a complete new index.
-      config.indexes.makers.stemmer = "none";
+      config.indexes.makers.language = "none";
       fs.writeFileSync(file, JSON.stringify(config));
       expect(run(dir, ["sync", "makers"], env).err).toContain("--rebuild");
       expect(run(dir, ["sync", "makers", "--rebuild"], env).json.indexes[0].written).toBe(1);
@@ -698,7 +705,7 @@ export function databaseSuite(
         project(`twice-${label}`, {
           indexes: {
             posts: {
-              ...{ id_type: "string", fields: { body: "tags" } },
+              fields: { id: "text_id", title: "title", tags: "text" },
               source: {
                 url: "$DATABASE_URL",
                 query: `SELECT p.id, p.title, ${columns} AS tags FROM posts p JOIN tags t ON t.post = p.id ${group}`,
@@ -725,7 +732,7 @@ export function databaseSuite(
       const view = project(`twice-view-${label}`, {
         indexes: {
           posts: {
-            ...{ id_type: "string", fields: { body: "tags" } },
+            fields: { id: "text_id", title: "title", tags: "text" },
             source: { url: "$DATABASE_URL", table: "tagged", every: "1h" },
           },
         },

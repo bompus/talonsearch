@@ -8,7 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { TalonHttpClient } from "../packages/talonsearch/src/http.ts";
 import { TalonNativeIndex } from "../packages/talonsearch/src/native-bun.ts";
-import { generateProtocolV2Corpus } from "./corpus.ts";
+import { CORPUS_FIELDS, generateProtocolV2Corpus } from "./corpus.ts";
 import { dirSizeBytes, ensureReleaseNative, measureAsyncP50, measureP50 } from "./measure.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
@@ -53,7 +53,10 @@ async function run(): Promise<void> {
     const dataDir = path.join(tmp, "data");
     const idxDir = path.join(dataDir, "bench");
     const t0 = performance.now();
-    const native = TalonNativeIndex.buildAndOpen(jsonl, idxDir, { threads });
+    const native = TalonNativeIndex.buildAndOpen(jsonl, idxDir, {
+      schema: { fields: CORPUS_FIELDS },
+      threads,
+    });
     const buildSec = Number(((performance.now() - t0) / 1000).toFixed(3));
     const diskMB = Number((dirSizeBytes(idxDir) / 1048576).toFixed(2));
     useFastCores();
@@ -69,7 +72,7 @@ async function run(): Promise<void> {
       rare_term_ms: measureP50Ms(() => native.search("subpoena", { need_exact_total: true })),
       filtered_acl_ms: measureP50Ms(() =>
         native.search("handbook", {
-          filter: { tenant_id: 7, status: "active", year_min: 2023 },
+          filter: { tenant_id: 7, status: "active", year: { min: 2023 } },
           need_exact_total: true,
         }),
       ),

@@ -3388,7 +3388,7 @@ mod tests {
     fn skipping_finds_the_best_when_words_come_and_go() {
         let dir = std::env::temp_dir().join(format!("talon_or_runs_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let schema = IndexSchema { stemmer: StemmerMode::None, ..IndexSchema::default() };
+        let schema = IndexSchema { language: StemmerMode::None, ..IndexSchema::default() };
         let engine = TalonEngine::create_empty(&dir, schema).unwrap();
         let mut numbers = Numbers(11);
         // Where it starts, how many texts it is dense for, and how many times it is in each of those.
@@ -3441,7 +3441,7 @@ mod tests {
     fn skipping_finds_what_reading_every_list_finds() {
         let dir = std::env::temp_dir().join(format!("talon_or_best_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let schema = IndexSchema { stemmer: StemmerMode::None, ..IndexSchema::default() };
+        let schema = IndexSchema { language: StemmerMode::None, ..IndexSchema::default() };
         let engine = TalonEngine::create_empty(&dir, schema).unwrap();
         let mut numbers = Numbers(7);
         let mut docs = Vec::new();
@@ -3486,7 +3486,7 @@ mod tests {
     fn a_block_in_two_windows_counts_in_both() {
         let dir = std::env::temp_dir().join(format!("talon_or_two_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let schema = IndexSchema { stemmer: StemmerMode::None, ..IndexSchema::default() };
+        let schema = IndexSchema { language: StemmerMode::None, ..IndexSchema::default() };
         let engine = TalonEngine::create_empty(&dir, schema).unwrap();
         let docs = (1..=12_000).map(|id| {
             let mut words = Vec::new();

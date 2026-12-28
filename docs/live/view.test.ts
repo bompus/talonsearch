@@ -13,7 +13,7 @@ function engine(...docs: Record<string, unknown>[]): Engine {
 
 test.each([
   ["mugs cofee", ["cofee"]],
-  ["@(title,body) mugs", []],
+  ["@(title,text) mugs", []],
   ['mugs NOT "camping"', []],
   ['NOT "camping" mugs blankte', ["blankte"]],
   ["mugs -(blankte stove)", []],
@@ -36,15 +36,14 @@ test.each([
 });
 
 test.each<[Schema["fields"], Record<string, unknown>, string]>([
-  [{ title: "name" }, { name: "Enamel mug" }, "Enamel mug"],
-  // The engine keeps `kind`, a filter, but not `name`, so it gives the text of both.
+  [undefined, { title: "Enamel mug" }, "Enamel mug"],
+  [{ name: "title" }, { name: "Enamel mug" }, "Enamel mug"],
   [
-    { title: ["name", "kind"] },
-    { title: "Enamel mug kitchen", kind: "kitchen" },
-    "Enamel mug kitchen",
+    { name: "title", kind: { is: "filter title" } },
+    { name: "Enamel mug", kind: ["kitchen", "camping"] },
+    "Enamel mug kitchen camping",
   ],
-  [{ title: ["name", "kind"] }, { name: "Enamel mug", kind: "kitchen" }, "Enamel mug kitchen"],
-  [{ title: ["name", "kind"] }, {}, "Document 0"],
+  [{ name: "title" }, {}, "Document 0"],
 ])("shows the title that %j names", (fields, doc, title) => {
   const search = { q: "", filter: {}, sort: "", correct_typos: false };
   expect(JSON.stringify(hits(ask(engine(doc), search, { fields }, 1)))).toContain(

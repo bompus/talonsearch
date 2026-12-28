@@ -8,12 +8,17 @@ One file describes every index, and each client can open it too.
   "http": "127.0.0.1:7700",
   "indexes": {
     "products": {
-      "fields": { "title": "name", "body": ["summary", "description"] },
-      "stored": ["price"],
+      "fields": {
+        "name": "title",
+        "summary": "text",
+        "description": "text",
+        "status": "filter",
+        "price": "number"
+      },
       "source": { "url": "$DATABASE_URL", "table": "products", "soft_delete": "deleted_at" }
     },
     "orders": {
-      "fields": { "title": "customer_name", "code": "reference" },
+      "fields": { "customer_name": "title", "reference": "code" },
       "source": {
         "url": "$DATABASE_URL",
         "query": "SELECT o.id, o.reference, c.name AS customer_name FROM orders o JOIN customers c ON c.id = o.customer_id",
@@ -46,11 +51,11 @@ echo '{"q":"mug","filter":{"status":"active"},"limit":5}' | talonsearch search p
 
 **Packed files:** `talonsearch import products products.jsonl.zst` reads a file that is packed with zstd, without unpacking it to disk first. So does building an index from a file in the clients (`buildAndOpen`).
 
-**Getting documents out:** `talonsearch export products products.jsonl.zst` writes all of them with your field names, from which `import` makes the same index again. Without a file they go to stdout. It saves one moment, also while the index is being served, and takes the folder of an index in place of a name, so it needs no `talonsearch.json`. An index has what you mapped or listed in `stored`: other fields were never in it, and a field in `html` comes back as the text that a reader sees. On Linux and macOS only you can read the file, also when `--force` replaces one that others could read. If a document is damaged, it is named, the others are still written, and the exit code is 1. Damage in a file that only searches need is named too; no document is missing by that, so the exit code is 0.
+**Getting documents out:** `talonsearch export products products.jsonl.zst` writes all of them as you sent them, from which `import` makes the same index again. Without a file they go to stdout. It saves one moment, also while the index is being served, and takes the folder of an index in place of a name, so it needs no `talonsearch.json`. On Linux and macOS only you can read a new file, and one that `--force` replaces keeps its access rights. If a document is damaged, it is named, the others are still written, and the exit code is 1.
 
-**CSV:** the first line names the fields, and an empty cell means no value. CSV has no types, so a stored field comes back as text: `12.34` becomes `"12.34"`. Use JSONL to keep numbers, booleans and lists. IDs and mapped fields such as `year` are read as numbers where they need to be.
+**CSV:** the first line names the fields, and an empty cell means no value. CSV has no types, so every value comes back as text: `12.34` becomes `"12.34"`. A `number` or `date` can be filtered and sorted by all the same. Use JSONL to keep numbers, yes/no values and lists.
 
-**Settings:** `data_dir` (relative to the file; names in it that begin with a dot, such as `.products.rebuild`, belong to the command, which may delete them), `http` (`"none"` for no TCP), `http_unix` ([neither](#following-without-a-server) only follows), `cors_origin`, `slow_ms` and `slow_words` ([slow searches](slow-searches.md)), `search_timeout_ms` ([the most time that a request may search](searching.md#limits), `2000` when left out), and `indexes`. Each index takes any [schema setting](fields.md#index-settings-schemajson) and an optional `source`. A text setting or a source `url` starting with `$` is read from the environment, so passwords stay out of the file.
+**Settings:** `data_dir` (relative to the file; names in it that begin with a dot, such as `.products.rebuild`, belong to the command, which may delete them), `http` (`"none"` for no TCP), `http_unix` ([neither](#following-without-a-server) only follows), `cors_origin`, `slow_ms` and `slow_words` ([slow searches](slow-searches.md)), `search_timeout_ms` ([the most time that a request may search](searching.md#limits), `2000` when left out), and `indexes`. Each index takes [`fields`](fields.md), its [other settings](fields.md#other-settings) and an optional `source`. A text setting or a source `url` starting with `$` is read from the environment, so passwords stay out of the file.
 
 **Memory:** a server keeps freed memory for a second, so that writes that follow each other are fast. To give it back sooner, start it with `MIMALLOC_PURGE_DELAY=100` (milliseconds) in its environment.
 

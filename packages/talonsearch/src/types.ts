@@ -1,48 +1,92 @@
 /** Maximum safe integer ID supported losslessly in JavaScript (`2^53 - 1`). */
 export const MAX_SAFE_DOC_ID = Number.MAX_SAFE_INTEGER;
 
-/** Document payload accepted by `upsert`, JSONL builds, and PostgreSQL CDC. */
+/** A document of an index without settings. */
 export interface DocInput {
-  /** Unsigned integer document ID (unique per index; JS clients enforce `0 <= id <= 2^53 - 1`). */
+  /** A whole number that no other document has (`0 <= id <= 2^53 - 1` from JavaScript). */
   id: number;
-  /** Optional tenant partition ID for multi-tenant ACL filtering (`0` or `null` = unset). */
-  tenant_id?: number | null;
-  /** Optional categorical facet / filter string. */
-  category?: string | null;
-  /** Optional lifecycle status string (e.g. `"active"`, `"archived"`). */
-  status?: string | null;
-  /** Optional numeric year for range filtering (`year_min` / `year_max`; `0` or `null` = unset). */
-  year?: number | null;
-  /** Optional short identifier / SKU / slug indexed at `weight_code` (default `2.5x`). */
-  code?: string | null;
-  /** Document title indexed at `weight_title` (default `3.0x`). */
   title?: string | null;
-  /** Full body text indexed at `weight_body` (default `1.0x`) and stored for snippets. */
   body?: string | null;
 }
 
-/** Document ID: an integer, or a string on indexes created with `id_type: "string"`. */
+/** Document ID: a whole number, or a text when the index has a `text_id`. */
 export type DocId = number | string;
 
-/** Shape-agnostic document, for indexes that map their own field names. */
+/** A document with any fields. */
 export type AnyDoc = Record<string, unknown>;
 
+type Word =
+  | "id"
+  | "text_id"
+  | "title"
+  | "code"
+  | "text"
+  | "html"
+  | "customer"
+  | "filter"
+  | "number"
+  | "date"
+  | "keep";
+
 /**
- * Maps your field names onto the engine's fields. `title`, `code` and `body` can join several.
- * An engine field left out keeps reading its own name.
+ * What a field is, in one word or several, such as `"text filter"`:
+ * - `id`, `text_id`: what identifies a document, a whole number or a text;
+ * - `title`, `code`, `text`: searched, from what counts most to what counts least;
+ * - `html`: the same, for text with tags;
+ * - `customer`: keeps customers apart;
+ * - `filter`, `number`, `date`: to filter, count and sort by;
+ * - `keep`: only returned.
  */
-export interface FieldMap {
-  id?: string;
-  title?: string | string[];
-  code?: string | string[];
-  body?: string | string[];
-  /** Whole numbers from 0 to 4294967295. Map text identifiers to `category` or `status`. */
-  tenant_id?: string;
-  category?: string;
-  status?: string;
-  /** A year, or an ISO date whose year is indexed. */
-  year?: string;
-}
+export type FieldWords = Word | `${Word} ${string}`;
+
+/** The longer form says how much a match in a field to search counts. */
+export type Field = FieldWords | { is: FieldWords; weight?: number };
+
+/** Every field of your documents, such as `{ name: "title", brand: "text filter", price: "number" }`. */
+export type FieldList = Record<string, Field>;
+
+type Split<S> = S extends `${infer First} ${infer Rest}` ? First | Split<Rest> : S;
+type WordsOf<F> = Split<F extends { is: infer S } ? S : F>;
+type NamesWith<L, W> = {
+  [N in keyof L & string]: [Extract<WordsOf<L[N]>, W>] extends [never] ? never : N;
+}[keyof L & string];
+/** `Known` for a list that the compiler can read, and `Any` for one that is only known when it runs. */
+type IfKnown<L, Known, Any> = string extends keyof L ? Any : Known;
+
+type FilterWord = "filter" | "number" | "date";
+type FilterName<L> = IfKnown<L, NamesWith<L, FilterWord>, string>;
+type IdName<L> = [NamesWith<L, "id" | "text_id">] extends [never]
+  ? "id"
+  : NamesWith<L, "id" | "text_id">;
+
+/** The ID of a document of an index with these fields. */
+export type IdOf<L extends FieldList> = IfKnown<
+  L,
+  [NamesWith<L, "text_id">] extends [never] ? number : string,
+  DocId
+>;
+
+type Several<T> = T | readonly T[];
+type Stored<W> = "keep" extends W
+  ? unknown
+  : "customer" extends W
+    ? number
+    : "number" extends W
+      ? Several<number>
+      : "date" extends W
+        ? Several<string | Date>
+        : "filter" extends W
+          ? Several<string | number | boolean>
+          : Several<string>;
+
+/** A document of an index with these fields. */
+export type DocOf<L extends FieldList> = IfKnown<
+  L,
+  { [N in IdName<L>]: IdOf<L> } & {
+    [N in Exclude<keyof L & string, IdName<L>>]?: Stored<WordsOf<L[N]>> | null;
+  },
+  AnyDoc
+>;
 
 /** Outcome of a `sync`. */
 export interface SyncReport {
@@ -62,15 +106,14 @@ export interface UpdateReport {
   missing: DocId[];
 }
 
-export interface SyncOptions {
-  /** Limits which documents may be deleted, for example `{ tenant_id: 7 }`. */
-  filter?: FilterSpec | AnyDoc;
+/** `filter` limits which documents may be deleted, for example `{ shop: 7 }`. */
+export type SyncOptions<L extends FieldList = FieldList> = Pick<FieldOptions<L>, "filter"> & {
   /** Allow a sync that received no documents to delete everything in scope. */
   allowEmpty?: boolean;
-}
+};
 
-/** Supported Snowball stemmers (`"none"` disables stemming). */
-export type StemmerMode =
+/** The languages whose word endings a search can ignore. `"none"` finds words only as they are written. */
+export type Language =
   | "english"
   | "none"
   | "arabic"
@@ -91,103 +134,84 @@ export type StemmerMode =
   | "tamil"
   | "turkish";
 
-/** What the values of a field in `filters` are. */
-export type FieldKind = "text" | "number" | "date" | "boolean";
-
-/** Per-index schema persisted in `schema.json`. */
-export interface IndexSchema {
-  /** Snowball stemmer language (default `"english"`; `"none"` keeps exact surface tokens). */
-  stemmer?: StemmerMode;
-  /** BM25F title boost weight (default `3.0`). */
-  weight_title?: number;
-  /** BM25F code/identifier boost weight (default `2.5`). */
-  weight_code?: number;
-  /** BM25F body weight (default `1.0`). */
-  weight_body?: number;
-  /** Docs compressed per Zstd docstore block (`4`, `8`, or `16`; default `8`). */
-  docstore_block_size?: 4 | 8 | 16;
-  /** Bidirectional single-word synonym groups expanded at query time. */
+/** The settings of an index. */
+export interface IndexSchema<L extends FieldList = FieldList> {
+  /**
+   * Every field of your documents, and what it is. Without it, documents have an `id`, a `title` and a
+   * `body`. Similar documents lie next to each other on disk, by the first `filter` and then the first
+   * `number` or `date`, which makes filters by these faster.
+   */
+  fields?: L;
+  /** Whose word endings a search ignores (default `"english"`). */
+  language?: Language;
+  /** Groups of words that a search takes for each other. */
   synonyms?: string[][];
-  /** Your field names mapped onto the engine's fields. */
-  fields?: FieldMap;
-  /** Extra fields kept with each document and returned with it, but not searched or filtered. */
-  stored?: string[];
-  /**
-   * Your fields to filter, count and sort by, such as `{ brand: "text", price: "number", created_at:
-   * "date", in_stock: "boolean" }`. A list in a document gives it several values.
-   */
-  filters?: Record<string, FieldKind>;
-  /**
-   * One or two names from `filters`. Documents next to each other on disk then have similar values, which
-   * makes filters and sorting by them faster.
-   */
-  disk_order?: string[];
-  /**
-   * Your fields that hold HTML. The index has the text a reader sees: no tags, and the sign for each
-   * name such as `&amp;`.
-   */
-  html?: string[];
-  /** `"string"` accepts UUIDs and other text IDs (default `"integer"`). */
-  id_type?: "integer" | "string";
-  /** What to do with a field that is neither mapped nor stored (default `"error"`). */
-  unknown_fields?: "error" | "ignore" | "store";
 }
 
-/** Query-time per-field BM25F weights overriding index defaults. */
-export interface FieldWeights {
-  title?: number;
-  code?: number;
-  body?: number;
-}
-
-/** Sort order for search results. */
-export type SortBy = "relevance" | "year_desc" | "year_asc" | "id_asc" | "id_desc";
-
-/** Roaring-bitmap metadata filter pushed down before scoring. */
-export interface FilterSpec {
-  tenant_id?: number;
-  tenant_ids?: number[];
-  status?: string;
-  statuses?: string[];
-  exclude_statuses?: string[];
-  category?: string;
-  categories?: string[];
-  exclude_categories?: string[];
-  year_min?: number;
-  year_max?: number;
-}
-
-/** A value of a field in `filters`. A date is text such as `"2026-03-01"`, or a `Date`. */
+/** A value to filter by. A date is text such as `"2026-03-01"`, or a `Date`. */
 export type FieldValue = string | number | boolean | Date;
 
-/** What a search can ask of a field in `filters`. All members of an object must hold. */
-export type FieldFilter =
-  | FieldValue
-  /** One of these is enough. */
-  | FieldValue[]
-  | {
-      /** All of these, in a field with several values. */
-      all?: FieldValue[];
-      /** None of these. Documents without a value pass. */
-      not?: FieldValue | FieldValue[];
-      /** The lowest value that passes. For numbers and dates. */
-      min?: number | string | Date;
-      /** The highest value that passes. A date without a time is all of that day. */
-      max?: number | string | Date;
-      /** Whether the document has a value. */
-      exists?: boolean;
-    };
+interface Conditions<V> {
+  /** All of these, in a field with several values. */
+  all?: readonly V[];
+  /** None of these. Documents without a value pass. */
+  not?: Several<V>;
+  /** Whether the document has a value. */
+  exists?: boolean;
+}
+interface Range<V> {
+  /** The lowest value that passes. */
+  min?: V;
+  /** The highest value that passes. A date without a time is all of that day. */
+  max?: V;
+}
 
-/** What to count of a field in `filters`. A name alone counts its 10 most common values. */
-export type Facet =
-  | string
+/** What a search can ask of one field: a value, a list of which one is enough, or an object, all of whose
+ * members must hold. */
+export type FieldFilter =
+  | Several<FieldValue>
+  | (Conditions<FieldValue> & Range<number | string | Date>);
+
+type FilterOn<W> = "customer" extends W
+  ? Several<number>
+  : "number" extends W
+    ? Several<number> | (Conditions<number> & Range<number>)
+    : "date" extends W
+      ? Several<string | Date> | (Conditions<string | Date> & Range<string | Date>)
+      : Several<string | number | boolean> | Conditions<string | number | boolean>;
+
+/** Conditions by the names of your fields, such as `{ shop: 7, price: { max: 20 } }`. All must hold. */
+export type Filter<L extends FieldList = FieldList> = IfKnown<
+  L,
+  { [N in NamesWith<L, FilterWord | "customer">]?: FilterOn<WordsOf<L[N]>> },
+  Record<string, FieldFilter | undefined>
+>;
+
+/** How much a match counts, by the names of your fields. Those of one word share a weight. */
+export type Weights<L extends FieldList = FieldList> = Partial<
+  Record<
+    | IfKnown<L, NamesWith<L, "title" | "code" | "text" | "html">, string>
+    | "title"
+    | "code"
+    | "text",
+    number
+  >
+>;
+
+type SortName<L> = FilterName<L> | IfKnown<L, IdName<L>, string> | "id";
+/** The name of a field, with `-` before it for the largest first. */
+export type Sort<L extends FieldList = FieldList> = SortName<L> | `-${SortName<L>}` | "relevance";
+
+/** What to count of a `filter`, `number` or `date`. A name alone counts its 10 most common values. */
+export type Facet<L extends FieldList = FieldList> =
+  | FilterName<L>
   /** The most common values: 10, or up to 1,000. */
-  | { field: string; limit?: number }
+  | { field: FilterName<L>; limit?: number }
   /** How many are below the first of these, between two of them, and from the last one on. */
-  | { field: string; buckets: (number | string | Date)[] }
+  | { field: FilterName<L>; buckets: (number | string | Date)[] }
   /** One count for each period that has documents, for dates. */
   | {
-      field: string;
+      field: FilterName<L>;
       every: "hour" | "day" | "week" | "month" | "quarter" | "year";
       limit?: number;
     };
@@ -196,7 +220,7 @@ export type Facet =
 export type SortValue = string | number | boolean | null;
 
 /** Field scope restriction for term, prefix, and infix queries. */
-export type FieldMask = "all" | "title_and_code" | "title" | "code" | "body";
+export type FieldMask = "all" | "title_and_code" | "title" | "code" | "text";
 
 /** Tagged structured query discriminated by `kind`. */
 export type QueryKind =
@@ -252,70 +276,31 @@ export interface CombinedQuery {
   highlight?: boolean;
 }
 
-/** Structured search request accepted by `searchStructured` and `POST /indexes/:name/search`. */
-export interface SearchRequest {
-  query: QueryKind;
-  filter?: FilterSpec | AnyDoc;
-  exclude_terms?: string[];
-  field_weights?: FieldWeights;
-  sort_by?: SortBy;
-  limit?: number;
-  offset?: number;
-  need_exact_total?: boolean;
-  need_facets?: boolean;
+/** What of a search depends on the fields. This and the others that do are no interfaces, so that the compiler
+ * compares their members and an index with known fields can stand for any index. */
+type FieldOptions<L extends FieldList> = {
+  filter?: Filter<L>;
+  weights?: Weights<L>;
   /**
-   * Fields in `filters` whose values are counted. The answer has them in `counts`. A count ignores the
-   * filter on its own field, so that a page can offer the other brands next to the chosen one.
+   * Fields whose values are counted. The answer has them in `facets`. A count ignores the filter on its
+   * own field, so that a page can offer the other brands next to the chosen one.
    */
-  facets?: Facet[];
+  facets?: Facet<L>[];
   /**
-   * The order of the hits, by fields in `filters`: `["price", "-created_at"]`, with `-` for the largest
-   * first. Documents without a value come last. Equal ones come by relevance, or end with `"id"`.
+   * The order of the hits, by a `filter`, `number` or `date`: `["price", "-created_at"]`, with `-` for the
+   * largest first. Documents without a value come last. Equal ones come by relevance, or end with `"id"`.
    */
-  sort?: string | string[];
-  /** The `next` of a page, for the page after it. Needs a `sort` that ends with `"id"`. */
-  after?: SortValue[];
-  enable_proximity_boost?: boolean;
-  include_docs?: boolean;
-  highlight_pre?: string;
-  highlight_post?: string;
-  /** The most characters of text in a snippet, from 24 to 4,096: 180 when left out. */
-  snippet_chars?: number;
-  explain?: boolean;
-  /** Adds `profile` to the response: where the search spent its time. */
-  profile?: boolean;
-  /** Takes words of six letters or more that no document has for near ones. See `corrected`. */
-  correct_typos?: boolean;
-  /** Leaves such words as they are, and says how to spell the search. See `did_you_mean`. Not together with
-   * `correct_typos`. */
-  suggest_spelling?: boolean;
-  /**
-   * Stop the search with an error after so many milliseconds: 2,000 when left out. `0` sets no limit. A server
-   * has a limit of its own, and a search can ask it for less but not for more.
-   */
-  search_timeout_ms?: number;
-}
+  sort?: Several<Sort<L>>;
+};
 
-/** Options for string-parsed queries (`search(q, opts)`). */
-export interface SimpleSearchOptions {
+/** Options of a search. */
+export type SimpleSearchOptions<L extends FieldList = FieldList> = FieldOptions<L> & SearchSettings;
+
+interface SearchSettings {
   limit?: number;
   offset?: number;
-  filter?: FilterSpec | AnyDoc;
   exclude_terms?: string[];
-  field_weights?: FieldWeights;
-  sort_by?: SortBy;
   need_exact_total?: boolean;
-  need_facets?: boolean;
-  /**
-   * Fields in `filters` whose values are counted. The answer has them in `counts`. A count ignores the
-   * filter on its own field, so that a page can offer the other brands next to the chosen one.
-   */
-  facets?: Facet[];
-  /**
-   * The order of the hits, by fields in `filters`: `["price", "-created_at"]`, with `-` for the largest
-   * first. Documents without a value come last. Equal ones come by relevance, or end with `"id"`.
-   */
-  sort?: string | string[];
   /** The `next` of a page, for the page after it. Needs a `sort` that ends with `"id"`. */
   after?: SortValue[];
   enable_proximity_boost?: boolean;
@@ -344,21 +329,23 @@ export interface SimpleSearchOptions {
   strict_syntax?: boolean;
 }
 
+/** A structured search, as `searchStructured` and `POST /indexes/:name/search` take it. */
+export type SearchRequest<L extends FieldList = FieldList> = FieldOptions<L> &
+  Omit<SearchSettings, "strict_syntax"> & { query: QueryKind };
+
 /** Options for `complete(q, opts)`. */
-export interface CompleteOptions {
+export type CompleteOptions<L extends FieldList = FieldList> = Pick<FieldOptions<L>, "filter"> & {
   /** How many completions to return: 5 when left out, 20 at most. */
   limit?: number;
-  filter?: FilterSpec | AnyDoc;
   /** As for a search. */
   search_timeout_ms?: number;
-}
+};
 
 /** Options for `searchIds(q, opts)`: all that decides which documents match, and `limit`. */
-export interface IdsOptions {
-  filter?: FilterSpec | AnyDoc;
+export type IdsOptions<L extends FieldList = FieldList> = Pick<FieldOptions<L>, "filter"> & {
   exclude_terms?: string[];
   /** A match only in fields of weight 0 does not count, as in a search. */
-  field_weights?: FieldWeights;
+  weights?: Weights<L>;
   /** As for a search. See `corrected`. */
   correct_typos?: boolean;
   /** As for a search as text. */
@@ -367,7 +354,7 @@ export interface IdsOptions {
   limit?: number;
   /** As for a search. */
   search_timeout_ms?: number;
-}
+};
 
 /** A structured search for `searchIds`, which has no snippets that could be marked. */
 export type IdsQuery<Q = QueryKind> = Q extends QueryKind ? Omit<Q, "highlight"> : never;
@@ -388,7 +375,7 @@ export interface TermExplain {
   idf: number;
   tf_title: number;
   tf_code: number;
-  tf_body: number;
+  tf_text: number;
   score: number;
 }
 
@@ -415,7 +402,7 @@ export interface PartExplain {
 export interface SearchHit<D = DocInput, Id extends DocId = number> {
   id: Id;
   score: number;
-  /** The part of the body with the best matches, marked, when `highlight: true` is requested. */
+  /** The part of the text with the best matches, marked, when `highlight: true` is requested. */
   snippet?: string;
   /** The whole title, with its matches marked, when `highlight: true` is requested. */
   highlighted_title?: string;
@@ -440,21 +427,12 @@ export interface FieldCounts {
   without_value: number;
 }
 
-/** Per-facet hit counts returned when `need_facets: true`. */
-export interface FacetCounts {
-  tenants: [number, number][];
-  statuses: [string, number][];
-  categories: [string, number][];
-  years: [number, number][];
-}
-
 /** Search response returned by all transports and `talonsearch/handler`. */
 export interface SearchResponse<D = DocInput, Id extends DocId = number> {
   hits: SearchHit<D, Id>[];
   total_hits: number;
-  facets?: FacetCounts;
   /** With `facets`: what was counted, by the names of the fields. */
-  counts?: Record<string, FieldCounts>;
+  facets?: Record<string, FieldCounts>;
   /**
    * After a full page of a `sort` that ends with `"id"`: what `after` takes for the next one, which can be
    * empty. Without `next` no page follows.
@@ -491,7 +469,7 @@ export interface NoHits {
   without_excluded?: number;
   /** Your names of the fields that were searched. */
   fields: string[];
-  /** Fields that are only stored, so no search looks in them. */
+  /** Fields that are only kept, so no search looks in them. */
   not_searched?: string[];
 }
 
@@ -565,4 +543,6 @@ export interface NativeStatsResponse {
 }
 
 /** Single entry in a `POST /indexes/:name/msearch` or native `msearch` batch. */
-export type MultiSearchItem = ({ q: string } & SimpleSearchOptions) | SearchRequest;
+export type MultiSearchItem<L extends FieldList = FieldList> =
+  | ({ q: string } & SimpleSearchOptions<L>)
+  | SearchRequest<L>;

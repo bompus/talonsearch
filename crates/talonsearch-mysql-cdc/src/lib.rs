@@ -58,9 +58,12 @@ pub(crate) const fn mysql_kind(type_byte: u8) -> ColumnKind {
     }
 }
 
-/// JSON kind of a column from its `INFORMATION_SCHEMA` `DATA_TYPE`.
-pub fn mysql_kind_by_name(data_type: &str) -> ColumnKind {
-    match data_type.to_ascii_lowercase().as_str() {
+/// JSON kind of a column from its `INFORMATION_SCHEMA` `COLUMN_TYPE`, such as `int(11) unsigned`.
+pub fn mysql_kind_by_name(column_type: &str) -> ColumnKind {
+    let low = column_type.to_ascii_lowercase();
+    match low.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default() {
+        // What `BOOLEAN` makes.
+        "tinyint" if low == "tinyint(1)" => ColumnKind::Bool,
         "tinyint" | "smallint" | "mediumint" | "int" | "bigint" | "decimal" | "float"
         | "double" | "year" => ColumnKind::Number,
         "json" => ColumnKind::Json,
@@ -579,12 +582,23 @@ impl MysqlCdcProcessor {
         let Some((reader, engine_idx)) = self.targets.table(&key) else {
             return Ok(());
         };
+        // The binlog does not say which `tinyint` is a `tinyint(1)`.
+        let is_bool = |name: &String| {
+            let at =
+                self.table_columns.get(&key).and_then(|all| all.iter().position(|n| n == name));
+            let known = at.and_then(|at| self.table_types.get(&key)?.get(at));
+            known.is_some_and(|(known, _)| mysql_kind_by_name(known) == ColumnKind::Bool)
+        };
         let have: Vec<Column> = cols_slice
             .iter()
             .enumerate()
             .map(|(i, name)| Column {
                 name: name.clone(),
-                kind: tm.column_types.get(i).map_or(ColumnKind::Text, |t| mysql_kind(*t)),
+                kind: match tm.column_types.get(i) {
+                    Some(1) if is_bool(name) => ColumnKind::Bool,
+                    Some(t) => mysql_kind(*t),
+                    None => ColumnKind::Text,
+                },
             })
             .collect();
         let layout = reader.layout(&format!("table {key}"), &have, true)?;

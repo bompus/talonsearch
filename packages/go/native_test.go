@@ -15,7 +15,8 @@ func TestNativeIndexAndLiveShmSync(t *testing.T) {
 	idxDir := filepath.Join(t.TempDir(), "articles")
 	writer, err := OpenOrCreateNative(idxDir, &NativeOptions{
 		Schema: &Schema{
-			Stemmer:  "english",
+			Fields:   articleFields,
+			Language: "english",
 			Synonyms: [][]string{{"writeup", "disciplinary"}},
 		},
 	})
@@ -36,7 +37,7 @@ func TestNativeIndexAndLiveShmSync(t *testing.T) {
 	}
 	defer live.Close()
 
-	n, err := writer.Upsert([]Doc{
+	n, err := writer.Upsert([]article{
 		{ID: 1, TenantID: 7, Category: "law", Status: "active", Year: 2026, Code: "LAW-001", Title: "Paid Family Leave", Body: "Registered nurses qualify for paid family leave."},
 		{ID: 2, TenantID: 7, Category: "form", Status: "active", Year: 2025, Code: "MCQUEEN-02", Title: "Disciplinary Warning Form", Body: "Formal coaching and disciplinary documentation."},
 	})
@@ -44,11 +45,9 @@ func TestNativeIndexAndLiveShmSync(t *testing.T) {
 		t.Fatalf("Upsert got n=%d err=%v", n, err)
 	}
 
-	tenant7 := uint32(7)
-	tenant99 := uint32(99)
 	fast, err := live.Search("family | leave", &SearchOptions{
 		Limit:          10,
-		Filter:         &FilterSpec{TenantID: &tenant7, Status: "active"},
+		Filter:         Filter{"tenant_id": 7, "status": "active"},
 		NeedExactTotal: true,
 	})
 	if err != nil || len(fast.Hits) != 1 || fast.Hits[0].ID != 1 || fast.TotalHits != 1 {
@@ -72,17 +71,17 @@ func TestNativeIndexAndLiveShmSync(t *testing.T) {
 	// Multi-tenant isolation on fast path
 	other, err := live.Search("family | leave", &SearchOptions{
 		Limit:          10,
-		Filter:         &FilterSpec{TenantID: &tenant99, Status: "active"},
+		Filter:         Filter{"tenant_id": 99, "status": "active"},
 		NeedExactTotal: true,
 	})
 	if err != nil || other.TotalHits != 0 || len(other.Hits) != 0 {
 		t.Fatalf("expected 0 hits for tenant 99, got %+v err=%v", other, err)
 	}
 
-	// A tenant given in Fields can be nil by mistake, which must not mean every tenant.
-	_, err = live.Search("family", &SearchOptions{Filter: &FilterSpec{Fields: map[string]any{"tenant_id": nil}}})
+	// A customer can be nil by mistake, which must not mean every tenant.
+	_, err = live.Search("family", &SearchOptions{Filter: Filter{"tenant_id": nil}})
 	if err == nil || !strings.Contains(err.Error(), "filter `tenant_id` has no value") {
-		t.Fatalf("a nil tenant in Fields must be refused, got %v", err)
+		t.Fatalf("a nil customer must be refused, got %v", err)
 	}
 
 	// Compact + verify state.shm swap with highlight & include_docs
@@ -96,7 +95,7 @@ func TestNativeIndexAndLiveShmSync(t *testing.T) {
 		Highlight:   true,
 		IncludeDocs: true,
 	})
-	if err != nil || len(after.Hits) != 1 || after.Hits[0].ID != 1 || !strings.Contains(after.Hits[0].Snippet, "<mark>") || !strings.Contains(after.Hits[0].HighlightedTitle, "<mark>") || after.Hits[0].Doc == nil || after.Hits[0].Doc.Code != "LAW-001" {
+	if err != nil || len(after.Hits) != 1 || after.Hits[0].ID != 1 || !strings.Contains(after.Hits[0].Snippet, "<mark>") || !strings.Contains(after.Hits[0].HighlightedTitle, "<mark>") || !strings.Contains(string(after.Hits[0].RawDoc), "LAW-001") {
 		t.Fatalf("post-compact live Search unexpected: %+v err=%v", after, err)
 	}
 
@@ -121,74 +120,25 @@ func TestNativeIndexAndLiveShmSync(t *testing.T) {
 	live.Close()
 }
 
-func TestSortedSearchesAreTheSameWithoutJSON(t *testing.T) {
-	idx, err := OpenOrCreateNative(filepath.Join(t.TempDir(), "sorted"), nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer idx.Close()
-	var docs []map[string]any
-	for i := 1; i < 40; i++ {
-		docs = append(docs, map[string]any{"id": i, "title": "alpha", "year": 2000 + i*7%5})
-	}
-	if _, err := idx.Upsert(docs); err != nil {
-		t.Fatal(err)
-	}
-	for order, first := range map[string]uint64{"id_asc": 1, "id_desc": 39, "year_desc": 2, "year_asc": 5} {
-		// Up to 256 hits come without JSON.
-		fast, err := idx.Search("alpha", &SearchOptions{SortBy: order, Limit: 256})
-		if err != nil {
-			t.Fatal(err)
-		}
-		slow, err := idx.Search("alpha", &SearchOptions{SortBy: order, Limit: 257})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !reflect.DeepEqual(fast, slow) || len(fast.Hits) != 39 || fast.Hits[0].ID != first {
-			t.Fatalf("%s: got %+v, want %+v", order, fast, slow)
-		}
-	}
-	if _, err := idx.Search("alpha", &SearchOptions{SortBy: "newest"}); err == nil || !strings.Contains(err.Error(), "unknown variant `newest`") {
-		t.Fatalf("unknown order: %v", err)
-	}
-}
-
 func TestAFilterMeansTheSameWithoutJSON(t *testing.T) {
-	num := func(n uint32) *uint32 { return &n }
-	filters := []*FilterSpec{
-		nil, {}, {TenantID: num(0)}, {TenantID: num(7)}, {TenantIDs: []uint32{}}, {TenantIDs: []uint32{7}},
-		{YearMin: num(0)}, {YearMin: num(2024)}, {YearMax: num(2023)}, {Statuses: []string{}}, {Categories: []string{"acme"}},
-	}
-	for _, s := range []string{" ", "active", "acme", "7", "a\x00b"} {
-		filters = append(filters, &FilterSpec{Status: s}, &FilterSpec{Category: s}, &FilterSpec{Status: s, TenantID: num(7)})
-	}
-	for _, key := range []string{"tenant_id", "status", "category", "year", "year_min", "customer", "account", "kind", "nothing"} {
-		for _, v := range []any{nil, "", "active", "7", 7, 1.5, true, []string{"active"}, map[string]any{"min": 2024}} {
-			filters = append(filters, &FilterSpec{Fields: map[string]any{key: v}})
+	filters := []Filter{nil, {}, {"shop": 7, "status": "active"}}
+	for _, name := range []string{"shop", "status", "year", "title", "nothing", ""} {
+		for _, v := range []any{nil, "", " ", "active", "a\x00b", "7", 0, 7, uint32(7), uint64(1 << 32), -1, 1.5, true, []int{}, []int{7}, []string{"active"}, map[string]any{"min": 2024}} {
+			filters = append(filters, Filter{name: v})
 		}
 	}
-	mapped := &FieldMap{Title: Sources{"name"}, TenantID: "account", Category: "customer"}
-	for n, fields := range []*FieldMap{{}, mapped} {
+	listed := Fields{{Name: "status", Is: "filter"}, {Name: "title", Is: "title"}, {Name: "year", Is: "number"}}
+	for n, fields := range []Fields{listed, append(listed, Field{Name: "shop", Is: "customer"})} {
 		idx, err := OpenOrCreateNative(filepath.Join(t.TempDir(), "filters"), &NativeOptions{Schema: &Schema{Fields: fields}})
 		if err != nil {
 			t.Fatal(err)
 		}
 		defer idx.Close()
-		own := func(mine, engine string) string {
-			if mine == "" {
-				return engine
+		for i, row := range [][2]any{{"active", 7}, {"acme", 8}, {"", 0}, {"true", 1}} {
+			doc := map[string]any{"id": i, "title": "alpha", "year": 2023 + i%2, "status": row[0]}
+			if n > 0 {
+				doc["shop"] = row[1]
 			}
-			return mine
-		}
-		title := "title"
-		if len(fields.Title) > 0 {
-			title = fields.Title[0]
-		}
-		for i, row := range [][3]any{{"active", "acme", 7}, {"acme", "active", 8}, {"", "", 0}, {"true", "7", 1}} {
-			doc := map[string]any{"id": i, title: "alpha", "year": 2023 + i%2}
-			doc["status"] = row[0]
-			doc[own(fields.Category, "category")] = row[1]
-			doc[own(fields.TenantID, "tenant_id")] = row[2]
 			if _, err := idx.Upsert(doc); err != nil {
 				t.Fatal(err)
 			}
@@ -201,13 +151,18 @@ func TestAFilterMeansTheSameWithoutJSON(t *testing.T) {
 			}
 		}
 		for _, f := range filters {
-			for _, order := range []string{"relevance", "id_asc"} {
-				fast, fastErr := idx.Search("alpha", &SearchOptions{Filter: f, SortBy: order, Limit: 256})
-				slow, slowErr := idx.Search("alpha", &SearchOptions{Filter: f, SortBy: order, Limit: 257})
-				if !reflect.DeepEqual(fast, slow) || !reflect.DeepEqual(fastErr, slowErr) {
-					t.Errorf("index %d, filter %+v, %s: got %+v %v, want %+v %v", n, f, order, fast, fastErr, slow, slowErr)
-				}
+			// Up to 256 hits come without JSON.
+			fast, fastErr := idx.Search("alpha", &SearchOptions{Filter: f, Limit: 256})
+			slow, slowErr := idx.Search("alpha", &SearchOptions{Filter: f, Limit: 257})
+			if !reflect.DeepEqual(fast, slow) || !reflect.DeepEqual(fastErr, slowErr) {
+				t.Errorf("index %d, filter %+v: got %+v %v, want %+v %v", n, f, fast, fastErr, slow, slowErr)
 			}
+		}
+		if _, isFast := idx.canSearchFast(SearchOptions{Filter: Filter{"shop": 7}}); isFast != (n > 0) {
+			t.Errorf("index %d: one customer without JSON: %v", n, isFast)
+		}
+		if found, err := idx.Search("alpha", &SearchOptions{Filter: Filter{"shop": 7}}); n > 0 && (err != nil || found.TotalHits != 1) || n == 0 && err == nil {
+			t.Errorf("index %d: %+v %v", n, found, err)
 		}
 	}
 }
@@ -312,7 +267,7 @@ func TestNativeMappedDocuments(t *testing.T) {
 
 func TestOpenFromConfig(t *testing.T) {
 	config := filepath.Join(t.TempDir(), "talonsearch.json")
-	raw := `{"data_dir": "data", "indexes": {"products": {"fields": {"title": "name"}, "stored": ["price"], "source": {"url": "$X", "table": "t"}}}}`
+	raw := `{"data_dir": "data", "indexes": {"products": {"fields": {"name": "title", "price": "keep"}, "source": {"url": "$X", "table": "t"}}}}`
 	if err := os.WriteFile(config, []byte(raw), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -346,22 +301,26 @@ func TestOpenFromConfigDropsNoSetting(t *testing.T) {
 		}
 		return OpenFromConfig("products", config)
 	}
-	for _, unknown := range []string{"stemer", "Stemmer"} {
+	for _, unknown := range []string{"langage", "Language"} {
 		idx, err := open(`{"` + unknown + `": "none"}`)
 		if err == nil {
 			idx.Close()
 		}
-		if err == nil || !strings.Contains(err.Error(), "unknown field `"+unknown+"`") {
+		if err == nil || !strings.Contains(err.Error(), "unknown setting `"+unknown+"`") {
 			t.Errorf("%s: got %v", unknown, err)
 		}
 	}
-	idx, err := open(`{"weight_body": 0}`)
+	idx, err := open(`{"fields": {"body": {"is": "text", "weight": 0.5}}}`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer idx.Close()
-	if stats, err := idx.Stats(); err != nil || stats.Schema.WeightBody != 0 {
-		t.Errorf("got %+v err=%v", stats, err)
+	stats, err := idx.Stats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body := stats.Schema.Fields[1]; body.Name != "body" || body.Weight == nil || *body.Weight != 0.5 {
+		t.Errorf("got %+v", stats.Schema)
 	}
 }
 
@@ -380,7 +339,7 @@ func TestLibraryPathFromTheEnvironment(t *testing.T) {
 
 func TestUpgradeOfAnEarlierVersion(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "old")
-	from := filepath.FromSlash("../../crates/talonsearch-core/tests/formats/1/index")
+	from := filepath.FromSlash("../../crates/talonsearch-core/tests/formats/2/index")
 	err := filepath.WalkDir(from, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err

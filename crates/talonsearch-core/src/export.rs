@@ -4,7 +4,7 @@ use crate::checked::{whole, Checked};
 use crate::memtable::{read_logged, read_wal, Logged};
 use crate::segment::{is_of_later_version, StoredSegment};
 use crate::shm::ShmReader;
-use crate::{load_tombstone_file, Access, DocInput, DocMapper, EngineCore, IndexSchema};
+use crate::{load_tombstone_file, Access, DocInput, DocMapper, EngineCore, IndexSchema, Mapped};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use std::io::{self, ErrorKind, Write};
@@ -292,21 +292,22 @@ impl StoredDocs {
     fn write_line(&self, doc: &DocInput, out: &mut Vec<u8>) -> io::Result<io::Result<()>> {
         let invalid = |why: String| io::Error::new(ErrorKind::InvalidData, why);
         let id = || if doc.key.is_empty() { doc.id.to_string() } else { format!("{:?}", doc.key) };
-        let mut as_it_is = Ok(());
-        if self.mapper.is_plain() {
-            serde_json::to_writer(&mut *out, doc)?;
+        let mapped = Mapped { mapper: Arc::clone(&self.mapper), inner: doc };
+        let from = out.len();
+        serde_json::to_writer(&mut *out, &mapped)?;
+        // What is kept of the texts is compared by what is read from it.
+        let is_same = self.mapper.parse_docs(&out[from..]).is_ok_and(|read| {
+            read.first()
+                .is_some_and(|read| *read == DocInput { extra: read.extra.clone(), ..doc.clone() })
+        });
+        let as_it_is = if is_same {
+            Ok(())
         } else {
-            let (fields, is_same) = self.mapper.export_doc(doc).map_err(|e| {
-                invalid(format!("the stored fields of document {} cannot be read: {e}", id()))
-            })?;
-            serde_json::to_writer(&mut *out, &fields)?;
-            if !is_same {
-                as_it_is = Err(invalid(format!(
-                    "document {} is written, but its texts contradict the settings of the index, so the same one cannot be made from it",
-                    id()
-                )));
-            }
-        }
+            Err(invalid(format!(
+                "document {} is written, but its texts contradict the settings of the index, so the same one cannot be made from it",
+                id()
+            )))
+        };
         out.push(b'\n');
         Ok(as_it_is)
     }

@@ -186,6 +186,12 @@ pub struct sqlite3_api_routines {
     pub value_type: unsafe extern "C" fn(*mut sqlite3_value) -> c_int, // 113
 }
 
+/// The right side of a comparison, when SQLite knows it while planning a search.
+pub type VtabRhsValue =
+    unsafe extern "C" fn(*mut sqlite3_index_info, c_int, *mut *mut sqlite3_value) -> c_int;
+/// Its place in `sqlite3_api_routines` from SQLite 3.38 on.
+pub const VTAB_RHS_VALUE: usize = 257;
+
 /// The functions for virtual tables since SQLite 3.22.
 #[repr(C)]
 #[derive(Clone, Copy)]

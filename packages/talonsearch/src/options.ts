@@ -3,7 +3,6 @@ import type { HttpClientOptions } from "./http.ts";
 import type {
   AnyDoc,
   CompleteOptions,
-  FilterSpec,
   IdsOptions,
   IndexSchema,
   SearchRequest,
@@ -18,33 +17,7 @@ function namesOf<T>(names: Record<keyof T, true>): Names {
   return Object.assign(Object.create(null), names) as Names;
 }
 
-const SCHEMA = namesOf<IndexSchema>({
-  stemmer: true,
-  weight_title: true,
-  weight_code: true,
-  weight_body: true,
-  docstore_block_size: true,
-  synonyms: true,
-  fields: true,
-  stored: true,
-  filters: true,
-  disk_order: true,
-  html: true,
-  id_type: true,
-  unknown_fields: true,
-});
-const FILTER = namesOf<FilterSpec>({
-  tenant_id: true,
-  tenant_ids: true,
-  status: true,
-  statuses: true,
-  exclude_statuses: true,
-  category: true,
-  categories: true,
-  exclude_categories: true,
-  year_min: true,
-  year_max: true,
-});
+const SCHEMA = namesOf<IndexSchema>({ fields: true, language: true, synonyms: true });
 const SYNC = namesOf<SyncOptions>({ filter: true, allowEmpty: true });
 const HANDLER = namesOf<TalonHandlerOptions>({
   authorize: true,
@@ -65,15 +38,14 @@ const CLIENT = namesOf<HttpClientOptions>({
   fetch: true,
 });
 const SHARED = {
+  highlight: true,
   limit: true,
   offset: true,
   filter: true,
   exclude_terms: true,
-  field_weights: true,
-  sort_by: true,
+  weights: true,
   need_exact_total: true,
   facets: true,
-  need_facets: true,
   sort: true,
   after: true,
   enable_proximity_boost: true,
@@ -87,31 +59,20 @@ const SHARED = {
   suggest_spelling: true,
   search_timeout_ms: true,
 } as const;
-const SEARCH = namesOf<SimpleSearchOptions>({
-  highlight: true,
-  ...SHARED,
-  strict_syntax: true,
-});
-export const SEARCH_OPTIONS = Object.keys(SEARCH) as (keyof SimpleSearchOptions)[];
-const COMPLETE = namesOf<CompleteOptions>({
-  limit: true,
-  filter: true,
-  search_timeout_ms: true,
-});
+const SEARCH = namesOf<SimpleSearchOptions>({ ...SHARED, strict_syntax: true });
+const COMPLETE = namesOf<CompleteOptions>({ limit: true, filter: true, search_timeout_ms: true });
 const IDS = namesOf<IdsOptions>({
   filter: true,
   exclude_terms: true,
-  field_weights: true,
+  weights: true,
   correct_typos: true,
   strict_syntax: true,
   limit: true,
   search_timeout_ms: true,
 });
-const STRUCTURED = namesOf<SearchRequest>({ query: true, ...SHARED });
-const HTTP_REQUEST = namesOf<SearchRequest & SimpleSearchOptions & { q: string }>({
+const REQUEST = namesOf<SearchRequest & SimpleSearchOptions & { q: string }>({
   q: true,
   query: true,
-  highlight: true,
   ...SHARED,
   strict_syntax: true,
 });
@@ -132,8 +93,10 @@ function check(
       const place = elsewhere?.(key);
       const known = Object.keys(names);
       const near = closest(key, known);
+      const where = names["filter"] ? "; a field to filter by goes into `filter`" : "";
       const hint =
-        place ?? (near ? `did you mean \`${near}\`?` : `the options are ${known.join(", ")}`);
+        place ??
+        (near ? `did you mean \`${near}\`?` : `the options are ${known.join(", ")}${where}`);
       throw new TypeError(`${call}: unknown option \`${key}\`; ${hint}`);
     }
   }
@@ -176,7 +139,7 @@ export function checkIndexOptions(call: string, given: object | undefined, names
 }
 
 export function checkSyncOptions(given: object): void {
-  check("sync", given, SYNC, inFilter);
+  check("sync", given, SYNC);
   checkFilter("sync", given);
 }
 
@@ -210,17 +173,17 @@ export function checkClientOptions(given: object): void {
 }
 
 export function checkSearchOptions(given: object | undefined): void {
-  check("search", given, SEARCH, inFilter);
+  check("search", given, SEARCH);
   checkFilter("search", given);
 }
 
 export function checkCompleteOptions(given: object | undefined): void {
-  check("complete", given, COMPLETE, inFilter);
+  check("complete", given, COMPLETE);
   checkFilter("complete", given);
 }
 
-export function checkIdsOptions(given: IdsOptions | undefined): void {
-  check("searchIds", given, IDS, inFilter);
+export function checkIdsOptions(given: { limit?: number } | undefined): void {
+  check("searchIds", given, IDS);
   const limit = given?.limit;
   if (limit !== undefined && (!Number.isSafeInteger(limit) || limit < 0)) {
     // JSON makes null of NaN, and that means no limit.
@@ -231,28 +194,10 @@ export function checkIdsOptions(given: IdsOptions | undefined): void {
   checkFilter("searchIds", given);
 }
 
-export function checkSearchRequest(given: object): void {
-  check("searchStructured", given, STRUCTURED, (key) =>
-    key === "highlight"
-      ? "write it inside `query`, as { query: { kind: ..., highlight: true } }"
-      : inFilter(key),
-  );
-  checkFilter("searchStructured", given);
-}
-
-/** A whole search request to the server, which takes every option beside either kind of query. */
-export function checkHttpRequest(given: object): void {
-  check("search", given, HTTP_REQUEST, inFilter);
+/** A whole search request, which takes every option beside either kind of query. */
+export function checkRequest(given: object): void {
+  check("search", given, REQUEST);
   checkFilter("search", given);
-}
-
-/** Whether `key` is one of the engine's own filter keys. */
-export function isEngineFilter(key: string): boolean {
-  return FILTER[key] === true;
-}
-
-function inFilter(key: string): string | undefined {
-  return FILTER[key] ? `write it as { filter: { ${key}: ... } }` : undefined;
 }
 
 /** Longer names get no hint, as anyone who can reach a search route may send one. */

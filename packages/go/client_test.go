@@ -93,7 +93,8 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 
 	if _, err := tcp.CreateIndex(ctx, "articles", &CreateIndexOptions{
 		Schema: &Schema{
-			Stemmer:  "english",
+			Fields:   articleFields,
+			Language: "english",
 			Synonyms: [][]string{{"writeup", "disciplinary"}},
 		},
 	}); err != nil {
@@ -105,7 +106,7 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 		t.Fatalf("ListIndexes got %v, err=%v", indexes, err)
 	}
 
-	n, err := tcp.Upsert(ctx, "articles", []Doc{
+	n, err := tcp.Upsert(ctx, "articles", []article{
 		{ID: 1, TenantID: 7, Category: "law", Status: "active", Year: 2026, Code: "LAW-001", Title: "Paid Family Leave", Body: "Registered nurses qualify for paid family leave."},
 		{ID: 2, TenantID: 7, Category: "form", Status: "active", Year: 2025, Code: "MCQUEEN-02", Title: "Disciplinary Warning Form", Body: "Formal coaching and disciplinary documentation."},
 	})
@@ -113,28 +114,27 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 		t.Fatalf("Upsert got n=%d err=%v", n, err)
 	}
 
-	tenant7 := uint32(7)
 	res, err := uds.Search(ctx, "articles", "writeup", &SearchOptions{
-		Filter:      &FilterSpec{TenantID: &tenant7, Status: "active"},
+		Filter:      Filter{"tenant_id": 7, "status": "active"},
 		Highlight:   true,
 		IncludeDocs: true,
 	})
-	if err != nil || len(res.Hits) != 1 || res.Hits[0].ID != 2 || res.Hits[0].Doc == nil || res.Hits[0].Doc.Code != "MCQUEEN-02" {
+	if err != nil || len(res.Hits) != 1 || res.Hits[0].ID != 2 || !strings.Contains(string(res.Hits[0].RawDoc), "MCQUEEN-02") {
 		t.Fatalf("UDS Search unexpected: %+v err=%v", res, err)
 	}
 
-	// Fail-closed ACL: non-nil empty TenantIDs slice must serialize as [] and return 0 hits.
+	// Fail-closed ACL: an empty slice of customers must stay [] and return 0 hits.
 	emptyRes, err := uds.Search(ctx, "articles", "family", &SearchOptions{
-		Filter: &FilterSpec{TenantIDs: []uint32{}},
+		Filter: Filter{"tenant_id": []uint32{}},
 	})
 	if err != nil || len(emptyRes.Hits) != 0 || emptyRes.TotalHits != 0 {
-		t.Fatalf("empty TenantIDs slice must fail closed with 0 hits, got %+v err=%v", emptyRes, err)
+		t.Fatalf("empty slice must fail closed with 0 hits, got %+v err=%v", emptyRes, err)
 	}
 
-	// A tenant given in Fields can be nil by mistake, which must not mean every tenant.
-	_, err = uds.Search(ctx, "articles", "family", &SearchOptions{Filter: &FilterSpec{Fields: map[string]any{"tenant_id": nil}}})
+	// A customer can be nil by mistake, which must not mean every tenant.
+	_, err = uds.Search(ctx, "articles", "family", &SearchOptions{Filter: Filter{"tenant_id": nil}})
 	if err == nil || !strings.Contains(err.Error(), "filter `tenant_id` has no value") {
-		t.Fatalf("a nil tenant in Fields must be refused, got %v", err)
+		t.Fatalf("a nil customer must be refused, got %v", err)
 	}
 
 	ms, err := uds.MultiSearch(ctx, "articles", []MultiSearchItem{
@@ -154,8 +154,8 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 		t.Fatalf("SearchIDs unexpected: %+v err=%v", found, err)
 	}
 
-	doc1, err := tcp.GetDoc(ctx, "articles", 1)
-	if err != nil || doc1 == nil || doc1.Code != "LAW-001" {
+	var doc1 article
+	if _, err := tcp.GetInto(ctx, "articles", 1, &doc1); err != nil || doc1.Code != "LAW-001" {
 		t.Fatalf("GetDoc(1) got %+v err=%v", doc1, err)
 	}
 	miss, err := tcp.GetDoc(ctx, "articles", 999999)
@@ -201,7 +201,7 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if _, err := tcp.Upsert(ctx, "articles", []Doc{
+	if _, err := tcp.Upsert(ctx, "articles", []article{
 		{ID: 3, TenantID: 7, Category: "policy", Status: "active", Year: 2026, Code: "POL-03", Title: "Travel Policy", Body: "Book early."},
 	}); err != nil {
 		t.Fatalf("Upsert failed: %v", err)
@@ -286,14 +286,26 @@ type product struct {
 	Price   float64 `json:"price,omitempty"`
 }
 
-var productSchema = &Schema{
-	Fields: &FieldMap{
-		ID: "uuid", Title: Sources{"name"}, Body: Sources{"summary", "details"},
-		TenantID: "account_id", Status: "state",
-	},
-	Stored:  []string{"price", "summary", "details"},
-	Filters: map[string]string{"price": "number"},
-	IDType:  "string",
+var productSchema = &Schema{Fields: Fields{
+	{Name: "uuid", Is: "text_id"}, {Name: "name", Is: "title"}, {Name: "summary", Is: "text"},
+	{Name: "details", Is: "text"}, {Name: "account_id", Is: "customer"}, {Name: "state", Is: "filter"},
+	{Name: "price", Is: "number"},
+}}
+
+type article struct {
+	ID       uint64 `json:"id"`
+	TenantID uint32 `json:"tenant_id"`
+	Category string `json:"category"`
+	Status   string `json:"status"`
+	Year     int    `json:"year"`
+	Code     string `json:"code"`
+	Title    string `json:"title"`
+	Body     string `json:"body"`
+}
+
+var articleFields = Fields{
+	{Name: "tenant_id", Is: "customer"}, {Name: "category", Is: "filter"}, {Name: "status", Is: "filter"},
+	{Name: "year", Is: "number"}, {Name: "code", Is: "code"}, {Name: "title", Is: "title"}, {Name: "body", Is: "text"},
 }
 
 // mappedIndex is the call shape shared by both clients, so they run the same assertions.
@@ -329,7 +341,7 @@ func exerciseMapped(t *testing.T, idx mappedIndex) {
 	if ok, err := idx.getInto(mug.UUID, &got); !ok || err != nil || got != mug {
 		t.Fatalf("round trip: %v %v %+v", ok, err, got)
 	}
-	res, err := idx.search("@name mug", &SearchOptions{IncludeDocs: true, Filter: &FilterSpec{Fields: map[string]any{"account_id": 7}}})
+	res, err := idx.search("@name mug", &SearchOptions{IncludeDocs: true, Filter: Filter{"account_id": 7}})
 	must(err)
 	got = product{}
 	must(res.Hits[0].DecodeDoc(&got))
@@ -364,7 +376,7 @@ func exerciseMapped(t *testing.T, idx mappedIndex) {
 	}
 	res, err = idx.search("mug | item", &sorted)
 	must(err)
-	price := res.Counts["price"]
+	price := res.Facets["price"]
 	if string(res.Next[0]) != "12.5" || len(price.Ranges) != 2 || price.Ranges[1].Count != 1 || price.WithoutValue != 3 {
 		t.Fatalf("sorted and counted: %+v", res)
 	}
@@ -372,12 +384,12 @@ func exerciseMapped(t *testing.T, idx mappedIndex) {
 	if res, err = idx.search("mug | item", &sorted); err != nil || string(res.Next[0]) != "null" {
 		t.Fatalf("the page after a hit: %+v %v", res, err)
 	}
-	dear := &FilterSpec{Fields: map[string]any{"price": map[string]any{"min": 13}}}
+	dear := Filter{"price": map[string]any{"min": 13}}
 	if res, err = idx.search("mug", &SearchOptions{Filter: dear}); err != nil || len(res.Hits) != 0 {
 		t.Fatalf("a range: %+v %v", res, err)
 	}
 	for account, want := range map[any]string{7: "[Enamel mug]", 8: "[]"} {
-		got, err := idx.complete("Enamel mu", &CompleteOptions{Limit: 3, Filter: &FilterSpec{Fields: map[string]any{"account_id": account}}})
+		got, err := idx.complete("Enamel mu", &CompleteOptions{Limit: 3, Filter: Filter{"account_id": account}})
 		must(err)
 		if fmt.Sprint(got) != want {
 			t.Fatalf("complete for account %v: %v", account, got)
@@ -386,7 +398,7 @@ func exerciseMapped(t *testing.T, idx mappedIndex) {
 	if got, err := idx.complete("mu", nil); err != nil || fmt.Sprint(got) != "[mug]" {
 		t.Fatalf("complete: %v %v", got, err)
 	}
-	if _, err := idx.complete("mu", &CompleteOptions{Filter: &FilterSpec{Fields: map[string]any{"account_id": nil}}}); err == nil {
+	if _, err := idx.complete("mu", &CompleteOptions{Filter: Filter{"account_id": nil}}); err == nil {
 		t.Fatal("a nil filter value must fail closed in complete")
 	}
 	zero, two := uint64(0), uint64(2)
@@ -404,20 +416,14 @@ func exerciseMapped(t *testing.T, idx mappedIndex) {
 	if found, err = idx.searchIDs("nothing", nil); err != nil || len(found.Keys) != 0 || found.TotalHits != 0 {
 		t.Fatalf("no matching IDs: %+v %v", found, err)
 	}
-	if _, err := idx.searchIDs("mug", &IDsOptions{Filter: &FilterSpec{Fields: map[string]any{"account_id": nil}}}); err == nil {
+	if _, err := idx.searchIDs("mug", &IDsOptions{Filter: Filter{"account_id": nil}}); err == nil {
 		t.Fatal("a nil filter value must fail closed in SearchIDs")
 	}
 	if res, err = idx.search("mug", nil); err != nil || res.Hits[0].Key != mug.UUID {
 		t.Fatalf("default search must return the string ID: %+v %v", res, err)
 	}
-	if _, err := idx.search("mug", &SearchOptions{Filter: &FilterSpec{Fields: map[string]any{"account_id": nil}}}); err == nil {
+	if _, err := idx.search("mug", &SearchOptions{Filter: Filter{"account_id": nil}}); err == nil {
 		t.Fatal("a nil filter value must fail closed")
-	}
-	for _, key := range []string{"tenant_id", "tenant_ids"} {
-		_, err := idx.search("mug", &SearchOptions{Filter: &FilterSpec{Fields: map[string]any{key: nil}}})
-		if err == nil || !strings.Contains(err.Error(), "filter `"+key+"` has no value") {
-			t.Fatalf("a nil %s in Fields must be refused: %v", key, err)
-		}
 	}
 	if ok, err := idx.update(mug.UUID, map[string]any{"state": "sold"}); !ok || err != nil {
 		t.Fatalf("update: %v %v", ok, err)
@@ -467,11 +473,10 @@ func TestSearchHitKeepsItsJSONShape(t *testing.T) {
 }
 
 func TestSyncRefusesAnEmptyFilter(t *testing.T) {
-	if err := checkSyncFilter(&FilterSpec{}); err == nil {
+	if err := checkSyncFilter(Filter{}); err == nil {
 		t.Fatal("an empty filter must be refused")
 	}
-	tenant := uint32(0)
-	if err := checkSyncFilter(&FilterSpec{TenantID: &tenant}); err != nil {
+	if err := checkSyncFilter(Filter{"shop": 0}); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -491,5 +496,20 @@ func TestHealthNamesTheIndexesThatAreNotServed(t *testing.T) {
 	got := [][]string{health.Indexes, health.Stale, health.Upgrading, health.Outdated}
 	if want := [][]string{{"a"}, {"a"}, {"b"}, {"c", "d"}}; !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v", got)
+	}
+}
+
+func TestFieldsKeepTheirOrder(t *testing.T) {
+	raw := `{"uuid":"text_id code","name":{"is":"title","weight":0.5},"brand":"filter","a":"keep"}`
+	var fields Fields
+	if err := json.Unmarshal([]byte(raw), &fields); err != nil {
+		t.Fatal(err)
+	}
+	again, err := json.Marshal(Schema{Fields: fields})
+	if err != nil || string(again) != `{"fields":`+raw+`}` {
+		t.Fatalf("%s %v", again, err)
+	}
+	if fields.with("code") != "uuid" || fields.with("customer") != "" {
+		t.Fatalf("%+v", fields)
 	}
 }

@@ -58,19 +58,10 @@ func exerciseSeveral(t *testing.T, table *severalTable, calls severalCalls, isHT
 			continue
 		}
 		var opts SearchOptions
-		var own struct {
-			Filter map[string]any `json:"filter"`
-		}
 		if c.Options != nil {
 			if err := json.Unmarshal(c.Options, &opts); err != nil {
 				t.Fatal(err)
 			}
-			if err := json.Unmarshal(c.Options, &own); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if own.Filter != nil {
-			opts.Filter = &FilterSpec{Fields: own.Filter}
 		}
 		var found *SearchResponse
 		var completions []string

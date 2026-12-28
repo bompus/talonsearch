@@ -23,15 +23,14 @@ from talonsearch import TalonHttpClient, TalonHttpError, TalonNativeIndex, nativ
 SEVERAL = json.loads((REPO_ROOT / "conformance" / "several-indexes.json").read_text("utf-8"))
 PRODUCTS = {
     "fields": {
-        "id": "uuid",
-        "title": "name",
-        "body": ["summary", "details"],
-        "tenant_id": "account_id",
-        "status": "state",
-    },
-    "stored": ["price", "summary", "details"],
-    "filters": {"price": "number"},
-    "id_type": "string",
+        "uuid": "text_id",
+        "name": "title",
+        "summary": "text",
+        "details": "text",
+        "account_id": "customer",
+        "state": "filter",
+        "price": "number",
+    }
 }
 MUG = {
     "uuid": "0198c7a2/7e5b+7c31",
@@ -59,7 +58,7 @@ class TalonPythonClientTest(unittest.TestCase):
         """On an index with text IDs."""
         found = idx.search_ids("item", limit=3)
         self.assertEqual((len(found["ids"]), found["total_hits"]), (3, 5))
-        every = idx.search_ids({"kind": "prefix", "prefix": "it"}, filter={"account_id": 0})
+        every = idx.search_ids({"kind": "prefix", "prefix": "it"}, exclude_terms=["mug"])
         self.assertEqual(sorted(every["ids"]), [f"p-{i}" for i in range(5)])
         view = MappingProxyType({"kind": "prefix", "prefix": "it"})
         self.assertEqual(idx.search_ids(view)["total_hits"], 5)
@@ -83,7 +82,7 @@ class TalonPythonClientTest(unittest.TestCase):
         by_price = {"sort": ["-price", "id"], "limit": 1}
         found = idx.search("mug | item", facets=[{"field": "price", "buckets": [10]}], **by_price)
         self.assertEqual(found["next"], [12.5, MUG["uuid"]])
-        counts = found["counts"]["price"]
+        counts = found["facets"]["price"]
         self.assertEqual([r["count"] for r in counts["ranges"]], [0, 1])
         self.assertEqual(counts["without_value"], 5)
         after = idx.search("mug | item", after=found["next"], **by_price)
@@ -139,7 +138,7 @@ class TalonPythonClientTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="talon_py_cfg_") as tmp:
             config = Path(tmp) / "talonsearch.json"
             config.write_text(
-                '{"data_dir": "data", "indexes": {"products": {"fields": {"title": "name"}, "stored": ["price"], "source": {"url": "$X", "table": "t"}}}}'
+                '{"data_dir": "data", "indexes": {"products": {"fields": {"name": "title", "price": "keep"}, "source": {"url": "$X", "table": "t"}}}}'
             )
             with TalonNativeIndex.from_config("products", config=config) as idx:
                 idx.upsert({"id": 1, "name": "Mug", "price": 3})
@@ -184,57 +183,40 @@ class TalonPythonClientTest(unittest.TestCase):
             ):
                 self.assertEqual(Path(native._resolve_library_path(None)).parent, lib)
 
-    def test_sorted_searches_are_the_same_without_json(self) -> None:
-        with (
-            tempfile.TemporaryDirectory(prefix="talon_py_sort_") as tmp,
-            TalonNativeIndex.open_or_create(Path(tmp) / "idx") as idx,
-        ):
-            idx.upsert([{"id": i, "title": "alpha", "year": 2000 + i * 7 % 5} for i in range(1, 40)])
-            for order, first in {"id_asc": 1, "id_desc": 39, "year_desc": 2, "year_asc": 5}.items():
-                with mock.patch.object(idx, "_exec_json", side_effect=AssertionError("used JSON")):
-                    fast = idx.search("alpha", sort_by=order, limit=256)
-                self.assertEqual(fast, idx.search("alpha", sort_by=order, limit=257))
-                self.assertEqual((len(fast["hits"]), fast["hits"][0]["id"]), (39, first))
-            with self.assertRaisesRegex(RuntimeError, "unknown variant `newest`"):
-                idx.search("alpha", sort_by="newest")
-
     def test_a_filter_means_the_same_without_json(self) -> None:
         values = [None, "", " ", "active", "acme", "7", "2024", "a\x00b", 0, 7, 2024, -1, 2**32, 1.5]
         values += [7.0, float("nan"), True, False, [], [7], ["active"], [None]]
         values += [{}, {"not": "active"}, {"min": 2024}, {"min": None}]
-        keys = ["tenant_id", "tenant_ids", "status", "statuses", "category", "year", "year_min"]
-        keys += ["year_max", "customer", "account", "kind", "nothing"]
-        mapped = {"title": "name", "tenant_id": "account", "category": "customer"}
-        for fields in ({}, mapped):
-            names = {k: fields.get(k, k) for k in ("title", "tenant_id", "status", "category")}
+        names = ["shop", "status", "year", "title", "nothing", "", None]
+        listed = {"status": "filter", "title": "title", "year": "number"}
+        for fields in (listed, {**listed, "shop": "customer"}):
             with (
                 tempfile.TemporaryDirectory(prefix="talon_py_filter_") as tmp,
                 TalonNativeIndex.open_or_create(Path(tmp) / "idx", schema={"fields": fields}) as idx,
             ):
-                rows = [("active", "acme", 7), ("acme", "active", 8), ("", "", 0), ("true", "7", 1)]
+                rows = [("active", 7), ("acme", 8), ("", 0), ("true", 1)]
                 idx.upsert(
                     {
                         "id": i,
-                        names["title"]: "alpha",
-                        names["status"]: status,
-                        names["category"]: category,
-                        names["tenant_id"]: tenant,
+                        "title": "alpha",
+                        "status": status,
                         "year": 2023 + i % 2,
+                        **({"shop": shop} if "shop" in fields else {}),
                     }
-                    for i, (status, category, tenant) in enumerate(rows)
+                    for i, (status, shop) in enumerate(rows)
                 )
 
-                def outcome(flt: object, limit: int, order: str) -> object:
+                def outcome(flt: object, limit: int) -> object:
                     try:
-                        found = idx.search("alpha", filter=flt, limit=limit, sort_by=order)
+                        found = idx.search("alpha", filter=flt, limit=limit)
                         # JSON has fewer digits.
                         hits = [(h["id"], round(h["score"], 5)) for h in found["hits"]]
                         return hits, found["total_hits"]
                     except Exception as e:
                         return repr(e)
 
-                filters: list[object] = [{k: v} for k in keys for v in values]
-                filters += [{"tenant_id": 7, "category": None}, {"status": "acme", "year_min": None}]
+                filters: list[object] = [{k: v} for k in names for v in values]
+                filters += [{"shop": 7, "status": None}, {"status": "acme", "year": {"min": None}}]
                 filters += [None, {}]
                 for flt in ("", "status", 0, 7, False, True, 0.0, [], ["status"], [7], (), [{}]):
                     filters.append(flt)
@@ -242,20 +224,19 @@ class TalonPythonClientTest(unittest.TestCase):
                         with self.assertRaisesRegex(RuntimeError, "`filter` must be an object"):
                             idx.search("alpha", filter=flt, limit=limit)
                     with self.assertRaisesRegex(RuntimeError, "`filter` must be an object"):
-                        idx.sync([{"id": 1, names["title"]: "alpha"}], filter=flt)
+                        idx.sync([{"id": 1, "title": "alpha"}], filter=flt)
                 self.assertEqual(idx.stats()["documents"], len(rows))
                 for flt in filters:
-                    for order in ("relevance", "id_asc"):
-                        with self.subTest(fields=fields, filter=flt, order=order):
-                            fast, slow = (outcome(flt, limit, order) for limit in (256, 257))
-                            self.assertEqual(fast, slow)
-                # Ordinary filters still go without JSON.
-                flt = {"tenant_id": 7, "status": "active", "category": "acme", "year_min": 1}
-                with mock.patch.object(idx, "_exec_json", side_effect=AssertionError("used JSON")):
-                    self.assertEqual(idx.search("alpha", filter=flt)["hits"][0]["id"], 0)
-                if fields:
-                    with self.assertRaisesRegex(RuntimeError, "`category` cannot be null"):
-                        idx.search("alpha", filter={"category": None})
+                    with self.subTest(fields=fields, filter=flt):
+                        self.assertEqual(outcome(flt, 256), outcome(flt, 257))
+                if "shop" in fields:
+                    # One customer still goes without JSON.
+                    with mock.patch.object(idx, "_exec_json", side_effect=AssertionError("used JSON")):
+                        self.assertEqual(idx.search("alpha", filter={"shop": 8})["hits"][0]["id"], 1)
+                        self.assertEqual(idx.search("alpha", filter={})["total_hits"], len(rows))
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "unknown filter field `shop`"):
+                        idx.search("alpha", filter={"shop": 7})
 
     def test_requests_go_on_after_a_refused_and_a_late_answer(self) -> None:
         with socket.socket() as server:
@@ -425,7 +406,16 @@ class TalonPythonClientTest(unittest.TestCase):
                     http.create_index(
                         "articles",
                         schema={
-                            "stemmer": "english",
+                            "language": "english",
+                            "fields": {
+                                "tenant_id": "customer",
+                                "category": "filter",
+                                "status": "filter",
+                                "year": "number",
+                                "code": "code",
+                                "title": "title",
+                                "body": "text",
+                            },
                             "synonyms": [["writeup", "disciplinary"]],
                         },
                     )
@@ -571,7 +561,8 @@ class TalonPythonClientTest(unittest.TestCase):
 
                     # Embedded standalone + writer.lock
                     emb_dir = Path(tmp) / "embedded"
-                    with TalonNativeIndex.open_or_create(emb_dir) as emb:
+                    customers = {"fields": {"tenant_id": "customer", "title": "title", "body": "text"}}
+                    with TalonNativeIndex.open_or_create(emb_dir, schema=customers) as emb:
                         with self.assertRaises(RuntimeError):
                             TalonNativeIndex.open(emb_dir)
                         emb.upsert(
@@ -628,18 +619,18 @@ class TalonPythonClientTest(unittest.TestCase):
                             http.search_structured("articles", {"query": {"kind": "combined"}})
 
                         # A tenant without a value never means every tenant.
-                        http.create_index("tenants")
+                        http.create_index("tenants", schema=customers)
                         http.upsert("tenants", {"id": 1, "title": "embedded"})
                         json_only = "application/json, application/octet-stream;q=0"
                         for headers in [{}, {"Accept": json_only}, {"accept": json_only}]:
                             with TalonHttpClient("http://localhost", unix_socket=unix_sock, headers=headers) as own:
                                 found = own.search_ids("tenants", "embedded")
                             self.assertEqual(found, {"ids": array("Q", [1]), "total_hits": 1})
-                        for flt in ({"tenant_id": None}, {"tenant_ids": None}, {"tenant_id": ""}):
+                        for flt in ({"tenant_id": None}, {"tenant_id": [None]}, {"tenant_id": ""}):
                             key = next(iter(flt))
                             for call in (
                                 lambda: emb.search("embedded", filter=flt),
-                                lambda: emb.search("embedded", filter=flt, need_facets=True),
+                                lambda: emb.search("embedded", filter=flt, highlight=True),
                                 lambda: emb.msearch([{"q": "embedded", "filter": flt}]),
                                 lambda: emb.search_structured(
                                     {"query": {"kind": "match_all"}, "filter": flt}

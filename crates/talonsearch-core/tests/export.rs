@@ -79,7 +79,8 @@ fn an_index_of_every_earlier_format_gives_its_documents_to_a_new_one() {
     let mut tried = 0;
     for entry in fs::read_dir(formats()).unwrap() {
         let format = entry.unwrap().path();
-        if !format.is_dir() {
+        // `1` is from before the list of fields.
+        if !format.is_dir() || format.ends_with("1") {
             continue;
         }
         tried += 1;
@@ -117,7 +118,9 @@ fn an_index_of_every_earlier_format_gives_its_documents_to_a_new_one() {
 }
 
 /// Documents of many sizes, in two segments and the log.
-fn make(dir: &Path, schema: serde_json::Value) -> TalonEngine {
+fn make(dir: &Path) -> TalonEngine {
+    let schema =
+        serde_json::json!({ "fields": { "title": "title", "body": "text", "shop": "customer" } });
     let eng = TalonEngine::create_empty(dir, serde_json::from_value(schema).unwrap()).unwrap();
     let doc = |id: u64, word: &str| DocInput {
         id,
@@ -139,7 +142,7 @@ fn make(dir: &Path, schema: serde_json::Value) -> TalonEngine {
 #[test]
 fn every_document_comes_out_once_in_its_last_version_while_a_program_has_it_open() {
     let dir = TempDir::new("open");
-    let eng = make(&dir.0, serde_json::json!({}));
+    let eng = make(&dir.0);
     let (docs, errors) = read(&dir.0);
     assert_eq!(errors, [""; 0]);
     let ids: Vec<u64> = (1..=650).filter(|id| ![7, 350, 595, 649].contains(id)).collect();
@@ -211,7 +214,7 @@ fn it_is_one_moment_of_an_index_that_is_written_to() {
 fn a_damaged_document_is_named_and_the_rest_comes_out() {
     let dir = TempDir::new("damaged");
     let whole = dir.0.join("whole");
-    drop(make(&whole, serde_json::json!({})));
+    drop(make(&whole));
     let (want, _) = read(&whole);
     let named = |errors: &[String]| -> Vec<u64> {
         let id = |e: &String| e.strip_prefix("document ")?.split(' ').next()?.parse().ok();
@@ -253,7 +256,7 @@ fn a_damaged_document_is_named_and_the_rest_comes_out() {
 fn a_damaged_file_costs_only_its_own_documents() {
     let dir = TempDir::new("files");
     let whole = dir.0.join("whole");
-    drop(make(&whole, serde_json::json!({})));
+    drop(make(&whole));
     let (want, _) = read(&whole);
     let hurt = dir.0.join("hurt");
     let fresh = || {
@@ -321,7 +324,7 @@ fn a_damaged_file_costs_only_its_own_documents() {
 fn one_wrong_byte_in_any_file_is_named_and_no_wrong_document_comes_out() {
     let dir = TempDir::new("bytes");
     let whole = dir.0.join("whole");
-    drop(make(&whole, serde_json::json!({})));
+    drop(make(&whole));
     let (want, _) = read(&whole);
     let hurt = dir.0.join("hurt");
     copy(&whole, &hurt);
@@ -487,16 +490,16 @@ fn a_change_with_a_wrong_length_costs_only_itself() {
     );
 }
 
-/// `name` feeds both, so no field can give two texts.
+/// The text of two fields is only known by what was sent for each.
 #[test]
 fn a_document_that_the_settings_cannot_give_is_written_and_named() {
     let dir = TempDir::new("contradicts");
-    let schema = serde_json::json!({ "fields": { "title": "name", "code": "name" } });
+    let schema = serde_json::json!({ "fields": { "name": "text", "notes": "text" } });
     let eng = TalonEngine::create_empty(&dir.0, serde_json::from_value(schema).unwrap()).unwrap();
-    let doc = |id, code: &str| DocInput {
+    let doc = |id, body: &str| DocInput {
         id,
-        title: "Mug".into(),
-        code: code.into(),
+        body: body.into(),
+        extra: r#"{"name":"Mug"}"#.into(),
         ..DocInput::default()
     };
     eng.upsert(vec![doc(1, "Mug"), doc(2, "Cup")]).unwrap();
@@ -512,8 +515,8 @@ fn a_document_that_the_settings_cannot_give_is_written_and_named() {
 #[test]
 fn own_fields_come_out_as_they_were_sent_and_do_not_need_their_file() {
     let dir = TempDir::new("own");
-    let schema = serde_json::json!({ "filters": {
-        "price": "number", "brand": "text", "at": "date", "new": "boolean"
+    let schema = serde_json::json!({ "fields": {
+        "price": "number", "brand": "filter", "at": "date", "new": "filter"
     } });
     let schema: IndexSchema = serde_json::from_value(schema).unwrap();
     let (old, new) = (dir.0.join("old"), dir.0.join("new"));
@@ -580,7 +583,7 @@ fn says_when_it_cannot_read_an_index_at_all() {
     let dir = TempDir::new("none");
     let error = StoredDocs::open(&dir.0).unwrap_err().to_string();
     assert!(error.contains("there is no index in"), "{error}");
-    drop(make(&dir.0, serde_json::json!({})));
+    drop(make(&dir.0));
     for entry in fs::read_dir(&dir.0).unwrap() {
         let meta = entry.unwrap().path().join("meta.json");
         if let Ok(text) = fs::read_to_string(&meta) {

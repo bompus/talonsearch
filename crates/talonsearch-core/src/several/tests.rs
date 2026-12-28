@@ -11,7 +11,7 @@ use crate::doc::{
 use crate::memtable::L0Memtable;
 use crate::parser::parse_query;
 use crate::query::{execute_corrected, Part};
-use crate::{FieldKind, IdType, IndexSchema, OwnFields, StemmerMode, TalonEngine};
+use crate::{FieldList, IndexSchema, StemmerMode, TalonEngine};
 use serde_json::{json, Value};
 use std::path::PathBuf;
 
@@ -276,7 +276,7 @@ impl Same {
 
     /// Whether the documents have own fields.
     fn has_own(&self) -> bool {
-        !self.one.schema().filters.is_empty()
+        !self.one.schema().fields.own.is_empty()
     }
 
     fn write(&self, docs: &[DocInput], save: bool) {
@@ -386,7 +386,7 @@ impl Same {
             let typed = CompleteRequest { filter, limit, ..CompleteRequest::new(&rng.piece(true)) };
             let stems = |c: Completions| -> Vec<String> {
                 assert!(c.completions.iter().all(|w| w.starts_with(&typed.q)));
-                let analyzer = Analyzer::new(self.one.schema().stemmer);
+                let analyzer = Analyzer::new(self.one.schema().language);
                 c.completions.iter().map(|w| analyzer.stem_owned(w)).collect()
             };
             // Which form of a word is shown, and at times whether, depends on the few documents that
@@ -419,14 +419,12 @@ fn check(seed: u64) -> [usize; 3] {
     let synonyms = [["leave", "overtime"], ["nurse", "queen"]].map(|g| g.map(Into::into).to_vec());
     let schema = IndexSchema {
         synonyms: if seed % 3 == 0 { synonyms.to_vec() } else { Vec::new() },
-        stemmer: if seed % 5 == 4 { StemmerMode::None } else { StemmerMode::English },
-        filters: if seed % 2 == 0 {
-            [("price", FieldKind::Number), ("color", FieldKind::Text)].into()
+        language: if seed % 5 == 4 { StemmerMode::None } else { StemmerMode::English },
+        fields: if seed % 2 == 0 {
+            FieldList::new([("price", "number"), ("color", "filter")]).unwrap()
         } else {
-            OwnFields::default()
+            FieldList::default()
         },
-        disk_order: if seed % 4 == 0 { vec!["price".into(), "color".into()] } else { Vec::new() },
-        ..IndexSchema::default()
     };
     let count = 1 + seed as usize % NAMES.len();
     let same = Same {
@@ -546,7 +544,7 @@ fn first_word(all: &SeveralIndexes<'_>, limit: usize) -> Vec<String> {
 #[test]
 fn completes_to_a_word_that_is_common_everywhere_but_first_nowhere() {
     let dir = TempDir::new("everywhere");
-    let schema = IndexSchema { stemmer: StemmerMode::None, ..IndexSchema::default() };
+    let schema = IndexSchema { language: StemmerMode::None, ..IndexSchema::default() };
     let [a, b, one] = ["a", "b", "one"].map(|n| dir.create(n, &schema));
     for (part, words) in [(&a, ["prawn", "press"]), (&b, ["proof", "prune"])] {
         let first = if words[0] == "prawn" { 1 } else { 101 };
@@ -570,7 +568,7 @@ fn completes_to_a_word_that_is_common_everywhere_but_first_nowhere() {
 #[test]
 fn completes_among_very_many_codes_within_its_limits() {
     let dir = TempDir::new("codes");
-    let schema = IndexSchema { stemmer: StemmerMode::None, ..IndexSchema::default() };
+    let schema = IndexSchema { language: StemmerMode::None, ..IndexSchema::default() };
     let mut id = 0;
     let mut codes = |count: usize, common: usize| -> Vec<DocInput> {
         let doc = |i| {
@@ -608,7 +606,7 @@ fn completes_among_very_many_codes_within_its_limits() {
 /// must be in as many documents as the most common ones of a full count.
 #[test]
 fn completes_to_the_most_common_words_of_a_full_count() {
-    let schema = IndexSchema { stemmer: StemmerMode::None, ..IndexSchema::default() };
+    let schema = IndexSchema { language: StemmerMode::None, ..IndexSchema::default() };
     let mut hidden = 0;
     for seed in 0..12 {
         let mut rng = Rng(900 + seed);
@@ -703,8 +701,8 @@ fn completes_to_the_most_common_words_of_a_full_count() {
 #[test]
 fn an_id_in_two_indexes_is_two_documents() {
     let dir = TempDir::new("ids");
-    let schema: IndexSchema = serde_json::from_value(json!({ "id_type": "string" })).unwrap();
-    assert_eq!(schema.id_type, IdType::String);
+    let fields = json!({ "id": "text_id", "title": "title" });
+    let schema: IndexSchema = serde_json::from_value(json!({ "fields": fields })).unwrap();
     let [a, b] = ["a", "b"].map(|n| dir.create(n, &schema));
     for (engine, title) in [(&a, "red mug"), (&b, "blue mug")] {
         let docs = json!([{ "id": "x-1", "title": title }]).to_string();
@@ -766,17 +764,9 @@ fn refuses_indexes_that_cannot_be_searched_together() {
     assert!(refused(vec![("a", &a); MAX_INDEXES + 1]).contains("1 to 64 indexes"));
     assert_eq!(refused(vec![("a", &a), ("a", &a)]), "index 'a' is named twice");
     for (setting, value) in [
-        ("stemmer", json!("german")),
-        ("weight_title", json!(4.0)),
-        ("weight_code", json!(4.0)),
-        ("weight_body", json!(4.0)),
+        ("language", json!("german")),
         ("synonyms", json!([["leave", "holiday"]])),
-        ("fields", json!({ "tenant_id": "clinic" })),
-        ("stored", json!(["price"])),
-        ("html", json!(["body"])),
-        ("filters", json!({"price": "number"})),
-        ("id_type", json!("string")),
-        ("unknown_fields", json!("store")),
+        ("fields", json!({ "title": "title", "body": "html" })),
     ] {
         let schema = serde_json::from_value(json!({ setting: value })).unwrap();
         let b = dir.create(setting, &schema);
@@ -785,16 +775,21 @@ fn refuses_indexes_that_cannot_be_searched_together() {
             format!("indexes 'a' and 'b' cannot be searched together: their `{setting}` differs")
         );
     }
-    let ordered = |order: Value| -> IndexSchema {
-        let filters = json!({ "size": "number", "color": "text" });
-        serde_json::from_value(json!({ "filters": filters, "disk_order": order })).unwrap()
+    let fields = |fields: [(&str, &str); 2]| IndexSchema {
+        fields: FieldList::new(fields).unwrap(),
+        ..plain.clone()
     };
-    let by_size = dir.create("by_size", &ordered(json!(["size"])));
-    let by_color = dir.create("by_color", &ordered(json!(["color"])));
-    let order = refused(vec![("a", &by_size), ("b", &by_color)]);
-    assert!(order.contains("their `disk_order` differs"), "{order}");
-    let blocks = dir.create("blocks", &IndexSchema { docstore_block_size: 16, ..plain });
-    assert!(SeveralIndexes::new(vec![("a", &a), ("blocks", &blocks)]).is_ok());
+    let by_size = dir.create("by_size", &fields([("size", "number"), ("made", "date")]));
+    let by_date = dir.create("by_date", &fields([("made", "date"), ("size", "number")]));
+    // Equal hits come in the order of the first number or date, and of the first filter.
+    let differs = "indexes 'a' and 'b' cannot be searched together: their `fields` differs";
+    assert_eq!(refused(vec![("a", &by_size), ("b", &by_date)]), differs);
+    let tag = dir.create("tag", &fields([("tag", "filter"), ("state", "filter")]));
+    let state = dir.create("state", &fields([("state", "filter"), ("tag", "filter")]));
+    assert_eq!(refused(vec![("a", &tag), ("b", &state)]), differs);
+    let a = dir.create("a1", &fields([("size", "number"), ("tag", "filter")]));
+    let b = dir.create("b1", &fields([("tag", "filter"), ("size", "number")]));
+    assert!(SeveralIndexes::new(vec![("a", &a), ("b", &b)]).is_ok());
 }
 
 /// `leavin*` stands for every form of `leaving`, which only one index has.

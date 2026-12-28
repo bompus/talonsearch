@@ -105,7 +105,7 @@ fn german_words_with_an_e_for_the_dots_are_completed() {
         // Their stems start as that of `Mueller` does.
         "Musik muss Museum Mutter Mus murmeln Mut munter",
     ];
-    everywhere("dots", json!({ "stemmer": "german" }), &titles, |engine| {
+    everywhere("dots", json!({ "language": "german" }), &titles, |engine| {
         for word in titles[..2].iter().flat_map(|t| t.split(' ')).map(str::to_lowercase) {
             for end in 2..word.len() {
                 let typed = &word[..end];
@@ -163,7 +163,7 @@ fn a_phrase_cut_before_a_mark_keeps_the_mark() {
         "か\u{309a}く 東京",
         "かく 東京",
     ];
-    everywhere("cut_marks", json!({ "stemmer": "none" }), &titles, |engine| {
+    everywhere("cut_marks", json!({ "language": "none" }), &titles, |engine| {
         for (cut, next, ids) in [
             ("िन्दी", "भाषा", &[1][..]),
             ("\u{94d}दी", "भाषा", &[1, 2]),
@@ -242,7 +242,7 @@ fn german_words_are_the_same_with_an_e_for_the_dots() {
     ];
     for (dots, with_e) in pairs {
         let plain = dots.replace(['ä', 'Ä'], "a").replace('ö', "o").replace('ü', "u");
-        everywhere("pairs", json!({ "stemmer": "german" }), &[dots, with_e, &plain], |engine| {
+        everywhere("pairs", json!({ "language": "german" }), &[dots, with_e, &plain], |engine| {
             for typed in [dots, with_e, &plain] {
                 assert_eq!(found(engine, typed), [1, 2, 3], "{typed}");
             }
@@ -250,7 +250,7 @@ fn german_words_are_the_same_with_an_e_for_the_dots() {
     }
     // Here the letters are what they look like.
     let titles = ["neuer", "Steuer", "Frauen", "bauen", "Quelle", "Treue", "Abenteuer"];
-    everywhere("vowels", json!({ "stemmer": "german" }), &titles, |engine| {
+    everywhere("vowels", json!({ "language": "german" }), &titles, |engine| {
         for (id, title) in (1..).zip(titles) {
             assert_eq!(found(engine, title), [id], "{title}");
         }
@@ -285,7 +285,7 @@ fn both_ways_to_write_an_accent_are_one_word_in_what_is_shown() {
         // Unicode has no such letter in one character.
         ("none", vec!["xylo", "x\u{304}ylo"], "x\u{304}y", "x\u{304}ylo"),
     ] {
-        let schema = json!({ "stemmer": "none" });
+        let schema = json!({ "language": "none" });
         everywhere(name, schema, &[titles.join(" ").as_str()], |engine| {
             assert_eq!(complete(engine, typed), [want], "{name}");
         });
@@ -331,7 +331,7 @@ fn a_word_typed_with_and_without_its_accents_is_counted_once_when_nothing_is_fou
 #[test]
 fn german_vowels_can_be_written_with_an_e() {
     let titles = ["Müller", "Mueller", "Muller", "Größe", "Groesse", "Bauer", "Quelle", "Neue"];
-    everywhere("german", json!({ "stemmer": "german" }), &titles, |engine| {
+    everywhere("german", json!({ "language": "german" }), &titles, |engine| {
         for same in ["müller", "mueller", "muller", "MÜLLER"] {
             assert_eq!(found(engine, same), [1, 2, 3], "{same}");
         }
@@ -363,7 +363,7 @@ fn endings_with_accents_are_still_endings() {
         ("french", "élèves", ["eleves", "élève", "eleve"]),
     ];
     for (stemmer, word, forms) in cases {
-        everywhere(stemmer, json!({ "stemmer": stemmer }), &[word], |engine| {
+        everywhere(stemmer, json!({ "language": stemmer }), &[word], |engine| {
             for form in forms {
                 assert_eq!(found(engine, form), [1], "{stemmer} {form}");
             }
@@ -374,7 +374,7 @@ fn endings_with_accents_are_still_endings() {
 #[test]
 fn letters_that_are_others_stay_others() {
     let titles = ["мой", "мои", "か", "が", "мои\u{306}", "か\u{3099}"];
-    everywhere("letters", json!({ "stemmer": "none" }), &titles, |engine| {
+    everywhere("letters", json!({ "language": "none" }), &titles, |engine| {
         let same =
             [("мой", [1, 5]), ("мои\u{306}", [1, 5]), ("が", [4, 6]), ("か\u{3099}", [4, 6])];
         for (typed, ids) in same {

@@ -13,10 +13,10 @@ const packedType = "application/octet-stream"
 // IDsOptions configures SearchIDs: all that decides which documents match, and Limit.
 type IDsOptions struct {
 	// Structured is a structured search, such as {"kind": "prefix", "prefix": "mu"}, in place of the text.
-	Structured   any           `json:"query,omitempty"`
-	Filter       *FilterSpec   `json:"filter,omitempty"`
-	ExcludeTerms []string      `json:"exclude_terms,omitempty"`
-	FieldWeights *FieldWeights `json:"field_weights,omitempty"`
+	Structured   any                `json:"query,omitempty"`
+	Filter       Filter             `json:"filter,omitempty"`
+	ExcludeTerms []string           `json:"exclude_terms,omitempty"`
+	Weights      map[string]float64 `json:"weights,omitempty"`
 	// CorrectTypos and StrictSyntax do what they do in SearchOptions.
 	CorrectTypos bool `json:"correct_typos,omitempty"`
 	StrictSyntax bool `json:"strict_syntax,omitempty"`
@@ -29,9 +29,9 @@ type IDsOptions struct {
 
 // MatchingIDs has the IDs of the documents that a search matches, not ranked.
 type MatchingIDs struct {
-	// IDs rise. They are nil on an index with string IDs.
+	// IDs rise. They are nil on an index with text IDs.
 	IDs []uint64
-	// Keys has the IDs on an index with string IDs, in no order that means anything.
+	// Keys has the IDs on an index with text IDs, in no order that means anything.
 	Keys []string
 	// TotalHits is how many documents match.
 	TotalHits uint64

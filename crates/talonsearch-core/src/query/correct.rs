@@ -101,7 +101,7 @@ pub(super) fn corrections(
     schema: &IndexSchema,
     req: &SearchRequest,
 ) -> io::Result<Vec<Correction>> {
-    let analyzer = Analyzer::new(schema.stemmer);
+    let analyzer = Analyzer::new(schema.language);
     // The stems that no word is taken for, because the search has or excludes them.
     let excluded: Vec<String> = req.exclude_terms.iter().map(|t| analyzer.stem_owned(t)).collect();
     let mut taken: FxHashSet<String> = excluded.iter().cloned().collect();
@@ -353,7 +353,7 @@ fn as_documents_write_it(
         ..SearchRequest::default()
     };
     let Some(ticks) = parts.first().map(|p| Ticks::new(p.clock)) else { return Ok(None) };
-    let analyzer = Analyzer::new(schema.stemmer);
+    let analyzer = Analyzer::new(schema.language);
     let stem = analyzer.stem_owned(&c.taken_for);
     let letter = c.word.as_bytes()[0];
     let edits_to = |w: &str| damerau_levenshtein_bounded(&c.word, w, 2).unwrap_or(u8::MAX);
@@ -431,7 +431,7 @@ mod tests {
     fn a_long_search_counts_as_seldom_as_a_short_one() {
         let dir = std::env::temp_dir().join(format!("talon_counts_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let schema = IndexSchema { stemmer: StemmerMode::None, ..IndexSchema::default() };
+        let schema = IndexSchema { language: StemmerMode::None, ..IndexSchema::default() };
         let engine = TalonEngine::create_empty(&dir, schema).unwrap();
 
         // The last word has 78 words near it, all known.

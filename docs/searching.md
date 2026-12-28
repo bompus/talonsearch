@@ -1,13 +1,13 @@
 # Searching
 
-- **Ranked multi-field search:** BM25F scoring with index-time and query-time `field_weights`, `3×` title-weighted proximity, and `2.5×` title-phrase boosts.
-- **Rare words count more:** with a filter on one `tenant_id`, what is rare is counted in that customer's documents alone. A word that every document of one customer has says little there, however rare it is elsewhere. With several customers in `tenant_ids`, or without such a filter, all documents of the index count. Scores of the two kinds of search do not compare.
-- **Query operators:** default OR with proximity, `AND`, `OR`, exclusion (`-term` / `NOT`), parentheses, field scopes (`@title`, `@code`, `@body`, `@(title,code)`), and match-all (an empty text or `*`), also between phrases, prefixes, substrings and typos.
+- **Ranked multi-field search:** BM25F scoring with [weights](#options) for each field, `3×` title-weighted proximity, and `2.5×` title-phrase boosts.
+- **Rare words count more:** with a filter on one [`customer`](fields.md#customers-who-share-an-index), what is rare is counted in that customer's documents alone. A word that every document of one customer has says little there, however rare it is elsewhere. With several customers in the filter, or without such a filter, all documents of the index count. Scores of the two kinds of search do not compare.
+- **Query operators:** default OR with proximity, `AND`, `OR`, exclusion (`-term` / `NOT`), parentheses, field scopes (`@name`, `@(name,sku)`), and match-all (an empty text or `*`), also between phrases, prefixes, substrings and typos.
 - **Phrases, prefixes, substrings, and typos:** exact and slop phrases (`"a b"~3`), prefix (`pol*`), single and multi-term infix (`*sub*`, `*ab*|*cd*`, `*ab* *cd*`), edit-distance 1–2 fuzzy (`term~1`), correction of misspelled words (`correct_typos: true`), and "Did you mean" (`suggest_spelling: true`).
 - **18 stemmer languages + synonyms:** Snowball stemmers for European, Arabic, Tamil, and Turkish languages, plus `"none"` for exact SKU/admin matching and query-time synonyms.
 - **Accents make no difference:** `jose` finds `José`, and `josé` finds `Jose`. See [Accents](#accents).
-- **Fast filters, facets, and sorting:** `tenant_id` / `tenant_ids`, `status` / `statuses` / `exclude_statuses`, `category` / `categories` / `exclude_categories`, `year_min` / `year_max`, facet counts, and `relevance` / `year_*` / `id_*` sorting. The same [for any fields of your own](fields.md#filters-of-your-own), such as a price or a date.
-- **Snippets, hydration, and explanations:** [the best part of the body and the whole title with their matches marked](#snippets-and-highlighted-titles) (`highlight: true`), one-round-trip `include_docs: true`, pagination (`offset`, `need_exact_total`), and `explain: true` score breakdowns.
+- **Your own fields** to [filter](fields.md#filtering), [count](#counting-values) and [sort](#sorting-and-pages) by: texts, numbers, dates and yes/no.
+- **Snippets, hydration, and explanations:** [the best part of the text and the whole title with their matches marked](#snippets-and-highlighted-titles) (`highlight: true`), one-round-trip `include_docs: true`, [pages](#sorting-and-pages), and `explain: true` score breakdowns.
 - **Live durability:** single-writer `writer.lock`, WAL updates, flushes and merges in the background, and zero-IPC shared-memory live reads.
 
 ## Query syntax
@@ -24,7 +24,7 @@
 | `pol*`                                     | every word that starts with this                                                                   |
 | `*ueen*`                                   | every word with this part, of two letters or more                                                  |
 | `atendance~1`, `atendance~2`, `~atendance` | the word with one typo, or with two                                                                |
-| `@title mug`, `@(title,code) mug`          | the word in these fields: `title`, `code`, `body`, or your names for them                          |
+| `@name mug`, `@(name,sku) mug`             | the word in these fields, with the names of your fields                                            |
 | `*`, or an empty text                      | everything, to filter, sort or count                                                               |
 
 All of these go together:
@@ -38,7 +38,7 @@ All of these go together:
 | `nurse OR doctor AND california`       | `nurse`, or both `doctor` and `california`                              |
 | `"paid leave" AND over* AND NOT texas` | the phrase and a word that starts with `over`, without `texas`          |
 | `handbook -"old draft" -draf*`         | `handbook`, without the phrase and without words that start with `draf` |
-| `@title handbook AND @body california` | `handbook` in the title, and `california` in the text                   |
+| `@title handbook AND @text california` | `handbook` in the title, and `california` in the text                   |
 
 - **`AND` comes before `OR`.** Parentheses change that. They open at the start of a word and close at its end, so `f(x)` is two words.
 - **Only `AND`, `OR` and `NOT` in capitals are signs.** `this and that` has three words.
@@ -46,7 +46,8 @@ All of these go together:
 - **With neither of them,** phrases and parts of words must be there. Words, `start*` and `typo~1` need not be, but they raise a document; without a phrase or a part beside them, one is enough. So `"paid leave" "sick leave"` needs both phrases. A group in parentheses is like a phrase if it has one, and like a word if not.
 - **`-` and `NOT` leave out one thing,** a word, phrase or pattern, in every field. In parentheses they leave out each of several: `handbook -(memo form "old plan")` has none of the three. `-(@title draft memo)` looks only in the title. No other sign works in these parentheses.
 - **What is excluded is left out of the whole list it stands in.** For one side of an `OR`, use parentheses: `nurse OR (doctor -intern)`.
-- **`@field` holds until the next `@field` or the closing parenthesis.** `@(title,code,body)` goes back to all fields.
+- **`@name` takes the names of your fields.** The index keeps three groups of words, of all fields that are a `title`, a `code` or a `text`. So the name of a field works when it is the only one in its group, and `@title`, `@code` and `@text` search a whole group
+- **`@field` holds until the next `@field` or the closing parenthesis.** `@(title,code,text)` goes back to all fields.
 - **Punctuation inside a word splits it.** `e-mail AND policy` needs `e`, `mail` and `policy`.
 
 More about patterns:
@@ -66,10 +67,10 @@ A word is the same with and without accents, in every language and every kind of
 
 - **What is shown stays as written:** documents, snippets, completions and corrected words have the accents of your documents. Texts can hold `é` as one character or as an `e` and an accent; completions and corrected words always have it as one.
 - **Letters without a plain form:** `ø` is read as `o`, `đ` as `d`, `ł` as `l`, `ı` as `i`, `ß` as `ss`, `æ` as `ae`, `œ` as `oe` and `þ` as `th`.
-- **German:** with `"stemmer": "german"`, `mueller` also finds `Müller`. This works for whole words, not for `muell*` or `*uell*`.
+- **German:** with `"language": "german"`, `mueller` also finds `Müller`. This works for whole words, not for `muell*` or `*uell*`.
 - **Other scripts:** the accents of Greek, the vowel signs of Hebrew and Arabic and the stress marks of Russian do not count either, and `ё` is `е`. Marks that make another letter do count, such as those of `й`, `が` and the scripts of India.
 - **An exact spelling does not come first.** A search for `José` finds `Jose` too, in the order of all results, and a phrase in quotes does the same. Words that differ only in an accent, such as `año` and `ano`, are found together.
-- **Filters compare exactly:** `status` and `category` are keys, not text, so `"José"` and `"Jose"` are two values.
+- **Filters compare exactly:** `"José"` and `"Jose"` are two values.
 
 ## Checking the syntax
 
@@ -90,7 +91,7 @@ Structured JSON (`query.kind` is lowercase `"terms" | "phrase" | "prefix" | "inf
 ```json
 {
   "query": { "kind": "phrase", "terms": ["registered", "nurse"], "highlight": true },
-  "filter": { "tenant_id": 7, "status": "active", "year_min": 2023 },
+  "filter": { "shop": 7, "status": "active", "price": { "max": 20 } },
   "limit": 20
 }
 ```
@@ -133,11 +134,63 @@ The kind `combined` has four lists of queries, of any kind and also of this one:
 
 ## Options
 
-- `field_weights: { title, code, body }` overrides index-time weights at query time. A match only in fields of weight 0 does not count. It is slower, as it reads the position of each word: a quoted phrase in 2.3 million of 10 million documents took 9 ms instead of 0.1.
-- `sort_by`: `"relevance" | "year_desc" | "year_asc" | "id_asc" | "id_desc"`.
-- `sort`, `after` and `facets`: order, page through and count by [fields of your own](fields.md#filters-of-your-own).
-- `total_hits` defaults to early-terminated counts unless `need_exact_total: true`.
-- Empty inclusion filter arrays (`tenant_ids: []`, `statuses: []`, `categories: []`) fail closed with `0` hits. `tenant_id: 0`, `year: 0`, and empty `status`/`category` match literally in filters and sorts while being omitted from facet buckets.
+- `weights: { "name": 5, "description": 0 }` changes how much a match in these fields counts, for one search. Fields with the same word in `fields` share a weight. A match only in fields of weight 0 does not count. It is slower, as it reads the position of each word: a quoted phrase in 2.3 million of 10 million documents took 9 ms instead of 0.1.
+
+## Counting values
+
+`facets` names fields whose values are counted, for the list beside the results: which brands there are, and how many of each. A field must be a `filter`, `number` or `date` of [`fields`](fields.md).
+
+```json
+{
+  "q": "mug",
+  "filter": { "brand": "Acme" },
+  "facets": [
+    "brand",
+    { "field": "price", "buckets": [10, 50] },
+    { "field": "added", "every": "month" }
+  ]
+}
+```
+
+```json
+{
+  "facets": {
+    "brand": {
+      "values": [
+        { "value": "Acme", "count": 12 },
+        { "value": "Bolt", "count": 5 }
+      ],
+      "left_out": { "values": 0, "documents": 0 },
+      "without_value": 1
+    },
+    "price": {
+      "ranges": [
+        { "to": 10, "count": 3 },
+        { "from": 10, "to": 50, "count": 8 },
+        { "from": 50, "count": 1 }
+      ],
+      "lowest": 4.5,
+      "highest": 62
+    }
+  }
+}
+```
+
+- **A name alone** lists the 10 most common values. `{ "field": "brand", "limit": 100 }` lists more, up to 1,000. `left_out` says what is not listed.
+- **`buckets`** divides numbers or dates at these values. Each range goes from `from` up to but not including `to`.
+- **`every`** counts dates by `hour`, `day`, `week`, `month`, `quarter` or `year`, and lists the periods that have documents.
+- **`lowest` and `highest`** come with every number and date, for the ends of a slider.
+- **A count ignores the filter on its own field.** With the filter above, `brand` still counts the other brands, so that a page can offer them. All other filters hold, that on the customer always.
+
+## Sorting and pages
+
+```json
+{ "q": "mug", "sort": ["price", "-added", "id"], "limit": 20 }
+```
+
+- **`sort`** takes a `filter`, `number` or `date`, with `-` before the name for the largest or latest first. Documents without a value come last. Among equal ones the best match comes first, or the lowest ID when the list ends with `"id"`. Without `sort`, the best match comes first.
+- **Pages:** `offset` skips hits, up to 10,000. To go on without that limit, and without a hit twice while others write, end `sort` with `"id"`. The answer then has `next`, such as `[12.5, "2026-03-01T00:00:00Z", 17]`: send it as `after` for the next page. Without `next` no page follows. After a page that is exactly full, `next` is there and the next page can be empty.
+- **How many there are:** `total_hits` can be too low, because a search stops early. Ask with `need_exact_total: true`.
 
 ## Snippets and highlighted titles
 
@@ -153,12 +206,12 @@ The kind `combined` has four lists of queries, of any kind and also of this one:
 ```
 
 - **`highlighted_title`** is always the whole title, so a page can show it as it is. Without a match it has no marks. It has this name also when your field is called `name`. A document without a title has none.
-- **`snippet`** is the part of the body with the most different words of the search, and among those with the most matches. It starts and ends with whole words, and with the start of a sentence where one is near. `...` stands where text is left out. In Chinese, Japanese, Thai and other scripts without spaces, it can start and end at any character.
-- **Without a match in the body,** the snippet is how the body begins. When only the `code` matches, such as a product number, the snippet is the code with its marks. A document without a body has no snippet otherwise.
+- **`snippet`** is the part of the text with the most different words of the search, and among those with the most matches. It starts and ends with whole words, and with the start of a sentence where one is near. `...` stands where text is left out. In Chinese, Japanese, Thai and other scripts without spaces, it can start and end at any character.
+- **Without a match in the text,** the snippet is how the text begins. When only the `code` matches, such as a product number, the snippet is the code with its marks. A document without a text has no snippet otherwise.
 - **What is marked:** every form of a word that the search finds, words with a synonym or a corrected typo, and a phrase as one piece. A prefix, a part of a word or a typo marks every form of the words it stands for, so `leavin*` can mark `leave`. Marks stand only in fields that were searched: `@title leave` marks nothing in the body, and neither does a search that gives the body a weight of 0. Of `@title handbook AND @body california` each word is marked in its own field. A part of a word (`*ueen*`) marks the whole word, or only its letters in a script without spaces and in a word that is longer than the snippet.
 - **`snippet_chars`** is the most characters of text in a snippet, from 24 to 4,096: 180 when left out. The marks and the dots come on top. The title is never cut.
 - **`highlight_pre` and `highlight_post`** replace `<mark>` and `</mark>`. A title or snippet has at most 32 KiB of them, which ordinary marks never reach. What is found after that has no mark.
-- **Escape both before you put them into a page.** They hold the text as it was stored, which can have HTML of its own. Choose marks that no text has, escape, and then replace them with tags.
+- **Escape both before you put them into a page.** They hold the text as it is in the index, which can have HTML of its own. Choose marks that no text has, escape, and then replace them with tags.
 - `*` and an empty search have neither.
 
 ## Why a search found nothing
@@ -180,7 +233,7 @@ Add `explain: true`. When nothing is found, the response has `no_hits`:
 
 - **`documents`** is how many the filter allows. With `0`, the filter is the reason.
 - **`words`** has the first 16 words or patterns, and how many of those documents have each. With excluded words in the search, `without_excluded` is how many it would find without them.
-- **`not_searched`** names the fields that are only in `stored`: they are kept but not searched.
+- **`not_searched`** names the fields that no search looks in, such as those to keep or to filter by.
 - All counts are of documents that the filter allows, so a customer learns nothing about the documents of others.
 - It costs a few searches more, only when nothing is found.
 
@@ -276,7 +329,7 @@ curl http://127.0.0.1:7700/search \
 - **What it finds:** what one index with all these documents finds: the same hits, counts and facets. How rare a word is, which words a prefix or typo stands for, a corrected word and a "Did you mean" are decided by all of them together. All options work.
 - **Order:** scores can be compared across the indexes. How long a text is for its kind is measured within each index, or within each part of one, so two results with nearly the same score can change places against one index.
 - **IDs:** each hit says its `index` (Go: `Index`). An ID that two of the indexes have is two documents, and both are found.
-- **Which indexes:** 1 to `64`, each by its full name. They need the same settings, except for `docstore_block_size`. When one is missing, still being filled or has other settings, the whole search is refused, and the error names it.
+- **Which indexes:** 1 to `64`, each by its full name. They need the same settings. When one is missing, still being filled or has other settings, the whole search is refused, and the error names it.
 - **Customers:** a filter applies in every index. The caller chooses the indexes, so do not take their names from a visitor, and do not let a visitor's browser reach these two routes. A proxy's rules for `/indexes/...` do not apply to them. `talonsearch/handler` always searches the one index that it was given.
 - **Completing words:** `completeIndexes`, or `POST /complete` with `indexes` and `q`, does the same for [completions](#completing-words-while-someone-types).
 - **Not possible:** several such searches in one `msearch`.
@@ -297,7 +350,7 @@ const page = await sql`
 - **Everywhere:** `searchIds` in TypeScript and PHP, `search_ids` in Python and `SearchIDs` in Go, in process and over HTTP at [`/indexes/:name/ids`](http-api.md#all-matching-ids). `talonsearch ids <index> <query>` prints one ID on each line. It fails on a text ID with a line break; the JSON of the server has those too. In TypeScript, PHP and Python a structured search can take the place of the text; in Go it goes in `Structured`.
 - **One index at a time.** For [several indexes](#searching-several-indexes) call it once for each, as their IDs are of different tables.
 - **The same documents** as a search finds with the same text and options, all from one state of the index, also while others write.
-- **Options:** `filter`, `exclude_terms`, `field_weights`, `correct_typos`, `strict_syntax`, `search_timeout_ms` and `limit`. Any other option of a search is refused, because it would change nothing.
+- **Options:** `filter`, `exclude_terms`, `weights`, `correct_typos`, `strict_syntax`, `search_timeout_ms` and `limit`. Any other option of a search is refused, because it would change nothing.
 - **All of them, unless you set a `limit`.** `total_hits` always says how many documents match, so with fewer `ids` than that you do not have all. An answer that breaks off on the way is an error.
 - **Not ranked.** Numbers come in rising order, which databases look up fastest. Text IDs come in no order that means anything. For the best matches first, use `search`.
 - **What you get:** a `Float64Array` in TypeScript, an `array` in Python, a list of `int` in PHP and `[]uint64` in Go. Text IDs are lists of texts.
@@ -316,9 +369,9 @@ const COMMON = new Set(
   ),
 );
 
-function related(id: number, filter: { tenant_id?: number } = {}) {
+function related(id: number, filter: { shop?: number } = {}) {
   const doc = index.getDoc(id);
-  if (!doc || (filter.tenant_id !== undefined && doc.tenant_id !== filter.tenant_id)) {
+  if (!doc || (filter.shop !== undefined && doc.shop !== filter.shop)) {
     return [];
   }
   const counts = new Map<string, number>();
@@ -343,4 +396,4 @@ function related(id: number, filter: { tenant_id?: number } = {}) {
 }
 ```
 
-If customers share the index, always pass the `tenant_id`, as in every search. The function also returns nothing for a document of another customer.
+If customers share the index, always pass the customer, as in every search. The function also returns nothing for a document of another customer.

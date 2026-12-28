@@ -1743,7 +1743,7 @@ pub(crate) mod tests {
         let (eng, dir) = setup("repeated");
         let docs: Vec<DocInput> = (0..1_000).map(|year| doc(7, year)).collect();
         eng.ingest_segment_from_docs(&docs, 1).unwrap();
-        let line = |year| format!("{{\"id\":7,\"title\":\"q\",\"year\":{year}}}");
+        let line = |n| format!("{{\"id\":7,\"title\":\"q\",\"body\":\"{n}\"}}");
         let lines = (0..1_000).map(line).collect::<Vec<_>>().join("\n");
         let path = dir.0.join("docs.jsonl");
         fs::write(&path, lines).unwrap();

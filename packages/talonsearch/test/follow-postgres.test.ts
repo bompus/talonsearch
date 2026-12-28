@@ -41,13 +41,13 @@ describe.skipIf(!PG_BIN)("PostgreSQL, a large value that a change leaves out", (
   }, 60_000);
   afterAll(() => pgCtl(dir, "-m", "immediate", "stop"));
 
-  /** Two columns make the body, so that the index cannot give the part that a change leaves out. */
-  const serve = (table: string, more: object = {}) => {
+  /** Two columns make the text, so that the index cannot give the part that a change leaves out. */
+  const serve = (table: string, id = "id") => {
     const source = { url: "$DATABASE_URL", table, slot: table, publication: table };
-    const fields = { title: "title", body: ["intro", "body"] };
+    const fields = { id, title: "title", intro: "text", body: "text" };
     const at = project(`db-large-${table}`, {
       ...{ http: "none", http_unix: "s.sock" },
-      indexes: { [table]: { ...more, fields, source } },
+      indexes: { [table]: { fields, source } },
     });
     return {
       index: path.join(at, "talonsearch-data", table),
@@ -93,17 +93,17 @@ describe.skipIf(!PG_BIN)("PostgreSQL, a large value that a change leaves out", (
       (id, i) => `($q$${id}$q$, 'old', 'before', repeat('filler ', 1000) || 'body${i}')`,
     );
     exec(`INSERT INTO ids VALUES ${rows.join(", ")}`);
-    const { index, program } = serve("ids", { id_type: "string" });
+    const { index, program } = serve("ids", "text_id");
     try {
       await program.says("following changes");
-      using reader = TalonNativeIndex.openReadOnlyLive<{ body: string }, string>(index);
+      using reader = TalonNativeIndex.openReadOnlyLive<Record<string, string>, string>(index);
       for (const [i, id] of ids.entries()) {
         exec(`UPDATE ids SET intro = 'after' WHERE id = $q$${id}$q$`);
         const body = await until(
           () => `${JSON.stringify(id)}: ${program.log()}`,
           async () => {
-            const text = reader.getDoc(id)?.body;
-            return text?.startsWith("after") && text;
+            const row = reader.getDoc(id);
+            return row?.["intro"] === "after" && row["body"];
           },
         );
         expect([id, body.split(" ").at(-1)]).toEqual([id, `body${i}`]);

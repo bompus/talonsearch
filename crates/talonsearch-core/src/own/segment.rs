@@ -334,8 +334,8 @@ mod tests {
     fn all_of_many_values_stops_when_no_document_is_left() {
         let dir = std::env::temp_dir().join(format!("talon_own_all_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let schema: IndexSchema =
-            serde_json::from_value(json!({ "filters": { "n": "number" } })).unwrap();
+        let fields = json!({ "title": "title", "n": "number" });
+        let schema: IndexSchema = serde_json::from_value(json!({ "fields": fields })).unwrap();
         let engine = TalonEngine::create_empty(&dir, schema).unwrap();
         let docs: Vec<_> =
             (0..5_000).map(|id| json!({ "id": id, "title": "x", "n": id })).collect();
@@ -358,7 +358,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("talon_own_all_one_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let schema: IndexSchema =
-            serde_json::from_value(json!({ "filters": { "n": "number" } })).unwrap();
+            serde_json::from_value(json!({ "fields": { "title": "title", "n": "number" } }))
+                .unwrap();
         let engine = TalonEngine::create_empty(&dir, schema).unwrap();
         let wanted: Vec<u32> = (0..900).collect();
         let mut docs: Vec<_> =
@@ -371,7 +372,8 @@ mod tests {
         let clock = Clock::new(None, None);
         LOOKS.set(0);
         let found = narrow(&snap.segments[0], &filter.own, None, &Ticks::new(&clock));
-        assert_eq!(found.iter().collect::<Vec<_>>(), [4_000]);
+        let ids: Vec<u64> = found.iter().map(|doc| snap.segments[0].external_id(doc)).collect();
+        assert_eq!(ids, [4_000]);
         assert!(LOOKS.get() <= 2, "looked {} times", LOOKS.get());
         drop(engine);
         let _ = std::fs::remove_dir_all(&dir);

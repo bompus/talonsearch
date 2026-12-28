@@ -1136,7 +1136,7 @@ mod tests {
             "name:",
             "()",
         ];
-        let schema = r#"{"fields":{"title":"name","code":["sku","maker"]}}"#;
+        let schema = r#"{"fields":{"name":"title","sku":"code","about":"html"}}"#;
         let own = DocMapper::new(&serde_json::from_str(schema).unwrap());
         let mut seed = std::env::var("SEED").map_or(7, |s| s.parse::<u64>().unwrap());
         let mut below = |n: usize| {
@@ -1349,7 +1349,6 @@ mod tests {
             "policy NOT draft",
             "this and that or not",
             "@title mug",
-            "@Title mug",
             "@title_and_code mug",
             "@(title,code) mug",
             "@(title, code) *ueen*",
@@ -1389,7 +1388,7 @@ mod tests {
         let mapper = DocMapper::new(&IndexSchema::default());
         for (query, piece, at, why) in [
             ("@titel backpack", "titel", 2, "did you mean `@title`?"),
-            ("@price mug", "price", 2, "are code, title, body"),
+            ("@price mug", "price", 2, "are title, code, text, body"),
             ("@(title,cod) mug", "cod", 9, "did you mean `@code`?"),
             ("mug @(title,cod) red", "cod", 13, "did you mean `@code`?"),
             ("@(title mug", "@(title mug", 1, "no `)`"),
@@ -1397,7 +1396,7 @@ mod tests {
             ("@title,code mug", "title,code", 2, "in parentheses"),
             ("@title, mug", "title,", 2, "in parentheses"),
             ("@(title, body) mug", "title, body", 3, "together, or in all"),
-            ("@(Code,body) mug", "Code,body", 3, "together, or in all"),
+            ("@(code,body) mug", "code,body", 3, "together, or in all"),
             ("@title", "@title", 1, "nothing to search for"),
             ("mug @title", "@title", 5, "nothing to search for"),
             ("(red @title) mug*", "@title", 6, "nothing to search for"),
@@ -1509,26 +1508,34 @@ mod tests {
 
     #[test]
     fn fields_have_the_names_of_the_caller() {
-        let schema = r#"{"fields":{"title":"name","code":["sku","maker"]}}"#;
+        let schema = r#"{"fields":{"name":"title","sku":"code","about":"html"}}"#;
         let mapper = DocMapper::new(&serde_json::from_str(schema).unwrap());
         for (query, tree) in [
             ("@name mug", "[@title mug]"),
             ("@sku mug", "[@code mug]"),
-            ("@(name,maker) mug", "[@(title,code) mug]"),
+            ("@(name,code) mug", "[@(title,code) mug]"),
             ("@title mug", "[@title mug]"),
-            ("@Body mug", "[@body mug]"),
-            ("mug AND @maker \"red tin\"", "(all: [mug], @code \"red tin\")"),
+            ("@about mug", "[@body mug]"),
+            ("@text mug", "[@body mug]"),
+            ("mug AND @sku \"red tin\"", "(all: [mug], @code \"red tin\")"),
         ] {
             assert_eq!(check(query, &mapper), Ok(()), "{query}");
             assert_eq!(show(&read(query, &mapper).tree), tree, "{query}");
         }
-        for (query, near) in [("@nme mug", "@name"), ("mug @(name,makr) red", "@maker")] {
+        for (query, near) in [("@nme mug", "@name"), ("mug @(name,skv) red", "@sku")] {
             let error = check(query, &mapper).expect_err(query);
             assert!(error.ends_with(&format!("did you mean `{near}`?")), "{error}");
         }
         assert!(check("Name:mug", &mapper).unwrap_err().ends_with("start with `@name`"));
-        assert!(check("@(name,body) mug", &mapper).is_err());
-        assert!(check("@(sku,body) mug", &mapper).is_err());
+        assert!(check("@(name,about) mug", &mapper).is_err());
+        assert!(check("@(sku,about) mug", &mapper).is_err());
+        // The index does not know which of two codes has a word.
+        let schema = r#"{"fields":{"name":"title","sku":"code","maker":"code"}}"#;
+        let mapper = DocMapper::new(&serde_json::from_str(schema).unwrap());
+        assert_eq!(check("@code mug", &mapper), Ok(()));
+        for query in ["@sku mug", "@(name,maker) mug", "@Name mug", "@body mug"] {
+            assert!(check(query, &mapper).is_err(), "{query}");
+        }
     }
 
     /// Searches that need no group are the same requests as before there were groups. The rules here

@@ -130,10 +130,8 @@ class TalonHttpClient:
         offset: int | None = None,
         filter: dict[str, Any] | None = None,
         exclude_terms: list[str] | None = None,
-        field_weights: dict[str, float] | None = None,
-        sort_by: str | None = None,
+        weights: dict[str, float] | None = None,
         need_exact_total: bool | None = None,
-        need_facets: bool | None = None,
         facets: list[str | dict[str, Any]] | None = None,
         sort: str | list[str] | None = None,
         after: list[Any] | None = None,
@@ -152,9 +150,9 @@ class TalonHttpClient:
     ) -> dict[str, Any]:
         """Search as text.
 
-        ``facets`` counts the values of fields in ``filters`` of the index: ``["brand", {"field": "price",
-        "buckets": [10, 50]}]``, answered in ``counts``. ``sort`` orders the hits by them: ``["-price",
-        "id"]``, with ``-`` for the largest first. A full page
+        ``facets`` counts the values of a ``filter``, ``number`` or ``date``: ``["brand", {"field":
+        "price", "buckets": [10, 50]}]``, answered in ``facets``. ``sort`` orders the hits by them:
+        ``["-price", "id"]``, with ``-`` for the largest first. A full page
         has ``next`` when ``sort`` ends with ``id``: ``after`` takes it for the page after it, which can be
         empty.
         """
@@ -164,10 +162,8 @@ class TalonHttpClient:
             "offset": offset,
             "filter": filter,
             "exclude_terms": exclude_terms,
-            "field_weights": field_weights,
-            "sort_by": sort_by,
+            "weights": weights,
             "need_exact_total": need_exact_total,
-            "need_facets": need_facets,
             "facets": facets,
             "sort": sort,
             "after": after,
@@ -259,7 +255,7 @@ class TalonHttpClient:
         *,
         filter: dict[str, Any] | None = None,
         exclude_terms: list[str] | None = None,
-        field_weights: dict[str, float] | None = None,
+        weights: dict[str, float] | None = None,
         correct_typos: bool = False,
         strict_syntax: bool = False,
         limit: int | None = None,
@@ -275,7 +271,7 @@ class TalonHttpClient:
             query,
             filter,
             exclude_terms,
-            field_weights,
+            weights,
             correct_typos,
             strict_syntax,
             limit,

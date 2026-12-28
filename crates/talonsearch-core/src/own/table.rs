@@ -72,7 +72,7 @@ impl Table {
 
     /// Whether own fields decide where a document goes among equal ones.
     pub(crate) const fn is_ordered(&self) -> bool {
-        self.order[0].is_some()
+        self.order[0].is_some() || self.order[1].is_some()
     }
 
     /// Adds a document with this title, code and body and these extra fields. After an error it has what could
@@ -86,10 +86,10 @@ impl Table {
         texts: [&str; 3],
         extra: &str,
     ) -> io::Result<()> {
-        let fields = &schema.filters;
+        let fields = &schema.fields.own;
         if self.fields.is_empty() {
-            self.begin(fields.iter(), schema.disk_places());
-            self.texts_in = schema.texts_in_filters();
+            self.begin(fields.iter(), schema.fields.disk_places());
+            self.texts_in = schema.fields.texts_in_filters();
         }
         let mut is_full = false;
         let done = read_new(fields, self.texts_in, texts, extra, |at, values| {

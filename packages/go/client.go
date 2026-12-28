@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -30,168 +31,124 @@ func (e *TalonHttpError) Error() string {
 	return fmt.Sprintf("TalonSearch HTTP %d (%s): %s", e.Status, e.Code, e.Msg)
 }
 
-// Doc is a document in the engine's own fields. On an index created with Schema.Fields, pass your
-// own structs or maps instead, and read results with GetInto and SearchHit.DecodeDoc.
+// Doc is a document of an index without settings. On an index created with Schema.Fields, pass your own
+// structs or maps instead, and read results with GetInto and SearchHit.DecodeDoc.
 type Doc struct {
-	ID       uint64 `json:"id"`
-	TenantID uint32 `json:"tenant_id,omitempty"`
-	Category string `json:"category,omitempty"`
-	Status   string `json:"status,omitempty"`
-	Year     uint32 `json:"year,omitempty"`
-	Code     string `json:"code,omitempty"`
-	Title    string `json:"title,omitempty"`
-	Body     string `json:"body,omitempty"`
+	ID    uint64 `json:"id"`
+	Title string `json:"title,omitempty"`
+	Body  string `json:"body,omitempty"`
 }
 
-// Schema configures stemming, field weights, and query-time synonyms.
+// Schema has the settings of an index.
 type Schema struct {
-	Stemmer           string     `json:"stemmer,omitempty"`
-	WeightTitle       float32    `json:"weight_title,omitempty"`
-	WeightCode        float32    `json:"weight_code,omitempty"`
-	WeightBody        float32    `json:"weight_body,omitempty"`
-	DocstoreBlockSize uint16     `json:"docstore_block_size,omitempty"`
-	Synonyms          [][]string `json:"synonyms,omitempty"`
-	// Fields maps your field names onto the engine's fields.
-	Fields *FieldMap `json:"fields,omitempty"`
-	// Stored lists extra fields kept with each document but not searched or filtered.
-	Stored []string `json:"stored,omitempty"`
-	// Filters names your fields to filter, count and sort by, each "text", "number", "date" or "boolean".
-	Filters map[string]string `json:"filters,omitempty"`
-	// DiskOrder has up to two names of Filters. Documents with the same value there are stored next to
-	// each other, which makes filters on them faster.
-	DiskOrder []string `json:"disk_order,omitempty"`
-	// HTML lists your fields that hold HTML. The index has the text a reader sees: no tags, and
-	// the sign for each name such as &amp;.
-	HTML []string `json:"html,omitempty"`
-	// IDType is "integer" (default) or "string", which accepts UUIDs and other text IDs.
-	IDType string `json:"id_type,omitempty"`
-	// UnknownFields is "error" (default), "ignore" or "store".
-	UnknownFields string `json:"unknown_fields,omitempty"`
+	// Fields says what each field of your documents is. Without it, documents have an id, a title and a body.
+	Fields Fields `json:"fields,omitempty"`
+	// Language is the one whose word endings a search ignores: "english" when it is empty, "none" for none.
+	Language string `json:"language,omitempty"`
+	// Synonyms are groups of words that a search takes for each other.
+	Synonyms [][]string `json:"synonyms,omitempty"`
 }
 
-// Sources names the fields feeding one engine field.
-type Sources []string
+// Fields lists the fields of your documents. Similar documents lie next to each other on disk, by the first
+// "filter" and then the first "number" or "date", which makes filters by these faster.
+type Fields []Field
 
-// UnmarshalJSON accepts a single name or an array of names.
-func (s *Sources) UnmarshalJSON(b []byte) error {
-	var one string
-	if json.Unmarshal(b, &one) == nil {
-		*s = Sources{one}
-		return nil
-	}
-	return json.Unmarshal(b, (*[]string)(s))
+// Field is one field of your documents.
+type Field struct {
+	Name string
+	// Is has one or more of the words id, text_id, title, code, text, html, customer, filter, number, date
+	// and keep, such as "text filter".
+	Is string
+	// Weight is how much a match counts, above 0. When it is nil, that depends on the word.
+	Weight *float64
 }
 
-// FieldMap maps your field names onto the engine's fields. Title, Code and Body can join several.
-// An engine field left out keeps reading its own name.
-type FieldMap struct {
-	ID       string  `json:"id,omitempty"`
-	Title    Sources `json:"title,omitempty"`
-	Code     Sources `json:"code,omitempty"`
-	Body     Sources `json:"body,omitempty"`
-	TenantID string  `json:"tenant_id,omitempty"`
-	Category string  `json:"category,omitempty"`
-	Status   string  `json:"status,omitempty"`
-	Year     string  `json:"year,omitempty"`
+type weighted struct {
+	Is     string   `json:"is"`
+	Weight *float64 `json:"weight,omitempty"`
 }
 
-// FieldWeights overrides index-time per-field BM25F weights at query time.
-type FieldWeights struct {
-	Title float32 `json:"title"`
-	Code  float32 `json:"code"`
-	Body  float32 `json:"body"`
-}
-
-// FilterSpec narrows searches by tenant, status, category, and/or year range.
-// A nil slice omits the filter; a non-nil empty slice (e.g. []uint32{}) serializes as []
-// so TalonSearch fails closed with 0 hits rather than running unfiltered.
-//
-// A nil TenantID or TenantIDs means that no tenant was given, and the search covers every tenant.
-// It cannot be told apart from a tenant that is missing by mistake. Where a tenant must be there,
-// check the pointer first, or give the tenant in Fields, where a nil value is an error.
-type FilterSpec struct {
-	TenantID          *uint32  `json:"tenant_id,omitempty"`
-	TenantIDs         []uint32 `json:"tenant_ids,omitempty"`
-	Status            string   `json:"status,omitempty"`
-	Statuses          []string `json:"statuses,omitempty"`
-	ExcludeStatuses   []string `json:"exclude_statuses,omitempty"`
-	Category          string   `json:"category,omitempty"`
-	Categories        []string `json:"categories,omitempty"`
-	ExcludeCategories []string `json:"exclude_categories,omitempty"`
-	YearMin           *uint32  `json:"year_min,omitempty"`
-	YearMax           *uint32  `json:"year_max,omitempty"`
-	// Fields filters on your own field names: a value, a slice of values, map[string]any{"not": v},
-	// or map[string]any{"min": a, "max": b} for years. A nil value for one of them, or for
-	// "tenant_id" or "tenant_ids", is an error.
-	Fields map[string]any `json:"-"`
-}
-
-// MarshalJSON preserves non-nil empty slices as JSON [] (fail-closed ACL) while omitting nil slices.
-func (f FilterSpec) MarshalJSON() ([]byte, error) {
-	type wireFilter struct {
-		TenantID          *uint32   `json:"tenant_id,omitempty"`
-		TenantIDs         *[]uint32 `json:"tenant_ids,omitempty"`
-		Status            string    `json:"status,omitempty"`
-		Statuses          *[]string `json:"statuses,omitempty"`
-		ExcludeStatuses   *[]string `json:"exclude_statuses,omitempty"`
-		Category          string    `json:"category,omitempty"`
-		Categories        *[]string `json:"categories,omitempty"`
-		ExcludeCategories *[]string `json:"exclude_categories,omitempty"`
-		YearMin           *uint32   `json:"year_min,omitempty"`
-		YearMax           *uint32   `json:"year_max,omitempty"`
-	}
-	w := wireFilter{
-		TenantID: f.TenantID,
-		Status:   f.Status,
-		Category: f.Category,
-		YearMin:  f.YearMin,
-		YearMax:  f.YearMax,
-	}
-	if f.TenantIDs != nil {
-		w.TenantIDs = &f.TenantIDs
-	}
-	if f.Statuses != nil {
-		w.Statuses = &f.Statuses
-	}
-	if f.ExcludeStatuses != nil {
-		w.ExcludeStatuses = &f.ExcludeStatuses
-	}
-	if f.Categories != nil {
-		w.Categories = &f.Categories
-	}
-	if f.ExcludeCategories != nil {
-		w.ExcludeCategories = &f.ExcludeCategories
-	}
-	raw, err := json.Marshal(w)
-	if err != nil || len(f.Fields) == 0 {
-		return raw, err
-	}
-	merged := map[string]any{}
-	if err := json.Unmarshal(raw, &merged); err != nil {
-		return nil, err
-	}
-	for k, v := range f.Fields {
-		if _, dup := merged[k]; dup {
-			return nil, fmt.Errorf("filter sets %q twice", k)
+// MarshalJSON writes an object, in the order of the list.
+func (f Fields) MarshalJSON() ([]byte, error) {
+	buf := []byte{'{'}
+	for i, field := range f {
+		var is any = field.Is
+		if field.Weight != nil {
+			is = weighted{field.Is, field.Weight}
 		}
-		merged[k] = v
+		name, err := json.Marshal(field.Name)
+		if err != nil {
+			return nil, err
+		}
+		value, err := json.Marshal(is)
+		if err != nil {
+			return nil, err
+		}
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(append(append(buf, name...), ':'), value...)
 	}
-	return json.Marshal(merged)
+	return append(buf, '}'), nil
 }
+
+// UnmarshalJSON reads an object and keeps the order of its names.
+func (f *Fields) UnmarshalJSON(b []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	if start, err := dec.Token(); err != nil || start != json.Delim('{') {
+		return fmt.Errorf("fields must be an object, got %s", b)
+	}
+	*f = Fields{}
+	for dec.More() {
+		name, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err != nil {
+			return err
+		}
+		var w weighted
+		if raw[0] == '{' {
+			err = json.Unmarshal(raw, &w)
+		} else {
+			err = json.Unmarshal(raw, &w.Is)
+		}
+		if err != nil {
+			return err
+		}
+		*f = append(*f, Field{fmt.Sprint(name), w.Is, w.Weight})
+	}
+	return nil
+}
+
+// with returns the name of the field that has this word.
+func (f Fields) with(word string) string {
+	for _, field := range f {
+		if slices.Contains(strings.Fields(field.Is), word) {
+			return field.Name
+		}
+	}
+	return ""
+}
+
+// Filter narrows a search by the names of your fields. Each can have a value, a slice of which one is enough,
+// or a map[string]any with "all", "not" and "exists", and for numbers and dates "min" and "max". A nil value is an
+// error, so a customer that is missing by mistake never means all of them.
+type Filter map[string]any
 
 // SearchOptions controls query ranking, filtering, pagination, snippets, and hydration.
 type SearchOptions struct {
-	Limit          int           `json:"limit,omitempty"`
-	Offset         int           `json:"offset,omitempty"`
-	Filter         *FilterSpec   `json:"filter,omitempty"`
-	ExcludeTerms   []string      `json:"exclude_terms,omitempty"`
-	FieldWeights   *FieldWeights `json:"field_weights,omitempty"`
-	SortBy         string        `json:"sort_by,omitempty"`
-	NeedExactTotal bool          `json:"need_exact_total,omitempty"`
-	NeedFacets     bool          `json:"need_facets,omitempty"`
-	// Facets counts the values of fields in Schema.Filters. See SearchResponse.Counts.
+	Limit        int      `json:"limit,omitempty"`
+	Offset       int      `json:"offset,omitempty"`
+	Filter       Filter   `json:"filter,omitempty"`
+	ExcludeTerms []string `json:"exclude_terms,omitempty"`
+	// Weights is how much a match counts, by the names of your fields.
+	Weights        map[string]float64 `json:"weights,omitempty"`
+	NeedExactTotal bool               `json:"need_exact_total,omitempty"`
+	// Facets counts the values of a "filter", "number" or "date". See SearchResponse.Facets.
 	Facets []Facet `json:"facets,omitempty"`
-	// Sort orders the hits by fields in Schema.Filters: "price", or "-price" for the largest first. Documents
+	// Sort orders the hits by a "filter", "number" or "date": "price", or "-price" for the largest first. Documents
 	// without a value come last. "id" and "relevance" can only be the last one.
 	Sort []string `json:"sort,omitempty"`
 	// After is SearchResponse.Next of a page, for the page after it. Sort must end with "id".
@@ -222,7 +179,7 @@ type SearchOptions struct {
 	SearchTimeoutMS *uint64 `json:"search_timeout_ms,omitempty"`
 }
 
-// Facet is what to count of a field in Schema.Filters. With only a Field, its 10 most common values.
+// Facet is what to count of one field. With only a Field, its 10 most common values.
 type Facet struct {
 	Field string `json:"field"`
 	// Limit is how many values or periods to list, up to 1000.
@@ -266,8 +223,8 @@ type RangeCount struct {
 // CompleteOptions configures Complete.
 type CompleteOptions struct {
 	// Limit is how many completions to return: 5 when it is 0, and 20 at most.
-	Limit  int         `json:"limit,omitempty"`
-	Filter *FilterSpec `json:"filter,omitempty"`
+	Limit  int    `json:"limit,omitempty"`
+	Filter Filter `json:"filter,omitempty"`
 	// SearchTimeoutMS does what it does in SearchOptions.
 	SearchTimeoutMS *uint64 `json:"search_timeout_ms,omitempty"`
 }
@@ -290,16 +247,16 @@ func newCompleteRequest(op, query string, opts *CompleteOptions) completeRequest
 type SearchHit struct {
 	// Index is the name of the index that the hit is from. It is set by a search of several indexes.
 	Index string
-	// ID is the document's integer ID, or 0 on an index with string IDs.
+	// ID is the document's ID, or 0 on an index with text IDs.
 	ID uint64
-	// Key is the document's ID on an index with string IDs.
+	// Key is the document's ID on an index with text IDs.
 	Key   string
 	Score float32
-	// Snippet is the part of the body with the best matches, marked. It is set with Highlight.
+	// Snippet is the part of the text with the best matches, marked. It is set with Highlight.
 	Snippet string
 	// HighlightedTitle is the whole title, with its matches marked. It is set with Highlight.
 	HighlightedTitle string
-	// Doc is set with IncludeDocs. Fields you mapped to other names are only in RawDoc.
+	// Doc is set with IncludeDocs. Fields other than id, title and body are only in RawDoc.
 	Doc         *Doc
 	RawDoc      json.RawMessage
 	Explanation json.RawMessage
@@ -386,7 +343,7 @@ type UpdateReport struct {
 // SyncOptions configures Sync.
 type SyncOptions struct {
 	// Filter limits which documents may be deleted.
-	Filter *FilterSpec
+	Filter Filter
 	// AllowEmpty lets a sync that received no documents delete everything in scope.
 	AllowEmpty bool
 }
@@ -464,11 +421,10 @@ func idList(ids []any) ([]any, error) {
 
 // SearchResponse is returned by Search and MultiSearch items.
 type SearchResponse struct {
-	Hits      []SearchHit     `json:"hits"`
-	TotalHits uint64          `json:"total_hits"`
-	Facets    json.RawMessage `json:"facets,omitempty"`
-	// Counts is set with SearchOptions.Facets: what was counted, by the names of the fields.
-	Counts map[string]FieldCounts `json:"counts,omitempty"`
+	Hits      []SearchHit `json:"hits"`
+	TotalHits uint64      `json:"total_hits"`
+	// Facets is set with SearchOptions.Facets: what was counted, by the names of the fields.
+	Facets map[string]FieldCounts `json:"facets,omitempty"`
 	// Next is set after a full page of a SearchOptions.Sort that ends with "id". SearchOptions.After takes it for
 	// the next page, which can be empty. Without it no page follows.
 	Next []json.RawMessage `json:"next,omitempty"`
@@ -495,7 +451,7 @@ type NoHits struct {
 	WithoutExcluded *uint64 `json:"without_excluded,omitempty"`
 	// Fields has your names of the fields that were searched.
 	Fields []string `json:"fields"`
-	// NotSearched has the fields that are only stored, so no search looks in them.
+	// NotSearched has the fields that are only kept, so no search looks in them.
 	NotSearched []string `json:"not_searched,omitempty"`
 }
 
@@ -819,16 +775,15 @@ type SyncSession struct {
 }
 
 // checkSyncFilter refuses a filter with nothing set, which would let the sync delete everything.
-func checkSyncFilter(filter *FilterSpec) error {
-	b, err := json.Marshal(filter)
-	if err == nil && string(b) == "{}" {
-		err = errors.New("sync filter is empty; pass nil to cover the whole index")
+func checkSyncFilter(filter Filter) error {
+	if len(filter) == 0 {
+		return errors.New("sync filter is empty; pass nil to cover the whole index")
 	}
-	return err
+	return nil
 }
 
 // BeginSync starts a sync. filter, when set, limits which documents may be deleted.
-func (c *TalonHttpClient) BeginSync(ctx context.Context, index string, filter *FilterSpec) (*SyncSession, error) {
+func (c *TalonHttpClient) BeginSync(ctx context.Context, index string, filter Filter) (*SyncSession, error) {
 	var out struct {
 		SyncID string `json:"sync_id"`
 	}

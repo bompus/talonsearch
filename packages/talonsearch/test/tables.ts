@@ -92,7 +92,7 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
     const served = (
       name: string,
       source: object = {},
-      extra: object = { fields: { body: ["body", "tags"] } },
+      extra: object = { fields: { title: "title", body: "text", tags: "text" } },
     ): string =>
       project(`tables-${label}-${name}`, {
         ...{ http: "none", http_unix: "s.sock" },
@@ -107,7 +107,7 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
       Object.fromEntries(
         Object.entries(documents(path.join(dir, "talonsearch-data/posts"))).map(([key, d]) => [
           key,
-          `${String(d["title"])}: ${String(d["body"] ?? "")}`,
+          `${String(d["title"])}: ${[d["body"], d["tags"]].filter((x) => x).join("\n")}`,
         ]),
       );
     const stale = async (dir: string): Promise<string[]> => {
@@ -517,7 +517,7 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
         ...{ http: "none", http_unix: "s.sock" },
         indexes: {
           posts: {
-            id_type: "string",
+            fields: { id: "text_id", title: "title", body: "text" },
             source: {
               ...{ url: "$DATABASE_URL", follow: { items: "code", parts: "code" } },
               query: `SELECT i.code AS id, i.title, (SELECT ${parts} FROM parts p WHERE p.code = i.code) AS body FROM items i;`,
@@ -597,7 +597,7 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
           ...{ http: "none", http_unix: "s.sock" },
           indexes: {
             f: {
-              id_type: "string",
+              fields: { id: "text_id", title: "title" },
               source: {
                 url: "$DATABASE_URL",
                 query: "SELECT id, title FROM fixed",
@@ -691,30 +691,17 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
       db.exec("CREATE TABLE padded (id varchar(10) PRIMARY KEY, title varchar(200))");
       db.exec("INSERT INTO padded VALUES ('0007', 'First'), ('8', 'Other')");
       const source = { query: "SELECT id, title FROM padded", follow: { padded: "id" } };
-      let dir = served("padded", source, {});
-      if (pg) {
-        // As a number it would be another text than the one that the table has.
-        for (const [i, other] of ["7 ", "7\n"].entries()) {
-          await sql.unsafe(`CREATE TABLE spaced_${i} (id varchar(10) PRIMARY KEY, title text)`);
-          await sql.unsafe(`INSERT INTO spaced_${i} VALUES ('${other}', 'First')`);
-          const spaced = served(
-            `spaced-${i}`,
-            { query: `SELECT id, title FROM spaced_${i}`, follow: { [`spaced_${i}`]: "id" } },
-            {},
-          );
-          for (const command of ["check", "serve"]) {
-            const r = run(spaced, [command], { DATABASE_URL: db.url });
-            expect([r.code, r.out + r.err]).toEqual([1, expect.stringContaining("id_type")]);
-          }
-        }
-        for (const command of ["check", "serve"]) {
-          const r = run(dir, [command], { DATABASE_URL: db.url });
-          expect([r.code, r.out + r.err]).toEqual([1, expect.stringContaining("0007")]);
-          expect(r.out + r.err).toMatch(/id_type[^a-z]+string/);
-        }
-        dir = served("padded-text", source, { id_type: "string" });
+      // As a number it would be another text than the one that the table has.
+      const numbers = served("padded", source, {});
+      for (const command of ["check", "sync", "serve"]) {
+        const r = run(numbers, [command], { DATABASE_URL: db.url });
+        expect([r.code, r.out + r.err]).toEqual([
+          1,
+          expect.stringMatching(/the column `id` is not a number; .*id\W+text_id/),
+        ]);
       }
-      const key = pg ? "0007" : "7";
+      const dir = served("padded-text", source, { fields: { id: "text_id", title: "title" } });
+      const key = "0007";
       const checked = run(dir, ["check"], { DATABASE_URL: db.url }).json;
       expect(checked.ok, JSON.stringify(checked)).toBe(true);
       const p = start("talonsearch", ["serve"], dir, db.url);
@@ -730,35 +717,6 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
       }
     }, 60_000);
 
-    test.skipIf(!pg)(
-      "an ID that comes with zeros later does not delete another",
-      async () => {
-        db.exec("CREATE TABLE later (id varchar(10) PRIMARY KEY, title varchar(200))");
-        db.exec("INSERT INTO later VALUES ('7', 'First')");
-        const dir = served(
-          "later",
-          { query: "SELECT id, title FROM later", follow: { later: "id" } },
-          {},
-        );
-        const p = start("talonsearch", ["serve"], dir, db.url);
-        try {
-          await p.says("following changes");
-          db.exec("INSERT INTO later VALUES ('0007', 'Other')");
-          await until(p.log, async () => (await stale(dir)).includes("posts"));
-          expect(p.log()).toContain("0007");
-          expect(indexed(dir)["7"]).toBe("First: ");
-          db.exec("DELETE FROM later WHERE id = '0007'");
-          await until(p.log, async () => (await stale(dir)).length === 0);
-          db.exec("INSERT INTO later VALUES ('7 ', 'Other')");
-          await until(p.log, async () => (await stale(dir)).includes("posts"));
-          expect(indexed(dir)["7"]).toBe("First: ");
-        } finally {
-          await p.stop();
-        }
-      },
-      60_000,
-    );
-
     test.skipIf(pg)(
       "text keys in another character set find their document",
       async () => {
@@ -773,7 +731,7 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
           ...{ http: "none", http_unix: "s.sock" },
           indexes: {
             posts: {
-              id_type: "string",
+              fields: { id: "text_id", title: "title" },
               source: {
                 url: "$DATABASE_URL",
                 query: "SELECT id, title FROM old",
@@ -830,7 +788,7 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
       expect(problem({ follow: { ...follow, seen: "id" } })).toContain("is a view");
       const text = pg ? "'post-' || p.id" : "CONCAT('post-', p.id)";
       const made = query.replace("SELECT p.id,", `SELECT ${text} AS id,`);
-      expect(problem({ query: made })).toMatch(/whole number|name the columns that hold/);
+      expect(problem({ query: made })).toContain("the column `id` is not a number");
       if (pg) {
         db.exec("ALTER TABLE meta REPLICA IDENTITY DEFAULT");
         try {
@@ -955,7 +913,8 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
       // The columns that the views use, of the tables that WordPress makes.
       db.exec(`USE wordpress;
         CREATE TABLE wp_posts (ID bigint unsigned AUTO_INCREMENT PRIMARY KEY, post_date datetime, post_content longtext, post_title text,
-          post_excerpt text, post_status varchar(20), post_password varchar(255) DEFAULT '', post_parent bigint unsigned DEFAULT 0, post_type varchar(20), KEY post_parent (post_parent));
+          post_excerpt text, post_status varchar(20), post_password varchar(255) DEFAULT '', post_parent bigint unsigned DEFAULT 0, post_type varchar(20),
+          post_name varchar(200) DEFAULT 'post' INVISIBLE, KEY post_parent (post_parent));
         CREATE TABLE wp_postmeta (meta_id bigint unsigned AUTO_INCREMENT PRIMARY KEY, post_id bigint unsigned, meta_key varchar(255), meta_value longtext, KEY post_id (post_id));
         CREATE TABLE wp_terms (term_id bigint unsigned AUTO_INCREMENT PRIMARY KEY, name varchar(200), slug varchar(200));
         CREATE TABLE wp_term_taxonomy (term_taxonomy_id bigint unsigned AUTO_INCREMENT PRIMARY KEY, term_id bigint unsigned, taxonomy varchar(32), KEY term_id (term_id));
@@ -986,7 +945,7 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
         ["15", "Open"],
       ]);
       const more = posts.replace("AS more\n", () => `AS more,\n${fields}`);
-      const both = config.replace('"more"]', '"more", "fields"]');
+      const both = config.replace('"more": "text"', '"more": "text", "fields": "text"');
       await steps("fields", more, both, [
         ["1", "below"],
         ["15", "Open"],
@@ -996,7 +955,7 @@ export function tablesSuite(label: string, open: () => Promise<Database>, close:
       await steps(
         "follow",
         more,
-        source.replace('"more"]', '"more", "fields"]'),
+        source.replace('"more": "text"', '"more": "text", "fields": "text"'),
         [
           ["1", "below"],
           ["15", "Open"],

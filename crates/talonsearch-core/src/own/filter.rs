@@ -27,6 +27,16 @@ enum Wanted {
     Numbers(Vec<(u64, u64)>),
 }
 
+impl Wanted {
+    /// How many values or ranges it names.
+    fn count(&self) -> usize {
+        match self {
+            Self::Texts(texts) => texts.len(),
+            Self::Numbers(spans) => spans.len(),
+        }
+    }
+}
+
 /// One condition on a field of the caller's own. [`crate::DocMapper::read_filter`] makes them.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -254,7 +264,7 @@ impl Reading<'_> {
                     if matches!(value, Value::Array(list) if list.is_empty()) {
                         return Err("needs at least one value in `all`".to_owned());
                     }
-                    let count = all.count();
+                    let count = all.wanted.count();
                     // Each is a look of its own, and no document has more.
                     if count > MAX_VALUES_PER_FIELD {
                         return Err(format!(
@@ -342,16 +352,13 @@ fn numbers(spans: impl IntoIterator<Item = (f64, f64)>) -> Wanted {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fields::FieldList;
     use serde_json::json;
 
-    fn fields() -> OwnFields {
-        [
-            ("tags", FieldKind::Text),
-            ("price", FieldKind::Number),
-            ("made", FieldKind::Date),
-            ("sold", FieldKind::Boolean),
-        ]
-        .into()
+    fn fields() -> crate::own::OwnFields {
+        let fields =
+            [("tags", "filter"), ("price", "number"), ("made", "date"), ("sold", "filter")];
+        FieldList::new(fields).unwrap().own
     }
 
     fn read(name: &str, given: &Value) -> Result<Vec<OwnFilter>, String> {
@@ -420,7 +427,6 @@ mod tests {
             ("price", json!(""), "filter `price` cannot be an empty text"),
             ("made", json!("soon"), "filter `made` must be a date, got \"soon\""),
             ("made", json!(2026), "filter `made` must be a date, got 2026; a number is"),
-            ("sold", json!("maybe"), "filter `sold` must be true or false"),
         ] {
             let error = read(name, &given).unwrap_err();
             assert!(error.starts_with(wanted), "{given}: {error}");

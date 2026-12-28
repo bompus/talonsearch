@@ -25,14 +25,14 @@ interface Product {
 
 const SCHEMA: IndexSchema = {
   fields: {
-    id: "uuid",
-    title: "name",
-    body: ["summary", "details"],
-    tenant_id: "account_id",
-    status: "state",
+    uuid: "text_id",
+    name: "title",
+    summary: "text",
+    details: "text",
+    account_id: "customer",
+    state: "filter",
+    price: "keep",
   },
-  stored: ["price", "summary", "details"],
-  id_type: "string",
 };
 const MUG: Product = {
   uuid: "0198c7a2-7e5b-7c31-9f64-2f1c0a9b7d11",
@@ -179,7 +179,7 @@ describe("mapped documents, update and sync", () => {
     const config = path.join(tmpDir, "talonsearch.json");
     fs.writeFileSync(
       config,
-      '{"data_dir": "embedded", "indexes": {"products": {"fields": {"title": "name"}, "stored": ["price"], "source": {"url": "$X", "table": "t"}}}}',
+      '{"data_dir": "embedded", "indexes": {"products": {"fields": {"name": "title", "price": "keep"}, "source": {"url": "$X", "table": "t"}}}}',
     );
     using idx = TalonNativeIndex.fromConfig<{ id: number; name: string; price: number }>(
       "products",
@@ -214,7 +214,8 @@ describe("mapped documents, update and sync", () => {
   });
 
   test("the ID is checked in the field that the schema names", async () => {
-    const schema: IndexSchema = { fields: { id: "sku" }, stored: ["id"] };
+    const others = { id: "keep", title: "title" } as const;
+    const schema: IndexSchema = { fields: { sku: "id", ...others } };
     using idx = TalonNativeIndex.openOrCreate<AnyDoc>(path.join(tmpDir, "sku"), { schema });
     // JavaScript has already rounded this number, so it may be the ID of another document.
     const rounded = { sku: Number.MAX_SAFE_INTEGER + 1, title: "Mug" };
@@ -229,16 +230,16 @@ describe("mapped documents, update and sync", () => {
     }
     expect(idx.search("mug | cup").hits).toEqual([]);
     using text = TalonNativeIndex.openOrCreate<AnyDoc, string>(path.join(tmpDir, "sku_text"), {
-      schema: { ...schema, id_type: "string" },
+      schema: { fields: { sku: "text_id", ...others } },
     });
     expect(() => text.upsert(rounded)).toThrow("safe integer");
 
-    // A stored field that is called `id` is not an ID.
-    const stored = [
+    // A field that is called `id` need not be the ID.
+    const kept = [
       { sku: 1, id: null, title: "Cup" },
       { sku: 2, id: -1.5, title: "Mug" },
     ];
-    expect(idx.upsert(stored)).toBe(2);
+    expect(idx.upsert(kept)).toBe(2);
     expect(idx.getDoc(2)).toEqual({ sku: 2, id: -1.5, title: "Mug" });
     expect(idx.upsert([{ sku: 3, id: null, title: "Jug" }])).toBe(1);
 
@@ -255,9 +256,12 @@ describe("mapped documents, update and sync", () => {
     const rounded = { sku: max + 1, title: "Mug" };
     const good = { sku: max, title: "Cup" };
     const socket = new TalonHttpClient({ unix: path.join(tmpDir, "s.sock") });
-    const schema: IndexSchema = { fields: { id: "sku" } };
-    await http.createIndex("big", { schema });
-    await http.createIndex("big_text", { schema: { ...schema, id_type: "string" } });
+    for (const [index, word] of [
+      ["big", "id"],
+      ["big_text", "text_id"],
+    ] as const) {
+      await http.createIndex(index, { schema: { fields: { sku: word, title: "title" } } });
+    }
     const named = `\`sku\` ${max + 1} is beyond ${max}`;
     for (const client of [http, socket]) {
       for (const index of ["big", "big_text"]) {
@@ -313,7 +317,7 @@ describe("mapped documents, update and sync", () => {
   test("a rounded number is no value of a field, wherever it comes in", async () => {
     // Another one than was meant, which some document has.
     const rounded = Number("9007199254740993");
-    const schema = { filters: { brand: "text" } } as unknown as IndexSchema;
+    const schema: IndexSchema = { fields: { title: "title", brand: "filter" } };
     const doc = { id: 1, title: "Mug", brand: "9007199254740992" };
     const index = TalonNativeIndex.createEmpty<AnyDoc>(path.join(tmpDir, "rounded"), { schema });
     index.upsert(doc);
@@ -374,19 +378,19 @@ describe("mapped documents, update and sync", () => {
     }
   });
 
-  test("an ID called `get` and text year bounds work over HTTP", async () => {
+  test("an ID called `get` works over HTTP", async () => {
     await http.createIndex("odd", {
-      schema: { id_type: "string", fields: { year: "made" }, stored: ["price"] },
+      schema: { fields: { id: "text_id", title: "title", made: "date" } },
     });
     const odd = http.index<{ id: string; title: string; made?: string }, string>("odd");
     await odd.upsert({ id: "get", title: "Mug", made: "2024-05-01" });
     expect((await odd.getDoc("get"))?.title).toBe("Mug");
     expect((await odd.update("get", { title: "Cup" })).count).toBe(1);
-    const r = await fetch(`${base}/indexes/odd/search?q=cup&year_min=2024&year_max=2024`);
+    const r = await fetch(`${base}/indexes/odd/search?q=cup&made=2024-05`);
     expect(((await r.json()) as { total_hits: number }).total_hits).toBe(1);
   });
 
-  test("raw HTTP: PUT replaces, PATCH updates, GET filters by mapped name", async () => {
+  test("raw HTTP: PUT replaces, PATCH updates, GET filters by name", async () => {
     const raw = `${base}/indexes/raw`;
     const call = async (method: string, route: string, body?: unknown) => {
       const r = await fetch(`${raw}${route}`, {
@@ -419,7 +423,7 @@ describe("mapped documents, update and sync", () => {
     expect((await call("GET", `/documents/${MUG.uuid}`))[1]["price"]).toBe(1);
   });
 
-  test("a handler's mapped ACL filter cannot be widened or silently dropped", async () => {
+  test("a handler's filter cannot be widened or silently dropped", async () => {
     await http.createIndex("acl", { schema: SCHEMA });
     await http.upsert("acl", [MUG, { ...PLATE, name: "Other Mug" }]);
     let session: number | undefined = 7;
@@ -449,7 +453,7 @@ describe("mapped documents, update and sync", () => {
       [{ accountId: 7 }, "the filter field `accountId`, on which"],
       [{ name: "s3cret" }, "the filter field `name`, on which"],
       [{ account_id: "s3cret" }, "a value for filter field `account_id` that"],
-      [{ statuses: "s3cret" }, "a value for filter field `statuses` that"],
+      [{ state: { nit: "s3cret" } }, "a value for filter field `state` that"],
     ];
     const ask = async (options: object, qs: string) => {
       const r = await createTalonHandler(
@@ -481,20 +485,18 @@ describe("mapped documents, update and sync", () => {
     expect(log).not.toHaveBeenCalled();
     log.mockRestore();
 
-    // The engine's own names fail closed the same way, and a restriction beside `limit` is refused
-    // rather than dropped.
+    // A restriction beside `limit` is refused rather than dropped.
     const missing = undefined as unknown as number;
     for (const decision of [
-      { tenant_id: undefined },
-      { tenant_id: 7, limit: 10 },
+      { account_id: 7, limit: 10 },
       { filter: undefined, limit: 10 },
-      { tenant_ids: [missing] },
+      { account_id: [missing] },
     ]) {
       const strict = createTalonHandler(
         { client: http, index: "acl" },
-        { authorize: () => decision },
+        { filterFields: ["account_id"], authorize: () => decision },
       );
-      expect((await strict(new Request("http://x/?q=mug&tenant_id=8"))).status).toBe(500);
+      expect((await strict(new Request("http://x/?q=mug&account_id=8"))).status).toBe(500);
     }
   });
 });

@@ -10,7 +10,14 @@ import { TalonNativeIndex } from "../src/native.ts";
 import type { AnyDoc, IndexSchema, SearchResponse, SimpleSearchOptions } from "../src/types.ts";
 
 const schema: IndexSchema = {
-  filters: { brand: "text", price: "number", made: "date", sale: "boolean", team: "text" },
+  fields: {
+    title: "title",
+    brand: "filter",
+    price: "number",
+    made: "date",
+    sale: "filter",
+    team: "filter",
+  },
 };
 const docs = [
   { id: 1, title: "red mug", brand: "Acme", price: 12.5, made: new Date("2026-01-05"), team: "a" },
@@ -81,7 +88,7 @@ describe("fields of one's own", () => {
     });
     expect(ids(found)).toEqual([1, 2]);
     // Also of the brands that the filter leaves out.
-    expect(found.counts?.["brand"]).toEqual({
+    expect(found.facets?.["brand"]).toEqual({
       values: [
         { value: "Acme", count: 2 },
         { value: "Bolt", count: 1 },
@@ -90,9 +97,73 @@ describe("fields of one's own", () => {
       left_out: { values: 0, documents: 0 },
       without_value: 1,
     });
-    expect(found.counts?.["price"]).toMatchObject({ lowest: 5, highest: 12.5, without_value: 0 });
-    expect(found.counts?.["price"]?.ranges?.map((range) => range.count)).toEqual([1, 1, 0]);
-    expect(found.counts?.["made"]?.ranges?.[0]).toMatchObject({ count: 1 });
+    expect(found.facets?.["price"]).toMatchObject({ lowest: 5, highest: 12.5, without_value: 0 });
+    expect(found.facets?.["price"]?.ranges?.map((range) => range.count)).toEqual([1, 1, 0]);
+    expect(found.facets?.["made"]?.ranges?.[0]).toMatchObject({ count: 1 });
+  });
+
+  test("a list that the compiler knows says what a search can ask", async () => {
+    const typed = TalonNativeIndex.createEmpty(path.join(dir, "typed"), {
+      schema: {
+        fields: {
+          sku: "text_id code",
+          name: { is: "title", weight: 5 },
+          brand: "text filter",
+          price: "number",
+          made: "date",
+          shop: "customer",
+          image: "keep",
+        },
+      },
+    });
+    typed.upsert({
+      sku: "m-1",
+      name: "Mug",
+      brand: "Acme",
+      price: 12.5,
+      made: "2026-01-05",
+      shop: 7,
+    });
+    const { hits } = typed.search("mug", {
+      filter: {
+        shop: 7,
+        price: { min: 1 },
+        brand: ["Acme"],
+        made: { max: new Date("2027-01-01") },
+      },
+      sort: ["-price", "sku"],
+      facets: ["brand", { field: "made", every: "year" }],
+      weights: { name: 2, sku: 0 },
+      include_docs: true,
+    });
+    const id: string | undefined = hits[0]?.id;
+    expect([id, hits[0]?.doc?.price]).toEqual(["m-1", 12.5]);
+    // It can stand for an index whose fields are not known.
+    const any: TalonNativeIndex<AnyDoc, string> = typed;
+    expect(any.search("mug", { filter: { brand: "Acme" } }).total_hits).toBe(1);
+    const visitor = createTalonHandler(typed);
+    expect((await visitor(new Request("http://shop/?q=mug"))).status).toBe(200);
+    for (const wrong of [
+      // @ts-expect-error texts have no range
+      () => typed.search("mug", { filter: { brand: { min: "a" } } }),
+      // @ts-expect-error a title is none to filter by
+      () => typed.search("mug", { filter: { name: "Mug" } }),
+      // @ts-expect-error no such field
+      () => typed.search("mug", { facets: ["prise"] }),
+      // @ts-expect-error not to sort by
+      () => typed.search("mug", { sort: "-image" }),
+      // @ts-expect-error a number
+      () => typed.search("mug", { filter: { price: "cheap" } }),
+      // @ts-expect-error not searched
+      () => typed.search("mug", { weights: { price: 1 } }),
+      // @ts-expect-error no such word
+      () => TalonNativeIndex.createEmpty(dir, { schema: { fields: { name: "titel" } } }),
+    ]) {
+      expect(wrong).toThrow();
+    }
+    // @ts-expect-error the IDs are texts
+    expect(typed.getDoc(1)).toBeNull();
+    typed.close();
   });
 
   test("go on after the last hit", async () => {
@@ -133,7 +204,7 @@ describe("fields of one's own", () => {
     const rounded = Number.MAX_SAFE_INTEGER + 1;
     for (const [opts, wrong] of [
       [{ sort: ["prise"] }, "`sort` names `prise`"],
-      [{ facets: ["title"] }, "facet `title` is not in `filters`"],
+      [{ facets: ["title"] }, "`title`"],
       [{ filter: { price: "cheap" } }, "filter `price` must be a number"],
       [{ filter: { price: { min: undefined } } }, "filter `price` takes a value"],
       [{ filter: { price: { min: rounded } } }, "rounded"],
@@ -143,8 +214,7 @@ describe("fields of one's own", () => {
       [{ facets: false }, "`facets` must be an array"],
       [{ after: false }, "`after`"],
       [{ exclude_terms: "" }, "expected a sequence"],
-      [{ field_weights: false }, "invalid type"],
-      [{ sort_by: "" }, "unknown variant"],
+      [{ weights: false }, "`weights` must be an object"],
     ] as [SimpleSearchOptions, string][]) {
       expect(() => index.search("mug", opts)).toThrow(wrong);
       await expect(client.search("goods", "mug", opts)).rejects.toThrow(wrong);
@@ -176,7 +246,7 @@ describe("fields of one's own", () => {
       ["first", 1],
       ["second", 1],
     ]);
-    expect(found.counts?.["brand"]?.values?.[0]).toEqual({ value: "Acme", count: 4 });
+    expect(found.facets?.["brand"]?.values?.[0]).toEqual({ value: "Acme", count: 4 });
     const one = TalonNativeIndex.searchIndexes({ goods: index }, "mug", opts);
     expect(await client.searchIndexes<AnyDoc>(["goods"], "mug", opts)).toEqual(one);
     const pages: unknown[] = [];
@@ -237,7 +307,7 @@ describe("fields of one's own", () => {
     const asked = { facets: ["brand"], sort: ["price", "id"], filter: { price: { min: 1 } } };
     const { body } = await ask(open, asked);
     expect(ids(body)).toEqual([1, 3]);
-    expect(body.counts?.["brand"]?.values?.map((v) => v.value)).toEqual(["Acme", "Bolt"]);
+    expect(body.facets?.["brand"]?.values?.map((v) => v.value)).toEqual(["Acme", "Bolt"]);
     const first = (await ask(open, { ...asked, limit: 1 })).body;
     const next = await ask(open, { ...asked, after: first.next });
     expect([ids(first), ids(next.body)]).toEqual([[1], [3]]);

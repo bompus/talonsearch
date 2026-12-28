@@ -17,33 +17,33 @@ Each example is a whole file for Bun or Node.js 24; Node.js 22 has no `using`, s
 ```ts
 import { TalonNativeIndex } from "talonsearch/native";
 
-type Product = {
-  id: number;
-  name: string;
-  description: string;
-  tags: string[];
-  kind: string;
-  account_id: number;
-  price: number;
-};
-const schema = {
-  // `tags` is searched as part of `body`. `kind` can be filtered and counted, `price` only returned.
-  fields: { title: "name", body: ["description", "tags"], category: "kind", tenant_id: "account_id" },
-  stored: ["description", "tags", "price"],
-};
-
 // Builds a new index from a file. A directory that already holds an index is refused.
-using products = TalonNativeIndex.buildAndOpen<Product>("products.jsonl", "./built", { schema });
+using products = TalonNativeIndex.buildAndOpen("products.jsonl", "./built", {
+  schema: {
+    // Every field, and what it is. The types of documents, filters and sorting follow from it.
+    fields: {
+      name: "title",
+      description: "text",
+      tags: "text filter",
+      kind: "filter",
+      price: "number",
+      account_id: "customer",
+    },
+  },
+});
 const found = products.search("camping", {
-  filter: { account_id: 7 },
+  filter: { account_id: 7, price: { max: 20 } },
+  sort: ["-price"],
+  facets: ["kind"],
   include_docs: true,
   highlight: true,
-  need_facets: true,
 });
 for (const hit of found.hits) {
   console.log(hit.id, hit.highlighted_title, hit.snippet, hit.doc?.price);
 }
-console.log(found.total_hits, found.facets?.categories); // facets are [value, count] pairs
+for (const { value, count } of found.facets?.["kind"]?.values ?? []) {
+  console.log(value, count);
+}
 ```
 ```ts
 import { TalonNativeIndex } from "talonsearch/native";
@@ -65,8 +65,7 @@ console.log(notes.getDoc(2)?.title); // Travel
 {
   "indexes": {
     "products": {
-      "fields": { "title": "name", "body": ["description", "tags"], "category": "kind", "tenant_id": "account_id" },
-      "stored": ["description", "tags", "price"]
+      "fields": { "name": "title", "description": "text", "tags": "text filter", "kind": "filter", "price": "number", "account_id": "customer" }
     }
   }
 }
@@ -79,15 +78,17 @@ talonsearch serve                            # answers on 127.0.0.1:7700, indexe
 import { TalonHttpClient } from "talonsearch";
 
 const client = new TalonHttpClient({ baseUrl: "http://127.0.0.1:7700" });
-await client.createIndex("articles", { schema: { stemmer: "english" } });
+await client.createIndex("articles", {
+  schema: { fields: { title: "title", body: "text", status: "filter", account_id: "customer" } },
+});
 await client.upsert("articles", [
-  { id: 1, tenant_id: 7, status: "active", year: 2026, title: "Paid Family Leave", body: "..." },
+  { id: 1, account_id: 7, status: "active", title: "Paid Family Leave", body: "..." },
 ]);
-const res = await client.search("articles", '"paid family leave"', { filter: { tenant_id: 7 } });
+const res = await client.search("articles", '"paid family leave"', { filter: { account_id: 7 } });
 console.log(res.hits[0]?.id); // 1
 const batch = await client.msearch("articles", [{ q: "family" }, { q: "overtime", limit: 5 }]);
 console.log(batch.results.length); // 2
-const typed = await client.complete("articles", "paid fam", { filter: { tenant_id: 7 } });
+const typed = await client.complete("articles", "paid fam", { filter: { account_id: 7 } });
 console.log(typed.join()); // paid family
 ```
 ```ts
@@ -95,10 +96,10 @@ import { TalonHttpClient } from "talonsearch";
 import { createTalonHandler } from "talonsearch/handler";
 
 const client = new TalonHttpClient({ baseUrl: "http://127.0.0.1:7700" });
-// (req: Request) => Promise<Response>. Take the tenant from your session, never from the caller.
+// (req: Request) => Promise<Response>. Take the customer from your session, never from the caller.
 export const searchHandler = createTalonHandler(
   { client, index: "articles" },
-  { maxLimit: 50, authorize: () => ({ tenant_id: 7, status: "active" }) },
+  { maxLimit: 50, authorize: () => ({ account_id: 7, status: "active" }) },
 );
 ```
 ```ts
@@ -106,7 +107,7 @@ import { TalonNativeIndex } from "talonsearch/native";
 
 // Reads beside the server that writes, with no network call. Sees its writes at once.
 using articles = TalonNativeIndex.openReadOnlyLive("./talonsearch-data/articles");
-console.log(articles.search("family | leave", { filter: { tenant_id: 7 } }).total_hits); // 1
+console.log(articles.search("family | leave", { filter: { account_id: 7 } }).total_hits); // 1
 ```
 
 ## Make an Index Match Its Source
@@ -120,74 +121,77 @@ console.log(articles.search("family | leave", { filter: { tenant_id: 7 } }).tota
 An empty source is refused unless you allow it. `filter` limits what may be deleted. Do not hand-write stale-ID deletion. The SQLite extension is a table to write to and search, not a source.
 
 ## Your Fields
-- Searched: `title`, `code`, `body`. Each can join several of your fields, lists of texts included.
-- `"filters": { "brand": "text", "price": "number", "added_at": "date", "in_stock": "boolean" }`: fields of your own to filter, count and sort by. A list gives several values. Filter: a value, a list (any of these), or `{ all?, not?, min?, max?, exists? }`. Count: `facets: ["brand", { field: "price", buckets: [15, 20] }, { field: "added_at", every: "month" }]`, answered in `counts`. Order: `sort: ["-price", "id"]`; `next` of a full page goes into `after`.
-- Built in: `tenant_id` (whole number), `category`, `status` (text), `year` (number or ISO date), one value each, with `need_facets` and `sort_by`.
-- `stored` fields are returned, never searched or filtered. Joined fields come back as `body` unless all are `stored`.
-- `"html": ["post_content"]`: searched fields that hold HTML. The index and snippets have the text a reader sees; a field also in `stored` is returned as it came. Escape snippets all the same.
-- `"id_type": "string"` accepts UUIDs. `"unknown_fields"`: `"error"` (default), `"ignore"` or `"store"`.
-- Without `fields`, documents use the engine's names; only `id` is required. Filters, `@name` queries and results use your names.
-- Filter forms: value, array, `{"not": ...}`, `{"min": .., "max": ..}` (year).
-- CSV has no types: `stored` values come back as text. Fields, `stored`, `html` and `id_type` cannot change later; rebuild.
+`fields` names each field once and says what it is, in one or more words: `{ "sku": "text_id code", "name": "title", "brand": "text filter", "price": "number", "shop": "customer", "image": "keep" }`.
+
+| Word | The field is |
+| --- | --- |
+| `id`, `text_id` | what identifies a document: a whole number, or a text such as a UUID. Only needed when it is not called `id` or is a text |
+| `title`, `code`, `text` | searched, from what counts most (3) to least (2.5, 1). Snippets come from `text` |
+| `html` | searched without its tags. With `title` it is a title in HTML |
+| `customer` | the whole number (0 to 4294967295) that keeps customers apart |
+| `filter`, `number`, `date` | to filter, count and sort by: texts and yes/no, numbers, dates |
+| `keep` | only returned |
+
+- At most one of `title`, `code`, `text`, and one of `filter`, `number`, `date`. The ID can only be a `title` or `code` too, and `customer` stands alone: for more, send the value in a second field. Several fields can have the same word. Any field can have a list of values.
+- Every field comes back as it was sent. Escape titles with marks and snippets all the same: they have no tags left, but `&lt;b&gt;` is `<b>` in them.
+- A field that is not in the list is refused. Without `fields`, documents have `id`, `title` and `body`.
+- Another weight: `"name": { "is": "title", "weight": 5 }`.
+- Filters: `{ "brand": "Acme" }`, `["Acme", "Bolt"]` for one of them, `{ "all": [...] }`, `{ "not": ... }`, `{ "exists": false }`, and for numbers and dates `{ "min": .., "max": .. }`. A date can be a year, a month, a day or a moment: `"2026-03"`. Texts compare exactly.
+- Put the filters that you use most first in the list: documents are stored in the order of the customer, the first `filter` and the first `number` or `date`.
+- CSV has no types: values come back as text. `fields` cannot change later; rebuild.
 
 ## Nothing Found?
 1. `search("*", { limit: 1, include_docs: true })`: are there documents, and does the word stand in a field you expect?
-2. Is that field in `fields` under `title`, `code` or `body`? `stats().schema` shows it. `stored` alone is not searched.
+2. Does `fields` call that field a `title`, `code`, `text` or `html`? `stats().schema` shows it. Others are not searched.
 3. Search again without `filter`, then without `@name`.
 4. Part of a word needs `*art*`, a typo `word~1`, the start of a word `wor*`.
 
 ## Index Schema (`IndexSchema`, persisted in `schema.json`)
-```json
-{
-  "stemmer": "english",
-  "weight_title": 3.0,
-  "weight_code": 2.5,
-  "weight_body": 1.0,
-  "docstore_block_size": 8,
-  "synonyms": [["writeup", "warning", "disciplinary"]]
-}
-```
-- `"stemmer"`: `"english"` (default), `"none"`, or any of 18 Snowball languages (`arabic`, `danish`, `dutch`, `finnish`, `french`, `german`, `greek`, `hungarian`, `italian`, `norwegian`, `portuguese`, `romanian`, `russian`, `spanish`, `swedish`, `tamil`, `turkish`). Accents never matter: `jose` finds `José` and the other way round, with nothing to set and no way to ask for one spelling only. A German index also reads `ae`, `oe`, `ue` as `ä`, `ö`, `ü`. Filters compare exactly.
-- `"docstore_block_size"`: `4`, `8` (default), or `16` docs compressed per Zstd block.
+Besides `fields`:
+- `"language"`, whose word endings do not count: `"english"` (default), `"none"`, or any of 18 Snowball languages (`arabic`, `danish`, `dutch`, `finnish`, `french`, `german`, `greek`, `hungarian`, `italian`, `norwegian`, `portuguese`, `romanian`, `russian`, `spanish`, `swedish`, `tamil`, `turkish`). Accents never matter: `jose` finds `José` and the other way round, with nothing to set and no way to ask for one spelling only. A German index also reads `ae`, `oe`, `ue` as `ä`, `ö`, `ü`. Filters compare exactly.
+- `"synonyms"`: groups of words taken for each other, `[["writeup", "warning", "disciplinary"]]`.
 
-## Query Syntax, `QueryKind`, and `FilterSpec`
+## Query Syntax, `QueryKind`, and Options
 String syntax (`q`):
 - Multi-term default is **OR with title-weighted proximity boost**: `family leave`, `family | leave` or `family OR leave`
 - `AND`, `NOT` / `-`: `overtime AND california`, `family -overtime`, `policy NOT draft`. `NOT` first, then `AND`, then `OR`; parentheses change that: `(nurse OR doctor) AND california`. Lower-case `and` / `or` are words
+- One field only: `@name ...`, `@(name,sku) ...`. It works for a field that is the only `title`, `code` or `text` of the index; `@title`, `@code` and `@text` search all fields with that word
 - Exact & slop phrases: `"paid family leave"`, `"family leave"~3` (max slop `32`)
 - A piece of text, as `LIKE '%mily leav%'`: `"*mily leav*"`; `"mily leav*"` or `"*mily leav"` cuts one end. Signs and capitals do not count, and other forms of the words are found too unless `"stemmer": "none"`
 - Start of a word: `pol*`. Part of a word (at least 2 characters): `*ueen*`. Typo (1–2, words up to 63 bytes): `reimbursment~1` or `~reimbursment`
 - All of these go together: `"paid leave" AND over* AND NOT texas`, `handbook -"old draft"`. `handbook -(memo form "old plan")` leaves out documents with any of the three; no other sign works in excluded parentheses
 - Without `AND` / `OR`, phrases and `*parts*` are required, and the words beside them only raise a document: `"paid leave" california`. Several phrases or `*parts*` are all required
-- Field scope: `@title ...`, `@code ...`, `@body ...`, `@(title,code) ...` holds until the next `@field` or the closing parenthesis: `@title handbook AND @body california`. Excluded parts are looked for in every field; `-(@title draft)` looks only in the title
+- A field scope holds until the next `@field` or the closing parenthesis: `@title handbook AND @text california`. Excluded parts are looked for in every field; `-(@title draft)` looks only in the title
 - Match-all (filter / facet / sort only): an empty text or `*`
 - Limits per search, refused with an error beyond them: `1,024` words or substrings (excluded words count), 256 KiB of text, `8,192` words and signs together, `256` words in a phrase, `64` substrings required together (`*ab* *cd*`), and with several parts `32` parts, groups `8` deep (beside other parts, a cut end of a phrase counts as one, with 2–3 letters as 4, with one letter as 8) and `256` words in all phrases. All patterns together stand for `2,000,000` words at most
 - Time: a search is stopped after `search_timeout_ms` (2,000; `0` for none) with the error code `search_timeout` (HTTP `503`), never with partial hits. It ends at the latest 100 ms late, and an answer that is a little late is still given. A server caps it with `--search-timeout-ms` for the whole request, `msearch` included. Do not retry it unchanged: use rarer words, shorter phrases or more letters beside `*`
 
 Structured `QueryKind` (`kind` is lowercase, NOT `type`):
-- `{ "kind": "terms", "terms": ["family", "leave"], "require_all": false, "field_mask": "all" | "title_and_code" | "title" | "code" | "body", "highlight": false }`
+- `{ "kind": "terms", "terms": ["family", "leave"], "require_all": false, "field_mask": "all" | "title_and_code" | "title" | "code" | "text", "highlight": false }`
 - `{ "kind": "phrase", "terms": ["paid", "family", "leave"], "slop": 0, "open_start": false, "open_end": false, "field_mask": "all", "highlight": true }`. `open_start` / `open_end`: the first word may be cut at its start / the last at its end
-- `{ "kind": "prefix", "prefix": "pol", "field_mask": "all" | "title_and_code" | "title" | "code" | "body", "highlight": false }`
+- `{ "kind": "prefix", "prefix": "pol", "field_mask": "all" | "title_and_code" | "title" | "code" | "text", "highlight": false }`
 - `{ "kind": "infix", "needle": "ueen", "field_mask": "title_and_code", "highlight": false }`
 - `{ "kind": "infix_terms", "needles": ["health", "care"], "require_all": true, "field_mask": "all", "highlight": false }`
 - `{ "kind": "fuzzy", "term": "reimbursment", "max_dist": 1, "field_mask": "all", "highlight": false }`
 - `{ "kind": "match_all" }`
 - `{ "kind": "combined", "all": [...], "any": [...], "none": [...], "prefer": [...], "highlight": false }`: queries of any kind together, also nested. `all`: each must match; `any`: one or more must; `none`: none may; `prefer`: only raises. Up to `32` parts (a phrase, a pattern or a list of words is one), `256` words in all phrases, `8` deep. `highlight` only on the outermost one
 
-`FilterSpec`: `{ tenant_id?, tenant_ids?, status?, statuses?, exclude_statuses?, category?, categories?, exclude_categories?, year_min?, year_max? }` and the names in `filters` (unknown keys rejected with `400`). `tenant_id`, `tenant_ids` or your own name for it without a value (`undefined`, `null`, `NaN`, `""`) is an error; leave the key out to search every tenant. Other filters that are `undefined` are left out. In Go, a nil `TenantID` means every tenant.
-`SimpleSearchOptions`: `{ limit?, offset?, filter?, exclude_terms?, field_weights?: { title, code, body }, sort_by?: "relevance" | "year_desc" | "year_asc" | "id_asc" | "id_desc", sort?, after?, facets?, need_exact_total?, need_facets?, enable_proximity_boost?, highlight?, highlight_pre?, highlight_post?, snippet_chars?, include_docs?, explain?, profile?, correct_typos?, suggest_spelling?, strict_syntax?, search_timeout_ms? }`.
+`filter`: conditions by the names of your fields. The customer without a value (`undefined`, `null`, `NaN`, `""`) is an error; leave the name out to search every customer. Other filters that are `undefined` are left out. Unknown names are refused with `400`.
+`SimpleSearchOptions`: `{ limit?, offset?, filter?, exclude_terms?, weights?: { <field>: <number> }, facets?, sort?, after?, need_exact_total?, enable_proximity_boost?, highlight?, highlight_pre?, highlight_post?, snippet_chars?, include_docs?, explain?, profile?, correct_typos?, suggest_spelling?, strict_syntax?, search_timeout_ms? }`.
+- `facets: ["brand", { field: "price", buckets: [10, 50] }, { field: "added", every: "month" }]` counts values, answered in `facets` by name: `values` (`{ value, count }`, the 10 most common, or `limit` up to 1,000) or `ranges`, `lowest`, `highest`, `without_value`. A count ignores the filter on its own field.
+- `sort: ["-price", "added", "id"]` orders by a `filter`, `number` or `date`, `-` for the largest first; without a value last. For pages beyond `offset`, end it with `"id"` and pass the `next` of the answer as `after`. Without `next` no page follows; the page after a full one can be empty.
 - `offset` skips the first `offset` ranked hits (clamped `0..10_000`; `limit` clamped `1..1000`).
 - `include_docs: true` adds the stored document to each hit as `doc`.
 - `explain: true` adds the score of each word to each hit as `explanation`. When nothing is found, it adds `no_hits: { reason, documents, words: [{ word, documents }], without_excluded?, fields, not_searched? }` to the response: the likely reason in a sentence, and counts of documents that the filter allows.
-- Nothing found? In this order: `no_hits.documents` is `0`: the filter, or nothing was imported. A word has `documents: 0`: it is in a field of `not_searched` (map it to `title`, `code` or `body`), only part of a longer word (`mug*`, `*shot*`), or misspelled (`suggest_spelling`). Each word has some: `AND` or a phrase asks for too much.
+- Nothing found? In this order: `no_hits.documents` is `0`: the filter, or nothing was imported. A word has `documents: 0`: it is in a field of `not_searched` (make it a `title`, `code` or `text`), only part of a longer word (`mug*`, `*shot*`), or misspelled (`suggest_spelling`). Each word has some: `AND` or a phrase asks for too much.
 - `profile: true` adds `profile` to the response: where the time went. `talonsearch/handler` does not accept it.
 - `correct_typos: true` takes words that no document has for near ones with the same first letter (six letters or more, a to z once accents are gone), and adds `corrected: [{ word, taken_for }]` to the response when it did. Show that to the user. Leave it out where people search for names or product codes.
 - `suggest_spelling: true` leaves the search and its hits as they are, and adds `did_you_mean: "<whole search with such words replaced>"` to the response when there is a better spelling. Show it as a link that searches for that text with the same filter. Not together with `correct_typos` (an error). With a filter, both options only show words of documents that the filter allows, spelled as there.
 - `strict_syntax: true` (with `q`, not in a structured request or a `talonsearch/handler` route) refuses a query with a sign that has no effect: an unknown `@field`, `title:mug`, an open quote or parenthesis, `*` in quotes anywhere but at both outer ends, `"foo~1 bar"`, a dangling `AND`, `OR` or `NOT`, a field right before an exclusion or `*`, `"paid leave" (-draft)`, `"mug"~3`, a second `*`, signs in excluded parentheses, `word~3`, `*a*`, and what is easy to misread: an excluded word right after `OR` or in a list with both `AND` and `OR`. Without it the signs are left out and the words searched. Set it whenever your code writes the query; the error names the piece, its place and what to write.
 - `complete(q, { limit?, filter?, search_timeout_ms? })` completes the last word while someone types (two letters or more) and returns whole searches, best first (5; at most 20). Only words, in that form, of documents that the filter allows. Same call in every client, in process and over HTTP; in a `talonsearch/handler` route add `complete=true` to `q`, and it answers `{ completions }`.
 - `searchIndexes(["y2025", "y2026"], q or structured query, options?)` and `completeIndexes(names, q, { limit?, filter? })` on the HTTP client search several indexes with the same settings as one; each hit has `index`. In process: `TalonNativeIndex.searchIndexes({ y2025: a, y2026: b }, q)`. Python: `search_indexes`; Go: `SearchIndexes`, `SearchIndexesNative`. Never take the names from a visitor.
-- `searchIds(q or structured query, { filter?, exclude_terms?, field_weights?, correct_typos?, strict_syntax?, limit?, search_timeout_ms? })` (`search_ids` in Python, `SearchIDs` in Go) returns `{ ids, total_hits, corrected? }` with the IDs of ALL matching documents, for a database that filters, sorts and pages them itself: `WHERE id = ANY($1)`. Not ranked: numbers rise (`Float64Array` in TypeScript, spread it for a database driver), text IDs have no order. All are there unless you set `limit`. `talonsearch/handler` does not offer it.
-- Unknown options and filter names are errors. In a structured request `highlight` goes inside `query`.
+- `searchIds(q or structured query, { filter?, exclude_terms?, weights?, correct_typos?, strict_syntax?, limit?, search_timeout_ms? })` (`search_ids` in Python, `SearchIDs` in Go) returns `{ ids, total_hits, corrected? }` with the IDs of ALL matching documents, for a database that filters, sorts and pages them itself: `WHERE id = ANY($1)`. Not ranked: numbers rise (`Float64Array` in TypeScript, spread it for a database driver), text IDs have no order. All are there unless you set `limit`. `talonsearch/handler` does not offer it.
+- Unknown options and filter names are errors.
 
 ## `talonsearch.json` + `talonsearch` CLI
 `{"data_dir", "http", "http_unix", "cors_origin", "slow_ms"?, "slow_words"?, "search_timeout_ms"?, "indexes": {"<name>": {<schema settings>, "source": {"url": "$DATABASE_URL", "table" | "query" (SQL or a `.sql` file), "follow"?, "every"?, "soft_delete"?, "slot"?, "publication"?}}}}`. Commands: `init [--url]`, `check`, `import <index> <file> [--replace]`, `export <index or its folder> [<file>.jsonl or .jsonl.zst] [--force]` (all documents in your field names, for `import`; also while serving; without a file as JSONL on stdout; exit code 1 when a document is damaged, not for a damaged file that only searches need), `sync [--rebuild]`, `serve`, `search <index> <query> [--limit <n>]` or `search <index> --request <file or ->` (the JSON body of `POST /indexes/:name/search`), `ids <index> <query> [--limit <n>]` (all matching IDs, one on each line, not JSON), `backup <dir> [index...] [--keep <n>]` (also while serving; files are stored as zstd where that saves a tenth; `bytes` is the size of the index, `stored_bytes` of its files in the backup, `new_bytes` of those added), `list-backups <dir>`, `restore <index> <dir> [--at <utc time>] [--force]`. JSON on stdout (`serve` prints the line `READY` once it answers; with `"http": "none"` and no `http_unix` it listens nowhere, only follows, and prints it once every index is filled), messages on stderr, exit 1 on failure or for an option that the command does not use. `talonsearch <command> --help` has an example. `table` follows changes live; `query` or `every` polls. `TalonNativeIndex.fromConfig(name, { readOnly? })` opens an index from it.
@@ -203,16 +207,16 @@ Errors are `{"ok":false,"code":"<machine_code>","error":"<message>"}`.
 - **New versions:** `open` of an index that an earlier version made can fail and name `upgrade`. `TalonNativeIndex.upgrade(dir)` in place of `open(dir)`, or `talonsearch upgrade <dir>`, builds it again from its own texts; servers do it when they start.
 - **One writer:** opening an index for writing takes a lock. Any number of `openReadOnlyLive` readers work beside it.
 - **Durability:** a finished write survives a crash of the program but not a power loss. One that was stopped halfway leaves nothing behind. `persist()` returns once every earlier write is on disk; `sync` does that itself. Flushing and merging run in the background; you need not call `flush` or `compact`.
-- **IDs in TypeScript / HTTP:** `0 <= id <= Number.MAX_SAFE_INTEGER` (`MAX_SAFE_DOC_ID`). A larger number is refused, since JavaScript may have rounded it. For larger IDs, create the index with `id_type: "string"` and use text everywhere. Over HTTP the server does the check, because `TalonHttpClient` sends `Content-Type: application/json; numbers=javascript`; send that too from your own JavaScript. Other clients can use all 64 bits, but JavaScript reads such IDs rounded.
+- **IDs in TypeScript / HTTP:** `0 <= id <= Number.MAX_SAFE_INTEGER` (`MAX_SAFE_DOC_ID`). A larger number is refused, since JavaScript may have rounded it. For larger IDs, make the ID a `text_id` and use text everywhere. Over HTTP the server does the check, because `TalonHttpClient` sends `Content-Type: application/json; numbers=javascript`; send that too from your own JavaScript. Other clients can use all 64 bits, but JavaScript reads such IDs rounded.
 - `total_hits` can be too low, because a search stops early. Pass `need_exact_total: true` for page counts.
 - Several words mean OR. Write `a AND b`, or `require_all: true` in a structured query. Several `*parts*` mean AND.
-- `highlight: true` adds `highlighted_title` (always the whole title, without marks when it does not match) and `snippet` (the best part of the body, cut at whole words; the start of the body when it does not match, or the code when only that does). Both hold unescaped text and `<mark>...</mark>`: escape before inserting as HTML. `snippet_chars` (24 to 4,096, 180 when left out) counts characters of the text without marks. Marks stand only in the fields that were searched. A document without a title or a body, and `match_all`, have none.
+- `highlight: true` adds `highlighted_title` (always the whole title, without marks when it does not match) and `snippet` (the best part of the text, cut at whole words; the start of the text when it does not match, or the code when only that does). Both hold unescaped text and `<mark>...</mark>`: escape before inserting as HTML. `snippet_chars` (24 to 4,096, 180 when left out) counts characters of the text without marks. Marks stand only in the fields that were searched. A document without a title or a text, and `match_all`, have none.
 - `POST /indexes/:name` with `jsonl_path` needs `--allow-local-import`; an existing index returns `409`.
 
 ## Databases + SQLite
 - `talonsearch serve` with a `source` follows PostgreSQL (`wal_level = logical`, a role with `REPLICATION`) and MySQL/MariaDB (`binlog_format = ROW`, `binlog_row_image = FULL`, `REPLICATION SLAVE, REPLICATION CLIENT, SELECT`).
 - Documents joined from several tables (WordPress, WooCommerce, products with variants): make a view with one row for each ID and name it, `"table": "site_search"`. It is read every minute, or as `every` says, and needs nothing but a login that can read. For changes within a second, add `"follow": {"posts": "id", "comments": "post_id"}`: one column for each table, with the ID of the document. Everything is then compared every 15 minutes, which finds the rest. `follow` needs the database's change stream; `talonsearch check` lists what is missing. A `query` works like a view. Leave out what visitors may not see. [Full examples](docs/several-tables.md).
-- SQLite extension `libtalonsearch_sqlite`: `CREATE VIRTUAL TABLE docs USING talonsearch(path='./idx', stemmer='english', mode='rw|ro_live')`, then `WHERE docs MATCH '...'` with `score`, `snippet`, `highlighted_title` and filters.
+- SQLite extension `libtalonsearch_sqlite`: `CREATE VIRTUAL TABLE docs USING talonsearch(path='./idx', fields='{"name": "title", "price": "number"}', mode='rw|ro_live')`; its columns are the fields. Then `WHERE docs MATCH '...' AND price < 20` with `score`, `snippet` and `highlighted_title`.
 
 ## Full Docs
 - [README.md](README.md) — overview, quick start, and headline benchmarks

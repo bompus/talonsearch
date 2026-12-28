@@ -141,8 +141,7 @@ fn a_hit_has_its_title_and_a_piece_of_its_body_with_marks() {
 fn a_caller_with_own_names_gets_the_title_under_the_same_name() {
     let dir = TempDir::new("names");
     let schema = serde_json::json!({
-        "fields": { "title": "name", "body": ["description", "tags"] },
-        "stored": ["description", "tags"],
+        "fields": { "name": "title", "description": "text", "tags": "text" },
     });
     let engine =
         TalonEngine::create_empty(&dir.0, serde_json::from_value(schema).unwrap()).unwrap();
@@ -333,9 +332,9 @@ fn with_marks(text: &str, fits: impl Fn(&str) -> bool) -> String {
 
 #[test]
 fn every_word_that_matches_is_marked_whole_however_its_accents_are_written() {
-    for stemmer in [StemmerMode::English, StemmerMode::German, StemmerMode::None] {
-        let dir = TempDir::new(&format!("accents_{stemmer:?}"));
-        let schema = IndexSchema { stemmer, ..IndexSchema::default() };
+    for language in [StemmerMode::English, StemmerMode::German, StemmerMode::None] {
+        let dir = TempDir::new(&format!("accents_{language:?}"));
+        let schema = IndexSchema { language, ..IndexSchema::default() };
         let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();
         let mut dice = Dice(11);
         let docs: Vec<DocInput> =
@@ -343,7 +342,7 @@ fn every_word_that_matches_is_marked_whole_however_its_accents_are_written() {
         engine.upsert_batch_live(docs[..100].to_vec()).unwrap();
         engine.flush_l0(1).unwrap();
         engine.upsert_batch_live(docs[100..].to_vec()).unwrap();
-        let analyzer = Analyzer::new(stemmer);
+        let analyzer = Analyzer::new(language);
         // A pattern stands for every form of the words that fit it somewhere.
         let stems_that = |fits: &dyn Fn(&str) -> bool| -> HashSet<String> {
             let texts = docs.iter().flat_map(|d| [&d.title, &d.body]);
@@ -381,7 +380,7 @@ fn every_word_that_matches_is_marked_whole_however_its_accents_are_written() {
                 for hit in search_with(&engine, &query, all) {
                     let title = hit.highlighted_title.unwrap_or_default();
                     let whole = &docs[hit.id as usize - 1].title;
-                    assert_eq!(title, with_marks(whole, &fits), "{stemmer:?} {query}");
+                    assert_eq!(title, with_marks(whole, &fits), "{language:?} {query}");
                     let snippet = hit.snippet.unwrap_or_default();
                     assert_eq!(snippet, with_marks(&unmarked(&snippet), &fits), "{query}");
                     marked += title.matches("<mark>").count();
@@ -395,7 +394,7 @@ fn every_word_that_matches_is_marked_whole_however_its_accents_are_written() {
 #[test]
 fn a_part_of_a_long_word_is_marked_with_all_its_accents() {
     let dir = TempDir::new("parts");
-    let schema = IndexSchema { stemmer: StemmerMode::None, ..IndexSchema::default() };
+    let schema = IndexSchema { language: StemmerMode::None, ..IndexSchema::default() };
     let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();
     // Longer than the snippet, or in a script without spaces.
     let long = "straßenbahnha\u{308}ltestellenüberdachungsträger";
@@ -436,7 +435,7 @@ fn a_part_of_a_long_word_is_marked_with_all_its_accents() {
 #[test]
 fn a_letter_in_html_is_found_and_marked_however_it_is_written() {
     let dir = TempDir::new("html");
-    let schema = serde_json::json!({ "html": ["body"] });
+    let schema = serde_json::json!({ "fields": { "body": "html" } });
     let engine =
         TalonEngine::create_empty(&dir.0, serde_json::from_value(schema).unwrap()).unwrap();
     let body = "<p>cr&egrave;me <b>caf&eacute;</b> cafe&#769; Mu&#x308;sli</p>";

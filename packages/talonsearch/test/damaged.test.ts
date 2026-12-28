@@ -14,7 +14,7 @@ let base = "";
 function damagedIndex(name: string, texts: boolean, other?: string) {
   const root = path.join(dir, name);
   const index = TalonNativeIndex.createEmpty<{ id: number | string }>(root, {
-    schema: { id_type: texts ? "string" : "integer" },
+    schema: { fields: { id: texts ? "text_id" : "id", tenant_id: "customer", title: "title" } },
   });
   index.upsert(
     Array.from({ length: 16 }, (_, i) => ({
