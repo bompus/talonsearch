@@ -72,6 +72,28 @@ pub(super) fn len(bytes: &[u8]) -> u64 {
     sum
 }
 
+/// Whether a stored set has a document.
+pub(super) fn has(bytes: &[u8], doc: u32) -> bool {
+    let (part, at) = ((doc >> 16) as usize, doc as usize & 0xffff);
+    let mut has = false;
+    let _ = for_each_part(bytes, |key, _, docs| {
+        if key == part {
+            has = match docs {
+                Docs::List(list) => {
+                    list.as_chunks::<2>().0.binary_search_by_key(&at, |doc| short(doc, 0)).is_ok()
+                }
+                Docs::Bits(bits) => bits[at / 8] >> (at % 8) & 1 == 1,
+                Docs::Runs(runs) => {
+                    let runs = runs.as_chunks::<4>().0;
+                    let after = runs.partition_point(|run| short(run, 0) <= at);
+                    after > 0 && at - short(&runs[after - 1], 0) <= short(&runs[after - 1], 2)
+                }
+            };
+        }
+    });
+    has
+}
+
 /// The bits from `first` up to and including `last` of a word that begins at `start`.
 fn bits_between(start: usize, first: usize, last: usize) -> u64 {
     let from = first.saturating_sub(start);
@@ -125,6 +147,11 @@ impl Words {
         self.bits.get(at * PART_WORDS..(at + 1) * PART_WORDS)
     }
 
+    pub(super) fn has(&self, doc: u32) -> bool {
+        let at = doc as usize & 0xffff;
+        self.part((doc >> 16) as usize).is_some_and(|words| words[at / 64] >> (at % 64) & 1 == 1)
+    }
+
     /// How many documents of a stored set are in this one.
     pub(super) fn count_in(&self, bytes: &[u8]) -> u64 {
         let mut sum = 0u64;
@@ -155,33 +182,67 @@ impl Words {
         sum
     }
 
+    /// Calls `each` with the documents of a stored set that are in this one, in order.
+    pub(super) fn each_in(&self, bytes: &[u8], mut each: impl FnMut(u32)) {
+        let _ = for_each_part(bytes, |key, _, docs| {
+            let Some(words) = self.part(key) else { return };
+            let base = (key as u32) << 16;
+            let mut add = |at: usize, mut both: u64| {
+                while both != 0 {
+                    each(base + at as u32 * 64 + both.trailing_zeros());
+                    both &= both - 1;
+                }
+            };
+            match docs {
+                Docs::List(list) => {
+                    for doc in list.as_chunks::<2>().0 {
+                        let doc = usize::from(u16::from_le_bytes(*doc));
+                        add(doc / 64, words[doc / 64] & 1 << (doc % 64));
+                    }
+                }
+                Docs::Bits(bits) => {
+                    for (at, (word, bits)) in words.iter().zip(bits.as_chunks::<8>().0).enumerate()
+                    {
+                        add(at, word & u64::from_le_bytes(*bits));
+                    }
+                }
+                Docs::Runs(runs) => for_each_word(runs, |at, bits| add(at, words[at] & bits)),
+            }
+        });
+    }
+
     /// The documents of a stored set that are in this one.
     pub(super) fn docs_in(&self, bytes: &[u8]) -> RoaringBitmap {
         let mut found = RoaringBitmap::new();
         let _ = for_each_part(bytes, |key, _, docs| {
             let Some(words) = self.part(key) else { return };
             let base = (key as u32) << 16;
-            match docs {
-                Docs::List(list) => {
-                    let docs = list.as_chunks::<2>().0.iter().map(|doc| u16::from_le_bytes(*doc));
-                    let is_in = |doc: &u16| words[usize::from(*doc) / 64] >> (doc % 64) & 1 == 1;
-                    // They come in order, after those of the parts before.
-                    let _ = found.append(docs.filter(is_in).map(|doc| base + u32::from(doc)));
-                }
-                Docs::Bits(bits) => {
-                    let pairs = words.iter().zip(bits.as_chunks::<8>().0);
-                    let both = pairs.flat_map(|(w, b)| (w & u64::from_le_bytes(*b)).to_le_bytes());
-                    found |= RoaringBitmap::from_lsb0_bytes(base, &both.collect::<Vec<u8>>());
-                }
-                Docs::Runs(runs) => {
-                    let mut both = vec![0u8; PART_WORDS * 8];
-                    for_each_word(runs, |at, bits| {
-                        let bits = (words[at] & bits).to_le_bytes();
-                        both[at * 8..][..8].iter_mut().zip(bits).for_each(|(to, b)| *to |= b);
-                    });
-                    found |= RoaringBitmap::from_lsb0_bytes(base, &both);
-                }
+            if let Docs::List(list) = docs {
+                let docs = list.as_chunks::<2>().0.iter().map(|doc| u16::from_le_bytes(*doc));
+                let is_in = |doc: &u16| words[usize::from(*doc) / 64] >> (doc % 64) & 1 == 1;
+                // They come in order, after those of the parts before.
+                let _ = found.append(docs.filter(is_in).map(|doc| base + u32::from(doc)));
+                return;
             }
+            // The documents found are often those of one customer, which are next to each other.
+            let has_docs = |word: &u64| *word != 0;
+            let first = words.iter().position(has_docs).unwrap_or(0);
+            let last = words.iter().rposition(has_docs).unwrap_or(0);
+            let mut both = vec![[0; 8]; last + 1 - first];
+            match docs {
+                Docs::List(_) => {}
+                Docs::Bits(bits) => both.copy_from_slice(&bits.as_chunks().0[first..=last]),
+                Docs::Runs(runs) => for_each_word(runs, |at, bits| {
+                    if (first..=last).contains(&at) {
+                        let word = &mut both[at - first];
+                        *word = (u64::from_le_bytes(*word) | bits).to_le_bytes();
+                    }
+                }),
+            }
+            for (both, word) in both.iter_mut().zip(&words[first..]) {
+                *both = (u64::from_le_bytes(*both) & word).to_le_bytes();
+            }
+            found |= RoaringBitmap::from_lsb0_bytes(base + first as u32 * 64, both.as_flattened());
         });
         found
     }
@@ -248,9 +309,16 @@ mod tests {
                     (0..docs).filter(|&d| words.block(d as usize / 128) >> (d % 128) & 1 == 1);
                 assert!(found.eq(a.iter()));
                 assert_eq!(len(&store(a)), a.len());
+                let stored = store(a);
+                for doc in (0..docs).step_by(7).chain(a.iter().take(500)) {
+                    assert_eq!([words.has(doc), has(&stored, doc)], [a.contains(doc); 2]);
+                }
                 for b in &sets {
                     assert_eq!(words.count_in(&store(b)), a.intersection_len(b));
                     assert_eq!(words.docs_in(&store(b)), a & b);
+                    let mut each = Vec::new();
+                    words.each_in(&store(b), |doc| each.push(doc));
+                    assert!(each.into_iter().eq(a & b));
                 }
             }
             let whole = store(&sets[4]);

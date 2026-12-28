@@ -570,14 +570,13 @@ impl World {
                 1.0
             }
         };
+        let key = |d: &DocInput| canonical_key(&self.engine.schema().fields, d);
         let mut want: Vec<(&DocInput, f32)> = matched.iter().map(|d| (*d, score(d))).collect();
         want.sort_by(|(a, x), (b, y)| {
             let by_id = a.id.cmp(&b.id);
             match req.sort_by {
                 SortBy::Relevance if !scored => by_id,
-                SortBy::Relevance => {
-                    y.total_cmp(x).then_with(|| canonical_key(a).cmp(&canonical_key(b)))
-                }
+                SortBy::Relevance => y.total_cmp(x).then_with(|| key(a).cmp(&key(b))),
                 SortBy::YearDesc => b.year.cmp(&a.year).then(by_id),
                 SortBy::YearAsc => a.year.cmp(&b.year).then(by_id),
                 SortBy::IdAsc => by_id,

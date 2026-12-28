@@ -2,6 +2,7 @@
 //! are most of an answer, and few of their bytes need a look of their own.
 
 use crate::doc::{DocInput, SearchHit, SearchResponse};
+use crate::json::on_one_line;
 use crate::mapping::{DocMapper, Sent};
 use crate::query::push_number;
 use serde::Serialize;
@@ -78,16 +79,17 @@ fn write_hit(out: &mut Vec<u8>, hit: &SearchHit, mapper: &DocMapper) {
 
 fn write_doc(out: &mut Vec<u8>, doc: &DocInput, mapper: &DocMapper) {
     out.push(b'{');
-    let mut before = "";
+    let mut is_first = true;
     mapper.each_sent(doc, |name, sent| {
-        write_text(out, before, name);
-        before = ",";
+        if !std::mem::take(&mut is_first) {
+            out.push(b',');
+        }
         match sent {
-            Sent::Number(number) => write_number(out, ":", number),
-            Sent::Text(text) => write_text(out, ":", text),
-            Sent::Other(value) => {
-                out.push(b':');
-                write_value(out, value);
+            Sent::Number(number) => write_number(out, name, number),
+            Sent::Text(text) => write_text(out, name, text),
+            Sent::Other(json) => {
+                out.extend_from_slice(name.as_bytes());
+                out.extend_from_slice(on_one_line(json).as_bytes());
             }
         }
     });

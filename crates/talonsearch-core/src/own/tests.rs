@@ -1,7 +1,7 @@
 //! Filters on the caller's own fields find what a plain look at every document finds, however the
 //! documents are spread over segments and memory.
 
-use super::order::READS;
+use super::order::{PASSED, READS};
 use crate::{
     freeze, CompleteRequest, DocInput, DocMapper, FilterSpec, IndexSchema, Mapped, SearchBody,
     SearchHit, SearchRequest, SeveralIndexes, TalonEngine,
@@ -1401,6 +1401,31 @@ fn many_equal_values_are_in_the_order_of_the_ids() {
     }
 }
 
+/// Each brand has a price of its own, so none of the documents found have one of the other prices. Looking for
+/// them among all documents, for each price, would take a hundred times as long.
+#[test]
+fn a_value_that_no_hit_has_costs_no_look_at_every_document() {
+    let dir = TempDir::new("no_hit");
+    let fields = json!({ "fields": { "id": "id", "brand": "filter", "price": "number" } });
+    let engine =
+        TalonEngine::create_empty(&dir.at("index"), serde_json::from_value(fields).unwrap());
+    let engine = engine.unwrap();
+    let doc = |id: u64| json!({ "id": id, "brand": format!("b{}", id % 8), "price": id % 8 });
+    let docs: Vec<_> = (0..8_000).map(doc).collect();
+    engine.upsert(engine.mapper().docs_from_value(docs.into()).unwrap()).unwrap();
+    engine.flush_l0(1).unwrap();
+    let passed = |filter: Value| {
+        let asked = json!({ "query": "*", "filter": filter, "sort": ["price", "id"], "limit": 10 });
+        PASSED.set(0);
+        let hits = engine.search(&request_of(&engine, asked)).unwrap().hits;
+        assert!((1..200).contains(&PASSED.get()), "{} documents", PASSED.get());
+        hits.iter().map(|hit| hit.id).collect::<Vec<_>>()
+    };
+    let right = |first: u64| (0..10).map(|n| first + n * 8).collect::<Vec<_>>();
+    assert_eq!(passed(json!({ "brand": "b7" })), right(7));
+    assert_eq!(passed(json!({})), right(0));
+}
+
 /// A reader looks for a word with an accent beside the same letters without one. For a count and a filter
 /// it is another value.
 #[test]
@@ -2033,6 +2058,105 @@ fn damage_is_noticed_and_a_merge_repairs_it() {
     assert_eq!(count(&engine, all), right);
 }
 
+/// A merge reads the values from the columns, or from the documents when one is damaged. Both give the same
+/// files.
+#[test]
+fn a_merge_gives_the_same_with_and_without_damaged_fields() {
+    let dir = TempDir::new("merge_fields");
+    let schema =
+        r#"{"brand": "filter", "price": "number", "tags": "filter", "at": "date", "note": "keep"}"#;
+    let sent = |id: u64, version: u64| {
+        let some =
+            |every: u64, value: Value| if id.is_multiple_of(every) { Value::Null } else { value };
+        json!({
+            "id": id, "title": format!("mug {}", id % 7), "note": id,
+            "brand": some(5, format!("Br\u{e4}nd {}", (id * 7 + version) % 90).into()),
+            "price": some(9, ((id * 31 + version) as f64 / 4.0).into()),
+            "tags": [format!("t{}", id % 11), "all", format!("T{}", id % 3), "all"],
+            "at": some(2, format!("2026-03-{:02}", id % 28 + 1).into()),
+        })
+    };
+    let root = dir.at("index");
+    let engine = TalonEngine::create_empty(&root, settings(schema)).unwrap();
+    let add = |ids: std::ops::Range<u64>, version| {
+        let docs: Vec<Value> = ids.map(|id| sent(id, version)).collect();
+        engine.upsert(engine.mapper().docs_from_value(docs.into()).unwrap()).unwrap();
+        engine.flush_l0(1).unwrap();
+    };
+    add(0..700, 0);
+    add(600..1_100, 1);
+    add(1_100..1_300, 0);
+    for id in (0..1_300).step_by(13) {
+        engine.delete_live(id).unwrap();
+    }
+    engine.sync_wal().unwrap();
+    let wanted = |engine: &TalonEngine, id: u64| {
+        let doc = sent(id, u64::from((600..1_100).contains(&id)));
+        engine.mapper().docs_from_value(json!([doc])).unwrap().remove(0)
+    };
+    drop(engine);
+    let copy = |name: &str| {
+        let to = dir.at(name);
+        for file in walk(&root) {
+            let to = to.join(file.strip_prefix(&root).unwrap());
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::copy(&file, to).unwrap();
+        }
+        to
+    };
+    let merged = |root: &Path| -> Vec<(String, Vec<u8>)> {
+        let engine = TalonEngine::open(root).unwrap();
+        engine.compact(2).unwrap();
+        for id in 0..1_300 {
+            let wanted = (id % 13 != 0).then(|| wanted(&engine, id));
+            assert_eq!(engine.get_doc(id).unwrap(), wanted, "{id}");
+        }
+        drop(engine);
+        let files = walk(root).into_iter().filter(|p| p.parent() != Some(root));
+        let name = |p: &Path| p.file_name().unwrap().to_string_lossy().into_owned();
+        files.map(|p| (name(&p), std::fs::read(&p).unwrap())).collect()
+    };
+    let right = merged(&copy("whole"));
+    assert!(right.iter().any(|(name, bytes)| name == "fields.bin" && bytes.len() > 1_000));
+    for (name, damage) in [
+        ("changed", change as fn(&Path)),
+        ("short", |path| std::fs::write(path, b"TLF1").unwrap()),
+        ("gone", |path| std::fs::remove_file(path).unwrap()),
+    ] {
+        let root = copy(name);
+        let fields = walk(&root).into_iter().filter(|file| file.ends_with("fields.bin"));
+        let of_most = fields.max_by_key(|file| std::fs::metadata(file).unwrap().len());
+        damage(&of_most.unwrap());
+        let found = merged(&root);
+        assert_eq!(found.len(), right.len(), "{name}");
+        for (found, right) in found.iter().zip(&right) {
+            assert!(found == right, "{name}: {} is another one", right.0);
+        }
+    }
+}
+
+/// Makes the last byte of a file another one.
+fn change(path: &Path) {
+    let mut bytes = std::fs::read(path).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// All files in a directory and those in it, in order.
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut all = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            all.extend(walk(&path));
+        } else {
+            all.push(path);
+        }
+    }
+    all.sort();
+    all
+}
+
 /// Hits with the same score come in the order of the disk, which the field decides.
 #[test]
 fn equal_hits_have_no_order_without_the_field_that_decides_it() {
@@ -2571,6 +2695,272 @@ fn a_refused_write_leaves_the_index_complete() {
     assert_eq!(engine.sizes().documents, 5);
     write(&engine, 5..6);
     assert!(!engine.is_complete("table"));
+}
+
+/// Values of each kind as programs send them, in the JSON that has to come back.
+const SENT: [&str; 66] = [
+    r#""brand":"Acme""#,
+    r#""brand":"a \"b\" \\ \n ü 🦀 \u0001""#,
+    r#""brand":"\u007f/""#,
+    r#""brand":"null""#,
+    r#""brand":"true""#,
+    r#""brand":true"#,
+    r#""brand":false"#,
+    r#""brand":7"#,
+    r#""brand":"7""#,
+    r#""brand":-0.5"#,
+    r#""brand":18446744073709551615"#,
+    r#""brand":null"#,
+    r#""brand":"""#,
+    r#""brand":" ""#,
+    r#""brand":[]"#,
+    r#""brand":[null]"#,
+    r#""brand":["a"]"#,
+    r#""brand":["a","b"]"#,
+    r#""brand":["b","a"]"#,
+    r#""brand":["a","a"]"#,
+    r#""brand":["a",null,"b"]"#,
+    r#""brand":["a","","b"]"#,
+    r#""brand":["a,b","c]"]"#,
+    r#""brand":[1,2]"#,
+    r#""brand":[1,"2"]"#,
+    r#""brand":[true,"x"]"#,
+    r#""price":0"#,
+    r#""price":-0.0"#,
+    r#""price":7"#,
+    r#""price":7.0"#,
+    r#""price":"7""#,
+    r#""price":"7.0""#,
+    r#""price":"12.50""#,
+    r#""price":" 12.5""#,
+    r#""price":"+1""#,
+    r#""price":12.5"#,
+    r#""price":0.1"#,
+    r#""price":1e-7"#,
+    r#""price":5e-324"#,
+    r#""price":-9007199254740991"#,
+    r#""price":9007199254740992"#,
+    r#""price":"9223372036854775808""#,
+    r#""price":null"#,
+    r#""price":"""#,
+    r#""price":[1,2.5]"#,
+    r#""price":[1.0,2.0]"#,
+    r#""price":[1,2.0]"#,
+    r#""price":[2,1]"#,
+    r#""price":["1","2"]"#,
+    r#""price":[3]"#,
+    r#""at":"2026-03-01""#,
+    r#""at":"2026-03-01T09:30:00Z""#,
+    r#""at":"2026-03-01T09:30:00.120Z""#,
+    r#""at":"2026-03-01T09:30:00.12Z""#,
+    r#""at":"2026-03-01T09:30:00.123456Z""#,
+    r#""at":"2026-03-01 09:30:00""#,
+    r#""at":"2026-03-01 09:30:00+00""#,
+    r#""at":"2026-03-01T09:30:00""#,
+    r#""at":"2026-03-01T09:30:00+02:00""#,
+    r#""at":"2026-03-01T09:30""#,
+    r#""at":1772357400"#,
+    r#""at":1772357400.5"#,
+    r#""at":1772357400000"#,
+    r#""at":["2026-03-01","2026-03-02"]"#,
+    r#""at":"0000-00-00""#,
+    r#""at":"0999-12-31T23:59:59.999Z""#,
+];
+
+/// Of an index with a field of each kind, between fields that are only kept.
+fn open_sent(root: &Path) -> TalonEngine {
+    let fields = r#"{"a": "keep", "at": "date", "brand": "filter", "none": "filter", "price": "number", "z": "keep"}"#;
+    TalonEngine::create_empty(root, settings(fields)).unwrap()
+}
+
+/// Each of `SENT` alone, between others, and in documents that have a value in each field.
+fn sent() -> Vec<String> {
+    let mut docs = Vec::new();
+    for value in SENT {
+        docs.push(value.to_owned());
+        docs.push(format!(r#""a":{{"x":[1,null]}},{value},"z":"é\"""#));
+    }
+    let of = |name: &str| {
+        let name = format!("\"{name}\"");
+        SENT.into_iter().filter(move |v| v.starts_with(&name)).cycle()
+    };
+    docs.extend(
+        of("at").zip(of("brand")).zip(of("price")).take(200).map(|((a, b), p)| [a, b, p].join(",")),
+    );
+    docs.push(String::new());
+    let with_id = |(id, rest): (usize, String)| {
+        let comma = if rest.is_empty() { "" } else { "," };
+        format!(r#"{{"id":{id},"title":"mug"{comma}{rest}}}"#)
+    };
+    docs.into_iter().enumerate().map(with_id).collect()
+}
+
+fn as_sent(engine: &TalonEngine, id: usize) -> String {
+    let doc = engine.get_doc(id as u64).unwrap().unwrap();
+    let mapped = crate::Mapped { mapper: std::sync::Arc::clone(engine.mapper()), inner: doc };
+    serde_json::to_string(&mapped).unwrap()
+}
+
+#[test]
+fn documents_come_back_exactly_as_they_were_sent() {
+    let dir = TempDir::new("sent");
+    let sent = sent();
+    // In the characters that `serde_json` writes, which came back before, too.
+    let wanted: Vec<String> = sent.iter().map(|doc| doc.replace(r"\u007f", "\u{7f}")).collect();
+    let check = |engine: &TalonEngine, index: &str, what: &str| {
+        for (id, wanted) in wanted.iter().enumerate() {
+            assert_eq!(as_sent(engine, id), *wanted, "{what}");
+        }
+        let stored = crate::StoredDocs::open(&dir.at(index)).unwrap();
+        let mut lines = Vec::new();
+        stored.write_jsonl(&mut lines, |e| panic!("{what}: {e}")).unwrap();
+        let mut lines: Vec<&str> = std::str::from_utf8(&lines).unwrap().lines().collect();
+        lines.sort_by_key(|line| {
+            line[6..].split([',', '}']).next().unwrap().parse::<u32>().unwrap()
+        });
+        assert_eq!(lines, wanted, "{what}");
+    };
+    let engine = open_sent(&dir.at("index"));
+    for (nth, part) in sent.chunks(90).enumerate() {
+        engine.upsert(engine.mapper().parse_docs(part.join("\n").as_bytes()).unwrap()).unwrap();
+        check_part(&engine, &wanted[nth * 90..][..part.len()], nth * 90);
+        engine.flush_l0(1 + nth % 2).unwrap();
+    }
+    check(&engine, "index", "several segments");
+    engine.compact(2).unwrap();
+    assert_eq!(engine.snap.load_full().segments.len(), 1);
+    check(&engine, "index", "one segment");
+    engine.delete_batch_live(&[0]).unwrap();
+    engine.upsert(engine.mapper().parse_docs(sent[0].as_bytes()).unwrap()).unwrap();
+    engine.compact(1).unwrap();
+    check(&engine, "index", "merged again");
+    let file = dir.at("sent.jsonl");
+    std::fs::write(&file, sent.join("\n")).unwrap();
+    let schema = engine.schema().clone();
+    let (built, _) =
+        TalonEngine::build_and_open_with_schema(&file, &dir.at("built"), schema, 2).unwrap();
+    check(&built, "built", "built from a file");
+}
+
+fn check_part(engine: &TalonEngine, wanted: &[String], first: usize) {
+    for (at, wanted) in wanted.iter().enumerate() {
+        assert_eq!(as_sent(engine, first + at), *wanted, "in memory");
+    }
+}
+
+/// What a program puts into `extra` by itself comes back as it is, however it is written.
+#[test]
+fn json_of_another_program_comes_back_as_it_was() {
+    let dir = TempDir::new("odd_json");
+    let engine = open_sent(&dir.at("index"));
+    let extras = [
+        "{}",
+        r#" {"brand": "x"}"#,
+        r#"{"price":1,"brand":"x"}"#,
+        r#"{"brand":"\u0041"}"#,
+        r#"{"\u0062rand":"x"}"#,
+        r#"{"brand":"x","price":1.50}"#,
+        r#"{"brand":"x","other":[ 1 ]}"#,
+        r#"{"brand":["x" ,"y"],"price":2}"#,
+        r#"{"a":1,"a":2,"brand":"x"}"#,
+    ];
+    let docs = extras.iter().zip(0..).map(|(extra, id)| DocInput {
+        id,
+        title: "mug".into(),
+        extra: (*extra).into(),
+        ..DocInput::default()
+    });
+    engine.upsert(docs.collect()).unwrap();
+    for round in 0..3 {
+        for (id, extra) in extras.iter().enumerate() {
+            let doc = engine.get_doc(id as u64).unwrap().unwrap();
+            assert_eq!(doc.extra, *extra, "round {round}");
+        }
+        engine.upsert(vec![DocInput { id: 100 + round, ..DocInput::default() }]).unwrap();
+        engine.compact(1).unwrap();
+    }
+}
+
+/// A Rust program can write the name of a field to keep twice into `extra`. The last one counts, so an update of
+/// another field must not bring the first one back.
+#[test]
+fn of_two_equal_names_the_last_one_counts() {
+    let dir = TempDir::new("equal_names");
+    let schema = r#"{"fields": {"title": "title", "a": "keep"}}"#;
+    let schema: IndexSchema = serde_json::from_str(schema).unwrap();
+    let mut engine = TalonEngine::create_empty(&dir.at("index"), schema).unwrap();
+    let extra = r#"{"a":1,"a":2}"#;
+    let doc = DocInput { id: 1, title: "mug".into(), extra: extra.into(), ..DocInput::default() };
+    engine.upsert(vec![doc]).unwrap();
+    let check = |engine: &TalonEngine, title: &str, step: &str| {
+        let wanted = json!({ "id": 1, "title": title, "a": 2 });
+        let mapper = engine.mapper();
+        let doc = engine.get_doc(1).unwrap().unwrap();
+        assert_eq!(mapper.value_of(&doc, "a"), 2, "{step}");
+        let read = Mapped { mapper: mapper.clone(), inner: &doc };
+        assert_eq!(serde_json::to_value(read).unwrap(), wanted, "{step}");
+        let request =
+            SearchRequest { include_docs: true, ..request(engine, "*", &json!({}), "id") };
+        let mut answer = Vec::new();
+        crate::write_answer(&mut answer, &engine.search(&request).unwrap(), mapper);
+        let answer: serde_json::Value = serde_json::from_slice(&answer).unwrap();
+        assert_eq!(answer["hits"][0]["doc"], wanted, "{step}: {answer}");
+    };
+    check(&engine, "mug", "in memory");
+    engine.flush_l0(1).unwrap();
+    check(&engine, "mug", "flushed");
+    let patch = engine.mapper().parse_patches(br#"[{"id":1,"title":"cup"}]"#).unwrap();
+    assert_eq!(engine.update(&patch).unwrap().updated, 1);
+    check(&engine, "cup", "updated");
+    drop(engine);
+    engine = TalonEngine::open(&dir.at("index")).unwrap();
+    check(&engine, "cup", "opened again");
+    engine.compact(1).unwrap();
+    check(&engine, "cup", "merged");
+}
+
+/// Whatever way a document comes in, it is refused when an update could not read it again.
+#[test]
+fn a_document_has_as_many_levels_whatever_way_it_comes_in() {
+    let dir = TempDir::new("levels");
+    let schema: IndexSchema = serde_json::from_str(
+        r#"{"fields": {"id": "id", "title": "title", "price": "number", "more": "keep"}}"#,
+    )
+    .unwrap();
+    for levels in [1, 125, 126, 127, 128, 200] {
+        for (open, close) in [("[", "]"), ("{\"a\":", "}")] {
+            // The brackets in a text are no levels.
+            let more = format!("{}\"[[\\\"{{\"{}", open.repeat(levels), close.repeat(levels));
+            let line = format!(r#"{{"id":1,"title":"mug","more":{more}}}"#);
+            let at = dir.at(&format!("{levels}{}", open.len()));
+            std::fs::create_dir_all(&at).unwrap();
+            std::fs::write(at.join("docs.jsonl"), &line).unwrap();
+            let engine = TalonEngine::create_empty(&at.join("index"), schema.clone()).unwrap();
+            let mapper = std::sync::Arc::clone(engine.mapper());
+            let made = DocInput {
+                id: 1,
+                title: "mug".into(),
+                extra: format!(r#"{{"more":{more}}}"#),
+                ..DocInput::default()
+            };
+            let (file, path) = (at.join("docs.jsonl"), at.join("built"));
+            let built = TalonEngine::build_and_open_with_schema(&file, &path, schema.clone(), 1);
+            let read = mapper.parse_docs(line.as_bytes());
+            let ways = [
+                built.map(drop).map_err(|e| e.to_string()),
+                read.and_then(|docs| engine.upsert(docs).map(drop).map_err(|e| e.to_string())),
+                engine.upsert(vec![made]).map(drop).map_err(|e| e.to_string()),
+            ];
+            for (way, done) in ways.into_iter().enumerate() {
+                let what = format!("{levels} of {open}, {way}");
+                assert_eq!(done.is_ok(), levels <= 126, "{what}: {:?}", done.err());
+            }
+            if levels <= 126 {
+                let patch = mapper.parse_patches(br#"[{"id":1,"title":"cup"}]"#).unwrap();
+                assert_eq!(engine.update(&patch).unwrap().updated, 1);
+            }
+        }
+    }
 }
 
 /// Every pair of fields that a list can have, beside every ID and a customer: each field is all that its words say,

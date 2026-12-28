@@ -10,9 +10,10 @@ use crate::doc::{deserialize_null_default, DocInput, FilterSpec};
 use crate::infix::InfixDict;
 use crate::maintenance::with_own_threads;
 use crate::mapping::{DocMapper, Places};
-use crate::memtable::{canonical_key, CanonicalKey};
-use crate::own::file::OwnFile;
-use crate::own::{self, sort_key_of, DiskOrder, SortKey, Table};
+use crate::memtable::{canonical_key, key_without_fields, CanonicalKey};
+use crate::own::file::{OwnFile, Places as OwnPlaces, Source};
+use crate::own::segment::SortKeys;
+use crate::own::{self, sort_key_of, SortKey, Table};
 use crate::schema::IndexSchema;
 use crate::source::Waves;
 use parking_lot::{Mutex, RwLock};
@@ -532,7 +533,7 @@ struct ChunkDocs {
     statuses: FxHashMap<String, Vec<u32>>,
     categories: FxHashMap<String, Vec<u32>>,
     years: FxHashMap<u32, Vec<u32>>,
-    /// The own fields, if the index has some.
+    /// The own fields, if the index has some and nothing else has them (`OwnValues`).
     own: Option<Box<Table>>,
 }
 
@@ -591,6 +592,13 @@ impl PackedDocs {
         }
         out.write_all(&self.bytes)
     }
+}
+
+/// The values of the own fields of the documents of a new segment, from what has read them already.
+#[derive(Clone, Copy)]
+struct OwnValues<'a> {
+    sources: &'a [Source<'a>],
+    places: OwnPlaces<'a>,
 }
 
 /// The words of a chunk of documents, or of a segment that is merged.
@@ -970,7 +978,7 @@ fn empty_segment(index_dir: &Path, schema: &IndexSchema) -> io::Result<SegmentMe
         &mut FxHashMap::default(),
     )?;
     if !schema.fields.own.is_empty() {
-        own::file::write(index_dir, schema, 0, Vec::new())?;
+        own::file::write(index_dir, schema, 0, &[], &|| Box::new(std::iter::empty()))?;
     }
     let (term_dict, infix_dict) = build_dicts(&[], &[], &[]);
     fs::write(index_dir.join("dict.zst"), term_dict.serialize_zstd()?)?;
@@ -1215,7 +1223,7 @@ fn build_from_lines<R: ReadLines>(
             if chunks.is_empty() {
                 return build_empty_segment(&dir, schema);
             }
-            finalize_chunks_to_segment(raw, &pool, threads, chunks, &dir, schema)
+            finalize_chunks_to_segment(raw, &pool, threads, chunks, None, &dir, schema)
         };
         if waves.is_last() {
             drop(waves);
@@ -1341,7 +1349,7 @@ fn split_wave<R: ReadLines>(
                 .iter()
                 .map(|at| reader.read(&data[at.start as usize..at.end as usize]));
             let aside = Some(dir.join(PackedDocs::aside(from)));
-            process_chunk_docs(to - from, docs, schema, dict, aside)
+            process_chunk_docs(to - from, docs, schema, dict, true, aside)
         };
         // The first error in the order of the chunks, whichever thread ends first.
         chunks.par_iter().map(read).collect::<Vec<_>>().into_iter().collect()
@@ -1368,6 +1376,7 @@ fn finalize_chunks_to_segment(
     pool: &rayon::ThreadPool,
     threads: usize,
     chunks: Vec<ChunkOutput>,
+    own: Option<OwnValues<'_>>,
     index_dir: &Path,
     schema: &IndexSchema,
 ) -> io::Result<SegmentMeta> {
@@ -1380,7 +1389,7 @@ fn finalize_chunks_to_segment(
         tables.push(chunk.words);
     }
     let lists = Lists::Chunks(lists);
-    write_segment(raw_bytes, pool, threads, docs, &lens, tables, lists, index_dir, schema)
+    write_segment(raw_bytes, pool, threads, docs, own, &lens, tables, lists, index_dir, schema)
 }
 
 /// Spellings in order, each with its term if that is another word, and whether it is in a title or
@@ -1435,6 +1444,7 @@ fn write_segment(
     pool: &rayon::ThreadPool,
     threads: usize,
     mut chunks: Vec<ChunkDocs>,
+    own: Option<OwnValues<'_>>,
     lens: &[[u16; 3]],
     tables: Vec<WordTable>,
     lists: Lists<'_>,
@@ -1465,8 +1475,22 @@ fn write_segment(
     let block_size = DOC_STORE_BLOCK_SIZE;
     let mut io_res: io::Result<()> = Ok(());
     let mut own_res: io::Result<()> = Ok(());
-    let own: Vec<Table> =
-        chunks.iter_mut().filter_map(|ch| ch.own.take()).map(|own| *own).collect();
+    let own_of_chunks: Vec<_> = chunks
+        .iter_mut()
+        .filter_map(|ch| Some((ch.doc_ids.len() as u32, ch.own.take()?)))
+        .collect();
+    let write_own = || {
+        if let Some(own) = own {
+            return own::file::write(index_dir, schema, global_docs, own.sources, own.places);
+        }
+        let tables: Vec<_> = own_of_chunks.iter().map(|(_, own)| Source::Table(own)).collect();
+        let in_turn = || {
+            let of_chunk = |(at, &(docs, _)): (usize, &(u32, _))| (0..docs).map(move |d| (at, d));
+            Box::new(own_of_chunks.iter().enumerate().flat_map(of_chunk))
+                as Box<dyn Iterator<Item = _>>
+        };
+        own::file::write(index_dir, schema, global_docs, &tables, &in_turn)
+    };
     let mut terms_res: io::Result<EncodedTermsResult<'_>> = Ok((Vec::new(), Vec::new()));
     let mut sorted_surfaces = SortedSpellings::new();
 
@@ -1479,10 +1503,8 @@ fn write_segment(
         let surf_slot = &mut sorted_surfaces;
 
         if !schema.fields.own.is_empty() {
-            let own_slot = &mut own_res;
-            s.spawn(move |_| {
-                *own_slot = own::file::write(index_dir, schema, global_docs, own);
-            });
+            let (own_slot, write_own) = (&mut own_res, &write_own);
+            s.spawn(move |_| *own_slot = write_own());
         }
 
         // Track A: Filter maps + docids + docstore + roaring writes
@@ -1642,28 +1664,46 @@ pub fn build_segment_from_docs_with_older_dict<D: Borrow<DocInput> + Sync>(
         rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(io::Error::other)?;
 
     let mut seen_ids = rustc_hash::FxHashSet::with_capacity_and_hasher(docs.len(), FxBuildHasher);
-    let mut order: Vec<(u32, u64, u32, u64, usize)> = Vec::with_capacity(docs.len());
-    for (idx, d) in docs.iter().map(Borrow::borrow).enumerate().rev() {
-        if seen_ids.insert(d.id) {
-            order.push((d.tenant_id, pack_status_key(&d.status), u32::MAX - d.year, d.id, idx));
-        }
-    }
+    let mut newest: Vec<usize> = (0..docs.len()).rev().collect();
+    newest.retain(|&at| seen_ids.insert(docs[at].borrow().id));
     drop(seen_ids);
-    pool.install(|| {
-        let order_by = schema.fields.disk_places();
-        if order_by == DiskOrder::default() {
-            order.par_sort_unstable_by_key(|&(t, st, yr, id, _)| (t, st, yr, id));
-            return;
+    // Read once, as both the order and `fields.bin` need the values.
+    let size = docs.len().div_ceil(threads);
+    let place = |at: usize| (at / size, (at % size) as u32);
+    let table = |docs: &[D]| {
+        let mut table = Table::default();
+        for doc in docs {
+            let doc = doc.borrow();
+            table.push(schema, [&doc.title, &doc.code, &doc.body], &doc.extra)?;
+            table.keep_key();
         }
-        let key = |doc: &D| sort_key_of(&schema.fields.own, order_by, &doc.borrow().extra);
-        let own: Vec<SortKey> = docs.par_iter().map(key).collect();
-        order.par_sort_unstable_by_key(|&(t, st, yr, id, idx)| (t, st, yr, own[idx], id));
+        io::Result::Ok(table)
+    };
+    let tables: Vec<Table> = if schema.fields.own.is_empty() {
+        Vec::new()
+    } else {
+        pool.install(|| docs.par_chunks(size).map(table).collect::<io::Result<_>>())?
+    };
+    let order = pool.install(|| {
+        let key = |at: usize| {
+            let (doc, (table, place)) = (docs[at].borrow(), place(at));
+            let table = tables.get(table).filter(|table| table.is_ordered());
+            let key = table.map_or_else(|| key_without_fields(doc), |table| table.sort_key(place));
+            ((doc.tenant_id, key, doc.id), at)
+        };
+        let mut order: Vec<(CanonicalKey, usize)> = newest.into_par_iter().map(key).collect();
+        order.par_sort_unstable_by_key(|&(key, _)| key);
+        order
     });
-    let indices: Vec<usize> = order.into_iter().map(|(_, _, _, _, idx)| idx).collect();
+    let indices: Vec<usize> = order.into_iter().map(|(_, at)| at).collect();
+    let sources: Vec<Source<'_>> = tables.iter().map(Source::Table).collect();
+    let places = || Box::new(indices.iter().map(|&at| place(at))) as Box<dyn Iterator<Item = _>>;
+    let own = (!tables.is_empty()).then_some(OwnValues { sources: &sources, places: &places });
     let meta = build_ordered(
         indices.len(),
         indices.iter().map(|&i| est_doc_raw_bytes(docs[i].borrow()) as u64).sum(),
         |places| indices[places].iter().map(|&i| Ok(DocInputBorrowed::from_doc(docs[i].borrow()))),
+        own,
         index_dir,
         schema,
         &pool,
@@ -1718,6 +1758,7 @@ fn build_ordered<'a, I>(
     total: usize,
     raw_bytes: u64,
     read: impl Fn(Range<usize>) -> I + Sync,
+    own: Option<OwnValues<'_>>,
     index_dir: &Path,
     schema: &IndexSchema,
     pool: &rayon::ThreadPool,
@@ -1736,7 +1777,8 @@ where
         ranges
             .par_iter()
             .map(|&(s, e)| {
-                process_chunk_docs(e - s, read(s..e), schema, docstore_cdict.as_ref(), None)
+                let dict = docstore_cdict.as_ref();
+                process_chunk_docs(e - s, read(s..e), schema, dict, own.is_none(), None)
             })
             .collect()
     });
@@ -1744,7 +1786,7 @@ where
     for res in chunk_results {
         chunks.push(res?);
     }
-    finalize_chunks_to_segment(raw_bytes, pool, threads, chunks, index_dir, schema)
+    finalize_chunks_to_segment(raw_bytes, pool, threads, chunks, own, index_dir, schema)
 }
 
 #[inline]
@@ -1762,10 +1804,7 @@ fn est_doc_raw_bytes(d: &DocInput) -> usize {
 /// What a merge needs to know of a document to put it in its place.
 #[derive(Clone, Copy)]
 struct MergeKey {
-    tenant_id: u32,
-    status_key: u64,
-    year_rev: u32,
-    ext_id: u64,
+    order: CanonicalKey,
     raw_bytes: u32,
     /// Where it is: the source and its place there.
     source: u32,
@@ -1776,7 +1815,8 @@ fn texts_of(segments: &[Arc<MmapSegment>]) -> Vec<&StoredSegment> {
     segments.iter().map(|segment| &***segment).collect()
 }
 
-/// The live documents of some blocks, in their order, and the key of each when own fields order the disk.
+/// The live documents of some blocks, in their order. `own` has the own fields of the source, if they are
+/// known to be right.
 fn read_merge_keys(
     pool: &rayon::ThreadPool,
     schema: &IndexSchema,
@@ -1784,44 +1824,52 @@ fn read_merge_keys(
     source: usize,
     dead: Option<&SegmentTombstones>,
     blocks: Range<usize>,
-) -> io::Result<(Vec<MergeKey>, Vec<SortKey>)> {
+    own: Option<&OwnFile>,
+) -> io::Result<Vec<MergeKey>> {
     let seg = &sources[source];
-    let order = schema.fields.disk_places();
+    let own_keys = own.and_then(SortKeys::new);
     let of_block = |block: usize| {
         let base = (block * seg.docstore_block_size()) as u32;
         let is_live = |slot: usize| dead.is_none_or(|ts| !ts.contains(base + slot as u32));
         let slots = seg.slots(block);
         // Nothing is read of a block without live documents, so a damaged one does not matter.
         if !(0..slots).any(is_live) {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok(Vec::new());
+        }
+        let key = |slot: usize, order: CanonicalKey, raw_bytes: usize| MergeKey {
+            order,
+            raw_bytes: u32::try_from(raw_bytes).unwrap_or(u32::MAX),
+            source: source as u32,
+            doc: base + slot as u32,
+        };
+        if let Some(keys) = &own_keys {
+            if let Some(sizes) = seg.customers_and_sizes(block)? {
+                if sizes.len() != slots {
+                    return Err(corrupt_block(block));
+                }
+                let live = sizes.into_iter().enumerate().filter(|&(slot, _)| is_live(slot));
+                let key = |(slot, (customer, size)): (usize, (u32, usize))| {
+                    let doc = base + slot as u32;
+                    key(slot, (customer, keys.of(doc), seg.external_id(doc)), size)
+                };
+                return Ok(live.map(key).collect());
+            }
         }
         let docs = seg.decode_stored_block(block, is_live)?;
         let places: Vec<_> = (0..slots).filter(|&slot| is_live(slot)).collect();
         if docs.len() != places.len() {
             return Err(corrupt_block(block));
         }
-        let key = |(d, slot): (DocInput, usize)| MergeKey {
-            tenant_id: d.tenant_id,
-            status_key: pack_status_key(&d.status),
-            year_rev: u32::MAX - d.year,
-            ext_id: d.id,
-            raw_bytes: u32::try_from(est_doc_raw_bytes(&d)).unwrap_or(u32::MAX),
-            source: source as u32,
-            doc: base + slot as u32,
-        };
-        let keyed = if order == DiskOrder::default() { &[] } else { &docs[..] };
-        let key_of = |d: &DocInput| sort_key_of(&schema.fields.own, order, &d.extra);
-        let own: Vec<_> = keyed.iter().map(key_of).collect();
-        io::Result::Ok((docs.into_iter().zip(places).map(key).collect::<Vec<_>>(), own))
+        let docs = docs.iter().zip(places);
+        let of_doc = |(d, slot)| key(slot, canonical_key(&schema.fields, d), est_doc_raw_bytes(d));
+        io::Result::Ok(docs.map(of_doc).collect::<Vec<_>>())
     };
     let found: Vec<_> = pool.install(|| blocks.into_par_iter().map(of_block).collect());
-    let (mut keys, mut own) = (Vec::new(), Vec::new());
+    let mut keys = Vec::new();
     for of_block in found {
-        let (of_block, of_own) = of_block?;
-        keys.extend(of_block);
-        own.extend(of_own);
+        keys.extend(of_block?);
     }
-    Ok((keys, own))
+    Ok(keys)
 }
 
 fn corrupt_block(block: usize) -> io::Error {
@@ -1921,6 +1969,12 @@ fn into_waves(
 
     // Without the right IDs, no list can be made again from the documents.
     segments.iter().try_for_each(|segment| segment.check_ids())?;
+    // The values of own fields come from the columns. When one is damaged, they are read from the documents,
+    // which makes it again.
+    let own: Option<Vec<&OwnFile>> =
+        lists.and_then(|lists| lists.iter().map(|segment| segment.whole_own(schema)).collect());
+    let own_sources: Vec<Source<'_>> =
+        own.iter().flatten().map(|own| Source::Segment(own)).collect();
     let est_total: usize = segments
         .iter()
         .enumerate()
@@ -1946,13 +2000,10 @@ fn into_waves(
         rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(io::Error::other)?;
 
     let mut wave: Vec<MergeKey> = Vec::with_capacity(est_total.min(COMPACT_WAVE_MAX_DOCS));
-    // The keys of its own fields for each of `wave`, or nothing when none orders the disk.
-    let mut wave_own: Vec<SortKey> = Vec::new();
     let mut wave_bytes = 0usize;
     let mut emitted: Vec<String> = Vec::new();
 
     let flush_wave = |wave: &mut Vec<MergeKey>,
-                      wave_own: &mut Vec<SortKey>,
                       wave_bytes: &mut usize,
                       emitted: &mut Vec<String>,
                       span: Range<(usize, u32)>|
@@ -1967,30 +2018,21 @@ fn into_waves(
         fs::create_dir_all(&seg_dir)?;
         // Of several versions of a document, the last one stays.
         let mut seen = rustc_hash::FxHashSet::with_capacity_and_hasher(wave.len(), FxBuildHasher);
-        let newest = wave.iter().enumerate().rev().filter(|(_, k)| seen.insert(k.ext_id));
-        let (mut keys, mut own_keys) = (Vec::new(), Vec::new());
-        if wave_own.is_empty() {
-            keys = newest.map(|(_, k)| *k).collect();
-        } else {
-            own_keys = newest.map(|(at, k)| (wave_own[at], *k)).collect();
-        }
+        let mut keys: Vec<MergeKey> =
+            wave.iter().rev().filter(|k| seen.insert(k.order.2)).copied().collect();
         drop(seen);
         let threads = (wave.len() / 512).clamp(1, threads);
-
-        (*wave, *wave_own) = (Vec::new(), Vec::new());
-        pool.install(|| {
-            keys.par_sort_unstable_by_key(|k: &MergeKey| {
-                (k.tenant_id, k.status_key, k.year_rev, k.ext_id)
-            });
-            own_keys.par_sort_unstable_by_key(|(own, k): &(SortKey, MergeKey)| {
-                (k.tenant_id, k.status_key, k.year_rev, *own, k.ext_id)
-            });
-        });
-        keys.extend(own_keys.into_iter().map(|(_, k)| k));
+        *wave = Vec::new();
+        pool.install(|| keys.par_sort_unstable_by_key(|k| k.order));
+        let places = || {
+            Box::new(keys.iter().map(|key| (key.source as usize, key.doc)))
+                as Box<dyn Iterator<Item = _>>
+        };
+        let own = own.is_some().then_some(OwnValues { sources: &own_sources, places: &places });
         let merge = || {
             let Some(lists) = lists else { return Ok(None) };
             merge_lists::build(
-                lists, tombstones, &keys, span, &seg_dir, schema, &pool, threads, older_dict,
+                lists, tombstones, &keys, own, span, &seg_dir, schema, &pool, threads, older_dict,
             )
         };
         let is_built = if let Ok(built) = catch_unwind(AssertUnwindSafe(merge)) {
@@ -2004,6 +2046,7 @@ fn into_waves(
                 keys.len(),
                 keys.iter().map(|k| u64::from(k.raw_bytes)).sum(),
                 |places| read_for_merge(segments, tombstones, &keys[places]),
+                own,
                 &seg_dir,
                 schema,
                 &pool,
@@ -2030,22 +2073,13 @@ fn into_waves(
                     ));
                 }
                 let end_b = (b + DECODE_BATCH_BLOCKS).min(total_blks);
-                let (keys, own) =
-                    read_merge_keys(&pool, schema, segments, seg_idx, dead, b..end_b)?;
-                let mut own = own.into_iter();
-                for key in keys {
+                let own = own.as_ref().map(|own| own[seg_idx]);
+                for key in read_merge_keys(&pool, schema, segments, seg_idx, dead, b..end_b, own)? {
                     wave_bytes += key.raw_bytes as usize;
                     wave.push(key);
-                    wave_own.extend(own.next());
                     if wave.len() >= COMPACT_WAVE_MAX_DOCS || wave_bytes >= WAVE_TARGET_BYTES {
                         let end = (seg_idx, key.doc + 1);
-                        flush_wave(
-                            &mut wave,
-                            &mut wave_own,
-                            &mut wave_bytes,
-                            &mut emitted,
-                            start..end,
-                        )?;
+                        flush_wave(&mut wave, &mut wave_bytes, &mut emitted, start..end)?;
                         start = end;
                     }
                 }
@@ -2053,7 +2087,7 @@ fn into_waves(
             }
         }
         let end = (segments.len(), 0);
-        flush_wave(&mut wave, &mut wave_own, &mut wave_bytes, &mut emitted, start..end)?;
+        flush_wave(&mut wave, &mut wave_bytes, &mut emitted, start..end)?;
         Ok(())
     })();
 
@@ -2310,11 +2344,13 @@ struct DocPacker<'c, 'a> {
 }
 
 impl<'c, 'a> DocPacker<'c, 'a> {
-    /// For `count` documents. `aside` is where a file can hold their blocks (`PackedDocs`).
+    /// For `count` documents, whose own fields are read here if `reads_own`. `aside` is where a file can hold
+    /// their blocks (`PackedDocs`).
     fn new(
         count: usize,
         schema: &'c IndexSchema,
         dict: Option<&'c PackDict>,
+        reads_own: bool,
         aside: Option<PathBuf>,
     ) -> Self {
         let block_size = DOC_STORE_BLOCK_SIZE;
@@ -2330,7 +2366,7 @@ impl<'c, 'a> DocPacker<'c, 'a> {
             statuses: FxHashMap::default(),
             categories: FxHashMap::default(),
             years: FxHashMap::default(),
-            own: (!schema.fields.own.is_empty()).then(Box::default),
+            own: (reads_own && !schema.fields.own.is_empty()).then(Box::default),
         };
         Self {
             docs,
@@ -2389,13 +2425,14 @@ fn process_chunk_docs<'a, I>(
     docs: I,
     schema: &IndexSchema,
     docstore_cdict: Option<&PackDict>,
+    reads_own: bool,
     aside: Option<PathBuf>,
 ) -> io::Result<ChunkOutput>
 where
     I: Iterator<Item = io::Result<DocInputBorrowed<'a>>>,
 {
     let analyzer = Analyzer::new(schema.language);
-    let mut packer = DocPacker::new(count, schema, docstore_cdict, aside);
+    let mut packer = DocPacker::new(count, schema, docstore_cdict, reads_own, aside);
     let mut lens = Vec::with_capacity(count);
 
     let mut term_map: ArenaStrMap<()> = ArenaStrMap::with_capacity(4096);
@@ -2807,6 +2844,32 @@ fn decode_docs_from_raw(
     Some(out)
 }
 
+/// The customer and the `est_doc_raw_bytes` of each document of a block.
+fn customers_and_sizes_from_raw(raw: &[u8]) -> Option<Vec<(u32, usize)>> {
+    let count = usize::from(raw.first()?.checked_sub(0x80)?);
+    let mut c = 5;
+    let mut number = || (c < raw.len()).then(|| read_varint(raw, &mut c));
+    let mut docs = Vec::with_capacity(count);
+    for _ in 0..count {
+        docs.push((number()?, 64));
+    }
+    for _ in 0..count {
+        number()?; // The year.
+    }
+    // From the category to `extra`, without the last two when no document has them.
+    for column in 0..7 {
+        if column == 5 && c == raw.len() {
+            break;
+        }
+        for (_, size) in &mut docs {
+            let len = (c < raw.len()).then(|| read_varint(raw, &mut c))? as usize;
+            c = c.checked_add(len).filter(|&end| end <= raw.len())?;
+            *size += len;
+        }
+    }
+    Some(docs)
+}
+
 /// Zero-allocation O(1) column-jump lookup for one document's `body` inside a decompressed block.
 fn borrow_body_from_raw(raw: &[u8], target_idx: usize) -> Option<&str> {
     if raw.len() < 5 || (raw[0] & 0x80) == 0 {
@@ -2868,6 +2931,11 @@ fn read_str_col_bytes_at<'a>(
     count: usize,
     target_idx: usize,
 ) -> Option<&'a [u8]> {
+    // Of a field that no document has, as each takes one byte then.
+    if raw.get(*c..*c + count)?.iter().fold(0, |any, len| any | len) == 0 {
+        *c += count;
+        return Some(&[]);
+    }
     let mut chosen = None;
     for i in 0..count {
         if *c >= raw.len() {
@@ -3091,24 +3159,70 @@ const KEYS_UNPACKED: u32 = 256;
 /// With at most so many years in a segment, the one of a document is found by asking each.
 const FEW_YEARS: usize = 256;
 
-/// Tenant, status and year of every document. Documents that have the same follow each other in a
-/// segment, so this holds only the first document of each run, with the value.
+/// The customer of every document and its `SortKey`. Documents that have the same follow each other in a
+/// segment, so this holds only the first document of each run, with the values.
 struct SortRuns {
-    tenants: Vec<(u32, u32)>,
-    statuses: Vec<(u32, u64)>,
-    years: Vec<(u32, u32)>,
+    firsts: Vec<u32>,
+    keys: Vec<(u32, SortKey)>,
+    /// How many parts of each `SortKey` are right. The customers always are.
+    parts: usize,
 }
 
 impl SortRuns {
     /// `None` when there are so many runs that they would take over half a byte per document and a few
     /// KiB, or when a document has no value or more than one. In a small segment nearly every document
-    /// starts a run.
-    fn new(maps: &RoaringMaps, docs: u32) -> Option<Self> {
-        Some(Self {
-            tenants: Self::runs(&maps.tenants, docs, |&t| t)?,
-            statuses: Self::runs(&maps.statuses, docs, |s| pack_status_key(s))?,
-            years: Self::runs(&maps.years, docs, |&y| y)?,
-        })
+    /// starts a run. With own fields, whose columns are quick to read, the customers are kept then, and the
+    /// first part of the keys if that has few runs.
+    fn new(maps: &RoaringMaps, own: Option<&OwnFile>, docs: u32) -> Option<Self> {
+        let tenants = Self::runs(&maps.tenants, docs, |&t| t)?;
+        let Some(own) = own else {
+            let statuses = Self::runs(&maps.statuses, docs, |s| pack_status_key(s))?;
+            let years = Self::runs(&maps.years, docs, |&y| u64::from(u32::MAX - y))?;
+            return Self::join(&tenants, &statuses, &years, docs);
+        };
+        let of = |part| own::segment::sort_runs(own, part, Self::most(docs));
+        let one = of(0);
+        let with = |parts, one: &[_], two: &[_]| {
+            Some(Self { parts, ..Self::join(&tenants, one, two, docs)? })
+        };
+        let whole = one.as_ref().and_then(|one| with(2, one, &of(1)?));
+        let first = || one.as_ref().and_then(|one| with(1, one, &[(0, 0)]));
+        whole.or_else(first).or_else(|| with(0, &[(0, 0)], &[(0, 0)]))
+    }
+
+    fn join(
+        mut tenants: &[(u32, u32)],
+        mut one: &[(u32, u64)],
+        mut two: &[(u32, u64)],
+        docs: u32,
+    ) -> Option<Self> {
+        let (mut firsts, mut keys) = (Vec::new(), Vec::new());
+        loop {
+            let (tenant, a, b) = (tenants.first()?, one.first()?, two.first()?);
+            if firsts.len() == Self::most(docs) {
+                return None;
+            }
+            firsts.push(tenant.0.max(a.0).max(b.0));
+            keys.push((tenant.1, [a.1, b.1]));
+            let ends = [
+                tenants.get(1).map_or(u32::MAX, |run| run.0),
+                one.get(1).map_or(u32::MAX, |run| run.0),
+                two.get(1).map_or(u32::MAX, |run| run.0),
+            ];
+            let end = ends[0].min(ends[1]).min(ends[2]);
+            if end == u32::MAX {
+                firsts.shrink_to_fit();
+                keys.shrink_to_fit();
+                return Some(Self { firsts, keys, parts: 2 });
+            }
+            tenants = &tenants[usize::from(ends[0] == end)..];
+            one = &one[usize::from(ends[1] == end)..];
+            two = &two[usize::from(ends[2] == end)..];
+        }
+    }
+
+    const fn most(docs: u32) -> usize {
+        docs as usize / 64 + 1024
     }
 
     fn runs<K, V>(
@@ -3116,7 +3230,7 @@ impl SortRuns {
         docs: u32,
         value: impl Fn(&K) -> V,
     ) -> Option<Vec<(u32, V)>> {
-        let most = docs as usize / 64 + 1024;
+        let most = Self::most(docs);
         let mut found = Vec::new();
         for (k, bm) in map {
             let mut docs_of_k = bm.iter();
@@ -3140,14 +3254,10 @@ impl SortRuns {
         (next == docs).then_some(runs)
     }
 
-    fn at<V: Copy>(runs: &[(u32, V)], doc: u32) -> V {
-        Self::run(runs, doc).0
-    }
-
-    /// The value of a document, and the first document after it that starts another run.
-    fn run<V: Copy>(runs: &[(u32, V)], doc: u32) -> (V, u32) {
-        let next = runs.partition_point(|&(first, _)| first <= doc);
-        (runs[next - 1].1, runs.get(next).map_or(u32::MAX, |&(first, _)| first))
+    /// The customer and key of a document, and the first document after it that starts another run.
+    fn run(&self, doc: u32) -> ((u32, SortKey), u32) {
+        let next = self.firsts.partition_point(|&first| first <= doc);
+        (self.keys[next - 1], self.firsts.get(next).copied().unwrap_or(u32::MAX))
     }
 }
 
@@ -3413,6 +3523,12 @@ impl MmapSegment {
         Some(own.as_ref().unwrap_or_else(|why| why.clone().stop()))
     }
 
+    /// The own fields, if this index has some and all of them are known to be as they were written.
+    fn whole_own(&self, schema: &IndexSchema) -> Option<&OwnFile> {
+        let own = self.own.as_deref()?.as_ref().ok()?;
+        (self.has_sums && own.check().is_ok() && own.fits(schema)).then_some(own)
+    }
+
     /// Reads all values of own fields.
     pub(crate) fn check_own(&self) -> Result<(), Damaged> {
         match self.own.as_deref() {
@@ -3452,6 +3568,11 @@ impl MmapSegment {
         }
     }
 
+    /// The own fields, when some of them order the documents.
+    fn own_order(&self) -> Option<&OwnFile> {
+        self.own().filter(|own| own.is_ordered())
+    }
+
     /// The year of each of these documents, for a search that sorts by it and so needs the bitmaps anyway.
     pub(crate) fn years(
         &self,
@@ -3459,9 +3580,12 @@ impl MmapSegment {
         ticks: &Ticks<'_>,
     ) -> Vec<u32> {
         let maps = self.roaring();
-        let runs = self.sort_runs.get_or_init(|| SortRuns::new(maps, self.meta.doc_count));
-        if let Some(runs) = runs {
-            return docs.map(|doc| SortRuns::at(&runs.years, doc)).collect();
+        if self.own_order().is_none() {
+            let count = self.meta.doc_count;
+            if let Some(runs) = self.sort_runs.get_or_init(|| SortRuns::new(maps, None, count)) {
+                let year = |doc| u32::MAX - runs.run(doc).0 .1[1] as u32;
+                return docs.map(year).collect();
+            }
         }
         if maps.years.len() <= FEW_YEARS {
             let has = |doc| maps.years.iter().find(|(_, of_year)| of_year.contains(doc));
@@ -3490,46 +3614,50 @@ impl MmapSegment {
         let docs = self.meta.doc_count;
         let runs = match (self.sort_runs.get(), self.roaring_lazy.get()) {
             (Some(runs), _) => runs.as_ref(),
-            (None, Some(maps)) => self.sort_runs.get_or_init(|| SortRuns::new(maps, docs)).as_ref(),
+            (None, Some(maps)) => {
+                let new = || SortRuns::new(maps, self.own_order(), docs);
+                self.sort_runs.get_or_init(new).as_ref()
+            }
             (None, None) if self.keys_unpacked.fetch_add(1, Ordering::Relaxed) < KEYS_UNPACKED => {
                 None
             }
             // The runs do not need the bitmaps to stay in memory.
-            (None, None) => self
-                .sort_runs
-                .get_or_init(|| SortRuns::new(&read_roaring(&self.roaring_file, false).ok()?, docs))
-                .as_ref(),
+            (None, None) => {
+                let new = || {
+                    let maps = read_roaring(&self.roaring_file, false).ok()?;
+                    SortRuns::new(&maps, self.own_order(), docs)
+                };
+                self.sort_runs.get_or_init(new).as_ref()
+            }
         };
         let ext_id = self.external_id(internal_doc);
-        if let Some(runs) = runs {
-            let (tenant, tenant_to) = SortRuns::run(&runs.tenants, internal_doc);
-            let (status, status_to) = SortRuns::run(&runs.statuses, internal_doc);
-            let (year, year_to) = SortRuns::run(&runs.years, internal_doc);
-            let alike_to = tenant_to.min(status_to).min(year_to);
-            return ((tenant, status, u32::MAX - year, ext_id), alike_to);
+        let run = runs.map(|runs| (runs.run(internal_doc), runs.parts));
+        if let Some((((tenant, place), alike_to), 2)) = run {
+            return ((tenant, place, ext_id), alike_to);
         }
-        let key = self.get_doc_by_internal_id(internal_doc).map_or_else(
+        if let (Some((((tenant, [text, _]), _), 1)), Some(own)) = (run, self.own_order()) {
+            if let Some(place) = own::segment::sort_key_after_text(own, text, internal_doc) {
+                return ((tenant, place, ext_id), 0);
+            }
+        }
+        let own = self.own_order().and_then(SortKeys::new).map(|keys| keys.of(internal_doc));
+        if let (Some((((tenant, _), _), _)), Some(place)) = (run, own) {
+            return ((tenant, place, ext_id), 0);
+        }
+        let year_key = |year: u32| u64::from(u32::MAX - year);
+        let (tenant, place) = self.get_doc_by_internal_id(internal_doc).map_or_else(
             // The bitmaps say the same of a document that cannot be read.
             |_| {
                 let maps = self.roaring();
                 let tenant = maps.tenants.iter().find(|(_, docs)| docs.contains(internal_doc));
                 let status = maps.statuses.iter().find(|(_, docs)| docs.contains(internal_doc));
+                let status = pack_status_key(status.map_or("", |(s, _)| s));
                 let year = maps.years.iter().find(|(_, docs)| docs.contains(internal_doc));
-                (
-                    tenant.map_or(0, |(&t, _)| t),
-                    pack_status_key(status.map_or("", |(s, _)| s)),
-                    u32::MAX - year.map_or(0, |(&y, _)| y),
-                    ext_id,
-                )
+                (tenant.map_or(0, |(&t, _)| t), [status, year_key(year.map_or(0, |(&y, _)| y))])
             },
-            |d| canonical_key(&d),
+            |d| (d.tenant_id, key_without_fields(&d)),
         );
-        (key, 0)
-    }
-
-    /// The own fields that order a document among those that are equal without them.
-    pub(crate) fn own_key(&self, internal_doc: u32) -> SortKey {
-        self.own().map_or_else(SortKey::default, |own| own::segment::sort_key(own, internal_doc))
+        ((tenant, own.unwrap_or(place), ext_id), 0)
     }
 
     /// Looks up a previously resolved filter in this segment's O(1) read-shared bounded cache.
@@ -3962,6 +4090,16 @@ impl StoredSegment {
         (0..slots).map(of_doc).collect()
     }
 
+    /// The customer and the `est_doc_raw_bytes` of each document of a block, without a copy of its texts. `None`
+    /// when they are packed one by one.
+    fn customers_and_sizes(&self, block: usize) -> io::Result<Option<Vec<(u32, usize)>>> {
+        let packed = self.packed_block(block);
+        if packed.is_some_and(|b| OneByOne::of(b, Some(self.slots(block))).is_some()) {
+            return Ok(None);
+        }
+        self.with_docstore_block_raw(block, 0, |raw, _| customers_and_sizes_from_raw(raw)).map(Some)
+    }
+
     /// The documents of a block whose place in it is `live`.
     pub(crate) fn decode_stored_block(
         &self,
@@ -4215,7 +4353,7 @@ mod tests {
             let texts = super::texts_of(segments);
             let schema = IndexSchema::default();
             let dead = Some(&dead[at]);
-            keys.extend(read_merge_keys(&pool, &schema, &texts, at, dead, blocks).unwrap().0);
+            keys.extend(read_merge_keys(&pool, &schema, &texts, at, dead, blocks, None).unwrap());
         }
         assert_eq!(keys.len(), sources.live.len());
         let (mut first, mut start) = (0, (0, 0));
@@ -4226,16 +4364,17 @@ mod tests {
             let to = if is_last { (segments.len(), 0) } else { keys.last().map_or(start, next) };
             let span = std::mem::replace(&mut start, to)..to;
             let live = &sources.live;
-            let at = |key: &MergeKey| live.binary_search_by_key(&key.ext_id, |d| d.id).unwrap();
+            let at = |key: &MergeKey| live.binary_search_by_key(&key.order.2, |d| d.id).unwrap();
             let docs: Vec<_> = keys.iter().map(|key| live[at(key)].clone()).collect();
             for dir in [&built, &merged] {
                 let _ = std::fs::remove_dir_all(dir);
                 std::fs::create_dir_all(dir).unwrap();
             }
             build_segment_from_docs(&docs, &built, &schema, 1).unwrap();
-            keys.sort_unstable_by_key(|k| (k.tenant_id, k.status_key, k.year_rev, k.ext_id));
-            let meta =
-                merge_lists::build(segments, dead, &keys, span, &merged, &schema, &pool, 3, None);
+            keys.sort_unstable_by_key(|k| k.order);
+            let meta = merge_lists::build(
+                segments, dead, &keys, None, span, &merged, &schema, &pool, 3, None,
+            );
             (files_of(&built), meta.unwrap().map(|_| files_of(&merged)))
         };
         ends.iter().chain([&sources.live.len()]).map(new_segment).collect()
@@ -4523,5 +4662,34 @@ mod tests {
             assert!(DOC_DECODE_CACHE.with_borrow(|cache| cache.raw.capacity()) <= KEPT_ROOM);
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Equal scores are put in order by it, so it must not unpack a document for each hit.
+    #[test]
+    fn the_place_of_a_document_with_a_value_of_its_own_is_not_read_from_its_text() {
+        let dir = std::env::temp_dir().join(format!("talon_own_places_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let fields = serde_json::json!({ "shop": "customer", "title": "title", "n": "number" });
+        let schema: IndexSchema =
+            serde_json::from_value(serde_json::json!({ "fields": fields })).unwrap();
+        let engine = crate::TalonEngine::create_empty(&dir, schema).unwrap();
+        let doc = |id| serde_json::json!({ "id": id, "shop": id % 3, "title": "x", "n": id * 7 });
+        let docs: Vec<_> = (0..5_000).map(doc).collect();
+        let docs = engine.mapper().docs_from_value(docs.into()).unwrap();
+        engine.upsert(docs.clone()).unwrap();
+        engine.flush_l0(1).unwrap();
+        let snap = engine.snap.load_full();
+        let segment = &snap.segments[0];
+        for _ in 0..2 {
+            for place in 0..5_000 {
+                let doc = &docs[segment.external_id(place) as usize];
+                let wanted = crate::memtable::canonical_key(&engine.schema().fields, doc);
+                assert_eq!(segment.canonical_key(place).0, wanted);
+            }
+        }
+        let runs = segment.sort_runs.get().unwrap().as_ref().unwrap();
+        assert_eq!((runs.parts, runs.keys.len()), (1, 3));
+        drop((snap, engine));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

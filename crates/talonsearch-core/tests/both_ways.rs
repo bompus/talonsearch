@@ -5,7 +5,11 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::PathBuf;
-use talonsearch_core::{read_json, DocInput, DocMapper, IndexSchema, SearchBody, TalonEngine};
+use std::sync::Arc;
+use talonsearch_core::{
+    read_json, write_answer, DocInput, DocMapper, IndexSchema, Mapped, SearchBody, StoredDocs,
+    TalonEngine,
+};
 
 struct Dice(u64);
 
@@ -374,6 +378,82 @@ fn a_file_becomes_the_index_that_its_lines_say() {
     }
     assert!(right > 100 && wrong > 50, "{right} {wrong}");
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Every value comes back as it was sent, wherever its document is, and whether the document is read as a whole,
+/// written with a hit or written with all others.
+#[test]
+fn documents_come_back_as_they_were_sent() {
+    let dir = folder("sent_ways");
+    let mut dice = Dice(13);
+    for (at, fields) in lists().into_iter().enumerate().skip(1) {
+        let engine =
+            TalonEngine::create_empty(&dir.join(at.to_string()), schema_of(&fields)).unwrap();
+        let mapper = engine.mapper();
+        let id = mapper.id_name().to_owned();
+        let mut sent = BTreeMap::new();
+        for round in 0..6 {
+            let mut docs = Vec::new();
+            while docs.len() < 200 {
+                let text = document(&mut dice, &fields, 6);
+                if let Ok(read) = as_values(mapper, &text) {
+                    sent.insert(read[0].id, read_json(text.as_bytes()).unwrap());
+                    docs.push(text);
+                }
+            }
+            engine.upsert(mapper.parse_docs(docs.join("\n").as_bytes()).unwrap()).unwrap();
+            match round {
+                0 | 1 => assert!(engine.l0_len() > 0),
+                4 => engine.compact(2).map(drop).unwrap(),
+                _ => engine.flush_l0(1).map(drop).unwrap(),
+            }
+            let check = |what: &str, found: Vec<Value>| {
+                assert_eq!(found.len(), sent.len(), "{what}");
+                for got in found {
+                    let (key, _) = mapper.parse_id(&got[&id]).unwrap();
+                    let mut wanted = sent[&key].clone();
+                    // An ID is a text or a whole number, as its word says and however it was sent.
+                    if wanted[&id].is_number() || got[&id].is_number() {
+                        let text = wanted[&id].to_string();
+                        let text = text.trim_matches(|c| "\" ".contains(c));
+                        let number =
+                            text.parse().ok().or_else(|| text.parse().ok().map(|n: f64| n as u64));
+                        wanted[&id] = match number {
+                            Some(number) if got[&id].is_number() => number.into(),
+                            _ => text.into(),
+                        };
+                    }
+                    assert_eq!(got.to_string(), sorted(&wanted).to_string(), "{what}, {fields}");
+                }
+            };
+            let read = |text: &[u8]| -> Value { serde_json::from_slice(text).unwrap() };
+            let ids: Vec<u64> = sent.keys().copied().collect();
+            let docs = engine.get_docs(&ids).unwrap().into_iter().flatten();
+            let docs = docs.map(|doc| Mapped { mapper: Arc::clone(mapper), inner: doc });
+            check("read", docs.map(|doc| serde_json::to_value(doc).unwrap()).collect());
+            let all = r#"{"q":"*","limit":1000,"include_docs":true}"#;
+            let all: SearchBody = serde_json::from_str(all).unwrap();
+            let found = engine.search(&all.into_search_request(mapper).unwrap()).unwrap();
+            let mut answer = Vec::new();
+            write_answer(&mut answer, &found, mapper);
+            let hits = read(&answer)["hits"].as_array().unwrap().clone();
+            check("with a hit", hits.into_iter().map(|mut hit| hit["doc"].take()).collect());
+            if engine.l0_len() == 0 {
+                let mut lines = Vec::new();
+                let stored = StoredDocs::open(&dir.join(at.to_string())).unwrap();
+                stored.write_jsonl(&mut lines, |e| panic!("{e}\n{sent:#?}")).unwrap();
+                let lines = lines.split(|&b| b == b'\n').filter(|line| !line.is_empty());
+                check("with all others", lines.map(read).collect());
+            }
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// With its fields in the order of `serde_json`.
+fn sorted(value: &Value) -> Value {
+    let fields: BTreeMap<_, _> = value.as_object().unwrap().iter().collect();
+    json!(fields)
 }
 
 /// What stands beside `filter` in a search, as text and as a value.

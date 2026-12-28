@@ -3,7 +3,7 @@
 use super::file::{OwnColumn, OwnFile};
 use super::filter::{Check, OwnFilter};
 use super::values::{empty_key, number_key, text_key, SortKey};
-use super::FieldKind;
+use super::{DiskOrder, FieldKind, SORTED_BY};
 use crate::clock::Ticks;
 use crate::column::BLOCK;
 use crate::segment::MmapSegment;
@@ -306,20 +306,85 @@ fn to_docs(mut words: Vec<u64>, first: usize, present: Option<&[u8]>) -> Roaring
     RoaringBitmap::from_lsb0_bytes(first as u32, &bytes)
 }
 
-/// As `sort_key_of` a document. `None` when it cannot be read.
-pub(crate) fn sort_key(own: &OwnFile, doc: u32) -> SortKey {
-    let mut key = SortKey::default();
-    for (part, field) in key.iter_mut().zip(own.order) {
-        let Some(column) = field.and_then(|at| own.field(at)) else { continue };
-        *part = match column.first_and_last(doc) {
-            None => empty_key(column.kind()),
-            Some((first, _)) if column.kind() == FieldKind::Text => {
-                text_key(std::str::from_utf8(column.text(first as usize)).unwrap_or_default())
-            }
-            Some((_, last)) => number_key(Some(last)),
-        };
+/// The fields that decide where the documents of a segment go.
+pub(crate) struct SortKeys<'a>([Option<OwnColumn<'a>>; SORTED_BY]);
+
+impl<'a> SortKeys<'a> {
+    /// `None` when no own field orders the disk.
+    pub(crate) fn new(own: &'a OwnFile) -> Option<Self> {
+        let columns = || own.order.map(|field| field.and_then(|at| own.field(at)));
+        own.is_ordered().then(|| Self(columns()))
     }
-    key
+
+    /// As `sort_key_of` a document.
+    pub(crate) fn of(&self, doc: u32) -> SortKey {
+        self.0.map(|column| {
+            column.map_or(0, |column| {
+                let ends = column.first_and_last(doc);
+                let is_text = column.kind() == FieldKind::Text;
+                key_of(&column, ends.map(|(first, last)| if is_text { first } else { last }))
+            })
+        })
+    }
+}
+
+/// As `SortKeys::of` a document whose text part is known.
+pub(crate) fn sort_key_after_text(own: &OwnFile, text: u64, doc: u32) -> Option<SortKey> {
+    let number = match own.order[1] {
+        Some(at) => own.key_of_largest(at, doc)?,
+        None => 0,
+    };
+    Some([text, number])
+}
+
+/// The part of a key for the value that decides it, a text by its place.
+fn key_of(column: &OwnColumn<'_>, value: Option<f64>) -> u64 {
+    match value {
+        None => empty_key(column.kind()),
+        Some(at) if column.kind() == FieldKind::Text => {
+            text_key(std::str::from_utf8(column.text(at as usize)).unwrap_or_default())
+        }
+        number => number_key(number),
+    }
+}
+
+/// One part of the `sort_key` of all documents: the first of each run of documents that have the same, with
+/// it. `None` when there are more than `most`, or no own field orders the disk.
+pub(crate) fn sort_runs(own: &OwnFile, part: usize, most: usize) -> Option<Vec<(u32, u64)>> {
+    if own.order == DiskOrder::default() {
+        return None;
+    }
+    let Some(at) = own.order[part] else { return Some(vec![(0, 0)]) };
+    let column = own.field(at)?;
+    let (mut runs, mut last) = (Vec::new(), None);
+    let mut add = |doc: u32, value: Option<f64>| {
+        let is_new = last != Some(value);
+        if is_new {
+            last = Some(value);
+            runs.push((doc, key_of(&column, value)));
+        }
+        runs.len() <= most
+    };
+    let is_whole = if column.has_one_each() {
+        let mut values = [0.0; BLOCK];
+        (0..column.values.block_count()).all(|block| {
+            let start = (block * BLOCK) as u32;
+            let (least, most) = column.values.bounds(block);
+            if most <= least {
+                return add(start, Some(least));
+            }
+            let count = column.values.read_block(block, &mut values);
+            (start..).zip(&values[..count]).all(|(doc, &value)| add(doc, Some(value)))
+        })
+    } else {
+        let is_text = column.kind() == FieldKind::Text;
+        let mut reader = column.reader();
+        (0..column.docs).all(|doc| {
+            let values = reader.read(doc);
+            add(doc, if is_text { values.first() } else { values.last() }.copied())
+        })
+    };
+    is_whole.then_some(runs)
 }
 
 #[cfg(test)]
@@ -376,6 +441,45 @@ mod tests {
         assert_eq!(ids, [4_000]);
         assert!(LOOKS.get() <= 2, "looked {} times", LOOKS.get());
         drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Values that all have, that some have, and lists, in blocks with one value and with several.
+    #[test]
+    fn runs_have_the_sort_key_of_every_document() {
+        let dir = std::env::temp_dir().join(format!("talon_own_runs_{}", std::process::id()));
+        let of = |case: u32, id: u32| match case {
+            0 if id < 700 => json!({ "id": id, "title": "x", "kind": "b", "n": id / 300 }),
+            0 => json!({ "id": id, "title": "x", "kind": "a", "n": id / 300 }),
+            1 if id % 3 == 0 => json!({ "id": id, "title": "x", "n": id % 2 }),
+            1 => json!({ "id": id, "title": "x", "kind": "a" }),
+            _ => json!({ "id": id, "title": "x", "kind": ["b", "c"], "n": [id % 2, 7] }),
+        };
+        for case in 0..3 {
+            let _ = std::fs::remove_dir_all(&dir);
+            let fields = json!({ "title": "title", "kind": "filter", "n": "number" });
+            let schema: IndexSchema = serde_json::from_value(json!({ "fields": fields })).unwrap();
+            let engine = TalonEngine::create_empty(&dir, schema).unwrap();
+            let docs: Vec<_> = (0..2_000).map(|id| of(case, id)).collect();
+            engine.upsert(engine.mapper().docs_from_value(docs.into()).unwrap()).unwrap();
+            engine.flush_l0(1).unwrap();
+            let snap = engine.snap.load_full();
+            let own = snap.segments[0].own().unwrap();
+            for part in 0..2 {
+                let runs = sort_runs(own, part, 100).unwrap();
+                assert!(runs.is_sorted_by(|a, b| a.0 < b.0 && a.1 != b.1), "{case}: {runs:?}");
+                for doc in 0..2_000 {
+                    let run = runs.partition_point(|&(first, _)| first <= doc) - 1;
+                    assert_eq!(
+                        runs[run].1,
+                        SortKeys::new(own).unwrap().of(doc)[part],
+                        "{case}: {doc}"
+                    );
+                }
+                assert_eq!(sort_runs(own, part, runs.len() - 1), None);
+            }
+            drop((snap, engine));
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

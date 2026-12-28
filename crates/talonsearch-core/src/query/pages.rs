@@ -250,7 +250,7 @@ impl HitPages {
             let mut ranked = if req.sort.is_empty() {
                 rank(part, schema, req, None, passed, more, None)
             } else {
-                let mut ranked = rank(part, schema, &unsorted(req), None, 0, 1, None);
+                let mut ranked = rank(part, schema, &unsorted(req), None, 0, 0, None);
                 let matched = [*ranked.matched.take().unwrap_or_default()];
                 let sorted = sort_one(part, schema, req, &matched, passed, more);
                 ranked.hits = sorted.into_iter().map(|sorted| sorted.hit).collect();

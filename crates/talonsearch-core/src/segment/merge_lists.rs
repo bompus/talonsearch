@@ -6,8 +6,8 @@
 
 use super::{
     learn_dict, partition_count, read_for_merge, write_segment, ArenaStrMap, ChunkDocs, Counts,
-    DocPacker, Lists, MergeKey, MmapSegment, OlderDict, SegmentMeta, SegmentTombstones, WordRef,
-    WordTable, DOC_STORE_BLOCK_SIZE,
+    DocPacker, Lists, MergeKey, MmapSegment, OlderDict, OwnValues, SegmentMeta, SegmentTombstones,
+    WordRef, WordTable, DOC_STORE_BLOCK_SIZE,
 };
 use crate::analyzer::Analyzer;
 use crate::block_zstd::PackDict;
@@ -37,6 +37,7 @@ pub(super) fn build(
     sources: &[Arc<MmapSegment>],
     dead: &[SegmentTombstones],
     keys: &[MergeKey],
+    own: Option<OwnValues<'_>>,
     span: Range<(usize, u32)>,
     index_dir: &Path,
     schema: &IndexSchema,
@@ -81,7 +82,7 @@ pub(super) fn build(
     let lists = SegmentLists { parts, metas, found, spellings: &spellings, sum: &in_lists };
     let dict = (!dict.is_empty()).then(|| PackDict::new(&dict));
     let pack = |&(start, end): &(usize, usize)| {
-        let mut packer = DocPacker::new(end - start, schema, dict.as_ref(), None);
+        let mut packer = DocPacker::new(end - start, schema, dict.as_ref(), own.is_none(), None);
         let mut lens = Vec::with_capacity(end - start);
         let mut sum = 0u64;
         for (place, doc) in (start as u32..).zip(read(start..end)) {
@@ -116,8 +117,9 @@ pub(super) fn build(
     }
     let raw_bytes = keys.iter().map(|k| u64::from(k.raw_bytes)).sum();
     let lists = Lists::Segments(lists);
-    let meta =
-        write_segment(raw_bytes, pool, threads, docs, &lens, tables, lists, index_dir, schema)?;
+    let meta = write_segment(
+        raw_bytes, pool, threads, docs, own, &lens, tables, lists, index_dir, schema,
+    )?;
     // Also when a list leaves out places after the first 65,535 of a word in one document, as those of
     // an earlier version do.
     if in_lists.into_inner() != in_texts.into_inner() {

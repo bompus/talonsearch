@@ -13,6 +13,8 @@ use std::io;
 #[derive(Debug, Default)]
 pub(crate) struct Table {
     order: DiskOrder,
+    /// Of each document that `keep_key` was called for.
+    keys: Vec<SortKey>,
     /// See `texts_in_filters`.
     texts_in: [Option<usize>; 3],
     pub(super) fields: Vec<Field>,
@@ -96,12 +98,12 @@ impl Table {
             let field = &mut self.fields[at];
             match values {
                 Values::Texts(texts) => {
-                    for text in texts {
-                        let number = field.number_of(&text);
+                    for text in texts.iter() {
+                        let number = field.number_of(text);
                         field.values.push(number as f64);
                     }
                 }
-                Values::Numbers(numbers) => field.values.extend(numbers),
+                Values::Numbers(numbers) => field.values.extend_from_slice(&numbers),
             }
         });
         for field in &mut self.fields {
@@ -132,6 +134,7 @@ impl Table {
             field.has_several |= new.has_several;
             field.ends.extend(new.ends.iter().map(|end| base + end));
         }
+        self.keys.extend_from_slice(&other.keys);
     }
 
     /// The conditions of a filter for the documents here, each with the place of its field.
@@ -159,11 +162,25 @@ impl Table {
         })
     }
 
-    /// As `sort_key_of` the document at a place.
+    /// The key that `keep_key` made for the document at a place.
     pub(crate) fn sort_key(&self, place: u32) -> SortKey {
+        self.keys[place as usize]
+    }
+
+    /// Makes the `sort_key` of the last document, which searches compare more often than it changes.
+    pub(crate) fn keep_key(&mut self) {
+        if let Some(place) = self.fields.first().and_then(|field| field.ends.len().checked_sub(1)) {
+            if self.is_ordered() {
+                self.keys.push(self.key_at(place));
+            }
+        }
+    }
+
+    /// As `sort_key_of` the document at a place.
+    fn key_at(&self, place: usize) -> SortKey {
         self.order.map(|at| {
             let Some(field) = at.and_then(|at| self.fields.get(at)) else { return 0 };
-            let values = field.of(place as usize);
+            let values = field.of(place);
             match (field.kind, values.first(), values.last()) {
                 (FieldKind::Text, Some(&first), _) => text_key(field.texts.text(first as usize)),
                 (_, _, Some(&last)) => number_key(Some(last)),

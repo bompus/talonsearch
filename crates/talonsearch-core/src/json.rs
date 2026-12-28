@@ -7,6 +7,7 @@
 use crate::number::{self, is_doubtful};
 use serde::de::{DeserializeOwned, DeserializeSeed, Error, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
+use serde_json::value::RawValue;
 use serde_json::{Map, Number, Value};
 use std::borrow::Cow;
 use std::fmt;
@@ -234,9 +235,142 @@ impl<'de, const CAREFUL: bool> Visitor<'de> for Any<CAREFUL> {
     }
 }
 
+/// Calls `each` with the names of an object and the JSON of their values, when it is one that the engine
+/// writes: without white space, and with texts, whole numbers, decimals, `true`, `false` and `null` alone.
+/// `None` for any other, after it was called for the fields before.
+fn plain_fields<'a>(json: &'a str, mut each: impl FnMut(&'a str, &'a str)) -> Option<()> {
+    /// Where the text ends that begins at `at`, behind its last quote.
+    fn text_end(bytes: &[u8], at: usize) -> Option<usize> {
+        let is_end = |&b: &u8| b == b'"' || b == b'\\' || b < b' ';
+        let end = at + 1 + bytes.get(at + 1..)?.iter().position(is_end)?;
+        (bytes[at] == b'"' && bytes[end] == b'"').then_some(end + 1)
+    }
+    let bytes = json.as_bytes();
+    let mut at = 0;
+    loop {
+        if *bytes.get(at)? != if at == 0 { b'{' } else { b',' } {
+            return None;
+        }
+        let name = at + 1;
+        let colon = text_end(bytes, name)?;
+        if *bytes.get(colon)? != b':' {
+            return None;
+        }
+        let value = colon + 1;
+        let end = if *bytes.get(value)? == b'"' {
+            text_end(bytes, value)?
+        } else {
+            let end = value + bytes[value..].iter().position(|b| matches!(b, b',' | b'}'))?;
+            let word = &bytes[value..end];
+            if !matches!(word, b"true" | b"false" | b"null") {
+                let digits = word.strip_prefix(b"-").unwrap_or(word);
+                let whole = digits.iter().take_while(|b| b.is_ascii_digit()).count();
+                let rest = &digits[whole..];
+                let has_decimals =
+                    rest.len() > 1 && rest[0] == b'.' && rest[1..].iter().all(u8::is_ascii_digit);
+                if whole == 0
+                    || (whole > 1 && digits[0] == b'0')
+                    || !(rest.is_empty() || has_decimals)
+                {
+                    return None;
+                }
+            }
+            end
+        };
+        each(&json[name + 1..colon - 1], &json[value..end]);
+        at = end;
+        if *bytes.get(at)? == b'}' {
+            return (at + 1 == bytes.len()).then_some(());
+        }
+    }
+}
+
+/// Levels of lists and objects that a value in a document can have. The document is one more, and `serde_json` reads
+/// no more than all of these.
+const MOST_LEVELS: usize = 126;
+
+/// Whether a value that was read by itself has more levels than one in a document can have.
+pub(crate) fn is_too_deep(json: &[u8]) -> bool {
+    if json.len() <= 2 * MOST_LEVELS || !matches!(json[0], b'[' | b'{') {
+        return false;
+    }
+    let (mut levels, mut at) = (0, 0);
+    while at < json.len() {
+        match json[at] {
+            b'[' | b'{' => levels += 1,
+            b']' | b'}' => levels -= 1,
+            b'"' => {
+                at += 1;
+                while json.get(at).is_some_and(|&b| b != b'"') {
+                    at += if json[at] == b'\\' { 2 } else { 1 };
+                }
+            }
+            _ => {}
+        }
+        if levels > MOST_LEVELS {
+            return true;
+        }
+        at += 1;
+    }
+    false
+}
+
+/// JSON without line breaks, so that a document fits on one line. Those in a text are escapes, and any other is a
+/// space that a program has put between the values.
+pub(crate) fn on_one_line(json: &str) -> Cow<'_, str> {
+    let is_break = |b: &u8| matches!(b, b'\n' | b'\r');
+    if json.as_bytes().iter().any(is_break) {
+        json.replace(['\n', '\r'], " ").into()
+    } else {
+        json.into()
+    }
+}
+
+/// The names of an object and the JSON of their values, in their order.
+pub(crate) fn fields_of(json: &str) -> serde_json::Result<Vec<(Cow<'_, str>, &str)>> {
+    struct Fields<'a>(Vec<(Cow<'a, str>, &'a str)>);
+    impl<'de: 'a, 'a> Deserialize<'de> for Fields<'a> {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_map(Self(Vec::new()))
+        }
+    }
+    impl<'de: 'a, 'a> Visitor<'de> for Fields<'a> {
+        type Value = Self;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("an object")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Self, A::Error> {
+            #[derive(Deserialize)]
+            struct Name<'a>(#[serde(borrow)] Cow<'a, str>);
+            while let Some((Name(name), value)) = map.next_entry::<Name<'de>, &'de RawValue>()? {
+                self.0.push((name, value.get()));
+            }
+            Ok(self)
+        }
+    }
+    let mut fields = Vec::new();
+    if json.is_empty()
+        || plain_fields(json, |name, value| fields.push((Cow::Borrowed(name), value))).is_some()
+    {
+        return Ok(fields);
+    }
+    serde_json::from_str(json).map(|Fields(fields)| fields)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cut_object_is_an_error() {
+        let whole = r#"{"a":"b","c":1.5,"d":true}"#;
+        assert_eq!(fields_of(whole).unwrap().len(), 3);
+        for end in 1..whole.len() {
+            assert!(fields_of(&whole[..end]).is_err(), "{end}");
+        }
+    }
 
     #[test]
     fn refuses_a_repeated_field_at_every_depth_and_reads_all_else_as_serde_json_does() {

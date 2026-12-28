@@ -593,3 +593,50 @@ fn says_when_it_cannot_read_an_index_at_all() {
     let error = StoredDocs::open(&dir.0).unwrap_err().to_string();
     assert!(error.contains("later version"), "{error}");
 }
+
+/// A Rust program can write the JSON of `extra` over several lines. A line of the file is still one document.
+#[test]
+fn values_with_line_breaks_between_them_stay_on_one_line() {
+    let tmp = TempDir::new("line_breaks");
+    let fields = r#"{"fields": {"id": "id", "title": "title", "brand": "filter", "more": "keep"}}"#;
+    let schema: IndexSchema = serde_json::from_str(fields).unwrap();
+    let path = tmp.0.join("index");
+    let mut eng = TalonEngine::create_empty(&path, schema.clone()).unwrap();
+    let doc = |(at, end): (usize, &str)| {
+        let extra =
+            format!("{{\"brand\":{end}[\"a\",{end}\"b\\n\"],\"more\":{{\"x\":{end}1{end}}}{end}}}");
+        DocInput { id: at as u64 + 1, title: "mug".into(), extra, ..DocInput::default() }
+    };
+    eng.upsert(["\n", "\r\n", "\r"].into_iter().enumerate().map(doc).collect()).unwrap();
+    // In memory, from the log, and in a segment.
+    for stage in 0..3 {
+        if stage == 1 {
+            drop(eng);
+            eng = TalonEngine::open(&path).unwrap();
+        } else if stage == 2 {
+            eng.flush_l0(1).unwrap();
+        }
+        let mut lines = Vec::new();
+        let stored = StoredDocs::open(&path).unwrap();
+        assert_eq!(stored.write_jsonl(&mut lines, |e| panic!("{e}")).unwrap(), 3);
+        let lines = String::from_utf8(lines).unwrap();
+        assert_eq!((lines.matches('\n').count(), lines.matches('\r').count()), (3, 0), "{lines}");
+        let file = tmp.0.join("docs.jsonl");
+        fs::write(&file, &lines).unwrap();
+        let again = tmp.0.join(format!("again{stage}"));
+        let built = TalonEngine::build_and_open_with_schema(&file, &again, schema.clone(), 1);
+        let built = built.unwrap().0;
+        for id in 1..4 {
+            let doc = built.get_doc(id).unwrap().unwrap();
+            let extra: serde_json::Value = serde_json::from_str(&doc.extra).unwrap();
+            assert_eq!(extra, serde_json::json!({"brand": ["a", "b\n"], "more": {"x": 1}}));
+        }
+        let asked = serde_json::json!({ "query": "mug", "include_docs": true });
+        let asked: talonsearch_core::SearchBody = serde_json::from_value(asked).unwrap();
+        let request = asked.into_search_request(eng.mapper()).unwrap();
+        let answer = eng.search(&request).unwrap();
+        let mut out = Vec::new();
+        talonsearch_core::write_answer(&mut out, &answer, eng.mapper());
+        assert!(!out.iter().any(|b| matches!(b, b'\n' | b'\r')));
+    }
+}

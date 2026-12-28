@@ -10,7 +10,7 @@ use crate::doc::{
 };
 use crate::fields::{FieldList, Group, Role};
 use crate::html;
-use crate::json::{read_json, read_json_object, Any, Asked, AskedFilter};
+use crate::json::{fields_of, on_one_line, read_json, read_json_object, Any, Asked, AskedFilter};
 use crate::own::{self, After, OwnCount, OwnFilter, OwnSort, SortKey};
 use crate::schema::IndexSchema;
 use crate::segment::DocInputBorrowed;
@@ -19,6 +19,8 @@ use rayon::prelude::*;
 use serde::de::{DeserializeSeed, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::de::SliceRead;
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 use std::ops::Range;
@@ -58,6 +60,8 @@ impl DocRef {
 pub struct DocMapper {
     plain: bool,
     fields: FieldList,
+    /// Each name of `fields` as it stands before a value: `"name":`.
+    names: Vec<String>,
     /// The place of the only field of each group, if it has one.
     alone: [Option<usize>; 3],
     /// The caller's numbers come from JavaScript.
@@ -264,7 +268,8 @@ impl DocMapper {
             first.filter(|_| more.is_none()).map(|(_, at)| at)
         });
         let (plain, fields) = (schema.is_plain(), schema.fields.clone());
-        Self { plain, fields, alone, js_numbers: false, for_javascript: OnceLock::new() }
+        let names = fields.iter().map(|(name, _)| format!("{}:", Value::from(name))).collect();
+        Self { plain, fields, names, alone, js_numbers: false, for_javascript: OnceLock::new() }
     }
 
     pub(crate) const fn fields(&self) -> &FieldList {
@@ -508,11 +513,13 @@ impl DocMapper {
     pub fn parse_large_array(&self, array: &[u8]) -> Option<Vec<DocInput>> {
         if !self.plain {
             let read = |piece: &[u8]| {
-                let read =
-                    |at| self.read_text(&piece[at], false).ok().map(DocInputBorrowed::into_owned);
-                let mut found = Vec::new();
-                list_items(piece, |at| found.push(at))?;
-                found.into_iter().map(read).collect()
+                let mut docs = Vec::new();
+                let read = |text: &mut _| Doc(self, true).deserialize(text);
+                items(piece, read, |doc, _| {
+                    docs.push(doc.into_owned());
+                    true
+                })?;
+                Some(docs)
             };
             return parse_in_pieces(array, read);
         }
@@ -642,11 +649,11 @@ impl DocMapper {
         self.read_doc(&m).map_err(|e| self.locate("row", &m, &e))
     }
 
-    /// The value of a field as it was sent. `extra` is that of the document.
+    /// The value of a field as it was sent. `kept` is what `extra` of the document has.
     fn sent<'a>(
         &self,
         doc: &'a DocInput,
-        extra: &'a Map<String, Value>,
+        kept: &Kept<'a>,
         name: &str,
         role: &Role,
     ) -> Option<Sent<'a>> {
@@ -657,7 +664,7 @@ impl DocMapper {
                 Sent::Number(doc.id)
             });
         }
-        if let Some(sent) = extra.get(name) {
+        if let Some(sent) = kept.get(name) {
             return Some(Sent::Other(sent));
         }
         if role.is_customer {
@@ -674,24 +681,24 @@ impl DocMapper {
         is_whole.then_some(Sent::Text(text))
     }
 
-    /// Calls `each` with every value of a document as it was sent, in the order of the list.
+    /// Calls `each` with every value of a document as it was sent, in the order of the list, and with the JSON of
+    /// its name and the colon.
     pub(crate) fn each_sent(&self, doc: &DocInput, mut each: impl FnMut(&str, Sent<'_>)) {
-        let extra = parse_extra(&doc.extra);
-        for (name, role) in self.fields.iter() {
-            if let Some(sent) = self.sent(doc, &extra, name, role) {
-                each(name, sent);
+        let kept = Kept::of(doc);
+        for ((name, role), json) in self.fields.iter().zip(&self.names) {
+            if let Some(sent) = self.sent(doc, &kept, name, role) {
+                each(json, sent);
             }
         }
     }
 
     /// The value of the field `name` as it was sent, or null.
     pub fn value_of(&self, doc: &DocInput, name: &str) -> Value {
-        let extra = parse_extra(&doc.extra);
         let role = self.fields.role(name);
-        match role.and_then(|role| self.sent(doc, &extra, name, role)) {
+        match role.and_then(|role| self.sent(doc, &Kept::of(doc), name, role)) {
             Some(Sent::Number(number)) => number.into(),
             Some(Sent::Text(text)) => text.into(),
-            Some(Sent::Other(value)) => value.clone(),
+            Some(Sent::Other(value)) => serde_json::from_str(value).unwrap_or_default(),
             None => Value::Null,
         }
     }
@@ -897,9 +904,18 @@ struct Reading<'m, 'a> {
 }
 
 /// A value of a document, whose text can be part of a longer one.
-enum Given<'a> {
+pub(crate) enum Given<'a> {
     Text(Cow<'a, str>),
     Other(Value),
+}
+
+impl From<Given<'_>> for Value {
+    fn from(given: Given<'_>) -> Self {
+        match given {
+            Given::Text(text) => Self::String(text.into_owned()),
+            Given::Other(value) => value,
+        }
+    }
 }
 
 impl<'m, 'a> Reading<'m, 'a> {
@@ -928,8 +944,7 @@ impl<'m, 'a> Reading<'m, 'a> {
                 *self.text_mut(group) = text;
                 return Ok(());
             }
-            (Given::Text(text), _) => Value::String(text.into_owned()),
-            (Given::Other(value), _) => value,
+            (given, _) => Value::from(given),
         };
         if let Some(kind) = role.kind.filter(|_| self.checks) {
             own::check(name, kind, &value, self.mapper.js_numbers)?;
@@ -1027,7 +1042,7 @@ impl<'de> Visitor<'de> for Doc<'_> {
                 return Err(A::Error::custom("a field twice, or one far down the list"));
             }
             (seen, next) = (seen | bit, at + 1);
-            let given = map.next_value_seed(AnyGiven)?;
+            let given = map.next_value_seed(AnyGiven::<false>)?;
             reading.add(at, given).map_err(A::Error::custom)?;
         }
         reading.finish().map_err(A::Error::custom)
@@ -1035,9 +1050,9 @@ impl<'de> Visitor<'de> for Doc<'_> {
 }
 
 /// Reads a value as `Any` does, but borrows its text.
-struct AnyGiven;
+pub(crate) struct AnyGiven<const CAREFUL: bool>;
 
-impl<'de> DeserializeSeed<'de> for AnyGiven {
+impl<'de, const CAREFUL: bool> DeserializeSeed<'de> for AnyGiven<CAREFUL> {
     type Value = Given<'de>;
 
     fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Given<'de>, D::Error> {
@@ -1045,7 +1060,7 @@ impl<'de> DeserializeSeed<'de> for AnyGiven {
     }
 }
 
-impl<'de> Visitor<'de> for AnyGiven {
+impl<'de, const CAREFUL: bool> Visitor<'de> for AnyGiven<CAREFUL> {
     type Value = Given<'de>;
 
     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1061,19 +1076,19 @@ impl<'de> Visitor<'de> for AnyGiven {
     }
 
     fn visit_bool<E: Error>(self, v: bool) -> Result<Given<'de>, E> {
-        Any::<false>.visit_bool(v).map(Given::Other)
+        Any::<CAREFUL>.visit_bool(v).map(Given::Other)
     }
 
     fn visit_i64<E: Error>(self, v: i64) -> Result<Given<'de>, E> {
-        Any::<false>.visit_i64(v).map(Given::Other)
+        Any::<CAREFUL>.visit_i64(v).map(Given::Other)
     }
 
     fn visit_u64<E: Error>(self, v: u64) -> Result<Given<'de>, E> {
-        Any::<false>.visit_u64(v).map(Given::Other)
+        Any::<CAREFUL>.visit_u64(v).map(Given::Other)
     }
 
     fn visit_f64<E: Error>(self, v: f64) -> Result<Given<'de>, E> {
-        Any::<false>.visit_f64(v).map(Given::Other)
+        Any::<CAREFUL>.visit_f64(v).map(Given::Other)
     }
 
     fn visit_unit<E: Error>(self) -> Result<Given<'de>, E> {
@@ -1081,11 +1096,11 @@ impl<'de> Visitor<'de> for AnyGiven {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, items: A) -> Result<Given<'de>, A::Error> {
-        Any::<false>.visit_seq(items).map(Given::Other)
+        Any::<CAREFUL>.visit_seq(items).map(Given::Other)
     }
 
     fn visit_map<A: MapAccess<'de>>(self, fields: A) -> Result<Given<'de>, A::Error> {
-        Any::<false>.visit_map(fields).map(Given::Other)
+        Any::<CAREFUL>.visit_map(fields).map(Given::Other)
     }
 }
 
@@ -1155,14 +1170,13 @@ impl<'de> Visitor<'de> for &Places<'_> {
                 map.next_value::<IgnoredAny>()?;
                 continue;
             }
-            let value = match (map.next_value_seed(AnyGiven)?, decides) {
+            let value = match (map.next_value_seed(AnyGiven::<false>)?, decides) {
                 // Most are one text.
                 (Given::Text(text), Decides::Order(part, own::FieldKind::Text)) => {
                     key[part] = own::text_key(&text);
                     continue;
                 }
-                (Given::Text(text), _) => Value::String(text.into_owned()),
-                (Given::Other(value), _) => value,
+                (given, _) => Value::from(given),
             };
             match decides {
                 Decides::Id => {
@@ -1232,13 +1246,18 @@ fn parse_in_pieces(
     Some(docs)
 }
 
-/// Documents of an index without settings, with commas between them and nothing else.
+/// Documents of an index without settings, with commas between them and nothing else. `PlainDoc::deserialize`
+/// would be the inner one, which takes a list for a document.
 fn parse_plain_list(raw: &[u8]) -> Option<Vec<DocInput>> {
     let mut docs = Vec::new();
-    items(raw, |doc: PlainDoc, _| {
-        docs.push(doc.into());
-        true
-    })?;
+    items(
+        raw,
+        |text| <PlainDoc as Deserialize>::deserialize(text),
+        |doc, _| {
+            docs.push(doc.into());
+            true
+        },
+    )?;
     Some(docs)
 }
 
@@ -1253,19 +1272,20 @@ pub(crate) fn list_items(raw: &[u8], mut each: impl FnMut(Range<usize>)) -> Opti
 
 /// Stops when `each` returns false. Gives the position of the next comma or the end of the list.
 pub(crate) fn list_prefix(raw: &[u8], mut each: impl FnMut(Range<usize>) -> bool) -> Option<usize> {
-    items(raw, |_: IgnoredAny, at| each(at))
+    items(raw, |text| IgnoredAny::deserialize(text), |_, at| each(at))
 }
 
-/// Calls `each` with the items of a list without its brackets, and where they are.
-fn items<'a, T: Deserialize<'a>>(
+/// Reads the items of a list without its brackets, and calls `each` with them and where they are.
+fn items<'a, T>(
     raw: &'a [u8],
+    mut read: impl FnMut(&mut serde_json::Deserializer<SliceRead<'a>>) -> serde_json::Result<T>,
     mut each: impl FnMut(T, Range<usize>) -> bool,
 ) -> Option<usize> {
     let mut at = 0;
     loop {
-        let mut values = serde_json::Deserializer::from_slice(&raw[at..]).into_iter::<T>();
-        let item = values.next()?.ok()?;
-        let end = at + values.byte_offset();
+        let mut text = serde_json::Deserializer::from_slice(&raw[at..]);
+        let item = read(&mut text).ok()?;
+        let end = at + text.into_iter::<IgnoredAny>().byte_offset();
         let more = each(item, at..end);
         // What JSON calls white space, which is less than `trim_ascii_start` takes.
         let is_space = |b: &&u8| matches!(b, b' ' | b'\n' | b'\t' | b'\r');
@@ -1334,10 +1354,10 @@ struct Written<'a>(&'a DocMapper, &'a DocInput);
 impl Serialize for Written<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let Self(mapper, doc) = self;
-        let extra = parse_extra(&doc.extra);
+        let kept = Kept::of(doc);
         let mut out = s.serialize_map(None)?;
         for (name, role) in mapper.fields.iter() {
-            if let Some(sent) = mapper.sent(doc, &extra, name, role) {
+            if let Some(sent) = mapper.sent(doc, &kept, name, role) {
                 out.serialize_entry(name, &sent)?;
             }
         }
@@ -1345,13 +1365,41 @@ impl Serialize for Written<'_> {
     }
 }
 
+/// What `DocInput::extra` has, by name, each as the text that it is.
+struct Kept<'a>(Vec<(Cow<'a, str>, &'a str)>);
+
+impl<'a> Kept<'a> {
+    fn of(doc: &'a DocInput) -> Self {
+        Self(fields_of(&doc.extra).unwrap_or_default())
+    }
+
+    /// Of two equal names the last one counts, as for every reader of JSON.
+    fn get(&self, name: &str) -> Option<&'a str> {
+        self.0.iter().rfind(|(own, _)| own == name).map(|(_, value)| *value)
+    }
+}
+
 /// A value of a document, without a copy of long texts.
-#[derive(Serialize)]
-#[serde(untagged)]
 pub(crate) enum Sent<'a> {
     Number(u64),
     Text(&'a str),
-    Other(&'a Value),
+    /// The JSON of it.
+    Other(&'a str),
+}
+
+impl Serialize for Sent<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Number(number) => s.serialize_u64(*number),
+            Self::Text(text) => s.serialize_str(text),
+            Self::Other(json) => {
+                let json = on_one_line(json);
+                let json: &RawValue =
+                    serde_json::from_str(&json).map_err(serde::ser::Error::custom)?;
+                json.serialize(s)
+            }
+        }
+    }
 }
 
 impl Serialize for Mapped<&DocInput> {

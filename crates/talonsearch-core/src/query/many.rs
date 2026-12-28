@@ -27,7 +27,7 @@ use crate::codec::idf;
 use crate::doc::{
     FacetCounts, QueryKind, SearchHit, SearchProfile, SearchRequest, SearchResponse, SortBy,
 };
-use crate::memtable::{order_with_own, CanonicalKey};
+use crate::memtable::CanonicalKey;
 use crate::schema::IndexSchema;
 use crate::segment::MmapSegment;
 use crate::snippet::STRETCH;
@@ -398,22 +398,14 @@ fn best(
     sort: SortBy,
     offset: usize,
     limit: usize,
-    has_own: bool,
 ) -> Vec<(usize, InternalHit)> {
     let key = |head: &Head<'_>| {
         *head.key.get_or_init(|| parts[head.index].canonical_key(&head.rest[0]).0)
     };
-    let by_key = |x: &Head<'_>, y: &Head<'_>| {
-        if !has_own {
-            return key(x).cmp(&key(y));
-        }
-        let own = |head: &Head<'_>| parts[head.index].own_key(&head.rest[0]);
-        order_with_own(&key(x), &key(y), || own(x).cmp(&own(y)))
-    };
     let order = |x: &Head<'_>, y: &Head<'_>| -> Ordering {
         let (a, b) = (&x.rest[0], &y.rest[0]);
         let first = match sort {
-            SortBy::Relevance => b.score.total_cmp(&a.score).then_with(|| by_key(x, y)),
+            SortBy::Relevance => b.score.total_cmp(&a.score).then_with(|| key(x).cmp(&key(y))),
             SortBy::YearDesc => (b.sort_year.cmp(&a.sort_year)).then(a.ext_id.cmp(&b.ext_id)),
             SortBy::YearAsc => (a.sort_year, a.ext_id).cmp(&(b.sort_year, b.ext_id)),
             SortBy::IdAsc => a.ext_id.cmp(&b.ext_id),
@@ -488,10 +480,10 @@ pub(super) fn search(
         let (mut ranked, to_count) = rank_and_match(
             req,
             |req| {
-                let limit = if req.sort.is_empty() { fetch_limit } else { 1 };
+                let limit = if req.sort.is_empty() { fetch_limit } else { 0 };
                 rank(p, schema, req, Some(&weights), 0, limit, recorder.as_ref())
             },
-            |req| rank(p, schema, req, Some(&weights), 0, 1, None),
+            |req| rank(p, schema, req, Some(&weights), 0, 0, None),
             p.clock,
         );
         let matched = *ranked.matched.take().unwrap_or_default();
@@ -499,10 +491,9 @@ pub(super) fn search(
     });
     let (mut ranked, matched): (Vec<_>, Vec<_>) = found.into_iter().unzip();
     let (matched, to_count): (Vec<_>, Vec<_>) = matched.into_iter().unzip();
-    let has_own = !schema.fields.own.is_empty();
     let mut sorted = Vec::new();
     let page = if req.sort.is_empty() {
-        best(parts, &ranked, effective_sort(req), offset, limit, has_own)
+        best(parts, &ranked, effective_sort(req), offset, limit)
     } else {
         let scored = super::sorted::scored(req);
         sorted = super::sorted::page(parts, &matched, req, offset, limit, &|only, count| {
@@ -512,7 +503,7 @@ pub(super) fn search(
             let ranked = in_each(&parts, parallel, |part| {
                 (rank(part, schema, &scored, Some(&weights), 0, count, None), None)
             });
-            best(&parts, &ranked, SortBy::Relevance, 0, count, has_own)
+            best(&parts, &ranked, SortBy::Relevance, 0, count)
         });
         sorted.iter().map(|sorted| (sorted.index, sorted.hit)).collect()
     };

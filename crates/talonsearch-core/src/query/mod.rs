@@ -55,7 +55,7 @@ use crate::doc::{
     ScoreExplain, SearchHit, SearchRequest, SearchResponse, SortBy, TermExplain, MAX_SEARCH_LIMIT,
 };
 use crate::memtable::{bm25f_weighted_score, CanonicalKey, L0Counts, L0Exclude, L0Hit, L0Memtable};
-use crate::own::{After, FieldCounts, SortKey};
+use crate::own::{After, FieldCounts};
 use crate::schema::IndexSchema;
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
 use crate::snippet::SnippetOpts;
@@ -520,17 +520,9 @@ impl<'a> Part<'a> {
     fn canonical_key(&self, h: &InternalHit) -> (CanonicalKey, u32) {
         if h.seg_idx == usize::MAX {
             let key = self.l0.canonical_key_at(h.internal_doc);
-            (key.unwrap_or((u32::MAX, u64::MAX, u32::MAX, h.ext_id)), 0)
+            (key.unwrap_or((u32::MAX, [u64::MAX; 2], h.ext_id)), 0)
         } else {
             self.segments[h.seg_idx].canonical_key(h.internal_doc)
-        }
-    }
-
-    fn own_key(&self, h: &InternalHit) -> SortKey {
-        if h.seg_idx == usize::MAX {
-            self.l0.own_key_at(h.internal_doc)
-        } else {
-            self.segments[h.seg_idx].own_key(h.internal_doc)
         }
     }
 }
@@ -719,10 +711,11 @@ fn rank_with_own(
     let (mut ranked, to_count) = rank_and_match(
         req,
         |req| {
-            let (offset, limit) = if req.sort.is_empty() { (offset, limit) } else { (0, 1) };
+            // To be sorted, documents are only found: to pick one by its ID can take a look at all of them.
+            let (offset, limit) = if req.sort.is_empty() { (offset, limit) } else { (0, 0) };
             rank(part, schema, req, None, offset, limit, recorder)
         },
-        |req| rank(part, schema, req, None, 0, 1, None),
+        |req| rank(part, schema, req, None, 0, 0, None),
         part.clock,
     );
     let matched = [*ranked.matched.take().unwrap_or_default()];
@@ -1543,7 +1536,7 @@ fn rank(
         match effective_sort(req) {
             SortBy::Relevance => {
                 // Sort descending by score; if equal-score hits span multiple segments/L0, break
-                // ties by the exact canonical clustering key `(tenant_id, status_key, year_rev, id)`
+                // ties by the exact canonical clustering key, `CanonicalKey`,
                 // so multi-segment / L0 / pagination order matches single-segment internal order 100%.
                 all_hits.sort_by(|a, b| {
                     b.score
@@ -1563,13 +1556,7 @@ fn rank(
                     let equal = &mut rest[..count];
                     // Everything that ties with the last result of the page can take its place.
                     if equal.windows(2).any(unordered) {
-                        let need = fetch_limit - from;
-                        if schema.fields.own.is_empty() {
-                            let key = |h: &InternalHit| part.canonical_key(h);
-                            order_equal(equal, need, key, |(a, b, c, _), id| (a, b, c, id));
-                        } else {
-                            order_equal_with_own(part, equal, need);
-                        }
+                        order_equal(part, equal, fetch_limit - from);
                     }
                     from += count;
                 }
@@ -1619,27 +1606,28 @@ fn rank(
 
 /// Puts the first `need` of hits with equal scores in canonical order. The hits of a segment follow each
 /// other and are in that order already, so this looks up few keys more than it puts in place.
-fn order_equal<K: Ord + Copy>(
-    hits: &mut [InternalHit],
-    need: usize,
-    key: impl Fn(&InternalHit) -> (K, u32),
-    with_id: impl Fn(K, u64) -> K,
-) {
+fn order_equal(part: Part<'_>, hits: &mut [InternalHit], need: usize) {
     /// What is left of the hits of one segment, or of those in memory.
-    struct Run<'a, K> {
+    struct Run<'a> {
         rest: &'a [InternalHit],
-        key: K,
+        key: CanonicalKey,
         /// Documents of the segment before this one differ from `key` only in their ID.
         alike_to: u32,
     }
     // Those in memory come last, and in no order. No more of them than `need` are looked at.
     let live = hits.partition_point(|h| h.seg_idx != usize::MAX);
+    let ticks = Ticks::new(part.clock);
+    ticks.tick_list((hits.len() - live) as u32);
+    let key = |hit: &InternalHit| {
+        ticks.tick(1);
+        part.canonical_key(hit)
+    };
     let numbered = hits[live..].iter().enumerate();
     let mut keys: BinaryHeap<_> = numbered.map(|(i, h)| Reverse((key(h).0, i))).collect();
     let mut from = hits[..live].to_vec();
     let next = || keys.pop().map(|Reverse((_, i))| hits[live + i]);
     from.extend(std::iter::from_fn(next).take(need));
-    let mut runs: Vec<Run<'_, K>> = from
+    let mut runs: Vec<Run<'_>> = from
         .chunk_by(|a, b| a.seg_idx == b.seg_idx)
         .map(|rest| {
             let (key, alike_to) = key(&rest[0]);
@@ -1653,7 +1641,7 @@ fn order_equal<K: Ord + Copy>(
         run.rest = &run.rest[1..];
         match run.rest.first() {
             Some(next) if next.internal_doc < run.alike_to => {
-                run.key = with_id(run.key, next.ext_id);
+                run.key.2 = next.ext_id;
             }
             Some(next) => (run.key, run.alike_to) = key(next),
             None => {
@@ -1661,19 +1649,6 @@ fn order_equal<K: Ord + Copy>(
             }
         }
     }
-}
-
-/// The same when own fields order the disk. Any document can differ from the next in them.
-#[cold]
-#[inline(never)]
-fn order_equal_with_own(part: Part<'_>, hits: &mut [InternalHit], need: usize) {
-    let ticks = Ticks::new(part.clock);
-    let key = |h: &InternalHit| {
-        ticks.tick(1);
-        let (tenant, status, year, id) = part.canonical_key(h).0;
-        ((tenant, status, year, part.own_key(h), id), 0)
-    };
-    order_equal(hits, need, key, |key, _| key);
 }
 
 /// The order of the hits. Where no part of a search gives a score, it is that of the IDs.

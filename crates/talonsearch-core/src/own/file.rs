@@ -16,6 +16,7 @@
 
 use super::order::ranks_of;
 use super::table::{Field, Table};
+use super::values::number_key;
 use super::{DiskOrder, FieldKind};
 use crate::analyzer::lowercase;
 use crate::checked::{Checked, Damaged};
@@ -72,22 +73,77 @@ const PARTS: usize = 10;
 /// The parts of a field that are written, in the order of the file.
 type Parts = Vec<(Is, Vec<u8>)>;
 
-/// Writes the values of all documents of a segment, which are in `tables`, in order.
+/// Where a segment gets its values from.
+#[derive(Clone, Copy)]
+pub(crate) enum Source<'a> {
+    Table(&'a Table),
+    Segment(&'a OwnFile),
+}
+
+/// Where each document of a new segment is, in order: a source and a place there.
+pub(crate) type Places<'a> = &'a (dyn Fn() -> Box<dyn Iterator<Item = (usize, u32)> + 'a> + Sync);
+
+/// The values of one field in a source.
+enum Values<'a> {
+    Table(&'a Field),
+    Column(Box<(OwnColumn<'a>, DocReader<'a>)>),
+}
+
+impl<'a> Values<'a> {
+    /// `None` for a table without documents.
+    fn of(source: Source<'a>, at: usize) -> Option<Self> {
+        match source {
+            Source::Table(table) => table.fields.get(at).map(Self::Table),
+            Source::Segment(own) => {
+                let column = own.field(at)?;
+                Some(Self::Column(Box::new((column, column.reader()))))
+            }
+        }
+    }
+
+    fn text_count(&self) -> usize {
+        match self {
+            Self::Table(field) => field.texts.len(),
+            Self::Column(of) => of.0.text_count().unwrap_or(0),
+        }
+    }
+
+    fn text(&self, at: usize) -> &str {
+        match self {
+            Self::Table(field) => field.texts.text(at),
+            Self::Column(of) => std::str::from_utf8(of.0.text(at)).unwrap_or_default(),
+        }
+    }
+
+    fn read(&mut self, place: u32) -> &[f64] {
+        match self {
+            Self::Table(field) => field.of(place as usize),
+            Self::Column(of) => of.1.read(place),
+        }
+    }
+}
+
+/// Writes the values of all documents of a segment.
 pub(crate) fn write(
     dir: &Path,
     schema: &IndexSchema,
     docs: u32,
-    tables: Vec<Table>,
+    sources: &[Source<'_>],
+    places: Places<'_>,
 ) -> io::Result<()> {
     let kinds: Vec<FieldKind> = schema.fields.own.iter().map(|(_, kind)| kind).collect();
-    let mut of_fields: Vec<Vec<Field>> = kinds.iter().map(|_| Vec::new()).collect();
-    for table in tables {
-        for (all, field) in of_fields.iter_mut().zip(table.fields) {
-            all.push(field);
+    // A merge can take only part of a segment. Count once for all its fields.
+    let mut taken = vec![0; sources.len()];
+    if matches!(sources.first(), Some(Source::Segment(_))) {
+        for (source, _) in places() {
+            taken[source] += 1;
         }
     }
-    let pack = |(&kind, tables): (&FieldKind, Vec<Field>)| pack_field(kind, docs, tables);
-    let packed: Vec<io::Result<Parts>> = kinds.par_iter().zip(of_fields).map(pack).collect();
+    let pack = |(at, &kind): (usize, &FieldKind)| {
+        let sources = sources.iter().map(|&source| Values::of(source, at)).collect();
+        pack_field(kind, docs, sources, &taken, places)
+    };
+    let packed: Vec<io::Result<Parts>> = kinds.par_iter().enumerate().map(pack).collect();
     let packed = packed.into_iter().collect::<io::Result<Vec<_>>>()?;
     let count: usize = packed.iter().map(Vec::len).sum();
     let mut head = Vec::with_capacity(HEAD + kinds.len() * 32 + count * PART);
@@ -119,28 +175,97 @@ pub(crate) fn write(
     file.flush()
 }
 
-/// The different texts of all tables in order, and for each table the new place of each of its own.
-fn sort_texts<'a>(tables: &'a [Field]) -> (Vec<&'a str>, Vec<Vec<u32>>) {
-    let of_table = |(table, field): (usize, &'a Field)| {
-        (0..field.texts.len()).map(move |at| (field.texts.text(at), table, at))
-    };
-    let mut all: Vec<(&str, usize, usize)> = tables.iter().enumerate().flat_map(of_table).collect();
+/// New numbers of texts. For a partial segment even the marks must fit the part we take.
+enum TextPlaces {
+    Whole(Vec<u32>),
+    Part(FxHashMap<u32, u32>),
+}
+
+impl TextPlaces {
+    fn new(source: Option<&Values<'_>>, taken: u32) -> Self {
+        match source {
+            Some(Values::Column(column)) if taken < column.0.docs => {
+                Self::Part(FxHashMap::default())
+            }
+            _ => Self::Whole(vec![u32::MAX; source.map_or(0, Values::text_count)]),
+        }
+    }
+
+    fn set(&mut self, at: u32, place: u32) {
+        match self {
+            Self::Whole(places) => places[at as usize] = place,
+            Self::Part(places) => {
+                places.insert(at, place);
+            }
+        }
+    }
+
+    fn get(&self, at: u32) -> u32 {
+        match self {
+            Self::Whole(places) => places[at as usize],
+            Self::Part(places) => places[&at],
+        }
+    }
+}
+
+/// Sorts the texts that the documents use and gives each its new number.
+fn sort_texts<'a>(sources: &'a [Option<Values<'_>>], used: &mut [TextPlaces]) -> Vec<&'a str> {
+    let mut all: Vec<(&str, u32, u32)> = Vec::new();
+    for (from, (source, used)) in sources.iter().zip(used.iter()).enumerate() {
+        let Some(source) = source else { continue };
+        let add = |at: u32| (source.text(at as usize), from as u32, at);
+        match used {
+            TextPlaces::Whole(places) => all.extend(
+                places
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, p)| **p != u32::MAX)
+                    .map(|(at, _)| add(at as u32)),
+            ),
+            TextPlaces::Part(places) => all.extend(places.keys().copied().map(add)),
+        }
+    }
     all.par_sort_unstable();
-    let mut places: Vec<Vec<u32>> = tables.iter().map(|f| vec![0; f.texts.len()]).collect();
     let mut texts: Vec<&str> = Vec::new();
-    for (text, table, at) in all {
+    for (text, source, at) in all {
         if texts.last() != Some(&text) {
             texts.push(text);
         }
-        places[table][at] = texts.len() as u32 - 1;
+        used[source as usize].set(at, texts.len() as u32 - 1);
     }
-    (texts, places)
+    texts
 }
 
-fn pack_field(kind: FieldKind, docs: u32, tables: Vec<Field>) -> io::Result<Parts> {
+fn pack_field(
+    kind: FieldKind,
+    docs: u32,
+    mut sources: Vec<Option<Values<'_>>>,
+    taken: &[u32],
+    places: Places<'_>,
+) -> io::Result<Parts> {
+    let is_text = kind == FieldKind::Text;
+    let mut values: Vec<f64> = Vec::with_capacity(docs as usize);
+    let mut ends: Vec<u32> = Vec::with_capacity(docs as usize);
+    let mut used: Vec<_> =
+        sources.iter().zip(taken).map(|(source, &n)| TextPlaces::new(source.as_ref(), n)).collect();
+    let mut has_several = false;
+    for (source, place) in places() {
+        let Some(from) = sources.get_mut(source).and_then(Option::as_mut) else {
+            return Err(io::Error::other("a document without own fields"));
+        };
+        let of_doc = from.read(place);
+        if is_text {
+            for &at in of_doc {
+                used[source].set(at as u32, 0);
+            }
+        }
+        has_several |= of_doc.len() > 1;
+        values.extend_from_slice(of_doc);
+        ends.push(u32::try_from(values.len()).map_err(io::Error::other)?);
+    }
     let mut parts = Vec::new();
-    let (texts, places) = sort_texts(&tables);
-    if kind == FieldKind::Text {
+    let texts = sort_texts(&sources, &mut used);
+    if is_text {
         let (mut bytes, mut ends) = (Vec::new(), Vec::with_capacity(texts.len()));
         for text in &texts {
             bytes.extend_from_slice(text.as_bytes());
@@ -155,53 +280,53 @@ fn pack_field(kind: FieldKind, docs: u32, tables: Vec<Field>) -> io::Result<Part
         }
     }
     drop(texts);
-    let has_several =
-        tables.iter().any(|field| (0..field.ends.len()).any(|place| field.of(place).len() > 1));
-    let count: usize = tables.iter().map(|field| field.values.len()).sum();
-    let mut values = Vec::with_capacity(if has_several { count } else { docs as usize });
-    let mut ends = Vec::with_capacity(if has_several { docs as usize } else { 0 });
+    let count = values.len();
     let mut present = vec![0u8; (docs as usize).div_ceil(8)];
     let mut sets = Sets {
         most: (docs as usize / DOCS_FOR_A_SET).clamp(FEW_SETS, MOST_SETS),
         found: Some(FxHashMap::default()),
     };
-    let mut doc = 0u32;
-    for (field, places) in tables.into_iter().zip(places) {
-        for place in 0..field.ends.len() {
-            let start = values.len();
-            if kind == FieldKind::Text {
-                values.extend(field.of(place).iter().map(|&v| f64::from(places[v as usize])));
-                values[start..].sort_unstable_by(f64::total_cmp);
-            } else {
-                values.extend_from_slice(field.of(place));
+    // With one value at most, there is one for every document in the end.
+    let fill_missing = !has_several && count < docs as usize;
+    let mut one_each = Vec::with_capacity(if fill_missing { docs as usize } else { 0 });
+    let (mut doc, mut start) = (0u32, 0);
+    for ((source, _), &end) in places().zip(&ends) {
+        let of_doc = &mut values[start..end as usize];
+        if is_text {
+            let new_places = &used[source];
+            for at in &mut *of_doc {
+                *at = f64::from(new_places.get(*at as u32));
             }
-            values[start..].iter().for_each(|&value| sets.add(value, doc));
-            if values.len() > start {
-                present[doc as usize / 8] |= 1 << (doc % 8);
-            } else if !has_several {
-                values.push(f64::NAN);
-            }
-            if has_several {
-                ends.push(values.len() as f64);
-            }
-            doc += 1;
+            of_doc.sort_unstable_by(f64::total_cmp);
         }
+        for &value in &*of_doc {
+            sets.add(value, doc);
+        }
+        if !of_doc.is_empty() {
+            present[doc as usize / 8] |= 1 << (doc % 8);
+        }
+        if fill_missing {
+            one_each.push(of_doc.first().copied().unwrap_or(f64::NAN));
+        }
+        start = end as usize;
+        doc += 1;
     }
     if doc != docs {
         return Err(io::Error::other("own fields of other documents than those of the segment"));
     }
     if has_several {
+        let ends: Vec<f64> = ends.into_iter().map(f64::from).collect();
         parts.push((Is::Ends, column::pack(&ends)?));
         parts.push((Is::Present, present));
     } else if count < docs as usize {
         // What is missing takes a value of its block, so that it needs no room there.
-        for block in values.chunks_mut(BLOCK) {
+        for block in one_each.chunks_mut(BLOCK) {
             let known = block.iter().copied().find(|value| !value.is_nan()).unwrap_or(0.0);
             block.iter_mut().filter(|value| value.is_nan()).for_each(|value| *value = known);
         }
         parts.push((Is::Present, present));
     }
-    parts.push((Is::Values, column::pack(&values)?));
+    parts.push((Is::Values, column::pack(if fill_missing { &one_each } else { &values })?));
     if let Some(found) = sets.finish() {
         let (mut bytes, mut ends) = (Vec::new(), Vec::with_capacity(found.len()));
         let numbers: Vec<f64> = found.iter().map(|(value, _)| *value).collect();
@@ -303,18 +428,51 @@ impl OwnFile {
         self.file.all().map(drop)
     }
 
+    /// Whether it has the fields of these settings, and the same of them order the disk.
+    pub(crate) fn fits(&self, schema: &IndexSchema) -> bool {
+        let names = self.names.iter().map(String::as_str);
+        let wanted = schema.fields.own.iter().map(|(name, kind)| (name, kind as u8));
+        self.order == schema.fields.disk_places()
+            && names.zip(self.kinds.iter().copied()).eq(wanted)
+    }
+
     fn place_of(&self, (name, kind): (&str, FieldKind)) -> Option<usize> {
         let mut fields = self.names.iter().zip(&self.kinds);
         fields.position(|(own, of)| own == name && *of == kind as u8)
     }
 
-    /// A field. The first call reads all of its bytes, and ends the request when they have changed.
-    pub(crate) fn field(&self, at: usize) -> Option<OwnColumn<'_>> {
-        self.is_right.get(at)?.get_or_init(|| {
+    /// Whether own fields decide where a document goes among equal ones.
+    pub(crate) fn is_ordered(&self) -> bool {
+        self.order.iter().any(Option::is_some)
+    }
+
+    fn read_once(&self, at: usize) -> Option<&()> {
+        let read = || {
             for part in self.parts[at].iter().flatten() {
                 self.file.slice(part.start, part.len());
             }
-        });
+        };
+        Some(self.is_right.get(at)?.get_or_init(read))
+    }
+
+    /// The key for the largest value of a document in a field of numbers or dates, without opening the rest of the
+    /// field, which takes longer than this. `None` when there is no such field.
+    pub(super) fn key_of_largest(&self, at: usize, doc: u32) -> Option<u64> {
+        self.read_once(at)?;
+        let part = |is: Is| self.parts[at][is as usize].clone().map(|at| &self.file.raw()[at]);
+        let column = |is| part(is).and_then(Column::open);
+        let (values, doc) = (column(Is::Values)?, doc as usize);
+        if let Some(ends) = column(Is::Ends) {
+            let of_doc = part_of(ends, doc);
+            return Some(number_key((!of_doc.is_empty()).then(|| values.get(of_doc.end - 1))));
+        }
+        let has_value = |bits: &[u8]| bits[doc / 8] >> (doc % 8) & 1 == 1;
+        Some(number_key(part(Is::Present).is_none_or(has_value).then(|| values.get(doc))))
+    }
+
+    /// A field. The first call reads all of its bytes, and ends the request when they have changed.
+    pub(crate) fn field(&self, at: usize) -> Option<OwnColumn<'_>> {
+        self.read_once(at)?;
         let part = |is: Is| self.parts[at][is as usize].clone().map(|at| &self.file.raw()[at]);
         let column = |is| part(is).and_then(Column::open);
         Some(OwnColumn {
@@ -378,6 +536,11 @@ impl<'a> OwnColumn<'a> {
 
     pub(super) const fn ranks(&self) -> Option<Column<'a>> {
         self.ranks
+    }
+
+    /// Whether every document has one value.
+    pub(super) const fn has_one_each(&self) -> bool {
+        self.ends.is_none() && self.present.is_none()
     }
 
     /// The documents that have a value, unless all have one.
@@ -558,8 +721,42 @@ mod tests {
             );
             tables[usize::from(doc > 170)].push(&schema, [""; 3], &extra).unwrap();
         }
-        write(dir, &schema, 300, tables.into()).unwrap();
+        let sources = tables.each_ref().map(Source::Table);
+        let places = || (0..300).map(|doc| if doc < 171 { (0, doc) } else { (1, doc - 171) });
+        write(dir, &schema, 300, &sources, &|| Box::new(places())).unwrap();
         OwnFile::open(Checked::unchecked(&dir.join(FILE)).unwrap(), KINDS.len(), 300).unwrap()
+    }
+
+    #[test]
+    fn a_part_keeps_only_the_texts_of_its_documents() {
+        let dir = std::env::temp_dir().join(format!("talon_own_part_{}", std::process::id()));
+        let part = dir.join("part");
+        std::fs::create_dir_all(&part).unwrap();
+        let schema =
+            IndexSchema { fields: FieldList::new(KINDS).unwrap(), ..IndexSchema::default() };
+        let file = written(&dir);
+        let sources = [Source::Segment(&file), Source::Segment(&file)];
+        let columns: Vec<_> = sources.iter().map(|&s| Values::of(s, 0)).collect();
+        let mut used =
+            [TextPlaces::new(columns[0].as_ref(), 1), TextPlaces::new(columns[1].as_ref(), 0)];
+        let mut one = file.field(0).unwrap().reader();
+        used[0].set(one.read(1)[0] as u32, 0);
+        assert_eq!(sort_texts(&columns, &mut used), ["text 1"]);
+        let sizes = used.map(|map| match map {
+            TextPlaces::Whole(slots) => slots.len(),
+            TextPlaces::Part(slots) => slots.len(),
+        });
+        assert_eq!(sizes, [1, 0]);
+        let mut table = Table::default();
+        table
+            .push(&schema, [""; 3], r#"{"one":"text 1","several":["a1","b"],"few":1,"many":0.125}"#)
+            .unwrap();
+        write(&part, &schema, 1, &[Source::Table(&table)], &|| Box::new([(0, 0)].into_iter()))
+            .unwrap();
+        let expected = std::fs::read(part.join(FILE)).unwrap();
+        write(&part, &schema, 1, &sources, &|| Box::new([(0, 1)].into_iter())).unwrap();
+        assert_eq!(std::fs::read(part.join(FILE)).unwrap(), expected);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

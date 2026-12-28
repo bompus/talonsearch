@@ -3,8 +3,8 @@
 use super::{
     DiskOrder, FieldKind, OwnFields, MAX_TEXT_VALUE_BYTES, MAX_VALUES_PER_FIELD, SORTED_BY,
 };
-use crate::json::{changed_number, has_doubtful};
-use crate::mapping::{kind_of, MAX_JS_INTEGER};
+use crate::json::{changed_number, fields_of, has_doubtful, is_too_deep};
+use crate::mapping::{kind_of, AnyGiven, Given, MAX_JS_INTEGER};
 use crate::number::{self, Read};
 use crate::segment::pack_status_key;
 use serde::de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor};
@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::fmt;
+use std::ops::Deref;
 
 const NO_MOMENT: &str = "a number is a date only as the seconds or milliseconds since 1970 of a day after March 1973; send others as \"1970-01-31\", and null for none";
 
@@ -20,8 +21,42 @@ const DAY: i64 = 86_400_000;
 /// The values of one field of a document, each once and in order. Without any, it has none.
 #[derive(Debug, PartialEq)]
 pub(crate) enum Values<'a> {
-    Texts(Vec<Cow<'a, str>>),
-    Numbers(Vec<f64>),
+    Texts(List<Cow<'a, str>>),
+    Numbers(List<f64>),
+}
+
+/// Most documents have one value in a field, which needs no memory of its own.
+#[derive(Debug, PartialEq)]
+pub(crate) enum List<T> {
+    One([T; 1]),
+    Any(Vec<T>),
+}
+
+impl<T> Deref for List<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        match self {
+            Self::One(one) => one,
+            Self::Any(list) => list,
+        }
+    }
+}
+
+/// The values of a field that has one text or number of the usual kind. Gives back what takes a closer look.
+fn read_one(kind: FieldKind, given: Given<'_>) -> Result<Values<'_>, Given<'_>> {
+    match given {
+        Given::Text(text)
+            if kind == FieldKind::Text && (1..=MAX_TEXT_VALUE_BYTES).contains(&text.len()) =>
+        {
+            Ok(Values::Texts(List::One([text])))
+        }
+        Given::Other(Value::Number(ref number)) if kind == FieldKind::Number => {
+            let small = number.as_f64().filter(|number| number.abs() < number::EXACT);
+            small.map(|number| Values::Numbers(List::One([number + 0.0]))).ok_or(given)
+        }
+        _ => Err(given),
+    }
 }
 
 /// The number that a value stands for, and with a date without a time the last moment of it. `None` for
@@ -321,7 +356,7 @@ pub(crate) fn read(kind: FieldKind, value: &Value, js: bool) -> Result<Values<'_
         texts.sort_unstable();
         texts.dedup();
         let count = texts.len();
-        (Values::Texts(texts), count)
+        (Values::Texts(List::Any(texts)), count)
     } else {
         let mut numbers = Vec::with_capacity(list.len());
         for value in given {
@@ -334,7 +369,7 @@ pub(crate) fn read(kind: FieldKind, value: &Value, js: bool) -> Result<Values<'_
         numbers.sort_unstable_by(f64::total_cmp);
         numbers.dedup();
         let count = numbers.len();
-        (Values::Numbers(numbers), count)
+        (Values::Numbers(List::Any(numbers)), count)
     };
     if count > MAX_VALUES_PER_FIELD {
         return Err(format!(
@@ -352,9 +387,7 @@ fn is_no_day(first: f64, last: f64) -> bool {
 /// For [`crate::DocMapper::plain_values`].
 pub(crate) fn plain_values(kind: FieldKind, value: &Value) -> Vec<Value> {
     match read(kind, value, false) {
-        Ok(Values::Texts(texts)) => {
-            texts.into_iter().map(|t| Value::from(t.into_owned())).collect()
-        }
+        Ok(Values::Texts(texts)) => texts.iter().map(|text| Value::from(text.as_ref())).collect(),
         Ok(Values::Numbers(numbers)) => {
             let plain = |&n| match super::to_value(kind, n) {
                 // Those with thousandths have more characters.
@@ -371,6 +404,17 @@ pub(crate) fn plain_values(kind: FieldKind, value: &Value) -> Vec<Value> {
 
 /// Checks a value of the field `name` in a document.
 pub(crate) fn check(name: &str, kind: FieldKind, value: &Value, js: bool) -> Result<(), String> {
+    // Most have one value of the usual kind.
+    let is_right = match value {
+        Value::String(text) => kind == FieldKind::Text && text.len() <= MAX_TEXT_VALUE_BYTES,
+        Value::Number(number) if kind == FieldKind::Number => {
+            number.as_f64().is_some_and(|number| number.abs() < number::EXACT)
+        }
+        _ => false,
+    };
+    if is_right {
+        return Ok(());
+    }
     read(kind, value, js).map(drop).map_err(|why| format!("`{name}` {why}"))
 }
 
@@ -447,74 +491,62 @@ impl<'de> Deserialize<'de> for Skipped {
 pub(crate) fn read_extra(
     fields: &OwnFields,
     extra: &str,
-    each: impl FnMut(usize, Values<'_>),
+    mut each: impl FnMut(usize, Values<'_>),
 ) -> Result<(), String> {
-    struct Extra<'a, F> {
-        fields: &'a OwnFields,
-        json: &'a str,
-        each: F,
-    }
-    impl<'de, F: FnMut(usize, Values<'_>)> DeserializeSeed<'de> for Extra<'_, F> {
-        type Value = Result<(), String>;
-
-        fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-            d.deserialize_map(self)
-        }
-    }
-    impl<'de, F: FnMut(usize, Values<'_>)> Visitor<'de> for Extra<'_, F> {
-        type Value = Result<(), String>;
-
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("an object")
-        }
-
-        fn visit_map<A: MapAccess<'de>>(mut self, mut map: A) -> Result<Self::Value, A::Error> {
-            let (mut done, mut is_doubtful, mut seen) = (Ok(()), false, 0u128);
-            while let Some(name) = map.next_key::<Name<'de>>()? {
-                let Some((at, kind)) = self.fields.find(&name.0) else {
-                    map.next_value::<Skipped>()?;
-                    continue;
-                };
-                // `parse_extra` would show the last value only, and a filter find both.
-                if seen >> at & 1 == 1 {
-                    return Err(A::Error::custom(format!("duplicate field `{}`", name.0)));
-                }
-                seen |= 1 << at;
-                let value = map.next_value()?;
-                is_doubtful |= has_doubtful(&value);
-                match read(kind, &value, false) {
-                    Ok(values) => (self.each)(at, values),
-                    Err(why) if done.is_ok() => done = Err(format!("`{}` {why}", name.0)),
-                    Err(_) => {}
-                }
-            }
-            // Of a document that a program made by itself. All others were read with a look at this.
-            if is_doubtful && done.is_ok() {
-                if let Some(number) = changed_number(self.json.as_bytes()) {
-                    done = Err(format!(
-                        "{number} has more digits than a number keeps exactly; send it as text"
-                    ));
-                }
-            }
-            Ok(done)
-        }
-    }
-    #[derive(Deserialize)]
-    struct Name<'a>(#[serde(borrow)] Cow<'a, str>);
-
     if fields.is_empty() || extra.is_empty() {
         return Ok(());
     }
-    let mut read = serde_json::Deserializer::from_str(extra);
-    Extra { fields, json: extra, each }
-        .deserialize(&mut read)
-        .and_then(|done| read.end().map(|()| done))
-        .unwrap_or_else(|e| Err(format!("the extra fields of a document cannot be read: {e}")))
+    let wrong = |e| format!("the extra fields of a document cannot be read: {e}");
+    let (mut done, mut is_doubtful, mut seen) = (Ok(()), false, 0u128);
+    for (name, json) in fields_of(extra).map_err(wrong)? {
+        let Some((at, kind)) = fields.find(&name) else {
+            if !json.starts_with('"') || json.contains('\\') {
+                serde_json::from_str::<Skipped>(json).map_err(wrong)?;
+                if is_too_deep(json.as_bytes()) {
+                    return Err(wrong(serde_json::Error::custom("recursion limit exceeded")));
+                }
+            }
+            continue;
+        };
+        // `parse_extra` would show the last value only, and a filter find both.
+        if seen >> at & 1 == 1 {
+            return Err(wrong(serde_json::Error::custom(format!("duplicate field `{name}`"))));
+        }
+        seen |= 1 << at;
+        let text = json.strip_prefix('"').and_then(|text| text.strip_suffix('"'));
+        let given = if let Some(text) = text.filter(|text| !text.contains('\\')) {
+            Given::Text(text.into())
+        } else {
+            let mut value = serde_json::Deserializer::from_str(json);
+            AnyGiven::<true>.deserialize(&mut value).map_err(wrong)?
+        };
+        is_doubtful |= matches!(&given, Given::Other(value) if has_doubtful(value));
+        let value = match read_one(kind, given) {
+            Ok(values) => {
+                each(at, values);
+                continue;
+            }
+            Err(given) => Value::from(given),
+        };
+        match read(kind, &value, false) {
+            Ok(values) => each(at, values),
+            Err(why) if done.is_ok() => done = Err(format!("`{name}` {why}")),
+            Err(_) => {}
+        }
+    }
+    // Of a document that a program made by itself. All others were read with a look at this.
+    if is_doubtful && done.is_ok() {
+        if let Some(number) = changed_number(extra.as_bytes()) {
+            done = Err(format!(
+                "{number} has more digits than a number keeps exactly; send it as text"
+            ));
+        }
+    }
+    done
 }
 
-/// Where a document goes among those with the same customer, status and year: by its fields in
-/// `disk_places`. Texts that are equal are together, numbers and dates begin with the largest. All 0
-/// without that setting.
+/// Where a document goes among those of the same customer: by its fields in `disk_places`. Texts that
+/// are equal are together, numbers and dates begin with the largest.
 pub(crate) type SortKey = [u64; SORTED_BY];
 
 /// The part of a key for the first text and the largest number of a document. Without a value it is the
@@ -759,9 +791,12 @@ mod tests {
     fn lists_have_each_value_once_and_empty_ones_are_none() {
         let list = json!(["b", null, "a", "", "b", 7, true]);
         let texts = ["7", "a", "b", "true"].map(Cow::from).to_vec();
-        assert_eq!(read(FieldKind::Text, &list, false), Ok(Values::Texts(texts)));
+        assert_eq!(read(FieldKind::Text, &list, false), Ok(Values::Texts(List::Any(texts))));
         let list = json!([3, "1", null, "", 3.0]);
-        assert_eq!(read(FieldKind::Number, &list, false), Ok(Values::Numbers(vec![1.0, 3.0])));
+        assert_eq!(
+            read(FieldKind::Number, &list, false),
+            Ok(Values::Numbers(List::Any(vec![1.0, 3.0])))
+        );
         for none in [json!(null), json!(""), json!([]), json!([null, ""])] {
             for kind in FieldKind::ALL {
                 let count = match read(kind, &none, false).unwrap() {

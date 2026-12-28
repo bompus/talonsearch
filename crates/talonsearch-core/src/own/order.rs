@@ -6,7 +6,7 @@
 //! Texts are compared as words are searched, in lower case and without accents, because a reader looks for
 //! "Ärzte" beside "Arzt" and not after "Zebra".
 
-use super::bits::Words;
+use super::bits::{self, Words};
 use super::file::OwnColumn;
 use super::filter::Check;
 use super::segment::narrow_by;
@@ -121,6 +121,39 @@ impl Best {
     }
 }
 
+/// The first of documents that only their ties tell apart.
+struct FirstTies {
+    count: usize,
+    heap: BinaryHeap<(u64, u32)>,
+}
+
+impl FirstTies {
+    fn new(count: usize) -> Self {
+        Self { count, heap: BinaryHeap::with_capacity(count.min(4096) + 1) }
+    }
+
+    #[inline]
+    fn offer(&mut self, tie: u64, doc: u32) {
+        if self.heap.len() < self.count || self.heap.peek().is_some_and(|last| tie < last.0) {
+            self.put(tie, doc);
+        }
+    }
+
+    /// Apart from `offer`, which refuses most documents.
+    #[inline(never)]
+    fn put(&mut self, tie: u64, doc: u32) {
+        if self.heap.len() < self.count {
+            self.heap.push((tie, doc));
+        } else if let Some(mut last) = self.heap.peek_mut() {
+            *last = (tie, doc);
+        }
+    }
+
+    fn docs(self) -> Vec<u32> {
+        self.heap.into_sorted_vec().into_iter().map(|(_, doc)| doc).collect()
+    }
+}
+
 /// A value to sort by, as all segments and tables compare it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum SortValue {
@@ -163,6 +196,8 @@ thread_local! {
     /// How often `TableOrder::new` put all texts of a table in order, and how often `SegmentOrder::values`
     /// read those of a document.
     pub(crate) static READS: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
+    /// How many documents were passed in the order of their IDs.
+    pub(crate) static PASSED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// What a search is sorted by.
@@ -340,7 +375,11 @@ impl<'a> SegmentOrder<'a> {
     }
 
     fn tie(&self, doc: u32) -> u64 {
-        self.order.tie(self.seg.external_id(doc), u64::from(doc))
+        match self.order.by_id() {
+            // Without a look at the ID.
+            None => u64::from(doc),
+            Some(_) => self.order.tie(self.seg.external_id(doc), 0),
+        }
     }
 
     /// The entry of a document whose keys up to `known` are given.
@@ -388,7 +427,6 @@ impl<'a> SegmentOrder<'a> {
             return docs.iter().take(count).collect();
         };
         let is_after = |&doc: &u32| after.is_none_or(|after| after.is_before_tie(self.tie(doc)));
-        let all = self.seg.meta.doc_count as usize;
         if self.seg.docids_monotonic() {
             let docs = docs.iter();
             return if descending {
@@ -397,30 +435,67 @@ impl<'a> SegmentOrder<'a> {
                 self.ticks.each(docs).filter(is_after).take(count).collect()
             };
         }
-        // With many documents, going through all in the order of their IDs meets enough of them sooner
-        // than reading the ID of each.
-        let len = docs.len();
-        if after.is_none() && (count as u64).min(len) * (all as u64) < len * len {
-            let in_order = self
-                .ticks
-                .each(0..all)
-                .map(|n| self.seg.doc_at_id_rank(if descending { all - 1 - n } else { n }));
+        if after.is_none() && self.are_many(docs.len(), count) {
+            let in_order = self.all_by_id(descending);
             return in_order.filter(|&doc| docs.contains(doc)).take(count).collect();
         }
-        let mut heap: BinaryHeap<(u64, u32)> = BinaryHeap::with_capacity(count.min(4096) + 1);
+        let mut first = FirstTies::new(count);
         for docs in self.ticks.pieces(docs) {
-            for doc in docs.filter(is_after) {
-                let tie = self.tie(doc);
-                if heap.len() < count {
-                    heap.push((tie, doc));
-                } else if let Some(mut last) = heap.peek_mut() {
-                    if tie < last.0 {
-                        *last = (tie, doc);
-                    }
-                }
+            docs.filter(is_after).for_each(|doc| first.offer(self.tie(doc), doc));
+        }
+        first.docs()
+    }
+
+    /// All documents of the segment in the order of their IDs.
+    fn all_by_id(&self, descending: bool) -> impl Iterator<Item = u32> + '_ {
+        let all = self.seg.meta.doc_count as usize;
+        self.ticks
+            .each(0..all)
+            .inspect(|_| {
+                #[cfg(test)]
+                PASSED.set(PASSED.get() + 1);
+            })
+            .map(move |n| self.seg.doc_at_id_rank(if descending { all - 1 - n } else { n }))
+    }
+
+    /// Whether going through all documents in the order of their IDs meets `count` of `len` sooner than reading
+    /// the ID of each.
+    fn are_many(&self, len: u64, count: usize) -> bool {
+        (count as u64).min(len) * u64::from(self.seg.meta.doc_count) < len * len
+    }
+
+    /// `first_by_tie` for those of a stored set that were found.
+    fn first_of_set(
+        &self,
+        set: &[u8],
+        (found, all): (&Words, u64),
+        count: usize,
+        after: Option<Begin>,
+    ) -> Vec<u32> {
+        // At most so many, as counting those that were found takes as long as reading them.
+        let len = bits::len(set).min(all);
+        if self.are_many(len, count) {
+            let by_id =
+                self.order.by_id().filter(|_| after.is_none() && !self.seg.docids_monotonic());
+            let Some(descending) = by_id else {
+                return self.first_by_tie(&found.docs_in(set), count, after);
+            };
+            // Of a large set, few can have been found. Looking for those among all documents would take long.
+            if self.are_many(found.count_in(set), count) {
+                let is_in = |&doc: &u32| found.has(doc) && bits::has(set, doc);
+                return self.all_by_id(descending).filter(is_in).take(count).collect();
             }
         }
-        heap.into_sorted_vec().into_iter().map(|(_, doc)| doc).collect()
+        // Few enough for one look before them.
+        self.ticks.tick_list(len as u32);
+        let mut first = FirstTies::new(count);
+        found.each_in(set, |doc| {
+            let tie = self.tie(doc);
+            if after.is_none_or(|after| after.is_before_tie(tie)) {
+                first.offer(tie, doc);
+            }
+        });
+        first.docs()
     }
 
     /// Goes through the values in order, so that it ends when there are enough documents.
@@ -433,33 +508,44 @@ impl<'a> SegmentOrder<'a> {
     ) -> Vec<u32> {
         let mut out = Vec::new();
         let begins_at = after.map_or(f64::NEG_INFINITY, |begin| begin.after.keys[0]);
-        let mut add = |key: f64, docs: &RoaringBitmap| {
-            let left = count - out.len();
-            if self.columns.len() == 1 {
-                // Only the documents with the value of the last hit can come before it.
-                let after = after.filter(|begin| begin.after.keys[0].to_bits() == key.to_bits());
-                out.extend(self.first_by_tie(docs, left, after));
-            } else {
-                let mut best = Best::new(left, after);
-                for docs in self.ticks.pieces(docs) {
-                    docs.for_each(|doc| best.offer(self.entry(doc, &[key])));
-                }
-                out.extend(docs_of(best));
-            }
-            out.len() < count
-        };
-        let mut left = true;
+        let words = found.words();
+        // Only the documents with the value of the last hit can come before it.
+        let after_equal =
+            |key: f64| after.filter(|begin| begin.after.keys[0].to_bits() == key.to_bits());
         first.column.for_each_set_until(first.descending, |value, set| {
             self.ticks.tick_list(set.len() as u32 / 2);
-            let key = directed(value, first.descending);
+            let (key, left) = (directed(value, first.descending), count - out.len());
             if key >= begins_at {
-                left = add(key, &found.words().docs_in(set));
+                if self.columns.len() == 1 {
+                    out.extend(self.first_of_set(
+                        set,
+                        (words, found.docs.len()),
+                        left,
+                        after_equal(key),
+                    ));
+                } else {
+                    let (mut best, mut n) = (Best::new(left, after), 0);
+                    words.each_in(set, |doc| {
+                        self.ticks.turn(n);
+                        n += 1;
+                        best.offer(self.entry(doc, &[key]));
+                    });
+                    out.extend(docs_of(best));
+                }
             }
-            left
+            out.len() < count
         });
-        if left {
-            if let Some(present) = first.column.present_docs() {
-                add(NO_VALUE, &(&*found.docs - present));
+        let left = count - out.len();
+        if let Some(present) = first.column.present_docs().filter(|_| left > 0) {
+            let docs = &*found.docs - present;
+            if self.columns.len() == 1 {
+                out.extend(self.first_by_tie(&docs, left, after_equal(NO_VALUE)));
+            } else {
+                let mut best = Best::new(left, after);
+                for docs in self.ticks.pieces(&docs) {
+                    docs.for_each(|doc| best.offer(self.entry(doc, &[NO_VALUE])));
+                }
+                out.extend(docs_of(best));
             }
         }
         out
