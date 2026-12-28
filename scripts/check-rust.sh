@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# A temporary folder of its own for all that the tests leave.
+if [[ "${TMPDIR:-}" != */talon_check_* ]]; then
+  exec bun "$(dirname "$0")/own-temp.ts" bash "$0" "$@"
+fi
+
 # Clear git hook env vars so cargo tests running temp repos never target the outer repo.
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
 

@@ -2,15 +2,15 @@
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
-import { makeFolder } from "./folders.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "../../..");
 export const exe = process.platform === "win32" ? ".exe" : "";
 export const BIN = path.join(REPO_ROOT, `target/release/talonsearch${exe}`);
 
 /** One for all tests of the process. */
-export const tmpDir = makeFolder();
+export const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "talon_cli_test_"));
 
 export function project(name: string, config?: unknown): string {
   const dir = path.join(tmpDir, name);

@@ -34,6 +34,8 @@ bun run check
 10. `bench/render-charts.ts --check` (charts match it too)
 11. `bun test --timeout 30000 --parallel packages/talonsearch/test/ conformance/` (TypeScript client, hybrid sync, and conformance tests)
 
+The Rust, client and TypeScript tests and `bench:count` each run with a temporary folder of their own, `talon_check_<process number>_…`, which is removed when they end, fail or are stopped (`scripts/own-temp.ts`). So a test need not remove its files. After `kill -9`, and after Ctrl+C in `bun test`, the next run removes the folder and, on Linux, ends the programs that were left. The folder lies where `TMPDIR` says, otherwise in `/var/tmp`.
+
 These run separately:
 
 ```sh

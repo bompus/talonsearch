@@ -11,6 +11,7 @@ import os from "node:os";
 import path from "node:path";
 import { generateProtocolV2Corpus } from "./corpus.ts";
 import { ensureReleaseNative } from "./measure.ts";
+import { hasOwnTemp, runInOwnTemp } from "../scripts/own-temp.ts";
 
 const DOCS = 100_000;
 const WRITTEN = 5_000;
@@ -144,55 +145,54 @@ function fastCore(): string {
 }
 
 function compare(older: string, limit: number): boolean {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "talon_count_"));
-  try {
-    const corpus = path.join(tmp, "corpus.jsonl");
-    generateProtocolV2Corpus(corpus, DOCS + (SEGMENTS + 1) * SMALL + WRITTEN);
-    const lines = fs.readFileSync(corpus, "utf8").trimEnd().split("\n");
-    fs.writeFileSync(corpus, `${lines.slice(0, DOCS).join("\n")}\n`);
-    fs.writeFileSync(path.join(tmp, "more.json"), `[${lines.slice(DOCS).join(",")}]`);
-    // The build can replace it, when it lies in this checkout.
-    const kept = path.join(tmp, "older.so");
-    fs.copyFileSync(older, kept);
-    ensureReleaseNative();
-    const least = [kept, ownLibrary].map((library) => {
-      const best: Record<string, number> = {};
-      for (let round = 0; round < ROUNDS; round++) {
-        const self = ["bun", import.meta.path, "--one", library, tmp];
-        const run = spawnSync("taskset", ["-c", fastCore(), ...self], { encoding: "utf8" });
-        if (run.status !== 0) {
-          throw new Error(`cannot count ${library}: ${run.error ?? run.stderr}`);
-        }
-        for (const [name, n] of Object.entries(JSON.parse(run.stdout) as Record<string, number>)) {
-          best[name] = Math.min(best[name] ?? Infinity, n);
-        }
-        fs.rmSync(path.join(tmp, "index"), { recursive: true });
+  const tmp = os.tmpdir();
+  const corpus = path.join(tmp, "corpus.jsonl");
+  generateProtocolV2Corpus(corpus, DOCS + (SEGMENTS + 1) * SMALL + WRITTEN);
+  const lines = fs.readFileSync(corpus, "utf8").trimEnd().split("\n");
+  fs.writeFileSync(corpus, `${lines.slice(0, DOCS).join("\n")}\n`);
+  fs.writeFileSync(path.join(tmp, "more.json"), `[${lines.slice(DOCS).join(",")}]`);
+  // The build can replace it, when it lies in this checkout.
+  const kept = path.join(tmp, "older.so");
+  fs.copyFileSync(older, kept);
+  ensureReleaseNative();
+  const least = [kept, ownLibrary].map((library) => {
+    const best: Record<string, number> = {};
+    for (let round = 0; round < ROUNDS; round++) {
+      const self = ["bun", import.meta.path, "--one", library, tmp];
+      const run = spawnSync("taskset", ["-c", fastCore(), ...self], { encoding: "utf8" });
+      if (run.status !== 0) {
+        throw new Error(`cannot count ${library}: ${run.error ?? run.stderr}`);
       }
-      return best;
-    });
-    const [then, now] = least as [Record<string, number>, Record<string, number>];
-    const line = (name: string, ...rest: string[]) =>
-      console.log(name.padEnd(20) + rest.map((cell) => cell.padStart(16)).join(""));
-    line("instructions", "older", "this", "change");
-    let isWithin = true;
-    for (const [name, n] of Object.entries(now)) {
-      const percent = (n / then[name]! - 1) * 100;
-      const isMore = percent > limit;
-      isWithin &&= !isMore;
-      const change = `${percent < 0 ? "" : "+"}${percent.toFixed(2)}%`;
-      const [a, b] = [then[name]!, n].map((x) => x.toLocaleString("en-US")) as [string, string];
-      line(name, a, b, change, ...(isMore ? ["MORE WORK"] : []));
+      for (const [name, n] of Object.entries(JSON.parse(run.stdout) as Record<string, number>)) {
+        best[name] = Math.min(best[name] ?? Infinity, n);
+      }
+      fs.rmSync(path.join(tmp, "index"), { recursive: true });
     }
-    return isWithin;
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+    return best;
+  });
+  const [then, now] = least as [Record<string, number>, Record<string, number>];
+  const line = (name: string, ...rest: string[]) =>
+    console.log(name.padEnd(20) + rest.map((cell) => cell.padStart(16)).join(""));
+  line("instructions", "older", "this", "change");
+  let isWithin = true;
+  for (const [name, n] of Object.entries(now)) {
+    const percent = (n / then[name]! - 1) * 100;
+    const isMore = percent > limit;
+    isWithin &&= !isMore;
+    const change = `${percent < 0 ? "" : "+"}${percent.toFixed(2)}%`;
+    const [a, b] = [then[name]!, n].map((x) => x.toLocaleString("en-US")) as [string, string];
+    line(name, a, b, change, ...(isMore ? ["MORE WORK"] : []));
   }
+  return isWithin;
 }
 
 const args = process.argv.slice(2);
 if (args[0] === "--one") {
   console.log(JSON.stringify(countAll(args[1]!, args[2]!)));
   process.exit(0);
+}
+if (!hasOwnTemp()) {
+  process.exit(await runInOwnTemp(process.execPath, [import.meta.path, ...args]));
 }
 const at = args.indexOf("--limit");
 const limit = at < 0 ? 0.5 : Number(args[at + 1]);

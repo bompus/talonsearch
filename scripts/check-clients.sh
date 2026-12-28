@@ -3,6 +3,10 @@
 # release binaries in target/release (scripts/ensure-native.mjs builds them). A client whose
 # language is not installed is skipped with a notice; with CI=true a missing language fails.
 set -euo pipefail
+# A temporary folder of its own for all that the tests leave.
+if [[ "${TMPDIR:-}" != */talon_check_* ]]; then
+  exec bun "$(dirname "$0")/own-temp.ts" bash "$0" "$@"
+fi
 cd "$(dirname "$0")/.."
 
 # The live example shows these clients. It runs in a browser, so its types are not those of the root.
