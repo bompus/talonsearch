@@ -1,0 +1,47 @@
+name: Speed
+
+# Counts processor instructions and peak memory for 26 search, filter, write and merge cases against
+# the last release tag (or the fixed base commit in bench/count-accepted.json before the first
+# release). Runs on ARM because GitHub's x64 runners do not expose hardware instruction counters.
+# While the repository is private, jobs run only via workflow_dispatch to avoid paid Actions minutes.
+on:
+  pull_request:
+    paths:
+      - crates/**
+      - native/**
+      - .cargo/**
+      - Cargo.toml
+      - Cargo.lock
+      - bench/count*
+      - bench/corpus.ts
+      - bench/measure.ts
+      - scripts/check-last-release.ts
+      - .github/workflows/speed.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  count:
+    name: Instructions and memory against base
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+      - name: Enable user-space instruction counters
+        run: sudo sysctl kernel.perf_event_paranoid=2
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - name: Count instructions and peak memory against base
+        run: bun bench/count-ci.ts

@@ -4,6 +4,7 @@
 // clients. Then compares the most memory of imports, a merge and searches. Needs Linux and a C library built with
 // `bun run build:native` for each side.
 // Usage: bun bench/count.ts <older libtalonsearch_ffi.so> [--limit <percent, 0.5 unless given>] [--record[=<file>]]
+//        [--lib <this libtalonsearch_ffi.so>] [--no-build] [--accepted <file> --base-ref <ref>]
 // Exits 1 when a row of instructions grew by more than the limit, or one of memory by more than its own.
 import { cc, CString, dlopen, type Pointer } from "bun:ffi";
 import { spawnSync } from "node:child_process";
@@ -21,6 +22,7 @@ import { ensureReleaseNative } from "./measure.ts";
 import {
   assertCleanReleaseInputs,
   COUNT_LIMIT_PERCENT,
+  INSTRUCTION_ROWS,
   MEMORY_ROWS,
   recordLastReleaseSection,
   usesMoreMemory,
@@ -346,11 +348,65 @@ function memoryOf(libraries: readonly string[], tmp: string): Counts[] {
   return [then, now];
 }
 
+export interface AcceptedLimits {
+  instructions: Record<string, number>;
+  memory: Record<string, number>;
+}
+
+const KNOWN_INSTRUCTION_ROWS = new Set<string>(INSTRUCTION_ROWS);
+const KNOWN_MEMORY_ROWS = new Set<string>(MEMORY_ROWS);
+
+/** Reads row-specific regression ceilings for `baseRef` from a count-accepted.json file. */
+export function parseAcceptedLimits(raw: unknown, baseRef: string, source: string): AcceptedLimits {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`${source}: expected a JSON object`);
+  }
+  const acceptedRoot = (raw as { accepted?: unknown }).accepted;
+  if (acceptedRoot === undefined) {
+    return { instructions: {}, memory: {} };
+  }
+  if (!acceptedRoot || typeof acceptedRoot !== "object" || Array.isArray(acceptedRoot)) {
+    throw new Error(`${source}: "accepted" must be an object keyed by base ref`);
+  }
+  const forRef = (acceptedRoot as Record<string, unknown>)[baseRef];
+  if (forRef === undefined) {
+    return { instructions: {}, memory: {} };
+  }
+  if (!forRef || typeof forRef !== "object" || Array.isArray(forRef)) {
+    throw new Error(`${source}: accepted["${baseRef}"] must be an object`);
+  }
+  const instructions: Record<string, number> = {};
+  const memory: Record<string, number> = {};
+  for (const [key, value] of Object.entries(forRef as Record<string, unknown>)) {
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+      throw new Error(`${source}: accepted["${baseRef}"]["${key}"] must be a non-negative number`);
+    }
+    if (key.startsWith("instructions:")) {
+      const row = key.slice("instructions:".length);
+      if (!KNOWN_INSTRUCTION_ROWS.has(row)) {
+        throw new Error(`${source}: unknown instruction row "${row}" in "${key}"`);
+      }
+      instructions[row] = value;
+    } else if (key.startsWith("memory:")) {
+      const row = key.slice("memory:".length);
+      if (!KNOWN_MEMORY_ROWS.has(row)) {
+        throw new Error(`${source}: unknown memory row "${row}" in "${key}"`);
+      }
+      memory[row] = value;
+    } else {
+      throw new Error(
+        `${source}: accepted key "${key}" must start with "instructions:" or "memory:"`,
+      );
+    }
+  }
+  return { instructions, memory };
+}
+
 /** Prints a row for each count, and returns whether all are within the limit along with the recorded rows. */
 function show(
   title: string,
   counts: Counts[],
-  isMore: (then: number, now: number) => boolean,
+  isMore: (then: number, now: number, name: string) => boolean,
   digits: number,
 ): { isWithin: boolean; rows: Record<string, CountRow> } {
   const line = (name: string, ...rest: string[]) =>
@@ -363,7 +419,7 @@ function show(
   for (const [name, n] of Object.entries(now)) {
     const older = then[name]!;
     const percent = (n / older - 1) * 100;
-    const grew = isMore(older, n);
+    const grew = isMore(older, n, name);
     isWithin &&= !grew;
     rows[name] = {
       before: older,
@@ -387,9 +443,22 @@ function fastCore(): string {
   }
 }
 
-function compare(older: string, limit: number, record?: { file?: string }): boolean {
+interface CompareOptions {
+  limit: number;
+  record?: { file?: string };
+  library?: string;
+  noBuild?: boolean;
+  accepted?: AcceptedLimits;
+}
+
+function compare(older: string, options: CompareOptions): boolean {
+  const { limit, record, noBuild, accepted } = options;
+  const targetLibrary = options.library ?? ownLibrary;
   const root = path.resolve(import.meta.dir, "..");
   if (record) {
+    if (accepted) {
+      throw new Error("--record cannot be combined with --accepted");
+    }
     if (limit > COUNT_LIMIT_PERCENT) {
       throw new Error(
         `--record requires --limit <= ${COUNT_LIMIT_PERCENT} (got ${limit}); document accepted regressions under accepted in last-release.json instead`,
@@ -407,19 +476,21 @@ function compare(older: string, limit: number, record?: { file?: string }): bool
   // The build can replace it, when it lies in this checkout.
   const kept = path.join(tmp, "older.so");
   fs.copyFileSync(older, kept);
-  ensureReleaseNative();
+  if (!noBuild) {
+    ensureReleaseNative();
+  }
   let resolvedRecord:
     | { file?: string; previousTag: string; expectedInputs: ReleaseInputs }
     | undefined;
   if (record) {
     const { previousTag, inputs } = verifyRecordLibraries(
       root,
-      readBuildInfo(ownLibrary),
+      readBuildInfo(targetLibrary),
       readBuildInfo(kept),
     );
     resolvedRecord = { ...record, previousTag, expectedInputs: inputs };
   }
-  const libraries = [kept, ownLibrary];
+  const libraries = [kept, targetLibrary];
   const instructionsOf = (library: string): Counts => {
     const best: Counts = {};
     for (let round = 0; round < ROUNDS; round++) {
@@ -434,11 +505,22 @@ function compare(older: string, limit: number, record?: { file?: string }): bool
   const instructions = show(
     "instructions",
     libraries.map(instructionsOf),
-    (then, now) => (now / then - 1) * 100 > limit,
+    (then, now, name) => (now / then - 1) * 100 > (accepted?.instructions[name] ?? limit),
     0,
   );
   writeShortDocuments(tmp);
-  const memory = show("most memory, MiB", memoryOf(libraries, tmp), usesMoreMemory, 1);
+  const memory = show(
+    "most memory, MiB",
+    memoryOf(libraries, tmp),
+    (then, now, name) => {
+      const pct = accepted?.memory[name];
+      if (pct !== undefined) {
+        return now > then * (1 + pct / 100) && now > then + 4;
+      }
+      return usesMoreMemory(then, now);
+    },
+    1,
+  );
   if (resolvedRecord) {
     const saved = recordLastReleaseSection(
       root,
@@ -471,43 +553,76 @@ function writeShortDocuments(tmp: string): void {
   fs.writeFileSync(path.join(tmp, "one.jsonl"), '{"id":1}\n'.repeat(LINES_OF_ONE_ID));
 }
 
-const args = process.argv.slice(2);
-if (args[0] === "--one") {
-  console.log(JSON.stringify(countAll(args[1]!, args[2]!)));
-  process.exit(0);
-}
-if (args[0] === "--memory") {
-  work(args[3]!, args[1]!, args[2]!);
-  console.log(mostMemory());
-  process.exit(0);
-}
-if (!hasOwnTemp()) {
-  process.exit(await runInOwnTemp(process.execPath, [import.meta.path, ...args]));
-}
-let limit = COUNT_LIMIT_PERCENT;
-let older: string | undefined;
-let record: { file?: string } | undefined;
-for (let i = 0; i < args.length; i++) {
-  const arg = args[i]!;
-  if (arg === "--limit") {
-    limit = Number(args[++i]);
-  } else if (arg === "--record") {
-    record = {};
-  } else if (arg.startsWith("--record=")) {
-    const file = arg.slice("--record=".length);
-    if (!file) {
-      throw new Error("--record= requires a file path");
-    }
-    record = { file };
-  } else if (!older) {
-    older = arg;
-  } else {
-    throw new Error(`unexpected argument: ${arg}`);
+if (import.meta.main) {
+  const args = process.argv.slice(2);
+  if (args[0] === "--one") {
+    console.log(JSON.stringify(countAll(args[1]!, args[2]!)));
+    process.exit(0);
   }
+  if (args[0] === "--memory") {
+    work(args[3]!, args[1]!, args[2]!);
+    console.log(mostMemory());
+    process.exit(0);
+  }
+  if (!hasOwnTemp()) {
+    process.exit(await runInOwnTemp(process.execPath, [import.meta.path, ...args]));
+  }
+  let limit = COUNT_LIMIT_PERCENT;
+  let older: string | undefined;
+  let library: string | undefined;
+  let noBuild = false;
+  let acceptedFile: string | undefined;
+  let baseRef: string | undefined;
+  let record: { file?: string } | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--limit") {
+      limit = Number(args[++i]);
+    } else if (arg === "--lib") {
+      library = args[++i];
+    } else if (arg === "--no-build") {
+      noBuild = true;
+    } else if (arg === "--accepted") {
+      acceptedFile = args[++i];
+    } else if (arg === "--base-ref") {
+      baseRef = args[++i];
+    } else if (arg === "--record") {
+      record = {};
+    } else if (arg.startsWith("--record=")) {
+      const file = arg.slice("--record=".length);
+      if (!file) {
+        throw new Error("--record= requires a file path");
+      }
+      record = { file };
+    } else if (!older) {
+      older = arg;
+    } else {
+      throw new Error(`unexpected argument: ${arg}`);
+    }
+  }
+  if (!older || !Number.isFinite(limit) || limit < 0) {
+    throw new Error(
+      "usage: bun bench/count.ts <older libtalonsearch_ffi.so> [--limit <non-negative percent>] [--lib <this.so>] [--no-build] [--accepted <file> --base-ref <ref>] [--record[=<file>]]",
+    );
+  }
+  if ((acceptedFile !== undefined) !== (baseRef !== undefined)) {
+    throw new Error("--accepted and --base-ref must be passed together");
+  }
+  const accepted =
+    acceptedFile && baseRef
+      ? parseAcceptedLimits(
+          JSON.parse(fs.readFileSync(path.resolve(acceptedFile), "utf8")),
+          baseRef,
+          acceptedFile,
+        )
+      : undefined;
+  process.exitCode = compare(path.resolve(older), {
+    limit,
+    record,
+    library: library ? path.resolve(library) : undefined,
+    noBuild,
+    accepted,
+  })
+    ? 0
+    : 1;
 }
-if (!older || !Number.isFinite(limit) || limit < 0) {
-  throw new Error(
-    "usage: bun bench/count.ts <older libtalonsearch_ffi.so> [--limit <non-negative percent>] [--record[=<file>]]",
-  );
-}
-process.exitCode = compare(path.resolve(older), limit, record) ? 0 : 1;
