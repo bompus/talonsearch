@@ -380,7 +380,7 @@ impl<'a> PostingCursor<'a> {
             );
             self.cached_pos_block = self.block_idx;
         }
-        pos_cache.doc_offsets[self.pos_in_block + 1] - pos_cache.doc_offsets[self.pos_in_block]
+        pos_cache.places(self.pos_in_block).len() as u32
     }
 
     #[expect(clippy::inline_always, reason = "its callers are the hot loops of the scorers")]

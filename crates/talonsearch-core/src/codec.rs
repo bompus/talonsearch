@@ -5,6 +5,7 @@ use crate::dict::TermMeta;
 use crate::query::profile::count_position_block;
 use crate::schema::IndexSchema;
 use bitpacking::{BitPacker, BitPacker4x};
+use std::ops::Range;
 
 pub const BLOCK_LEN: usize = BitPacker4x::BLOCK_LEN; // 128
 pub const SKIP_STRIDE: u32 = 32;
@@ -1076,13 +1077,20 @@ pub fn decode_block_tfs(
     }
 }
 
-/// Lazily decoded unified PFOR-BP128 position block (`all_single` skips multiplicity & offsets).
+/// Lazily decoded unified PFOR-BP128 position block. Of most blocks only one document is read, so where its places are
+/// is counted when it is asked for.
 #[derive(Debug)]
 pub struct DecodedPosBlock {
     pub body_only: bool,
     pub all_single: bool,
     pub doc_count: usize,
-    pub doc_offsets: [u32; BLOCK_LEN + 1],
+    /// A bit for each document with more than one place, and how many of them come before each half.
+    several: [u64; 2],
+    before: [u32; 2],
+    /// Whether each of those has two. `more` is not set then.
+    doubles: bool,
+    /// How many places more than one the first of those have together: none, the first, the first two and so on.
+    more: [u32; BLOCK_LEN + 1],
     pub total_positions: usize,
     pub stream_cursor: usize,
     pub block_end: usize,
@@ -1095,12 +1103,31 @@ impl Default for DecodedPosBlock {
             body_only: true,
             all_single: false,
             doc_count: 0,
-            doc_offsets: [0u32; BLOCK_LEN + 1],
+            several: [0; 2],
+            before: [0; 2],
+            doubles: false,
+            more: [0u32; BLOCK_LEN + 1],
             total_positions: 0,
             stream_cursor: 0,
             block_end: 0,
             deltas: Vec::new(),
         }
+    }
+}
+
+impl DecodedPosBlock {
+    /// Which of the places in the block are those of a document.
+    #[inline]
+    pub(crate) fn places(&self, local_idx: usize) -> Range<usize> {
+        if self.all_single {
+            return local_idx..local_idx + 1;
+        }
+        let (half, at) = (local_idx / 64, local_idx % 64);
+        let bits = self.several[half];
+        let before = (self.before[half] + (bits & ((1 << at) - 1)).count_ones()) as usize;
+        let with = before + (bits >> at & 1) as usize;
+        let more = |count| if self.doubles { count } else { self.more[count] as usize };
+        local_idx + more(before)..local_idx + 1 + more(with)
     }
 }
 
@@ -1152,107 +1179,41 @@ pub fn prepare_block_positions(
         return;
     }
 
-    let mut c = 0usize;
-    let mode = slice[c];
-    c += 1;
-    let total_pos = match mode {
-        0 => {
-            // Sparse all-doubles
-            let k = slice[c] as usize;
+    // How the documents with several places are given: as a list or as bits, and with two places each or a number.
+    let mode = slice[0];
+    let mut c = 1usize;
+    cache.doubles = mode == 0 || mode == 2;
+    let mut several = 0u128;
+    let mut count = 0usize;
+    let mut sum = 0u32;
+    if mode < 2 {
+        let listed = slice[c] as usize;
+        c += 1;
+        for _ in 0..listed {
+            several |= 1u128 << slice[c];
             c += 1;
-            let mut extra = [0u32; BLOCK_LEN];
-            for &slot in &slice[c..c + k] {
-                extra[slot as usize] = 1;
+            if mode == 1 {
+                sum += read_varint(slice, &mut c) + 1;
+                count += 1;
+                cache.more[count] = sum;
             }
-            c += k;
-            let mut acc = 0u32;
-            for i in 0..n {
-                cache.doc_offsets[i] = acc;
-                acc += 1 + extra[i];
-            }
-            cache.doc_offsets[n] = acc;
-            acc
         }
-        1 => {
-            // Sparse general
-            let k = slice[c] as usize;
-            c += 1;
-            let mut extra = [0u32; BLOCK_LEN];
-            for _ in 0..k {
-                let slot = slice[c] as usize;
-                c += 1;
-                extra[slot] = read_varint(slice, &mut c) + 1;
+    } else {
+        let mut bits = [0u8; BLOCK_LEN / 8];
+        let given = n.div_ceil(8);
+        bits[..given].copy_from_slice(&slice[c..c + given]);
+        c += given;
+        several = u128::from_le_bytes(bits);
+        if mode == 3 {
+            for more in &mut cache.more[1..=several.count_ones() as usize] {
+                sum += read_varint(slice, &mut c) + 1;
+                *more = sum;
             }
-            let mut acc = 0u32;
-            for i in 0..n {
-                cache.doc_offsets[i] = acc;
-                acc += 1 + extra[i];
-            }
-            cache.doc_offsets[n] = acc;
-            acc
         }
-        2 => {
-            // Bitmap all-doubles
-            let bm_bytes = n.div_ceil(8);
-            let bitmap = &slice[c..c + bm_bytes];
-            c += bm_bytes;
-            let mut acc = 0u32;
-            let mut i = 0usize;
-            while i < n {
-                let bm = bitmap[i >> 3];
-                if bm == 0 && i + 8 <= n {
-                    for k in 0..8 {
-                        cache.doc_offsets[i + k] = acc + k as u32;
-                    }
-                    acc += 8;
-                    i += 8;
-                    continue;
-                }
-                let end_chunk = (i + 8).min(n);
-                for (slot, dst) in cache.doc_offsets.iter_mut().enumerate().take(end_chunk).skip(i)
-                {
-                    *dst = acc;
-                    acc += 1 + u32::from((bm & (1u8 << (slot & 7))) != 0);
-                }
-                i = end_chunk;
-            }
-            cache.doc_offsets[n] = acc;
-            acc
-        }
-        _ => {
-            // Mode 3: bitmap general
-            let bm_bytes = n.div_ceil(8);
-            let bitmap = &slice[c..c + bm_bytes];
-            c += bm_bytes;
-            let mut acc = 0u32;
-            let mut i = 0usize;
-            while i < n {
-                let bm = bitmap[i >> 3];
-                if bm == 0 && i + 8 <= n {
-                    for k in 0..8 {
-                        cache.doc_offsets[i + k] = acc + k as u32;
-                    }
-                    acc += 8;
-                    i += 8;
-                    continue;
-                }
-                let end_chunk = (i + 8).min(n);
-                for (slot, dst) in cache.doc_offsets.iter_mut().enumerate().take(end_chunk).skip(i)
-                {
-                    *dst = acc;
-                    let cnt = if (bm & (1u8 << (slot & 7))) != 0 {
-                        read_varint(slice, &mut c) + 2
-                    } else {
-                        1
-                    };
-                    acc += cnt;
-                }
-                i = end_chunk;
-            }
-            cache.doc_offsets[n] = acc;
-            acc
-        }
-    };
+    }
+    cache.several = [several as u64, (several >> 64) as u64];
+    cache.before = [0, cache.several[0].count_ones()];
+    let total_pos = n as u32 + if cache.doubles { several.count_ones() } else { sum };
 
     // Two bytes hold at most 128 places. A damaged count must not reserve gigabytes for them.
     assert!(total_pos as usize <= slice.len() * 64, "a position block is damaged");
@@ -1308,10 +1269,7 @@ pub(crate) fn extract_long(
     out: &mut Vec<u32>,
     ticks: &Ticks<'_>,
 ) {
-    // A block in which each document has one place has no offsets.
-    let end =
-        if cache.all_single { local_idx + 1 } else { cache.doc_offsets[local_idx + 1] as usize };
-    let end = end.min(cache.total_positions);
+    let end = cache.places(local_idx).end.min(cache.total_positions);
     while cache.deltas.len() < end {
         ticks.look();
         let part = end.min(cache.deltas.len() + LONG);
@@ -1335,11 +1293,7 @@ pub fn extract_doc_positions(
     if local_idx >= cache.doc_count {
         return;
     }
-    let (s, e) = if cache.all_single {
-        (local_idx, local_idx + 1)
-    } else {
-        (cache.doc_offsets[local_idx] as usize, cache.doc_offsets[local_idx + 1] as usize)
-    };
+    let Range { start: s, end: e } = cache.places(local_idx);
     if s >= e {
         return;
     }
