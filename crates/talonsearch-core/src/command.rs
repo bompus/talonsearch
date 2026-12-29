@@ -222,11 +222,12 @@ fn found<T>(read: std::io::Result<T>, answer: impl FnOnce(T) -> Answer) -> Answe
     read.map_or_else(unanswered, answer)
 }
 
-/// Why there is no answer: the search was stopped, or a part of the index cannot be read.
+/// Why there is no answer: the search was stopped, invalid, or a part of the index cannot be read.
 fn unanswered(e: std::io::Error) -> Answer {
     let code = match () {
         () if is_search_timeout(&e) => "search_timeout",
         () if is_search_too_large(&e) => "invalid_request",
+        () if e.kind() == std::io::ErrorKind::InvalidInput && !is_damaged(&e) => "invalid_request",
         () => "index_damaged",
     };
     Answer::err_code(code, e)
@@ -878,6 +879,20 @@ mod tests {
             }
             assert!(found > 500 && refused > 1_000, "{found} {refused}");
         }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn typed_words_first_on_plain_index_reports_invalid_request() {
+        let dir = std::env::temp_dir().join(format!("talon_cmd_twf_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+        let raw = r#"{"op":"search","q":"mug","typed_words_first":true}"#;
+        let out: Value = serde_json::from_slice(&run(&engine, engine.mapper(), raw)).unwrap();
+        assert_eq!(out["ok"], false);
+        assert_eq!(out["code"], "invalid_request");
+        assert!(out["error"].as_str().unwrap().contains("typed_words_first"));
+        drop(engine);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

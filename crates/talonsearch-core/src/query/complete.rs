@@ -347,7 +347,7 @@ pub(super) fn in_memory(
     starts: &[String],
     short: &[String],
 ) -> Vec<Found> {
-    if l0.is_empty() {
+    if l0.is_empty() || (starts.is_empty() && short.is_empty()) {
         return Vec::new();
     }
     let is_asked = |stem: &str| {
@@ -367,22 +367,43 @@ pub(super) fn in_memory(
     for part in l0.read().iter() {
         let mut words = Vec::new();
         let filter = TableFilter::new(part, filter, &ticks);
-        let is_asked = |stem: &str| {
-            ticks.tick(1);
-            is_asked(stem)
-        };
-        for (stem, docs) in part.postings.iter().filter(|(stem, _)| is_asked(stem)) {
+        let count_one = |docs: &[crate::memtable::L0Posting]| {
             let allowed = |&d: &u32| {
                 ticks.tick(1);
                 part.allows(d, &filter)
             };
-            let docs = docs.iter().map(|&p| p.local_idx()).filter(allowed);
-            let slots = docs.clone().map(|d| part.base + d);
-            let places: Vec<Place> = slots.take(PLACES).map(|slot| (index, MEMORY, slot)).collect();
-            if !places.is_empty() {
-                words.push((stem, docs.count() as f64, places));
-                if words.len() == 2 * MAX_WORDS as usize {
-                    keep_common(&mut words);
+            let mut docs = docs.iter().map(|&p| p.local_idx()).filter(allowed);
+            let places: Vec<Place> =
+                docs.by_ref().take(PLACES).map(|d| (index, MEMORY, part.base + d)).collect();
+            (!places.is_empty()).then(|| ((places.len() + docs.count()) as f64, places))
+        };
+        if starts.is_empty() {
+            let mut prev: Option<&str> = None;
+            for asked in short {
+                if prev == Some(asked.as_str()) {
+                    continue;
+                }
+                prev = Some(asked.as_str());
+                ticks.tick(1);
+                if let Some((stem, docs)) = part.postings.get_key_value(asked.as_str()) {
+                    if let Some((count, places)) = count_one(docs) {
+                        words.push((stem, count, places));
+                        if words.len() == 2 * MAX_WORDS as usize {
+                            keep_common(&mut words);
+                        }
+                    }
+                }
+            }
+        } else {
+            for (stem, docs) in &part.postings {
+                ticks.tick(1);
+                if is_asked(stem) {
+                    if let Some((count, places)) = count_one(docs) {
+                        words.push((stem, count, places));
+                        if words.len() == 2 * MAX_WORDS as usize {
+                            keep_common(&mut words);
+                        }
+                    }
                 }
             }
         }
@@ -743,6 +764,19 @@ mod tests {
         let found = in_memory(0, &part, &FilterSpec::default(), &["aa".into()], &[]);
         assert_eq!(found.len(), MAX_WORDS as usize);
         assert!(found.iter().any(|(stem, n, _)| stem == "aabest" && *n > 1.0));
+        // Empty asks return immediately without scanning L0; exact-stem lookup matches directly.
+        assert_eq!(in_memory(0, &part, &FilterSpec::default(), &[], &[]), Vec::new());
+        let exact = in_memory(
+            0,
+            &part,
+            &FilterSpec::default(),
+            &[],
+            &["aabest".into(), "aabest".into(), "missing".into()],
+        );
+        assert_eq!(exact.len(), 1);
+        assert_eq!(exact[0].0, "aabest");
+        assert!((exact[0].1 - 2.0).abs() < f64::EPSILON);
+        assert_eq!(exact[0].2.len(), 2);
         drop(engine);
         std::fs::remove_dir_all(&dir).unwrap();
     }

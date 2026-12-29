@@ -95,8 +95,6 @@ A call that the engine refuses throws a `TalonSearchException`. Its message says
 | `index_damaged`   | The engine could not answer a search or read an index file             | Check the message before rebuilding the index |
 | `error`           | The index cannot be opened or written, for example on a full phone     | Read the message                              |
 
-If the message says that `typed_words_first` needs an index with that setting, leave the option out. The engine returns `index_damaged` in this case even when the files are intact.
-
 A call after `close()` throws an `IllegalStateException`.
 
 After an update of your app with a newer TalonSearch, `openOrCreate` can say that an earlier version made the index. `TalonNativeIndex.upgrade(dir)` opens it then, and builds it again from its own texts.

@@ -219,6 +219,9 @@ impl Counts<'_> {
     /// In how many documents in memory each of the stems is, which are in order.
     fn in_memory(&self, stems: &[String]) -> KeyedMap<String, u64> {
         let mut counts = KeyedMap::default();
+        if stems.is_empty() {
+            return counts;
+        }
         for part in self.parts {
             for (stem, n, _) in complete::in_memory(0, part, self.filter, &[], stems) {
                 *counts.entry(stem).or_default() += n as u64;
@@ -294,16 +297,28 @@ fn nearest(
     (fewest, most): (u64, f32),
 ) -> Vec<Candidate> {
     let min_docs = fewest.max(1);
-    let mut found: BTreeMap<String, (String, f32)> = BTreeMap::new();
+    let mut found: BTreeMap<String, (String, f32, u64)> = BTreeMap::new();
     for w in near_words(parts, word, if word.len() >= TWO_EDITS { 2 } else { 1 }) {
         let stem = analyzer.stem_owned(&w);
-        if taken.contains(&stem) || documents(parts, &stem) < min_docs {
+        if taken.contains(&stem) {
             continue;
         }
         let cost = cost(word.as_bytes(), w.as_bytes());
-        if cost <= most && found.get(&stem).is_none_or(|(_, best)| cost < *best) {
-            found.insert(stem, (w, cost));
+        if cost > most {
+            continue;
         }
+        if let Some(entry) = found.get_mut(&stem) {
+            if cost < entry.1 {
+                entry.0 = w;
+                entry.1 = cost;
+            }
+            continue;
+        }
+        let docs = documents(parts, &stem);
+        if docs < min_docs {
+            continue;
+        }
+        found.insert(stem, (w, cost, docs));
     }
     let is_filtered = !counts.filter.is_empty();
     let check_live = is_filtered || counts.has_tombstones();
@@ -311,8 +326,8 @@ fn nearest(
     let in_memory = counts.in_memory(&stems);
     // Of those that cost the same, the most common first.
     let rank = |cost: f32, docs: u64| cost - 0.001 * (docs.max(1) as f32).log10();
-    let candidate = |(stem, (word, cost)): (String, (String, f32))| {
-        let rank = rank(cost, documents(parts, &stem));
+    let candidate = |(stem, (word, cost, docs)): (String, (String, f32, u64))| {
+        let rank = rank(cost, docs);
         Candidate { stem, word, cost, rank }
     };
     let mut left: Vec<Candidate> = found.into_iter().map(candidate).collect();
@@ -347,27 +362,31 @@ pub(super) fn find(
     req: &SearchRequest,
 ) -> io::Result<Found> {
     let analyzer = Analyzer::new(schema.language);
-    let having = |w: &str| documents(parts, &analyzer.stem_owned(w));
     let all = parts.iter().map(|p| super::documents(p.segments, p.l0)).sum::<usize>() as u64;
     let rare = RARE.max(all / SHARE);
     let typed = plain_words(&req.query);
     let words: Vec<String> = typed.iter().map(|w| lowercase(w)).collect();
     let excluded: Vec<String> = req.exclude_terms.iter().map(|w| analyzer.stem_owned(w)).collect();
-    let mut taken: Vec<String> = words.iter().map(|w| analyzer.stem_owned(w)).collect();
+    let word_stems: Vec<String> = words.iter().map(|w| analyzer.stem_owned(w)).collect();
+    let mut word_docs: Vec<Option<u64>> = vec![None; words.len()];
+    let mut having_at =
+        |i: usize| -> u64 { *word_docs[i].get_or_insert_with(|| documents(parts, &word_stems[i])) };
+    let mut taken = word_stems.clone();
     taken.extend(excluded.iter().cloned());
     let is_plain = plain_terms(&req.query).is_some();
     let counts = Counts { parts, filter: &req.filter, allowed: OnceCell::new() };
     let mut out = Found::default();
     let mut split: Vec<(&String, [String; 2])> = Vec::new();
     let mut joined: Vec<String> = Vec::new();
-    for (typed, two) in typed.windows(2).zip(words.windows(2)).filter(|_| is_plain) {
+    for (i, (typed, two)) in typed.windows(2).zip(words.windows(2)).enumerate().filter(|_| is_plain)
+    {
         let one = two.concat();
         if joined.len() == MOST_WORDS {
             break;
         }
         if typed.iter().any(|w| w.len() > MAX_WORD_BYTES)
             || joined.contains(&one)
-            || two.iter().all(|w| having(w) >= rare)
+            || (having_at(i) >= rare && having_at(i + 1) >= rare)
         {
             continue;
         }
@@ -386,14 +405,14 @@ pub(super) fn find(
     }
     let is_alone = words.len() == 1;
     let mut looked_for: Vec<&String> = Vec::new();
-    for (typed, word) in typed.iter().zip(&words) {
+    for (i, (typed, word)) in typed.iter().zip(&words).enumerate() {
         if typed.len() > MAX_WORD_BYTES
             || !can_be_typo(word, ONE_EDIT)
             || looked_for.contains(&word)
         {
             continue;
         }
-        let stem_docs = having(word);
+        let stem_docs = having_at(i);
         let more_docs = if stem_docs >= rare && !is_written(parts, word) { 0 } else { stem_docs };
         // Its owner knows a word with synonyms.
         if more_docs >= rare || schema.synonyms.has(word) {

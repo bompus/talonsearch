@@ -241,7 +241,7 @@ class TalonNativeIndexTest {
             }
             assertEquals("invalid_request", code("did you mean `name`?") { index.upsert(mapOf("id" to 5, "nmae" to "x")) })
             assertEquals("invalid_request", code("whole number") { index.getDoc(-1) })
-            code("`typed_words_first` needs an index with that setting") { index.search("mug") { typedWordsFirst = true } }
+            assertEquals("invalid_request", code("`typed_words_first` needs an index with that setting") { index.search("mug") { typedWordsFirst = true } })
             // A customer that got lost on the way must not become all of them.
             assertEquals("invalid_request", code("shop") { index.search("mug") { filter = mapOf("shop" to null) } })
             code("shop") { index.sync(listOf(mug), mapOf("shop" to null)) }

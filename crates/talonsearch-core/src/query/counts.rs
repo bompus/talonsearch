@@ -144,21 +144,38 @@ pub(super) fn count(
     let clock = parts.first()?.clock;
     let is_counted = |filter: &&OwnFilter| req.facets.iter().any(|c| c.field() == filter.field());
     let filtered: Vec<&OwnFilter> = req.filter.own.iter().filter(is_counted).collect();
-    // The same documents for every field that no other one narrows.
-    let all = sources(parts, found, &FilterSpec::default());
+    let total_matched: u64 = found.iter().map(Matched::len).sum();
+    // Unfiltered facets borrow `all` when no counted field is filtered; a single filtered field
+    // also borrows `all` because excluding itself leaves no filters.
+    let need_all =
+        filtered.is_empty() || filtered.iter().all(|filter| filter.field() == filtered[0].field());
+    let all = need_all.then(|| sources(parts, found, &FilterSpec::default()));
+    // When at least one counted field is filtered, every counted field without its own filter
+    // shares the same narrowed set. Build it once and borrow it for all of them.
+    let has_unfiltered_facet = !filtered.is_empty()
+        && req.facets.iter().any(|c| !filtered.iter().any(|f| f.field() == c.field()));
+    let shared_narrowed = has_unfiltered_facet.then(|| {
+        let own: Few<OwnFilter> = filtered.iter().map(|&filter| filter.clone()).collect();
+        sources(parts, found, &FilterSpec { own, ..FilterSpec::default() })
+    });
     let of_field = |wanted: &OwnCount| {
-        let others = filtered.iter().filter(|filter| filter.field() != wanted.field());
-        let own: Few<OwnFilter> = others.map(|&filter| filter.clone()).collect();
         let narrowed;
-        let sources = if own.is_empty() {
-            &all
+        let sources = if filtered.is_empty() {
+            all.as_ref().unwrap()
+        } else if !filtered.iter().any(|filter| filter.field() == wanted.field()) {
+            shared_narrowed.as_ref().unwrap()
         } else {
-            narrowed = sources(parts, found, &FilterSpec { own, ..FilterSpec::default() });
-            &narrowed
+            let others = filtered.iter().filter(|filter| filter.field() != wanted.field());
+            let own: Few<OwnFilter> = others.map(|&filter| filter.clone()).collect();
+            if own.is_empty() {
+                all.as_ref().unwrap()
+            } else {
+                narrowed = sources(parts, found, &FilterSpec { own, ..FilterSpec::default() });
+                &narrowed
+            }
         };
         let tally = |source| clock.thread(|| tally(source, wanted, clock));
-        let tallies: Vec<Tally<'_>> = if found.iter().map(Matched::len).sum::<u64>() < PARALLEL_DOCS
-        {
+        let tallies: Vec<Tally<'_>> = if total_matched < PARALLEL_DOCS {
             sources.iter().flat_map(tally).collect()
         } else {
             sources.par_iter().flat_map_iter(tally).collect()
@@ -184,7 +201,7 @@ pub(super) fn count(
         clock.takes_strict(|| crate::doc::field_count_bytes(&counts));
         (wanted.name.clone(), counts)
     };
-    Some(if req.facets.len() == 1 || found.iter().map(Matched::len).sum::<u64>() < PARALLEL_DOCS {
+    Some(if req.facets.len() == 1 || total_matched < PARALLEL_DOCS {
         req.facets.iter().map(of_field).collect()
     } else {
         req.facets.par_iter().map(|wanted| clock.thread(|| of_field(wanted))).collect()
