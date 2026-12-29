@@ -1339,6 +1339,43 @@ fn documents_and_filters_that_do_not_fit_are_refused_by_name() {
     assert_eq!((engine.sizes().documents, count(&engine, json!({"price": 0.75}))), (before, 1));
 }
 
+#[test]
+fn a_year_in_several_runs_counts_only_live_matches() {
+    let dir = TempDir::new("year_runs");
+    let schema = serde_json::from_value(
+        json!({"fields": {"title":"title","status":"filter","year":"number"}}),
+    )
+    .unwrap();
+    let engine = TalonEngine::create_empty(&dir.at("index"), schema).unwrap();
+    let mut rng = Rng(2903);
+    let docs: Vec<_> = (1..=6000)
+        .map(|id| {
+            let title = if rng.one_in(4) { "blue" } else { "red" };
+            let status = if id % 2 == 0 { "new" } else { "old" };
+            json!({"id": id, "title": title, "status": status, "year": 2000 + id % 5})
+        })
+        .collect();
+    engine.upsert(engine.mapper().docs_from_value(docs.as_slice().into()).unwrap()).unwrap();
+    engine.flush_l0(1).unwrap();
+    let gone: Vec<_> = (5..=6000u64).step_by(93).collect();
+    engine.delete_batch_live(&gone).unwrap();
+    let expected = docs
+        .iter()
+        .filter(|d| {
+            d["title"] == "red" && d["year"] == 2000 && !gone.contains(&d["id"].as_u64().unwrap())
+        })
+        .count();
+    for exact in [false, true] {
+        let req = request_of(
+            &engine,
+            json!({"query":"red","filter":{"year":2000},"limit":3,"need_exact_total":exact}),
+        );
+        let result = engine.search(&req).unwrap();
+        assert_eq!(result.total_hits, expected as u64);
+        assert_eq!(result.hits.len(), 3);
+    }
+}
+
 /// Many different texts, of which one is so common that its documents fill whole blocks on disk.
 #[test]
 fn counts_of_texts_that_are_stored_together() {

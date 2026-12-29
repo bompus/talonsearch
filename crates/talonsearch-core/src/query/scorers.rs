@@ -1491,6 +1491,65 @@ fn count_in_runs(
     runs.next().is_none().then_some(count)
 }
 
+/// Use just one postings cursor for the runs and the deletions between them.
+/// A clean segment can use the simpler boundary count above.
+#[inline(never)]
+fn live_in_runs(
+    postings: &Checked,
+    bp: BitPacker4x,
+    sm: ScoredMeta,
+    allowed: &RoaringBitmap,
+    tombstones: &SegmentTombstones,
+    ticks: &Ticks<'_>,
+    long_runs: bool,
+) -> Option<u64> {
+    let mut runs = allowed.iter();
+    let (mut left, shortest) = if long_runs { (32, allowed.len().div_ceil(32)) } else { (16, 1) };
+    let mut scattered = false;
+    let mut next_run = || {
+        let run = runs.next_range()?;
+        if left == 0 || u64::from(*run.end() - *run.start()) + 1 < shortest {
+            scattered = true;
+            return None;
+        }
+        left -= 1;
+        Some(run)
+    };
+    let mut run = next_run()?;
+    let mut lo = *run.start();
+    let mut list = PostingCursor::new(postings, sm);
+    let mut count = 0u64;
+    // Count the live intervals between deletions. The cursor only moves
+    // forwards, even when one deletion is beyond several whole runs.
+    let mut until = |doc: u32| {
+        ticks.tick(1);
+        while doc >= lo && lo < u32::MAX {
+            let hi = doc.min(run.end().saturating_add(1));
+            let before = list.docs_before(bp, lo, sm.meta.df);
+            let after = list.docs_before(bp, hi, sm.meta.df);
+            count += u64::from(after - before);
+            if after == sm.meta.df {
+                lo = u32::MAX;
+                return false;
+            }
+            if doc <= *run.end() {
+                lo = doc.saturating_add(1);
+                break;
+            }
+            let Some(next) = next_run() else {
+                lo = u32::MAX;
+                return false;
+            };
+            run = next;
+            lo = *run.start();
+        }
+        true
+    };
+    tombstones.for_each_sorted(&mut until);
+    until(u32::MAX);
+    (!scattered).then_some(count)
+}
+
 #[expect(clippy::too_many_arguments, reason = "internal single-term scorer")]
 pub(super) fn search_single_term(
     seg: &MmapSegment,
@@ -1621,18 +1680,23 @@ pub(super) fn search_single_term(
         if !need_exact_total && (!sparse || (seeded && sm.max_score <= threshold)) {
             return None;
         }
-        if tombstones.len() * 64 < u64::from(meta.df) {
-            if let Some(count) = count_in_runs(postings, bp, sm, bm) {
-                return Some(live_word_count(
-                    seg,
-                    postings,
-                    sm,
-                    Some(bm),
-                    tombstones,
-                    count,
-                    start.ticks,
-                ));
+        let count = if tombstones.is_empty() {
+            count_in_runs(postings, bp, sm, bm)
+        } else {
+            let few_deleted = tombstones.len() * 64 < u64::from(meta.df);
+            if few_deleted
+                || (sparse
+                    && limit <= 32
+                    && facet_acc.is_none()
+                    && tombstones.len() * 8 <= bm.len())
+            {
+                live_in_runs(postings, bp, sm, bm, tombstones, start.ticks, !few_deleted)
+            } else {
+                None
             }
+        };
+        if count.is_some() {
+            return count;
         }
         // For scattered documents, intersect whole words of bits instead of testing each posting.
         if sparse || u64::from(meta.df) * 64 < u64::from(seg.meta.doc_count) {
