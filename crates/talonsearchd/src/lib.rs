@@ -3270,6 +3270,15 @@ mod tests {
         assert!(parse_http_search_body(br#"{"q":"*","filter":{}}"#, &mapper).is_ok());
     }
 
+    #[test]
+    fn an_unknown_search_field_is_refused_before_its_value_is_read() {
+        let mapper = DocMapper::new(&talonsearch_core::IndexSchema::default());
+        for body in [r#"{"limti":"#, r#"{"limti":[1,2,3]}"#] {
+            let error = parse_http_search_body(body.as_bytes(), &mapper).unwrap_err();
+            assert_eq!(error, "invalid search JSON: unknown field `limti`; did you mean `limit`?");
+        }
+    }
+
     /// JavaScript has rounded such a number before it sends it, so it could be the one of another document.
     #[test]
     fn a_number_that_javascript_rounded_is_refused_in_every_search() {
