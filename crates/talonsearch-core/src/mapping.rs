@@ -315,9 +315,19 @@ impl DocMapper {
         self.plain
     }
 
+    #[inline]
+    fn field_position(&self, name: &str) -> Option<usize> {
+        if self.by_name.len() <= FEW_FIELDS {
+            return self.fields.place_of(name, 0);
+        }
+        let rank =
+            self.by_name.binary_search_by(|&at| self.fields.at(at).unwrap().0.cmp(name)).ok()?;
+        Some(self.by_name[rank])
+    }
+
     /// Whether documents may have a field `name`.
     pub fn has_field(&self, name: &str) -> bool {
-        self.fields.role(name).is_some()
+        self.field_position(name).is_some()
     }
 
     /// What the values of a `filter`, `number` or `date` are.
@@ -376,15 +386,14 @@ impl DocMapper {
     }
 
     /// A misspelled field would be kept and never found, so it is refused.
-    fn check_known(&self, doc: &Map<String, Value>) -> Result<(), String> {
-        let Some(bad) = doc.keys().find(|name| !self.has_field(name)) else { return Ok(()) };
-        Err(match closest(bad, self.fields.names()) {
+    fn unknown_field(&self, bad: &str) -> String {
+        match closest(bad, self.fields.names()) {
             Some(near) => format!("unknown field `{bad}`; did you mean `{near}`?"),
             None => format!(
                 "unknown field `{bad}`; `fields` of the index has {}. Add it there: \"keep\" returns it, \"text\" searches it, \"filter\", \"number\" and \"date\" filter by it",
                 self.known_fields().join(", ")
             ),
-        })
+        }
     }
 
     /// Resolves an ID value to the engine's `u64` and, for string IDs, the caller's key.
@@ -440,15 +449,22 @@ impl DocMapper {
 
     /// Converts one caller document.
     pub fn read_doc(&self, src: &Map<String, Value>) -> Result<DocInput, String> {
-        self.check_known(src)?;
         let mut reading = Reading::new(self, true);
-        for (name, value) in src {
-            if let Some(at) = self.fields.place_of(name, 0) {
-                let given = match value {
-                    Value::String(text) => Given::Text(Cow::Borrowed(text)),
-                    other => Given::Other(other.clone()),
-                };
-                reading.add(at, given)?;
+        let mut fields = src.iter();
+        while let Some((name, value)) = fields.next() {
+            let Some(at) = self.field_position(name) else {
+                return Err(self.unknown_field(name));
+            };
+            let given = match value {
+                Value::String(text) => Given::Text(Cow::Borrowed(text)),
+                other => Given::Other(other.clone()),
+            };
+            if let Err(error) = reading.add(at, given) {
+                // An unknown name takes precedence over a wrong value anywhere in the document.
+                if let Some((bad, _)) = fields.find(|(name, _)| !self.has_field(name)) {
+                    return Err(self.unknown_field(bad));
+                }
+                return Err(error);
             }
         }
         reading.finish().map(DocInputBorrowed::into_owned)
@@ -476,16 +492,28 @@ impl DocMapper {
         order: &mut Order,
     ) -> Option<(DocInputBorrowed<'a>, usize)> {
         let mut reading = Reading::new(self, checks);
-        // The places that were there, for a list that is not very long.
-        let mut seen = 0u128;
-        let end = self.each_field(raw, order, |place, at| {
-            let bit = 1u128.checked_shl(u32::try_from(place).ok()?)?;
-            if seen & bit != 0 {
-                return None;
-            }
-            seen |= bit;
-            reading.add(place, given_at(raw, at)?).ok()
-        })?;
+        let end = if self.names.len() <= 128 {
+            let mut seen = 0u128;
+            self.each_field(raw, order, |place, at| {
+                let bit = 1u128.checked_shl(u32::try_from(place).ok()?)?;
+                if seen & bit != 0 {
+                    return None;
+                }
+                seen |= bit;
+                reading.add(place, given_at(raw, at)?).ok()
+            })?
+        } else {
+            let mut seen = [0u128; crate::fields::MAX_FIELDS.div_ceil(128)];
+            self.each_field(raw, order, |place, at| {
+                let word = seen.get_mut(place / 128)?;
+                let bit = 1u128 << (place % 128);
+                if *word & bit != 0 {
+                    return None;
+                }
+                *word |= bit;
+                reading.add(place, given_at(raw, at)?).ok()
+            })?
+        };
         Some((reading.finish().ok()?, end))
     }
 
@@ -512,7 +540,7 @@ impl DocMapper {
             let mut next = order.get(last).map_or(last, |&next| next.into());
             // Without the comma before the name.
             let name = self.names.get(next).map(|name| &name.as_bytes()[1..]);
-            let place = if let Some(name) = name.filter(|name| raw[at..].starts_with(name)) {
+            let place = if let Some(name) = name.filter(|name| starts_with(&raw[at..], name)) {
                 at += name.len();
                 next
             } else {
@@ -522,7 +550,7 @@ impl DocMapper {
                 if raw[at - 1..].first() != Some(&b':') {
                     return None;
                 }
-                next = self.fields.place_of(name, 0)?;
+                next = self.field_position(name)?;
                 if let (Some(after), Ok(next)) = (order.get_mut(last), next.try_into()) {
                     *after = next;
                 }
@@ -531,6 +559,10 @@ impl DocMapper {
             last = place + 1;
             at = after_space(raw, at);
             each(place, &mut at)?;
+            if raw.get(at..)?.starts_with(b",\"") {
+                at += 1;
+                continue;
+            }
             at = after_space(raw, at) + 1;
             match raw.get(at - 1)? {
                 b',' => at = after_space(raw, at),
@@ -1650,6 +1682,20 @@ impl Serialize for Mapped<SearchResponse> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_documents_refuse_duplicates_and_report_unknown_names_first() {
+        let names: Vec<_> = (0..260).map(|i| format!("f{i}")).collect();
+        let fields = FieldList::new(names.iter().rev().map(|s| (s.as_str(), "keep"))).unwrap();
+        let mapper = DocMapper::new(&IndexSchema { fields, ..Default::default() });
+        let raw = r#"{"f0":"old","id":1,"f259":4,"f0":"last"}"#;
+        assert!(mapper.parse_docs(raw.as_bytes()).unwrap_err().contains("duplicate field `f0`"));
+        let docs = mapper.parse_docs(br#"{"id":1,"f259":4,"f0":"last"}"#).unwrap();
+        assert_eq!(mapper.value_of(&docs[0], "f0"), "last");
+        assert_eq!(mapper.value_of(&docs[0], "f259"), 4);
+        let bad = mapper.parse_docs(br#"{"id":false,"wrong":1}"#).unwrap_err();
+        assert!(bad.contains("unknown field `wrong`"), "{bad}");
+    }
 
     /// Random lists with every word, and random documents.
     #[test]
