@@ -750,6 +750,28 @@ fn brands(dir: &Path, schema: &str, docs: &[Value], on_disk: usize) -> TalonEngi
 const BRANDS: &str =
     r#"{"fields": {"id": "id", "title": "title", "brand": "filter", "price": "number"}}"#;
 
+#[test]
+fn id_pages_skip_deleted_rows_and_gaps_in_the_matches() {
+    let dir = TempDir::new("id_gaps");
+    let mut rng = Rng(513);
+    let docs: Vec<_> = (1..=512)
+        .map(|id| json!({"id": id * 3, "title": if (100..200).contains(&id) { "cup" } else { "mug" }, "price": rng.below(19)}))
+        .collect();
+    let engine = brands(&dir.at("index"), BRANDS, &docs, docs.len());
+    engine.delete_batch_live(&[297, 600]).unwrap();
+    for (sort, after, expected) in [
+        ("id", 293, [294, 603, 606]),
+        ("-id", 603, [294, 291, 288]),
+        ("id", 601, [603, 606, 609]),
+        ("-id", 300, [294, 291, 288]),
+    ] {
+        let asked = json!({"query": "mug", "sort": [sort], "after": [after], "limit": 3});
+        let page = engine.search(&request_of(&engine, asked.clone())).unwrap();
+        let ids: Vec<_> = page.hits.iter().map(|hit| hit.id).collect();
+        assert_eq!(ids, expected, "seed 513, {asked}");
+    }
+}
+
 /// Two indexes can have the same ID, and with the same values only the index tells the hits apart.
 #[test]
 fn a_page_after_a_hit_of_several_indexes_has_the_other_one_with_the_same_id() {

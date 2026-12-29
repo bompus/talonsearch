@@ -506,15 +506,57 @@ impl<'a> SegmentOrder<'a> {
                 self.ticks.each(docs).take(count).collect()
             };
         }
-        if after.is_none() && self.are_many(docs.len(), count) {
-            let in_order = self.all_by_id(descending);
-            return in_order.filter(|&doc| docs.contains(doc)).take(count).collect();
+        if self.are_many(docs.len(), count) {
+            let Some(begin) = after else {
+                let in_order = self.all_by_id(descending);
+                return in_order.filter(|&doc| docs.contains(doc)).take(count).collect();
+            };
+            if let Some(page) = self.page_by_id(docs, count, descending, begin) {
+                return page;
+            }
         }
         let mut first = FirstTies::new(count);
         for docs in self.ticks.pieces(docs) {
             docs.filter(is_after).for_each(|doc| first.offer(self.tie(doc), doc));
         }
         first.docs()
+    }
+
+    /// Seek in the ID permutation. A gap in the matches can be arbitrarily long, so if
+    /// the next few ranks do not fill the page, let the caller read the matches instead.
+    #[cold]
+    fn page_by_id(
+        &self,
+        docs: &RoaringBitmap,
+        count: usize,
+        descending: bool,
+        begin: Begin,
+    ) -> Option<Vec<u32>> {
+        let all = self.seg.meta.doc_count as usize;
+        let at = |n| self.seg.doc_at_id_rank(if descending { all - 1 - n } else { n });
+        let (mut lo, mut hi) = (0, all);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if begin.is_before_tie(self.tie(at(mid))) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        // Allow up to 32 probes per hit, but spend at most an eighth of a scan on gaps.
+        let len = docs.len() as usize;
+        let probes = count.saturating_mul(32).min(count + (len - count) / 8);
+        let end = all.min(lo.saturating_add(probes));
+        let mut page = Vec::with_capacity(count.min(end - lo));
+        for doc in self.ticks.each(lo..end).map(at) {
+            if len == all || docs.contains(doc) {
+                page.push(doc);
+                if page.len() == count {
+                    return Some(page);
+                }
+            }
+        }
+        (end == all).then_some(page)
     }
 
     /// All documents of the segment in the order of their IDs.
