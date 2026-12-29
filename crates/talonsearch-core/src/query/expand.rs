@@ -182,9 +182,17 @@ impl Pattern<'_> {
             }
         }
         look.take(new, self);
-        let tids = for_each_segment(segments, many, look.clock, |_, seg| {
-            self.tids_in(seg, field_mask, look)
-        });
+        let find = |_: usize, seg: &MmapSegment| self.tids_in(seg, field_mask, look);
+        let tids = if many && segments.len() <= super::SERIAL_LIST_LIMIT {
+            let start = super::Instant::now();
+            let first = find(0, &segments[0]);
+            let parallel = super::worth_waking(start, segments.len() - 1);
+            let mut tids = for_each_segment(&segments[1..], parallel, look.clock, find);
+            tids.insert(0, first);
+            tids
+        } else {
+            for_each_segment(segments, many, look.clock, find)
+        };
         (tids, in_memory)
     }
 }

@@ -139,6 +139,25 @@ fn beside_largest(numbers: impl Iterator<Item = u64>) -> u64 {
     sum - most
 }
 
+#[cfg(test)]
+thread_local! {
+    static FORCE_THREADS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Beyond this many segments even short dictionary lookups and one
+/// posting list per segment add up to more than a worker wakeup.
+const SERIAL_LIST_LIMIT: usize = 12;
+
+/// A worker wakeup takes about 0.02 ms. Use the first segment to estimate
+/// how much time the others would take on the calling thread.
+fn worth_waking(start: Instant, remaining: usize) -> bool {
+    #[cfg(test)]
+    if let Some(force) = FORCE_THREADS.get() {
+        return force;
+    }
+    start.elapsed().as_nanos() * remaining as u128 >= 20_000
+}
+
 /// Runs a per-segment scorer either serially (for 1–3 segments, avoiding thread-pool overhead)
 /// or in parallel across Rayon threads (for 4+ segments, e.g. multi-million-doc wave indexes),
 /// which raise each other's [`Cutoff`] as they go.
@@ -259,6 +278,8 @@ fn run_segments_scored<F>(
     };
 
     let parallel = prefer_parallel && has_work_for_threads(segments);
+    #[cfg(test)]
+    let parallel = FORCE_THREADS.get().unwrap_or(parallel);
     if let Some(r) = recorder {
         r.segments_start(parallel);
     }
@@ -397,6 +418,18 @@ fn customer_idfs(
     stems: &[String],
     found: impl Fn(usize, usize) -> Option<(u32, TermMeta)> + Sync,
 ) -> Vec<f32> {
+    customer_idfs_and_matches(segments, l0, clock, customer, stems, found).0
+}
+
+/// Rarity of each word for one customer, and how many postings lie outside the busiest segment.
+fn customer_idfs_and_matches(
+    segments: &[Arc<MmapSegment>],
+    l0: &L0Memtable,
+    clock: &Clock,
+    customer: u32,
+    stems: &[String],
+    found: impl Fn(usize, usize) -> Option<(u32, TermMeta)> + Sync,
+) -> (Vec<f32>, u64) {
     let (mut all, mut dfs) = l0.customer_counts(customer, stems, clock);
     let count = |(si, seg): (usize, &Arc<MmapSegment>)| {
         let (range, docs) = CustomerRange::of(seg, customer)?;
@@ -412,11 +445,16 @@ fn customer_idfs(
     } else {
         segments.iter().enumerate().map(count).collect()
     };
+    let mut matches = 0;
+    let mut largest = 0;
     for (docs, here) in counts.into_iter().flatten() {
+        let n = here.iter().map(|&n| u64::from(n)).sum::<u64>();
+        matches += n;
+        largest = largest.max(n);
         all += docs;
         dfs.iter_mut().zip(here).for_each(|(df, n)| *df += n);
     }
-    dfs.iter().map(|&df| idf(all, df.max(1))).collect()
+    (dfs.iter().map(|&df| idf(all, df.max(1))).collect(), matches - largest)
 }
 
 /// What one index has at one moment.
@@ -923,12 +961,20 @@ fn rank(
             } else {
                 lookup_terms_across_segments(segments, l0, total_corpus_docs, &flat_stems)
             };
+            let mut customer_matches = None;
             if let Some(weights) = weights {
                 global_idfs = weights.of(&flat_stems);
             } else if let Some(customer) = req.filter.one_customer() {
-                global_idfs = customer_idfs(segments, l0, clock, customer, &flat_stems, |s, i| {
-                    cached_seg_metas[s][i]
-                });
+                let (idfs, matches) = customer_idfs_and_matches(
+                    segments,
+                    l0,
+                    clock,
+                    customer,
+                    &flat_stems,
+                    |s, i| cached_seg_metas[s][i],
+                );
+                global_idfs = idfs;
+                customer_matches = Some(matches);
             }
 
             let use_general = req.field_weights.is_some()
@@ -944,6 +990,9 @@ fn rank(
             let can_share_thr =
                 (!req.need_exact_total || single_unfiltered_all) && !need_facets && !custom_sort;
             let has_many_matches = || {
+                if let Some(matches) = customer_matches.filter(|_| req.need_exact_total) {
+                    return matches >= SPARE_MATCHES;
+                }
                 // At most this many documents of each segment can be found.
                 let matches = segments.iter().zip(&cached_seg_metas).map(|(seg, metas)| {
                     let df: u64 = metas.iter().flatten().map(|(_, meta)| u64::from(meta.df)).sum();
@@ -2112,6 +2161,29 @@ fn execute_expanded_multi(
         *out = std::mem::take(&mut e.stems);
     }
 
+    // The dictionary has already told us which lists will be read. A single
+    // unfiltered list can skip blocks as soon as the first page is full.
+    let prefer_parallel = segments.len() >= PARALLEL_SEG_THRESHOLD
+        && (segments.len() > SERIAL_LIST_LIMIT
+            || expanded.as_ref().is_some_and(|e| {
+                let lists = || {
+                    e.segments.iter().map(|groups| groups.first().map_or(&[][..], Vec::as_slice))
+                };
+                if can_share_thr
+                    && !use_general
+                    && field_mask == FieldMask::All
+                    && filter.is_empty()
+                    && exclude_stems.is_empty()
+                    && tombstones.iter().all(SegmentTombstones::is_empty)
+                    && lists().all(|list| list.len() <= 1)
+                {
+                    return false;
+                }
+                !need_exact_total
+                    || beside_largest(
+                        lists().map(|list| list.iter().map(|sm| u64::from(sm.meta.df)).sum()),
+                    ) >= SPARE_MATCHES
+            }));
     run_segments_scored(
         segments,
         tombstones,
@@ -2122,7 +2194,7 @@ fn execute_expanded_multi(
         can_share_thr,
         need_facets,
         need_sort_year,
-        true,
+        prefer_parallel,
         all_hits,
         total_hits,
         merged_facets,

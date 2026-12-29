@@ -1692,3 +1692,30 @@ fn a_long_text_is_marked_as_its_lines_are() {
     drop(engine);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn expanded_searches_give_the_same_answers_with_or_without_workers() {
+    let mut random = Random(17);
+    let docs: Vec<_> = (1..=400).map(|id| random.doc(id)).collect();
+    let (dir, engine) = engine_with("threads", &docs[..100], true);
+    for part in docs[100..].chunks(100) {
+        engine.ingest_segment_from_docs(part, 1).unwrap();
+    }
+    for q in ["handbok~1", "*andb*", "pol*", "\"paid leave\""] {
+        let parsed: ParsedSearchRequest = serde_json::from_value(serde_json::json!({
+            "q": q, "profile": true, "limit": 5, "need_exact_total": true, "need_facets": true
+        }))
+        .unwrap();
+        let req = parsed.into_search_request(engine.mapper()).unwrap();
+        let search = |parallel| {
+            super::FORCE_THREADS.set(Some(parallel));
+            let mut result = engine.search(&req).unwrap();
+            super::FORCE_THREADS.set(None);
+            assert_eq!(result.profile.take().unwrap().parallel, parallel, "{q}");
+            serde_json::to_value(result).unwrap()
+        };
+        assert_eq!(search(false), search(true), "{q}");
+    }
+    drop(engine);
+    std::fs::remove_dir_all(dir).unwrap();
+}
