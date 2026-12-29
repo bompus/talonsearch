@@ -965,6 +965,9 @@ pub(crate) struct Logged {
 /// that was stopped halfway, which is no loss, or it was whole once.
 pub(crate) fn read_logged(raw: &[u8], sure: Option<u64>) -> Logged {
     let mut out = Logged::default();
+    // A bad length can make many candidate frames cover the same bytes. Spend at most
+    // four passes on their checksums. Short frames still cost constant work per byte.
+    let mut left = raw.len().saturating_mul(4);
     let (mut at, mut write) = (0, Vec::new());
     while at < raw.len() {
         let mut next = raw[at..].first_chunk::<4>().map_or(usize::MAX, |len| {
@@ -987,9 +990,29 @@ pub(crate) fn read_logged(raw: &[u8], sure: Option<u64>) -> Logged {
                 out.docs.extend(write.drain(..));
             }
         } else {
-            if raw.get(next..).is_none_or(|rest| first_frame(rest).is_none()) {
+            let mut skipped = false;
+            let mut check = |rest: &[u8]| {
+                let Some(head) = rest.first_chunk::<4>() else { return false };
+                let len = u32::from_le_bytes(*head) as usize;
+                if len > rest.len().saturating_sub(WAL_FRAME_HEAD) {
+                    return false;
+                }
+                if len > 64 {
+                    let Some(room) = left.checked_sub(len) else {
+                        skipped = true;
+                        return false;
+                    };
+                    left = room;
+                }
+                first_frame(rest).is_some()
+            };
+            if !raw.get(next..).is_some_and(&mut check) {
                 // Its length can be what is wrong.
-                next = change_after(raw, at).unwrap_or(usize::MAX);
+                next = change_after(raw, at, &mut check).unwrap_or(usize::MAX);
+            }
+            if skipped {
+                out.problems
+                    .push("too many overlapping changes in l0.wal to check them all".into());
             }
             let goes_on = next != usize::MAX;
             // A write that was stopped halfway is no loss, as nobody was told that it was there.
@@ -1031,8 +1054,8 @@ pub(crate) fn read_logged(raw: &[u8], sure: Option<u64>) -> Logged {
 }
 
 /// Where the next whole change begins behind the damaged one at `at`.
-fn change_after(raw: &[u8], at: usize) -> Option<usize> {
-    let is_change = |rest: &[u8]| {
+fn change_after(raw: &[u8], at: usize, mut check: impl FnMut(&[u8]) -> bool) -> Option<usize> {
+    let mut is_change = |rest: &[u8]| {
         let (Some(len), Some(tag)) = (rest.first_chunk::<4>(), rest.get(WAL_FRAME_HEAD - 1)) else {
             return false;
         };
@@ -1042,7 +1065,7 @@ fn change_after(raw: &[u8], at: usize) -> Option<usize> {
             WAL_TAG_UPSERT | WAL_TAG_UPSERT_EXT => rest.get(WAL_FRAME_HEAD) == Some(&b'{'),
             _ => false,
         };
-        may_be && first_frame(rest).is_some()
+        may_be && check(rest)
     };
     (at + 1..raw.len()).find(|&next| is_change(&raw[next..]))
 }
@@ -3045,6 +3068,19 @@ pub(crate) fn best_weighted_proximity_masked(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_reports_overlapping_lengths_and_keeps_the_next_delete() {
+        let mut raw = Vec::new();
+        for _ in 0..64 {
+            raw.extend(256u32.to_le_bytes());
+            raw.extend([0, 0, 0, 0, WAL_TAG_UPSERT, b'{']);
+        }
+        raw.extend(deletes(&[42], 0).unwrap().0);
+        let logged = read_logged(&raw, Some(raw.len() as u64));
+        assert_eq!(logged.docs.get(&42), Some(&None));
+        assert!(logged.problems.iter().any(|p| p.contains("overlapping")));
+    }
 
     /// Logs of earlier versions are read back, so the bytes of a frame are fixed.
     #[test]
