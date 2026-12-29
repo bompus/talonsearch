@@ -244,9 +244,11 @@ jobs:
             echo "::error::could not read ndkVersion from packages/android/build.gradle.kts"
             exit 1
           fi
-          if [ ! -d "$ANDROID_HOME/ndk/$ndk_ver" ]; then
-            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk_ver" >/dev/null
+          ndk_dir="$ANDROID_HOME/ndk/$ndk_ver"
+          if [ ! -d "$ndk_dir" ]; then
+            (yes 2>/dev/null || true) | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk_ver" >/dev/null
           fi
+          echo "ANDROID_NDK_HOME=$ndk_dir" >> "$GITHUB_ENV"
       - run: rustup target add aarch64-linux-android x86_64-linux-android
       - name: Build Android AAR
         run: |
