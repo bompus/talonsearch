@@ -1,7 +1,8 @@
 name: Publish
 
 # Runs on version tags `v*`. `verify` and `build-native` run the dependencies and can only read.
-# `build-wheels` can only read too, and installs nothing but a setuptools with a recorded hash.
+# `build-wasm` and `build-wheels` can only read too. The first makes the engine for browsers and
+# installs nothing, the second nothing but a setuptools with a recorded hash.
 # `publish-npm` and `publish-pypi` can publish there (OIDC trusted publishing), `publish-image` can
 # push the server's image to ghcr.io, and `github-release` can write to the repository. Those four
 # install no packages: scripts/take-built.ts of the tagged commit makes what they publish, the
@@ -17,7 +18,7 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     outputs:
       sha256s: ${{ steps.sha256s.outputs.sha256s }}
     steps:
@@ -87,19 +88,23 @@ jobs:
           dir=$(bun native/bun-zstd/build.ts)
           echo "TALONSEARCH_BUN_ZSTD=$dir" >> "$GITHUB_ENV"
       - run: bun install --frozen-lockfile
+      - run: rustup target add wasm32-unknown-unknown
       - run: cargo build --release --locked --workspace
       - run: bun run check
+      - run: bun node_modules/playwright-core/cli.js install --with-deps chromium firefox webkit
+      - run: bun run test:browsers
       - run: bun run build:pkg
       - name: Say what is uploaded
         id: sha256s
         run: |
           set -euo pipefail
           list=$(bash scripts/sha256s.sh npm-types packages/talonsearch/dist/*.d.ts)
+          list+=" $(bash scripts/sha256s.sh npm-types/browser packages/talonsearch/dist/browser/*.d.ts)"
           echo "sha256s=${list//$'\n'/ }" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: npm-types
-          path: packages/talonsearch/dist/*.d.ts
+          path: packages/talonsearch/dist/**/*.d.ts
           if-no-files-found: error
       - run: python3 -m unittest discover -s packages/python/tests -v
 
@@ -198,6 +203,30 @@ jobs:
           path: target/${{ matrix.target }}/release/${{ matrix.lib }}
           if-no-files-found: error
 
+  build-wasm:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      sha256s: ${{ steps.sha256s.outputs.sha256s }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup target add wasm32-unknown-unknown
+      - run: bash scripts/build-wasm.sh
+      - name: Say what is uploaded
+        id: sha256s
+        run: |
+          set -euo pipefail
+          list=$(bash scripts/sha256s.sh npm-wasm packages/talonsearch/dist/talonsearch.wasm)
+          echo "sha256s=$list" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-wasm
+          path: packages/talonsearch/dist/talonsearch.wasm
+          if-no-files-found: error
+
   build-wheels:
     needs: build-native
     runs-on: ubuntu-latest
@@ -238,7 +267,7 @@ jobs:
           if-no-files-found: error
 
   publish-npm:
-    needs: [verify, build-native, build-wheels]
+    needs: [verify, build-native, build-wasm, build-wheels]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     environment: npm
@@ -263,7 +292,9 @@ jobs:
           path: ${{ runner.temp }}/built
       - name: Make the package folders
         env:
-          SHA256S: ${{ needs.verify.outputs.sha256s }} ${{ toJSON(needs.build-native.outputs) }}
+          SHA256S: >-
+            ${{ needs.verify.outputs.sha256s }} ${{ needs.build-wasm.outputs.sha256s }}
+            ${{ toJSON(needs.build-native.outputs) }}
         run: node scripts/take-built.ts npm "$RUNNER_TEMP/built" staged
       # The native packages come first, because `talonsearch` depends on them. A rerun after a partial
       # failure skips what is already published.

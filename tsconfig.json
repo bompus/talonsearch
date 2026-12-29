@@ -22,5 +22,13 @@
     "isolatedModules": true,
     "resolveJsonModule": true
   },
-  "exclude": ["node_modules", "packages/talonsearch/dist", "docs/live", "packages/android/build"]
+  "exclude": [
+    "node_modules",
+    "packages/talonsearch/dist",
+    "packages/talonsearch/browser-test",
+    "packages/talonsearch/src/browser*.ts",
+    "packages/talonsearch/src/browser",
+    "docs/live",
+    "packages/android/build"
+  ]
 }

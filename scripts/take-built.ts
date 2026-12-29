@@ -76,7 +76,9 @@ function folder(name: string): string {
 function take(artifact: string, file: string, to: string): void {
   const dir = path.join(String(built), artifact);
   const from = path.join(dir, file);
-  const folders = [String(built), dir].every((d) => fs.lstatSync(d).isDirectory());
+  const folders = [String(built), dir, path.dirname(from)].every((d) =>
+    fs.lstatSync(d).isDirectory(),
+  );
   if (!folders || !fs.lstatSync(from).isFile()) {
     throw new Error(`${from} is not a plain file`);
   }
@@ -138,12 +140,22 @@ if (what === "npm") {
   for (const file of ["package.json", "README.md", "LICENSE"]) {
     fs.copyFileSync(path.join(source, file), path.join(dir, file));
   }
+  const notice = "LICENSE-third-party.txt";
+  fs.copyFileSync(path.join(root, "packages", notice), path.join(dir, notice));
   const dist = folder(path.join(pkg.name, "dist"));
-  for (const file of fs.readdirSync(path.join(source, "src"))) {
-    const name = path.basename(file, ".ts");
-    const js = toJavaScript(fs.readFileSync(path.join(source, "src", file), "utf8"));
-    fs.writeFileSync(path.join(dist, `${name}.js`), js);
-    take("npm-types", `${name}.d.ts`, dist);
+  take("npm-wasm", "talonsearch.wasm", dist);
+  for (const subdir of ["", "browser"]) {
+    const src = path.join(source, "src", subdir);
+    folder(path.join(pkg.name, "dist", subdir));
+    for (const file of fs.readdirSync(src)) {
+      if (!file.endsWith(".ts")) {
+        continue;
+      }
+      const name = path.posix.join(subdir, path.basename(file, ".ts"));
+      const js = toJavaScript(fs.readFileSync(path.join(src, file), "utf8"));
+      fs.writeFileSync(path.join(dist, `${name}.js`), js);
+      take("npm-types", `${name}.d.ts`, dist);
+    }
   }
 } else if (what === "libraries") {
   for (const { platform, library } of natives) {

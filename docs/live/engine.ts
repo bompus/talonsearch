@@ -1,11 +1,4 @@
-/** The engine of `crates/talonsearch-wasm`, which says how a question and its answer are passed. */
-interface Exports {
-  memory: WebAssembly.Memory;
-  room(bytes: number): number;
-  open(): number;
-  search(): number;
-  answer_bytes(): number;
-}
+import { EngineStopped, WasmEngine } from "../../packages/talonsearch/src/browser/wasm-engine.ts";
 
 export interface Hit {
   id: number | string;
@@ -21,12 +14,19 @@ export interface Found {
   similar_words?: { word: string; similar: string[] }[];
 }
 
-type Answer = { ok: true; search: Found } | { ok: false; error: string };
+interface Answer {
+  ok: boolean;
+  search: Found;
+  error: string;
+}
 
+const encoder = new TextEncoder();
+
+/** An index of the examples, which has all its documents from the start. */
 export class Engine {
   readonly #module: WebAssembly.Module;
-  #exports: Exports | undefined;
-  #index = "";
+  #engine: WasmEngine | undefined;
+  #index = { schema: "", docs: "" };
 
   constructor(module: WebAssembly.Module) {
     this.#module = module;
@@ -34,42 +34,44 @@ export class Engine {
 
   /** Puts these documents in place of all others. Both are JSON. Throws with what is wrong with them. */
   open(schema: string, docs: string): void {
-    const index = `{"schema":${schema},"docs":${docs}}`;
-    this.#ask("open", index);
-    this.#index = index;
+    const engine = working(() => new WasmEngine(this.#module, schema));
+    run(engine, `{"op":"upsert","docs":${docs}}`);
+    this.#engine = engine;
+    this.#index = { schema, docs };
   }
 
-  search(body: unknown): Found {
-    if (!this.#exports) {
-      this.#ask("open", this.#index);
+  search(body: object): Found {
+    if (!this.#engine) {
+      this.open(this.#index.schema, this.#index.docs);
     }
-    const answer = this.#ask("search", JSON.stringify(body));
-    return answer.search;
-  }
-
-  #ask(what: "open" | "search", question: string): Answer & { ok: true } {
-    const engine = (this.#exports ??= new WebAssembly.Instance(this.#module)
-      .exports as unknown as Exports);
-    let answer: Answer;
     try {
-      const bytes = new TextEncoder().encode(question);
-      // `room` can move the memory, so look at `buffer` after it.
-      const place = engine.room(bytes.length);
-      new Uint8Array(engine.memory.buffer, place, bytes.length).set(bytes);
-      const at = engine[what]();
-      answer = JSON.parse(
-        new TextDecoder().decode(new Uint8Array(engine.memory.buffer, at, engine.answer_bytes())),
-      );
+      return run(this.#engine!, JSON.stringify({ op: "search", ...body })).search;
     } catch (error) {
-      // Its memory can be half written. The next question gets a new instance.
-      this.#exports = undefined;
-      throw new Error("The search engine stopped. Undo the last change, or reset the example.", {
-        cause: error,
-      });
+      if (error instanceof Error && error.cause instanceof EngineStopped) {
+        // The next search gets a new one.
+        this.#engine = undefined;
+      }
+      throw error;
     }
-    if (!answer.ok) {
-      throw new Error(answer.error);
+  }
+}
+
+function run(engine: WasmEngine, command: string): Answer {
+  const answer = JSON.parse(working(() => engine.run(encoder.encode(command)))) as Answer;
+  if (!answer.ok) {
+    throw new Error(answer.error);
+  }
+  return answer;
+}
+
+function working<T>(call: () => T): T {
+  try {
+    return call();
+  } catch (cause) {
+    if (cause instanceof EngineStopped) {
+      const next = "Undo the last change, or reset the example.";
+      throw new Error(`The search engine stopped. ${next}`, { cause });
     }
-    return answer;
+    throw cause;
   }
 }

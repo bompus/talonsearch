@@ -1,4 +1,4 @@
-import { arrayBatches, assertDocId, searchBody, syncFilter, takeBatches } from "./batch.ts";
+import { assertDocId, searchBody, sendBatches, syncFilter } from "./batch.ts";
 import { readIds } from "./ids.ts";
 import {
   checkClientOptions,
@@ -771,56 +771,6 @@ export class TalonHttpClient {
     const body = { indexes, q: query, ...searchBody(opts ?? {}) };
     return (await this.requestJson<{ completions: string[] }>("POST", "/complete", body))
       .completions;
-  }
-}
-
-/**
- * Sends one batch after the other. While the server works on one, the text of the next is made, which is
- * sent only if the one before it succeeded.
- */
-async function sendBatches(docs: object, send: (batch: string) => Promise<unknown>): Promise<void> {
-  const reading = { stopped: false };
-  const batches = jsonBatches(docs, reading);
-  try {
-    let next = batches.next();
-    for (;;) {
-      const batch = await next;
-      if (batch.done) {
-        return;
-      }
-      const sent = send(batch.value);
-      next = batches.next();
-      // Thrown above, once what came before it is written.
-      next.catch(() => {});
-      await sent;
-    }
-  } finally {
-    // When a request failed, the source is read no further and is closed before the caller hears of it.
-    reading.stopped = true;
-    await batches.return(undefined).catch(() => {});
-  }
-}
-
-async function* jsonBatches(docs: object, reading: { stopped: boolean }): AsyncGenerator<string> {
-  if (Array.isArray(docs)) {
-    yield* arrayBatches(docs as object[]);
-    return;
-  }
-  const batches = takeBatches();
-  const isIterable = Symbol.iterator in docs || Symbol.asyncIterator in docs;
-  const source = (isIterable ? docs : [docs]) as Iterable<object> | AsyncIterable<object>;
-  for await (const doc of source) {
-    if (reading.stopped) {
-      return;
-    }
-    const full = batches.add(doc);
-    if (full !== undefined) {
-      yield full;
-    }
-  }
-  const rest = batches.rest();
-  if (rest !== undefined) {
-    yield rest;
   }
 }
 

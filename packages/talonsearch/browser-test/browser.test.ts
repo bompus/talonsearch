@@ -1,0 +1,613 @@
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { Browser, BrowserContext, Page } from "playwright-core";
+import type * as Package from "../src/browser.ts";
+import type { TalonIndex } from "../src/http.ts";
+import { TalonNativeIndex } from "../src/native.ts";
+import type { AnyDoc, DocId, IndexSchema, SimpleSearchOptions } from "../src/types.ts";
+import { launch, serve, wanted } from "./browsers.ts";
+
+type Index = Package.TalonBrowserIndex<AnyDoc, DocId>;
+type Failure = Error & { code?: string };
+type Class = typeof Package.TalonBrowserIndex;
+
+declare global {
+  interface Window {
+    T: Class;
+    index: Index;
+    /** The code of the error that a call ends with, or what it resolves to. */
+    codeOf(call: Promise<unknown>): Promise<unknown>;
+    /** The fault that a worker under `/faulty/` has from now on. */
+    fault(name: string): Promise<void>;
+  }
+}
+
+const PRODUCTS: IndexSchema = {
+  fields: {
+    name: "title",
+    sku: "code",
+    text: "html",
+    shop: "customer",
+    brand: "text filter",
+    price: "number",
+    made: "date",
+    image: "keep",
+  },
+  typed_words_first: true,
+  synonyms: [["mug", "cup"]],
+};
+
+/** Every call of an index, whose answers have to be those of the native client. */
+async function everyCall(index: Pick<TalonIndex<AnyDoc, DocId>, keyof Index & keyof TalonIndex>) {
+  const answers: Record<string, unknown> = {};
+  const docs = Array.from({ length: 300 }, (_, i) => ({
+    id: i + 1,
+    name: ["Enamel mug", "Steel mug", "Camping stove", "Wool blanket"][i % 4] + ` ${i % 7}`,
+    sku: `AB-${1000 + i}`,
+    text: `<p>Light and <b>hard</b> to break, number ${i}${"; it keeps coffee hot".repeat(i % 3)}</p>`,
+    shop: i % 3,
+    brand: i % 5 === 0 ? ["Acme", "Ünited"] : "Acme",
+    price: i / 4,
+    made: new Date(Date.UTC(2026, i % 12, 1 + (i % 28))),
+    image: null,
+  }));
+  const failure = (call: () => unknown): Promise<string> =>
+    Promise.resolve()
+      .then(call)
+      .then(
+        () => "no error",
+        (e: unknown) => {
+          const { name, code, message } = e as Failure;
+          return `${name} ${code}: ${message}`;
+        },
+      );
+  answers["upsert many"] = await index.upsert(docs);
+  answers["upsert one"] = await index.upsert({ id: 1000, name: "Späte Tasse", shop: 1 });
+  answers["upsert a generator"] = await index.upsert(
+    (function* () {
+      yield { id: 1001, name: "Tent", shop: 1 };
+      yield { id: 1002, name: "Large tent", shop: 2 };
+    })(),
+  );
+  answers["update one"] = await index.update(1, { price: 99, brand: null });
+  answers["update many"] = await index.update([
+    { id: 2, price: 98 },
+    { id: 5000, price: 1 },
+  ]);
+  answers["update none"] = await index.update(5001, { price: 1 });
+  answers["delete"] = [await index.delete(1002), await index.delete([3, 4, 6000])];
+  answers["getDoc"] = [await index.getDoc(1), await index.getDoc(3)];
+  answers["getDocs"] = await index.getDocs([2, 3, 1000]);
+  const searches: [string, SimpleSearchOptions][] = [
+    ["mug", {}],
+    ["steel cup", { typed_words_first: false, limit: 5, highlight: true, include_docs: true }],
+    ["*", { filter: { shop: 1, price: { min: 3, max: 20 } }, sort: ["-price", "id"], limit: 7 }],
+    ["hard", { facets: ["brand", { field: "made", every: "quarter" }], need_exact_total: true }],
+    ["blankte", { allow_typos: true }],
+    ["blanekt", { suggest_spelling: true, explain: true }],
+    ["ab-10*", { weights: { name: 1 }, offset: 3 }],
+    ['"keeps coffee" -stove', { filter: { brand: { not: "Ünited" } }, limit: 40 }],
+    ["*mel OR tasse", { exclude_terms: ["4"] }],
+    ["zebra", { explain: true }],
+  ];
+  for (const [q, options] of searches) {
+    answers[`search ${q}`] = await index.search(q, options);
+  }
+  answers["searchStructured"] = await index.searchStructured({
+    query: { kind: "phrase", terms: ["enamel", "mug"] },
+    limit: 3,
+  });
+  answers["msearch"] = await index.msearch([
+    { q: "tent" },
+    { query: { kind: "prefix", prefix: "wo" }, limit: 2 },
+  ]);
+  const ids = await index.searchIds("stove", { filter: { shop: [0, 2] } });
+  answers["searchIds"] = { ...ids, ids: [...ids.ids] };
+  answers["complete"] = await index.complete("hot en", { filter: { shop: 1 } });
+  answers["sync part"] = await index.sync([{ id: 1000, name: "Neue Tasse", shop: 1 }], {
+    filter: { shop: 1 },
+  });
+  answers["sync all"] = await index.sync([...docs.slice(0, 50), { id: 7, name: "Mug", shop: 0 }]);
+  answers["after sync"] = await index.search("mug", { limit: 100, include_docs: true });
+  answers["errors"] = [
+    await failure(() => index.search("mug", { filtr: {} } as object)),
+    await failure(() => index.search("mug", { filter: { shp: 1 } })),
+    await failure(() => index.search("mug", { filter: { shop: undefined } })),
+    await failure(() => index.upsert({ id: -1 })),
+    await failure(() => index.upsert({ id: 9, colour: "red" })),
+    await failure(() => index.sync([])),
+    await failure(() => index.sync([{ id: 1, shop: 2 }], { filter: { shop: 1 } })),
+    await failure(() => index.searchIds("mug", { limit: -1 })),
+    await failure(() => index.searchIds("mug", { filter: { shp: 1 } })),
+  ];
+  answers["documents"] = (await index.stats()).documents;
+  answers["empty sync"] = await index.sync([], { allowEmpty: true });
+  return answers;
+}
+
+const dirs: string[] = [];
+const site = serve(`export default ${everyCall.toString()}`);
+afterAll(() => {
+  site.stop();
+  for (const dir of dirs) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function native(schema?: IndexSchema) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "talon_browser_"));
+  dirs.push(dir);
+  return TalonNativeIndex.createEmpty<AnyDoc, DocId>(path.join(dir, "index"), { schema });
+}
+
+describe.each(wanted)("%s", (name) => {
+  let browser: Browser;
+  let context: BrowserContext | undefined;
+  const errors: string[] = [];
+
+  beforeAll(async () => {
+    browser = await launch(name);
+  });
+  afterAll(() => browser.close());
+  afterEach(async () => {
+    await context?.close();
+    context = undefined;
+    expect(errors.splice(0)).toEqual([]);
+  });
+
+  async function tab(folder = "dist"): Promise<Page> {
+    context ??= await browser.newContext();
+    const page = await context.newPage();
+    page.on("pageerror", (e) => errors.push(String(e)));
+    await page.goto(`${site.url}/`);
+    await page.evaluate(async (folder) => {
+      const file = `/${folder}/browser.js`;
+      window.T = ((await import(file)) as typeof Package).TalonBrowserIndex;
+      window.codeOf = (call) => call.catch((e: unknown) => (e as Failure).code);
+      window.fault = (name) =>
+        new Promise((resolve) => {
+          const orders = new BroadcastChannel("faults");
+          orders.onmessage = () => resolve(orders.close());
+          orders.postMessage(name);
+        });
+    }, folder);
+    return page;
+  }
+
+  /** A tab with the index `kept` open. */
+  async function kept(folder?: string, schema: IndexSchema | null = PRODUCTS): Promise<Page> {
+    const page = await tab(folder);
+    await page.evaluate(
+      async (options) => {
+        window.index = (await window.T.openOrCreate("kept", options)) as unknown as Index;
+      },
+      schema ? { schema } : {},
+    );
+    return page;
+  }
+
+  const documents = (page: Page): Promise<number> =>
+    page.evaluate(async () => (await window.index.stats()).documents);
+
+  /** How many entries the storage has, and the number of bytes in them. */
+  const stored = (page: Page): Promise<[number, number]> =>
+    page.evaluate(async () => {
+      const wait = <T>(request: IDBRequest<T>): Promise<T> =>
+        new Promise((resolve) => (request.onsuccess = () => resolve(request.result)));
+      const db = await wait(indexedDB.open("talonsearch:kept"));
+      const all = await wait(
+        db.transaction("entries").objectStore("entries").getAll() as IDBRequest<Uint8Array[]>,
+      );
+      db.close();
+      return [all.length, all.reduce((sum, entry) => sum + entry.length, 0)];
+    });
+
+  test.each([
+    ["in memory", undefined],
+    ["kept", "every-call"],
+  ])("answers every call as the native client does, %s", async (_, name) => {
+    const page = await tab();
+    const found = await page.evaluate(
+      async ([file, schema, name]) => {
+        const T = window.T;
+        const index = await (name ? T.openOrCreate(name, { schema }) : T.createEmpty({ schema }));
+        const calls = (await import(file)) as { default: typeof everyCall };
+        return JSON.stringify(await calls.default(index as never));
+      },
+      ["/calls.js", PRODUCTS, name] as const,
+    );
+    const index = native(PRODUCTS);
+    const expected = await everyCall(index as never);
+    index.close();
+    // Bun reads scores as numbers, not from text, so they have more digits.
+    const parse = (text: string) =>
+      JSON.parse(text, (key, value: unknown) =>
+        key === "score" ? Math.fround(value as number) : value,
+      ) as Record<string, unknown>;
+    const answers = parse(found);
+    for (const [call, answer] of Object.entries(parse(JSON.stringify(expected)))) {
+      expect({ call, answer: answers[call] }).toEqual({ call, answer });
+    }
+  });
+
+  test("has text IDs, and an index without settings", async () => {
+    const page = await tab();
+    expect(
+      await page.evaluate(async () => {
+        const texts = await window.T.openOrCreate("texts", {
+          schema: { fields: { slug: "text_id", name: "title" } },
+        });
+        await texts.upsert([
+          { slug: "a/b", name: "Mug" },
+          { slug: "ü", name: "Blue mug" },
+        ]);
+        await texts.sync([{ slug: "ü", name: "Blue mug" }]);
+        texts.close();
+        const again = await window.T.openOrCreate<{ slug: string }, string>("texts");
+        const plain = await window.T.createEmpty();
+        await plain.upsert({ id: 7, title: "Travel", body: "Book early" });
+        return [
+          (await again.searchIds("mug")).ids,
+          await again.getDoc("a/b"),
+          await again.getDoc("ü"),
+          (await plain.search("books")).hits.map((hit) => hit.id),
+        ] as unknown[];
+      }),
+    ).toEqual([["ü"], null, { slug: "ü", name: "Blue mug" }, [7]]);
+  });
+
+  test("finds the same at the next visit", async () => {
+    let page = await kept();
+    const searched = () =>
+      page.evaluate(async () => {
+        const answers = [];
+        for (const q of ["mug", "camping OR hard", "ab-101*"]) {
+          answers.push(await window.index.search(q, { limit: 50, include_docs: true }));
+        }
+        return answers;
+      });
+    await page.evaluate(async () => {
+      const doc = (id: number, word: string) => ({
+        id,
+        name: `${word} mug`,
+        sku: `AB-${id}`,
+        text: "<p>hard</p>",
+        shop: id % 2,
+        made: "2026-03-01",
+      });
+      const range = (from: number, to: number, word: string) =>
+        Array.from({ length: to - from }, (_, i) => doc(from + i, word));
+      await window.index.upsert(range(1000, 1100, "Steel"));
+      await window.index.update(range(1000, 1010, "Camping"));
+      await window.index.delete([1020, 1021]);
+      await window.index.sync(range(1000, 1050, "Steel"), { filter: { shop: 1 } }).catch(() => {});
+      await window.index.sync([...range(1000, 1050, "Steel"), ...range(2000, 2010, "Blue")]);
+      await window.index.persist();
+    });
+    const before = await searched();
+    expect(before[0]?.total_hits).toBe(60);
+    await page.close();
+    page = await kept(undefined, null);
+    expect(await searched()).toEqual(before);
+  });
+
+  test("two tabs write at once, and lose nothing", async () => {
+    const tabs = [await kept(), await kept()];
+    await tabs[0]?.evaluate(() => window.index.upsert({ id: 1, name: "Mug", price: 0 }));
+    await Promise.all(
+      tabs.map((page, i) =>
+        page.evaluate(async (i) => {
+          const calls: Promise<unknown>[] = [];
+          for (let n = 1; n <= 40; n++) {
+            calls.push(window.index.upsert({ id: 1000 * (i + 1) + n, name: `Tent ${n}` }));
+            // Each changes another field of one document.
+            calls.push(window.index.update(1, i === 0 ? { price: n } : { sku: `S-${n}` }));
+          }
+          await Promise.all(calls);
+        }, i),
+      ),
+    );
+    // A write takes in what the others wrote.
+    for (const page of [...tabs, await kept()]) {
+      await page.evaluate(() => window.index.update(1, { brand: "Acme" }));
+      expect(await documents(page)).toBe(81);
+      expect(await page.evaluate(() => window.index.getDoc(1))).toEqual({
+        id: 1,
+        name: "Mug",
+        price: 40,
+        sku: "S-40",
+        brand: "Acme",
+      });
+    }
+  });
+
+  test("a tab that only searches follows the others", async () => {
+    const [writer, reader] = [await kept(), await kept()];
+    await writer.evaluate(() => window.index.upsert({ id: 1, name: "Mug" }));
+    await reader.evaluate(async () => {
+      while ((await window.index.search("mug")).total_hits === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    });
+    await writer.evaluate(() => window.index.delete(1));
+    await reader.evaluate(async () => {
+      while ((await window.index.search("mug")).total_hits > 0) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+    });
+  });
+
+  test("a save that is cut off leaves nothing of it", async () => {
+    let cut = 0;
+    let page = await kept();
+    let before = 0;
+    for (const wait of [0, 5, 10, 20, 40, 80, 160, 320]) {
+      const other = await kept();
+      const ended = page.evaluate(
+        ([wait]) => {
+          const docs = Array.from({ length: 4000 }, (_, i) => ({
+            id: wait * 10_000 + i,
+            name: `Mug ${wait}`,
+            text: "Light and hard to break ".repeat(20),
+          }));
+          void window.index.upsert(docs);
+        },
+        [wait] as const,
+      );
+      await ended;
+      await Bun.sleep(wait);
+      await page.close();
+      page = other;
+      await other.evaluate(() => window.index.upsert({ id: 1, name: "Next" }));
+      const after = (await documents(other)) - 1;
+      expect([before, before + 4000]).toContain(after);
+      cut += after === before ? 1 : 0;
+      before = after;
+    }
+    // Otherwise this has shown nothing.
+    expect(cut).toBeGreaterThan(0);
+    const last = await kept();
+    expect(await documents(last)).toBe(before + 1);
+  });
+
+  test("a full storage refuses a write whole, and the index goes on", async () => {
+    const page = await kept("faulty");
+    const other = await kept();
+    await page.evaluate(() => window.index.upsert({ id: 1, name: "Mug" }));
+    expect(
+      await page.evaluate(async () => {
+        await window.fault("full");
+        const codes = [
+          await window.codeOf(window.index.upsert({ id: 2, name: "Mug" })),
+          await window.codeOf(window.index.update(1, { name: "Tent" })),
+          await window.codeOf(window.index.sync([{ id: 3, name: "Mug" }])),
+          await window.codeOf(window.index.delete(1)),
+        ];
+        const found = await window.index.searchIds("mug");
+        await window.fault("");
+        return [...codes, [...found.ids], await window.index.upsert({ id: 4, name: "Mug" })];
+      }),
+    ).toEqual([...Array(4).fill("storage_full"), [1], 1]);
+    await other.evaluate(() => window.index.upsert({ id: 5, name: "Mug" }));
+    expect(await documents(other)).toBe(3);
+  });
+
+  // The others have no way to set a limit.
+  test.skipIf(name !== "chromium")("a storage that is really full", async () => {
+    const page = await tab();
+    const devtools = await page.context().newCDPSession(page);
+    const limit = { origin: site.url, quotaSize: 6 << 20 };
+    await devtools.send("Storage.overrideQuotaForOrigin", limit);
+    expect(
+      await page.evaluate(async () => {
+        const index = await window.T.openOrCreate("large");
+        const docs = (from: number) =>
+          Array.from({ length: 500 }, (_, i) => ({
+            id: from + i,
+            // Random, as the browser can pack texts.
+            body: Array.from(crypto.getRandomValues(new Uint32Array(200)), (n) =>
+              n.toString(36),
+            ).join(" "),
+          }));
+        let written = 0;
+        for (; written < 40_000; written += 500) {
+          const answer = await window.codeOf(index.upsert(docs(written)));
+          if (answer !== 500) {
+            const { documents } = await index.stats();
+            index.close();
+            const again = await window.T.openOrCreate("large");
+            return [answer, documents === written, (await again.stats()).documents === written];
+          }
+        }
+        return ["never full"];
+      }),
+    ).toEqual(["storage_full", true, true]);
+  });
+
+  test("an engine that ends is started again, with what is kept", async () => {
+    const page = await kept("faulty");
+    expect(
+      await page.evaluate(async () => {
+        await window.index.upsert({ id: 1, name: "Mug" });
+        const out: unknown[] = [];
+        await window.fault("run");
+        out.push(
+          await Promise.all([
+            window.codeOf(window.index.search("mug")),
+            window.index.search("mug").then((r) => r.total_hits),
+          ]),
+        );
+        await window.fault("run");
+        out.push(await window.codeOf(window.index.upsert({ id: 2, name: "Mug" })));
+        await window.fault("search_ids");
+        out.push(await window.codeOf(window.index.searchIds("mug")));
+        out.push([...(await window.index.searchIds("mug")).ids]);
+        out.push(await window.index.upsert({ id: 3, name: "Mug" }));
+        window.index.close();
+        // Without storage, nothing can bring its documents back.
+        const memory = await window.T.createEmpty();
+        await memory.upsert({ id: 1, title: "Mug" });
+        await window.fault("run");
+        out.push(await window.codeOf(memory.search("mug")));
+        out.push(await window.codeOf(memory.search("mug")));
+        out.push(await window.codeOf(memory.upsert({ id: 1 })));
+        return out;
+      }),
+    ).toEqual([
+      ["engine_stopped", 1],
+      "engine_stopped",
+      "engine_stopped",
+      [1],
+      1,
+      ...Array(3).fill("engine_stopped"),
+    ]);
+  });
+
+  test("an index that another tab deletes ends in all of them", async () => {
+    const [page, other] = [await kept(), await kept()];
+    await page.evaluate(() => window.index.upsert({ id: 1, name: "Mug" }));
+    await other.evaluate(() => window.T.deleteIndex("kept"));
+    const ended = () =>
+      page.evaluate(async () => [
+        await window.codeOf(window.index.search("mug")),
+        await window.codeOf(window.index.upsert({ id: 2, name: "Mug" })),
+        await window.codeOf(window.index.persist()),
+      ]);
+    expect(await ended()).toEqual(Array(3).fill("index_deleted"));
+    const next = await kept();
+    expect(await documents(next)).toBe(0);
+    expect(await ended()).toEqual(Array(3).fill("index_deleted"));
+    // Nothing there is no error.
+    await next.evaluate(() => window.T.deleteIndex("never"));
+  });
+
+  test.skipIf(name !== "chromium")("the user clears the site's data", async () => {
+    const page = await kept();
+    await page.evaluate(() => window.index.upsert({ id: 1, name: "Mug" }));
+    const devtools = await page.context().newCDPSession(page);
+    await devtools.send("Storage.clearDataForOrigin", { origin: site.url, storageTypes: "all" });
+    expect(
+      await page.evaluate(() => window.codeOf(window.index.upsert({ id: 2, name: "Mug" }))),
+    ).toBe("index_deleted");
+    expect(await documents(await kept())).toBe(0);
+  });
+
+  test("other settings index the kept documents again, when they fit", async () => {
+    const page = await kept();
+    await page.evaluate(() => window.index.upsert({ id: 1, name: "Mugs", brand: "Acme" }));
+    const searched = (page: Page) =>
+      page.evaluate(async () => [
+        (await window.index.search("mug")).total_hits,
+        (await window.index.search("acme")).total_hits,
+      ]);
+    expect(await searched(page)).toEqual([1, 1]);
+    const fits = { language: "none", fields: { name: "title", brand: "filter" } } as const;
+    const next = await kept(undefined, fits);
+    expect(await searched(next)).toEqual([0, 0]);
+    // The older page still finds what it had, and cannot write what the new settings may not have.
+    expect(await page.evaluate(() => window.codeOf(window.index.upsert({ id: 2, sku: "A" })))).toBe(
+      "schema_changed",
+    );
+    expect(await searched(page)).toEqual([1, 1]);
+    const refused = await next.evaluate(() =>
+      window.T.openOrCreate("kept", { schema: { fields: { name: "title" } } }).then(
+        () => "opened",
+        (e: unknown) => `${(e as Failure).code}: ${(e as Failure).message}`,
+      ),
+    );
+    expect(refused).toStartWith("schema_changed: the kept documents of `kept` do not fit");
+    expect(refused).toContain("`brand`");
+    expect(await documents(await kept(undefined, null))).toBe(1);
+  });
+
+  test("replaced documents give their room back", async () => {
+    const [page, other] = [await kept(), await kept()];
+    const replace = (rounds: number) =>
+      page.evaluate(async (rounds) => {
+        for (let round = 0; round < rounds; round++) {
+          const docs = Array.from({ length: 1500 }, (_, i) => ({
+            id: i,
+            name: `Mug ${round}`,
+            text: "Light and hard to break ".repeat(10),
+          }));
+          await window.index.upsert(docs);
+        }
+        return (await window.index.stats()).memory_bytes;
+      }, rounds);
+    await replace(1);
+    const [, bytes] = await stored(page);
+    const some = await replace(8);
+    const [, after] = await stored(page);
+    expect(after).toBeLessThan(3.1 * bytes);
+    const more = await replace(8);
+    expect(more).toBeLessThan(1.5 * some);
+    for (const reader of [page, other, await kept()]) {
+      await reader.evaluate(() => window.index.upsert({ id: 5000, name: "Tent" }));
+      expect(
+        await reader.evaluate(async () => [
+          (await window.index.search("mug", { need_exact_total: true })).total_hits,
+          (await window.index.search("7")).total_hits > 0,
+          (await window.index.search("6")).total_hits,
+          (await window.index.stats()).documents,
+        ]),
+      ).toEqual([1500, true, 0, 1501]);
+    }
+  });
+
+  test("many small writes are packed together", async () => {
+    const page = await kept();
+    await page.evaluate(async () => {
+      const calls = Array.from({ length: 1300 }, (_, id) => window.index.upsert({ id, name: "M" }));
+      await Promise.all(calls);
+      await window.index.upsert({ id: 1300, name: "M" });
+    });
+    const [entries] = await stored(page);
+    expect(entries).toBeLessThan(1000);
+    expect(await documents(await kept())).toBe(1301);
+  });
+
+  test("says what is wrong when its files are not there", async () => {
+    const opened = (page: Page) =>
+      page.evaluate(() =>
+        window.T.createEmpty().then(
+          () => "opened",
+          (e: unknown) => `${(e as Failure).code}: ${(e as Failure).message}`,
+        ),
+      );
+    expect(await opened(await tab("worker404"))).toContain("engine_stopped: the search worker");
+    expect(await opened(await tab("wasm404"))).toMatch(/^engine_stopped: .*wasm answered with 404/);
+    expect(await opened(await tab("untyped"))).toBe("opened");
+    errors.length = 0;
+  });
+
+  test("a wrong call", async () => {
+    const page = await tab();
+    expect(
+      await page.evaluate(async () => {
+        const said = (call: Promise<unknown>) => call.then(String, String);
+        const index = await window.T.createEmpty();
+        const out = [
+          await said(window.T.openOrCreate("")),
+          await said(window.T.openOrCreate("x", { fields: {} } as object)),
+          await said(window.T.openOrCreate("x", { schema: { fields: { a: "titel" as "title" } } })),
+          await said(index.persist()),
+        ];
+        const pending = said(index.search("mug"));
+        index.close();
+        out.push(await pending, await said(index.search("mug")));
+        const names = await indexedDB.databases();
+        return [...out, names.length];
+      }),
+    ).toEqual([
+      "TypeError: openOrCreate(name, { schema }) needs a name to keep the documents under",
+      "TypeError: openOrCreate: unknown option `fields`; write it as { schema: { fields: ... } }",
+      expect.stringContaining("did you mean `title`?"),
+      "Error: this index is only in memory; `openOrCreate` keeps one",
+      "Error: this TalonBrowserIndex is closed",
+      "Error: this TalonBrowserIndex is closed",
+      0,
+    ]);
+  });
+});

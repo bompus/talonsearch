@@ -1591,9 +1591,14 @@ impl L0Memtable {
     }
 
     pub(crate) fn live_docs(&self) -> Vec<Arc<DocInput>> {
+        self.live_docs_from(0)
+    }
+
+    pub(crate) fn live_docs_from(&self, slots: usize) -> Vec<Arc<DocInput>> {
         let mut docs = Vec::new();
         for part in self.read().iter() {
-            let live = (0..).zip(&part.docs).filter(|&(place, _)| part.is_live(place));
+            let skip = slots.saturating_sub(part.base as usize);
+            let live = (0..).zip(&part.docs).skip(skip).filter(|&(place, _)| part.is_live(place));
             docs.extend(live.map(|(_, d)| Arc::clone(&d.doc)));
         }
         docs

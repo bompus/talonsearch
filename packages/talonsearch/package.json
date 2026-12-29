@@ -21,6 +21,7 @@
   "files": [
     "dist",
     "LICENSE",
+    "LICENSE-third-party.txt",
     "README.md"
   ],
   "type": "module",
@@ -33,6 +34,10 @@
     "./http": {
       "types": "./dist/http.d.ts",
       "default": "./dist/http.js"
+    },
+    "./browser": {
+      "types": "./dist/browser.d.ts",
+      "default": "./dist/browser.js"
     },
     "./handler": {
       "types": "./dist/handler.d.ts",

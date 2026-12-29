@@ -1,0 +1,90 @@
+/** The built package in Chromium, Firefox and WebKit. */
+import path from "node:path";
+import { type Browser, type BrowserType, chromium, firefox, webkit } from "playwright-core";
+
+const DIST = path.resolve(import.meta.dir, "../dist");
+
+/** What a page that loads the package from its own site needs to allow. */
+const HEADERS = {
+  "content-security-policy":
+    "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'",
+};
+
+/**
+ * What goes wrong in a worker under `/faulty/`, once the page has asked for it by a message: the storage is
+ * full, or the engine ends. Browsers do either only after gigabytes.
+ */
+const FAULTS = `
+const { put } = IDBObjectStore.prototype;
+const { Instance } = WebAssembly;
+let fault = "";
+const orders = new BroadcastChannel("faults");
+orders.onmessage = ({ data }) => { fault = data; orders.postMessage("ready"); };
+IDBObjectStore.prototype.put = function (...given) {
+  if (fault === "full" && typeof given[1] === "number") {
+    throw new DOMException("no room", "QuotaExceededError");
+  }
+  return put.apply(this, given);
+};
+WebAssembly.Instance = function (module) {
+  const { exports } = new Instance(module);
+  const stops = (what) => (...given) => {
+    if (fault === what) {
+      fault = "";
+      throw new WebAssembly.RuntimeError("unreachable");
+    }
+    return exports[what](...given);
+  };
+  return { exports: { ...exports, run: stops("run"), search_ids: stops("search_ids") } };
+};
+`;
+
+/** `calls` is JavaScript that a page can load as `/calls.js`. */
+export function serve(calls: string): { url: string; stop(): void } {
+  const server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(request) {
+      const { pathname } = new URL(request.url);
+      if (pathname.endsWith("/")) {
+        const headers = { ...HEADERS, "content-type": "text/html" };
+        return new Response("<!doctype html><title>Test</title>", { headers });
+      }
+      if (pathname === "/calls.js") {
+        const headers = { ...HEADERS, "content-type": "text/javascript" };
+        return new Response(calls, { headers });
+      }
+      const [, folder, subdir] = /^\/(\w+)\/(browser\/|)[\w.-]+$/.exec(pathname) ?? [];
+      const name = path.basename(pathname);
+      const file = Bun.file(path.join(DIST, subdir || "", name));
+      const isMissing =
+        (folder === "worker404" && name === "browser-worker.js") ||
+        (folder === "wasm404" && name === "talonsearch.wasm");
+      if (!folder || isMissing || !(await file.exists())) {
+        return new Response("not found", { status: 404, headers: HEADERS });
+      }
+      if (folder === "faulty" && name === "browser-worker.js") {
+        const headers = { ...HEADERS, "content-type": "text/javascript" };
+        return new Response(FAULTS + (await file.text()), { headers });
+      }
+      if (folder === "untyped" && name === "talonsearch.wasm") {
+        const headers = { ...HEADERS, "content-type": "application/octet-stream" };
+        return new Response(file, { headers });
+      }
+      return new Response(file, { headers: HEADERS });
+    },
+  });
+  return { url: `http://127.0.0.1:${server.port}`, stop: () => void server.stop(true) };
+}
+
+const kinds: Record<string, BrowserType | undefined> = { chromium, firefox, webkit };
+/** `BROWSERS=firefox` runs the tests in that one only. */
+export const wanted = (process.env["BROWSERS"] ?? Object.keys(kinds).join()).split(",");
+
+export function launch(name: string): Promise<Browser> {
+  const kind = kinds[name];
+  if (!kind) {
+    throw new Error(`BROWSERS names an unknown browser: ${name}`);
+  }
+  return kind.launch();
+}

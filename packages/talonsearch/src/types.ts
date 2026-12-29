@@ -558,6 +558,16 @@ export interface NativeStatsResponse {
   segment_count: number;
 }
 
+/** What `TalonBrowserIndex.stats()` resolves to. */
+export interface BrowserStatsResponse {
+  schema: IndexSchema;
+  /** All documents that a search can find. */
+  documents: number;
+  /** How much memory the index has taken. It grows with the documents, and does not become less before
+   * many are deleted. */
+  memory_bytes: number;
+}
+
 /** Single entry in a `POST /indexes/:name/msearch` or native `msearch` batch. */
 export type MultiSearchItem<L extends FieldList = FieldList> =
   | ({ q: string } & SimpleSearchOptions<L>)

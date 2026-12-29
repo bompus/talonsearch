@@ -760,6 +760,18 @@ impl TalonEngine {
         Ok(Self { core })
     }
 
+    /// How many documents the memory has, with those that were replaced or deleted.
+    #[cfg(target_family = "wasm")]
+    pub fn memory_slots(&self) -> usize {
+        self.snap.load().l0.total_slots()
+    }
+
+    /// The documents in memory, but for the first `slots`, and without those that were replaced or deleted.
+    #[cfg(target_family = "wasm")]
+    pub fn memory_docs(&self, slots: usize) -> Vec<Arc<DocInput>> {
+        self.snap.load().l0.live_docs_from(slots)
+    }
+
     /// Create a brand-new empty index with the given schema. Fails with `AlreadyExists` if an
     /// index manifest already exists at `root_dir` (use `open_or_create` for idempotent open).
     pub fn create_empty(root_dir: &Path, schema: IndexSchema) -> std::io::Result<Self> {

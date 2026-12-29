@@ -9,7 +9,9 @@ if [[ "${TMPDIR:-}" != */talon_check_* ]]; then
 fi
 cd "$(dirname "$0")/.."
 
-# The live example shows these clients. It runs in a browser, so its types are not those of the root.
+# What runs in a browser has other types than the root. `bun run test:browsers` tests the package there.
+bun --check --tsconfig-override packages/talonsearch/tsconfig.browser.json
+# The live example shows these clients.
 bun --check --tsconfig-override docs/live/tsconfig.json
 bun test docs/live/
 

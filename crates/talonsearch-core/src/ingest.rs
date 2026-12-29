@@ -204,7 +204,7 @@ impl EngineCore {
             return Ok(0);
         }
         self.make_room()?;
-        if docs.len() >= DIRECT_SEGMENT_MIN_DOCS {
+        if docs.len() >= DIRECT_SEGMENT_MIN_DOCS && !cfg!(target_family = "wasm") {
             // Leaves little for the flush under the write lock.
             self.flush_l0(default_threads())?;
         }
@@ -214,7 +214,7 @@ impl EngineCore {
     }
 
     fn upsert_locked(&self, docs: Vec<DocInput>, threads: usize) -> io::Result<usize> {
-        if docs.len() < DIRECT_SEGMENT_MIN_DOCS {
+        if docs.len() < DIRECT_SEGMENT_MIN_DOCS || cfg!(target_family = "wasm") {
             return self.upsert_batch_locked(docs);
         }
         let n = docs.len();
@@ -314,8 +314,9 @@ impl EngineCore {
     ) -> io::Result<String> {
         self.ensure_writable()?;
         self.schema().fields.own.check(&scope.own).map_err(invalid_input)?;
-        let token =
-            format!("{:x}-{:x}", std::process::id(), NEXT_SYNC.fetch_add(1, Ordering::Relaxed));
+        // WebAssembly has no processes, and asking for one ends the program.
+        let process = if cfg!(target_family = "wasm") { 0 } else { std::process::id() };
+        let token = format!("{process:x}-{:x}", NEXT_SYNC.fetch_add(1, Ordering::Relaxed));
         let _w = self.write_lock.lock();
         *self.sync.lock() = Some(SyncState {
             token: token.clone(),

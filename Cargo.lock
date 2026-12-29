@@ -557,7 +557,7 @@ dependencies = [
 name = "talonsearch-wasm"
 version = "0.1.0"
 dependencies = [
- "serde",
+ "rustc-hash",
  "serde_json",
  "talonsearch-core",
 ]

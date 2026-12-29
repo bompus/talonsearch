@@ -6,7 +6,7 @@ export const MAX_BATCH_DOCS = 20_000;
 const MAX_BATCH_CHARS = 16 * 1024 * 1024;
 
 /** Splits documents into JSON array strings small enough for one request. */
-export function takeBatches(): {
+function takeBatches(): {
   add(doc: unknown): string | undefined;
   rest(): string | undefined;
 } {
@@ -51,12 +51,16 @@ function charsOf(doc: object): number {
  * than one by one, and the server waits less. Not for other iterables: they may hand out one object
  * again and again.
  */
-export function* arrayBatches(docs: readonly object[]): Generator<string> {
+function* arrayBatches(
+  docs: readonly object[],
+  check: ((doc: object) => void) | undefined,
+): Generator<string> {
   let most = MAX_BATCH_DOCS;
   for (let at = 0; at < docs.length;) {
     let end = at;
     for (let chars = 0; end < docs.length && end - at < most; end++) {
       const doc = docs[end]!;
+      check?.(doc);
       chars += charsOf(doc);
       if (chars > MAX_BATCH_CHARS && end > at) {
         break;
@@ -70,6 +74,65 @@ export function* arrayBatches(docs: readonly object[]): Generator<string> {
     yield json;
     at = end;
     most = MAX_BATCH_DOCS;
+  }
+}
+
+/**
+ * Sends one batch after the other. While the engine works on one, the text of the next is made, which is
+ * sent only if the one before it succeeded.
+ */
+export async function sendBatches(
+  docs: object,
+  send: (batch: string) => Promise<unknown>,
+  check?: (doc: object) => void,
+): Promise<void> {
+  const reading = { stopped: false };
+  const batches = jsonBatches(docs, check, reading);
+  try {
+    let next = batches.next();
+    for (;;) {
+      const batch = await next;
+      if (batch.done) {
+        return;
+      }
+      const sent = send(batch.value);
+      next = batches.next();
+      // Thrown above, once what came before it is written.
+      next.catch(() => {});
+      await sent;
+    }
+  } finally {
+    // When a request failed, the source is read no further and is closed before the caller hears of it.
+    reading.stopped = true;
+    await batches.return(undefined).catch(() => {});
+  }
+}
+
+async function* jsonBatches(
+  docs: object,
+  check: ((doc: object) => void) | undefined,
+  reading: { stopped: boolean },
+): AsyncGenerator<string> {
+  if (Array.isArray(docs)) {
+    yield* arrayBatches(docs as object[], check);
+    return;
+  }
+  const batches = takeBatches();
+  const isIterable = Symbol.iterator in docs || Symbol.asyncIterator in docs;
+  const source = (isIterable ? docs : [docs]) as Iterable<object> | AsyncIterable<object>;
+  for await (const doc of source) {
+    if (reading.stopped) {
+      return;
+    }
+    check?.(doc);
+    const full = batches.add(doc);
+    if (full !== undefined) {
+      yield full;
+    }
+  }
+  const rest = batches.rest();
+  if (rest !== undefined) {
+    yield rest;
   }
 }
 

@@ -8,8 +8,9 @@ import pkg from "../package.json";
 const ROOT = path.resolve(import.meta.dir, "../../..");
 const SCRIPT = path.join(ROOT, "scripts/take-built.ts");
 const MODULES = fs
-  .readdirSync(path.resolve(import.meta.dir, "../src"))
-  .map((file) => file.replace(/\.ts$/, ""));
+  .readdirSync(path.resolve(import.meta.dir, "../src"), { recursive: true, encoding: "utf8" })
+  .filter((file) => file.endsWith(".ts"))
+  .map((file) => file.replaceAll("\\", "/").replace(/\.ts$/, ""));
 const PLATFORMS = {
   "darwin-arm64": "libtalonsearch_ffi.dylib",
   "darwin-x64": "libtalonsearch_ffi.dylib",
@@ -45,6 +46,7 @@ function setup() {
   for (const name of MODULES) {
     add(`npm-types/${name}.d.ts`);
   }
+  add("npm-wasm/talonsearch.wasm");
   for (const [platform, library] of Object.entries(PLATFORMS)) {
     add(`npm-${platform}/${library}`);
     add(`release-${platform}/talonsearch-v${pkg.version}-${platform}.tar.gz`);
@@ -54,11 +56,11 @@ function setup() {
   }
   // Also what the script must not take, so that only the names keep that out.
   const digests = (): string => {
-    const files = [...new Bun.Glob("*/*").scanSync(path.join(dir, "built"))];
+    const files = [...new Bun.Glob("**/*").scanSync(path.join(dir, "built"))];
     const lines = files.map((file) => {
-      const [artifact = "", name = ""] = file.split(path.sep);
+      const name = file.replaceAll("\\", "/");
       const text = fs.readFileSync(path.join(dir, "built", file));
-      return `${new Bun.CryptoHasher("sha256").update(text).digest("hex")}  ${artifact}/${name}`;
+      return `${new Bun.CryptoHasher("sha256").update(text).digest("hex")}  ${name}`;
     });
     // As toJSON writes the outputs of a job.
     return JSON.stringify({ a: lines.slice(0, 9).join(" "), b: lines.slice(9).join(" ") }, null, 2);
@@ -104,7 +106,14 @@ test("makes the npm packages from the checkout and the named files only", () => 
     ),
   );
   const js = MODULES.flatMap((name) => [`dist/${name}.d.ts`, `dist/${name}.js`]);
-  const main = ["LICENSE", "README.md", "package.json", ...js].map((f) => `talonsearch/${f}`);
+  const main = [
+    "LICENSE",
+    "LICENSE-third-party.txt",
+    "README.md",
+    "package.json",
+    "dist/talonsearch.wasm",
+    ...js,
+  ].map((f) => `talonsearch/${f}`);
   const notices = [
     "linux-x64/LICENSE-bun-zstd",
     "linux-x64/LICENSE-bun-malloc",
@@ -209,7 +218,9 @@ test("takes the libraries for the wheels, and the Linux archives for the image",
 test("refuses a file that is not the one its job made", () => {
   for (const [what, file] of [
     ["npm", "npm-types/index.d.ts"],
+    ["npm", "npm-types/browser/browser-worker.d.ts"],
     ["npm", "npm-win32-x64/talonsearch_ffi.dll"],
+    ["npm", "npm-wasm/talonsearch.wasm"],
     ["libraries", "npm-win32-x64/talonsearch_ffi.dll"],
     ["image", `release-linux-arm64/talonsearch-v${pkg.version}-linux-arm64.tar.gz`],
     ["wheels", `release-python/${WHEELS[0]}`],
@@ -250,6 +261,9 @@ test("Bun finds the library of the installed package from any folder", () => {
 test.skipIf(process.platform === "win32")("refuses a link and a missing file", () => {
   for (const [what, file] of [
     ["npm", "npm-types/index.d.ts"],
+    ["npm", "npm-types/browser"],
+    ["npm", "npm-wasm"],
+    ["npm", "npm-wasm/talonsearch.wasm"],
     ["npm", "npm-linux-x64/libtalonsearch_ffi.so"],
     ["npm", "npm-linux-x64"],
     ["npm", ""],

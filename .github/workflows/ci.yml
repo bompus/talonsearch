@@ -44,6 +44,7 @@ jobs:
           echo "f2492d84c0608cccadabf7b1f94f0b669352f17c5d19ecac5f1418b6835f5e41  $bin/shfmt" | sha256sum -c
           chmod +x "$bin/shfmt"
           echo "$bin" >> "$GITHUB_PATH"
+      - run: rustup target add wasm32-unknown-unknown
       - run: bun install --frozen-lockfile
       - name: Check, which builds the programs and tests the clients and the runner's PostgreSQL
         run: bun run check
@@ -54,6 +55,23 @@ jobs:
             if (typeof m.TalonHttpClient !== "function" || typeof h.createTalonNodeHandler !== "function") process.exit(1);
           })'
       - run: npm pack --dry-run ./packages/talonsearch
+
+  browsers:
+    name: The package in Chromium, Firefox and WebKit
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+      - run: rustup target add wasm32-unknown-unknown
+      - run: bun install --frozen-lockfile
+      - run: bun node_modules/playwright-core/cli.js install --with-deps chromium firefox webkit
+      - run: bun run test:browsers
 
   cross-platform:
     name: Cross-platform Rust + Node-API (${{ matrix.os }})

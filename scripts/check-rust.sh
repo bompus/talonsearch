@@ -28,11 +28,12 @@ PATH="$(dirname "$CARGO_BIN"):$PATH"
 "$CARGO_BIN" fmt -- --check
 "$CARGO_BIN" clippy --workspace --all-targets --locked -- -D warnings
 # Compiles for other systems too, on any system. `true` stands in for the C compiler, as nothing is linked.
+# Cross targets cannot link the native Linux zstd library.
 check_target() {
   local target="$1" command="$2"
   shift 2
   if [[ -d "$(rustc --print target-libdir --target "$target" 2>/dev/null)" ]]; then
-    env "CC_${target//-/_}=true" "CXX_${target//-/_}=true" "AR_${target//-/_}=true" \
+    env TALONSEARCH_BUN_ZSTD= "CC_${target//-/_}=true" "CXX_${target//-/_}=true" "AR_${target//-/_}=true" \
       "$CARGO_BIN" "$command" --locked --target "$target" "$@"
   else
     echo "SKIPPED: the code for $target (\`rustup target add $target\` installs what it needs)" >&2

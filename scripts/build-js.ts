@@ -5,5 +5,5 @@
 import { stripTypeScriptTypes } from "node:module";
 
 export function toJavaScript(typescript: string): string {
-  return stripTypeScriptTypes(typescript).replace(/ from "(\.\/[\w-]+)\.ts"/g, ' from "$1.js"');
+  return stripTypeScriptTypes(typescript).replace(/ from "(\.\/[\w/-]+)\.ts"/g, ' from "$1.js"');
 }
