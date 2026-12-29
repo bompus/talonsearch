@@ -11,12 +11,13 @@ The first release is not out yet. Until then, [install it from source](https://g
 
 ## Quick start
 
+### HTTP / Unix socket (pure Go, `CGO_ENABLED=0`)
+
 ```go
 package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 
@@ -24,22 +25,11 @@ import (
 )
 
 func main() {
-	if err := setupArticles(); err != nil {
-		log.Fatal("setup:", err)
-	}
-	if err := searchLive(); err != nil {
-		log.Println("in process:", err)
-	}
-	if err := searchServer(); err != nil {
-		log.Println("over HTTP:", err)
-	}
-}
-
-// Create the index once (if missing) and load a sample document over HTTP / Unix socket
-func setupArticles() error {
 	ctx := context.Background()
+	// Omit WithUnixSocket to connect over TCP (default http://127.0.0.1:7700).
 	client := talonsearch.NewTalonHttpClient("", talonsearch.WithUnixSocket("/tmp/talonsearch.sock"))
 	defer client.Close()
+
 	if _, err := client.CreateIndex(ctx, "articles", &talonsearch.CreateIndexOptions{
 		Schema: &talonsearch.Schema{
 			Fields: talonsearch.Fields{
@@ -48,50 +38,55 @@ func setupArticles() error {
 			},
 		},
 	}); err != nil {
-		var apiErr *talonsearch.TalonHttpError
-		if !errors.As(err, &apiErr) || apiErr.Code != "index_exists" {
-			return err
-		}
+		log.Fatal(err)
 	}
-	_, err := client.Upsert(ctx, "articles", []map[string]any{
+	if _, err := client.Upsert(ctx, "articles", []map[string]any{
 		{"id": 1, "tenant_id": 7, "status": "active", "title": "Paid Family Leave", "body": "..."},
+	}); err != nil {
+		log.Fatal(err)
+	}
+	res, err := client.Search(ctx, "articles", `"paid family leave"`, &talonsearch.SearchOptions{
+		Filter:    talonsearch.Filter{"tenant_id": 7, "status": "active"},
+		Highlight: true,
 	})
-	return err
+	if err != nil {
+		log.Fatal(err)
+	}
+	for _, hit := range res.Hits {
+		fmt.Println(hit.HighlightedTitle, hit.Snippet) // with <mark>...</mark> around the matches
+	}
 }
+```
 
-// Option A: Zero-IPC live reader synced via state.shm (requires CGO_ENABLED=1 + libtalonsearch_ffi)
-func searchLive() error {
+### In-process & zero-IPC live reader (`CGO_ENABLED=1` + `libtalonsearch_ffi`)
+
+Opens an existing index directory directly via `state.shm`, with no HTTP server or socket needed:
+
+```go
+package main
+
+import (
+	"fmt"
+	"log"
+
+	talonsearch "github.com/bompus/talonsearch/packages/go"
+)
+
+func main() {
 	live, err := talonsearch.OpenReadOnlyLive("./data/articles", nil)
 	if err != nil {
-		return err
+		log.Fatal(err)
 	}
 	defer live.Close()
+
 	res, err := live.Search("family | leave", &talonsearch.SearchOptions{
 		Limit:  20,
 		Filter: talonsearch.Filter{"tenant_id": 7, "status": "active"},
 	})
 	if err != nil {
-		return err
+		log.Fatal(err)
 	}
 	fmt.Println(len(res.Hits), res.TotalHits)
-	return nil
-}
-
-// Option B: Pure-Go zero-CGO HTTP/1.1 or Unix socket client
-func searchServer() error {
-	client := talonsearch.NewTalonHttpClient("", talonsearch.WithUnixSocket("/tmp/talonsearch.sock"))
-	defer client.Close()
-	res, err := client.Search(context.Background(), "articles", `"paid family leave"`, &talonsearch.SearchOptions{
-		Filter:    talonsearch.Filter{"tenant_id": 7, "status": "active"},
-		Highlight: true,
-	})
-	if err != nil {
-		return err
-	}
-	for _, hit := range res.Hits {
-		fmt.Println(hit.HighlightedTitle, hit.Snippet) // with <mark>...</mark> around the matches
-	}
-	return nil
 }
 ```
 
