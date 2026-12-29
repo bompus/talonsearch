@@ -222,4 +222,4 @@ In this run, a common word takes 0.001 ms in process, a Boolean OR 0.012 ms, a p
 
 - **Storage & execution details:** See [docs/architecture.md](architecture.md) for the `segment-v2.2` / `dict.zst` layout, disk breakdown, and memory architecture.
 - **Q3 ranking note:** TalonSearch's Q3 Boolean OR latency includes its default `3×` title-weighted proximity boost via exact title-first Block-Max WAND.
-- **Limits:** Synthetic English corpora do not replace domain-specific relevance testing or CJK tokenization (18 Snowball stemmers are built in). Contiguous-range ACL pushdown depends on [the order on disk](fields.md#the-words): the customer, the first `filter`, and the first `number` or `date`. Other filters read the values of their field.
+- **Limits:** Synthetic English corpora do not replace domain-specific relevance testing or CJK tokenization (28 Snowball stemmers are built in). Contiguous-range ACL pushdown depends on [the order on disk](fields.md#the-words): the customer, the first `filter`, and the first `number` or `date`. Other filters read the values of their field.

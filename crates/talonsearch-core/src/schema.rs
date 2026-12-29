@@ -2,7 +2,7 @@ use crate::fields::FieldList;
 use crate::synonyms::Synonyms;
 use serde::{Deserialize, Serialize};
 
-/// Per-index stemming configuration (18 Snowball languages + `none`).
+/// Per-index stemming configuration (28 Snowball languages + `none`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StemmerMode {
@@ -10,22 +10,32 @@ pub enum StemmerMode {
     English,
     None,
     Arabic,
+    Catalan,
+    Czech,
     Danish,
     Dutch,
+    Estonian,
     Finnish,
     French,
     German,
     Greek,
+    Hindi,
     Hungarian,
+    Indonesian,
     Italian,
+    Lithuanian,
     Norwegian,
+    Persian,
+    Polish,
     Portuguese,
     Romanian,
     Russian,
+    Serbian,
     Spanish,
     Swedish,
     Tamil,
     Turkish,
+    Ukrainian,
 }
 
 /// The settings of an index.

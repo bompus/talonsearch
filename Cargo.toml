@@ -82,7 +82,7 @@ bun_malloc = { path = "crates/bun-malloc" }
 parking_lot = "0.12"
 rayon = "1.10"
 roaring = "0.12"
-rust-stemmers = "1.2"
+rust-stemmers = { version = "2.0", default-features = false }
 rustc-hash = "2.1"
 serde = { version = "1.0", features = ["derive"] }
 # Without the feature, the last digit of a long decimal can change when a stored document is read.

@@ -3,10 +3,10 @@
 //! People type anything, so reading never fails: a sign that makes no sense is left out, and a note
 //! says which one and why. `strict_syntax` refuses a text with a note.
 
-use crate::analyzer::{as_typed, lowercase, words};
+use crate::analyzer::{as_typed, lowercase, typed_words, words};
 use crate::combined::{combine, too_deep, Lists};
 use crate::doc::{FieldMask, QueryKind, MAX_QUERY_BYTES, MAX_QUERY_WORDS};
-use crate::fold::in_word;
+use crate::fold::{in_word, word_len};
 use crate::keyed::KeyedSet;
 use crate::mapping::closest;
 use std::borrow::Cow;
@@ -132,7 +132,7 @@ struct Piece<'q> {
 }
 
 fn is_word(text: &str) -> bool {
-    !text.is_empty() && text.chars().all(in_word)
+    !text.is_empty() && word_len(text) == text.len()
 }
 
 const fn mask_of([title, code, body]: [bool; 3]) -> FieldMask {
@@ -758,16 +758,16 @@ impl<'q> Reader<'q> {
         Some(match sign {
             Sign::Words(token) => {
                 if !excluded {
-                    self.words.extend(words(token));
+                    self.words.extend(typed_words(token));
                 }
-                let words: Vec<String> = words(token).map(as_typed).collect();
+                let words: Vec<String> = typed_words(token).map(as_typed).collect();
                 Item::Words { fields, words: Some(words).filter(|w| !w.is_empty())?, group: false }
             }
             Sign::Phrase { inner, slop, open: [open_start, open_end] } => {
                 // No word starts with a mark, but what is left of one after a cut can.
                 let (first, rest) = if open_start {
                     let cut = &inner.trim_start()[1..];
-                    cut.split_at(cut.find(|c| !in_word(c)).unwrap_or(cut.len()))
+                    cut.split_at(word_len(cut))
                 } else {
                     ("", inner)
                 };
@@ -932,7 +932,7 @@ fn plain_words(text: &str) -> Option<Vec<&str>> {
     if text.len() > MOST_PIECES || text.bytes().any(is_sign) {
         return None;
     }
-    let found: Vec<&str> = words(text).collect();
+    let found: Vec<&str> = typed_words(text).collect();
     let is_plain = !found.is_empty() && !found.iter().any(|w| matches!(*w, "AND" | "OR" | "NOT"));
     is_plain.then_some(found)
 }

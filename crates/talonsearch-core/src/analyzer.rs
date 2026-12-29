@@ -1,5 +1,5 @@
 use crate::clock::{Ticks, LONG};
-use crate::fold::{self, in_word};
+use crate::fold::{self, word_len};
 use crate::schema::StemmerMode;
 use rust_stemmers::{Algorithm, Stemmer};
 use rustc_hash::FxHasher;
@@ -20,7 +20,7 @@ thread_local! {
 /// that has them. So a change of `docstore.*`, `docids.bin`, `tomb_*.roar` or `l0.wal` raises the number
 /// too, and the reader for the files from before it stays. `tests/formats` has an index of each number;
 /// add one of the old number with the change.
-pub(crate) const WORD_RULES: u32 = 5;
+pub(crate) const WORD_RULES: u32 = 6;
 
 /// Longest word that `RecentStems` keeps, in bytes.
 const STEM_CACHE_WORD: usize = 23;
@@ -76,22 +76,33 @@ fn snowball_algorithm(mode: StemmerMode) -> Option<Algorithm> {
         StemmerMode::English => Some(Algorithm::English),
         StemmerMode::None => None,
         StemmerMode::Arabic => Some(Algorithm::Arabic),
+        StemmerMode::Catalan => Some(Algorithm::Catalan),
+        StemmerMode::Czech => Some(Algorithm::Czech),
         StemmerMode::Danish => Some(Algorithm::Danish),
-        StemmerMode::Dutch => Some(Algorithm::Dutch),
+        // The other one, `Dutch`, keeps `goed` and `goede` apart, and joins `gezondheid` and `zon`.
+        StemmerMode::Dutch => Some(Algorithm::DutchPorter),
+        StemmerMode::Estonian => Some(Algorithm::Estonian),
         StemmerMode::Finnish => Some(Algorithm::Finnish),
         StemmerMode::French => Some(Algorithm::French),
         StemmerMode::German => Some(Algorithm::German),
         StemmerMode::Greek => Some(Algorithm::Greek),
+        StemmerMode::Hindi => Some(Algorithm::Hindi),
         StemmerMode::Hungarian => Some(Algorithm::Hungarian),
+        StemmerMode::Indonesian => Some(Algorithm::Indonesian),
         StemmerMode::Italian => Some(Algorithm::Italian),
+        StemmerMode::Lithuanian => Some(Algorithm::Lithuanian),
         StemmerMode::Norwegian => Some(Algorithm::Norwegian),
+        StemmerMode::Persian => Some(Algorithm::Persian),
+        StemmerMode::Polish => Some(Algorithm::Polish),
         StemmerMode::Portuguese => Some(Algorithm::Portuguese),
         StemmerMode::Romanian => Some(Algorithm::Romanian),
         StemmerMode::Russian => Some(Algorithm::Russian),
+        StemmerMode::Serbian => Some(Algorithm::Serbian),
         StemmerMode::Spanish => Some(Algorithm::Spanish),
         StemmerMode::Swedish => Some(Algorithm::Swedish),
         StemmerMode::Tamil => Some(Algorithm::Tamil),
         StemmerMode::Turkish => Some(Algorithm::Turkish),
+        StemmerMode::Ukrainian => Some(Algorithm::Ukrainian),
     }
 }
 
@@ -107,7 +118,7 @@ pub fn lowercase(text: &str) -> String {
 
 /// Adds `c`, a character of a word as written, to the form of it that is indexed.
 pub(crate) fn push_indexed(out: &mut String, c: char) {
-    if c.is_ascii() {
+    if c.is_ascii_alphanumeric() {
         out.push(c.to_ascii_lowercase());
     } else {
         c.to_lowercase().for_each(|c| fold::push(out, c));
@@ -167,15 +178,10 @@ fn non_word_len(text: &str) -> usize {
     text.chars().next().filter(|c| !c.is_alphanumeric()).map_or(0, char::len_utf8)
 }
 
-/// Whether the first character of `text` belongs to the word before it.
-#[cold]
-fn word_goes_on(text: &str) -> bool {
-    text.starts_with(in_word)
-}
-
 /// The word that `text` starts with.
+#[cold]
 fn first_word(text: &str) -> &str {
-    text.split(|c: char| !in_word(c)).next().unwrap_or(text)
+    &text[..word_len(text)]
 }
 
 /// The words of `text` as written.
@@ -197,6 +203,16 @@ pub fn words(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// The words to search for when `text` is typed outside a phrase. A Persian verb with a half-space, as in
+/// `می‌روم`, comes without its prefix, by which it would find every other verb. Texts keep the prefix as
+/// a word, because as many people write a space there.
+pub(crate) fn typed_words(text: &str) -> impl Iterator<Item = &str> {
+    words(text).filter(|word| {
+        let after = &text[word.as_ptr().addr() - text.as_ptr().addr() + word.len()..];
+        !(matches!(*word, "می" | "نمی" | "مي" | "نمي") && fold::starts_with_joined_word(after))
+    })
+}
+
 /// Zero-allocation handle to the thread-local stemmer (or no-op in `StemmerMode::None`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Analyzer {
@@ -209,9 +225,16 @@ impl Analyzer {
         Self { mode }
     }
 
+    /// Whether a word is its own stem because it is so short, or without rules for endings. Not in Serbian,
+    /// where it can be in one of two scripts.
+    #[inline]
+    fn is_stem(self, lower: &str) -> bool {
+        (lower.len() < 3 && self.mode != StemmerMode::Serbian) || self.mode == StemmerMode::None
+    }
+
     #[inline]
     pub fn with_stem_lower<R>(&self, lower: &str, f: impl FnOnce(&str) -> R) -> R {
-        if lower.len() < 3 || self.mode == StemmerMode::None {
+        if self.is_stem(lower) {
             return f(lower);
         }
         if lower.len() > STEM_CACHE_WORD {
@@ -254,7 +277,10 @@ impl Analyzer {
             }
             let word = fold::with_ending(lower, self.mode);
             let stemmed = slot.as_ref().unwrap().1.stem(&word);
-            if stemmed.is_ascii() {
+            if stemmed.is_empty() {
+                // Some short words in Greek and Turkish are all ending, and would all be one word.
+                f(&lowercase(&word))
+            } else if stemmed.is_ascii() {
                 f(stemmed.as_ref())
             } else {
                 f(&lowercase(&stemmed))
@@ -264,7 +290,7 @@ impl Analyzer {
 
     #[inline]
     pub fn stem_lower<'a>(&self, lower: &'a str) -> Cow<'a, str> {
-        if lower.len() < 3 || self.mode == StemmerMode::None {
+        if self.is_stem(lower) {
             return Cow::Borrowed(lower);
         }
         if self.mode == StemmerMode::English {
@@ -319,12 +345,14 @@ impl Analyzer {
             let start = i;
             while i < len {
                 let c = bytes[i];
-                if c >= 0x80 && word_goes_on(&text[i..]) {
+                if c >= 0x80 {
                     let word = first_word(&text[start..]);
-                    cb(&lowercase(word), pos, Some(word));
-                    pos += 1;
-                    i = start + word.len();
-                    continue 'words;
+                    if start + word.len() > i {
+                        cb(&lowercase(word), pos, Some(word));
+                        pos += 1;
+                        i = start + word.len();
+                        continue 'words;
+                    }
                 }
                 if !c.is_ascii_alphanumeric() {
                     break;
@@ -604,29 +632,26 @@ pub(crate) fn for_each_token_span(
             }
         }
     } else {
-        let mut in_tok = false;
-        let mut s = 0usize;
-        for (bi, ch) in text.char_indices() {
-            // All of a long text can be one word.
-            if bi >= next {
-                next = bi + LONG;
+        let mut check = |at| {
+            if at >= next {
+                next = at + LONG;
                 ticks.look();
             }
-            if ch.is_alphanumeric() || (in_tok && in_word(ch)) {
-                if !in_tok {
-                    s = bi;
-                    in_tok = true;
-                }
-            } else if in_tok {
-                if !cb(tok_idx, s, bi) {
-                    return;
-                }
-                tok_idx += 1;
-                in_tok = false;
+        };
+        let mut rest = text;
+        while let Some(c) = rest.chars().next() {
+            let start = text.len() - rest.len();
+            check(start);
+            if !c.is_alphanumeric() {
+                rest = &rest[c.len_utf8()..];
+                continue;
             }
-        }
-        if in_tok {
-            let _ = cb(tok_idx, s, text.len());
+            let len = fold::word_len_with(rest, |at| check(start + at));
+            if !cb(tok_idx, start, start + len) {
+                return;
+            }
+            tok_idx += 1;
+            rest = &rest[len..];
         }
     }
 }
@@ -650,6 +675,7 @@ pub(crate) fn with_lower<R>(token: &str, f: impl FnOnce(&str) -> R) -> R {
 mod tests {
     use super::*;
     use crate::clock::Clock;
+    use crate::fold::in_word;
 
     /// Every order of three pieces, so each stands first, last, beside a letter and beside a space.
     #[test]
@@ -669,30 +695,42 @@ mod tests {
         // Words with endings of every language, and those that `fold` changes for the rules of one.
         for (mode, text) in [
             (StemmerMode::Arabic, "المدينة الكتب كِتَاب أحمد والعالم"),
+            (StemmerMode::Catalan, "col·lecció gats universitats sabates ràpidament"),
+            (StemmerMode::Czech, "městům nejlepších knihách"),
             (StemmerMode::Danish, "hænderne størrelser venlighed"),
             (StemmerMode::Dutch, "mogelijkheden goede geïnteresseerd"),
-            (StemmerMode::Finnish, "taloissamme järvellä kysymyksiä"),
-            (StemmerMode::French, "élèves généralement chevaux nationalité"),
+            (StemmerMode::English, "university international organic adding archaeologists"),
+            (StemmerMode::Estonian, "raamatud lastele võimalused luua"),
+            (StemmerMode::Finnish, "taloissamme järvellä kysymyksiä 100"),
+            (StemmerMode::French, "élèves généralement chevaux nationalité bijoux"),
             (
                 StemmerMode::German,
-                "ausgeuebt Baeuerin Europaeer Mueller Häuser neuer Quelle treuebonus",
+                "ausgeuebt Baeuerin Europaeer Mueller Häuser neuer Quelle treuebonus bietet Regeln",
             ),
-            (StemmerMode::Greek, "ανθρώπους θάλασσες καλύτερος"),
+            (StemmerMode::Greek, "ανθρώπους θάλασσες καλύτερος ίδιο"),
+            (StemmerMode::Hindi, "हिन्दी पाँच फ़िल्म लड़कियों किताबें पढ़ना"),
             (StemmerMode::Hungarian, "könyvként házból emberekért asztalánál"),
+            (StemmerMode::Indonesian, "permainan bermain melakukan terbaik"),
             (StemmerMode::Italian, "città velocemente nazionali"),
+            (StemmerMode::Lithuanian, "knygų geriausias vaikams"),
             (StemmerMode::Norwegian, "bøkene hyggelige størrelser"),
+            (StemmerMode::Persian, "کتاب‌ها اخبار رئیس شده‌است"),
+            (StemmerMode::Polish, "książkami możliwości wydają"),
             (StemmerMode::Portuguese, "informações rapidamente cidadãos"),
             (StemmerMode::Romanian, "posibilităţi lucrează română frumoşi"),
             (StemmerMode::Russian, "ёлками книгами красивейший"),
-            (StemmerMode::Swedish, "möjligheter flickorna vänlighet"),
+            (StemmerMode::Serbian, "књигама knjigama аутомобила у играч igrač"),
+            (StemmerMode::Spanish, "participación canciones"),
+            (StemmerMode::Swedish, "möjligheter flickorna vänlighet priset"),
             (StemmerMode::Tamil, "புத்தகங்கள் வீடுகளில்"),
-            (StemmerMode::Turkish, "kitapları gelmiş evlerimizden aldım"),
+            (StemmerMode::Turkish, "kitapları gelmiş evlerimizden aldım leri"),
+            (StemmerMode::Ukrainian, "книгами дитини найкращих об'єкти обʼєкт"),
         ] {
             let analyzer = Analyzer::new(mode);
             words(text).for_each(|word| hasher.update(analyzer.stem_owned(word).as_bytes()));
         }
         // When this fails, raise `WORD_RULES` and put the new pair here.
-        assert_eq!((WORD_RULES, hasher.finalize()), (5, 371_405_739));
+        assert_eq!((WORD_RULES, hasher.finalize()), (6, 2_741_467_891));
     }
 
     #[test]

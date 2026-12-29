@@ -355,6 +355,17 @@ fn endings_with_accents_are_still_endings() {
         ("russian", "зелёный", ["зеленый", "зелёная", "зеленая"]),
         ("spanish", "canción", ["cancion", "canciones", "CANCIÓN"]),
         ("french", "élèves", ["eleves", "élève", "eleve"]),
+        ("polish", "książkami", ["książki", "ksiazki", "książka"]),
+        ("polish", "możliwości", ["mozliwosc", "możliwość", "mozliwosci"]),
+        ("czech", "městům", ["mestum", "města", "mesta"]),
+        ("ukrainian", "книгами", ["книги", "книга", "книг"]),
+        ("lithuanian", "knygų", ["knygu", "knyga", "knygos"]),
+        ("estonian", "raamatud", ["raamat", "raamatut", "raamatute"]),
+        ("catalan", "gats", ["gat", "GAT", "gats"]),
+        ("hindi", "लड़कियों", ["लड़की", "लड़कियां", "लड\u{93c}की"]),
+        ("indonesian", "permainan", ["bermain", "main", "mainan"]),
+        ("persian", "کتاب‌ها", ["کتاب", "كتاب", "کتاب"]),
+        ("serbian", "књигама", ["књига", "knjiga", "knjigama"]),
     ];
     for (stemmer, word, forms) in cases {
         everywhere(stemmer, json!({ "language": stemmer }), &[word], |engine| {
@@ -377,4 +388,230 @@ fn letters_that_are_others_stay_others() {
         assert_eq!(found(engine, "мои"), [2]);
         assert_eq!(found(engine, "か"), [3]);
     });
+}
+
+#[test]
+fn words_that_are_all_ending_are_words_of_their_own() {
+    for (stemmer, words) in
+        [("greek", ["ίδιο", "έως", "ήσουν"]), ("turkish", ["ları", "leri", "siniz"])]
+    {
+        everywhere("ending", json!({ "language": stemmer }), &words, |engine| {
+            for (id, word) in (1..).zip(words) {
+                assert_eq!(found(engine, word), [id], "{word}");
+            }
+        });
+    }
+}
+
+/// What the rules of Snowball 3 join and part, other than those before them.
+#[test]
+fn forms_of_a_word_are_found_together_and_other_words_are_not() {
+    for (stemmer, words, same) in [
+        ("english", ["university", "universe"], false),
+        ("english", ["international", "internal"], false),
+        ("english", ["organic", "organizations"], false),
+        ("english", ["added", "ads"], false),
+        ("english", ["adding", "add"], true),
+        ("english", ["archaeologists", "archaeology"], true),
+        ("german", ["bietet", "bieten"], true),
+        ("german", ["Regeln", "Regel"], true),
+        ("german", ["Lehrerinnen", "Lehrer"], true),
+        ("dutch", ["goede", "goed"], true),
+        ("dutch", ["gezondheid", "zon"], false),
+        ("finnish", ["100", "10"], false),
+        ("french", ["bijoux", "bijou"], true),
+        ("spanish", ["participación", "participar"], true),
+        ("swedish", ["priset", "priser"], true),
+    ] {
+        everywhere("forms", json!({ "language": stemmer }), &words, |engine| {
+            let want: &[u64] = if same { &[1, 2] } else { &[1] };
+            assert_eq!(found(engine, words[0]), want, "{stemmer} {words:?}");
+        });
+    }
+}
+
+#[test]
+fn words_whose_stem_starts_otherwise_are_completed() {
+    let titles = ["العالم المدينة", "عالم الدولة", "مدينة المدن"];
+    everywhere("arabic_completion", json!({ "language": "arabic" }), &titles, |engine| {
+        for word in titles.iter().flat_map(|title| title.split(' ')) {
+            for end in word.char_indices().map(|(at, _)| at).skip(2) {
+                let got = complete(engine, &word[..end]);
+                assert!(!got.is_empty(), "{}", &word[..end]);
+                assert!(got.iter().all(|w| w.starts_with(&word[..end])), "{got:?}");
+            }
+        }
+        assert_eq!(complete(engine, "العا"), ["العالم"]);
+    });
+    everywhere(
+        "serbian_completion",
+        json!({ "language": "serbian" }),
+        &["књига школа", "knjiga škola"],
+        |engine| {
+            assert_eq!(complete(engine, "књи"), ["књига"]);
+            assert_eq!(complete(engine, "шк"), ["школа"]);
+            assert_eq!(complete(engine, "šk"), ["škola"]);
+        },
+    );
+    everywhere(
+        "indonesian_completion",
+        json!({ "language": "indonesian" }),
+        &["bermain permainan"],
+        |engine| {
+            assert_eq!(complete(engine, "ber"), ["bermain"]);
+            assert_eq!(complete(engine, "perm"), ["permainan"]);
+        },
+    );
+}
+
+/// The half-space U+200C parts the words of a compound, as a space does, but not a plural from its word.
+#[test]
+fn a_plural_with_a_half_space_is_a_form_of_its_word() {
+    let titles =
+        ["کتاب\u{200c}ها", "خانه\u{200c}ها", "کتابها", "خانه\u{200c}های", "شده\u{200c}است"];
+    everywhere("plurals", json!({ "language": "persian" }), &titles, |engine| {
+        for typed in ["کتاب", "کتاب\u{200c}ها", "کتابها", "\"کتاب\u{200c}ها\"", "کتاب\u{200c}های"]
+        {
+            assert_eq!(found(engine, typed), [1, 3], "{typed}");
+        }
+        assert_eq!(found(engine, "خانه\u{200c}ها"), [2, 4]);
+        for typed in ["شده است", "\"شده است\"", "شده", "شده\u{200c}است"] {
+            assert_eq!(found(engine, typed), [5], "{typed}");
+        }
+        assert_eq!(complete(engine, "کتا").len(), 1);
+    });
+    // Elsewhere it only keeps letters from being written as one, and nobody sees it.
+    let titles = ["Auf\u{200c}lage", "Auflage", "श\u{200c}िव", "शिव", "सन्\u{200c} 1990"];
+    everywhere("unseen", json!({ "language": "none" }), &titles, |engine| {
+        assert_eq!(found(engine, "auflage"), [1, 2]);
+        assert_eq!(found(engine, "Auf\u{200c}lage"), [1, 2]);
+        assert_eq!(found(engine, "auf"), [0; 0]);
+        assert_eq!(found(engine, "शिव"), [3, 4]);
+        assert_eq!(found(engine, "सन्"), [5]);
+    });
+}
+
+/// `می` stands before nearly every verb of the present, so it says nothing of which one is meant.
+#[test]
+fn a_persian_verb_does_not_find_the_others_by_its_prefix() {
+    let titles =
+        ["می\u{200c}روم", "می\u{200c}خوانم", "می روم", "می خوانم", "نمی\u{200c}روم", "می ناب"];
+    everywhere("verbs", json!({ "language": "persian" }), &titles, |engine| {
+        for typed in ["می\u{200c}روم", "نمی\u{200c}روم", "مي\u{200c}روم", "می\u{200c}\u{200c}روم"]
+        {
+            assert_eq!(found(engine, typed), [1, 3, 5], "{typed}");
+        }
+        assert_eq!(found(engine, "می\u{200c}خوانم"), [2, 4]);
+        assert_eq!(found(engine, "می -می\u{200c}روم"), [2, 4, 6]);
+        // A phrase is what stands there, and the word alone is a word too: wine.
+        assert_eq!(found(engine, "\"می\u{200c}روم\""), [1, 3]);
+        for typed in ["می", "می\u{200c}"] {
+            assert_eq!(found(engine, typed), [1, 2, 3, 4, 6], "{typed}");
+        }
+    });
+}
+
+#[test]
+fn a_serbian_word_is_the_same_in_both_scripts() {
+    let titles =
+        ["у Београду", "u Beogradu", "играч и тренер", "igrač i trener", "уређају", "uređaju"];
+    everywhere("scripts", json!({ "language": "serbian" }), &titles, |engine| {
+        for (typed, want) in [
+            ("у", [1, 2]),
+            ("u", [1, 2]),
+            ("\"у Београду\"", [1, 2]),
+            ("\"u Beogradu\"", [1, 2]),
+            ("и", [3, 4]),
+            ("i", [3, 4]),
+            ("играч", [3, 4]),
+            ("igrač", [3, 4]),
+            ("igrac", [3, 4]),
+            ("уређај", [5, 6]),
+            ("uredjaj | uređaj", [5, 6]),
+        ] {
+            assert_eq!(found(engine, typed), want, "{typed}");
+        }
+    });
+}
+
+#[test]
+fn an_apostrophe_in_a_ukrainian_word_does_not_part_it() {
+    let titles =
+        ["об'єкт", "об’єкта", "обʼєкти", "об`єктом", "обєкт", "м'яч", "об єкт", "ім'я 'я'"];
+    for stemmer in ["ukrainian", "none"] {
+        everywhere("apostrophe", json!({ "language": stemmer }), &titles, |engine| {
+            let want: &[u64] = if stemmer == "none" { &[1, 5] } else { &[1, 2, 3, 4, 5] };
+            for typed in ["об'єкт", "об’єкт", "обʼєкт", "об`єкт", "обєкт", "\"об'єкт\""]
+            {
+                assert_eq!(found(engine, typed), want, "{typed}");
+            }
+            assert_eq!(found(engine, "об'є*"), [1, 2, 3, 4, 5]);
+            assert_eq!(found(engine, "м’яч"), [6]);
+            assert_eq!(found(engine, "єкт"), [7]);
+            assert_eq!(found(engine, "ім’я"), [8]);
+        });
+    }
+    // Quotes, and what stands before a name, are no part of a word.
+    let titles = ["Д'Артаньян", "rock'n'roll", "l'home", "'слово'"];
+    everywhere("quotes", json!({ "language": "none" }), &titles, |engine| {
+        for (typed, id) in [("Артаньян", 1), ("roll", 2), ("home", 3), ("слово", 4)] {
+            assert_eq!(found(engine, typed), [id], "{typed}");
+        }
+    });
+}
+
+#[test]
+fn a_catalan_double_l_is_one_however_it_is_written() {
+    let titles = [
+        "col·lecció",
+        "COL·LECCIÓ",
+        "col•lecció",
+        "coŀlecció",
+        "collecció",
+        "la lliçó de col",
+        "5 mmol·l",
+    ];
+    everywhere("middle_dots", json!({ "language": "catalan" }), &titles, |engine| {
+        for typed in ["col·lecció", "col·leccio", "collecció", "colleccio", "col·lec*"] {
+            assert_eq!(found(engine, typed), [1, 2, 3, 4, 5], "{typed}");
+        }
+        assert_eq!(found(engine, "col"), [6]);
+        // Units and names stay apart.
+        assert_eq!(found(engine, "mmol"), [7]);
+    });
+    everywhere("units", json!({}), &["约翰·史密斯", "kg·m mol·L"], |engine| {
+        assert_eq!(found(engine, "约翰"), [1]);
+        assert_eq!(found(engine, "mol"), [2]);
+    });
+}
+
+/// The ways to write a nasal sound, and the dot that many leave out.
+#[test]
+fn a_hindi_word_is_the_same_in_each_of_its_spellings() {
+    let pairs = [
+        ("हिन्दी", "हिंदी"),
+        ("सम्बन्ध", "संबंध"),
+        ("अङ्क", "अंक"),
+        ("पाँच", "पांच"),
+        ("फ़िल्म", "फिल्म"),
+        ("अंग्रेज़ी", "अंग्रेजी"),
+        ("राज्\u{200d}य", "राज्य"),
+    ];
+    for (one, other) in pairs {
+        everywhere(
+            "hindi_spellings",
+            json!({ "language": "hindi" }),
+            &[one, other, "जन्म"],
+            |engine| {
+                for typed in [one, other] {
+                    assert_eq!(found(engine, typed), [1, 2], "{typed}");
+                    let letters = typed.chars().count() - 1;
+                    let start: String = typed.chars().take(letters.min(3)).collect();
+                    assert!(!complete(engine, &start).is_empty(), "{typed}");
+                }
+                // Here the letter is no nasal before another sound.
+                assert_eq!(found(engine, "जन्म"), [3]);
+            },
+        );
+    }
 }

@@ -117,22 +117,32 @@ export type Language =
   | "english"
   | "none"
   | "arabic"
+  | "catalan"
+  | "czech"
   | "danish"
   | "dutch"
+  | "estonian"
   | "finnish"
   | "french"
   | "german"
   | "greek"
+  | "hindi"
   | "hungarian"
+  | "indonesian"
   | "italian"
+  | "lithuanian"
   | "norwegian"
+  | "persian"
+  | "polish"
   | "portuguese"
   | "romanian"
   | "russian"
+  | "serbian"
   | "spanish"
   | "swedish"
   | "tamil"
-  | "turkish";
+  | "turkish"
+  | "ukrainian";
 
 /** The settings of an index. */
 export interface IndexSchema<L extends FieldList = FieldList> {

@@ -148,7 +148,7 @@ An empty source is refused unless you allow it. `filter` limits what may be dele
 
 ## Index Schema (`IndexSchema`, persisted in `schema.json`)
 Besides `fields`:
-- `"language"`, whose word endings do not count: `"english"` (default), `"none"`, or any of 18 Snowball languages (`arabic`, `danish`, `dutch`, `finnish`, `french`, `german`, `greek`, `hungarian`, `italian`, `norwegian`, `portuguese`, `romanian`, `russian`, `spanish`, `swedish`, `tamil`, `turkish`). Accents never matter: `jose` finds `José` and the other way round, with nothing to set and no way to ask for one spelling only. A German index also reads `ae`, `oe`, `ue` as `ä`, `ö`, `ü`. Filters compare exactly.
+- `"language"`, whose word endings do not count: `"english"` (default), `"none"`, or any of 28 Snowball languages (`arabic`, `catalan`, `czech`, `danish`, `dutch`, `estonian`, `finnish`, `french`, `german`, `greek`, `hindi`, `hungarian`, `indonesian`, `italian`, `lithuanian`, `norwegian`, `persian`, `polish`, `portuguese`, `romanian`, `russian`, `serbian`, `spanish`, `swedish`, `tamil`, `turkish`, `ukrainian`). Accents never matter: `jose` finds `José` and the other way round, with nothing to set and no way to ask for one spelling only. A German index also reads `ae`, `oe`, `ue` as `ä`, `ö`, `ü`. Filters compare exactly.
 - `"synonyms"`: groups of words taken for each other, `[["writeup", "warning", "disciplinary"]]`.
 - `"typed_words_first"`: `true` ranks documents with a word just as typed above those with another form of it, in searches for plain words by relevance. Off by default, and it finds the same documents. A search turns it off with the option `typed_words_first: false`.
 

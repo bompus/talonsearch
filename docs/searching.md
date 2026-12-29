@@ -4,7 +4,7 @@
 - **Rare words count more:** with a filter on one [`customer`](fields.md#customers-who-share-an-index), what is rare is counted in that customer's documents alone. A word that every document of one customer has says little there, however rare it is elsewhere. With several customers in the filter, or without such a filter, all documents of the index count. Scores of the two kinds of search do not compare.
 - **Query operators:** default OR with proximity, `AND`, `OR`, exclusion (`-term` / `NOT`), parentheses, field scopes (`@name`, `@(name,sku)`), and match-all (an empty text or `*`), also between phrases, prefixes, substrings and typos.
 - **Phrases, prefixes, substrings, and typos:** exact and slop phrases (`"a b"~3`), prefix (`pol*`), single and multi-term infix (`*sub*`, `*ab*|*cd*`, `*ab* *cd*`), edit-distance 1–2 fuzzy (`term~1`), [typing mistakes](#allowing-typing-mistakes) in any word (`allow_typos: true`), and "Did you mean" (`suggest_spelling: true`).
-- **18 stemmer languages + synonyms:** Snowball stemmers for European, Arabic, Tamil, and Turkish languages, plus `"none"` for exact SKU/admin matching and query-time synonyms.
+- **28 stemmer languages + synonyms:** Snowball stemmers for European languages, Arabic, Hindi, Indonesian, Persian, Tamil and Turkish, plus `"none"` for exact SKU/admin matching and query-time synonyms.
 - **The form that was typed can count more:** in an index with the setting [`typed_words_first`](#the-form-that-was-typed-first), `running` ranks documents with `running` above those with only `runs`.
 - **Accents make no difference:** `jose` finds `José`, and `josé` finds `Jose`. See [Accents](#accents).
 - **Your own fields** to [filter](fields.md#filtering), [count](#counting-values) and [sort](#sorting-and-pages) by: texts, numbers, dates and yes/no.
@@ -69,6 +69,11 @@ A word is the same with and without accents, in every language and every kind of
 - **What is shown stays as written:** documents, snippets, completions and similar words have the accents of your documents. Texts can hold `é` as one character or as an `e` and an accent; completions and similar words always have it as one.
 - **Letters without a plain form:** `ø` is read as `o`, `đ` as `d`, `ł` as `l`, `ı` as `i`, `ß` as `ss`, `æ` as `ae`, `œ` as `oe` and `þ` as `th`.
 - **German:** with `"language": "german"`, `mueller` also finds `Müller`. This works for whole words, not for `muell*` or `*uell*`.
+- **Hindi:** `हिन्दी` and `हिंदी`, `पाँच` and `पांच`, and `फ़िल्म` and `फिल्म` are the same, as whole words.
+- **Persian:** a plural with a half-space (`کتاب‌ها`) is a form of its word, as without one. Between the words of a compound, a half-space counts as a space. A verb with one (`می‌روم`) is searched for without its `می` or `نمی`, except in a phrase.
+- **Catalan:** `col·lecció` is one word, with or without the dot.
+- **Ukrainian:** `об'єкт` is one word, with any apostrophe or none.
+- **Serbian:** with `"language": "serbian"`, a word in Cyrillic letters and the same one in Latin letters find each other, as whole words.
 - **Other scripts:** the accents of Greek, the vowel signs of Hebrew and Arabic and the stress marks of Russian do not count either, and `ё` is `е`. Marks that make another letter do count, such as those of `й`, `が` and the scripts of India.
 - **An exact spelling does not come first.** A search for `José` finds `Jose` too, in the order of all results, and a phrase in quotes does the same. Words that differ only in an accent, such as `año` and `ano`, are found together.
 - **Filters compare exactly:** `"José"` and `"Jose"` are two values.

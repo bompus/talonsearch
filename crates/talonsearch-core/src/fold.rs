@@ -19,6 +19,96 @@ pub(crate) fn in_word(c: char) -> bool {
     c.is_alphanumeric() || is_mark(c)
 }
 
+/// Endings that Persian writes behind a word and a half-space, and other people without either.
+const PLURALS: [&str; 13] = [
+    "ها",
+    "های",
+    "هایی",
+    "هایم",
+    "هایت",
+    "هایش",
+    "هایمان",
+    "هایتان",
+    "هایشان",
+    "هام",
+    "هات",
+    "هاش",
+    "هاشان",
+];
+
+/// How many bytes the word takes that `text` starts with.
+pub(crate) fn word_len(text: &str) -> usize {
+    word_len_with(text, |_| {})
+}
+
+/// Checks progress even when a long text is a single word.
+pub(crate) fn word_len_with(text: &str, mut check: impl FnMut(usize)) -> usize {
+    let (mut rest, mut before) = (text, None);
+    while let Some(c) = rest.chars().next() {
+        check(text.len() - rest.len());
+        let mut after = &rest[c.len_utf8()..];
+        if c == HALF_SPACE {
+            // A run counts as one, and is read only once.
+            while let Some(more) = after.strip_prefix(HALF_SPACE) {
+                check(text.len() - more.len());
+                after = more;
+            }
+        }
+        if !in_word(c) && !before.is_some_and(|before| joins(before, c, after)) {
+            break;
+        }
+        (rest, before) = (after, Some(c));
+    }
+    text.len() - rest.len()
+}
+
+/// Whether `c`, which is no letter, is inside a word that goes on with `after`.
+#[cold]
+fn joins(before: char, c: char, after: &str) -> bool {
+    match c {
+        // Persian has it between the words of a compound too, where many write a space.
+        HALF_SPACE if matches!(before, '\u{600}'..='\u{6ff}') => {
+            let end = after.find(|c| !in_word(c)).unwrap_or(after.len());
+            PLURALS.contains(&&after[..end])
+        }
+        HALF_SPACE => after.starts_with(in_word),
+        // As in `col·lecció`, but not in `mmol·l` or `约翰·史密斯`.
+        _ if is_middle_dot(c) => {
+            let mut after = after.chars();
+            matches!(before, 'l' | 'L')
+                && matches!(after.next(), Some('l' | 'L'))
+                && after.next().is_some_and(char::is_alphabetic)
+        }
+        // As in `об'єкт`. Not before other letters, where it is a quote or stands behind `Д`.
+        _ if is_apostrophe(c) => {
+            is_cyrillic(before) && after.starts_with(['я', 'ю', 'є', 'ї', 'Я', 'Ю', 'Є', 'Ї'])
+        }
+        _ => false,
+    }
+}
+
+/// The signs that people type for the dot of a Catalan double l.
+fn is_middle_dot(c: char) -> bool {
+    matches!(c, '\u{b7}' | '\u{2022}' | '\u{2027}' | '\u{2219}' | '\u{22c5}')
+}
+
+/// The signs that people type for an apostrophe. One of them counts as a letter in Unicode.
+fn is_apostrophe(c: char) -> bool {
+    matches!(c, '\'' | '`' | '\u{b4}' | '\u{2bc}' | '\u{2018}' | '\u{2019}' | '\u{2032}')
+}
+
+const fn is_cyrillic(c: char) -> bool {
+    matches!(c, '\u{400}'..='\u{52f}')
+}
+
+/// Whether `text` starts with half-spaces and a word right behind them.
+pub(crate) fn starts_with_joined_word(text: &str) -> bool {
+    text.starts_with(HALF_SPACE) && text.trim_start_matches(HALF_SPACE).starts_with(in_word)
+}
+
+/// Keeps two letters from being written as one, and is not seen.
+const HALF_SPACE: char = '\u{200c}';
+
 /// Marks, and the two characters that say how to join or break a word and are not seen.
 #[inline]
 pub(crate) fn is_mark(c: char) -> bool {
@@ -39,7 +129,7 @@ fn is_listed(c: u32) -> bool {
 fn is_dropped(c: char) -> bool {
     matches!(
         c as u32,
-        0xad | 0x200d
+        0xad | 0x200c | 0x200d
             | 0x300..=0x36f
             | 0x483..=0x487
             | 0x591..=0x5bd
@@ -115,6 +205,10 @@ fn may_be_mark(c: char) -> bool {
 
 /// Adds `c`, a character in lower case, to `out`.
 pub(crate) fn push(out: &mut String, c: char) {
+    // Inside a word, or it would not be here.
+    if is_apostrophe(c) && out.ends_with(is_cyrillic) || is_middle_dot(c) && out.ends_with('l') {
+        return;
+    }
     if may_be_mark(c) {
         if let Some(whole) = out.chars().next_back().and_then(|last| joined(last, c)) {
             out.pop();
@@ -131,6 +225,8 @@ pub(crate) fn push(out: &mut String, c: char) {
         'œ' => out.push_str("oe"),
         'þ' => out.push_str("th"),
         'ĳ' => out.push_str("ij"),
+        // It has the dot of a Catalan double l in it.
+        'ŀ' => out.push('l'),
         _ => out.push(plain(c)),
     }
 }
@@ -215,6 +311,70 @@ fn together(letter: char, mark: char) -> Option<char> {
     })
 }
 
+/// A Hindi `word` with one of the ways to write a nasal sound before a consonant, `हिंदी` for `हिन्दी`, and
+/// without the dot that makes `ज़` of `ज`, which many leave out.
+fn in_one_spelling(word: &str) -> Cow<'_, str> {
+    let mut out = String::with_capacity(word.len());
+    let mut rest = word.chars();
+    while let Some(c) = rest.next() {
+        let mut after = rest.clone();
+        let is_nasal = matches!(c, 'ङ' | 'ञ' | 'ण' | 'न' | 'म')
+            && after.next() == Some('\u{94d}')
+            && after.next().is_some_and(|next| {
+                matches!(next, 'क'..='म') && !matches!(next, 'न' | '\u{929}' | 'म')
+            });
+        match c {
+            _ if is_nasal => {
+                out.push('\u{902}');
+                rest.next();
+            }
+            '\u{901}' => out.push('\u{902}'),
+            '\u{93c}' => {}
+            '\u{958}'..='\u{95f}' => {
+                out.push(['क', 'ख', 'ग', 'ज', 'ड', 'ढ', 'फ', 'य'][c as usize - 0x958]);
+            }
+            _ => out.push(c),
+        }
+    }
+    if out == word {
+        Cow::Borrowed(word)
+    } else {
+        Cow::Owned(out)
+    }
+}
+
+/// A Serbian `word` in Latin letters without accents, as one that was written in them comes here. The rules
+/// for endings would write some with an accent, and then take another ending off.
+fn in_latin(word: &str) -> Cow<'_, str> {
+    // From а to ш, without й.
+    const LETTERS: [&str; 25] = [
+        "a", "b", "v", "g", "d", "e", "z", "z", "i", "", "k", "l", "m", "n", "o", "p", "r", "s",
+        "t", "u", "f", "h", "c", "c", "s",
+    ];
+    if word.is_ascii() {
+        return Cow::Borrowed(word);
+    }
+    let mut out = String::with_capacity(word.len());
+    for c in word.chars() {
+        let latin = match c {
+            'а'..='ш' => LETTERS[c as usize - 'а' as usize],
+            'ђ' => "d",
+            'ј' => "j",
+            'љ' => "lj",
+            'њ' => "nj",
+            'ћ' => "c",
+            'џ' => "dz",
+            _ => "",
+        };
+        if latin.is_empty() {
+            out.push(c);
+        } else {
+            out.push_str(latin);
+        }
+    }
+    Cow::Owned(out)
+}
+
 /// `word` with `a`, `o` and `u` for `ae`, `oe` and `ue`, which is how `ä`, `ö` and `ü` are written without
 /// their dots. Not where the `u` is part of `au`, `eu` or `qu`, as in `bauen`, `neuer` and `quelle`. But
 /// `ueb` is `üb` there too: `geuebt` and `kameraueberwachung` are common, and `treuebonus` is not.
@@ -283,6 +443,64 @@ const ROMANIAN: [&str; 36] = [
     "uşi",
     "ăm",
 ];
+const CZECH: [&str; 15] = [
+    "atům", "ové", "ách", "ého", "ému", "ích", "ího", "ími", "ímu", "ých", "ými", "ám", "ím", "ým",
+    "ům",
+];
+const POLISH: [&str; 52] = [
+    "ieliście",
+    "aliście",
+    "ałyście",
+    "iałyśmy",
+    "ieliśmy",
+    "iliście",
+    "aliśmy",
+    "ałyśmy",
+    "byście",
+    "iliśmy",
+    "iłyśmy",
+    "liście",
+    "ająca",
+    "ające",
+    "byśmy",
+    "iałam",
+    "iałaś",
+    "iałem",
+    "iałeś",
+    "liśmy",
+    "szące",
+    "szącą",
+    "łyśmy",
+    "ając",
+    "ałam",
+    "ałaś",
+    "ałem",
+    "ałeś",
+    "iała",
+    "iało",
+    "iały",
+    "iłam",
+    "iłaś",
+    "iłeś",
+    "ają",
+    "ała",
+    "ało",
+    "ały",
+    "aść",
+    "byś",
+    "eść",
+    "iał",
+    "ieć",
+    "iła",
+    "iło",
+    "iły",
+    "szą",
+    "ące",
+    "ać",
+    "ał",
+    "ić",
+    "ów",
+];
 const HUNGARIAN: [&str; 16] = [
     "ánként", "enként", "képpen", "ájuk", "ként", "képp", "ánk", "ból", "énk", "ért", "nál", "nél",
     "ról", "tól", "ük", "ül",
@@ -293,6 +511,10 @@ const TURKISH: [&str; 8] = ["ları", "dım", "miş", "muş", "tın", "tün", "n�
 pub(crate) fn with_ending(word: &str, mode: StemmerMode) -> Cow<'_, str> {
     let endings: &[&str] = match mode {
         StemmerMode::German => return umlauts(word),
+        StemmerMode::Serbian => return in_latin(word),
+        StemmerMode::Hindi => return in_one_spelling(word),
+        StemmerMode::Czech => &CZECH,
+        StemmerMode::Polish => &POLISH,
         StemmerMode::Romanian => &ROMANIAN,
         StemmerMode::Hungarian => &HUNGARIAN,
         StemmerMode::Turkish => &TURKISH,
@@ -310,7 +532,7 @@ pub(crate) fn with_ending(word: &str, mode: StemmerMode) -> Cow<'_, str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{in_word, is_dropped, shown};
+    use super::{in_word, is_dropped, shown, HALF_SPACE};
     use crate::analyzer::lowercase;
     use unicode_general_category::{get_general_category, GeneralCategory as G};
     use unicode_normalization::UnicodeNormalization;
@@ -389,6 +611,24 @@ mod tests {
     }
 
     #[test]
+    fn a_run_of_half_spaces_is_read_once_and_counts_as_one() {
+        for count in [1, 2, 100_000] {
+            let run = HALF_SPACE.to_string().repeat(count);
+            let started = std::time::Instant::now();
+            for (text, ends_at) in [
+                (format!("a{run}b"), "a".len() + run.len() + 1),
+                (format!("a{run} b"), 1),
+                (format!("a{run}"), 1),
+                (format!("کتاب{run}ها"), "کتابها".len() + run.len()),
+                (format!("شده{run}است"), "شده".len()),
+            ] {
+                assert_eq!(super::word_len(&text), ends_at, "{count} in {:?}", text.chars().next());
+            }
+            assert!(started.elapsed().as_secs() < 5, "{count} took {:?}", started.elapsed());
+        }
+    }
+
+    #[test]
     fn a_word_goes_on_with_every_mark() {
         for c in all().filter(|&c| c < '\u{e0000}') {
             let mark = matches!(
@@ -398,7 +638,9 @@ mod tests {
             let hidden = matches!(c, '\u{ad}' | '\u{200d}');
             let unassigned = get_general_category(c) == G::Unassigned;
             assert!(unassigned || in_word(c) == (mark || hidden || c.is_alphanumeric()), "{c:?}");
-            assert!(!is_dropped(c) || mark || hidden || c == '\u{640}' || unassigned, "{c:?}");
+            // `joins` says where a half-space goes on.
+            let may_go = mark || hidden || matches!(c, '\u{640}' | HALF_SPACE);
+            assert!(!is_dropped(c) || may_go || unassigned, "{c:?}");
         }
     }
 }

@@ -8,12 +8,13 @@ use super::cursor::{PostingCursor, ScoredMeta};
 use super::filter::resolve_filter_cached;
 use super::{has_work_for_threads, Part};
 use crate::analyzer::{
-    for_each_token_span, irregular_singulars, is_irregular_plural, lowercase, with_lower, Analyzer,
+    for_each_token_span, irregular_singulars, is_irregular_plural, lowercase, with_lower, words,
+    Analyzer,
 };
 use crate::clock::{Clock, Ticks};
 use crate::dict::{TermMeta, TermStringCache};
 use crate::doc::{DocInput, FieldMask, FilterSpec, MAX_QUERY_BYTES};
-use crate::fold::{in_word, is_mark, shown, with_ending};
+use crate::fold::{is_mark, shown, with_ending};
 use crate::keyed::{KeyedMap, KeyedSet};
 use crate::mapping::DocMapper;
 use crate::memtable::TableFilter;
@@ -185,18 +186,44 @@ struct Words<'a> {
     clock: &'a Clock,
 }
 
+/// The stems of the words of a segment that are spelled with `typed` at the start, of about `MAX_WORDS`
+/// words at most: in how many documents each is, and its term ID.
+fn spelled_from(seg: &MmapSegment, typed: &str, ticks: &Ticks<'_>) -> Vec<(u32, u32)> {
+    let (infix, mut terms, mut words) = (seg.infix(), Vec::new(), 0);
+    for block in infix.blocks_with_prefix(typed.as_bytes()) {
+        ticks.tick(1);
+        infix.for_each_in_block(block, typed.len()..usize::MAX, |word, spelling| {
+            if word.starts_with(typed.as_bytes()) {
+                terms.push(spelling.term());
+                words += 1;
+            }
+        });
+        if words >= MAX_WORDS {
+            break;
+        }
+    }
+    terms.sort_unstable();
+    terms.dedup();
+    terms.into_iter().map(|tid| (seg.dict().term_meta(tid).df, tid)).collect()
+}
+
 impl<'a> Words<'a> {
-    /// Those whose stem starts with one of `starts`, or is one of `short`.
+    /// Those whose stem starts with one of `starts`, or is one of `short`, or those that are spelled
+    /// with `spelled` at the start.
     fn new(
         at: (usize, usize),
         seg: &'a MmapSegment,
         allowed: RoaringBitmap,
         starts: &[String],
         short: &[String],
+        spelled: Option<&str>,
         clock: &'a Clock,
     ) -> Self {
         let mut all = Vec::new();
-        if !allowed.is_empty() {
+        if let Some(typed) = spelled.filter(|_| !allowed.is_empty()) {
+            all = spelled_from(seg, typed, &Ticks::new(clock));
+            all.sort_unstable_by(|a, b| b.cmp(a));
+        } else if !allowed.is_empty() {
             let short = short.iter().filter_map(|stem| seg.dict().lookup_term(stem));
             all.extend(short.map(|(tid, m)| (m.df, tid)));
             for start in starts {
@@ -397,31 +424,6 @@ fn read_forms(
     }
 }
 
-/// The words of an index that start with `typed`, as they are spelled there. Each segment gives those of
-/// about `MAX_WORDS` words at most.
-fn spelled_from(parts: &[Part<'_>], typed: &str) -> Vec<String> {
-    let mut found: Vec<String> = parts
-        .iter()
-        .flat_map(|part| part.l0.words(part.clock, |word| word.starts_with(typed)))
-        .collect();
-    let segments = parts.iter().flat_map(|p| p.segments.iter().map(|s| (s, Ticks::new(p.clock))));
-    for (infix, ticks) in segments.map(|(s, ticks)| (s.infix(), ticks)) {
-        let before = found.len();
-        for block in infix.blocks_with_prefix(typed.as_bytes()) {
-            ticks.tick(1);
-            infix.for_each_in_block(block, typed.len()..usize::MAX, |word, _| {
-                if word.starts_with(typed.as_bytes()) {
-                    found.extend(std::str::from_utf8(word).map(str::to_owned));
-                }
-            });
-            if found.len() - before >= MAX_WORDS as usize {
-                break;
-            }
-        }
-    }
-    found
-}
-
 /// The start of a word as it was typed, and without its accents.
 struct Accents<'a> {
     plain: &'a str,
@@ -441,6 +443,27 @@ impl Accents<'_> {
     }
 }
 
+/// Whether a word that starts with `typed` can have a stem that does not start as `typed` or a piece of
+/// it does.
+fn starts_otherwise(stemmer: StemmerMode, typed: &str) -> bool {
+    match stemmer {
+        // It loses its article or a conjunction, as `العالم` does, or a prefix, as `bermain` does. Serbian
+        // stems are in Latin letters, also those of words in Cyrillic ones.
+        StemmerMode::Arabic | StemmerMode::Indonesian | StemmerMode::Serbian => true,
+        // The stem of `mueller` has no `e`, and with a `b` behind it, `ausgeue` has one less too.
+        StemmerMode::German => {
+            let with_b = format!("{typed}b");
+            with_ending(&with_b, stemmer) != with_b
+        }
+        // The stem of `हिन्दी` starts with `हिं`, so `हिन` can go on otherwise too.
+        StemmerMode::Hindi => {
+            with_ending(typed, stemmer) != typed
+                || typed.trim_end_matches('\u{94d}').ends_with(['ङ', 'ञ', 'ण', 'न', 'म'])
+        }
+        _ => false,
+    }
+}
+
 /// `q` with its last word completed, up to `limit` times.
 pub(crate) fn complete<'a>(
     parts: &[Part<'a>],
@@ -451,10 +474,14 @@ pub(crate) fn complete<'a>(
 ) -> io::Result<Vec<String>> {
     parts.iter().flat_map(|p| p.segments).try_for_each(|s| s.check_filter(filter))?;
     let Some(clock) = parts.first().map(|p| p.clock) else { return Ok(Vec::new()) };
-    let before = q.trim_end_matches(in_word);
-    let written = &q[before.len()..];
+    if q.len() > MAX_QUERY_BYTES {
+        return Ok(Vec::new());
+    }
+    // The last word, unless something follows it.
+    let written = words(q).last().filter(|word| q.ends_with(word)).unwrap_or("");
+    let before = &q[..q.len() - written.len()];
     // A letter with its marks can take several times the bytes of the plain one.
-    if written.len() > 16 * MAX_TYPED || q.len() > MAX_QUERY_BYTES {
+    if written.len() > 16 * MAX_TYPED {
         return Ok(Vec::new());
     }
     let typed = lowercase(written);
@@ -488,16 +515,19 @@ pub(crate) fn complete<'a>(
     if english {
         short.extend(irregular_singulars(&typed).map(|one| analyzer.stem_owned(one)));
     }
-    // In German, the stem of `mueller` has no `e`, and with a `b` behind it, `ausgeue` has one less too.
-    // Many other words can start as that stem does, so the words are looked for by their spelling.
-    let with_b = format!("{typed}b");
-    if schema.language == StemmerMode::German && with_ending(&with_b, schema.language) != with_b {
-        short.extend(spelled_from(parts, &typed).iter().map(|word| analyzer.stem_owned(word)));
-    }
     let longer = |stem: &String| *stem != typed && stem.chars().count() >= typed.chars().count();
     starts.extend(stem_of_start(&typed).filter(longer));
     // Or it would count twice.
     short.retain(|stem| !starts.iter().any(|start| stem.starts_with(start)));
+    // Where a stem can start otherwise than its word, the words are looked for by their spelling.
+    let spelled = starts_otherwise(schema.language, &typed).then_some(typed.as_str());
+    if spelled.is_some() {
+        starts.clear();
+        let words = parts
+            .iter()
+            .flat_map(|part| part.l0.words(part.clock, |word| word.starts_with(&typed)));
+        short = words.map(|word| analyzer.stem_owned(&word)).collect();
+    }
     short.sort_unstable();
     short.dedup();
 
@@ -518,6 +548,7 @@ pub(crate) fn complete<'a>(
                 allowed(seg, filter, deleted, &Ticks::new(clock)),
                 &starts,
                 &short,
+                spelled,
                 clock,
             );
             let named = words.name(want);
