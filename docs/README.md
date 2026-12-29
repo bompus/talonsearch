@@ -18,6 +18,7 @@ New to TalonSearch? Do these two in order:
 - [Search routes for a website](search-routes.md): let visitors search, each with only the documents they may see.
 - [Ways to connect](ways-to-connect.md): inside your app, over HTTP, or as a live reader beside a writer.
 - [HTTP API](http-api.md): every route of the server.
+- [TalonSearch in an Android app](android.md): search on the phone, without a server.
 - [TalonSearch inside SQLite](sqlite.md): search with `MATCH` in a virtual table.
 
 ## Keep it running

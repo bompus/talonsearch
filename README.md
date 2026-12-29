@@ -19,7 +19,7 @@
   <a href="docs/README.md">Read the docs</a>
 </p>
 
-**TalonSearch is a fast full-text search engine for any stack.** Use it from TypeScript and JavaScript (Bun, Node.js, Deno, browsers), PHP, Python, Go, SQLite or Rust, or call it over HTTP from anything else. It gives you ranked keyword search, phrases, typo tolerance, substring matching, highlighted snippets and per-customer filters, in an index smaller than a third of your raw data.
+**TalonSearch is a fast full-text search engine for any stack.** Use it from TypeScript and JavaScript (Bun, Node.js, Deno, browsers), PHP, Python, Go, Kotlin on Android, SQLite or Rust, or call it over HTTP from anything else. It gives you ranked keyword search, phrases, typo tolerance, substring matching, highlighted snippets and per-customer filters, in an index smaller than a third of your raw data.
 
 Run it inside your app or as a small server. It can fill itself from PostgreSQL, MySQL or MariaDB and follow their changes. The engine is written in Rust, but you don't need Rust to use it, and the clients have no dependencies.
 
@@ -207,6 +207,7 @@ One list says what each field of your documents is: a `title`, `code`, `text` or
 | Mode                       | Best for                                       | How                                                          |
 | -------------------------- | ---------------------------------------------- | ------------------------------------------------------------ |
 | **In your process**        | One app, a command-line tool, a desktop app    | `TalonNativeIndex` in TypeScript, Python, PHP or Go          |
+| **On a phone**             | Android apps that search without a network     | `TalonNativeIndex` in Kotlin                                 |
 | **HTTP server**            | Several services or languages                  | `talonsearch serve`, over TCP or a Unix socket               |
 | **Filled from a database** | Data that already lives in PostgreSQL or MySQL | A `source` in the config: follow a table, or read a view     |
 | **Live reader**            | Many app processes reading beside one writer   | `openReadOnlyLive`: sees new writes with no network call     |
@@ -214,12 +215,13 @@ One list says what each field of your documents is: a `title`, `code`, `text` or
 
 ## Languages
 
-| Language            | Package & docs                                         | Transports                                                     |
-| ------------------- | ------------------------------------------------------ | -------------------------------------------------------------- |
-| **TypeScript / JS** | [packages/talonsearch](packages/talonsearch/README.md) | `fetch` HTTP/UDS, Fetch & Node handlers, Bun FFI, Node-API     |
-| **Python**          | [packages/python](packages/python/README.md)           | stdlib HTTP/UDS + `ctypes` native FFI (`open_read_only_live`)  |
-| **PHP**             | [packages/php](packages/php/README.md)                 | `ext-curl` HTTP/UDS + `ext-ffi` native (`openReadOnlyLive`)    |
-| **Go**              | [packages/go](packages/go/README.md)                   | pure-Go `net/http` TCP/UDS + runtime-loaded `TalonNativeIndex` |
+| Language              | Package & docs                                         | Transports                                                     |
+| --------------------- | ------------------------------------------------------ | -------------------------------------------------------------- |
+| **TypeScript / JS**   | [packages/talonsearch](packages/talonsearch/README.md) | `fetch` HTTP/UDS, Fetch & Node handlers, Bun FFI, Node-API     |
+| **Python**            | [packages/python](packages/python/README.md)           | stdlib HTTP/UDS + `ctypes` native FFI (`open_read_only_live`)  |
+| **PHP**               | [packages/php](packages/php/README.md)                 | `ext-curl` HTTP/UDS + `ext-ffi` native (`openReadOnlyLive`)    |
+| **Go**                | [packages/go](packages/go/README.md)                   | pure-Go `net/http` TCP/UDS + runtime-loaded `TalonNativeIndex` |
+| **Kotlin on Android** | [packages/android](packages/android/README.md)         | in the app, for ARM64 and x86-64 from Android 7.0              |
 
 ## Search features
 

@@ -20,6 +20,7 @@ This document describes TalonSearch's workspace layout, on-disk `segment-v2.2` /
 | `packages/php`                  | Zero-dep PHP client (`ext-curl` TCP/UDS + `ext-ffi` native)                                                  |
 | `packages/python`               | Zero-dep Python client (`http.client` TCP/UDS + `ctypes` native)                                             |
 | `packages/go`                   | Zero-dep Go client (`net/http` TCP/UDS + runtime-loaded `TalonNativeIndex` FFI)                              |
+| `packages/android`              | Kotlin package for Android apps, which calls `crates/talonsearch-ffi/src/jni.rs`                             |
 | `conformance`                   | Cross-transport parity and feature conformance tests                                                         |
 | `bench`                         | Protocol v2 corpus generator, 200K repo bench, 200K–10M scaling sweep, chart generator                       |
 

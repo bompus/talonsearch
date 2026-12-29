@@ -25,11 +25,13 @@ type Metadata = {
 
 const root = path.resolve(import.meta.dir, "..");
 const file = path.join(root, "packages/LICENSE-third-party.txt");
-// Those of .github/workflows/publish.yml.
+// Those of .github/workflows/publish.yml and scripts/build-android.sh.
 const targets = [
   "aarch64-apple-darwin",
+  "aarch64-linux-android",
   "aarch64-unknown-linux-gnu",
   "x86_64-apple-darwin",
+  "x86_64-linux-android",
   "x86_64-pc-windows-msvc",
   "x86_64-unknown-linux-gnu",
 ];

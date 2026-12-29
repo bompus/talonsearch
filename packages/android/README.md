@@ -1,0 +1,15 @@
+# TalonSearch for Android (`io.github.bompus.talonsearch`)
+
+A Kotlin package that searches inside your app, without a server or a network. It has no dependencies but Kotlin's own library, and runs on ARM64 and x86-64 from Android 7.0 (API 24), also with memory pages of 16 KB.
+
+```kotlin
+val notes = TalonNativeIndex.openOrCreate(
+    File(context.noBackupFilesDir, "notes"),
+    mapOf("fields" to mapOf("name" to "title", "text" to "text", "folder" to "filter")),
+)
+notes.upsert(mapOf("id" to 1, "name" to "Packing list", "text" to "Tent and mug", "folder" to "Trips"))
+val found = notes.search("mugs") { filter = mapOf("folder" to "Trips") }
+```
+
+- [Install it](https://github.com/bompus/talonsearch/blob/main/docs/install.md#kotlin-on-android): the first release is not out yet, so build it from source.
+- [TalonSearch in an Android app](https://github.com/bompus/talonsearch/blob/main/docs/android.md): threads, errors, and what happens when Android ends the app.

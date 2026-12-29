@@ -1,6 +1,6 @@
 # Ways to connect
 
-TalonSearch exposes one consistent typed API across three TypeScript entrypoints (plus zero-dep clients for [Python](../packages/python/README.md), [PHP](../packages/php/README.md), and [Go](../packages/go/README.md)):
+TalonSearch exposes one consistent typed API across three TypeScript entrypoints (plus zero-dep clients for [Python](../packages/python/README.md), [PHP](../packages/php/README.md), and [Go](../packages/go/README.md), and a [Kotlin package for Android](android.md)):
 
 1. **Universal HTTP / Unix Domain Socket (`talonsearch`, zero native deps):**
    Connects to `talonsearchd` via standard `fetch` (`http://127.0.0.1:7700` or `{ baseUrl: "http://localhost", unix: "/tmp/talonsearch.sock" }` on Bun). Works on Node.js >=22.12, Bun, Deno, Cloudflare Workers, and browsers.

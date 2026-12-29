@@ -1,4 +1,8 @@
+#[cfg(any(target_os = "android", test))]
+mod jni;
+#[cfg(not(target_os = "android"))]
 mod napi;
+#[cfg(not(target_os = "android"))]
 pub use napi::napi_register_module_v1;
 
 use serde::de::value::MapAccessDeserializer;

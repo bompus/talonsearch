@@ -27,22 +27,20 @@ PATH="$(dirname "$CARGO_BIN"):$PATH"
 # Not `--all`, which would also check the format of crates/bun-malloc. Those files are Bun's.
 "$CARGO_BIN" fmt -- --check
 "$CARGO_BIN" clippy --workspace --all-targets --locked -- -D warnings
-# Compiles for Windows too, on any system. `true` stands in for the C compiler, as nothing is linked.
-windows=x86_64-pc-windows-gnu
-if [[ -d "$(rustc --print target-libdir --target "$windows" 2>/dev/null)" ]]; then
-  env "CC_${windows//-/_}=true" "CXX_${windows//-/_}=true" "AR_${windows//-/_}=true" \
-    "$CARGO_BIN" check --workspace --all-targets --locked --target "$windows"
-else
-  echo "SKIPPED: the code for Windows (\`rustup target add $windows\` installs what it needs)" >&2
-fi
-# The engine in the browser, for the examples in docs/live. It is empty on any other target.
-wasm=wasm32-unknown-unknown
-if [[ -d "$(rustc --print target-libdir --target "$wasm" 2>/dev/null)" ]]; then
-  env "CC_${wasm//-/_}=true" "AR_${wasm//-/_}=true" \
-    "$CARGO_BIN" clippy --package talonsearch-wasm --no-deps --locked --target "$wasm" -- -D warnings
-else
-  echo "SKIPPED: the code for the browser (\`rustup target add $wasm\` installs what it needs)" >&2
-fi
+# Compiles for other systems too, on any system. `true` stands in for the C compiler, as nothing is linked.
+check_target() {
+  local target="$1" command="$2"
+  shift 2
+  if [[ -d "$(rustc --print target-libdir --target "$target" 2>/dev/null)" ]]; then
+    env "CC_${target//-/_}=true" "CXX_${target//-/_}=true" "AR_${target//-/_}=true" \
+      "$CARGO_BIN" "$command" --locked --target "$target" "$@"
+  else
+    echo "SKIPPED: the code for $target (\`rustup target add $target\` installs what it needs)" >&2
+  fi
+}
+check_target x86_64-pc-windows-gnu check --workspace --all-targets
+check_target aarch64-linux-android clippy -p talonsearch-ffi --lib -- -D warnings
+check_target wasm32-unknown-unknown clippy --package talonsearch-wasm --no-deps -- -D warnings
 "$CARGO_BIN" test --workspace --locked
 # Elsewhere the servers use the system's allocator.
 case "$(uname -m)" in

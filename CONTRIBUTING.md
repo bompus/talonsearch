@@ -9,6 +9,7 @@ Thanks for helping improve TalonSearch.
 - `shellcheck` and `shfmt` for the shell checks
 - Optional, to find code that does not compile on Windows: `rustup target add x86_64-pc-windows-gnu`
 - Optional, for the browser examples: `rustup target add wasm32-unknown-unknown`
+- Optional, for the [Android package](#the-android-package): `rustup target add aarch64-linux-android x86_64-linux-android`, the Android SDK with its NDK, and Java 17
 - Optional, for [Bun's zstd](#buns-zstd) on Linux x86-64: `git`, `clang++`, binutils and `rustup`
 - PHP with FFI and curl, Python 3, Go and Node.js for the client tests. A missing language or PHP extension skips its tests locally and fails the check with `CI=true`.
 - Optional, for the database tests: PostgreSQL 17 or later
@@ -28,7 +29,7 @@ bun run check
 2. `oxlint --deny-warnings .` (type-aware TypeScript lint)
 3. `bun --check --tsconfig-override tsconfig.json` (strict TypeScript type check)
 4. Shell key check, `shfmt -i 2 -bn -ci -d`, and `shellcheck` on tracked shell scripts
-5. `scripts/check-rust.sh` (`cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, plus `cargo check` for Windows and Clippy for the browser when their respective targets are installed)
+5. `scripts/check-rust.sh` (`cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, plus `cargo check` for Windows and Clippy for Android and the browser when their respective targets are installed)
 6. `scripts/third-party-licenses.ts --check` (the licenses of the crates match `Cargo.lock`)
 7. `scripts/ensure-native.mjs` (checks the source stamp and builds missing or stale binaries in `target/release`. Matching quick builds also work. Without Cargo it can reuse existing binaries with a warning.)
 8. `scripts/check-clients.sh` (PHP, Python and Go clients, SQLite extension, Node-API package, and type checks and tests for `docs/live`)
@@ -90,6 +91,20 @@ TALONSEARCH_BUN_ZSTD="$(bun native/bun-zstd/build.ts)" cargo test --workspace --
 ## How changes land
 
 The maintainer lands pull requests, and your commits keep you as their author.
+
+## The Android package
+
+`bun run check` compiles the Rust side of `packages/android` when its Rust target is installed. The rest needs the Android SDK, so run it yourself when you change that package, `crates/talonsearch-ffi`, or how files are written:
+
+```sh
+export ANDROID_HOME=~/Android/Sdk
+bash scripts/build-android.sh
+packages/android/gradlew -p packages/android connectedAndroidTest
+```
+
+The tests run in an app on every phone and emulator that is connected. One of them ends a process 20 times while it writes. Use an emulator with pages of 16 KB too, such as the system image `system-images;android-36;google_apis_ps16k;x86_64`.
+
+`packages/android/gradle/wrapper` is made by Gradle, and `gradle-wrapper.properties` has the checksum of the Gradle that it downloads.
 
 ## Releasing
 

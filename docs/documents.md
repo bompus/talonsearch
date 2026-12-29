@@ -28,6 +28,8 @@
 | Count the values of one | `{ facets: ["brand"] }`         | `facets=["brand"]`              | `['facets' => ['brand']]`           | `&SearchOptions{Facets: []Facet{{Field: "brand"}}}`  |
 | Filter by a field       | `{ filter: { account_id: 7 } }` | `filter={"account_id": 7}`      | `['filter' => ['account_id' => 7]]` | `&SearchOptions{Filter: Filter{"account_id": 7}}`    |
 
+Kotlin on Android has the names of TypeScript, and [a page of its own](android.md).
+
 Over HTTP the calls that write or search are the same, with the index name first, and in Go a context before it. In TypeScript, `client.index(name)` leaves out the name.
 
 ## Making an index match its source
