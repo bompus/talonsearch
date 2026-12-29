@@ -341,7 +341,20 @@ impl<'a> Marks<'a> {
             if by_letter && letter.is_ascii() && !phrase.keep_while_next(fits) {
                 return true;
             }
-            let from = self.with_stem(word, |stem| phrase.push(stem));
+            // Short phrases often occur in both the title and the body of many hits.
+            // Remember which stem matched, independent of where we are in the phrase.
+            let from = if self.words.len() <= 4 {
+                let find =
+                    || self.with_stem(word, |stem| self.words.iter().position(|w| w == stem));
+                if let Some(i) = self.recent.kind(text, start, end, find) {
+                    phrase.push(&self.words[i])
+                } else {
+                    phrase.matched = 0;
+                    None
+                }
+            } else {
+                self.with_stem(word, |stem| phrase.push(stem))
+            };
             if let Some(from) = from {
                 out((from, end, 0));
             }
