@@ -31,9 +31,10 @@ Figures of a speed-up belong in its pull request.
 Prepare the release commit first (moving `Unreleased` entries into a dated
 version section and setting `Cargo.toml`, `packages/talonsearch/package.json`
 including `@talonsearch/*` `optionalDependencies`, and
-`packages/python/pyproject.toml` versions to match). On that local release
-commit, re-run the benchmarks (`bun run bench:quick` or the full isolated
-benchmark protocol), regenerate the dual-theme SVG charts
+`packages/python/pyproject.toml` versions to match). On that clean local release
+commit, run `bun run build:native` first (so the native library carries the
+clean commit SHA), then re-run the benchmarks (`bun run bench:quick` or the full
+isolated benchmark protocol), regenerate the dual-theme SVG charts
 (`bun run bench:charts`), verify README figures match `bench/results/latest.json`,
 and record `bun bench/check-benchmarked.mjs --record`.
 

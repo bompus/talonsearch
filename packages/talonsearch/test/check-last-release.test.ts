@@ -11,6 +11,7 @@ import {
   LAST_RELEASE_FILE,
   MEMORY_ROWS,
   recordLastReleaseSection,
+  verifyRecordLibraries,
   type CountRow,
   type GrowthRow,
 } from "../../../scripts/check-last-release.ts";
@@ -27,7 +28,7 @@ afterAll(() => {
 
 function makeRepo(version = "0.2.0"): {
   dir: string;
-  git: (...args: string[]) => void;
+  git: (...args: string[]) => string;
 } {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "talon_last_rel_"));
   tempDirs.push(dir);
@@ -35,6 +36,8 @@ function makeRepo(version = "0.2.0"): {
   fs.mkdirSync(path.join(dir, "native"), { recursive: true });
   fs.mkdirSync(path.join(dir, "packages/talonsearch"), { recursive: true });
   fs.mkdirSync(path.join(dir, "scripts"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "Cargo.toml"), '[workspace]\nmembers = ["crates"]\n');
+  fs.writeFileSync(path.join(dir, "Cargo.lock"), "version = 4\n");
   fs.writeFileSync(path.join(dir, "crates/lib.rs"), "pub fn ok() {}\n");
   fs.writeFileSync(path.join(dir, "native/lib.c"), "int ok(void) { return 0; }\n");
   fs.writeFileSync(
@@ -55,6 +58,7 @@ function makeRepo(version = "0.2.0"): {
       encoding: "utf8",
     });
     expect(run.status, `git ${args.join(" ")}\n${run.stdout}${run.stderr}`).toBe(0);
+    return run.stdout.trim();
   };
   git("init", "-q");
   git("add", ".");
@@ -102,11 +106,16 @@ function recordClean(dir: string) {
   });
 }
 
-test("passes on the first release when no earlier v* tag exists", () => {
-  const { dir } = makeRepo("0.1.0");
+test("passes on the first release and rejects mismatched requested versions before skipping", () => {
+  const { dir, git } = makeRepo("0.1.0");
   const res = checkLastRelease(dir, "v0.1.0");
   expect(res.ok).toBe(true);
   expect(res.message).toContain("first release");
+
+  // Wrong version arg must fail instead of skipping.
+  const mismatch = checkLastRelease(dir, "v9.9.9");
+  expect(mismatch.ok).toBe(false);
+  expect(mismatch.problems[0]).toContain("does not match");
 
   const cli = spawnSync(process.execPath, ["scripts/check-last-release.ts", "v0.1.0"], {
     cwd: dir,
@@ -115,6 +124,18 @@ test("passes on the first release when no earlier v* tag exists", () => {
   });
   expect(cli.status, cli.stderr).toBe(0);
   expect(cli.stdout).toContain("first release");
+
+  // A 0.2.0 repo tagged v0.1.0 must reject passing v0.1.0 rather than skipping as a first release.
+  git("tag", "v0.1.0");
+  fs.writeFileSync(
+    path.join(dir, "packages/talonsearch/package.json"),
+    `${JSON.stringify({ name: "talonsearch", version: "0.2.0" }, null, 2)}\n`,
+  );
+  git("add", "packages/talonsearch/package.json");
+  git("commit", "-qm", "bump to 0.2.0");
+  const wrongArg = checkLastRelease(dir, "v0.1.0");
+  expect(wrongArg.ok).toBe(false);
+  expect(wrongArg.problems[0]).toContain("does not match");
 });
 
 test("fails instead of skipping on non-git or shallow repositories", () => {
@@ -146,7 +167,7 @@ test("fails instead of skipping on non-git or shallow repositories", () => {
   expect(shallowRes.problems[0]).toContain("shallow");
 });
 
-test("requires all expected rows and matching source trees after a previous release", () => {
+test("requires all rows, clean inputs when recording, and invalidates on Cargo.lock changes", () => {
   const { dir, git } = makeRepo("0.2.0");
   git("tag", "v0.1.0");
 
@@ -161,8 +182,15 @@ test("requires all expected rows and matching source trees after a previous rele
   expect(clean.ok, clean.message).toBe(true);
   expect(clean.message).toContain("48 rows checked");
 
-  // Omitting one row in each section fails.
+  // Recording with dirty engine source fails without overwriting the existing record.
   const file = path.join(dir, LAST_RELEASE_FILE);
+  const beforeDirty = fs.readFileSync(file, "utf8");
+  fs.writeFileSync(path.join(dir, "crates/lib.rs"), "pub fn ok() -> i32 { 99 }\n");
+  expect(() => recordClean(dir)).toThrow(/uncommitted build inputs/);
+  expect(fs.readFileSync(file, "utf8")).toBe(beforeDirty);
+  git("checkout", "--", "crates/lib.rs");
+
+  // Omitting one row in each section fails.
   const original = JSON.parse(fs.readFileSync(file, "utf8"));
   for (const [label, mutate] of [
     ["instructions", (d: typeof original) => delete d.count.instructions["phrase"]],
@@ -178,13 +206,48 @@ test("requires all expected rows and matching source trees after a previous rele
   }
   fs.writeFileSync(file, `${JSON.stringify(original, null, 2)}\n`);
 
-  // Editing source invalidates the recorded tree hash.
-  fs.writeFileSync(path.join(dir, "crates/lib.rs"), "pub fn ok() -> i32 { 1 }\n");
-  git("add", "crates/lib.rs");
-  git("commit", "-qm", "change crate");
+  // A Cargo.lock-only commit invalidates the saved record.
+  fs.writeFileSync(path.join(dir, "Cargo.lock"), "version = 4\n# updated dependency\n");
+  git("add", "Cargo.lock");
+  git("commit", "-qm", "update lockfile");
   const stale = checkLastRelease(dir, "v0.2.0");
   expect(stale.ok).toBe(false);
-  expect(stale.problems.some((p) => p.includes("source trees"))).toBe(true);
+  expect(stale.problems.some((p) => p.includes("build inputs"))).toBe(true);
+});
+
+test("verifies native library build identities before recording", () => {
+  const { dir, git } = makeRepo("0.1.0");
+  const prevSha = git("rev-parse", "HEAD");
+  git("tag", "v0.1.0");
+  fs.writeFileSync(
+    path.join(dir, "packages/talonsearch/package.json"),
+    `${JSON.stringify({ name: "talonsearch", version: "0.2.0" }, null, 2)}\n`,
+  );
+  git("add", "packages/talonsearch/package.json");
+  git("commit", "-qm", "bump to 0.2.0");
+  const headSha = git("rev-parse", "HEAD");
+
+  // Matching candidate + previous library succeeds.
+  const ok = verifyRecordLibraries(
+    dir,
+    { version: "0.2.0", git_sha: headSha.slice(0, 12) },
+    { version: "0.1.0", git_sha: prevSha.slice(0, 12) },
+  );
+  expect(ok.previousTag).toBe("v0.1.0");
+
+  // Candidate supplied as the older library is rejected.
+  expect(() =>
+    verifyRecordLibraries(
+      dir,
+      { version: "0.2.0", git_sha: headSha.slice(0, 12) },
+      { version: "0.2.0", git_sha: headSha.slice(0, 12) },
+    ),
+  ).toThrow(/previous library reports/);
+
+  // Older library supplied as candidate for growth is rejected.
+  expect(() =>
+    verifyRecordLibraries(dir, { version: "0.1.0", git_sha: prevSha.slice(0, 12) }),
+  ).toThrow(/candidate library reports/);
 });
 
 test("requires metric-qualified accepted keys so one waiver cannot cover two regressions", () => {

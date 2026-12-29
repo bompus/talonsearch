@@ -5,12 +5,21 @@
 // Accepted regressions in bench/results/last-release.json use metric-qualified keys:
 //   "instructions:<row>", "memory:<row>", or "growth:<row>".
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { withoutGitVariables } from "./git-env.ts";
 
 export const LAST_RELEASE_FILE = "bench/results/last-release.json";
 export const COUNT_LIMIT_PERCENT = 0.5;
+export const RELEASE_INPUT_PATHS = [
+  ".cargo",
+  "crates",
+  "native",
+  "packages",
+  "Cargo.toml",
+  "Cargo.lock",
+] as const;
 
 export const INSTRUCTION_ROWS = [
   "one word",
@@ -97,12 +106,21 @@ export interface GrowthRow {
   over: boolean;
 }
 
-export interface LastReleaseRecord {
-  version: string;
-  previousTag: string;
+export interface ReleaseInputs {
   cratesTree: string;
   nativeTree: string;
   packagesTree: string;
+  cargoInputsHash: string;
+}
+
+export interface BuildIdentity {
+  version: string;
+  git_sha: string;
+}
+
+export interface LastReleaseRecord extends ReleaseInputs {
+  version: string;
+  previousTag: string;
   date: string;
   count?: {
     limitPercent: number;
@@ -162,11 +180,8 @@ export function previousReleaseTag(root: string, excludeVersion: string): string
   return earlier[0] ?? null;
 }
 
-export function currentSourceTrees(root: string): {
-  cratesTree: string;
-  nativeTree: string;
-  packagesTree: string;
-} {
+/** Committed hashes of all source and root Cargo build inputs that produce the shipped binaries. */
+export function currentReleaseInputs(root: string): ReleaseInputs {
   const treeOf = (dir: string): string => {
     const res = git(root, ["rev-parse", `HEAD:${dir}`]);
     if (res.status !== 0 || !res.stdout) {
@@ -174,11 +189,92 @@ export function currentSourceTrees(root: string): {
     }
     return res.stdout;
   };
+  const cargoTree = git(root, ["ls-tree", "HEAD", "--", ".cargo", "Cargo.toml", "Cargo.lock"]);
+  if (cargoTree.status !== 0) {
+    throw new Error(`git ls-tree HEAD Cargo inputs failed: ${cargoTree.stderr}`);
+  }
+  const cargoInputsHash = createHash("sha256").update(cargoTree.stdout).digest("hex");
   return {
     cratesTree: treeOf("crates"),
     nativeTree: treeOf("native"),
     packagesTree: treeOf("packages"),
+    cargoInputsHash,
   };
+}
+
+/** Refuses to record measurements when any native or package build input has uncommitted changes. */
+export function assertCleanReleaseInputs(root: string): void {
+  const status = git(root, ["status", "--porcelain", "--", ...RELEASE_INPUT_PATHS]);
+  if (status.status !== 0) {
+    throw new Error(`git status failed: ${status.stderr}`);
+  }
+  const untracked = git(root, [
+    "ls-files",
+    "--others",
+    "--exclude-standard",
+    "--",
+    ...RELEASE_INPUT_PATHS,
+  ]);
+  if (untracked.status !== 0) {
+    throw new Error(`git ls-files failed: ${untracked.stderr}`);
+  }
+  const dirty = [status.stdout, untracked.stdout].filter(Boolean).join("\n");
+  if (dirty.length > 0) {
+    throw new Error(
+      `refusing to record with uncommitted build inputs; commit or discard first:\n${dirty}`,
+    );
+  }
+}
+
+function resolveCommitSha(root: string, ref: string): string {
+  const res = git(root, ["rev-parse", "--verify", `${ref}^{commit}`]);
+  if (res.status !== 0 || !res.stdout) {
+    throw new Error(`cannot resolve commit for '${ref}': ${res.stderr}`);
+  }
+  return res.stdout;
+}
+
+function assertBuildMatchesCommit(
+  expectedSha: string,
+  info: BuildIdentity,
+  label: string,
+  refLabel: string,
+): void {
+  const sha = info.git_sha.trim();
+  if (!/^[0-9a-f]{7,40}$/i.test(sha) || !expectedSha.toLowerCase().startsWith(sha.toLowerCase())) {
+    throw new Error(
+      `${label} library reports git_sha '${sha}', expected ${refLabel} (${expectedSha.slice(0, 12)})`,
+    );
+  }
+}
+
+/** Verifies the native library identities measured before recording to `last-release.json`. */
+export function verifyRecordLibraries(
+  root: string,
+  ownInfo: BuildIdentity,
+  olderInfo?: BuildIdentity,
+  previousTagArg?: string,
+): { previousTag: string } {
+  const headSha = resolveCommitSha(root, "HEAD");
+  assertBuildMatchesCommit(headSha, ownInfo, "candidate", "HEAD");
+  const version = packageVersion(root);
+  const prevTag = previousTagArg ?? previousReleaseTag(root, `v${version}`);
+  if (!olderInfo) {
+    return { previousTag: prevTag ?? "" };
+  }
+  if (!prevTag) {
+    throw new Error(
+      `no earlier release tag found before v${version}; pass --previous <tag> when recording against an older build`,
+    );
+  }
+  const prevSha = resolveCommitSha(root, prevTag);
+  if (prevSha === headSha) {
+    throw new Error(
+      `previous release tag ${prevTag} points to HEAD (${headSha.slice(0, 12)}); cannot compare a release with itself`,
+    );
+  }
+  assertBuildMatchesCommit(prevSha, olderInfo, "previous", prevTag);
+  return { previousTag: prevTag };
 }
 
 export function packageVersion(root: string): string {
@@ -191,7 +287,7 @@ export function packageVersion(root: string): string {
   return pkg.version;
 }
 
-/** Updates one section (`count` or `growth`) in `bench/results/last-release.json` for the current source trees. */
+/** Updates one section (`count` or `growth`) in `bench/results/last-release.json` for the current committed inputs. */
 export function recordLastReleaseSection(
   root: string,
   section:
@@ -199,9 +295,10 @@ export function recordLastReleaseSection(
     | { growth: NonNullable<LastReleaseRecord["growth"]> },
   options: { file?: string; previousTag?: string } = {},
 ): string {
+  assertCleanReleaseInputs(root);
   const file = path.resolve(root, options.file ?? LAST_RELEASE_FILE);
   const version = packageVersion(root);
-  const trees = currentSourceTrees(root);
+  const inputs = currentReleaseInputs(root);
   const prevTag = options.previousTag ?? previousReleaseTag(root, `v${version}`) ?? "";
 
   let existing: Partial<LastReleaseRecord> = {};
@@ -210,9 +307,10 @@ export function recordLastReleaseSection(
       const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<LastReleaseRecord>;
       if (
         parsed.version === version &&
-        parsed.cratesTree === trees.cratesTree &&
-        parsed.nativeTree === trees.nativeTree &&
-        parsed.packagesTree === trees.packagesTree &&
+        parsed.cratesTree === inputs.cratesTree &&
+        parsed.nativeTree === inputs.nativeTree &&
+        parsed.packagesTree === inputs.packagesTree &&
+        parsed.cargoInputsHash === inputs.cargoInputsHash &&
         (!prevTag || !parsed.previousTag || parsed.previousTag === prevTag)
       ) {
         existing = parsed;
@@ -244,9 +342,10 @@ export function recordLastReleaseSection(
   const next: LastReleaseRecord = {
     version,
     previousTag: prevTag || existing.previousTag || "",
-    cratesTree: trees.cratesTree,
-    nativeTree: trees.nativeTree,
-    packagesTree: trees.packagesTree,
+    cratesTree: inputs.cratesTree,
+    nativeTree: inputs.nativeTree,
+    packagesTree: inputs.packagesTree,
+    cargoInputsHash: inputs.cargoInputsHash,
     date: new Date().toISOString().slice(0, 10),
     ...(existing.count ? { count: existing.count } : {}),
     ...(existing.growth ? { growth: existing.growth } : {}),
@@ -281,13 +380,15 @@ export function checkLastRelease(
   versionArg?: string,
   file = LAST_RELEASE_FILE,
 ): CheckResult {
-  let rawVersion: string;
+  let pkgVersion: string;
   try {
-    rawVersion = versionArg ?? `v${packageVersion(root)}`;
+    pkgVersion = packageVersion(root);
   } catch (error) {
     const problem = String(error);
     return { ok: false, message: problem, problems: [problem] };
   }
+  const expectedTag = `v${pkgVersion}`;
+  const rawVersion = versionArg ?? expectedTag;
   if (!/^v\d/.test(rawVersion)) {
     return {
       ok: false,
@@ -295,7 +396,11 @@ export function checkLastRelease(
       problems: [`invalid version '${rawVersion}'`],
     };
   }
-  const version = rawVersion.slice(1);
+  if (rawVersion !== expectedTag) {
+    const problem = `requested version ${rawVersion} does not match packages/talonsearch/package.json (${expectedTag})`;
+    return { ok: false, message: problem, problems: [problem] };
+  }
+  const version = pkgVersion;
 
   let prevTag: string | null;
   try {
@@ -331,11 +436,11 @@ export function checkLastRelease(
   }
   const record = parsed;
 
-  let trees: { cratesTree: string; nativeTree: string; packagesTree: string };
+  let inputs: ReleaseInputs;
   try {
-    trees = currentSourceTrees(root);
+    inputs = currentReleaseInputs(root);
   } catch (error) {
-    const problem = `cannot read current source trees: ${String(error)}`;
+    const problem = `cannot read current release inputs: ${String(error)}`;
     return { ok: false, message: problem, problems: [problem] };
   }
 
@@ -353,13 +458,15 @@ export function checkLastRelease(
   const recordedCrates = typeof record.cratesTree === "string" ? record.cratesTree : "";
   const recordedNative = typeof record.nativeTree === "string" ? record.nativeTree : "";
   const recordedPackages = typeof record.packagesTree === "string" ? record.packagesTree : "";
+  const recordedCargo = typeof record.cargoInputsHash === "string" ? record.cargoInputsHash : "";
   if (
-    recordedCrates !== trees.cratesTree ||
-    recordedNative !== trees.nativeTree ||
-    recordedPackages !== trees.packagesTree
+    recordedCrates !== inputs.cratesTree ||
+    recordedNative !== inputs.nativeTree ||
+    recordedPackages !== inputs.packagesTree ||
+    recordedCargo !== inputs.cargoInputsHash
   ) {
     problems.push(
-      `${file} source trees (${recordedCrates.slice(0, 8)}/${recordedNative.slice(0, 8)}/${recordedPackages.slice(0, 8)}) do not match HEAD (${trees.cratesTree.slice(0, 8)}/${trees.nativeTree.slice(0, 8)}/${trees.packagesTree.slice(0, 8)})`,
+      `${file} build inputs (${recordedCrates.slice(0, 8)}/${recordedNative.slice(0, 8)}/${recordedPackages.slice(0, 8)}/${recordedCargo.slice(0, 8)}) do not match HEAD (${inputs.cratesTree.slice(0, 8)}/${inputs.nativeTree.slice(0, 8)}/${inputs.packagesTree.slice(0, 8)}/${inputs.cargoInputsHash.slice(0, 8)})`,
     );
   }
 

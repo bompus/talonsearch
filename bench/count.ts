@@ -19,9 +19,12 @@ import {
 } from "./corpus.ts";
 import { ensureReleaseNative } from "./measure.ts";
 import {
+  assertCleanReleaseInputs,
   MEMORY_ROWS,
   recordLastReleaseSection,
   usesMoreMemory,
+  verifyRecordLibraries,
+  type BuildIdentity,
   type CountRow,
 } from "../scripts/check-last-release.ts";
 import { hasOwnTemp, runInOwnTemp } from "../scripts/own-temp.ts";
@@ -128,11 +131,20 @@ const text = (value: string) => Buffer.from(`${value}\0`);
 
 function load(library: string) {
   return dlopen(library, {
+    talon_build_info: { args: [], returns: "ptr" },
     talon_build_and_open: { args: ["ptr", "ptr", "ptr", "u32"], returns: "ptr" },
     talon_open: { args: ["ptr"], returns: "ptr" },
     talon_exec_json: { args: ["ptr", "ptr"], returns: "ptr" },
     talon_free_str: { args: ["ptr"], returns: "void" },
   }).symbols;
+}
+
+function readBuildInfo(library: string): BuildIdentity {
+  const ptr = load(library).talon_build_info() as Pointer | null;
+  if (!ptr) {
+    throw new Error(`${library}: talon_build_info() returned null`);
+  }
+  return JSON.parse(new CString(ptr).toString()) as BuildIdentity;
 }
 
 function check(command: object, answer: Pointer | null): void {
@@ -378,6 +390,10 @@ function compare(
   limit: number,
   record?: { file?: string; previousTag?: string },
 ): boolean {
+  const root = path.resolve(import.meta.dir, "..");
+  if (record) {
+    assertCleanReleaseInputs(root);
+  }
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "count_"));
   const corpus = path.join(tmp, "corpus.jsonl");
   generateProtocolV2Corpus(corpus, DOCS + (SEGMENTS + 1) * SMALL + WRITTEN);
@@ -389,6 +405,16 @@ function compare(
   const kept = path.join(tmp, "older.so");
   fs.copyFileSync(older, kept);
   ensureReleaseNative();
+  let resolvedRecord = record;
+  if (record) {
+    const { previousTag } = verifyRecordLibraries(
+      root,
+      readBuildInfo(ownLibrary),
+      readBuildInfo(kept),
+      record.previousTag,
+    );
+    resolvedRecord = { ...record, previousTag };
+  }
   const libraries = [kept, ownLibrary];
   const instructionsOf = (library: string): Counts => {
     const best: Counts = {};
@@ -409,9 +435,9 @@ function compare(
   );
   writeShortDocuments(tmp);
   const memory = show("most memory, MiB", memoryOf(libraries, tmp), usesMoreMemory, 1);
-  if (record) {
+  if (resolvedRecord) {
     const saved = recordLastReleaseSection(
-      path.resolve(import.meta.dir, ".."),
+      root,
       {
         count: {
           limitPercent: limit,
@@ -419,7 +445,7 @@ function compare(
           memoryMiB: memory.rows,
         },
       },
-      record,
+      resolvedRecord,
     );
     console.log(`recorded count comparison to ${saved}`);
   }

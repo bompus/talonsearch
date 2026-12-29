@@ -4,12 +4,18 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { TalonNativeIndex } from "../packages/talonsearch/src/native-bun.ts";
+import { nativeLibFilename } from "../packages/talonsearch/src/native-core.ts";
 import {
+  assertCleanReleaseInputs,
   GROWTH_LIMITS,
   recordLastReleaseSection,
+  verifyRecordLibraries,
   type GrowthRow,
 } from "../scripts/check-last-release.ts";
-import { measureP50 } from "./measure.ts";
+import { ensureReleaseNative, measureP50 } from "./measure.ts";
+
+const root = path.resolve(import.meta.dir, "..");
+const ownLibrary = path.join(root, "target/release", nativeLibFilename());
 
 // More words than the 32 remembered counts. Each occurs in about one document in 16.
 const words = Array.from({ length: 64 }, (_, i) => `sample${i}`);
@@ -36,7 +42,10 @@ function measure(n: number) {
       });
       fs.appendFileSync(file, lines.join("\n") + "\n");
     }
-    const ix = TalonNativeIndex.buildAndOpen(file, path.join(dir, "index"), { schema: { fields } });
+    const ix = TalonNativeIndex.buildAndOpen(file, path.join(dir, "index"), {
+      libPath: ownLibrary,
+      schema: { fields },
+    });
     try {
       const rows = new Map<string, number>();
       const sample = (prefix: string) => {
@@ -81,8 +90,6 @@ function measure(n: number) {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }
-// Warm up the client before timing either size.
-measure(10000);
 const args = process.argv.slice(2);
 let record: { file?: string; previousTag?: string } | undefined;
 let previousTag: string | undefined;
@@ -108,6 +115,21 @@ for (let i = 0; i < args.length; i++) {
 if (record && previousTag) {
   record.previousTag = previousTag;
 }
+if (record) {
+  assertCleanReleaseInputs(root);
+  ensureReleaseNative();
+  const resolved = verifyRecordLibraries(
+    root,
+    TalonNativeIndex.buildInfo(ownLibrary),
+    undefined,
+    record.previousTag,
+  );
+  if (resolved.previousTag) {
+    record.previousTag = resolved.previousTag;
+  }
+}
+// Warm up the client before timing either size.
+measure(10000);
 
 const runs = Array.from({ length: 3 }, () => ({
   small: measure(30000),

@@ -78,6 +78,8 @@ jobs:
           esac
       - name: Benchmarks and README numbers are current
         run: bun bench/check-benchmarked.mjs
+      - name: Last-release performance comparison is current
+        run: bun scripts/check-last-release.ts "$GITHUB_REF_NAME"
       # The tests run on what the release ships.
       - name: Build Bun's zstd
         run: |
