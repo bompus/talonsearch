@@ -787,9 +787,18 @@ impl DocMapper {
         cols: impl Iterator<Item = &'a str>,
         vals: impl Iterator<Item = Option<&'a str>>,
     ) -> Result<DocInput, String> {
+        self.read_owned_text_row(cols, vals.map(|v| v.map(str::to_owned)))
+    }
+
+    /// As [`Self::read_text_row`] for a reader that owns the cells.
+    pub fn read_owned_text_row<'a>(
+        &self,
+        cols: impl Iterator<Item = &'a str>,
+        vals: impl Iterator<Item = Option<String>>,
+    ) -> Result<DocInput, String> {
         let m: Map<String, Value> = cols
             .zip(vals)
-            .map(|(c, v)| (c.to_owned(), v.map_or(Value::Null, |s| Value::String(s.to_owned()))))
+            .map(|(c, v)| (c.to_owned(), v.map_or(Value::Null, Value::String)))
             .collect();
         self.read_doc(&m).map_err(|e| self.locate("row", &m, &e))
     }

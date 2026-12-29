@@ -476,13 +476,6 @@ fn read_file(
     };
     let open = || open().map_err(|e| fail(format!("cannot read {file}: {e}")));
     let mut batch: Vec<DocInput> = Vec::new();
-    let mut push = |d: Vec<DocInput>, flush: bool| {
-        batch.extend(d);
-        if batch.len() >= BATCH || (flush && !batch.is_empty()) {
-            return on_batch(std::mem::take(&mut batch));
-        }
-        Ok(())
-    };
     match ext {
         "csv" => {
             let mut rows = csv::Reader::new(BufReader::new(open()?));
@@ -497,21 +490,21 @@ fn read_file(
                     )));
                 }
                 let doc = mapper
-                    .read_text_row(
+                    .read_owned_text_row(
                         header.iter().map(String::as_str),
-                        row.iter().map(|v| (!v.is_empty()).then_some(v.as_str())),
+                        row.into_iter().map(|v| (!v.is_empty()).then_some(v)),
                     )
                     .map_err(|e| fail(format!("{file} line {line}: {e}")))?;
-                push(vec![doc], false)?;
+                batch.push(doc);
+                if batch.len() >= BATCH {
+                    on_batch(std::mem::take(&mut batch))?;
+                }
             }
         }
         "json" => {
             let mut raw = Vec::new();
             open()?.read_to_end(&mut raw)?;
-            let docs = mapper.parse_docs(&raw).map_err(|e| fail(format!("{file}: {e}")))?;
-            // `push` writes, which needs room of its own.
-            drop(raw);
-            push(docs, false)?;
+            batch = mapper.parse_docs(&raw).map_err(|e| fail(format!("{file}: {e}")))?;
         }
         "jsonl" | "ndjson" | "" => {
             let mut src = BufReader::new(open()?);
@@ -529,14 +522,20 @@ fn read_file(
                 let docs = mapper
                     .parse_docs(line.as_bytes())
                     .map_err(|e| fail(format!("{file} line {number}: {e}")))?;
-                push(docs, false)?;
+                batch.extend(docs);
+                if batch.len() >= BATCH {
+                    on_batch(std::mem::take(&mut batch))?;
+                }
             }
         }
         other => {
             return Err(fail(format!("cannot import .{other} files; use .jsonl, .json or .csv")))
         }
     }
-    push(Vec::new(), true)
+    if !batch.is_empty() {
+        on_batch(batch)?;
+    }
+    Ok(())
 }
 
 fn cmd_import(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {

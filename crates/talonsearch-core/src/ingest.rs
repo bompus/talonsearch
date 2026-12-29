@@ -324,7 +324,7 @@ impl EngineCore {
         let _arriving = self.sync_expect(token)?;
         let mut owed =
             Owed { engine: self, token, ids: docs.iter().map(|d| d.id).collect::<Vec<u64>>() };
-        let res = self.sync_take(token, docs);
+        let res = self.sync_take(token, docs, &owed.ids);
         // Refused for what they are, such as outside the scope: the caller has to change them, and may
         // leave them out. Every other error is one of this side.
         let is_refused =
@@ -335,7 +335,7 @@ impl EngineCore {
         res
     }
 
-    fn sync_take(&self, token: &str, docs: Vec<DocInput>) -> io::Result<SyncReport> {
+    fn sync_take(&self, token: &str, docs: Vec<DocInput>, ids: &[u64]) -> io::Result<SyncReport> {
         self.ensure_writable()?;
         self.make_room()?;
         let _w = self.write_lock.lock();
@@ -345,7 +345,6 @@ impl EngineCore {
             return Err(invalid_input(format!("document {id} is outside this sync's scope")));
         }
         self.check_key_collisions(&docs)?;
-        let ids: Vec<u64> = docs.iter().map(|d| d.id).collect();
         let snap = self.snap.load();
         // Keep only the last copy of a repeated ID, so an older copy cannot look unchanged.
         let mut seen = FxHashSet::default();
@@ -415,14 +414,14 @@ impl EngineCore {
             // A repeated ID replaces the copy held from an earlier batch, even with a document that
             // matches the index and so needs no write.
             if let Some(held) = s.held.as_mut() {
-                for id in &ids {
+                for id in ids {
                     if let Some(old) = held.remove(id) {
                         s.held_bytes -= held_size(&old);
                         s.report.written -= 1;
                     }
                 }
             }
-            for id in &ids {
+            for id in ids {
                 s.unwritten.remove(id);
             }
             s.keep.extend(ids);

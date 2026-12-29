@@ -235,6 +235,7 @@ impl<'a, T: Send> Waves<'a, T> {
         let mut rest = &mut room.of_size(target + PIECE)?[..target.max(buffered)];
         pool.in_place_scope(|scope| {
             let add = &add;
+            let mut searched = 0;
             while len < buffered || (!*has_ended && len < target) {
                 let to = &mut rest[len - seen..];
                 // Fewer parts keep fewer partly filled arrays of keys until they are joined.
@@ -245,8 +246,10 @@ impl<'a, T: Send> Waves<'a, T> {
                     let count = fill(input, &mut to[..wanted])?;
                     (len, *has_ended) = (len + count, count < wanted);
                 }
-                let read = &rest[..len - seen];
+                // The previous piece ended with part of a line. Search only the new bytes.
+                let read = &rest[searched..len - seen];
                 if let Some(end) = memchr::memrchr(b'\n', read) {
+                    let end = searched + end;
                     let (lines, later) = rest.split_at_mut(end + 1);
                     let at = seen;
                     if most_docs < usize::MAX {
@@ -260,6 +263,7 @@ impl<'a, T: Send> Waves<'a, T> {
                     scope.spawn(move |_| add(lines, at));
                     (seen, rest) = (at + end + 1, later);
                 }
+                searched = len - seen;
             }
             io::Result::Ok(())
         })?;
@@ -445,6 +449,22 @@ mod tests {
             for path in [plain, packed] {
                 std::fs::remove_file(path).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn a_line_can_end_either_side_of_a_read_boundary() {
+        for (piece, most) in [(super::PIECE, 100), (4 * super::PIECE, usize::MAX)] {
+            let mut text = Vec::new();
+            for end in [piece - 1, 2 * piece, 3 * piece + 1] {
+                text.resize(end - 1, b'x');
+                text.push(b'\n');
+            }
+            text.extend_from_slice(b"last");
+            let path = file("boundary", &text);
+            let parts = waves(&path, 4 * piece, most).unwrap();
+            assert!(parts.concat() == text);
+            std::fs::remove_file(path).unwrap();
         }
     }
 

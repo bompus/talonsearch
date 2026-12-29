@@ -270,7 +270,7 @@ impl StoredDocs {
         let to_lines = |docs: Vec<io::Result<DocInput>>| {
             let (mut lines, mut count, mut errors) = (Vec::new(), 0, Vec::new());
             for doc in docs {
-                match doc.and_then(|doc| self.write_line(&doc, &mut lines)) {
+                match doc.and_then(|doc| self.write_line(doc, &mut lines)) {
                     Ok(as_it_is) => {
                         count += 1;
                         errors.extend(as_it_is.err());
@@ -289,23 +289,26 @@ impl StoredDocs {
     }
 
     /// Adds the line, and gives an error inside when it does not make the same document.
-    fn write_line(&self, doc: &DocInput, out: &mut Vec<u8>) -> io::Result<io::Result<()>> {
+    fn write_line(&self, mut doc: DocInput, out: &mut Vec<u8>) -> io::Result<io::Result<()>> {
         let invalid = |why: String| io::Error::new(ErrorKind::InvalidData, why);
-        let id = || if doc.key.is_empty() { doc.id.to_string() } else { format!("{:?}", doc.key) };
-        let mapped = Mapped { mapper: Arc::clone(&self.mapper), inner: doc };
+        let mapped = Mapped { mapper: Arc::clone(&self.mapper), inner: &doc };
         let from = out.len();
         serde_json::to_writer(&mut *out, &mapped)?;
         // What is kept of the texts is compared by what is read from it.
-        let is_same = self.mapper.parse_docs(&out[from..]).is_ok_and(|read| {
-            read.first()
-                .is_some_and(|read| *read == DocInput { extra: read.extra.clone(), ..doc.clone() })
+        let is_same = self.mapper.parse_docs(&out[from..]).is_ok_and(|mut read| {
+            read.first_mut().is_some_and(|read| {
+                // The stored JSON can have a different spelling after the round trip.
+                doc.extra.clear();
+                read.extra.clear();
+                *read == doc
+            })
         });
         let as_it_is = if is_same {
             Ok(())
         } else {
+            let id = if doc.key.is_empty() { doc.id.to_string() } else { format!("{:?}", doc.key) };
             Err(invalid(format!(
-                "document {} is written, but its texts contradict the settings of the index, so the same one cannot be made from it",
-                id()
+                "document {id} is written, but its texts contradict the settings of the index, so the same one cannot be made from it"
             )))
         };
         out.push(b'\n');
