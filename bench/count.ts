@@ -1,9 +1,10 @@
 // Counts the processor instructions of usual searches, a write and a merge with this library and with an older one, to
 // see added work before a timed run could show it. Needs no quiet machine. It does not replace a measurement of time,
 // because some instructions take much longer than others. Everything goes through JSON, as from the Go, PHP and Python
-// clients. Needs Linux and a C library built with `bun run build:native` for each side.
+// clients. Then compares the most memory of imports, a merge and searches. Needs Linux and a C library built with
+// `bun run build:native` for each side.
 // Usage: bun bench/count.ts <older libtalonsearch_ffi.so> [--limit <percent, 0.5 unless given>]
-// Exits 1 when a row grew by more than the limit.
+// Exits 1 when a row of instructions grew by more than the limit, or one of memory by more than its own.
 import { cc, CString, dlopen, type Pointer } from "bun:ffi";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -19,6 +20,16 @@ const WRITTEN = 5_000;
 const SEGMENTS = 5;
 const SMALL = 500;
 const ROUNDS = 3;
+const THREADS = 4;
+const MEMORY_ROUNDS = 5;
+const MORE_ROUNDS = 10;
+const usesMoreMemory = (then: number, now: number) => now > then * 1.05 && now > then + 4;
+const OWN_DOCS = 300_000;
+const LINES_OF_ONE_ID = 3_000_000;
+const OWN_FIELDS = {
+  fields: { title: "name" },
+  filters: { brand: "text", price: "number", in_stock: "boolean" },
+};
 const ownLibrary = path.resolve(import.meta.dir, "../target/release/libtalonsearch_ffi.so");
 
 const SEARCHES: Record<string, object> = {
@@ -80,6 +91,22 @@ double least(char *(*exec)(void *, const char *), void (*release)(char *), void 
 const address = (of: unknown) => (of as { ptr: Pointer }).ptr;
 const text = (value: string) => Buffer.from(`${value}\0`);
 
+function load(library: string) {
+  return dlopen(library, {
+    talon_build_and_open: { args: ["ptr", "ptr", "ptr", "u32"], returns: "ptr" },
+    talon_open: { args: ["ptr"], returns: "ptr" },
+    talon_exec_json: { args: ["ptr", "ptr"], returns: "ptr" },
+    talon_free_str: { args: ["ptr"], returns: "void" },
+  }).symbols;
+}
+
+function check(command: object, answer: Pointer | null): void {
+  const said = answer ? new CString(answer).toString() : "no answer";
+  if (!said.startsWith('{"ok":true')) {
+    throw new Error(`${JSON.stringify(command).slice(0, 200)}: ${said}`);
+  }
+}
+
 /** The instructions of every row with one library, in a process of its own on one core, so with one thread. */
 function countAll(library: string, dir: string): Record<string, number> {
   const source = path.join(dir, "counter.c");
@@ -94,11 +121,7 @@ function countAll(library: string, dir: string): Record<string, number> {
   if (!own.start()) {
     throw new Error("this system does not let a program count its own instructions");
   }
-  const { symbols: talon } = dlopen(library, {
-    talon_build_and_open: { args: ["ptr", "ptr", "ptr", "u32"], returns: "ptr" },
-    talon_exec_json: { args: ["ptr", "ptr"], returns: "ptr" },
-    talon_free_str: { args: ["ptr"], returns: "void" },
-  });
+  const talon = load(library);
   const corpus = path.join(dir, "corpus.jsonl");
   const index = talon.talon_build_and_open(text(corpus), text(path.join(dir, "index")), null, 1);
   if (!index) {
@@ -113,10 +136,7 @@ function countAll(library: string, dir: string): Record<string, number> {
         "another program uses the counters of this processor; try again when it is done",
       );
     }
-    const said = new CString(Number(answer[0])).toString();
-    if (!said.startsWith('{"ok":true')) {
-      throw new Error(`${JSON.stringify(command).slice(0, 200)}: ${said}`);
-    }
+    check(command, Number(answer[0]) as Pointer);
     return least;
   };
   const docs: object[] = JSON.parse(fs.readFileSync(path.join(dir, "more.json"), "utf8"));
@@ -133,6 +153,133 @@ function countAll(library: string, dir: string): Record<string, number> {
   counts["write"] = count({ op: "upsert", docs }, 1);
   counts["merge"] = count({ op: "compact" }, 1);
   return counts;
+}
+
+/** The file of each row that imports one. */
+const IMPORTS: Record<string, string> = {
+  import: "corpus",
+  "own fields": "own",
+  "one ID": "one",
+  "one ID, own": "one",
+};
+const MEMORY_ROWS = [...Object.keys(IMPORTS), "searches", "merge of all"];
+
+/** Does the work of one row of memory, or prepares the index of the last two. */
+function work(row: string, library: string, dir: string): void {
+  const talon = load(library);
+  const place = text(path.join(dir, "index"));
+  const file = row === "prepare" ? "corpus" : IMPORTS[row];
+  const settings = row.includes("own") ? text(JSON.stringify(OWN_FIELDS)) : null;
+  const index = file
+    ? talon.talon_build_and_open(text(path.join(dir, `${file}.jsonl`)), place, settings, THREADS)
+    : talon.talon_open(place);
+  if (!index) {
+    throw new Error(`${library} cannot ${file ? "build" : "open"} an index`);
+  }
+  const exec = (command: object) => {
+    const answer = talon.talon_exec_json(index, text(JSON.stringify(command))) as Pointer | null;
+    check(command, answer);
+    talon.talon_free_str(answer);
+  };
+  if (row === "prepare") {
+    const docs: object[] = JSON.parse(fs.readFileSync(path.join(dir, "more.json"), "utf8"));
+    for (let i = 0; i < SEGMENTS; i++) {
+      exec({ op: "upsert", docs: docs.splice(0, SMALL) });
+      exec({ op: "flush_l0", threads: THREADS });
+    }
+    exec({ op: "upsert", docs: docs.splice(0, SMALL) });
+  } else if (row === "searches") {
+    for (let i = 0; i < 20; i++) {
+      for (const search of Object.values(SEARCHES)) {
+        exec({ op: "search_parsed", ...search });
+      }
+    }
+  } else if (row === "merge of all") {
+    exec({ op: "compact", threads: THREADS });
+  }
+}
+
+/** The most memory that this process has had, in MiB. */
+function mostMemory(): number {
+  const status = fs.readFileSync("/proc/self/status", "utf8");
+  return Number(/^VmHWM:\s+(\d+) kB$/m.exec(status)![1]) / 1024;
+}
+
+/** Runs this script for one library in a process of its own, and returns what it prints. */
+function runOne<T>(before: string[], ...args: string[]): T {
+  const [program, ...rest] = [...before, process.execPath, import.meta.path, ...args];
+  const run = spawnSync(program!, rest, { encoding: "utf8" });
+  if (run.status !== 0) {
+    throw new Error(`${args.join(" ")}: ${run.error ?? run.stderr}`);
+  }
+  return JSON.parse(run.stdout);
+}
+
+type Counts = Record<string, number>;
+
+/** The value that a quarter of the rounds pass. The least and the middle say too little on a busy processor, where
+ * threads wait and less is in memory at once, and the highest one is there by chance. */
+function upperQuarter(rounds: number[]): number {
+  return rounds.toSorted((a, b) => a - b)[Math.round((rounds.length - 1) * 0.75)]!;
+}
+
+/** The most memory of each row with each library. The libraries take turns, so that others disturb both. */
+function memoryOf(libraries: readonly string[], tmp: string): Counts[] {
+  const index = path.join(tmp, "index");
+  // Not all work of an import is in the threads that it is told to use.
+  const withThreads = ["env", `RAYON_NUM_THREADS=${THREADS}`];
+  const parts = (side: number) => path.join(tmp, `parts_${side}`);
+  for (const [side, library] of libraries.entries()) {
+    runOne(withThreads, "--memory", library, tmp, "prepare");
+    fs.renameSync(index, parts(side));
+  }
+  const [then, now]: [Counts, Counts] = [{}, {}];
+  for (const row of MEMORY_ROWS) {
+    const all: [number[], number[]] = [[], []];
+    const measure = (rounds: number) => {
+      for (let i = 0; i < rounds * 2; i++) {
+        const side = i % 2;
+        if (!(row in IMPORTS)) {
+          fs.cpSync(parts(side), index, { recursive: true });
+        }
+        all[side]!.push(runOne<number>(withThreads, "--memory", libraries[side]!, tmp, row));
+        fs.rmSync(index, { recursive: true });
+      }
+      then[row] = upperQuarter(all[0]);
+      now[row] = upperQuarter(all[1]);
+      return usesMoreMemory(then[row], now[row]);
+    };
+    // What is there by chance goes away with more rounds.
+    if (measure(MEMORY_ROUNDS)) {
+      measure(MORE_ROUNDS);
+    }
+  }
+  return [then, now];
+}
+
+/** Prints a row for each count, and returns whether all are within the limit. */
+function show(
+  title: string,
+  counts: Counts[],
+  isMore: (then: number, now: number) => boolean,
+  digits: number,
+): boolean {
+  const line = (name: string, ...rest: string[]) =>
+    console.log(name.padEnd(20) + rest.map((cell) => cell.padStart(16)).join(""));
+  line(title, "older", "this", "change");
+  const [then, now] = counts as [Counts, Counts];
+  let isWithin = true;
+  const format = { minimumFractionDigits: digits, maximumFractionDigits: digits };
+  for (const [name, n] of Object.entries(now)) {
+    const older = then[name]!;
+    const percent = (n / older - 1) * 100;
+    const grew = isMore(older, n);
+    isWithin &&= !grew;
+    const change = `${percent < 0 ? "" : "+"}${percent.toFixed(2)}%`;
+    const [a, b] = [older, n].map((x) => x.toLocaleString("en-US", format)) as [string, string];
+    line(name, a, b, change, ...(grew ? ["MORE"] : []));
+  }
+  return isWithin;
 }
 
 function fastCore(): string {
@@ -155,40 +302,52 @@ function compare(older: string, limit: number): boolean {
   const kept = path.join(tmp, "older.so");
   fs.copyFileSync(older, kept);
   ensureReleaseNative();
-  const least = [kept, ownLibrary].map((library) => {
-    const best: Record<string, number> = {};
+  const libraries = [kept, ownLibrary];
+  const instructionsOf = (library: string): Counts => {
+    const best: Counts = {};
     for (let round = 0; round < ROUNDS; round++) {
-      const self = ["bun", import.meta.path, "--one", library, tmp];
-      const run = spawnSync("taskset", ["-c", fastCore(), ...self], { encoding: "utf8" });
-      if (run.status !== 0) {
-        throw new Error(`cannot count ${library}: ${run.error ?? run.stderr}`);
-      }
-      for (const [name, n] of Object.entries(JSON.parse(run.stdout) as Record<string, number>)) {
+      const counts = runOne<Counts>(["taskset", "-c", fastCore()], "--one", library, tmp);
+      for (const [name, n] of Object.entries(counts)) {
         best[name] = Math.min(best[name] ?? Infinity, n);
       }
       fs.rmSync(path.join(tmp, "index"), { recursive: true });
     }
     return best;
-  });
-  const [then, now] = least as [Record<string, number>, Record<string, number>];
-  const line = (name: string, ...rest: string[]) =>
-    console.log(name.padEnd(20) + rest.map((cell) => cell.padStart(16)).join(""));
-  line("instructions", "older", "this", "change");
-  let isWithin = true;
-  for (const [name, n] of Object.entries(now)) {
-    const percent = (n / then[name]! - 1) * 100;
-    const isMore = percent > limit;
-    isWithin &&= !isMore;
-    const change = `${percent < 0 ? "" : "+"}${percent.toFixed(2)}%`;
-    const [a, b] = [then[name]!, n].map((x) => x.toLocaleString("en-US")) as [string, string];
-    line(name, a, b, change, ...(isMore ? ["MORE WORK"] : []));
-  }
-  return isWithin;
+  };
+  const isLess = show(
+    "instructions",
+    libraries.map(instructionsOf),
+    (then, now) => (now / then - 1) * 100 > limit,
+    0,
+  );
+  writeShortDocuments(tmp);
+  const isSmaller = show("most memory, MiB", memoryOf(libraries, tmp), usesMoreMemory, 1);
+  return isLess && isSmaller;
+}
+
+/** Files for two rows of memory: documents of about 100 bytes, and one tiny document over and over. */
+function writeShortDocuments(tmp: string): void {
+  const own = Array.from({ length: OWN_DOCS }, (_, i) =>
+    JSON.stringify({
+      id: i + 1,
+      name: `Item ${i % 9973} of shelf ${i % 101}`,
+      brand: `brand ${(i * 7919) % 50021}`,
+      price: ((i * 31) % 100003) / 4,
+      in_stock: i % 2 === 0,
+    }),
+  );
+  fs.writeFileSync(path.join(tmp, "own.jsonl"), `${own.join("\n")}\n`);
+  fs.writeFileSync(path.join(tmp, "one.jsonl"), '{"id":1}\n'.repeat(LINES_OF_ONE_ID));
 }
 
 const args = process.argv.slice(2);
 if (args[0] === "--one") {
   console.log(JSON.stringify(countAll(args[1]!, args[2]!)));
+  process.exit(0);
+}
+if (args[0] === "--memory") {
+  work(args[3]!, args[1]!, args[2]!);
+  console.log(mostMemory());
   process.exit(0);
 }
 if (!hasOwnTemp()) {
