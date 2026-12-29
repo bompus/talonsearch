@@ -406,7 +406,7 @@ func TestLibraryIsNotTakenFromTheCurrentFolder(t *testing.T) {
 
 func TestUpgradeOfAnEarlierVersion(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "old")
-	from := filepath.FromSlash("../../crates/talonsearch-core/tests/formats/2/index")
+	from := filepath.FromSlash("../../crates/talonsearch-core/tests/formats/3/index")
 	err := filepath.WalkDir(from, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err

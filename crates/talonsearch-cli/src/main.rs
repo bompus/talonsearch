@@ -775,7 +775,7 @@ fn rebuild(
         fs::remove_dir_all(&next)?;
     }
     talonsearch_core::rights::create_dir_for(&next, &dir)?;
-    let eng = TalonEngine::create_empty(&next, idx.schema.clone())?;
+    let eng = TalonEngine::create_successor(&next, idx.schema.clone(), &dir)?;
     let filled = fill(&eng).and_then(|r| {
         if had != Some(0) && r.written == 0 && !allow_empty {
             let had = had.map_or("some".to_owned(), |had| had.to_string());

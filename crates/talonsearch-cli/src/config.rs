@@ -739,6 +739,23 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Text IDs have the same numbers after it, which decide the order of equal documents.
+    #[test]
+    fn a_rebuild_keeps_the_numbers_of_text_ids() {
+        let root = std::env::temp_dir().join(format!("talon_numbers_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let config = br#"{"data_dir": "data", "indexes": {"a": {"fields": {"id": "text_id"}}}}"#;
+        let cfg = Config::parse(config, &root).unwrap();
+        let idx = cfg.index("a").unwrap();
+        let number = || cfg.open(idx).unwrap().mapper().parse_id(&"x-1".into()).unwrap().0;
+        let before = number();
+        let written = SyncReport { written: 1, ..SyncReport::default() };
+        crate::rebuild(&cfg, idx, true, |_| Ok(written)).unwrap();
+        assert_eq!(number(), before);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     /// There is no index when a rebuild or restore begins, and another program creates one before the
     /// swap or in the middle of it.
     #[test]

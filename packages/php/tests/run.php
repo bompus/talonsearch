@@ -574,7 +574,7 @@ try {
 
             // An index of an earlier version: `open` names the function, which builds it again.
             $oldDir = $tmpDir . '/old';
-            $oldIndex = __DIR__ . '/../../../crates/talonsearch-core/tests/formats/2/index';
+            $oldIndex = __DIR__ . '/../../../crates/talonsearch-core/tests/formats/3/index';
             foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator($oldIndex, FilesystemIterator::SKIP_DOTS)) as $file) {
                 $to = $oldDir . substr($file->getPathname(), strlen($oldIndex));
                 @mkdir(dirname($to), 0777, true);

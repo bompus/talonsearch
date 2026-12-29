@@ -7,9 +7,11 @@ use crate::checked::whole;
 use crate::clock::Clock;
 use crate::doc::{CompleteRequest, Completions, SearchRequest, SearchResponse, MAX_COMPLETIONS};
 use crate::mapping::DocMapper;
+use crate::own::After;
 use crate::query::{complete, execute_corrected, Part};
 use crate::schema::IndexSchema;
 use crate::{EngineSnapshot, TalonEngine};
+use std::borrow::Cow;
 use std::io;
 use std::sync::Arc;
 
@@ -78,8 +80,22 @@ impl<'a> SeveralIndexes<'a> {
         whole(|| {
             let now = self.now()?;
             let keys = self.mapper().has_string_ids();
+            let req = &*self.with_number(req);
             execute_corrected(&self.parts(&now, &req.clock()), self.schema(), req, keys, false)
         })
+    }
+
+    /// Each index has its own numbers for text IDs, and `after` ends with a text ID and the index that has it.
+    fn with_number<'r>(&self, req: &'r SearchRequest) -> Cow<'r, SearchRequest> {
+        let [.., After::Text(id), After::Index(index)] = &*req.after else {
+            return Cow::Borrowed(req);
+        };
+        // What is after an index that is not there does not depend on the number.
+        let key = self.engines.get(*index).and_then(|engine| engine.mapper().id_key());
+        let number = After::Id(key.map_or(0, |key| key.number_of(id)));
+        let values = req.after[..req.after.len() - 2].iter().cloned();
+        let after = values.chain([number, After::Index(*index)]).collect();
+        Cow::Owned(SearchRequest { after, ..req.clone() })
     }
 
     /// Like [`crate::EngineCore::complete`].

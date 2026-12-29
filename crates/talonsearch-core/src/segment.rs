@@ -1042,6 +1042,7 @@ pub fn build_segments_from_jsonl(
     root_dir: &Path,
     first_seg_id: u64,
     schema: &IndexSchema,
+    mapper: &DocMapper,
     num_threads: usize,
 ) -> io::Result<Vec<(String, SegmentMeta)>> {
     fs::create_dir_all(root_dir)?;
@@ -1056,8 +1057,7 @@ pub fn build_segments_from_jsonl(
             num_threads,
         );
     }
-    let mapper = DocMapper::new(schema);
-    let lines = Listed(&mapper, Places::new(&mapper));
+    let lines = Listed(mapper, Places::new(mapper));
     build_from_lines(&lines, jsonl_path, root_dir, first_seg_id, schema, num_threads)
         // The threads know no numbers of lines, and one can be ahead of the one with the first error.
         .map_err(|e| {
@@ -1680,7 +1680,7 @@ pub fn build_segment_from_docs(
     schema: &IndexSchema,
     num_threads: usize,
 ) -> io::Result<SegmentMeta> {
-    build_segment_from_docs_with_older_dict(docs, index_dir, schema, num_threads, None)
+    build_segment_from_docs_with_older_dict(docs, None, index_dir, schema, num_threads, None)
 }
 
 /// Blocks of documents that a dictionary is learned from.
@@ -1697,8 +1697,10 @@ pub struct OlderDict<'a> {
 
 /// Parallel segment builder that can take over an existing segment's `docstore.dict` by a hard link.
 /// It does so also when `docs` has fewer than the 8 blocks that a new one is learned from.
+/// `numbers` has the number of each document, if it is not the `id` there.
 pub fn build_segment_from_docs_with_older_dict<D: Borrow<DocInput> + Sync>(
     docs: &[D],
+    numbers: Option<&[u64]>,
     index_dir: &Path,
     schema: &IndexSchema,
     num_threads: usize,
@@ -1712,10 +1714,28 @@ pub fn build_segment_from_docs_with_older_dict<D: Borrow<DocInput> + Sync>(
     let pool =
         rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(io::Error::other)?;
 
+    let number = |at: usize| numbers.map_or_else(|| docs[at].borrow().id, |of| of[at]);
     let mut seen_ids = rustc_hash::FxHashSet::with_capacity_and_hasher(docs.len(), FxBuildHasher);
     let mut newest: Vec<usize> = (0..docs.len()).rev().collect();
-    newest.retain(|&at| seen_ids.insert(docs[at].borrow().id));
+    let mut replaced = Vec::new();
+    newest.retain(|&at| {
+        let is_newest = seen_ids.insert(number(at));
+        if !is_newest {
+            replaced.push(at);
+        }
+        is_newest
+    });
     drop(seen_ids);
+    if schema.fields.has_text_ids() && !replaced.is_empty() {
+        // Two texts can have one number. Then the older document is no version of the newer one.
+        let numbered = |&at: &usize| (number(at), &*docs[at].borrow().key);
+        let kept: FxHashMap<u64, &str> = newest.iter().map(numbered).collect();
+        for (number, old) in replaced.iter().map(numbered) {
+            if kept[&number] != old {
+                return Err(crate::ingest::key_clash(old, kept[&number]));
+            }
+        }
+    }
     // Read once, as both the order and `fields.bin` need the values.
     let size = docs.len().div_ceil(threads);
     let place = |at: usize| (at / size, (at % size) as u32);
@@ -1743,7 +1763,7 @@ pub fn build_segment_from_docs_with_older_dict<D: Borrow<DocInput> + Sync>(
             let table = tables.get(table).filter(|table| table.is_ordered());
             let own = table.and_then(|table| table.sort_key(place));
             let key = own.unwrap_or_else(|| key_without_fields(doc));
-            ((doc.tenant_id, key, doc.id), at)
+            ((doc.tenant_id, key, number(at)), at)
         };
         let mut order: Vec<(CanonicalKey, usize)> = newest.into_par_iter().map(key).collect();
         order.par_sort_unstable_by_key(|&(key, _)| key);
@@ -1759,6 +1779,7 @@ pub fn build_segment_from_docs_with_older_dict<D: Borrow<DocInput> + Sync>(
         |places| {
             indices[places].iter().map(|&i| {
                 let mut doc = DocInputBorrowed::from_doc(docs[i].borrow());
+                doc.id = number(i);
                 let (of, at) = place(i);
                 if let Some(row) = rows.get(of).and_then(|rows| rows.get(at as usize)) {
                     doc.extra = row;
@@ -3985,8 +4006,11 @@ mod tests {
         let lines = dir.join("in.jsonl");
         std::fs::write(&lines, "{\"id\":1}\n{\"id\":\"x\"}\n").unwrap();
         let schema: IndexSchema = serde_json::from_str(r#"{"fields":{"name":"title"}}"#).unwrap();
-        let build =
-            || build_segments_from_jsonl(&lines, &dir.join("index"), 1, &schema, 2).unwrap_err();
+        let mapper = crate::DocMapper::new(&schema);
+        let build = || {
+            build_segments_from_jsonl(&lines, &dir.join("index"), 1, &schema, &mapper, 2)
+                .unwrap_err()
+        };
         assert!(build().to_string().starts_with("line 2: "));
         // A file where the folder of the segment goes.
         std::fs::remove_dir_all(dir.join("index")).unwrap();

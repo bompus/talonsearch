@@ -10,7 +10,7 @@ import { PG_BIN, pgCtl, pgInit, pgRun } from "./postgres.ts";
 
 const OLD_INDEX = path.resolve(
   import.meta.dir,
-  "../../../crates/talonsearch-core/tests/formats/2/index",
+  "../../../crates/talonsearch-core/tests/formats/3/index",
 );
 const DAEMON = path.join(path.dirname(BIN), `talonsearchd${exe}`);
 const schema = JSON.parse(fs.readFileSync(path.join(OLD_INDEX, "schema.json"), "utf8"));
@@ -46,7 +46,7 @@ function makeOld(dir: string): void {
 function damage(index: string): void {
   const file = path.join(index, "seg_2/docstore.bin");
   const bytes = fs.readFileSync(file);
-  bytes.fill(0xff, 900, 909);
+  bytes.fill(0xff, 200, 209);
   fs.writeFileSync(file, bytes);
 }
 
@@ -96,7 +96,7 @@ test("the server builds old indexes again when it starts, and says so", async ()
     });
     expect(await answer(reader, "one")).toBe("503 index_outdated");
     expect(readerLog()).toContain("this server only reads");
-    expect(run(dir, ["export", "one", "one.jsonl"]).json.documents).toBe(71);
+    expect(run(dir, ["export", "one", "one.jsonl"]).json.documents).toBe(70);
 
     await serving(dir, DAEMON, args, async (client, log) => {
       for (const name of ["one", "two"]) {
@@ -107,7 +107,7 @@ test("the server builds old indexes again when it starts, and says so", async ()
             return true;
           },
         );
-        const said = `talonsearchd: index '${name}' was made by an earlier version (format 2)`;
+        const said = `talonsearchd: index '${name}' was made by an earlier version (format 3)`;
         expect(log()).toContain(said);
         await until(
           () => `the reader: ${readerLog()}`,
@@ -177,14 +177,14 @@ test("an index that another program has repaired meanwhile is not deleted, and i
   await serving(dir, DAEMON, ["--data-dir", "data"], async (client, log) => {
     await until(log, async () => (await client.health()).outdated?.length === 2);
     fs.writeFileSync(file, whole);
-    const index = TalonNativeIndex.upgrade<{ sku: string; name: string }, string>(one);
+    const index = TalonNativeIndex.upgrade<{ id: number; title: string }>(one);
     try {
-      index.upsert({ sku: "neu", name: "Crème" });
+      index.upsert({ id: 999, title: "Crème José" });
       const refused = await client.deleteIndex("one").catch((error: unknown) => error);
       expect(refused).toBeInstanceOf(TalonHttpError);
       expect(refused).toMatchObject({ status: 503, code: "index_busy" });
       expect(fs.existsSync(path.join(one, "manifest.json"))).toBe(true);
-      expect(index.getDoc("neu")).toMatchObject({ name: "Crème" });
+      expect(index.getDoc(999)).toMatchObject({ title: "Crème José" });
     } finally {
       index.close();
     }
@@ -219,7 +219,7 @@ test("`serve` and other commands that write do it too", async () => {
   }
 
   const other = old("up-import", "one");
-  fs.writeFileSync(path.join(other, "a.jsonl"), JSON.stringify({ sku: "neu", name: "Crème" }));
+  fs.writeFileSync(path.join(other, "a.jsonl"), JSON.stringify({ id: 999, title: "Crème" }));
   const imported = run(other, ["import", "one", "a.jsonl"]);
   expect([imported.code, imported.err]).toEqual([0, expect.stringContaining("built again in")]);
   expect(run(other, ["search", "one", "creme"]).json.total_hits).toBe(71);
@@ -389,7 +389,7 @@ test("`upgrade` compares the settings as `serve` does", () => {
 
 test("`upgrade` does it by hand, for all indexes, some, or a folder", () => {
   const dir = old("up-command", "one", "two");
-  const done = { documents: 71, from_format: 2, format: expect.any(Number), upgraded: true };
+  const done = { documents: 70, from_format: 3, format: expect.any(Number), upgraded: true };
   expect(run(dir, ["upgrade", "two"]).json).toEqual({ indexes: [{ index: "two", ...done }] });
   const all = run(dir, ["upgrade"]);
   expect(all.json.indexes).toEqual([
@@ -432,7 +432,7 @@ test("a backup that an earlier version made is built again when it is restored",
     expect.stringMatching(/`talonsearch upgrade '\S*data\/one'` builds it again/),
   ]);
   expect(run(dir, ["upgrade"]).code).toBe(0);
-  expect(run(dir, ["backup", "saved"]).json.backups[0].documents).toBe(71);
+  expect(run(dir, ["backup", "saved"]).json.backups[0].documents).toBe(70);
   // In the form in which that version has saved its own index.
   const sha256 = (data: string | Uint8Array) =>
     new Bun.CryptoHasher("sha256").update(data).digest("hex");
@@ -448,7 +448,7 @@ test("a backup that an earlier version made is built again when it is restored",
     }
   }
   const at = "2099-01-01T00-00-00.000Z";
-  const backup = { index: "one", at, documents: 71, generation: 4, version: "0", files };
+  const backup = { index: "one", at, documents: 70, generation: 2, version: "0", files };
   const list = { format: 1, sha256: sha256(JSON.stringify(backup)), backup };
   fs.writeFileSync(path.join(dir, `saved/indexes/one/${at}.json`), JSON.stringify(list));
   const back = run(dir, ["restore", "one", "saved", "--force"]);
@@ -473,7 +473,7 @@ test("the end of a log that a power loss has spoiled is left out, and said", () 
   const dir = old("up-spoiled", "one");
   spoil(path.join(dir, "data/one"));
   const upgraded = run(dir, ["upgrade", "one"]);
-  expect([upgraded.code, upgraded.json.indexes[0].documents]).toEqual([0, 70]);
+  expect([upgraded.code, upgraded.json.indexes[0].documents]).toEqual([0, 69]);
   expect(upgraded.err).toMatch(/the last \d+ bytes of \S*l0\.wal are left out/);
   // As when an index of this version is opened.
   const now = project("up-spoiled-now", { data_dir: "data", indexes: { notes: {} } });
@@ -488,8 +488,8 @@ test("the end of a log that a power loss has spoiled is left out, and said", () 
 
 test("a program gets an error with the name of the function, which does it", () => {
   const dir = path.join(old("up-library", "one"), "data/one");
-  expect(() => TalonNativeIndex.open(dir)).toThrow(/has format 2.*`upgrade` in the library/);
-  expect(() => TalonNativeIndex.openReadOnlyLive(dir)).toThrow("has format 2");
+  expect(() => TalonNativeIndex.open(dir)).toThrow(/has format 3.*`upgrade` in the library/);
+  expect(() => TalonNativeIndex.openReadOnlyLive(dir)).toThrow("has format 3");
   for (let i = 0; i < 2; i++) {
     const index = TalonNativeIndex.upgrade(dir);
     expect(index.search("creme jose", { limit: 1, need_exact_total: true }).total_hits).toBe(70);

@@ -809,7 +809,7 @@ describe("talonsearch command", () => {
 
 const OLD_INDEX = path.resolve(
   import.meta.dir,
-  "../../../crates/talonsearch-core/tests/formats/2/index",
+  "../../../crates/talonsearch-core/tests/formats/3/index",
 );
 
 describe("export", () => {
@@ -893,11 +893,11 @@ describe("export", () => {
     const dir = project("export-old");
     fs.cpSync(OLD_INDEX, path.join(dir, "data/desserts"), { recursive: true });
     const { settings, ...rest } = run(dir, ["export", "data/desserts", "d.jsonl.zst"]).json;
-    expect(rest).toEqual({ documents: 71, file: "d.jsonl.zst" });
+    expect(rest).toEqual({ documents: 70, file: "d.jsonl.zst" });
     const config = { data_dir: "data", indexes: { desserts: settings } };
     fs.writeFileSync(path.join(dir, "talonsearch.json"), JSON.stringify(config));
     fs.rmSync(path.join(dir, "data/desserts"), { recursive: true });
-    expect(run(dir, ["import", "desserts", "d.jsonl.zst"]).json.written).toBe(71);
+    expect(run(dir, ["import", "desserts", "d.jsonl.zst"]).json.written).toBe(70);
     expect(run(dir, ["search", "desserts", "creme jose"]).json.total_hits).toBe(70);
   });
 

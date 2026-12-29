@@ -32,7 +32,15 @@ const PIECE_DOCS: usize = 8192;
 /// let new = TalonEngine::create_empty(Path::new("./new"), old.schema().clone())?;
 /// let mut batch = Vec::new();
 /// old.each(|doc| {
-///     batch.push(doc?);
+///     let mut doc = doc?;
+///     if new.mapper().has_string_ids() {
+///         doc.id = new
+///             .mapper()
+///             .parse_id(&doc.key.as_str().into())
+///             .map_err(std::io::Error::other)?
+///             .0;
+///     }
+///     batch.push(doc);
 ///     if batch.len() == 10_000 {
 ///         new.upsert_batch_live(std::mem::take(&mut batch))?;
 ///     }
@@ -107,6 +115,7 @@ impl StoredDocs {
             return Err(io::Error::new(ErrorKind::NotFound, why));
         }
         let schema = EngineCore::read_schema(root_dir)?;
+        let mapper = EngineCore::read_mapper(root_dir, &schema)?;
         // A copy of an index can lack it. Then no program has the index open for writing.
         let shm = ShmReader::open(&root_dir.join("state.shm")).ok();
         let loaded = EngineCore::until_one_moment(|| {
@@ -120,23 +129,24 @@ impl StoredDocs {
             })?;
             Ok(loaded.map(|(_, loaded)| loaded))
         })?;
-        Ok(Self::checked(schema, loaded))
+        Ok(Self::checked(schema, mapper, loaded))
     }
 
     /// `open` for the one that holds the lock of the writer. Reads all of the log, also behind what was
     /// there for others.
     pub(crate) fn open_locked(root_dir: &Path) -> io::Result<Self> {
         let schema = EngineCore::read_schema(root_dir)?;
+        let mapper = EngineCore::read_mapper(root_dir, &schema)?;
         let shm = ShmReader::open(&root_dir.join("state.shm")).ok();
         let access = shm.map_or(Access::Write, |shm| {
             let (generation, offset) = shm.snapshot_versions();
             Access::Read(generation, offset)
         });
-        Ok(Self::checked(schema, Self::load(root_dir, access, true)?.1))
+        Ok(Self::checked(schema, mapper, Self::load(root_dir, access, true)?.1))
     }
 
     /// Looks for damage in the files beside the documents, too.
-    fn checked(schema: IndexSchema, loaded: Loaded) -> Self {
+    fn checked(schema: IndexSchema, mapper: DocMapper, loaded: Loaded) -> Self {
         let Loaded { segments, logged, problems, others } = loaded;
         let mut damaged_lists = Vec::new();
         for (name, files) in others {
@@ -149,7 +159,7 @@ impl StoredDocs {
                 ));
             }
         }
-        let mapper = Arc::new(DocMapper::new(&schema));
+        let mapper = Arc::new(mapper);
         Self { schema, mapper, segments, logged, problems, damaged_lists }
     }
 
@@ -402,7 +412,7 @@ impl StoredDocs {
         })?;
         let what = if self.mapper.has_string_ids() {
             // The text of the ID is in the same place. What is left is its hash.
-            format!("a document whose ID is lost too, with the XXH64 {id:016x},")
+            format!("a document whose ID is lost too, with the number {id:016x} in the index,")
         } else {
             format!("document {id}")
         };
@@ -418,8 +428,7 @@ impl StoredDocs {
     /// and the fields are JSON.
     fn is_whole(&self, segment: &StoredSegment, doc: &DocInput) -> bool {
         segment.has_sums()
-            || (!self.mapper.has_string_ids()
-                || crate::mapping::xxh64(doc.key.as_bytes()) == doc.id)
+            || self.mapper.id_key().is_none_or(|key| key.number_of(&doc.key) == doc.id)
                 && (doc.extra.is_empty()
                     || serde_json::from_str::<serde::de::IgnoredAny>(&doc.extra).is_ok())
     }

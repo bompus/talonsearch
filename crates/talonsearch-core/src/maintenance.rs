@@ -581,7 +581,7 @@ impl EngineCore {
             path,
             is_enough: *is_full && docs.len() <= KEEP_DICT_MAX_DOCS,
         });
-        build_segment_from_docs_with_older_dict(docs, &dir, &self.schema, threads, dict)?;
+        build_segment_from_docs_with_older_dict(docs, None, &dir, &self.schema, threads, dict)?;
         built.open_segments()?;
         Ok(built)
     }

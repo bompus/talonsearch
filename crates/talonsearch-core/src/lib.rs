@@ -46,6 +46,7 @@ pub mod fields;
 mod fold;
 pub mod freeze;
 mod html;
+pub mod id_key;
 mod ids_request;
 pub mod infix;
 mod ingest;
@@ -145,14 +146,15 @@ pub use crate::source::{open_unpacked, unpacked};
 pub use crate::upgrade::{open_upgraded_aloud, Upgrade};
 
 use crate::checked::{whole, Damaged};
+use crate::id_key::IdKey;
 use crate::maintenance::{Built, Maintenance, NextSegments, Tail};
 use crate::memtable::{read_wal, L0Memtable};
 use crate::parser::parse_query_for;
 use crate::query::execute_search_multi;
 pub use crate::query::{pack_json, push_number, HitPages, IndexState, MatchingIds};
 use crate::segment::{
-    build_empty_segment, build_segment_from_docs, build_segments_from_jsonl, remove_segment_dir,
-    MmapSegment, SegmentTombstones, DICT_SAMPLE_BLOCKS,
+    build_empty_segment, build_segment_from_docs_with_older_dict, build_segments_from_jsonl,
+    remove_segment_dir, MmapSegment, SegmentTombstones, DICT_SAMPLE_BLOCKS,
 };
 use crate::shm::{ShmReader, ShmWriter};
 use arc_swap::ArcSwap;
@@ -202,6 +204,9 @@ struct EngineManifest {
     /// See `EngineCore::is_complete`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     complete: Option<String>,
+    /// Only of an index with text IDs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    id_key: Option<IdKey>,
 }
 
 impl EngineManifest {
@@ -561,6 +566,18 @@ pub fn previous_dir(root_dir: &Path) -> std::io::Result<PathBuf> {
     Ok(root_dir.with_file_name(name))
 }
 
+/// For an index that this version cannot read, not even its documents.
+fn made_before(root_dir: &Path) -> std::io::Error {
+    let why = format!(
+        "the index in {} was made before the format of TalonSearch changed, and this version cannot read it; \
+         `talonsearch export` of the version that made it writes its documents to a file, and `talonsearch import` \
+         of this version makes a new index from them. An index with a `source` is made anew with \
+         `talonsearch sync --rebuild`",
+        crate::quoted(root_dir)
+    );
+    std::io::Error::new(ErrorKind::InvalidData, why)
+}
+
 /// Fails when a new index in `root_dir` would hide the one that a stopped rebuild or restore has
 /// left in `previous_dir`.
 fn refuse_set_aside(root_dir: &Path) -> std::io::Result<()> {
@@ -583,6 +600,7 @@ impl TalonEngine {
     fn bootstrap_and_open(
         root_dir: &Path,
         schema: IndexSchema,
+        id_key: Option<IdKey>,
         seg_names: Vec<String>,
         writer_flock: File,
     ) -> std::io::Result<Self> {
@@ -600,6 +618,7 @@ impl TalonEngine {
                 next_seg_id,
                 wal_avgdl: None,
                 complete: None,
+                id_key,
             },
         )?;
         Self::open_with_held_lock(root_dir, Some(writer_flock))
@@ -696,9 +715,30 @@ impl TalonEngine {
     /// Create a brand-new empty index with the given schema. Fails with `AlreadyExists` if an
     /// index manifest already exists at `root_dir` (use `open_or_create` for idempotent open).
     pub fn create_empty(root_dir: &Path, schema: IndexSchema) -> std::io::Result<Self> {
+        let id_key = DocMapper::new(&schema).id_key();
+        Self::create_with_key(root_dir, schema, id_key)
+    }
+
+    /// `create_empty` for an index that will take the place of the one in `old`. Text IDs keep their numbers,
+    /// if the old index can say how it makes them, so that documents with equal scores keep their order.
+    pub fn create_successor(
+        root_dir: &Path,
+        schema: IndexSchema,
+        old: &Path,
+    ) -> std::io::Result<Self> {
+        let of_old = EngineCore::read_manifest(old).ok().and_then(|manifest| manifest.id_key);
+        let id_key = DocMapper::new(&schema).id_key().map(|new| of_old.unwrap_or(new));
+        Self::create_with_key(root_dir, schema, id_key)
+    }
+
+    fn create_with_key(
+        root_dir: &Path,
+        schema: IndexSchema,
+        id_key: Option<IdKey>,
+    ) -> std::io::Result<Self> {
         let writer_flock = Self::claim_new(root_dir)?;
         build_empty_segment(&root_dir.join("seg_1"), &schema)?;
-        Self::bootstrap_and_open(root_dir, schema, vec!["seg_1".to_owned()], writer_flock)
+        Self::bootstrap_and_open(root_dir, schema, id_key, vec!["seg_1".to_owned()], writer_flock)
     }
 
     /// Open an existing index in read-write mode, or create a new empty one if absent. Fails when
@@ -726,11 +766,24 @@ impl TalonEngine {
         schema: IndexSchema,
         num_threads: usize,
     ) -> std::io::Result<(Self, SegmentMeta)> {
+        let mapper = DocMapper::new(&schema);
+        Self::build_with_mapper(jsonl_path, root_dir, schema, &mapper, num_threads)
+    }
+
+    fn build_with_mapper(
+        jsonl_path: &Path,
+        root_dir: &Path,
+        schema: IndexSchema,
+        mapper: &DocMapper,
+        num_threads: usize,
+    ) -> std::io::Result<(Self, SegmentMeta)> {
         let writer_flock = Self::claim_new(root_dir)?;
-        let built = build_segments_from_jsonl(jsonl_path, root_dir, 1, &schema, num_threads)?;
+        let id_key = mapper.id_key();
+        let built =
+            build_segments_from_jsonl(jsonl_path, root_dir, 1, &schema, mapper, num_threads)?;
         let names: Vec<String> = built.into_iter().map(|(name, _)| name).collect();
         if names.len() <= 1 {
-            let eng = Self::bootstrap_and_open(root_dir, schema, names, writer_flock)?;
+            let eng = Self::bootstrap_and_open(root_dir, schema, id_key, names, writer_flock)?;
             let meta = eng.meta();
             return Ok((eng, meta));
         }
@@ -790,6 +843,7 @@ impl TalonEngine {
                 next_seg_id,
                 wal_avgdl: None,
                 complete: None,
+                id_key,
             },
         )?;
         let eng = Self::open_with_held_lock(root_dir, Some(writer_flock))?;
@@ -798,17 +852,34 @@ impl TalonEngine {
     }
 
     /// Builds a new index from `docs`. Fails with `AlreadyExists`, and changes nothing, if `root_dir`
-    /// already holds an index.
+    /// already holds an index. With text IDs, only the `key` of a document counts, as its `id` comes from that.
     pub fn build_from_docs_with_schema(
         docs: &[DocInput],
         root_dir: &Path,
         schema: IndexSchema,
         num_threads: usize,
     ) -> std::io::Result<(Self, SegmentMeta)> {
+        if schema.fields.has_text_ids() && docs.iter().any(|doc| doc.key.is_empty()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "this index uses string IDs; the document has no key",
+            ));
+        }
         let writer_flock = Self::claim_new(root_dir)?;
-        let meta = build_segment_from_docs(docs, &root_dir.join("seg_1"), &schema, num_threads)?;
-        let eng =
-            Self::bootstrap_and_open(root_dir, schema, vec!["seg_1".to_owned()], writer_flock)?;
+        let id_key = DocMapper::new(&schema).id_key();
+        let numbers: Option<Vec<u64>> =
+            id_key.map(|key| docs.iter().map(|doc| key.number_of(&doc.key)).collect());
+        let (first, numbers) = ("seg_1".to_owned(), numbers.as_deref());
+        let dir = root_dir.join(&first);
+        let meta = build_segment_from_docs_with_older_dict(
+            docs,
+            numbers,
+            &dir,
+            &schema,
+            num_threads,
+            None,
+        )?;
+        let eng = Self::bootstrap_and_open(root_dir, schema, id_key, vec![first], writer_flock)?;
         Ok((eng, meta))
     }
 
@@ -823,7 +894,7 @@ impl TalonEngine {
         let root_dir = &std::path::absolute(root_dir)?;
         let writable = writer_flock.is_some();
         let schema = EngineCore::read_schema(root_dir)?;
-        let mapper = DocMapper::new(&schema);
+        let mapper = EngineCore::read_mapper(root_dir, &schema)?;
         let shm_path = root_dir.join("state.shm");
         let (snapshot, shm_writer, shm_reader) = if writable {
             let mut s =
@@ -1097,19 +1168,20 @@ impl EngineCore {
         }
         let bytes = fs::read(&p)?;
         serde_json::from_slice(&bytes).map_err(|e| {
-            let why = if schema::is_from_before_the_list(&bytes) {
-                format!(
-                    "the index in {} was made before the format of TalonSearch changed, and this version cannot read it; \
-                     `talonsearch export` of the version that made it writes its documents to a file, and `talonsearch import` \
-                     of this version makes a new index from them. An index with a `source` is made anew with \
-                     `talonsearch sync --rebuild`",
-                    crate::quoted(root_dir)
-                )
-            } else {
-                format!("{}: {e}", p.display())
-            };
-            std::io::Error::new(std::io::ErrorKind::InvalidData, why)
+            if schema::is_from_before_the_list(&bytes) {
+                return made_before(root_dir);
+            }
+            std::io::Error::new(ErrorKind::InvalidData, format!("{}: {e}", p.display()))
         })
+    }
+
+    /// Reads the documents of the index in `root_dir`, whose settings are `schema`.
+    fn read_mapper(root_dir: &Path, schema: &IndexSchema) -> std::io::Result<DocMapper> {
+        let id_key = Self::read_manifest(root_dir)?.id_key;
+        if schema.fields.has_text_ids() && id_key.is_none() {
+            return Err(made_before(root_dir));
+        }
+        Ok(DocMapper::with_key(schema, id_key))
     }
 
     fn read_manifest(root_dir: &Path) -> std::io::Result<EngineManifest> {
@@ -1484,6 +1556,7 @@ impl EngineCore {
                 next_seg_id: self.maintenance.next_seg_id.load(Ordering::Relaxed),
                 wal_avgdl: Some(wal_avgdl),
                 complete: self.complete.lock().clone(),
+                id_key: self.mapper.id_key(),
             },
         );
         if let Err(e) = written {

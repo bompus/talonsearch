@@ -365,9 +365,11 @@ fn a_file_becomes_the_index_that_its_lines_say() {
             match (built, first_error) {
                 (Ok((engine, meta)), None) => {
                     assert_eq!(meta.doc_count as usize, last.len());
-                    let ids: Vec<u64> = last.keys().copied().collect();
-                    let found = engine.get_docs(&ids).unwrap();
-                    for (found, wanted) in found.into_iter().zip(last.into_values()) {
+                    for mut wanted in last.into_values() {
+                        if !wanted.key.is_empty() {
+                            wanted.id = engine.mapper().parse_id(&json!(wanted.key)).unwrap().0;
+                        }
+                        let found = engine.get_doc(wanted.id).unwrap();
                         assert_eq!(found, Some(wanted), "{fields}");
                     }
                     right += 1;

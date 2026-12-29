@@ -403,8 +403,8 @@ mod tests {
     fn formats() -> Vec<PathBuf> {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/formats");
         let found = fs::read_dir(dir).unwrap().map(|e| e.unwrap().path());
-        // `1` is from before the list of fields.
-        found.filter(|path| path.is_dir() && !path.ends_with("1")).collect()
+        // `1` is from before the list of fields; `2` has text IDs from before per-index keys.
+        found.filter(|path| path.is_dir() && !path.ends_with("1") && !path.ends_with("2")).collect()
     }
 
     #[test]
@@ -504,7 +504,13 @@ mod tests {
             // The same as an index that gets these documents now.
             let fresh =
                 TalonEngine::create_empty(&dir.0.join("new"), eng.schema().clone()).unwrap();
-            fresh.upsert(want.clone()).unwrap();
+            let mut copy = want.clone();
+            if let Some(key) = fresh.mapper().id_key() {
+                for doc in &mut copy {
+                    doc.id = key.number_of(&doc.key);
+                }
+            }
+            fresh.upsert(copy).unwrap();
             fresh.compact(2).unwrap();
             eng.compact(2).unwrap();
             for query in

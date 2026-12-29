@@ -32,7 +32,7 @@ for (const end of ["return", "exit", "terminate"]) {
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "talon_node_napi_"));
 try {
   const old = path.join(tmp, "old");
-  fs.cpSync(path.join(root, "crates/talonsearch-core/tests/formats/2/index"), old, {
+  fs.cpSync(path.join(root, "crates/talonsearch-core/tests/formats/3/index"), old, {
     recursive: true,
   });
   assert.throws(() => TalonNativeIndex.open(old, { libPath }), /`upgrade`/);

@@ -1026,14 +1026,28 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("talon_ids_{name}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let eng = TalonEngine::open_or_create(&dir, schema).unwrap();
+        let id_key = eng.mapper().id_key();
         let mut random = Random(77);
+        let mut doc_of = |i: u64| {
+            let mut doc = random.doc(i);
+            if let Some(key) = id_key {
+                doc.id = key.number_of(&doc.key);
+            }
+            doc
+        };
         for part in 0..5 {
             let ids = (0..1_500 - part * 250).map(|i| i * 5 + part);
-            eng.upsert_batch_live(ids.map(|i| random.doc(i)).collect()).unwrap();
+            eng.upsert_batch_live(ids.map(&mut doc_of).collect()).unwrap();
             eng.flush_l0(1).unwrap();
         }
-        eng.upsert_batch_live((0..700).map(|i| random.doc(i * 13)).collect()).unwrap();
-        eng.delete_batch_live(&(0..400).map(|i| i * 17 + 1).collect::<Vec<_>>()).unwrap();
+        eng.upsert_batch_live((0..700).map(|i| doc_of(i * 13)).collect()).unwrap();
+        let deleted: Vec<u64> = (0..400)
+            .map(|i| {
+                let n = i * 17 + 1;
+                id_key.map_or(n, |key| key.number_of(&format!("key-{n}")))
+            })
+            .collect();
+        eng.delete_batch_live(&deleted).unwrap();
         (dir, eng)
     }
 

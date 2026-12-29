@@ -3,6 +3,7 @@
 use super::values::{span, text_of};
 use super::{FieldKind, OwnFields};
 use crate::mapping::kind_of;
+use crate::mapping::DocRef;
 use crate::several::MAX_INDEXES;
 use serde_json::Value;
 use std::fmt;
@@ -41,6 +42,7 @@ pub enum After {
     None,
     /// As its bits.
     Number(u64),
+    /// Of a field, or a text ID of one of several indexes, which that index makes an `Id`.
     Text(String),
     Id(u64),
     /// The number of the index, after the ID, which two indexes can have.
@@ -107,7 +109,7 @@ pub(crate) fn read_after(
     sorts: &[OwnSort],
     given: &Value,
     js: bool,
-    read_id: impl Fn(&Value) -> Result<u64, String>,
+    read_id: impl Fn(&Value) -> Result<DocRef, String>,
 ) -> Result<Vec<After>, String> {
     if !sorts.last().is_some_and(|sort| sort.by == SortBy::Id) {
         // Scores change with every write, so a page after one could repeat or miss documents.
@@ -125,7 +127,15 @@ pub(crate) fn read_after(
         )
     })?;
     let one = |(sort, value): (&OwnSort, &Value)| match &sort.by {
-        SortBy::Id => read_id(value).map(After::Id),
+        // Its number depends on the index.
+        SortBy::Id if index(list).is_some() => read_id(value).map(|id| {
+            if id.key.is_empty() {
+                After::Id(id.id)
+            } else {
+                After::Text(id.key)
+            }
+        }),
+        SortBy::Id => read_id(value).map(|id| After::Id(id.id)),
         _ if value.is_null() => Ok(After::None),
         SortBy::Field(name, FieldKind::Text) => text_of(value.clone(), js)
             .map(After::Text)

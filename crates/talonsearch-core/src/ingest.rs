@@ -140,17 +140,22 @@ pub(crate) fn sorted_ids(docs: &[DocInput]) -> Vec<(u64, u32)> {
 }
 
 impl EngineCore {
-    /// Two different string IDs can share a 64-bit hash. Refuse the write rather than replace the
+    /// Two different text IDs can have the same number by chance. Refuse the write rather than replace the
     /// other document.
     pub(crate) fn check_key_collisions(&self, docs: &[DocInput]) -> io::Result<()> {
-        if !self.mapper.has_string_ids() {
+        let Some(id_key) = self.mapper.id_key() else {
             return Ok(());
-        }
+        };
         let mut batch: FxHashMap<u64, &str> =
             FxHashMap::with_capacity_and_hasher(docs.len(), rustc_hash::FxBuildHasher);
         for d in docs {
             if d.key.is_empty() {
                 return Err(invalid_input("this index uses string IDs; the document has no key"));
+            }
+            if d.id != id_key.number_of(&d.key) {
+                return Err(invalid_input(
+                    "this index uses string IDs; the document ID does not match this index's key",
+                ));
             }
             if let Some(prev) = batch.insert(d.id, &d.key) {
                 if prev != d.key {

@@ -692,14 +692,17 @@ fn a_build_from_a_file_has_the_same_files_as_one_from_documents() {
             TalonEngine::build_and_open_with_schema(&path, &dir.0.join(format!("{at}-file")), schema.clone(), 3).unwrap();
         let mapper = from_file.mapper();
         let docs: Vec<DocInput> = text.lines().flat_map(|line| mapper.parse_docs(line.as_bytes()).unwrap()).collect();
-        let (from_docs, _) =
-            TalonEngine::build_from_docs_with_schema(&docs, &dir.0.join(format!("{at}-docs")), schema, 2).unwrap();
+        // With the same numbers for text IDs.
+        let [file, own] = ["file", "docs"].map(|way| dir.0.join(format!("{at}-{way}")));
+        let from_docs = TalonEngine::create_successor(&own, schema, &file).unwrap();
+        from_docs.ingest_segment_from_docs(&docs, 2).unwrap();
         assert!(meta.doc_count > 1_500 && (meta.doc_count as usize) < docs.len());
         let ids: Vec<u64> = docs.iter().map(|doc| doc.id).collect();
         assert_eq!(from_file.get_docs(&ids).unwrap(), from_docs.get_docs(&ids).unwrap());
+        assert!(own.join("seg_2/docids.bin").exists());
         for file in ["docids.bin", "fields.bin", "roaring.bin", "postings.bin", "title_postings.bin"] {
-            let read = |way: &str| std::fs::read(dir.0.join(format!("{at}-{way}/seg_1/{file}"))).ok();
-            assert!(read("file") == read("docs"), "{file} of {fields}");
+            let read = |of: &str| std::fs::read(dir.0.join(format!("{at}-{of}/{file}"))).ok();
+            assert!(read("file/seg_1") == read("docs/seg_2"), "{file} of {fields}");
         }
     }
 }
@@ -714,16 +717,17 @@ fn a_build_from_a_large_file_is_the_same_with_more_threads() {
         seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_889);
         format!("{:08x}", seed >> 32)
     };
+    // Independent builds assign different numbers to text IDs. Compare files with numeric IDs.
     let docs: Vec<Value> = (0..900)
-        .map(|at| json!({ "sku_id": format!("s{at}"), "name": "mug", "more": (0..1_000).map(|_| noise()).collect::<String>() }))
+        .map(|at| json!({ "sku_id": at + 1, "name": "mug", "more": (0..1_000).map(|_| noise()).collect::<String>() }))
         .collect();
     let lines: Vec<String> = docs.iter().map(Value::to_string).collect();
     let schema: IndexSchema = serde_json::from_value(
-        json!({ "fields": { "sku_id": "text_id", "name": "title", "at": "date", "more": "keep" } }),
+        json!({ "fields": { "sku_id": "id", "name": "title", "at": "date", "more": "keep" } }),
     )
     .unwrap();
     // An import that fails leaves such files, and another one can take its place.
-    let bad = json!({ "sku_id": "bad", "name": "mug", "at": "never" });
+    let bad = json!({ "sku_id": 901, "name": "mug", "at": "never" });
     std::fs::write(&path, format!("{}\n{bad}", lines.join("\n"))).unwrap();
     let to = dir.0.join("2");
     TalonEngine::build_and_open_with_schema(&path, &to, schema.clone(), 2).unwrap_err();
@@ -737,7 +741,9 @@ fn a_build_from_a_large_file_is_the_same_with_more_threads() {
         let (index, _) =
             TalonEngine::build_and_open_with_schema(&path, &to, schema.clone(), threads).unwrap();
         for at in [0, 450, 899] {
-            assert_eq!(get(&index, &format!("s{at}"))["more"], docs[at]["more"]);
+            let inner = index.get_doc(at as u64 + 1).unwrap().unwrap();
+            let doc = Mapped { mapper: Arc::clone(index.mapper()), inner };
+            assert_eq!(serde_json::to_value(doc).unwrap()["more"], docs[at]["more"]);
         }
         let read = |entry: std::io::Result<std::fs::DirEntry>| {
             let path = entry.unwrap().path();
@@ -1860,41 +1866,6 @@ fn a_build_refuses_a_malformed_line_that_a_later_one_replaces() {
         assert_eq!(built.is_ok(), ok, "{first}");
         if let Ok((eng, _)) = built {
             assert_eq!(eng.get_doc(1).unwrap().unwrap().title, "new");
-        }
-    }
-}
-
-/// Two texts of the same hash, in every order in which one can hide the other.
-#[test]
-fn a_build_refuses_two_ids_with_the_same_hash() {
-    let one = "sku-0123456789abcdefghijklmnopqrstuvwxyz-sku-0123456789abcdefghi";
-    let other = "bxa6wcsp456789abcdefghijklmnopqr!SfE?^>--sku-0123456789abcdefghi";
-    assert_eq!(xxh64(one.as_bytes()), xxh64(other.as_bytes()));
-    let dir = TempDir::new("same_hash");
-    let file = dir.0.join("docs.jsonl");
-    for (at, ids) in [
-        &[one, other][..],
-        &[one, other, one],
-        &[one, one, other, "a"],
-        &[one, one, "a", one],
-        &["a", one, other, other, one, one],
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let lines: String = ids
-            .iter()
-            .map(|id| json!({ "sku_id": id, "name": "mug" }).to_string() + "\n")
-            .collect();
-        std::fs::write(&file, lines).unwrap();
-        let index = dir.0.join(at.to_string());
-        let built = TalonEngine::build_and_open_with_schema(&file, &index, products(), 2);
-        let why = built.map(|(_, meta)| meta.doc_count).map_err(|e| e.to_string());
-        if ids.contains(&other) {
-            let why = why.unwrap_err();
-            assert!(why.contains("have the same hash; change one of them"), "{ids:?}: {why}");
-        } else {
-            assert_eq!(why, Ok(2));
         }
     }
 }

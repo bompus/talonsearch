@@ -11,6 +11,7 @@ use crate::doc::{
 };
 use crate::fields::{FieldList, Group, Role};
 use crate::html;
+use crate::id_key::IdKey;
 use crate::json::{
     fields_of, is_too_deep, on_one_line, read_json, read_json_object, short_number, text_end,
     value_end, Any, Asked, AskedFilter, Wish,
@@ -85,11 +86,13 @@ pub struct DocMapper {
     alone: [Option<usize>; 3],
     /// The caller's numbers come from JavaScript.
     js_numbers: bool,
+    /// With text IDs.
+    id_key: Option<IdKey>,
     /// Made once, as every search of such a program needs it.
     for_javascript: OnceLock<Arc<Self>>,
 }
 
-/// XXH64 of `data` with seed 0: a fixed, documented hash, because string IDs are stored under it.
+/// XXH64 of `data` with seed 0. It is the same everywhere, as checksums and names that are stored have it.
 pub fn xxh64(data: &[u8]) -> u64 {
     const P1: u64 = 0x9E37_79B1_85EB_CA87;
     const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
@@ -290,7 +293,15 @@ fn starts_with(text: &[u8], name: &[u8]) -> bool {
 }
 
 impl DocMapper {
+    /// For documents of no index yet. With text IDs it makes up a key, so the numbers it gives them are not
+    /// those of an index, which has its own mapper.
     pub fn new(schema: &IndexSchema) -> Self {
+        Self::with_key(schema, schema.fields.has_text_ids().then(IdKey::random))
+    }
+
+    /// `id_key` is there if and only if the IDs are texts.
+    pub(crate) fn with_key(schema: &IndexSchema, id_key: Option<IdKey>) -> Self {
+        let id_key = id_key.filter(|_| schema.fields.has_text_ids());
         let alone = Group::ALL.map(|group| {
             let mut found =
                 schema.fields.iter().zip(0..).filter(|((_, r), _)| r.group == Some(group));
@@ -305,7 +316,7 @@ impl DocMapper {
         let mut ranks = vec![0; names.len()];
         by_name.iter().zip(0..).for_each(|(&at, rank)| ranks[at] = rank);
         let (js_numbers, for_javascript) = (false, OnceLock::new());
-        Self { plain, fields, names, by_name, ranks, alone, js_numbers, for_javascript }
+        Self { plain, fields, names, by_name, ranks, alone, js_numbers, id_key, for_javascript }
     }
 
     pub(crate) const fn fields(&self) -> &FieldList {
@@ -355,8 +366,12 @@ impl DocMapper {
         self.fields.own.find(name).map_or_else(Vec::new, |(_, kind)| own::plain_values(kind, value))
     }
 
-    pub fn has_string_ids(&self) -> bool {
-        self.fields.has_text_ids()
+    pub const fn has_string_ids(&self) -> bool {
+        self.id_key.is_some()
+    }
+
+    pub(crate) const fn id_key(&self) -> Option<IdKey> {
+        self.id_key
     }
 
     /// Field name callers use for the document ID.
@@ -414,7 +429,7 @@ impl DocMapper {
                 "`{name}` {v} is beyond {MAX_JS_INTEGER}, so JavaScript may have rounded it; use text IDs, written `\"{name}\": \"text_id\"` in `fields`, and send them as strings"
             ));
         }
-        if self.has_string_ids() {
+        if let Some(id_key) = &self.id_key {
             let key = match v {
                 Value::String(s) => s.clone(),
                 Value::Number(n) => n.to_string(),
@@ -423,7 +438,7 @@ impl DocMapper {
             if key.is_empty() || key.len() > MAX_KEY_BYTES {
                 return Err(format!("`{name}` must be 1 to {MAX_KEY_BYTES} bytes long"));
             }
-            return Ok((xxh64(key.as_bytes()), key));
+            return Ok((id_key.number_of(&key), key));
         }
         u64_of(v).map(|id| (id, String::new())).ok_or_else(|| {
             let hint =
@@ -1033,8 +1048,7 @@ impl DocMapper {
         if offset > 0 {
             return Err("a search takes `after` or `offset`, not both".to_owned());
         }
-        let id = |v: &Value| self.parse_id(v).map(|(id, _)| id);
-        let after = own::read_after(&sorts, after, self.js_numbers, id)?;
+        let after = own::read_after(&sorts, after, self.js_numbers, |v| self.parse_ref(v))?;
         Ok((sorts, after))
     }
 

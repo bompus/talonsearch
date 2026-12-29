@@ -39,7 +39,7 @@ Each immutable segment directory holds mmap-backed files read without copying in
 
 ## Write path, LSM tiers, and `state.shm`
 
-- **Fields:** `fields.rs` reads the list that says what each field is, and `mapping.rs` is the one translator between documents as a caller has them and the engine's. HTTP, the C ABI, the command and database sync all use it. A text ID is stored under its XXH64 hash with the original kept beside it, and a write whose hash belongs to a different ID is refused.
+- **Fields:** `fields.rs` reads the list that says what each field is, and `mapping.rs` is the one translator between documents as a caller has them and the engine's. HTTP, the C ABI, the command and database sync all use it. A text ID is stored under a number, its SipHash-1-3 with a random key that each index has in `manifest.json`, with the original kept beside it. So nobody can choose an ID that has the number of another. When two have the same by chance, the second write is refused. A rebuild keeps the key.
 - **Choosing a path:** batches of 4,096 or more documents become a segment directly; smaller ones go through the WAL. Segments merge once 12 have built up.
 - **Sync:** the engine records the IDs a sync sends, plus any others written meanwhile, and deletes the rest on commit.
 

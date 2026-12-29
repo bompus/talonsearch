@@ -46,8 +46,8 @@ fn an_index_opened_by_a_relative_path_stays_the_same_when_the_program_goes_elsew
 
 /// The caller of an upgrade can go elsewhere before it begins.
 fn upgrade_goes_on_there(root: &Path) {
-    let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/formats/2/index");
-    for dir in ["old/index", "old/index/seg_2", "old/index/seg_3", "old/index/seg_4"] {
+    let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/formats/3/index");
+    for dir in ["old/index", "old/index/seg_2"] {
         std::fs::create_dir_all(root.join(dir)).unwrap();
         for file in std::fs::read_dir(
             from.join(dir.trim_start_matches("old/index").trim_start_matches('/')),
@@ -76,7 +76,7 @@ fn upgrade_goes_on_there(root: &Path) {
     let upgraded = TalonEngine::open_upgraded(Path::new("index"), |_| {
         std::env::set_current_dir(b).unwrap();
     });
-    assert_eq!(upgraded.unwrap().1.documents, 71);
+    assert_eq!(upgraded.unwrap().1.documents, 70);
     assert_eq!(segments(&other), before);
     assert_eq!(std::fs::read(other.join("manifest.json")).unwrap(), manifest);
     assert!(!TalonEngine::is_outdated(&root.join("old/index")).unwrap());

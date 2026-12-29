@@ -690,7 +690,10 @@ fn an_id_in_two_indexes_is_two_documents() {
     let dir = TempDir::of("several", "ids", false);
     let fields = json!({ "id": "text_id", "title": "title" });
     let schema: IndexSchema = serde_json::from_value(json!({ "fields": fields })).unwrap();
-    let [a, b] = ["a", "b"].map(|n| dir.create(n, &schema));
+    // With one key, so that both have the same number too.
+    let key = Some(crate::id_key::IdKey::BY_LENGTH);
+    let [a, b] = ["a", "b"]
+        .map(|n| TalonEngine::create_with_key(&dir.0.join(n), schema.clone(), key).unwrap());
     for (engine, title) in [(&a, "red mug"), (&b, "blue mug")] {
         let docs = json!([{ "id": "x-1", "title": title }]).to_string();
         engine.upsert_batch_live(engine.mapper().parse_docs(docs.as_bytes()).unwrap()).unwrap();
@@ -735,6 +738,40 @@ fn an_id_in_two_indexes_is_two_documents() {
                 assert_eq!(titles, want.each_ref().map(|t| Some(t.as_str())), "{query}");
             }
         }
+    }
+}
+
+/// Each index has numbers of its own for text IDs, and they decide the order of equal documents.
+#[test]
+fn pages_over_several_indexes_have_each_text_id_once() {
+    let dir = TempDir::of("several", "text_pages", false);
+    let fields = json!({ "id": "text_id", "title": "title", "price": "number" });
+    let schema: IndexSchema = serde_json::from_value(json!({ "fields": fields })).unwrap();
+    let [a, b, c] = ["a", "b", "c"].map(|n| dir.create(n, &schema));
+    for engine in [&a, &b, &c] {
+        let doc = |n| json!({ "id": format!("x-{n}"), "title": "x", "price": n % 2 });
+        let docs = Value::from((0..20).map(doc).collect::<Vec<_>>()).to_string();
+        engine.upsert(engine.mapper().parse_docs(docs.as_bytes()).unwrap()).unwrap();
+        // The others stay in memory.
+        if std::ptr::eq(engine, &raw const a) {
+            engine.flush_l0(1).unwrap();
+        }
+    }
+    let all = SeveralIndexes::new(vec![("a", &a), ("b", &b), ("c", &c)]).unwrap();
+    for sort in [json!(["price", "id"]), json!(["-id"])] {
+        let (mut seen, mut after) = (Vec::new(), Value::Null);
+        loop {
+            let asked = json!({ "sort": sort, "after": after, "limit": 7 });
+            let found = all.search(&all.mapper().read_search(asked)).unwrap();
+            seen.extend(found.hits.iter().map(|hit| (hit.index.clone(), hit.key.clone())));
+            let Some(next) = found.next else { break };
+            after = json!(next);
+            assert!(seen.len() <= 60, "{sort}");
+        }
+        assert_eq!(seen.len(), 60, "{sort}");
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), 60, "{sort}");
     }
 }
 

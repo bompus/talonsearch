@@ -366,13 +366,22 @@ mod tests {
 
     #[cfg(unix)]
     impl Server {
-        fn new(name: &str, schema: IndexSchema, docs: Vec<DocInput>) -> Self {
+        fn new(name: &str, schema: IndexSchema, mut docs: Vec<DocInput>) -> Self {
             let dir = std::env::temp_dir().join(format!("talon_{name}_{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&dir);
             let slow = crate::metrics::SlowLog::new(None, false);
             let reg = IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow);
             let reg = Arc::new(reg.unwrap());
             let index = reg.create_or_build("a", schema, None, 1).unwrap();
+            if index.mapper().has_string_ids() {
+                for doc in &mut docs {
+                    doc.id = index
+                        .mapper()
+                        .parse_id(&serde_json::Value::String(doc.key.clone()))
+                        .unwrap()
+                        .0;
+                }
+            }
             index.upsert_batch_live(docs).unwrap();
             index.flush_l0(1).unwrap();
             let runtime = crate::ServerRuntime::start(Arc::clone(&reg)).unwrap();
@@ -477,10 +486,14 @@ mod tests {
             let schema = schema(texts);
             let engine = TalonEngine::create_empty(&dir, schema).unwrap();
             let count = if texts { 700 } else { 9_000 };
-            let doc = |i: u64| DocInput {
-                id: u64::MAX - i,
-                key: if texts { key(i) } else { String::new() },
-                ..DocInput::default()
+            let doc = |i: u64| {
+                if texts {
+                    let (id, key) =
+                        engine.mapper().parse_id(&serde_json::Value::String(key(i))).unwrap();
+                    DocInput { id, key, ..DocInput::default() }
+                } else {
+                    DocInput { id: u64::MAX - i, ..DocInput::default() }
+                }
             };
             for part in 0..4 {
                 let docs = (0..count).map(|i| doc(i * 4 + part)).collect();

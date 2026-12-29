@@ -1,14 +1,14 @@
 # One index of each earlier format
 
-`StoredDocs` and `talonsearch export` get the documents out of an index of format `2`, and `TalonEngine::upgrade` builds it again. Each folder has the number of its format:
+`StoredDocs` and `talonsearch export` get the documents out of indexes of format `3`, and `TalonEngine::upgrade` builds them again. Each folder has the number of its format:
 
 - `index` is the index as the program of that time left it, with its log.
 - `documents.jsonl` has the documents that the same program read from it, as the engine keeps them, with the text ID as `key` and the values as they were sent as `extra`.
 
-`2` is French with text IDs, a customer, and fields to filter by. It has three segments with documents that were deleted or written again, and more of both in the log.
+`3` has numeric IDs, 60 documents in one segment and 10 more in the log. A text-ID index made without a key needs an export with the version that wrote it and an import with this version, or a rebuild from source.
+
+`2` is French with text IDs, a customer, and fields to filter by, from before each index had its own ID key. This version refuses it and says how to move the documents.
 
 `1` has the settings from before one list said what each field is. This version cannot read it, and a test checks that it says so, and how to move the documents.
-
-Before the first release, the form of the settings and of the stored documents changed without a new number, and `2` was made again with them. So an index of that number with older settings is refused as `1` is.
 
 From the first release on, these stay for good. When `WORD_RULES` gets a new number, add an index that the version before made, and never make one of these again with a newer version.

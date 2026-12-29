@@ -43,6 +43,15 @@ fn read(dir: &Path) -> (Vec<DocInput>, Vec<String>) {
     (docs, errors)
 }
 
+/// Without the numbers that an index gives text IDs, which are its own.
+fn as_in_any_index(mut docs: Vec<DocInput>) -> Vec<DocInput> {
+    for doc in &mut docs {
+        doc.id = 0;
+    }
+    docs.sort_by(|a, b| a.key.cmp(&b.key));
+    docs
+}
+
 fn formats() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/formats")
 }
@@ -72,8 +81,8 @@ fn an_index_of_every_earlier_format_gives_its_documents_to_a_new_one() {
     let mut tried = 0;
     for entry in fs::read_dir(formats()).unwrap() {
         let format = entry.unwrap().path();
-        // `1` is from before the list of fields.
-        if !format.is_dir() || format.ends_with("1") {
+        // `1` is from before the list of fields; `2` has text IDs from before per-index keys.
+        if !format.is_dir() || format.ends_with("1") || format.ends_with("2") {
             continue;
         }
         tried += 1;
@@ -99,9 +108,14 @@ fn an_index_of_every_earlier_format_gives_its_documents_to_a_new_one() {
         assert_eq!(written as usize, want.len());
         let eng = TalonEngine::create_empty(&new, stored.schema().clone()).unwrap();
         eng.upsert(eng.mapper().parse_docs(&lines).unwrap()).unwrap();
-        assert_eq!(read(&new), (want.clone(), vec![]));
+        let want = as_in_any_index(want);
+        let has = || {
+            let (docs, errors) = read(&new);
+            (as_in_any_index(docs), errors)
+        };
+        assert_eq!(has(), (want.clone(), vec![]));
         eng.flush_l0(1).unwrap();
-        assert_eq!(read(&new), (want, vec![]));
+        assert_eq!(has(), (want, vec![]));
         assert_eq!(eng.search_parsed("creme jose", 10).unwrap().total_hits, 70);
         drop(eng);
         fs::remove_dir_all(&old).unwrap();

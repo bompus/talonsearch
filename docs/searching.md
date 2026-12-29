@@ -188,7 +188,7 @@ The kind `combined` has four lists of queries, of any kind and also of this one:
 { "q": "mug", "sort": ["price", "-added", "id"], "limit": 20 }
 ```
 
-- **`sort`** takes a `filter`, `number` or `date`, with `-` before the name for the largest or latest first. Documents without a value come last. Among equal ones the best match comes first, or the lowest ID when the list ends with `"id"`. Without `sort`, the best match comes first.
+- **`sort`** takes a `filter`, `number` or `date`, with `-` before the name for the largest or latest first. Documents without a value come last. Among equal ones the best match comes first, or the lowest ID when the list ends with `"id"`. Without `sort`, the best match comes first. Text IDs have an order that each index makes up for itself and keeps when it is rebuilt, so two indexes with the same data can order equal documents differently; to decide it yourself, sort by a field whose values all differ.
 - **Pages:** `offset` skips hits, up to 10,000. To go on without that limit, and without a hit twice while others write, end `sort` with `"id"`. The answer then has `next`, such as `[12.5, "2026-03-01T00:00:00Z", 17]`: send it as `after` for the next page. Without `next` no page follows. After a page that is exactly full, `next` is there and the next page can be empty.
 - **How many there are:** `total_hits` can be too low, because a search stops early. Ask with `need_exact_total: true`.
 
