@@ -79,15 +79,18 @@ struct Column {
 
 /// A column for each field of the index but its ID, which is the row ID. SQLite does not tell capitals
 /// apart in names, and some are taken: such a field has no column.
-fn columns_of(schema: &IndexSchema, table_name: &str) -> Vec<Column> {
+fn columns_of(schema: &IndexSchema, table_name: &str) -> (Vec<Column>, Option<String>) {
     let fields = &schema.fields;
     let mut columns: Vec<Column> = Vec::new();
-    for name in fields.names().filter(|name| *name != fields.id()) {
+    let mut missing = None;
+    let id = fields.id();
+    for name in fields.names().filter(|name| *name != id) {
         let hidden = HIDDEN.iter().map(|(name, _)| *name).chain([table_name]).chain(ROW_IDS);
         let is_taken = hidden
             .chain(columns.iter().map(|c| c.name.as_str()))
             .any(|taken| taken.eq_ignore_ascii_case(name));
         if is_taken || name.contains('\0') {
+            missing.get_or_insert_with(|| name.to_owned());
             continue;
         }
         let kind = match fields.kind_of(name) {
@@ -97,7 +100,7 @@ fn columns_of(schema: &IndexSchema, table_name: &str) -> Vec<Column> {
         };
         columns.push(Column { name: name.to_owned(), kind });
     }
-    columns
+    (columns, missing)
 }
 
 fn build_vtab_schema(table_name: &str, columns: &[Column]) -> std::ffi::CString {
@@ -340,6 +343,7 @@ struct TalonVtab {
     base: sqlite3_vtab,
     engine: TalonEngine,
     columns: Vec<Column>,
+    missing_column: Option<String>,
     /// Of each search, 2,000 when it is not set.
     search_timeout_ms: Option<u64>,
     read_only: bool,
@@ -644,7 +648,7 @@ unsafe fn connect_or_create(
     } else {
         String::new()
     };
-    let columns = columns_of(engine.schema(), &table_name);
+    let (columns, missing_column) = columns_of(engine.schema(), &table_name);
     let schema_sql = build_vtab_schema(&table_name, &columns);
     let rc = (a.declare_vtab)(db, schema_sql.as_ptr());
     if rc != SQLITE_OK {
@@ -655,6 +659,7 @@ unsafe fn connect_or_create(
         base: sqlite3_vtab { pModule: ptr::null(), nRef: 0, zErrMsg: ptr::null_mut() },
         engine,
         columns,
+        missing_column,
         search_timeout_ms,
         read_only: read_only_live,
         in_tx: false,
@@ -1364,9 +1369,7 @@ unsafe extern "C" fn x_update(
         }
 
         // Without a column for a field, a write would lose its values.
-        let fields = &vt.engine.schema().fields;
-        let mut others = fields.names().filter(|name| *name != fields.id());
-        if let Some(name) = others.find(|name| !vt.columns.iter().any(|c| c.name == *name)) {
+        if let Some(name) = &vt.missing_column {
             let why = format!(
                 "the name of the field `{name}` is taken here, so the table has no column for it; write to this index over HTTP or with a client library"
             );
@@ -1731,7 +1734,8 @@ mod tests {
     fn columns_keep_away_from_the_names_that_are_taken() {
         let schema = r#"{"fields": {"nr": "id", "name": "title", "price": "number", "Score": "number", "RowId": "number", "oid": "text", "docs": "text", "Price": "filter", "a \"b": "date", "shop": "customer"}}"#;
         let schema: IndexSchema = serde_json::from_str(schema).unwrap();
-        let columns = columns_of(&schema, "docs");
+        let (columns, missing) = columns_of(&schema, "docs");
+        assert_eq!(missing.as_deref(), Some("Score"));
         let sql = build_vtab_schema("docs", &columns).into_string().unwrap();
         let wanted = r#"CREATE TABLE x("name" TEXT, "price" NUMERIC, "a ""b" TEXT, "shop" INTEGER, query HIDDEN TEXT, "#;
         assert!(sql.starts_with(wanted) && sql.ends_with(r#", "docs" HIDDEN TEXT)"#), "{sql}");
