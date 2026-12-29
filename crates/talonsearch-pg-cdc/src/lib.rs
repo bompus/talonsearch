@@ -595,15 +595,15 @@ impl CdcProcessor {
         &self,
         engine_idx: usize,
         id: &DocRef,
-    ) -> io::Result<Option<DocInput>> {
+    ) -> io::Result<Option<Cow<'_, DocInput>>> {
         if let Some(&idx) = self.pending_idx.get(&(engine_idx, id.id)) {
             return Ok(match self.targets.pending(idx) {
-                DocOp::Upsert(d) if id.names(d) => Some(d.clone()),
+                DocOp::Upsert(d) if id.names(d) => Some(Cow::Borrowed(d)),
                 _ => None,
             });
         }
         let stored = self.targets.engines()[engine_idx].get_refs(std::slice::from_ref(id));
-        stored.map(|mut docs| docs.remove(0))
+        stored.map(|mut docs| docs.remove(0).map(Cow::Owned))
     }
 
     fn tuple_to_doc(

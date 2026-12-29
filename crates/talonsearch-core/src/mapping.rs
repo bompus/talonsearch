@@ -597,14 +597,23 @@ impl DocMapper {
         doc: &mut DocInput,
         row: impl IntoIterator<Item = (&'a String, &'a Value)>,
     ) -> Result<(), String> {
+        *doc = self.with_row(doc, row)?;
+        Ok(())
+    }
+
+    /// Builds the updated document without changing the previous one.
+    pub fn with_row<'a>(
+        &self,
+        doc: &DocInput,
+        row: impl IntoIterator<Item = (&'a String, &'a Value)>,
+    ) -> Result<DocInput, String> {
         try_parse_extra(&doc.extra)
             .ok_or("its stored fields cannot be read, so an update would lose them; send the whole document")?;
         let Ok(Value::Object(mut whole)) = serde_json::to_value(Written(self, doc)) else {
             return Err("the document cannot be read".to_owned());
         };
         whole.extend(row.into_iter().map(|(name, v)| (name.clone(), v.clone())));
-        *doc = self.read_doc(&whole)?;
-        Ok(())
+        self.read_doc(&whole)
     }
 
     /// Splits a JSON object, JSON array or NDJSON payload into objects with a label for errors.

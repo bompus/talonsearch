@@ -354,11 +354,7 @@ impl RowReader {
         prev: &DocInput,
     ) -> io::Result<DocInput> {
         let row = Self::row_map(layout, cell, unchanged);
-        let mut doc = prev.clone();
-        self.mapper
-            .apply_row(&mut doc, &row)
-            .map_err(|e| self.row_error(&row, Some(prev.id), &e))?;
-        Ok(doc)
+        self.mapper.with_row(prev, &row).map_err(|e| self.row_error(&row, Some(prev.id), &e))
     }
 }
 
