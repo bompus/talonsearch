@@ -254,10 +254,44 @@ impl RowReader {
         layout: &RowLayout,
         cell: impl Fn(usize) -> Option<Cow<'a, str>>,
     ) -> io::Result<DocRef> {
-        cell(layout.id)
-            .ok_or_else(|| format!("row has no `{}`", self.mapper.id_name()))
-            .and_then(|s| self.mapper.parse_ref(&Value::String(s.into_owned())))
-            .map_err(invalid)
+        let name = self.mapper.id_name();
+        let value = cell(layout.id).ok_or_else(|| invalid(format!("row has no `{name}`")))?;
+        self.mapper
+            .parse_ref(&Value::String(value.into_owned()))
+            .map_err(|_| invalid(format!("column `{name}` must be a valid ID")))
+    }
+
+    // The mapper explains errors to the sender with the value. Database errors go to the log.
+    fn row_error(&self, row: &Map<String, Value>, previous: Option<u64>, why: &str) -> io::Error {
+        let id = self.mapper.id_name();
+        let number = match row.get(id) {
+            None if previous.is_none() => return invalid(format!("row has no `{id}`")),
+            Some(Value::Null) => return invalid(format!("row has no `{id}`")),
+            _ if self.mapper.has_string_ids() => None,
+            Some(value) => self.mapper.parse_ref(value).ok().map(|r| r.id),
+            None => previous,
+        };
+        let prefix = number.map_or_else(String::new, |n| format!("row {n}: "));
+        let Some((name, _)) =
+            self.wanted.iter().find(|(name, _)| why.starts_with(&format!("`{name}` ")))
+        else {
+            let problem = if why.starts_with("its stored fields cannot be read") {
+                "cannot read stored fields for this update; send the whole document"
+            } else if why == "the document cannot be read" {
+                "cannot read the stored document for this update"
+            } else {
+                "cannot convert the database columns to a document"
+            };
+            return invalid(format!("{prefix}{problem}"));
+        };
+        let expected = match self.mapper.kind_of(name) {
+            Some(FieldKind::Date) => "a date",
+            Some(FieldKind::Number) => "a number",
+            None if name == id => "a valid ID",
+            None if self.mapper.has_filter(name) => "a whole number from 0 to 4294967295",
+            Some(FieldKind::Text) | None => "text",
+        };
+        invalid(format!("{prefix}column `{name}` must be {expected}"))
     }
 
     fn row_map<'a>(
@@ -279,9 +313,7 @@ impl RowReader {
         cell: impl Fn(usize) -> Option<Cow<'a, str>>,
     ) -> io::Result<DocInput> {
         let row = Self::row_map(layout, cell, |_| false);
-        self.mapper.read_doc(&row).map_err(|e| {
-            invalid(format!("row {}: {e}", row.get(self.mapper.id_name()).unwrap_or(&Value::Null)))
-        })
+        self.mapper.read_doc(&row).map_err(|e| self.row_error(&row, None, &e))
     }
 
     /// `true` when any column this reader uses satisfies `f`.
@@ -299,9 +331,10 @@ impl RowReader {
         prev: &DocInput,
     ) -> io::Result<DocInput> {
         let row = Self::row_map(layout, cell, unchanged);
-        let id = row.get(self.mapper.id_name()).cloned().unwrap_or(Value::Null);
         let mut doc = prev.clone();
-        self.mapper.apply_row(&mut doc, &row).map_err(|e| invalid(format!("row {id}: {e}")))?;
+        self.mapper
+            .apply_row(&mut doc, &row)
+            .map_err(|e| self.row_error(&row, Some(prev.id), &e))?;
         Ok(doc)
     }
 }
@@ -360,6 +393,16 @@ mod tests {
             let changed = row(new, "");
             let cell = |i: usize| changed[i].map(|v| Cow::Owned(v.to_owned()));
             let before = read(row(old, "long"));
+            let wrong = [if words == "id code" { old } else { "735" }, "long", "private"];
+            let error = reader.read_doc(&layout, |i| Some(Cow::Borrowed(wrong[i]))).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                if words == "id code" {
+                    "row 1700: column `shop` must be a whole number from 0 to 4294967295"
+                } else {
+                    "column `shop` must be a whole number from 0 to 4294967295"
+                }
+            );
             let after = reader.read_partial(&layout, cell, |i| i == 1, &before).unwrap();
             assert_eq!(after, read(row(new, "long")), "{words}");
             assert!([&after.code, &after.title].contains(&&new.to_owned()), "{after:?}");
@@ -410,7 +453,31 @@ mod tests {
         // MySQL has this date for none.
         read([Some("7"), None, None, Some("0000-00-00 00:00:00"), Some("0")]).unwrap();
         let wrong = read([Some("7"), None, None, Some("infinity"), None]).unwrap_err();
-        assert!(wrong.contains("row \"7\": `sold_at` must be a date"), "{wrong}");
+        assert_eq!(wrong, "row 7: column `sold_at` must be a date");
+        let row = ["735", "private", "", "", ""];
+        let cell = |i: usize| Some(Cow::Borrowed(row[i]));
+        let before =
+            reader.read_doc(&layout, |i| (i == 0).then_some(Cow::Borrowed("735"))).unwrap();
+        for error in [
+            reader.read_doc(&layout, cell).unwrap_err(),
+            reader.read_partial(&layout, cell, |i| i > 1, &before).unwrap_err(),
+            reader.read_partial(&layout, cell, |i| i != 1, &before).unwrap_err(),
+        ] {
+            assert_eq!(error.to_string(), "row 735: column `price` must be a number");
+        }
+        assert_eq!(read([None; 5]).unwrap_err(), "row has no `id`");
+        assert_eq!(
+            read([Some("private"), None, None, None, None]).unwrap_err(),
+            "column `id` must be a valid ID"
+        );
+        let broken = DocInput { extra: "{".into(), ..before };
+        let error = reader.read_partial(&layout, cell, |_| true, &broken).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "row 735: cannot read stored fields for this update; send the whole document"
+        );
+        let error = reader.read_id(&layout, |_| Some(Cow::Borrowed("private"))).unwrap_err();
+        assert_eq!(error.to_string(), "column `id` must be a valid ID");
         assert!(reader
             .layout("t", &columns[..2], false)
             .unwrap_err()
