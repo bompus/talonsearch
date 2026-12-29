@@ -163,6 +163,19 @@ fn worth_waking(start: Instant, remaining: usize) -> bool {
     start.elapsed().as_nanos() * remaining as u128 >= 20_000
 }
 
+// Share the segment loop and its parallel workers across the different scorers.
+type ScoreOne<'a> = dyn Fn(
+        usize,
+        &MmapSegment,
+        &SegmentTombstones,
+        Option<&RoaringBitmap>,
+        Option<(u32, u32)>,
+        Cutoff<'_>,
+        Option<&mut Option<RoaringBitmap>>,
+    ) -> (Vec<ScoredDoc>, u64)
+    + Sync
+    + 'a;
+
 /// Runs a per-segment scorer either serially (for 1–3 segments, avoiding thread-pool overhead)
 /// or in parallel across Rayon threads (for 4+ segments, e.g. multi-million-doc wave indexes),
 /// which raise each other's [`Cutoff`] as they go.
@@ -171,7 +184,7 @@ fn worth_waking(start: Instant, remaining: usize) -> bool {
     clippy::fn_params_excessive_bools,
     reason = "unified serial/parallel multi-segment fan-out helper"
 )]
-fn run_segments_scored<F>(
+fn run_segments_scored(
     segments: &[Arc<MmapSegment>],
     tombstones: &[SegmentTombstones],
     clock: &Clock,
@@ -186,19 +199,8 @@ fn run_segments_scored<F>(
     total_hits: &mut u64,
     merged_facets: &mut Gathered<'_>,
     recorder: Option<&Recorder>,
-    score_one: F,
-) where
-    F: Fn(
-            usize,
-            &MmapSegment,
-            &SegmentTombstones,
-            Option<&RoaringBitmap>,
-            Option<(u32, u32)>,
-            Cutoff<'_>,
-            Option<&mut Option<RoaringBitmap>>,
-        ) -> (Vec<ScoredDoc>, u64)
-        + Sync,
-{
+    score_one: &ScoreOne<'_>,
+) {
     let allows_all = filter.is_empty();
     let (built_in, matched) = (merged_facets.built_in.is_some(), merged_facets.matched.is_some());
     let only = merged_facets.only;
@@ -935,11 +937,15 @@ fn rank(
             let mut has_syn = false;
             let mut flat_stems = if schema.synonyms.is_empty() && part.similar.is_none() {
                 let mut flat = Vec::with_capacity(terms.len());
+                // Without alternatives there is only the list of distinct stems.
                 for term in terms {
-                    let stem = analyzer.stem_lower(&lowercase(term)).into_owned();
-                    if !flat.contains(&stem) {
-                        flat.push(stem);
-                    }
+                    crate::analyzer::with_lower(term, |word| {
+                        analyzer.with_stem_lower(word, |stem| {
+                            if !flat.iter().any(|known| known == stem) {
+                                flat.push(stem.to_owned());
+                            }
+                        });
+                    });
                 }
                 flat
             } else {
@@ -1073,7 +1079,7 @@ fn rank(
                 &mut total_hits,
                 &mut merged_facets,
                 recorder,
-                |seg_idx, seg, ts, filter_bm, filter_range, start, mut facet_bm_out| {
+                &|seg_idx, seg, ts, filter_bm, filter_range, start, mut facet_bm_out| {
                     if let Some(groups) = &groups {
                         let local_idfs: Vec<f32>;
                         let idfs = if single_clean {
@@ -1351,7 +1357,7 @@ fn rank(
                 &mut total_hits,
                 &mut merged_facets,
                 recorder,
-                |seg_idx, seg, ts, filter_bm, filter_range, start, facet_bm_out| {
+                &|seg_idx, seg, ts, filter_bm, filter_range, start, facet_bm_out| {
                     combined::search_segment(
                         seg,
                         seg_idx,
@@ -1428,7 +1434,7 @@ fn rank(
                     &mut total_hits,
                     &mut merged_facets,
                     recorder,
-                    |seg_idx, seg, ts, filter_bm, filter_range, start, facet_bm_out| {
+                    &|seg_idx, seg, ts, filter_bm, filter_range, start, facet_bm_out| {
                         let cm = (!single_clean).then(|| cached_seg_metas[seg_idx].as_slice());
                         search_l1_phrase_scored(
                             seg,
@@ -1641,7 +1647,7 @@ fn rank(
                 &mut total_hits,
                 &mut merged_facets,
                 recorder,
-                |_seg_idx, seg, ts, filter_bm, filter_range, start, facet_bm_out| {
+                &|_seg_idx, seg, ts, filter_bm, filter_range, start, facet_bm_out| {
                     search_l1_match_all(
                         seg,
                         req.sort_by,
@@ -2334,7 +2340,7 @@ fn execute_expanded_multi(
         total_hits,
         merged_facets,
         recorder,
-        |seg_idx, seg, ts, filter_bm, filter_range, start, facet_bm_out| {
+        &|seg_idx, seg, ts, filter_bm, filter_range, start, facet_bm_out| {
             let local_metas: Vec<ScoredMeta>;
             let metas: &[ScoredMeta] = if let Some(e) = &expanded {
                 e.segments[seg_idx].first().map_or(&[], Vec::as_slice)
@@ -2498,7 +2504,7 @@ fn execute_infix_and_multi(
         total_hits,
         merged_facets,
         recorder,
-        |seg_idx, seg, ts, filter_bm, filter_range, start, facet_bm_out| {
+        &|seg_idx, seg, ts, filter_bm, filter_range, start, facet_bm_out| {
             let local_groups: Vec<Vec<ScoredMeta>>;
             let groups: &[Vec<ScoredMeta>] = if let Some(e) = &expanded {
                 &e.segments[seg_idx]

@@ -3,6 +3,7 @@ use crate::clock::{Clock, Ticks, LONG, TURNS};
 use crate::codec::{bm25f_score_from_qtf, from_whole_score, idf, pack_bm25f_tf, whole_score};
 use crate::doc::{DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, SortBy};
 use crate::fields::FieldList;
+use crate::infix::{HAS_ACCENTS, IN_TITLE_CODE};
 use crate::keyed::{hash_of, KeyedMap, KeyedSet, KeyedState};
 use crate::own::order::{Order as SortOrder, SortValue, TableOrder};
 use crate::own::tally::Tally;
@@ -2382,8 +2383,7 @@ fn group_size(docs: usize) -> usize {
 struct PreparedWord {
     word: Range<usize>,
     stem: usize,
-    in_title_code: bool,
-    has_accents: bool,
+    marks: u8,
 }
 
 /// The number of `word` among those counted so far, or `Err` with the key to add it under.
@@ -2471,7 +2471,8 @@ impl<'a> Group<'a> {
         found.clear();
         let mut field_lens = [0u16; 3];
         for (field_idx, field) in [&doc.title, &doc.code, &doc.body].into_iter().enumerate() {
-            Analyzer::tokenize_raw_lower(field, |word, p, written| {
+            let title = if field_idx == 2 { 0 } else { IN_TITLE_CODE };
+            let mut add = |word: &str, p: u32, marks: u8| {
                 field_lens[field_idx] = field_lens[field_idx].saturating_add(1);
                 let known =
                     number_of(word_numbers, hash, word, |n| &text[surfaces[n].word.clone()]);
@@ -2495,20 +2496,16 @@ impl<'a> Group<'a> {
                         })
                     });
                     word_numbers.insert(key, surfaces.len());
-                    surfaces.push(PreparedWord {
-                        word: word_range,
-                        stem,
-                        in_title_code: false,
-                        has_accents: false,
-                    });
+                    surfaces.push(PreparedWord { word: word_range, stem, marks: 0 });
                     surfaces.len() - 1
                 });
                 let surface = &mut surfaces[number];
-                surface.in_title_code |= field_idx != 2;
-                if let Some(written) = written {
-                    surface.has_accents = surface.has_accents || has_accents(written, word);
-                }
+                surface.marks |= marks;
                 found.push((surface.stem as u64) << 32 | u64::from((p << 2) | (field_idx as u32)));
+            };
+            Analyzer::tokenize_raw_lower(field, |word, p, written| {
+                let accented = written.is_some_and(|text| has_accents(text, word));
+                add(word, p, title | if accented { HAS_ACCENTS } else { 0 });
             });
         }
 
@@ -2597,9 +2594,14 @@ fn add_words(table: &mut L0Inner, new: &[(Vec<u32>, Words)]) {
 
 fn add_surfaces(surfaces: &mut Surfaces, new: &[(Vec<u32>, Words)], change: u32) {
     for (_, Words { text, surfaces: words, stems, .. }) in new {
-        for PreparedWord { word, stem, in_title_code, has_accents } in words {
-            let titled = if *in_title_code { change } else { LIVE };
-            surfaces.add(&text[word.clone()], &text[stems[*stem].clone()], titled, *has_accents);
+        for PreparedWord { word, stem, marks } in words {
+            let titled = if marks & IN_TITLE_CODE != 0 { change } else { LIVE };
+            surfaces.add(
+                &text[word.clone()],
+                &text[stems[*stem].clone()],
+                titled,
+                marks & HAS_ACCENTS != 0,
+            );
         }
     }
 }
@@ -3167,7 +3169,7 @@ mod tests {
         let words: Vec<_> = p
             .surfaces
             .iter()
-            .map(|s| (of(&s.word), of(&p.stems[s.stem]), s.in_title_code))
+            .map(|s| (of(&s.word), of(&p.stems[s.stem]), s.marks & IN_TITLE_CODE != 0))
             .collect();
         let word = |w: &str, s: &str, title_code| (w.to_owned(), s.to_owned(), title_code);
         assert_eq!(

@@ -326,16 +326,19 @@ pub(super) fn expand_everywhere(
     let (texts, found): (Vec<String>, Vec<Vec<Found>>) =
         for_each_segment(segments, many && words > PARALLEL_WORDS, look.clock, |i, seg| {
             // Many patterns can stand for one stem. It is read once, in the order of the dictionary.
-            let mut tids: Vec<u32> =
-                matches.iter().flat_map(|(tids, _)| &tids[i]).copied().collect();
-            if patterns.len() > 1 {
-                tids.sort_unstable();
-                tids.dedup();
-            }
+            let mut combined: Vec<u32>;
+            let tids = if let [(tids, _)] = &matches[..] {
+                &tids[i]
+            } else {
+                combined = matches.iter().flat_map(|(tids, _)| &tids[i]).copied().collect();
+                combined.sort_unstable();
+                combined.dedup();
+                &combined
+            };
             let mut text = String::new();
             let mut cache = TermStringCache::default();
             let ticks = Ticks::new(look.clock);
-            let found = tids.into_iter().map(|tid| {
+            let found = tids.iter().map(|&tid| {
                 let stem = seg.dict().get_term_cached(tid, &mut cache);
                 ticks.tick(1 + (stem.len() / 1024) as u32);
                 text.push_str(stem);

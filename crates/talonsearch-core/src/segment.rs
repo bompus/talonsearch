@@ -1386,11 +1386,11 @@ fn split_wave<R: ReadLines>(
     let chunks = partition_count(places.len(), threads, DOC_STORE_BLOCK_SIZE);
     pool.install(|| {
         let read = |&(from, to): &(usize, usize)| {
-            let docs = places[from..to]
+            let mut docs = places[from..to]
                 .iter()
                 .map(|at| reader.read(&data[at.start as usize..at.end as usize]));
             let aside = Some(dir.join(PackedDocs::aside(from)));
-            process_chunk_docs(to - from, docs, schema, dict, names, true, aside)
+            process_chunk_docs(to - from, &mut docs, schema, dict, names, true, aside)
         };
         // The first error in the order of the chunks, whichever thread ends first.
         chunks.par_iter().map(read).collect::<Vec<_>>().into_iter().collect()
@@ -1872,7 +1872,15 @@ where
             .par_iter()
             .map(|&(s, e)| {
                 let dict = docstore_cdict.as_ref();
-                process_chunk_docs(e - s, read(s..e), schema, dict, &names, own.is_none(), None)
+                process_chunk_docs(
+                    e - s,
+                    &mut read(s..e),
+                    schema,
+                    dict,
+                    &names,
+                    own.is_none(),
+                    None,
+                )
             })
             .collect()
     });
@@ -2521,18 +2529,15 @@ impl<'c, 'a> DocPacker<'c, 'a> {
     }
 }
 
-fn process_chunk_docs<'a, I>(
+fn process_chunk_docs(
     count: usize,
-    docs: I,
+    docs: &mut dyn Iterator<Item = io::Result<DocInputBorrowed<'_>>>,
     schema: &IndexSchema,
     docstore_cdict: Option<&PackDict>,
     names: &Arc<[u8]>,
     reads_own: bool,
     aside: Option<PathBuf>,
-) -> io::Result<ChunkOutput>
-where
-    I: Iterator<Item = io::Result<DocInputBorrowed<'a>>>,
-{
+) -> io::Result<ChunkOutput> {
     let analyzer = Analyzer::new(schema.language);
     let mut packer = DocPacker::new(count, schema, docstore_cdict, names, reads_own, aside);
     let mut lens = Vec::with_capacity(count);
