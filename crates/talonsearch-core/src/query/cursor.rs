@@ -298,10 +298,36 @@ impl<'a> PostingCursor<'a> {
                 self.next_skip_doc = skip_fdoc_at(self.skip_table, self.num_skips, blk);
             }
         }
-        while self.hdr.last_doc < target {
-            if !self.advance_block() {
+        self.hdr.last_doc >= target || self.walk_to(target)
+    }
+
+    /// Goes on block by block to the first one that ends at `target` or after it. A filter often begins far from where
+    /// a jump lands, so this looks at nothing but the headers.
+    fn walk_to(&mut self, target: u32) -> bool {
+        if self.pulsed {
+            return self.advance_block();
+        }
+        let (mut hdr, mut at, mut positions) = (self.hdr, self.block_offset, self.pos_offset);
+        let first = self.block_idx;
+        let mut idx = first;
+        while hdr.last_doc < target {
+            if idx + 1 >= self.block_count {
+                self.exhausted = true;
+                self.cur_doc = u32::MAX;
                 return false;
             }
+            positions += hdr.pos_payload_len() as u64;
+            at += hdr.total_bytes(&self.postings_slice[at + hdr.header_bytes()..]);
+            hdr = BlockHeader::read_from_inline(&self.postings_slice[at..], hdr.last_doc, false);
+            idx += 1;
+        }
+        (self.hdr, self.block_offset, self.pos_offset, self.block_idx) = (hdr, at, positions, idx);
+        self.docs_decoded = false;
+        self.tfs_decoded = false;
+        self.pos_in_block = 0;
+        self.cur_doc = hdr.first_doc;
+        if idx / SKIP_STRIDE != first / SKIP_STRIDE {
+            self.next_skip_doc = skip_fdoc_at(self.skip_table, self.num_skips, idx);
         }
         true
     }

@@ -315,6 +315,12 @@ impl BlockHeader {
 
     #[inline]
     pub fn read_from(buf: &[u8], prev_last_doc: u32, is_first: bool) -> Self {
+        Self::read_from_inline(buf, prev_last_doc, is_first)
+    }
+
+    #[expect(clippy::inline_always, reason = "for the loop that only reads headers")]
+    #[inline(always)]
+    pub(crate) fn read_from_inline(buf: &[u8], prev_last_doc: u32, is_first: bool) -> Self {
         let mut c = 0usize;
         let doc_delta = read_varint(buf, &mut c);
         let first_doc = if is_first { doc_delta } else { prev_last_doc + 1 + doc_delta };
