@@ -3,6 +3,7 @@
 // bench/count.ts to fail on instruction or peak-memory regressions.
 // Usage: bun bench/count-ci.ts [base-ref] [--limit <percent>] [--base-lib <path>]
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -76,18 +77,56 @@ function buildFfi(dir: string, targetDir: string, gitSha: string, bunZstd: strin
   return path.join(targetDir, "release", "libtalonsearch_ffi.so");
 }
 
-/** Checks whether a cached base library matches the requested commit SHA and zstd backend. */
+interface BaseCacheMeta {
+  git_sha: string;
+  zstd: "bun" | "c";
+  profile: "release";
+  sha256: string;
+}
+
+function fileSha256(filePath: string): string {
+  return createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+}
+
+function cacheMetaPath(libPath: string): string {
+  return `${libPath}.meta.json`;
+}
+
+/** Writes release-profile cache metadata tied to the library digest so quick builds are never reused. */
+export function writeBaseCacheMeta(libPath: string, sha: string, zstd: "bun" | "c"): void {
+  const meta: BaseCacheMeta = {
+    git_sha: sha.slice(0, 12),
+    zstd,
+    profile: "release",
+    sha256: fileSha256(libPath),
+  };
+  fs.writeFileSync(cacheMetaPath(libPath), `${JSON.stringify(meta, null, 2)}\n`);
+}
+
+/** Checks whether a cached base library matches the requested commit SHA, zstd backend, and release cache metadata. */
 export function cachedBaseMatches(
   libPath: string,
   expectedSha: string,
   expectedZstd: "bun" | "c",
 ): boolean {
-  if (!fs.existsSync(libPath)) {
+  const metaPath = cacheMetaPath(libPath);
+  if (!fs.existsSync(libPath) || !fs.existsSync(metaPath)) {
     return false;
   }
   try {
+    const meta = JSON.parse(fs.readFileSync(metaPath, "utf8")) as Partial<BaseCacheMeta>;
+    const shortSha = expectedSha.slice(0, 12);
+    if (
+      meta.profile !== "release" ||
+      meta.git_sha !== shortSha ||
+      meta.zstd !== expectedZstd ||
+      typeof meta.sha256 !== "string" ||
+      meta.sha256 !== fileSha256(libPath)
+    ) {
+      return false;
+    }
     const info = readBuildInfo(libPath);
-    return info.git_sha === expectedSha.slice(0, 12) && info.zstd === expectedZstd;
+    return info.git_sha === shortSha && info.zstd === expectedZstd;
   } catch {
     return false;
   }
@@ -155,6 +194,7 @@ if (import.meta.main) {
       if (resolvedBaseLib) {
         fs.mkdirSync(path.dirname(resolvedBaseLib), { recursive: true });
         fs.copyFileSync(builtBase, resolvedBaseLib);
+        writeBaseCacheMeta(resolvedBaseLib, sha, expectedZstd);
       }
     }
 

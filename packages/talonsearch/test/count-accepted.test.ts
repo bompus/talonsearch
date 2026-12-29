@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
-import { isOverMemory, parseAcceptedLimits } from "../../../bench/count.ts";
+import { isOverMemory, isOverPercent, parseAcceptedLimits } from "../../../bench/count.ts";
+import { cachedBaseMatches } from "../../../bench/count-ci.ts";
 
 const root = path.resolve(import.meta.dir, "../../..");
 
@@ -72,7 +74,17 @@ describe("bench/count-accepted.json and parseAcceptedLimits", () => {
     ).toThrow(/non-negative number/);
   });
 
-  test("isOverMemory applies row-specific ceilings consistently for confirmation and verdict", () => {
+  test("isOverPercent and isOverMemory handle exact boundaries without floating-point rejection", () => {
+    // 1.2% of 10,000 is 120: 10,120 meets the ceiling, 10,121 exceeds it.
+    expect(isOverPercent(10_000, 10_119, 1.2)).toBe(false);
+    expect(isOverPercent(10_000, 10_120, 1.2)).toBe(false);
+    expect(isOverPercent(10_000, 10_121, 1.2)).toBe(true);
+
+    // 15% of 100 MiB is 115 MiB: exact 115 meets the ceiling, +1 KiB exceeds it.
+    const fifteen = { instructions: {}, memory: { import: 15 } };
+    expect(isOverMemory(100, 115, "import", fifteen)).toBe(false);
+    expect(isOverMemory(100, 115 + 1 / 1024, "import", fifteen)).toBe(true);
+
     const tight = { instructions: {}, memory: { import: 3 } };
     const relaxed = { instructions: {}, memory: { import: 7.5 } };
     expect(isOverMemory(200, 208, "import", tight)).toBe(true);
@@ -83,6 +95,24 @@ describe("bench/count-accepted.json and parseAcceptedLimits", () => {
     // Unlisted rows fall back to the default 5% + 4 MiB rule.
     expect(isOverMemory(200, 208, "searches", tight)).toBe(false);
     expect(isOverMemory(200, 211, "searches", tight)).toBe(true);
+  });
+
+  test("cachedBaseMatches rejects unverified or tampered libraries", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "talon-cache-test-"));
+    try {
+      const fake = path.join(tmp, "base.so");
+      fs.writeFileSync(fake, "not a release artifact");
+      // Missing sidecar metadata must fail (e.g., a quick build passed directly).
+      expect(cachedBaseMatches(fake, "0123456789abcdef", "c")).toBe(false);
+      // Mismatched profile or digest must fail.
+      fs.writeFileSync(
+        `${fake}.meta.json`,
+        JSON.stringify({ git_sha: "0123456789ab", zstd: "c", profile: "quick", sha256: "00" }),
+      );
+      expect(cachedBaseMatches(fake, "0123456789abcdef", "c")).toBe(false);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 
   test("CLI rejects --record with --no-build or --lib, and rejects missing option values", () => {

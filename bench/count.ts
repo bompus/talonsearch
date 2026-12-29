@@ -314,6 +314,14 @@ function upperQuarter(rounds: number[]): number {
   return rounds.toSorted((a, b) => a - b)[Math.round((rounds.length - 1) * 0.75)]!;
 }
 
+/** Numerically stable strict `>` check for a percent ceiling so exact boundaries do not fail on FP rounding. */
+export function isOverPercent(before: number, after: number, limitPercent: number): boolean {
+  const scaledDelta = (after - before) * 100;
+  const scaledLimit = before * limitPercent;
+  const tol = 1e-12 * Math.max(1, Math.abs(before) * 100, Math.abs(scaledLimit));
+  return scaledDelta > scaledLimit + tol;
+}
+
 /** Row-aware memory ceiling check shared by confirmation rounds and the final verdict. */
 export function isOverMemory(
   before: number,
@@ -323,7 +331,7 @@ export function isOverMemory(
 ): boolean {
   const pct = accepted?.memory[row];
   if (pct !== undefined) {
-    return after > before * (1 + pct / 100) && after > before + 4;
+    return isOverPercent(before, after, pct) && after > before + 4;
   }
   return usesMoreMemory(before, after);
 }
@@ -526,7 +534,7 @@ function compare(older: string, options: CompareOptions): boolean {
   const instructions = show(
     "instructions",
     libraries.map(instructionsOf),
-    (then, now, name) => (now / then - 1) * 100 > (accepted?.instructions[name] ?? limit),
+    (then, now, name) => isOverPercent(then, now, accepted?.instructions[name] ?? limit),
     0,
   );
   writeShortDocuments(tmp);
