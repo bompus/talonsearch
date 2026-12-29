@@ -134,6 +134,36 @@ pub struct UpdateReport {
     pub missing: Vec<usize>,
 }
 
+/// Comparison result for one unique ID in a small string-ID sync batch, keeping no decoded
+/// `DocInput` in memory past its single inspection.
+enum SmallSyncOutcome {
+    Unchanged,
+    Changed,
+    Error(io::Error),
+}
+
+/// Compares an incoming sync document against the stored lookup result under `scope`.
+fn compare_sync_doc(
+    incoming: &DocInput,
+    stored: io::Result<Option<DocInput>>,
+    scope: &FilterSpec,
+) -> SmallSyncOutcome {
+    let stored = match stored {
+        // Written again, which makes it whole. With a scope, it could be someone else's.
+        Err(_) if scope.is_empty() => None,
+        Ok(stored) => stored,
+        Err(e) => return SmallSyncOutcome::Error(e),
+    };
+    match stored {
+        Some(cur) if cur == *incoming => SmallSyncOutcome::Unchanged,
+        Some(cur) if !scope.matches_doc(&cur) => SmallSyncOutcome::Error(invalid_input(format!(
+            "document {} already exists outside this sync's scope",
+            if incoming.key.is_empty() { incoming.id.to_string() } else { incoming.key.clone() }
+        ))),
+        _ => SmallSyncOutcome::Changed,
+    }
+}
+
 /// The IDs of `docs` in ascending order, each with its place in `docs`.
 pub(crate) fn sorted_ids(docs: &[DocInput]) -> Vec<(u64, u32)> {
     let mut ids: Vec<(u64, u32)> = docs.iter().zip(0..).map(|(d, place)| (d.id, place)).collect();
@@ -166,20 +196,27 @@ impl EngineCore {
         Ok(true)
     }
 
-    /// Checks stored key collisions for a small string-ID batch and returns the read documents so
-    /// small syncs do not fetch every document from the same snapshot a second time.
+    /// Checks stored key collisions for a small string-ID batch and computes each ID's sync
+    /// comparison outcome against its last incoming copy so each stored document is decoded once
+    /// and dropped immediately instead of retained across the batch.
     fn check_key_collisions_small(
         &self,
         snap: &EngineSnapshot,
         docs: &[DocInput],
-    ) -> io::Result<KeyedMap<u64, io::Result<Option<DocInput>>>> {
+        scope: &FilterSpec,
+    ) -> io::Result<KeyedMap<u64, SmallSyncOutcome>> {
         if !self.check_batch_keys(docs)? {
             return Ok(KeyedMap::default());
         }
-        let mut cached: KeyedMap<u64, io::Result<Option<DocInput>>> =
+        let mut last_pos: KeyedMap<u64, usize> =
             KeyedMap::with_capacity_and_hasher(docs.len(), KeyedState::default());
+        for (i, d) in docs.iter().enumerate() {
+            last_pos.insert(d.id, i);
+        }
+        let mut outcomes: KeyedMap<u64, SmallSyncOutcome> =
+            KeyedMap::with_capacity_and_hasher(last_pos.len(), KeyedState::default());
         for d in docs {
-            if cached.contains_key(&d.id) {
+            if outcomes.contains_key(&d.id) {
                 continue;
             }
             let got = Self::get_doc_in_snap(snap, d.id);
@@ -188,9 +225,10 @@ impl EngineCore {
                     return Err(key_clash(&d.key));
                 }
             }
-            cached.insert(d.id, got);
+            let last_doc = &docs[last_pos[&d.id]];
+            outcomes.insert(d.id, compare_sync_doc(last_doc, got, scope));
         }
-        Ok(cached)
+        Ok(outcomes)
     }
 
     /// Two different text IDs can have the same number by chance. Refuse the write rather than replace the
@@ -426,7 +464,7 @@ impl EngineCore {
         }
         let snap = self.snap.load();
         let mut prefetched = if self.mapper.has_string_ids() && docs.len() < 256 {
-            Some(self.check_key_collisions_small(&snap, &docs)?)
+            Some(self.check_key_collisions_small(&snap, &docs, &scope)?)
         } else {
             self.check_key_collisions(&docs)?;
             None
@@ -451,39 +489,29 @@ impl EngineCore {
             }
             Ok(())
         })??;
+        let apply = |d: DocInput, outcome: SmallSyncOutcome| -> Option<io::Result<DocInput>> {
+            match outcome {
+                SmallSyncOutcome::Unchanged => None,
+                SmallSyncOutcome::Changed => Some(Ok(d)),
+                SmallSyncOutcome::Error(e) => Some(Err(e)),
+            }
+        };
         // `None` when unchanged. A document outside the scope belongs to someone else.
-        let compare =
-            |d: DocInput, stored: io::Result<Option<DocInput>>| -> Option<io::Result<DocInput>> {
-                let stored = match stored {
-                    // Written again, which makes it whole. With a scope, it could be someone else's.
-                    Err(_) if scope.is_empty() => None,
-                    Ok(stored) => stored,
-                    Err(e) => return Some(Err(e)),
-                };
-                match stored {
-                    Some(cur) if cur == d => None,
-                    Some(cur) if !scope.matches_doc(&cur) => Some(Err(invalid_input(format!(
-                        "document {} already exists outside this sync's scope",
-                        if d.key.is_empty() { d.id.to_string() } else { d.key }
-                    )))),
-                    _ => Some(Ok(d)),
-                }
-            };
         let mut changed: Vec<DocInput> = if total >= 256 {
             last.into_par_iter()
                 .filter_map(|d| {
-                    let stored = Self::get_doc_in_snap(&snap, d.id);
-                    compare(d, stored)
+                    let outcome = compare_sync_doc(&d, Self::get_doc_in_snap(&snap, d.id), &scope);
+                    apply(d, outcome)
                 })
                 .collect::<io::Result<_>>()?
         } else {
             last.into_iter()
                 .filter_map(|d| {
-                    let stored = prefetched
-                        .as_mut()
-                        .and_then(|m| m.remove(&d.id))
-                        .unwrap_or_else(|| Self::get_doc_in_snap(&snap, d.id));
-                    compare(d, stored)
+                    let outcome =
+                        prefetched.as_mut().and_then(|m| m.remove(&d.id)).unwrap_or_else(|| {
+                            compare_sync_doc(&d, Self::get_doc_in_snap(&snap, d.id), &scope)
+                        });
+                    apply(d, outcome)
                 })
                 .collect::<io::Result<_>>()?
         };
