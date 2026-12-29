@@ -15,14 +15,29 @@ const HEADERS = {
  * full, or the engine ends. Browsers do either only after gigabytes.
  */
 const FAULTS = `
-const { put } = IDBObjectStore.prototype;
+const { clear, put } = IDBObjectStore.prototype;
 const { Instance } = WebAssembly;
 let fault = "";
+let rewritePuts = 0;
 const orders = new BroadcastChannel("faults");
-orders.onmessage = ({ data }) => { fault = data; orders.postMessage("ready"); };
+orders.onmessage = ({ data }) => { fault = data; rewritePuts = 0; orders.postMessage("ready"); };
+IDBObjectStore.prototype.clear = function (...given) {
+  if (fault === "rewrite_chunk2") rewritePuts = 1;
+  return clear.apply(this, given);
+};
 IDBObjectStore.prototype.put = function (...given) {
-  if (fault === "full" && typeof given[1] === "number") {
-    throw new DOMException("no room", "QuotaExceededError");
+  if (typeof given[1] === "number") {
+    if (fault === "full") {
+      throw new DOMException("no room", "QuotaExceededError");
+    }
+    if (fault === "rewrite_chunk2" && rewritePuts > 0) {
+      if (rewritePuts === 2) {
+        fault = "";
+        rewritePuts = 0;
+        throw new DOMException("no room", "QuotaExceededError");
+      }
+      rewritePuts += 1;
+    }
   }
   return put.apply(this, given);
 };

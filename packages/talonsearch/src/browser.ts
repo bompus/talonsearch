@@ -35,6 +35,9 @@ import type {
   UpdateReport,
 } from "./types.ts";
 
+// A consumer that emits declarations can only name types this entry point exports.
+export type { BrowserStatsResponse, DocInput } from "./types.ts";
+
 interface Waiting {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;

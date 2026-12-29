@@ -568,6 +568,93 @@ describe.each(wanted)("%s", (name) => {
     expect(await documents(await kept())).toBe(1301);
   });
 
+  test("rewrite keeps all documents after rejected update, rejected sync, or aborted rewrite", async () => {
+    const page = await kept("faulty");
+    const pad = "x".repeat(1200);
+    await page.evaluate(async (pad) => {
+      const batch = Array.from({ length: 1100 }, (_, i) => ({
+        id: i + 1,
+        name: `Doc ${i + 1}`,
+        text: pad,
+      }));
+      await window.index.upsert(batch);
+      // Rejected update and rejected sync must not leave stale NOTED state behind.
+      await window.codeOf(window.index.update(1, { unknown_field: 1 }));
+      await window.codeOf(window.index.sync([]));
+      // Trigger #tidy()/#rewrite() via small writes (> 1000 entries).
+      const small = Array.from({ length: 1100 }, (_, i) =>
+        window.index.upsert({ id: 2000 + i, name: "Extra" }),
+      );
+      await Promise.all(small);
+      await window.index.upsert({ id: 4000, name: "Done" });
+    }, pad);
+    expect(await documents(await kept())).toBe(2201);
+
+    // Abort a multi-chunk #rewrite() on chunk 2, then rewrite again cleanly.
+    const page2 = await kept("faulty");
+    await page2.evaluate(async () => {
+      await window.fault("rewrite_chunk2");
+      const first = Array.from({ length: 1200 }, (_, i) =>
+        window.index.upsert({ id: 5000 + i, name: "More" }),
+      );
+      await Promise.all(first);
+      await window.fault("");
+      const second = Array.from({ length: 2600 }, (_, i) =>
+        window.index.upsert({ id: 7000 + i, name: "Again" }),
+      );
+      await Promise.all(second);
+      await window.index.upsert({ id: 10000, name: "Final" });
+    });
+    expect(await documents(await kept())).toBe(6002);
+  });
+
+  test("queued writes after a faulting read keep existing documents and end memory indexes", async () => {
+    const page = await kept("faulty");
+    const result = await page.evaluate(async () => {
+      await window.index.upsert([
+        { id: 1, name: "Enamel mug" },
+        { id: 2, name: "Steel cup" },
+      ]);
+      // Queue an upsert + update + sync while a concurrent read trips EngineStopped.
+      await window.fault("search_ids");
+      const w1 = window.index.upsert({ id: 3, name: "Camp pot" });
+      const readErr = window.codeOf(window.index.searchIds("mug"));
+      const upd = window.index.update(1, { name: "Blue mug" });
+      const synced = window.index.sync([{ id: 1, name: "Blue mug" }]);
+      const [, err, updateReport, syncReport] = await Promise.all([w1, readErr, upd, synced]);
+      return {
+        err,
+        updated: updateReport.count,
+        missing: updateReport.missing,
+        deleted: syncReport.deleted,
+        found: (await window.index.search("blue")).hits.map((h) => h.id),
+      };
+    });
+    expect(result).toEqual({
+      err: "engine_stopped",
+      updated: 1,
+      missing: [],
+      deleted: 2,
+      found: [1],
+    });
+    expect(await documents(await kept())).toBe(1);
+
+    // In-memory index: faulting read ends the index cleanly so queued writes fail with engine_stopped.
+    const mem = await page.evaluate(async () => {
+      window.index.close();
+      const m = await window.T.createEmpty();
+      await m.upsert({ id: 1, title: "Mug" });
+      await window.fault("search_ids");
+      const [readCode, writeCode] = await Promise.all([
+        window.codeOf(m.searchIds("mug")),
+        window.codeOf(m.upsert({ id: 2, title: "Cup" })),
+      ]);
+      m.close();
+      return [readCode, writeCode];
+    });
+    expect(mem).toEqual(["engine_stopped", "engine_stopped"]);
+  });
+
   test("says what is wrong when its files are not there", async () => {
     const opened = (page: Page) =>
       page.evaluate(() =>

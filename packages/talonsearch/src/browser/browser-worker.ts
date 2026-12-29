@@ -145,7 +145,19 @@ class Index {
   #replaceIfStopped(e: unknown, engine: WasmEngine | undefined): void {
     if (e instanceof EngineStopped && this.#engine === engine) {
       this.#engine = undefined;
-      this.#inTurn(() => this.#restart()).catch(() => {});
+      this.#place = undefined;
+      if (!this.#docs) {
+        this.#end(
+          failure("engine_stopped", "the search engine stopped, and its index was only in memory"),
+        );
+        return;
+      }
+      this.#inTurn(() => {
+        if (this.#engine) {
+          return Promise.resolve();
+        }
+        return this.#restart();
+      }).catch(() => {});
     }
   }
 
@@ -164,9 +176,16 @@ class Index {
       if (this.#docs) {
         engine.note(false);
       }
-      const answer = engine.run(bytes);
-      checked(answer);
-      return { answer, changes: engine.changes() };
+      try {
+        const answer = engine.run(bytes);
+        checked(answer);
+        return { answer, changes: this.#docs ? engine.changes() : [] };
+      } catch (e) {
+        if (!(e instanceof EngineStopped)) {
+          engine.clearChanges();
+        }
+        throw e;
+      }
     });
   }
 
@@ -202,10 +221,11 @@ class Index {
           run(`{"op":"sync_put","sync_id":${id},"docs":${docs}}`);
         }
         const answer = run(`{"op":"sync_commit","sync_id":${id},"allow_empty":${allowEmpty}}`);
-        return { answer, changes: engine.changes() };
+        return { answer, changes: this.#docs ? engine.changes() : [] };
       } catch (e) {
         if (!(e instanceof EngineStopped)) {
           engine.run(encoder.encode(`{"op":"sync_abort","sync_id":${id}}`));
+          engine.clearChanges();
         }
         throw e;
       }
@@ -263,8 +283,14 @@ class Index {
     schema?: string,
   ): Promise<string> {
     if (!this.#docs) {
+      if (!this.#engine) {
+        throw failure(
+          "engine_stopped",
+          "the search engine stopped, and its index was only in memory",
+        );
+      }
       try {
-        return work(this.#engine!)?.answer ?? "";
+        return work(this.#engine)?.answer ?? "";
       } catch (e) {
         if (e instanceof EngineStopped) {
           await this.#restart();
@@ -346,7 +372,7 @@ class Index {
     id: string;
     rewritten: { from: number; to: number };
   }> {
-    let place = this.#place;
+    let place = this.#engine ? this.#place : undefined;
     let engine = place && this.#engine;
     for (;;) {
       const entries: Entries | undefined = await this.#docs!.read(await begin(), place);
@@ -444,7 +470,7 @@ class Index {
       kept.deleteEntries();
       const from = about.last;
       let to = from;
-      for (const command of engine.changes()) {
+      for (const command of engine.allDocuments()) {
         to += 1;
         await kept.add(command, to);
       }
@@ -463,12 +489,17 @@ class Index {
       return;
     }
     const next = new WasmEngine(this.#module, this.#schema);
-    for (const command of engine.changes()) {
+    for (const command of engine.allDocuments()) {
       checked(next.run(command));
       // Lets searches in between.
       await new Promise((resolve) => setTimeout(resolve));
+      if (this.#failed) {
+        return;
+      }
     }
-    this.#engine = next;
+    if (!this.#failed) {
+      this.#engine = next;
+    }
   }
 
   #end(why: Error): void {

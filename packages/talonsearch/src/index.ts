@@ -2,6 +2,7 @@ export { TalonHttpClient, TalonHttpError, TalonIndex, type HttpClientOptions } f
 export { MAX_SAFE_DOC_ID } from "./types.ts";
 export type {
   AnyDoc,
+  BrowserStatsResponse,
   CompleteOptions,
   DocId,
   DocInput,

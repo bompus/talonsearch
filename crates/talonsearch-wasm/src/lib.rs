@@ -153,6 +153,15 @@ pub extern "C" fn note(deleted: bool) {
     }));
 }
 
+/// Clears any pending `note` or in-progress `changes` stream so the next `changes` starts from slot 0.
+#[cfg(target_family = "wasm")]
+#[cfg_attr(target_family = "wasm", no_mangle)]
+#[cfg_attr(target_family = "wasm", expect(unsafe_code, reason = "a function for the page"))]
+pub extern "C" fn clear_changes() {
+    NOTED.set(None);
+    CHANGED.set(None);
+}
+
 /// Without a `note()` before, the changes are all documents of the index. An empty answer ends them.
 #[cfg(target_family = "wasm")]
 #[cfg_attr(target_family = "wasm", no_mangle)]

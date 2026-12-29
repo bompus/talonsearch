@@ -9,6 +9,7 @@ interface Exports {
   documents(): number;
   slots(): number;
   note(deleted: number): void;
+  clear_changes(): void;
   changes(): number;
 }
 
@@ -65,15 +66,32 @@ export class WasmEngine {
     this.#call((e) => e.note(deleted ? 1 : 0));
   }
 
+  /** Clears any noted checkpoint or unfinished change stream. */
+  clearChanges(): void {
+    if (!this.#stopped) {
+      this.#call((e) => e.clear_changes());
+    }
+  }
+
   /** What was written since `note`, or without it all documents, as commands for another index. */
   *changes(): Generator<Uint8Array<ArrayBuffer>> {
-    for (;;) {
-      const command = this.#ask("changes", new Uint8Array());
-      if (command.length === 0) {
-        return;
+    try {
+      for (;;) {
+        const command = this.#ask("changes", new Uint8Array());
+        if (command.length === 0) {
+          return;
+        }
+        yield command.slice();
       }
-      yield command.slice();
+    } finally {
+      this.clearChanges();
     }
+  }
+
+  /** Every live document in the index, ignoring any earlier `note` or aborted stream. */
+  *allDocuments(): Generator<Uint8Array<ArrayBuffer>> {
+    this.clearChanges();
+    yield* this.changes();
   }
 
   /** The answer is in the engine's memory, so read or copy it before the next call. */
