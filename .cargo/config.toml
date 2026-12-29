@@ -1,5 +1,7 @@
 # The C zstd takes its memory from the allocator of the program, as all else does. See
 # crates/talonsearch-core/src/block_zstd/memory.rs, whose test fails without this.
+# In zstd's clevels.h, level 3 uses dfast. Level 9 uses btlazy2 up to 16 KiB and
+# lazy2 above it. Check all four size classes before changing levels or upgrading zstd.
 [env]
-CFLAGS_x86_64-unknown-linux-gnu = "-Dmalloc=talonsearch_c_malloc -Dcalloc=talonsearch_c_calloc -Dfree=talonsearch_c_free"
-CFLAGS_aarch64-unknown-linux-gnu = "-Dmalloc=talonsearch_c_malloc -Dcalloc=talonsearch_c_calloc -Dfree=talonsearch_c_free"
+CFLAGS_x86_64-unknown-linux-gnu = "-Dmalloc=talonsearch_c_malloc -Dcalloc=talonsearch_c_calloc -Dfree=talonsearch_c_free -DZSTD_EXCLUDE_GREEDY_BLOCK_COMPRESSOR -DZSTD_EXCLUDE_LAZY_BLOCK_COMPRESSOR -DZSTD_EXCLUDE_BTOPT_BLOCK_COMPRESSOR -DZSTD_EXCLUDE_BTULTRA_BLOCK_COMPRESSOR"
+CFLAGS_aarch64-unknown-linux-gnu = "-Dmalloc=talonsearch_c_malloc -Dcalloc=talonsearch_c_calloc -Dfree=talonsearch_c_free -DZSTD_EXCLUDE_GREEDY_BLOCK_COMPRESSOR -DZSTD_EXCLUDE_LAZY_BLOCK_COMPRESSOR -DZSTD_EXCLUDE_BTOPT_BLOCK_COMPRESSOR -DZSTD_EXCLUDE_BTULTRA_BLOCK_COMPRESSOR"
