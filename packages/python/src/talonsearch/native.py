@@ -52,7 +52,8 @@ def _resolve_library_path(explicit_path: str | None) -> str:
     # The wheel for a platform has the library in it.
     parents = Path(__file__).resolve().parents
     candidates = [parents[0] / filename]
-    if len(parents) > 4:
+    # Only a checkout has builds. An installed package has folders above it that can belong to others.
+    if [p.name for p in parents[:4]] == ["talonsearch", "src", "python", "packages"]:
         repo_root = parents[4]
         candidates.extend(
             (

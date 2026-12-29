@@ -199,6 +199,25 @@ class TalonPythonClientTest(unittest.TestCase):
                         with self.assertRaisesRegex(FileNotFoundError, "TALONSEARCH_LIB_PATH"):
                             native._resolve_library_path(None)
 
+    def test_an_installed_package_takes_no_library_from_the_folders_above(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="talon_py_above_") as tmp:
+            root = Path(tmp).resolve()
+            build = root / "target/release/libtalonsearch_ffi.so"
+            build.parent.mkdir(parents=True)
+            build.touch()
+            for place, found in (
+                ("venv/Lib/site-packages/talonsearch", "libtalonsearch_ffi.so"),
+                ("packages/python/src/talonsearch", str(build)),
+            ):
+                with (
+                    self.subTest(place),
+                    mock.patch.dict(os.environ, {"TALONSEARCH_LIB_PATH": ""}),
+                    mock.patch.object(sys, "platform", "linux"),
+                    mock.patch.object(native, "__file__", str(root / place / "native.py")),
+                    mock.patch.object(Path, "home", return_value=root),
+                ):
+                    self.assertEqual(native._resolve_library_path(None), found)
+
     def test_a_filter_means_the_same_without_json(self) -> None:
         values = [None, "", " ", "active", "acme", "7", "2024", "a\x00b", 0, 7, 2024, -1, 2**32, 1.5]
         values += [7.0, float("nan"), True, False, [], [7], ["active"], [None]]
