@@ -59,6 +59,15 @@ impl DocRef {
     pub fn names(&self, doc: &DocInput) -> bool {
         self.key.is_empty() || doc.key == self.key
     }
+
+    /// For a message that can go to a log, which a text ID stays out of: it can be an email address.
+    pub fn for_log(id: u64, key: &str) -> String {
+        if key.is_empty() {
+            format!("the ID {id}")
+        } else {
+            "a text ID".into()
+        }
+    }
 }
 
 /// Reads and writes documents, filters and searches in the caller's field names.

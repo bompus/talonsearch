@@ -634,8 +634,8 @@ impl CdcProcessor {
                 io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!(
-                        "doc id={} has an unchanged TOAST value that cannot be recovered (doc not in index and old tuple absent; use REPLICA IDENTITY FULL)",
-                        if id.key.is_empty() { id.id.to_string() } else { id.key.clone() }
+                        "the document with {} has an unchanged TOAST value that cannot be recovered (doc not in index and old tuple absent; use REPLICA IDENTITY FULL)",
+                        DocRef::for_log(id.id, &id.key)
                     ),
                 )
             }))

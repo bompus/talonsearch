@@ -114,9 +114,9 @@ PostgreSQL only sends its changes when it is set up for that. [What each databas
 
 `talonsearch check` lists all that is missing, each with the setting or the statement for it. [Within a second](several-tables.md#within-a-second) has the settings.
 
-### `... returns the ID ... more than once`
+### `... returns the ID ... more than once`, or `a text ID`
 
-A join without `GROUP BY` gives a row for each variant or field. Put the rows of an ID together, or use a subquery for each field, as in [these views](several-tables.md). With `follow`, the document stays as it was until then, and `GET /health` lists the index under `stale`.
+A join without `GROUP BY` gives a row for each variant or field. A text ID is not shown, because it can be an email address: `SELECT id FROM (your query) q GROUP BY id HAVING COUNT(*) > 1` lists them. Put the rows of an ID together, or use a subquery for each field, as in [these views](several-tables.md). With `follow`, the document stays as it was until then, and `GET /health` lists the index under `stale`.
 
 ### `this server's binlog has only what is written here`
 

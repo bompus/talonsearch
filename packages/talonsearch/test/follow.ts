@@ -717,7 +717,7 @@ export function databaseSuite(
       expect(run(good, ["check"], env).json.ok).toBe(true);
       expect(run(good, ["sync"], env).json.indexes[0].written).toBe(2);
       const bad = joined("tag");
-      const why = "returns the ID p2 more than once";
+      const why = "returns a text ID more than once";
       expect(run(bad, ["check"], env).json.indexes[0].error).toContain(why);
       expect(run(bad, ["sync"], env).err).toContain(why);
       // What was there stays.

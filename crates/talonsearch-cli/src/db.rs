@@ -347,9 +347,9 @@ impl Database {
             }
             let doc = reader.read_doc(layout, cell)?;
             if !has_unique_ids && !ids.insert(doc.id) {
-                let id = if doc.key.is_empty() { doc.id.to_string() } else { doc.key };
+                let id = talonsearch_core::DocRef::for_log(doc.id, &doc.key);
                 return Err(fail(format!(
-                    "{label} returns the ID {id} more than once, and an index keeps one row for each; put the rows of an ID together, as with GROUP BY and {}",
+                    "{label} returns {id} more than once, and an index keeps one row for each; put the rows of an ID together, as with GROUP BY and {}",
                     if ignore_case { "GROUP_CONCAT" } else { "string_agg" }
                 )));
             }

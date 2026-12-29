@@ -342,9 +342,9 @@ impl Followed {
             Ok(())
         })?;
         if let Some((id, key)) = twice.iter().next() {
-            let id = if key.is_empty() { &id.to_string() } else { key };
             talonsearch_core::log!(
-                "talonsearch: the query returns the ID {id} more than once, so its document stays as it was; put the rows of an ID together with GROUP BY"
+                "talonsearch: the query returns {} more than once, so its document stays as it was; put the rows of an ID together with GROUP BY",
+                DocRef::for_log(*id, key)
             );
             // Which row is right is not known. The index counts as stale until all can be compared.
             self.compare_soon();
