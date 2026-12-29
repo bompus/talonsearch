@@ -11,7 +11,7 @@ use crate::analyzer::{
 };
 use crate::clock::Ticks;
 use crate::combined::{plain_words, Lists};
-use crate::doc::{FieldMask, FilterSpec, QueryKind, SearchRequest, SearchResponse};
+use crate::doc::{DocInput, FieldMask, FilterSpec, QueryKind, SearchRequest, SearchResponse};
 use crate::fold::shown;
 use crate::keyed::{KeyedMap, KeyedSet};
 use crate::schema::IndexSchema;
@@ -281,7 +281,7 @@ pub(super) fn corrections(
     for mut c in unknown.iter().filter_map(&mut correct) {
         let scopes = unknown.iter().find(|w| w.text == c.word).map(|w| &w.scopes[..]);
         let query = in_any_field(&c.taken_for, scopes.unwrap_or_default());
-        let seen = as_documents_write_it(&parts, schema, &req.filter, query, &c, false)?;
+        let seen = as_documents_write_it(&parts, schema, &req.filter, query, &c, false, |_| {})?;
         // Without a filter, the word is one that every search may show.
         if seen.map(|w| c.taken_for = w).is_some() || req.filter.is_empty() {
             corrected.push(c);
@@ -344,7 +344,7 @@ fn in_any_field(word: &str, scopes: &[Scope<'_>]) -> QueryKind {
 /// nearest to what was typed, with the accents that it mostly has there. The index knows which
 /// documents have a word in any of its forms, but not in which, so `c` can name one that only other
 /// documents have, and it knows no accents. With `soon`, one document decides, and the first place in it
-/// with the form that `c` names, or with one as near.
+/// with the form that `c` names, or with one as near. `each` gets the documents that were read.
 pub(super) fn as_documents_write_it(
     parts: &[Part<'_>],
     schema: &IndexSchema,
@@ -352,6 +352,7 @@ pub(super) fn as_documents_write_it(
     query: QueryKind,
     c: &Correction,
     soon: bool,
+    mut each: impl FnMut(&DocInput),
 ) -> io::Result<Option<String>> {
     // A document that only has a synonym does not have the word.
     let schema = IndexSchema { synonyms: Synonyms::default(), ..schema.clone() };
@@ -375,6 +376,7 @@ pub(super) fn as_documents_write_it(
         let found = search_parts(parts, &schema, &req, false, false)?.hits;
         for doc in found.into_iter().filter_map(|h| h.doc) {
             ticks.look();
+            each(&doc);
             for text in [&doc.title, &doc.code, &doc.body] {
                 if is_done {
                     break;

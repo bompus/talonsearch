@@ -83,6 +83,34 @@ fn near_words_are_named_as_the_allowed_documents_write_them() {
     });
 }
 
+/// Where the first documents that are read have hardly any accents, the other near words come from the index.
+#[test]
+fn near_words_keep_their_accents_and_owners_beside_long_documents() {
+    let plain = "and other things ".repeat(300);
+    let accents = "et été déjà là où ".repeat(300);
+    for (name, long) in [("plain", &plain), ("accents", &accents)] {
+        let texts = ["Café", "Brulée", "Brûle"].map(|word| format!("{word} {long}"));
+        let mut all = docs(&texts.each_ref().map(String::as_str));
+        for (doc, tenant) in all.iter_mut().zip([1, 1, 2]) {
+            doc.tenant_id = tenant;
+        }
+        each(&format!("long_{name}"), &IndexSchema::default(), &all, |engine, place| {
+            let ask = |tenant_id| {
+                let filter = FilterSpec { tenant_id, ..FilterSpec::default() };
+                found(engine, &SearchRequest { filter, ..forgiving("cafq | brulle") }).1
+            };
+            let names = |cafe: &str, brule: &str| {
+                [named("cafq", &[cafe]), named("brulle", &[brule])].concat()
+            };
+            let brule = if long == &plain { "brule" } else { "brulée" };
+            assert_eq!(ask(None), names("café", brule), "{name} {place}");
+            // `brule` is nearer and has the same stem, but only the other one has it.
+            assert_eq!(ask(Some(1)), names("café", "brulée"), "{name} {place}");
+            assert_eq!(ask(Some(2)), named("brulle", &["brûle"]), "{name} {place}");
+        });
+    }
+}
+
 #[test]
 fn words_run_together_or_apart_are_found() {
     let mut texts = vec!["pay by credit card"; 10];
