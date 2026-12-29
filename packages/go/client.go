@@ -262,25 +262,33 @@ type SearchHit struct {
 	Explanation json.RawMessage
 }
 
+type hitFields = struct {
+	Index       string          `json:"index"`
+	ID          json.RawMessage `json:"id"`
+	Score       float32         `json:"score"`
+	Snippet     string          `json:"snippet"`
+	Title       string          `json:"highlighted_title"`
+	Doc         json.RawMessage `json:"doc"`
+	Explanation json.RawMessage `json:"explanation"`
+}
+
 // UnmarshalJSON accepts integer and string IDs.
 func (h *SearchHit) UnmarshalJSON(b []byte) error {
-	var w struct {
-		Index       string          `json:"index"`
-		ID          json.RawMessage `json:"id"`
-		Score       float32         `json:"score"`
-		Snippet     string          `json:"snippet"`
-		Title       string          `json:"highlighted_title"`
-		Doc         json.RawMessage `json:"doc"`
-		Explanation json.RawMessage `json:"explanation"`
-	}
+	var w hitFields
 	if err := json.Unmarshal(b, &w); err != nil {
 		return err
 	}
+	return h.set(w)
+}
+
+func (h *SearchHit) set(w hitFields) error {
 	*h = SearchHit{Index: w.Index, Score: w.Score, Snippet: w.Snippet, HighlightedTitle: w.Title, RawDoc: w.Doc, Explanation: w.Explanation}
 	if len(w.ID) > 0 && w.ID[0] == '"' {
 		if err := json.Unmarshal(w.ID, &h.Key); err != nil {
 			return err
 		}
+	} else if id, err := strconv.ParseUint(string(w.ID), 10, 64); err == nil {
+		h.ID = id
 	} else if err := json.Unmarshal(w.ID, &h.ID); err != nil {
 		return err
 	}
@@ -291,6 +299,42 @@ func (h *SearchHit) UnmarshalJSON(b []byte) error {
 		}
 	}
 	return nil
+}
+
+// Decode a whole page in one pass. Each hit still keeps the original document
+// alongside its typed fields. The public decoder also handles individual hits.
+type searchPage struct {
+	SearchResponse
+	Hits pageHits `json:"hits"`
+}
+
+type pageHits []SearchHit
+
+func (hits *pageHits) UnmarshalJSON(b []byte) error {
+	var fields []hitFields
+	if err := json.Unmarshal(b, &fields); err != nil {
+		return err
+	}
+	if fields == nil {
+		*hits = nil
+		return nil
+	}
+	out := make([]SearchHit, len(fields))
+	for i := range fields {
+		if err := out[i].set(fields[i]); err != nil {
+			return err
+		}
+	}
+	*hits = out
+	return nil
+}
+
+func (p *searchPage) result() *SearchResponse {
+	if p == nil {
+		return nil
+	}
+	p.SearchResponse.Hits = p.Hits
+	return &p.SearchResponse
 }
 
 // MarshalJSON writes the hit in the shape the server sends.
@@ -356,6 +400,7 @@ const (
 )
 
 // eachBatch marshals docs (one document, or a slice) into JSON arrays small enough for one request.
+// send must finish reading the batch before it returns. Both clients marshal it into their own request bytes.
 func eachBatch(docs any, send func(json.RawMessage) error) error {
 	v := reflect.ValueOf(docs)
 	for v.IsValid() && v.Kind() == reflect.Pointer && !v.IsNil() && v.Elem().Kind() == reflect.Slice {
@@ -375,7 +420,7 @@ func eachBatch(docs any, send func(json.RawMessage) error) error {
 			return nil
 		}
 		buf.WriteByte(']')
-		err := send(append(json.RawMessage(nil), buf.Bytes()...))
+		err := send(buf.Bytes())
 		buf.Reset()
 		count = 0
 		return err
@@ -924,6 +969,28 @@ func (c *TalonHttpClient) maintain(ctx context.Context, route string, threads in
 func (c *TalonHttpClient) doJSON(ctx context.Context, method, route string, reqBody, out any) error {
 	body, _, err := c.send(ctx, method, route, reqBody, "application/json")
 	if err == nil && out != nil && len(body) > 0 {
+		switch dst := out.(type) {
+		case *SearchResponse:
+			var page searchPage
+			if json.Unmarshal(body, &page) == nil {
+				*dst = *page.result()
+				return nil
+			}
+		case *MultiSearchResponse:
+			var pages struct {
+				Results []searchPage `json:"results"`
+			}
+			if json.Unmarshal(body, &pages) == nil {
+				if pages.Results != nil {
+					dst.Results = make([]SearchResponse, len(pages.Results))
+					for i := range pages.Results {
+						dst.Results[i] = *pages.Results[i].result()
+					}
+				}
+				return nil
+			}
+		}
+		// For malformed replies, keep the error of the public response type.
 		return json.Unmarshal(body, out)
 	}
 	return err

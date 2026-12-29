@@ -2,10 +2,12 @@ package talonsearch
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -511,5 +513,88 @@ func TestFieldsKeepTheirOrder(t *testing.T) {
 	}
 	if fields.with("code") != "uuid" || fields.with("customer") != "" {
 		t.Fatalf("%+v", fields)
+	}
+}
+
+type delayedRequests []*http.Request
+
+func (requests *delayedRequests) RoundTrip(r *http.Request) (*http.Response, error) {
+	*requests = append(*requests, r)
+	resp := &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader("{}")), Request: r}
+	if r.URL.Path != "/again" {
+		resp.StatusCode = http.StatusTemporaryRedirect
+		resp.Header.Set("Location", "/again")
+		r.Body.Close()
+	}
+	return resp, nil
+}
+
+func TestBatchBodiesSurviveEarlyResponseAndRedirect(t *testing.T) {
+	var requests delayedRequests
+	c := NewTalonHttpClient("http://example.invalid", WithHTTPClient(&http.Client{Transport: &requests}))
+	docs := make([]int, maxBatchDocs+1)
+	for i := range docs {
+		docs[i] = i
+	}
+	if _, err := c.Upsert(context.Background(), "test", docs); err != nil {
+		t.Fatal(err)
+	}
+	if len(requests) != 4 {
+		t.Fatal(len(requests))
+	}
+	for i, r := range requests {
+		part := docs[:maxBatchDocs]
+		if i >= 2 {
+			part = docs[maxBatchDocs:]
+		}
+		want, err := json.Marshal(part)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := r.GetBody()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, reader := range []io.ReadCloser{r.Body, body} {
+			got, err := io.ReadAll(reader)
+			reader.Close()
+			if err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("body of request %d changed, got %d bytes, want %d, err %v", i, len(got), len(want), err)
+			}
+		}
+	}
+}
+
+type fixedReply string
+
+func (s fixedReply) RoundTrip(r *http.Request) (*http.Response, error) {
+	r.Body.Close()
+	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(s))), Request: r}, nil
+}
+
+func TestSearchReplyMatchesIndividualHits(t *testing.T) {
+	for _, raw := range []string{
+		`{}`, `{"hits":[]}`, `{"hits":null}`,
+		`{"hits":[{"index":"a","id":18446744073709551615,"doc":{"id":7,"title":"a","extra":true},"score":1.25,"snippet":"s","highlighted_title":"t","explanation":{"foo":1}},{"index":"b","id":"a-1","doc":{"id":"a-1"}},{"id":0},{"id":null,"doc":null}],"total_hits":4,"next":[1,"x"],"profile":{},"corrected":[],"did_you_mean":"b","facets":{},"no_hits":{}}`,
+		`{"hits":[{"id":2,"doc":"x"},{"id":3,"doc":{"id":4,"body":7}}]}`,
+		`{"hits":[{"id":1,"snippet":"s"}],"hits":[{"id":2}]}`,
+		`{"hits":[{}]}`, `{"hits":[{"id":-1}]}`, `{"hits":[{"id":1.5}]}`, `{"hits":[{"id":18446744073709551616}]}`,
+		`{"hits":[{"id":3,"score":"wrong"}]}`, `{"hits":[null]}`, `{"hits":false}`, `{"hits":`,
+	} {
+		var want SearchResponse
+		err := json.Unmarshal([]byte(raw), &want)
+		c := NewTalonHttpClient("http://example.invalid", WithHTTPClient(&http.Client{Transport: fixedReply(raw)}))
+		got, e := c.SearchIndexes(context.Background(), []string{"a", "b"}, "test", nil)
+		if fmt.Sprint(e) != fmt.Sprint(err) || (e == nil && !reflect.DeepEqual(got, &want)) {
+			t.Fatalf("%s: got %+v, %v; want %+v, %v", raw, got, e, want, err)
+		}
+		multi := `{"results":[{},` + raw + `]}`
+		var answers MultiSearchResponse
+		err = json.Unmarshal([]byte(multi), &answers)
+		c = NewTalonHttpClient("http://example.invalid", WithHTTPClient(&http.Client{Transport: fixedReply(multi)}))
+		batch, e := c.MultiSearch(context.Background(), "test", nil)
+		if fmt.Sprint(e) != fmt.Sprint(err) || (e == nil && !reflect.DeepEqual(batch, &answers)) {
+			t.Fatalf("multi %s: got %+v, %v; want %+v, %v", raw, batch, e, answers, err)
+		}
 	}
 }

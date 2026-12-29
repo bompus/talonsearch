@@ -885,8 +885,20 @@ func takeAnswer(api *C.talon_api_t, cResp *C.char) (*ffiResponse, error) {
 // readAnswer gives an error when the answer says what is wrong.
 func readAnswer(raw string) (*ffiResponse, error) {
 	var resp ffiResponse
-	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
-		return nil, err
+	var reply struct {
+		*ffiResponse
+		Search *searchPage `json:"search"`
+	}
+	reply.ffiResponse = &resp
+	b := []byte(raw)
+	if json.Unmarshal(b, &reply) == nil {
+		resp.Search = reply.Search.result()
+	} else {
+		// Keep the public response type's errors for malformed replies.
+		resp = ffiResponse{}
+		if err := json.Unmarshal(b, &resp); err != nil {
+			return nil, err
+		}
 	}
 	if !resp.OK {
 		if resp.Error == "" {
