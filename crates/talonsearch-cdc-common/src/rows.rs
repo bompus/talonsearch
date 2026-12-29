@@ -117,8 +117,8 @@ fn invalid(msg: String) -> io::Error {
 #[derive(Debug, Clone)]
 pub struct RowReader {
     mapper: Arc<DocMapper>,
-    /// `(column, required)`.
-    wanted: Vec<(String, bool)>,
+    /// `(column, required, kind of filter)`.
+    wanted: Vec<(String, bool, Option<FieldKind>)>,
     soft_delete_col: Option<String>,
 }
 
@@ -140,7 +140,15 @@ impl RowLayout {
 impl RowReader {
     /// Reads rows in the shape described by the index's own schema.
     pub fn for_index(mapper: &Arc<DocMapper>, soft_delete_col: Option<String>) -> Self {
-        Self { mapper: Arc::clone(mapper), wanted: mapper.source_columns(), soft_delete_col }
+        let wanted = mapper
+            .source_columns()
+            .into_iter()
+            .map(|(name, required)| {
+                let kind = mapper.kind_of(&name);
+                (name, required, kind)
+            })
+            .collect();
+        Self { mapper: Arc::clone(mapper), wanted, soft_delete_col }
     }
 
     /// Column names to select from a table that has `have`, in a stable order.
@@ -189,7 +197,28 @@ impl RowReader {
     }
 
     fn places(&self, label: &str, have: &[Column], ignore_case: bool) -> io::Result<RowLayout> {
+        // The first occurrence wins, including when two names differ only in case.
+        let positions = (have.len() > 32).then(|| {
+            let mut positions = std::collections::HashMap::with_capacity(have.len());
+            for (i, column) in have.iter().enumerate() {
+                let name = if ignore_case {
+                    Cow::Owned(column.name.to_ascii_lowercase())
+                } else {
+                    Cow::Borrowed(column.name.as_str())
+                };
+                positions.entry(name).or_insert(i);
+            }
+            positions
+        });
         let find = |name: &str| {
+            if let Some(positions) = &positions {
+                return if ignore_case {
+                    positions.get(name.to_ascii_lowercase().as_str())
+                } else {
+                    positions.get(name)
+                }
+                .copied();
+            }
             have.iter().position(|c| {
                 if ignore_case {
                     c.name.eq_ignore_ascii_case(name)
@@ -202,22 +231,17 @@ impl RowReader {
             let names: Vec<&str> = have.iter().map(|c| c.name.as_str()).collect();
             invalid(format!("{label} has no column `{name}` (it has {})", names.join(", ")))
         };
+        let id = self.mapper.id_name();
         let mut cols = Vec::with_capacity(self.wanted.len());
-        for (name, required) in &self.wanted {
+        for (name, required, kind) in &self.wanted {
             match find(name) {
                 Some(i) => {
                     let kind = match have[i].kind {
                         // An ID keeps its exact text, which deletes and updates arrive with.
-                        _ if name == self.mapper.id_name() => ColumnKind::Text,
-                        ColumnKind::Text if self.mapper.kind_of(name).is_some() => {
-                            ColumnKind::TextOrList
-                        }
+                        _ if name == id => ColumnKind::Text,
+                        ColumnKind::Text if kind.is_some() => ColumnKind::TextOrList,
                         // MySQL has `tinyint(1)` for yes and no, and for small numbers.
-                        ColumnKind::Bool
-                            if self.mapper.kind_of(name) == Some(FieldKind::Number) =>
-                        {
-                            ColumnKind::Number
-                        }
+                        ColumnKind::Bool if *kind == Some(FieldKind::Number) => ColumnKind::Number,
                         kind => kind,
                     };
                     cols.push((i, Column { name: name.clone(), kind }));
@@ -226,7 +250,6 @@ impl RowReader {
                 None => {}
             }
         }
-        let id = self.mapper.id_name();
         let id = find(id).ok_or_else(|| missing(id))?;
         let soft_delete = match &self.soft_delete_col {
             Some(c) => Some(find(c).ok_or_else(|| missing(c))?),
@@ -272,8 +295,8 @@ impl RowReader {
             None => previous,
         };
         let prefix = number.map_or_else(String::new, |n| format!("row {n}: "));
-        let Some((name, _)) =
-            self.wanted.iter().find(|(name, _)| why.starts_with(&format!("`{name}` ")))
+        let Some((name, ..)) =
+            self.wanted.iter().find(|(name, ..)| why.starts_with(&format!("`{name}` ")))
         else {
             let problem = if why.starts_with("its stored fields cannot be read") {
                 "cannot read stored fields for this update; send the whole document"
@@ -344,6 +367,22 @@ mod tests {
     use super::*;
     use serde_json::json;
     use talonsearch_core::IndexSchema;
+
+    #[test]
+    fn wide_layouts_keep_the_first_matching_column() {
+        let schema = serde_json::from_value(json!({"fields":{"name":"title"}})).unwrap();
+        let reader = RowReader::for_index(&Arc::new(DocMapper::new(&schema)), None);
+        let mut columns: Vec<_> =
+            (0..40).map(|i| Column { name: format!("c{i}"), kind: ColumnKind::Text }).collect();
+        columns[1].name = "NAME".into();
+        columns[2].name = "name".into();
+        columns[39] = Column { name: "id".into(), kind: ColumnKind::Number };
+        for (ignore_case, expected) in [(true, 1), (false, 2)] {
+            let layout = reader.layout("t", &columns, ignore_case).unwrap();
+            assert_eq!(layout.id_index(), 39);
+            assert!(reader.any_column(&layout, |i| i == expected));
+        }
+    }
 
     #[test]
     fn a_list_of_postgresql_becomes_one_of_json() {

@@ -332,7 +332,7 @@ impl DocMapper {
 
     /// What the values of a `filter`, `number` or `date` are.
     pub fn kind_of(&self, name: &str) -> Option<own::FieldKind> {
-        self.fields.kind_of(name)
+        self.fields.at(self.field_position(name)?)?.1.kind
     }
 
     /// The different values that a document has in a field to filter by, as `plain_values` gives them.
