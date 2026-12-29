@@ -73,6 +73,24 @@ fn damaged(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("infix.zst is damaged: {what}"))
 }
 
+/// A length of 255 can stand for a much longer word. Read just the block lengths
+/// before making room for the text. What follows it is one varint per spelling.
+fn check_long_part(packed: &[u8], size: u64, count: usize) -> io::Result<()> {
+    use std::io::Read;
+    let mut input = zstd::Decoder::with_buffer(packed)?.take(size);
+    let mut text = 0u32;
+    for _ in 0..count.div_ceil(FC_BLOCK) {
+        text = text
+            .checked_add(crate::dict::read_varint_stream(&mut input)?)
+            .ok_or_else(|| damaged("the word offsets overflow"))?;
+    }
+    let remaining = input.limit().saturating_sub(u64::from(text));
+    if !(count as u64..=5 * count as u64).contains(&remaining) {
+        return Err(damaged("a part has a wrong length for its blocks"));
+    }
+    Ok(())
+}
+
 /// The spellings of an open segment.
 #[derive(Debug)]
 pub struct InfixDict {
@@ -151,8 +169,8 @@ impl InfixDict {
 
     fn keys(&self) -> &BlockKeys {
         let read = || {
-            let raw = unpack_part(self.section(1)?)?;
             let blocks = self.block_count();
+            let raw = zstd::bulk::decompress(self.section(1)?, blocks * 10)?;
             if raw.len() != blocks * 10 {
                 return Err(damaged("the list of its blocks has a wrong length"));
             }
@@ -178,11 +196,22 @@ impl InfixDict {
         }
         let packed = self.file.try_slice(self.sections[2].start + start, end - start)?;
         let size = zstd::zstd_safe::get_frame_content_size(packed).ok().flatten();
-        let most = packed.len() as u64 * MOST_PER_PACKED_BYTE as u64;
-        let size = size.filter(|&size| size <= most);
-        let size = size.ok_or_else(|| damaged("a part has no size that it can have"))?;
-        let raw = unpacker.decompress(packed, size as usize)?;
         let count = (self.count - at * PART_BLOCKS * FC_BLOCK).min(PART_BLOCKS * FC_BLOCK);
+        let blocks = count.div_ceil(FC_BLOCK);
+        let most = packed.len().saturating_mul(MOST_PER_PACKED_BYTE);
+        let size = size.filter(|&size| size <= most as u64);
+        let size = size.ok_or_else(|| damaged("a part has no size that it can have"))?;
+        // With short words each has at most 255 bytes and three u32 varints.
+        if size > (count * (255 + 15) + blocks * 5) as u64 {
+            if let Some(keys) = self.keys.get() {
+                let start = at * PART_BLOCKS;
+                if !keys.longest[start..start + blocks].contains(&u8::MAX) {
+                    return Err(damaged("a part is too large for its words"));
+                }
+            }
+            check_long_part(packed, size, count)?;
+        }
+        let raw = unpacker.decompress(packed, size as usize)?;
         let mut cur = 0;
         let mut block_ends = vec![0];
         for _ in 0..count.div_ceil(FC_BLOCK) {
@@ -706,6 +735,20 @@ pub(crate) mod tests {
                 assert_eq!(infix.lookup(word), Some(*spelling));
             }
         }
+    }
+
+    #[test]
+    fn a_part_cannot_hold_more_text_than_its_blocks() {
+        let packed = super::pack_checked(&[0; 1024]).unwrap();
+        assert!(super::check_long_part(&packed, 1024, 1).is_err());
+        let all = BTreeMap::from([(vec![b'a'; 1024], Spelling::new(1, false))]);
+        let infix = open(&all, "long_spelling");
+        assert_eq!(infix.lookup(&[b'a'; 1024]), Some(Spelling::new(1, false)));
+        let other = open(&all, "short_block");
+        let mut keys = super::BlockKeys::default();
+        keys.longest.push(10);
+        other.keys.set(keys).unwrap();
+        assert!(other.read_part(&mut super::Decompressor::new().unwrap(), 0).is_err());
     }
 
     #[test]

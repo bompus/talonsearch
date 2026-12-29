@@ -556,7 +556,7 @@ fn read_u32_stream<R: Read>(r: &mut R) -> io::Result<u32> {
     Ok(u32::from_le_bytes(b))
 }
 
-fn read_varint_stream<R: Read>(r: &mut R) -> io::Result<u32> {
+pub(crate) fn read_varint_stream<R: Read>(r: &mut R) -> io::Result<u32> {
     let mut result = 0u32;
     let mut shift = 0u32;
     let mut byte = [0u8; 1];
