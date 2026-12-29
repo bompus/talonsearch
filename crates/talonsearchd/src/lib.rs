@@ -3003,6 +3003,26 @@ pub fn free_memory_soon() {
     talonsearch_core::set_memory_sweep(bun_malloc::mi_on_thread_idle);
 }
 
+/// Grows the process file-descriptor table to at least 256 slots once at startup so the first burst
+/// of 64+ concurrent connections does not hit an in-kernel table expansion stall. Best-effort: skips
+/// on error or a lower `RLIMIT_NOFILE`, retains zero extra descriptors, and never overwrites a live fd.
+#[cfg(target_os = "linux")]
+fn presize_fd_table(fd: RawFd) -> Option<RawFd> {
+    use std::os::fd::FromRawFd;
+    #[expect(
+        unsafe_code,
+        reason = "F_DUPFD_CLOEXEC allocates a new cloexec fd >= 255 without touching existing fds"
+    )]
+    let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 255) };
+    if dup >= 0 {
+        #[expect(unsafe_code, reason = "dup is a newly created fd owned exclusively here")]
+        let _owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(dup) };
+        Some(dup)
+    } else {
+        None
+    }
+}
+
 /// Opens every index under `data_dir` and serves HTTP until the listeners stop. Prints `READY` to
 /// stdout once listening.
 pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
@@ -3067,6 +3087,12 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
     let unix = http_unix.as_deref().map(listen_unix).transpose()?;
     #[cfg(unix)]
     listeners_desc.extend(http_unix.map(|path| format!("unix://{}", path.display())));
+    #[cfg(target_os = "linux")]
+    if let Some(fd) =
+        tcp.as_ref().map(AsRawFd::as_raw_fd).or_else(|| unix.as_ref().map(|(l, _)| l.as_raw_fd()))
+    {
+        let _ = presize_fd_table(fd);
+    }
     // Its threads keep the indexes open, so not before the addresses are taken either.
     let runtime = ServerRuntime::start(Arc::clone(&reg))?;
 
@@ -3132,6 +3158,33 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn presize_fd_table_grows_table_without_leaking_descriptors() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut rlim = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        #[expect(unsafe_code, reason = "getrlimit reads the current process soft fd limit")]
+        let got_limit = unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut rlim) } == 0;
+        let dup = presize_fd_table(listener.as_raw_fd());
+        if got_limit && rlim.rlim_cur <= 255 {
+            assert!(dup.is_none(), "expected None when RLIMIT_NOFILE <= 255, got {dup:?}");
+            return;
+        }
+        let dup = dup.expect("F_DUPFD_CLOEXEC should succeed when RLIMIT_NOFILE > 255");
+        assert!(dup >= 255, "expected dup >= 255, got {dup}");
+        // Compare socket identity so concurrent tests reusing `dup` for another fd do not flake.
+        let listener_target = fs::read_link(format!("/proc/self/fd/{}", listener.as_raw_fd())).ok();
+        let dup_target = fs::read_link(format!("/proc/self/fd/{dup}")).ok();
+        assert!(
+            dup_target.is_none() || dup_target != listener_target,
+            "temporary duplicate fd {dup} still refers to listener ({dup_target:?})"
+        );
+        let status = fs::read_to_string("/proc/self/status").unwrap();
+        let fd_size: usize =
+            status.lines().find_map(|l| l.strip_prefix("FDSize:")).unwrap().trim().parse().unwrap();
+        assert!(fd_size >= 256, "expected FDSize >= 256 after presize_fd_table, got {fd_size}");
+    }
 
     #[cfg(unix)]
     #[test]
