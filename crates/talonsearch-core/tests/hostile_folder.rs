@@ -203,6 +203,70 @@ mod links {
         assert_eq!(fs::read(old.join("manifest.json")).unwrap(), old_manifest);
     }
 
+    #[test]
+    fn open_and_current_upgrade_reject_symlinked_state_and_wal_without_mutating() {
+        for via_upgrade in [false, true] {
+            let label = if via_upgrade { "upgrade" } else { "open" };
+            let call = |root: &Path| {
+                if via_upgrade {
+                    TalonEngine::upgrade(root).map(|_| ())
+                } else {
+                    TalonEngine::open(root).map(|_| ())
+                }
+            };
+
+            // (1) state.shm symlinked to a valid state.shm with same generation and higher wal_offset,
+            // with l0.wal removed: must fail before creating l0.wal or bumping manifest.json.
+            let dir = TempDir::new(&format!("open_shm_{label}"));
+            let (outside, root) = (dir.0.join("outside"), dir.0.join("index"));
+            fs::create_dir(&outside).unwrap();
+            make(&root, "mug");
+            let mut fake_shm = fs::read(root.join("state.shm")).unwrap();
+            let offset = u64::from_le_bytes(fake_shm[16..24].try_into().unwrap());
+            fake_shm[16..24].copy_from_slice(&(offset + 4096).to_le_bytes());
+            fs::write(outside.join("state.shm"), &fake_shm).unwrap();
+            fs::remove_file(root.join("state.shm")).unwrap();
+            fs::remove_file(root.join("l0.wal")).unwrap();
+            symlink("../outside/state.shm", root.join("state.shm")).unwrap();
+            let manifest_before = fs::read(root.join("manifest.json")).unwrap();
+            let outside_before = files(&outside);
+            let err = call(&root).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{label}: {err}");
+            assert_eq!(fs::read(root.join("manifest.json")).unwrap(), manifest_before, "{label}");
+            assert!(!root.join("l0.wal").exists(), "{label}: l0.wal should not be created");
+            assert_eq!(files(&outside), outside_before, "{label}");
+
+            // (2) l0.wal symlinked to a FIFO: must fail immediately without opening/reading it.
+            // Bounded on a worker thread so a regression fails promptly instead of blocking forever.
+            let dir = TempDir::new(&format!("open_wal_fifo_{label}"));
+            let (outside, root) = (dir.0.join("outside"), dir.0.join("index"));
+            fs::create_dir(&outside).unwrap();
+            make(&root, "mug");
+            let fifo = outside.join("pipe.wal");
+            let mk = std::process::Command::new("mkfifo").arg(&fifo).status().unwrap();
+            assert!(mk.success(), "mkfifo failed");
+            fs::remove_file(root.join("l0.wal")).unwrap();
+            symlink("../outside/pipe.wal", root.join("l0.wal")).unwrap();
+            let manifest_before = fs::read(root.join("manifest.json")).unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let root_for_thread = root.clone();
+            std::thread::spawn(move || {
+                let res = if via_upgrade {
+                    TalonEngine::upgrade(&root_for_thread).map(|_| ())
+                } else {
+                    TalonEngine::open(&root_for_thread).map(|_| ())
+                };
+                let _ = tx.send(res);
+            });
+            let res = rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap_or_else(|_| panic!("{label}: opening symlinked FIFO l0.wal blocked"));
+            let err = res.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{label}: {err}");
+            assert_eq!(fs::read(root.join("manifest.json")).unwrap(), manifest_before, "{label}");
+        }
+    }
+
     fn copy_dir(from: &Path, to: &Path) {
         fs::create_dir(to).unwrap();
         for file in fs::read_dir(from).unwrap() {

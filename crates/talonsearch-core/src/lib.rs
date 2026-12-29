@@ -944,6 +944,8 @@ impl TalonEngine {
         let mapper = EngineCore::read_mapper(root_dir, &schema)?;
         let shm_path = root_dir.join("state.shm");
         let (snapshot, shm_writer, shm_reader) = if writable {
+            own_file::check_regular_if_present(&shm_path)?;
+            own_file::check_regular_if_present(&root_dir.join("l0.wal"))?;
             let mut s =
                 EngineCore::load_snapshot_from_manifest(root_dir, &schema, Access::Write, None)?;
             // The WAL may be new, or may have replaced another just before a failure. Its name must
