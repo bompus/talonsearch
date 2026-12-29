@@ -2472,6 +2472,7 @@ fn encode_final_sharded<'a>(
                         title_metas.push((term, meta));
                     }
                 }
+                forms.iter_mut().for_each(NewForms::give_back);
             }
             let (postings, positions) = lists.take();
             let (title_postings, title_positions) = title_lists.take();

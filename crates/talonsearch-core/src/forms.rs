@@ -536,6 +536,9 @@ impl<'a> WordForms<'a> {
     }
 }
 
+/// How many entries the lists of `NewForms` keep room for between two words.
+const KEPT_ROOM: usize = 4096;
+
 /// Gathers the spellings of the documents of a list in its order, and packs them. It is told which
 /// spelling most of them may have, and keeps only what differs from that.
 #[derive(Default)]
@@ -552,6 +555,15 @@ impl NewForms {
         (self.usual, self.docs) = (usual, 0);
         self.without.clear();
         self.others.clear();
+    }
+
+    /// To call after a word. Each thread has such lists, and those of a common word take a few MiB, which
+    /// it would keep to the end.
+    pub(crate) fn give_back(&mut self) {
+        self.without.clear();
+        self.without.shrink_to(KEPT_ROOM);
+        self.others.clear();
+        self.others.shrink_to(KEPT_ROOM);
     }
 
     /// The next document, which has only the usual spelling.
