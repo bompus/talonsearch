@@ -81,7 +81,7 @@ fn write_hit(out: &mut Vec<u8>, hit: &SearchHit, mapper: &DocMapper) {
 #[inline(never)]
 fn write_doc(out: &mut Vec<u8>, doc: &DocInput, mapper: &DocMapper) {
     let start = out.len();
-    mapper.each_sent(doc, |name, sent| match sent {
+    mapper.each_sent(doc, |_, name, sent| match sent {
         Sent::Number(number) => write_number(out, name, number),
         Sent::Text(text) => write_text(out, name, text),
         Sent::Other { named: Some(named), .. } => {

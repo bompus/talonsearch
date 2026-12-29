@@ -819,7 +819,7 @@ impl DocMapper {
 
     /// Calls `each` with every value of a document as it was sent, in the order of the list, and with the JSON of
     /// its name and the colon.
-    pub(crate) fn each_sent(&self, doc: &DocInput, mut each: impl FnMut(&str, Sent<'_>)) {
+    pub(crate) fn each_sent(&self, doc: &DocInput, mut each: impl FnMut(&str, &str, Sent<'_>)) {
         let mut places = [(0, 0); FEW_FIELDS];
         let all = self.kept_places(&doc.extra, &mut places).is_none().then(|| Kept::of(doc));
         for (at, ((name, role), json)) in self.fields.iter().zip(&self.names).enumerate() {
@@ -831,7 +831,7 @@ impl DocMapper {
                 }),
             };
             if let Some(sent) = self.sent(doc, kept, at, role) {
-                each(json, sent);
+                each(name, json, sent);
             }
         }
     }
@@ -864,8 +864,22 @@ impl DocMapper {
 
     /// The value of the field `name` as it was sent, or null.
     pub fn value_of(&self, doc: &DocInput, name: &str) -> Value {
-        let field = self.fields.place_of(name, 0).and_then(|at| Some((at, self.fields.at(at)?.1)));
-        match field.and_then(|(at, role)| self.sent(doc, Kept::of(doc).get(name), at, role)) {
+        let field = self.field_position(name).and_then(|at| Some((at, self.fields.at(at)?.1)));
+        let kept = |at: usize| {
+            let mut places = [(0, 0); FEW_FIELDS];
+            if self.kept_places(&doc.extra, &mut places).is_some() {
+                let (start, end) = places[at];
+                if end == 0 {
+                    return None;
+                }
+                let start = start as usize + self.names[at].len() - 1;
+                return Some(Sent::Other { json: &doc.extra[start..end as usize], named: None });
+            }
+            let fields = fields_of(&doc.extra).ok()?;
+            let (_, json) = fields.iter().rfind(|(own, _)| own == name)?;
+            Some(Sent::Other { json, named: None })
+        };
+        match field.and_then(|(at, role)| self.sent(doc, kept(at), at, role)) {
             Some(Sent::Number(number)) => number.into(),
             Some(Sent::Text(text)) => text.into(),
             Some(Sent::Other { json, .. }) => serde_json::from_str(json).unwrap_or_default(),
@@ -1542,13 +1556,14 @@ struct Written<'a>(&'a DocMapper, &'a DocInput);
 impl Serialize for Written<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let Self(mapper, doc) = self;
-        let kept = Kept::of(doc);
         let mut out = s.serialize_map(None)?;
-        for (at, (name, role)) in mapper.fields.iter().enumerate() {
-            if let Some(sent) = mapper.sent(doc, kept.get(name), at, role) {
-                out.serialize_entry(name, &sent)?;
+        let mut result = Ok(());
+        mapper.each_sent(doc, |name, _, sent| {
+            if result.is_ok() {
+                result = out.serialize_entry(name, &sent);
             }
-        }
+        });
+        result?;
         out.end()
     }
 }
@@ -1558,12 +1573,22 @@ struct Kept<'a>(Vec<(Cow<'a, str>, &'a str)>);
 
 impl<'a> Kept<'a> {
     fn of(doc: &'a DocInput) -> Self {
-        Self(fields_of(&doc.extra).unwrap_or_default())
+        let mut fields = fields_of(&doc.extra).unwrap_or_default();
+        // The writer already orders these by name. Keep equal names in their original order.
+        if fields.len() > FEW_FIELDS {
+            fields.sort_by(|a, b| a.0.cmp(&b.0));
+        }
+        Self(fields)
     }
 
     /// Of two equal names the last one counts, as for every reader of JSON.
     fn get(&self, name: &str) -> Option<Sent<'a>> {
-        let (_, json) = self.0.iter().rfind(|(own, _)| own == name)?;
+        let (_, json) = if self.0.len() > FEW_FIELDS {
+            let end = self.0.partition_point(|(own, _)| &**own <= name);
+            self.0.get(end.checked_sub(1)?).filter(|(own, _)| own == name)?
+        } else {
+            self.0.iter().rfind(|(own, _)| own == name)?
+        };
         Some(Sent::Other { json, named: None })
     }
 }
@@ -1695,6 +1720,22 @@ mod tests {
         assert_eq!(mapper.value_of(&docs[0], "f259"), 4);
         let bad = mapper.parse_docs(br#"{"id":false,"wrong":1}"#).unwrap_err();
         assert!(bad.contains("unknown field `wrong`"), "{bad}");
+    }
+
+    #[test]
+    fn wide_stored_rows_keep_the_last_equal_name_and_the_order_of_the_list() {
+        let names: Vec<_> = (0..64).map(|i| format!("f{i}")).collect();
+        let fields = FieldList::new(names.iter().map(|s| (s.as_str(), "keep"))).unwrap();
+        let mapper = DocMapper::new(&IndexSchema { fields, ..Default::default() });
+        let pairs: Vec<_> = names.iter().rev().map(|s| format!(r#""{s}":1"#)).collect();
+        let doc = DocInput {
+            id: 3,
+            extra: format!(r#"{{{},"f0":2}}"#, pairs.join(",")),
+            ..Default::default()
+        };
+        let written = serde_json::to_string(&Written(&mapper, &doc)).unwrap();
+        assert!(written.starts_with(r#"{"id":3,"f0":2,"f1":1,"f2":1,"#));
+        assert_eq!(mapper.value_of(&doc, "f63"), 1);
     }
 
     /// Random lists with every word, and random documents.
