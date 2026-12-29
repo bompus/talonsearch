@@ -13,7 +13,7 @@ use super::{documents, has_work_for_threads, near, Cutoff};
 use crate::analyzer::{lowercase, Analyzer};
 use crate::clock::{Clock, Ticks};
 use crate::codec::DecodedPosBlock;
-use crate::combined::simplified;
+use crate::combined::simplified_with;
 use crate::doc::{FieldMask, FieldWeights, QueryKind, SearchRequest, SimilarWords, SortBy};
 use crate::memtable::{count_field_tfs, L0Exclude, L0Hit, L0Memtable};
 use crate::schema::IndexSchema;
@@ -91,7 +91,8 @@ impl MatchingIds {
         let clock = &req.clock();
         let (segments, dead, l0) = (&snap.segments, &snap.tombstones, &snap.l0);
         all_of(&snap, clock).check_filter(req)?;
-        let req = simplified(req).map_or(Cow::Borrowed(req), Cow::Owned);
+        let req = simplified_with(req, super::typed::is_on(schema, req))
+            .map_or(Cow::Borrowed(req), Cow::Owned);
         let near::Found { near, similar, apart } = if req.allow_typos {
             near::find(&[all_of(&snap, clock)], schema, &req)?
         } else {

@@ -194,7 +194,7 @@ fn simplify(query: QueryKind) -> QueryKind {
 
 /// `req` as a search of another kind where it finds the same with the same scores, and otherwise
 /// without needless groups. `None` when it is of another kind already.
-pub(crate) fn simplified(req: &SearchRequest) -> Option<SearchRequest> {
+pub(crate) fn simplified_with(req: &SearchRequest, typed_on: bool) -> Option<SearchRequest> {
     let QueryKind::Combined { highlight, .. } = &req.query else {
         let is_cut = matches!(&req.query, QueryKind::Phrase { terms, open_end: true, .. } if terms.len() == 1);
         return is_cut
@@ -222,8 +222,9 @@ pub(crate) fn simplified(req: &SearchRequest) -> Option<SearchRequest> {
     }
     let changes = match &req.query {
         QueryKind::Combined { .. } | QueryKind::MatchAll => false,
-        // An explanation has the parts of a combined search.
-        QueryKind::Terms { .. } | QueryKind::Phrase { .. } => req.explain,
+        // An explanation has the parts of a combined search, and combined searches do not rank by typed form.
+        QueryKind::Terms { .. } => req.explain || typed_on,
+        QueryKind::Phrase { .. } => req.explain,
         // Alone, all words that a pattern stands for count, and in a combined search the best.
         _ => true,
     };
@@ -233,6 +234,11 @@ pub(crate) fn simplified(req: &SearchRequest) -> Option<SearchRequest> {
     }
     req.query.set_highlight(*highlight);
     Some(req)
+}
+
+#[cfg(test)]
+pub(crate) fn simplified(req: &SearchRequest) -> Option<SearchRequest> {
+    simplified_with(req, false)
 }
 
 /// Calls `each` with the plain words of every list, whether they are left out, and what `none` of the

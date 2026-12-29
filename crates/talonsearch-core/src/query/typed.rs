@@ -256,6 +256,36 @@ mod tests {
                 let req = SearchRequest { query, ..SearchRequest::default() };
                 assert_eq!(engine.search(&req).unwrap().hits[0].id, first, "{word} {in_memory}");
             }
+            // A combined query that simplifies to Terms must keep identical hits and scores with or without explain.
+            let combined = QueryKind::Combined {
+                all: Vec::new(),
+                any: vec![QueryKind::Terms {
+                    terms: vec!["jumping".into()],
+                    require_all: true,
+                    field_mask: FieldMask::All,
+                    highlight: false,
+                }],
+                none: Vec::new(),
+                prefer: Vec::new(),
+                highlight: false,
+            };
+            let plain_req = SearchRequest { query: combined.clone(), ..SearchRequest::default() };
+            let explain_req = SearchRequest { explain: true, ..plain_req.clone() };
+            let plain_hits: Vec<_> = engine
+                .search(&plain_req)
+                .unwrap()
+                .hits
+                .iter()
+                .map(|h| (h.id, h.score.to_bits()))
+                .collect();
+            let explain_hits: Vec<_> = engine
+                .search(&explain_req)
+                .unwrap()
+                .hits
+                .iter()
+                .map(|h| (h.id, h.score.to_bits()))
+                .collect();
+            assert_eq!(plain_hits, explain_hits, "combined explain mismatch {in_memory}");
             engine.flush_l0(1).unwrap();
         }
     }

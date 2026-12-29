@@ -12,7 +12,7 @@ use super::{
     SearchedWords,
 };
 use crate::clock::{Clock, Ticks};
-use crate::combined::simplified;
+use crate::combined::simplified_with;
 use crate::doc::{DocInput, QueryKind, SearchHit, SearchRequest, SortBy};
 use crate::memtable::TableFilter;
 use crate::own::FieldKind;
@@ -113,7 +113,7 @@ fn with_near(
     clock: &Clock,
 ) -> io::Result<(SearchRequest, Found)> {
     typed::check(schema, &req)?;
-    let req = simplified(&req).unwrap_or(req);
+    let req = simplified_with(&req, typed::is_on(schema, &req)).unwrap_or(req);
     if !req.allow_typos {
         return Ok((req, Found::default()));
     }

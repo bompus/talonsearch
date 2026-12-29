@@ -55,7 +55,7 @@ use crate::clock::{Clock, Ticks, LONG};
 use crate::codec::{
     bm25f_score_from_qtf, from_whole_score, idf, pack_bm25f_tf, typed_gain, whole_score, TYPED,
 };
-use crate::combined::simplified;
+use crate::combined::simplified_with;
 use crate::dict::TermMeta;
 use crate::doc::{
     DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, QueryKind, ScoreExplain, SearchHit,
@@ -608,7 +608,7 @@ pub(crate) fn execute_spelled(
     typed::check(schema, req)?;
     // No text says what a combined search in JSON does.
     let has_text = req.typed.is_some() || !matches!(req.query, QueryKind::Combined { .. });
-    let simpler = simplified(req);
+    let simpler = simplified_with(req, typed::is_on(schema, req));
     let req = simpler.as_ref().unwrap_or(req);
     let search = |req: &SearchRequest| search_parts(parts, schema, req, keys, unclamped);
     let explained = |req: &SearchRequest, found: SearchResponse| {
