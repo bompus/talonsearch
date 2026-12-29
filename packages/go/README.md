@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 
@@ -23,12 +24,39 @@ import (
 )
 
 func main() {
+	if err := setupArticles(); err != nil {
+		log.Fatal("setup:", err)
+	}
 	if err := searchLive(); err != nil {
 		log.Println("in process:", err)
 	}
 	if err := searchServer(); err != nil {
 		log.Println("over HTTP:", err)
 	}
+}
+
+// Create the index once (if missing) and load a sample document over HTTP / Unix socket
+func setupArticles() error {
+	ctx := context.Background()
+	client := talonsearch.NewTalonHttpClient("", talonsearch.WithUnixSocket("/tmp/talonsearch.sock"))
+	defer client.Close()
+	if _, err := client.CreateIndex(ctx, "articles", &talonsearch.CreateIndexOptions{
+		Schema: &talonsearch.Schema{
+			Fields: talonsearch.Fields{
+				{Name: "title", Is: "title"}, {Name: "body", Is: "text"},
+				{Name: "status", Is: "filter"}, {Name: "tenant_id", Is: "customer"},
+			},
+		},
+	}); err != nil {
+		var apiErr *talonsearch.TalonHttpError
+		if !errors.As(err, &apiErr) || apiErr.Code != "index_exists" {
+			return err
+		}
+	}
+	_, err := client.Upsert(ctx, "articles", []map[string]any{
+		{"id": 1, "tenant_id": 7, "status": "active", "title": "Paid Family Leave", "body": "..."},
+	})
+	return err
 }
 
 // Option A: Zero-IPC live reader synced via state.shm (requires CGO_ENABLED=1 + libtalonsearch_ffi)
@@ -51,25 +79,9 @@ func searchLive() error {
 
 // Option B: Pure-Go zero-CGO HTTP/1.1 or Unix socket client
 func searchServer() error {
-	ctx := context.Background()
 	client := talonsearch.NewTalonHttpClient("", talonsearch.WithUnixSocket("/tmp/talonsearch.sock"))
 	defer client.Close()
-	if _, err := client.CreateIndex(ctx, "articles", &talonsearch.CreateIndexOptions{
-		Schema: &talonsearch.Schema{
-			Fields: talonsearch.Fields{
-				{Name: "title", Is: "title"}, {Name: "body", Is: "text"},
-				{Name: "status", Is: "filter"}, {Name: "tenant_id", Is: "customer"},
-			},
-		},
-	}); err != nil {
-		return err
-	}
-	if _, err := client.Upsert(ctx, "articles", []map[string]any{
-		{"id": 1, "tenant_id": 7, "status": "active", "title": "Paid Family Leave", "body": "..."},
-	}); err != nil {
-		return err
-	}
-	res, err := client.Search(ctx, "articles", `"paid family leave"`, &talonsearch.SearchOptions{
+	res, err := client.Search(context.Background(), "articles", `"paid family leave"`, &talonsearch.SearchOptions{
 		Filter:    talonsearch.Filter{"tenant_id": 7, "status": "active"},
 		Highlight: true,
 	})
