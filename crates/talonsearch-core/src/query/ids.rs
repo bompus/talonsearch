@@ -170,8 +170,8 @@ impl MatchingIds {
             return;
         }
         let start = out.len();
-        merge_block(sources, out);
         let most = usize::try_from(self.left).unwrap_or(usize::MAX);
+        merge_block(sources, out, most.min(BLOCK));
         out.truncate(start.saturating_add(most));
         debug_assert!(out.len() > start);
         self.left -= (out.len() - start) as u64;
@@ -812,18 +812,18 @@ impl Source {
 
     /// Reads the next block once the last one is used up. Returns the last ID to hand out now, so that there
     /// are `most` at most, or `None` when none follow them.
-    fn look_ahead(&mut self, most: usize) -> Option<u64> {
+    fn look_ahead(&mut self, most: usize, block: usize) -> Option<u64> {
         if self.at == self.ahead.len() {
             self.at = 0;
             self.ahead.clear();
             match &mut self.rest {
                 Rest::Nothing => {}
                 Rest::InOrder(seg, docs) => {
-                    self.ahead.extend(docs.take(BLOCK).map(|d| seg.external_id(d)));
+                    self.ahead.extend(docs.take(block).map(|d| seg.external_id(d)));
                 }
                 Rest::ByRank(seg, docs, rank) => {
                     let end = seg.meta.doc_count as usize;
-                    while *rank < end && self.ahead.len() < BLOCK {
+                    while *rank < end && self.ahead.len() < block {
                         let doc = seg.doc_at_id_rank(*rank);
                         *rank += 1;
                         if docs.contains(doc) {
@@ -832,7 +832,7 @@ impl Source {
                     }
                 }
             }
-            if self.ahead.len() < BLOCK {
+            if self.ahead.len() < block {
                 self.rest = Rest::Nothing;
             }
         }
@@ -847,10 +847,11 @@ impl Source {
 
 /// Adds the next IDs of all sources to `out`, in rising order: up to the first ID after which a source
 /// has not looked yet.
-fn merge_block(sources: &mut Vec<Source>, out: &mut Vec<u64>) {
+fn merge_block(sources: &mut Vec<Source>, out: &mut Vec<u64>, block: usize) {
     let start = out.len();
     let share = (BLOCK / sources.len().max(1)).max(64);
-    let upto = sources.iter_mut().filter_map(|s| s.look_ahead(share)).min().unwrap_or(u64::MAX);
+    let upto =
+        sources.iter_mut().filter_map(|s| s.look_ahead(share, block)).min().unwrap_or(u64::MAX);
     let mut from = 0;
     for source in sources.iter_mut() {
         let next = &source.ahead[source.at..];

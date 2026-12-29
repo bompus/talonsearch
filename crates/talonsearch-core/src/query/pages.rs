@@ -248,9 +248,17 @@ impl HitPages {
         if hits.len() == 0 && !*last {
             let (part, req, passed) = (all_of(&self.snap, clock), &self.req, self.passed);
             let mut ranked = if req.sort.is_empty() {
-                rank(part, schema, req, None, passed, more, None)
+                rank(part, schema, req, None, (passed, more), None, None)
             } else {
-                let mut ranked = rank(part, schema, &unsorted(req), None, 0, 0, None);
+                let mut ranked = rank(
+                    part,
+                    schema,
+                    &unsorted(req),
+                    None,
+                    (0, 0),
+                    passed.checked_add(more),
+                    None,
+                );
                 let matched = [*ranked.matched.take().unwrap_or_default()];
                 let sorted = sort_one(part, schema, req, &matched, passed, more);
                 ranked.hits = sorted.into_iter().map(|sorted| sorted.hit).collect();

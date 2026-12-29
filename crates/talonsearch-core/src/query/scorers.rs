@@ -17,7 +17,7 @@ use crate::codec::{
 use crate::doc::{FieldMask, FieldWeights, SortBy};
 use crate::memtable::{best_weighted_proximity_masked, bm25f_weighted_score, count_field_tfs};
 use crate::segment::{MmapSegment, SegmentTombstones};
-use bitpacking::BitPacker4x;
+use bitpacking::{BitPacker, BitPacker4x};
 use roaring::RoaringBitmap;
 use std::ops::Range;
 
@@ -240,6 +240,7 @@ pub(super) fn search_l1_terms_general(
             start,
             need_exact_total,
             &mut None,
+            &[],
         );
     }
     let field_weights = field_weights.map(FieldWeights::sanitized);
@@ -1326,6 +1327,7 @@ pub(super) fn search_l1_metas_scored(
             base_start,
             need_exact_total,
             &mut facet_bm_out,
+            &[],
         )
     } else if !require_all {
         // Skipping looks at a bound of every list in each window, so short lists, and those of very many
@@ -1413,6 +1415,82 @@ pub(super) fn search_l1_metas_scored(
     (docs, total)
 }
 
+/// Subtract deleted matches from a known count. Seek a few deletions directly,
+/// but intersect whole sets when a scan of the word is cheaper than the seeks.
+pub(super) fn live_word_count(
+    seg: &MmapSegment,
+    postings: &Checked,
+    sm: ScoredMeta,
+    allowed: Option<&RoaringBitmap>,
+    tombstones: &SegmentTombstones,
+    count: u64,
+    ticks: &Ticks<'_>,
+) -> u64 {
+    if count == 0 || tombstones.is_empty() {
+        return count;
+    }
+    let compute = || {
+        let bp = BitPacker4x::new();
+        let dead = if tombstones.len() * 16 < u64::from(sm.meta.df) {
+            let mut cursor = PostingCursor::new(postings, sm);
+            let mut found = 0;
+            tombstones.for_each_sorted(|doc| {
+                ticks.tick(1);
+                if allowed.is_none_or(|set| set.contains(doc)) && cursor.advance_to(bp, doc) == doc
+                {
+                    found += 1;
+                }
+                !cursor.exhausted
+            });
+            found
+        } else {
+            let mut docs = DocCollector::new(seg, u64::from(sm.meta.df));
+            let bounds =
+                allowed.and_then(|set| Some((set.min()?, set.max()?))).unwrap_or((0, u32::MAX));
+            docs.insert_term(postings, bp, sm, None, bounds, ticks);
+            let mut dead = docs.into_bitmap();
+            if let Some(set) = allowed {
+                dead &= set;
+            }
+            dead.intersection_len(&tombstones.to_roaring())
+        };
+        count - dead
+    };
+    // Title postings share term IDs with the full text but have different counts.
+    if allowed.is_none()
+        && std::ptr::eq(postings, &raw const seg.postings)
+        && tombstones.len() >= 16
+    {
+        tombstones.word_count(sm.tid, compute)
+    } else {
+        compute()
+    }
+}
+
+/// Count a word in a few runs of allowed documents by its positions in the posting list.
+/// Scattered sets are cheaper to intersect as we score them.
+fn count_in_runs(
+    postings: &Checked,
+    bp: BitPacker4x,
+    sm: ScoredMeta,
+    allowed: &RoaringBitmap,
+) -> Option<u64> {
+    let mut runs = allowed.iter();
+    let mut list = PostingCursor::new(postings, sm);
+    let mut count = 0;
+    let df = sm.meta.df;
+    for _ in 0..16 {
+        let Some(run) = runs.next_range() else { return Some(count) };
+        let before = list.docs_before(bp, *run.start(), df);
+        let end = list.docs_before(bp, run.end().saturating_add(1), df);
+        count += u64::from(end - before);
+        if end == df {
+            return Some(count);
+        }
+    }
+    runs.next().is_none().then_some(count)
+}
+
 #[expect(clippy::too_many_arguments, reason = "internal single-term scorer")]
 pub(super) fn search_single_term(
     seg: &MmapSegment,
@@ -1427,6 +1505,7 @@ pub(super) fn search_single_term(
     start: Cutoff<'_>,
     need_exact_total: bool,
     facet_bm_out: &mut Option<&mut Option<RoaringBitmap>>,
+    excluded: &[ScoredMeta],
 ) -> (Vec<ScoredDoc>, u64) {
     let initial_threshold = start.now();
     let meta = sm.meta;
@@ -1477,6 +1556,7 @@ pub(super) fn search_single_term(
                 start,
                 false,
                 &mut None,
+                &[],
             );
             let matched =
                 docs_with_any(seg, bp, &[sm], filter_bm, filter_range, tombstones, start.ticks);
@@ -1502,35 +1582,96 @@ pub(super) fn search_single_term(
     let mut docs_buf = [0u32; BLOCK_LEN];
     let mut tfs_buf = [0u32; BLOCK_LEN];
     let mut facet_acc = facet_bm_out.is_some().then(|| DocCollector::new(seg, u64::from(meta.df)));
-    let has_tombstones = !tombstones.is_empty();
+    let mut single = match excluded {
+        [word] => Some(PostingCursor::new(postings, *word)),
+        _ => None,
+    };
+    let mut many = if excluded.len() > 1 {
+        excluded.iter().map(|&word| PostingCursor::new(postings, word)).collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let mut refused = 0u32;
+    let budget = (meta.df / 64).clamp(128, 4096);
+    let dead = (!tombstones.is_empty()).then_some(tombstones);
+    let has_tombstones = !excluded.is_empty() || !tombstones.is_empty();
 
     let fast_tomb_total = if field_mask == FieldMask::All
         && !has_filter
         && facet_acc.is_none()
         && has_tombstones
-        && tombstones.len() * 8 < u64::from(meta.df)
+        && excluded.is_empty()
+        && (tombstones.len() * 8 < u64::from(meta.df)
+            || (need_exact_total
+                && meta.df >= 1024
+                && u64::from(meta.df) * 64 >= u64::from(seg.meta.doc_count)))
     {
-        let mut tc = PostingCursor::new(postings, sm);
-        let mut dead = 0u64;
-        tombstones.for_each_sorted(|td| {
-            if tc.advance_to(bp, td) == td {
-                dead += 1;
-                true
-            } else {
-                !tc.exhausted
-            }
-        });
-        Some(u64::from(meta.df).saturating_sub(dead))
+        Some(live_word_count(seg, postings, sm, None, tombstones, u64::from(meta.df), start.ticks))
     } else {
         None
     };
 
-    // An unfiltered count comes from the dictionary. Any other exact count has to visit every match.
-    let count_known = field_mask == FieldMask::All
-        && !has_filter
-        && (!has_tombstones || fast_tomb_total.is_some());
+    // The sparse filter walk also returns an exact count when the caller only asks for hits.
+    let filter_total = filter_bm.and_then(|bm| {
+        if !excluded.is_empty() || field_mask != FieldMask::All || meta.df < 1024 || bm.len() < 1024
+        {
+            return None;
+        }
+        let sparse = bm.len() * 2 < u64::from(meta.df);
+        if !need_exact_total && (!sparse || (seeded && sm.max_score <= threshold)) {
+            return None;
+        }
+        if tombstones.len() * 64 < u64::from(meta.df) {
+            if let Some(count) = count_in_runs(postings, bp, sm, bm) {
+                return Some(live_word_count(
+                    seg,
+                    postings,
+                    sm,
+                    Some(bm),
+                    tombstones,
+                    count,
+                    start.ticks,
+                ));
+            }
+        }
+        // For scattered documents, intersect whole words of bits instead of testing each posting.
+        if sparse || u64::from(meta.df) * 64 < u64::from(seg.meta.doc_count) {
+            return None;
+        }
+        let mut docs = DocCollector::new(seg, u64::from(meta.df));
+        let bounds = (bm.min()?, bm.max()?);
+        docs.insert_term(postings, bp, sm, None, bounds, start.ticks);
+        let mut found = docs.into_bitmap();
+        if has_tombstones {
+            found -= tombstones.to_roaring().as_ref();
+        }
+        Some(found.intersection_len(bm))
+    });
+    // A contiguous filter need not test every hit against the deletions
+    // just to count it. Read the document IDs in the range without scores.
+    let range_total = filter_range.and_then(|(lo, hi)| {
+        if !need_exact_total
+            || !has_tombstones
+            || field_mask != FieldMask::All
+            || !excluded.is_empty()
+            || facet_acc.is_some()
+            || hi - lo < 8192
+            || u64::from(meta.df) * 64 < u64::from(seg.meta.doc_count)
+        {
+            return None;
+        }
+        let mut docs = DocCollector::new(seg, u64::from(meta.df));
+        docs.insert_term(postings, bp, sm, None, (lo, hi), start.ticks);
+        let found = docs.into_bitmap();
+        Some(found.len() - found.intersection_len(&tombstones.to_roaring()))
+    });
+    let count_known = filter_total.is_some()
+        || range_total.is_some()
+        || (field_mask == FieldMask::All
+            && !has_filter
+            && (!has_tombstones || fast_tomb_total.is_some()));
     let can_skip_by_score = facet_acc.is_none() && (!need_exact_total || count_known);
-    let mut matched_count = if let Some(exact) = fast_tomb_total {
+    let mut matched_count = if let Some(exact) = fast_tomb_total.or(range_total) {
         exact
     } else if field_mask == FieldMask::All && !has_filter && !has_tombstones {
         u64::from(meta.df)
@@ -1538,9 +1679,10 @@ pub(super) fn search_single_term(
         0u64
     };
     if can_skip_by_score && seeded && sm.max_score <= threshold {
-        return (Vec::new(), matched_count);
+        return (Vec::new(), filter_total.unwrap_or(matched_count));
     }
     let count_each = fast_tomb_total.is_none()
+        && range_total.is_none()
         && (field_mask == FieldMask::TitleAndCode || has_filter || has_tombstones);
 
     // Contiguous-range ACL fast path: jumps directly to `lo` via skip table and scans ONLY `[lo, hi]`.
@@ -1565,7 +1707,7 @@ pub(super) fn search_single_term(
                 if fully_inside
                     && non_competitive
                     && field_mask == FieldMask::All
-                    && !has_tombstones
+                    && (!has_tombstones || range_total.is_some())
                     && facet_acc.is_none()
                 {
                     if count_each {
@@ -1670,7 +1812,7 @@ pub(super) fn search_single_term(
     }
 
     if let Some(fbm) = filter_bm {
-        if fbm.len() * 2 < u64::from(meta.df) {
+        if filter_total.is_none() && fbm.len() * 2 < u64::from(meta.df) {
             let mut cursor = PostingCursor::new(postings, sm);
             for (turn, fd) in fbm.iter().enumerate() {
                 start.ticks.turn(turn);
@@ -1953,6 +2095,60 @@ pub(super) fn search_single_term(
             && !need_exact_total
             && facet_acc.is_none()
         {
+            if !excluded.is_empty() {
+                start.ticks.look();
+                // Try the cheapest lists that could cover every match on their own,
+                // then the largest remaining ones.
+                if refused >= budget {
+                    let mut docs =
+                        docs_with_any(seg, bp, &[sm], None, None, tombstones, start.ticks);
+                    let mut words = excluded.to_vec();
+                    words.sort_unstable_by_key(|word| {
+                        if word.meta.df >= meta.df {
+                            (false, word.meta.df)
+                        } else {
+                            (true, u32::MAX - word.meta.df)
+                        }
+                    });
+                    for word in words {
+                        docs -= docs_with_any(
+                            seg,
+                            bp,
+                            &[word],
+                            None,
+                            None,
+                            &SegmentTombstones::empty(),
+                            start.ticks,
+                        );
+                        if docs.is_empty() {
+                            return (Vec::new(), 0);
+                        }
+                    }
+                    // Earlier blocks have already contributed to the heap and the lower bound.
+                    let mut cursor = PostingCursor::new(postings, sm);
+                    for (i, d) in docs.range(hdr.first_doc..).enumerate() {
+                        start.ticks.turn(i);
+                        cursor.advance_to(bp, d);
+                        let qtf = cursor.current_packed_tf(bp);
+                        if (seeded || heap.len() == limit) && (qtf >> 2) <= u32::from(threshold_q6)
+                        {
+                            continue;
+                        }
+                        matched_count += 1;
+                        push_top_k(
+                            &mut heap,
+                            &mut threshold,
+                            limit,
+                            d,
+                            bm25f_score_from_qtf(term_idf, qtf),
+                            None,
+                            true,
+                        );
+                        threshold_q6 = threshold_max_noncompetitive_q6(term_idf, threshold);
+                    }
+                    break;
+                }
+            }
             // Fast tombstone / exclusion-only path for top-K: filter by `qtf > threshold_q6`
             // BEFORE decoding docs or probing `tombstones.contains(d)`.
             count_doc_block();
@@ -1973,7 +2169,16 @@ pub(super) fn search_single_term(
                     }
                     docs_buf[i]
                 };
-                if tombstones.contains(d) {
+                if dead.is_some_and(|set| set.contains(d)) {
+                    continue;
+                }
+                if let Some(word) = &mut single {
+                    if word.advance_to(bp, d) == d {
+                        refused += 1;
+                        continue;
+                    }
+                } else if many.iter_mut().any(|word| word.advance_to(bp, d) == d) {
+                    refused += 1;
                     continue;
                 }
                 if count_each {
@@ -2040,7 +2245,7 @@ pub(super) fn search_single_term(
         *slot = Some(bm.into_bitmap());
     }
 
-    (heap.into_sorted(), matched_count)
+    (heap.into_sorted(), filter_total.unwrap_or(matched_count))
 }
 
 /// Keeps those docs in `range` of a block that are among the best. All that have too few of the word are

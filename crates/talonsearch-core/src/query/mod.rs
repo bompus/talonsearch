@@ -689,7 +689,7 @@ fn execute_search_multi_inner(
         let (ranked, own) = rank_with_own(part, schema, req, offset, limit, recorder.as_ref())?;
         (ranked, Some(own))
     } else {
-        (rank(part, schema, req, None, offset, limit, recorder.as_ref()), None)
+        (rank(part, schema, req, None, (offset, limit), None, recorder.as_ref()), None)
     };
     let hits = read_hits(part, schema, req, keys, &ranked.hits, &ranked.words)?;
     let profile = recorder.map(|r| Box::new(r.finish(l0.len())));
@@ -720,10 +720,10 @@ fn rank_with_own(
         req,
         |req| {
             // To be sorted, documents are only found: to pick one by its ID can take a look at all of them.
-            let (offset, limit) = if req.sort.is_empty() { (offset, limit) } else { (0, 0) };
-            rank(part, schema, req, None, offset, limit, recorder)
+            let page = if req.sort.is_empty() { (offset, limit) } else { (0, 0) };
+            rank(part, schema, req, None, page, offset.checked_add(limit), recorder)
         },
-        |req| rank(part, schema, req, None, 0, 0, None),
+        |req| rank(part, schema, req, None, (0, 0), None, None),
         part.clock,
     );
     let matched = [*ranked.matched.take().unwrap_or_default()];
@@ -760,7 +760,7 @@ fn rank_only(
     count: usize,
 ) -> Vec<(usize, InternalHit)> {
     let part = Part { only: Some(&only[0]), ..part };
-    let ranked = rank(part, schema, scored, None, 0, count, None);
+    let ranked = rank(part, schema, scored, None, (0, count), None, None);
     ranked.hits.into_iter().map(|hit| (0, hit)).collect()
 }
 
@@ -884,14 +884,15 @@ fn documents(segments: &[Arc<MmapSegment>], l0: &L0Memtable) -> usize {
 }
 
 /// Finds the hits of `req` from `offset` on, `limit` at most. It weighs the words by `weights`, or
-/// else by how many documents of this index have them.
+/// else by how many documents of this index have them. For a separate sort, only
+/// the caller knows how many matches it needs. Without a bound, collect them all.
 fn rank(
     part: Part<'_>,
     schema: &IndexSchema,
     req: &SearchRequest,
     weights: Option<&Weights>,
-    offset: usize,
-    limit: usize,
+    (offset, limit): (usize, usize),
+    sorted_end: Option<usize>,
     recorder: Option<&Recorder>,
 ) -> Ranked {
     let Part { segments, tombstones, l0, l0_excluded, clock, .. } = part;
@@ -981,6 +982,16 @@ fn rank(
             let use_general = req.field_weights.is_some()
                 || custom_sort
                 || matches!(field_mask, FieldMask::Title | FieldMask::Code | FieldMask::Body);
+            // A few negative words can follow the candidates of the positive word in order.
+            let check_word = matches!(exclude_stems.len(), 1..=8)
+                && !has_syn
+                && flat_stems.len() == 1
+                && *field_mask == FieldMask::All
+                && req.filter.is_empty()
+                && !need_facets
+                && !use_general
+                && !req.need_exact_total
+                && part.only.is_none();
             let single_unfiltered_all = flat_stems.len() == 1
                 && *field_mask == FieldMask::All
                 && req.filter.is_empty()
@@ -1023,7 +1034,7 @@ fn rank(
                 tombstones,
                 clock,
                 &req.filter,
-                &exclude_stems,
+                if check_word { &[] } else { &exclude_stems },
                 fetch_limit,
                 can_share_thr,
                 need_facets,
@@ -1033,7 +1044,7 @@ fn rank(
                 &mut total_hits,
                 &mut merged_facets,
                 recorder,
-                |seg_idx, seg, ts, filter_bm, filter_range, start, facet_bm_out| {
+                |seg_idx, seg, ts, filter_bm, filter_range, start, mut facet_bm_out| {
                     if *require_all && has_syn && groups.len() >= 2 {
                         let local_idfs: Vec<f32>;
                         let idfs = if single_clean {
@@ -1065,37 +1076,137 @@ fn rank(
                             facet_bm_out,
                         )
                     } else {
-                        let mut metas = Vec::with_capacity(flat_stems.len());
-                        for (idx, st) in flat_stems.iter().enumerate() {
-                            let found = if single_clean {
-                                seg.dict().lookup_term(st)
+                        let lookup = |idx: usize, stem: &String| {
+                            if single_clean {
+                                seg.dict().lookup_term(stem).map(|(tid, meta)| {
+                                    ScoredMeta::local(tid, meta, seg.meta.doc_count)
+                                })
                             } else {
-                                cached_seg_metas[seg_idx][idx]
-                            };
-                            if let Some((tid, m)) = found {
-                                let sm = if single_clean {
-                                    ScoredMeta::local(tid, m, seg.meta.doc_count)
-                                } else {
-                                    ScoredMeta::with_global_idf(tid, m, global_idfs[idx])
-                                };
-                                metas.push(sm);
-                            } else if *require_all && !has_syn {
-                                metas.clear();
-                                break;
+                                cached_seg_metas[seg_idx][idx].map(|(tid, meta)| {
+                                    ScoredMeta::with_global_idf(tid, meta, global_idfs[idx])
+                                })
                             }
-                        }
+                        };
+                        let one;
+                        let mut many;
+                        let metas = if let [stem] = flat_stems.as_slice() {
+                            one = lookup(0, stem);
+                            one.as_slice()
+                        } else {
+                            many = Vec::with_capacity(flat_stems.len());
+                            for (idx, stem) in flat_stems.iter().enumerate() {
+                                if let Some(meta) = lookup(idx, stem) {
+                                    many.push(meta);
+                                } else if *require_all && !has_syn {
+                                    many.clear();
+                                    break;
+                                }
+                            }
+                            many.as_slice()
+                        };
                         // The bonus is for docs with every word, so a segment without one of them
                         // has none.
                         let bonus = req.enable_proximity_boost
                             && !has_syn
                             && metas.len() == flat_stems.len();
+                        if !req.sort.is_empty()
+                            && req.after.is_empty()
+                            && !req.need_facets
+                            && req.facets.is_empty()
+                            && (req.filter.is_empty()
+                                || (filter_range.is_some()
+                                    && req.filter.tenant_id.is_some()
+                                    && req.filter.has_only_customer_and_own()
+                                    && req.filter.own.is_empty()))
+                            && exclude_stems.is_empty()
+                            && part.only.is_none()
+                            && weights.is_none()
+                            && req.field_weights.is_none()
+                            && !has_syn
+                            && *field_mask == FieldMask::All
+                            && flat_stems.len() == 1
+                            && metas.len() == 1
+                        {
+                            if let Some(slot) = facet_bm_out.as_deref_mut() {
+                                if let Some((docs, total)) = sorted::leading_word(
+                                    req,
+                                    sorted_end,
+                                    seg,
+                                    metas[0],
+                                    filter_range,
+                                    ts,
+                                    start.ticks,
+                                ) {
+                                    *slot = Some(docs);
+                                    return (Vec::new(), total);
+                                }
+                            }
+                        }
                         if metas.is_empty() {
                             (Vec::new(), 0)
+                        } else if check_word {
+                            let lookup = |stem: &String| {
+                                seg.dict().lookup_term(stem).map(|(tid, meta)| ScoredMeta {
+                                    tid,
+                                    meta,
+                                    term_idf: 0.0,
+                                    max_score: 0.0,
+                                })
+                            };
+                            let single;
+                            let many;
+                            let excluded = if exclude_stems.len() == 1 {
+                                single = lookup(&exclude_stems[0]);
+                                single.as_slice()
+                            } else {
+                                many = exclude_stems.iter().filter_map(lookup).collect::<Vec<_>>();
+                                many.as_slice()
+                            };
+                            let combined;
+                            let mut dead = ts;
+                            let largest =
+                                excluded.iter().map(|word| word.meta.df).max().unwrap_or(0);
+                            if largest == seg.meta.doc_count {
+                                return (Vec::new(), 0);
+                            }
+                            let mut skip = excluded;
+                            // If every word is rare, their union could be small enough to give
+                            // an exact total by subtracting the overlap.
+                            if !excluded.is_empty()
+                                && (metas[0].meta.is_pulsed()
+                                    || u64::from(largest) * 8 < u64::from(metas[0].meta.df))
+                            {
+                                let extra = build_excluded_bitmap(
+                                    seg,
+                                    &exclude_stems,
+                                    None,
+                                    None,
+                                    start.ticks,
+                                );
+                                combined = ts.with_union_bitmap(&extra);
+                                dead = &combined;
+                                skip = &[];
+                            }
+                            scorers::search_single_term(
+                                seg,
+                                &seg.postings,
+                                bp,
+                                metas[0],
+                                *field_mask,
+                                None,
+                                None,
+                                dead,
+                                fetch_limit,
+                                start.for_lists(metas),
+                                false,
+                                &mut None,
+                                skip,
+                            )
                         } else if use_general {
                             search_l1_terms_general(
                                 seg,
                                 bp,
-                                &metas,
+                                metas,
                                 *require_all && !has_syn,
                                 *field_mask,
                                 req.field_weights,
@@ -1113,7 +1224,7 @@ fn rank(
                             search_l1_metas_scored(
                                 seg,
                                 bp,
-                                &metas,
+                                metas,
                                 *require_all && !has_syn,
                                 *field_mask,
                                 filter_bm,

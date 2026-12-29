@@ -3357,6 +3357,137 @@ mod tests {
     }
 
     #[test]
+    fn negative_word_checks_the_same_candidates_as_a_full_count() {
+        let dir = std::env::temp_dir().join(format!("talon_negative_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let docs: Vec<_> = (1..=4096)
+            .map(|id| DocInput {
+                id,
+                title: match (id % 3, id % 5) {
+                    (0, 0) => "leave paid holiday",
+                    (0, _) => "leave paid",
+                    (_, 0) => "leave unpaid holiday",
+                    _ => "leave unpaid",
+                }
+                .into(),
+                ..DocInput::default()
+            })
+            .collect();
+        let (eng, _) =
+            TalonEngine::build_from_docs_with_schema(&docs, &dir, IndexSchema::default(), 2)
+                .unwrap();
+        eng.delete_batch_live(&[1, 2, 3]).unwrap();
+        let mut req = parse_query("leave", 10);
+        req.exclude_terms = vec!["paid".into()];
+        let page = eng.search(&req).unwrap();
+        req.need_exact_total = true;
+        let counted = eng.search(&req).unwrap();
+        assert_eq!(counted.total_hits, 4096 - 4096 / 3 - 2);
+        let ids = |r: &SearchResponse| r.hits.iter().map(|h| (h.id, h.score)).collect::<Vec<_>>();
+        assert_eq!(ids(&page), ids(&counted));
+        assert_eq!(page.hits.len(), 10);
+        assert!(page.hits.iter().all(|h| h.id > 3 && h.id % 3 != 0));
+        req.exclude_terms.extend(["holiday".into(), "absent".into()]);
+        req.need_exact_total = false;
+        let page = eng.search(&req).unwrap();
+        req.need_exact_total = true;
+        let counted = eng.search(&req).unwrap();
+        assert_eq!(
+            counted.total_hits,
+            (4..=4096).filter(|id| id % 3 != 0 && id % 5 != 0).count() as u64
+        );
+        assert_eq!(ids(&page), ids(&counted));
+        assert_eq!(page.hits.len(), 10);
+        assert!(page.hits.iter().all(|h| h.id > 3 && h.id % 3 != 0 && h.id % 5 != 0));
+        drop(eng);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn exclusions_can_cover_a_word_alone_or_together() {
+        let dir = std::env::temp_dir().join(format!("talon_same_list_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let docs: Vec<_> = (1..=10_000)
+            .map(|id| DocInput {
+                id,
+                title: match id {
+                    1..=8000 => "anchor mirror shifted broad",
+                    8001..=8999 => "anchor mirror broad tail partial",
+                    9000 => "anchor mirror broad tail",
+                    9001 => "shifted other broad",
+                    _ => "shifted other",
+                }
+                .into(),
+                ..DocInput::default()
+            })
+            .collect();
+        let (eng, _) =
+            TalonEngine::build_from_docs_with_schema(&docs, &dir, IndexSchema::default(), 1)
+                .unwrap();
+        for (words, total) in [
+            ("mirror other", 0),
+            ("broad", 0),
+            ("shifted tail", 0),
+            ("shifted partial", 1),
+            ("shifted other", 1000),
+        ] {
+            let mut req = parse_query("anchor", 10);
+            req.exclude_terms = words.split_whitespace().map(String::from).collect();
+            req.need_exact_total = false;
+            let page = eng.search(&req).unwrap();
+            req.need_exact_total = true;
+            let all = eng.search(&req).unwrap();
+            assert_eq!(all.total_hits, total);
+            let ids =
+                |r: &SearchResponse| r.hits.iter().map(|h| (h.id, h.score)).collect::<Vec<_>>();
+            assert_eq!(ids(&page), ids(&all));
+            if total == 0 {
+                assert_eq!(page.total_hits, 0);
+            }
+        }
+        drop(eng);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn excluded_words_leave_the_same_page_when_the_first_matches_are_far_away() {
+        let dir = std::env::temp_dir().join(format!("talon_late_hits_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let docs: Vec<_> = (1..=10_000)
+            .map(|id| DocInput {
+                id,
+                title: match id {
+                    9901.. => "work",
+                    _ if id % 2 == 0 => "work paid",
+                    _ => "work holiday",
+                }
+                .into(),
+                ..DocInput::default()
+            })
+            .collect();
+        let (eng, _) =
+            TalonEngine::build_from_docs_with_schema(&docs, &dir, IndexSchema::default(), 2)
+                .unwrap();
+        eng.delete_batch_live(&[9901]).unwrap();
+        let mut req = parse_query("work", 10);
+        req.exclude_terms = vec!["paid".into(), "holiday".into()];
+        let page = eng.search(&req).unwrap();
+        req.need_exact_total = true;
+        let counted = eng.search(&req).unwrap();
+        let ids = |r: &SearchResponse| r.hits.iter().map(|h| (h.id, h.score)).collect::<Vec<_>>();
+        assert_eq!(ids(&page), ids(&counted));
+        assert_eq!(page.hits.len(), 10);
+        assert_eq!(counted.total_hits, 99);
+        req.need_exact_total = false;
+        req.exclude_terms.push("work".into());
+        let empty = eng.search(&req).unwrap();
+        assert!(empty.hits.is_empty());
+        assert_eq!(empty.total_hits, 0);
+        drop(eng);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn pure_exclusion_filter_zero_copy_and_sparse_block_parity() {
         let dir = std::env::temp_dir().join(format!("talon_excl_fast_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);

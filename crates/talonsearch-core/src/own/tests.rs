@@ -1597,6 +1597,281 @@ fn a_sync_deletes_only_what_its_filter_allows() {
     );
 }
 
+fn sorted_words(dir: &TempDir) -> TalonEngine {
+    let schema = settings(r#"{"body":"text","date":"number"}"#);
+    let engine = TalonEngine::create_empty(&dir.at("index"), schema).unwrap();
+    let docs: Vec<_> = (1..=9216)
+        .map(|id| {
+            json!({"id":id,"title":if id % 2 == 0 {"word"} else {"other"},
+                         "body":if id % 2 == 1 {"word"} else {"other"}, "date":id})
+        })
+        .collect();
+    engine.upsert(engine.mapper().docs_from_value(docs.into()).unwrap()).unwrap();
+    engine.compact(1).unwrap();
+    engine
+}
+
+#[test]
+fn sorted_words_respect_zero_field_weights() {
+    let dir = TempDir::new("weighted_page");
+    let engine = sorted_words(&dir);
+    let mut rng = Rng(7338);
+    for i in 0..18 {
+        let title = if i == 0 { 0 } else { rng.below(4) };
+        let body = if title == 0 { 1 } else { rng.below(4) };
+        let order = if rng.one_in(2) { "date" } else { "-date" };
+        let mut req = request_of(
+            &engine,
+            json!({"query":"word","sort":[order,"id"],"limit":1+rng.below(20)}),
+        );
+        req.field_weights =
+            Some(crate::FieldWeights { title: title as f32, body: body as f32, code: 0.0 });
+        let page = engine.search(&req).unwrap();
+        req.limit = 100;
+        let full = engine.search(&req).unwrap();
+        assert_eq!(page.total_hits, full.total_hits);
+        let ids = |hits: &[SearchHit]| hits.iter().map(|h| h.id).collect::<Vec<_>>();
+        assert_eq!(ids(&page.hits), ids(&full.hits[..page.hits.len()]));
+    }
+}
+
+#[test]
+fn sorted_words_by_key_read_past_the_requested_page() {
+    let dir = TempDir::new("key_pages");
+    let engine = sorted_words(&dir);
+    let req = request_of(&engine, json!({"query":"word","sort":["date","id"],"limit":10}));
+    let (mut hits, mut rest) =
+        engine.first_hits_by(engine.state().unwrap(), req, &|_| String::new(), false).unwrap();
+    while let Some(next) = rest {
+        let (more, after) = engine.next_hits(next).unwrap();
+        hits.extend(more);
+        rest = after;
+    }
+    assert_eq!(hits.len(), 9216);
+    assert!(hits.iter().map(|h| h.id).eq(1..=9216));
+}
+
+#[test]
+fn sorted_words_reach_the_end_with_deletions_and_memory_hits() {
+    let dir = TempDir::new("word_pages");
+    let engine = sorted_words(&dir);
+    let mut rng = Rng(9631);
+    let mut live: Vec<u64> = (1..=9216).collect();
+    for step in [0, 100, 5] {
+        if step > 0 {
+            let dead: Vec<_> = (1..=9216).step_by(step).collect();
+            engine.delete_batch_live(&dead).unwrap();
+            live.retain(|id| dead.binary_search(id).is_err());
+        }
+        if step == 100 {
+            let doc = json!({"id":9217,"title":"other","body":"word","date":9217});
+            engine.upsert(engine.mapper().docs_from_value(doc).unwrap()).unwrap();
+            live.push(9217);
+        }
+        for field in ["date", "-date"] {
+            for weights in [None, Some(rng.below(2))] {
+                let mut wanted = live.clone();
+                if let Some(parity) = weights {
+                    wanted.retain(|&id| id % 2 == parity as u64);
+                }
+                if field == "-date" {
+                    wanted.reverse();
+                }
+                let request = |offset, after: Value, limit| {
+                    let mut req = request_of(
+                        &engine,
+                        json!({"query":"word","sort":[field,"id"],"limit":limit,"offset":offset,"after":after}),
+                    );
+                    if let Some(parity) = weights {
+                        req.field_weights = Some(crate::FieldWeights {
+                            title: (1 - parity) as f32,
+                            body: parity as f32,
+                            code: 0.0,
+                        });
+                    }
+                    req
+                };
+                for by_offset in [true, false] {
+                    let mut got = Vec::new();
+                    let mut after = Value::Null;
+                    loop {
+                        let limit = if got.is_empty() { 1 + rng.below(20) } else { 1000 };
+                        let offset = if by_offset { got.len() } else { 0 };
+                        let answer = engine.search(&request(offset, after, limit)).unwrap();
+                        assert_eq!(answer.total_hits, wanted.len() as u64);
+                        got.extend(answer.hits.iter().map(|h| h.id));
+                        assert!(got.len() <= wanted.len());
+                        if answer.hits.len() < limit {
+                            break;
+                        }
+                        after = if by_offset { Value::Null } else { json!(answer.next.unwrap()) };
+                    }
+                    assert_eq!(got, wanted);
+                }
+                let (mut hits, mut rest) =
+                    engine.first_hits(request(0, Value::Null, 10), None).unwrap();
+                while let Some(next) = rest {
+                    let (more, after) = engine.next_hits(next).unwrap();
+                    hits.extend(more);
+                    rest = after;
+                }
+                assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), wanted);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_page_from_the_leading_blocks_keeps_ties_and_the_total() {
+    let dir = TempDir::new("leading_blocks");
+    let schema = settings(r#"{"state":"filter","date":"number"}"#);
+    let engine = TalonEngine::create_empty(&dir.at("index"), schema).unwrap();
+    let docs: Vec<_> = (1..=32_768)
+        .map(|id| {
+            json!({
+                "id": id, "state": if id % 2 == 0 { "a" } else { "b" }, "date": id / 13,
+                "title": match id % 3 { 0 => "other", 1 => "word", _ => "word word" }
+            })
+        })
+        .collect();
+    engine
+        .upsert(engine.mapper().parse_docs(&serde_json::to_vec(&docs).unwrap()).unwrap())
+        .unwrap();
+    engine.compact(1).unwrap();
+    for dead in [vec![], vec![1, 52, 32_768], (1..=32_768).step_by(5).chain([52, 32_768]).collect()]
+    {
+        if !dead.is_empty() {
+            engine.delete_batch_live(&dead).unwrap();
+        }
+        let wanted = 32_768 - 32_768 / 3 - dead.iter().filter(|&&id| id % 3 != 0).count();
+        for field in ["date", "-date"] {
+            for sort in [json!([field]), json!([field, "id"]), json!([field, "-id"])] {
+                let mut req = request_of(
+                    &engine,
+                    json!({"query": "word", "limit": 10, "sort": sort, "explain": true}),
+                );
+                let page = engine.search(&req).unwrap();
+                req.limit = 100;
+                let all = engine.search(&req).unwrap();
+                assert_eq!(page.total_hits, wanted as u64);
+                assert_eq!(page.total_hits, all.total_hits);
+                let keys = |hits: &[SearchHit]| {
+                    hits.iter().map(|h| (h.id, h.score.to_bits())).collect::<Vec<_>>()
+                };
+                assert_eq!(keys(&page.hits), keys(&all.hits[..10]));
+            }
+        }
+    }
+}
+
+#[test]
+fn a_customer_page_clips_both_boundary_blocks() {
+    let dir = TempDir::new("customer_blocks");
+    let schema = settings(r#"{"date":"number"}"#);
+    let engine = TalonEngine::create_empty(&dir.at("index"), schema).unwrap();
+    let docs: Vec<_> = (1..=32_768)
+        .map(|id| json!({"id": id, "customer": id % 3 + 1, "date": id / 7, "title": if id % 5 == 0 {"other"} else {"word"}}))
+        .collect();
+    engine
+        .upsert(engine.mapper().parse_docs(&serde_json::to_vec(&docs).unwrap()).unwrap())
+        .unwrap();
+    engine.compact(1).unwrap();
+    for step in [0, 10_000, 5] {
+        if step > 0 {
+            engine.delete_batch_live(&(1..=32_768).step_by(step).collect::<Vec<_>>()).unwrap();
+        }
+        for field in ["date", "-date"] {
+            let mut req = request_of(
+                &engine,
+                json!({"query":"word","filter":{"customer":2},"sort":[field,"id"],"limit":10}),
+            );
+            let page = engine.search(&req).unwrap();
+            req.limit = 100;
+            let all = engine.search(&req).unwrap();
+            assert_eq!(page.total_hits, all.total_hits);
+            let keys = |hits: &[SearchHit]| {
+                hits.iter().map(|h| (h.id, h.score.to_bits())).collect::<Vec<_>>()
+            };
+            assert_eq!(keys(&page.hits), keys(&all.hits[..10]));
+            assert!(page.hits.iter().all(|h| h.id % 3 == 1));
+        }
+    }
+}
+
+#[test]
+fn a_damaged_posting_list_cannot_leave_a_remembered_count() {
+    let dir = TempDir::new("damaged_count");
+    let root = dir.at("index");
+    let engine = TalonEngine::create_empty(&root, settings(r#"{"date":"number"}"#)).unwrap();
+    let docs: Vec<_> = (1..=4096).map(|id| json!({"id":id,"title":"word","date":id})).collect();
+    engine
+        .upsert(engine.mapper().parse_docs(&serde_json::to_vec(&docs).unwrap()).unwrap())
+        .unwrap();
+    engine.compact(1).unwrap();
+    engine.delete_batch_live(&(1..=32).collect::<Vec<_>>()).unwrap();
+    drop(engine);
+
+    let engine = TalonEngine::open(&root).unwrap();
+    let req = request_of(&engine, json!({"query":"word","limit":10,"need_exact_total":true}));
+    assert_eq!(engine.search(&req).unwrap().total_hits, 4064);
+    let snap = engine.snap.load_full();
+    let (term, meta) = snap.segments[0].dict().lookup_term("word").unwrap();
+    assert_eq!(snap.tombstones[0].word_count(term, || unreachable!()), 4064);
+    drop(snap);
+    drop(engine);
+
+    let path = file_of(&root, "postings.bin");
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[meta.postings_offset as usize + meta.postings_len() as usize / 2] ^= 1;
+    std::fs::write(path, bytes).unwrap();
+    let engine = TalonEngine::open(&root).unwrap();
+    for _ in 0..2 {
+        let error = engine.search(&req).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("postings.bin"), "{error}");
+    }
+    assert_eq!(engine.snap.load().tombstones[0].word_count(term, || 0), 0);
+}
+
+#[test]
+fn a_word_in_several_runs_counts_only_live_matches() {
+    let dir = TempDir::new("word_runs");
+    let schema = settings(r#"{"state":"filter","date":"number"}"#);
+    let engine = TalonEngine::create_empty(&dir.at("index"), schema).unwrap();
+    let docs: Vec<_> = (1..=12_000)
+        .map(|id| {
+            json!({"id": id, "state": if id % 2 == 0 { "a" } else { "b" },
+             "date": id % 101, "title": if id % 3 == 0 { "other" } else { "word" }})
+        })
+        .collect();
+    engine
+        .upsert(engine.mapper().parse_docs(&serde_json::to_vec(&docs).unwrap()).unwrap())
+        .unwrap();
+    engine.compact(1).unwrap();
+    for deleted in
+        [vec![], vec![1, 52, 99, 100], (1..=12_000).step_by(5).chain([52, 99, 100]).collect()]
+    {
+        if !deleted.is_empty() {
+            engine.delete_batch_live(&deleted).unwrap();
+        }
+        for min in [0, 1, 50, 90, 101] {
+            let wanted = (1..=12_000)
+                .filter(|id| id % 3 != 0 && id % 101 >= min && !deleted.contains(id))
+                .count();
+            let mut req = request(&engine, "word", &json!({"date":{"min":min}}), "relevance");
+            req.limit = 10;
+            let exact = engine.search(&req).unwrap();
+            assert_eq!(exact.total_hits, wanted as u64);
+            req.need_exact_total = false;
+            let top = engine.search(&req).unwrap();
+            let keys = |hits: &[SearchHit]| {
+                hits.iter().map(|h| (h.id, h.score.to_bits())).collect::<Vec<_>>()
+            };
+            assert_eq!(keys(&exact.hits), keys(&top.hits));
+        }
+    }
+}
+
 /// A sync deletes what its range has and was not sent. Here a block needs all 32 bits.
 #[test]
 fn a_range_without_an_end_leaves_out_what_is_below_it() {

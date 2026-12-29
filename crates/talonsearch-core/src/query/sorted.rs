@@ -92,6 +92,66 @@ fn order_of(req: &SearchRequest) -> Order<'_> {
     Order { sorts: &req.sort, after: &req.after, index: 0, has_scores }
 }
 
+/// A dense word may fill the page in the first few blocks of a numeric order.
+/// Keep the boundary ties too, so the ordinary sort can break them by relevance or ID.
+pub(super) fn leading_word(
+    req: &SearchRequest,
+    sorted_end: Option<usize>,
+    seg: &crate::segment::MmapSegment,
+    word: super::ScoredMeta,
+    range: Option<(u32, u32)>,
+    tombstones: &crate::segment::SegmentTombstones,
+    ticks: &Ticks<'_>,
+) -> Option<(RoaringBitmap, u64)> {
+    let count = sorted_end?.checked_add(1)?;
+    if count > 32 || u64::from(word.meta.df) * 256 < count as u64 * u64::from(seg.meta.doc_count) {
+        return None;
+    }
+    // Disk order starts over at each customer. A boundary block can also
+    // contain a neighbour's documents, so clip the postings walk as well.
+    let (first, end) = match range {
+        Some((lo, hi)) => (lo, hi + 1),
+        None if seg.roaring().tenants.len() <= 1 => (0, seg.meta.doc_count),
+        None => return None,
+    };
+    let blocks = order_of(req).leading_blocks(seg, first..end, ticks)?;
+    let mut cursor = super::PostingCursor::new(&seg.postings, word);
+    let bp = <bitpacking::BitPacker4x as bitpacking::BitPacker>::new();
+    let mut docs = RoaringBitmap::new();
+    let mut ahead = 0;
+    for (block, beats_rest) in blocks {
+        let start = (block * crate::column::BLOCK) as u32;
+        let stop = start.saturating_add(crate::column::BLOCK as u32).min(end);
+        let mut doc = cursor.advance_to(bp, start.max(first));
+        while doc < stop {
+            if !tombstones.contains(doc) {
+                docs.insert(doc);
+                ahead += usize::from(beats_rest);
+            }
+            doc = cursor.next_doc(bp);
+        }
+    }
+    if ahead < count {
+        return None;
+    }
+    let allowed = req.filter.tenant_id.and_then(|id| seg.roaring().tenants.get(&id));
+    let total = if range.is_some() {
+        super::CustomerRange { seg, first, end }.df(word.tid, word.meta)
+    } else {
+        word.meta.df
+    };
+    let live = super::scorers::live_word_count(
+        seg,
+        &seg.postings,
+        word,
+        allowed,
+        tombstones,
+        u64::from(total),
+        ticks,
+    );
+    Some((docs, live))
+}
+
 /// The hits from `offset` on, `limit` at most, of all documents in `found`, which has those of each index.
 /// They have no values until `read_values`.
 pub(super) fn page(

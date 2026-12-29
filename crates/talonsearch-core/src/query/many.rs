@@ -481,9 +481,9 @@ pub(super) fn search(
             req,
             |req| {
                 let limit = if req.sort.is_empty() { fetch_limit } else { 0 };
-                rank(p, schema, req, Some(&weights), 0, limit, recorder.as_ref())
+                rank(p, schema, req, Some(&weights), (0, limit), None, recorder.as_ref())
             },
-            |req| rank(p, schema, req, Some(&weights), 0, 0, None),
+            |req| rank(p, schema, req, Some(&weights), (0, 0), None, None),
             p.clock,
         );
         let matched = *ranked.matched.take().unwrap_or_default();
@@ -501,7 +501,7 @@ pub(super) fn search(
             let parts: Vec<_> =
                 only.map(|(&part, only)| Part { only: Some(only), ..part }).collect();
             let ranked = in_each(&parts, parallel, |part| {
-                (rank(part, schema, &scored, Some(&weights), 0, count, None), None)
+                (rank(part, schema, &scored, Some(&weights), (0, count), None, None), None)
             });
             best(&parts, &ranked, SortBy::Relevance, 0, count)
         });

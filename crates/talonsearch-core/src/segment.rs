@@ -65,12 +65,20 @@ const TOMBSTONE_DELTA_LIMIT: usize = 256;
 /// Copy-on-write per-segment tombstone set: an immutable base `RoaringBitmap` plus a small
 /// sorted unique delta overlay (`<= 256` internal doc IDs). Turns sustained single-row live
 /// overwrites/deletes from O(T²) full-bitmap clones into O(1) amortized writes with zero overhead
-/// on clean segments (`delta.is_empty()`).
+/// on clean segments (`delta.docs.is_empty()`).
 #[derive(Debug, Clone)]
 pub struct SegmentTombstones {
     base: Arc<RoaringBitmap>,
-    delta: Arc<Vec<u32>>,
+    delta: Arc<TombstoneDelta>,
     dirty: bool,
+}
+
+// Each change replaces the delta, even when the new IDs go into the base.
+// Counts therefore belong to exactly one snapshot and its readers.
+#[derive(Debug, Default)]
+struct TombstoneDelta {
+    docs: Vec<u32>,
+    counts: [AtomicU64; 32],
 }
 
 impl Default for SegmentTombstones {
@@ -81,17 +89,17 @@ impl Default for SegmentTombstones {
 
 impl SegmentTombstones {
     pub fn empty() -> Self {
-        Self { base: Arc::new(RoaringBitmap::new()), delta: Arc::new(Vec::new()), dirty: false }
+        Self { base: Arc::new(RoaringBitmap::new()), delta: Arc::default(), dirty: false }
     }
 
     pub fn from_bitmap(bm: RoaringBitmap) -> Self {
-        Self { base: Arc::new(bm), delta: Arc::new(Vec::new()), dirty: false }
+        Self { base: Arc::new(bm), delta: Arc::default(), dirty: false }
     }
 
     /// Zero-copy constructor from an existing shared `Arc<RoaringBitmap>` (e.g. cached pure
     /// `exclude_statuses` / `exclude_categories` bitmaps on clean segments).
     pub fn from_arc(base: Arc<RoaringBitmap>) -> Self {
-        Self { base, delta: Arc::new(Vec::new()), dirty: false }
+        Self { base, delta: Arc::default(), dirty: false }
     }
 
     /// Returns `true` if tombstones were added in memory since the last on-disk snapshot.
@@ -130,27 +138,27 @@ impl SegmentTombstones {
             return Self::from_bitmap(extra.clone());
         }
         let mut combined = (*self.base).clone();
-        if !self.delta.is_empty() {
-            combined.extend(self.delta.iter().copied());
+        if !self.delta.docs.is_empty() {
+            combined.extend(self.delta.docs.iter().copied());
         }
         combined |= extra;
-        Self { base: Arc::new(combined), delta: Arc::new(Vec::new()), dirty: self.dirty }
+        Self { base: Arc::new(combined), delta: Arc::default(), dirty: self.dirty }
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.base.is_empty() && self.delta.is_empty()
+        self.base.is_empty() && self.delta.docs.is_empty()
     }
 
     #[inline]
     pub fn len(&self) -> u64 {
-        self.base.len() + self.delta.len() as u64
+        self.base.len() + self.delta.docs.len() as u64
     }
 
     #[inline]
     pub fn contains(&self, doc: u32) -> bool {
         (!self.base.is_empty() && self.base.contains(doc))
-            || (!self.delta.is_empty() && self.delta.binary_search(&doc).is_ok())
+            || (!self.delta.docs.is_empty() && self.delta.docs.binary_search(&doc).is_ok())
     }
 
     /// Returns a new tombstone snapshot with `added` internal doc IDs inserted, or `None` if all
@@ -168,35 +176,39 @@ impl SegmentTombstones {
         }
         fresh.sort_unstable();
         fresh.dedup();
-        if self.delta.len() + fresh.len() <= TOMBSTONE_DELTA_LIMIT {
-            let mut next_delta = Vec::with_capacity(self.delta.len() + fresh.len());
-            next_delta.extend_from_slice(&self.delta);
+        if self.delta.docs.len() + fresh.len() <= TOMBSTONE_DELTA_LIMIT {
+            let mut next_delta = Vec::with_capacity(self.delta.docs.len() + fresh.len());
+            next_delta.extend_from_slice(&self.delta.docs);
             next_delta.extend_from_slice(&fresh);
             next_delta.sort_unstable();
             next_delta.dedup();
-            Some(Self { base: Arc::clone(&self.base), delta: Arc::new(next_delta), dirty: true })
+            Some(Self {
+                base: Arc::clone(&self.base),
+                delta: Arc::new(TombstoneDelta { docs: next_delta, ..TombstoneDelta::default() }),
+                dirty: true,
+            })
         } else {
             let mut merged = (*self.base).clone();
-            merged.extend(self.delta.iter().copied());
+            merged.extend(self.delta.docs.iter().copied());
             merged.extend(fresh);
-            Some(Self { base: Arc::new(merged), delta: Arc::new(Vec::new()), dirty: true })
+            Some(Self { base: Arc::new(merged), delta: Arc::default(), dirty: true })
         }
     }
 
     /// Materializes a single `RoaringBitmap` for durable persistence (zero-copy when `delta` is empty).
     pub fn to_roaring(&self) -> Cow<'_, RoaringBitmap> {
-        if self.delta.is_empty() {
+        if self.delta.docs.is_empty() {
             Cow::Borrowed(&self.base)
         } else {
             let mut bm = (*self.base).clone();
-            bm.extend(self.delta.iter().copied());
+            bm.extend(self.delta.docs.iter().copied());
             Cow::Owned(bm)
         }
     }
 
     /// Visits all tombstoned internal doc IDs in strictly ascending order; stops if `f` returns `false`.
     pub fn for_each_sorted(&self, mut f: impl FnMut(u32) -> bool) {
-        if self.delta.is_empty() {
+        if self.delta.docs.is_empty() {
             for d in self.base.iter() {
                 if !f(d) {
                     break;
@@ -205,7 +217,7 @@ impl SegmentTombstones {
             return;
         }
         if self.base.is_empty() {
-            for &d in self.delta.iter() {
+            for &d in &self.delta.docs {
                 if !f(d) {
                     break;
                 }
@@ -213,7 +225,7 @@ impl SegmentTombstones {
             return;
         }
         let mut bi = self.base.iter().peekable();
-        let mut di = self.delta.iter().copied().peekable();
+        let mut di = self.delta.docs.iter().copied().peekable();
         loop {
             match (bi.peek().copied(), di.peek().copied()) {
                 (Some(b), Some(d)) => {
@@ -251,6 +263,20 @@ impl SegmentTombstones {
                 (None, None) => break,
             }
         }
+    }
+
+    /// One slot per hash bucket. A collision replaces the old count. The term
+    /// and count share an atomic word, so a reader always sees a matching pair.
+    pub(crate) fn word_count(&self, term: u32, count: impl FnOnce() -> u64) -> u64 {
+        let counts = &self.delta.counts;
+        let slot = &counts[term as usize % counts.len()];
+        let value = slot.load(Ordering::Relaxed);
+        if value != 0 && (value >> 32) as u32 == term {
+            return u64::from(value as u32);
+        }
+        let live = count();
+        slot.store((u64::from(term) << 32) | live, Ordering::Relaxed);
+        live
     }
 }
 const DOCID_MAGIC: u32 = 0x544C_4432; // "TLD2"
@@ -3932,6 +3958,23 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn a_word_count_belongs_to_its_term_and_deletion_snapshot() {
+        let dead = SegmentTombstones::from_bitmap((0..20).collect());
+        let reader = dead.clone();
+        assert_eq!(dead.word_count(0, || 42), 42);
+        assert_eq!(reader.word_count(0, || unreachable!()), 42);
+        assert_eq!(dead.word_count(64, || 7), 7);
+        assert_eq!(dead.word_count(0, || 42), 42);
+        let changed = dead.with_added(&[20]).unwrap();
+        assert_eq!(changed.word_count(0, || 41), 41);
+        let merged = changed.with_added(&(21..300).collect::<Vec<_>>()).unwrap();
+        assert_eq!(merged.word_count(0, || 2), 2);
+        let excluded = dead.with_union_bitmap(&[21].into_iter().collect());
+        assert_eq!(excluded.word_count(0, || 40), 40);
+        assert_eq!(reader.word_count(0, || unreachable!()), 42);
+    }
 
     /// Such as one of a full disk, which a wrong line further on has nothing to do with.
     #[test]

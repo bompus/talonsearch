@@ -221,6 +221,59 @@ impl<'a> Order<'a> {
         })
     }
 
+    /// The blocks with the best bounds, in document order for a single postings walk.
+    /// A block marked true beats even the best possible value in every omitted block.
+    pub(crate) fn leading_blocks(
+        &self,
+        seg: &MmapSegment,
+        docs: std::ops::Range<u32>,
+        ticks: &Ticks<'_>,
+    ) -> Option<[(usize, bool); 8]> {
+        let (field, descending) = self.fields().next()?;
+        if field.1 == FieldKind::Text {
+            return None;
+        }
+        let column = seg.own()?.column_of(field)?;
+        let first = docs.start as usize / crate::column::BLOCK;
+        let n = (docs.end as usize).div_ceil(crate::column::BLOCK) - first;
+        if n < 64 || column.ends.is_some() || column.present().is_some() || column.has_sets() {
+            return None;
+        }
+        let bounds = |i| {
+            let (lo, hi) = column.values.bounds(first + i);
+            if descending {
+                (-hi, -lo)
+            } else {
+                (lo, hi)
+            }
+        };
+        // Scattered values usually have overlapping ranges even far apart.
+        let middle = bounds(n / 2);
+        if [0, n / 4, n * 3 / 4, n - 1].iter().all(|&i| {
+            let (lo, hi) = bounds(i);
+            lo <= middle.1 && hi >= middle.0
+        }) {
+            return None;
+        }
+        let mut best = [(f64::INFINITY, 0usize); 9];
+        let reverse = bounds(0).0 > bounds(n - 1).0;
+        for at in ticks.each(0..n) {
+            let block = if reverse { n - 1 - at } else { at };
+            let key = bounds(block).0;
+            if key < best[8].0 {
+                let i = best.partition_point(|&(k, _)| k <= key);
+                best.copy_within(i..8, i + 1);
+                best[i] = (key, block);
+            }
+        }
+        let mut blocks = std::array::from_fn(|i| {
+            let block = best[i].1;
+            (first + block, bounds(block).1 < best[8].0)
+        });
+        blocks.sort_unstable();
+        Some(blocks)
+    }
+
     /// Whether IDs decide between equal documents, and in which direction.
     pub(crate) fn by_id(&self) -> Option<bool> {
         let last = self.sorts.last().filter(|sort| sort.by == SortBy::Id);
