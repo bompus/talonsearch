@@ -3,7 +3,7 @@
 //! `INFORMATION_SCHEMA` column introspection, and
 //! `COM_REGISTER_SLAVE` + `COM_BINLOG_DUMP` row-based CDC streaming.
 
-use crate::binlog::MYSQL_TYPE_BIT;
+use crate::binlog::{MAX_COLUMNS, MYSQL_TYPE_BIT};
 use crate::{mysql_kind, mysql_kind_by_name, BinlogCheckpoint, MysqlCdcProcessor};
 use ring::digest;
 use std::collections::{HashMap, HashSet};
@@ -458,8 +458,7 @@ impl MysqlConn {
         if first[0] == 0x00 {
             return Ok(Vec::new());
         }
-        let (col_count, _) = read_lenenc_slice(&first)?;
-        let col_count = col_count as usize;
+        let col_count = column_count(&first)?;
         let mut cols = Vec::with_capacity(col_count);
         let mut is_bit = Vec::with_capacity(col_count);
         for _ in 0..col_count {
@@ -680,6 +679,18 @@ fn read_lenenc_slice(buf: &[u8]) -> io::Result<(u64, usize)> {
         )),
         _ => Err(io::Error::new(io::ErrorKind::InvalidData, "malformed lenenc integer")),
     }
+}
+
+/// The number of columns of an answer, from its first packet.
+fn column_count(pkt: &[u8]) -> io::Result<usize> {
+    let (count, _) = read_lenenc_slice(pkt)?;
+    if count > MAX_COLUMNS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("the database says that its answer has {count} columns"),
+        ));
+    }
+    Ok(count as usize)
 }
 
 /// Returns the column and its type byte.
@@ -1106,6 +1117,9 @@ mod tests {
         assert!(parse_column_def(&after_a_text).is_err());
         let named = [&[0, 0, 0, 0, 1, b'x'][..], &endless].concat();
         assert_eq!(parse_column_def(&named).unwrap().1, 253);
+        assert_eq!(column_count(&[0xFC, 0, 16]).unwrap(), 4096);
+        assert!(column_count(&[0xFC, 1, 16]).unwrap_err().to_string().contains("4097 columns"));
+        assert!(column_count(&endless).is_err());
     }
 
     #[test]

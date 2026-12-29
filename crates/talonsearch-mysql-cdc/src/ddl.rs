@@ -26,31 +26,44 @@ pub(crate) struct Ddl {
     pub dropped_database: Option<String>,
 }
 
-/// Whether `s` begins with a comment of the kind `-- x`. Without the gap, these are two signs.
-fn starts_dashes(s: &str) -> bool {
-    s.strip_prefix("--").is_some_and(|after| {
-        after.chars().next().is_none_or(|c| c.is_ascii_whitespace() || c.is_ascii_control())
-    })
+/// The length of the comment that `s` begins with. Without a gap after it, `--` is two signs.
+pub(crate) fn comment_len(s: &[u8]) -> Option<usize> {
+    let gap = |c: &u8| c.is_ascii_whitespace() || c.is_ascii_control();
+    let (start, end): (_, &[u8]) = match s {
+        [b'/', b'*', ..] => (2, b"*/"),
+        [b'#', ..] => (1, b"\n"),
+        [b'-', b'-', after @ ..] if after.first().is_none_or(gap) => (2, b"\n"),
+        _ => return None,
+    };
+    let at = s[start..].windows(end.len()).position(|w| w == end);
+    Some(at.map_or(s.len(), |at| start + at + end.len()))
 }
 
 /// Skips white space and comments.
 fn skip_gap(mut s: &str) -> &str {
     loop {
         s = s.trim_start();
-        if let Some(rest) = s.strip_prefix("/*") {
-            s = rest.split_once("*/").map_or("", |(_, after)| after);
-        } else if s.starts_with('#') || starts_dashes(s) {
-            s = s.split_once('\n').map_or("", |(_, after)| after);
-        } else {
-            return s;
+        match comment_len(s.as_bytes()) {
+            Some(len) => s = &s[len..],
+            None => return s,
         }
+    }
+}
+
+/// The sign that ends the text or quoted name that begins with `first`. MariaDB has names in brackets
+/// in its mode for SQL Server. Elsewhere, no statement has a bracket outside of a text.
+pub(crate) fn closing(first: u8) -> Option<u8> {
+    match first {
+        b'\'' | b'"' | b'`' => Some(first),
+        b'[' => Some(b']'),
+        _ => None,
     }
 }
 
 /// Reads one name, quoted or plain, and returns what follows it.
 fn name(s: &str) -> Option<(String, &str)> {
-    let quote = s.chars().next().filter(|c| matches!(c, '`' | '"'));
-    let Some(q) = quote else {
+    let quote = s.bytes().next().filter(|c| *c != b'\'').and_then(closing);
+    let Some(q) = quote.map(char::from) else {
         let end = s
             .find(|c: char| c.is_ascii() && !(c.is_ascii_alphanumeric() || matches!(c, '_' | '$')))
             .unwrap_or(s.len());
@@ -107,7 +120,7 @@ impl Reader<'_> {
     /// Skips the next word if it is one of `words`, and not a quoted name.
     fn skip(&mut self, words: &[&str]) -> bool {
         let s = skip_gap(self.0);
-        match name(s).filter(|_| !s.starts_with(['`', '"'])) {
+        match name(s).filter(|_| !s.starts_with(['`', '"', '['])) {
             Some((w, rest)) if words.iter().any(|k| w.eq_ignore_ascii_case(k)) => {
                 self.0 = rest;
                 true
@@ -144,6 +157,7 @@ impl Reader<'_> {
             '\'' => after_quoted(s, b'\'', self.1.single),
             '"' => after_quoted(s, b'"', self.1.double),
             '`' => after_quoted(s, b'`', false),
+            '[' => after_quoted(s, b']', false),
             _ => name(s).map_or(&s[first.len_utf8()..], |(_, rest)| rest),
         };
         true
@@ -302,6 +316,8 @@ mod tests {
             ),
             ("ALTER TABLE a RENAME COLUMN x TO y, RENAME KEY k TO l", "", ""),
             ("ALTER TABLE a ADD `RENAME` int", "", ""),
+            ("ALTER TABLE [a] ADD [old]] RENAME b] int", "", ""),
+            ("ALTER TABLE a ADD [it's] int, RENAME [b c]", ".a", ".b c"),
             ("ALTER TABLE a TRUNCATE PARTITION p, q", "", ".a"),
             ("ALTER TABLE a DROP PARTITION IF EXISTS p", "", ".a"),
             ("ALTER TABLE a EXCHANGE PARTITION p WITH TABLE s.b", "", ".a s.b"),

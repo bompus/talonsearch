@@ -10,6 +10,7 @@
 //! - `WRITE_ROWS_EVENTv1/v2` (`23`/`30`), `UPDATE_ROWS_EVENTv1/v2` (`24`/`31`), `DELETE_ROWS_EVENTv1/v2` (`25`/`32`)
 //! - `HEARTBEAT_EVENT` (`27`/`41`)
 
+use crate::ddl::{closing, comment_len};
 use crate::values::{binary_json, decimal, fraction, utc_datetime};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::fmt::{self, Write as _};
@@ -334,8 +335,13 @@ impl BinlogDecoder {
                 header.event_length
             )));
         }
-        let effective_len = (header.event_length as usize).min(frame.len());
-        let raw_event = &frame[..effective_len];
+        let Some(raw_event) = frame.get(..header.event_length as usize) else {
+            return Err(DecodeError(format!(
+                "a binlog event says that it has {} bytes, but only {} arrived",
+                header.event_length,
+                frame.len()
+            )));
+        };
 
         // FORMAT_DESCRIPTION_EVENT carries its own checksum alg byte right before the trailing 4-byte CRC32.
         if header.event_type == EVENT_FORMAT_DESC {
@@ -574,7 +580,7 @@ impl BinlogDecoder {
 }
 
 /// More than any table of MySQL or MariaDB has.
-const MAX_COLUMNS: u64 = 4096;
+pub(crate) const MAX_COLUMNS: u64 = 4096;
 
 fn bitmap_len(col_count: u64) -> Result<usize, DecodeError> {
     if col_count > MAX_COLUMNS {
@@ -637,7 +643,7 @@ fn decode_query(payload: &[u8]) -> Result<BinlogEvent, DecodeError> {
     let (escapes, charset) = read_status(r.read_bytes(status_vars_len)?);
     let schema = String::from_utf8_lossy(r.read_bytes(schema_len)?).into_owned();
     let _nul = r.read_u8()?;
-    let query = statement_text(r.read_bytes(r.remaining())?, charset);
+    let query = statement_text(r.read_bytes(r.remaining())?, charset, escapes);
     Ok(BinlogEvent::Query { schema, query, escapes })
 }
 
@@ -675,7 +681,10 @@ fn read_status(vars: &[u8]) -> (Escapes, u16) {
 /// The text of a statement. In some character sets, the second byte of a character can be that of a backslash
 /// or a backtick. There, each character of two bytes becomes U+FFFD. A first byte without a fitting second one
 /// stands alone, as for the server. The characters of four bytes in gb18030 have only digits in ASCII.
-fn statement_text(text: &[u8], charset: u16) -> String {
+///
+/// A backslash in a text escapes one byte for the server, also when that is the first one of a character.
+/// The second one is then read on its own.
+fn statement_text(text: &[u8], charset: u16, escapes: Escapes) -> String {
     // The numbers of the collations. MariaDB adds 1024 for those with NO PAD.
     let is_character: fn(u8, u8) -> bool = match charset & !1024 {
         // big5
@@ -690,15 +699,39 @@ fn statement_text(text: &[u8], charset: u16) -> String {
     };
     let mut out = Vec::with_capacity(text.len());
     let mut rest = text;
+    // The sign that ends the text or name around `rest`, and whether a backslash escapes in it.
+    let mut quote: Option<(u8, bool)> = None;
     while let [a, after @ ..] = rest {
+        if let Some(len) = comment_len(rest).filter(|_| quote.is_none()) {
+            out.extend(&rest[..len]);
+            rest = &rest[len..];
+            continue;
+        }
         rest = after;
-        match after {
-            [b, after @ ..] if is_character(*a, *b) => {
+        match (after, quote) {
+            ([b, after @ ..], _) if is_character(*a, *b) => {
                 out.extend("\u{FFFD}".as_bytes());
                 rest = after;
+                continue;
             }
-            _ => out.push(*a),
+            ([b, after @ ..], Some((_, true))) if *a == b'\\' => {
+                out.push(*a);
+                out.extend(if b.is_ascii() {
+                    std::slice::from_ref(b)
+                } else {
+                    "\u{FFFD}".as_bytes()
+                });
+                rest = after;
+                continue;
+            }
+            (_, Some((end, _))) if *a == end => quote = None,
+            (_, None) => {
+                let in_it = (*a == b'\'' && escapes.single) || (*a == b'"' && escapes.double);
+                quote = closing(*a).map(|end| (end, in_it));
+            }
+            _ => {}
         }
+        out.push(*a);
     }
     String::from_utf8_lossy(&out).into_owned()
 }
@@ -1293,6 +1326,17 @@ mod tests {
             // Here the backslash is one, and escapes itself.
             (&sjis, &[&[0xB1, 0x5C, 0x5C]]),
             (&big5, &[&[0x81, 0x5C, 0x5C]]),
+            // A backslash escapes the first byte alone, and the second one is a backslash again.
+            (&sjis, &[&[0x5C, 0x95, 0x5C, 0x27], &[0x5C, 0x95, 0x5C, 0x95, 0x95, 0x5C]]),
+            (&gb, &[&[0x5C, 0xBF, 0x5C, 0x27], &[0x5C, 0x27, 0xBF, 0x5C]]),
+            // Not in a name, and a quote in a comment begins no text.
+            (
+                &sjis,
+                &[
+                    b"', ADD `\\\x95\x60 TABLE b` int /* it's */ COMMENT '",
+                    b"' -- it's \x95\n COMMENT '\\\x95\x5C'",
+                ],
+            ),
             (&[33, 45, 255, 8, 0], &[&[0xC3, 0xA9], &[0xE9, 0x5C, 0x5C]]),
         ] {
             for charset in charsets {
@@ -1309,6 +1353,9 @@ mod tests {
         short[9] = 18;
         let e = BinlogDecoder::new().decode_event(&short).unwrap_err().0;
         assert!(e.contains("less than its header"), "{e}");
+        short[9] = 200;
+        let e = BinlogDecoder::new().decode_event(&short).unwrap_err().0;
+        assert!(e.contains("200 bytes, but only"), "{e}");
 
         // 2^64 - 1 columns.
         let mut many = map(0)[..14].to_vec();
