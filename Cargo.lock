@@ -515,7 +515,6 @@ version = "0.1.0"
 dependencies = [
  "bun_malloc",
  "parking_lot",
- "serde",
  "serde_json",
  "talonsearch-core",
 ]

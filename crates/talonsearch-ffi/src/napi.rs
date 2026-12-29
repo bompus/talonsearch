@@ -528,6 +528,7 @@ unsafe extern "C" fn cb_search_fast(env: NapiEnv, info: NapiCallbackInfo) -> Nap
         let Some(count) = with_utf8_str(env, argv[1], |q_str| {
             run_search_fast(
                 engine,
+                crate::caller_mapper,
                 q_str,
                 limit,
                 flags,

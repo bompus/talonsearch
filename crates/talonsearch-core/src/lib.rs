@@ -39,6 +39,7 @@ mod clock;
 pub mod codec;
 mod column;
 pub mod combined;
+pub mod command;
 pub mod dict;
 pub mod doc;
 mod export;
