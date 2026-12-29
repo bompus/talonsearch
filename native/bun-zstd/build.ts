@@ -136,7 +136,7 @@ export async function buildLibrary(
     if (!components.split("\n").includes("rust-src")) {
       const add = ["component", "add", "rust-src", "--toolchain", toolchain];
       if (ifPossible) {
-        return without(`to get the Rust sources, run: rustup ${add.join(" ")}`);
+        return without(`rust-src is missing for ${toolchain}; run: bun native/bun-zstd/build.ts`);
       }
       await run(work, "rustup", ...add);
     }
