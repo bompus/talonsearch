@@ -1,5 +1,5 @@
 // Compare a first page and an exact count before and after updating 1% of the documents.
-// Run after bun run build:native, with bun run bench:growth [--record[=<file>]] [--previous <tag>].
+// Run after bun run build:native, with bun run bench:growth [--record[=<file>]].
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,6 +11,7 @@ import {
   recordLastReleaseSection,
   verifyRecordLibraries,
   type GrowthRow,
+  type ReleaseInputs,
 } from "../scripts/check-last-release.ts";
 import { ensureReleaseNative, measureP50 } from "./measure.ts";
 
@@ -20,7 +21,7 @@ const ownLibrary = path.join(root, "target/release", nativeLibFilename());
 // More words than the 32 remembered counts. Each occurs in about one document in 16.
 const words = Array.from({ length: 64 }, (_, i) => `sample${i}`);
 
-function measure(n: number) {
+function measure(n: number, libPath?: string) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "growth-"));
   try {
     const file = path.join(dir, "docs.jsonl");
@@ -43,7 +44,7 @@ function measure(n: number) {
       fs.appendFileSync(file, lines.join("\n") + "\n");
     }
     const ix = TalonNativeIndex.buildAndOpen(file, path.join(dir, "index"), {
-      libPath: ownLibrary,
+      ...(libPath ? { libPath } : {}),
       schema: { fields },
     });
     try {
@@ -91,8 +92,7 @@ function measure(n: number) {
   }
 }
 const args = process.argv.slice(2);
-let record: { file?: string; previousTag?: string } | undefined;
-let previousTag: string | undefined;
+let record: { file?: string } | undefined;
 for (let i = 0; i < args.length; i++) {
   const arg = args[i]!;
   if (arg === "--record") {
@@ -103,37 +103,30 @@ for (let i = 0; i < args.length; i++) {
       throw new Error("--record= requires a file path");
     }
     record = { file };
-  } else if (arg === "--previous") {
-    previousTag = args[++i];
-    if (!previousTag) {
-      throw new Error("--previous requires a release tag");
-    }
   } else {
     throw new Error(`unexpected argument: ${arg}`);
   }
 }
-if (record && previousTag) {
-  record.previousTag = previousTag;
-}
+let resolvedRecord:
+  | { file?: string; previousTag: string; expectedInputs: ReleaseInputs }
+  | undefined;
+let selectedLibPath: string | undefined;
 if (record) {
   assertCleanReleaseInputs(root);
   ensureReleaseNative();
-  const resolved = verifyRecordLibraries(
+  const { previousTag, inputs } = verifyRecordLibraries(
     root,
     TalonNativeIndex.buildInfo(ownLibrary),
-    undefined,
-    record.previousTag,
   );
-  if (resolved.previousTag) {
-    record.previousTag = resolved.previousTag;
-  }
+  resolvedRecord = { ...record, previousTag, expectedInputs: inputs };
+  selectedLibPath = ownLibrary;
 }
 // Warm up the client before timing either size.
-measure(10000);
+measure(10000, selectedLibPath);
 
 const runs = Array.from({ length: 3 }, () => ({
-  small: measure(30000),
-  large: measure(300000),
+  small: measure(30000, selectedLibPath),
+  large: measure(300000, selectedLibPath),
 }));
 const recordedRows: Record<string, GrowthRow> = {};
 console.log("Query\t30k ms\t300k ms\tGrowth");
@@ -159,11 +152,7 @@ for (const name of runs[0]!.small.keys()) {
     process.exitCode = 1;
   }
 }
-if (record) {
-  const saved = recordLastReleaseSection(
-    path.resolve(import.meta.dir, ".."),
-    { growth: { rows: recordedRows } },
-    record,
-  );
+if (resolvedRecord) {
+  const saved = recordLastReleaseSection(root, { growth: { rows: recordedRows } }, resolvedRecord);
   console.log(`recorded growth comparison to ${saved}`);
 }

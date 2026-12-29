@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   checkLastRelease,
+  currentReleaseInputs,
   GROWTH_LIMITS,
   GROWTH_ROWS,
   INSTRUCTION_ROWS,
@@ -36,10 +37,16 @@ function makeRepo(version = "0.2.0"): {
   fs.mkdirSync(path.join(dir, "native"), { recursive: true });
   fs.mkdirSync(path.join(dir, "packages/talonsearch"), { recursive: true });
   fs.mkdirSync(path.join(dir, "scripts"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "bench/results"), { recursive: true });
   fs.writeFileSync(path.join(dir, "Cargo.toml"), '[workspace]\nmembers = ["crates"]\n');
   fs.writeFileSync(path.join(dir, "Cargo.lock"), "version = 4\n");
   fs.writeFileSync(path.join(dir, "crates/lib.rs"), "pub fn ok() {}\n");
   fs.writeFileSync(path.join(dir, "native/lib.c"), "int ok(void) { return 0; }\n");
+  fs.writeFileSync(path.join(dir, "bench/count.ts"), "// count workload\n");
+  fs.writeFileSync(path.join(dir, "bench/growth.ts"), "// growth workload\n");
+  fs.writeFileSync(path.join(dir, "bench/corpus.ts"), "// corpus workload\n");
+  fs.writeFileSync(path.join(dir, "bench/measure.ts"), "// measure helper\n");
+  fs.writeFileSync(path.join(dir, "bench/results/latest.json"), "{}\n");
   fs.writeFileSync(
     path.join(dir, "packages/talonsearch/package.json"),
     `${JSON.stringify({ name: "talonsearch", version }, null, 2)}\n`,
@@ -167,7 +174,7 @@ test("fails instead of skipping on non-git or shallow repositories", () => {
   expect(shallowRes.problems[0]).toContain("shallow");
 });
 
-test("requires all rows, clean inputs when recording, and invalidates on Cargo.lock changes", () => {
+test("requires all rows, clean inputs, and invalidates on Cargo.lock or workload edits", () => {
   const { dir, git } = makeRepo("0.2.0");
   git("tag", "v0.1.0");
 
@@ -182,13 +189,28 @@ test("requires all rows, clean inputs when recording, and invalidates on Cargo.l
   expect(clean.ok, clean.message).toBe(true);
   expect(clean.message).toContain("48 rows checked");
 
-  // Recording with dirty engine source fails without overwriting the existing record.
+  // Amending only generated bench/results/latest.json preserves validity.
+  fs.writeFileSync(path.join(dir, "bench/results/latest.json"), '{"updated":true}\n');
+  git("add", "bench/results/latest.json");
+  git("commit", "-qm", "update generated bench results");
+  expect(checkLastRelease(dir, "v0.2.0").ok).toBe(true);
+
+  // Recording with dirty engine source or relaxed limit fails without overwriting the existing record.
   const file = path.join(dir, LAST_RELEASE_FILE);
   const beforeDirty = fs.readFileSync(file, "utf8");
   fs.writeFileSync(path.join(dir, "crates/lib.rs"), "pub fn ok() -> i32 { 99 }\n");
   expect(() => recordClean(dir)).toThrow(/uncommitted build inputs/);
   expect(fs.readFileSync(file, "utf8")).toBe(beforeDirty);
   git("checkout", "--", "crates/lib.rs");
+
+  const { instructions, memoryMiB } = fullCountRows();
+  expect(() =>
+    recordLastReleaseSection(dir, { count: { limitPercent: 2, instructions, memoryMiB } }),
+  ).toThrow(/limitPercent/);
+  expect(() =>
+    recordLastReleaseSection(dir, { count: { limitPercent: Infinity, instructions, memoryMiB } }),
+  ).toThrow(/limitPercent/);
+  expect(fs.readFileSync(file, "utf8")).toBe(beforeDirty);
 
   // Omitting one row in each section fails.
   const original = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -206,16 +228,38 @@ test("requires all rows, clean inputs when recording, and invalidates on Cargo.l
   }
   fs.writeFileSync(file, `${JSON.stringify(original, null, 2)}\n`);
 
-  // A Cargo.lock-only commit invalidates the saved record.
+  // Changing a benchmark workload invalidates the saved record.
+  const beforeWorkload = currentReleaseInputs(dir);
+  fs.writeFileSync(path.join(dir, "bench/growth.ts"), "// changed query\n");
+  git("add", "bench/growth.ts");
+  git("commit", "-qm", "edit growth workload");
+  const staleWorkload = checkLastRelease(dir, "v0.2.0");
+  expect(staleWorkload.ok).toBe(false);
+  expect(staleWorkload.problems.some((p) => p.includes("build inputs"))).toBe(true);
+
+  // Saving earlier measurements after a mid-benchmark commit refuses without replacing the file.
+  const savedBeforeMidCommit = fs.readFileSync(file, "utf8");
+  expect(() =>
+    recordLastReleaseSection(
+      dir,
+      { growth: { rows: fullGrowthRows() } },
+      { expectedInputs: beforeWorkload },
+    ),
+  ).toThrow(/changed while the benchmark was running/);
+  expect(fs.readFileSync(file, "utf8")).toBe(savedBeforeMidCommit);
+
+  // Re-recording on current HEAD passes, then a Cargo.lock-only commit invalidates it.
+  recordClean(dir);
+  expect(checkLastRelease(dir, "v0.2.0").ok).toBe(true);
   fs.writeFileSync(path.join(dir, "Cargo.lock"), "version = 4\n# updated dependency\n");
   git("add", "Cargo.lock");
   git("commit", "-qm", "update lockfile");
-  const stale = checkLastRelease(dir, "v0.2.0");
-  expect(stale.ok).toBe(false);
-  expect(stale.problems.some((p) => p.includes("build inputs"))).toBe(true);
+  const staleLock = checkLastRelease(dir, "v0.2.0");
+  expect(staleLock.ok).toBe(false);
+  expect(staleLock.problems.some((p) => p.includes("build inputs"))).toBe(true);
 });
 
-test("verifies native library build identities before recording", () => {
+test("verifies native library build identities and zstd backend before recording", () => {
   const { dir, git } = makeRepo("0.1.0");
   const prevSha = git("rev-parse", "HEAD");
   git("tag", "v0.1.0");
@@ -227,26 +271,43 @@ test("verifies native library build identities before recording", () => {
   git("commit", "-qm", "bump to 0.2.0");
   const headSha = git("rev-parse", "HEAD");
 
-  // Matching candidate + previous library succeeds.
+  // Matching candidate + previous library with Bun zstd on linux-x64 succeeds.
   const ok = verifyRecordLibraries(
     dir,
-    { version: "0.2.0", git_sha: headSha.slice(0, 12) },
-    { version: "0.1.0", git_sha: prevSha.slice(0, 12) },
+    { version: "0.2.0", git_sha: headSha.slice(0, 12), zstd: "bun" },
+    { version: "0.1.0", git_sha: prevSha.slice(0, 12), zstd: "bun" },
+    { platform: "linux", arch: "x64" },
   );
   expect(ok.previousTag).toBe("v0.1.0");
+
+  // Wrong zstd backend on linux-x64 fails.
+  expect(() =>
+    verifyRecordLibraries(
+      dir,
+      { version: "0.2.0", git_sha: headSha.slice(0, 12), zstd: "c" },
+      { version: "0.1.0", git_sha: prevSha.slice(0, 12), zstd: "bun" },
+      { platform: "linux", arch: "x64" },
+    ),
+  ).toThrow(/expected 'bun'/);
 
   // Candidate supplied as the older library is rejected.
   expect(() =>
     verifyRecordLibraries(
       dir,
-      { version: "0.2.0", git_sha: headSha.slice(0, 12) },
-      { version: "0.2.0", git_sha: headSha.slice(0, 12) },
+      { version: "0.2.0", git_sha: headSha.slice(0, 12), zstd: "bun" },
+      { version: "0.2.0", git_sha: headSha.slice(0, 12), zstd: "bun" },
+      { platform: "linux", arch: "x64" },
     ),
   ).toThrow(/previous library reports/);
 
   // Older library supplied as candidate for growth is rejected.
   expect(() =>
-    verifyRecordLibraries(dir, { version: "0.1.0", git_sha: prevSha.slice(0, 12) }),
+    verifyRecordLibraries(
+      dir,
+      { version: "0.1.0", git_sha: prevSha.slice(0, 12), zstd: "bun" },
+      undefined,
+      { platform: "linux", arch: "x64" },
+    ),
   ).toThrow(/candidate library reports/);
 });
 

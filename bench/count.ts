@@ -3,7 +3,7 @@
 // because some instructions take much longer than others. Everything goes through JSON, as from the Go, PHP and Python
 // clients. Then compares the most memory of imports, a merge and searches. Needs Linux and a C library built with
 // `bun run build:native` for each side.
-// Usage: bun bench/count.ts <older libtalonsearch_ffi.so> [--limit <percent, 0.5 unless given>] [--record[=<file>]] [--previous <tag>]
+// Usage: bun bench/count.ts <older libtalonsearch_ffi.so> [--limit <percent, 0.5 unless given>] [--record[=<file>]]
 // Exits 1 when a row of instructions grew by more than the limit, or one of memory by more than its own.
 import { cc, CString, dlopen, type Pointer } from "bun:ffi";
 import { spawnSync } from "node:child_process";
@@ -20,12 +20,14 @@ import {
 import { ensureReleaseNative } from "./measure.ts";
 import {
   assertCleanReleaseInputs,
+  COUNT_LIMIT_PERCENT,
   MEMORY_ROWS,
   recordLastReleaseSection,
   usesMoreMemory,
   verifyRecordLibraries,
   type BuildIdentity,
   type CountRow,
+  type ReleaseInputs,
 } from "../scripts/check-last-release.ts";
 import { hasOwnTemp, runInOwnTemp } from "../scripts/own-temp.ts";
 
@@ -385,13 +387,14 @@ function fastCore(): string {
   }
 }
 
-function compare(
-  older: string,
-  limit: number,
-  record?: { file?: string; previousTag?: string },
-): boolean {
+function compare(older: string, limit: number, record?: { file?: string }): boolean {
   const root = path.resolve(import.meta.dir, "..");
   if (record) {
+    if (limit > COUNT_LIMIT_PERCENT) {
+      throw new Error(
+        `--record requires --limit <= ${COUNT_LIMIT_PERCENT} (got ${limit}); document accepted regressions under accepted in last-release.json instead`,
+      );
+    }
     assertCleanReleaseInputs(root);
   }
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "count_"));
@@ -405,15 +408,16 @@ function compare(
   const kept = path.join(tmp, "older.so");
   fs.copyFileSync(older, kept);
   ensureReleaseNative();
-  let resolvedRecord = record;
+  let resolvedRecord:
+    | { file?: string; previousTag: string; expectedInputs: ReleaseInputs }
+    | undefined;
   if (record) {
-    const { previousTag } = verifyRecordLibraries(
+    const { previousTag, inputs } = verifyRecordLibraries(
       root,
       readBuildInfo(ownLibrary),
       readBuildInfo(kept),
-      record.previousTag,
     );
-    resolvedRecord = { ...record, previousTag };
+    resolvedRecord = { ...record, previousTag, expectedInputs: inputs };
   }
   const libraries = [kept, ownLibrary];
   const instructionsOf = (library: string): Counts => {
@@ -480,10 +484,9 @@ if (args[0] === "--memory") {
 if (!hasOwnTemp()) {
   process.exit(await runInOwnTemp(process.execPath, [import.meta.path, ...args]));
 }
-let limit = 0.5;
+let limit = COUNT_LIMIT_PERCENT;
 let older: string | undefined;
-let record: { file?: string; previousTag?: string } | undefined;
-let previousTag: string | undefined;
+let record: { file?: string } | undefined;
 for (let i = 0; i < args.length; i++) {
   const arg = args[i]!;
   if (arg === "--limit") {
@@ -496,23 +499,15 @@ for (let i = 0; i < args.length; i++) {
       throw new Error("--record= requires a file path");
     }
     record = { file };
-  } else if (arg === "--previous") {
-    previousTag = args[++i];
-    if (!previousTag) {
-      throw new Error("--previous requires a release tag");
-    }
   } else if (!older) {
     older = arg;
   } else {
     throw new Error(`unexpected argument: ${arg}`);
   }
 }
-if (!older || Number.isNaN(limit)) {
+if (!older || !Number.isFinite(limit) || limit < 0) {
   throw new Error(
-    "usage: bun bench/count.ts <older libtalonsearch_ffi.so> [--limit <percent>] [--record[=<file>]] [--previous <tag>]",
+    "usage: bun bench/count.ts <older libtalonsearch_ffi.so> [--limit <non-negative percent>] [--record[=<file>]]",
   );
-}
-if (record && previousTag) {
-  record.previousTag = previousTag;
 }
 process.exitCode = compare(path.resolve(older), limit, record) ? 0 : 1;

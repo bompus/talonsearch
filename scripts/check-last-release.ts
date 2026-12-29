@@ -12,14 +12,16 @@ import { withoutGitVariables } from "./git-env.ts";
 
 export const LAST_RELEASE_FILE = "bench/results/last-release.json";
 export const COUNT_LIMIT_PERCENT = 0.5;
-export const RELEASE_INPUT_PATHS = [
+export const EXTRA_INPUT_PATHS = [
   ".cargo",
-  "crates",
-  "native",
-  "packages",
   "Cargo.toml",
   "Cargo.lock",
+  "bench/count.ts",
+  "bench/growth.ts",
+  "bench/corpus.ts",
+  "bench/measure.ts",
 ] as const;
+export const RELEASE_INPUT_PATHS = ["crates", "native", "packages", ...EXTRA_INPUT_PATHS] as const;
 
 export const INSTRUCTION_ROWS = [
   "one word",
@@ -110,12 +112,13 @@ export interface ReleaseInputs {
   cratesTree: string;
   nativeTree: string;
   packagesTree: string;
-  cargoInputsHash: string;
+  buildInputsHash: string;
 }
 
 export interface BuildIdentity {
   version: string;
   git_sha: string;
+  zstd?: string;
 }
 
 export interface LastReleaseRecord extends ReleaseInputs {
@@ -180,7 +183,7 @@ export function previousReleaseTag(root: string, excludeVersion: string): string
   return earlier[0] ?? null;
 }
 
-/** Committed hashes of all source and root Cargo build inputs that produce the shipped binaries. */
+/** Committed hashes of all engine, package, Cargo, and benchmark workload inputs. */
 export function currentReleaseInputs(root: string): ReleaseInputs {
   const treeOf = (dir: string): string => {
     const res = git(root, ["rev-parse", `HEAD:${dir}`]);
@@ -189,20 +192,29 @@ export function currentReleaseInputs(root: string): ReleaseInputs {
     }
     return res.stdout;
   };
-  const cargoTree = git(root, ["ls-tree", "HEAD", "--", ".cargo", "Cargo.toml", "Cargo.lock"]);
-  if (cargoTree.status !== 0) {
-    throw new Error(`git ls-tree HEAD Cargo inputs failed: ${cargoTree.stderr}`);
+  const extraTree = git(root, ["ls-tree", "HEAD", "--", ...EXTRA_INPUT_PATHS]);
+  if (extraTree.status !== 0) {
+    throw new Error(`git ls-tree HEAD build inputs failed: ${extraTree.stderr}`);
   }
-  const cargoInputsHash = createHash("sha256").update(cargoTree.stdout).digest("hex");
+  const buildInputsHash = createHash("sha256").update(extraTree.stdout).digest("hex");
   return {
     cratesTree: treeOf("crates"),
     nativeTree: treeOf("native"),
     packagesTree: treeOf("packages"),
-    cargoInputsHash,
+    buildInputsHash,
   };
 }
 
-/** Refuses to record measurements when any native or package build input has uncommitted changes. */
+function inputsEqual(a: ReleaseInputs, b: ReleaseInputs): boolean {
+  return (
+    a.cratesTree === b.cratesTree &&
+    a.nativeTree === b.nativeTree &&
+    a.packagesTree === b.packagesTree &&
+    a.buildInputsHash === b.buildInputsHash
+  );
+}
+
+/** Refuses to record measurements when any build or benchmark workload input has uncommitted changes. */
 export function assertCleanReleaseInputs(root: string): void {
   const status = git(root, ["status", "--porcelain", "--", ...RELEASE_INPUT_PATHS]);
   if (status.status !== 0) {
@@ -239,6 +251,8 @@ function assertBuildMatchesCommit(
   info: BuildIdentity,
   label: string,
   refLabel: string,
+  platform: string,
+  arch: string,
 ): void {
   const sha = info.git_sha.trim();
   if (!/^[0-9a-f]{7,40}$/i.test(sha) || !expectedSha.toLowerCase().startsWith(sha.toLowerCase())) {
@@ -246,35 +260,47 @@ function assertBuildMatchesCommit(
       `${label} library reports git_sha '${sha}', expected ${refLabel} (${expectedSha.slice(0, 12)})`,
     );
   }
+  // publish.yml builds Linux x86-64 releases with Bun's zstd; reject C-zstd fallbacks on that target.
+  if (platform === "linux" && arch === "x64" && info.zstd !== "bun") {
+    throw new Error(
+      `${label} library reports zstd='${info.zstd ?? "unknown"}', expected 'bun' for linux-x64 release measurements`,
+    );
+  }
 }
 
-/** Verifies the native library identities measured before recording to `last-release.json`. */
+/**
+ * Verifies the native library identities and captures the committed release inputs before timing.
+ * Pass the returned `inputs` and `previousTag` to `recordLastReleaseSection` after timing.
+ */
 export function verifyRecordLibraries(
   root: string,
   ownInfo: BuildIdentity,
   olderInfo?: BuildIdentity,
-  previousTagArg?: string,
-): { previousTag: string } {
+  target: { platform?: string; arch?: string } = {},
+): { previousTag: string; inputs: ReleaseInputs } {
+  assertCleanReleaseInputs(root);
+  const platform = target.platform ?? process.platform;
+  const arch = target.arch ?? process.arch;
+  const inputs = currentReleaseInputs(root);
   const headSha = resolveCommitSha(root, "HEAD");
-  assertBuildMatchesCommit(headSha, ownInfo, "candidate", "HEAD");
+  assertBuildMatchesCommit(headSha, ownInfo, "candidate", "HEAD", platform, arch);
   const version = packageVersion(root);
-  const prevTag = previousTagArg ?? previousReleaseTag(root, `v${version}`);
-  if (!olderInfo) {
-    return { previousTag: prevTag ?? "" };
-  }
+  const prevTag = previousReleaseTag(root, `v${version}`);
   if (!prevTag) {
     throw new Error(
-      `no earlier release tag found before v${version}; pass --previous <tag> when recording against an older build`,
+      `no earlier release tag found before v${version}; last-release recording is only needed after the first release`,
     );
   }
-  const prevSha = resolveCommitSha(root, prevTag);
-  if (prevSha === headSha) {
-    throw new Error(
-      `previous release tag ${prevTag} points to HEAD (${headSha.slice(0, 12)}); cannot compare a release with itself`,
-    );
+  if (olderInfo) {
+    const prevSha = resolveCommitSha(root, prevTag);
+    if (prevSha === headSha) {
+      throw new Error(
+        `previous release tag ${prevTag} points to HEAD (${headSha.slice(0, 12)}); cannot compare a release with itself`,
+      );
+    }
+    assertBuildMatchesCommit(prevSha, olderInfo, "previous", prevTag, platform, arch);
   }
-  assertBuildMatchesCommit(prevSha, olderInfo, "previous", prevTag);
-  return { previousTag: prevTag };
+  return { previousTag: prevTag, inputs };
 }
 
 export function packageVersion(root: string): string {
@@ -287,40 +313,46 @@ export function packageVersion(root: string): string {
   return pkg.version;
 }
 
-/** Updates one section (`count` or `growth`) in `bench/results/last-release.json` for the current committed inputs. */
+/** Updates one section (`count` or `growth`) in `bench/results/last-release.json` for the verified committed inputs. */
 export function recordLastReleaseSection(
   root: string,
   section:
     | { count: NonNullable<LastReleaseRecord["count"]> }
     | { growth: NonNullable<LastReleaseRecord["growth"]> },
-  options: { file?: string; previousTag?: string } = {},
+  options: { file?: string; previousTag?: string; expectedInputs?: ReleaseInputs } = {},
 ): string {
   assertCleanReleaseInputs(root);
   const file = path.resolve(root, options.file ?? LAST_RELEASE_FILE);
   const version = packageVersion(root);
   const inputs = currentReleaseInputs(root);
-  const prevTag = options.previousTag ?? previousReleaseTag(root, `v${version}`) ?? "";
-
-  let existing: Partial<LastReleaseRecord> = {};
-  if (fs.existsSync(file)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<LastReleaseRecord>;
-      if (
-        parsed.version === version &&
-        parsed.cratesTree === inputs.cratesTree &&
-        parsed.nativeTree === inputs.nativeTree &&
-        parsed.packagesTree === inputs.packagesTree &&
-        parsed.cargoInputsHash === inputs.cargoInputsHash &&
-        (!prevTag || !parsed.previousTag || parsed.previousTag === prevTag)
-      ) {
-        existing = parsed;
-      }
-    } catch {
-      existing = {};
-    }
+  if (options.expectedInputs && !inputsEqual(inputs, options.expectedInputs)) {
+    throw new Error(
+      "refusing to save measurements: repository build inputs changed while the benchmark was running",
+    );
   }
+  const requiredPrev = previousReleaseTag(root, `v${version}`);
+  if (!requiredPrev) {
+    throw new Error(`no earlier release tag found before v${version}`);
+  }
+  if (options.previousTag && options.previousTag !== requiredPrev) {
+    throw new Error(
+      `previousTag '${options.previousTag}' does not match required previous release tag '${requiredPrev}'`,
+    );
+  }
+  const prevTag = requiredPrev;
 
   if ("count" in section) {
+    const limit = section.count.limitPercent;
+    if (
+      typeof limit !== "number" ||
+      !Number.isFinite(limit) ||
+      limit < 0 ||
+      limit > COUNT_LIMIT_PERCENT
+    ) {
+      throw new Error(
+        `recordLastReleaseSection: count.limitPercent (${String(limit)}) must be between 0 and ${COUNT_LIMIT_PERCENT}`,
+      );
+    }
     for (const row of INSTRUCTION_ROWS) {
       if (!(row in section.count.instructions)) {
         throw new Error(`recordLastReleaseSection: missing instruction row "${row}"`);
@@ -339,13 +371,32 @@ export function recordLastReleaseSection(
     }
   }
 
+  let existing: Partial<LastReleaseRecord> = {};
+  if (fs.existsSync(file)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<LastReleaseRecord>;
+      if (
+        parsed.version === version &&
+        parsed.previousTag === prevTag &&
+        parsed.cratesTree === inputs.cratesTree &&
+        parsed.nativeTree === inputs.nativeTree &&
+        parsed.packagesTree === inputs.packagesTree &&
+        parsed.buildInputsHash === inputs.buildInputsHash
+      ) {
+        existing = parsed;
+      }
+    } catch {
+      existing = {};
+    }
+  }
+
   const next: LastReleaseRecord = {
     version,
-    previousTag: prevTag || existing.previousTag || "",
+    previousTag: prevTag,
     cratesTree: inputs.cratesTree,
     nativeTree: inputs.nativeTree,
     packagesTree: inputs.packagesTree,
-    cargoInputsHash: inputs.cargoInputsHash,
+    buildInputsHash: inputs.buildInputsHash,
     date: new Date().toISOString().slice(0, 10),
     ...(existing.count ? { count: existing.count } : {}),
     ...(existing.growth ? { growth: existing.growth } : {}),
@@ -458,15 +509,15 @@ export function checkLastRelease(
   const recordedCrates = typeof record.cratesTree === "string" ? record.cratesTree : "";
   const recordedNative = typeof record.nativeTree === "string" ? record.nativeTree : "";
   const recordedPackages = typeof record.packagesTree === "string" ? record.packagesTree : "";
-  const recordedCargo = typeof record.cargoInputsHash === "string" ? record.cargoInputsHash : "";
+  const recordedBuild = typeof record.buildInputsHash === "string" ? record.buildInputsHash : "";
   if (
     recordedCrates !== inputs.cratesTree ||
     recordedNative !== inputs.nativeTree ||
     recordedPackages !== inputs.packagesTree ||
-    recordedCargo !== inputs.cargoInputsHash
+    recordedBuild !== inputs.buildInputsHash
   ) {
     problems.push(
-      `${file} build inputs (${recordedCrates.slice(0, 8)}/${recordedNative.slice(0, 8)}/${recordedPackages.slice(0, 8)}/${recordedCargo.slice(0, 8)}) do not match HEAD (${inputs.cratesTree.slice(0, 8)}/${inputs.nativeTree.slice(0, 8)}/${inputs.packagesTree.slice(0, 8)}/${inputs.cargoInputsHash.slice(0, 8)})`,
+      `${file} build inputs (${recordedCrates.slice(0, 8)}/${recordedNative.slice(0, 8)}/${recordedPackages.slice(0, 8)}/${recordedBuild.slice(0, 8)}) do not match HEAD (${inputs.cratesTree.slice(0, 8)}/${inputs.nativeTree.slice(0, 8)}/${inputs.packagesTree.slice(0, 8)}/${inputs.buildInputsHash.slice(0, 8)})`,
     );
   }
 
