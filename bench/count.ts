@@ -3,7 +3,7 @@
 // because some instructions take much longer than others. Everything goes through JSON, as from the Go, PHP and Python
 // clients. Then compares the most memory of imports, a merge and searches. Needs Linux and a C library built with
 // `bun run build:native` for each side.
-// Usage: bun bench/count.ts <older libtalonsearch_ffi.so> [--limit <percent, 0.5 unless given>]
+// Usage: bun bench/count.ts <older libtalonsearch_ffi.so> [--limit <percent, 0.5 unless given>] [--record[=<file>]] [--previous <tag>]
 // Exits 1 when a row of instructions grew by more than the limit, or one of memory by more than its own.
 import { cc, CString, dlopen, type Pointer } from "bun:ffi";
 import { spawnSync } from "node:child_process";
@@ -18,6 +18,12 @@ import {
   type Filter,
 } from "./corpus.ts";
 import { ensureReleaseNative } from "./measure.ts";
+import {
+  MEMORY_ROWS,
+  recordLastReleaseSection,
+  usesMoreMemory,
+  type CountRow,
+} from "../scripts/check-last-release.ts";
 import { hasOwnTemp, runInOwnTemp } from "../scripts/own-temp.ts";
 
 const DOCS = 100_000;
@@ -29,7 +35,6 @@ const ROUNDS = 3;
 const THREADS = 4;
 const MEMORY_ROUNDS = 5;
 const MORE_ROUNDS = 10;
-const usesMoreMemory = (then: number, now: number) => now > then * 1.05 && now > then + 4;
 const OWN_DOCS = 300_000;
 const LINES_OF_ONE_ID = 3_000_000;
 const OWN_FIELDS = {
@@ -229,7 +234,6 @@ const IMPORTS: Record<string, string> = {
   "one ID": "one",
   "one ID, own": "one",
 };
-const MEMORY_ROWS = [...Object.keys(IMPORTS), "searches", "merge of all"];
 
 /** Does the work of one row of memory, or prepares the index of the last two. */
 function work(row: string, library: string, dir: string): void {
@@ -328,29 +332,36 @@ function memoryOf(libraries: readonly string[], tmp: string): Counts[] {
   return [then, now];
 }
 
-/** Prints a row for each count, and returns whether all are within the limit. */
+/** Prints a row for each count, and returns whether all are within the limit along with the recorded rows. */
 function show(
   title: string,
   counts: Counts[],
   isMore: (then: number, now: number) => boolean,
   digits: number,
-): boolean {
+): { isWithin: boolean; rows: Record<string, CountRow> } {
   const line = (name: string, ...rest: string[]) =>
     console.log(name.padEnd(20) + rest.map((cell) => cell.padStart(16)).join(""));
   line(title, "older", "this", "change");
   const [then, now] = counts as [Counts, Counts];
   let isWithin = true;
+  const rows: Record<string, CountRow> = {};
   const format = { minimumFractionDigits: digits, maximumFractionDigits: digits };
   for (const [name, n] of Object.entries(now)) {
     const older = then[name]!;
     const percent = (n / older - 1) * 100;
     const grew = isMore(older, n);
     isWithin &&= !grew;
+    rows[name] = {
+      before: older,
+      after: n,
+      changePercent: percent,
+      over: grew,
+    };
     const change = `${percent < 0 ? "" : "+"}${percent.toFixed(2)}%`;
     const [a, b] = [older, n].map((x) => x.toLocaleString("en-US", format)) as [string, string];
     line(name, a, b, change, ...(grew ? ["MORE"] : []));
   }
-  return isWithin;
+  return { isWithin, rows };
 }
 
 function fastCore(): string {
@@ -362,7 +373,11 @@ function fastCore(): string {
   }
 }
 
-function compare(older: string, limit: number): boolean {
+function compare(
+  older: string,
+  limit: number,
+  record?: { file?: string; previousTag?: string },
+): boolean {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "count_"));
   const corpus = path.join(tmp, "corpus.jsonl");
   generateProtocolV2Corpus(corpus, DOCS + (SEGMENTS + 1) * SMALL + WRITTEN);
@@ -386,15 +401,29 @@ function compare(older: string, limit: number): boolean {
     }
     return best;
   };
-  const isLess = show(
+  const instructions = show(
     "instructions",
     libraries.map(instructionsOf),
     (then, now) => (now / then - 1) * 100 > limit,
     0,
   );
   writeShortDocuments(tmp);
-  const isSmaller = show("most memory, MiB", memoryOf(libraries, tmp), usesMoreMemory, 1);
-  return isLess && isSmaller;
+  const memory = show("most memory, MiB", memoryOf(libraries, tmp), usesMoreMemory, 1);
+  if (record) {
+    const saved = recordLastReleaseSection(
+      path.resolve(import.meta.dir, ".."),
+      {
+        count: {
+          limitPercent: limit,
+          instructions: instructions.rows,
+          memoryMiB: memory.rows,
+        },
+      },
+      record,
+    );
+    console.log(`recorded count comparison to ${saved}`);
+  }
+  return instructions.isWithin && memory.isWithin;
 }
 
 /** Files for two rows of memory: documents of about 100 bytes, and one tiny document over and over. */
@@ -425,10 +454,39 @@ if (args[0] === "--memory") {
 if (!hasOwnTemp()) {
   process.exit(await runInOwnTemp(process.execPath, [import.meta.path, ...args]));
 }
-const at = args.indexOf("--limit");
-const limit = at < 0 ? 0.5 : Number(args[at + 1]);
-const [older] = at < 0 ? args : args.toSpliced(at, 2);
-if (!older || Number.isNaN(limit)) {
-  throw new Error("usage: bun bench/count.ts <older libtalonsearch_ffi.so> [--limit <percent>]");
+let limit = 0.5;
+let older: string | undefined;
+let record: { file?: string; previousTag?: string } | undefined;
+let previousTag: string | undefined;
+for (let i = 0; i < args.length; i++) {
+  const arg = args[i]!;
+  if (arg === "--limit") {
+    limit = Number(args[++i]);
+  } else if (arg === "--record") {
+    record = {};
+  } else if (arg.startsWith("--record=")) {
+    const file = arg.slice("--record=".length);
+    if (!file) {
+      throw new Error("--record= requires a file path");
+    }
+    record = { file };
+  } else if (arg === "--previous") {
+    previousTag = args[++i];
+    if (!previousTag) {
+      throw new Error("--previous requires a release tag");
+    }
+  } else if (!older) {
+    older = arg;
+  } else {
+    throw new Error(`unexpected argument: ${arg}`);
+  }
 }
-process.exitCode = compare(path.resolve(older), limit) ? 0 : 1;
+if (!older || Number.isNaN(limit)) {
+  throw new Error(
+    "usage: bun bench/count.ts <older libtalonsearch_ffi.so> [--limit <percent>] [--record[=<file>]] [--previous <tag>]",
+  );
+}
+if (record && previousTag) {
+  record.previousTag = previousTag;
+}
+process.exitCode = compare(path.resolve(older), limit, record) ? 0 : 1;

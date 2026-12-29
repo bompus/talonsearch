@@ -28,21 +28,30 @@ what the project does, under `### Added`, and a fix or a speed-up gets no entry.
 
 Figures of a speed-up belong in its pull request.
 
-Before every version bump, re-run the benchmarks on the code being released
-(`bun run bench:quick` or the full isolated benchmark protocol), regenerate the
-dual-theme SVG charts (`bun run bench:charts`), verify README figures match
-`bench/results/latest.json`, then record the run with
-`bun bench/check-benchmarked.mjs --record`. Commit the record together with the
-change it covers, not on its own. The publish workflow runs the same script
-without the flag and stops when the recorded version, source tree hashes, or
-README headline numbers differ from what is being tagged.
+Prepare the release commit first (moving `Unreleased` entries into a dated
+version section and setting `Cargo.toml`, `packages/talonsearch/package.json`
+including `@talonsearch/*` `optionalDependencies`, and
+`packages/python/pyproject.toml` versions to match). On that local release
+commit, re-run the benchmarks (`bun run bench:quick` or the full isolated
+benchmark protocol), regenerate the dual-theme SVG charts
+(`bun run bench:charts`), verify README figures match `bench/results/latest.json`,
+and record `bun bench/check-benchmarked.mjs --record`.
 
-Then prepare one release commit that moves the `Unreleased` entries into a
-dated version section and sets `Cargo.toml`, `packages/talonsearch/package.json`
-(including `@talonsearch/*` `optionalDependencies`), and
-`packages/python/pyproject.toml` versions to match. Once verified on `main`,
-tag `v<version>` (plus `packages/go/v<version>` for the Go submodule).
-Publishing, tagging and announcing wait for the maintainer's go. So does making the repository public.
+After the first release, also record `bench/results/last-release.json` on that
+same local release commit: run `bun bench/count.ts <previous-lib> --record`
+(instructions and peak memory against the previous release's native library) and
+`bun bench/growth.ts --record` (30k vs 300k scaling within the current build),
+adding any accepted regressions under `accepted` using metric-qualified keys
+(`"instructions:<row>"`, `"memory:<row>"`, or `"growth:<row>"`).
+
+Amend the release commit with the updated charts and benchmark records (changes
+under `bench/` leave `HEAD:crates`, `HEAD:native`, and `HEAD:packages` intact),
+then verify `bun bench/check-benchmarked.mjs` and
+`bun scripts/check-last-release.ts v<version>` against the final commit. On the
+first release (when no earlier `v*` tag exists), `check-last-release.ts` passes
+and says so. Once verified on `main`, tag `v<version>` (plus
+`packages/go/v<version>` for the Go submodule). Publishing, tagging and
+announcing wait for the maintainer's go. So does making the repository public.
 
 ## Rust invariants
 

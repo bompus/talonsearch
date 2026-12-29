@@ -1,0 +1,232 @@
+import { afterAll, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import {
+  checkLastRelease,
+  GROWTH_LIMITS,
+  GROWTH_ROWS,
+  INSTRUCTION_ROWS,
+  LAST_RELEASE_FILE,
+  MEMORY_ROWS,
+  recordLastReleaseSection,
+  type CountRow,
+  type GrowthRow,
+} from "../../../scripts/check-last-release.ts";
+import { withoutGitVariables } from "../../../scripts/git-env.ts";
+
+const ROOT = path.resolve(import.meta.dir, "../../..");
+const tempDirs: string[] = [];
+
+afterAll(() => {
+  for (const dir of tempDirs) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+function makeRepo(version = "0.2.0"): {
+  dir: string;
+  git: (...args: string[]) => void;
+} {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "talon_last_rel_"));
+  tempDirs.push(dir);
+  fs.mkdirSync(path.join(dir, "crates"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "native"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "packages/talonsearch"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "scripts"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "crates/lib.rs"), "pub fn ok() {}\n");
+  fs.writeFileSync(path.join(dir, "native/lib.c"), "int ok(void) { return 0; }\n");
+  fs.writeFileSync(
+    path.join(dir, "packages/talonsearch/package.json"),
+    `${JSON.stringify({ name: "talonsearch", version }, null, 2)}\n`,
+  );
+  fs.cpSync(path.join(ROOT, "scripts/git-env.ts"), path.join(dir, "scripts/git-env.ts"));
+  fs.cpSync(
+    path.join(ROOT, "scripts/check-last-release.ts"),
+    path.join(dir, "scripts/check-last-release.ts"),
+  );
+
+  const author = ["-c", "user.name=test", "-c", "user.email=test@example.com"];
+  const git = (...args: string[]) => {
+    const run = spawnSync("git", [...author, ...args], {
+      cwd: dir,
+      env: withoutGitVariables(process.env),
+      encoding: "utf8",
+    });
+    expect(run.status, `git ${args.join(" ")}\n${run.stdout}${run.stderr}`).toBe(0);
+  };
+  git("init", "-q");
+  git("add", ".");
+  git("commit", "-qm", "initial");
+  return { dir, git };
+}
+
+function fullCountRows(): {
+  instructions: Record<string, CountRow>;
+  memoryMiB: Record<string, CountRow>;
+} {
+  const instructions: Record<string, CountRow> = {};
+  for (const name of INSTRUCTION_ROWS) {
+    instructions[name] = { before: 100_000, after: 100_200, changePercent: 0.2, over: false };
+  }
+  const memoryMiB: Record<string, CountRow> = {};
+  for (const name of MEMORY_ROWS) {
+    memoryMiB[name] = { before: 150.0, after: 152.0, changePercent: 1.333333, over: false };
+  }
+  return { instructions, memoryMiB };
+}
+
+function fullGrowthRows(): Record<string, GrowthRow> {
+  const rows: Record<string, GrowthRow> = {};
+  for (const name of GROWTH_ROWS) {
+    const limit = GROWTH_LIMITS[name] ?? null;
+    rows[name] = {
+      before: 0.004004,
+      after: 0.008007,
+      growth: 0.008007 / 0.004004,
+      limit,
+      over: false,
+    };
+  }
+  return rows;
+}
+
+function recordClean(dir: string) {
+  const { instructions, memoryMiB } = fullCountRows();
+  recordLastReleaseSection(dir, {
+    count: { limitPercent: 0.5, instructions, memoryMiB },
+  });
+  recordLastReleaseSection(dir, {
+    growth: { rows: fullGrowthRows() },
+  });
+}
+
+test("passes on the first release when no earlier v* tag exists", () => {
+  const { dir } = makeRepo("0.1.0");
+  const res = checkLastRelease(dir, "v0.1.0");
+  expect(res.ok).toBe(true);
+  expect(res.message).toContain("first release");
+
+  const cli = spawnSync(process.execPath, ["scripts/check-last-release.ts", "v0.1.0"], {
+    cwd: dir,
+    env: withoutGitVariables(process.env),
+    encoding: "utf8",
+  });
+  expect(cli.status, cli.stderr).toBe(0);
+  expect(cli.stdout).toContain("first release");
+});
+
+test("fails instead of skipping on non-git or shallow repositories", () => {
+  const plain = fs.mkdtempSync(path.join(os.tmpdir(), "talon_nogit_"));
+  tempDirs.push(plain);
+  fs.mkdirSync(path.join(plain, "packages/talonsearch"), { recursive: true });
+  fs.writeFileSync(
+    path.join(plain, "packages/talonsearch/package.json"),
+    JSON.stringify({ name: "talonsearch", version: "0.2.0" }),
+  );
+  const noGit = checkLastRelease(plain, "v0.2.0");
+  expect(noGit.ok).toBe(false);
+  expect(noGit.problems[0]).toContain("previous release tag");
+
+  const { dir: upstream, git } = makeRepo("0.2.0");
+  git("tag", "v0.1.0");
+  fs.writeFileSync(path.join(upstream, "crates/lib.rs"), "pub fn ok() -> i32 { 2 }\n");
+  git("add", "crates/lib.rs");
+  git("commit", "-qm", "second");
+  const shallow = fs.mkdtempSync(path.join(os.tmpdir(), "talon_shallow_"));
+  tempDirs.push(shallow);
+  const clone = spawnSync("git", ["clone", "--quiet", "--depth=1", `file://${upstream}`, shallow], {
+    env: withoutGitVariables(process.env),
+    encoding: "utf8",
+  });
+  expect(clone.status, clone.stderr).toBe(0);
+  const shallowRes = checkLastRelease(shallow, "v0.2.0");
+  expect(shallowRes.ok).toBe(false);
+  expect(shallowRes.problems[0]).toContain("shallow");
+});
+
+test("requires all expected rows and matching source trees after a previous release", () => {
+  const { dir, git } = makeRepo("0.2.0");
+  git("tag", "v0.1.0");
+
+  // Missing file fails.
+  const missing = checkLastRelease(dir, "v0.2.0");
+  expect(missing.ok).toBe(false);
+  expect(missing.problems[0]).toContain("missing");
+
+  // Clean saved comparison with unrounded boundary values passes (0.004004 -> 0.008007 = 1.99975x <= 2x).
+  recordClean(dir);
+  const clean = checkLastRelease(dir, "v0.2.0");
+  expect(clean.ok, clean.message).toBe(true);
+  expect(clean.message).toContain("48 rows checked");
+
+  // Omitting one row in each section fails.
+  const file = path.join(dir, LAST_RELEASE_FILE);
+  const original = JSON.parse(fs.readFileSync(file, "utf8"));
+  for (const [label, mutate] of [
+    ["instructions", (d: typeof original) => delete d.count.instructions["phrase"]],
+    ["memory", (d: typeof original) => delete d.count.memoryMiB["import"]],
+    ["growth", (d: typeof original) => delete d.growth.rows["phrase"]],
+  ] as const) {
+    const copy = structuredClone(original);
+    mutate(copy);
+    fs.writeFileSync(file, `${JSON.stringify(copy, null, 2)}\n`);
+    const omitted = checkLastRelease(dir, "v0.2.0");
+    expect(omitted.ok, `omitting ${label} row must fail`).toBe(false);
+    expect(omitted.problems.some((p) => p.includes("missing required row"))).toBe(true);
+  }
+  fs.writeFileSync(file, `${JSON.stringify(original, null, 2)}\n`);
+
+  // Editing source invalidates the recorded tree hash.
+  fs.writeFileSync(path.join(dir, "crates/lib.rs"), "pub fn ok() -> i32 { 1 }\n");
+  git("add", "crates/lib.rs");
+  git("commit", "-qm", "change crate");
+  const stale = checkLastRelease(dir, "v0.2.0");
+  expect(stale.ok).toBe(false);
+  expect(stale.problems.some((p) => p.includes("source trees"))).toBe(true);
+});
+
+test("requires metric-qualified accepted keys so one waiver cannot cover two regressions", () => {
+  const { dir, git } = makeRepo("0.2.0");
+  git("tag", "v0.1.0");
+
+  const { instructions, memoryMiB } = fullCountRows();
+  // Even if over were hand-edited to false, checkLastRelease recomputes the limit.
+  instructions["phrase"] = { before: 100_000, after: 102_000, changePercent: 2.0, over: false };
+  memoryMiB["import"] = { before: 100.0, after: 112.0, changePercent: 12.0, over: true };
+  const growthRows = fullGrowthRows();
+  growthRows["phrase"] = { before: 0.004, after: 0.012, growth: 3.0, limit: 2, over: true };
+
+  recordLastReleaseSection(dir, {
+    count: { limitPercent: 0.5, instructions, memoryMiB },
+  });
+  recordLastReleaseSection(dir, {
+    growth: { rows: growthRows },
+  });
+
+  const failed = checkLastRelease(dir, "v0.2.0");
+  expect(failed.ok).toBe(false);
+  expect(failed.problems.length).toBe(3);
+
+  // Bare "phrase" or only "instructions:phrase" must NOT waive "growth:phrase".
+  const file = path.join(dir, LAST_RELEASE_FILE);
+  const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+  parsed.accepted = {
+    phrase: "bare key must not waive both instruction and growth regressions",
+    "instructions:phrase": "accepted for exact phrase tie-breaker in v0.2.0",
+    "memory:import": "accepted for buffered reader safety fix in v0.2.0",
+  };
+  fs.writeFileSync(file, `${JSON.stringify(parsed, null, 2)}\n`);
+  const partial = checkLastRelease(dir, "v0.2.0");
+  expect(partial.ok).toBe(false);
+  expect(partial.problems.length).toBe(1);
+  expect(partial.problems[0]).toContain('accepted["growth:phrase"]');
+
+  // Adding the qualified growth key passes.
+  parsed.accepted["growth:phrase"] = "accepted phrase growth while migrating index layout";
+  fs.writeFileSync(file, `${JSON.stringify(parsed, null, 2)}\n`);
+  const passed = checkLastRelease(dir, "v0.2.0");
+  expect(passed.ok, passed.message).toBe(true);
+  expect(passed.message).toContain("3 accepted loss(es)");
+});

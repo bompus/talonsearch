@@ -1,9 +1,14 @@
 // Compare a first page and an exact count before and after updating 1% of the documents.
-// Run after bun run build:native, with bun run bench:growth.
+// Run after bun run build:native, with bun run bench:growth [--record[=<file>]] [--previous <tag>].
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { TalonNativeIndex } from "../packages/talonsearch/src/native-bun.ts";
+import {
+  GROWTH_LIMITS,
+  recordLastReleaseSection,
+  type GrowthRow,
+} from "../scripts/check-last-release.ts";
 import { measureP50 } from "./measure.ts";
 
 // More words than the 32 remembered counts. Each occurs in about one document in 16.
@@ -78,19 +83,37 @@ function measure(n: number) {
 }
 // Warm up the client before timing either size.
 measure(10000);
-const level = ["word", "exclude", "year", "phrase"];
-const limits = new Map<string, number>([
-  ["year exact", 2],
-  ["updated year exact", 5],
-]);
-for (const name of level) {
-  limits.set(name, 2);
-  limits.set("updated " + name, 2);
+const args = process.argv.slice(2);
+let record: { file?: string; previousTag?: string } | undefined;
+let previousTag: string | undefined;
+for (let i = 0; i < args.length; i++) {
+  const arg = args[i]!;
+  if (arg === "--record") {
+    record = {};
+  } else if (arg.startsWith("--record=")) {
+    const file = arg.slice("--record=".length);
+    if (!file) {
+      throw new Error("--record= requires a file path");
+    }
+    record = { file };
+  } else if (arg === "--previous") {
+    previousTag = args[++i];
+    if (!previousTag) {
+      throw new Error("--previous requires a release tag");
+    }
+  } else {
+    throw new Error(`unexpected argument: ${arg}`);
+  }
 }
+if (record && previousTag) {
+  record.previousTag = previousTag;
+}
+
 const runs = Array.from({ length: 3 }, () => ({
   small: measure(30000),
   large: measure(300000),
 }));
+const recordedRows: Record<string, GrowthRow> = {};
 console.log("Query\t30k ms\t300k ms\tGrowth");
 for (const name of runs[0]!.small.keys()) {
   const samples = runs.map(({ small, large }) => {
@@ -100,9 +123,25 @@ for (const name of runs[0]!.small.keys()) {
   });
   const { before, after, growth } = samples.sort((a, b) => a.growth - b.growth)[1]!;
   console.log([name, before.toFixed(5), after.toFixed(5), growth.toFixed(2)].join("\t"));
-  const limit = limits.get(name);
-  if (limit !== undefined && growth > limit) {
+  const limit = GROWTH_LIMITS[name];
+  const over = limit !== undefined && growth > limit;
+  recordedRows[name] = {
+    before,
+    after,
+    growth,
+    limit: limit ?? null,
+    over,
+  };
+  if (over) {
     console.error(`${name} took more than ${limit} times as long with ten times as many documents`);
     process.exitCode = 1;
   }
+}
+if (record) {
+  const saved = recordLastReleaseSection(
+    path.resolve(import.meta.dir, ".."),
+    { growth: { rows: recordedRows } },
+    record,
+  );
+  console.log(`recorded growth comparison to ${saved}`);
 }
