@@ -18,6 +18,7 @@ final class TalonNativeIndex
     private const FAST_MAX_LIMIT = 256;
     private const FLAG_EXACT_TOTAL = 1;
     private const FLAG_PROXIMITY = 2;
+    private const FLAG_TYPED_WORDS_OFF = 8;
     /** Off when they are left out, so that `false` changes nothing. */
     private const OFF_WHEN_FALSE = ['highlight', 'include_docs', 'explain', 'profile', 'allow_typos', 'suggest_spelling', 'strict_syntax'];
     /** What a search without JSON can say. */
@@ -227,7 +228,7 @@ final class TalonNativeIndex
      * with `-` for the largest first. A full page has `next` when `sort` ends
      * with `id`: `after` takes it for the page after it, which can be empty.
      *
-     * @param array<string, mixed> $options limit, offset, filter, weights, need_exact_total, facets, sort, after, enable_proximity_boost, highlight, include_docs, allow_typos, suggest_spelling, strict_syntax, search_timeout_ms (2000 when left out, 0 for no limit)
+     * @param array<string, mixed> $options limit, offset, filter, weights, need_exact_total, facets, sort, after, enable_proximity_boost, highlight, include_docs, allow_typos, typed_words_first, suggest_spelling, strict_syntax, search_timeout_ms (2000 when left out, 0 for no limit)
      * @return array{hits: list<array<string, mixed>>, total_hits: int, facets?: array<string, mixed>, similar_words?: list<array{word: string, similar: list<string>}>, did_you_mean?: string, no_hits?: array<string, mixed>}
      */
     public function search(string $query, array $options = []): array
@@ -244,7 +245,8 @@ final class TalonNativeIndex
         $given['limit'] = max(1, (int) ($given['limit'] ?? 20));
         if ($this->isFast($given)) {
             $flags = (($given['need_exact_total'] ?? false) ? self::FLAG_EXACT_TOTAL : 0)
-                | (($given['enable_proximity_boost'] ?? true) ? self::FLAG_PROXIMITY : 0);
+                | (($given['enable_proximity_boost'] ?? true) ? self::FLAG_PROXIMITY : 0)
+                | (($given['typed_words_first'] ?? true) ? 0 : self::FLAG_TYPED_WORDS_OFF);
             // First, because a value can close the index while it becomes JSON.
             $filter = isset($given['filter']) ? json_encode($given['filter'], JSON_THROW_ON_ERROR) : null;
             $n = (int) $this->ffi->talon_search_filtered(
@@ -287,6 +289,9 @@ final class TalonNativeIndex
     private function isFast(array $given): bool
     {
         foreach ($given as $name => $value) {
+            if ($name === 'typed_words_first' && $value === false) {
+                continue;
+            }
             $isOff = $value === false && in_array($name, self::OFF_WHEN_FALSE, true);
             if (!$isOff && !in_array($name, self::FAST_OPTIONS, true)) {
                 return false;

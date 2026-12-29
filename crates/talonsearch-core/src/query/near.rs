@@ -375,7 +375,7 @@ pub(super) fn find(
         if taken.contains(&stem) || counts.live(&stem) == 0 {
             continue;
         }
-        if let Some(similar) = shown(parts, schema, &req.filter, &one, one.clone())? {
+        if let Some(similar) = shown(parts, schema, req, &one, one.clone())? {
             for w in two {
                 out.near.entry(w.clone()).or_default().push((stem.clone(), EDIT));
             }
@@ -426,7 +426,7 @@ pub(super) fn find(
         let mut similar = Vec::new();
         for (i, c) in best.into_iter().enumerate() {
             near.push((c.stem, first * EDIT.powf(c.cost) * PLACE.powi(i as i32)));
-            similar.extend(shown(parts, schema, &req.filter, word, c.word)?);
+            similar.extend(shown(parts, schema, req, word, c.word)?);
         }
         if !similar.is_empty() {
             out.similar.push(SimilarWords { word: typed.to_lowercase(), similar });
@@ -453,11 +453,11 @@ pub(super) fn find(
 fn shown(
     parts: &[Part<'_>],
     schema: &IndexSchema,
-    filter: &FilterSpec,
+    req: &SearchRequest,
     word: &str,
     near: String,
 ) -> io::Result<Option<String>> {
-    if filter.is_empty() && accents_of(parts, &near) == Some(false) {
+    if req.filter.is_empty() && accents_of(parts, &near) == Some(false) {
         return Ok(Some(near));
     }
     let query = QueryKind::Terms {
@@ -467,6 +467,6 @@ fn shown(
         highlight: false,
     };
     let c = Correction { word: word.to_owned(), taken_for: near };
-    let seen = as_documents_write_it(parts, schema, filter, query, &c, true)?;
-    Ok(seen.or_else(|| filter.is_empty().then_some(c.taken_for)))
+    let seen = as_documents_write_it(parts, schema, req, query, &c, true)?;
+    Ok(seen.or_else(|| req.filter.is_empty().then_some(c.taken_for)))
 }

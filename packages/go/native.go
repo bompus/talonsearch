@@ -161,9 +161,10 @@ import (
 )
 
 const (
-	fastMaxLimit   = 256
-	flagExactTotal = 1
-	flagProximity  = 2
+	fastMaxLimit      = 256
+	flagExactTotal    = 1
+	flagProximity     = 2
+	flagTypedWordsOff = 8
 )
 
 var (
@@ -461,6 +462,9 @@ func (idx *TalonNativeIndex) Search(query string, opts *SearchOptions) (*SearchR
 // canSearchFast says whether a search needs no JSON for its answer.
 func (idx *TalonNativeIndex) canSearchFast(o SearchOptions) bool {
 	limit := o.Limit
+	if o.TypedWordsFirst != nil && !*o.TypedWordsFirst {
+		o.TypedWordsFirst = nil
+	}
 	o.Filter, o.Limit, o.NeedExactTotal, o.EnableProximityBoost = nil, 0, false, nil
 	return !idx.hasTextIDs && limit <= fastMaxLimit && reflect.ValueOf(o).IsZero()
 }
@@ -487,6 +491,9 @@ func (idx *TalonNativeIndex) searchFast(query string, o SearchOptions) (*SearchR
 	}
 	if o.EnableProximityBoost == nil || *o.EnableProximityBoost {
 		flags |= flagProximity
+	}
+	if o.TypedWordsFirst != nil && !*o.TypedWordsFirst {
+		flags |= flagTypedWordsOff
 	}
 	cQ := C.CString(query)
 	defer C.free(unsafe.Pointer(cQ))

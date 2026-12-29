@@ -603,6 +603,7 @@ pub(crate) fn parse_schema_str(raw: Option<&str>) -> Result<IndexSchema, String>
 const FLAG_EXACT_TOTAL: u32 = 1;
 const FLAG_PROXIMITY_BOOST: u32 = 2;
 const FLAG_HAS_CUSTOMER: u32 = 4;
+const FLAG_TYPED_WORDS_OFF: u32 = 8;
 
 /// The error is what [`exec_json`] would answer.
 #[expect(clippy::too_many_arguments, reason = "shared zero-JSON search helper for C-ABI and N-API")]
@@ -628,6 +629,7 @@ pub(crate) fn run_search_fast(
     let mut req = parse_query_for(q_str, lim, engine.mapper());
     req.need_exact_total = (flags & FLAG_EXACT_TOTAL) != 0;
     req.enable_proximity_boost = (flags & FLAG_PROXIMITY_BOOST) != 0;
+    req.typed_words_first = (flags & FLAG_TYPED_WORDS_OFF != 0).then_some(false);
     if let Some(filter) = filter {
         let mapper = caller_mapper(engine.mapper());
         let filter = read_asked::<AskedFilter>(filter.as_bytes()).map_err(refused)?;

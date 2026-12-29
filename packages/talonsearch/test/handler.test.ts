@@ -176,6 +176,16 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     );
     const both = await handler(post({ q: "famliy", suggest_spelling: true, ...typo }));
     expect(await both.json()).toMatchObject({ hits: [{ id: 1 }], did_you_mean: "family" });
+    // Off changes nothing here, and on is refused, as this index does not know the forms of its words.
+    const off = await handler(post({ q: "family", typed_words_first: false }));
+    expect(await off.json()).toMatchObject({ hits: [{ id: 1 }], total_hits: 1 });
+    const on = await handler(
+      new Request("http://localhost/search?q=family&typed_words_first=true"),
+    );
+    expect([on.status, await on.json()]).toEqual([
+      400,
+      expect.objectContaining({ error: expect.stringContaining("make the index again") }),
+    ]);
     const literal = await handler(new Request("http://localhost/search?q=famliy"));
     expect(await literal.json()).toEqual({ hits: [], total_hits: 0 });
 

@@ -84,6 +84,8 @@ struct SlowSearch {
     include_docs: bool,
     highlight: bool,
     allow_typos: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    typed_words_first: Option<bool>,
     suggest_spelling: bool,
     total_hits: u64,
     /// It was ended because its time was up.
@@ -144,6 +146,7 @@ impl SlowLog {
             include_docs: req.include_docs,
             highlight: req.query.highlights(),
             allow_typos: req.allow_typos,
+            typed_words_first: req.typed_words_first,
             suggest_spelling: req.suggest_spelling,
             total_hits: found.unwrap_or(0),
             stopped,

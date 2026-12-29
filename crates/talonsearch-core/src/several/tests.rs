@@ -800,6 +800,37 @@ fn refuses_indexes_that_cannot_be_searched_together() {
             format!("indexes 'a' and 'b' cannot be searched together: their `{setting}` differs")
         );
     }
+    // Turned off, they answer as two without the setting.
+    let b = dir.create("typed", &IndexSchema { typed_words_first: true, ..plain.clone() });
+    let c = dir.create("plain", &plain);
+    let doc = |id, title: &str| DocInput { id, title: title.into(), ..DocInput::default() };
+    a.upsert_batch_live(vec![doc(1, "jumps"), doc(2, "jumping")]).unwrap();
+    for engine in [&b, &c] {
+        engine.upsert_batch_live(vec![doc(3, "jumps high"), doc(4, "jumping high")]).unwrap();
+    }
+    let mixed = SeveralIndexes::new(vec![("a", &a), ("b", &b)]).unwrap();
+    let same = SeveralIndexes::new(vec![("a", &a), ("b", &c)]).unwrap();
+    for typed_words_first in [None, Some(true)] {
+        let req = SearchRequest { typed_words_first, ..parse_query("jumping", 9) };
+        let why = mixed.search(&req).unwrap_err();
+        assert_eq!(why.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(why.to_string().contains("indexes 'a' and 'b' differ"), "{why}");
+        assert_eq!(same.search(&req).is_ok(), typed_words_first.is_none());
+    }
+    let off = SearchRequest {
+        typed_words_first: Some(false),
+        explain: true,
+        ..parse_query("jumping", 9)
+    };
+    let hits = |found: std::io::Result<SearchResponse>| format!("{:?}", found.unwrap().hits);
+    assert_eq!(hits(mixed.search(&off)), hits(same.search(&off)));
+    assert_eq!(hits(b.search(&off)), hits(c.search(&off)));
+    assert_ne!(
+        hits(b.search(&parse_query("jumping", 9))),
+        hits(c.search(&parse_query("jumping", 9)))
+    );
+    let ask = CompleteRequest::new("jum");
+    assert_eq!(mixed.complete(&ask).unwrap(), same.complete(&ask).unwrap());
     let fields = |fields: [(&str, &str); 2]| IndexSchema {
         fields: FieldList::new(fields).unwrap(),
         ..plain.clone()

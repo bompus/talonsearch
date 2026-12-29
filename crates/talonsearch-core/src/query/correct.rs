@@ -281,7 +281,7 @@ pub(super) fn corrections(
     for mut c in unknown.iter().filter_map(&mut correct) {
         let scopes = unknown.iter().find(|w| w.text == c.word).map(|w| &w.scopes[..]);
         let query = in_any_field(&c.taken_for, scopes.unwrap_or_default());
-        let seen = as_documents_write_it(&parts, schema, &req.filter, query, &c, false)?;
+        let seen = as_documents_write_it(&parts, schema, req, query, &c, false)?;
         // Without a filter, the word is one that every search may show.
         if seen.map(|w| c.taken_for = w).is_some() || req.filter.is_empty() {
             corrected.push(c);
@@ -340,7 +340,7 @@ fn in_any_field(word: &str, scopes: &[Scope<'_>]) -> QueryKind {
     anywhere.query()
 }
 
-/// The form of the word `c` was taken for that is in a document of `query` that `filter` lets through, the
+/// The form of the word `c` was taken for that is in a document of `query` that the filter lets through, the
 /// nearest to what was typed, with the accents that it mostly has there. The index knows which
 /// documents have a word in any of its forms, but not in which, so `c` can name one that only other
 /// documents have, and it knows no accents. With `soon`, one document decides, and the first place in it
@@ -348,7 +348,7 @@ fn in_any_field(word: &str, scopes: &[Scope<'_>]) -> QueryKind {
 pub(super) fn as_documents_write_it(
     parts: &[Part<'_>],
     schema: &IndexSchema,
-    filter: &FilterSpec,
+    asked: &SearchRequest,
     query: QueryKind,
     c: &Correction,
     soon: bool,
@@ -357,8 +357,9 @@ pub(super) fn as_documents_write_it(
     let schema = IndexSchema { synonyms: Synonyms::default(), ..schema.clone() };
     let mut req = SearchRequest {
         query,
-        filter: filter.clone(),
+        filter: asked.filter.clone(),
         include_docs: true,
+        typed_words_first: asked.typed_words_first,
         ..SearchRequest::default()
     };
     let Some(ticks) = parts.first().map(|p| Ticks::new(p.clock)) else { return Ok(None) };

@@ -169,6 +169,9 @@ type SearchOptions struct {
 	// AllowTypos lets rare words, and words that no document has, also find words that are spelled much like
 	// them, ranked lower. See SearchResponse.SimilarWords.
 	AllowTypos bool `json:"allow_typos,omitempty"`
+	// TypedWordsFirst says whether documents that have a word just as it was typed come before those with another
+	// form of it. When it is nil, Schema.TypedWordsFirst of the index decides. true needs an index with it.
+	TypedWordsFirst *bool `json:"typed_words_first,omitempty"`
 	// SuggestSpelling says how to spell a search with words that no document has. See SearchResponse.DidYouMean.
 	SuggestSpelling bool `json:"suggest_spelling,omitempty"`
 	// StrictSyntax refuses a query with a sign that has no effect, such as "@titel mug", an open quote or

@@ -358,6 +358,15 @@ func exerciseMapped(t *testing.T, idx mappedIndex) {
 			t.Fatalf("search with a typo, AllowTypos %v: %+v", ask, res)
 		}
 	}
+	off, on := false, true
+	res, err = idx.search("enamel mug", &SearchOptions{TypedWordsFirst: &off})
+	must(err)
+	if len(res.Hits) != 1 {
+		t.Fatalf("TypedWordsFirst false: %+v", res)
+	}
+	if _, err = idx.search("mug", &SearchOptions{TypedWordsFirst: &on}); err == nil || !strings.Contains(err.Error(), "make the index again") {
+		t.Fatalf("TypedWordsFirst true: %v", err)
+	}
 	for _, ask := range []bool{true, false} {
 		res, err = idx.search("@name enamle mug", &SearchOptions{SuggestSpelling: ask})
 		must(err)

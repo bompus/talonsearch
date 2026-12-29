@@ -18,6 +18,13 @@
     "other": {
       "schema": { "fields": { "id": "text_id", "title": "title" } },
       "docs": [{ "id": "a", "title": "overtime" }]
+    },
+    "typed": {
+      "schema": { "fields": { "name": "title", "shop": "customer" }, "typed_words_first": true },
+      "docs": [
+        { "id": 4, "name": "jumps", "shop": 1 },
+        { "id": 5, "name": "jumping", "shop": 1 }
+      ]
     }
   },
   "searches": [
@@ -96,6 +103,34 @@
       "options": { "strict_syntax": true },
       "error": "`strict_syntax` is for a search as text"
     },
+    {
+      "indexes": ["typed"],
+      "q": "jumping",
+      "hits": [
+        ["typed", 5],
+        ["typed", 4]
+      ]
+    },
+    {
+      "indexes": ["typed", "y2025"],
+      "q": "jumping",
+      "options": { "typed_words_first": false },
+      "hits": [
+        ["typed", 4],
+        ["typed", 5]
+      ]
+    },
+    {
+      "indexes": ["y2025", "typed"],
+      "q": "jumping",
+      "error": "send `\"typed_words_first\": false` with the search"
+    },
+    {
+      "indexes": ["y2025", "y2026"],
+      "q": "overtime",
+      "options": { "typed_words_first": true },
+      "error": "make the index again with"
+    },
     { "indexes": [], "q": "overtime", "error": "a search takes 1 to 64 indexes" },
     { "indexes": ["y2025", "gone"], "q": "overtime", "error": "index 'gone' not found" },
     {
@@ -119,6 +154,7 @@
       "options": { "filter": { "shop": 1 } },
       "completions": []
     },
+    { "indexes": ["y2025", "typed"], "q": "holi", "completions": [] },
     { "indexes": ["y2025", "other"], "q": "over", "error": "cannot be searched together" }
   ]
 }

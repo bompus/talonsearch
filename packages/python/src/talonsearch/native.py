@@ -25,6 +25,7 @@ from ._batch import (
 _FAST_MAX_LIMIT = 256
 _FLAG_EXACT_TOTAL = 1
 _FLAG_PROXIMITY = 2
+_FLAG_TYPED_WORDS_OFF = 8
 
 _HOW_TO_INSTALL = (
     "To install it, see https://github.com/bompus/talonsearch/blob/main/docs/install.md, "
@@ -359,6 +360,7 @@ class TalonNativeIndex:
         explain: bool = False,
         profile: bool = False,
         allow_typos: bool = False,
+        typed_words_first: bool | None = None,
         suggest_spelling: bool = False,
         strict_syntax: bool = False,
         search_timeout_ms: int | None = None,
@@ -392,6 +394,7 @@ class TalonNativeIndex:
             "explain": explain or None,
             "profile": profile or None,
             "allow_typos": allow_typos or None,
+            "typed_words_first": typed_words_first,
             "suggest_spelling": suggest_spelling or None,
             "strict_syntax": strict_syntax or None,
         }
@@ -400,9 +403,12 @@ class TalonNativeIndex:
         are_switches = isinstance(need_exact_total, bool) and isinstance(enable_proximity_boost, bool)
         # The call without JSON for the answer returns numbers as IDs.
         is_fast = are_switches and limit <= _FAST_MAX_LIMIT and not self._has_text_ids
-        if is_fast and given.keys() <= {"filter"}:
-            flags = (_FLAG_EXACT_TOTAL if need_exact_total else 0) | (
-                _FLAG_PROXIMITY if enable_proximity_boost else 0
+        fast = {"filter", "typed_words_first"} if typed_words_first is False else {"filter"}
+        if is_fast and given.keys() <= fast:
+            flags = (
+                (_FLAG_EXACT_TOTAL if need_exact_total else 0)
+                | (_FLAG_PROXIMITY if enable_proximity_boost else 0)
+                | (_FLAG_TYPED_WORDS_OFF if typed_words_first is False else 0)
             )
             only = None if filter is None else _to_json(filter)
             with self._lock:

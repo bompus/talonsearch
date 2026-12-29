@@ -32,6 +32,7 @@ describe("fields of one's own", () => {
   let index: TalonNativeIndex<AnyDoc>;
   let server: ChildProcess;
   let client: TalonHttpClient;
+  let baseUrl: string;
 
   beforeAll(async () => {
     index = TalonNativeIndex.createEmpty<AnyDoc>(path.join(dir, "embedded"), { schema });
@@ -39,7 +40,7 @@ describe("fields of one's own", () => {
     const bin = path.resolve(import.meta.dir, "../../../target/release/talonsearchd");
     const args = ["--data-dir", path.join(dir, "served"), "--http", "127.0.0.1:0"];
     server = spawn(bin, args, { stdio: ["ignore", "ignore", "pipe"] });
-    const baseUrl = await new Promise<string>((resolve, reject) => {
+    baseUrl = await new Promise<string>((resolve, reject) => {
       let said = "";
       server.once("exit", (code) => reject(new Error(`talonsearchd exited with ${code}: ${said}`)));
       server.stderr?.on("data", (part) => {
@@ -88,6 +89,25 @@ describe("fields of one's own", () => {
         expect(ids(embedded.search(q))).toEqual([...wanted]);
         expect(ids(await client.search("typed", q))).toEqual([...wanted]);
       }
+      const off = { typed_words_first: false };
+      const query = { kind: "terms" as const, terms: ["jumping"] };
+      const get = await fetch(`${baseUrl}/indexes/typed/search?q=jumping&typed_words_first=0`);
+      for (const found of [
+        embedded.search("jumping", off),
+        embedded.searchStructured({ query, ...off }),
+        await client.search("typed", "jumping", off),
+        (await client.msearch("typed", [{ q: "jumping", ...off }])).results[0],
+        await get.json(),
+      ]) {
+        const { hits } = found as SearchResponse<AnyDoc>;
+        expect(hits.map((hit) => hit.id)).toEqual([1, 2]);
+        expect(hits[0]?.score).toBe(hits[1]?.score as number);
+      }
+      const on = { typed_words_first: true };
+      expect(ids(embedded.search("jumping", on))).toEqual([2, 1]);
+      const why = /make the index again with .*typed_words_first/;
+      expect(() => index.search("mug", on)).toThrow(why);
+      await expect(client.search("goods", "mug", on)).rejects.toThrow(why);
     } finally {
       embedded.close();
     }

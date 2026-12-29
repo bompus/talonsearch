@@ -69,6 +69,7 @@ const MAX_INDEXES = 64;
 const FLAG_EXACT_TOTAL = 1;
 const FLAG_PROXIMITY_BOOST = 2;
 const FLAG_HAS_CUSTOMER = 4;
+const FLAG_TYPED_WORDS_OFF = 8;
 const MAX_U32 = 0xffff_ffff;
 /** High half of the first integer past `Number.MAX_SAFE_INTEGER`. */
 const UNSAFE_HIGH = 0x20_0000;
@@ -397,6 +398,9 @@ export class TalonNativeIndexBase<
     }
     for (const name in opts) {
       const v = (opts as Record<string, unknown>)[name];
+      if (name === "typed_words_first" && v === false) {
+        continue;
+      }
       const isOff =
         v === undefined || (name === "offset" ? v === 0 : v === false && OFF_WHEN_FALSE.has(name));
       if (!isOff && !FAST_OPTIONS.has(name)) {
@@ -414,7 +418,10 @@ export class TalonNativeIndexBase<
     if (typeof exact !== "boolean" || typeof near !== "boolean") {
       return undefined;
     }
-    let flags = (exact ? FLAG_EXACT_TOTAL : 0) | (near ? FLAG_PROXIMITY_BOOST : 0);
+    let flags =
+      (exact ? FLAG_EXACT_TOTAL : 0) |
+      (near ? FLAG_PROXIMITY_BOOST : 0) |
+      (opts.typed_words_first === false ? FLAG_TYPED_WORDS_OFF : 0);
     const filters = Object.entries(opts.filter ?? {});
     let customer = 0;
     let filter: string | null = null;

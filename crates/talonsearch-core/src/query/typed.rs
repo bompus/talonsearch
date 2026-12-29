@@ -5,8 +5,10 @@ use super::effective_sort;
 use crate::analyzer::{lowercase, with_lower, words, Analyzer};
 use crate::doc::{QueryKind, SearchRequest, SimilarWords, SortBy};
 use crate::forms::{Numbers, MOST_ASKED};
+use crate::invalid_input;
 use crate::schema::IndexSchema;
 use crate::segment::MmapSegment;
+use std::io;
 
 /// The words of a search as they were typed, and the near ones that it also takes, by their stems.
 pub(crate) struct TypedWords {
@@ -18,6 +20,19 @@ pub(crate) struct TypedWords {
 /// More different stems than this gain nothing.
 const MOST_STEMS: usize = 64;
 
+/// Whether a search ranks documents by the forms of its words.
+pub(super) fn is_on(schema: &IndexSchema, req: &SearchRequest) -> bool {
+    schema.typed_words_first && req.typed_words_first != Some(false)
+}
+
+/// Refuses to rank by what the index does not know.
+pub(super) fn check(schema: &IndexSchema, req: &SearchRequest) -> io::Result<()> {
+    if schema.typed_words_first || req.typed_words_first != Some(true) {
+        return Ok(());
+    }
+    Err(invalid_input("invalid search: `typed_words_first` needs an index with that setting, and this one was made without it, so it does not know the forms of its words; make the index again with `\"typed_words_first\": true` in its schema, or leave the option out"))
+}
+
 impl TypedWords {
     /// `None` when the order of the search does not depend on them.
     pub(super) fn new(
@@ -26,7 +41,7 @@ impl TypedWords {
         near: &[SimilarWords],
     ) -> Option<Self> {
         let QueryKind::Terms { terms, .. } = &req.query else { return None };
-        if !schema.typed_words_first || effective_sort(req) != SortBy::Relevance {
+        if !is_on(schema, req) || effective_sort(req) != SortBy::Relevance {
             return None;
         }
         let analyzer = Analyzer::new(schema.language);
@@ -134,6 +149,8 @@ mod tests {
         let schema = IndexSchema { typed_words_first: true, ..IndexSchema::default() };
         let dir = crate::test_dir::TempDir::of("typed", "forms", false);
         let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();
+        let plain =
+            TalonEngine::create_empty(&dir.0.join("plain"), IndexSchema::default()).unwrap();
         for part in 0..4u64 {
             let count = if part == 3 { 300 } else { 5000 };
             let doc = |id: u64| DocInput {
@@ -143,15 +160,17 @@ mod tests {
                 body: format!("{} rest{}", words(1 + id / 100 % 12), id % 900),
                 ..DocInput::default()
             };
-            engine
-                .upsert_batch_live((part * 5000..part * 5000 + count).map(doc).collect())
-                .unwrap();
-            if part < 3 {
-                engine.flush_l0(2).unwrap();
+            let docs: Vec<_> = (part * 5000..part * 5000 + count).map(doc).collect();
+            for engine in [&engine, &plain] {
+                engine.upsert_batch_live(docs.clone()).unwrap();
+                if part < 3 {
+                    engine.flush_l0(2).unwrap();
+                }
             }
         }
         for id in (1..15_000).step_by(17) {
             engine.delete_live(id).unwrap();
+            plain.delete_live(id).unwrap();
         }
         let is_near = |a: f32, b: f32| (a - b).abs() <= a * 1e-5;
         for merged in [false, true] {
@@ -181,6 +200,10 @@ mod tests {
                     need_exact_total: at % 7 == 0,
                     ..SearchRequest::default()
                 };
+                let off = SearchRequest { typed_words_first: Some(false), ..req.clone() };
+                let [off, without] =
+                    [(&engine, &off), (&plain, &req)].map(|(e, r)| e.search(r).unwrap());
+                assert_eq!(format!("{off:?}"), format!("{without:?}"), "{at} {merged} {req:?}");
                 let hits = |req: &SearchRequest| engine.search_unclamped(req).unwrap().hits;
                 let found = hits(&req);
                 let all = SearchRequest {
@@ -212,6 +235,7 @@ mod tests {
                 }
             }
             engine.compact(2).unwrap();
+            plain.compact(2).unwrap();
         }
         // Both have the stem, in fields of one length.
         let docs = ["the jumps", "the jumping"].into_iter().zip(1..).map(|(title, id)| DocInput {
@@ -234,6 +258,5 @@ mod tests {
             }
             engine.flush_l0(1).unwrap();
         }
-        drop(engine);
     }
 }

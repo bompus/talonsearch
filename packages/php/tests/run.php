@@ -53,6 +53,14 @@ function exerciseMapped(callable $call, string $label): void
     $typo = $call('search', 'enamle mug', ['allow_typos' => true]);
     assertTrue($typo['similar_words'] === [['word' => 'enamle', 'similar' => ['enamel']]] && $typo['hits'][0]['id'] === $mug['uuid'], "{$label}: a search with a typo");
     assertTrue(!isset($call('search', 'enamle mug')['similar_words']), "{$label}: similar words only when asked");
+    assertTrue($call('search', 'mug', ['typed_words_first' => false])['hits'] == $call('search', 'mug')['hits'], "{$label}: typed_words_first off");
+    try {
+        $call('search', 'mug', ['typed_words_first' => true]);
+        $refused = '';
+    } catch (RuntimeException $e) {
+        $refused = $e->getMessage();
+    }
+    assertTrue(str_contains($refused, 'make the index again'), "{$label}: typed_words_first on an index without it");
     assertTrue($call('search', '@name enamle mug', ['suggest_spelling' => true])['did_you_mean'] === '@name enamel mug', "{$label}: suggested spelling");
     assertTrue(!isset($call('search', 'enamle mug')['did_you_mean']), "{$label}: suggestion only when asked");
     try {
@@ -591,6 +599,15 @@ try {
             assertTrue($upgraded->search('creme jose', ['need_exact_total' => true])['total_hits'] === 70, 'upgrade of an old index');
             $upgraded->close();
 
+            $forms = TalonNativeIndex::createEmpty($tmpDir . '/forms', ['typed_words_first' => true]);
+            $forms->upsert([['id' => 1, 'title' => 'jumps'], ['id' => 2, 'title' => 'jumping']]);
+            foreach ([[[], [2, 1]], [['typed_words_first' => true], [2, 1]], [['typed_words_first' => false], [1, 2]]] as [$options, $wanted]) {
+                foreach ([[], ['offset' => 0, 'search_timeout_ms' => 500]] as $more) {
+                    $ids = array_column($forms->search('jumping', $options + $more)['hits'], 'id');
+                    assertTrue($ids === $wanted, 'typed_words_first in a search: ' . json_encode([$options, $more, $ids]));
+                }
+            }
+            $forms->close();
             $products = TalonNativeIndex::openOrCreate($tmpDir . '/products', PRODUCTS);
             exerciseMapped(fn(string $m, mixed ...$a): mixed => $products->{$m}(...$a), 'FFI');
             $opened = [];

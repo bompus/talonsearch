@@ -319,6 +319,9 @@ interface SearchSettings {
   /** Rare words, and words that no document has, also find words that are spelled much like them, ranked lower.
    * See `similar_words`. */
   allow_typos?: boolean;
+  /** Whether documents that have a word just as it was typed come before those with another form of it. Without
+   * it, the setting of the index decides. `true` needs an index with the setting. */
+  typed_words_first?: boolean;
   /** Says how to spell a search with words that no document has. See `did_you_mean`. */
   suggest_spelling?: boolean;
   /**

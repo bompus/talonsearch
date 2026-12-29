@@ -53,7 +53,11 @@ export function filterFromParams(
   return out;
 }
 
-export function parseBoolParam(name: string, raw: string | null, defaultValue: boolean): boolean {
+export function parseBoolParam<Default extends boolean | undefined>(
+  name: string,
+  raw: string | null,
+  defaultValue: Default,
+): boolean | Default {
   if (raw === null || raw === "") {
     return defaultValue;
   }
@@ -99,6 +103,8 @@ export const SWITCHES = {
   highlight: false,
   explain: false,
   allow_typos: false,
+  // As the index has it.
+  typed_words_first: undefined,
   suggest_spelling: false,
 } as const;
 const EITHER_WAY = [
@@ -251,7 +257,11 @@ export function checkNames(
   }
 }
 
-export function parseStrictBoolField(name: string, raw: unknown, fallback: boolean): boolean {
+export function parseStrictBoolField<Default extends boolean | undefined>(
+  name: string,
+  raw: unknown,
+  fallback: Default,
+): boolean | Default {
   if (raw === undefined) {
     return fallback;
   }

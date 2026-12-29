@@ -92,6 +92,9 @@ class TalonPythonClientTest(unittest.TestCase):
         typo = idx.search("enamle mug", allow_typos=True)
         self.assertEqual((typo["similar_words"], typo["hits"][0]["id"]), (similar, MUG["uuid"]))
         self.assertNotIn("similar_words", idx.search("enamle mug"))
+        self.assertEqual(idx.search("mug", typed_words_first=False), idx.search("mug"))
+        with self.assertRaisesRegex(RuntimeError, "make the index again"):
+            idx.search("mug", typed_words_first=True)
         meant = idx.search("@name enamle mug", suggest_spelling=True)
         self.assertEqual(meant["did_you_mean"], "@name enamel mug")
         self.assertNotIn("did_you_mean", idx.search("enamle mug"))
@@ -431,6 +434,17 @@ class TalonPythonClientTest(unittest.TestCase):
                 index.close()
             with self.assertRaisesRegex(RuntimeError, "index 'y2025' has been closed"):
                 TalonNativeIndex.search_indexes(named(["y2025"]), "overtime")
+
+    def test_a_search_can_turn_typed_words_first_off(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            TalonNativeIndex.create_empty(Path(tmp) / "idx", schema={"typed_words_first": True}) as idx,
+        ):
+            idx.upsert([{"id": 1, "title": "jumps"}, {"id": 2, "title": "jumping"}])
+            for asked, wanted in ((None, [2, 1]), (True, [2, 1]), (False, [1, 2])):
+                for timeout in (None, 500):
+                    found = idx.search("jumping", typed_words_first=asked, search_timeout_ms=timeout)
+                    self.assertEqual([hit["id"] for hit in found["hits"]], wanted, (asked, timeout))
 
     def test_mapped_native(self) -> None:
         with (

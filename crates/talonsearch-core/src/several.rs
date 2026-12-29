@@ -10,7 +10,7 @@ use crate::mapping::DocMapper;
 use crate::own::After;
 use crate::query::{complete, execute_spelled, Part};
 use crate::schema::IndexSchema;
-use crate::{EngineSnapshot, TalonEngine};
+use crate::{invalid_input, EngineSnapshot, TalonEngine};
 use std::borrow::Cow;
 use std::io;
 use std::sync::Arc;
@@ -23,10 +23,15 @@ pub const MAX_INDEXES: usize = 64;
 /// A search finds what one index with all their documents finds. How rare a word is, which words a
 /// prefix, a part or a typo stands for, and how a word is corrected or completed is decided by all of
 /// them together. An ID that two of them have counts as two documents.
+///
+/// Indexes with and without the setting `typed_words_first` can be searched together when the search turns it off.
+/// Their scores do not compare otherwise.
 #[derive(Debug)]
 pub struct SeveralIndexes<'a> {
     names: Vec<&'a str>,
     engines: Vec<&'a TalonEngine>,
+    /// The first one that has another `typed_words_first` than the first of all.
+    differs: Option<usize>,
 }
 
 impl<'a> SeveralIndexes<'a> {
@@ -34,18 +39,24 @@ impl<'a> SeveralIndexes<'a> {
     pub fn new(indexes: Vec<(&'a str, &'a TalonEngine)>) -> Result<Self, String> {
         Self::check_count(indexes.len())?;
         let (names, engines): (Vec<_>, Vec<_>) = indexes.into_iter().unzip();
+        let mut differs = None;
         for (i, name) in names.iter().enumerate() {
             if names[..i].contains(name) {
                 return Err(format!("index '{name}' is named twice"));
             }
-            if let Some(setting) = engines[0].schema().differs_in(engines[i].schema()) {
-                return Err(format!(
-                    "indexes '{}' and '{name}' cannot be searched together: their `{setting}` differs",
-                    names[0]
-                ));
+            match engines[0].schema().differs_in(engines[i].schema()) {
+                None => {}
+                // The last one that is compared, so nothing else differs.
+                Some("typed_words_first") => differs = differs.or(Some(i)),
+                Some(setting) => {
+                    return Err(format!(
+                        "indexes '{}' and '{name}' cannot be searched together: their `{setting}` differs",
+                        names[0]
+                    ));
+                }
             }
         }
-        Ok(Self { names, engines })
+        Ok(Self { names, engines, differs })
     }
 
     /// Refuses a number of indexes that no search takes.
@@ -77,6 +88,12 @@ impl<'a> SeveralIndexes<'a> {
     /// Like [`crate::EngineCore::search`]. Each hit names its index. Equal scores come in the order of a single
     /// index, and what is still equal in the order of the indexes.
     pub fn search(&self, req: &SearchRequest) -> io::Result<SearchResponse> {
+        if let Some(i) = self.differs.filter(|_| req.typed_words_first != Some(false)) {
+            return Err(invalid_input(format!(
+                "invalid search: indexes '{}' and '{}' differ in their setting `typed_words_first`, so their scores do not compare; send `\"typed_words_first\": false` with the search, or make both with the same setting",
+                self.names[0], self.names[i]
+            )));
+        }
         whole(|| {
             let now = self.now()?;
             let keys = self.mapper().has_string_ids();

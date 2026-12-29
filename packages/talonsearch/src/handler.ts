@@ -148,7 +148,7 @@ function resolveBackend(backend: TalonHandlerBackend): ResolvedBackend {
   };
 }
 
-const SWITCH_LIST = Object.entries(SWITCHES) as [keyof typeof SWITCHES, boolean][];
+const SWITCH_LIST = Object.entries(SWITCHES) as [keyof typeof SWITCHES, boolean | undefined][];
 const AS_SENT = [
   "exclude_terms",
   "weights",

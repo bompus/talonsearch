@@ -61,6 +61,7 @@ const SHARED = {
   explain: true,
   profile: true,
   allow_typos: true,
+  typed_words_first: true,
   suggest_spelling: true,
   search_timeout_ms: true,
 } as const;

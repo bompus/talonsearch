@@ -60,6 +60,27 @@ func TestNativeIndexAndLiveShmSync(t *testing.T) {
 		t.Fatalf("expected a phrase of 257 words to be refused, got %v", err)
 	}
 
+	forms, err := CreateEmptyNative(filepath.Join(t.TempDir(), "forms"), &NativeOptions{Schema: &Schema{TypedWordsFirst: true}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer forms.Close()
+	if _, err := forms.Upsert([]map[string]any{{"id": 1, "title": "jumps"}, {"id": 2, "title": "jumping"}}); err != nil {
+		t.Fatal(err)
+	}
+	off, on, limit := false, true, uint64(500)
+	for _, c := range []struct {
+		asked *bool
+		first uint64
+	}{{nil, 2}, {&on, 2}, {&off, 1}} {
+		for _, timeout := range []*uint64{nil, &limit} {
+			found, err := forms.Search("jumping", &SearchOptions{TypedWordsFirst: c.asked, SearchTimeoutMS: timeout})
+			if err != nil || len(found.Hits) != 2 || found.Hits[0].ID != c.first {
+				t.Fatalf("TypedWordsFirst %v unexpected: %+v err=%v", c.asked, found, err)
+			}
+		}
+	}
+
 	noLimit := uint64(0)
 	typo, err := live.Search("famliy", &SearchOptions{AllowTypos: true, SearchTimeoutMS: &noLimit})
 	if err != nil || len(typo.Hits) != 1 || len(typo.SimilarWords) != 1 || typo.SimilarWords[0].Similar[0] != "family" {

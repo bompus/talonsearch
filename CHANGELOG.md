@@ -12,7 +12,7 @@ The first release.
 - **Limits:** a search is stopped after 2 seconds, or after `search_timeout_ms`, with an error and never with a part of its hits. A server also refuses an answer with more than 16 MiB of texts.
 - **Search help:** the title and the best part of the text with their matches marked, facets, sorting, paging, field weights and synonyms.
 - **Languages:** word forms for 18 languages, or none with `"language": "none"`.
-- **The form as typed first:** with `"typed_words_first": true`, documents with `running` count more in a search for `running` than those with only `runs`.
+- **The form as typed first:** with `"typed_words_first": true`, documents with `running` count more in a search for `running` than those with only `runs`. A search can turn it off with `typed_words_first: false`.
 - **Accents:** they make no difference. `Jose` finds `José` and `José` finds `Jose`, also as the start or a part of a word, in a phrase or with a typo, and in every language. Results are shown as they were written.
 - **Filters, counts and sorting:** by your own texts, numbers, dates and yes/no values. A search by one customer ranks by that customer's documents alone, and one whose customer has no value is refused.
 - **Spelling:** `allow_typos` also finds words like the ones typed, and those with a space too many or too few, `suggest_spelling` gives a "Did you mean", and `complete` finishes the word that someone is typing.

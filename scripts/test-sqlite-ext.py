@@ -193,6 +193,8 @@ def check_own_fields(con: sqlite3.Connection, tmp: str) -> None:
         ("goods MATCH 'mayn' AND allow_typos = 1", [1]),
         ("goods MATCH 'mayn' AND allow_typos = 0", []),
         ("goods MATCH 'mayn' AND allow_typos = NULL", []),
+        ("goods MATCH 'many' AND typed_words_first = 0", [1]),
+        ("goods MATCH 'many' AND typed_words_first = NULL", [1]),
     ):
         assert ids(where) == want, (where, ids(where))
     for where in ("sort_by = 'prise'", "goods MATCH 'mug' AND allow_typos = 'yess'"):
@@ -202,8 +204,23 @@ def check_own_fields(con: sqlite3.Connection, tmp: str) -> None:
             assert where.split("'")[-2] in str(e), e
         else:
             raise AssertionError(f"taken: {where}")
+    for given, why in ((1, "make the index again"), (2, "has to be 0 or 1")):
+        try:
+            ids(f"goods MATCH 'many' AND typed_words_first = {given}")
+        except sqlite3.Error as e:
+            assert why in str(e), e
+        else:
+            raise AssertionError(f"taken: {given}")
     con.execute("DROP TABLE goods")
     con.execute("DROP TABLE plain")
+
+    with TalonNativeIndex.open_or_create(f"{tmp}/typed", schema={"typed_words_first": True}) as index:
+        index.upsert([{"id": 1, "title": "jumps"}, {"id": 2, "title": "jumping"}])
+    con.execute(f"CREATE VIRTUAL TABLE typed USING talonsearch(path='{tmp}/typed')")
+    for more, want in (("", [2, 1]), (" AND typed_words_first = 1", [2, 1]), (" AND typed_words_first = 0", [1, 2])):
+        sql = f"SELECT rowid FROM typed WHERE typed MATCH 'jumping'{more} ORDER BY score DESC"
+        assert [row[0] for row in con.execute(sql)] == want, (sql, want)
+    con.execute("DROP TABLE typed")
 
 
 PLAIN = (

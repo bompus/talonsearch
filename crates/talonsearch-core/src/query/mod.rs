@@ -600,6 +600,7 @@ pub(crate) fn execute_spelled(
     keys: bool,
     unclamped: bool,
 ) -> io::Result<SearchResponse> {
+    typed::check(schema, req)?;
     // No text says what a combined search in JSON does.
     let has_text = req.typed.is_some() || !matches!(req.query, QueryKind::Combined { .. });
     let simpler = simplified(req);
@@ -2225,7 +2226,7 @@ fn execute_single_term_fast(
             }
             None => ScoredMeta::local(tid, meta, seg.meta.doc_count),
         };
-        let sm = if schema.typed_words_first {
+        let sm = if typed::is_on(schema, req) {
             sm.with_typed(typed::numbers(seg, &[&*lower]))
         } else {
             sm

@@ -19,6 +19,7 @@ SELECT rowid, name, score, highlighted_title, snippet FROM products
 - **What a search has beside them:** `score`, `highlighted_title` and `snippet`, which are only made when you select them.
 - **Filters:** `=`, `IN`, `<`, `>` and `BETWEEN` on a `filter`, `number`, `date` or the `customer` are looked up in the index. For what only the engine can do, write the [filter](fields.md#filtering) as JSON, and the [order](searching.md#sorting-and-pages) as `sort_by`: `WHERE products MATCH 'mugs' AND filter = '{"brand": {"not": "Acme"}}' AND sort_by = '-price'`.
 - **Typing mistakes:** `WHERE products MATCH 'enamle mug' AND allow_typos = 1` also finds [similar words](searching.md#allowing-typing-mistakes).
+- **The form as typed:** `AND typed_words_first = 0` turns off [that setting](searching.md#the-form-that-was-typed-first) of the index for one search.
 - **Writes** are part of the transaction, and the table can be joined with others.
 
 A search is stopped with an error [after 2 seconds](searching.md#limits) without a row. `search_timeout_ms='5000'` beside `path` changes that for the table, and `'0'` sets no limit. The rows after the first few hundred are found in further searches with the same limit each.

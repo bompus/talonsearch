@@ -5,7 +5,7 @@
 - **Query operators:** default OR with proximity, `AND`, `OR`, exclusion (`-term` / `NOT`), parentheses, field scopes (`@name`, `@(name,sku)`), and match-all (an empty text or `*`), also between phrases, prefixes, substrings and typos.
 - **Phrases, prefixes, substrings, and typos:** exact and slop phrases (`"a b"~3`), prefix (`pol*`), single and multi-term infix (`*sub*`, `*ab*|*cd*`, `*ab* *cd*`), edit-distance 1–2 fuzzy (`term~1`), [typing mistakes](#allowing-typing-mistakes) in any word (`allow_typos: true`), and "Did you mean" (`suggest_spelling: true`).
 - **18 stemmer languages + synonyms:** Snowball stemmers for European, Arabic, Tamil, and Turkish languages, plus `"none"` for exact SKU/admin matching and query-time synonyms.
-- **The form that was typed can count more:** with the setting [`typed_words_first`](fields.md#other-settings), `running` ranks documents with `running` above those with only `runs`.
+- **The form that was typed can count more:** in an index with the setting [`typed_words_first`](#the-form-that-was-typed-first), `running` ranks documents with `running` above those with only `runs`.
 - **Accents make no difference:** `jose` finds `José`, and `josé` finds `Jose`. See [Accents](#accents).
 - **Your own fields** to [filter](fields.md#filtering), [count](#counting-values) and [sort](#sorting-and-pages) by: texts, numbers, dates and yes/no.
 - **Snippets, hydration, and explanations:** [the best part of the text and the whole title with their matches marked](#snippets-and-highlighted-titles) (`highlight: true`), one-round-trip `include_docs: true`, [pages](#sorting-and-pages), and `explain: true` score breakdowns.
@@ -272,6 +272,15 @@ the search was stopped, as it took longer than 2000 ms (`search_timeout_ms`); us
 - **When not to use it:** where people search for product codes or an exact name, and expect nothing when it is not there.
 - **Limits:** similar words are looked for only for the first ten rare words of a search.
 
+## The form that was typed first
+
+A search for `running` also finds `run` and `runs`, and normally they count the same. In an index with the setting [`typed_words_first`](fields.md#other-settings), documents with `running` count more.
+
+- **In one search:** a search of such an index uses the setting unless it says `typed_words_first: false`. Then its order and scores are those of an index without the setting.
+- **`true` needs the setting.** An index without it does not know which form a document has, so the search is refused. Make the index again with `"typed_words_first": true` in its schema.
+- **With [`allow_typos`](#allowing-typing-mistakes):** each works with and without the other.
+- **[All IDs](#all-matching-ids-for-your-database)** have no order, so they do not take it.
+
 ## Did you mean
 
 `suggest_spelling: true` says how it would be spelled right: "Did you mean". It is off unless a search asks for it.
@@ -334,7 +343,7 @@ curl http://127.0.0.1:7700/search \
 - **What it finds:** what one index with all these documents finds: the same hits, counts and facets. How rare a word is, which words a prefix or typo stands for, similar words and a "Did you mean" are decided by all of them together. All options work.
 - **Order:** scores can be compared across the indexes. How long a text is for its kind is measured within each index, or within each part of one, so two results with nearly the same score can change places against one index.
 - **IDs:** each hit says its `index` (Go: `Index`). An ID that two of the indexes have is two documents, and both are found.
-- **Which indexes:** 1 to `64`, each by its full name. They need the same settings. When one is missing, still being filled or has other settings, the whole search is refused, and the error names it.
+- **Which indexes:** 1 to `64`, each by its full name. They need the same settings. Only [`typed_words_first`](#the-form-that-was-typed-first) can differ, and then a search has to say `typed_words_first: false`, because scores with it do not compare with scores without it. When one is missing, still being filled or has other settings, the whole search is refused, and the error names it.
 - **Customers:** a filter applies in every index. The caller chooses the indexes, so do not take their names from a visitor, and do not let a visitor's browser reach these two routes. A proxy's rules for `/indexes/...` do not apply to them. `talonsearch/handler` always searches the one index that it was given.
 - **Completing words:** `completeIndexes`, or `POST /complete` with `indexes` and `q`, does the same for [completions](#completing-words-while-someone-types).
 - **Not possible:** several such searches in one `msearch`.

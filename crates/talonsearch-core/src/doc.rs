@@ -436,6 +436,9 @@ pub struct SearchRequest {
     /// Rare words, and words that no document has, also find words that are spelled much like them, ranked lower.
     /// See [`SimilarWords`].
     pub allow_typos: bool,
+    /// Whether documents that have a word just as it was typed come before those with another form of it. As
+    /// the setting of the index says when left out, and only an index with the setting takes `true`.
+    pub typed_words_first: Option<bool>,
     /// Says how to spell a search with words that no document has. See [`SearchResponse::did_you_mean`].
     pub suggest_spelling: bool,
     /// The search as the caller typed it, for `suggest_spelling`. Without it, the text is made from
@@ -519,6 +522,7 @@ impl Default for SearchRequest {
             explain: false,
             profile: false,
             allow_typos: false,
+            typed_words_first: None,
             suggest_spelling: false,
             typed: None,
             only_doc: None,
@@ -663,6 +667,9 @@ pub struct ParsedSearchRequest {
     /// Rare words, and words that no document has, also find words that are spelled much like them, ranked lower.
     /// See [`SimilarWords`].
     pub allow_typos: bool,
+    /// Whether documents that have a word just as it was typed come before those with another form of it. As
+    /// the setting of the index says when left out, and only an index with the setting takes `true`.
+    pub typed_words_first: Option<bool>,
     /// Says how to spell a search with words that no document has. See [`SearchResponse::did_you_mean`].
     pub suggest_spelling: bool,
     /// Refuses a `query` with a sign that has no effect, such as `@titel mug` or an open quote.
@@ -695,6 +702,7 @@ impl Default for ParsedSearchRequest {
             explain: false,
             profile: false,
             allow_typos: false,
+            typed_words_first: None,
             suggest_spelling: false,
             strict_syntax: false,
             search_timeout_ms: None,
@@ -737,6 +745,7 @@ impl ParsedSearchRequest {
         req.explain = self.explain;
         req.profile = self.profile;
         req.allow_typos = self.allow_typos;
+        req.typed_words_first = self.typed_words_first;
         req.suggest_spelling = self.suggest_spelling;
         req.search_timeout_ms = self.search_timeout_ms;
         req.typed = self.suggest_spelling.then_some(self.query);

@@ -6,6 +6,7 @@ use super::filter::{resolve_filter_cached, top_k_by_ext_id};
 use super::near::{self, Found};
 use super::plan::has_score;
 use super::sorted::{read_scores, scored, unsorted};
+use super::typed;
 use super::{
     documents, execute_search_multi_inner, rank, rank_only, read_hits, sort_one, Part,
     SearchedWords,
@@ -111,6 +112,7 @@ fn with_near(
     req: SearchRequest,
     clock: &Clock,
 ) -> io::Result<(SearchRequest, Found)> {
+    typed::check(schema, &req)?;
     let req = simplified(&req).unwrap_or(req);
     if !req.allow_typos {
         return Ok((req, Found::default()));
