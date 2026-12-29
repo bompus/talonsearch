@@ -197,18 +197,17 @@ fn parse_args() -> io::Result<Args> {
             "--config" => out.config = Some(PathBuf::from(value()?)),
             "--url" => out.url = Some(value()?),
             "--limit" => {
-                out.limit =
-                    Some(value()?.parse().map_err(|_| fail("--limit needs a whole number"))?);
+                let raw = value()?;
+                out.limit = Some(raw.parse().map_err(|_| {
+                    fail(format!("--limit needs a whole number at least 0, got {raw:?}"))
+                })?);
             }
             "--request" => out.request = Some(value()?),
             "--keep" => {
-                out.keep = Some(
-                    value()?
-                        .parse()
-                        .ok()
-                        .filter(|n| *n > 0)
-                        .ok_or_else(|| fail("--keep needs a whole number above 0"))?,
-                );
+                let raw = value()?;
+                out.keep = Some(raw.parse().ok().filter(|n| *n > 0).ok_or_else(|| {
+                    fail(format!("--keep needs a whole number above 0, got {raw:?}"))
+                })?);
             }
             "--at" => out.at = Some(value()?),
             // Or `--force=false` would mean `--force`.

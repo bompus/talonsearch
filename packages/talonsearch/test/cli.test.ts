@@ -724,6 +724,8 @@ describe("talonsearch command", () => {
     for (const [words, why] of [
       [["restore", "a", "saved", "--keep", "3"], "`talonsearch restore` does not take --keep"],
       [["backup", "saved", "--at=2026"], "`talonsearch backup` does not take --at"],
+      [["search", "a", "--limit=-1"], '--limit needs a whole number at least 0, got "-1"'],
+      [["backup", "saved", "--keep", "0"], '--keep needs a whole number above 0, got "0"'],
       [["check", "--limit", "3"], "only works with `talonsearch search`"],
       [["sync", "--force"], "only works with `talonsearch init` and `talonsearch restore`"],
       [["import", "a", "a.jsonl", "--allow-empty"], "only together with --replace"],

@@ -2,7 +2,6 @@
 //! same order, however those documents are spread over segments and memory.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
 use talonsearch_core::analyzer::{damerau_levenshtein_bounded, lowercase, Analyzer};
 use talonsearch_core::parser::parse_query;
 use talonsearch_core::segment::pack_status_key;
@@ -32,19 +31,13 @@ const FAMILIES: [&[&str]; 15] = [
     &["queue", "queues", "queued", "queuing"],
 ];
 
-struct TempDir(PathBuf);
+#[path = "support/dir.rs"]
+mod dir;
+use dir::TempDir;
 
 impl TempDir {
     fn new(name: &str) -> Self {
-        let p = std::env::temp_dir().join(format!("talon_layouts_{name}_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
-        Self(p)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        Self::of("layouts", name, false)
     }
 }
 

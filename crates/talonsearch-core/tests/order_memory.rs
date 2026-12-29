@@ -2,42 +2,14 @@
 //! before its page.
 
 use serde_json::json;
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use talonsearch_core::{SearchBody, SearchRequest, SeveralIndexes, TalonEngine};
 
-static NOW: AtomicUsize = AtomicUsize::new(0);
-static MOST: AtomicUsize = AtomicUsize::new(0);
-
-struct Counted;
-
-#[expect(unsafe_code, reason = "every call goes to the system's allocator as it is")]
-unsafe impl GlobalAlloc for Counted {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        MOST.fetch_max(NOW.fetch_add(layout.size(), Relaxed) + layout.size(), Relaxed);
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
-        NOW.fetch_sub(layout.size(), Relaxed);
-        unsafe { System.dealloc(at, layout) }
-    }
-}
-
-#[global_allocator]
-static COUNTED: Counted = Counted;
+#[path = "support/memory.rs"]
+mod memory;
 
 const MB: usize = 1 << 20;
 const DOCS: u64 = 6_000;
 const TEXT_BYTES: usize = 4_096;
-
-/// The most memory that `run` takes, and what it gives.
-fn most<T>(run: impl FnOnce() -> T) -> (usize, T) {
-    let before = NOW.load(Relaxed);
-    MOST.store(before, Relaxed);
-    let out = run();
-    (MOST.load(Relaxed) - before, out)
-}
 
 #[test]
 fn a_long_way_into_an_order_takes_little_memory() {
@@ -80,12 +52,12 @@ fn a_long_way_into_an_order_takes_little_memory() {
             let names = ["a", "b", "c", "d"];
             let several = SeveralIndexes::new(names.into_iter().zip(&engines).collect()).unwrap();
             let req = asked(query, sort, DOCS - 1);
-            let (bytes, found) = most(|| several.search(&req).unwrap());
+            let (bytes, found) = memory::most(|| several.search(&req).unwrap());
             assert_eq!(found.hits.len(), 1);
             assert!(bytes < allowed, "{query}, {sort:?}, same: {is_same}: {bytes} bytes");
 
             let req = asked(query, sort, 0);
-            let (bytes, read) = most(|| {
+            let (bytes, read) = memory::most(|| {
                 let (hits, mut pages) = engines[0].first_hits(req.clone(), None).unwrap();
                 let mut read = hits.len();
                 while let Some(next) = pages {

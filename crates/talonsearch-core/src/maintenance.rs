@@ -1286,13 +1286,7 @@ pub(crate) mod tests {
         assert!(!dir.0.join(LOG_AGAIN).exists());
     }
 
-    struct Dir(PathBuf);
-
-    impl Drop for Dir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::test_dir::TempDir as Dir;
 
     fn doc(id: u64, year: u32) -> DocInput {
         DocInput { id, year, title: "q".into(), ..DocInput::default() }
@@ -1300,11 +1294,10 @@ pub(crate) mod tests {
 
     /// An index whose document 1 is in a segment.
     fn setup(name: &str) -> (TalonEngine, Dir) {
-        let dir = std::env::temp_dir().join(format!("talon_unit_{name}_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let eng = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+        let dir = Dir::of("unit", name, false);
+        let eng = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
         eng.ingest_segment_from_docs(&[doc(1, 1)], 1).unwrap();
-        (eng, Dir(dir))
+        (eng, dir)
     }
 
     fn year(eng: &TalonEngine, id: u64) -> Option<u32> {
@@ -2340,9 +2333,7 @@ pub(crate) mod tests {
     #[test]
     fn searches_find_the_same_during_a_flush() {
         let make = |name: &str| {
-            let dir =
-                Dir(std::env::temp_dir().join(format!("talon_unit_{name}_{}", std::process::id())));
-            let _ = fs::remove_dir_all(&dir.0);
+            let dir = Dir::of("unit", name, false);
             let schema = IndexSchema {
                 synonyms: vec![vec!["manual".into(), "handbook".into(), "policy".into()]],
                 ..IndexSchema::default()

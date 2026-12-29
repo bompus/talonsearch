@@ -1010,8 +1010,7 @@ fn empty_segment(index_dir: &Path, schema: &IndexSchema) -> io::Result<SegmentMe
 }
 
 /// Bounded-RAM parallel builder from a JSONL file, plain or packed with zstd, into one or more tiered immutable segments.
-/// Files `<= 256 MiB` emit a single optimal segment; larger files split cleanly into aligned
-/// sorted segments without temporary spill files.
+/// The builder splits the input by unpacked size and document count, without temporary spill files.
 pub fn build_segments_from_jsonl(
     jsonl_path: &Path,
     root_dir: &Path,

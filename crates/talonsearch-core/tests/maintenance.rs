@@ -2,26 +2,20 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use talonsearch_core::freeze::freeze;
 use talonsearch_core::parser::parse_query;
 use talonsearch_core::shm::ShmWriter;
 use talonsearch_core::{DocInput, IndexSchema, SearchRequest, TalonEngine};
 
-struct TempDir(PathBuf);
+#[path = "support/dir.rs"]
+mod dir;
+use dir::TempDir;
 
 impl TempDir {
     fn new(name: &str) -> Self {
-        let p = std::env::temp_dir().join(format!("talon_maint_{name}_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&p);
-        Self(p)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        Self::of("maint", name, false)
     }
 }
 

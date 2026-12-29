@@ -1057,141 +1057,155 @@ fn plain(text: &str) -> String {
     words(text).map(lowercase).collect::<Vec<_>>().join(" ")
 }
 
+const LATIN: [&str; 8] = ["a", "b", "ab", "é", "ß", "7", "A", "É"];
+// Signs that go on with a letter, or make another one of it, in the scripts of India and Japan.
+const MARKED: [&str; 8] = ["क", "ि", "\u{94d}", "\u{93c}", "க", "\u{bcd}", "か", "\u{3099}"];
+
+#[test]
+fn a_cut_phrase_finds_what_like_finds_latin_none() {
+    check_cut_phrase(StemmerMode::None, 31, LATIN);
+}
+
+#[test]
+fn a_cut_phrase_finds_what_like_finds_latin_english() {
+    check_cut_phrase(StemmerMode::English, 32, LATIN);
+}
+
+#[test]
+fn a_cut_phrase_finds_what_like_finds_latin_german() {
+    check_cut_phrase(StemmerMode::German, 33, LATIN);
+}
+
+#[test]
+fn a_cut_phrase_finds_what_like_finds_marked_none() {
+    check_cut_phrase(StemmerMode::None, 34, MARKED);
+}
+
+#[test]
+fn a_cut_phrase_finds_what_like_finds_marked_english() {
+    check_cut_phrase(StemmerMode::English, 35, MARKED);
+}
+
 /// A cut phrase finds what `LIKE` finds in the same text without signs and capitals. With a stemmer it
 /// finds the other forms of the words too, and never less.
-#[test]
-fn a_cut_phrase_finds_what_like_finds() {
+fn check_cut_phrase(stemmer: StemmerMode, seed: u64, letters: [&str; 8]) {
     let forms = [
         "leave", "leaves", "leaving", "left", "policy", "policies", "men", "man", "studied",
         "study", "runs", "running", "class", "classes", "is", "a", "as",
     ];
-    let latin = ["a", "b", "ab", "é", "ß", "7", "A", "É"];
-    // Signs that go on with a letter, or make another one of it, in the scripts of India and Japan.
-    let marked = ["क", "ि", "\u{94d}", "\u{93c}", "க", "\u{bcd}", "か", "\u{3099}"];
-    for (stemmer, seed, letters) in [
-        (StemmerMode::None, 31, latin),
-        (StemmerMode::English, 32, latin),
-        (StemmerMode::German, 33, latin),
-        (StemmerMode::None, 34, marked),
-        (StemmerMode::English, 35, marked),
-    ] {
-        let random = &mut Random(seed);
-        let gaps = [" ", " ", " ", "  ", "-", ", ", ". ", "/", "\n", " & ", "_"];
-        let mut text = |most: usize| {
-            let mut text = String::new();
-            for i in 0..=random.below(most) {
-                if i > 0 {
-                    text.push_str(random.one(&gaps));
-                }
-                if random.below(3) == 0 {
-                    text.push_str(random.one(&forms));
-                } else {
-                    (0..=random.below(3)).for_each(|_| text.push_str(random.one(&letters)));
-                }
+    let random = &mut Random(seed);
+    let gaps = [" ", " ", " ", "  ", "-", ", ", ". ", "/", "\n", " & ", "_"];
+    let mut text = |most: usize| {
+        let mut text = String::new();
+        for i in 0..=random.below(most) {
+            if i > 0 {
+                text.push_str(random.one(&gaps));
             }
-            text
-        };
-        let docs: Vec<DocInput> = (1..=4_000)
-            .map(|id| DocInput { id, title: text(3), body: text(12), ..DocInput::default() })
-            .collect();
-        let dir = std::env::temp_dir().join(format!("talon_like_{seed}_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let schema = IndexSchema { language: stemmer, ..IndexSchema::default() };
-        let engine = TalonEngine::create_empty(&dir, schema).unwrap();
-        for part in docs.chunks(1_200) {
-            engine.upsert_batch_live(part.to_vec()).unwrap();
-            if part.len() == 1_200 {
-                engine.flush_l0(1).unwrap();
-            }
-        }
-        let texts: Vec<[String; 2]> =
-            docs.iter().map(|d| [&d.title, &d.body].map(|t| format!(" {} ", plain(t)))).collect();
-        let analyzer = Analyzer::new(stemmer);
-        let known: FxHashSet<&str> = texts.iter().flatten().flat_map(|t| t.split(' ')).collect();
-        let (mut more, mut found_any) = (0, 0);
-        for n in 0..1_500 {
-            // A piece of a text, cut anywhere.
-            let from = &texts[random.below(texts.len())][random.below(2)];
-            let chars: Vec<char> = from.chars().collect();
-            let start = random.below(chars.len());
-            let piece: String = chars[start..].iter().take(2 + random.below(14)).collect();
-            let piece = piece.trim();
-            let (open_start, open_end) =
-                [(true, true), (true, true), (true, false), (false, true)][n % 4];
-            // No whole word starts with a mark, so there it is a sign between words.
-            let is_no_word = !open_start && !piece.starts_with(char::is_alphanumeric);
-            if piece.is_empty() || (piece.len() < 2 && open_start && open_end) || is_no_word {
-                continue;
-            }
-            let typed = format!(
-                "\"{}{piece}{}\"",
-                ["", "*"][usize::from(open_start)],
-                ["", "*"][usize::from(open_end)]
-            );
-            let title = n % 5 == 0;
-            // A part or the start of one word is also typed without quotes.
-            let is_alone = open_end && !piece.contains(' ') && n % 3 == 0;
-            let typed = if is_alone { typed.replace('"', "") } else { typed };
-            let query = if title { format!("@title {typed}") } else { typed };
-            let mut req = parse_query(&query, 1_000);
-            req.limit = 5_000;
-            let mut found: Vec<u64> =
-                engine.search_unclamped(&req).unwrap().hits.iter().map(|h| h.id).collect();
-            found.sort_unstable();
-            let like = format!(
-                "{}{piece}{}",
-                if open_start { "" } else { " " },
-                if open_end { "" } else { " " }
-            );
-            let fields = if title { 0..1 } else { 0..2 };
-            let has = |t: &[String; 2]| t[fields.clone()].iter().any(|t| t.contains(&like));
-            let wanted: Vec<u64> =
-                (1..).zip(&texts).filter(|(_, t)| has(t)).map(|(id, _)| id).collect();
-            if stemmer == StemmerMode::None {
-                assert_eq!(found, wanted, "{query}");
+            if random.below(3) == 0 {
+                text.push_str(random.one(&forms));
             } else {
-                // The same with every form of the words that fit.
-                let words: Vec<&str> = piece.split(' ').collect();
-                let fits = |i: usize, w: &str| match (
-                    open_start && i == 0,
-                    open_end && i + 1 == words.len(),
-                ) {
-                    (true, true) => w.contains(words[i]),
-                    (true, false) => w.ends_with(words[i]),
-                    (false, true) => w.starts_with(words[i]),
-                    // As in every phrase, by the stem of what is typed.
-                    (false, false) => analyzer.stem_owned(w) == analyzer.stem_owned(words[i]),
-                };
-                let slots: Vec<FxHashSet<String>> = (0..words.len())
-                    .map(|i| {
-                        known
-                            .iter()
-                            .filter(|w| !w.is_empty() && fits(i, w))
-                            .map(|w| analyzer.stem_owned(w))
-                            .collect()
-                    })
-                    .collect();
-                let forms = |t: &String| {
-                    let stems: Vec<String> =
-                        t.split_whitespace().map(|w| analyzer.stem_owned(w)).collect();
-                    has_phrase(&stems, &slots, 0)
-                };
-                let with_forms: Vec<u64> = (1..)
-                    .zip(&texts)
-                    .filter(|(_, t)| t[fields.clone()].iter().any(forms))
-                    .map(|(id, _)| id)
-                    .collect();
-                assert_eq!(found, with_forms, "{query}");
-                assert!(wanted.iter().all(|id| found.binary_search(id).is_ok()), "{query}");
-                more += found.len() - wanted.len();
+                (0..=random.below(3)).for_each(|_| text.push_str(random.one(&letters)));
             }
-            found_any += usize::from(!found.is_empty());
         }
-        assert!(found_any > 1_000, "{found_any}");
-        assert_eq!(more > 0, stemmer != StemmerMode::None);
-        drop(engine);
-        let _ = std::fs::remove_dir_all(&dir);
+        text
+    };
+    let docs: Vec<DocInput> = (1..=4_000)
+        .map(|id| DocInput { id, title: text(3), body: text(12), ..DocInput::default() })
+        .collect();
+    let dir = crate::test_dir::TempDir::of("like", &seed.to_string(), false);
+    let schema = IndexSchema { language: stemmer, ..IndexSchema::default() };
+    let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();
+    for part in docs.chunks(1_200) {
+        engine.upsert_batch_live(part.to_vec()).unwrap();
+        if part.len() == 1_200 {
+            engine.flush_l0(1).unwrap();
+        }
     }
+    let texts: Vec<[String; 2]> =
+        docs.iter().map(|d| [&d.title, &d.body].map(|t| format!(" {} ", plain(t)))).collect();
+    let analyzer = Analyzer::new(stemmer);
+    let known: FxHashSet<&str> = texts.iter().flatten().flat_map(|t| t.split(' ')).collect();
+    let (mut more, mut found_any) = (0, 0);
+    for n in 0..1_500 {
+        // A piece of a text, cut anywhere.
+        let from = &texts[random.below(texts.len())][random.below(2)];
+        let chars: Vec<char> = from.chars().collect();
+        let start = random.below(chars.len());
+        let piece: String = chars[start..].iter().take(2 + random.below(14)).collect();
+        let piece = piece.trim();
+        let (open_start, open_end) =
+            [(true, true), (true, true), (true, false), (false, true)][n % 4];
+        // No whole word starts with a mark, so there it is a sign between words.
+        let is_no_word = !open_start && !piece.starts_with(char::is_alphanumeric);
+        if piece.is_empty() || (piece.len() < 2 && open_start && open_end) || is_no_word {
+            continue;
+        }
+        let typed = format!(
+            "\"{}{piece}{}\"",
+            ["", "*"][usize::from(open_start)],
+            ["", "*"][usize::from(open_end)]
+        );
+        let title = n % 5 == 0;
+        // A part or the start of one word is also typed without quotes.
+        let is_alone = open_end && !piece.contains(' ') && n % 3 == 0;
+        let typed = if is_alone { typed.replace('"', "") } else { typed };
+        let query = if title { format!("@title {typed}") } else { typed };
+        let mut req = parse_query(&query, 1_000);
+        req.limit = 5_000;
+        let mut found: Vec<u64> =
+            engine.search_unclamped(&req).unwrap().hits.iter().map(|h| h.id).collect();
+        found.sort_unstable();
+        let like = format!(
+            "{}{piece}{}",
+            if open_start { "" } else { " " },
+            if open_end { "" } else { " " }
+        );
+        let fields = if title { 0..1 } else { 0..2 };
+        let has = |t: &[String; 2]| t[fields.clone()].iter().any(|t| t.contains(&like));
+        let wanted: Vec<u64> =
+            (1..).zip(&texts).filter(|(_, t)| has(t)).map(|(id, _)| id).collect();
+        if stemmer == StemmerMode::None {
+            assert_eq!(found, wanted, "{query}");
+        } else {
+            // The same with every form of the words that fit.
+            let words: Vec<&str> = piece.split(' ').collect();
+            let fits = |i: usize, w: &str| match (
+                open_start && i == 0,
+                open_end && i + 1 == words.len(),
+            ) {
+                (true, true) => w.contains(words[i]),
+                (true, false) => w.ends_with(words[i]),
+                (false, true) => w.starts_with(words[i]),
+                // As in every phrase, by the stem of what is typed.
+                (false, false) => analyzer.stem_owned(w) == analyzer.stem_owned(words[i]),
+            };
+            let slots: Vec<FxHashSet<String>> = (0..words.len())
+                .map(|i| {
+                    known
+                        .iter()
+                        .filter(|w| !w.is_empty() && fits(i, w))
+                        .map(|w| analyzer.stem_owned(w))
+                        .collect()
+                })
+                .collect();
+            let forms = |t: &String| {
+                let stems: Vec<String> =
+                    t.split_whitespace().map(|w| analyzer.stem_owned(w)).collect();
+                has_phrase(&stems, &slots, 0)
+            };
+            let with_forms: Vec<u64> = (1..)
+                .zip(&texts)
+                .filter(|(_, t)| t[fields.clone()].iter().any(forms))
+                .map(|(id, _)| id)
+                .collect();
+            assert_eq!(found, with_forms, "{query}");
+            assert!(wanted.iter().all(|id| found.binary_search(id).is_ok()), "{query}");
+            more += found.len() - wanted.len();
+        }
+        found_any += usize::from(!found.is_empty());
+    }
+    assert!(found_any > 1_000, "{found_any}");
+    assert_eq!(more > 0, stemmer != StemmerMode::None);
 }
 
 #[test]

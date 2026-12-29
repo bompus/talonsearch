@@ -13,7 +13,6 @@ use crate::parser::parse_query;
 use crate::query::{execute_corrected, Part};
 use crate::{FieldList, IndexSchema, StemmerMode, TalonEngine};
 use serde_json::{json, Value};
-use std::path::PathBuf;
 
 /// Some share a stem, and some of these do not start with it.
 const WORDS: [&str; 26] = [
@@ -46,23 +45,11 @@ const WORDS: [&str; 26] = [
 ];
 const NAMES: [&str; 6] = ["a", "b", "c", "d", "e", "f"];
 
-struct TempDir(PathBuf);
+use crate::test_dir::TempDir;
 
 impl TempDir {
-    fn new(name: &str) -> Self {
-        let p = std::env::temp_dir().join(format!("talon_several_{name}_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
-        Self(p)
-    }
-
     fn create(&self, name: &str, schema: &IndexSchema) -> TalonEngine {
         TalonEngine::create_empty(&self.0.join(name), schema.clone()).unwrap()
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -415,7 +402,7 @@ impl Same {
 /// searches ran, how many found something, and how many words were corrected.
 fn check(seed: u64) -> [usize; 3] {
     let mut rng = Rng(seed);
-    let dir = TempDir::new(&format!("same_{seed}"));
+    let dir = TempDir::of("several", &format!("same_{seed}"), false);
     let synonyms = [["leave", "overtime"], ["nurse", "queen"]].map(|g| g.map(Into::into).to_vec());
     let schema = IndexSchema {
         synonyms: if seed % 3 == 0 { synonyms.to_vec() } else { Vec::new() },
@@ -477,7 +464,7 @@ fn several_indexes_answer_as_one_does() {
 #[test]
 fn several_large_indexes_answer_as_one_does() {
     let mut rng = Rng(77);
-    let dir = TempDir::new("large");
+    let dir = TempDir::of("several", "large", false);
     let schema = IndexSchema::default();
     let several = NAMES[..2].iter().map(|n| dir.create(n, &schema)).collect();
     let same = Same { one: dir.create("one", &schema), several };
@@ -503,7 +490,7 @@ fn several_indexes_answer_as_one_with_their_segments() {
     let mut found = 0;
     for seed in 100..112 {
         let mut rng = Rng(seed);
-        let dir = TempDir::new(&format!("segments_{seed}"));
+        let dir = TempDir::of("several", &format!("segments_{seed}"), false);
         let schema = IndexSchema::default();
         let several: Vec<_> = NAMES[..4].iter().map(|n| dir.create(n, &schema)).collect();
         for (i, engine) in several.iter().enumerate() {
@@ -543,7 +530,7 @@ fn first_word(all: &SeveralIndexes<'_>, limit: usize) -> Vec<String> {
 
 #[test]
 fn completes_to_a_word_that_is_common_everywhere_but_first_nowhere() {
-    let dir = TempDir::new("everywhere");
+    let dir = TempDir::of("several", "everywhere", false);
     let schema = IndexSchema { language: StemmerMode::None, ..IndexSchema::default() };
     let [a, b, one] = ["a", "b", "one"].map(|n| dir.create(n, &schema));
     for (part, words) in [(&a, ["prawn", "press"]), (&b, ["proof", "prune"])] {
@@ -567,7 +554,7 @@ fn completes_to_a_word_that_is_common_everywhere_but_first_nowhere() {
 /// `complete` checks in this build that it keeps to its limits.
 #[test]
 fn completes_among_very_many_codes_within_its_limits() {
-    let dir = TempDir::new("codes");
+    let dir = TempDir::of("several", "codes", false);
     let schema = IndexSchema { language: StemmerMode::None, ..IndexSchema::default() };
     let mut id = 0;
     let mut codes = |count: usize, common: usize| -> Vec<DocInput> {
@@ -610,7 +597,7 @@ fn completes_to_the_most_common_words_of_a_full_count() {
     let mut hidden = 0;
     for seed in 0..12 {
         let mut rng = Rng(900 + seed);
-        let dir = TempDir::new(&format!("full_{seed}"));
+        let dir = TempDir::of("several", &format!("full_{seed}"), false);
         let count = 2 + seed as usize % 4;
         let engines: Vec<_> = NAMES[..count].iter().map(|n| dir.create(n, &schema)).collect();
         let one = dir.create("one", &schema);
@@ -700,7 +687,7 @@ fn completes_to_the_most_common_words_of_a_full_count() {
 
 #[test]
 fn an_id_in_two_indexes_is_two_documents() {
-    let dir = TempDir::new("ids");
+    let dir = TempDir::of("several", "ids", false);
     let fields = json!({ "id": "text_id", "title": "title" });
     let schema: IndexSchema = serde_json::from_value(json!({ "fields": fields })).unwrap();
     let [a, b] = ["a", "b"].map(|n| dir.create(n, &schema));
@@ -757,9 +744,9 @@ fn refused(indexes: Vec<(&str, &TalonEngine)>) -> String {
 
 #[test]
 fn refuses_indexes_that_cannot_be_searched_together() {
-    let (dir, plain) = (TempDir::new("refused"), IndexSchema::default());
+    let (dir, plain) = (TempDir::of("several", "refused", false), IndexSchema::default());
     let a = dir.create("a", &plain);
-    let dir = TempDir::new("refused");
+    let dir = TempDir::of("several", "refused", false);
     assert!(refused(Vec::new()).contains("names 0"));
     assert!(refused(vec![("a", &a); MAX_INDEXES + 1]).contains("1 to 64 indexes"));
     assert_eq!(refused(vec![("a", &a), ("a", &a)]), "index 'a' is named twice");
@@ -795,7 +782,7 @@ fn refuses_indexes_that_cannot_be_searched_together() {
 /// `leavin*` stands for every form of `leaving`, which only one index has.
 #[test]
 fn what_is_left_out_in_all_indexes_corrects_no_word_in_one() {
-    let dir = TempDir::new("left_out");
+    let dir = TempDir::of("several", "left_out", false);
     let schema = IndexSchema::default();
     let doc = |id, body: &str| DocInput { id, body: body.into(), ..DocInput::default() };
     let docs = [doc(1, "leaving"), doc(2, "attendance leave"), doc(3, "manager")];

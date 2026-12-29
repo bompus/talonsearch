@@ -2,20 +2,15 @@
 //! `conformance/accents.test.ts` goes through all ways to search and all clients.
 
 use serde_json::json;
-use std::path::PathBuf;
 use std::time::Duration;
 use talonsearch_core::parser::parse_query;
 use talonsearch_core::{
     CompleteRequest, DocInput, FieldMask, IndexSchema, QueryKind, SearchRequest, TalonEngine,
 };
 
-struct TempDir(PathBuf);
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+#[path = "support/dir.rs"]
+mod dir;
+use dir::TempDir;
 
 /// Calls `check` with the documents of these titles, numbered from 1, in memory, for a live reader, in
 /// segments, and merged.
@@ -25,9 +20,7 @@ fn everywhere(
     titles: &[&str],
     check: impl Fn(&TalonEngine),
 ) {
-    let dir =
-        TempDir(std::env::temp_dir().join(format!("talon_accents_{name}_{}", std::process::id())));
-    let _ = std::fs::remove_dir_all(&dir.0);
+    let dir = TempDir::of("accents", name, false);
     let schema: IndexSchema = serde_json::from_value(schema).unwrap();
     let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();
     let reader = TalonEngine::open_read_only_live(&dir.0).unwrap();

@@ -8,8 +8,10 @@ Thanks for helping improve TalonSearch.
 - Bun `>= 1.4.4` (formatting, TypeScript checks, tests, and package harness)
 - `shellcheck` and `shfmt` for the shell checks
 - Optional, to find code that does not compile on Windows: `rustup target add x86_64-pc-windows-gnu`
+- Optional, for the browser examples: `rustup target add wasm32-unknown-unknown`
 - Optional, for [Bun's zstd](#buns-zstd) on Linux x86-64: `git`, `clang++`, binutils and `rustup`
-- Optional, each skipped with a notice when missing: PHP with FFI and curl, Python 3, Go and Node.js for the client tests, and PostgreSQL 17 or later for the database tests
+- PHP with FFI and curl, Python 3, Go and Node.js for the client tests. A missing language or PHP extension skips its tests locally and fails the check with `CI=true`.
+- Optional, for the database tests: PostgreSQL 17 or later
 
 ### Running all checks
 
@@ -26,10 +28,10 @@ bun run check
 2. `oxlint --deny-warnings .` (type-aware TypeScript lint)
 3. `bun --check --tsconfig-override tsconfig.json` (strict TypeScript type check)
 4. Shell key check, `shfmt -i 2 -bn -ci -d`, and `shellcheck` on tracked shell scripts
-5. `scripts/check-rust.sh` (`cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo check` for Windows, the same lints for the browser, `cargo test --locked`)
+5. `scripts/check-rust.sh` (`cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, plus `cargo check` for Windows and Clippy for the browser when their respective targets are installed)
 6. `scripts/third-party-licenses.ts --check` (the licenses of the crates match `Cargo.lock`)
-7. `scripts/ensure-native.mjs` (verifies `target/release` binaries match current `crates/` source stamp before TS tests)
-8. `scripts/check-clients.sh` (PHP, Python and Go clients, SQLite extension, Node-API package, and the types of `docs/live`)
+7. `scripts/ensure-native.mjs` (checks the source stamp and builds missing or stale binaries in `target/release`. Matching quick builds also work. Without Cargo it can reuse existing binaries with a warning.)
+8. `scripts/check-clients.sh` (PHP, Python and Go clients, SQLite extension, Node-API package, and type checks and tests for `docs/live`)
 9. `bench/check-benchmarked.mjs --docs` (figures in the README and docs match the recorded benchmark)
 10. `bench/render-charts.ts --check` (charts match it too)
 11. `bun test --timeout 30000 --parallel packages/talonsearch/test/ conformance/` (TypeScript client, hybrid sync, and conformance tests)

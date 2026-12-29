@@ -1,30 +1,10 @@
 //! The memory that a snippet takes must not grow with the text it is of, or with a word in it.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use talonsearch_core::analyzer::{lowercase, words};
 use talonsearch_core::{DocInput, IndexSchema, ParsedSearchRequest, TalonEngine};
 
-static NOW: AtomicUsize = AtomicUsize::new(0);
-static MOST: AtomicUsize = AtomicUsize::new(0);
-
-struct Counted;
-
-#[expect(unsafe_code, reason = "every call goes to the system's allocator as it is")]
-unsafe impl GlobalAlloc for Counted {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        MOST.fetch_max(NOW.fetch_add(layout.size(), Relaxed) + layout.size(), Relaxed);
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
-        NOW.fetch_sub(layout.size(), Relaxed);
-        unsafe { System.dealloc(at, layout) }
-    }
-}
-
-#[global_allocator]
-static COUNTED: Counted = Counted;
+#[path = "support/memory.rs"]
+mod memory;
 
 /// How much more memory a search takes at most with marks than without, and what they are.
 fn more_with_marks(engine: &TalonEngine, query: &str) -> (usize, String, String) {
@@ -41,11 +21,9 @@ fn more_with_marks(engine: &TalonEngine, query: &str) -> (usize, String, String)
             ..ParsedSearchRequest::default()
         };
         let req = req.into_search_request(engine.mapper()).unwrap();
-        let before = NOW.load(Relaxed);
-        MOST.store(before, Relaxed);
-        let hit = engine.search(&req).unwrap().hits.remove(0);
+        let (bytes, hit) = memory::most(|| engine.search(&req).unwrap().hits.remove(0));
         let [title, snippet] = [hit.highlighted_title, hit.snippet].map(Option::unwrap_or_default);
-        (MOST.load(Relaxed) - before, title, snippet)
+        (bytes, title, snippet)
     };
     let (without, ..) = most(false);
     let (with, title, snippet) = most(true);

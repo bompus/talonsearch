@@ -7,20 +7,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use talonsearch_core::{DocInput, IndexSchema, Mapped, StoredDocs, TalonEngine};
 
-struct TempDir(PathBuf);
+#[path = "support/dir.rs"]
+mod dir;
+use dir::TempDir;
 
 impl TempDir {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("talon_export_{name}_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        Self::of("export", name, true)
     }
 }
 

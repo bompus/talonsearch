@@ -1,26 +1,19 @@
 //! The marks in snippets and titles, for every kind of search, in memory and in segments.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
 use talonsearch_core::analyzer::{lowercase, words, Analyzer};
 use talonsearch_core::{
     DocInput, FieldMask, FieldWeights, IndexSchema, Mapped, ParsedSearchRequest, QueryKind,
     SearchHit, SearchRequest, SeveralIndexes, StemmerMode, TalonEngine,
 };
 
-struct TempDir(PathBuf);
+#[path = "support/dir.rs"]
+mod dir;
+use dir::TempDir;
 
 impl TempDir {
     fn new(name: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("talon_snip_{name}_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        Self(dir)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        Self::of("snip", name, false)
     }
 }
 

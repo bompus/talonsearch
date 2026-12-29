@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Tests the PHP, Python and Go clients, the SQLite extension and the Node-API package against the
-# release binaries in target/release (scripts/ensure-native.mjs builds them). A client whose
-# language is not installed is skipped with a notice; with CI=true a missing language fails.
+# binaries in target/release, including quick builds. A missing language or PHP extension
+# skips that client locally and fails the check with CI=true.
 set -euo pipefail
 # A temporary folder of its own for all that the tests leave.
 if [[ "${TMPDIR:-}" != */talon_check_* ]]; then

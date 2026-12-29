@@ -3,27 +3,19 @@
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
-use std::path::PathBuf;
 use std::sync::Arc;
 use talonsearch_core::mapping::xxh64;
 use talonsearch_core::{
     DocInput, FilterSpec, IndexSchema, Mapped, SearchBody, SearchResponse, TalonEngine,
 };
 
-struct TempDir(PathBuf);
+#[path = "support/dir.rs"]
+mod dir;
+use dir::TempDir;
 
 impl TempDir {
     fn new(name: &str) -> Self {
-        let p = std::env::temp_dir().join(format!("talon_ingest_{name}_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).unwrap();
-        Self(p)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        Self::of("ingest", name, true)
     }
 }
 
@@ -1101,7 +1093,7 @@ fn assert_page(
 ) {
     use talonsearch_core::parser::parse_query;
     for (l, layout) in layouts.iter().enumerate() {
-        let dir = TempDir::new(&format!("layout_{:?}", std::thread::current().id()));
+        let dir = TempDir::of("ingest", &format!("layout_{:?}", std::thread::current().id()), true);
         let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
         for docs in *layout {
             eng.upsert(docs.to_vec()).unwrap();
@@ -1483,7 +1475,7 @@ fn a_phrase_keeps_the_better_doc_when_its_bound_rounds() {
 /// IDs of the whole result, with docs 1 and 3 in a segment and 2 and 4 live, then all written, then
 /// merged.
 fn ids_as_docs_move(docs: [DocInput; 4], req: &talonsearch_core::SearchRequest) -> [Vec<u64>; 3] {
-    let dir = TempDir::new(&format!("move_{:?}", std::thread::current().id()));
+    let dir = TempDir::of("ingest", &format!("move_{:?}", std::thread::current().id()), true);
     let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
     let [a, b, c, d] = docs;
     let ids = || eng.search(req).unwrap().hits.iter().map(|h| h.id).collect::<Vec<_>>();

@@ -65,6 +65,9 @@ mod several;
 pub mod shm;
 mod snippet;
 mod source;
+#[cfg(test)]
+#[path = "../tests/support/dir.rs"]
+mod test_dir;
 mod text_query;
 mod upgrade;
 #[cfg(test)]

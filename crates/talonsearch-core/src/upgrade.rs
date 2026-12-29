@@ -385,22 +385,7 @@ mod tests {
         pub(super) static AT_STEP: RefCell<Look> = RefCell::new(Box::new(|_, _| ()));
     }
 
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("talon_up_{name}_{}", std::process::id()));
-            let _ = fs::remove_dir_all(&dir);
-            fs::create_dir_all(&dir).unwrap();
-            Self(dir)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::test_dir::TempDir;
 
     fn copy(from: &Path, to: &Path) {
         fs::create_dir_all(to).unwrap();
@@ -426,7 +411,7 @@ mod tests {
     fn an_index_from_before_the_list_of_fields_says_how_to_move_it() {
         type Way = fn(&Path) -> io::Result<()>;
         let from = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/formats/1/index");
-        let dir = TempDir::new("before_the_list");
+        let dir = TempDir::of("up", "before_the_list", true);
         let old = dir.0.join("old");
         copy(&from, &old);
         assert!(TalonEngine::is_outdated(&old).unwrap());
@@ -498,7 +483,7 @@ mod tests {
     #[test]
     fn an_index_of_every_earlier_format_is_built_again_with_all_it_had() {
         for format in formats() {
-            let dir = TempDir::new("formats");
+            let dir = TempDir::of("up", "formats", true);
             let old = dir.0.join("old");
             copy(&format.join("index"), &old);
             // What a followed table has given it, which must not be read again.
@@ -580,7 +565,7 @@ mod tests {
             for (what, byte) in [("a text", at[hurt] + 30), ("a length", at[hurt] + 1)] {
                 for published in [Some(at[1]), Some(at[hurt]), Some(whole.len()), None] {
                     let what = format!("{what}, {published:?}");
-                    let dir = TempDir::new("inside");
+                    let dir = TempDir::of("up", "inside", true);
                     copy(&format.join("index"), &dir.0);
                     let mut log = whole.clone();
                     log[byte] ^= 1;
@@ -605,7 +590,7 @@ mod tests {
     #[test]
     fn a_log_that_is_damaged_meanwhile_is_not_cut() {
         for format in formats() {
-            let dir = TempDir::new("meanwhile");
+            let dir = TempDir::of("up", "meanwhile", true);
             copy(&format.join("index"), &dir.0);
             let place = dir.0.join("l0.wal");
             let mut log = fs::read(&place).unwrap();
@@ -622,7 +607,7 @@ mod tests {
     #[test]
     fn an_export_meanwhile_has_every_document_after_a_power_loss() {
         for format in formats() {
-            let dir = TempDir::new("export");
+            let dir = TempDir::of("up", "export", true);
             copy(&format.join("index"), &dir.0);
             let want = documents(&dir.0);
             let ends = frames(&fs::read(dir.0.join("l0.wal")).unwrap());
@@ -648,7 +633,7 @@ mod tests {
         // Also when a write was stopped halfway, and after a power loss that took what others know.
         let of = ["whole", "stopped", "lagging", "lagging and stopped"];
         for (format, log) in formats().iter().flat_map(|f| of.map(|log| (f, log))) {
-            let dir = TempDir::new("stops");
+            let dir = TempDir::of("up", "stops", true);
             let old = dir.0.join("old");
             copy(&format.join("index"), &old);
             let want = documents(&old);
@@ -705,7 +690,7 @@ mod tests {
     #[test]
     fn a_damaged_index_or_one_in_use_stays_as_it_is() {
         for format in formats() {
-            let dir = TempDir::new("damaged");
+            let dir = TempDir::of("up", "damaged", true);
             let old = dir.0.join("old");
             copy(&format.join("index"), &old);
             let (had, manifest) = (files(&old), fs::read(old.join("manifest.json")).unwrap());
@@ -744,7 +729,7 @@ mod tests {
 
     #[test]
     fn a_full_disk_is_found_out_before_anything_is_written() {
-        let dir = TempDir::new("room");
+        let dir = TempDir::of("up", "room", true);
         copy(&formats()[0].join("index"), &dir.0);
         let manifest = EngineCore::read_manifest(&dir.0).unwrap();
         assert!(free_space(&dir.0).is_some_and(|free| free > 0));
@@ -782,7 +767,7 @@ mod tests {
 
     #[test]
     fn a_wrong_byte_refuses_the_upgrade_unless_the_file_is_made_anew() {
-        let dir = TempDir::new("sums");
+        let dir = TempDir::of("up", "sums", true);
         let eng = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
         let doc = |id| DocInput {
             id,
@@ -809,7 +794,7 @@ mod tests {
             let is_read = name.starts_with("doc") || ["meta.json", "sums.bin"].contains(&name);
             if !is_read {
                 // The new lists are those of an index without damage.
-                let other = TempDir::new("lists");
+                let other = TempDir::of("up", "lists", true);
                 copy(&dir.0, &other.0);
                 let eng = TalonEngine::open_upgraded(&other.0, |_| ()).unwrap().0;
                 assert_eq!(documents(&other.0), want, "{name}");
@@ -837,7 +822,7 @@ mod tests {
     fn what_is_copied_is_checked_again() {
         use std::os::unix::fs::FileExt;
         for name in ["docstore.bin", "docids.bin"] {
-            let dir = TempDir::new("again");
+            let dir = TempDir::of("up", "again", true);
             let eng = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
             let doc =
                 |id: u64| DocInput { id: id * 7, title: format!("t{id}"), ..DocInput::default() };
@@ -871,7 +856,7 @@ mod tests {
     /// The text of a field with HTML is what a reader saw, and can look like HTML itself.
     #[test]
     fn a_text_that_looks_like_html_is_not_cleaned_again() {
-        let dir = TempDir::new("html");
+        let dir = TempDir::of("up", "html", true);
         let schema: IndexSchema =
             serde_json::from_str(r#"{"fields": {"title": "title", "body": "html"}}"#).unwrap();
         let eng = TalonEngine::create_empty(&dir.0, schema).unwrap();
