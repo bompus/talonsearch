@@ -558,6 +558,11 @@ export class TalonNativeIndexBase<D extends object = DocInput, Id extends DocId 
    * inputs are written in batches, so an error partway leaves the earlier batches written.
    */
   upsert(docs: D | Iterable<D>): number {
+    if (!(Symbol.iterator in docs)) {
+      assertDocId((docs as AnyDoc)[this.idField]);
+      const json = JSON.stringify(docs);
+      return this.execRaw(cstr(`{"op":"upsert","docs":[${json}]}`)).count ?? 0;
+    }
     let count = 0;
     this.execBatches(docs, '{"op":"upsert","docs":', (r) => {
       count += r.count ?? 0;
