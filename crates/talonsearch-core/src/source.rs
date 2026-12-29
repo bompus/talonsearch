@@ -25,10 +25,22 @@ fn is_packed(start: &[u8]) -> bool {
 
 /// The content of `input`, unpacked on the way if it is packed with zstd. A packed file that ends too
 /// early or is damaged is an error.
-pub fn unpacked<'a>(mut input: impl Read + Send + 'a) -> io::Result<Box<dyn Read + Send + 'a>> {
+pub fn unpacked<'a>(input: impl Read + Send + 'a) -> io::Result<Box<dyn Read + Send + 'a>> {
+    unpack(None, input)
+}
+
+/// Opens a named input for reading from its current position, including pipes.
+pub fn unpacked_file<'a>(path: &Path, file: &'a mut File) -> io::Result<Box<dyn Read + Send + 'a>> {
+    unpack(Some(path), file)
+}
+
+fn unpack<'a>(
+    path: Option<&Path>,
+    mut input: impl Read + Send + 'a,
+) -> io::Result<Box<dyn Read + Send + 'a>> {
     let mut start = Vec::with_capacity(4);
     input.by_ref().take(4).read_to_end(&mut start)?;
-    let packed = is_packed(&start);
+    let packed = packed_start(path, &start)?;
     let whole = Cursor::new(start).chain(input);
     if packed {
         return Ok(Box::new(zstd::Decoder::new(whole)?));
@@ -39,18 +51,14 @@ pub fn unpacked<'a>(mut input: impl Read + Send + 'a) -> io::Result<Box<dyn Read
 /// As `unpacked`, for a file. One whose name says that it is packed has to be, or a file that lost all
 /// of its content on the way would count as one without documents.
 pub fn open_unpacked(path: &Path) -> io::Result<Box<dyn Read + Send>> {
-    let mut file = File::open(path)?;
-    starts_packed(path, &mut file)?;
-    file.rewind()?;
-    unpacked(file)
+    unpack(Some(path), File::open(path)?)
 }
 
-/// Whether the file is packed, by its first bytes, which it reads.
-fn starts_packed(path: &Path, file: &mut File) -> io::Result<bool> {
-    let mut start = Vec::with_capacity(4);
-    file.take(4).read_to_end(&mut start)?;
-    let packed = is_packed(&start);
-    if !packed && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("zst")) {
+fn packed_start(path: Option<&Path>, start: &[u8]) -> io::Result<bool> {
+    let packed = is_packed(start);
+    if let Some(path) =
+        path.filter(|p| !packed && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zst")))
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("{} is not packed with zstd, or its start is missing", path.display()),
@@ -74,6 +82,10 @@ pub(crate) struct Waves<'a, T> {
     end: usize,
     /// When a wave ends at a comma, the end of the physical line.
     list_end: Option<usize>,
+    /// For checking a long plain list before the first cut and detecting changes between reads.
+    probe: Option<(File, std::time::SystemTime)>,
+    /// Physical bytes discarded before the comma now used as an opening bracket.
+    consumed: usize,
     /// The most documents of a wave.
     most_docs: usize,
     look: Look<'a, T>,
@@ -142,8 +154,21 @@ impl<'a, T: Send> Waves<'a, T> {
         look: Look<'a, T>,
     ) -> io::Result<Self> {
         let mut file = File::open(path)?;
-        let is_packed = starts_packed(path, &mut file)?;
-        let len = file.metadata()?.len();
+        let mut start = [0; 4];
+        let n = fill(&mut file, &mut start)?;
+        let is_packed = packed_start(Some(path), &start[..n])?;
+        let meta = file.metadata()?;
+        let len = meta.len();
+        let probe = if !is_packed
+            && most_docs != usize::MAX
+            && meta.is_file()
+            && len > (target + PIECE) as u64
+            && len <= LONGEST as u64
+        {
+            file.try_clone().ok().zip(meta.modified().ok())
+        } else {
+            None
+        };
         file.rewind()?;
         let input: Box<dyn Read + Send> = if is_packed {
             Box::new(zstd::Decoder::new(BufReader::with_capacity(PIECE, file))?)
@@ -159,6 +184,8 @@ impl<'a, T: Send> Waves<'a, T> {
             start: 0,
             end: 0,
             list_end: None,
+            probe,
+            consumed: 0,
             most_docs,
             look,
         })
@@ -221,7 +248,12 @@ impl<'a, T: Send> Waves<'a, T> {
         }
         let (input, room, has_ended) = (&mut self.input, &mut self.room, &mut self.has_ended);
         self.start = 0;
-        room.drain(self.end);
+        if self.consumed > 0 {
+            room.drain(self.end - 1);
+            room.of_size(1)?[0] = b'[';
+        } else {
+            room.drain(self.end);
+        }
         let (found, mut seen) = (Mutex::new(Vec::new()), 0);
         let add = |lines: &[u8], at: usize| {
             let new = look(lines, at);
@@ -271,22 +303,60 @@ impl<'a, T: Send> Waves<'a, T> {
         // With so many documents, the wave ends with the last whole one.
         let target = full.map_or(target, |end| end - 1);
         let (mut end, mut searched) = (None, target);
+        let mut cut = None;
+        let mut probe = self.probe.as_ref();
         loop {
             if end.is_none() {
                 end = line_after(room.read(), searched);
                 searched = searched.max(room.len);
             }
-            if end.unwrap_or(room.len) - seen > LONGEST {
+            if end.unwrap_or(room.len) - seen + self.consumed > LONGEST {
                 return Err(io::Error::new(io::ErrorKind::InvalidData, TOO_LONG));
             }
             // Up to the start of the next wave, to know whether there is one.
             if *has_ended || end.is_some_and(|end| end < room.len) {
                 break;
             }
+            // Only split an unfinished line if the rest of the file belongs to this list.
+            // Otherwise an error on a later line could change which segments have been written.
+            if seen == 0 && end.is_none() && room.len >= target + PIECE {
+                if let Some((file, _)) = probe.take() {
+                    cut = prefix_cut(room.read(), most_docs, target);
+                    if cut.is_some()
+                        && (self.consumed > 0 || tail_bracket(file, room.len, self.size)?)
+                    {
+                        break;
+                    }
+                    cut = None;
+                }
+            }
             let len = room.len;
             let count = fill(input, &mut room.of_size(len + PIECE)?[len..len + PIECE])?;
             (room.len, *has_ended) = (len + count, count < PIECE);
         }
+        if let Some((file, modified)) = &self.probe {
+            let meta = file.metadata()?;
+            if meta.modified()? != *modified
+                || meta.len() != self.size as u64
+                || (*has_ended && self.consumed + room.len != self.size)
+                || (self.consumed > 0
+                    && cut.is_none()
+                    && (!*has_ended || seen > 0 && seen != room.len))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "input changed while reading the list",
+                ));
+            }
+        }
+        if let Some(n) = cut {
+            self.end = n;
+            self.consumed += n - 1;
+            room.of_size(n)?[n - 1] = b']';
+            return Ok(vec![look(&room.read()[..n], 0)]);
+        }
+        self.probe = None;
+        self.consumed = 0;
         self.end = end.unwrap_or(room.len);
         if seen < self.end {
             let tail = &room.read()[seen..self.end];
@@ -327,12 +397,62 @@ fn count_docs(lines: &[u8]) -> usize {
 }
 
 /// Where to end a list within both limits, keeping at least one document.
-fn list_cut(line: &[u8], mut most: usize, bytes: usize) -> Option<usize> {
-    let [b'[', list @ .., b']'] = line.trim_ascii() else { return None };
+fn list_cut(line: &[u8], most: usize, bytes: usize) -> Option<usize> {
+    prefix_cut(line.trim_ascii_end().strip_suffix(b"]")?, most, bytes)
+}
+
+#[cfg(any(unix, windows))]
+fn tail_bracket(file: &File, from: usize, len: usize) -> io::Result<bool> {
+    #[cfg(unix)]
+    use std::os::unix::fs::FileExt;
+    #[cfg(windows)]
+    use std::os::windows::fs::FileExt;
+
+    let mut buf = vec![0; PIECE];
+    let mut last = None;
+    let mut at = from;
+    while at < len {
+        let part = &mut buf[..PIECE.min(len - at)];
+        #[cfg(unix)]
+        file.read_exact_at(part, at as u64)?;
+        #[cfg(windows)]
+        let part = match file.seek_read(part, at as u64)? {
+            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+            n => &part[..n],
+        };
+        if memchr::memchr(b'\n', part).is_some_and(|i| at + i + 1 != len) {
+            last = None;
+            break;
+        }
+        at += part.len();
+        last = part.trim_ascii_end().last().copied().or(last);
+    }
+    // Windows seek_read moves the cursor shared with the reader.
+    #[cfg(windows)]
+    {
+        let mut cursor = file;
+        cursor.seek(io::SeekFrom::Start(from as u64))?;
+    }
+    Ok(last == Some(b']'))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn tail_bracket(_: &File, _: usize, _: usize) -> io::Result<bool> {
+    Ok(false)
+}
+
+/// The comma where a JSON array can be split near `bytes`, between complete objects.
+/// The input can be a prefix. The caller still has to validate both parts.
+pub fn json_array_cut(line: &[u8], bytes: usize) -> Option<usize> {
+    prefix_cut(line, usize::MAX, bytes).map(|n| n - 1)
+}
+
+fn prefix_cut(line: &[u8], mut most: usize, bytes: usize) -> Option<usize> {
+    let [b'[', list @ ..] = line.trim_ascii_start() else { return None };
     let start = line.len() - line.trim_ascii_start().len() + 1;
     let mut before = None;
     let mut cut = None;
-    crate::mapping::list_prefix(list, |at| {
+    if !crate::mapping::list_prefix_cut(list, |at| {
         let rest = &list[at.end..];
         let next = rest.trim_ascii_start();
         let end = start + at.end + rest.len() - next.len() + 1;
@@ -350,7 +470,10 @@ fn list_cut(line: &[u8], mut most: usize, bytes: usize) -> Option<usize> {
             return false;
         }
         true
-    })?;
+    }) {
+        return None;
+    }
+    let cut = cut.or_else(|| before.filter(|_| line.len() > bytes));
     cut.filter(|&n| line[n..].trim_ascii_start().starts_with(b"{"))
 }
 
@@ -544,6 +667,114 @@ mod tests {
             }
             std::fs::remove_file(path).unwrap();
         }
+    }
+
+    #[test]
+    fn a_long_list_has_the_same_waves_as_its_packed_copy() {
+        let item =
+            format!(r#"{{"id":1,"text":"}},{{ {}","nested":[{{}},{{}}]}}"#, "x".repeat(8192));
+        let list = format!(" [ {} ]\r\n", vec![&item[..]; 601].join(", "));
+        let plain = file("one_list", list.as_bytes());
+        let packed = file("one_list_packed", &zstd::encode_all(list.as_bytes(), 1).unwrap());
+        let target = super::PIECE;
+        for most in [59, 400_000, usize::MAX] {
+            let parts = waves(&plain, target, most).unwrap();
+            assert!(parts.len() > 1);
+            assert!(parts.iter().eq(waves(&packed, target, most).unwrap().iter()));
+        }
+        let giant = format!(r#"[{{"id":1,"title":"{}"}}]"#, "x".repeat(3 * target));
+        std::fs::write(&plain, &giant).unwrap();
+        assert!(waves(&plain, target, 100)
+            .unwrap()
+            .iter()
+            .map(Vec::as_slice)
+            .eq([giant.as_bytes()]));
+        // The second line must not supply the missing bracket of the first.
+        let bad = format!("{}\n[{{}}]\n", list.trim_end_matches(['\r', '\n', ']']));
+        std::fs::write(&plain, &bad).unwrap();
+        assert!(waves(&plain, target, 100).unwrap()[0].ends_with(b" \n"));
+        for path in [plain, packed] {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn prefix_cut_handles_truncated_items_closing_brackets_and_straddling_docs() {
+        assert_eq!(
+            super::json_array_cut(br#"[{"id":1},{"id":2},{"id":3,"body":"incomplete"#, 20),
+            Some(18)
+        );
+        assert_eq!(super::json_array_cut(br#"[{"id":1},{"id":2}]"#, 12), Some(9));
+        // Invalid syntax or non-JSON whitespace still returns None.
+        assert_eq!(super::json_array_cut(b"[{\"id\":1}\x0c,{\"id\":2}]", 12), None);
+        assert_eq!(super::json_array_cut(br#"[{"id":1},{"id":2},invalid"#, 20), None);
+
+        // A document larger than PIECE straddling `target` must still cut at the prior object
+        // on the first target + PIECE read without buffering the rest of the file.
+        let target = super::PIECE;
+        let small = format!(r#"{{"id":1,"title":"{}"}}"#, "a".repeat(8192));
+        let straddle = format!(r#"{{"id":2,"title":"{}"}}"#, "b".repeat(super::PIECE + 16_384));
+        let mut items = vec![small.as_str(); 100];
+        items.push(straddle.as_str());
+        items.extend(std::iter::repeat_n(small.as_str(), 400));
+        let list = format!("[{}]", items.join(","));
+        let path = file("straddling_doc", list.as_bytes());
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let mut input = Waves::open(&path, target, 400_000, &|_, _| ()).unwrap();
+        input.advance(&pool).unwrap();
+        assert_eq!(input.room.len, target + super::PIECE);
+        assert!(input.current().len() <= target);
+        assert!(input.consumed > 0);
+        drop(input);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_list_changed_between_passes_is_an_error() {
+        let target = super::PIECE;
+        let item = format!(r#"{{"id":1,"title":"{}"}}"#, "x".repeat(8192));
+        let list = format!("[{}]", vec![&item[..]; 600].join(","));
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        for append in [false, true] {
+            let path = file("changing_list", list.as_bytes());
+            let mut input = Waves::open(&path, target, 400_000, &|_, _| ()).unwrap();
+            input.advance(&pool).unwrap();
+            assert_eq!(input.room.len, 2 * target);
+            assert_eq!(input.consumed, input.current().len() - 1);
+            let mut writer = std::fs::File::options().append(true).open(&path).unwrap();
+            if !append {
+                writer.set_len((2 * target) as u64).unwrap();
+            }
+            writer.write_all(b"]").unwrap();
+            drop(writer);
+            assert!(input.advance(&pool).is_err());
+            drop(input);
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "allocates a full 1 GiB line and its growing buffer"]
+    fn a_carried_newline_starts_a_fresh_line_limit() {
+        let path = file("carried", &[]);
+        let mut out = zstd::Encoder::new(std::fs::File::create(&path).unwrap(), 1).unwrap();
+        let target = 2 * super::PIECE;
+        out.write_all(b"[{},").unwrap();
+        out.write_all(&vec![b' '; target - 6]).unwrap();
+        out.write_all(b"{}]\n{}\n").unwrap();
+        std::io::copy(&mut std::io::repeat(b' ').take((super::LONGEST - 1) as u64), &mut out)
+            .unwrap();
+        out.write_all(b"\n").unwrap();
+        out.finish().unwrap();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let mut input = Waves::open(&path, target, 100, &|_, _| ()).unwrap();
+        while !input.is_last() {
+            input.advance(&pool).unwrap();
+        }
+        assert_eq!(input.current().len(), super::LONGEST);
+        drop(input);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

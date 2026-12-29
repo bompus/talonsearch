@@ -15,7 +15,7 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -458,6 +458,55 @@ fn import_line(
     Ok(read)
 }
 
+/// Keep one batch for the writer, but release the raw JSON as each part is mapped.
+fn json_docs(path: &Path, mapper: &DocMapper, part: usize) -> io::Result<Vec<DocInput>> {
+    let open_error = |e| fail(format!("cannot read {}: {e}", path.display()));
+    let mut file = fs::File::open(path).map_err(open_error)?;
+    let mut src = talonsearch_core::unpacked_file(path, &mut file).map_err(open_error)?;
+    let mut docs = Vec::new();
+    let mut raw = Vec::new();
+    let mut target = part;
+    loop {
+        let want = target + part.min(1024 * 1024) - raw.len();
+        let got = src.by_ref().take(want as u64).read_to_end(&mut raw)?;
+        let end = if got < want {
+            raw.len()
+        } else if let Some(at) = talonsearch_core::json_array_cut(&raw, part) {
+            raw[at] = b']';
+            at + 1
+        } else {
+            // One large document can exceed the target.
+            target *= 2;
+            continue;
+        };
+        match mapper.parse_docs(&raw[..end]) {
+            Ok(batch) => docs.extend(batch),
+            Err(mut error) => {
+                drop(src);
+                // Restore document and column numbers on the same file. Never replay a pipe.
+                if (end < raw.len() || !docs.is_empty())
+                    && file.metadata()?.is_file()
+                    && file.rewind().is_ok()
+                {
+                    drop(docs);
+                    raw.clear();
+                    talonsearch_core::unpacked_file(path, &mut file)?.read_to_end(&mut raw)?;
+                    if let Err(whole) = mapper.parse_docs(&raw) {
+                        error = whole;
+                    }
+                }
+                return Err(fail(format!("{}: {error}", path.display())));
+            }
+        }
+        if end == raw.len() {
+            return Ok(docs);
+        }
+        raw.drain(..end - 1);
+        raw[0] = b'[';
+        target = part.max(raw.len());
+    }
+}
+
 /// Feeds a file's documents to `on_batch` in batches.
 fn read_file(
     file: &str,
@@ -502,9 +551,7 @@ fn read_file(
             }
         }
         "json" => {
-            let mut raw = Vec::new();
-            open()?.read_to_end(&mut raw)?;
-            batch = mapper.parse_docs(&raw).map_err(|e| fail(format!("{file}: {e}")))?;
+            batch = json_docs(Path::new(file), mapper, 32 * 1024 * 1024)?;
         }
         "jsonl" | "ndjson" | "" => {
             let mut src = BufReader::new(open()?);
@@ -1333,6 +1380,51 @@ fn read_on_a_timer(item: LiveIndex, db: Database, every: Duration, tell: Tell) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_parts_keep_order_and_report_positions_in_the_whole_array() {
+        let path = std::env::temp_dir().join(format!("talon_array_{}.json", std::process::id()));
+        let mapper = DocMapper::new(&talonsearch_core::IndexSchema::default());
+        let row = r#"{"id":1,"title":"a },{ \" b"}"#;
+        for sep in [",", ", ", " ,\n  "] {
+            let prefix = format!("[{}{}", [row; 40].join(sep), sep);
+            let valid = format!(r#"{prefix}{{"id":1,"title":"last"}}]"#);
+            fs::write(&path, valid).unwrap();
+            let docs = json_docs(&path, &mapper, 64).unwrap();
+            assert_eq!(docs.len(), 41);
+            assert_eq!(docs[40].title, "last");
+            for tail in [
+                b"{},]".as_slice(),
+                b"{}",
+                b"{\"id\":2}] extra",
+                b"{\"id\":\"\xff\"}]",
+                b"{\"title\":\"no id\"}]",
+            ] {
+                let bad = [prefix.as_bytes(), tail].concat();
+                fs::write(&path, &bad).unwrap();
+                let error = json_docs(&path, &mapper, 64).unwrap_err();
+                assert_eq!(
+                    error.to_string(),
+                    format!("{}: {}", path.display(), mapper.parse_docs(&bad).unwrap_err())
+                );
+            }
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_bad_json_part_from_a_pipe_needs_no_second_read() {
+        use std::os::fd::AsRawFd;
+        let (read, mut write) = std::io::pipe().unwrap();
+        write.write_all(b"[{\"id\":1},{\"id\":2},{\"id\":3},{}]").unwrap();
+        drop(write);
+        let path = PathBuf::from(format!("/proc/self/fd/{}", read.as_raw_fd()));
+        let error =
+            json_docs(&path, &DocMapper::new(&talonsearch_core::IndexSchema::default()), 10)
+                .unwrap_err();
+        assert!(error.to_string().contains("document 2"), "{error}");
+    }
 
     #[test]
     fn import_names_the_line_and_limit_of_an_oversized_record() {

@@ -1513,6 +1513,30 @@ pub(crate) fn list_prefix(raw: &[u8], mut each: impl FnMut(Range<usize>) -> bool
     items(raw, |at| first::<IgnoredAny>(&raw[at..]), |_, at| each(at))
 }
 
+/// Like [`list_prefix`], for an input that may end mid-item (EOF) after a comma or stop at `]`.
+pub(crate) fn list_prefix_cut(raw: &[u8], mut each: impl FnMut(Range<usize>) -> bool) -> bool {
+    let mut at = 0;
+    let mut saw_comma = false;
+    loop {
+        let mut text = serde_json::Deserializer::from_slice(&raw[at..]);
+        let end = match IgnoredAny::deserialize(&mut text) {
+            Ok(_) => at + text.into_iter::<IgnoredAny>().byte_offset(),
+            Err(err) => return saw_comma && err.is_eof(),
+        };
+        let more = each(at..end);
+        at = after_space(raw, end);
+        match raw.get(at) {
+            None => return true,
+            Some(b',' | b']') if !more => return true,
+            Some(b',') => {
+                saw_comma = true;
+                at += 1;
+            }
+            Some(_) => return false,
+        }
+    }
+}
+
 /// The value that a text begins with, and where it ends.
 fn first<'a, T: Deserialize<'a>>(raw: &'a [u8]) -> Option<(T, usize)> {
     let mut text = serde_json::Deserializer::from_slice(raw);

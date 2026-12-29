@@ -550,6 +550,28 @@ describe("talonsearch command", () => {
     expect(run(dir, ["search", "nope", "x"]).err).toContain("no index `nope`");
   });
 
+  test("import validates a complete JSON list before replacing a repeated ID", () => {
+    const dir = project("json-parts", { data_dir: "data", indexes: { notes: {} } });
+    const file = path.join(dir, "list.json.zst");
+    const prefix = '[{"id":1,"title":"first"}' + " ".repeat(32 * 1024 * 1024) + ",\n  ";
+    const write = (last: string) => fs.writeFileSync(file, Bun.zstdCompressSync(prefix + last));
+    const args = ["import", "notes", "list.json.zst"];
+    write('{"id":1,"title":"last"}]');
+    expect(run(dir, args).code).toBe(0);
+    for (const extra of [[], ["--replace"]]) {
+      write('{"id":1,"title":"changed"},{}]');
+      expect(run(dir, [...args, ...extra]).err).toContain("document 3");
+      expect(run(dir, ["search", "notes", "last"]).json.total_hits).toBe(1);
+    }
+  });
+
+  test("import reports a bad list on stdin without writing its prefix", () => {
+    const dir = project("json-stdin", { data_dir: "data", indexes: { notes: {} } });
+    const r = run(dir, ["import", "notes", "-"], {}, '[{"id":1,"title":"first"},{}]\n');
+    expect([r.code, r.err]).toEqual([1, expect.stringContaining("line 1: document 2")]);
+    expect(run(dir, ["search", "notes", "first"]).json.total_hits).toBe(0);
+  });
+
   test("a JSON array that is broken near its end changes nothing", () => {
     const dir = project("json-array", { data_dir: "data", indexes: { notes: {} } });
     const array = JSON.stringify(

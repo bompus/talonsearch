@@ -148,7 +148,7 @@ pub use crate::own::{FieldCounts, FieldKind, LeftOut, RangeCount, ValueCount};
 pub use crate::schema::{IndexSchema, StemmerMode};
 pub use crate::segment::SegmentMeta;
 pub use crate::several::{SeveralIndexes, MAX_INDEXES};
-pub use crate::source::{open_unpacked, unpacked};
+pub use crate::source::{json_array_cut, open_unpacked, unpacked, unpacked_file};
 pub use crate::synonyms::Synonyms;
 pub use crate::upgrade::{open_upgraded_aloud, Upgrade};
 
