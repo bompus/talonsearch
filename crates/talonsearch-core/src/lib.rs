@@ -1724,14 +1724,15 @@ impl EngineCore {
         // Leaves little for the flush under the write lock.
         self.flush_l0(num_threads)?;
         let _w = self.write_lock.lock();
-        self.check_key_collisions(docs)?;
-        self.ingest_segment_locked(docs, num_threads)
+        let sorted = self.check_key_collisions(docs)?;
+        self.ingest_segment_locked(docs, num_threads, sorted)
     }
 
     fn ingest_segment_locked(
         &self,
         docs: &[DocInput],
         num_threads: usize,
+        sorted: Option<Vec<(u64, u32)>>,
     ) -> std::io::Result<SegmentMeta> {
         self.ensure_writable()?;
         if !self.snap.load().l0.is_empty() || self.snap.load().wal_offset > 0 {
@@ -1743,13 +1744,13 @@ impl EngineCore {
         let (seg_name, new_seg) = built.segments[0].clone();
         let meta = new_seg.meta.clone();
 
-        let batch_min = docs.iter().map(|d| d.id).min().unwrap_or(u64::MAX);
-        let batch_max = docs.iter().map(|d| d.id).max().unwrap_or(0);
+        let ids = sorted.unwrap_or_else(|| crate::ingest::sorted_ids(docs));
+        let batch_min = ids.first().map_or(u64::MAX, |&(id, _)| id);
+        let batch_max = ids.last().map_or(0, |&(id, _)| id);
         let drop_empty_only = cur.segments.len() == 1 && cur.segments[0].meta.doc_count == 0;
         let mut next = NextSegments::with_capacity(cur.segments.len() + 1);
 
         cur.check_ids()?;
-        let ids = crate::ingest::sorted_ids(docs);
         let replaced: Vec<Vec<u32>> = cur
             .segments
             .par_iter()

@@ -142,11 +142,9 @@ pub(crate) fn sorted_ids(docs: &[DocInput]) -> Vec<(u64, u32)> {
 }
 
 impl EngineCore {
-    /// Two different text IDs can have the same number by chance. Refuse the write rather than replace the
-    /// other document.
-    pub(crate) fn check_key_collisions(&self, docs: &[DocInput]) -> io::Result<()> {
+    fn check_batch_keys(&self, docs: &[DocInput]) -> io::Result<bool> {
         let Some(id_key) = self.mapper.id_key() else {
-            return Ok(());
+            return Ok(false);
         };
         let mut batch: KeyedMap<u64, &str> =
             KeyedMap::with_capacity_and_hasher(docs.len(), KeyedState::default());
@@ -165,6 +163,45 @@ impl EngineCore {
                 }
             }
         }
+        Ok(true)
+    }
+
+    /// Checks stored key collisions for a small string-ID batch and returns the read documents so
+    /// small syncs do not fetch every document from the same snapshot a second time.
+    fn check_key_collisions_small(
+        &self,
+        snap: &EngineSnapshot,
+        docs: &[DocInput],
+    ) -> io::Result<KeyedMap<u64, io::Result<Option<DocInput>>>> {
+        if !self.check_batch_keys(docs)? {
+            return Ok(KeyedMap::default());
+        }
+        let mut cached: KeyedMap<u64, io::Result<Option<DocInput>>> =
+            KeyedMap::with_capacity_and_hasher(docs.len(), KeyedState::default());
+        for d in docs {
+            if cached.contains_key(&d.id) {
+                continue;
+            }
+            let got = Self::get_doc_in_snap(snap, d.id);
+            if let Ok(Some(cur)) = &got {
+                if cur.key != d.key {
+                    return Err(key_clash(&d.key));
+                }
+            }
+            cached.insert(d.id, got);
+        }
+        Ok(cached)
+    }
+
+    /// Two different text IDs can have the same number by chance. Refuse the write rather than replace the
+    /// other document. Returns sorted `(id, pos)` pairs when computed so direct segment ingest can reuse them.
+    pub(crate) fn check_key_collisions(
+        &self,
+        docs: &[DocInput],
+    ) -> io::Result<Option<Vec<(u64, u32)>>> {
+        if !self.check_batch_keys(docs)? {
+            return Ok(None);
+        }
         let snap = self.snap.load();
         let same = |key: Option<String>, d: &DocInput| match key {
             Some(key) if key != d.key => Err(key_clash(&d.key)),
@@ -173,7 +210,13 @@ impl EngineCore {
         // Writing a document again is how one that cannot be read gets whole.
         let stored = |id| Self::get_doc_in_snap(&snap, id).ok().flatten().map(|d| d.key);
         if docs.len() < 256 {
-            return docs.iter().try_for_each(|d| same(stored(d.id), d));
+            let mut checked = KeyedSet::default();
+            for d in docs {
+                if checked.insert(d.id) {
+                    same(stored(d.id), d)?;
+                }
+            }
+            return Ok(None);
         }
         if !snap.l0.is_empty() {
             docs.par_iter().try_for_each(|d| same(snap.l0.get_doc(d.id).map(|cur| cur.key), d))?;
@@ -193,7 +236,8 @@ impl EngineCore {
                     same(seg.key_by_internal_id(internal).ok(), &docs[place as usize])
                 })
             })
-        })
+        })?;
+        Ok(Some(ids))
     }
 
     /// Writes documents, replacing any with the same ID. Small batches go through the WAL; large
@@ -209,16 +253,21 @@ impl EngineCore {
             self.flush_l0(default_threads())?;
         }
         let _w = self.write_lock.lock();
-        self.check_key_collisions(&docs)?;
-        self.upsert_locked(docs, default_threads())
+        let sorted = self.check_key_collisions(&docs)?;
+        self.upsert_locked(docs, default_threads(), sorted)
     }
 
-    fn upsert_locked(&self, docs: Vec<DocInput>, threads: usize) -> io::Result<usize> {
+    fn upsert_locked(
+        &self,
+        docs: Vec<DocInput>,
+        threads: usize,
+        sorted: Option<Vec<(u64, u32)>>,
+    ) -> io::Result<usize> {
         if docs.len() < DIRECT_SEGMENT_MIN_DOCS || cfg!(target_family = "wasm") {
             return self.upsert_batch_locked(docs);
         }
         let n = docs.len();
-        self.ingest_segment_locked(&docs, threads)?;
+        self.ingest_segment_locked(&docs, threads, sorted)?;
         drop(docs);
         if self.snap.load().segments.len() >= DIRECT_SEGMENT_MERGE_AT {
             self.merge_soon();
@@ -289,7 +338,7 @@ impl EngineCore {
         drop(snap);
         let changed: Vec<DocInput> = order.iter().filter_map(|id| docs.remove(id)).collect();
         if !changed.is_empty() {
-            self.upsert_locked(changed, default_threads())?;
+            self.upsert_locked(changed, default_threads(), None)?;
         }
         Ok(report)
     }
@@ -375,8 +424,13 @@ impl EngineCore {
             let id = if d.key.is_empty() { d.id.to_string() } else { d.key.clone() };
             return Err(invalid_input(format!("document {id} is outside this sync's scope")));
         }
-        self.check_key_collisions(&docs)?;
         let snap = self.snap.load();
+        let mut prefetched = if self.mapper.has_string_ids() && docs.len() < 256 {
+            Some(self.check_key_collisions_small(&snap, &docs)?)
+        } else {
+            self.check_key_collisions(&docs)?;
+            None
+        };
         // Keep only the last copy of a repeated ID, so an older copy cannot look unchanged.
         let mut seen = KeyedSet::default();
         let mut last: Vec<DocInput> =
@@ -398,29 +452,42 @@ impl EngineCore {
             Ok(())
         })??;
         // `None` when unchanged. A document outside the scope belongs to someone else.
-        let compare = |d: DocInput| -> Option<io::Result<DocInput>> {
-            let stored = match Self::get_doc_in_snap(&snap, d.id) {
-                // Written again, which makes it whole. With a scope, it could be someone else's.
-                Err(_) if scope.is_empty() => None,
-                stored => match stored {
+        let compare =
+            |d: DocInput, stored: io::Result<Option<DocInput>>| -> Option<io::Result<DocInput>> {
+                let stored = match stored {
+                    // Written again, which makes it whole. With a scope, it could be someone else's.
+                    Err(_) if scope.is_empty() => None,
                     Ok(stored) => stored,
                     Err(e) => return Some(Err(e)),
-                },
+                };
+                match stored {
+                    Some(cur) if cur == d => None,
+                    Some(cur) if !scope.matches_doc(&cur) => Some(Err(invalid_input(format!(
+                        "document {} already exists outside this sync's scope",
+                        if d.key.is_empty() { d.id.to_string() } else { d.key }
+                    )))),
+                    _ => Some(Ok(d)),
+                }
             };
-            match stored {
-                Some(cur) if cur == d => None,
-                Some(cur) if !scope.matches_doc(&cur) => Some(Err(invalid_input(format!(
-                    "document {} already exists outside this sync's scope",
-                    if d.key.is_empty() { d.id.to_string() } else { d.key }
-                )))),
-                _ => Some(Ok(d)),
-            }
-        };
         let mut changed: Vec<DocInput> = if total >= 256 {
-            last.into_par_iter().filter_map(compare).collect::<io::Result<_>>()?
+            last.into_par_iter()
+                .filter_map(|d| {
+                    let stored = Self::get_doc_in_snap(&snap, d.id);
+                    compare(d, stored)
+                })
+                .collect::<io::Result<_>>()?
         } else {
-            last.into_iter().filter_map(compare).collect::<io::Result<_>>()?
+            last.into_iter()
+                .filter_map(|d| {
+                    let stored = prefetched
+                        .as_mut()
+                        .and_then(|m| m.remove(&d.id))
+                        .unwrap_or_else(|| Self::get_doc_in_snap(&snap, d.id));
+                    compare(d, stored)
+                })
+                .collect::<io::Result<_>>()?
         };
+        drop(prefetched);
         drop(snap);
         // Before they count as received: a commit deletes what was not.
         let texts_in = self.schema().fields.texts_in_filters();
@@ -481,7 +548,7 @@ impl EngineCore {
             return Ok(());
         }
         self.with_sync(token, |s| s.writing = true)?;
-        let res = self.upsert_locked(docs, default_threads());
+        let res = self.upsert_locked(docs, default_threads(), None);
         self.with_sync(token, |s| s.writing = false)?;
         res.map(|_| ())
     }

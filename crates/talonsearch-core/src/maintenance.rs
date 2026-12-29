@@ -2562,7 +2562,7 @@ pub(crate) mod tests {
                 eng.delete_live(30).unwrap();
                 let bulk: Vec<_> = (15..18).map(|id| doc(id, 3)).collect();
                 let locked = eng.write_lock.lock();
-                eng.ingest_segment_locked(&bulk, 1).unwrap();
+                eng.ingest_segment_locked(&bulk, 1, None).unwrap();
                 drop(locked);
                 eng.upsert_live(doc(40, 4)).unwrap();
             }
