@@ -345,11 +345,18 @@ fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     hmac::sign(&k, msg).as_ref().try_into().expect("HMAC-SHA256 tag is 32 bytes")
 }
 
-fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
+fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> io::Result<[u8; 32]> {
+    const MAX_ITERATIONS: u32 = 1_000_000;
+    if iterations > MAX_ITERATIONS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("SCRAM requested {iterations} iterations; maximum is {MAX_ITERATIONS}"),
+        ));
+    }
     let mut out = [0u8; 32];
     let iters = NonZeroU32::new(iterations.max(1)).expect("non-zero iterations");
     pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, iters, salt, password, &mut out);
-    out
+    Ok(out)
 }
 
 fn generate_client_nonce() -> io::Result<String> {
@@ -428,7 +435,7 @@ fn scram_sha256_auth(stream: &mut PgStream, password: &str, mechanisms: &[u8]) -
     }
     let salt = decode_base64(salt_b64)?;
 
-    let salted_pw = pbkdf2_hmac_sha256(password.as_bytes(), &salt, iters);
+    let salted_pw = pbkdf2_hmac_sha256(password.as_bytes(), &salt, iters)?;
     let client_key = hmac_sha256(&salted_pw, b"Client Key");
     let stored_key: [u8; 32] = digest::digest(&digest::SHA256, &client_key)
         .as_ref()
@@ -1607,6 +1614,12 @@ mod tests {
     }
 
     #[test]
+    fn scram_refuses_more_than_one_million_iterations() {
+        let err = pbkdf2_hmac_sha256(b"", b"", 1_000_001).unwrap_err();
+        assert_eq!(err.to_string(), "SCRAM requested 1000001 iterations; maximum is 1000000");
+    }
+
+    #[test]
     fn wire_encoding_scram_and_ident_validation() {
         assert!(validate_pg_ident("talon_slot_1", "slot").is_ok());
         assert!(validate_pg_ident("bad;drop", "slot").is_err());
@@ -1651,7 +1664,7 @@ mod tests {
 
         // RFC 7677 SCRAM-SHA-256 test vector check (PBKDF2-HMAC-SHA256)
         let salt = decode_base64("W22ZaJ0SNY7soEsUEjb6gQ==").unwrap();
-        let dk = pbkdf2_hmac_sha256(b"pencil", &salt, 4096);
+        let dk = pbkdf2_hmac_sha256(b"pencil", &salt, 4096).unwrap();
         let client_key = hmac_sha256(&dk, b"Client Key");
         let stored_key: [u8; 32] =
             digest::digest(&digest::SHA256, &client_key).as_ref().try_into().unwrap();
