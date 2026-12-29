@@ -212,6 +212,41 @@ pub(crate) struct Order<'a> {
     pub(crate) has_scores: bool,
 }
 
+/// Where the first hits of a numeric order can come from.
+pub(crate) enum Leading<'a> {
+    Blocks([(usize, bool); 8]),
+    Sets(OwnColumn<'a>, bool),
+}
+
+impl OwnColumn<'_> {
+    /// The first stored value with a match. Stop after a few small sets, since
+    /// many seeks or a scattered set can cost as much as reading the word.
+    pub(crate) fn first_set(
+        &self,
+        descending: bool,
+        mut matches: impl FnMut(&RoaringBitmap) -> bool,
+    ) -> Option<RoaringBitmap> {
+        let mut first = None;
+        let mut left = 8;
+        self.for_each_set_until(descending, |_, bytes| {
+            if bytes.len() > 64 {
+                return false;
+            }
+            let Ok(set) = RoaringBitmap::deserialize_from(bytes) else { return false };
+            if set.len() * 16 > u64::from(self.docs) {
+                return false;
+            }
+            if matches(&set) {
+                first = Some(set);
+                return false;
+            }
+            left -= 1;
+            left > 0
+        });
+        first
+    }
+}
+
 impl<'a> Order<'a> {
     /// The name and kind of each field, and its direction.
     fn fields(&self) -> impl Iterator<Item = ((&'a str, FieldKind), bool)> + 'a {
@@ -221,22 +256,28 @@ impl<'a> Order<'a> {
         })
     }
 
-    /// The blocks with the best bounds, in document order for a single postings walk.
+    /// Use stored sets where available, otherwise the best blocks in document order.
     /// A block marked true beats even the best possible value in every omitted block.
-    pub(crate) fn leading_blocks(
+    pub(crate) fn leading<'s>(
         &self,
-        seg: &MmapSegment,
+        seg: &'s MmapSegment,
         docs: std::ops::Range<u32>,
         ticks: &Ticks<'_>,
-    ) -> Option<[(usize, bool); 8]> {
+    ) -> Option<Leading<'s>> {
         let (field, descending) = self.fields().next()?;
         if field.1 == FieldKind::Text {
             return None;
         }
         let column = seg.own()?.column_of(field)?;
+        if column.ends.is_some() {
+            return None;
+        }
+        if column.has_sets() {
+            return column.ranks().is_none().then_some(Leading::Sets(column, descending));
+        }
         let first = docs.start as usize / crate::column::BLOCK;
         let n = (docs.end as usize).div_ceil(crate::column::BLOCK) - first;
-        if n < 64 || column.ends.is_some() || column.present().is_some() || column.has_sets() {
+        if n < 64 || column.present().is_some() {
             return None;
         }
         let bounds = |i| {
@@ -271,7 +312,7 @@ impl<'a> Order<'a> {
             (first + block, bounds(block).1 < best[8].0)
         });
         blocks.sort_unstable();
-        Some(blocks)
+        Some(Leading::Blocks(blocks))
     }
 
     /// Whether IDs decide between equal documents, and in which direction.

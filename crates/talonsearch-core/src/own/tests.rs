@@ -1403,6 +1403,49 @@ fn counts_of_texts_that_are_stored_together() {
     }
 }
 
+#[test]
+fn the_first_year_keeps_all_ties_and_the_total_of_the_word() {
+    let dir = TempDir::new("first_year");
+    let schema =
+        serde_json::from_value(json!({"fields": {"title":"title", "year":"number"}})).unwrap();
+    let engine = TalonEngine::create_empty(&dir.at("index"), schema).unwrap();
+    let mut rng = Rng(57172);
+    let docs: Vec<_> = (1..=4096)
+        .map(|id| json!({"id":id,"title":if rng.one_in(3) {"blue"} else {"red"},"year":id % 16}))
+        .collect();
+    engine.upsert(engine.mapper().docs_from_value(docs.as_slice().into()).unwrap()).unwrap();
+    engine.flush_l0(1).unwrap();
+    for sort in [["-year", "id"], ["year", "-id"]] {
+        let mut req = request_of(&engine, json!({"query":"red","sort":sort,"limit":1000}));
+        let all = engine.search(&req).unwrap();
+        assert!(all.total_hits > 1024);
+        for offset in [0, 7, 19] {
+            req.offset = offset;
+            req.limit = 10;
+            let page = engine.search(&req).unwrap();
+            assert_eq!(page.total_hits, all.total_hits);
+            let ids = |hits: &[SearchHit]| hits.iter().map(|h| h.id).collect::<Vec<_>>();
+            assert_eq!(ids(&page.hits), ids(&all.hits[offset..offset + 10]));
+        }
+        // A keyed reader may need far more hits than the original limit.
+        req.offset = 0;
+        let (mut hits, mut rest) = engine
+            .first_hits_by(engine.state().unwrap(), req.clone(), &|_| String::new(), false)
+            .unwrap();
+        while let Some(next) = rest {
+            let (more, after) = engine.next_hits(next).unwrap();
+            hits.extend(more);
+            rest = after;
+        }
+        assert_eq!(hits.len() as u64, all.total_hits);
+        assert!(hits.iter().take(all.hits.len()).map(|h| h.id).eq(all.hits.iter().map(|h| h.id)));
+
+        // Only the title has the word. Turning it off must exclude every hit.
+        req.field_weights = Some(crate::FieldWeights { title: 0.0, body: 1.0, code: 0.0 });
+        assert_eq!(engine.search(&req).unwrap().total_hits, 0);
+    }
+}
+
 /// Many equal lowest and highest values among many different ones, and texts that differ only in capitals
 /// while all others are in the order of their bytes.
 #[test]

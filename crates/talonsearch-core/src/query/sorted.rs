@@ -1,6 +1,6 @@
 //! Hits in the order of own fields.
 //!
-//! 1. A search without scores finds all documents (`rank`).
+//! 1. A search without scores finds the matches needed for the page (`rank`).
 //! 2. Each segment and the documents in memory give their first ones, one more than the page reaches.
 //! 3. These are merged by their values, and equal ones by ID if the order has it or the search is for
 //!    all documents, then by index.
@@ -15,7 +15,7 @@ use crate::clock::Ticks;
 use crate::doc::{SearchRequest, SortBy};
 use crate::mapping::MAX_JS_INTEGER;
 use crate::memtable::{L0Exclude, L0Memtable};
-use crate::own::order::{values_in, Order, SegmentOrder, SortValue, TableOrder};
+use crate::own::order::{values_in, Leading, Order, SegmentOrder, SortValue, TableOrder};
 use crate::own::tally::Found;
 use crate::own::{text_value, to_value, Few, OwnSort, SortBy as By};
 use rayon::prelude::*;
@@ -114,7 +114,41 @@ pub(super) fn leading_word(
         None if seg.roaring().tenants.len() <= 1 => (0, seg.meta.doc_count),
         None => return None,
     };
-    let blocks = order_of(req).leading_blocks(seg, first..end, ticks)?;
+    let blocks = match order_of(req).leading(seg, first..end, ticks)? {
+        Leading::Blocks(blocks) => blocks,
+        Leading::Sets(column, descending) => {
+            // Reading a short or tightly packed list costs less than probing several values.
+            if range.is_some()
+                || !tombstones.is_empty()
+                || word.meta.df < 1024
+                || word.meta.postings_len() < 1024
+            {
+                return None;
+            }
+            let bp = <bitpacking::BitPacker4x as bitpacking::BitPacker>::new();
+            let set = column.first_set(descending, |set| {
+                let mut cursor = super::PostingCursor::new(&seg.postings, word);
+                let mut runs = set.iter();
+                while let Some(run) = runs.next_range() {
+                    if cursor.advance_to(bp, *run.start()) <= *run.end() {
+                        return true;
+                    }
+                }
+                false
+            })?;
+            if set.max()? >= seg.meta.doc_count || set.len() < count as u64 {
+                return None;
+            }
+            // Collect every tie before applying secondary keys and relevance.
+            let mut docs = super::filter::DocCollector::new(seg, u64::from(word.meta.df));
+            let mut runs = set.iter();
+            while let Some(run) = runs.next_range() {
+                docs.insert_term(&seg.postings, bp, word, None, run.into_inner(), ticks);
+            }
+            let docs = docs.into_bitmap();
+            return (docs.len() >= count as u64).then_some((docs, u64::from(word.meta.df)));
+        }
+    };
     let mut cursor = super::PostingCursor::new(&seg.postings, word);
     let bp = <bitpacking::BitPacker4x as bitpacking::BitPacker>::new();
     let mut docs = RoaringBitmap::new();
