@@ -15,7 +15,11 @@ The first release is not out yet. Until then, [install it from source](https://g
 import { TalonHttpClient } from "talonsearch";
 
 type Product = { id: number; name: string; price: number };
-const products = new TalonHttpClient().index<Product>("products");
+const client = new TalonHttpClient();
+await client.createIndex("products", {
+  schema: { fields: { name: "title", price: "number" } },
+});
+const products = client.index<Product>("products");
 
 await products.upsert(rows); // one, a list, or an (async) iterable
 await products.update(1, { price: 9 }); // only the price changes

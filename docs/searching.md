@@ -47,16 +47,16 @@ All of these go together:
 - **With neither of them,** phrases and parts of words must be there. Words, `start*` and `typo~1` need not be, but they raise a document; without a phrase or a part beside them, one is enough. So `"paid leave" "sick leave"` needs both phrases. A group in parentheses is like a phrase if it has one, and like a word if not.
 - **`-` and `NOT` leave out one thing,** a word, phrase or pattern, in every field. In parentheses they leave out each of several: `handbook -(memo form "old plan")` has none of the three. `-(@title draft memo)` looks only in the title. No other sign works in these parentheses.
 - **What is excluded is left out of the whole list it stands in.** For one side of an `OR`, use parentheses: `nurse OR (doctor -intern)`.
-- **`@name` takes the names of your fields.** The index keeps three groups of words, of all fields that are a `title`, a `code` or a `text`. So the name of a field works when it is the only one in its group, and `@title`, `@code` and `@text` search a whole group
+- **`@name` takes the names of your fields.** The index keeps three groups of words, of all fields that are a `title`, a `code` or a `text`. So the name of a field works when it is the only one in its group, and `@title`, `@code` and `@text` search a whole group.
 - **`@field` holds until the next `@field` or the closing parenthesis.** `@(title,code,text)` goes back to all fields.
 - **Punctuation inside a word splits it.** `e-mail AND policy` needs `e`, `mail` and `policy`.
 
 More about patterns:
 
-- **Every form of a matching word:** a prefix, substring or typo finds a word with every form of it, as a search without them does: `leavin*`, `*eaving*` and `leavinx~1` match `leaving`, so they also find documents that only have `leave`. One document with `leaving` anywhere in the index is enough for that, also one outside your filter. In a search of `@title` or `@code`, that document must have it in its title or code. `"stemmer": "none"` turns that off. So customers who share an index can sometimes tell that another one uses a certain word, though never see a document outside their filter. Give customers who must not learn even that an index each
+- **Every form of a matching word:** a prefix, substring or typo finds a word with every form of it, as a search without them does: `leavin*`, `*eaving*` and `leavinx~1` match `leaving`, so they also find documents that only have `leave`. One document with `leaving` anywhere in the index is enough for that, also one outside your filter. In a search of `@title` or `@code`, that document must have it in its title or code. `"language": "none"` turns that off. So customers who share an index can sometimes tell that another one uses a certain word, though never see a document outside their filter. Give customers who must not learn even that an index each.
 - **A piece of text in quotes:** `"*foo bar*"` finds what `LIKE '%foo bar%'` finds. `"foo bar*"` and `"*foo bar"` leave one end open. Words in the middle stand whole, and a `*` anywhere else in quotes has no effect. One word, `"*foo*"`, is the same as `*foo*`. It differs from `LIKE` in these ways:
   - Signs, spaces and capitals do not count: `"*foo bar*"` also finds `Foo-Bar` and `foo, bar`.
-  - It finds the other forms of the words too, as every search does: `"*id leave"` finds `paid leaving`, and `"*id leavin*"` finds `paid leave` once `leaving` is in the index. With `"stemmer": "none"` it does not.
+  - It finds the other forms of the words too, as every search does: `"*id leave"` finds `paid leaving`, and `"*id leavin*"` finds `paid leave` once `leaving` is in the index. With `"language": "none"` it does not.
   - A single word that is cut at both ends needs two letters or more.
   - It can stand beside other parts, with `~3`, and in a field: `@title "*foo bar*" AND nurse`. Beside other parts, each cut end of a phrase of several words counts as one of the 32 parts; with two or three letters it counts as 4, and with one letter as 8.
 - **One letter can be slow** in an index with very many different words, such as codes: about 150 ms for `1*` over 1.1 million codes in 10 million documents.
@@ -135,7 +135,7 @@ The kind `combined` has four lists of queries, of any kind and also of this one:
 - **`prefer`:** raises the documents that match, and changes nothing else.
 - **The score** is the sum of the scores of all parts that match. A prefix, a substring or a typo counts with its best matching word here, because one can stand for thousands of words. On its own it counts with their sum.
 - **`highlight`** goes on the outermost `combined` and marks every part. `explain: true` adds `parts`: each part as text, whether the document has it, and what it added.
-- **Typed text** can say the same: `"paid leave" AND (@title california OR @(title,code,body) calif*) -draft`.
+- **Typed text** can say the same: `"paid leave" AND (@title california OR @(title,code,text) calif*) -draft`.
 - `allow_typos` works for the plain words of every list but `none`. `suggest_spelling` suggests nothing for a `combined` query in JSON.
 
 ## Options
@@ -214,7 +214,7 @@ The kind `combined` has four lists of queries, of any kind and also of this one:
 - **`highlighted_title`** is always the whole title, so a page can show it as it is. Without a match it has no marks. It has this name also when your field is called `name`. A document without a title has none.
 - **`snippet`** is the part of the text with the most different words of the search, and among those with the most matches. It starts and ends with whole words, and with the start of a sentence where one is near. `...` stands where text is left out. In Chinese, Japanese, Thai and other scripts without spaces, it can start and end at any character.
 - **Without a match in the text,** the snippet is how the text begins. When only the `code` matches, such as a product number, the snippet is the code with its marks. A document without a text has no snippet otherwise.
-- **What is marked:** every form of a word that the search finds, synonyms and [similar words](#allowing-typing-mistakes), and a phrase as one piece. A prefix, a part of a word or a typo marks every form of the words it stands for, so `leavin*` can mark `leave`. Marks stand only in fields that were searched: `@title leave` marks nothing in the body, and neither does a search that gives the body a weight of 0. Of `@title handbook AND @body california` each word is marked in its own field. A part of a word (`*ueen*`) marks the whole word, or only its letters in a script without spaces and in a word that is longer than the snippet.
+- **What is marked:** every form of a word that the search finds, synonyms and [similar words](#allowing-typing-mistakes), and a phrase as one piece. A prefix, a part of a word or a typo marks every form of the words it stands for, so `leavin*` can mark `leave`. Marks stand only in fields that were searched: `@title leave` marks nothing in the text, and neither does a search that gives the text a weight of 0. Of `@title handbook AND @text california` each word is marked in its own field. A part of a word (`*ueen*`) marks the whole word, or only its letters in a script without spaces and in a word that is longer than the snippet.
 - **`snippet_chars`** is the most characters of text in a snippet, from 24 to 4,096: 180 when left out. The marks and the dots come on top. The title is never cut.
 - **`highlight_pre` and `highlight_post`** replace `<mark>` and `</mark>`. A title or snippet has at most 32 KiB of them, which ordinary marks never reach. What is found after that has no mark.
 - **Escape both before you put them into a page.** They hold the text as it is in the index, which can have HTML of its own. Choose marks that no text has, escape, and then replace them with tags.
@@ -337,7 +337,7 @@ TalonNativeIndex.searchIndexes({ "tickets-2025": last, "tickets-2026": current }
 | Python          | `client.search_indexes`, `client.complete_indexes` | `TalonNativeIndex.search_indexes`, `.complete_indexes`           |
 | Go              | `client.SearchIndexes`, `client.CompleteIndexes`   | `SearchIndexesNative`, `CompleteIndexesNative`                   |
 
-A structured search can take the place of the text; in Go it goes to `SearchIndexesStructured`. The server's route is `POST /search`, whose body is that of a search in one index, with the names in `indexes`:
+A structured search can take the place of the text; in Go it goes to `client.SearchIndexesStructured` over HTTP or `SearchIndexesStructuredNative` in process. The server's route is `POST /search`, whose body is that of a search in one index, with the names in `indexes`:
 
 ```bash
 curl http://127.0.0.1:7700/search \

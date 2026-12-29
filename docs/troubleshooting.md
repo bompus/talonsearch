@@ -136,9 +136,9 @@ The first copy of the table is not complete, so searches get `503` with the code
 
 ## Searching
 
-### `has not been built; run talonsearch sync or import`
+### ``has not been built; run `talonsearch sync` or `import` ``
 
-The index is in `talonsearch.json`, but holds nothing yet. Import a file, or start `talonsearch serve` if it has a `source`.
+The index is in `talonsearch.json`, but holds nothing yet (also `it has not been built yet` from `backup`). Import a file, or start `talonsearch serve` if it has a `source`.
 
 ### `index '...' not found`
 
@@ -166,7 +166,7 @@ Add `include_docs: true` to the search.
 
 ### A search route answers `500`
 
-Your `authorize` function threw an error, returned nothing, or returned a filter without a value or with a name that the index does not have. The visitor does not see the reason; it is in the log of your server. See [filtering](fields.md#filtering).
+Your `authorize` function threw an error, returned nothing, or returned a filter without a value or with a name that the index does not have. The visitor does not see the reason; it is in the log of your server. See [customers who share an index](fields.md#customers-who-share-an-index).
 
 ### `... is damaged`, or `the stored text of document ... cannot be read`
 

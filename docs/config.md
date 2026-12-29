@@ -29,17 +29,20 @@ One file describes every index, and each client can open it too.
 }
 ```
 
-| Command                              | What it does                                                                         |
-| ------------------------------------ | ------------------------------------------------------------------------------------ |
-| `talonsearch init [table...]`        | Drafts the file, from the database in `--url` or `$DATABASE_URL` when there is one   |
-| `talonsearch check [index...]`       | Shows three rows from each source as they would be indexed. Writes nothing           |
-| `talonsearch import <index> <file>`  | Loads `.jsonl`, `.json` or `.csv`. `--replace` also deletes documents the file lacks |
-| `talonsearch export <index> [file]`  | Writes every document as JSONL, also of an index that an earlier version made        |
-| `talonsearch upgrade [index...]`     | Builds indexes that an earlier version made again, as `serve` does when it starts    |
-| `talonsearch sync [index...]`        | Makes indexes match their sources once. `--rebuild` applies changed settings         |
-| `talonsearch serve`                  | Creates the indexes, keeps sources in sync, and serves HTTP                          |
-| `talonsearch search <index> <query>` | Runs one search. `--request <file>` takes a whole one as JSON                        |
-| `talonsearch ids <index> <query>`    | Prints the IDs of all matching documents, one on each line                           |
+| Command                                     | What it does                                                                           |
+| ------------------------------------------- | -------------------------------------------------------------------------------------- |
+| `talonsearch init [table...]`               | Drafts the file, from the database in `--url` or `$DATABASE_URL` when there is one     |
+| `talonsearch check [index...]`              | Shows three rows from each source as they would be indexed. Writes nothing             |
+| `talonsearch import <index> <file>`         | Loads `.jsonl`, `.json` or `.csv`. `--replace` also deletes documents the file lacks   |
+| `talonsearch export <index> [file]`         | Writes every document as JSONL, also of an index that an earlier version made          |
+| `talonsearch upgrade [index...]`            | Builds indexes that an earlier version made again, as `serve` does when it starts      |
+| `talonsearch sync [index...]`               | Makes indexes match their sources once. `--rebuild` applies changed settings           |
+| `talonsearch serve`                         | Creates the indexes, keeps sources in sync, and serves HTTP                            |
+| `talonsearch search <index> <query>`        | Runs one search. `--request <file>` takes a whole one as JSON                          |
+| `talonsearch ids <index> <query>`           | Prints the IDs of all matching documents, one on each line                             |
+| `talonsearch backup <dir> [index...]`       | Saves indexes to a directory, also while they are being served ([backups](backups.md)) |
+| `talonsearch list-backups <dir> [index...]` | Lists the backups in a directory ([backups](backups.md))                               |
+| `talonsearch restore <index> <dir>`         | Checks and puts the newest backup (or `--at`) in place ([backups](backups.md))         |
 
 Results are JSON on stdout and messages go to stderr. The exceptions are `ids`, `export` without a file, and `serve`, which prints the line `READY` on stdout once it answers, or, [without a listener](#following-without-a-server), once every index is filled. A command that fails exits with status 1. So does one with an option that it does not use. `talonsearch <command> --help` explains one command, with an example.
 

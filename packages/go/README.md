@@ -51,9 +51,26 @@ func searchLive() error {
 
 // Option B: Pure-Go zero-CGO HTTP/1.1 or Unix socket client
 func searchServer() error {
+	ctx := context.Background()
 	client := talonsearch.NewTalonHttpClient("", talonsearch.WithUnixSocket("/tmp/talonsearch.sock"))
 	defer client.Close()
-	res, err := client.Search(context.Background(), "articles", `"paid family leave"`, &talonsearch.SearchOptions{
+	if _, err := client.CreateIndex(ctx, "articles", &talonsearch.CreateIndexOptions{
+		Schema: &talonsearch.Schema{
+			Fields: talonsearch.Fields{
+				{Name: "title", Is: "title"}, {Name: "body", Is: "text"},
+				{Name: "status", Is: "filter"}, {Name: "tenant_id", Is: "customer"},
+			},
+		},
+	}); err != nil {
+		return err
+	}
+	if _, err := client.Upsert(ctx, "articles", []map[string]any{
+		{"id": 1, "tenant_id": 7, "status": "active", "title": "Paid Family Leave", "body": "..."},
+	}); err != nil {
+		return err
+	}
+	res, err := client.Search(ctx, "articles", `"paid family leave"`, &talonsearch.SearchOptions{
+		Filter:    talonsearch.Filter{"tenant_id": 7, "status": "active"},
 		Highlight: true,
 	})
 	if err != nil {

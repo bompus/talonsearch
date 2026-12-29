@@ -53,7 +53,7 @@ http.createServer((req, res) => void handler(req, res)).listen(3000);
 
 ## Filters, counts and sorting for visitors
 
-A visitor can filter, count and sort only by those [fields of your own](fields.md#filters-of-your-own) that you name:
+A visitor can filter, count and sort only by those [fields of your own](fields.md#filtering) that you name:
 
 ```ts
 createTalonHandler(

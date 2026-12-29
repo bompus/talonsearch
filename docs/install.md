@@ -35,7 +35,7 @@ cp ~/talonsearch/target/release/libtalonsearch_ffi.so new.so # macOS: .dylib in 
 mv new.so libtalonsearch_ffi.so
 ```
 
-Do the same after each update of TalonSearch, because the library and the client belong to the same version. Don't copy straight over the old file: a program that has it open can crash. If you used `scripts/install-local.sh`, run that again instead; it has a folder for each version.
+Do the same after each update of TalonSearch, because the library and the client belong to the same version. Don't copy straight over the old file: a program that has it open can crash. Or run `bash ~/talonsearch/scripts/install-local.sh`, which puts the programs and library into `~/.local/share/talonsearch` with a folder for each version; run it again to update.
 
 `/usr/local/lib` works too, in every language but TypeScript, and is the place for a PHP or Python web server that runs as another user. If the file is somewhere else, set `TALONSEARCH_LIB_PATH` to its path.
 
@@ -113,6 +113,8 @@ fn main() -> std::io::Result<()> {
     Ok(())
 }
 ```
+
+For [fields of your own](fields.md) in Rust, set `IndexSchema { fields: FieldList::new(...)?, ..IndexSchema::default() }` and map JSON documents with `DocMapper`.
 
 ### Kotlin on Android
 

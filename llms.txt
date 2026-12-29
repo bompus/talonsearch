@@ -160,7 +160,7 @@ String syntax (`q`):
 - `AND`, `NOT` / `-`: `overtime AND california`, `family -overtime`, `policy NOT draft`. `NOT` first, then `AND`, then `OR`; parentheses change that: `(nurse OR doctor) AND california`. Lower-case `and` / `or` are words
 - One field only: `@name ...`, `@(name,sku) ...`. It works for a field that is the only `title`, `code` or `text` of the index; `@title`, `@code` and `@text` search all fields with that word
 - Exact & slop phrases: `"paid family leave"`, `"family leave"~3` (max slop `32`)
-- A piece of text, as `LIKE '%mily leav%'`: `"*mily leav*"`; `"mily leav*"` or `"*mily leav"` cuts one end. Signs and capitals do not count, and other forms of the words are found too unless `"stemmer": "none"`
+- A piece of text, as `LIKE '%mily leav%'`: `"*mily leav*"`; `"mily leav*"` or `"*mily leav"` cuts one end. Signs and capitals do not count, and other forms of the words are found too unless `"language": "none"`
 - Start of a word: `pol*`. Part of a word (at least 2 characters): `*ueen*`. Typo (1–2, words up to 63 bytes): `reimbursment~1` or `~reimbursment`
 - All of these go together: `"paid leave" AND over* AND NOT texas`, `handbook -"old draft"`. `handbook -(memo form "old plan")` leaves out documents with any of the three; no other sign works in excluded parentheses
 - Without `AND` / `OR`, phrases and `*parts*` are required, and the words beside them only raise a document: `"paid leave" california`. Several phrases or `*parts*` are all required
