@@ -2751,24 +2751,7 @@ fn process_chunk_docs(
     reads_own: bool,
     aside: Option<PathBuf>,
 ) -> io::Result<ChunkOutput> {
-    // Apart, as an index that does not keep the spellings should do nothing for each word.
-    let process = if schema.typed_words_first {
-        process_chunk_docs_as::<true>
-    } else {
-        process_chunk_docs_as::<false>
-    };
-    process(count, docs, schema, docstore_cdict, names, reads_own, aside)
-}
-
-fn process_chunk_docs_as<const HAS_FORMS: bool>(
-    count: usize,
-    docs: &mut dyn Iterator<Item = io::Result<DocInputBorrowed<'_>>>,
-    schema: &IndexSchema,
-    docstore_cdict: Option<&PackDict>,
-    names: &Arc<[u8]>,
-    reads_own: bool,
-    aside: Option<PathBuf>,
-) -> io::Result<ChunkOutput> {
+    let keep_forms = schema.typed_words_first;
     let analyzer = Analyzer::new(schema.language);
     let mut packer = DocPacker::new(count, schema, docstore_cdict, names, reads_own, aside);
     let mut lens = Vec::with_capacity(count);
@@ -2818,7 +2801,7 @@ fn process_chunk_docs_as<const HAS_FORMS: bool>(
                         }
                     });
                     let (mut list, mut form) = (tid, 0);
-                    if HAS_FORMS {
+                    if keep_forms {
                         list = term_of.len() as u32;
                         term_of.push(tid);
                         form_counts.resize(term_map.entries.len(), 0);
@@ -2837,7 +2820,7 @@ fn process_chunk_docs_as<const HAS_FORMS: bool>(
         }
 
         lens.push(field_lens);
-        let lists = if HAS_FORMS { surface_cache.len() } else { term_map.len() };
+        let lists = if keep_forms { surface_cache.len() } else { term_map.len() };
         while postings.len() < lists {
             postings.add_list();
         }
@@ -2858,7 +2841,7 @@ fn process_chunk_docs_as<const HAS_FORMS: bool>(
 
     let forms = FormsOfTerms::default();
     let mut words = WordTable { term_bytes, term_spans, surf_bytes, surf_entries, forms };
-    if HAS_FORMS {
+    if keep_forms {
         words.find_forms();
     }
     Ok(ChunkOutput { docs: packer.docs, words, postings, lens })

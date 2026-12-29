@@ -211,10 +211,11 @@ fn run_segments_scored(
     let search_one = |seg_idx: usize,
                       seg: &MmapSegment,
                       ts: &SegmentTombstones,
-                      start: Cutoff<'_>|
-     -> (Vec<InternalHit>, u64, Option<Box<FoundIn>>) {
+                      start: Cutoff<'_>,
+                      hits: &mut Vec<InternalHit>|
+     -> (u64, Option<Box<FoundIn>>) {
         if seg.meta.doc_count == 0 {
-            return (Vec::new(), 0, None);
+            return (0, None);
         }
         let resolved = match only.map(|only| &only.segments[seg_idx]) {
             None if allows_all => None,
@@ -223,7 +224,7 @@ fn run_segments_scored(
             Some(only) => Some(CachedFilter::Bitmap(Arc::new(only.clone()))),
         };
         if matches!(resolved, Some(CachedFilter::Empty)) {
-            return (Vec::new(), 0, None);
+            return (0, None);
         }
         let filter_bm = match &resolved {
             Some(CachedFilter::Bitmap(bm)) => Some(bm.as_ref()),
@@ -262,18 +263,17 @@ fn run_segments_scored(
             start,
             need_facets.then_some(&mut facet_bm),
         );
-        let mut seg_hits: Vec<InternalHit> = scored
-            .into_iter()
-            .map(|sd| InternalHit {
-                ext_id: seg.external_id(sd.doc_id),
-                score: sd.score,
-                seg_idx,
-                internal_doc: sd.doc_id,
-                body_pos: sd.body_pos,
-                sort_year: 0,
-            })
-            .collect();
+        let before = hits.len();
+        hits.extend(scored.into_iter().map(|sd| InternalHit {
+            ext_id: seg.external_id(sd.doc_id),
+            score: sd.score,
+            seg_idx,
+            internal_doc: sd.doc_id,
+            body_pos: sd.body_pos,
+            sort_year: 0,
+        }));
         if need_sort_year {
+            let seg_hits = &mut hits[before..];
             let years = seg.years(seg_hits.iter().map(|hit| hit.internal_doc), start.ticks);
             seg_hits.iter_mut().zip(years).for_each(|(hit, year)| hit.sort_year = year);
         }
@@ -285,7 +285,7 @@ fn run_segments_scored(
                 docs: matched.then_some(docs),
             })
         });
-        (seg_hits, seg_total, seg_facets)
+        (seg_total, seg_facets)
     };
 
     let parallel = prefer_parallel && has_work_for_threads(segments);
@@ -295,13 +295,17 @@ fn run_segments_scored(
         r.segments_start(parallel);
     }
     let segment_recorder = recorder.map(Recorder::segments);
-    let run_one = |seg_idx: usize, seg: &MmapSegment, ts: &SegmentTombstones, start: Cutoff<'_>| {
-        let search = || search_one(seg_idx, seg, ts, start);
+    let run_one = |seg_idx: usize,
+                   seg: &MmapSegment,
+                   ts: &SegmentTombstones,
+                   start: Cutoff<'_>,
+                   hits: &mut Vec<InternalHit>| {
+        let mut search = || search_one(seg_idx, seg, ts, start, hits);
         match segment_recorder {
             None => search(),
             Some(r) => r.time(seg_idx, seg.meta.doc_count, || {
                 let found = search();
-                let matched = found.1;
+                let matched = found.0;
                 (found, matched)
             }),
         }
@@ -317,8 +321,9 @@ fn run_segments_scored(
                 let live = can_share_threshold.then_some(&best);
                 let ticks = Ticks::new(clock);
                 let start = Cutoff { at_start: 0.0, live, ticks: &ticks };
-                let (seg_hits, seg_total, seg_facets) =
-                    clock.thread(|| run_one(seg_idx, seg, ts, start));
+                let mut seg_hits = Vec::new();
+                let (seg_total, seg_facets) =
+                    clock.thread(|| run_one(seg_idx, seg, ts, start, &mut seg_hits));
                 if can_share_threshold && fetch_limit > 0 && seg_hits.len() >= fetch_limit {
                     best.raise(seg_hits[fetch_limit - 1].score);
                 }
@@ -343,14 +348,14 @@ fn run_segments_scored(
     for (seg_idx, (seg, ts)) in segments.iter().zip(tombstones).enumerate() {
         // Just under the last kept score: a doc that equals it can still rank first in its place.
         let at_start = if can_share_threshold { running_thr.lower_bound() } else { 0.0 };
-        let (mut seg_hits, seg_total, seg_facets) =
-            run_one(seg_idx, seg, ts, Cutoff { at_start, live: None, ticks: &ticks });
+        let before = all_hits.len();
+        let (seg_total, seg_facets) =
+            run_one(seg_idx, seg, ts, Cutoff { at_start, live: None, ticks: &ticks }, all_hits);
         *total_hits += seg_total;
         // After the last segment, nobody asks for it.
         if can_share_threshold && seg_idx + 1 < segments.len() {
-            running_thr.push_hits(&seg_hits);
+            running_thr.push_hits(&all_hits[before..]);
         }
-        all_hits.append(&mut seg_hits);
         if let Some(found) = seg_facets {
             merged_facets.add_segment(seg_idx, *found, clock);
         }
