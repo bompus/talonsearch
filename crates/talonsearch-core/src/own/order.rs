@@ -428,11 +428,29 @@ impl<'a> SegmentOrder<'a> {
         };
         let is_after = |&doc: &u32| after.is_none_or(|after| after.is_before_tie(self.tie(doc)));
         if self.seg.docids_monotonic() {
-            let docs = docs.iter();
+            let mut docs = docs.iter();
+            if after.is_some() {
+                // Find the boundary in the segment, then skip straight to a matching document.
+                let (mut lo, mut hi) = (0, self.seg.meta.doc_count);
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if is_after(&mid) == descending {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                if descending {
+                    let Some(last) = lo.checked_sub(1) else { return Vec::new() };
+                    docs.advance_back_to(last);
+                } else {
+                    docs.advance_to(lo);
+                }
+            }
             return if descending {
-                self.ticks.each(docs.rev()).filter(is_after).take(count).collect()
+                self.ticks.each(docs.rev()).take(count).collect()
             } else {
-                self.ticks.each(docs).filter(is_after).take(count).collect()
+                self.ticks.each(docs).take(count).collect()
             };
         }
         if after.is_none() && self.are_many(docs.len(), count) {

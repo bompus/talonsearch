@@ -767,9 +767,13 @@ fn a_page_after_a_hit_of_several_indexes_has_the_other_one_with_the_same_id() {
     let docs: Vec<Value> = (1..=6).map(doc).collect();
     let engines = ["a", "b", "c"].map(|name| brands(&dir.at(name), BRANDS, &docs, 3));
     let several = SeveralIndexes::new(["a", "b", "c"].into_iter().zip(&engines).collect()).unwrap();
-    for sort in
-        [json!(["price", "id"]), json!(["-price", "-id"]), json!(["id"]), json!(["brand", "id"])]
-    {
+    for sort in [
+        json!(["price", "id"]),
+        json!(["-price", "-id"]),
+        json!(["id"]),
+        json!(["-id"]),
+        json!(["brand", "id"]),
+    ] {
         for query in ["*", "mug"] {
             let search = |more: Value| {
                 let mut asked = json!({ "query": query, "sort": sort });
