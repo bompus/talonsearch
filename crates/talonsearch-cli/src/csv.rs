@@ -24,7 +24,13 @@ impl<R: BufRead> Reader<R> {
         let mut raw = Vec::new();
         loop {
             let before = raw.len();
-            if self.src.read_until(b'\n', &mut raw)? == 0 {
+            if crate::import_line(
+                &mut self.src,
+                &mut raw,
+                self.line + 1,
+                crate::IMPORT_RECORD_BYTES,
+            )? == 0
+            {
                 if before == 0 {
                     return Ok(None);
                 }
@@ -35,7 +41,7 @@ impl<R: BufRead> Reader<R> {
                 raw.drain(..3);
             }
             // An odd number of quotes means a quoted value continues on the next line.
-            if raw.iter().fold(false, |open, &b| open ^ (b == b'"')) {
+            if raw[before..].iter().fold(before != 0, |open, &b| open ^ (b == b'"')) {
                 continue;
             }
             if raw.trim_ascii().is_empty() {
@@ -73,6 +79,18 @@ fn split_row(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quoted_field_continues_through_blank_lines() {
+        let lines = "\n".repeat(100_000);
+        let csv = format!("\"start{lines}end\",next\n");
+        let mut reader = Reader::new(csv.as_bytes());
+        assert_eq!(
+            reader.next_row().unwrap().unwrap(),
+            [format!("start{lines}end"), "next".into()]
+        );
+        assert_eq!(reader.line(), 100_001);
+    }
 
     #[test]
     fn reads_quotes_newlines_and_blank_lines() {

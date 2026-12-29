@@ -441,6 +441,23 @@ fn report_json(idx: &IndexConfig, r: SyncReport) -> Value {
     json!({"index": idx.name, "written": r.written, "unchanged": r.unchanged, "deleted": r.deleted})
 }
 
+const IMPORT_RECORD_BYTES: usize = 1 << 30;
+
+/// Appends one physical line. A record of `limit` bytes and its CRLF leave one byte, so that one that goes on is refused.
+fn import_line(
+    src: &mut impl BufRead,
+    raw: &mut Vec<u8>,
+    line: usize,
+    limit: usize,
+) -> io::Result<usize> {
+    let read = src.take((limit + 3 - raw.len()) as u64).read_until(b'\n', raw)?;
+    let content = raw.strip_suffix(b"\r\n").or_else(|| raw.strip_suffix(b"\n")).unwrap_or(raw);
+    if content.len() > limit {
+        return Err(fail(format!("line {line}: record exceeds {limit} bytes")));
+    }
+    Ok(read)
+}
+
 /// Feeds a file's documents to `on_batch` in batches.
 fn read_file(
     file: &str,
@@ -497,14 +514,21 @@ fn read_file(
             push(docs, false)?;
         }
         "jsonl" | "ndjson" | "" => {
-            for (i, line) in BufReader::new(open()?).lines().enumerate() {
-                let line = line?;
+            let mut src = BufReader::new(open()?);
+            let mut raw = Vec::new();
+            for number in 1.. {
+                raw.clear();
+                if import_line(&mut src, &mut raw, number, IMPORT_RECORD_BYTES)? == 0 {
+                    break;
+                }
+                let line = std::str::from_utf8(&raw)
+                    .map_err(|e| fail(format!("{file} line {number}: {e}")))?;
                 if line.trim().is_empty() {
                     continue;
                 }
                 let docs = mapper
                     .parse_docs(line.as_bytes())
-                    .map_err(|e| fail(format!("{file} line {}: {e}", i + 1)))?;
+                    .map_err(|e| fail(format!("{file} line {number}: {e}")))?;
                 push(docs, false)?;
             }
         }
@@ -1309,6 +1333,24 @@ fn read_on_a_timer(item: LiveIndex, db: Database, every: Duration, tell: Tell) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn import_names_the_line_and_limit_of_an_oversized_record() {
+        let mut raw = Vec::new();
+        let mut input = &b"1234\r\n12345\n"[..];
+        assert_eq!(import_line(&mut input, &mut raw, 1, 4).unwrap(), 6);
+        raw.clear();
+        let err = import_line(&mut input, &mut raw, 2, 4).unwrap_err();
+        assert_eq!(err.to_string(), "line 2: record exceeds 4 bytes");
+        raw.clear();
+        import_line(&mut &b"short\n"[..], &mut raw, 1, IMPORT_RECORD_BYTES).unwrap();
+        assert!(raw.capacity() < 1024);
+        // A quoted value of the longest record goes on in the next line.
+        raw.clear();
+        let mut input = &b"\"234\r\n5\""[..];
+        assert_eq!(import_line(&mut input, &mut raw, 1, 4).unwrap(), 6);
+        assert!(import_line(&mut input, &mut raw, 2, 4).is_err());
+    }
 
     #[test]
     fn the_help_of_a_command_shows_the_options_it_takes() {

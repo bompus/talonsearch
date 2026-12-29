@@ -49,6 +49,8 @@ Results are JSON on stdout and messages go to stderr. The exceptions are `ids`, 
 echo '{"q":"mug","filter":{"status":"active"},"limit":5}' | talonsearch search products --request -
 ```
 
+`talonsearch import` accepts up to 1 GiB per JSONL line or CSV record after decompression, excluding the final line break. A quoted CSV field can span several lines within that limit.
+
 **Packed files:** `talonsearch import products products.jsonl.zst` reads a file that is packed with zstd, without unpacking it to disk first. So does building an index from a file in the clients (`buildAndOpen`).
 
 **Getting documents out:** `talonsearch export products products.jsonl.zst` writes all of them as you sent them, from which `import` makes the same index again. Without a file they go to stdout. It saves one moment, also while the index is being served, and takes the folder of an index in place of a name, so it needs no `talonsearch.json`. On Linux and macOS only you can read a new file, and one that `--force` replaces keeps its access rights. If a document is damaged, it is named, the others are still written, and the exit code is 1.
