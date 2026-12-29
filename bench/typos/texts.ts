@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { inflateRawSync } from "node:zlib";
-import { SOURCES as QUALITY, type Source } from "../quality/download.ts";
+import { forumSources, SOURCES as QUALITY, type Source } from "../quality/download.ts";
 import { readForums, readReports, split, type Collection } from "../quality/texts.ts";
 
 /** No setting of the engine was ever chosen by these. */
@@ -44,15 +44,7 @@ const MISSPELLINGS: Source = {
 export const SOURCES: Source[] = [
   MISSPELLINGS,
   ...QUALITY.filter((s) => s.file.startsWith("reports-")),
-  ...FORUMS.flatMap((forum) => {
-    const [revision, corpus = "", queries = "", judged = ""] = FORUM_FILES[forum];
-    const base = `mteb/cqadupstack-${forum}/resolve/${revision}`;
-    return [
-      { file: `${forum}-corpus.jsonl`, from: `${base}/corpus.jsonl`, sha256: corpus },
-      { file: `${forum}-queries.jsonl`, from: `${base}/queries.jsonl`, sha256: queries },
-      { file: `${forum}-test.tsv`, from: `${base}/qrels/test.tsv`, sha256: judged },
-    ];
-  }),
+  ...forumSources(FORUMS, FORUM_FILES),
 ];
 
 export function readCollections(folder: string): Collection[] {

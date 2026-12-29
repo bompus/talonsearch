@@ -78,6 +78,22 @@ const FORUM_FILES: Record<(typeof FORUMS)[number], [revision: string, ...sums: s
 const SCIFACT = "mteb/scifact/resolve/cf10ab6856b15b0e670ef8ae5dae4e266c12d035";
 const REPORTS = "launch/gov_report/resolve/32feeaede49fed993aef070bc4da09263fd0429a/data";
 
+/** Builds the corpus/queries/qrels sources for a set of CQADupStack forums. */
+export function forumSources<T extends string>(
+  forums: readonly T[],
+  files: Record<T, [revision: string, ...sums: string[]]>,
+): Source[] {
+  return forums.flatMap((forum) => {
+    const [revision, corpus = "", queries = "", judged = ""] = files[forum];
+    const base = `mteb/cqadupstack-${forum}/resolve/${revision}`;
+    return [
+      { file: `${forum}-corpus.jsonl`, from: `${base}/corpus.jsonl`, sha256: corpus },
+      { file: `${forum}-queries.jsonl`, from: `${base}/queries.jsonl`, sha256: queries },
+      { file: `${forum}-test.tsv`, from: `${base}/qrels/test.tsv`, sha256: judged },
+    ];
+  });
+}
+
 export const SOURCES: Source[] = [
   {
     file: "scifact-corpus.jsonl",
@@ -119,15 +135,7 @@ export const SOURCES: Source[] = [
     from: `${REPORTS}/gao_valid.jsonl`,
     sha256: "9cae7d5fecbcb507d1e84ecf8d476f26796d50a6690ac7c79fabe7b0e13a9b16",
   },
-  ...FORUMS.flatMap((forum) => {
-    const [revision, corpus = "", queries = "", judged = ""] = FORUM_FILES[forum];
-    const base = `mteb/cqadupstack-${forum}/resolve/${revision}`;
-    return [
-      { file: `${forum}-corpus.jsonl`, from: `${base}/corpus.jsonl`, sha256: corpus },
-      { file: `${forum}-queries.jsonl`, from: `${base}/queries.jsonl`, sha256: queries },
-      { file: `${forum}-test.tsv`, from: `${base}/qrels/test.tsv`, sha256: judged },
-    ];
-  }),
+  ...forumSources(FORUMS, FORUM_FILES),
 ];
 
 /** The folder after `--texts`, or `tmp/quality-texts` in the repository, which Git ignores. */
