@@ -146,7 +146,7 @@ mod links {
             "tomb_5_seg_2.roar.tmp",
             "tomb_6_seg_3.roar.tmp",
         ];
-        let formats = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/formats/1/index");
+        let formats = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/formats/3/index");
         for name in NAMES {
             // The target is a file, or is not there and would be created.
             for is_there in [true, false] {
@@ -160,6 +160,7 @@ mod links {
                 let before = files(&outside);
                 make(&index, "mug");
                 copy_dir(&formats, &old);
+                let old_manifest = fs::read(old.join("manifest.json")).unwrap();
                 for root in [&index, &old] {
                     let _ = fs::remove_file(root.join(name));
                     symlink("../outside/target", root.join(name)).unwrap();
@@ -171,11 +172,35 @@ mod links {
                 // could have documents.
                 let stays = matches!(name, "writer.lock" | "state.shm" | "l0.wal");
                 assert_eq!(used.is_err(), stays, "{name}: {used:?}");
+                assert_eq!(upgraded.is_err(), stays, "{name}: {upgraded:?}");
                 if let Err(e) = used {
                     assert!(e.to_string().contains(name), "{e}");
                 }
+                if stays {
+                    assert_eq!(
+                        fs::read(old.join("manifest.json")).unwrap(),
+                        old_manifest,
+                        "{name}: old index mutated on error"
+                    );
+                }
             }
         }
+        // Symlinked valid non-empty l0.wal with lagging state.shm must also be refused untouched.
+        let dir = TempDir::new("link_wal_lagging");
+        let (outside, old) = (dir.0.join("outside"), dir.0.join("old"));
+        fs::create_dir(&outside).unwrap();
+        copy_dir(&formats, &old);
+        let old_manifest = fs::read(old.join("manifest.json")).unwrap();
+        fs::rename(old.join("l0.wal"), outside.join("real.wal")).unwrap();
+        symlink("../outside/real.wal", old.join("l0.wal")).unwrap();
+        let mut state = fs::read(old.join("state.shm")).unwrap();
+        state[16..24].copy_from_slice(&0u64.to_le_bytes());
+        fs::write(old.join("state.shm"), state).unwrap();
+        let before = files(&outside);
+        let upgraded = TalonEngine::upgrade(&old);
+        assert!(upgraded.is_err(), "symlinked valid WAL should be refused: {upgraded:?}");
+        assert_eq!(files(&outside), before);
+        assert_eq!(fs::read(old.join("manifest.json")).unwrap(), old_manifest);
     }
 
     fn copy_dir(from: &Path, to: &Path) {

@@ -21,6 +21,22 @@ pub fn create_anew(path: &Path) -> io::Result<File> {
     OpenOptions::new().read(true).write(true).create_new(true).open(path)
 }
 
+/// Fails when `path` exists as a link or non-regular file. Missing files are allowed.
+pub fn check_regular_if_present(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(found) if !found.is_file() => {
+            let why = format!(
+                "'{}' is a link or no file at all, and nothing is written through a link; delete it, or put the file itself there",
+                path.display()
+            );
+            Err(io::Error::new(ErrorKind::InvalidData, why))
+        }
+        Ok(_) => Ok(()),
+        Err(e) if is_missing(&e) => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 /// Opens a file for reading and writing with what it has, or creates it. Fails when a link has its name.
 pub fn open_or_create(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
@@ -63,7 +79,7 @@ mod tests {
 
     #[test]
     fn a_link_is_replaced_or_refused() {
-        let dir = std::env::temp_dir().join(format!("talon_own_file_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("talon_own_links_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir(&dir).unwrap();
         let (target, link) = (dir.join("target"), dir.join("link"));

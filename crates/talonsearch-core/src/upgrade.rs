@@ -32,7 +32,7 @@ use crate::{
     StoredDocs, TalonEngine,
 };
 use parking_lot::Mutex;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, ErrorKind, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -99,6 +99,8 @@ impl TalonEngine {
         let from = oldest_format(root_dir, &manifest);
         let mut upgrade = Upgrade { from: from.min(WORD_RULES), to: WORD_RULES, documents: 0 };
         if upgrade.was_needed() {
+            own_file::check_regular_if_present(&root_dir.join("state.shm"))?;
+            own_file::check_regular_if_present(&root_dir.join("l0.wal"))?;
             tell_length(root_dir, manifest.generation)?;
             at_step("told", root_dir);
             let stored = StoredDocs::open_locked(root_dir)?;
@@ -217,7 +219,7 @@ fn tell_length(root_dir: &Path, generation: u64) -> io::Result<()> {
     let len = whole_writes(&raw) as u64;
     if sure.is_some_and(|sure| sure < len) {
         // Another power loss must not leave others with a length that the log does not have.
-        File::options().write(true).open(root_dir.join("l0.wal"))?.sync_all()?;
+        own_file::open_or_create(&root_dir.join("l0.wal"))?.sync_all()?;
         ShmWriter::open_or_create(&root_dir.join("state.shm"), generation, len)?;
     }
     Ok(())

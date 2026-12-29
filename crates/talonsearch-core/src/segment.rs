@@ -950,6 +950,11 @@ pub(crate) fn looks_like_segment_dir(dir: &Path) -> bool {
 
 /// Deletes a segment, but nothing else that may be in its directory.
 pub(crate) fn remove_segment_dir(dir: &Path) {
+    // Someone can have moved it since it was opened, and put a link in its place.
+    if dir.is_symlink() {
+        return;
+    }
+
     for file in fs::read_dir(dir).into_iter().flatten().flatten() {
         if PackedDocs::is_aside(&file.file_name().to_string_lossy()) {
             let _ = fs::remove_file(file.path());
@@ -3995,6 +4000,21 @@ mod tests {
         let excluded = dead.with_union_bitmap(&[21].into_iter().collect());
         assert_eq!(excluded.word_count(0, || 40), 40);
         assert_eq!(reader.word_count(0, || unreachable!()), 42);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deletes_no_segment_through_a_link() {
+        let root = std::env::temp_dir().join(format!("talon_seg_link_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("theirs")).unwrap();
+        std::fs::write(root.join("theirs/meta.json"), "{}").unwrap();
+        std::os::unix::fs::symlink("theirs", root.join("seg_1")).unwrap();
+        super::remove_segment_dir(&root.join("seg_1"));
+        assert!(root.join("theirs/meta.json").exists());
+        super::remove_segment_dir(&root.join("theirs"));
+        assert!(!root.join("theirs").exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// Such as one of a full disk, which a wrong line further on has nothing to do with.

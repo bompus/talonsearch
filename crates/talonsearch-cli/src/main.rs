@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+use talonsearch_core::own_file::create_anew;
 use talonsearch_core::{
     default_threads, DocInput, DocMapper, DocRef, FramePacker, IdsRequest, Mapped,
     ParsedSearchRequest, StoredDocs, SyncReport, TalonEngine, Upgrade,
@@ -316,7 +317,7 @@ fn main() -> ExitCode {
 }
 
 fn cmd_init(args: &Args, path: &Path, tables: &[String]) -> io::Result<()> {
-    if path.exists() && !args.force {
+    if fs::symlink_metadata(path).is_ok() && !args.force {
         return Err(fail(format!("{} already exists; use --force to replace it", path.display())));
     }
     let url = args.url.clone().or_else(|| std::env::var("DATABASE_URL").ok());
@@ -327,7 +328,7 @@ fn cmd_init(args: &Args, path: &Path, tables: &[String]) -> io::Result<()> {
     let draft = init::draft(db.as_ref(), tables)?;
     let mut text = serde_json::to_string_pretty(&draft).map_err(io::Error::other)?;
     text.push('\n');
-    fs::write(path, text)?;
+    create_anew(path)?.write_all(text.as_bytes())?;
     let names: Vec<&String> = draft.indexes.keys().collect();
     print_json(&json!({"config": path.display().to_string(), "indexes": names}));
     talonsearch_core::log!("Next: edit {}, then run `talonsearch check`", path.display());
@@ -1359,5 +1360,22 @@ mod tests {
                 assert_eq!(shown, commands.contains(command), "{command} {option}");
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn init_makes_no_file_through_a_link() {
+        let dir = std::env::temp_dir().join(format!("talon_init_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let (path, gone) = (dir.join("talonsearch.json"), dir.join("gone"));
+        std::os::unix::fs::symlink("gone", &path).unwrap();
+        // A database in the environment would be asked for its tables.
+        let mut args = Args { url: Some(String::new()), ..Args::default() };
+        assert!(cmd_init(&args, &path, &[]).is_err());
+        args.force = true;
+        cmd_init(&args, &path, &[]).unwrap();
+        assert!(!gone.exists() && !path.is_symlink() && path.exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

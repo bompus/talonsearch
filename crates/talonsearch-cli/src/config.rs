@@ -585,8 +585,6 @@ mod tests {
         pub(super) static AT_STOP: RefCell<Box<dyn Fn(u8)>> = RefCell::new(Box::new(|_| ()));
     }
 
-    /// A rebuild or restore of an index of 1 document into one of 2, stopped at each step, with
-    /// another program that opens or makes the index before the command runs again.
     #[cfg(unix)]
     #[test]
     fn a_link_beside_the_indexes_is_not_written_through() {
@@ -612,6 +610,8 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// A rebuild or restore of an index of 1 document into one of 2, stopped at each step, with
+    /// another program that opens or makes the index before the command runs again.
     #[test]
     fn a_stopped_swap_never_loses_an_index() {
         let root = std::env::temp_dir().join(format!("talon_swap_{}", std::process::id()));

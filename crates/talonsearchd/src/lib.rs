@@ -38,6 +38,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 use talonsearch_core::doc::{CompleteRequest, FilterSpec, SearchRequest};
 use talonsearch_core::freeze::lock_out_writers;
+#[cfg(unix)]
+use talonsearch_core::own_file::open_or_create;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::{
@@ -2895,10 +2897,7 @@ fn listen_unix(path: &Path) -> std::io::Result<(UnixListener, fs::File)> {
     };
     let mut lock_path = path.as_os_str().to_owned();
     lock_path.push(".lock");
-    let lock = fs::File::options()
-        .append(true)
-        .create(true)
-        .open(&lock_path)
+    let lock = open_or_create(Path::new(&lock_path))
         .map_err(|e| fail(e.kind(), &format!(".lock cannot be opened: {e}")))?;
     match lock.try_lock() {
         Ok(()) => {}
@@ -3067,6 +3066,21 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn makes_no_lock_through_a_link() {
+        let dir = std::env::temp_dir().join(format!("talon_socket_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let link = dir.join("s.lock");
+        std::os::unix::fs::symlink("gone", &link).unwrap();
+        assert!(listen_unix(&dir.join("s")).is_err());
+        assert!(!dir.join("gone").exists());
+        fs::remove_file(&link).unwrap();
+        listen_unix(&dir.join("s")).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// A socket that takes at most 1000 bytes at once, and is interrupted every third time.
     #[derive(Default)]
