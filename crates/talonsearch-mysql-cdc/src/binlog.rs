@@ -147,6 +147,7 @@ pub enum BinlogEvent {
     Query {
         schema: String,
         query: String,
+        escapes: Escapes,
     },
     Xid {
         xid: u64,
@@ -633,11 +634,37 @@ fn decode_query(payload: &[u8]) -> Result<BinlogEvent, DecodeError> {
     let schema_len = r.read_u8()? as usize;
     let _err_code = r.read_u16_le()?;
     let status_vars_len = r.read_u16_le()? as usize;
-    let _status_vars = r.read_bytes(status_vars_len)?;
+    let escapes = read_escapes(r.read_bytes(status_vars_len)?);
     let schema = String::from_utf8_lossy(r.read_bytes(schema_len)?).into_owned();
     let _nul = r.read_u8()?;
     let query = String::from_utf8_lossy(r.read_bytes(r.remaining())?).into_owned();
-    Ok(BinlogEvent::Query { schema, query })
+    Ok(BinlogEvent::Query { schema, query, escapes })
+}
+
+/// Whether a backslash in a text means the next character itself, by the quotes of the text. With
+/// `ANSI_QUOTES`, double quotes are around names, where it never does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Escapes {
+    pub single: bool,
+    pub double: bool,
+}
+
+/// Reads the SQL mode from the status variables of a statement. Both servers write it first, or after the flags.
+fn read_escapes(vars: &[u8]) -> Escapes {
+    const FLAGS: u8 = 0;
+    const SQL_MODE: u8 = 1;
+    const ANSI_QUOTES: u64 = 1 << 2;
+    const NO_BACKSLASH_ESCAPES: u64 = 1 << 20;
+    let vars = match vars {
+        [FLAGS, _, _, _, _, rest @ ..] => rest,
+        _ => vars,
+    };
+    let mode = match vars {
+        [SQL_MODE, rest @ ..] => rest.first_chunk().map_or(0, |m| u64::from_le_bytes(*m)),
+        _ => 0,
+    };
+    let single = mode & NO_BACKSLASH_ESCAPES == 0;
+    Escapes { single, double: single && mode & ANSI_QUOTES == 0 }
 }
 
 fn decode_xid(payload: &[u8]) -> Result<BinlogEvent, DecodeError> {
@@ -1172,6 +1199,31 @@ mod tests {
         let mut d = BinlogDecoder::new();
         d.decode_event(&event(EVENT_TABLE_MAP, map)).unwrap();
         d.decode_event(&event(kind, body)).unwrap_err().0
+    }
+
+    #[test]
+    fn a_statement_says_where_a_backslash_escapes() {
+        let flags = [0, 0, 0, 0, 0];
+        let mode =
+            |m: u32| [&[1][..], &m.to_le_bytes(), &[0; 4], &[6, 3, b's', b't', b'd']].concat();
+        for (vars, single, double) in [
+            (vec![], true, true),
+            (vec![1, 0, 0, 0x10], true, true),
+            ([&flags[..], &mode(0x5000_0020)].concat(), true, true),
+            ([&flags[..], &mode(0x0010_0000)].concat(), false, false),
+            (mode(4), true, false),
+        ] {
+            let mut p = vec![0; 11];
+            p.extend((vars.len() as u16).to_le_bytes());
+            p.extend(&vars);
+            p.extend(b"\0DROP TABLE a");
+            let got = decode_query(&p).unwrap();
+            let want = Escapes { single, double };
+            assert!(
+                matches!(&got, BinlogEvent::Query { escapes, query, .. } if *escapes == want && query == "DROP TABLE a"),
+                "{vars:?}: {got:?}"
+            );
+        }
     }
 
     #[test]

@@ -355,7 +355,7 @@ impl MysqlCdcProcessor {
                     self.targets.begin();
                 }
             }
-            BinlogEvent::Query { schema, query } => {
+            BinlogEvent::Query { schema, query, escapes } => {
                 let trimmed = query.trim();
                 if trimmed.eq_ignore_ascii_case("BEGIN") {
                     self.targets.begin();
@@ -369,7 +369,7 @@ impl MysqlCdcProcessor {
                     self.stats.truncates += 1;
                     self.apply_truncate(&table?.key(&schema))?;
                 } else {
-                    self.apply_ddl(&schema, &ddl::read(trimmed))?;
+                    self.apply_ddl(&schema, &ddl::read(trimmed, escapes))?;
                 }
             }
             BinlogEvent::Xid { .. } | BinlogEvent::XaPrepare { one_phase: true, .. } => {

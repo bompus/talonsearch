@@ -1,5 +1,6 @@
 //! Reads from a statement in the binlog which tables it empties or replaces without sending their rows.
 
+use crate::binlog::Escapes;
 use std::io;
 
 /// A table as a statement names it. Without `db`, it is in the database of the statement.
@@ -25,13 +26,20 @@ pub(crate) struct Ddl {
     pub dropped_database: Option<String>,
 }
 
+/// Whether `s` begins with a comment of the kind `-- x`. Without the gap, these are two signs.
+fn starts_dashes(s: &str) -> bool {
+    s.strip_prefix("--").is_some_and(|after| {
+        after.chars().next().is_none_or(|c| c.is_ascii_whitespace() || c.is_ascii_control())
+    })
+}
+
 /// Skips white space and comments.
 fn skip_gap(mut s: &str) -> &str {
     loop {
         s = s.trim_start();
         if let Some(rest) = s.strip_prefix("/*") {
             s = rest.split_once("*/").map_or("", |(_, after)| after);
-        } else if s.starts_with('#') || s.starts_with("-- ") {
+        } else if s.starts_with('#') || starts_dashes(s) {
             s = s.split_once('\n').map_or("", |(_, after)| after);
         } else {
             return s;
@@ -73,8 +81,27 @@ fn table_name(s: &str) -> Option<(Name, &str)> {
     Some((Name { db: Some(first), table }, rest))
 }
 
+/// Returns what follows the text or name that `s` begins with, in `quote`s.
+fn after_quoted(s: &str, quote: u8, escapes: bool) -> &str {
+    let b = s.as_bytes();
+    let mut i = 1;
+    while i < b.len() {
+        if b[i] == quote {
+            // A doubled quote stands for the quote itself.
+            if b.get(i + 1) != Some(&quote) {
+                return &s[i + 1..];
+            }
+            i += 1;
+        } else if b[i] == b'\\' && escapes {
+            i += 1;
+        }
+        i += 1;
+    }
+    ""
+}
+
 /// What is left of a statement.
-struct Reader<'a>(&'a str);
+struct Reader<'a>(&'a str, Escapes);
 
 impl Reader<'_> {
     /// Skips the next word if it is one of `words`, and not a quoted name.
@@ -113,24 +140,19 @@ impl Reader<'_> {
         let Some(first) = s.chars().next() else {
             return false;
         };
-        self.0 = if first == '\'' {
-            let mut escaped = false;
-            let end = s[1..].find(|c| {
-                let ends = c == '\'' && !escaped;
-                escaped = c == '\\' && !escaped;
-                ends
-            });
-            end.map_or("", |i| &s[i + 2..])
-        } else {
-            name(s).map_or(&s[first.len_utf8()..], |(_, rest)| rest)
+        self.0 = match first {
+            '\'' => after_quoted(s, b'\'', self.1.single),
+            '"' => after_quoted(s, b'"', self.1.double),
+            '`' => after_quoted(s, b'`', false),
+            _ => name(s).map_or(&s[first.len_utf8()..], |(_, rest)| rest),
         };
         true
     }
 }
 
-pub(crate) fn read(sql: &str) -> Ddl {
+pub(crate) fn read(sql: &str, escapes: Escapes) -> Ddl {
     let mut out = Ddl::default();
-    let mut r = Reader(sql);
+    let mut r = Reader(sql, escapes);
     if r.skip(&["DROP"]) {
         if r.skip(&["DATABASE", "SCHEMA"]) {
             r.skip_if_exists();
@@ -220,7 +242,7 @@ pub(crate) enum Xa {
 }
 
 pub(crate) fn read_xa(sql: &str) -> Option<Xa> {
-    let mut r = Reader(sql);
+    let mut r = Reader(sql, Escapes { single: true, double: true });
     if !r.skip(&["XA"]) {
         return None;
     }
@@ -234,7 +256,7 @@ pub(crate) fn read_xa(sql: &str) -> Option<Xa> {
 
 /// Reads the table from `TRUNCATE [TABLE] [db.]name`, or returns `None` for another statement.
 pub(crate) fn truncate_target(sql: &str) -> Option<io::Result<Name>> {
-    let mut r = Reader(sql);
+    let mut r = Reader(sql, Escapes { single: true, double: true });
     r.skip(&["TRUNCATE"]).then(|| {
         // `TRUNCATE table` empties a table only when a name follows, so the word is never the name.
         r.skip(&["TABLE"]);
@@ -255,6 +277,8 @@ pub(crate) fn truncate_target(sql: &str) -> Option<io::Result<Name>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ALL: Escapes = Escapes { single: true, double: true };
 
     fn shown(names: &[Name]) -> String {
         names.iter().map(|n| n.key("")).collect::<Vec<_>>().join(" ")
@@ -292,10 +316,52 @@ mod tests {
             ),
             ("INSERT INTO a VALUES ('DROP TABLE b')", "", ""),
         ] {
-            let ddl = read(sql);
+            let ddl = read(sql, ALL);
             assert_eq!((&*shown(&ddl.gone), &*shown(&ddl.replaced)), (gone, replaced), "{sql}");
         }
-        assert_eq!(read("DROP DATABASE IF EXISTS `s`").dropped_database.as_deref(), Some("s"));
+        assert_eq!(read("DROP DATABASE IF EXISTS `s`", ALL).dropped_database.as_deref(), Some("s"));
+    }
+
+    #[test]
+    fn a_text_is_no_part_of_the_statement() {
+        let names = Escapes { single: true, double: false };
+        let none = Escapes { single: false, double: false };
+        for (escapes, text) in [
+            (ALL, r#""\" TABLE b""#),
+            (ALL, r#""\" RENAME TO b""#),
+            (ALL, r#""" COMMENT " TABLE b""#),
+            (ALL, r#""x"" TABLE b""#),
+            (ALL, r#""\\" COMMENT " TABLE b""#),
+            (ALL, r#""' TABLE b""#),
+            (ALL, r"'\' TABLE b'"),
+            (ALL, "'' COMMENT ' TABLE b'"),
+            (ALL, "'x'' TABLE b'"),
+            (ALL, "'\" TABLE b'"),
+            (ALL, "'\\\u{e9}' COMMENT ' TABLE b'"),
+            (ALL, r"'', ADD `\` int COMMENT ' TABLE b'"),
+            (ALL, "'', ADD `x`` TABLE b` int"),
+            (ALL, "'open TABLE b"),
+            (names, r#"'', ADD "\" int COMMENT " TABLE b""#),
+            (names, r"'\' TABLE b'"),
+            (none, r"'\' COMMENT ' TABLE b'"),
+            (none, r#""\" COMMENT " TABLE b""#),
+        ] {
+            let sql = format!("ALTER TABLE a COMMENT {text}");
+            assert_eq!(read(&sql, escapes), Ddl::default(), "{sql}");
+            if !text.contains("open") {
+                let ddl = read(&format!("{sql}, RENAME c"), escapes);
+                assert_eq!((&*shown(&ddl.gone), &*shown(&ddl.replaced)), (".a", ".c"), "{sql}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_comment_is_no_part_of_the_statement() {
+        for comment in ["-- TABLE b", "--\tTABLE b", "--\n", "--", "# TABLE b", "/* TABLE b */"] {
+            let sql = format!("ALTER TABLE a ENGINE InnoDB {comment}");
+            assert_eq!(read(&sql, ALL), Ddl::default(), "{sql}");
+        }
+        assert_eq!(shown(&read("ALTER TABLE a RENAME --\n b", ALL).replaced), ".b");
     }
 
     #[test]
