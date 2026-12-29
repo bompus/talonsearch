@@ -105,6 +105,10 @@ pub unsafe extern "C" fn talon_bunzstd_packer_new(
     dict: *const u8,
     dict_len: usize,
 ) -> *mut Packer {
+    // build.ts only builds the parsers for this level.
+    if level != 9 {
+        return ptr::null_mut();
+    }
     // ZSTD_c_windowLog, ZSTD_c_hashLog and ZSTD_c_chainLog.
     const TABLE_SIZES: [u32; 3] = [101, 102, 103];
     let dict = unsafe { slice::from_raw_parts(dict, dict_len) };

@@ -70,7 +70,7 @@ Stored documents are packed with the C zstd, or on Linux x86-64 with that of Bun
 
 - `cargo build` and `cargo test` use C, and need nothing else.
 - `bun run build:native`, `bun run check` (for the client tests) and `scripts/install-local.sh` use Bun's if they can build it, and say what is missing if they cannot. The first build downloads its source and takes about a minute; after that it comes from `~/.cache/talonsearch/bun-zstd`.
-- `bun native/bun-zstd/build.ts` builds it, installs the Rust nightly it needs with `rustup`, and prints the folder of the library.
+- `bun native/bun-zstd/build.ts` builds it, installs the Rust nightly and its `rust-src` component with `rustup`, and prints the folder of the library.
 - `TALONSEARCH_BUN_ZSTD` decides for all of them: that folder, or an empty value for C. With a folder that does not work, the build fails.
 
 The Rust tests with each:

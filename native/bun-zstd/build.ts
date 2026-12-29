@@ -123,6 +123,23 @@ export async function buildLibrary(
       }
       await run(work, "rustup", ...install);
     }
+    // Build this library's own std with unwinding but without a backtrace symbolizer.
+    const components = await run(
+      work,
+      "rustup",
+      "component",
+      "list",
+      "--installed",
+      "--toolchain",
+      toolchain,
+    );
+    if (!components.split("\n").includes("rust-src")) {
+      const add = ["component", "add", "rust-src", "--toolchain", toolchain];
+      if (ifPossible) {
+        return without(`to get the Rust sources, run: rustup ${add.join(" ")}`);
+      }
+      await run(work, "rustup", ...add);
+    }
     console.error(`Building Bun's zstd at ${commit.slice(0, 9)} with ${toolchain}`);
     await run(bun, "git", "sparse-checkout", "set", "src", "scripts/build");
     await run(bun, "git", "checkout", "-q", "FETCH_HEAD");
@@ -157,7 +174,15 @@ export async function buildLibrary(
       fs.writeFileSync(path.join(here, "BUN_COMMIT"), `${commit}\n`);
       console.error(`https://github.com/oven-sh/bun/compare/${before}...${commit}`);
     }
-    const rust = ["build", "--release", "--locked", "--target", target];
+    const rust = [
+      "build",
+      "-Zbuild-std=std,panic_unwind",
+      "-Zbuild-std-features=panic-unwind",
+      "--release",
+      "--locked",
+      "--target",
+      target,
+    ];
     const bindings = path.join(bun, "src/jsc/bindings");
     // Highway compiles this code for SSE2, SSSE3 and AVX2 here. Bun's own build has no copy for SSE2,
     // because Bun needs a newer processor than these programs do. Without the one for SSSE3, each
@@ -169,6 +194,45 @@ export async function buildLibrary(
       const list = match(code, /(#define HWY_DISABLED_TARGETS \()/, `the processors of ${name}`);
       fs.writeFileSync(file, code.replace(list, `${list}HWY_SSSE3 | `));
     }
+    // Level 9 uses Lazy in every size class. It needs the brief and linked parsers only.
+    // Check the pinned source before dropping the optimal parser for both vector targets.
+    const encoder = path.join(bun, "src/zstd/encoder");
+    const levels = fs.readFileSync(path.join(encoder, "levels.rs"), "utf8");
+    const rows = [...levels.matchAll(/\(\[[\d, ]+\], (\w+)\),/g)];
+    if (rows.length !== 4 * 23 || [0, 1, 2, 3].some((i) => rows[i * 23 + 9]?.[1] !== "Lazy")) {
+      throw new Error("Check the parsers used at level 9 in Bun's levels.rs");
+    }
+    const ladder = path.join(bindings, "highway_zstd_ladder.cpp");
+    const source = fs.readFileSync(ladder, "utf8");
+    const optimal = match(
+      source,
+      /(if \(r->parser < kOptimalOfOne\)\s+(return [^;]+;)\s+return [^;]*SearchOptimal[^;]*;)/,
+      "the optimal parser",
+    );
+    fs.writeFileSync(
+      ladder,
+      source.replace(
+        optimal,
+        match(optimal, /(return [^;]*SearchLinked[^;]*;)/, "the linked parser"),
+      ),
+    );
+
+    // The caller supplies whole blocks and never requests workers. Keep the worker code
+    // type-checked when Bun changes, but let the compiler discard it.
+    const stream = path.join(encoder, "stream.rs");
+    const codeOfStream = fs.readFileSync(stream, "utf8");
+    const start = match(codeOfStream, /(if self\.request\.workers > 0)/, "the worker count");
+    const step = match(
+      codeOfStream,
+      /(frame\.step\(&mut self\.pool, input, out, directive\)\?)/,
+      "the worker call",
+    );
+    fs.writeFileSync(
+      stream,
+      codeOfStream
+        .replace(start, "if false && self.request.workers > 0")
+        .replace(step, `if false { ${step} } else { return Err(Error::Internal) }`),
+    );
     const compilers = [run(crate, "rustup", ...cargo, ...rust)];
 
     const objects = [
