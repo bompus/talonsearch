@@ -116,7 +116,7 @@ fn main() -> std::io::Result<()> {
 
 ### Kotlin on Android
 
-Needs the Android SDK with NDK 27.1.12297006, Java 17, and an app for Android 7.0 (API 24) or later. This makes one package for ARM64 and x86-64, and copies it into your app:
+Download `talonsearch-android-v<version>.aar` (for ARM64 and x86-64, Android 7.0 / API 24 or later) from the GitHub Release and copy it into `app/libs/`, or build it from source with the Android SDK (NDK 27.1.12297006) and Java 17:
 
 ```bash
 cd ~/talonsearch
@@ -130,7 +130,7 @@ cp packages/android/build/outputs/aar/talonsearch-release.aar ~/MyApp/app/libs/
 ```kotlin
 // app/build.gradle.kts
 dependencies {
-    implementation(files("libs/talonsearch-release.aar"))
+    implementation(files("libs/talonsearch-android-v0.1.0.aar")) // or talonsearch-release.aar when built from source
 }
 ```
 

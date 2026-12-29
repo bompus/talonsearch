@@ -47,6 +47,7 @@ function setup() {
     add(`npm-types/${name}.d.ts`);
   }
   add("npm-wasm/talonsearch.wasm");
+  add(`release-android/talonsearch-android-v${pkg.version}.aar`);
   for (const [platform, library] of Object.entries(PLATFORMS)) {
     add(`npm-${platform}/${library}`);
     add(`release-${platform}/talonsearch-v${pkg.version}-${platform}.tar.gz`);
@@ -190,10 +191,13 @@ test("takes the release files by name", () => {
   add("release-linux-x64/--repo=example.tar.gz");
   const { code, files } = run("release");
   expect(code).toBe(0);
-  expect(files).toEqual([
-    ...WHEELS,
-    ...Object.keys(PLATFORMS).map((p) => `talonsearch-v${pkg.version}-${p}.tar.gz`),
-  ]);
+  expect(files).toEqual(
+    [
+      ...WHEELS,
+      `talonsearch-android-v${pkg.version}.aar`,
+      ...Object.keys(PLATFORMS).map((p) => `talonsearch-v${pkg.version}-${p}.tar.gz`),
+    ].toSorted(),
+  );
 });
 
 test("takes the wheels by name", () => {
@@ -224,6 +228,7 @@ test("refuses a file that is not the one its job made", () => {
     ["libraries", "npm-win32-x64/talonsearch_ffi.dll"],
     ["image", `release-linux-arm64/talonsearch-v${pkg.version}-linux-arm64.tar.gz`],
     ["wheels", `release-python/${WHEELS[0]}`],
+    ["release", `release-android/talonsearch-android-v${pkg.version}.aar`],
     ["release", `release-darwin-x64/talonsearch-v${pkg.version}-darwin-x64.tar.gz`],
   ] as const) {
     const { dir, add, digests, run } = setup();
@@ -268,6 +273,7 @@ test.skipIf(process.platform === "win32")("refuses a link and a missing file", (
     ["npm", "npm-linux-x64"],
     ["npm", ""],
     ["wheels", `release-python/${WHEELS[0]}`],
+    ["release", `release-android/talonsearch-android-v${pkg.version}.aar`],
     ["release", `release-python/${WHEELS[0]}`],
   ] as const) {
     const { dir, digests, run } = setup();

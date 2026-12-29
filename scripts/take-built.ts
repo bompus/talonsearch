@@ -171,4 +171,7 @@ if (what === "npm") {
   for (const platform of what === "image" ? [] : WHEELS) {
     take("release-python", `talonsearch-${pythonVersion}-py3-none-${platform}.whl`, dir);
   }
+  if (what === "release") {
+    take("release-android", `talonsearch-android-v${pkg.version}.aar`, dir);
+  }
 }

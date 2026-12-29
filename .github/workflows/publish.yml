@@ -1,8 +1,7 @@
 name: Publish
 
-# Runs on version tags `v*`. `verify` and `build-native` run the dependencies and can only read.
-# `build-wasm` and `build-wheels` can only read too. The first makes the engine for browsers and
-# installs nothing, the second nothing but a setuptools with a recorded hash.
+# Runs on version tags `v*`. `verify`, `build-native`, `build-wasm`, `build-android`, and `build-wheels`
+# can only read. `build-wasm` installs nothing, `build-wheels` nothing but a setuptools with a recorded hash.
 # `publish-npm` and `publish-pypi` can publish there (OIDC trusted publishing), `publish-image` can
 # push the server's image to ghcr.io, and `github-release` can write to the repository. Those four
 # install no packages: scripts/take-built.ts of the tagged commit makes what they publish, the
@@ -227,6 +226,51 @@ jobs:
           path: packages/talonsearch/dist/talonsearch.wasm
           if-no-files-found: error
 
+  build-android:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    outputs:
+      sha256s: ${{ steps.sha256s.outputs.sha256s }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Ensure Android NDK matching build.gradle.kts
+        run: |
+          set -euo pipefail
+          ndk_ver=$(sed -n 's/^ *ndkVersion = "\(.*\)"$/\1/p' packages/android/build.gradle.kts)
+          if [ -z "$ndk_ver" ]; then
+            echo "::error::could not read ndkVersion from packages/android/build.gradle.kts"
+            exit 1
+          fi
+          if [ ! -d "$ANDROID_HOME/ndk/$ndk_ver" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;$ndk_ver" >/dev/null
+          fi
+      - run: rustup target add aarch64-linux-android x86_64-linux-android
+      - name: Build Android AAR
+        run: |
+          set -euo pipefail
+          if [ -n "${JAVA_HOME_17_X64:-}" ]; then
+            export JAVA_HOME="$JAVA_HOME_17_X64"
+            export PATH="$JAVA_HOME/bin:$PATH"
+          fi
+          bash scripts/build-android.sh
+          version="${GITHUB_REF_NAME#v}"
+          mkdir -p dist/android
+          cp packages/android/build/outputs/aar/talonsearch-release.aar "dist/android/talonsearch-android-v${version}.aar"
+      - name: Say what is uploaded
+        id: sha256s
+        run: |
+          set -euo pipefail
+          list=$(bash scripts/sha256s.sh release-android dist/android/*)
+          echo "sha256s=$list" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-android
+          path: dist/android/
+          if-no-files-found: error
+
   build-wheels:
     needs: build-native
     runs-on: ubuntu-latest
@@ -428,7 +472,7 @@ jobs:
           fi
 
   github-release:
-    needs: [build-native, build-wheels, publish-npm, publish-pypi, publish-image]
+    needs: [build-native, build-android, build-wheels, publish-npm, publish-pypi, publish-image]
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -448,7 +492,7 @@ jobs:
           path: ${{ runner.temp }}/built
       - name: Take the release files
         env:
-          SHA256S: ${{ toJSON(needs.build-native.outputs) }} ${{ needs.build-wheels.outputs.sha256s }}
+          SHA256S: ${{ toJSON(needs.build-native.outputs) }} ${{ needs.build-android.outputs.sha256s }} ${{ needs.build-wheels.outputs.sha256s }}
         run: node scripts/take-built.ts release "$RUNNER_TEMP/built" staged
       - name: Create GitHub Release with SHA256SUMS
         env:
