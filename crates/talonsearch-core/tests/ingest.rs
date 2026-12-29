@@ -298,6 +298,49 @@ fn a_customer_comes_back_as_it_was_sent_and_never_unasked() {
     assert_eq!(get(&eng, "a").get("account_id"), None);
 }
 
+fn batch(name: &str) -> (TempDir, TalonEngine, Vec<Value>) {
+    let dir = TempDir::new(name);
+    let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
+    let docs: Vec<_> = (1..=100).map(|id| json!({"id": id, "title": "old"})).collect();
+    upsert(&eng, &Value::Array(docs)).unwrap();
+    eng.flush_l0(1).unwrap();
+    let patches = (1..=100).rev().map(|id| json!({"id": id, "title": "new"})).collect();
+    (dir, eng, patches)
+}
+
+#[test]
+fn repeated_updates_see_the_previous_patch() {
+    let (_dir, eng, mut patches) = batch("repeat");
+    patches.push(json!({"id": 81, "body": "added"}));
+    patches.push(json!({"id": 81, "title": "last"}));
+    assert_eq!(update(&eng, &Value::Array(patches)).unwrap(), (102, vec![]));
+    assert_eq!(get(&eng, "81"), json!({"id": 81, "body": "added", "title": "last"}));
+}
+
+#[test]
+fn missing_updates_keep_their_places() {
+    let (_dir, eng, mut patches) = batch("missing");
+    for at in [2, 94] {
+        patches[at] = json!({"id": 101, "title": "missing"});
+    }
+    assert_eq!(update(&eng, &Value::Array(patches)).unwrap(), (98, vec![2, 94]));
+    assert_eq!(get(&eng, "98")["title"], "old");
+    assert_eq!(get(&eng, "99")["title"], "new");
+}
+
+#[test]
+fn a_refused_update_reports_the_first_error_and_writes_nothing() {
+    let (_dir, eng, mut patches) = batch("refused");
+    patches[5] = json!({"id": 95, "title": {"bad": true}});
+    patches[90] = json!({"id": 10, "title": {"bad": true}});
+    let expected = update(&eng, &json!(&patches[..6])).unwrap_err();
+    assert!(expected.contains("document 6"), "{expected}");
+    assert_eq!(update(&eng, &Value::Array(patches)).unwrap_err(), expected);
+    for id in 1..=100 {
+        assert_eq!(eng.get_doc(id).unwrap().unwrap().title, "old");
+    }
+}
+
 #[test]
 fn update_works_on_plain_indexes() {
     let dir = TempDir::new("plain_update");

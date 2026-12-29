@@ -228,6 +228,24 @@ impl EngineCore {
         let snap = self.snap.load();
         let mut order: Vec<u64> = Vec::new();
         let mut docs: FxHashMap<u64, DocInput> = FxHashMap::default();
+        // Read each stored block once for large batches, then apply patches in input order.
+        // If a block is damaged, retry in input order so an earlier invalid patch still wins.
+        let mut loaded = if patches.len() >= 64 {
+            let mut ids: Vec<_> = patches.iter().map(|p| p.id).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            let mut found = FxHashMap::default();
+            self.each_doc(&ids, |place, doc| {
+                if let Some(doc) = doc {
+                    found.insert(ids[place], doc);
+                }
+                true
+            })
+            .ok()
+            .map(|()| found)
+        } else {
+            None
+        };
         let mut report = UpdateReport::default();
         for (i, p) in patches.iter().enumerate() {
             let doc = match docs.entry(p.id) {
@@ -239,7 +257,12 @@ impl EngineCore {
                     continue;
                 }
                 std::collections::hash_map::Entry::Vacant(e) => {
-                    match Self::get_doc_in_snap(&snap, p.id)? {
+                    let stored = match &mut loaded {
+                        Some(found) if found.get(&p.id).is_some_and(|d| d.key != p.key) => None,
+                        Some(found) => found.remove(&p.id),
+                        None => Self::get_doc_in_snap(&snap, p.id)?,
+                    };
+                    match stored {
                         Some(d) if d.key == p.key => {
                             order.push(p.id);
                             e.insert(d)
