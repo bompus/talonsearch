@@ -148,6 +148,7 @@ if (import.meta.main) {
         if (held !== c.docs.length) {
           throw new Error(`${name} holds ${held} documents, not ${c.docs.length}`);
         }
+        await engine.setTypos?.(c.name, true);
         const on = await score(engine, c, s, true);
         await engine.setTypos?.(c.name, false);
         scores[c.name] = { on, off: await score(engine, c, s, false) };

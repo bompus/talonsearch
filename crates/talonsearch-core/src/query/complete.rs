@@ -107,6 +107,69 @@ pub(super) fn count(seg: &MmapSegment, allowed: &RoaringBitmap, word: TermMeta) 
     ((share * allowed.len() as f64).min(f64::from(word.df)), places)
 }
 
+/// Like [`count`], but keeps advancing past `STEPS` while no allowed document has matched yet,
+/// so a sparse or non-contiguous filter never reports zero when a match exists later in the list.
+pub(super) fn count_any(
+    seg: &MmapSegment,
+    allowed: &RoaringBitmap,
+    word: TermMeta,
+    ticks: &Ticks<'_>,
+) -> f64 {
+    let bp = BitPacker4x::new();
+    let mut cursor = PostingCursor::new(&seg.postings, ScoredMeta::with_global_idf(0, word, 1.0));
+    let (mut doc, mut n, mut steps) = (0u32, 0.0f64, 0usize);
+    while steps < STEPS || n == 0.0 {
+        if steps >= STEPS {
+            ticks.tick(1);
+        }
+        steps += 1;
+        let at = cursor.advance_to(bp, doc);
+        let next = if allowed.contains(at) { Some(at) } else { allowed.range(at..).next() };
+        let Some(next) = next else {
+            return n;
+        };
+        doc = next;
+        if next == at {
+            n += 1.0;
+            doc += 1;
+        }
+    }
+    let share = n / allowed.rank(doc - 1) as f64;
+    (share * allowed.len() as f64).min(f64::from(word.df))
+}
+
+/// Like [`count_any`], but without a filter, skipping only deleted documents.
+pub(super) fn count_live(
+    seg: &MmapSegment,
+    deleted: &SegmentTombstones,
+    word: TermMeta,
+    ticks: &Ticks<'_>,
+) -> f64 {
+    if deleted.is_empty() {
+        return f64::from(word.df);
+    }
+    let bp = BitPacker4x::new();
+    let mut cursor = PostingCursor::new(&seg.postings, ScoredMeta::with_global_idf(0, word, 1.0));
+    let (mut doc, mut n, mut seen, mut steps) = (0u32, 0.0f64, 0u32, 0usize);
+    while steps < STEPS || n == 0.0 {
+        if steps >= STEPS {
+            ticks.tick(1);
+        }
+        steps += 1;
+        let at = cursor.advance_to(bp, doc);
+        if at == u32::MAX {
+            return n;
+        }
+        seen += 1;
+        if !deleted.contains(at) {
+            n += 1.0;
+        }
+        doc = at + 1;
+    }
+    let share = n / f64::from(seen);
+    (share * f64::from(word.df)).min(f64::from(word.df))
+}
+
 /// The words of one segment that could complete the search, those that most documents have first.
 struct Words<'a> {
     at: (usize, usize),

@@ -931,6 +931,7 @@ fn rank(
 
     let mut pattern_stems: Vec<Searched> = Vec::new();
     let mut combined_parts = None;
+    let mut term_idfs: Option<Vec<f32>> = None;
     let (highlight_stems, highlight_mode, want_highlight) = match &req.query {
         QueryKind::Terms { terms, require_all, field_mask, highlight } => {
             let mut groups = Vec::new();
@@ -1316,6 +1317,9 @@ fn rank(
                 if let Some(fc) = l0_fc {
                     merged_facets.add_memory(fc, clock);
                 }
+            }
+            if req.explain && !global_idfs.is_empty() {
+                term_idfs = Some(global_idfs);
             }
             (flat_stems, HighlightMode::Terms, *highlight)
         }
@@ -1744,7 +1748,7 @@ fn rank(
         many::parts_of_stems(&[part], req, &highlight_stems, &pattern_stems)
     };
     let words = SearchedWords {
-        idfs: weights.filter(|_| req.explain).map(|w| w.of(&highlight_stems)),
+        idfs: term_idfs.or_else(|| weights.filter(|_| req.explain).map(|w| w.of(&highlight_stems))),
         highlight_stems,
         highlight_mode,
         want_highlight,

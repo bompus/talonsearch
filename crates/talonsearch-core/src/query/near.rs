@@ -136,6 +136,38 @@ fn plain_words<'a>(query: &'a QueryKind) -> Vec<&'a String> {
     lists.into_iter().flat_map(words).collect()
 }
 
+/// The plain all-fields word list of `query`, including the sole-`all` `Combined` wrapper that
+/// `combined::simplified` keeps when `explain: true`.
+fn plain_terms(query: &QueryKind) -> Option<&[String]> {
+    match query {
+        QueryKind::Terms { terms, field_mask: FieldMask::All, .. } => Some(terms),
+        QueryKind::Combined { all, any, none, prefer, .. }
+            if any.is_empty() && none.is_empty() && prefer.is_empty() && all.len() == 1 =>
+        {
+            match &all[0] {
+                QueryKind::Terms { terms, field_mask: FieldMask::All, .. } => Some(terms),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn plain_terms_mut(query: &mut QueryKind) -> Option<&mut Vec<String>> {
+    match query {
+        QueryKind::Terms { terms, field_mask: FieldMask::All, .. } => Some(terms),
+        QueryKind::Combined { all, any, none, prefer, .. }
+            if any.is_empty() && none.is_empty() && prefer.is_empty() && all.len() == 1 =>
+        {
+            match &mut all[0] {
+                QueryKind::Terms { terms, field_mask: FieldMask::All, .. } => Some(terms),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Counts documents that a filter allows.
 struct Counts<'a> {
     parts: &'a [Part<'a>],
@@ -145,8 +177,27 @@ struct Counts<'a> {
 }
 
 impl Counts<'_> {
-    /// In about how many documents in segments a stem is.
+    fn has_tombstones(&self) -> bool {
+        self.parts.iter().any(|p| p.tombstones.iter().any(|t| !t.is_empty()))
+    }
+
+    /// In about how many live documents in segments a stem is.
     fn in_segments(&self, stem: &str) -> u64 {
+        if self.filter.is_empty() {
+            let segments = self.parts.iter().flat_map(|part| {
+                part.segments
+                    .iter()
+                    .zip(part.tombstones)
+                    .map(move |(seg, gone)| (seg, gone, part.clock))
+            });
+            return segments
+                .filter_map(|(seg, gone, clock)| {
+                    let (_, word) = seg.dict().lookup_term(stem)?;
+                    let ticks = Ticks::new(clock);
+                    Some(complete::count_live(seg, gone, word, &ticks).ceil() as u64)
+                })
+                .sum();
+        }
         let allowed = self.allowed.get_or_init(|| {
             let of = |part: &Part<'_>| {
                 let ticks = Ticks::new(part.clock);
@@ -155,10 +206,12 @@ impl Counts<'_> {
             };
             self.parts.iter().map(of).collect()
         });
-        let segments = self.parts.iter().flat_map(|part| part.segments);
-        let found = segments.zip(allowed.iter().flatten()).filter_map(|(seg, allowed)| {
+        let segments =
+            self.parts.iter().flat_map(|part| part.segments.iter().map(move |s| (s, part.clock)));
+        let found = segments.zip(allowed.iter().flatten()).filter_map(|((seg, clock), allowed)| {
             let (_, word) = seg.dict().lookup_term(stem)?;
-            Some(complete::count(seg, allowed, word).0.ceil() as u64)
+            let ticks = Ticks::new(clock);
+            Some(complete::count_any(seg, allowed, word, &ticks).ceil() as u64)
         });
         found.sum()
     }
@@ -173,41 +226,62 @@ impl Counts<'_> {
         }
         counts
     }
+
+    /// In about how many live documents `stem` appears across memory and segments, respecting `filter`.
+    fn live(&self, stem: &str) -> u64 {
+        let mem = if self.filter.is_empty() {
+            self.parts.iter().map(|p| u64::from(p.l0.term_df(stem))).sum()
+        } else {
+            self.in_memory(&[stem.to_owned()]).get(stem).copied().unwrap_or_default()
+        };
+        mem + self.in_segments(stem)
+    }
 }
 
 /// The two words of one that was run together, where documents have them side by side.
 fn apart(
     parts: &[Part<'_>],
     schema: &IndexSchema,
-    filter: &FilterSpec,
+    req: &SearchRequest,
+    excluded: &[String],
     word: &str,
 ) -> io::Result<Option<[String; 2]>> {
     let analyzer = Analyzer::new(schema.language);
-    let having = |w: &str| documents(parts, &analyzer.stem_owned(w));
+    let having = |w: &str| {
+        let stem = analyzer.stem_owned(w);
+        if excluded.contains(&stem) {
+            0
+        } else {
+            documents(parts, &stem)
+        }
+    };
     let of = |at: usize| (having(&word[..at]).min(having(&word[at..])), at);
-    let Some((docs, at)) = (3..=word.len().saturating_sub(3)).map(of).max() else {
-        return Ok(None);
-    };
-    if docs < BESIDE {
-        return Ok(None);
+    let mut splits: Vec<(u64, usize)> =
+        (3..=word.len().saturating_sub(3)).map(of).filter(|&(docs, _)| docs >= BESIDE).collect();
+    splits.sort_unstable_by(|a, b| b.cmp(a));
+    for (_, at) in splits {
+        let two = [word[..at].to_owned(), word[at..].to_owned()];
+        let phrase = SearchRequest {
+            query: QueryKind::Phrase {
+                terms: two.to_vec(),
+                slop: 0,
+                open_start: false,
+                open_end: false,
+                field_mask: FieldMask::All,
+                highlight: false,
+            },
+            filter: req.filter.clone(),
+            exclude_terms: req.exclude_terms.clone(),
+            need_exact_total: true,
+            limit: 1,
+            ..SearchRequest::default()
+        };
+        let found = search_parts(parts, schema, &phrase, false, false)?;
+        if found.total_hits >= BESIDE {
+            return Ok(Some(two));
+        }
     }
-    let two = [word[..at].to_owned(), word[at..].to_owned()];
-    let phrase = SearchRequest {
-        query: QueryKind::Phrase {
-            terms: two.to_vec(),
-            slop: 0,
-            open_start: false,
-            open_end: false,
-            field_mask: FieldMask::All,
-            highlight: false,
-        },
-        filter: filter.clone(),
-        need_exact_total: true,
-        limit: 1,
-        ..SearchRequest::default()
-    };
-    let found = search_parts(parts, schema, &phrase, false, false)?;
-    Ok((found.total_hits >= BESIDE).then_some(two))
+    Ok(None)
 }
 
 /// The best words near `word`, which `typed` documents have. `fewest` documents have each.
@@ -219,10 +293,11 @@ fn nearest(
     taken: &[String],
     (fewest, most): (u64, f32),
 ) -> Vec<Candidate> {
+    let min_docs = fewest.max(1);
     let mut found: BTreeMap<String, (String, f32)> = BTreeMap::new();
     for w in near_words(parts, word, if word.len() >= TWO_EDITS { 2 } else { 1 }) {
         let stem = analyzer.stem_owned(&w);
-        if taken.contains(&stem) || documents(parts, &stem) < fewest {
+        if taken.contains(&stem) || documents(parts, &stem) < min_docs {
             continue;
         }
         let cost = cost(word.as_bytes(), w.as_bytes());
@@ -231,6 +306,7 @@ fn nearest(
         }
     }
     let is_filtered = !counts.filter.is_empty();
+    let check_live = is_filtered || counts.has_tombstones();
     let stems: Vec<String> = found.keys().filter(|_| is_filtered).cloned().collect();
     let in_memory = counts.in_memory(&stems);
     // Of those that cost the same, the most common first.
@@ -246,9 +322,13 @@ fn nearest(
         if best.get(MOST_NEAR - 1).is_some_and(|last| last.rank <= c.rank) {
             break;
         }
-        if is_filtered {
-            let docs =
-                counts.in_segments(&c.stem) + in_memory.get(&c.stem).copied().unwrap_or_default();
+        if check_live {
+            let mem = if is_filtered {
+                in_memory.get(&c.stem).copied().unwrap_or_default()
+            } else {
+                parts.iter().map(|p| u64::from(p.l0.term_df(&c.stem))).sum()
+            };
+            let docs = counts.in_segments(&c.stem) + mem;
             if docs == 0 {
                 continue;
             }
@@ -272,9 +352,11 @@ pub(super) fn find(
     let rare = RARE.max(all / SHARE);
     let typed = plain_words(&req.query);
     let words: Vec<String> = typed.iter().map(|w| lowercase(w)).collect();
+    let excluded: Vec<String> = req.exclude_terms.iter().map(|w| analyzer.stem_owned(w)).collect();
     let mut taken: Vec<String> = words.iter().map(|w| analyzer.stem_owned(w)).collect();
-    taken.extend(req.exclude_terms.iter().map(|w| analyzer.stem_owned(w)));
-    let is_plain = matches!(req.query, QueryKind::Terms { .. });
+    taken.extend(excluded.iter().cloned());
+    let is_plain = plain_terms(&req.query).is_some();
+    let counts = Counts { parts, filter: &req.filter, allowed: OnceCell::new() };
     let mut out = Found::default();
     let mut split: Vec<(&String, [String; 2])> = Vec::new();
     let mut joined: Vec<String> = Vec::new();
@@ -290,19 +372,18 @@ pub(super) fn find(
             continue;
         }
         let stem = analyzer.stem_owned(&one);
-        if documents(parts, &stem) == 0 {
+        if taken.contains(&stem) || counts.live(&stem) == 0 {
             continue;
         }
-        for w in two {
-            out.near.entry(w.clone()).or_default().push((stem.clone(), EDIT));
-        }
-        joined.push(one.clone());
         if let Some(similar) = shown(parts, schema, &req.filter, &one, one.clone())? {
+            for w in two {
+                out.near.entry(w.clone()).or_default().push((stem.clone(), EDIT));
+            }
+            joined.push(one.clone());
             let word = typed.iter().map(|w| w.to_lowercase()).collect::<Vec<_>>().join(" ");
             out.similar.push(SimilarWords { word, similar: vec![similar] });
         }
     }
-    let counts = Counts { parts, filter: &req.filter, allowed: OnceCell::new() };
     let is_alone = words.len() == 1;
     let mut looked_for: Vec<&String> = Vec::new();
     for (typed, word) in typed.iter().zip(&words) {
@@ -325,7 +406,7 @@ pub(super) fn find(
         }
         looked_for.push(word);
         if docs == 0 && is_plain {
-            if let Some(two) = apart(parts, schema, &req.filter, word)? {
+            if let Some(two) = apart(parts, schema, req, &excluded, word)? {
                 let similar = vec![two.join(" ")];
                 out.similar.push(SimilarWords { word: typed.to_lowercase(), similar });
                 split.push((word, two));
@@ -353,7 +434,7 @@ pub(super) fn find(
     }
     if !split.is_empty() {
         let mut req = req.clone();
-        if let QueryKind::Terms { terms, .. } = &mut req.query {
+        if let Some(terms) = plain_terms_mut(&mut req.query) {
             let split = |t: &String| match split.iter().find(|(w, _)| **w == lowercase(t)) {
                 Some((_, two)) => two.to_vec(),
                 None => vec![t.clone()],
