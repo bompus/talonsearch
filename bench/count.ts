@@ -143,7 +143,7 @@ function load(library: string) {
   }).symbols;
 }
 
-function readBuildInfo(library: string): BuildIdentity {
+export function readBuildInfo(library: string): BuildIdentity {
   const ptr = load(library).talon_build_info() as Pointer | null;
   if (!ptr) {
     throw new Error(`${library}: talon_build_info() returned null`);
@@ -314,8 +314,26 @@ function upperQuarter(rounds: number[]): number {
   return rounds.toSorted((a, b) => a - b)[Math.round((rounds.length - 1) * 0.75)]!;
 }
 
+/** Row-aware memory ceiling check shared by confirmation rounds and the final verdict. */
+export function isOverMemory(
+  before: number,
+  after: number,
+  row: string,
+  accepted?: AcceptedLimits,
+): boolean {
+  const pct = accepted?.memory[row];
+  if (pct !== undefined) {
+    return after > before * (1 + pct / 100) && after > before + 4;
+  }
+  return usesMoreMemory(before, after);
+}
+
 /** The most memory of each row with each library. The libraries take turns, so that others disturb both. */
-function memoryOf(libraries: readonly string[], tmp: string): Counts[] {
+function memoryOf(
+  libraries: readonly string[],
+  tmp: string,
+  isOver: (before: number, after: number, row: string) => boolean,
+): Counts[] {
   const index = path.join(tmp, "index");
   // Not all work of an import is in the threads that it is told to use.
   const withThreads = ["env", `RAYON_NUM_THREADS=${THREADS}`];
@@ -338,7 +356,7 @@ function memoryOf(libraries: readonly string[], tmp: string): Counts[] {
       }
       then[row] = upperQuarter(all[0]);
       now[row] = upperQuarter(all[1]);
-      return usesMoreMemory(then[row], now[row]);
+      return isOver(then[row], now[row], row);
     };
     // What is there by chance goes away with more rounds.
     if (measure(MEMORY_ROUNDS)) {
@@ -459,6 +477,9 @@ function compare(older: string, options: CompareOptions): boolean {
     if (accepted) {
       throw new Error("--record cannot be combined with --accepted");
     }
+    if (noBuild || options.library) {
+      throw new Error("--record cannot be combined with --no-build or --lib");
+    }
     if (limit > COUNT_LIMIT_PERCENT) {
       throw new Error(
         `--record requires --limit <= ${COUNT_LIMIT_PERCENT} (got ${limit}); document accepted regressions under accepted in last-release.json instead`,
@@ -509,18 +530,9 @@ function compare(older: string, options: CompareOptions): boolean {
     0,
   );
   writeShortDocuments(tmp);
-  const memory = show(
-    "most memory, MiB",
-    memoryOf(libraries, tmp),
-    (then, now, name) => {
-      const pct = accepted?.memory[name];
-      if (pct !== undefined) {
-        return now > then * (1 + pct / 100) && now > then + 4;
-      }
-      return usesMoreMemory(then, now);
-    },
-    1,
-  );
+  const checkMemory = (then: number, now: number, name: string) =>
+    isOverMemory(then, now, name, accepted);
+  const memory = show("most memory, MiB", memoryOf(libraries, tmp, checkMemory), checkMemory, 1);
   if (resolvedRecord) {
     const saved = recordLastReleaseSection(
       root,
@@ -574,18 +586,24 @@ if (import.meta.main) {
   let acceptedFile: string | undefined;
   let baseRef: string | undefined;
   let record: { file?: string } | undefined;
+  const requireValue = (flag: string, next: string | undefined): string => {
+    if (!next || next.startsWith("-")) {
+      throw new Error(`${flag} requires a value`);
+    }
+    return next;
+  };
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
     if (arg === "--limit") {
-      limit = Number(args[++i]);
+      limit = Number(requireValue(arg, args[++i]));
     } else if (arg === "--lib") {
-      library = args[++i];
+      library = requireValue(arg, args[++i]);
     } else if (arg === "--no-build") {
       noBuild = true;
     } else if (arg === "--accepted") {
-      acceptedFile = args[++i];
+      acceptedFile = requireValue(arg, args[++i]);
     } else if (arg === "--base-ref") {
-      baseRef = args[++i];
+      baseRef = requireValue(arg, args[++i]);
     } else if (arg === "--record") {
       record = {};
     } else if (arg.startsWith("--record=")) {

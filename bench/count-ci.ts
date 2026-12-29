@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { hasOwnTemp, runInOwnTemp } from "../scripts/own-temp.ts";
 import { withoutGitVariables } from "../scripts/git-env.ts";
+import { readBuildInfo } from "./count.ts";
 
 const root = path.resolve(import.meta.dir, "..");
 const acceptedFile = path.join(import.meta.dir, "count-accepted.json");
@@ -75,6 +76,23 @@ function buildFfi(dir: string, targetDir: string, gitSha: string, bunZstd: strin
   return path.join(targetDir, "release", "libtalonsearch_ffi.so");
 }
 
+/** Checks whether a cached base library matches the requested commit SHA and zstd backend. */
+export function cachedBaseMatches(
+  libPath: string,
+  expectedSha: string,
+  expectedZstd: "bun" | "c",
+): boolean {
+  if (!fs.existsSync(libPath)) {
+    return false;
+  }
+  try {
+    const info = readBuildInfo(libPath);
+    return info.git_sha === expectedSha.slice(0, 12) && info.zstd === expectedZstd;
+  } catch {
+    return false;
+  }
+}
+
 if (import.meta.main) {
   const args = process.argv.slice(2);
   if (!hasOwnTemp()) {
@@ -83,12 +101,18 @@ if (import.meta.main) {
   let baseOverride: string | undefined;
   let limit: string | undefined;
   let baseLibPath = process.env["TALONSEARCH_COUNT_BASE_LIB"];
+  const requireValue = (flag: string, next: string | undefined): string => {
+    if (!next || next.startsWith("-")) {
+      throw new Error(`${flag} requires a value`);
+    }
+    return next;
+  };
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
     if (arg === "--limit") {
-      limit = args[++i];
+      limit = requireValue(arg, args[++i]);
     } else if (arg === "--base-lib") {
-      baseLibPath = args[++i];
+      baseLibPath = requireValue(arg, args[++i]);
     } else if (!arg.startsWith("-") && !baseOverride) {
       baseOverride = arg;
     } else {
@@ -101,14 +125,23 @@ if (import.meta.main) {
   const { ref, sha } = resolveBaseRef(root, acceptedFile, baseOverride);
   // Keep both builds on the same zstd backend (C zstd by default, matching ARM64 CI runners).
   const bunZstd = process.env["TALONSEARCH_BUN_ZSTD"] ?? "";
+  const expectedZstd: "bun" | "c" = bunZstd ? "bun" : "c";
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "count-ci-"));
   try {
     const targetDir = path.join(work, "head-target");
     let olderLib: string;
-    if (baseLibPath && fs.existsSync(baseLibPath)) {
-      olderLib = path.resolve(baseLibPath);
-      console.log(`Using cached base library for ${ref} (${sha.slice(0, 12)}): ${olderLib}`);
+    const resolvedBaseLib = baseLibPath ? path.resolve(baseLibPath) : undefined;
+    if (resolvedBaseLib && cachedBaseMatches(resolvedBaseLib, sha, expectedZstd)) {
+      olderLib = resolvedBaseLib;
+      console.log(
+        `Using cached base library for ${ref} (${sha.slice(0, 12)}, zstd=${expectedZstd}): ${olderLib}`,
+      );
     } else {
+      if (resolvedBaseLib && fs.existsSync(resolvedBaseLib)) {
+        console.log(
+          `Cached base library at ${resolvedBaseLib} does not match ${sha.slice(0, 12)} (zstd=${expectedZstd}); rebuilding...`,
+        );
+      }
       const baseSrc = path.join(work, "base-src");
       const baseTar = path.join(work, "base.tar");
       fs.mkdirSync(baseSrc);
@@ -119,9 +152,9 @@ if (import.meta.main) {
       const builtBase = buildFfi(baseSrc, path.join(work, "base-target"), sha, bunZstd);
       olderLib = path.join(work, "base.so");
       fs.copyFileSync(builtBase, olderLib);
-      if (baseLibPath) {
-        fs.mkdirSync(path.dirname(path.resolve(baseLibPath)), { recursive: true });
-        fs.copyFileSync(builtBase, path.resolve(baseLibPath));
+      if (resolvedBaseLib) {
+        fs.mkdirSync(path.dirname(resolvedBaseLib), { recursive: true });
+        fs.copyFileSync(builtBase, resolvedBaseLib);
       }
     }
 
