@@ -21,11 +21,10 @@ if (!process.argv[2]) {
 const out = resolve(process.argv[2]);
 const here = import.meta.dir;
 const root = join(here, "../..");
-const target = "wasm32-unknown-unknown";
-await Bun.$`cargo build --locked -p talonsearch-wasm --target ${target} --profile wasm`.cwd(root);
+await Bun.$`bash scripts/build-wasm.sh`.cwd(root);
 
 mkdirSync(out, { recursive: true });
-const wasm = await Bun.file(join(root, "target", target, "wasm/talonsearch_wasm.wasm")).bytes();
+const wasm = await Bun.file(join(root, "packages/talonsearch/dist/talonsearch.wasm")).bytes();
 const engine = new Engine(new WebAssembly.Module(wasm));
 engine.open(products.schema, products.docs);
 const answer = ask(
