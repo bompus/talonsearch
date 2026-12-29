@@ -130,6 +130,7 @@ const IDX_BY_ROWID: c_int = 1 << 2;
 const IDX_NEED_SCORES: c_int = 1 << 3;
 const IDX_BY_ID: c_int = 1 << 4;
 const IDX_BY_ID_DESC: c_int = 1 << 5;
+const IDX_MANY_COLUMNS: c_int = 1 << 6;
 
 const TAG_QUERY: u8 = b'q';
 /// `MATCH` with the column of a field.
@@ -354,6 +355,10 @@ struct TalonCursor {
     base: sqlite3_vtab_cursor,
     hits: Vec<SearchHit>,
     pos: usize,
+    /// Decoded only if the statement reads several columns of this row.
+    many_columns: bool,
+    read_column: bool,
+    values: Option<Value>,
     /// The hits after `hits`, if there are more. Holds the state of the index that the statement reads,
     /// so it goes as soon as the last row is read or the statement ends.
     more: Option<HitPages>,
@@ -467,15 +472,22 @@ impl TalonVtab {
     fn shown(&self, doc: &DocInput, column: &Column) -> Value {
         let mapper = self.engine.mapper();
         let value = if let Kind::Own(_) = column.kind {
-            let mut values = mapper.filter_values(doc, &column.name);
-            match values.len() {
-                0 => Value::Null,
-                1 => values.remove(0),
-                _ => values.into(),
-            }
+            mapper.filter_values(doc, &column.name)
         } else {
-            mapper.value_of(doc, &column.name)
+            return Self::as_column(doc, column, mapper.value_of(doc, &column.name));
         };
+        Self::as_column(doc, column, Self::one_or_list(value))
+    }
+
+    fn one_or_list(mut values: Vec<Value>) -> Value {
+        match values.len() {
+            0 => Value::Null,
+            1 => values.remove(0),
+            _ => values.into(),
+        }
+    }
+
+    fn as_column(doc: &DocInput, column: &Column, value: Value) -> Value {
         match value {
             Value::String(ref text) if column.kind == Kind::Customer => {
                 let digits = text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\x0b');
@@ -732,6 +744,9 @@ unsafe extern "C" fn x_best_index(vtab: *mut sqlite3_vtab, info: *mut sqlite3_in
         let is_used = |column: usize| info.colUsed >> column.min(63) & 1 != 0;
         if (0..count).any(is_used) {
             idx_num |= IDX_NEED_DOCS;
+            if info.colUsed.count_ones() > 1 {
+                idx_num |= IDX_MANY_COLUMNS;
+            }
         }
         if is_used(count + COL_SNIPPET) || is_used(count + COL_HIGHLIGHTED_TITLE) {
             idx_num |= IDX_NEED_MARKS;
@@ -910,6 +925,9 @@ unsafe extern "C" fn x_open(
             base: sqlite3_vtab_cursor { pVtab: vtab },
             hits: Vec::new(),
             pos: 0,
+            many_columns: false,
+            read_column: false,
+            values: None,
             more: None,
             then: None,
         });
@@ -943,6 +961,9 @@ unsafe extern "C" fn x_filter(
         let cur = &mut *cursor.cast::<TalonCursor>();
         let vt = &mut *cur.base.pVtab.cast::<TalonVtab>();
         cur.hits.clear();
+        cur.many_columns = idx_num & IDX_MANY_COLUMNS != 0;
+        cur.read_column = false;
+        cur.values = None;
         cur.pos = 0;
         cur.more = None;
         cur.then = None;
@@ -1163,6 +1184,8 @@ unsafe extern "C" fn x_filter(
 unsafe extern "C" fn x_next(cursor: *mut sqlite3_vtab_cursor) -> c_int {
     catch_unwind(AssertUnwindSafe(|| {
         let cur = &mut *cursor.cast::<TalonCursor>();
+        cur.read_column = false;
+        cur.values = None;
         cur.pos += 1;
         if cur.pos >= cur.hits.len() {
             let vt = &*cur.base.pVtab.cast::<TalonVtab>();
@@ -1214,7 +1237,31 @@ unsafe extern "C" fn x_column(
             // SQLite said it would not read this column. Reading the document now could give another
             // version than the one that matched.
             let Some(doc) = &hit.doc else { return SQLITE_ERROR };
-            match vt.shown(doc, column) {
+            let value = if (cur.many_columns || cur.read_column) && !doc.extra.is_empty() {
+                let mapper = vt.engine.mapper();
+                let values = cur.values.get_or_insert_with(|| {
+                    serde_json::to_value(talonsearch_core::Mapped {
+                        mapper: mapper.clone(),
+                        inner: doc,
+                    })
+                    .unwrap_or_default()
+                });
+                let value = &values[&column.name];
+                if let Kind::Own(_) = column.kind {
+                    TalonVtab::as_column(
+                        doc,
+                        column,
+                        TalonVtab::one_or_list(mapper.plain_values(&column.name, value)),
+                    )
+                } else {
+                    TalonVtab::as_column(doc, column, value.clone())
+                }
+            } else {
+                // Bit 63 alone can mean several columns. Wait for a second one in that case.
+                cur.read_column = true;
+                vt.shown(doc, column)
+            };
+            match value {
                 Value::String(text) => set_str(&text),
                 Value::Number(number) => match number.as_i64() {
                     Some(whole) => (a.result_int64)(ctx, whole),

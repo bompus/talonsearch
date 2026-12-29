@@ -75,6 +75,17 @@ OTHERS = {"title": "title", "body": "text", "category": "filter", "status": "fil
 FIELDS = {**OTHERS, **OWN}
 
 
+def check_wide_rows(con: sqlite3.Connection, tmp: str) -> None:
+    names = [f"f{i}" for i in range(70)]
+    fields = json.dumps({"title": "title", **dict.fromkeys(names, "keep")})
+    con.execute(f"CREATE VIRTUAL TABLE wide USING talonsearch(path='{tmp}/wide', fields='{fields}')")
+    con.executemany("INSERT INTO wide(rowid,f0,f69) VALUES (?,?,?)", [(1, "a", "b"), (2, "c", None)])
+    for order in ["ASC", "DESC"]:
+        rows = list(con.execute(f"SELECT f69,f0,f69 FROM wide ORDER BY rowid {order}"))
+        want = [("b", "a", "b"), (None, "c", None)]
+        assert rows == (want if order == "ASC" else want[::-1])
+
+
 def check_own_fields(con: sqlite3.Connection, tmp: str) -> None:
     """Every query gives what it gives on an ordinary table that has what the columns show."""
     rng = random.Random(1)
@@ -921,6 +932,7 @@ def main() -> int:
         ver = con.execute("SELECT talonsearch_version()").fetchone()[0]
         assert isinstance(ver, str) and "+" in ver, f"unexpected version: {ver!r}"
 
+        check_wide_rows(con, tmp)
         check_own_fields(con, tmp)
         for lists, empty, place in itertools.product((False, True), (False, True), ("memory", "both", "disk")):
             check_order_and_lower_ends(con, tmp, lists, empty, place)
