@@ -403,6 +403,8 @@ enum Lists<'a, L> {
         order: Vec<usize>,
         same: Vec<usize>,
         slop: Option<u32>,
+        // Keep the original window bound and count every match for a cut phrase.
+        cut_top: Option<f64>,
         near: Option<f32>,
         places: Vec<Vec<u32>>,
     },
@@ -644,6 +646,7 @@ impl<'a> Reader<'a> {
                 }
                 Lists::Stretches(s) => s.top,
                 Lists::Cut(phrase) => phrase.top(),
+                Lists::Every { cut_top: Some(top), .. } => *top,
                 Lists::Every { lists, slop, near, .. } => {
                     let (sum, bonus) = most_together(lists, base, last);
                     match (slop, near) {
@@ -716,9 +719,10 @@ impl<'a> Reader<'a> {
                 });
             }
             Node::Part {
-                lists: Lists::Every { lists, order, same, slop, near, places },
+                lists: Lists::Every { lists, order, same, slop, near, places, cut_top },
                 weigh,
             } => {
+                let cut = if cut_top.is_some() { f64::MIN } else { cut };
                 let (ticks, steps) = (self.ticks, 1 + lists.len() as u32 / 4);
                 let mut hit = |lists: &mut [L], slot| {
                     ticks.tick(steps);
@@ -1103,6 +1107,23 @@ fn open_cut_phrase<'a, L: List, W: Eq + Hash>(
     order.sort_by_key(|&i| docs[i]);
     // It reads every list of a stretch at once.
     let cost = order.iter().map(|&i| docs[i]).sum();
+    // When each end stands for just one word, intersect the lists directly. This avoids
+    // reopening each list to read places and sorting them again for every stretch.
+    if part.weights.is_none() && slots.len() <= MOST_OPEN && slots.iter().all(|s| s.words == 1) {
+        let top = slots.iter().map(|s| f64::from(s.top)).sum::<f64>() * 2.5;
+        let places = vec![Vec::new(); slots.len()];
+        let lists = slots.into_iter().map(|s| (s.open)(0)).collect();
+        let lists = Lists::Every {
+            lists,
+            order,
+            same,
+            places,
+            slop: Some(slop),
+            cut_top: Some(top),
+            near: None,
+        };
+        return (Node::Part { lists, weigh }, cost);
+    }
     (Node::Part { lists: Lists::Cut(CutPhrase::new(slots, order, same, slop)), weigh }, cost)
 }
 
@@ -1152,7 +1173,10 @@ fn open_on_disk<'a>(
             let least = cost.min().unwrap_or(0) * if slop.is_some() { 8 } else { 1 };
             let places = vec![Vec::new(); if slop.is_some() { metas.len() } else { 0 }];
             let lists = metas.iter().map(open).collect();
-            (Lists::Every { lists, order, same, slop, near: part.near, places }, least)
+            (
+                Lists::Every { lists, order, same, slop, cut_top: None, near: part.near, places },
+                least,
+            )
         }
         look if metas.len() <= MOST_OPEN || part.near.is_some() => {
             let lists = metas.iter().map(open).collect();
@@ -1233,7 +1257,15 @@ fn open_in_memory<'a>(table: &'a L0Part<'a>, part: &'a Part) -> Opened<'a, InMem
     let places = vec![Vec::new(); if slop.is_some() { lists.len() } else { 0 }];
     (
         Node::Part {
-            lists: Lists::Every { lists, order, same, slop, near: part.near, places },
+            lists: Lists::Every {
+                lists,
+                order,
+                same,
+                slop,
+                cut_top: None,
+                near: part.near,
+                places,
+            },
             weigh,
         },
         least,

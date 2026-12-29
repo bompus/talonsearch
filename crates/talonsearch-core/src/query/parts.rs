@@ -84,7 +84,7 @@ pub(super) struct Marker<'a> {
 
 /// Words that are read before the phrases among them are looked for. Longer than any phrase, so that each
 /// one that starts in a piece ends in the next one at the latest.
-const PIECE: usize = if cfg!(test) { 300 } else { 4_096 };
+const PIECE: usize = if cfg!(test) { 300 } else { 1_024 };
 const _: () = assert!(PIECE > MAX_PHRASE_WORDS + MAX_SLOP as usize);
 
 /// The number of a word in which only the letters that fit are marked. They are looked for when its turn

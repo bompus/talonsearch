@@ -86,7 +86,7 @@ struct Places {
 
 impl Places {
     /// Puts what was found in the order of the documents and places.
-    fn sort(&mut self, docs: usize, ticks: &Ticks<'_>) {
+    fn sort(&mut self, docs: usize, several: bool, ticks: &Ticks<'_>) {
         self.ends.clear();
         self.ends.resize(docs + 1, 0);
         self.best.clear();
@@ -113,9 +113,12 @@ impl Places {
                 *to += 1;
             }
         }
-        for at in 0..docs {
-            let (start, end) = self.range(at);
-            ticks.sort(&mut self.sorted[start..end], u32::cmp);
+        // One list already gives the places of a document in order.
+        if several {
+            for at in 0..docs {
+                let (start, end) = self.range(at);
+                ticks.sort(&mut self.sorted[start..end], u32::cmp);
+            }
         }
         // After one very large document its room is given back.
         self.found.clear();
@@ -262,7 +265,9 @@ impl<'a, L: List> CutPhrase<'a, L> {
             }
         }
         // Slots that share the places of another keep none of their own.
-        self.order.iter().for_each(|&slot| self.places[slot].sort(docs, ticks));
+        self.order
+            .iter()
+            .for_each(|&slot| self.places[slot].sort(docs, self.slots[slot].words > 1, ticks));
         #[cfg(test)]
         if docs > 1 {
             let kept = |p: &Places| p.sorted.len() + p.ends.capacity() + p.best.capacity();

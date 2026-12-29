@@ -1209,6 +1209,40 @@ fn check_cut_phrase(stemmer: StemmerMode, seed: u64, letters: [&str; 8]) {
 }
 
 #[test]
+fn a_cut_phrase_with_one_word_per_slot_counts_every_match() {
+    let mut rng = Random(87159);
+    let docs: Vec<_> = (1..=700)
+        .map(|id| DocInput {
+            id,
+            title: rng.one(&["family leave", "leave family", "family paid leave"]).to_owned(),
+            body: rng.one(&["family leave", "", "leave leave"]).to_owned(),
+            ..DocInput::default()
+        })
+        .collect();
+    for flush in [false, true] {
+        let (dir, engine) = engine_with("cut_single", &docs, flush);
+        for (cut, exact) in [
+            ("\"*mily leav*\"", "\"family leave\""),
+            ("\"*mily leav*\"~1", "\"family leave\"~1"),
+            ("\"*ave leav*\"", "\"leave leave\""),
+        ] {
+            let mut req = parse_query(exact, 3);
+            req.need_exact_total = true;
+            let want = engine.search(&req).unwrap();
+            let found = engine.search(&parse_query(cut, 3)).unwrap();
+            assert!(want.total_hits > 3);
+            assert_eq!(found.total_hits, want.total_hits, "{cut}");
+            assert_eq!(found.hits.len(), want.hits.len());
+            for (hit, other) in found.hits.iter().zip(&want.hits) {
+                assert_eq!((hit.id, hit.score), (other.id, other.score), "{cut}");
+            }
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
 fn a_cut_phrase_finds_and_marks_other_forms() {
     let doc = |id, body: &str| DocInput { id, body: body.to_owned(), ..DocInput::default() };
     let docs = [doc(1, "Unpaid-Leaving nurses"), doc(2, "paid leave"), doc(3, "leave paid")];

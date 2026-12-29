@@ -505,7 +505,7 @@ fn a_long_document_has_looks_in_it() {
     let doc = DocInput {
         id: 1,
         code: "mug tea cup".into(),
-        body: "mug cup tea ".repeat(4_000) + "pad far",
+        body: "mug cup tea ".repeat(4_000) + "pad far pea cub",
         ..DocInput::default()
     };
     engine.upsert_batch_live(vec![doc]).unwrap();
@@ -516,6 +516,7 @@ fn a_long_document_has_looks_in_it() {
             ("\"tea cup\"~2", false, true),
             ("\"tea cup mug tea\"~3", false, true),
             ("\"*ea mug cu*\"", false, true),
+            ("\"*ug cup te*\"", false, true),
             ("(\"mug mug\" OR \"tea cup\") AND mug", false, true),
             ("mug tea far", false, false),
             ("(mug tea far) AND mug", false, false),
@@ -531,8 +532,8 @@ fn a_long_document_has_looks_in_it() {
             for way in 0..=usize::from(ids) {
                 // Places are read faster than they are compared, and memory has them as they are.
                 let least = match (weigh || typed.starts_with('@'), place) {
-                    // The places of the words are put in order first.
-                    _ if typed.contains('*') => 12_000,
+                    // A cut phrase with several words in a slot puts their places in order first.
+                    _ if typed == "\"*ea mug cu*\"" => 12_000,
                     (true, "memory") => 2,
                     (true, _) => 30,
                     _ => 500,
