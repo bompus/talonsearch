@@ -3,15 +3,17 @@
 
 use super::correct::{as_documents_write_it, can_be_typo, near_words, Correction, MAX_WORD_BYTES};
 use super::{complete, no_hits, search_parts, Part};
-use crate::analyzer::{lowercase, push_indexed, Analyzer};
+use crate::analyzer::{lowercase, Analyzer};
 use crate::clock::Ticks;
-use crate::doc::{DocInput, FieldMask, FilterSpec, QueryKind, SearchRequest, SimilarWords};
+use crate::doc::{FieldMask, FilterSpec, QueryKind, SearchRequest, SimilarWords};
 use crate::keyed::KeyedMap;
 use crate::schema::IndexSchema;
+use crate::segment::MmapSegment;
 use roaring::RoaringBitmap;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::io;
+use std::sync::Arc;
 
 /// A word gets near words when fewer documents have it, or fewer than one in `SHARE` of all.
 const RARE: u64 = 30;
@@ -40,10 +42,6 @@ const SHORT_SHARE: u64 = 200;
 const BELOW: f32 = 0.01;
 /// A word is taken apart when this many documents have both halves side by side.
 const BESIDE: u64 = 10;
-/// So many bytes of the documents tell whether accents are usual in them, which they are from one letter in
-/// `ACCENT_SHARE` bytes. In French or German it is one in 100 or fewer.
-const ENOUGH_READ: usize = 4096;
-const ACCENT_SHARE: usize = 1024;
 
 /// For each word of a search, in lowercase, the stems near it with what is left of their score.
 pub(super) type Near = KeyedMap<String, Vec<(String, f32)>>;
@@ -114,6 +112,17 @@ fn is_written(parts: &[Part<'_>], word: &str) -> bool {
         p.segments.iter().any(|s| s.infix().lookup(word.as_bytes()).is_some())
             || p.l0.has_word(word)
     })
+}
+
+/// Whether some document has `word` with accents, or `None` when none has it in this form.
+fn accents_of(parts: &[Part<'_>], word: &str) -> Option<bool> {
+    let of_part = |p: &Part<'_>| {
+        let of_segment =
+            |s: &Arc<MmapSegment>| Some(s.infix().lookup(word.as_bytes())?.has_accents());
+        let in_segments = p.segments.iter().filter_map(of_segment);
+        in_segments.chain(p.l0.accents_of(word)).reduce(|a, b| a | b)
+    };
+    parts.iter().filter_map(of_part).reduce(|a, b| a | b)
 }
 
 /// The words of a search that can find near ones: not those left out, in quotes or cut.
@@ -267,7 +276,6 @@ pub(super) fn find(
     taken.extend(req.exclude_terms.iter().map(|w| analyzer.stem_owned(w)));
     let is_plain = matches!(req.query, QueryKind::Terms { .. });
     let mut out = Found::default();
-    let mut accents = Accents::default();
     let mut split: Vec<(&String, [String; 2])> = Vec::new();
     let mut joined: Vec<String> = Vec::new();
     for (typed, two) in typed.windows(2).zip(words.windows(2)).filter(|_| is_plain) {
@@ -289,7 +297,7 @@ pub(super) fn find(
             out.near.entry(w.clone()).or_default().push((stem.clone(), EDIT));
         }
         joined.push(one.clone());
-        if let Some(similar) = shown(parts, schema, &req.filter, &one, one.clone(), &mut accents)? {
+        if let Some(similar) = shown(parts, schema, &req.filter, &one, one.clone())? {
             let word = typed.iter().map(|w| w.to_lowercase()).collect::<Vec<_>>().join(" ");
             out.similar.push(SimilarWords { word, similar: vec![similar] });
         }
@@ -337,7 +345,7 @@ pub(super) fn find(
         let mut similar = Vec::new();
         for (i, c) in best.into_iter().enumerate() {
             near.push((c.stem, first * EDIT.powf(c.cost) * PLACE.powi(i as i32)));
-            similar.extend(shown(parts, schema, &req.filter, word, c.word, &mut accents)?);
+            similar.extend(shown(parts, schema, &req.filter, word, c.word)?);
         }
         if !similar.is_empty() {
             out.similar.push(SimilarWords { word: typed.to_lowercase(), similar });
@@ -357,45 +365,18 @@ pub(super) fn find(
     Ok(out)
 }
 
-/// How usual accents are in the documents that were read for a search.
-#[derive(Default)]
-struct Accents {
-    read: usize,
-    found: usize,
-}
-
-impl Accents {
-    fn read(&mut self, doc: &DocInput) {
-        let mut indexed = String::new();
-        let mut has_accent = |c: char| {
-            indexed.clear();
-            push_indexed(&mut indexed, c);
-            !c.to_lowercase().eq(indexed.chars())
-        };
-        for text in [&doc.title, &doc.code, &doc.body] {
-            let start = text.char_indices().take_while(|&(at, _)| at < ENOUGH_READ);
-            self.read += text.len().min(ENOUGH_READ);
-            self.found += start.filter(|&(_, c)| !c.is_ascii() && has_accent(c)).count();
-        }
-    }
-
-    fn are_rare(&self) -> bool {
-        self.read >= ENOUGH_READ && self.found < self.read / ACCENT_SHARE
-    }
-}
-
 /// A near word as the documents that the filter allows write it. The index knows one form of it, which
-/// only others may have, and no accents. Without a filter every search may show that form, so where
-/// accents are rare no document is read for it. A document can be long.
+/// only others may have, and not its accents, but whether it is written with some. Without a filter every
+/// search may show that form, so without accents no document is read for it. A document can be long.
+/// With a filter one always is: what the index knows, others may have written.
 fn shown(
     parts: &[Part<'_>],
     schema: &IndexSchema,
     filter: &FilterSpec,
     word: &str,
     near: String,
-    accents: &mut Accents,
 ) -> io::Result<Option<String>> {
-    if filter.is_empty() && accents.are_rare() && is_written(parts, &near) {
+    if filter.is_empty() && accents_of(parts, &near) == Some(false) {
         return Ok(Some(near));
     }
     let query = QueryKind::Terms {
@@ -405,7 +386,6 @@ fn shown(
         highlight: false,
     };
     let c = Correction { word: word.to_owned(), taken_for: near };
-    let read = |doc: &DocInput| accents.read(doc);
-    let seen = as_documents_write_it(parts, schema, filter, query, &c, true, read)?;
+    let seen = as_documents_write_it(parts, schema, filter, query, &c, true)?;
     Ok(seen.or_else(|| filter.is_empty().then_some(c.taken_for)))
 }

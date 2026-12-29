@@ -20,7 +20,7 @@ thread_local! {
 /// that has them. So a change of `docstore.*`, `docids.bin`, `tomb_*.roar` or `l0.wal` raises the number
 /// too, and the reader for the files from before it stays. `tests/formats` has an index of each number;
 /// add one of the old number with the change.
-pub(crate) const WORD_RULES: u32 = 4;
+pub(crate) const WORD_RULES: u32 = 5;
 
 /// Longest word that `RecentStems` keeps, in bytes.
 const STEM_CACHE_WORD: usize = 23;
@@ -125,6 +125,13 @@ fn without_accents(text: &str) -> String {
         return text.to_owned();
     }
     out
+}
+
+/// Whether a word as it is shown differs from `indexed`, its form in the index.
+#[cold]
+#[inline(never)]
+pub(crate) fn has_accents(written: &str, indexed: &str) -> bool {
+    written != indexed && fold::shown(written) != indexed
 }
 
 /// `lowercase` of `word`, or `None` when that has more than `most` bytes. It takes no more memory than that.
@@ -280,11 +287,12 @@ impl Analyzer {
     }
 
     /// Zero-allocation single-pass ASCII fast-path tokenizer yielding lowercased surface tokens
-    /// and positions without invoking the stemmer (only words with bytes >= 0x80 take longer).
+    /// and positions without invoking the stemmer (only words with bytes >= 0x80 take longer, and come with
+    /// how they are written).
     #[inline]
     pub fn tokenize_raw_lower<F>(text: &str, mut cb: F)
     where
-        F: FnMut(&str, u32),
+        F: FnMut(&str, u32, Option<&str>),
     {
         let bytes = text.as_bytes();
         let len = bytes.len();
@@ -313,7 +321,7 @@ impl Analyzer {
                 let c = bytes[i];
                 if c >= 0x80 && word_goes_on(&text[i..]) {
                     let word = first_word(&text[start..]);
-                    cb(&lowercase(word), pos);
+                    cb(&lowercase(word), pos, Some(word));
                     pos += 1;
                     i = start + word.len();
                     continue 'words;
@@ -333,13 +341,13 @@ impl Analyzer {
                     reason = "all bytes in slice verified < 0x80 so lowercased bytes are valid UTF-8"
                 )]
                 let lower = unsafe { std::str::from_utf8_unchecked(&buf[..tok_len]) };
-                cb(lower, pos);
+                cb(lower, pos, None);
             } else {
                 long_buf.clear();
                 for &src in &bytes[start..i] {
                     long_buf.push(src.to_ascii_lowercase() as char);
                 }
-                cb(&long_buf, pos);
+                cb(&long_buf, pos, None);
             }
             pos += 1;
         }
@@ -351,7 +359,7 @@ impl Analyzer {
     where
         F: FnMut(&str, &str, u32),
     {
-        Self::tokenize_raw_lower(text, |lower, pos| {
+        Self::tokenize_raw_lower(text, |lower, pos, _| {
             self.with_stem_lower(lower, |stem| cb(lower, stem, pos));
         });
     }
@@ -652,7 +660,7 @@ mod tests {
         let mut hasher = crc32fast::Hasher::new();
         for mode in [StemmerMode::English, StemmerMode::None, StemmerMode::Spanish] {
             let analyzer = Analyzer::new(mode);
-            Analyzer::tokenize_raw_lower(text, |word, at| {
+            Analyzer::tokenize_raw_lower(text, |word, at, _| {
                 hasher.update(word.as_bytes());
                 hasher.update(&at.to_le_bytes());
                 analyzer.with_stem_lower(word, |stem| hasher.update(stem.as_bytes()));
@@ -684,7 +692,7 @@ mod tests {
             words(text).for_each(|word| hasher.update(analyzer.stem_owned(word).as_bytes()));
         }
         // When this fails, raise `WORD_RULES` and put the new pair here.
-        assert_eq!((WORD_RULES, hasher.finalize()), (4, 371_405_739));
+        assert_eq!((WORD_RULES, hasher.finalize()), (5, 371_405_739));
     }
 
     #[test]
@@ -703,7 +711,7 @@ mod tests {
                         .map(lowercase)
                         .collect();
                     let mut got = Vec::new();
-                    Analyzer::tokenize_raw_lower(&text, |word, pos| {
+                    Analyzer::tokenize_raw_lower(&text, |word, pos, _| {
                         assert_eq!(pos as usize, got.len(), "{text:?}");
                         got.push(word.to_owned());
                     });

@@ -830,7 +830,7 @@ fn decode_title_metas_zstd(comp: &[u8]) -> io::Result<Vec<(u32, TermMeta)>> {
 pub fn build_dicts(
     sorted_terms: &[(&str, TermMeta, [u8; 3])],
     sorted_title_terms: &[(&str, TermMeta)],
-    sorted_surfaces: &[(&str, Option<&str>, bool)],
+    sorted_surfaces: &[(&str, Option<&str>, u8)],
 ) -> (NewTermDict, NewInfixDict) {
     let build_term = || {
         let num_terms = sorted_terms.len();
@@ -865,7 +865,7 @@ pub fn build_dicts(
         let mut term_cur = 0usize;
         let n_terms = sorted_terms.len();
 
-        for (surf, stem_opt, in_tc) in sorted_surfaces {
+        for (surf, stem_opt, marks) in sorted_surfaces {
             // Fast O(1) merge-advance when `stem_opt` is `None` (`surf == stem`, ~99% of tokens),
             // falling back to binary search only for stemmed surfaces (`Some(stem)`).
             let tid = match stem_opt {
@@ -890,7 +890,7 @@ pub fn build_dicts(
                 }
             };
             kept_surfaces.push(surf);
-            surface_meta.push(Spelling::new(tid, *in_tc));
+            surface_meta.push(Spelling::new(tid, *marks));
         }
 
         NewInfixDict::new(&kept_surfaces, surface_meta)

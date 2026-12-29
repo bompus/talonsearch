@@ -1,4 +1,4 @@
-use crate::analyzer::{damerau_levenshtein_bounded, Analyzer};
+use crate::analyzer::{damerau_levenshtein_bounded, has_accents, Analyzer};
 use crate::clock::{Clock, Ticks, LONG, TURNS};
 use crate::codec::{bm25f_score_from_qtf, from_whole_score, idf, pack_bm25f_tf, whole_score};
 use crate::doc::{DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, SortBy};
@@ -243,6 +243,8 @@ struct Surfaces {
     /// By the hash that `hash` gives a word.
     numbers: FxHashMap<u64, usize>,
     hash: KeyedState,
+    /// The numbers of those that a document writes with accents.
+    with_accents: KeyedSet<usize>,
 }
 
 #[derive(Debug)]
@@ -265,8 +267,12 @@ impl Surfaces {
         &self.stems[before..self.words[n].stem_end]
     }
 
-    fn add(&mut self, word: &str, stem: &str, titled: u32) {
-        match number_of(&self.numbers, &self.hash, word, |n| self.word(n)) {
+    fn add(&mut self, word: &str, stem: &str, titled: u32, has_accents: bool) {
+        let number = number_of(&self.numbers, &self.hash, word, |n| self.word(n));
+        if has_accents {
+            self.with_accents.insert(number.unwrap_or(self.words.len()));
+        }
+        match number {
             Ok(n) => self.words[n].titled = self.words[n].titled.min(titled),
             Err(key) => {
                 self.numbers.insert(key, self.words.len());
@@ -2024,10 +2030,17 @@ impl L0Memtable {
 
     /// Whether a document had just this word, also one that was replaced or deleted.
     pub(crate) fn has_word(&self, word: &str) -> bool {
-        self.read().iter().any(|p| {
+        self.accents_of(word).is_some()
+    }
+
+    /// Whether a document writes the word with accents, or `None` when none has it.
+    pub(crate) fn accents_of(&self, word: &str) -> Option<bool> {
+        let of_part = |p: &L0Part<'_>| {
             let words = &p.surfaces;
-            number_of(&words.numbers, word, |n| words.word(n)).is_ok_and(|n| n < p.seen_words)
-        })
+            let n = number_of(&words.numbers, &words.hash, word, |n| words.word(n)).ok()?;
+            (n < p.seen_words).then(|| words.with_accents.contains(&n))
+        };
+        self.read().iter().filter_map(of_part).reduce(|a, b| a | b)
     }
 
     /// The words that `wanted` picks, also those of documents that were replaced or deleted.
@@ -2370,6 +2383,7 @@ struct PreparedWord {
     word: Range<usize>,
     stem: usize,
     in_title_code: bool,
+    has_accents: bool,
 }
 
 /// The number of `word` among those counted so far, or `Err` with the key to add it under.
@@ -2457,7 +2471,7 @@ impl<'a> Group<'a> {
         found.clear();
         let mut field_lens = [0u16; 3];
         for (field_idx, field) in [&doc.title, &doc.code, &doc.body].into_iter().enumerate() {
-            Analyzer::tokenize_raw_lower(field, |word, p| {
+            Analyzer::tokenize_raw_lower(field, |word, p, written| {
                 field_lens[field_idx] = field_lens[field_idx].saturating_add(1);
                 let known =
                     number_of(word_numbers, hash, word, |n| &text[surfaces[n].word.clone()]);
@@ -2481,11 +2495,19 @@ impl<'a> Group<'a> {
                         })
                     });
                     word_numbers.insert(key, surfaces.len());
-                    surfaces.push(PreparedWord { word: word_range, stem, in_title_code: false });
+                    surfaces.push(PreparedWord {
+                        word: word_range,
+                        stem,
+                        in_title_code: false,
+                        has_accents: false,
+                    });
                     surfaces.len() - 1
                 });
                 let surface = &mut surfaces[number];
                 surface.in_title_code |= field_idx != 2;
+                if let Some(written) = written {
+                    surface.has_accents = surface.has_accents || has_accents(written, word);
+                }
                 found.push((surface.stem as u64) << 32 | u64::from((p << 2) | (field_idx as u32)));
             });
         }
@@ -2575,9 +2597,9 @@ fn add_words(table: &mut L0Inner, new: &[(Vec<u32>, Words)]) {
 
 fn add_surfaces(surfaces: &mut Surfaces, new: &[(Vec<u32>, Words)], change: u32) {
     for (_, Words { text, surfaces: words, stems, .. }) in new {
-        for PreparedWord { word, stem, in_title_code } in words {
+        for PreparedWord { word, stem, in_title_code, has_accents } in words {
             let titled = if *in_title_code { change } else { LIVE };
-            surfaces.add(&text[word.clone()], &text[stems[*stem].clone()], titled);
+            surfaces.add(&text[word.clone()], &text[stems[*stem].clone()], titled, *has_accents);
         }
     }
 }
@@ -3232,7 +3254,7 @@ mod tests {
         let keys = || {
             let mut words = Surfaces::default();
             for word in ["one", "two", "three"] {
-                words.add(word, word, LIVE);
+                words.add(word, word, LIVE, false);
             }
             let mut keys: Vec<u64> = words.numbers.keys().copied().collect();
             keys.sort_unstable();
@@ -3246,8 +3268,13 @@ mod tests {
         let mut words = Surfaces::default();
         let all = ["leaving", "ing", "sleeve", "leave", "ingots", "zürich", "le", "singing"];
         for (i, word) in all.iter().enumerate() {
-            words.add(word, word.get(..2).unwrap_or(word), if i % 2 == 0 { 0 } else { LIVE });
-            words.add(word, word.get(..2).unwrap_or(word), LIVE);
+            words.add(
+                word,
+                word.get(..2).unwrap_or(word),
+                if i % 2 == 0 { 0 } else { LIVE },
+                false,
+            );
+            words.add(word, word.get(..2).unwrap_or(word), LIVE, false);
         }
         let found = |letters| {
             words.with(letters, words.words.len()).map(|n| words.word(n)).collect::<Vec<_>>()

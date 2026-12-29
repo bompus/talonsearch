@@ -17,27 +17,41 @@ use std::ops::Range;
 use std::sync::OnceLock;
 use zstd::bulk::Decompressor;
 
-const MAGIC: u32 = 0x544C_4936;
+const MAGIC: u32 = 0x544C_4937;
 const PART_BLOCKS: usize = 8;
 /// How many numbers the header has: the magic, a checksum of the rest of the header and the first
 /// section, how many spellings there are, and how long each of the sections is that follow it.
 const HEADER: usize = 10;
 
-/// A spelling's term, shifted left by one, with the lowest bit set for one in a title or code.
+/// What is known of a spelling, as bits: a document has it in a title or code.
+pub(crate) const IN_TITLE_CODE: u8 = 1;
+/// A document writes it in another way than it is indexed, mostly with accents.
+pub(crate) const HAS_ACCENTS: u8 = 2;
+const MARKS: u32 = 2;
+
+/// A spelling's term, with the bits above under it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Spelling(u32);
 
 impl Spelling {
-    pub const fn new(term: u32, in_title_code: bool) -> Self {
-        Self(term << 1 | in_title_code as u32)
+    pub(crate) const fn new(term: u32, marks: u8) -> Self {
+        Self(term << MARKS | marks as u32)
     }
 
     pub const fn term(self) -> u32 {
-        self.0 >> 1
+        self.0 >> MARKS
+    }
+
+    pub(crate) const fn marks(self) -> u8 {
+        self.0 as u8 & (IN_TITLE_CODE | HAS_ACCENTS)
     }
 
     pub const fn in_title_code(self) -> bool {
-        self.0 & 1 != 0
+        self.marks() & IN_TITLE_CODE != 0
+    }
+
+    pub(crate) const fn has_accents(self) -> bool {
+        self.marks() & HAS_ACCENTS != 0
     }
 }
 
@@ -669,7 +683,7 @@ pub(crate) mod tests {
         let mut word = |n: u64| {
             let length = if n % 97 == 0 { 300 } else { 1 + below(11) };
             let word: String = (0..length).map(|_| letters[below(8) as usize]).collect();
-            (word.into_bytes(), Spelling::new(below(5000) as u32, below(4) == 0))
+            (word.into_bytes(), Spelling::new(below(5000) as u32, below(4) as u8))
         };
         (0..count).map(&mut word).collect()
     }
@@ -741,9 +755,9 @@ pub(crate) mod tests {
     fn a_part_cannot_hold_more_text_than_its_blocks() {
         let packed = super::pack_checked(&[0; 1024]).unwrap();
         assert!(super::check_long_part(&packed, 1024, 1).is_err());
-        let all = BTreeMap::from([(vec![b'a'; 1024], Spelling::new(1, false))]);
+        let all = BTreeMap::from([(vec![b'a'; 1024], Spelling::new(1, super::HAS_ACCENTS))]);
         let infix = open(&all, "long_spelling");
-        assert_eq!(infix.lookup(&[b'a'; 1024]), Some(Spelling::new(1, false)));
+        assert_eq!(infix.lookup(&[b'a'; 1024]), Some(Spelling::new(1, super::HAS_ACCENTS)));
         let other = open(&all, "short_block");
         let mut keys = super::BlockKeys::default();
         keys.longest.push(10);

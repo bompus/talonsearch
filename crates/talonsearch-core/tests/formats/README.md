@@ -1,9 +1,11 @@
 # One index of each earlier format
 
-`StoredDocs` and `talonsearch export` get the documents out of indexes of format `3`, and `TalonEngine::upgrade` builds them again. Each folder has the number of its format:
+`StoredDocs` and `talonsearch export` get the documents out of indexes of formats `3` and `4`, and `TalonEngine::upgrade` builds them again. Each folder has the number of its format:
 
 - `index` is the index as the program of that time left it, with its log.
 - `documents.jsonl` has the documents that the same program read from it, as the engine keeps them, with the text ID as `key` and the values as they were sent as `extra`.
+
+`4` has the same documents as `3`, with the spelling list from before it marked accents.
 
 `3` has numeric IDs, 60 documents in one segment and 10 more in the log. A text-ID index made without a key needs an export with the version that wrote it and an import with this version, or a rebuild from source.
 

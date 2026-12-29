@@ -21,7 +21,7 @@ fn docs(engine: &TalonEngine, texts: bool) -> Vec<DocInput> {
             format!("x{:x}", seed >> 16)
         };
         let filler = (0..200).map(|_| next()).collect::<Vec<_>>().join(" ");
-        let body = format!("all saucers {filler}");
+        let body = format!("all saucers brulée {filler}");
         json!({ "id": id, "customer": n, "title": format!("{word} {n}"), "body": body })
     };
     let all: Vec<_> = (1..=16).map(doc).collect();
@@ -113,8 +113,16 @@ fn everything_that_needs_a_damaged_document_fails() {
                 assert_eq!(several.search(&req("mug")).is_err(), reads, "{more}");
             }
         }
-        let typo = json!({ "q": "saucerz", "allow_typos": true });
-        assert_unreadable(engine.search(&ask(&engine, typo)), "allow_typos");
+        let typo = |q: &str| engine.search(&ask(&engine, json!({ "q": q, "allow_typos": true })));
+        assert_unreadable(typo("brulle"), "allow_typos");
+        // A similar word without accents is shown without a document.
+        let plain = typo("saucerz");
+        if texts {
+            assert_unreadable(plain, "allow_typos");
+        } else {
+            let got = plain.unwrap();
+            assert_eq!((got.hits.len(), &*got.similar_words[0].similar[0]), (16, "saucers"));
+        }
         assert_unreadable(engine.complete(&CompleteRequest::new("sauc")), "complete");
 
         let ids = |q: &str| {

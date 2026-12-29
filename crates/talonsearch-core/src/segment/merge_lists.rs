@@ -9,15 +9,18 @@ use super::{
     DocPacker, Lists, MergeKey, MmapSegment, OlderDict, OwnValues, SegmentMeta, SegmentTombstones,
     WordRef, WordTable, DOC_STORE_BLOCK_SIZE,
 };
-use crate::analyzer::Analyzer;
+use crate::analyzer::{has_accents, Analyzer};
 use crate::block_zstd::PackDict;
 use crate::codec::{
     decode_block_docs, extract_doc_positions, prepare_checked_positions, BlockHeader,
     DecodedPosBlock, BLOCK_LEN,
 };
 use crate::dict::TermMeta;
+use crate::infix::{HAS_ACCENTS, IN_TITLE_CODE};
+use crate::keyed::KeyedSet;
 use crate::schema::IndexSchema;
 use bitpacking::{BitPacker, BitPacker4x};
+use parking_lot::Mutex;
 use rayon::prelude::*;
 use std::fmt::Display;
 use std::io;
@@ -86,6 +89,7 @@ pub(super) fn build(
             DocPacker::new(end - start, schema, dict.as_ref(), &names, own.is_none(), None);
         let mut lens = Vec::with_capacity(end - start);
         let mut sum = 0u64;
+        let mut with_accents: KeyedSet<String> = KeyedSet::default();
         for (place, doc) in (start as u32..).zip(read(start..end)) {
             let doc = doc?;
             let fields = [&*doc.title, &*doc.code, &*doc.body];
@@ -95,7 +99,12 @@ pub(super) fn build(
             let mut field = 0;
             lens.push(fields.map(|text| {
                 let mut len = 0u16;
-                Analyzer::tokenize_raw_lower(text, |_, at| {
+                Analyzer::tokenize_raw_lower(text, |word, at, written| {
+                    if let Some(written) = written.filter(|_| spellings.looks_for_accents) {
+                        if !with_accents.contains(word) && has_accents(written, word) {
+                            with_accents.insert(word.to_owned());
+                        }
+                    }
                     len = len.saturating_add(1);
                     sum = sum.wrapping_add(checksum(place, at << 2 | field));
                 });
@@ -105,6 +114,7 @@ pub(super) fn build(
             packer.add(doc)?;
         }
         in_texts.fetch_add(sum, Ordering::Relaxed);
+        spellings.with_accents.lock().extend(with_accents);
         Ok((packer.docs, lens))
     };
     let ranges = partition_count(keys.len(), threads, block_size);
@@ -210,7 +220,7 @@ fn read_words(source: &MmapSegment) -> io::Result<(WordTable, Vec<TermMeta>)> {
         let (mut bytes, mut entries) = (Vec::new(), Vec::new());
         source.infix().for_each(|word, spelling| {
             let (start, end) = add(&mut bytes, word);
-            entries.push((start, end, (spelling.term(), spelling.in_title_code())));
+            entries.push((start, end, (spelling.term(), spelling.marks())));
         })?;
         io::Result::Ok((bytes, entries))
     };
@@ -375,20 +385,25 @@ impl SegmentLists<'_> {
         self.sum.fetch_add(room.sum, Ordering::Relaxed);
     }
 
-    /// Whether a spelling is in a title or code, or `None` when no document that stays has it. To
-    /// ask once all lists were read.
-    pub(super) fn in_title(&self, tables: &[WordTable], w: WordRef) -> Option<bool> {
+    /// What is known of a spelling, or `None` when no document that stays has it. To ask once all lists
+    /// and texts were read.
+    pub(super) fn marks(&self, tables: &[WordTable], w: WordRef) -> Option<u8> {
         let (part, at) = (usize::from(w.chunk), w.at as usize);
-        let (_, _, (term, in_title)) = tables[part].surf_entries[at];
+        let (_, _, (term, marks)) = tables[part].surf_entries[at];
         let Some(places) = &self.spellings.of_parts[part] else {
-            return Some(in_title);
+            return Some(marks);
         };
         let found = match places[at] {
             ONLY => &self.found[part][term as usize],
             id => &self.spellings.found[id as usize],
         };
         let found = found.load(Ordering::Relaxed);
-        (found != 0).then_some(found & IN_TITLE != 0)
+        let in_title = if found & IN_TITLE != 0 { IN_TITLE_CODE } else { 0 };
+        let has_accents = || {
+            let word = std::str::from_utf8(tables[part].surf_bytes(at)).unwrap_or_default();
+            marks & HAS_ACCENTS != 0 && self.spellings.with_accents.lock().contains(word)
+        };
+        (found != 0).then(|| in_title | if has_accents() { HAS_ACCENTS } else { 0 })
     }
 
     /// As `Lists::read`.
@@ -465,11 +480,16 @@ struct Spellings {
     wanted: Vec<u8>,
     /// How many of them still have to be looked for in the documents.
     left: AtomicUsize,
+    /// Whether a source of which only some documents stay has words with accents, and those that the
+    /// texts have so.
+    looks_for_accents: bool,
+    with_accents: Mutex<KeyedSet<String>>,
 }
 
 impl Spellings {
     fn new(parts: &[Part<'_>], tables: &[WordTable]) -> Self {
         let (mut words, mut wanted) = (ArenaStrMap::with_capacity(64), Vec::new());
+        let mut looks_for_accents = false;
         let mut of_part = |(part, table): (&Part<'_>, &WordTable)| {
             if part.has_all() {
                 return None;
@@ -478,7 +498,8 @@ impl Spellings {
             for (_, _, (term, _)) in &table.surf_entries {
                 counts[*term as usize] = counts[*term as usize].saturating_add(1);
             }
-            let place = |(at, &(_, _, (term, in_title))): (usize, &(u32, u32, (u32, bool)))| {
+            let place = |(at, &(_, _, (term, marks))): (usize, &(u32, u32, (u32, u8)))| {
+                looks_for_accents |= marks & HAS_ACCENTS != 0;
                 if counts[term as usize] == 1 {
                     return ONLY;
                 }
@@ -487,7 +508,7 @@ impl Spellings {
                     wanted.push(IS_THERE);
                     words.insert(word, ())
                 });
-                wanted[id] |= if in_title { IN_TITLE } else { 0 };
+                wanted[id] |= if marks & IN_TITLE_CODE != 0 { IN_TITLE } else { 0 };
                 id as u32
             };
             Some(table.surf_entries.iter().enumerate().map(place).collect())
@@ -495,13 +516,14 @@ impl Spellings {
         let of_parts = parts.iter().zip(tables).map(&mut of_part).collect();
         let found = wanted.iter().map(|_| AtomicU8::new(0)).collect();
         let left = AtomicUsize::new(wanted.len());
-        Self { words, of_parts, found, wanted, left }
+        let with_accents = Mutex::default();
+        Self { words, of_parts, found, wanted, left, looks_for_accents, with_accents }
     }
 
     /// Notes the spellings that are in the title, code and body of a document that stays.
     fn find_in(&self, fields: [&str; 3]) {
         for (field, bits) in fields.into_iter().zip([3, 3, IS_THERE]) {
-            Analyzer::tokenize_raw_lower(field, |word, _| {
+            Analyzer::tokenize_raw_lower(field, |word, _, _| {
                 let Some(id) = self.words.get_idx(word) else {
                     return;
                 };

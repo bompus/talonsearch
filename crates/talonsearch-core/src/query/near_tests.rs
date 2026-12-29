@@ -83,15 +83,17 @@ fn near_words_are_named_as_the_allowed_documents_write_them() {
     });
 }
 
-/// Where the first documents that are read have hardly any accents, the other near words come from the index.
+/// Each near word is shown with its accents, also beside documents that have hardly any, and to an owner only
+/// as its own documents write it.
 #[test]
 fn near_words_keep_their_accents_and_owners_beside_long_documents() {
     let plain = "and other things ".repeat(300);
     let accents = "et été déjà là où ".repeat(300);
     for (name, long) in [("plain", &plain), ("accents", &accents)] {
-        let texts = ["Café", "Brulée", "Brûle"].map(|word| format!("{word} {long}"));
+        let texts =
+            ["Café", "Brulée", "Brûle", "Brulee", "sofa"].map(|word| format!("{word} {long}"));
         let mut all = docs(&texts.each_ref().map(String::as_str));
-        for (doc, tenant) in all.iter_mut().zip([1, 1, 2]) {
+        for (doc, tenant) in all.iter_mut().zip([1, 1, 2, 3, 4]) {
             doc.tenant_id = tenant;
         }
         each(&format!("long_{name}"), &IndexSchema::default(), &all, |engine, place| {
@@ -102,13 +104,33 @@ fn near_words_keep_their_accents_and_owners_beside_long_documents() {
             let names = |cafe: &str, brule: &str| {
                 [named("cafq", &[cafe]), named("brulle", &[brule])].concat()
             };
-            let brule = if long == &plain { "brule" } else { "brulée" };
-            assert_eq!(ask(None), names("café", brule), "{name} {place}");
+            assert_eq!(ask(None), names("café", "brulée"), "{name} {place}");
             // `brule` is nearer and has the same stem, but only the other one has it.
             assert_eq!(ask(Some(1)), names("café", "brulée"), "{name} {place}");
             assert_eq!(ask(Some(2)), named("brulle", &["brûle"]), "{name} {place}");
+            // That others write the word with accents shows nowhere.
+            assert_eq!(ask(Some(3)), named("brulle", &["brulee"]), "{name} {place}");
+            assert_eq!(ask(Some(4)), vec![], "{name} {place}");
         });
     }
+}
+
+/// No accent makes the search read a document here, but the form that is nearest is only in one of another
+/// owner.
+#[test]
+fn a_form_without_accents_is_not_shown_to_an_owner_who_has_another() {
+    let mut all = docs(&["he walks", "she was walking"]);
+    all[1].tenant_id = 1;
+    each("forms", &IndexSchema::default(), &all, |engine, place| {
+        for (tenant_id, id, form) in
+            [(None, None, "walks"), (Some(0), Some(1), "walks"), (Some(1), Some(2), "walking")]
+        {
+            let filter = FilterSpec { tenant_id, ..FilterSpec::default() };
+            let (ids, names) = found(engine, &SearchRequest { filter, ..forgiving("walkz") });
+            assert_eq!(names, named("walkz", &[form]), "{place}");
+            assert!(id.is_none_or(|id| ids == [id]), "{place}");
+        }
+    });
 }
 
 #[test]

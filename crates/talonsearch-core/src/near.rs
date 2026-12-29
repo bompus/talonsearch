@@ -194,9 +194,9 @@ mod tests {
         // Words that begin alike over many blocks, and words around the longest with a bit for each length.
         for n in 0..3000 {
             let word = format!("begin{:05}", n * 7);
-            all.insert(word.into_bytes(), Spelling::new(n, false));
+            all.insert(word.into_bytes(), Spelling::new(n, 0));
             let word = "longest".repeat(9) + &"x".repeat(n as usize % 8) + &(n % 5).to_string();
-            all.insert(word.into_bytes()[n as usize % 6..].to_vec(), Spelling::new(n, true));
+            all.insert(word.into_bytes()[n as usize % 6..].to_vec(), Spelling::new(n, 1));
         }
         let infix = open(&all, "near_words");
         let clock = Clock::new(Some(0), None);

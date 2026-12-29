@@ -1,11 +1,11 @@
-use crate::analyzer::{Analyzer, WORD_RULES};
+use crate::analyzer::{has_accents, Analyzer, WORD_RULES};
 use crate::block_zstd::{Buffer, PackDict, Packer, UnpackDict, KEPT_ROOM};
 use crate::checked::{is_damaged, whole, write_sums, Checked, Damaged, SegmentSums};
 use crate::clock::Ticks;
 use crate::codec::{pack_bm25f_tf, unpack_part, zstd_decompress_into, ListEncoder};
 use crate::dict::{build_dicts, TermDict, TermMeta};
 use crate::doc::{deserialize_null_default, DocInput, FilterSpec};
-use crate::infix::InfixDict;
+use crate::infix::{InfixDict, HAS_ACCENTS, IN_TITLE_CODE};
 use crate::keyed::{hash_of, KeyedMap, KeyedSet, KeyedState};
 use crate::maintenance::with_own_threads;
 use crate::mapping::{DocMapper, Places};
@@ -642,7 +642,7 @@ struct WordTable {
     term_spans: Vec<(u32, u32, ())>,
     surf_bytes: Vec<u8>,
     /// Of each spelling: where it is, its term, and whether it is in a title or code.
-    surf_entries: Vec<(u32, u32, (u32, bool))>,
+    surf_entries: Vec<(u32, u32, (u32, u8))>,
 }
 
 impl WordTable {
@@ -1445,18 +1445,18 @@ fn finalize_chunks_to_segment(
     write_segment(raw_bytes, pool, threads, docs, own, &lens, tables, lists, index_dir, schema)
 }
 
-/// Spellings in order, each with its term if that is another word, and whether it is in a title or
-/// code.
-type SortedSpellings<'a> = Vec<(&'a str, Option<&'a str>, bool)>;
+/// Spellings in order, each with its term if that is another word, and what is known of it
+/// (`infix`).
+type SortedSpellings<'a> = Vec<(&'a str, Option<&'a str>, u8)>;
 
-/// The spellings of all tables in order, each once, with its term if that is another word, and whether
-/// it is in a title or code. `in_title` tells that of one in a table, or `None` when it goes. It is
+/// The spellings of all tables in order, each once, with its term if that is another word, and what
+/// is known of it (`infix`). `marks` tells that of one in a table, or `None` when it goes. It is
 /// asked after `meanwhile` has run, beside the sorting.
 fn sort_surfaces<T: Send>(
     tables: &[WordTable],
     num_s: usize,
     meanwhile: impl FnOnce() -> T + Send,
-    in_title: impl Fn(WordRef) -> Option<bool> + Sync,
+    marks: impl Fn(WordRef) -> Option<u8> + Sync,
 ) -> (T, SortedSpellings<'_>) {
     let sort = || {
         let shards =
@@ -1468,15 +1468,14 @@ fn sort_surfaces<T: Send>(
     let dedupe = |words: Vec<WordRef>| {
         let mut out = Vec::new();
         for same in words.chunk_by(|a, b| shards.cmp(*a, *b).is_eq()) {
-            let Some(in_title) = same.iter().filter_map(|&w| in_title(w)).reduce(|a, b| a | b)
-            else {
+            let Some(marks) = same.iter().filter_map(|&w| marks(w)).reduce(|a, b| a | b) else {
                 continue;
             };
             let surf = text(shards.word(same[0]));
             let table = &tables[usize::from(same[0].chunk)];
             let stem = table.term_bytes(table.surf_entries[same[0].at as usize].2 .0 as usize);
             let stem = (stem != surf.as_bytes()).then(|| text(stem));
-            out.push((surf, stem, in_title));
+            out.push((surf, stem, marks));
         }
         out
     };
@@ -1631,13 +1630,13 @@ fn write_segment(
                 )
             };
             if let Lists::Segments(lists) = lists_ref {
-                let in_title = |w| lists.in_title(tables_ref, w);
-                (*terms_slot, *surf_slot) = sort_surfaces(tables_ref, num_s, encode, in_title);
+                let marks = |w| lists.marks(tables_ref, w);
+                (*terms_slot, *surf_slot) = sort_surfaces(tables_ref, num_s, encode, marks);
             } else {
-                let in_title = |w: WordRef| {
+                let marks = |w: WordRef| {
                     Some(tables_ref[usize::from(w.chunk)].surf_entries[w.at as usize].2 .1)
                 };
-                *surf_slot = sort_surfaces(tables_ref, num_s, || (), in_title).1;
+                *surf_slot = sort_surfaces(tables_ref, num_s, || (), marks).1;
                 *terms_slot = encode();
             }
         });
@@ -2541,9 +2540,9 @@ where
     let mut term_map: ArenaStrMap<()> = ArenaStrMap::with_capacity(4096);
     let mut postings = PackedLists::default();
 
-    // Surface -> (local_term_id, in_title_code): eliminates ~99.5% of Snowball calls and all
+    // Surface -> (local_term_id, what is known of it): eliminates ~99.5% of Snowball calls and all
     // per-string heap allocations during build!
-    let mut surface_cache: ArenaStrMap<(u32, bool)> = ArenaStrMap::with_capacity(4096);
+    let mut surface_cache: ArenaStrMap<(u32, u8)> = ArenaStrMap::with_capacity(4096);
 
     // Packed u64 sort key: `(tid << 32) | ep` for single-register sort comparisons.
     let mut doc_term_entries: Vec<u64> = Vec::with_capacity(128);
@@ -2560,11 +2559,15 @@ where
                 .into_iter()
                 .enumerate()
         {
-            Analyzer::tokenize_raw_lower(text, |surf, p| {
+            let of_field = if in_tc { IN_TITLE_CODE } else { 0 };
+            Analyzer::tokenize_raw_lower(text, |surf, p, written| {
                 field_lens[field_idx] = field_lens[field_idx].saturating_add(1);
                 let tid = if let Some(entry) = surface_cache.get_mut(surf) {
                     if in_tc {
-                        entry.1 = true;
+                        entry.1 |= IN_TITLE_CODE;
+                    }
+                    if let Some(written) = written.filter(|_| entry.1 & HAS_ACCENTS == 0) {
+                        entry.1 |= if has_accents(written, surf) { HAS_ACCENTS } else { 0 };
                     }
                     entry.0
                 } else {
@@ -2575,7 +2578,9 @@ where
                             term_map.insert(stem, ()) as u32
                         }
                     });
-                    surface_cache.insert(surf, (tid, in_tc));
+                    let accents = written.is_some_and(|written| has_accents(written, surf));
+                    let marks = of_field | if accents { HAS_ACCENTS } else { 0 };
+                    surface_cache.insert(surf, (tid, marks));
                     tid
                 };
                 let ep = (p << 2) | (field_idx as u32);
@@ -4186,8 +4191,10 @@ mod tests {
                 let mut text = |most: u64| {
                     let count = below(most + 1);
                     let word = |_| {
-                        let start = ["run", "Running", "runs", "runner", "équipé", "x"];
-                        let word = start[below(6) as usize];
+                        // Two are written with accents in some places only.
+                        let start =
+                            ["run", "Rún", "Running", "runs", "runner", "équipé", "equipe", "x"];
+                        let word = start[below(8) as usize];
                         // Some are in every document, others in one.
                         match below(5) {
                             0 => word.to_owned(),
