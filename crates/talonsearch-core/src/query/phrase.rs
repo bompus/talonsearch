@@ -92,7 +92,7 @@ pub(super) fn search_l1_phrase_scored(
         df_order_heap = (0..metas.len()).collect();
         &mut df_order_heap
     };
-    df_order.sort_unstable_by_key(|&i| metas[i].meta.df);
+    ScoredMeta::phrase_order(df_order, &metas);
 
     let repeats = repeats_a_word(stems);
     // Of the same words only the first is read, as the places in a long document take much memory.
@@ -149,7 +149,7 @@ pub(super) fn search_l1_phrase_scored(
                 pass_order_heap = (0..active_metas.len()).collect();
                 &mut pass_order_heap
             };
-            slice.sort_unstable_by_key(|&i| active_metas[i].meta.df);
+            ScoredMeta::phrase_order(slice, active_metas);
             slice
         } else {
             &df_order[..]

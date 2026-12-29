@@ -1836,7 +1836,7 @@ fn read_hits(
             }
             _ => (0..page.len()).collect(),
         };
-        order.sort_unstable_by_key(|&i| (page[i].seg_idx, page[i].internal_doc));
+        InternalHit::by_segment(&mut order, page);
         for i in order {
             let (marked, doc_out, exp) = hydrate_one(i)?;
             if keys {

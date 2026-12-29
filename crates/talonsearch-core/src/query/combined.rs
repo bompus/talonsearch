@@ -1146,7 +1146,7 @@ fn open_on_disk<'a>(
         Look::Every | Look::Phrase { .. } => {
             let same = first_of_same(&part.stems);
             let mut order: Vec<usize> = (0..metas.len()).filter(|&i| same[i] == i).collect();
-            order.sort_by_key(|&i| metas[i].meta.df);
+            ScoredMeta::rarest_first(&mut order, metas);
             let slop = if let Look::Phrase { slop } = part.look { Some(slop) } else { None };
             // Reading places takes longer than reading documents.
             let least = cost.min().unwrap_or(0) * if slop.is_some() { 8 } else { 1 };
@@ -1483,7 +1483,7 @@ pub(super) fn score_parts(
     let mut scores = vec![vec![(false, 0.0f32); parts.len()]; page.len()];
     // The hits of each segment in the order of its documents, which lists are read in.
     let mut order: Vec<usize> = (0..page.len()).collect();
-    order.sort_unstable_by_key(|&i| (page[i].seg_idx, page[i].internal_doc));
+    InternalHit::by_segment(&mut order, page);
     let ticks = Ticks::new(clock);
     let mut reader = Reader::new(&ticks, Vec::new());
     let tables = l0.read();

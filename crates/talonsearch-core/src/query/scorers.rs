@@ -766,7 +766,7 @@ pub(super) fn search_l1_terms_general(
             let bonus = Bonus { seg, bp, metas: &rarest_first, unit };
             let cutoff = if can_prune { start } else { start.open() };
             docs.extend(bonus.best(found, limit, cutoff));
-            docs.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.doc_id.cmp(&b.doc_id)));
+            ScoredDoc::by_score(&mut docs);
             docs.truncate(limit);
         }
         docs
@@ -1107,7 +1107,7 @@ fn search_and_boosted(
     let bounds = filter_doc_bounds(filter_bm, filter_range);
     let hi_bound = bounds.map_or(u32::MAX, |(_, hi)| hi);
     let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by_key(|&i| metas[i].meta.df);
+    ScoredMeta::rarest_first(&mut order, metas);
     let rarest_first: Vec<ScoredMeta> = order.iter().map(|&i| metas[i]).collect();
     let unit = 0.85 * metas.iter().map(|sm| sm.term_idf).sum::<f32>();
     // Every doc with all the words: its plain score, which fields hold them all, and the most the
@@ -1407,7 +1407,7 @@ pub(super) fn search_l1_metas_scored(
     let total = total.max(seen);
     if !require_all {
         docs.extend(base.into_iter().filter(|sd| !sd.all_terms_matched));
-        docs.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.doc_id.cmp(&b.doc_id)));
+        ScoredDoc::by_score(&mut docs);
         docs.truncate(limit);
     }
     (docs, total)
@@ -3223,7 +3223,7 @@ pub(super) fn search_and(
         return (Vec::new(), 0);
     }
     let mut order: Vec<usize> = (0..metas.len()).collect();
-    order.sort_by_key(|&i| metas[i].meta.df);
+    ScoredMeta::rarest_first(&mut order, metas);
     let mut parts = vec![0.0f32; metas.len()];
     let bounds = filter_doc_bounds(filter_bm, filter_range);
     let hi_bound = bounds.map_or(u32::MAX, |(_, hi)| hi);

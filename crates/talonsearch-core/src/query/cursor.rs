@@ -43,6 +43,15 @@ pub(super) struct ScoredMeta {
 }
 
 impl ScoredMeta {
+    /// Keep the original order of equally common terms when adding scores.
+    pub(super) fn rarest_first(order: &mut [usize], metas: &[Self]) {
+        order.sort_by_key(|&i| metas[i].meta.df);
+    }
+
+    pub(super) fn phrase_order(order: &mut [usize], metas: &[Self]) {
+        order.sort_unstable_by_key(|&i| metas[i].meta.df);
+    }
+
     #[inline]
     pub(super) fn local(tid: u32, meta: TermMeta, seg_doc_count: u32) -> Self {
         let term_idf = idf(seg_doc_count.max(1), meta.df);
@@ -64,6 +73,10 @@ pub(super) struct ScoredDoc {
 }
 
 impl ScoredDoc {
+    pub(super) fn by_score(docs: &mut [Self]) {
+        docs.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.doc_id.cmp(&b.doc_id)));
+    }
+
     #[inline]
     pub(super) const fn unscored(doc_id: u32) -> Self {
         Self::with_score(doc_id, 1.0)
@@ -88,6 +101,11 @@ pub(super) struct InternalHit {
 }
 
 impl InternalHit {
+    /// Read the hits of each segment in document order.
+    pub(super) fn by_segment(order: &mut [usize], page: &[Self]) {
+        order.sort_unstable_by_key(|&i| (page[i].seg_idx, page[i].internal_doc));
+    }
+
     pub(super) const fn in_memory(h: L0Hit) -> Self {
         Self {
             ext_id: h.id,

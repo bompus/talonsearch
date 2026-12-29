@@ -197,14 +197,13 @@ impl<'a> Ticks<'a> {
 
     /// Sorts a list with looks at the clock when it is a long one.
     pub(crate) fn sort<T>(&self, list: &mut [T], order: impl Fn(&T, &T) -> Ordering) {
-        if list.len() <= LONG {
-            list.sort_unstable_by(order);
-        } else {
-            list.sort_unstable_by(|a, b| {
+        let long = list.len() > LONG;
+        list.sort_unstable_by(|a, b| {
+            if long {
                 self.tick(1);
-                order(a, b)
-            });
-        }
+            }
+            order(a, b)
+        });
     }
 
     /// Puts those before the others that are the first `count` in order, with looks at the clock when the list
@@ -215,14 +214,13 @@ impl<'a> Ticks<'a> {
         count: usize,
         order: impl Fn(&T, &T) -> Ordering,
     ) {
-        if list.len() <= LONG {
-            list.select_nth_unstable_by(count, order);
-        } else {
-            list.select_nth_unstable_by(count, |a, b| {
+        let long = list.len() > LONG;
+        list.select_nth_unstable_by(count, |a, b| {
+            if long {
                 self.tick(1);
-                order(a, b)
-            });
-        }
+            }
+            order(a, b)
+        });
     }
 
     /// The first `limit` of a list in order, with looks at the clock when it is a long one.
