@@ -10,7 +10,13 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { CORPUS_FIELDS, generateProtocolV2Corpus } from "./corpus.ts";
+import {
+  CORPUS_FIELDS,
+  FILTERS,
+  generateProtocolV2Corpus,
+  PLAIN_FIELDS,
+  type Filter,
+} from "./corpus.ts";
 import { ensureReleaseNative } from "./measure.ts";
 import { hasOwnTemp, runInOwnTemp } from "../scripts/own-temp.ts";
 
@@ -35,7 +41,7 @@ const OWN_FIELDS_BEFORE_LIST = {
 };
 const ownLibrary = path.resolve(import.meta.dir, "../target/release/libtalonsearch_ffi.so");
 
-type Search = { q: string; filter?: { year: object } & Record<string, unknown>; sort?: string[] };
+type Search = { q: string; filter?: Filter; sort?: string[] };
 const SEARCHES: Record<string, Search & Record<string, unknown>> = {
   "one word": { q: "overtime" },
   "one rare word": { q: "subpoena" },
@@ -44,10 +50,19 @@ const SEARCHES: Record<string, Search & Record<string, unknown>> = {
   phrase: { q: '"paid family leave"' },
   "part of a word": { q: "@(title,code) *ueen*" },
   typo: { q: "reimbursment~1" },
-  filter: { q: "handbook", filter: { tenant_id: 7, status: "active", year: { min: 2023 } } },
   "newest first": { q: "overtime", sort: ["-year", "id"] },
   "with documents": { q: "overtime", include_docs: true },
   "with highlights": { q: "registered nurse", highlight: true },
+};
+
+const withFilter = (filter: Filter): Search => ({ q: "handbook", filter });
+/** Each is the mean of its searches, and the one with the most work. The last three are in an index of documents
+ * without a customer. */
+const FILTER_ROWS: Record<string, Search[]> = {
+  "customer filter": FILTERS.customer.map(withFilter),
+  status: FILTERS.status.map(withFilter),
+  "status and year": FILTERS.status_and_year.map(withFilter),
+  year: FILTERS.year.map(withFilter),
 };
 
 function beforeList({ q, filter, sort, ...others }: Search): object {
@@ -55,7 +70,7 @@ function beforeList({ q, filter, sort, ...others }: Search): object {
   return {
     op: "search_parsed",
     query: q,
-    filter: { ...builtIn, ...(year && { year_min: 2023 }) },
+    filter: { ...builtIn, ...(year && { year_min: year.min }) },
     ...(sort && { sort_by: "year_desc" }),
     ...others,
   };
@@ -159,20 +174,19 @@ function countAll(library: string, dir: string): Record<string, number> {
     throw new Error("this system does not let a program count its own instructions");
   }
   const talon = load(library);
-  const corpus = path.join(dir, "corpus.jsonl");
-  const place = text(path.join(dir, "index"));
-  const { index, isBeforeList } = build(
-    talon,
-    text(corpus),
-    place,
-    1,
-    { fields: CORPUS_FIELDS },
-    null,
-  );
-  if (!index) {
-    throw new Error(`${library} cannot build an index`);
-  }
-  const count = (command: object, times: number): number => {
+  const indexOf = (file: string, fields: object) => {
+    const [corpus, place] = [`${file}.jsonl`, `index/${file}`].map((at) =>
+      text(path.join(dir, at)),
+    );
+    const { index, isBeforeList } = build(talon, corpus!, place!, 1, { fields }, null);
+    if (!index) {
+      throw new Error(`${library} cannot build an index`);
+    }
+    return { index, isBeforeList };
+  };
+  const { index, isBeforeList } = indexOf("corpus", CORPUS_FIELDS);
+  const { index: plain } = indexOf("plain", PLAIN_FIELDS);
+  const count = (command: object, times: number, index: Pointer): number => {
     const answer = new BigUint64Array(1);
     const [exec, release] = [address(talon.talon_exec_json), address(talon.talon_free_str)];
     const least = own.least(exec, release, index, text(JSON.stringify(command)), times, answer);
@@ -186,17 +200,25 @@ function countAll(library: string, dir: string): Record<string, number> {
   };
   const docs: object[] = JSON.parse(fs.readFileSync(path.join(dir, "more.json"), "utf8"));
   for (let i = 0; i <= SEGMENTS; i++) {
-    count({ op: "upsert", docs: docs.splice(0, SMALL) }, 1);
+    count({ op: "upsert", docs: docs.splice(0, SMALL) }, 1, index);
     if (i < SEGMENTS) {
-      count({ op: "flush_l0", threads: 1 }, 1);
+      count({ op: "flush_l0", threads: 1 }, 1, index);
     }
   }
   const counts: Record<string, number> = {};
+  const command = (search: Search) =>
+    isBeforeList ? beforeList(search) : { op: "search", ...search };
   for (const [name, search] of Object.entries(SEARCHES)) {
-    counts[name] = count(isBeforeList ? beforeList(search) : { op: "search", ...search }, 300);
+    counts[name] = count(command(search), 300, index);
   }
-  counts["write"] = count({ op: "upsert", docs }, 1);
-  counts["merge"] = count({ op: "compact" }, 1);
+  for (const [name, searches] of Object.entries(FILTER_ROWS)) {
+    const from = searches[0]!.filter!.tenant_id ? index : plain;
+    const each = searches.map((search) => count(command(search), 30, from));
+    counts[name] = each.reduce((a, b) => a + b) / each.length;
+    counts[`${name}, most`] = Math.max(...each);
+  }
+  counts["write"] = count({ op: "upsert", docs }, 1, index);
+  counts["merge"] = count({ op: "compact" }, 1, index);
   return counts;
 }
 
@@ -239,7 +261,7 @@ function work(row: string, library: string, dir: string): void {
     const settings = fs.readFileSync(path.join(dir, "index/schema.json"), "utf8");
     const isBeforeList = !settings.includes('"customer"');
     for (let i = 0; i < 20; i++) {
-      for (const search of Object.values(SEARCHES)) {
+      for (const search of [...Object.values(SEARCHES), FILTER_ROWS["customer filter"]![i]!]) {
         exec(isBeforeList ? beforeList(search) : { op: "search", ...search });
       }
     }
@@ -346,6 +368,7 @@ function compare(older: string, limit: number): boolean {
   generateProtocolV2Corpus(corpus, DOCS + (SEGMENTS + 1) * SMALL + WRITTEN);
   const lines = fs.readFileSync(corpus, "utf8").trimEnd().split("\n");
   fs.writeFileSync(corpus, `${lines.slice(0, DOCS).join("\n")}\n`);
+  generateProtocolV2Corpus(path.join(tmp, "plain.jsonl"), DOCS, { hasCustomer: false });
   fs.writeFileSync(path.join(tmp, "more.json"), `[${lines.slice(DOCS).join(",")}]`);
   // The build can replace it, when it lies in this checkout.
   const kept = path.join(tmp, "older.so");

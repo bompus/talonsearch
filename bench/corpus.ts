@@ -180,10 +180,30 @@ export const CORPUS_FIELDS = {
   body: "text",
 } as const;
 
+/** The same without a customer, as in most installations. */
+export const { tenant_id: _, ...PLAIN_FIELDS } = CORPUS_FIELDS;
+
+export type Filter = { tenant_id?: number; status?: string; year?: { min: number } };
+
+const STATUSES = ["active", "draft", "archived"];
+const YEARS = [2018, 2020, 2022, 2024, 2026];
+
+/** What the rows of a filter filter by. A row is the mean of all its searches, because a single value can be fast or
+ * slow by chance: where its documents begin in a list decides how much of the list is read. */
+export const FILTERS = {
+  customer: Array.from({ length: 20 }, (__, i) => {
+    return { tenant_id: i + 1, status: "active", year: { min: 2023 } };
+  }),
+  // These are for documents without a customer.
+  status: STATUSES.map((status) => ({ status })),
+  status_and_year: STATUSES.flatMap((status) => YEARS.map((min) => ({ status, year: { min } }))),
+  year: YEARS.map((min) => ({ year: { min } })),
+};
+
 export function generateProtocolV2Corpus(
   jsonlPath: string,
   count: number,
-  seed = 20261220,
+  { seed = 20261220, hasCustomer = true } = {},
 ): number {
   const rng = createRng(seed);
   const pick = <T>(arr: readonly T[]): T => arr[Math.floor(rng() * arr.length)]!;
@@ -234,7 +254,7 @@ export function generateProtocolV2Corpus(
       chunk.push(
         `${JSON.stringify({
           id,
-          tenant_id: tenantId,
+          ...(hasCustomer && { tenant_id: tenantId }),
           category: cat,
           status,
           year,

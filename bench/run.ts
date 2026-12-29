@@ -8,8 +8,14 @@ import os from "node:os";
 import path from "node:path";
 import { TalonHttpClient } from "../packages/talonsearch/src/http.ts";
 import { TalonNativeIndex } from "../packages/talonsearch/src/native-bun.ts";
-import { CORPUS_FIELDS, generateProtocolV2Corpus } from "./corpus.ts";
-import { dirSizeBytes, ensureReleaseNative, measureAsyncP50, measureP50 } from "./measure.ts";
+import { CORPUS_FIELDS, FILTERS, generateProtocolV2Corpus, PLAIN_FIELDS } from "./corpus.ts";
+import {
+  dirSizeBytes,
+  ensureReleaseNative,
+  measureAsyncP50,
+  measureEach,
+  measureP50,
+} from "./measure.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 const DAEMON_BIN = path.join(REPO_ROOT, "target/release/talonsearchd");
@@ -21,6 +27,13 @@ const threads = Math.max(1, Math.min(12, Math.floor(os.cpus().length / 2)));
 
 const measureP50Ms = (fn: () => void, warmups = 200, runs = 400) =>
   Number(measureP50(fn, warmups, runs).toFixed(4));
+
+/** Searches that differ in their filter only. */
+function measureFilters<F>(filters: F[], search: (filter: F) => unknown) {
+  const calls = filters.map((filter) => () => void search(filter));
+  const { mean, slowest } = measureEach(calls, 20, 60);
+  return { mean_ms: Number(mean.toFixed(4)), slowest_ms: Number(slowest.toFixed(4)) };
+}
 
 const measureAsyncP50Ms = async (fn: () => Promise<unknown>, warmups = 40, runs = 200) =>
   Number((await measureAsyncP50(fn, warmups, runs)).toFixed(4));
@@ -59,8 +72,20 @@ async function run(): Promise<void> {
     });
     const buildSec = Number(((performance.now() - t0) / 1000).toFixed(3));
     const diskMB = Number((dirSizeBytes(idxDir) / 1048576).toFixed(2));
+    const plainJsonl = path.join(tmp, "plain.jsonl");
+    generateProtocolV2Corpus(plainJsonl, numDocs, { hasCustomer: false });
+    const plainDir = path.join(tmp, "plain");
+    const t1 = performance.now();
+    const plain = TalonNativeIndex.buildAndOpen(plainJsonl, plainDir, {
+      schema: { fields: PLAIN_FIELDS },
+      threads,
+    });
+    const plainBuildSec = Number(((performance.now() - t1) / 1000).toFixed(3));
     useFastCores();
 
+    const customer = measureFilters(FILTERS.customer, (filter) =>
+      native.search("handbook", { filter, need_exact_total: true }),
+    );
     const nativeQueries = {
       keyword_common_ms: measureP50Ms(() => native.search("overtime")),
       stemming_ms: measureP50Ms(() => native.search("nurses", { need_exact_total: true })),
@@ -70,12 +95,9 @@ async function run(): Promise<void> {
         native.search("@(title,code) *ueen*", { need_exact_total: true }),
       ),
       rare_term_ms: measureP50Ms(() => native.search("subpoena", { need_exact_total: true })),
-      filtered_acl_ms: measureP50Ms(() =>
-        native.search("handbook", {
-          filter: { tenant_id: 7, status: "active", year: { min: 2023 } },
-          need_exact_total: true,
-        }),
-      ),
+      // The mean of all customers.
+      filtered_acl_ms: customer.mean_ms,
+      filtered_acl_slowest_ms: customer.slowest_ms,
       fuzzy_typo_ms: measureP50Ms(() => native.search("reimbursment~1")),
       snippet_ms: measureP50Ms(() =>
         native.searchStructured({
@@ -85,6 +107,16 @@ async function run(): Promise<void> {
       ),
     };
     native.close();
+    const search = (filter: { status?: string; year?: { min: number } }) =>
+      plain.search("handbook", { filter, need_exact_total: true });
+    const withoutCustomer = {
+      buildSec: plainBuildSec,
+      diskMB: Number((dirSizeBytes(plainDir) / 1048576).toFixed(2)),
+      status: measureFilters(FILTERS.status, search),
+      status_and_year: measureFilters(FILTERS.status_and_year, search),
+      year: measureFilters(FILTERS.year, search),
+    };
+    plain.close();
 
     // Start daemon against built index and measure HTTP/UDS and Hybrid read_only_live
     const httpUnix = path.join(tmp, "http.sock");
@@ -122,6 +154,7 @@ async function run(): Promise<void> {
       buildSec,
       diskMB,
       nativeQueries,
+      withoutCustomer,
       transportP50Ms,
     };
 

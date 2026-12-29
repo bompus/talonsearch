@@ -11,12 +11,19 @@ import path from "node:path";
 import { TalonHttpClient } from "../packages/talonsearch/src/http.ts";
 import { TalonNativeIndex } from "../packages/talonsearch/src/native-bun.ts";
 import type { AnyDoc } from "../packages/talonsearch/src/types.ts";
-import { CORPUS_FIELDS, generateProtocolV2Corpus } from "./corpus.ts";
+import {
+  CORPUS_FIELDS,
+  FILTERS,
+  generateProtocolV2Corpus,
+  PLAIN_FIELDS,
+  type Filter,
+} from "./corpus.ts";
 import {
   dirSizeBytes,
   dropFromCache,
   ensureReleaseNative,
   measureAsyncP50,
+  measureEach,
   measureP50,
 } from "./measure.ts";
 
@@ -65,9 +72,28 @@ function medians<K extends string>(rounds: Record<K, number>[]): Record<K, numbe
   >;
 }
 
+/** Searches that differ in their filter only: the mean, and the slowest one. */
+function filterRound(native: TalonNativeIndex<AnyDoc>, filters: Filter[]): [number, number] {
+  const search = (filter: Filter) => () =>
+    native.search("handbook", { filter, need_exact_total: true });
+  const { mean, slowest } = measureEach(filters.map(search), 10, 30);
+  return [Number((mean * 1000).toFixed(1)), Number((slowest * 1000).toFixed(1))];
+}
+
+/** One round of searches in documents without a customer. */
+function plainRound(idxDir: string) {
+  const native = TalonNativeIndex.open<AnyDoc>(idxDir);
+  const [status, statusSlowest] = filterRound(native, FILTERS.status);
+  const [statusAndYear, statusAndYearSlowest] = filterRound(native, FILTERS.status_and_year);
+  const [year, yearSlowest] = filterRound(native, FILTERS.year);
+  native.close();
+  return { status, statusSlowest, statusAndYear, statusAndYearSlowest, year, yearSlowest };
+}
+
 /** One round of searches in this process. */
 function searchRound(idxDir: string, docs: number) {
   const native = TalonNativeIndex.open<AnyDoc>(idxDir);
+  const [Q7_acl, Q7_acl_slowest] = filterRound(native, FILTERS.customer);
   const qWarm = () => native.search("overtime");
   let freshSeq = 0;
   const embeddedUs = {
@@ -77,12 +103,9 @@ function searchRound(idxDir: string, docs: number) {
     Q4_phrase: measureP50Us(() => native.search('"paid family leave"')),
     Q5_infix: measureP50Us(() => native.search("@(title,code) *ueen*", { need_exact_total: true })),
     Q6_rare: measureP50Us(() => native.search("subpoena", { need_exact_total: true })),
-    Q7_acl: measureP50Us(() =>
-      native.search("handbook", {
-        filter: { tenant_id: 7, status: "active", year: { min: 2023 } },
-        need_exact_total: true,
-      }),
-    ),
+    // The mean of all customers.
+    Q7_acl,
+    Q7_acl_slowest,
     Q8_fuzzy: measureP50Us(() => native.search("reimbursment~1")),
     Q9_snippet: measureP50Us(
       () =>
@@ -120,6 +143,15 @@ function searchRound(idxDir: string, docs: number) {
   return embeddedUs;
 }
 
+async function meanOfCustomers(http: TalonHttpClient): Promise<number> {
+  let sum = 0;
+  for (const filter of FILTERS.customer) {
+    const search = () => http.search("bench", "handbook", { filter, need_exact_total: true });
+    sum += await measureAsyncP50Us(search, 5, 20);
+  }
+  return Number((sum / FILTERS.customer.length).toFixed(1));
+}
+
 /** One round against a server of its own, and the memory it holds at the end. */
 async function serverRound(tmp: string, dataDir: string) {
   dropFromCache(dataDir);
@@ -148,12 +180,7 @@ async function serverRound(tmp: string, dataDir: string) {
       Q1_common: await measureAsyncP50Us(() => http.search("bench", "overtime")),
       Q3_or: await measureAsyncP50Us(() => http.search("bench", "family | leave")),
       Q4_phrase: await measureAsyncP50Us(() => http.search("bench", '"paid family leave"')),
-      Q7_acl: await measureAsyncP50Us(() =>
-        http.search("bench", "handbook", {
-          filter: { tenant_id: 7, status: "active", year: { min: 2023 } },
-          need_exact_total: true,
-        }),
-      ),
+      Q7_acl: await meanOfCustomers(http),
       Q9_snippet: await measureAsyncP50Us(
         () =>
           http.searchStructured("bench", {
@@ -206,16 +233,28 @@ async function runTier(docs: number, label: string) {
     const docsPerSec = Math.round(docs / buildSec);
     const rawMBPerSec = Number((rawMB / buildSec).toFixed(1));
 
+    const plainJsonl = path.join(tmp, "plain.jsonl");
+    generateProtocolV2Corpus(plainJsonl, docs, { hasCustomer: false });
+    const plainDir = path.join(tmp, "plain");
+    const t2 = performance.now();
+    const plainSchema = { fields: PLAIN_FIELDS };
+    TalonNativeIndex.buildAndOpen(plainJsonl, plainDir, { schema: plainSchema, threads }).close();
+    const plainBuildSec = Number(((performance.now() - t2) / 1000).toFixed(3));
+    fs.rmSync(plainJsonl);
+
+    const plainSearches: ReturnType<typeof plainRound>[] = [];
     const searches: ReturnType<typeof searchRound>[] = [];
     const servers: Awaited<ReturnType<typeof serverRound>>[] = [];
-    for (let i = 0; i < ROUNDS; i++) {
-      const r = spawnSync(process.execPath, [import.meta.path, "--searches", idxDir, `${docs}`], {
-        encoding: "utf8",
-      });
+    const runAlone = (...args: string[]) => {
+      const r = spawnSync(process.execPath, [import.meta.path, ...args], { encoding: "utf8" });
       if (r.status !== 0) {
         throw new Error(`searches at ${label}: ${r.stderr}`);
       }
-      searches.push(JSON.parse(r.stdout));
+      return JSON.parse(r.stdout);
+    };
+    for (let i = 0; i < ROUNDS; i++) {
+      searches.push(runAlone("--searches", idxDir, `${docs}`));
+      plainSearches.push(runAlone("--plain-searches", plainDir));
       servers.push(await serverRound(tmp, dataDir));
     }
     const embeddedUs = medians(searches);
@@ -239,6 +278,11 @@ async function runTier(docs: number, label: string) {
       daemonRssMB,
       embeddedUs,
       daemonUs,
+      withoutCustomer: {
+        buildSec: plainBuildSec,
+        diskMB: Number((dirSizeBytes(plainDir) / 1048576).toFixed(2)),
+        embeddedUs: medians(plainSearches),
+      },
     };
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -275,6 +319,8 @@ async function main(): Promise<void> {
 const [mode, idxDir, docs] = process.argv.slice(2);
 if (mode === "--searches" && idxDir) {
   console.log(JSON.stringify(searchRound(idxDir, Number(docs))));
+} else if (mode === "--plain-searches" && idxDir) {
+  console.log(JSON.stringify(plainRound(idxDir)));
 } else {
   await main();
 }

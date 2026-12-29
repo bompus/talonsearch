@@ -79,6 +79,16 @@ export function measureP50(fn: () => void, warmups: number, runs: number): numbe
   return p50Of(bench);
 }
 
+/** The mean and the slowest of the medians of several calls. */
+export function measureEach(
+  calls: (() => void)[],
+  warmups: number,
+  runs: number,
+): { mean: number; slowest: number } {
+  const medians = calls.map((call) => measureP50(call, warmups, runs));
+  return { mean: medians.reduce((a, b) => a + b) / medians.length, slowest: Math.max(...medians) };
+}
+
 /** `measureP50` for an async call, each awaited before the next. */
 export async function measureAsyncP50(
   fn: () => Promise<unknown>,
