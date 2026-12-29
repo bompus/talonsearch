@@ -429,3 +429,29 @@ fn filtered_apart_tries_later_splits_when_global_best_is_filtered_out() {
         assert_eq!(words, named("notebook", &["note book"]), "{place}");
     });
 }
+
+#[test]
+fn common_unindexed_inflections_keep_exact_stem_hits_and_ranking() {
+    let mut texts: Vec<String> = (0..30).map(|_| "notebook".to_owned()).collect();
+    texts.extend((0..12).map(|_| "note books".to_owned()));
+    texts.push("noteboks".to_owned());
+    texts.extend((0..10).map(|_| "fire wall".to_owned()));
+    texts.push("firewall".to_owned());
+    texts.extend((0..10).map(|_| "fireball".to_owned()));
+    let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let all = docs(&refs);
+    each("unindexed_inflections", &IndexSchema::default(), &all, |engine, place| {
+        let mut req = forgiving("notebooks");
+        req.limit = 50;
+        let (ids, words) = found(engine, &req);
+        assert!(
+            ids.len() == 31 && ids.iter().take(30).all(|&id| id <= 30) && ids[30] == 43,
+            "{place}: exact-stem notebook docs must come before near word: {ids:?}"
+        );
+        assert_eq!(words, named("notebooks", &["noteboks"]), "{place}");
+
+        let (fw_ids, fw_words) = found(engine, &forgiving("firewall"));
+        assert_eq!(fw_ids.first(), Some(&54), "{place}: exact rare word must come first");
+        assert_eq!(fw_words, named("firewall", &["fireball"]), "{place}");
+    });
+}

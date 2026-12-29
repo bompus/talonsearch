@@ -393,19 +393,17 @@ pub(super) fn find(
         {
             continue;
         }
-        let docs = match having(word) {
-            n if n >= rare && !is_written(parts, word) => 0,
-            n => n,
-        };
+        let stem_docs = having(word);
+        let more_docs = if stem_docs >= rare && !is_written(parts, word) { 0 } else { stem_docs };
         // Its owner knows a word with synonyms.
-        if docs >= rare || schema.synonyms.has(word) {
+        if more_docs >= rare || schema.synonyms.has(word) {
             continue;
         }
         if looked_for.len() == MOST_WORDS {
             break;
         }
         looked_for.push(word);
-        if docs == 0 && is_plain {
+        if stem_docs == 0 && is_plain {
             if let Some(two) = apart(parts, schema, req, &excluded, word)? {
                 let similar = vec![two.join(" ")];
                 out.similar.push(SimilarWords { word: typed.to_lowercase(), similar });
@@ -416,12 +414,12 @@ pub(super) fn find(
         let is_short = is_alone && word.len() <= SHORT;
         let fewest = if is_short { SHORT_DOCS.min(all / SHORT_SHARE) } else { 0 };
         let most = if is_alone { ALONE * word.len() as f32 } else { f32::MAX };
-        let limits = (fewest.max(docs * MORE), most);
+        let limits = (fewest.max(more_docs * MORE), most);
         let best = nearest(parts, analyzer, &counts, word, &taken, limits);
         if best.is_empty() {
             continue;
         }
-        let first = if is_alone && docs > 0 { BELOW } else { 1.0 };
+        let first = if is_alone && stem_docs > 0 { BELOW } else { 1.0 };
         let near = out.near.entry(word.clone()).or_default();
         let mut similar = Vec::new();
         for (i, c) in best.into_iter().enumerate() {
