@@ -634,10 +634,10 @@ fn decode_query(payload: &[u8]) -> Result<BinlogEvent, DecodeError> {
     let schema_len = r.read_u8()? as usize;
     let _err_code = r.read_u16_le()?;
     let status_vars_len = r.read_u16_le()? as usize;
-    let escapes = read_escapes(r.read_bytes(status_vars_len)?);
+    let (escapes, charset) = read_status(r.read_bytes(status_vars_len)?);
     let schema = String::from_utf8_lossy(r.read_bytes(schema_len)?).into_owned();
     let _nul = r.read_u8()?;
-    let query = String::from_utf8_lossy(r.read_bytes(r.remaining())?).into_owned();
+    let query = statement_text(r.read_bytes(r.remaining())?, charset);
     Ok(BinlogEvent::Query { schema, query, escapes })
 }
 
@@ -649,22 +649,58 @@ pub struct Escapes {
     pub double: bool,
 }
 
-/// Reads the SQL mode from the status variables of a statement. Both servers write it first, or after the flags.
-fn read_escapes(vars: &[u8]) -> Escapes {
-    const FLAGS: u8 = 0;
-    const SQL_MODE: u8 = 1;
+/// Reads the SQL mode and the character set of the client from the status variables of a statement, up to
+/// the first one of another kind. Both servers write the others after these.
+fn read_status(vars: &[u8]) -> (Escapes, u16) {
     const ANSI_QUOTES: u64 = 1 << 2;
     const NO_BACKSLASH_ESCAPES: u64 = 1 << 20;
-    let vars = match vars {
-        [FLAGS, _, _, _, _, rest @ ..] => rest,
-        _ => vars,
-    };
-    let mode = match vars {
-        [SQL_MODE, rest @ ..] => rest.first_chunk().map_or(0, |m| u64::from_le_bytes(*m)),
-        _ => 0,
-    };
+    let mut r = Reader::new(vars);
+    let (mut mode, mut charset) = (0, 0);
+    while let Ok(kind) = r.read_u8() {
+        let read = match kind {
+            0 | 3 => r.read_bytes(4).map(drop), // flags, AUTO_INCREMENT
+            1 => r.read_u64_le().map(|m| mode = m),
+            4 => r.read_u16_le().map(|c| charset = c),
+            6 => r.read_u8().and_then(|len| r.read_bytes(usize::from(len))).map(drop), // catalog
+            _ => break,
+        };
+        if read.is_err() || kind == 4 {
+            break;
+        }
+    }
     let single = mode & NO_BACKSLASH_ESCAPES == 0;
-    Escapes { single, double: single && mode & ANSI_QUOTES == 0 }
+    (Escapes { single, double: single && mode & ANSI_QUOTES == 0 }, charset)
+}
+
+/// The text of a statement. In some character sets, the second byte of a character can be that of a backslash
+/// or a backtick. There, each character of two bytes becomes U+FFFD. A first byte without a fitting second one
+/// stands alone, as for the server. The characters of four bytes in gb18030 have only digits in ASCII.
+fn statement_text(text: &[u8], charset: u16) -> String {
+    // The numbers of the collations. MariaDB adds 1024 for those with NO PAD.
+    let is_character: fn(u8, u8) -> bool = match charset & !1024 {
+        // big5
+        1 | 84 => |a, b| matches!((a, b), (0xA1..=0xF9, 0x40..=0x7E | 0xA1..=0xFE)),
+        // sjis, cp932
+        13 | 88 | 95 | 96 => {
+            |a, b| matches!((a, b), (0x81..=0x9F | 0xE0..=0xFC, 0x40..=0x7E | 0x80..=0xFC))
+        }
+        // gbk, gb18030
+        28 | 87 | 248..=250 => |a, b| matches!((a, b), (0x81..=0xFE, 0x40..=0x7E | 0x80..=0xFE)),
+        _ => return String::from_utf8_lossy(text).into_owned(),
+    };
+    let mut out = Vec::with_capacity(text.len());
+    let mut rest = text;
+    while let [a, after @ ..] = rest {
+        rest = after;
+        match after {
+            [b, after @ ..] if is_character(*a, *b) => {
+                out.extend("\u{FFFD}".as_bytes());
+                rest = after;
+            }
+            _ => out.push(*a),
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn decode_xid(payload: &[u8]) -> Result<BinlogEvent, DecodeError> {
@@ -1223,6 +1259,47 @@ mod tests {
                 matches!(&got, BinlogEvent::Query { escapes, query, .. } if *escapes == want && query == "DROP TABLE a"),
                 "{vars:?}: {got:?}"
             );
+        }
+    }
+
+    #[test]
+    fn the_second_byte_of_a_character_is_no_backslash_or_quote() {
+        let read = |charset: u16, sign: &[u8]| {
+            // As MySQL and MariaDB write them, with an AUTO_INCREMENT between.
+            let mut vars = vec![0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 6, 3, b's', b't', b'd'];
+            vars.extend([3, 2, 0, 1, 0, 4]);
+            vars.extend([charset.to_le_bytes(), charset.to_le_bytes(), [255, 0]].concat());
+            vars.extend([12, 1, b's', 0]);
+            let mut p = vec![0; 11];
+            p.extend((vars.len() as u16).to_le_bytes());
+            p.extend(vars);
+            p.extend(b"\0ALTER TABLE a COMMENT '");
+            p.extend(sign);
+            p.extend(b"', COMMENT ' TABLE b', RENAME c");
+            let BinlogEvent::Query { query, escapes, .. } = decode_query(&p).unwrap() else {
+                panic!("no statement")
+            };
+            let ddl = crate::ddl::read(&query, escapes);
+            ddl.replaced.iter().map(|n| n.key("")).collect::<Vec<_>>().join(" ")
+        };
+        let (big5, sjis) = ([1, 84, 1025, 1108], [13, 88, 95, 96, 1037, 1112, 1119, 1120]);
+        let gb = [28, 87, 1052, 1111, 248, 249, 250];
+        for (charsets, signs) in [
+            // The last ones are a first byte alone. The quote after it ends the text.
+            (&big5[..], &[&[0xA5, 0x5C][..], &[0xF9, 0x5C], &[0xA5]][..]),
+            (&sjis, &[&[0x95, 0x5C], &[0xFC, 0x5C], &[0xB1], &[0xDF], &[0x95]]),
+            (&gb, &[&[0xBF, 0x5C], &[0x81, 0x5C], &[0xFE, 0x5C], &[0xBF]]),
+            (&gb[4..], &[&[0x81, 0x30, 0x81, 0x30], &[0x81, 0x30, 0x81, 0x30, 0xBF, 0x5C]]),
+            // Here the backslash is one, and escapes itself.
+            (&sjis, &[&[0xB1, 0x5C, 0x5C]]),
+            (&big5, &[&[0x81, 0x5C, 0x5C]]),
+            (&[33, 45, 255, 8, 0], &[&[0xC3, 0xA9], &[0xE9, 0x5C, 0x5C]]),
+        ] {
+            for charset in charsets {
+                for sign in signs {
+                    assert_eq!(read(*charset, sign), ".c", "{charset} {sign:x?}");
+                }
+            }
         }
     }
 
