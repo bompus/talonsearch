@@ -1,0 +1,113 @@
+# Search in the browser
+
+The whole engine can run in a web page: no server, and nothing that a visitor types leaves the browser. It suits a few thousand to about 100,000 documents that the visitor may see all of, such as a product list, a manual, or somebody's own notes. For more documents, or when visitors may not see everything, use a [search route](search-routes.md).
+
+```ts
+import { TalonBrowserIndex } from "talonsearch/browser";
+
+const products = await TalonBrowserIndex.openOrCreate("products", {
+  schema: { fields: { name: "title", brand: "text filter", price: "number" } },
+});
+
+const { documents } = await products.stats();
+if (documents === 0) {
+  await products.sync(await (await fetch("/products.json")).json());
+}
+
+const { hits } = await products.search("enamel mug", { filter: { price: { max: 20 } } });
+```
+
+- **The page stays smooth** during a search or a large write, because the index is in a web worker.
+- **The next visit needs no download of the documents.** The browser keeps them, and the engine indexes them again when the page opens the index.
+- **The calls, options and answers** are those of the other clients: [searching](searching.md), [writing](documents.md) and [your fields](fields.md) apply as they are. Every call returns a promise.
+
+## The calls
+
+| Call                                                             | What it does                                                                |
+| ---------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| `openOrCreate(name, { schema })`                                 | Opens the index that this browser keeps under `name`, or makes an empty one |
+| `createEmpty({ schema })`                                        | An index that is gone with the page and keeps nothing                       |
+| `deleteIndex(name)`                                              | Deletes what is kept, for example when somebody logs out                    |
+| `upsert`, `update`, `delete`, `sync`                             | Resolve once the change can be found and is kept                            |
+| `persist()`                                                      | Waits until earlier writes survive a power loss                             |
+| `search`, `searchStructured`, `msearch`, `searchIds`, `complete` | Search, as in the other clients                                             |
+| `getDoc`, `getDocs`                                              | Documents by their ID                                                       |
+| `stats()`                                                        | The schema, the number of documents and the memory of the engine in bytes   |
+| `close()`                                                        | Ends the worker and gives its memory back. What is kept stays               |
+
+`flush`, `compact`, `searchIndexes` and `completeIndexes` are not there.
+
+## Add it to your site
+
+`npm install` the package as for [TypeScript](install.md#typescript-and-javascript). The engine is a file of WebAssembly beside the JavaScript, which the browser loads when the first index opens.
+
+| You build with       | What to do                                                              |
+| -------------------- | ----------------------------------------------------------------------- |
+| Vite, webpack        | Nothing. They find the worker and the engine by themselves              |
+| esbuild, Rollup, Bun | Leave the package out of the bundle and serve its files, as shown below |
+| No build step        | The same                                                                |
+
+Copy the `.js` and `.wasm` files to your site, and tell the browser where they are:
+
+```bash
+mkdir -p public/talonsearch/browser
+cp node_modules/talonsearch/dist/*.js node_modules/talonsearch/dist/*.wasm public/talonsearch/
+cp node_modules/talonsearch/dist/browser/*.js public/talonsearch/browser/
+```
+
+```html
+<script type="importmap">
+  { "imports": { "talonsearch/browser": "/talonsearch/browser.js" } }
+</script>
+```
+
+The bundler has to leave `talonsearch/browser` as it is: `--external:talonsearch/browser` in esbuild, `--external talonsearch/browser` in Rollup and Bun.
+
+- **Content security policy:** the page needs `script-src 'self' 'wasm-unsafe-eval'`, and `connect-src 'self'` to load the engine. With an import map in the page, allow that by its hash or a nonce. It works without `unsafe-eval` and without the headers for cross-origin isolation.
+- **The type of the file:** serve `.wasm` as `application/wasm`. With another type it works too, but starts later, because the file is then asked for a second time.
+- **Compression:** let your server send the `.wasm` with Brotli or gzip.
+
+## What is kept
+
+The documents are in the browser's own storage (IndexedDB), under the name you gave. All pages of one site share them; other sites cannot read them.
+
+- **A write is kept once its promise resolves.** When the tab is closed before that, the index has all of it or nothing. An input of more than 20,000 documents or 16 million characters is written in several such parts, but `sync` always in one.
+- **Several tabs** can have the same index open and write to it. A write first takes in what the others wrote, and tabs that only search follow within moments.
+- **Browsers may delete it.** They clear the storage of sites when the disk is nearly full, and Safari also after seven days of use without a visit. So keep the original somewhere else, and fill an empty index again, as in the example. `navigator.storage.persist()` asks the browser to keep it.
+- **With other `fields`,** the kept documents are indexed by the new list. If one does not fit, opening fails with `schema_changed` and deletes nothing.
+
+## Bring it up to date
+
+`sync` with all documents writes only what changed. To send less, ask your server for the documents that changed since the last visit, and pass them to `upsert` and `delete`.
+
+## When something goes wrong
+
+A wrong call throws the same errors as the other clients. These have a `code`:
+
+| `code`                | When                                                                               | What to do                                              |
+| --------------------- | ---------------------------------------------------------------------------------- | ------------------------------------------------------- |
+| `invalid_request`     | The engine refuses a document, a filter or an option                               | The message names what is wrong                         |
+| `storage_full`        | The browser has no more room for the site. Nothing of this write is kept or found  | Delete documents, or use `createEmpty`                  |
+| `storage_unavailable` | The browser refuses storage, as in some private windows                            | Use `createEmpty`                                       |
+| `schema_changed`      | Kept documents do not fit the new fields, or another tab opened it with other ones | `deleteIndex` and fill it again, or load the page again |
+| `index_deleted`       | Another tab deleted the index, or the user cleared the site's data                 | Open it again                                           |
+| `engine_stopped`      | The engine could not start, or ran out of memory                                   | A kept index starts again by itself. Open others again  |
+
+## Limits
+
+How long a page needs at the next visit until all kept documents can be found, and how much memory the browser takes for it:
+
+| Documents | Chromium (s) | Firefox (s) | WebKit (s) | Chromium (MiB) | Firefox (MiB) | WebKit (MiB) |
+| --------: | -----------: | ----------: | ---------: | -------------: | ------------: | -----------: |
+|     1,000 |         0.04 |        0.05 |       0.04 |             55 |            70 |           68 |
+|    10,000 |         0.12 |        0.16 |       0.12 |            102 |           120 |          117 |
+|    50,000 |         0.46 |        0.58 |       0.47 |            198 |           230 |          230 |
+|   100,000 |         0.86 |        1.07 |       0.94 |            331 |           361 |          382 |
+
+- **Download:** the benchmark build with its JavaScript was 0.76 MB with Brotli and 3.0 MB unpacked. It started in 0.02 to 0.04 s.
+- **Searches** take under 1 ms each at all these sizes, with the way to the worker and back.
+- **The first visit** takes about as long as the next ones, and the download of your documents on top.
+- **More documents:** 500,000 worked in one run, but the next visit took about 5 s and 1 GB of memory. So we suggest 100,000 at most.
+- **Phones** are slower and give a page less memory. We have not measured any yet, so try yours first.
+
+The documents are those of [the benchmarks](benchmarks.md), about 640 bytes each. Medians of 9 visits (memory: 6), each in a browser that was started again, on a fast desktop computer with Linux: Chromium 161, Firefox 162 and WebKit 27.2, on 2026-12-28. Other programs were running. `bun bench/browser/run.ts --engines talonsearch --docs 1000,10000,50000,100000` does the same, and [bench/results/browser.json](../bench/results/browser.json) has every run.

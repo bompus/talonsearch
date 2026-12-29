@@ -54,8 +54,8 @@ WebAssembly.Instance = function (module) {
 };
 `;
 
-/** `calls` is JavaScript that a page can load as `/calls.js`. */
-export function serve(calls: string): { url: string; stop(): void } {
+/** `files` are more that a page can load, by their path. */
+export function serve(files: Record<string, string | undefined>): { url: string; stop(): void } {
   const server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
@@ -65,9 +65,10 @@ export function serve(calls: string): { url: string; stop(): void } {
         const headers = { ...HEADERS, "content-type": "text/html" };
         return new Response("<!doctype html><title>Test</title>", { headers });
       }
-      if (pathname === "/calls.js") {
-        const headers = { ...HEADERS, "content-type": "text/javascript" };
-        return new Response(calls, { headers });
+      const more = files[pathname];
+      if (more !== undefined) {
+        const type = pathname.endsWith(".js") ? "text/javascript" : "application/json";
+        return new Response(more, { headers: { ...HEADERS, "content-type": type } });
       }
       const [, folder, subdir] = /^\/(\w+)\/(browser\/|)[\w.-]+$/.exec(pathname) ?? [];
       const name = path.basename(pathname);

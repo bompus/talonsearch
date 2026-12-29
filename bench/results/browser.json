@@ -1,0 +1,1744 @@
+{
+  "date": "2026-12-28",
+  "versions": {
+    "chromium": "161.0.8219.4",
+    "firefox": "162.0.1",
+    "webkit": "27.2"
+  },
+  "sizes": {
+    "talonsearch": {
+      "raw": 3023969,
+      "compressed": 755194
+    }
+  },
+  "runs": [
+    {
+      "browser": "chromium",
+      "engine": "talonsearch",
+      "docs": 1000,
+      "round": 0,
+      "start": 31.80000000447035,
+      "fill": 24.345000006258488,
+      "visits": [
+        {
+          "reopen": 39.685000002384186,
+          "searches": {}
+        },
+        {
+          "reopen": 42.519999995827675,
+          "searches": {}
+        },
+        {
+          "reopen": 42.49499999731779,
+          "searches": {
+            "word": {
+              "ms": 0.02499999850988388,
+              "total": 120
+            },
+            "both words": {
+              "ms": 0.02499999850988388,
+              "total": 54
+            },
+            "either word": {
+              "ms": 0.030000001192092896,
+              "total": 221
+            },
+            "phrase": {
+              "ms": 0.02499999850988388,
+              "total": 104
+            },
+            "filtered": {
+              "ms": 0.019999995827674866,
+              "total": 7
+            },
+            "typo": {
+              "ms": 0.02499999850988388,
+              "total": 131
+            }
+          }
+        }
+      ],
+      "memory": [58652672, 55432192]
+    },
+    {
+      "browser": "chromium",
+      "engine": "talonsearch",
+      "docs": 1000,
+      "round": 1,
+      "start": 26.67500000447035,
+      "fill": 24.134999997913837,
+      "visits": [
+        {
+          "reopen": 42.605000004172325,
+          "searches": {}
+        },
+        {
+          "reopen": 40.854999996721745,
+          "searches": {}
+        },
+        {
+          "reopen": 43.895000003278255,
+          "searches": {
+            "word": {
+              "ms": 0.02499999850988388,
+              "total": 120
+            },
+            "both words": {
+              "ms": 0.025000005960464478,
+              "total": 54
+            },
+            "either word": {
+              "ms": 0.030000001192092896,
+              "total": 221
+            },
+            "phrase": {
+              "ms": 0.02499999850988388,
+              "total": 104
+            },
+            "filtered": {
+              "ms": 0.020000003278255463,
+              "total": 7
+            },
+            "typo": {
+              "ms": 0.030000001192092896,
+              "total": 131
+            }
+          }
+        }
+      ],
+      "memory": [57254912, 56986624]
+    },
+    {
+      "browser": "chromium",
+      "engine": "talonsearch",
+      "docs": 1000,
+      "round": 2,
+      "start": 29.714999996125698,
+      "fill": 20.990000002086163,
+      "visits": [
+        {
+          "reopen": 42.69500000029802,
+          "searches": {}
+        },
+        {
+          "reopen": 42.21000000089407,
+          "searches": {}
+        },
+        {
+          "reopen": 43.79500000178814,
+          "searches": {
+            "word": {
+              "ms": 0.020000003278255463,
+              "total": 120
+            },
+            "both words": {
+              "ms": 0.025000005960464478,
+              "total": 54
+            },
+            "either word": {
+              "ms": 0.03500000387430191,
+              "total": 221
+            },
+            "phrase": {
+              "ms": 0.020000003278255463,
+              "total": 104
+            },
+            "filtered": {
+              "ms": 0.020000003278255463,
+              "total": 7
+            },
+            "typo": {
+              "ms": 0.030000001192092896,
+              "total": 131
+            }
+          }
+        }
+      ],
+      "memory": [55623680, 57457664]
+    },
+    {
+      "browser": "chromium",
+      "engine": "talonsearch",
+      "docs": 10000,
+      "round": 0,
+      "start": 29.13000000268221,
+      "fill": 116.84000000357628,
+      "visits": [
+        {
+          "reopen": 123.07000000029802,
+          "searches": {}
+        },
+        {
+          "reopen": 124.32000000029802,
+          "searches": {}
+        },
+        {
+          "reopen": 123.47999999672174,
+          "searches": {
+            "word": {
+              "ms": 0.030000001192092896,
+              "total": 1188
+            },
+            "both words": {
+              "ms": 0.054999999701976776,
+              "total": 613
+            },
+            "either word": {
+              "ms": 0.10500000417232513,
+              "total": 2339
+            },
+            "phrase": {
+              "ms": 0.05000000447034836,
+              "total": 1144
+            },
+            "filtered": {
+              "ms": 0.03500000387430191,
+              "total": 50
+            },
+            "typo": {
+              "ms": 0.08500000089406967,
+              "total": 1220
+            }
+          }
+        }
+      ],
+      "memory": [107057152, 104942592]
+    },
+    {
+      "browser": "chromium",
+      "engine": "talonsearch",
+      "docs": 10000,
+      "round": 1,
+      "start": 29.570000000298023,
+      "fill": 122.85500000417233,
+      "visits": [
+        {
+          "reopen": 132.53499999642372,
+          "searches": {}
+        },
+        {
+          "reopen": 120.7850000038743,
+          "searches": {}
+        },
+        {
+          "reopen": 121.89499999582767,
+          "searches": {
+            "word": {
+              "ms": 0.030000001192092896,
+              "total": 1188
+            },
+            "both words": {
+              "ms": 0.054999999701976776,
+              "total": 613
+            },
+            "either word": {
+              "ms": 0.10500000417232513,
+              "total": 2339
+            },
+            "phrase": {
+              "ms": 0.04999999701976776,
+              "total": 1144
+            },
+            "filtered": {
+              "ms": 0.034999996423721313,
+              "total": 50
+            },
+            "typo": {
+              "ms": 0.0650000050663948,
+              "total": 1220
+            }
+          }
+        }
+      ],
+      "memory": [106198016, 107986944]
+    },
+    {
+      "browser": "chromium",
+      "engine": "talonsearch",
+      "docs": 10000,
+      "round": 2,
+      "start": 26.75499999523163,
+      "fill": 136.04500000178814,
+      "visits": [
+        {
+          "reopen": 124.86500000208616,
+          "searches": {}
+        },
+        {
+          "reopen": 125.39000000059605,
+          "searches": {}
+        },
+        {
+          "reopen": 126.17999999970198,
+          "searches": {
+            "word": {
+              "ms": 0.030000001192092896,
+              "total": 1188
+            },
+            "both words": {
+              "ms": 0.054999999701976776,
+              "total": 613
+            },
+            "either word": {
+              "ms": 0.10499999672174454,
+              "total": 2339
+            },
+            "phrase": {
+              "ms": 0.05000000447034836,
+              "total": 1144
+            },
+            "filtered": {
+              "ms": 0.034999996423721313,
+              "total": 50
+            },
+            "typo": {
+              "ms": 0.0650000050663948,
+              "total": 1220
+            }
+          }
+        }
+      ],
+      "memory": [107638784, 106362880]
+    },
+    {
+      "browser": "chromium",
+      "engine": "talonsearch",
+      "docs": 50000,
+      "round": 0,
+      "start": 30.99499999731779,
+      "fill": 570.0750000029802,
+      "visits": [
+        {
+          "reopen": 470.1300000026822,
+          "searches": {}
+        },
+        {
+          "reopen": 446.195000000298,
+          "searches": {}
+        },
+        {
+          "reopen": 444.92000000178814,
+          "searches": {
+            "word": {
+              "ms": 0.0650000050663948,
+              "total": 5995
+            },
+            "both words": {
+              "ms": 0.14500000327825546,
+              "total": 3104
+            },
+            "either word": {
+              "ms": 0.2749999985098839,
+              "total": 11773
+            },
+            "phrase": {
+              "ms": 0.19999999552965164,
+              "total": 6050
+            },
+            "filtered": {
+              "ms": 0.11000000685453415,
+              "total": 205
+            },
+            "typo": {
+              "ms": 0.24000000208616257,
+              "total": 6036
+            }
+          }
+        }
+      ],
+      "memory": [207021056, 207540224]
+    },
+    {
+      "browser": "chromium",
+      "engine": "talonsearch",
+      "docs": 50000,
+      "round": 1,
+      "start": 31.41499999910593,
+      "fill": 566.3149999976158,
+      "visits": [
+        {
+          "reopen": 449.2149999961257,
+          "searches": {}
+        },
+        {
+          "reopen": 444.14000000059605,
+          "searches": {}
+        },
+        {
+          "reopen": 466.3399999961257,
+          "searches": {
+            "word": {
+              "ms": 0.0650000050663948,
+              "total": 5995
+            },
+            "both words": {
+              "ms": 0.15000000596046448,
+              "total": 3104
+            },
+            "either word": {
+              "ms": 0.2800000011920929,
+              "total": 11773
+            },
+            "phrase": {
+              "ms": 0.20000000298023224,
+              "total": 6050
+            },
+            "filtered": {
+              "ms": 0.11499999463558197,
+              "total": 205
+            },
+            "typo": {
+              "ms": 0.24500000476837158,
+              "total": 6036
+            }
+          }
+        }
+      ],
+      "memory": [205922304, 210466816]
+    },
+    {
+      "browser": "chromium",
+      "engine": "talonsearch",
+      "docs": 50000,
+      "round": 2,
+      "start": 30.424999997019768,
+      "fill": 575.679999999702,
+      "visits": [
+        {
+          "reopen": 459.5899999961257,
+          "searches": {}
+        },
+        {
+          "reopen": 461.95000000298023,
+          "searches": {}
+        },
+        {
+          "reopen": 462.4899999946356,
+          "searches": {
+            "word": {
+              "ms": 0.06499999761581421,
+              "total": 5995
+            },
+            "both words": {
+              "ms": 0.14499999582767487,
+              "total": 3104
+            },
+            "either word": {
+              "ms": 0.2849999964237213,
+              "total": 11773
+            },
+            "phrase": {
+              "ms": 0.20499999821186066,
+              "total": 6050
+            },
+            "filtered": {
+              "ms": 0.11500000208616257,
+              "total": 205
+            },
+            "typo": {
+              "ms": 0.25,
+              "total": 6036
+            }
+          }
+        }
+      ],
+      "memory": [207403008, 207513600]
+    },
+    {
+      "browser": "chromium",
+      "engine": "talonsearch",
+      "docs": 100000,
+      "round": 0,
+      "start": 28.640000000596046,
+      "fill": 1110.1499999985099,
+      "visits": [
+        {
+          "reopen": 884.125,
+          "searches": {}
+        },
+        {
+          "reopen": 910.109999999404,
+          "searches": {}
+        },
+        {
+          "reopen": 904.1450000032783,
+          "searches": {
+            "word": {
+              "ms": 0.11500000208616257,
+              "total": 12008
+            },
+            "both words": {
+              "ms": 0.2849999964237213,
+              "total": 6260
+            },
+            "either word": {
+              "ms": 0.48000000417232513,
+              "total": 23328
+            },
+            "phrase": {
+              "ms": 0.4400000050663948,
+              "total": 12053
+            },
+            "filtered": {
+              "ms": 0.25,
+              "total": 368
+            },
+            "typo": {
+              "ms": 0.5525000020861626,
+              "total": 11984
+            }
+          }
+        }
+      ],
+      "memory": [348793856, 327340032]
+    },
+    {
+      "browser": "chromium",
+      "engine": "talonsearch",
+      "docs": 100000,
+      "round": 1,
+      "start": 32.78000000119209,
+      "fill": 1014.5399999991059,
+      "visits": [
+        {
+          "reopen": 862.3700000047684,
+          "searches": {}
+        },
+        {
+          "reopen": 850.7899999991059,
+          "searches": {}
+        },
+        {
+          "reopen": 854.390000000596,
+          "searches": {
+            "word": {
+              "ms": 0.11499999463558197,
+              "total": 12008
+            },
+            "both words": {
+              "ms": 0.29499999433755875,
+              "total": 6260
+            },
+            "either word": {
+              "ms": 0.4400000050663948,
+              "total": 23328
+            },
+            "phrase": {
+              "ms": 0.38499999791383743,
+              "total": 12053
+            },
+            "filtered": {
+              "ms": 0.24000000208616257,
+              "total": 368
+            },
+            "typo": {
+              "ms": 0.494999997317791,
+              "total": 11984
+            }
+          }
+        }
+      ],
+      "memory": [348633088, 345630720]
+    },
+    {
+      "browser": "chromium",
+      "engine": "talonsearch",
+      "docs": 100000,
+      "round": 2,
+      "start": 27.730000004172325,
+      "fill": 1040.5649999976158,
+      "visits": [
+        {
+          "reopen": 848.3299999982119,
+          "searches": {}
+        },
+        {
+          "reopen": 862.5199999958277,
+          "searches": {}
+        },
+        {
+          "reopen": 822.4099999964237,
+          "searches": {
+            "word": {
+              "ms": 0.10999999940395355,
+              "total": 12008
+            },
+            "both words": {
+              "ms": 0.2749999985098839,
+              "total": 6260
+            },
+            "either word": {
+              "ms": 0.4399999976158142,
+              "total": 23328
+            },
+            "phrase": {
+              "ms": 0.38499999791383743,
+              "total": 12053
+            },
+            "filtered": {
+              "ms": 0.23499999940395355,
+              "total": 368
+            },
+            "typo": {
+              "ms": 0.5,
+              "total": 11984
+            }
+          }
+        }
+      ],
+      "memory": [344683520, 347098112]
+    },
+    {
+      "browser": "firefox",
+      "engine": "talonsearch",
+      "docs": 1000,
+      "round": 0,
+      "start": 35.68000000000001,
+      "fill": 24.22,
+      "visits": [
+        {
+          "reopen": 45.839999999999996,
+          "searches": {}
+        },
+        {
+          "reopen": 48.160000000000004,
+          "searches": {}
+        },
+        {
+          "reopen": 50.080000000000005,
+          "searches": {
+            "word": {
+              "ms": 0.060000000000002274,
+              "total": 120
+            },
+            "both words": {
+              "ms": 0.060000000000002274,
+              "total": 54
+            },
+            "either word": {
+              "ms": 0.06000000000005912,
+              "total": 221
+            },
+            "phrase": {
+              "ms": 0.05999999999994543,
+              "total": 104
+            },
+            "filtered": {
+              "ms": 0.03999999999996362,
+              "total": 7
+            },
+            "typo": {
+              "ms": 0.03999999999996362,
+              "total": 131
+            }
+          }
+        }
+      ],
+      "memory": [73766912, 73355264]
+    },
+    {
+      "browser": "firefox",
+      "engine": "talonsearch",
+      "docs": 1000,
+      "round": 1,
+      "start": 38.84,
+      "fill": 23.460000000000008,
+      "visits": [
+        {
+          "reopen": 43.540000000000006,
+          "searches": {}
+        },
+        {
+          "reopen": 50.120000000000005,
+          "searches": {}
+        },
+        {
+          "reopen": 49.72,
+          "searches": {
+            "word": {
+              "ms": 0.060000000000002274,
+              "total": 120
+            },
+            "both words": {
+              "ms": 0.060000000000002274,
+              "total": 54
+            },
+            "either word": {
+              "ms": 0.06000000000005912,
+              "total": 221
+            },
+            "phrase": {
+              "ms": 0.05999999999994543,
+              "total": 104
+            },
+            "filtered": {
+              "ms": 0.03999999999996362,
+              "total": 7
+            },
+            "typo": {
+              "ms": 0.05999999999994543,
+              "total": 131
+            }
+          }
+        }
+      ],
+      "memory": [70976512, 72254464]
+    },
+    {
+      "browser": "firefox",
+      "engine": "talonsearch",
+      "docs": 1000,
+      "round": 2,
+      "start": 30.86,
+      "fill": 21.739999999999995,
+      "visits": [
+        {
+          "reopen": 49.47999999999999,
+          "searches": {}
+        },
+        {
+          "reopen": 47.76,
+          "searches": {}
+        },
+        {
+          "reopen": 50.08,
+          "searches": {
+            "word": {
+              "ms": 0.060000000000002274,
+              "total": 120
+            },
+            "both words": {
+              "ms": 0.060000000000002274,
+              "total": 54
+            },
+            "either word": {
+              "ms": 0.06000000000005912,
+              "total": 221
+            },
+            "phrase": {
+              "ms": 0.05999999999994543,
+              "total": 104
+            },
+            "filtered": {
+              "ms": 0.03999999999996362,
+              "total": 7
+            },
+            "typo": {
+              "ms": 0.05999999999994543,
+              "total": 131
+            }
+          }
+        }
+      ],
+      "memory": [76253184, 78262272]
+    },
+    {
+      "browser": "firefox",
+      "engine": "talonsearch",
+      "docs": 10000,
+      "round": 0,
+      "start": 31.959999999999994,
+      "fill": 146.96,
+      "visits": [
+        {
+          "reopen": 167.4,
+          "searches": {}
+        },
+        {
+          "reopen": 167.32,
+          "searches": {}
+        },
+        {
+          "reopen": 161.76,
+          "searches": {
+            "word": {
+              "ms": 0.060000000000002274,
+              "total": 1188
+            },
+            "both words": {
+              "ms": 0.10000000000002274,
+              "total": 613
+            },
+            "either word": {
+              "ms": 0.13999999999998636,
+              "total": 2339
+            },
+            "phrase": {
+              "ms": 0.09999999999990905,
+              "total": 1144
+            },
+            "filtered": {
+              "ms": 0.07999999999992724,
+              "total": 50
+            },
+            "typo": {
+              "ms": 0.12000000000011823,
+              "total": 1220
+            }
+          }
+        }
+      ],
+      "memory": [125334528, 126959616]
+    },
+    {
+      "browser": "firefox",
+      "engine": "talonsearch",
+      "docs": 10000,
+      "round": 1,
+      "start": 37.46000000000001,
+      "fill": 151.07999999999998,
+      "visits": [
+        {
+          "reopen": 164.77999999999997,
+          "searches": {}
+        },
+        {
+          "reopen": 155.92000000000002,
+          "searches": {}
+        },
+        {
+          "reopen": 169.44,
+          "searches": {
+            "word": {
+              "ms": 0.060000000000002274,
+              "total": 1188
+            },
+            "both words": {
+              "ms": 0.08000000000004093,
+              "total": 613
+            },
+            "either word": {
+              "ms": 0.13999999999998636,
+              "total": 2339
+            },
+            "phrase": {
+              "ms": 0.08000000000015461,
+              "total": 1144
+            },
+            "filtered": {
+              "ms": 0.05999999999994543,
+              "total": 50
+            },
+            "typo": {
+              "ms": 0.09999999999990905,
+              "total": 1220
+            }
+          }
+        }
+      ],
+      "memory": [123857920, 126244864]
+    },
+    {
+      "browser": "firefox",
+      "engine": "talonsearch",
+      "docs": 10000,
+      "round": 2,
+      "start": 35.92,
+      "fill": 152.55999999999997,
+      "visits": [
+        {
+          "reopen": 156.76,
+          "searches": {}
+        },
+        {
+          "reopen": 158.38,
+          "searches": {}
+        },
+        {
+          "reopen": 166.88,
+          "searches": {
+            "word": {
+              "ms": 0.040000000000020464,
+              "total": 1188
+            },
+            "both words": {
+              "ms": 0.07999999999992724,
+              "total": 613
+            },
+            "either word": {
+              "ms": 0.13999999999998636,
+              "total": 2339
+            },
+            "phrase": {
+              "ms": 0.060000000000172804,
+              "total": 1144
+            },
+            "filtered": {
+              "ms": 0.040000000000190994,
+              "total": 50
+            },
+            "typo": {
+              "ms": 0.07999999999992724,
+              "total": 1220
+            }
+          }
+        }
+      ],
+      "memory": [118949888, 117380096]
+    },
+    {
+      "browser": "firefox",
+      "engine": "talonsearch",
+      "docs": 50000,
+      "round": 0,
+      "start": 39.73999999999998,
+      "fill": 601.0999999999999,
+      "visits": [
+        {
+          "reopen": 596.94,
+          "searches": {}
+        },
+        {
+          "reopen": 611.14,
+          "searches": {}
+        },
+        {
+          "reopen": 592.7,
+          "searches": {
+            "word": {
+              "ms": 0.09999999999990905,
+              "total": 5995
+            },
+            "both words": {
+              "ms": 0.20000000000004547,
+              "total": 3104
+            },
+            "either word": {
+              "ms": 0.3200000000001637,
+              "total": 11773
+            },
+            "phrase": {
+              "ms": 0.2599999999999909,
+              "total": 6050
+            },
+            "filtered": {
+              "ms": 0.14000000000010004,
+              "total": 205
+            },
+            "typo": {
+              "ms": 0.31999999999993634,
+              "total": 6036
+            }
+          }
+        }
+      ],
+      "memory": [241350656, 236379136]
+    },
+    {
+      "browser": "firefox",
+      "engine": "talonsearch",
+      "docs": 50000,
+      "round": 1,
+      "start": 39.879999999999995,
+      "fill": 622.8199999999999,
+      "visits": [
+        {
+          "reopen": 597.08,
+          "searches": {}
+        },
+        {
+          "reopen": 582.0400000000001,
+          "searches": {}
+        },
+        {
+          "reopen": 566.8199999999999,
+          "searches": {
+            "word": {
+              "ms": 0.08000000000004093,
+              "total": 5995
+            },
+            "both words": {
+              "ms": 0.1799999999998363,
+              "total": 3104
+            },
+            "either word": {
+              "ms": 0.3000000000001819,
+              "total": 11773
+            },
+            "phrase": {
+              "ms": 0.2400000000000091,
+              "total": 6050
+            },
+            "filtered": {
+              "ms": 0.14000000000010004,
+              "total": 205
+            },
+            "typo": {
+              "ms": 0.3200000000001637,
+              "total": 6036
+            }
+          }
+        }
+      ],
+      "memory": [233948160, 236583936]
+    },
+    {
+      "browser": "firefox",
+      "engine": "talonsearch",
+      "docs": 50000,
+      "round": 2,
+      "start": 36.48000000000002,
+      "fill": 581.68,
+      "visits": [
+        {
+          "reopen": 569.62,
+          "searches": {}
+        },
+        {
+          "reopen": 573.82,
+          "searches": {}
+        },
+        {
+          "reopen": 569.3000000000001,
+          "searches": {
+            "word": {
+              "ms": 0.08000000000004093,
+              "total": 5995
+            },
+            "both words": {
+              "ms": 0.18000000000006366,
+              "total": 3104
+            },
+            "either word": {
+              "ms": 0.44000000000005457,
+              "total": 11773
+            },
+            "phrase": {
+              "ms": 0.2400000000000091,
+              "total": 6050
+            },
+            "filtered": {
+              "ms": 0.13999999999987267,
+              "total": 205
+            },
+            "typo": {
+              "ms": 0.3200000000001637,
+              "total": 6036
+            }
+          }
+        }
+      ],
+      "memory": [241900544, 243853312]
+    },
+    {
+      "browser": "firefox",
+      "engine": "talonsearch",
+      "docs": 100000,
+      "round": 0,
+      "start": 38.24000000000001,
+      "fill": 1201.04,
+      "visits": [
+        {
+          "reopen": 1064.64,
+          "searches": {}
+        },
+        {
+          "reopen": 1076.76,
+          "searches": {}
+        },
+        {
+          "reopen": 1060.3600000000001,
+          "searches": {
+            "word": {
+              "ms": 0.12000000000011823,
+              "total": 12008
+            },
+            "both words": {
+              "ms": 0.36000000000012733,
+              "total": 6260
+            },
+            "either word": {
+              "ms": 0.6200000000001182,
+              "total": 23328
+            },
+            "phrase": {
+              "ms": 0.5599999999999454,
+              "total": 12053
+            },
+            "filtered": {
+              "ms": 0.2600000000002183,
+              "total": 368
+            },
+            "typo": {
+              "ms": 0.6799999999998363,
+              "total": 11984
+            }
+          }
+        }
+      ],
+      "memory": [382956544, 376287232]
+    },
+    {
+      "browser": "firefox",
+      "engine": "talonsearch",
+      "docs": 100000,
+      "round": 1,
+      "start": 39.360000000000014,
+      "fill": 1085.6,
+      "visits": [
+        {
+          "reopen": 1067.72,
+          "searches": {}
+        },
+        {
+          "reopen": 1065.42,
+          "searches": {}
+        },
+        {
+          "reopen": 1063.3,
+          "searches": {
+            "word": {
+              "ms": 0.12000000000011823,
+              "total": 12008
+            },
+            "both words": {
+              "ms": 0.3000000000001819,
+              "total": 6260
+            },
+            "either word": {
+              "ms": 0.6199999999998909,
+              "total": 23328
+            },
+            "phrase": {
+              "ms": 0.5599999999999454,
+              "total": 12053
+            },
+            "filtered": {
+              "ms": 0.2600000000002183,
+              "total": 368
+            },
+            "typo": {
+              "ms": 0.6600000000003092,
+              "total": 11984
+            }
+          }
+        }
+      ],
+      "memory": [377637888, 376678400]
+    },
+    {
+      "browser": "firefox",
+      "engine": "talonsearch",
+      "docs": 100000,
+      "round": 2,
+      "start": 38.24000000000001,
+      "fill": 1089.5,
+      "visits": [
+        {
+          "reopen": 1072.78,
+          "searches": {}
+        },
+        {
+          "reopen": 1057.5600000000002,
+          "searches": {}
+        },
+        {
+          "reopen": 1075.98,
+          "searches": {
+            "word": {
+              "ms": 0.12000000000011823,
+              "total": 12008
+            },
+            "both words": {
+              "ms": 0.3000000000001819,
+              "total": 6260
+            },
+            "either word": {
+              "ms": 0.599999999999909,
+              "total": 23328
+            },
+            "phrase": {
+              "ms": 0.5799999999999272,
+              "total": 12053
+            },
+            "filtered": {
+              "ms": 0.2600000000002183,
+              "total": 368
+            },
+            "typo": {
+              "ms": 0.680000000000291,
+              "total": 11984
+            }
+          }
+        }
+      ],
+      "memory": [378084352, 379965440]
+    },
+    {
+      "browser": "webkit",
+      "engine": "talonsearch",
+      "docs": 1000,
+      "round": 0,
+      "start": 21.86,
+      "fill": 20.22,
+      "visits": [
+        {
+          "reopen": 38.68,
+          "searches": {}
+        },
+        {
+          "reopen": 36.260000000000005,
+          "searches": {}
+        },
+        {
+          "reopen": 38.44,
+          "searches": {
+            "word": {
+              "ms": 0.020000000000010232,
+              "total": 120
+            },
+            "both words": {
+              "ms": 0.01999999999998181,
+              "total": 54
+            },
+            "either word": {
+              "ms": 0.020000000000095497,
+              "total": 221
+            },
+            "phrase": {
+              "ms": 0.01999999999998181,
+              "total": 104
+            },
+            "filtered": {
+              "ms": 0.01999999999998181,
+              "total": 7
+            },
+            "typo": {
+              "ms": 0.01999999999998181,
+              "total": 131
+            }
+          }
+        }
+      ],
+      "memory": [70914048, 58862592]
+    },
+    {
+      "browser": "webkit",
+      "engine": "talonsearch",
+      "docs": 1000,
+      "round": 1,
+      "start": 22.11999999999999,
+      "fill": 20.620000000000005,
+      "visits": [
+        {
+          "reopen": 36.160000000000004,
+          "searches": {}
+        },
+        {
+          "reopen": 36.559999999999995,
+          "searches": {}
+        },
+        {
+          "reopen": 39,
+          "searches": {
+            "word": {
+              "ms": 0.020000000000010232,
+              "total": 120
+            },
+            "both words": {
+              "ms": 0.01999999999998181,
+              "total": 54
+            },
+            "either word": {
+              "ms": 0.03999999999996362,
+              "total": 221
+            },
+            "phrase": {
+              "ms": 0.01999999999998181,
+              "total": 104
+            },
+            "filtered": {
+              "ms": 0.01999999999998181,
+              "total": 7
+            },
+            "typo": {
+              "ms": 0.01999999999998181,
+              "total": 131
+            }
+          }
+        }
+      ],
+      "memory": [95084544, 61298688]
+    },
+    {
+      "browser": "webkit",
+      "engine": "talonsearch",
+      "docs": 1000,
+      "round": 2,
+      "start": 23.819999999999993,
+      "fill": 19.42,
+      "visits": [
+        {
+          "reopen": 35.64,
+          "searches": {}
+        },
+        {
+          "reopen": 35.58,
+          "searches": {}
+        },
+        {
+          "reopen": 37.4,
+          "searches": {
+            "word": {
+              "ms": 0.020000000000010232,
+              "total": 120
+            },
+            "both words": {
+              "ms": 0.01999999999998181,
+              "total": 54
+            },
+            "either word": {
+              "ms": 0.020000000000095497,
+              "total": 221
+            },
+            "phrase": {
+              "ms": 0.01999999999998181,
+              "total": 104
+            },
+            "filtered": {
+              "ms": 0.01999999999998181,
+              "total": 7
+            },
+            "typo": {
+              "ms": 0.01999999999998181,
+              "total": 131
+            }
+          }
+        }
+      ],
+      "memory": [80119808, 70106112]
+    },
+    {
+      "browser": "webkit",
+      "engine": "talonsearch",
+      "docs": 10000,
+      "round": 0,
+      "start": 26.560000000000002,
+      "fill": 120,
+      "visits": [
+        {
+          "reopen": 119.52,
+          "searches": {}
+        },
+        {
+          "reopen": 125.47999999999999,
+          "searches": {}
+        },
+        {
+          "reopen": 124,
+          "searches": {
+            "word": {
+              "ms": 0.03999999999996362,
+              "total": 1188
+            },
+            "both words": {
+              "ms": 0.05999999999994543,
+              "total": 613
+            },
+            "either word": {
+              "ms": 0.12000000000000455,
+              "total": 2339
+            },
+            "phrase": {
+              "ms": 0.05999999999994543,
+              "total": 1144
+            },
+            "filtered": {
+              "ms": 0.03999999999996362,
+              "total": 50
+            },
+            "typo": {
+              "ms": 0.05999999999994543,
+              "total": 1220
+            }
+          }
+        }
+      ],
+      "memory": [128592896, 113846272]
+    },
+    {
+      "browser": "webkit",
+      "engine": "talonsearch",
+      "docs": 10000,
+      "round": 1,
+      "start": 27.54000000000002,
+      "fill": 145.24,
+      "visits": [
+        {
+          "reopen": 146.67999999999998,
+          "searches": {}
+        },
+        {
+          "reopen": 127.52000000000001,
+          "searches": {}
+        },
+        {
+          "reopen": 121.17999999999998,
+          "searches": {
+            "word": {
+              "ms": 0.03999999999996362,
+              "total": 1188
+            },
+            "both words": {
+              "ms": 0.05999999999994543,
+              "total": 613
+            },
+            "either word": {
+              "ms": 0.11999999999989086,
+              "total": 2339
+            },
+            "phrase": {
+              "ms": 0.05999999999994543,
+              "total": 1144
+            },
+            "filtered": {
+              "ms": 0.03999999999996362,
+              "total": 50
+            },
+            "typo": {
+              "ms": 0.05999999999994543,
+              "total": 1220
+            }
+          }
+        }
+      ],
+      "memory": [131888128, 122310656]
+    },
+    {
+      "browser": "webkit",
+      "engine": "talonsearch",
+      "docs": 10000,
+      "round": 2,
+      "start": 22.659999999999997,
+      "fill": 120.22,
+      "visits": [
+        {
+          "reopen": 119.5,
+          "searches": {}
+        },
+        {
+          "reopen": 122.82,
+          "searches": {}
+        },
+        {
+          "reopen": 122.89999999999999,
+          "searches": {
+            "word": {
+              "ms": 0.03999999999996362,
+              "total": 1188
+            },
+            "both words": {
+              "ms": 0.05999999999994543,
+              "total": 613
+            },
+            "either word": {
+              "ms": 0.10000000000002274,
+              "total": 2339
+            },
+            "phrase": {
+              "ms": 0.040000000000190994,
+              "total": 1144
+            },
+            "filtered": {
+              "ms": 0.03999999999996362,
+              "total": 50
+            },
+            "typo": {
+              "ms": 0.05999999999994543,
+              "total": 1220
+            }
+          }
+        }
+      ],
+      "memory": [121997312, 119754752]
+    },
+    {
+      "browser": "webkit",
+      "engine": "talonsearch",
+      "docs": 50000,
+      "round": 0,
+      "start": 25.25999999999999,
+      "fill": 509.26,
+      "visits": [
+        {
+          "reopen": 466.38,
+          "searches": {}
+        },
+        {
+          "reopen": 479.06,
+          "searches": {}
+        },
+        {
+          "reopen": 475.26,
+          "searches": {
+            "word": {
+              "ms": 0.07999999999992724,
+              "total": 5995
+            },
+            "both words": {
+              "ms": 0.13999999999998636,
+              "total": 3104
+            },
+            "either word": {
+              "ms": 0.2999999999999545,
+              "total": 11773
+            },
+            "phrase": {
+              "ms": 0.20000000000004547,
+              "total": 6050
+            },
+            "filtered": {
+              "ms": 0.11999999999989086,
+              "total": 205
+            },
+            "typo": {
+              "ms": 0.2400000000000091,
+              "total": 6036
+            }
+          }
+        }
+      ],
+      "memory": [227417088, 247081984]
+    },
+    {
+      "browser": "webkit",
+      "engine": "talonsearch",
+      "docs": 50000,
+      "round": 1,
+      "start": 27.560000000000002,
+      "fill": 519.06,
+      "visits": [
+        {
+          "reopen": 470.18,
+          "searches": {}
+        },
+        {
+          "reopen": 469.18,
+          "searches": {}
+        },
+        {
+          "reopen": 472.34,
+          "searches": {
+            "word": {
+              "ms": 0.07999999999992724,
+              "total": 5995
+            },
+            "both words": {
+              "ms": 0.13999999999998636,
+              "total": 3104
+            },
+            "either word": {
+              "ms": 0.2999999999999545,
+              "total": 11773
+            },
+            "phrase": {
+              "ms": 0.20000000000004547,
+              "total": 6050
+            },
+            "filtered": {
+              "ms": 0.10000000000013642,
+              "total": 205
+            },
+            "typo": {
+              "ms": 0.22000000000002728,
+              "total": 6036
+            }
+          }
+        }
+      ],
+      "memory": [236391424, 241832960]
+    },
+    {
+      "browser": "webkit",
+      "engine": "talonsearch",
+      "docs": 50000,
+      "round": 2,
+      "start": 30.019999999999982,
+      "fill": 510.96,
+      "visits": [
+        {
+          "reopen": 469.09999999999997,
+          "searches": {}
+        },
+        {
+          "reopen": 484.46,
+          "searches": {}
+        },
+        {
+          "reopen": 475.21999999999997,
+          "searches": {
+            "word": {
+              "ms": 0.07999999999992724,
+              "total": 5995
+            },
+            "both words": {
+              "ms": 0.13999999999998636,
+              "total": 3104
+            },
+            "either word": {
+              "ms": 0.2999999999999545,
+              "total": 11773
+            },
+            "phrase": {
+              "ms": 0.22000000000002728,
+              "total": 6050
+            },
+            "filtered": {
+              "ms": 0.11999999999989086,
+              "total": 205
+            },
+            "typo": {
+              "ms": 0.2400000000000091,
+              "total": 6036
+            }
+          }
+        }
+      ],
+      "memory": [241332224, 227777536]
+    },
+    {
+      "browser": "webkit",
+      "engine": "talonsearch",
+      "docs": 100000,
+      "round": 0,
+      "start": 27.779999999999973,
+      "fill": 1002.08,
+      "visits": [
+        {
+          "reopen": 914.6,
+          "searches": {}
+        },
+        {
+          "reopen": 919.8000000000001,
+          "searches": {}
+        },
+        {
+          "reopen": 937.24,
+          "searches": {
+            "word": {
+              "ms": 0.12000000000011823,
+              "total": 12008
+            },
+            "both words": {
+              "ms": 0.2599999999999909,
+              "total": 6260
+            },
+            "either word": {
+              "ms": 0.5199999999999818,
+              "total": 23328
+            },
+            "phrase": {
+              "ms": 0.40000000000009095,
+              "total": 12053
+            },
+            "filtered": {
+              "ms": 0.2400000000000091,
+              "total": 368
+            },
+            "typo": {
+              "ms": 0.4800000000000182,
+              "total": 11984
+            }
+          }
+        }
+      ],
+      "memory": [402343936, 393694208]
+    },
+    {
+      "browser": "webkit",
+      "engine": "talonsearch",
+      "docs": 100000,
+      "round": 1,
+      "start": 28.039999999999964,
+      "fill": 1029.6599999999999,
+      "visits": [
+        {
+          "reopen": 931.1600000000001,
+          "searches": {}
+        },
+        {
+          "reopen": 927.82,
+          "searches": {}
+        },
+        {
+          "reopen": 947.6800000000001,
+          "searches": {
+            "word": {
+              "ms": 0.12000000000011823,
+              "total": 12008
+            },
+            "both words": {
+              "ms": 0.2799999999999727,
+              "total": 6260
+            },
+            "either word": {
+              "ms": 0.4800000000000182,
+              "total": 23328
+            },
+            "phrase": {
+              "ms": 0.44000000000005457,
+              "total": 12053
+            },
+            "filtered": {
+              "ms": 0.2600000000002183,
+              "total": 368
+            },
+            "typo": {
+              "ms": 0.5,
+              "total": 11984
+            }
+          }
+        }
+      ],
+      "memory": [406670336, 391934976]
+    },
+    {
+      "browser": "webkit",
+      "engine": "talonsearch",
+      "docs": 100000,
+      "round": 2,
+      "start": 44.07999999999993,
+      "fill": 1049.4,
+      "visits": [
+        {
+          "reopen": 994.34,
+          "searches": {}
+        },
+        {
+          "reopen": 1020.74,
+          "searches": {}
+        },
+        {
+          "reopen": 937.14,
+          "searches": {
+            "word": {
+              "ms": 0.12000000000011823,
+              "total": 12008
+            },
+            "both words": {
+              "ms": 0.2799999999999727,
+              "total": 6260
+            },
+            "either word": {
+              "ms": 0.6200000000000045,
+              "total": 23328
+            },
+            "phrase": {
+              "ms": 0.42000000000007276,
+              "total": 12053
+            },
+            "filtered": {
+              "ms": 0.24000000000023647,
+              "total": 368
+            },
+            "typo": {
+              "ms": 0.580000000000382,
+              "total": 11984
+            }
+          }
+        }
+      ],
+      "memory": [400869376, 400345088]
+    }
+  ]
+}

@@ -128,7 +128,18 @@ async function everyCall(index: Pick<TalonIndex<AnyDoc, DocId>, keyof Index & ke
 }
 
 const dirs: string[] = [];
-const site = serve(`export default ${everyCall.toString()}`);
+const guide = fs.readFileSync(path.resolve(import.meta.dir, "../../../docs/browser.md"), "utf8");
+const example = /^```ts\n([\s\S]*?)^```$/m.exec(guide)?.[1] ?? "";
+const site = serve({
+  "/calls.js": `export default ${everyCall.toString()}`,
+  "/example.js": new Bun.Transpiler({ loader: "ts" })
+    .transformSync(`${example}\nexport { documents, hits };`)
+    .replace("talonsearch/browser", "/dist/browser.js"),
+  "/products.json": JSON.stringify([
+    { id: 1, name: "Enamel mug", brand: "Acme", price: 12.5 },
+    { id: 2, name: "Enamel mug, large", brand: "Acme", price: 25 },
+  ]),
+});
 afterAll(() => {
   site.stop();
   for (const dir of dirs) {
@@ -229,6 +240,20 @@ describe.each(wanted)("%s", (name) => {
     const answers = parse(found);
     for (const [call, answer] of Object.entries(parse(JSON.stringify(expected)))) {
       expect({ call, answer: answers[call] }).toEqual({ call, answer });
+    }
+  });
+
+  test("runs the example of the guide, twice", async () => {
+    for (const before of [0, 2]) {
+      const page = await tab();
+      const found = await page.evaluate(async (file) => {
+        const { documents, hits } = (await import(file)) as {
+          documents: number;
+          hits: { id: number }[];
+        };
+        return { documents, ids: hits.map((hit) => hit.id) };
+      }, "/example.js");
+      expect(found).toEqual({ documents: before, ids: [1] });
     }
   });
 

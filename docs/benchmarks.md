@@ -90,22 +90,29 @@ TalonSearch first, then alphabetical. The last column is at 1 million documents.
 
 <!-- engines:start -->
 
-| Engine                  | Version                   | License       | Query types | Gaps                                                                           | Finds a new document in |
-| ----------------------- | ------------------------- | ------------- | :---------: | ------------------------------------------------------------------------------ | ----------------------: |
-| **TalonSearch**         | **0.1.0**                 | **MIT**       |  **10/10**  | **None**                                                                       |            **0.020 ms** |
-| Apache Solr             | 9.11.0                    | Apache-2.0    |    10/10    | None                                                                           |                 8.61 ms |
-| Elasticsearch           | 9.6.0                     | ELv2/AGPL     |    10/10    | None                                                                           |                 9.55 ms |
-| Manticore Search RT     | 32.1.3                    | GPLv3         |    10/10    | Typo matching needs its Buddy helper program                                   |                 0.36 ms |
-| Meilisearch             | 1.60.2                    | MIT           |    10/10    | Finds only some forms of a word; substring search is experimental and unranked |               321.72 ms |
-| ParadeDB pg_search      | 0.28.3 (PG 19.0)          | AGPL-3.0      |    10/10    | Ties can change order between runs                                             |                 0.73 ms |
-| PGroonga                | 4.1.1 / Groonga 16.0.0    | PG/LGPL       |    10/10    | Typo matching only when nothing else matches                                   |                 3.40 ms |
-| PostgreSQL 19 Core      | 19.0 (tsvector + pg_trgm) | PostgreSQL    |    10/10    | Slow typo matching; ties can change order between runs                         |                 0.16 ms |
-| Sphinx Search           | 3.9.1 (plain + RT Q10)    | Prop./GPL     |    9/10     | No typo matching; live updates need a second index type                        |                 0.16 ms |
-| SQLite FTS5             | 3.54.1 (bun:sqlite)       | Public Domain |    9/10     | No typo matching; filters run after the search                                 |                0.048 ms |
-| TigerData pg_textsearch | 1.6.1 + pg_trgm (PG 19.0) | PostgreSQL    |    10/10    | Slow typo matching                                                             |                 0.12 ms |
-| Typesense               | 30.2                      | GPLv3         |    9/10     | No phrases with word forms                                                     |                 0.57 ms |
+| Engine                  | Version                   | License       | Query types | Gaps                                                                           | Runs in the browser | Finds a new document in |
+| ----------------------- | ------------------------- | ------------- | :---------: | ------------------------------------------------------------------------------ | ------------------- | ----------------------: |
+| **TalonSearch**         | **0.1.0**                 | **MIT**       |  **10/10**  | **None**                                                                       | **Yes**             |            **0.020 ms** |
+| Apache Solr             | 9.11.0                    | Apache-2.0    |    10/10    | None                                                                           | No                  |                 8.61 ms |
+| Elasticsearch           | 9.6.0                     | ELv2/AGPL     |    10/10    | None                                                                           | No                  |                 9.55 ms |
+| Manticore Search RT     | 32.1.3                    | GPLv3         |    10/10    | Typo matching needs its Buddy helper program                                   | No                  |                 0.36 ms |
+| Meilisearch             | 1.60.2                    | MIT           |    10/10    | Finds only some forms of a word; substring search is experimental and unranked | No                  |               321.72 ms |
+| ParadeDB pg_search      | 0.28.3 (PG 19.0)          | AGPL-3.0      |    10/10    | Ties can change order between runs                                             | No                  |                 0.73 ms |
+| PGroonga                | 4.1.1 / Groonga 16.0.0    | PG/LGPL       |    10/10    | Typo matching only when nothing else matches                                   | No                  |                 3.40 ms |
+| PostgreSQL 19 Core      | 19.0 (tsvector + pg_trgm) | PostgreSQL    |    10/10    | Slow typo matching; ties can change order between runs                         | With PGlite         |                 0.16 ms |
+| Sphinx Search           | 3.9.1 (plain + RT Q10)    | Prop./GPL     |    9/10     | No typo matching; live updates need a second index type                        | No                  |                 0.16 ms |
+| SQLite FTS5             | 3.54.1 (bun:sqlite)       | Public Domain |    9/10     | No typo matching; filters run after the search                                 | Yes                 |                0.048 ms |
+| TigerData pg_textsearch | 1.6.1 + pg_trgm (PG 19.0) | PostgreSQL    |    10/10    | Slow typo matching                                                             | With PGlite         |                 0.12 ms |
+| Typesense               | 30.2                      | GPLv3         |    9/10     | No phrases with word forms                                                     | No                  |                 0.57 ms |
 
 <!-- engines:end -->
+
+**Runs in the browser** means the engine itself, in a web page and without a server, going by what each project publishes on 2026-12-28. We have not timed them there yet.
+
+- **SQLite** has [an official WebAssembly build](https://sqlite.org/wasm), with FTS5.
+- **PostgreSQL** runs as [PGlite](https://pglite.dev), a build by another project, which also has `pg_trgm` and, as [an extension](https://www.npmjs.com/package/@electric-sql/pglite-pg_textsearch), TigerData's pg_textsearch. ParadeDB and PGroonga are not among [its extensions](https://pglite.dev/extensions/).
+- **Groonga**, the engine inside PGroonga, has had [a WebAssembly build](https://github.com/groonga/groonga/tree/main/examples/web) since 2026, but PGroonga has none.
+- **Meilisearch** [says that it needs a server](https://github.com/meilisearch/meilisearch-rust/tree/main/examples/web_app). For the others we found no such build.
 
 ## Multi-million-document scaling (200K → 10M docs)
 

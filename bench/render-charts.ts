@@ -558,6 +558,14 @@ const GAPS: Record<string, string> = {
   pgroonga: "Typo matching only when nothing else matches",
 };
 
+/** Checked on 2026-12-28; docs/benchmarks.md has the sources. */
+const IN_BROWSER: Record<string, string> = {
+  talonsearch: "Yes",
+  sqlite_fts5: "Yes",
+  pg_native: "With PGlite",
+  pg_textsearch: "With PGlite",
+};
+
 function featureTable(): string {
   const rows = enginesAt(HEADLINE)
     .filter((e) => e.id !== "talonsearch_embedded")
@@ -566,11 +574,12 @@ function featureTable(): string {
       const fresh = ms(live);
       const gaps = GAPS[e.id] ?? "None";
       const name = isOurs(e) ? "TalonSearch" : e.label;
-      const cells = [name, e.version, e.license, `${e.caps}/10`, gaps, fresh];
+      const inBrowser = IN_BROWSER[isOurs(e) ? "talonsearch" : e.id] ?? "No";
+      const cells = [name, e.version, e.license, `${e.caps}/10`, gaps, inBrowser, fresh];
       return `| ${cells.map((c) => (isOurs(e) ? `**${c}**` : c)).join(" | ")} |`;
     });
-  return `| Engine | Version | License | Query types | Gaps | Finds a new document in |
-| --- | --- | --- | :-: | --- | --: |
+  return `| Engine | Version | License | Query types | Gaps | Runs in the browser | Finds a new document in |
+| --- | --- | --- | :-: | --- | --- | --: |
 ${rows.join("\n")}`;
 }
 

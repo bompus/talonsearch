@@ -21,7 +21,7 @@
 
 **TalonSearch is a fast full-text search engine for any stack.** Use it from TypeScript and JavaScript (Bun, Node.js, Deno, browsers), PHP, Python, Go, Kotlin on Android, SQLite or Rust, or call it over HTTP from anything else. It gives you ranked keyword search, phrases, typo tolerance, substring matching, highlighted snippets and per-customer filters, in an index smaller than a third of your raw data.
 
-Run it inside your app or as a small server. It can fill itself from PostgreSQL, MySQL or MariaDB and follow their changes. The engine is written in Rust, but you don't need Rust to use it, and the clients have no dependencies.
+Run it inside your app, as a small server, or [in the browser](docs/browser.md) without one. It can fill itself from PostgreSQL, MySQL or MariaDB and follow their changes. The engine is written in Rust, but you don't need Rust to use it, and the clients have no dependencies.
 
 ```ts
 import { TalonNativeIndex } from "talonsearch/native"; // Bun or Node.js 24; compile it first for Node.js 22
@@ -215,13 +215,15 @@ One list says what each field of your documents is: a `title`, `code`, `text` or
 
 ## Languages
 
-| Language              | Package & docs                                         | Transports                                                     |
-| --------------------- | ------------------------------------------------------ | -------------------------------------------------------------- |
-| **TypeScript / JS**   | [packages/talonsearch](packages/talonsearch/README.md) | `fetch` HTTP/UDS, Fetch & Node handlers, Bun FFI, Node-API     |
-| **Python**            | [packages/python](packages/python/README.md)           | stdlib HTTP/UDS + `ctypes` native FFI (`open_read_only_live`)  |
-| **PHP**               | [packages/php](packages/php/README.md)                 | `ext-curl` HTTP/UDS + `ext-ffi` native (`openReadOnlyLive`)    |
-| **Go**                | [packages/go](packages/go/README.md)                   | pure-Go `net/http` TCP/UDS + runtime-loaded `TalonNativeIndex` |
-| **Kotlin on Android** | [packages/android](packages/android/README.md)         | in the app, for ARM64 and x86-64 from Android 7.0              |
+| Language              | Package & docs                                         | Transports                                                                                                |
+| --------------------- | ------------------------------------------------------ | --------------------------------------------------------------------------------------------------------- |
+| **TypeScript / JS**   | [packages/talonsearch](packages/talonsearch/README.md) | `fetch` HTTP/UDS, Fetch & Node handlers, Bun FFI, Node-API, [WebAssembly in the browser](docs/browser.md) |
+| **Python**            | [packages/python](packages/python/README.md)           | stdlib HTTP/UDS + `ctypes` native FFI (`open_read_only_live`)                                             |
+| **PHP**               | [packages/php](packages/php/README.md)                 | `ext-curl` HTTP/UDS + `ext-ffi` native (`openReadOnlyLive`)                                               |
+| **Go**                | [packages/go](packages/go/README.md)                   | pure-Go `net/http` TCP/UDS + runtime-loaded `TalonNativeIndex`                                            |
+| **Kotlin on Android** | [packages/android](packages/android/README.md)         | in the app, for ARM64 and x86-64 from Android 7.0                                                         |
+
+**Supported platforms:** the libraries and programs run on Linux (x86-64 and ARM, glibc 2.34 or later), macOS (Intel and Apple silicon), Windows (x86-64) and Android (ARM64 and x86-64 from Android 7.0). The engine in a web page is tested in Chromium, Firefox and WebKit, which Safari is built on.
 
 ## Search features
 

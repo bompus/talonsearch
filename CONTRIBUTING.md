@@ -32,7 +32,7 @@ bun run check
 5. `scripts/check-rust.sh` (`cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, plus `cargo check` for Windows and Clippy for Android and the browser when their respective targets are installed)
 6. `scripts/third-party-licenses.ts --check` (the licenses of the crates match `Cargo.lock`)
 7. `scripts/ensure-native.mjs` (checks the source stamp and builds missing or stale binaries in `target/release`. Matching quick builds also work. Without Cargo it can reuse existing binaries with a warning.)
-8. `scripts/check-clients.sh` (PHP, Python and Go clients, SQLite extension, Node-API package, and type checks and tests for `docs/live`)
+8. `scripts/check-clients.sh` (PHP, Python and Go clients, SQLite extension, Node-API package, type checks for the browser package and benchmarks, and type checks and tests for `docs/live`)
 9. `bench/check-benchmarked.mjs --docs` (figures in the README and docs match the recorded benchmark)
 10. `bench/render-charts.ts --check` (charts match it too)
 11. `bun test --timeout 30000 --parallel packages/talonsearch/test/ conformance/` (TypeScript client, hybrid sync, and conformance tests)
@@ -44,9 +44,12 @@ These run separately:
 ```sh
 bash scripts/check-clients.sh  # only the client tests, after bun run build:native
 bun run bench:growth           # check search time as one segment grows, after bun run build:native
+bun run test:browsers          # talonsearch/browser in Chromium, Firefox and WebKit
 bun run bench:full             # repeatable 200,000-document benchmark
 bun run bench:count <library>  # instructions and memory of usual work, against an older library (Linux)
 ```
+
+`bun run test:browsers` needs clang, `rustup target add wasm32-unknown-unknown`, and once `bun node_modules/playwright-core/cli.js install chromium firefox webkit`. `BROWSERS=firefox` in the environment runs one of them. `bun bench/browser/run.ts` times the package against other engines for the browser.
 
 `bench:growth` compares 30,000 and 300,000 documents on a quiet machine, first on a fresh index and then after updating 1% of the documents without merging away their old versions. It fails when a word, an exclusion, a phrase on the first page or a year filter takes more than twice as long in at least two of three runs. A year filter with an exact total has the same limit on a fresh index. After updates it may take up to five times as long because it also checks which matches are still live. The other rows show how much work still grows with the index.
 

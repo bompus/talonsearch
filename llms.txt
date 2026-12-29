@@ -6,6 +6,7 @@
 - `talonsearch/native` (`TalonNativeIndex`): search inside your process, on Bun and Node.js.
 - `talonsearch` (`TalonHttpClient`, `TalonHttpError`): HTTP client for a running server. Node >=22.12, Bun, Deno, Workers, browsers. The `unix` option needs Bun or a custom `fetch`.
 - `talonsearch/handler` (`createTalonHandler` for Web Fetch frameworks, `createTalonNodeHandler` for Express, Fastify and `node:http`): a search route with server-side `authorize(req, ctx)`.
+- `talonsearch/browser` (`TalonBrowserIndex`): the engine in a web page, without a server. `await TalonBrowserIndex.openOrCreate(name, { schema })` keeps the documents in the browser between visits, `createEmpty({ schema })` only in memory. Same calls, each a promise. Vite and webpack need no setup: [docs/browser.md](docs/browser.md).
 - Kotlin on Android has `TalonNativeIndex` with these names, and takes search options in a block: `search("mug") { limit = 5 }`. [In an Android app](docs/android.md).
 - Python, PHP and Go have the same two clients. [The calls in each language](docs/documents.md#the-calls-in-each-language) lists the differences. Everything below is TypeScript.
 

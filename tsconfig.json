@@ -28,6 +28,7 @@
     "packages/talonsearch/browser-test",
     "packages/talonsearch/src/browser*.ts",
     "packages/talonsearch/src/browser",
+    "bench/browser",
     "docs/live",
     "packages/android/build"
   ]

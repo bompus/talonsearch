@@ -16,6 +16,14 @@ Keep your data out of `~/talonsearch`, so that you can delete or replace that fo
 ~/talonsearch/target/release/talonsearchd --data-dir ~/talonsearch-data
 ```
 
+## Where it runs
+
+| Part                          | Runs on                                                                                               |
+| ----------------------------- | ----------------------------------------------------------------------------------------------------- |
+| The programs and the library  | Linux on x86-64 and ARM with glibc 2.34 or later, macOS on Intel and Apple silicon, Windows on x86-64 |
+| [In a web page](browser.md)   | Current Chrome, Edge, Firefox and Safari. Tested in Chromium, Firefox and WebKit                      |
+| Clients that talk to a server | Wherever their language runs                                                                          |
+
 ## The library
 
 To search inside your app, TalonSearch loads one file: `libtalonsearch_ffi.so` on Linux, `libtalonsearch_ffi.dylib` on macOS. Put it where every language looks for it:
@@ -47,6 +55,13 @@ npm install ~/talonsearch/packages/talonsearch
 ```
 
 `bun add ~/talonsearch/packages/talonsearch` does the same for a Bun project.
+
+To [search in the browser](browser.md), run these commands in the TalonSearch source directory before installing the package. The build needs clang.
+
+```bash
+rustup target add wasm32-unknown-unknown
+bun run build:wasm
+```
 
 A program made with `bun build --compile` takes the library beside itself, or in a folder `lib` there, and otherwise the one in `~/.local/lib`. It never takes one from the folder where it is started. Compile it with `--no-compile-autoload-dotenv --no-compile-autoload-bunfig` when people start it in folders that others made: otherwise Bun reads `.env` and `bunfig.toml` there, and these can name code to run.
 
