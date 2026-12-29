@@ -19,6 +19,7 @@
     "bench:quick": "bun bench/run.ts --docs 50000",
     "bench:full": "bun bench/run.ts --docs 200000",
     "bench:scaling": "bun bench/scaling.ts",
+    "bench:growth": "bun bench/growth.ts",
     "bench:charts": "bun bench/render-charts.ts",
     "bench:count": "bun bench/count.ts"
   },

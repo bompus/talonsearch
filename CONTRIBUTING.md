@@ -42,9 +42,12 @@ These run separately:
 
 ```sh
 bash scripts/check-clients.sh  # only the client tests, after bun run build:native
+bun run bench:growth           # check search time as one segment grows, after bun run build:native
 bun run bench:full             # repeatable 200,000-document benchmark
 bun run bench:count <library>  # instructions and memory of usual work, against an older library (Linux)
 ```
+
+`bench:growth` compares 30,000 and 300,000 documents on a quiet machine, first on a fresh index and then after updating 1% of the documents without merging away their old versions. It fails when a word, an exclusion, a phrase on the first page or a year filter takes more than twice as long in at least two of three runs. A year filter with an exact total has the same limit on a fresh index. After updates it may take up to five times as long because it also checks which matches are still live. The other rows show how much work still grows with the index.
 
 A feature costs a search that does not use it next to nothing. `bench:count` shows such a cost within seconds, on a busy machine too. Run it for every pull request that changes the engine, also inside a stack, with the `libtalonsearch_ffi.so` of a release build of `main`. It fails when a row grew by more than 0.5%. It also compares the most memory of imports, a merge and searches, and fails when one grew by more than 5% and 4 MiB. It does not replace a measurement of time.
 
