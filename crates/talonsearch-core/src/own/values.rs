@@ -48,6 +48,10 @@ fn too_long(written: &str) -> String {
 /// A number, or a text of one, as database drivers send decimals.
 fn number(value: &Value) -> Moment {
     let wrong = || format!("must be a number, got {value}");
+    // Most are small enough to have a float of their own.
+    if let Some(small) = value.as_f64().filter(|number| number.abs() < number::EXACT) {
+        return Ok(Some((small + 0.0, small + 0.0)));
+    }
     let written = match value {
         Value::Number(n) => n.to_string(),
         Value::String(s) => s.trim().to_owned(),
@@ -515,7 +519,7 @@ pub(crate) type SortKey = [u64; SORTED_BY];
 
 /// The part of a key for the first text and the largest number of a document. Without a value it is the
 /// first among texts and the last among numbers.
-pub(super) fn text_key(text: &str) -> u64 {
+pub(crate) fn text_key(text: &str) -> u64 {
     pack_status_key(text)
 }
 
@@ -529,7 +533,7 @@ pub(super) fn number_key(number: Option<f64>) -> u64 {
 }
 
 /// The part for a document without a value.
-pub(super) fn empty_key(kind: FieldKind) -> u64 {
+pub(crate) fn empty_key(kind: FieldKind) -> u64 {
     if kind == FieldKind::Text {
         text_key("")
     } else {
@@ -539,18 +543,32 @@ pub(super) fn empty_key(kind: FieldKind) -> u64 {
 
 /// The key of a document with these extra fields.
 pub(crate) fn sort_key_of(fields: &OwnFields, order: DiskOrder, extra: &str) -> SortKey {
-    let kinds: Vec<FieldKind> = fields.iter().map(|(_, kind)| kind).collect();
-    let mut key = order.map(|field| field.map_or(0, |at| empty_key(kinds[at])));
-    let add = |at: usize, values: Values<'_>| {
-        let Some(part) = order.iter().position(|field| *field == Some(at)) else { return };
-        match values {
-            Values::Texts(texts) => key[part] = text_key(texts.first().map_or("", |t| t)),
-            Values::Numbers(numbers) => key[part] = number_key(numbers.last().copied()),
-        }
-    };
+    let mut key = empty_sort_key(fields, order);
     // What cannot be read was refused when the document came in.
-    let _ = read_extra(fields, extra, add);
+    let _ = read_extra(fields, extra, |at, values| add_to_key(&mut key, order, at, &values));
     key
+}
+
+/// The part of a key for the value of one field. `None` when it cannot be read.
+pub(crate) fn key_of_value(kind: FieldKind, value: &Value) -> Option<u64> {
+    read(kind, value, false).ok().map(|values| key_of_values(&values))
+}
+
+fn empty_sort_key(fields: &OwnFields, order: DiskOrder) -> SortKey {
+    let kind_at = |at: usize| fields.iter().nth(at).map(|(_, kind)| kind);
+    order.map(|field| field.and_then(kind_at).map_or(0, empty_key))
+}
+
+fn add_to_key(key: &mut SortKey, order: DiskOrder, at: usize, values: &Values<'_>) {
+    let Some(part) = order.iter().position(|field| *field == Some(at)) else { return };
+    key[part] = key_of_values(values);
+}
+
+fn key_of_values(values: &Values<'_>) -> u64 {
+    match values {
+        Values::Texts(texts) => text_key(texts.first().map_or("", |t| t)),
+        Values::Numbers(numbers) => number_key(numbers.last().copied()),
+    }
 }
 
 #[cfg(test)]

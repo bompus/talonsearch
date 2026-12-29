@@ -264,10 +264,11 @@ export function parseStrictBoolField(name: string, raw: unknown, fallback: boole
 export function parseStrictFilterObject(raw: unknown, filterFields: ReadonlySet<string>): Filter {
   // No prototype, so that a field called `__proto__` is one like the others.
   const out = Object.create(null) as Filter;
-  if (raw === undefined || raw === null) {
+  if (raw === undefined) {
     return out;
   }
-  if (typeof raw !== "object" || Array.isArray(raw)) {
+  // Null can be what is left of a filter that went missing.
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     throw new BadRequestError("invalid_filter", "`filter` must be a JSON object");
   }
   for (const [name, wanted] of Object.entries(raw)) {

@@ -6,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { checkFilterWays } from "../packages/talonsearch/test/filter-ways.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const { TalonNativeIndex } = await import(
@@ -38,6 +39,8 @@ try {
   const upgraded = TalonNativeIndex.upgrade(old, { libPath });
   assert.equal(upgraded.search("creme jose", { need_exact_total: true }).total_hits, 70);
   upgraded.close();
+
+  checkFilterWays(TalonNativeIndex, tmp, { libPath });
 
   const dir = path.join(tmp, "idx");
   assert.match(TalonNativeIndex.version(libPath), /^\d+\.\d+\.\d+\+.+$/);
@@ -123,7 +126,8 @@ try {
   process.dlopen(mod, libPath);
   const addon = /** @type {{
     openOrCreate: (dir: string, schema: string) => unknown;
-    searchCustomer: (...args: unknown[]) => number;
+    openReadOnlyLive: (dir: string) => unknown;
+    searchFiltered: (...args: unknown[]) => number;
     execJson: (handle: unknown, command: unknown) => string | null;
     execJsonSeveral: (command: unknown, ...handles: unknown[]) => string | null;
     searchIds: (handle: unknown, command: unknown) => ArrayBuffer;
@@ -134,9 +138,9 @@ try {
   const otherPath = path.join(tmp, path.basename(libPath));
   fs.copyFileSync(libPath, otherPath);
   process.dlopen = (into) => {
-    const { searchCustomer, ...others } = mod.exports;
+    const { searchFiltered, ...others } = mod.exports;
     Object.assign(/** @type {{ exports: object }} */ (into).exports, others, {
-      searchFast: searchCustomer,
+      searchCustomer: searchFiltered,
     });
   };
   try {
@@ -155,12 +159,13 @@ try {
   const totalBuf = new BigUint64Array(1);
   assert.throws(
     () =>
-      addon.searchCustomer(
+      addon.searchFiltered(
         ext,
         "family",
         5,
         0,
         0,
+        null,
         new Uint8Array(64),
         new Float32Array(5),
         totalBuf,
@@ -169,12 +174,13 @@ try {
   );
   assert.throws(
     () =>
-      addon.searchCustomer(
+      addon.searchFiltered(
         ext,
         "family",
         5,
         0,
         0,
+        null,
         new BigUint64Array(5),
         new Uint8Array(64),
         totalBuf,
@@ -183,18 +189,38 @@ try {
   );
   assert.throws(
     () =>
-      addon.searchCustomer(
+      addon.searchFiltered(
         ext,
         "family",
         5,
         0,
         0,
+        null,
         new BigUint64Array(5),
         new Float32Array(5),
         new Uint8Array(8),
       ),
     TypeError,
   );
+  const shared = addon.openReadOnlyLive(dir);
+  const found = (/** @type {unknown} */ filter) =>
+    addon.searchFiltered(
+      shared,
+      "family",
+      5,
+      0,
+      0,
+      filter,
+      new BigUint64Array(5),
+      new Float32Array(5),
+      totalBuf,
+    );
+  assert.equal(found(null), 1);
+  assert.equal(found('{"tenant_id":8}'), 0);
+  assert.throws(() => found({ tenant_id: 8 }), TypeError);
+  addon.close(shared);
+  // @ts-expect-error The settings are JSON.
+  assert.throws(() => addon.openOrCreate(path.join(tmp, "no-text"), {}), TypeError);
   assert.throws(() => addon.execJson(ext, '{"op":"stats"}'), TypeError);
   assert.throws(() => addon.execJson(ext, new Uint8Array(0)), TypeError);
   assert.throws(() => addon.execJson(ext, new Uint16Array(8)), TypeError);

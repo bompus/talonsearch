@@ -2,7 +2,7 @@ use super::ChunkPosting;
 use crate::codec::{read_varint, write_varint};
 use std::io;
 
-const BLOCK_BYTES: usize = 64 * 1024;
+const BLOCK_BYTES: usize = 1024 * 1024;
 /// The bytes at the end of a piece that say where the next one is.
 const LINK_BYTES: usize = 4;
 /// The sizes of the first pieces of a list. All later ones have the last size.
@@ -18,7 +18,8 @@ const SHORT_BYTES: usize = 8;
 /// own in memory for each word would leave a trail of outgrown ones that the allocator keeps.
 #[derive(Default)]
 pub(super) struct PackedLists {
-    blocks: Vec<Box<[u8]>>,
+    // Give a wave back to the system before the next one needs the room.
+    blocks: Vec<memmap2::MmapMut>,
     /// How much of the last block is taken.
     used: usize,
     lists: Vec<List>,
@@ -66,7 +67,7 @@ impl PackedLists {
     fn new_piece(&mut self, piece: u8) -> io::Result<u32> {
         let bytes = usize::from(PIECE_BYTES[usize::from(piece)]) + LINK_BYTES;
         if self.blocks.is_empty() || self.used + bytes > BLOCK_BYTES {
-            self.blocks.push(vec![0; BLOCK_BYTES].into_boxed_slice());
+            self.blocks.push(memmap2::MmapMut::map_anon(BLOCK_BYTES)?);
             self.used = 0;
         }
         let at = u32::try_from((self.blocks.len() - 1) * BLOCK_BYTES + self.used);
@@ -276,11 +277,9 @@ mod tests {
             *end += bytes;
             Some(*end)
         });
-        let ends: Vec<usize> = [2, SHORT_BYTES].into_iter().chain(ends).collect();
-        assert!(ends[ends.len() - 1] > BLOCK_BYTES);
+        let ends = [2, SHORT_BYTES].into_iter().chain(ends).chain([BLOCK_BYTES + 2]);
         let docs = |bytes: usize| (0..bytes as u32 / 2).map(|doc| (doc, body(1..2))).collect();
-        let lists: Vec<Docs> =
-            ends.iter().flat_map(|&end| [end - 2, end, end + 2].map(docs)).collect();
+        let lists: Vec<Docs> = ends.flat_map(|end| [end - 2, end, end + 2].map(docs)).collect();
         check(&lists);
     }
 

@@ -64,8 +64,7 @@ pub extern "C" fn search() -> *const u8 {
         INDEX.with_borrow(|index| {
             let index = index.as_ref().ok_or("there is no index yet")?;
             let mapper = index.mapper().for_javascript();
-            let mut wanted = read_json(question).map_err(|e| e.to_string())?;
-            mapper.rewrite_search(&mut wanted)?;
+            let wanted = read_json(question).map_err(|e| e.to_string())?;
             let wanted: SearchBody = serde_json::from_value(wanted).map_err(|e| why(&e))?;
             let found = index.search(&wanted.into_search_request(mapper)?);
             let mut out = br#"{"ok":true,"search":"#.to_vec();

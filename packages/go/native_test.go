@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestNativeIndexAndLiveShmSync(t *testing.T) {
@@ -158,12 +159,60 @@ func TestAFilterMeansTheSameWithoutJSON(t *testing.T) {
 				t.Errorf("index %d, filter %+v: got %+v %v, want %+v %v", n, f, fast, fastErr, slow, slowErr)
 			}
 		}
-		if _, isFast := idx.canSearchFast(SearchOptions{Filter: Filter{"shop": 7}}); isFast != (n > 0) {
-			t.Errorf("index %d: one customer without JSON: %v", n, isFast)
-		}
 		if found, err := idx.Search("alpha", &SearchOptions{Filter: Filter{"shop": 7}}); n > 0 && (err != nil || found.TotalHits != 1) || n == 0 && err == nil {
 			t.Errorf("index %d: %+v %v", n, found, err)
 		}
+	}
+}
+
+type closing struct{ index *TalonNativeIndex }
+
+func (c closing) MarshalJSON() ([]byte, error) {
+	c.index.Close()
+	return []byte(`"active"`), nil
+}
+
+func TestAValueCanCloseTheIndexWhileItBecomesJSON(t *testing.T) {
+	for _, limit := range []int{256, 257} {
+		idx, err := OpenOrCreateNative(t.TempDir(), &NativeOptions{Schema: &Schema{Fields: Fields{{Name: "status", Is: "filter"}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		done := make(chan error, 1)
+		go func() {
+			_, err := idx.Search("*", &SearchOptions{Limit: limit, Filter: Filter{"status": closing{idx}}})
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if err == nil || err.Error() != "TalonNativeIndex has been closed" {
+				t.Errorf("limit %d: %v", limit, err)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatal("the search waits for itself")
+		}
+	}
+}
+
+func TestASearchThatFailedIsNotRunAgain(t *testing.T) {
+	idx, err := OpenOrCreateNative(t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+	body := "tea " + strings.Repeat("mug ", 500)
+	docs := make([]map[string]any, 6000)
+	for i := range docs {
+		docs[i] = map[string]any{"id": i, "body": body}
+	}
+	if _, err := idx.Upsert(docs); err != nil {
+		t.Fatal(err)
+	}
+	// It is stopped after two seconds, and a second one would be too.
+	started := time.Now()
+	_, err = idx.Search(`"`+strings.Repeat("mug ", 200)+`tea"~32`, nil)
+	if err == nil || !strings.Contains(err.Error(), "`search_timeout_ms`") || time.Since(started) > 3500*time.Millisecond {
+		t.Errorf("after %v: %v", time.Since(started), err)
 	}
 }
 

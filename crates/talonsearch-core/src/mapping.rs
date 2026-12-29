@@ -10,14 +10,18 @@ use crate::doc::{
 };
 use crate::fields::{FieldList, Group, Role};
 use crate::html;
-use crate::json::{read_json, read_json_object};
-use crate::own::{self, OwnCount, OwnFilter, OwnSort};
+use crate::json::{read_json, read_json_object, Any, Asked, AskedFilter};
+use crate::own::{self, After, OwnCount, OwnFilter, OwnSort, SortKey};
 use crate::schema::IndexSchema;
+use crate::segment::DocInputBorrowed;
 use crate::text_query::FieldNames;
 use rayon::prelude::*;
+use serde::de::{DeserializeSeed, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::ser::{SerializeMap, SerializeSeq};
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
+use std::borrow::Cow;
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 pub const MAX_KEY_BYTES: usize = 512;
@@ -54,6 +58,8 @@ impl DocRef {
 pub struct DocMapper {
     plain: bool,
     fields: FieldList,
+    /// The place of the only field of each group, if it has one.
+    alone: [Option<usize>; 3],
     /// The caller's numbers come from JavaScript.
     js_numbers: bool,
     /// Made once, as every search of such a program needs it.
@@ -251,8 +257,18 @@ pub(crate) fn try_parse_extra(extra: &str) -> Option<Map<String, Value>> {
 
 impl DocMapper {
     pub fn new(schema: &IndexSchema) -> Self {
+        let alone = Group::ALL.map(|group| {
+            let mut found =
+                schema.fields.iter().zip(0..).filter(|((_, r), _)| r.group == Some(group));
+            let (first, more) = (found.next(), found.next());
+            first.filter(|_| more.is_none()).map(|(_, at)| at)
+        });
         let (plain, fields) = (schema.is_plain(), schema.fields.clone());
-        Self { plain, fields, js_numbers: false, for_javascript: OnceLock::new() }
+        Self { plain, fields, alone, js_numbers: false, for_javascript: OnceLock::new() }
+    }
+
+    pub(crate) const fn fields(&self) -> &FieldList {
+        &self.fields
     }
 
     /// The same mapper for input from JavaScript. It refuses a number as an ID when JavaScript may
@@ -317,9 +333,7 @@ impl DocMapper {
 
     /// The only field of a group. The index does not know which of several has a word.
     fn alone(&self, group: Group) -> Option<&str> {
-        let mut fields = self.fields.group(group);
-        let (first, more) = (fields.next(), fields.next());
-        first.filter(|_| more.is_none()).map(|(name, _)| name)
+        self.fields.at(self.alone[group as usize]?).map(|(name, _)| name)
     }
 
     /// Fields to read from a table: `(name, required)`. Those of an index without settings are read when
@@ -392,66 +406,34 @@ impl DocMapper {
         items.iter().map(|i| self.parse_ref(i)).collect()
     }
 
-    /// Checks the values to filter by that a document has.
-    fn check_own(&self, doc: &Map<String, Value>) -> Result<(), String> {
-        self.fields.own.iter().try_for_each(|(name, kind)| {
-            doc.get(name).map_or(Ok(()), |v| own::check(name, kind, v, self.js_numbers))
-        })
-    }
-
     /// Converts one caller document.
     pub fn read_doc(&self, src: &Map<String, Value>) -> Result<DocInput, String> {
         self.check_known(src)?;
-        self.check_own(src)?;
-        let id_name = self.id_name();
-        let id_val =
-            src.get(id_name).ok_or_else(|| format!("missing required field `{id_name}`"))?;
-        let (id, key) = self.parse_id(id_val)?;
-        let mut doc = DocInput { id, key: key.clone(), ..DocInput::default() };
-        if let Some((name, v)) = self.fields.customer().and_then(|name| src.get_key_value(name)) {
-            doc.tenant_id = u32_of(name, v)?;
-        }
-        for group in Group::ALL {
-            let mut parts = Vec::new();
-            for (name, role) in self.fields.group(group) {
-                if role.is_id {
-                    // As it comes back, which can be 7 for a 7.0.
-                    parts.push(if key.is_empty() { id.to_string() } else { key.clone() });
-                } else if let Some(v) = src.get(name) {
-                    parts.push(text_of(name, v, role.is_html)?);
-                }
+        let mut reading = Reading::new(self, true);
+        for (name, value) in src {
+            if let Some(at) = self.fields.place_of(name, 0) {
+                let given = match value {
+                    Value::String(text) => Given::Text(Cow::Borrowed(text)),
+                    other => Given::Other(other.clone()),
+                };
+                reading.add(at, given)?;
             }
-            parts.retain(|part| !part.is_empty());
-            *Self::text_mut(&mut doc, group) = parts.join("\n");
         }
-        // What `Written` would not give back as it was sent.
-        let is_lost = |(name, v): &(&String, &Value)| match self.fields.role(name) {
-            _ if *name == id_name => false,
-            // Without a customer it is 0 too.
-            Some(role) if role.is_customer => doc.tenant_id == 0 || **v != doc.tenant_id,
-            // Where filters look.
-            Some(role) if role.kind.is_some() => true,
-            Some(role) => {
-                let is_whole = role.group.is_some_and(|g| self.alone(g) == Some(name));
-                let is_text = v.as_str().is_some_and(|text| self.plain || !text.is_empty());
-                !(is_whole && is_text && !role.is_html || self.plain && v.is_null())
-            }
-            None => false,
-        };
-        let lost: Map<String, Value> =
-            src.iter().filter(is_lost).map(|(k, v)| (k.clone(), v.clone())).collect();
-        if !lost.is_empty() {
-            doc.extra = serde_json::to_string(&lost).unwrap_or_default();
-        }
-        Ok(doc)
+        reading.finish().map(DocInputBorrowed::into_owned)
     }
 
-    const fn text_mut(doc: &mut DocInput, group: Group) -> &mut String {
-        match group {
-            Group::Title => &mut doc.title,
-            Group::Code => &mut doc.code,
-            Group::Text => &mut doc.body,
-        }
+    /// `read_doc` for the text of a document. Its error says less, and it has one for some that are right, which
+    /// `parse_docs` reads.
+    ///
+    /// With `checked`, somebody else looks at the values of the own fields.
+    pub(crate) fn read_text<'a>(
+        &self,
+        text: &'a [u8],
+        checked: bool,
+    ) -> Result<DocInputBorrowed<'a>, String> {
+        let mut text = serde_json::Deserializer::from_slice(text);
+        let doc = Doc(self, !checked).deserialize(&mut text).map_err(|e| e.to_string())?;
+        text.end().map(|()| doc).map_err(|e| e.to_string())
     }
 
     /// Applies a partial document to `doc`. Only the fields present in `patch` change, and never the ID.
@@ -524,12 +506,25 @@ impl DocMapper {
     /// Reads a large JSON array of documents on several threads. `None` when it is small, or needs
     /// another way of reading, or is wrong.
     pub fn parse_large_array(&self, array: &[u8]) -> Option<Vec<DocInput>> {
-        let docs = self.plain.then(|| parse_in_pieces(array))??;
+        if !self.plain {
+            let read = |piece: &[u8]| {
+                let read =
+                    |at| self.read_text(&piece[at], false).ok().map(DocInputBorrowed::into_owned);
+                let mut found = Vec::new();
+                list_items(piece, |at| found.push(at))?;
+                found.into_iter().map(read).collect()
+            };
+            return parse_in_pieces(array, read);
+        }
+        let docs = parse_in_pieces(array, parse_plain_list)?;
         docs.iter().all(|doc| self.is_exact(doc.id)).then_some(docs)
     }
 
     /// Parses a JSON object, JSON array or NDJSON payload of documents.
     pub fn parse_docs(&self, raw: &[u8]) -> Result<Vec<DocInput>, String> {
+        if let Some(docs) = self.parse_large_array(raw.trim_ascii()) {
+            return Ok(docs);
+        }
         if self.plain {
             if let Some(docs) = parse_plain_docs(raw) {
                 if docs.iter().all(|doc| self.is_exact(doc.id)) {
@@ -547,17 +542,53 @@ impl DocMapper {
         }
     }
 
-    /// Appends the documents of one NDJSON line to `out`. Any line but a single valid object goes
-    /// through `parse_docs`, which takes arrays and explains what is wrong.
-    pub(crate) fn parse_line(&self, line: &str, out: &mut Vec<DocInput>) -> Result<(), String> {
-        if let Some(doc) =
-            read_json_object(line.as_bytes()).ok().and_then(|m| self.read_doc(&m).ok())
-        {
-            out.push(doc);
-        } else {
-            out.append(&mut self.parse_docs(line.as_bytes())?);
+    /// The document of a text that has one, by the way that explains what is wrong.
+    pub(crate) fn parse_one(&self, text: &[u8]) -> Result<DocInput, String> {
+        self.read_doc(&read_json_object(text).map_err(|e| e.to_string())?)
+    }
+
+    /// Explains an error in a line without keeping the documents before it.
+    pub(crate) fn check_line(&self, line: &[u8]) -> Result<(), String> {
+        struct Check<'a>(&'a DocMapper);
+        impl<'de> Visitor<'de> for Check<'_> {
+            type Value = Result<(), String>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a list of documents")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Self::Value, A::Error> {
+                let mut result = Ok(());
+                let mut number = 0;
+                // Finish reading even after a field error. A syntax error anywhere in the list
+                // takes precedence, and its column counts from the start of the line.
+                while let Some(value) = list.next_element_seed(Any::<true>)? {
+                    number += 1;
+                    if result.is_ok() {
+                        result = self.0.numbered_doc(number, &value).map(drop);
+                    }
+                }
+                Ok(result)
+            }
         }
-        Ok(())
+        if !line.starts_with(b"[") {
+            return self.parse_docs(line).map(drop);
+        }
+        if let Some(number) = crate::json::changed_number(line) {
+            return Err(format!("invalid JSON array: {}", crate::json::more_digits(number)));
+        }
+        let mut text = serde_json::Deserializer::from_slice(line);
+        text.deserialize_seq(Check(self))
+            .and_then(|result| text.end().map(|()| result))
+            .map_err(|e| format!("invalid JSON array: {e}"))?
+    }
+
+    fn numbered_doc(&self, number: usize, value: &Value) -> Result<DocInput, String> {
+        let label = format!("document {number}");
+        let Value::Object(doc) = value else {
+            return Err(format!("{label}: expected an object, got {}", kind_of(value)));
+        };
+        self.read_doc(doc).map_err(|e| self.locate(&label, doc, &e))
     }
 
     /// Converts already-parsed JSON (one document or an array) into documents.
@@ -566,17 +597,7 @@ impl DocMapper {
             Value::Array(a) => a,
             one => vec![one],
         };
-        items
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                let label = format!("document {}", i + 1);
-                let Value::Object(m) = v else {
-                    return Err(format!("{label}: expected an object, got {}", kind_of(v)));
-                };
-                self.read_doc(m).map_err(|e| self.locate(&label, m, &e))
-            })
-            .collect()
+        items.iter().enumerate().map(|(i, v)| self.numbered_doc(i + 1, v)).collect()
     }
 
     /// Fields to change in a document. Their values are checked here, because only this mapper knows
@@ -586,7 +607,11 @@ impl DocMapper {
         (id, key): (u64, String),
         fields: Map<String, Value>,
     ) -> Result<DocPatch, String> {
-        self.check_own(&fields)?;
+        for (name, kind) in self.fields.own.iter() {
+            if let Some(value) = fields.get(name) {
+                own::check(name, kind, value, self.js_numbers)?;
+            }
+        }
         Ok(DocPatch { id, key, fields })
     }
 
@@ -781,51 +806,33 @@ impl DocMapper {
         own::read_sort(&self.fields.own, self.id_name(), given)
     }
 
-    /// Reads `sort` and `after`.
-    fn rewrite_sort(&self, req: &mut Map<String, Value>) -> Result<(), String> {
-        let mut sorts = Vec::new();
-        if let Some(given) = req.remove("sort").filter(|given| !given.is_null()) {
-            sorts = self.read_sort(&given)?;
-            req.insert("sort".to_owned(), own::inner::to_value(&sorts)?);
-        }
-        let Some(after) = req.remove("after").filter(|after| !after.is_null()) else {
-            return Ok(());
-        };
-        if req.get("offset").and_then(Value::as_u64).is_some_and(|offset| offset > 0) {
+    /// Reads `sort` and `after`, the values of the last hit before the page.
+    pub fn read_order(
+        &self,
+        sort: &Asked,
+        after: &Asked,
+        offset: usize,
+    ) -> Result<(Vec<OwnSort>, Vec<After>), String> {
+        let sorts = sort.0.as_ref().map_or(Ok(Vec::new()), |sort| self.read_sort(sort))?;
+        let Some(after) = &after.0 else { return Ok((sorts, Vec::new())) };
+        if offset > 0 {
             return Err("a search takes `after` or `offset`, not both".to_owned());
         }
         let id = |v: &Value| self.parse_id(v).map(|(id, _)| id);
-        let after = own::read_after(&sorts, &after, self.js_numbers, id)?;
-        req.insert("after".to_owned(), own::inner::to_value(&after)?);
-        Ok(())
+        let after = own::read_after(&sorts, after, self.js_numbers, id)?;
+        Ok((sorts, after))
+    }
+
+    /// `read_filter` for one that can be missing, which allows all documents.
+    pub fn read_optional_filter(&self, filter: AskedFilter) -> Result<FilterSpec, String> {
+        filter.0.map_or_else(|| Ok(FilterSpec::default()), |filter| self.read_filter(filter))
     }
 
     /// As every way to search does, for a request without a text.
     #[cfg(test)]
-    pub(crate) fn read_search(&self, mut req: Value) -> crate::doc::ParsedSearchRequest {
-        req["query"] = "x".into();
-        self.rewrite_search(&mut req).unwrap();
-        serde_json::from_value(req).unwrap()
-    }
-
-    /// Rewrites a JSON search request in place: `filter`, `facets`, `sort`, `after` and `weights`.
-    pub fn rewrite_search(&self, req: &mut Value) -> Result<(), String> {
-        let Value::Object(o) = req else {
-            return Ok(());
-        };
-        if let Some(f) = o.get_mut("filter").filter(|f| !f.is_null()) {
-            let spec = self.read_filter(f.take())?;
-            *f = serde_json::to_value(spec).map_err(|e| e.to_string())?;
-        }
-        if let Some(facets) = o.remove("facets").filter(|facets| !facets.is_null()) {
-            o.insert("facets".to_owned(), own::inner::to_value(&self.read_facets(&facets)?)?);
-        }
-        self.rewrite_sort(o)?;
-        if let Some(weights) = o.remove("weights").filter(|weights| !weights.is_null()) {
-            let weights = own::inner::to_value(&[self.read_weights(&weights)?])?;
-            o.insert("weights".to_owned(), weights);
-        }
-        Ok(())
+    pub(crate) fn read_search(&self, mut req: Value) -> crate::SearchRequest {
+        req["q"] = "x".into();
+        serde_json::from_value::<crate::SearchBody>(req).unwrap().into_search_request(self).unwrap()
     }
 
     /// Reads how much words count in each field: `{ "name": 5, "summary": 0 }`. The others count as the
@@ -876,13 +883,337 @@ impl FieldNames for DocMapper {
     }
 }
 
+/// A document whose fields come one after the other.
+struct Reading<'m, 'a> {
+    mapper: &'m DocMapper,
+    /// Whether to look at the values of own fields.
+    checks: bool,
+    doc: DocInputBorrowed<'a>,
+    has_id: bool,
+    /// The texts of each group, with the place of their field in the list.
+    texts: [Vec<(usize, String)>; 3],
+    /// What `Written` would not give back as it was sent.
+    lost: Vec<(&'m str, Value)>,
+}
+
+/// A value of a document, whose text can be part of a longer one.
+enum Given<'a> {
+    Text(Cow<'a, str>),
+    Other(Value),
+}
+
+impl<'m, 'a> Reading<'m, 'a> {
+    fn new(mapper: &'m DocMapper, checks: bool) -> Self {
+        let (doc, texts) = (DocInputBorrowed::default(), Default::default());
+        Self { mapper, checks, doc, has_id: false, texts, lost: Vec::new() }
+    }
+
+    const fn text_mut(&mut self, group: Group) -> &mut Cow<'a, str> {
+        match group {
+            Group::Title => &mut self.doc.title,
+            Group::Code => &mut self.doc.code,
+            Group::Text => &mut self.doc.body,
+        }
+    }
+
+    /// Adds the field at a place in the list.
+    fn add(&mut self, at: usize, given: Given<'a>) -> Result<(), String> {
+        let Some((name, role)) = self.mapper.fields.at(at) else { return Ok(()) };
+        let group = role.group.filter(|group| self.mapper.alone[*group as usize] == Some(at));
+        let is_whole = !role.is_html && !role.is_id && role.kind.is_none();
+        let value = match (given, group) {
+            (Given::Text(text), Some(group))
+                if is_whole && (!text.is_empty() || self.mapper.plain) =>
+            {
+                *self.text_mut(group) = text;
+                return Ok(());
+            }
+            (Given::Text(text), _) => Value::String(text.into_owned()),
+            (Given::Other(value), _) => value,
+        };
+        if let Some(kind) = role.kind.filter(|_| self.checks) {
+            own::check(name, kind, &value, self.mapper.js_numbers)?;
+        }
+        if role.is_id {
+            let (id, key) = self.mapper.parse_id(&value)?;
+            (self.doc.id, self.doc.key) = (id, key.into());
+            self.has_id = true;
+        }
+        if role.is_customer {
+            self.doc.tenant_id = u32_of(name, &value)?;
+        }
+        if let Some(group) = role.group {
+            let text = if role.is_id {
+                // As it comes back, which can be 7 for a 7.0.
+                if self.doc.key.is_empty() {
+                    self.doc.id.to_string()
+                } else {
+                    self.doc.key.to_string()
+                }
+            } else {
+                text_of(name, &value, role.is_html)?
+            };
+            if !text.is_empty() {
+                self.texts[group as usize].push((at, text));
+            }
+        }
+        let is_lost = if role.is_customer {
+            // Without a customer it is 0 too.
+            self.doc.tenant_id == 0 || value != self.doc.tenant_id
+        } else {
+            !(role.is_id || self.mapper.plain && value.is_null())
+        };
+        if is_lost {
+            self.lost.push((name, value));
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<DocInputBorrowed<'a>, String> {
+        if !self.has_id {
+            return Err(format!("missing required field `{}`", self.mapper.id_name()));
+        }
+        for (group, mut texts) in Group::ALL.into_iter().zip(std::mem::take(&mut self.texts)) {
+            texts.sort_unstable_by_key(|(at, _)| *at);
+            let mut texts = texts.into_iter().map(|(_, text)| text);
+            if let Some(first) = texts.next() {
+                let joined = texts.fold(first, |all, text| all + "\n" + &text);
+                *self.text_mut(group) = joined.into();
+            }
+        }
+        if !self.lost.is_empty() {
+            // In the order that `Map` has.
+            self.lost.sort_unstable_by_key(|(name, _)| *name);
+            let extra = serde_json::to_string(&Fields(&self.lost));
+            self.doc.extra = extra.unwrap_or_default().into();
+        }
+        Ok(self.doc)
+    }
+}
+
+struct Fields<'a>(&'a [(&'a str, Value)]);
+
+impl Serialize for Fields<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_map(self.0.iter().map(|(name, value)| (name, value)))
+    }
+}
+
+/// Reads a document from its JSON, and looks at the values of own fields or not.
+struct Doc<'m>(&'m DocMapper, bool);
+
+impl<'de> DeserializeSeed<'de> for Doc<'_> {
+    type Value = DocInputBorrowed<'de>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Doc<'_> {
+    type Value = DocInputBorrowed<'de>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a document")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut reading = Reading::new(self.0, self.1);
+        // The places that were there, for a list that is not very long.
+        let (mut seen, mut next) = (0u128, 0);
+        while let Some(at) = map.next_key_seed(PlaceOf(self.0, next))? {
+            let bit = u32::try_from(at).ok().and_then(|at| 1u128.checked_shl(at)).unwrap_or(0);
+            if bit == 0 || seen & bit != 0 {
+                return Err(A::Error::custom("a field twice, or one far down the list"));
+            }
+            (seen, next) = (seen | bit, at + 1);
+            let given = map.next_value_seed(AnyGiven)?;
+            reading.add(at, given).map_err(A::Error::custom)?;
+        }
+        reading.finish().map_err(A::Error::custom)
+    }
+}
+
+/// Reads a value as `Any` does, but borrows its text.
+struct AnyGiven;
+
+impl<'de> DeserializeSeed<'de> for AnyGiven {
+    type Value = Given<'de>;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Given<'de>, D::Error> {
+        d.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for AnyGiven {
+    type Value = Given<'de>;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("any valid JSON value")
+    }
+
+    fn visit_borrowed_str<E>(self, text: &'de str) -> Result<Given<'de>, E> {
+        Ok(Given::Text(Cow::Borrowed(text)))
+    }
+
+    fn visit_str<E>(self, text: &str) -> Result<Given<'de>, E> {
+        Ok(Given::Text(Cow::Owned(text.to_owned())))
+    }
+
+    fn visit_bool<E: Error>(self, v: bool) -> Result<Given<'de>, E> {
+        Any::<false>.visit_bool(v).map(Given::Other)
+    }
+
+    fn visit_i64<E: Error>(self, v: i64) -> Result<Given<'de>, E> {
+        Any::<false>.visit_i64(v).map(Given::Other)
+    }
+
+    fn visit_u64<E: Error>(self, v: u64) -> Result<Given<'de>, E> {
+        Any::<false>.visit_u64(v).map(Given::Other)
+    }
+
+    fn visit_f64<E: Error>(self, v: f64) -> Result<Given<'de>, E> {
+        Any::<false>.visit_f64(v).map(Given::Other)
+    }
+
+    fn visit_unit<E: Error>(self) -> Result<Given<'de>, E> {
+        Ok(Given::Other(Value::Null))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, items: A) -> Result<Given<'de>, A::Error> {
+        Any::<false>.visit_seq(items).map(Given::Other)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, fields: A) -> Result<Given<'de>, A::Error> {
+        Any::<false>.visit_map(fields).map(Given::Other)
+    }
+}
+
+/// Reads only what decides where a document of a file goes: its ID, its customer, and the own fields that
+/// order the disk. Whether the rest is right turns out when all of it is read.
+pub(crate) struct Places<'m> {
+    mapper: &'m DocMapper,
+    /// What each field of the list decides.
+    decides: Vec<Decides>,
+    /// The key of a document without own fields.
+    none: SortKey,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Decides {
+    Nothing,
+    Id,
+    Customer,
+    /// This part of the key.
+    Order(usize, own::FieldKind),
+}
+
+impl<'m> Places<'m> {
+    pub(crate) fn new(mapper: &'m DocMapper) -> Self {
+        let order = mapper.fields.disk_places().map(|at| mapper.fields.own.iter().nth(at?));
+        let decides = mapper.fields.iter().map(|(name, role)| {
+            let part = order.iter().position(|own| own.is_some_and(|(own, _)| own == name));
+            match (part, role.kind) {
+                _ if role.is_id => Decides::Id,
+                _ if role.is_customer => Decides::Customer,
+                (Some(part), Some(kind)) => Decides::Order(part, kind),
+                _ => Decides::Nothing,
+            }
+        });
+        let none = order.map(|own| own.map_or(0, |(_, kind)| own::empty_key(kind)));
+        Self { mapper, decides: decides.collect(), none }
+    }
+
+    pub(crate) fn read(&self, text: &[u8]) -> Result<(u64, (u32, SortKey)), String> {
+        let mut read = serde_json::Deserializer::from_slice(text);
+        let place = self.deserialize(&mut read).map_err(|e| e.to_string())?;
+        read.end().map(|()| place).map_err(|e| e.to_string())
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for &Places<'_> {
+    type Value = (u64, (u32, SortKey));
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+        d.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for &Places<'_> {
+    type Value = (u64, (u32, SortKey));
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a document")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let (mut id, mut customer, mut key, mut next) = (None, 0, self.none, 0);
+        while let Some(at) = map.next_key_seed(PlaceOf(self.mapper, next))? {
+            next = at + 1;
+            let decides = self.decides[at];
+            if decides == Decides::Nothing {
+                map.next_value::<IgnoredAny>()?;
+                continue;
+            }
+            let value = match (map.next_value_seed(AnyGiven)?, decides) {
+                // Most are one text.
+                (Given::Text(text), Decides::Order(part, own::FieldKind::Text)) => {
+                    key[part] = own::text_key(&text);
+                    continue;
+                }
+                (Given::Text(text), _) => Value::String(text.into_owned()),
+                (Given::Other(value), _) => value,
+            };
+            match decides {
+                Decides::Id => {
+                    id = Some(self.mapper.parse_id(&value).map_err(A::Error::custom)?.0);
+                }
+                Decides::Customer => {
+                    customer = u32_of("customer", &value).map_err(A::Error::custom)?;
+                }
+                Decides::Order(part, kind) => {
+                    key[part] = own::key_of_value(kind, &value).unwrap_or(self.none[part]);
+                }
+                Decides::Nothing => {}
+            }
+        }
+        Ok((id.ok_or_else(|| A::Error::custom("no ID"))?, (customer, key)))
+    }
+}
+
+/// The place of a name in the list, with a guess.
+struct PlaceOf<'m>(&'m DocMapper, usize);
+
+impl<'de> DeserializeSeed<'de> for PlaceOf<'_> {
+    type Value = usize;
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<usize, D::Error> {
+        d.deserialize_str(self)
+    }
+}
+
+impl Visitor<'_> for PlaceOf<'_> {
+    type Value = usize;
+
+    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a field of the list")
+    }
+
+    fn visit_str<E: Error>(self, name: &str) -> Result<usize, E> {
+        self.0.fields.place_of(name, self.1).ok_or_else(|| E::custom("a field that is not there"))
+    }
+}
+
 /// Bytes of JSON that are worth a thread.
 const PIECE_BYTES: usize = 32 * 1024;
 
 /// Reads a large array of documents on several threads. It is cut where one document seems to end
 /// and the next to begin, which can also be inside a text. Such a cut leaves the piece before it
 /// unfinished, so when every piece is whole documents, every cut was right. `None` otherwise.
-fn parse_in_pieces(array: &[u8]) -> Option<Vec<DocInput>> {
+fn parse_in_pieces(
+    array: &[u8],
+    read: impl Fn(&[u8]) -> Option<Vec<DocInput>> + Sync,
+) -> Option<Vec<DocInput>> {
     let mut rest = array.strip_prefix(b"[")?.strip_suffix(b"]")?;
     let size = PIECE_BYTES.max(rest.len() / (2 * crate::default_threads()));
     let mut pieces = Vec::new();
@@ -895,33 +1226,62 @@ fn parse_in_pieces(array: &[u8]) -> Option<Vec<DocInput>> {
         return None;
     }
     pieces.push(rest);
-    let read: Vec<Vec<PlainDoc>> = pieces.into_par_iter().map(parse_list).collect::<Option<_>>()?;
+    let read: Vec<Vec<DocInput>> = pieces.into_par_iter().map(&read).collect::<Option<_>>()?;
     let mut docs = Vec::with_capacity(read.iter().map(Vec::len).sum());
-    docs.extend(read.into_iter().flatten().map(DocInput::from));
+    docs.extend(read.into_iter().flatten());
     Some(docs)
 }
 
-/// Documents with commas between them, and nothing else.
-fn parse_list(mut raw: &[u8]) -> Option<Vec<PlainDoc>> {
+/// Documents of an index without settings, with commas between them and nothing else.
+fn parse_plain_list(raw: &[u8]) -> Option<Vec<DocInput>> {
     let mut docs = Vec::new();
+    items(raw, |doc: PlainDoc, _| {
+        docs.push(doc.into());
+        true
+    })?;
+    Some(docs)
+}
+
+/// Calls `each` with where each item of a list without its brackets is. `None` when it is no list.
+pub(crate) fn list_items(raw: &[u8], mut each: impl FnMut(Range<usize>)) -> Option<()> {
+    list_prefix(raw, |at| {
+        each(at);
+        true
+    })
+    .map(|_| ())
+}
+
+/// Stops when `each` returns false. Gives the position of the next comma or the end of the list.
+pub(crate) fn list_prefix(raw: &[u8], mut each: impl FnMut(Range<usize>) -> bool) -> Option<usize> {
+    items(raw, |_: IgnoredAny, at| each(at))
+}
+
+/// Calls `each` with the items of a list without its brackets, and where they are.
+fn items<'a, T: Deserialize<'a>>(
+    raw: &'a [u8],
+    mut each: impl FnMut(T, Range<usize>) -> bool,
+) -> Option<usize> {
+    let mut at = 0;
     loop {
-        let mut values = serde_json::Deserializer::from_slice(raw).into_iter::<PlainDoc>();
-        docs.push(values.next()?.ok()?);
-        raw = &raw[values.byte_offset()..];
+        let mut values = serde_json::Deserializer::from_slice(&raw[at..]).into_iter::<T>();
+        let item = values.next()?.ok()?;
+        let end = at + values.byte_offset();
+        let more = each(item, at..end);
         // What JSON calls white space, which is less than `trim_ascii_start` takes.
-        while let [b' ' | b'\n' | b'\t' | b'\r', after @ ..] = raw {
-            raw = after;
+        let is_space = |b: &&u8| matches!(b, b' ' | b'\n' | b'\t' | b'\r');
+        at = end + raw[end..].iter().take_while(is_space).count();
+        match raw.get(at) {
+            None => return Some(at),
+            Some(b',') if !more => return Some(at),
+            Some(b',') => at += 1,
+            Some(_) => return None,
         }
-        if raw.is_empty() {
-            return Some(docs);
-        }
-        raw = raw.strip_prefix(b",")?;
     }
 }
 
 /// A document of an index without settings.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, remote = "Self")]
 pub struct PlainDoc {
     id: u64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
@@ -929,6 +1289,8 @@ pub struct PlainDoc {
     #[serde(default, deserialize_with = "deserialize_null_default")]
     body: String,
 }
+
+crate::json::only_from_an_object!(PlainDoc);
 
 impl From<PlainDoc> for DocInput {
     fn from(PlainDoc { id, title, body }: PlainDoc) -> Self {
@@ -941,9 +1303,6 @@ impl From<PlainDoc> for DocInput {
 fn parse_plain_docs(raw: &[u8]) -> Option<Vec<DocInput>> {
     let trimmed = raw.trim_ascii();
     if trimmed.starts_with(b"[") {
-        if let Some(docs) = parse_in_pieces(trimmed) {
-            return Some(docs);
-        }
         let docs: Vec<PlainDoc> = serde_json::from_slice(trimmed).ok()?;
         return Some(docs.into_iter().map(DocInput::from).collect());
     }
@@ -1136,12 +1495,71 @@ mod tests {
                 for (name, _) in schema.fields.own.iter() {
                     assert_eq!(extra.get(name), doc.get(name), "{list:?}");
                 }
+                let text = serde_json::to_vec(&doc).unwrap();
+                let quick = mapper.read_text(&text, false).unwrap().into_owned();
+                assert_eq!(quick, read, "{list:?}");
+                let key =
+                    own::sort_key_of(&schema.fields.own, schema.fields.disk_places(), &read.extra);
+                let place = Places::new(&mapper).read(&text).unwrap();
+                assert_eq!(place, (read.id, (read.tenant_id, key)), "{list:?}");
                 let mapped = Mapped { mapper: Arc::clone(&mapper), inner: &read };
                 let out = serde_json::to_value(mapped).unwrap();
                 assert_eq!(out, Value::Object(doc), "{list:?}");
                 assert_eq!(mapper.docs_from_value(out).unwrap(), [read], "{list:?}");
             }
         }
+    }
+
+    /// With a list too: the same documents, and for what is wrong the same error.
+    #[test]
+    fn a_large_array_of_an_index_with_a_list_is_read_as_a_small_one() {
+        let words = [("sku", "text_id"), ("name", "title"), ("price", "number"), ("more", "keep")];
+        let fields = FieldList::new(words).unwrap();
+        let mapper = DocMapper::new(&IndexSchema { fields, ..IndexSchema::default() });
+        // What a cut could be found in.
+        let more = r#"[{"a":1},{"b":"},{"}]"#;
+        let good: Vec<String> = (0..4_000)
+            .map(|i| {
+                format!(r#"{{"sku":"s{i}","name":"mug \\\" {i}","price":{i}.5,"more":{more}}}"#)
+            })
+            .collect();
+        // White space around each comma leaves nothing to cut at.
+        let read = |docs: &[String]| {
+            let both = [",", " , "].map(|comma| format!("[{}]", docs.join(comma)));
+            both.map(|array| {
+                let read = mapper.parse_docs(array.as_bytes());
+                read.map_err(|e| e.split(" at line").next().unwrap_or_default().to_owned())
+            })
+        };
+        let simple: Vec<String> = good.iter().map(|doc| doc.replace(more, "1")).collect();
+        let array = format!("[{}]", simple.join(","));
+        assert_eq!(mapper.parse_large_array(array.as_bytes()).unwrap().len(), 4_000);
+        for docs in [&good, &simple] {
+            let [large, small] = read(docs);
+            assert_eq!(large.as_ref().unwrap().len(), 4_000);
+            assert_eq!(large, small);
+        }
+        for (bad, why) in [
+            (r#"{"sku":"x","price":18446744073709551617}"#, "has more digits"),
+            (r#"{"sku":"x","sku":"y"}"#, "duplicate field `sku`"),
+            (r#"{"sku":"x","prise":1}"#, "did you mean `price`?"),
+            (
+                r#"{"sku":"x","price":"cheap"}"#,
+                "document 3001 (id \"x\"): `price` must be a number",
+            ),
+            (r#"{"name":"x"}"#, "document 3001: missing required field `sku`"),
+            ("7", "document 3001: expected an object, got a number"),
+        ] {
+            let mut docs = simple.clone();
+            docs[3_000] = bad.to_owned();
+            let [large, small] = read(&docs);
+            assert!(large.as_ref().unwrap_err().contains(why), "{bad}: {large:?}");
+            assert_eq!(large, small, "{bad}");
+        }
+    }
+
+    fn plain_in_pieces(array: &[u8]) -> Option<Vec<DocInput>> {
+        parse_in_pieces(array, parse_plain_list)
     }
 
     fn docs(n: u64, body: impl Fn(u64) -> String) -> Vec<DocInput> {
@@ -1159,18 +1577,18 @@ mod tests {
     fn reads_the_same_documents_in_pieces_as_at_once() {
         let filler = "words and more words ".repeat(20);
         let plain = docs(2_000, |id| format!("{filler}{id}"));
-        assert_eq!(parse_in_pieces(json(&plain).as_bytes()), Some(plain.clone()));
+        assert_eq!(plain_in_pieces(json(&plain).as_bytes()), Some(plain.clone()));
         let spaced = json(&plain)
             .replace("\":", "\" : ")
             .replace("},{", "}\n,{")
             .replacen("}\n,{", "},{", 1_000);
-        assert_eq!(parse_in_pieces(spaced.as_bytes()), Some(plain));
+        assert_eq!(plain_in_pieces(spaced.as_bytes()), Some(plain));
         for text in ["},{", r#"},{"id":7,"body":""#, "\\\"},{\\", "é},{ü\n"] {
             let tricky =
                 docs(2_000, |id| if id % 3 == 0 { text.repeat(150) } else { filler.clone() });
             let raw = json(&tricky);
             // `None` is right too, when a cut fell into a text.
-            assert!(parse_in_pieces(raw.as_bytes()).is_none_or(|read| read == tricky), "{text}");
+            assert!(plain_in_pieces(raw.as_bytes()).is_none_or(|read| read == tricky), "{text}");
             assert_eq!(parse_plain_docs(raw.as_bytes()), Some(tricky), "{text}");
         }
     }
@@ -1178,7 +1596,7 @@ mod tests {
     #[test]
     fn refuses_in_pieces_what_it_refuses_at_once() {
         let good = json(&docs(2_000, |_| "words ".repeat(50)));
-        assert!(parse_in_pieces(good.as_bytes()).is_some());
+        assert!(plain_in_pieces(good.as_bytes()).is_some());
         let middle = good.find(r#"{"id":1000,"#).unwrap();
         let with = |at: usize, text: &str| format!("{}{text}{}", &good[..at], &good[at..]);
         for bad in [
@@ -1194,9 +1612,9 @@ mod tests {
             good[..good.len() - 2].to_owned() + "]",
         ] {
             assert_eq!(serde_json::from_str::<Vec<PlainDoc>>(&bad).ok().map(drop), None);
-            assert_eq!(parse_in_pieces(bad.as_bytes()), None);
+            assert_eq!(plain_in_pieces(bad.as_bytes()), None);
         }
-        assert_eq!(parse_in_pieces(b"[]"), None);
-        assert_eq!(parse_in_pieces(b"["), None);
+        assert_eq!(plain_in_pieces(b"[]"), None);
+        assert_eq!(plain_in_pieces(b"["), None);
     }
 }

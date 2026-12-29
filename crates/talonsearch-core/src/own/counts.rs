@@ -12,9 +12,8 @@ pub const MAX_COUNTS: usize = 1000;
 pub const MAX_COUNTED_FIELDS: usize = 32;
 const DEFAULT_COUNTS: usize = 10;
 
-/// What to count of an own field. [`crate::DocMapper::rewrite_search`] makes them.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// What to count of an own field. [`crate::DocMapper`] makes them.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct OwnCount {
     pub(crate) name: String,
     pub(crate) kind: FieldKind,
@@ -33,8 +32,7 @@ impl OwnCount {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum By {
     Value,
     /// Between these numbers, each as its bits, below the first and from the last on.

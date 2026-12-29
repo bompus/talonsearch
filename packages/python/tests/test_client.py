@@ -213,11 +213,16 @@ class TalonPythonClientTest(unittest.TestCase):
                         hits = [(h["id"], round(h["score"], 5)) for h in found["hits"]]
                         return hits, found["total_hits"]
                     except Exception as e:
-                        return repr(e)
+                        # The command around the filter moves the place.
+                        return re.sub(r" at line 1 column \d+", "", repr(e))
+
+                class Status:
+                    def __str__(self) -> str:
+                        return "active"
 
                 filters: list[object] = [{k: v} for k in names for v in values]
                 filters += [{"shop": 7, "status": None}, {"status": "acme", "year": {"min": None}}]
-                filters += [None, {}]
+                filters += [None, {}, {"status": Status()}, {"status": float("nan")}]
                 for flt in ("", "status", 0, 7, False, True, 0.0, [], ["status"], [7], (), [{}]):
                     filters.append(flt)
                     for limit in (256, 257):
@@ -237,6 +242,47 @@ class TalonPythonClientTest(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(RuntimeError, "unknown filter field `shop`"):
                         idx.search("alpha", filter={"shop": 7})
+
+    def test_a_value_can_close_the_index_while_it_becomes_json(self) -> None:
+        class Closing:
+            def __init__(self, index: TalonNativeIndex) -> None:
+                self.index = index
+
+            def __str__(self) -> str:
+                # From another thread, which would wait for a lock that the search held.
+                other = threading.Thread(target=self.index.close, daemon=True)
+                other.start()
+                other.join(10)
+                assert not other.is_alive()
+                return "active"
+
+        for limit in (256, 257):
+            with tempfile.TemporaryDirectory() as tmp:
+                idx = TalonNativeIndex.open_or_create(tmp, schema={"fields": {"status": "filter"}})
+                idx.upsert({"id": 1, "status": "active"})
+                with self.assertRaisesRegex(RuntimeError, "^TalonNativeIndex has been closed$"):
+                    idx.search("*", filter={"status": Closing(idx)}, limit=limit)
+
+    def test_a_switch_is_true_or_false(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, TalonNativeIndex.open_or_create(tmp) as idx:
+            idx.upsert({"id": 1, "title": "alpha"})
+            for limit in (256, 257):
+                for name in ("need_exact_total", "enable_proximity_boost"):
+                    for value in (True, False):
+                        self.assertEqual(idx.search("alpha", limit=limit, **{name: value})["total_hits"], 1)
+                    for value in ("false", "true", "", 0, 1, []):
+                        with self.subTest(limit=limit, name=name, value=value), self.assertRaises(RuntimeError):
+                            idx.search("alpha", limit=limit, **{name: value})
+
+    def test_a_search_that_failed_is_not_run_again(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, TalonNativeIndex.open_or_create(tmp) as idx:
+            body = "tea " + "mug " * 500
+            idx.upsert({"id": i, "body": body} for i in range(6000))
+            with mock.patch.object(idx, "_exec_json", side_effect=AssertionError("searched again")):
+                with self.assertRaisesRegex(RuntimeError, "`search_timeout_ms`"):
+                    idx.search('"' + "mug " * 200 + 'tea"~32')
+                with self.assertRaisesRegex(RuntimeError, "the most is 256"):
+                    idx.search('"' + "mug " * 257 + '"')
 
     def test_requests_go_on_after_a_refused_and_a_late_answer(self) -> None:
         with socket.socket() as server:

@@ -237,7 +237,6 @@ impl Own {
     fn request(&self, typed: &str, more: &Value) -> SearchRequest {
         let mut asked = more.clone();
         asked["q"] = typed.into();
-        self.engine.mapper().rewrite_search(&mut asked).unwrap();
         let asked: SearchBody = serde_json::from_value(asked).unwrap();
         asked.into_search_request(self.engine.mapper()).unwrap()
     }

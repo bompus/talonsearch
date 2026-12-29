@@ -27,7 +27,7 @@ typedef void* (*fn_build_and_open)(const char*, const char*, const char*, uint32
 typedef void* (*fn_open)(const char*);
 typedef void* (*fn_open_ro_live)(const char*);
 typedef uint32_t (*fn_search_fast)(
-	void*, const char*, uint32_t, uint32_t, uint32_t, uint64_t*, float*, uint64_t*);
+	void*, const char*, uint32_t, uint32_t, uint32_t, const char*, uint64_t*, float*, uint64_t*);
 typedef char* (*fn_exec_json)(void*, const char*);
 typedef char* (*fn_exec_json_several)(void* const*, uint32_t, const char*);
 typedef uint64_t* (*fn_search_ids)(void*, const char*, uint64_t*);
@@ -64,7 +64,7 @@ static int talon_load_api(const char* path, talon_api_t* out) {
 	out->open = (fn_open)talon_dlsym(dl, "talon_open");
 	out->upgrade = (fn_open)talon_dlsym(dl, "talon_upgrade");
 	out->open_ro_live = (fn_open_ro_live)talon_dlsym(dl, "talon_open_read_only_live");
-	out->search_fast = (fn_search_fast)talon_dlsym(dl, "talon_search_customer");
+	out->search_fast = (fn_search_fast)talon_dlsym(dl, "talon_search_filtered");
 	out->exec_json = (fn_exec_json)talon_dlsym(dl, "talon_exec_json");
 	out->exec_json_several = (fn_exec_json_several)talon_dlsym(dl, "talon_exec_json_several");
 	out->search_ids = (fn_search_ids)talon_dlsym(dl, "talon_search_ids");
@@ -113,8 +113,8 @@ static void* call_open_ro_live(talon_api_t* api, const char* dir, char** err_out
 }
 static uint32_t call_search_fast(
 	talon_api_t* api, void* h, const char* q, uint32_t lim, uint32_t flags,
-	uint32_t customer, uint64_t* out_ids, float* out_scores, uint64_t* out_total, char** err_out) {
-	uint32_t n = api->search_fast(h, q, lim, flags, customer, out_ids, out_scores, out_total);
+	const char* filter, uint64_t* out_ids, float* out_scores, uint64_t* out_total, char** err_out) {
+	uint32_t n = api->search_fast(h, q, lim, flags, 0, filter, out_ids, out_scores, out_total);
 	if (n == 0 && err_out) {
 		const char* e = api->last_error();
 		if (e && e[0] != '\0') *err_out = talon_strdup(e);
@@ -150,7 +150,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"math"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -162,10 +161,9 @@ import (
 )
 
 const (
-	fastMaxLimit    = 256
-	flagExactTotal  = 1
-	flagProximity   = 2
-	flagHasCustomer = 4
+	fastMaxLimit   = 256
+	flagExactTotal = 1
+	flagProximity  = 2
 )
 
 var (
@@ -200,8 +198,6 @@ type TalonNativeIndex struct {
 	handle unsafe.Pointer
 	// The call without JSON returns numbers as IDs.
 	hasTextIDs bool
-	// The field that keeps customers apart.
-	customer string
 }
 
 type ffiResponse struct {
@@ -328,7 +324,6 @@ func wrapNativeHandle(api *C.talon_api_t, h unsafe.Pointer, errPtr *C.char, op s
 		return nil, err
 	}
 	idx.hasTextIDs = stats.Schema.Fields.with("text_id") != ""
-	idx.customer = stats.Schema.Fields.with("customer")
 	return idx, nil
 }
 
@@ -434,8 +429,8 @@ func (idx *TalonNativeIndex) Search(query string, opts *SearchOptions) (*SearchR
 	if strings.IndexByte(query, 0) >= 0 {
 		return nil, errors.New("query must not contain NUL bytes")
 	}
-	if customer, ok := idx.canSearchFast(o); ok {
-		return idx.searchFast(query, o, customer)
+	if idx.canSearchFast(o) {
+		return idx.searchFast(query, o)
 	}
 
 	resp, err := idx.execJSON(struct {
@@ -449,29 +444,24 @@ func (idx *TalonNativeIndex) Search(query string, opts *SearchOptions) (*SearchR
 	return resp.Search, nil
 }
 
-// canSearchFast says whether a search needs no JSON, and for which customer it is.
-func (idx *TalonNativeIndex) canSearchFast(o SearchOptions) (uint32, bool) {
-	filter, limit := o.Filter, o.Limit
+// canSearchFast says whether a search needs no JSON for its answer.
+func (idx *TalonNativeIndex) canSearchFast(o SearchOptions) bool {
+	limit := o.Limit
 	o.Filter, o.Limit, o.NeedExactTotal, o.EnableProximityBoost = nil, 0, false, nil
-	if idx.hasTextIDs || limit > fastMaxLimit || !reflect.ValueOf(o).IsZero() {
-		return 0, false
-	}
-	if len(filter) == 0 {
-		return 0, true
-	}
-	v := reflect.ValueOf(filter[idx.customer])
-	switch {
-	case len(filter) > 1 || idx.customer == "":
-		return 0, false
-	case v.IsValid() && v.CanUint() && v.Uint() <= math.MaxUint32:
-		return uint32(v.Uint()), true
-	case v.IsValid() && v.CanInt() && v.Int() >= 0 && v.Int() <= math.MaxUint32:
-		return uint32(v.Int()), true
-	}
-	return 0, false
+	return !idx.hasTextIDs && limit <= fastMaxLimit && reflect.ValueOf(o).IsZero()
 }
 
-func (idx *TalonNativeIndex) searchFast(query string, o SearchOptions, customer uint32) (*SearchResponse, error) {
+func (idx *TalonNativeIndex) searchFast(query string, o SearchOptions) (*SearchResponse, error) {
+	var cFilter *C.char
+	if len(o.Filter) > 0 {
+		// Before the lock, because a value can close the index while it becomes JSON.
+		filter, err := json.Marshal(o.Filter)
+		if err != nil {
+			return nil, err
+		}
+		cFilter = C.CString(string(filter))
+		defer C.free(unsafe.Pointer(cFilter))
+	}
 	idx.mu.RLock()
 	defer idx.mu.RUnlock()
 	if idx.handle == nil {
@@ -483,9 +473,6 @@ func (idx *TalonNativeIndex) searchFast(query string, o SearchOptions, customer 
 	}
 	if o.EnableProximityBoost == nil || *o.EnableProximityBoost {
 		flags |= flagProximity
-	}
-	if len(o.Filter) > 0 {
-		flags |= flagHasCustomer
 	}
 	cQ := C.CString(query)
 	defer C.free(unsafe.Pointer(cQ))
@@ -499,16 +486,17 @@ func (idx *TalonNativeIndex) searchFast(query string, o SearchOptions, customer 
 		cQ,
 		C.uint32_t(o.Limit),
 		C.uint32_t(flags),
-		C.uint32_t(customer),
+		cFilter,
 		(*C.uint64_t)(unsafe.Pointer(&buf.ids[0])),
 		(*C.float)(unsafe.Pointer(&buf.scores[0])),
 		&total,
 		&cErr,
 	))
 	if cErr != nil {
-		msg := C.GoString(cErr)
+		answer := C.GoString(cErr)
 		C.free(unsafe.Pointer(cErr))
-		return nil, fmt.Errorf("talon_search_customer failed: %s", msg)
+		_, err := readAnswer(answer)
+		return nil, err
 	}
 	hits := make([]SearchHit, n)
 	for i := 0; i < n; i++ {
@@ -877,8 +865,13 @@ func takeAnswer(api *C.talon_api_t, cResp *C.char) (*ffiResponse, error) {
 		return nil, errors.New("the native library returned nothing")
 	}
 	defer C.call_free_str(api, cResp)
+	return readAnswer(C.GoString(cResp))
+}
+
+// readAnswer gives an error when the answer says what is wrong.
+func readAnswer(raw string) (*ffiResponse, error) {
 	var resp ffiResponse
-	if err := json.Unmarshal([]byte(C.GoString(cResp)), &resp); err != nil {
+	if err := json.Unmarshal([]byte(raw), &resp); err != nil {
 		return nil, err
 	}
 	if !resp.OK {

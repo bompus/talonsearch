@@ -15,9 +15,10 @@ use talonsearch_core::parser::parse_query_for;
 use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::{
-    default_threads, is_damaged, is_search_timeout, is_search_too_large, pack_json, read_json,
-    spelling_hint, write_answer, CompleteBody, DocMapper, DocPatch, DocRef, IdsRequest, IndexSizes,
-    Mapped, MatchingIds, PlainDoc, SearchBody, SeveralIndexes, SyncReport, TalonEngine,
+    changed_number, default_threads, is_damaged, is_search_timeout, is_search_too_large, pack_json,
+    read_asked, read_json, spelling_hint, write_answer, CompleteBody, DocMapper, DocPatch, DocRef,
+    IdsRequest, IndexSizes, Mapped, MatchingIds, PlainDoc, SearchBody, SeveralIndexes, SyncReport,
+    TalonEngine,
 };
 
 #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -83,7 +84,8 @@ fn not_null<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
 
 /// As [`not_null`]. The documents of an index without settings have three fields, and any other is refused.
 fn plain_doc<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<DocInput>, D::Error> {
-    PlainDoc::deserialize(d).map(|doc| Some(doc.into()))
+    // `PlainDoc::deserialize` would be the inner one, which takes a list too.
+    <PlainDoc as Deserialize>::deserialize(d).map(|doc| Some(doc.into()))
 }
 
 fn plain_docs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<DocInput>, D::Error> {
@@ -376,21 +378,18 @@ fn read_mapped_command(mapper: &DocMapper, mut v: Value) -> Result<FfiCommand, S
         }
         "get_doc" => Ok(FfiCommand::GetDoc { id: mapper.parse_ref(&take("id")?)? }),
         "get_docs" => Ok(FfiCommand::GetDocs { ids: mapper.parse_ids(&take("ids")?)? }),
-        "search" | "complete" => {
-            mapper.rewrite_search(&mut v)?;
-            serde_json::from_value(v).map_err(|e| e.to_string())
-        }
         _ => serde_json::from_value(v).map_err(|e| e.to_string()),
     }
 }
 
-pub(crate) fn execute_ffi_command(engine: &TalonEngine, cmd: FfiCommand) -> FfiResponse {
+/// Runs a command, whose values `mapper` reads as its caller sends them.
+fn execute(engine: &TalonEngine, mapper: &DocMapper, cmd: FfiCommand) -> FfiResponse {
     match cmd {
         FfiCommand::Search(body) => {
-            let request = body.into_search_request(engine.mapper());
+            let request = body.into_search_request(mapper);
             answer_search(engine.mapper(), request, |r| engine.search(r))
         }
-        FfiCommand::Complete(body) => match body.into_complete_request(engine.mapper()) {
+        FfiCommand::Complete(body) => match body.into_complete_request(mapper) {
             Ok(request) => answer_complete(engine.complete(&request)),
             Err(e) => FfiResponse::err_code("invalid_request", e),
         },
@@ -481,7 +480,8 @@ fn read_large_upsert(mapper: &DocMapper, raw: &str) -> Option<FfiCommand> {
 /// Reads a command for an index without settings, whose documents and IDs need no translation. The other way
 /// explains what is wrong with those that it does not take.
 fn read_plain(mapper: &DocMapper, raw: &str) -> Option<FfiCommand> {
-    let command = serde_json::from_str(raw).ok()?;
+    // Serde would also take a list with the values of a command.
+    let command = raw.trim_start().starts_with('{').then(|| serde_json::from_str(raw).ok())??;
     let is_exact = match &command {
         FfiCommand::Upsert { doc, docs } => {
             doc.iter().chain(docs.iter().flatten()).all(|doc| mapper.is_exact(doc.id))
@@ -492,7 +492,7 @@ fn read_plain(mapper: &DocMapper, raw: &str) -> Option<FfiCommand> {
         }
         FfiCommand::GetDoc { id } => mapper.is_exact(id.id),
         FfiCommand::GetDocs { ids } => ids.iter().all(|id| mapper.is_exact(id.id)),
-        _ => true,
+        _ => changed_number(raw.as_bytes()).is_none(),
     };
     is_exact.then_some(command)
 }
@@ -506,6 +506,12 @@ fn to_json(answer: FfiResponse) -> Vec<u8> {
         return out;
     }
     serde_json::to_vec(&answer).unwrap_or_else(|_| b"{\"ok\":false}".to_vec())
+}
+
+/// Reads a search as this library's clients write it. The other way explains what is wrong.
+fn read_search(raw: &str) -> Option<FfiCommand> {
+    let body = ["{", raw.strip_prefix(r#"{"op":"search","#)?].concat();
+    read_asked(body.as_bytes()).ok().map(FfiCommand::Search)
 }
 
 /// Whether the program around this library is JavaScript, which rounds large numbers before it sends them.
@@ -529,11 +535,8 @@ pub extern "C" fn talon_from_javascript() {
 
 pub(crate) fn exec_json(engine: &TalonEngine, raw: &str) -> Vec<u8> {
     let mapper = caller_mapper(engine.mapper());
-    let typed = if mapper.is_plain() {
-        read_large_upsert(mapper, raw).or_else(|| read_plain(mapper, raw))
-    } else {
-        None
-    };
+    let typed = read_large_upsert(mapper, raw).or_else(|| read_search(raw));
+    let typed = typed.or_else(|| mapper.is_plain().then(|| read_plain(mapper, raw)).flatten());
     let cmd = typed.map_or_else(
         || {
             read_json(raw.as_bytes())
@@ -543,7 +546,7 @@ pub(crate) fn exec_json(engine: &TalonEngine, raw: &str) -> Vec<u8> {
         Ok,
     );
     let resp = match cmd {
-        Ok(cmd) => execute_ffi_command(engine, cmd),
+        Ok(cmd) => execute(engine, mapper, cmd),
         Err(e) => FfiResponse::err_code("invalid_request", spelling_hint(&e).unwrap_or(e)),
     };
     to_json(resp)
@@ -553,7 +556,7 @@ pub(crate) fn exec_json(engine: &TalonEngine, raw: &str) -> Vec<u8> {
 /// in the same form.
 pub(crate) fn search_ids_packed(engine: &TalonEngine, raw: &str) -> Vec<u64> {
     let mapper = caller_mapper(engine.mapper());
-    let request = IdsRequest::from_json(raw.as_bytes(), mapper);
+    let request = read_asked::<IdsRequest>(raw.as_bytes());
     let error = match request.and_then(|r| r.into_search(mapper)) {
         Ok((request, limit)) => {
             match engine.search_ids(&request, limit).and_then(MatchingIds::into_packed) {
@@ -577,6 +580,7 @@ const FLAG_EXACT_TOTAL: u32 = 1;
 const FLAG_PROXIMITY_BOOST: u32 = 2;
 const FLAG_HAS_CUSTOMER: u32 = 4;
 
+/// The error is what [`exec_json`] would answer.
 #[expect(clippy::too_many_arguments, reason = "shared zero-JSON search helper for C-ABI and N-API")]
 pub(crate) fn run_search_fast(
     engine: &TalonEngine,
@@ -584,10 +588,14 @@ pub(crate) fn run_search_fast(
     limit: u32,
     flags: u32,
     customer: u32,
+    filter: Option<&str>,
     out_ids: &mut [u64],
     out_scores: &mut [f32],
     out_total: &mut u64,
 ) -> Result<u32, String> {
+    let said = |answer: FfiResponse| serde_json::to_string(&answer).unwrap_or_default();
+    let refused =
+        |e: String| said(FfiResponse::err_code("invalid_request", spelling_hint(&e).unwrap_or(e)));
     *out_total = 0;
     if limit == 0 || out_ids.is_empty() || out_scores.is_empty() {
         return Ok(0);
@@ -596,14 +604,25 @@ pub(crate) fn run_search_fast(
     let mut req = parse_query_for(q_str, lim, engine.mapper());
     req.need_exact_total = (flags & FLAG_EXACT_TOTAL) != 0;
     req.enable_proximity_boost = (flags & FLAG_PROXIMITY_BOOST) != 0;
+    if let Some(filter) = filter {
+        let mapper = caller_mapper(engine.mapper());
+        let filter = read_asked(filter.as_bytes()).map_err(refused)?;
+        req.filter = mapper.read_optional_filter(filter).map_err(refused)?;
+    }
+    // Beside a filter that names a customer too, neither may widen the other.
     if (flags & FLAG_HAS_CUSTOMER) != 0 {
         if engine.schema().fields.customer().is_none() {
-            return Err("this index has no field with the word `customer` to filter by".into());
+            return Err(refused(
+                "this index has no field with the word `customer` to filter by".to_owned(),
+            ));
+        }
+        if req.filter.tenant_id.is_some() || req.filter.tenant_ids.is_some() {
+            return Err(refused("the customer is given twice".to_owned()));
         }
         req.filter.tenant_id = Some(customer);
     }
-    req.check_size()?;
-    let resp = engine.search(&req).map_err(|e| e.to_string())?;
+    req.check_size().map_err(refused)?;
+    let resp = engine.search(&req).map_err(|e| said(unanswered(e)))?;
     *out_total = resp.total_hits;
     let n = resp.hits.len().min(lim);
     for (i, hit) in resp.hits.iter().take(n).enumerate() {
@@ -796,24 +815,31 @@ pub unsafe extern "C" fn talon_open_read_only_live(index_dir: *const c_char) -> 
     })
 }
 
+fn refusal(why: &str) -> String {
+    serde_json::to_string(&FfiResponse::err(why)).unwrap_or_default()
+}
+
 /// When its arguments change, so does its name. A client and a library that do not fit then fail while the client
 /// loads the library, and not in a call.
 ///
 /// Zero-JSON binary search fast path writing top-K `(id, score)` directly into caller-owned
 /// buffers (`out_ids`, `out_scores`, `out_total`). Returns hit count written (up to `limit`). `flags` adds up
-/// 1 for the exact total, 2 for the bonus of words close together, and 4 to search only `customer`.
+/// 1 for the exact total, 2 for the bonus of words close together, and 4 to search only `customer`. Any other
+/// filter comes as JSON in `filter`, which can be null. After an error it returns 0, and `talon_last_error` has the
+/// JSON that [`talon_exec_json`] would answer.
 ///
 /// # Safety
-/// `handle` must be live; `query` must be valid NUL-terminated UTF-8; `out_ids` and `out_scores` must have
+/// `handle` must be live; `query` and `filter` must be valid NUL-terminated UTF-8; `out_ids` and `out_scores` must have
 /// capacity >= `limit`; `out_total` must be valid for writing one `u64`.
 #[no_mangle]
 #[expect(unsafe_code, reason = "zero-JSON C-ABI fast path writes directly to caller typed arrays")]
-pub unsafe extern "C" fn talon_search_customer(
+pub unsafe extern "C" fn talon_search_filtered(
     handle: *mut TalonEngine,
     query: *const c_char,
     limit: u32,
     flags: u32,
     customer: u32,
+    filter: *const c_char,
     out_ids: *mut u64,
     out_scores: *mut f32,
     out_total: *mut u64,
@@ -827,7 +853,7 @@ pub unsafe extern "C" fn talon_search_customer(
         || out_scores.is_null()
         || out_total.is_null()
     {
-        set_last_error("null pointer passed to talon_search_customer");
+        set_last_error(refusal("null pointer passed to talon_search_filtered"));
         return 0;
     }
     if limit == 0 {
@@ -842,7 +868,14 @@ pub unsafe extern "C" fn talon_search_customer(
                 return 0;
             }
             Err(e) => {
-                set_last_error(e);
+                set_last_error(refusal(e));
+                return 0;
+            }
+        };
+        let filter = match cstr_strict(filter) {
+            Ok(filter) => filter,
+            Err(e) => {
+                set_last_error(refusal(e));
                 return 0;
             }
         };
@@ -856,6 +889,7 @@ pub unsafe extern "C" fn talon_search_customer(
             limit,
             flags,
             customer,
+            filter,
             ids_slice,
             scores_slice,
             &mut *out_total,
@@ -868,7 +902,7 @@ pub unsafe extern "C" fn talon_search_customer(
         n
     } else {
         *out_total = 0;
-        set_last_error("internal panic inside talon_search_customer");
+        set_last_error(refusal("internal panic inside talon_search_filtered"));
         0
     }
 }
@@ -895,7 +929,6 @@ pub(crate) fn exec_several<'a>(
         let indexes = SeveralIndexes::new(named)?;
         // The rest is the body of the server's route.
         let mapper = caller_mapper(indexes.mapper());
-        mapper.rewrite_search(&mut command)?;
         let wrong = |e: serde_json::Error| e.to_string();
         match op.as_ref().and_then(Value::as_str) {
             Some("search") => {
@@ -1113,6 +1146,17 @@ mod tests {
                 assert!(commands.iter().any(|c| c.0 == op), "{op} is not tested");
             }
             assert!(all.contains("sync_put"), "{all}");
+            for (op, rest) in
+                [("search", r#""q":"mug""#), ("complete", r#""q":"mu""#), ("sync_begin", "")]
+            {
+                let comma = if rest.is_empty() { "" } else { "," };
+                let said = ask(&format!(r#"{{"op":"{op}"{comma}{rest},"filter":null}}"#));
+                let why = said["error"].as_str().unwrap_or_default();
+                assert!(
+                    why.starts_with("`filter` must be an object, not null"),
+                    "{name}, {op}: {said}"
+                );
+            }
             for (op, rest) in [
                 ("upsert", r#""doc":{"id":3},"docs":[{"id":4}]"#),
                 ("upsert", r#""doc":null,"docs":[{"id":4}]"#),
@@ -1223,6 +1267,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Whatever the order of the fields and the space between them.
+    #[test]
+    fn a_number_with_too_many_digits_is_refused_in_every_command() {
+        let dir = std::env::temp_dir().join(format!("talon_ffi_digits_{}", std::process::id()));
+        for schema in ["{}", r#"{"fields":{"title":"title"}}"#] {
+            let _ = std::fs::remove_dir_all(&dir);
+            let schema = parse_schema_str(Some(schema)).unwrap();
+            let engine = TalonEngine::create_empty(&dir, schema).unwrap();
+            let docs = r#"{"op":"upsert","docs":[{"id":1704067200,"title":"mug"}]}"#;
+            assert!(exec_json(&engine, docs).starts_with(br#"{"ok":true"#));
+            for command in [
+                r#"{"op":"search","q":"*","sort":"id","after":[N]}"#,
+                r#"{ "op": "search", "q": "*", "sort": "id", "after": [N] }"#,
+                r#"{"after":[N],"sort":["id"],"q":"*","op":"search"}"#,
+                r#"{"q":"mu","limit":N,"op":"complete"}"#,
+                r#"{"op":"get_doc","id":N}"#,
+                r#"{"ids":[N],"op":"get_docs"}"#,
+                r#"{"op":"delete","ids":[N]}"#,
+                r#"{"op":"update","id":N,"changes":{"title":"x"}}"#,
+            ] {
+                for number in ["1704067199.999999999", "18446744073709551617"] {
+                    let command = command.replace('N', number);
+                    let said = String::from_utf8(exec_json(&engine, &command)).unwrap();
+                    assert!(said.contains("more digits than a number keeps"), "{command}: {said}");
+                }
+                if !command.contains("complete") {
+                    let command = command.replace('N', "1704067199");
+                    let said = exec_json(&engine, &command);
+                    assert!(said.starts_with(br#"{"ok":"#), "{command}");
+                }
+            }
+            drop(engine);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The clients build this JSON from objects, but a program in C writes it itself.
     #[test]
     fn a_command_that_repeats_a_field_is_refused() {
@@ -1313,6 +1393,197 @@ mod tests {
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    /// The short ways to read a command, and to search without JSON, get the same odd inputs as the long one.
+    #[test]
+    fn a_short_way_does_what_the_long_one_does() {
+        use std::fmt::Write;
+        const ODD: [&str; 34] = [
+            "null",
+            "\"\"",
+            "\"mug\"",
+            "\"a\\u0000\"",
+            "\"\\ud800\"",
+            "true",
+            "0",
+            "-0",
+            "7",
+            "007",
+            "1.0",
+            "1e2",
+            "2.5",
+            "-1",
+            "4294967295",
+            "4294967296",
+            "9007199254740993",
+            "18446744073709551615",
+            "18446744073709551616",
+            "[]",
+            "[null]",
+            "[7]",
+            "[7,\"b\"]",
+            "[1,1]",
+            "{}",
+            "{\"min\":2020}",
+            "{\"min\":null}",
+            "{\"not\":7}",
+            "{\"not\":[]}",
+            "{\"min\":1,\"min\":2}",
+            "\"7\"",
+            "\"2020\"",
+            "nul",
+            "",
+        ];
+        let seed = std::cell::Cell::new(9u64);
+        let below = |n: usize| {
+            let next =
+                seed.get().wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_889);
+            seed.set(next);
+            (next >> 33) as usize % n
+        };
+        let dir = std::env::temp_dir().join(format!("talon_ffi_ways_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let own =
+            r#"{"fields":{"title":"title","shop":"customer","kind":"filter","year":"number"}}"#;
+        for (name, schema) in [("plain", "{}"), ("own", own)] {
+            let schema = parse_schema_str(Some(schema)).unwrap();
+            let engine = TalonEngine::create_empty(&dir.join(name), schema).unwrap();
+            let is_plain = engine.mapper().is_plain();
+            let (mut read, mut left) = (0, 0);
+            for _ in 0..100_000 {
+                let ops = [
+                    "search", "complete", "upsert", "sync_put", "delete", "get_doc", "get_docs",
+                    "update",
+                ];
+                let names = [
+                    "q",
+                    "filter",
+                    "docs",
+                    "doc",
+                    "id",
+                    "ids",
+                    "limit",
+                    "sort",
+                    "sync_id",
+                    "query",
+                    "highlight",
+                    "x",
+                ];
+                let doc = || {
+                    let of = |_| {
+                        let name = ["id", "title", "body", "shop", "kind", "year"][below(6)];
+                        format!("\"{name}\":{}", ODD[below(ODD.len())])
+                    };
+                    let fields: Vec<_> = (0..2).map(of).collect();
+                    format!("{{\"id\":7,{}}}", fields[usize::from(fields[0].starts_with("\"id"))])
+                };
+                let docs = [doc(), doc()];
+                let mut raw = format!("{{\"op\":\"{}\"", ops[below(ops.len())]);
+                for _ in 0..=below(3) {
+                    let value = match below(5) {
+                        0 => docs[0].clone(),
+                        1 => format!("[{}]", docs.join(",")),
+                        2 => "\"mug\"".to_owned(),
+                        _ => ODD[below(ODD.len())].to_owned(),
+                    };
+                    write!(raw, ",\"{}\":{value}", names[below(names.len())]).unwrap();
+                }
+                raw += "}";
+                for mapper in [engine.mapper(), engine.mapper().for_javascript()] {
+                    let short = read_search(&raw)
+                        .or_else(|| is_plain.then(|| read_plain(mapper, &raw)).flatten());
+                    let Some(short) = short else {
+                        left += 1;
+                        continue;
+                    };
+                    let long = read_json(raw.as_bytes()).map_err(|e| e.to_string());
+                    let long = long.and_then(|value| read_mapped_command(mapper, value));
+                    // One document or ID is the same as a list with it.
+                    let listed = |command: FfiCommand| match command {
+                        FfiCommand::Upsert { doc: Some(doc), docs: None } => {
+                            FfiCommand::Upsert { doc: None, docs: Some(vec![doc]) }
+                        }
+                        FfiCommand::Delete { id: Some(id), ids: None } => {
+                            FfiCommand::Delete { id: None, ids: Some(vec![id]) }
+                        }
+                        other => other,
+                    };
+                    let [short, long] = [Ok(short), long]
+                        .map(|read| read.map(|read| format!("{:?}", listed(read))));
+                    assert_eq!(short, long, "{raw}");
+                    read += 1;
+                }
+            }
+            assert!(read > 1_000 && left > 1_000, "{read} {left}");
+            assert!(read_plain(engine.mapper(), r#"["get_doc",1]"#).is_none());
+
+            let docs = if is_plain {
+                r#"[{"id":1,"title":"mug"},{"id":2,"title":"mug"}]"#
+            } else {
+                r#"[{"id":1,"title":"mug","shop":7,"kind":"b","year":2020},{"id":2,"title":"mug","shop":8}]"#
+            };
+            let added = exec_json(&engine, &format!(r#"{{"op":"upsert","docs":{docs}}}"#));
+            assert_eq!(String::from_utf8(added).unwrap(), r#"{"ok":true,"count":2}"#);
+            let (mut found, mut refused) = (0, 0);
+            for _ in 0..20_000 {
+                let of = |_| {
+                    let name = ["title", "shop", "kind", "year", "nothing"][below(5)];
+                    format!("\"{name}\":{}", ODD[below(ODD.len())])
+                };
+                let fields: Vec<_> = (0..[0, 1, 1, 2][below(4)]).map(of).collect();
+                let filter = if below(20) == 0 {
+                    ODD[below(ODD.len() - 2)].to_owned()
+                } else {
+                    format!("{{{}}}", fields.join(","))
+                };
+                let q = ["mug", "", "*", "\\\"mug", "@title mug", "nothing"][below(6)];
+                let raw = format!(
+                    r#"{{"op":"search","q":"{q}","filter":{filter},"need_exact_total":true}}"#
+                );
+                let long: Value = serde_json::from_slice(&exec_json(&engine, &raw)).unwrap();
+                let (mut ids, mut scores, mut total) = ([0; 9], [0.0; 9], 0);
+                let flags = FLAG_EXACT_TOTAL | FLAG_PROXIMITY_BOOST;
+                let q = q.replace('\\', "");
+                let short = run_search_fast(
+                    &engine,
+                    &q,
+                    9,
+                    flags,
+                    0,
+                    Some(&filter),
+                    &mut ids,
+                    &mut scores,
+                    &mut total,
+                );
+                match short {
+                    Ok(count) => {
+                        let hits = long["search"]["hits"]
+                            .as_array()
+                            .unwrap_or_else(|| panic!("{raw}: {long}"));
+                        let wanted: Vec<_> =
+                            hits.iter().map(|hit| hit["id"].as_u64().unwrap()).collect();
+                        assert_eq!(ids[..count as usize], wanted, "{raw}");
+                        assert_eq!(total, long["search"]["total_hits"], "{raw}");
+                        found += count;
+                    }
+                    Err(short) => {
+                        let short: Value = serde_json::from_str(&short).unwrap();
+                        assert_eq!(short["code"], long["code"], "{raw}");
+                        // The place of an error of the JSON is in the filter, or in the whole command.
+                        let [short, long] = [&short, &long].map(|said| {
+                            let why = said["error"].as_str().unwrap();
+                            why.split(" at line ").next().unwrap().to_owned()
+                        });
+                        assert_eq!(short, long, "{raw}");
+                        refused += 1;
+                    }
+                }
+            }
+            assert!(found > 500 && refused > 1_000, "{found} {refused}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Its filter needs the field. Without it, the sync does not know what to delete.
     #[test]
     fn a_sync_with_a_filter_on_a_damaged_field_says_so() {

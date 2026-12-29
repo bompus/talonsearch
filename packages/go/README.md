@@ -3,7 +3,7 @@
 Zero-dependency Go 1.22+ client with two transports:
 
 - **`TalonHttpClient`** (pure Go, `CGO_ENABLED=0` compatible) — persistent keep-alive HTTP/1.1 client over TCP or Unix domain sockets (`WithUnixSocket`).
-- **`TalonNativeIndex`** (zero external deps, runtime `dlopen`/`LoadLibraryA` when `CGO_ENABLED=1`) — in-process search and zero-IPC `OpenReadOnlyLive` (`state.shm`) reader calling `libtalonsearch_ffi` directly via preallocated zero-JSON buffers (`talon_search_customer`) with zero link-time `CGO_LDFLAGS`.
+- **`TalonNativeIndex`** (zero external deps, runtime `dlopen`/`LoadLibraryA` when `CGO_ENABLED=1`) — in-process search and zero-IPC `OpenReadOnlyLive` (`state.shm`) reader calling `libtalonsearch_ffi` directly via preallocated zero-JSON buffers (`talon_search_filtered`) with zero link-time `CGO_LDFLAGS`.
 
 ## Install
 

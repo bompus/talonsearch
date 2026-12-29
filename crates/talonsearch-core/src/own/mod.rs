@@ -7,10 +7,9 @@
 
 mod bits;
 mod counts;
-pub(crate) mod few;
+mod few;
 pub(crate) mod file;
 mod filter;
-pub mod inner;
 pub(crate) mod order;
 pub(crate) mod segment;
 mod sort;
@@ -29,7 +28,9 @@ pub(crate) use filter::{read_filter, Check};
 pub(crate) use sort::{read_after, read_sort, SortBy};
 pub use sort::{After, OwnSort, MAX_SORTS};
 pub(crate) use table::Table;
-pub(crate) use values::{check, plain_values, read_new, sort_key_of, SortKey};
+pub(crate) use values::{
+    check, empty_key, key_of_value, plain_values, read_new, sort_key_of, text_key, SortKey,
+};
 
 use serde::{Deserialize, Serialize};
 

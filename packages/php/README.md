@@ -3,7 +3,7 @@
 Zero-dependency PHP 8.1+ client for [TalonSearch](https://github.com/bompus/talonsearch) with two transports:
 
 - **`TalonHttpClient`** (`ext-curl`) — persistent keep-alive HTTP/1.1 client supporting both TCP and Unix domain sockets (`CURLOPT_UNIX_SOCKET_PATH`), ideal for PHP-FPM or shared hosts where `ext-ffi` is disabled.
-- **`TalonNativeIndex`** (`ext-ffi`) — in-process search and zero-IPC `openReadOnlyLive` (`state.shm`) reader calling `libtalonsearch_ffi` directly via preallocated zero-JSON C buffers (`talon_search_customer`), ideal for FrankenPHP, Laravel Octane, Swoole, or CLI workers.
+- **`TalonNativeIndex`** (`ext-ffi`) — in-process search and zero-IPC `openReadOnlyLive` (`state.shm`) reader calling `libtalonsearch_ffi` directly via preallocated zero-JSON C buffers (`talon_search_filtered`), ideal for FrankenPHP, Laravel Octane, Swoole, or CLI workers.
 
 ## Install
 

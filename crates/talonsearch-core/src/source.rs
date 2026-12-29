@@ -1,16 +1,17 @@
 //! Files that a caller loads, as they are or packed with zstd.
 
-use memmap2::{Mmap, MmapMut};
+use memmap2::MmapMut;
 use parking_lot::Mutex;
-use rayon::prelude::*;
+
 use std::fs::File;
 use std::io::{self, BufReader, Cursor, Read, Seek};
 use std::path::Path;
 
 /// What is read at once beyond the size that is wanted.
 const PIECE: usize = 1024 * 1024;
-/// A line of a packed file has to fit into memory. This many times the size of a wave is too long.
-const LONGEST: usize = 4;
+/// The most input to keep while looking for the end of a line, including when reporting an error.
+pub(crate) const LONGEST: usize = 1024 * 1024 * 1024;
+pub(crate) const TOO_LONG: &str = "an input line exceeds 1 GiB; put one document on each line";
 
 /// Whether a file begins as zstd's do. No text begins so.
 fn is_packed(start: &[u8]) -> bool {
@@ -59,26 +60,23 @@ fn starts_packed(path: &Path, file: &mut File) -> io::Result<bool> {
 }
 
 /// What is found in lines that begin at a place in their wave. The lines are whole.
-type Look<T> = fn(lines: &[u8], at: usize) -> T;
+type Look<'a, T> = &'a (dyn Fn(&[u8], usize) -> T + Sync);
 
 /// The lines of a file, a wave at a time. A wave has a little more than the wanted size.
-pub(crate) struct Waves<T> {
-    lines: Lines,
+pub(crate) struct Waves<'a, T> {
+    input: Box<dyn Read + Send>,
+    room: Room,
+    has_ended: bool,
+    size: usize,
     target: usize,
     /// The current wave.
     start: usize,
     end: usize,
-    look: Look<T>,
-}
-
-enum Lines {
-    Mapped(Mmap),
-    /// Holds the current wave, and the little that was read after it.
-    Packed {
-        input: Box<dyn Read + Send>,
-        room: Room,
-        has_ended: bool,
-    },
+    /// When a wave ends at a comma, the end of the physical line.
+    list_end: Option<usize>,
+    /// The most documents of a wave.
+    most_docs: usize,
+    look: Look<'a, T>,
 }
 
 /// Memory for the text of a wave, in large pages where the system has them. It hands those out much
@@ -132,175 +130,252 @@ fn fill(input: &mut impl Read, to: &mut [u8]) -> io::Result<usize> {
 /// Where the first line that begins after `from` begins.
 fn line_after(data: &[u8], from: usize) -> Option<usize> {
     let rest = data.get(from..)?;
-    rest.iter().position(|&b| b == b'\n').map(|at| from + at + 1)
+    memchr::memchr(b'\n', rest).map(|at| from + at + 1)
 }
 
-impl<T: Send> Waves<T> {
+impl<'a, T: Send> Waves<'a, T> {
     /// Opens a file, before its first wave.
-    pub(crate) fn open(path: &Path, target: usize, look: Look<T>) -> io::Result<Self> {
+    pub(crate) fn open(
+        path: &Path,
+        target: usize,
+        most_docs: usize,
+        look: Look<'a, T>,
+    ) -> io::Result<Self> {
         let mut file = File::open(path)?;
         let is_packed = starts_packed(path, &mut file)?;
-        let is_empty = file.metadata()?.len() == 0;
-        let lines = if is_packed || is_empty {
-            let input = unpacked(BufReader::with_capacity(PIECE, File::open(path)?))?;
-            Lines::Packed { input, room: Room::default(), has_ended: is_empty }
+        let len = file.metadata()?.len();
+        file.rewind()?;
+        let input: Box<dyn Read + Send> = if is_packed {
+            Box::new(zstd::Decoder::new(BufReader::with_capacity(PIECE, file))?)
         } else {
-            #[expect(unsafe_code, reason = "read-only mmap of an input file that nobody writes")]
-            Lines::Mapped(unsafe { Mmap::map(&file)? })
+            Box::new(file)
         };
-        Ok(Self { lines, target, start: 0, end: 0, look })
+        Ok(Self {
+            input,
+            room: Room::default(),
+            has_ended: len == 0,
+            size: if is_packed { usize::MAX } else { usize::try_from(len).unwrap_or(usize::MAX) },
+            target,
+            start: 0,
+            end: 0,
+            list_end: None,
+            most_docs,
+            look,
+        })
     }
 
     /// How large a wave can be, for all that is known without unpacking the file.
     pub(crate) fn size_at_most(&self) -> usize {
-        match &self.lines {
-            Lines::Mapped(map) => map.len(),
-            Lines::Packed { has_ended, .. } => {
-                if *has_ended {
-                    0
-                } else {
-                    usize::MAX
-                }
-            }
-        }
+        self.size
     }
 
     /// The lines of the current wave. None when the file has none.
     pub(crate) fn current(&self) -> &[u8] {
-        match &self.lines {
-            Lines::Mapped(map) => &map[self.start..self.end],
-            Lines::Packed { room, .. } => &room.read()[self.start..self.end],
-        }
+        &self.room.read()[self.start..self.end]
     }
 
     /// Whether no more follow.
     pub(crate) fn is_last(&self) -> bool {
-        match &self.lines {
-            Lines::Mapped(map) => self.end == map.len(),
-            Lines::Packed { room, has_ended, .. } => *has_ended && self.end == room.len,
-        }
+        self.has_ended && self.end == self.room.len
     }
 
-    /// Whether the file is packed, so that the next wave can be unpacked before it is needed.
-    pub(crate) const fn is_packed(&self) -> bool {
-        matches!(self.lines, Lines::Packed { .. })
-    }
-
-    /// Gives back the memory of the current wave, or keeps it for the next one.
-    pub(crate) fn release(&mut self) {
-        let is_last = self.is_last();
-        match &mut self.lines {
-            Lines::Mapped(map) => release(map, self.start, self.end),
-            Lines::Packed { room, .. } if is_last => {
-                *room = Room::default();
-                self.end = 0;
-            }
-            Lines::Packed { .. } => {}
+    /// While the words of this wave are written, read the next one. After a full wave leave
+    /// room for its words and checksums by reading only part of the text and no keys.
+    pub(crate) fn read_ahead(&mut self, pool: &rayon::ThreadPool) -> io::Result<Option<Vec<T>>> {
+        if self.end < self.target || self.most_docs != usize::MAX || self.list_end.is_some() {
+            return self.advance(pool).map(Some);
         }
+        let tail = &self.room.read()[self.end..];
+        let mut next = Room::default();
+        next.of_size(self.target + PIECE)?[..tail.len()].copy_from_slice(tail);
+        next.len = tail.len();
+        self.room = next;
+        self.end = 0;
+
+        let end = self.target * 3 / 4;
+        let from = self.room.len;
+        if !self.has_ended && from < end {
+            let count = fill(&mut self.input, &mut self.room.of_size(end)?[from..end])?;
+            self.room.len += count;
+            self.has_ended = count < end - from;
+        }
+        Ok(None)
     }
 
     /// Goes to the next wave, and gives what `look` finds in it, in the order of the lines. The lines
-    /// of a packed file are looked at while more of them are unpacked.
+    /// are looked at while more of them are read.
     pub(crate) fn advance(&mut self, pool: &rayon::ThreadPool) -> io::Result<Vec<T>> {
-        let look = self.look;
-        match &mut self.lines {
-            Lines::Mapped(map) => {
-                self.start = self.end;
-                self.end = line_after(map, self.start + self.target).unwrap_or(map.len());
-                let wave = &map[self.start..self.end];
-                let ranges = split_into_ranges(wave, pool.current_num_threads());
-                Ok(pool.install(|| {
-                    ranges.par_iter().map(|&(from, to)| look(&wave[from..to], from)).collect()
-                }))
+        let (look, most_docs) = (self.look, self.most_docs);
+        if let Some(end) = self.list_end {
+            // The comma that closed the previous part now opens this one.
+            self.start = self.end - 1;
+            let line = &mut self.room.of_size(end)?[self.start..end];
+            line[0] = b'[';
+            let cut = list_cut(line, most_docs, self.target);
+            self.list_end = cut.map(|_| end);
+            self.end = cut.map_or(end, |n| self.start + n);
+            if let Some(n) = cut {
+                line[n - 1] = b']';
             }
-            Lines::Packed { input, room, has_ended } => {
-                room.drain(self.end);
-                let (found, mut seen) = (Mutex::new(Vec::new()), 0);
-                let add = |lines: &[u8], at: usize| {
-                    let new = look(lines, at);
-                    found.lock().push((at, new));
-                };
-                // All lines that end before `target` are of this wave.
-                let (mut len, target) = (room.len, self.target);
-                let mut rest = &mut room.of_size(target + PIECE)?[..target.max(len)];
-                pool.in_place_scope(|scope| {
-                    let add = &add;
-                    while !*has_ended && len < target {
-                        let to = &mut rest[len - seen..];
-                        let wanted = to.len().min(PIECE);
-                        let count = fill(input, &mut to[..wanted])?;
-                        (len, *has_ended) = (len + count, count < wanted);
-                        let read = &rest[..len - seen];
-                        if let Some(end) = read.iter().rposition(|&b| b == b'\n') {
-                            let (lines, later) = rest.split_at_mut(end + 1);
-                            let at = seen;
-                            scope.spawn(move |_| add(lines, at));
-                            (seen, rest) = (at + end + 1, later);
+            return Ok(vec![look(&line[..self.end - self.start], 0)]);
+        }
+        let (input, room, has_ended) = (&mut self.input, &mut self.room, &mut self.has_ended);
+        self.start = 0;
+        room.drain(self.end);
+        let (found, mut seen) = (Mutex::new(Vec::new()), 0);
+        let add = |lines: &[u8], at: usize| {
+            let new = look(lines, at);
+            found.lock().push((at, new));
+        };
+        // All lines that end before `target` are of this wave.
+        let (buffered, target) = (room.len, self.target);
+        let mut len = if buffered < target && most_docs == usize::MAX { 0 } else { buffered };
+        let mut docs_seen = 0;
+        let mut full = None;
+        let mut rest = &mut room.of_size(target + PIECE)?[..target.max(buffered)];
+        pool.in_place_scope(|scope| {
+            let add = &add;
+            while len < buffered || (!*has_ended && len < target) {
+                let to = &mut rest[len - seen..];
+                // Fewer parts keep fewer partly filled arrays of keys until they are joined.
+                let wanted = to.len().min(if most_docs == usize::MAX { 4 * PIECE } else { PIECE });
+                if len < buffered {
+                    len = (len + wanted).min(buffered);
+                } else {
+                    let count = fill(input, &mut to[..wanted])?;
+                    (len, *has_ended) = (len + count, count < wanted);
+                }
+                let read = &rest[..len - seen];
+                if let Some(end) = memchr::memrchr(b'\n', read) {
+                    let (lines, later) = rest.split_at_mut(end + 1);
+                    let at = seen;
+                    if most_docs < usize::MAX {
+                        let count = count_docs(lines);
+                        if docs_seen + count >= most_docs {
+                            full = Some(at + lines.len());
+                            break;
                         }
+                        docs_seen += count;
                     }
-                    io::Result::Ok(())
-                })?;
-                room.len = len;
-                let (mut end, mut searched) = (None, target);
-                loop {
-                    if end.is_none() {
-                        end = line_after(room.read(), searched);
-                        searched = searched.max(room.len);
-                    }
-                    // Up to the start of the next wave, to know whether there is one.
-                    if *has_ended || end.is_some_and(|end| end < room.len) {
-                        break;
-                    }
-                    if room.len / LONGEST > target.max(PIECE) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "a line of the packed file is too long",
-                        ));
-                    }
-                    let len = room.len;
-                    let count = fill(input, &mut room.of_size(len + PIECE)?[len..len + PIECE])?;
-                    (room.len, *has_ended) = (len + count, count < PIECE);
+                    scope.spawn(move |_| add(lines, at));
+                    (seen, rest) = (at + end + 1, later);
                 }
-                self.end = end.unwrap_or(room.len);
-                if seen < self.end {
-                    add(&room.read()[seen..self.end], seen);
-                }
-                let mut found = found.into_inner();
-                found.sort_unstable_by_key(|(at, _)| *at);
-                Ok(found.into_iter().map(|(_, new)| new).collect())
+            }
+            io::Result::Ok(())
+        })?;
+        room.len = len;
+        // With so many documents, the wave ends with the last whole one.
+        let target = full.map_or(target, |end| end - 1);
+        let (mut end, mut searched) = (None, target);
+        loop {
+            if end.is_none() {
+                end = line_after(room.read(), searched);
+                searched = searched.max(room.len);
+            }
+            if end.unwrap_or(room.len) - seen > LONGEST {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, TOO_LONG));
+            }
+            // Up to the start of the next wave, to know whether there is one.
+            if *has_ended || end.is_some_and(|end| end < room.len) {
+                break;
+            }
+            let len = room.len;
+            let count = fill(input, &mut room.of_size(len + PIECE)?[len..len + PIECE])?;
+            (room.len, *has_ended) = (len + count, count < PIECE);
+        }
+        self.end = end.unwrap_or(room.len);
+        if seen < self.end {
+            let tail = &room.read()[seen..self.end];
+            if tail.len() > most_docs - docs_seen || self.end > self.target {
+                let (len, list) = end_of_docs(tail, most_docs - docs_seen, seen, self.target);
+                self.end = seen + len;
+                self.list_end = list.map(|n| seen + n);
+            }
+            if self.list_end.is_some() {
+                room.of_size(self.end)?[self.end - 1] = b']';
+            }
+            add(&room.read()[seen..self.end], seen);
+        }
+        let mut found = found.into_inner();
+        found.sort_unstable_by_key(|(at, _)| *at);
+        Ok(found.into_iter().map(|(_, new)| new).collect())
+    }
+}
+
+/// Each line with its end.
+pub(crate) fn lines_of(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mut from = 0;
+    let ends = memchr::memchr_iter(b'\n', data).map(|at| at + 1);
+    let ends = ends.chain((data.last() != Some(&b'\n')).then_some(data.len()));
+    ends.map(move |end| &data[std::mem::replace(&mut from, end)..end])
+}
+
+/// How many documents a line counts for: one, or in a list each `{`, which is as many or more.
+fn docs_in(line: &[u8]) -> usize {
+    match line.trim_ascii_start() {
+        list @ [b'[', ..] => memchr::memchr_iter(b'{', list).count().max(1),
+        _ => 1,
+    }
+}
+
+fn count_docs(lines: &[u8]) -> usize {
+    lines_of(lines).map(docs_in).sum()
+}
+
+/// Where to end a list within both limits, keeping at least one document.
+fn list_cut(line: &[u8], mut most: usize, bytes: usize) -> Option<usize> {
+    let [b'[', list @ .., b']'] = line.trim_ascii() else { return None };
+    let start = line.len() - line.trim_ascii_start().len() + 1;
+    let mut before = None;
+    let mut cut = None;
+    crate::mapping::list_prefix(list, |at| {
+        let rest = &list[at.end..];
+        let next = rest.trim_ascii_start();
+        let end = start + at.end + rest.len() - next.len() + 1;
+        if end > bytes && before.is_some() {
+            cut = before;
+            return false;
+        }
+        if !next.starts_with(b",") {
+            return false;
+        }
+        most -= 1;
+        before = Some(end);
+        if most == 0 || end >= bytes {
+            cut = before;
+            return false;
+        }
+        true
+    })?;
+    cut.filter(|&n| line[n..].trim_ascii_start().starts_with(b"{"))
+}
+
+/// Only the last piece can reach either limit. Keep the rest for the next wave.
+fn end_of_docs(data: &[u8], mut left: usize, seen: usize, target: usize) -> (usize, Option<usize>) {
+    let mut end = 0;
+    for line in lines_of(data) {
+        let docs = docs_in(line);
+        let room = target.saturating_sub(seen + end);
+        if docs > left || line.len() > room {
+            let cut = list_cut(line, left, room);
+            if seen + end > 0
+                && cut.unwrap_or(line.len()) > room
+                && (line.len() > PIECE || line.trim_ascii_start().starts_with(b"["))
+            {
+                break;
+            }
+            if let Some(cut) = cut {
+                return (end + cut, Some(end + line.len()));
             }
         }
-    }
-}
-
-/// Cuts `data` at line ends into up to `count` ranges of about the same size.
-fn split_into_ranges(data: &[u8], count: usize) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::with_capacity(count);
-    let mut start = 0;
-    for i in 1..=count {
-        let near = data.len() * i / count;
-        if near > start {
-            let end = line_after(data, near).unwrap_or(data.len());
-            ranges.push((start, end));
-            start = end;
+        end += line.len();
+        if docs >= left {
+            break;
         }
+        left -= docs;
     }
-    ranges
+    (end, None)
 }
-
-/// Lets the system take back the pages of a file that were read. Without this they count as this
-/// process's memory until the build ends.
-#[cfg(target_os = "linux")]
-#[expect(unsafe_code, reason = "a read-only file mapping reads the same bytes again if touched")]
-fn release(map: &Mmap, start: usize, end: usize) {
-    // SAFETY: the mapping is never written, so there are no changes to lose.
-    let _ = unsafe {
-        map.unchecked_advise_range(memmap2::UncheckedAdvice::DontNeed, start, end - start)
-    };
-}
-
-#[cfg(not(target_os = "linux"))]
-fn release(_: &Mmap, _: usize, _: usize) {}
 
 #[cfg(test)]
 mod tests {
@@ -315,24 +390,28 @@ mod tests {
     }
 
     /// All waves, after a check that `look` saw each line once, whole and in order.
-    fn waves(path: &Path, target: usize) -> std::io::Result<Vec<Vec<u8>>> {
+    fn waves(path: &Path, target: usize, most_docs: usize) -> std::io::Result<Vec<Vec<u8>>> {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(3).build().unwrap();
-        let mut waves = Waves::open(path, target, |lines, at| (at, lines.to_vec()))?;
+        let mut waves = Waves::open(path, target, most_docs, &|lines, at| (at, lines.to_vec()))?;
         let mut all = Vec::new();
+        let mut next = None;
         loop {
             let mut seen = Vec::new();
-            for (at, lines) in waves.advance(&pool)? {
+            let parts = match next {
+                Some(parts) => parts,
+                None => waves.advance(&pool)?,
+            };
+            for (at, lines) in parts {
                 assert_eq!(at, seen.len());
                 assert!(at == 0 || seen.ends_with(b"\n"));
                 seen.extend_from_slice(&lines);
             }
             assert_eq!(seen, waves.current());
             all.push(seen);
-            let is_last = waves.is_last();
-            waves.release();
-            if is_last {
+            if waves.is_last() {
                 return Ok(all);
             }
+            next = waves.read_ahead(&pool)?;
         }
     }
 
@@ -350,13 +429,136 @@ mod tests {
             let plain = file("plain", text.as_bytes());
             let packed = file("packed", &two);
             for target in targets {
-                let wanted = waves(&plain, target).unwrap();
+                let wanted = waves(&plain, target, usize::MAX).unwrap();
                 assert_eq!(wanted.concat(), text.as_bytes());
-                assert_eq!(waves(&packed, target).unwrap(), wanted, "{target}");
+                assert_eq!(waves(&packed, target, usize::MAX).unwrap(), wanted, "{target}");
+                for most in if text.len() < 100 { 1..4 } else { 20_000..20_001 } {
+                    let few = waves(&plain, target, most).unwrap();
+                    assert_eq!(few.concat(), text.as_bytes());
+                    let lines = |wave: &[u8]| wave.split_inclusive(|&b| b == b'\n').count();
+                    assert!(few.iter().all(|wave| lines(wave) <= most));
+                    let few = waves(&packed, target, most).unwrap();
+                    assert_eq!(few.concat(), text.as_bytes());
+                    assert!(few.iter().all(|wave| lines(wave) <= most));
+                }
             }
             for path in [plain, packed] {
                 std::fs::remove_file(path).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn reading_ahead_keeps_only_part_of_the_next_wave_and_no_keys() {
+        let target = 8 * super::PIECE;
+        let text = b"one line and its end\n".repeat(target / 10);
+        let path = file("ahead", &text);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let mut input = Waves::open(&path, target, usize::MAX, &|_, _| ()).unwrap();
+        input.advance(&pool).unwrap();
+        let end = input.current().len();
+        assert!(input.read_ahead(&pool).unwrap().is_none());
+        assert!(input.room.len < target);
+        assert_eq!(input.room.read(), &text[end..end + input.room.len]);
+        input.advance(&pool).unwrap();
+        assert_eq!(input.current(), &text[end..end + input.current().len()]);
+        drop(input);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_line_with_a_list_counts_for_its_documents() {
+        let text =
+            [r#"{"a":[{},{}]}"#, " [{},{ },", "\t[ {}, {}, {} ]", "[]", "{", "[{}]"].join("\n");
+        let path = file("lists", text.as_bytes());
+        let ends = |most: usize| -> Vec<usize> {
+            let waves = waves(&path, 1000, most).unwrap();
+            waves.iter().map(|wave| memchr::memchr_iter(b'\n', wave).count()).collect()
+        };
+        assert_eq!(ends(1), [1, 1, 0, 0, 1, 1, 1, 0]);
+        assert_eq!(ends(3), [2, 1, 2]);
+        assert_eq!(ends(4), [2, 1, 2]);
+        assert_eq!(ends(7), [4, 1]);
+        std::fs::remove_file(path).unwrap();
+        // A list that is longer than what is counted at once.
+        let long = format!("{{}}\n[{}]\n{{}}\n", vec!["{}"; 1_000_000].join(","));
+        let path = file("long_list", long.as_bytes());
+        assert_eq!(waves(&path, long.len(), 900_000).unwrap().len(), 3);
+        assert_eq!(waves(&path, long.len(), 1_000_001).unwrap().len(), 2);
+        assert_eq!(waves(&path, long.len(), 1_000_003).unwrap().len(), 1);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_list_respects_the_byte_target_in_every_part() {
+        let first = file("after", b"{}\n[{},{}]");
+        assert_eq!(
+            waves(&first, 6, 100).unwrap(),
+            [b"{}\n".to_vec(), b"[{}]".to_vec(), b"[{}]".to_vec()]
+        );
+        std::fs::remove_file(first).unwrap();
+        // A long line goes to the next part too. A short one may pass the target by its own length.
+        let long = format!("{{\"a\":\"{}\"}}\n", "a".repeat(super::PIECE));
+        let text = format!("{{}}\n{long}{{}}\n");
+        for (name, bytes) in [
+            ("long", text.as_bytes().to_vec()),
+            ("long_zstd", zstd::encode_all(text.as_bytes(), 1).unwrap()),
+        ] {
+            let path = file(name, &bytes);
+            for target in [100, super::PIECE] {
+                let parts = waves(&path, target, usize::MAX).unwrap();
+                assert_eq!(parts, [b"{}\n".as_slice(), long.as_bytes(), b"{}\n"]);
+            }
+            std::fs::remove_file(path).unwrap();
+        }
+        let text = r#"[{},{},{},{},{},{"large":12345},{}]"#;
+        for (name, bytes) in [
+            ("bytes", text.as_bytes().to_vec()),
+            ("bytes_zstd", zstd::encode_all(text.as_bytes(), 1).unwrap()),
+        ] {
+            let path = file(name, &bytes);
+            for most in [2, 100] {
+                let parts = waves(&path, 7, most).unwrap();
+                let parts: Vec<_> = parts.iter().map(|p| std::str::from_utf8(p).unwrap()).collect();
+                assert_eq!(parts, ["[{},{}]", "[{},{}]", "[{}]", r#"[{"large":12345}]"#, "[{}]"]);
+            }
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_source_can_be_shortened_after_open() {
+        const CHILD: &str = "TALON_SHORTEN_SOURCE";
+        if std::env::var_os(CHILD).is_some() {
+            let path = file("shortened", &b"{\"id\":1}\n".repeat(4096));
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+            let mut input = Waves::open(&path, 1024, 100, &|bytes, _| bytes.to_vec()).unwrap();
+            std::fs::File::create(&path).unwrap();
+            let _ = input.advance(&pool);
+            drop(input);
+            std::fs::remove_file(path).unwrap();
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("a_source_can_be_shortened_after_open")
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{status}");
+    }
+
+    #[test]
+    fn a_list_resumes_at_the_next_object() {
+        let text = " {}\n [ {\"a\":[{},{}]}, {}, {}, {}, {} ]\r\n{}";
+        for (name, bytes) in [
+            ("split", text.as_bytes().to_vec()),
+            ("split_packed", zstd::encode_all(text.as_bytes(), 1).unwrap()),
+        ] {
+            let path = file(name, &bytes);
+            let parts = waves(&path, 100, 2).unwrap();
+            let parts: Vec<_> = parts.iter().map(|p| std::str::from_utf8(p).unwrap()).collect();
+            assert_eq!(parts, [" {}\n [ {\"a\":[{},{}]}]", "[ {}, {}]", "[ {}, {} ]\r\n", "{}"]);
+            std::fs::remove_file(path).unwrap();
         }
     }
 
@@ -368,7 +570,7 @@ mod tests {
             [(&packed[..0], false), (&packed[..1], false), (&packed[..3], false), (&packed, true)]
         {
             std::fs::write(&path, bytes).unwrap();
-            assert_eq!(waves(&path, 10).is_ok(), is_right, "{bytes:?}");
+            assert_eq!(waves(&path, 10, usize::MAX).is_ok(), is_right, "{bytes:?}");
             let read = open_unpacked(&path).and_then(|mut f| f.read_to_end(&mut Vec::new()));
             assert_eq!(read.is_ok(), is_right, "{bytes:?}");
         }

@@ -4,7 +4,7 @@
 use serde_json::Number;
 
 /// Whole numbers from here on can have no float of their own.
-const EXACT: f64 = 9_007_199_254_740_992.0;
+pub(crate) const EXACT: f64 = 9_007_199_254_740_992.0;
 /// 2^63, the first number after those of an `i64`.
 const I64_END: f64 = 9_223_372_036_854_775_808.0;
 /// Smaller floats are what was written, and too small for a moment.

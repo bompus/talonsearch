@@ -81,7 +81,7 @@ pub(super) fn build(
     let lists = SegmentLists { parts, metas, found, spellings: &spellings, sum: &in_lists };
     let dict = (!dict.is_empty()).then(|| PackDict::new(&dict));
     let pack = |&(start, end): &(usize, usize)| {
-        let mut packer = DocPacker::new(end - start, schema, dict.as_ref());
+        let mut packer = DocPacker::new(end - start, schema, dict.as_ref(), None);
         let mut lens = Vec::with_capacity(end - start);
         let mut sum = 0u64;
         for (place, doc) in (start as u32..).zip(read(start..end)) {

@@ -2,17 +2,13 @@ use crate::analyzer::lowercase;
 use crate::clock::{Clock, Deadline};
 use crate::combined;
 use crate::mapping::{try_parse_extra, DocMapper};
-use crate::own::inner::MADE_HERE;
-use crate::own::{self, After, Few, FieldCounts, OwnCount, OwnFilter, OwnSort};
+use crate::own::{After, Few, FieldCounts, OwnCount, OwnFilter, OwnSort};
 use crate::parser::request_of;
 use crate::text_query;
 use rustc_hash::FxHashSet;
-use serde::de::{Error, MapAccess, Visitor};
-use serde::ser::SerializeMap;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::fmt;
 
 pub const MAX_SEARCH_LIMIT: usize = 1000;
 pub const MAX_SEARCH_OFFSET: usize = 10_000;
@@ -114,7 +110,7 @@ pub enum SortBy {
 }
 
 /// How much a word counts by where it is found.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FieldWeights {
     pub title: f32,
     pub code: f32,
@@ -146,10 +142,8 @@ impl FieldWeights {
     }
 }
 
-/// Which documents a search looks at. [`DocMapper::read_filter`] makes it from the caller's names. As JSON it
-/// goes only from one step of this process to the next, so it has the number that `own::inner` explains.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(default, remote = "Self")]
+/// Which documents a search looks at. [`DocMapper::read_filter`] makes it from the caller's names.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct FilterSpec {
     pub tenant_id: Option<u32>,
     pub tenant_ids: Option<Vec<u32>>,
@@ -162,55 +156,7 @@ pub struct FilterSpec {
     pub year_min: Option<u32>,
     pub year_max: Option<u32>,
     /// Conditions on the caller's own fields. [`DocMapper::read_filter`] makes them.
-    #[serde(with = "own::few")]
     pub own: Few<OwnFilter>,
-}
-
-impl Serialize for FilterSpec {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Made<'a> {
-            by: u64,
-            #[serde(with = "FilterSpec")]
-            filter: &'a FilterSpec,
-        }
-        if self.is_empty() {
-            return s.serialize_map(Some(0))?.end();
-        }
-        Made { by: *MADE_HERE, filter: self }.serialize(s)
-    }
-}
-
-/// Takes `{}` too, as a caller may send it for no filter. Every other object must be one that was made here: a
-/// field of the caller can have any name, also `by` or `filter`.
-impl<'de> Deserialize<'de> for FilterSpec {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Made(#[serde(with = "FilterSpec")] FilterSpec);
-        struct Object;
-        impl<'de> Visitor<'de> for Object {
-            type Value = FilterSpec;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("an object of filters")
-            }
-
-            // Serde also takes an array for a struct. Then `[]` would mean no filter.
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<FilterSpec, A::Error> {
-                let Some(first) = map.next_key::<String>()? else {
-                    return Ok(FilterSpec::default());
-                };
-                if first == "by"
-                    && map.next_value::<u64>()? == *MADE_HERE
-                    && map.next_key::<String>()?.as_deref() == Some("filter")
-                {
-                    return map.next_value().map(|Made(filter)| filter);
-                }
-                Err(A::Error::custom(format!("unknown filter field `{first}`")))
-            }
-        }
-        d.deserialize_map(Object)
-    }
 }
 
 impl FilterSpec {
@@ -457,83 +403,52 @@ const fn default_max_dist() -> u8 {
     1
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub struct SearchRequest {
     pub query: QueryKind,
-    #[serde(default)]
     pub filter: FilterSpec,
-    #[serde(default)]
     pub exclude_terms: Vec<String>,
-    #[serde(
-        default,
-        rename = "weights",
-        skip_serializing_if = "Option::is_none",
-        with = "own::inner::one"
-    )]
     pub field_weights: Option<FieldWeights>,
-    #[serde(skip)]
     pub sort_by: SortBy,
-    #[serde(default = "default_limit")]
     pub limit: usize,
-    #[serde(default)]
     pub offset: usize,
-    #[serde(default)]
     pub need_exact_total: bool,
-    #[serde(skip)]
     pub need_facets: bool,
-    /// Own fields whose values are counted. [`DocMapper::rewrite_search`] makes them.
-    #[serde(default, skip_serializing_if = "Few::is_empty", with = "crate::own::inner")]
+    /// Own fields whose values are counted. [`DocMapper::read_facets`] makes them.
     pub facets: Few<OwnCount>,
-    /// The order of the hits by own fields, instead of `sort_by`. [`DocMapper::rewrite_search`] makes it.
-    #[serde(default, skip_serializing_if = "Few::is_empty", with = "crate::own::inner")]
+    /// The order of the hits by own fields, instead of `sort_by`. [`DocMapper::read_sort`] makes it.
     pub sort: Few<OwnSort>,
     /// Begins after a hit with these values in `sort`, which has to end with the ID.
-    #[serde(default, skip_serializing_if = "Few::is_empty", with = "crate::own::inner")]
     pub after: Few<After>,
-    #[serde(default = "default_proximity_boost")]
     pub enable_proximity_boost: bool,
-    #[serde(default)]
     pub include_docs: bool,
-    #[serde(default)]
     pub highlight_pre: Option<String>,
-    #[serde(default)]
     pub highlight_post: Option<String>,
     /// The most characters of text in a snippet, from 24 to 4,096: 180 when left out.
-    #[serde(default)]
     pub snippet_chars: Option<usize>,
-    #[serde(default)]
     pub explain: bool,
     /// Adds a [`SearchProfile`] to the response.
-    #[serde(default)]
     pub profile: bool,
     /// Takes words of six letters or more that no document has for near ones. See [`Correction`].
-    #[serde(default)]
     pub correct_typos: bool,
     /// Leaves such words as they are, and says how to spell the search. See
     /// [`SearchResponse::did_you_mean`]. Not together with `correct_typos`.
-    #[serde(default)]
     pub suggest_spelling: bool,
     /// The search as the caller typed it, for `suggest_spelling`. Without it, the text is made from
     /// `query`.
-    #[serde(skip)]
     pub typed: Option<String>,
     /// With `include_docs`, reads only this hit's document. For programs that embed the engine.
-    #[serde(skip)]
     pub only_doc: Option<u64>,
     /// Gives hits in another order than relevance their scores too, which are 1 otherwise. For programs that
     /// read page by page, with [`first_hits`](crate::TalonEngine::first_hits).
     pub need_scores: bool,
     /// The most ms that the search can take. Then it is stopped with an error (see
     /// [`crate::is_search_timeout`]). 0 for no limit, and 2,000 when left out.
-    #[serde(default)]
     pub search_timeout_ms: Option<u64>,
     /// When the whole request has to be answered that this search is a part of.
-    #[serde(skip)]
     pub deadline: Option<Deadline>,
     /// Why the text that it was read from is too large to be a search. It finds nothing, and
     /// `check_size` gives this error.
-    #[serde(skip)]
     pub refused: Option<String>,
 }
 
@@ -644,19 +559,14 @@ impl SearchRequest {
 }
 
 /// Asks for the last word of `q` to be completed. See [`crate::EngineCore::complete`].
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone)]
 pub struct CompleteRequest {
     /// What has been typed so far.
     pub q: String,
-    #[serde(default)]
     pub filter: FilterSpec,
-    #[serde(default = "default_completions")]
     pub limit: usize,
     /// As for a search.
-    #[serde(default)]
     pub search_timeout_ms: Option<u64>,
-    #[serde(skip)]
     pub deadline: Option<Deadline>,
 }
 
@@ -686,72 +596,42 @@ pub struct Completions {
     pub completions: Vec<String>,
 }
 
-/// String-query request shared across FFI and HTTP endpoints (`query` or `q`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// A search as text, and its options.
+#[derive(Debug, Clone)]
 pub struct ParsedSearchRequest {
-    #[serde(alias = "q", default)]
     pub query: String,
-    #[serde(default = "default_limit")]
     pub limit: usize,
-    #[serde(default)]
     pub offset: usize,
-    #[serde(default)]
     pub filter: FilterSpec,
-    #[serde(default)]
     pub exclude_terms: Vec<String>,
-    #[serde(
-        default,
-        rename = "weights",
-        skip_serializing_if = "Option::is_none",
-        with = "own::inner::one"
-    )]
     pub field_weights: Option<FieldWeights>,
-    #[serde(skip)]
     pub sort_by: SortBy,
-    #[serde(default)]
     pub need_exact_total: bool,
-    #[serde(skip)]
     pub need_facets: bool,
-    /// Own fields whose values are counted. [`DocMapper::rewrite_search`] makes them.
-    #[serde(default, skip_serializing_if = "Few::is_empty", with = "crate::own::inner")]
+    /// Own fields whose values are counted. [`DocMapper::read_facets`] makes them.
     pub facets: Few<OwnCount>,
-    /// The order of the hits by own fields, instead of `sort_by`. [`DocMapper::rewrite_search`] makes it.
-    #[serde(default, skip_serializing_if = "Few::is_empty", with = "crate::own::inner")]
+    /// The order of the hits by own fields, instead of `sort_by`. [`DocMapper::read_sort`] makes it.
     pub sort: Few<OwnSort>,
     /// Begins after a hit with these values in `sort`, which has to end with the ID.
-    #[serde(default, skip_serializing_if = "Few::is_empty", with = "crate::own::inner")]
     pub after: Few<After>,
-    #[serde(default = "default_proximity_boost")]
     pub enable_proximity_boost: bool,
-    #[serde(default)]
     pub highlight: bool,
-    #[serde(default)]
     pub include_docs: bool,
-    #[serde(default)]
     pub highlight_pre: Option<String>,
-    #[serde(default)]
     pub highlight_post: Option<String>,
     /// The most characters of text in a snippet, from 24 to 4,096: 180 when left out.
-    #[serde(default)]
     pub snippet_chars: Option<usize>,
-    #[serde(default)]
     pub explain: bool,
     /// Adds a [`SearchProfile`] to the response.
-    #[serde(default)]
     pub profile: bool,
     /// Takes words of six letters or more that no document has for near ones. See [`Correction`].
-    #[serde(default)]
     pub correct_typos: bool,
     /// Leaves such words as they are, and says how to spell the search. See
     /// [`SearchResponse::did_you_mean`]. Not together with `correct_typos`.
-    #[serde(default)]
     pub suggest_spelling: bool,
     /// Refuses a `query` with a sign that has no effect, such as `@titel mug` or an open quote.
-    #[serde(default)]
     pub strict_syntax: bool,
     /// As in [`SearchRequest`].
-    #[serde(default)]
     pub search_timeout_ms: Option<u64>,
 }
 
@@ -1093,28 +973,5 @@ mod tests {
         let tag = |n| SearchRequest { highlight_pre: Some("x".repeat(n)), ..Default::default() };
         assert!(tag(1024).check_size().is_ok());
         assert!(tag(1025).check_size().is_err());
-    }
-
-    /// Conditions on own fields are made from the names of a caller, who cannot write their inner form.
-    #[test]
-    fn the_inner_form_of_own_filters_is_refused_from_outside() {
-        let read = |json: &str| serde_json::from_str::<FilterSpec>(json).map_err(|e| e.to_string());
-        let schema = r#"{"fields": {"price": "number"}}"#;
-        let mapper = DocMapper::new(&serde_json::from_str(schema).unwrap());
-        let filter = mapper.read_filter(serde_json::json!({ "price": 1 })).unwrap();
-        let own = serde_json::to_string(&*filter.own).unwrap();
-        for json in [
-            r#"{"own":[]}"#.to_owned(),
-            r#"{"tenant_id":1}"#.to_owned(),
-            format!(r#"{{"filter":{{"own":{own}}}}}"#),
-            format!(r#"{{"by":1,"filter":{{"own":{own}}}}}"#),
-            r#"{"by":1,"filter":{"tenant_id":7}}"#.to_owned(),
-        ] {
-            let error = read(&json).unwrap_err();
-            assert!(error.contains("unknown f"), "{json}: {error}");
-        }
-        // Within a program it goes from one step to the next.
-        assert_eq!(read(&serde_json::to_string(&filter).unwrap()), Ok(filter));
-        assert_eq!(read("{}"), Ok(FilterSpec::default()));
     }
 }

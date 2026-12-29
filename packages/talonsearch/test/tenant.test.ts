@@ -330,6 +330,15 @@ test("the server is told which of your filter names had no value, and only those
       return Promise.resolve(Response.json({ hits: [], total_hits: 0, results: [] }));
     }) as unknown as typeof fetch,
   });
+  const shop = JSON.rawJSON("1704067199.999999999") as unknown as number;
+  for (const filter of [{ shop }, { shop, state: undefined }]) {
+    for (const limit of [256, 257]) {
+      await expect(spy.search("docs", "mug", { filter, limit })).rejects.toThrow("shop");
+    }
+    await expect(spy.complete("docs", "mu", { filter })).rejects.toThrow("shop");
+    await expect(spy.searchIds("docs", "mug", { filter })).rejects.toThrow("shop");
+    await expect(spy.searchIndexes(["docs"], "mug", { filter })).rejects.toThrow("shop");
+  }
   const filter = { shop: 7, state: undefined, kind: undefined };
   await spy.search("docs", "mug", { filter });
   await spy.msearch("docs", [{ q: "mug" }, { q: "mug", filter: { shop: 7 } }]);

@@ -1,11 +1,13 @@
 //! Field mapping, string IDs, stored fields, partial updates and sync through the public API.
 
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use talonsearch_core::mapping::xxh64;
 use talonsearch_core::{
-    DocInput, FilterSpec, IndexSchema, Mapped, ParsedSearchRequest, SearchResponse, TalonEngine,
+    DocInput, FilterSpec, IndexSchema, Mapped, SearchBody, SearchResponse, TalonEngine,
 };
 
 struct TempDir(PathBuf);
@@ -53,11 +55,8 @@ fn update(eng: &TalonEngine, docs: &Value) -> Result<(usize, Vec<usize>), String
 }
 
 fn search(eng: &TalonEngine, req: Value) -> Result<Value, String> {
-    let mut req = req;
-    eng.mapper().rewrite_search(&mut req)?;
-    let parsed: ParsedSearchRequest = serde_json::from_value(req).map_err(|e| e.to_string())?;
-    let resp: SearchResponse =
-        eng.search(&parsed.into_search_request(eng.mapper()).unwrap()).unwrap();
+    let asked: SearchBody = serde_json::from_value(req).map_err(|e| e.to_string())?;
+    let resp: SearchResponse = eng.search(&asked.into_search_request(eng.mapper())?).unwrap();
     Ok(serde_json::to_value(Mapped { mapper: Arc::clone(eng.mapper()), inner: resp }).unwrap())
 }
 
@@ -599,6 +598,125 @@ fn a_mapped_build_reads_every_kind_of_line() {
     assert_eq!(get(&eng, "end")["name"], "no newline");
 }
 
+/// The order on disk is decided before the documents are read, so both ways have to agree on it.
+#[test]
+fn a_build_from_a_file_has_the_same_files_as_one_from_documents() {
+    let dir = TempDir::new("same_files");
+    for (at, fields) in [
+        json!({"sku": "text_id", "shop": "customer", "name": "title", "kind": "text filter", "at": "date", "price": "number", "more": "keep"}),
+        json!({"id": "id", "name": "title", "price": "number", "kind": "filter", "at": "date"}),
+        json!({"id": "id", "shop": "customer", "name": "title", "more": "text"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let schema: IndexSchema = serde_json::from_value(json!({ "fields": fields })).unwrap();
+        let has = |name: &str| fields.get(name).is_some();
+        let mut seed = 11u64;
+        let mut dice = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_889);
+            (seed >> 33) % n
+        };
+        let mut text = String::new();
+        let mut list: Vec<String> = Vec::new();
+        for _ in 0..3_000 {
+            let id = dice(2_500);
+            let mut doc = json!({ "name": format!("mug {}", dice(50)) });
+            if has("sku") {
+                doc["sku"] = format!("s {id}").into();
+            } else {
+                doc["id"] = id.into();
+            }
+            let kinds = [json!("b"), json!("Ä \"q\""), json!(["c", "a"]), json!(null), json!(7)];
+            // Those from 1e8 on are looked at twice.
+            let prices = [json!(5), json!("2.50"), json!(-1.5), json!(1.5e18), json!([3, 123_456_789.25])];
+            let dates = [json!("2026-01-01"), json!(1_700_000_000), json!(1_704_067_199.999), json!("")];
+            for (name, value) in [
+                ("shop", json!(dice(3))),
+                ("kind", kinds[dice(5) as usize].clone()),
+                ("price", prices[dice(5) as usize].clone()),
+                ("at", dates[dice(4) as usize].clone()),
+                ("more", json!([{ "a": "},{" }, dice(9)])),
+            ] {
+                if has(name) && dice(6) > 0 && (name != "more" || has("sku")) {
+                    doc[name] = value;
+                }
+            }
+            list.push(doc.to_string());
+            if dice(4) > 0 {
+                // One document on a line, or an array of the last few.
+                let line = if list.len() == 1 { list[0].clone() } else { format!("[{}]", list.join(" , ")) };
+                let (before, after) = (["", " "][dice(2) as usize], ["", "\r"][dice(2) as usize]);
+                text.extend([before, &line, after, "\n"]);
+                list.clear();
+            }
+        }
+        let path = dir.0.join(format!("{at}.jsonl"));
+        std::fs::write(&path, &text).unwrap();
+        let (from_file, meta) =
+            TalonEngine::build_and_open_with_schema(&path, &dir.0.join(format!("{at}-file")), schema.clone(), 3).unwrap();
+        let mapper = from_file.mapper();
+        let docs: Vec<DocInput> = text.lines().flat_map(|line| mapper.parse_docs(line.as_bytes()).unwrap()).collect();
+        let (from_docs, _) =
+            TalonEngine::build_from_docs_with_schema(&docs, &dir.0.join(format!("{at}-docs")), schema, 2).unwrap();
+        assert!(meta.doc_count > 1_500 && (meta.doc_count as usize) < docs.len());
+        let ids: Vec<u64> = docs.iter().map(|doc| doc.id).collect();
+        assert_eq!(from_file.get_docs(&ids).unwrap(), from_docs.get_docs(&ids).unwrap());
+        for file in ["docids.bin", "fields.bin", "roaring.bin", "postings.bin", "title_postings.bin"] {
+            let read = |way: &str| std::fs::read(dir.0.join(format!("{at}-{way}/seg_1/{file}"))).ok();
+            assert!(read("file") == read("docs"), "{file} of {fields}");
+        }
+    }
+}
+
+/// While it is read, much stored text waits in files.
+#[test]
+fn a_build_from_a_large_file_is_the_same_with_more_threads() {
+    let dir = TempDir::new("large_file");
+    let path = dir.0.join("in.jsonl");
+    let mut seed = 5u64;
+    let mut noise = || {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_889);
+        format!("{:08x}", seed >> 32)
+    };
+    let docs: Vec<Value> = (0..900)
+        .map(|at| json!({ "sku_id": format!("s{at}"), "name": "mug", "more": (0..1_000).map(|_| noise()).collect::<String>() }))
+        .collect();
+    let lines: Vec<String> = docs.iter().map(Value::to_string).collect();
+    let schema: IndexSchema = serde_json::from_value(
+        json!({ "fields": { "sku_id": "text_id", "name": "title", "at": "date", "more": "keep" } }),
+    )
+    .unwrap();
+    // An import that fails leaves such files, and another one can take its place.
+    let bad = json!({ "sku_id": "bad", "name": "mug", "at": "never" });
+    std::fs::write(&path, format!("{}\n{bad}", lines.join("\n"))).unwrap();
+    let to = dir.0.join("2");
+    TalonEngine::build_and_open_with_schema(&path, &to, schema.clone(), 2).unwrap_err();
+    let left = std::fs::read_dir(to.join("seg_1")).unwrap();
+    let left: Vec<_> = left.map(|file| file.unwrap().file_name()).collect();
+    assert!(left.iter().any(|name| name != "docstore.dict"), "{left:?}");
+    assert_eq!(talonsearch_core::foreign_file(&to, true).unwrap(), None);
+    std::fs::write(&path, lines.join("\n")).unwrap();
+    let files = |threads: usize| {
+        let to = dir.0.join(threads.to_string());
+        let (index, _) =
+            TalonEngine::build_and_open_with_schema(&path, &to, schema.clone(), threads).unwrap();
+        for at in [0, 450, 899] {
+            assert_eq!(get(&index, &format!("s{at}"))["more"], docs[at]["more"]);
+        }
+        let read = |entry: std::io::Result<std::fs::DirEntry>| {
+            let path = entry.unwrap().path();
+            (path.file_name().unwrap().to_owned(), std::fs::read(path).unwrap())
+        };
+        std::fs::read_dir(to.join("seg_1")).unwrap().map(read).collect::<BTreeMap<_, _>>()
+    };
+    let one = files(1);
+    assert!(one[OsStr::new("docstore.bin")].len() > 3 << 20);
+    let of_docstore = one.keys().filter(|name| name.to_string_lossy().starts_with("docstore."));
+    assert_eq!(of_docstore.count(), 3);
+    assert!(one == files(2), "the files differ");
+}
+
 #[test]
 fn a_mapped_build_names_the_bad_line() {
     let dir = TempDir::new("bad_lines");
@@ -623,14 +741,38 @@ fn a_mapped_build_names_the_bad_line() {
             "document 2 (id \"c\"): `name` must be text, not an object",
         ),
         ("[{\"sku_id\":\"b\"},3]", "document 2: expected an object, got a number"),
+        ("[[{\"sku_id\":\"b\"}]]", "document 1: expected an object, got an array"),
+        (
+            "[{\"sku_id\":\"b\"},[{\"sku_id\":\"c\"}]]",
+            "document 2: expected an object, got an array",
+        ),
     ] {
         let text = format!("\r\n{{\"sku_id\":\"a\"}}\n\n{bad}\n{{\"sku_id\":\"z\"}}\n");
         assert_eq!(fails(text.as_bytes()), format!("line 4: {message}"));
     }
-    assert_eq!(
-        fails(b"{\"sku_id\":}\n{\"sku_id\":\"\xff\"}\n"),
-        "stream did not contain valid UTF-8"
-    );
+    let why = fails(b"{\"sku_id\":\"a\"}\n{\"sku_id\":\"\xff\"}\n");
+    assert!(why.starts_with("line 2: invalid utf-8 sequence"), "{why}");
+    // Also when a later line replaces it.
+    for (bad, message) in [
+        (
+            "{\"sku_id\":\"a\",\"name\":{}}",
+            "document (id \"a\"): `name` must be text, not an object",
+        ),
+        (
+            "{\"sku_id\":\"a\",\"price\":1,\"price\":2}",
+            "invalid JSON document: duplicate field `price`",
+        ),
+        ("{\"sku_id\":\"a\",\"created_at\":\"soon\"}", "document (id \"a\"): `created_at` must be"),
+        ("{\"sku_id\":\"a\",\"nme\":1}", "document (id \"a\"): unknown field `nme`"),
+        ("[[{\"sku_id\":\"a\"}]]", "document 1: expected an object, got an array"),
+    ] {
+        let why = fails(format!("{{\"sku_id\":\"z\"}}\n{bad}\n{{\"sku_id\":\"a\"}}\n").as_bytes());
+        assert!(why.starts_with(&format!("line 2: {message}")), "{why}");
+    }
+    // The first of several, whichever thread sees it first.
+    let mut text = "{\"sku_id\":\"a\"}\n".repeat(20_000);
+    text.push_str(&"{\"sku_id\":}\n".repeat(20_000));
+    assert!(fails(text.as_bytes()).starts_with("line 20001: "));
 }
 
 fn doc(id: u64, tenant_id: u32, title: &str) -> DocInput {
@@ -737,18 +879,6 @@ fn a_blank_customer_is_refused_instead_of_meaning_customer_zero() {
     assert!(refused("account_id").unwrap().contains("has no value"));
     assert!(refused("acount_id").unwrap().contains("did you mean `account_id`"));
     assert_eq!(refused("state"), None);
-}
-
-#[test]
-fn a_filter_goes_as_json_from_one_step_to_the_next() {
-    for f in [
-        FilterSpec::default(),
-        FilterSpec { tenant_id: Some(7), ..FilterSpec::default() },
-        FilterSpec { tenant_ids: Some(vec![]), ..FilterSpec::default() },
-    ] {
-        let raw = serde_json::to_string(&f).unwrap();
-        assert_eq!(serde_json::from_str::<FilterSpec>(&raw).unwrap(), f, "{raw}");
-    }
 }
 
 /// Its documents would be others when they are read again from what they give back.
@@ -1660,6 +1790,26 @@ fn building_over_an_existing_index_leaves_it_as_it_was() {
     assert!(eng.get_doc(9).unwrap().is_none());
 }
 
+/// Not a list of the values of its fields either.
+#[test]
+fn a_document_is_an_object_in_an_index_without_settings_too() {
+    let dir = TempDir::new("object");
+    let eng = TalonEngine::create_empty(&dir.0.join("live"), IndexSchema::default()).unwrap();
+    for wrong in ["[[7]]", r#"[[7,"mug","tea"]]"#, r#"[{"id":1},[7,"mug"]]"#] {
+        let why = eng.mapper().parse_docs(wrong.as_bytes()).unwrap_err();
+        assert!(why.contains("expected an object, got an array"), "{wrong}: {why}");
+        let file = dir.0.join("docs.jsonl");
+        std::fs::write(&file, &wrong[1..wrong.len() - 1]).unwrap();
+        let built = TalonEngine::build_and_open_with_schema(
+            &file,
+            &dir.0.join("built"),
+            IndexSchema::default(),
+            1,
+        );
+        assert!(built.is_err(), "{wrong}");
+    }
+}
+
 /// Of two lines with one ID the last counts, but both must be readable.
 #[test]
 fn a_build_refuses_a_malformed_line_that_a_later_one_replaces() {
@@ -1675,6 +1825,41 @@ fn a_build_refuses_a_malformed_line_that_a_later_one_replaces() {
         assert_eq!(built.is_ok(), ok, "{first}");
         if let Ok((eng, _)) = built {
             assert_eq!(eng.get_doc(1).unwrap().unwrap().title, "new");
+        }
+    }
+}
+
+/// Two texts of the same hash, in every order in which one can hide the other.
+#[test]
+fn a_build_refuses_two_ids_with_the_same_hash() {
+    let one = "sku-0123456789abcdefghijklmnopqrstuvwxyz-sku-0123456789abcdefghi";
+    let other = "bxa6wcsp456789abcdefghijklmnopqr!SfE?^>--sku-0123456789abcdefghi";
+    assert_eq!(xxh64(one.as_bytes()), xxh64(other.as_bytes()));
+    let dir = TempDir::new("same_hash");
+    let file = dir.0.join("docs.jsonl");
+    for (at, ids) in [
+        &[one, other][..],
+        &[one, other, one],
+        &[one, one, other, "a"],
+        &[one, one, "a", one],
+        &["a", one, other, other, one, one],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let lines: String = ids
+            .iter()
+            .map(|id| json!({ "sku_id": id, "name": "mug" }).to_string() + "\n")
+            .collect();
+        std::fs::write(&file, lines).unwrap();
+        let index = dir.0.join(at.to_string());
+        let built = TalonEngine::build_and_open_with_schema(&file, &index, products(), 2);
+        let why = built.map(|(_, meta)| meta.doc_count).map_err(|e| e.to_string());
+        if ids.contains(&other) {
+            let why = why.unwrap_err();
+            assert!(why.contains("have the same hash; change one of them"), "{ids:?}: {why}");
+        } else {
+            assert_eq!(why, Ok(2));
         }
     }
 }
@@ -1730,10 +1915,9 @@ fn a_profile_adds_up_and_changes_no_result() {
     ] {
         for sort in [json!(null), json!(["-id"])] {
             let run = |profile: bool| {
-                let mut req = json!({ "q": q, "sort": sort, "profile": profile,
+                let req = json!({ "q": q, "sort": sort, "profile": profile,
                                       "need_exact_total": true });
-                eng.mapper().rewrite_search(&mut req).unwrap();
-                let req: ParsedSearchRequest = serde_json::from_value(req).unwrap();
+                let req: SearchBody = serde_json::from_value(req).unwrap();
                 eng.search(&req.into_search_request(eng.mapper()).unwrap()).unwrap()
             };
             let (mut with, without) = (run(true), run(false));
@@ -1779,8 +1963,7 @@ fn a_phrase_reads_a_word_that_it_repeats_once() {
     let run = |q: &str, more: &Value| {
         let mut req = json!({ "q": q, "profile": true, "need_exact_total": true, "limit": 90 });
         req.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
-        eng.mapper().rewrite_search(&mut req).unwrap();
-        let req: talonsearch_core::SearchBody = serde_json::from_value(req).unwrap();
+        let req: SearchBody = serde_json::from_value(req).unwrap();
         let mut found = eng.search(&req.into_search_request(eng.mapper()).unwrap()).unwrap();
         let profile = found.profile.take().unwrap();
         (found.total_hits, found.hits.iter().map(|hit| hit.id).collect::<Vec<_>>(), profile)
@@ -1810,7 +1993,7 @@ fn searches_that_run_together_keep_their_own_counts() {
     assert_eq!(eng.segment_count(), 4);
     let counts = |q: &str| {
         let req = json!({ "q": q, "profile": true, "need_exact_total": true });
-        let req: ParsedSearchRequest = serde_json::from_value(req).unwrap();
+        let req: SearchBody = serde_json::from_value(req).unwrap();
         let p =
             eng.search(&req.into_search_request(eng.mapper()).unwrap()).unwrap().profile.unwrap();
         (

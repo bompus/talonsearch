@@ -127,7 +127,9 @@ pub use crate::export::StoredDocs;
 pub use crate::fields::FieldList;
 pub use crate::ids_request::IdsRequest;
 pub use crate::ingest::{ArrivingBatch, SyncReport, UpdateReport};
-pub use crate::json::{changed_number, read_json, read_json_object, with_all_digits};
+pub use crate::json::{
+    changed_number, read_asked, read_json, read_json_object, with_all_digits, Asked,
+};
 pub use crate::maintenance::{set_memory_sweep, FillThreads, JobStats};
 pub use crate::mapping::{
     closest, meant_option, spelling_hint, DocMapper, DocPatch, DocRef, Mapped, PlainDoc,
@@ -365,8 +367,7 @@ pub fn foreign_file(dir: &Path, partial: bool) -> std::io::Result<Option<PathBuf
         if segment {
             for f in fs::read_dir(e.path())? {
                 let f = f?;
-                let known =
-                    f.file_name().to_str().is_some_and(|f| segment::SEGMENT_FILES.contains(&f));
+                let known = f.file_name().to_str().is_some_and(segment::can_be_in_segment);
                 if !known || f.file_type()?.is_dir() {
                     return Ok(Some(f.path()));
                 }
@@ -723,30 +724,6 @@ impl TalonEngine {
         num_threads: usize,
     ) -> std::io::Result<(Self, SegmentMeta)> {
         let writer_flock = Self::claim_new(root_dir)?;
-        // The fast way below only reads whole numbers as IDs and single texts.
-        if schema.fields.is_given() {
-            let input = std::io::BufReader::new(source::open_unpacked(jsonl_path)?);
-            build_empty_segment(&root_dir.join("seg_1"), &schema)?;
-            let eng =
-                Self::bootstrap_and_open(root_dir, schema, vec!["seg_1".to_owned()], writer_flock)?;
-            if let Err(e) = eng.import_jsonl(input, num_threads) {
-                // Without a manifest the directory holds no index, so the build can be tried again.
-                // A merge still running would write the manifest back.
-                eng.stop_maintenance();
-                fs::remove_file(root_dir.join("manifest.json")).map_err(|left| {
-                    std::io::Error::new(
-                        e.kind(),
-                        format!(
-                            "{e}; the unfinished index at '{}' could not be removed: {left}",
-                            root_dir.display()
-                        ),
-                    )
-                })?;
-                return Err(e);
-            }
-            let meta = eng.meta();
-            return Ok((eng, meta));
-        }
         let built = build_segments_from_jsonl(jsonl_path, root_dir, 1, &schema, num_threads)?;
         let names: Vec<String> = built.into_iter().map(|(name, _)| name).collect();
         if names.len() <= 1 {
@@ -775,6 +752,15 @@ impl TalonEngine {
                             if let Some(old_internal) =
                                 older.find_internal_id_by_ext_id(newer.external_id(d))
                             {
+                                if schema.fields.has_text_ids() {
+                                    let (old, new) = (
+                                        older.key_by_internal_id(old_internal)?,
+                                        newer.key_by_internal_id(d)?,
+                                    );
+                                    if old != new {
+                                        return Err(ingest::key_clash(&old, &new));
+                                    }
+                                }
                                 tomb.insert(old_internal);
                             }
                         }
@@ -2316,26 +2302,6 @@ mod tests {
             2
         )
         .is_err());
-
-        // 7. A filter that the mapper of the index did not make must fail
-        assert!(serde_json::from_str::<FilterSpec>(r#"{"tenant_id":7}"#).is_err());
-        assert!(serde_json::from_str::<FilterSpec>(r#"{"filter":{"tenant_id":7}}"#).is_err());
-        assert!(serde_json::from_str::<FilterSpec>("{}").unwrap().is_empty());
-        // Not even one without a condition: a field of the caller can have any name.
-        for wrong in [
-            r#"{"by":7}"#,
-            r#"{"by":null}"#,
-            r#"{"by":0,"filter":{}}"#,
-            r#"{"filter":{}}"#,
-            r#"{"filter":{"brand":"Acme"}}"#,
-        ] {
-            assert!(serde_json::from_str::<FilterSpec>(wrong).is_err(), "{wrong}");
-            let value: serde_json::Value = serde_json::from_str(wrong).unwrap();
-            assert!(serde_json::from_value::<FilterSpec>(value).is_err(), "{wrong}");
-        }
-        for not_an_object in ["[]", "[7]", "\"\"", "0", "false", "null"] {
-            assert!(serde_json::from_str::<FilterSpec>(not_an_object).is_err(), "{not_an_object}");
-        }
 
         drop(reader);
         drop(writer);

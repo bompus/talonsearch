@@ -326,8 +326,7 @@ fn check(seed: u64, docs: usize, filler: usize, searches: usize) -> usize {
         for (place, eng) in &layouts.engines {
             let got = run(eng);
             let ids: BTreeSet<u64> = got.0.iter().map(|h| h.0).collect();
-            let context =
-                || format!("seed {seed}, {place}: {}", serde_json::to_string(&req).unwrap());
+            let context = || format!("seed {seed}, {place}: {req:?}");
             assert_eq!(ids.len(), want.len().min(req.limit), "{}", context());
             assert!(ids.is_subset(&want), "{}", context());
             assert!(got.1.is_none_or(|n| n == want.len() as u64), "{:?} {}", got.1, context());
@@ -1387,12 +1386,7 @@ fn a_customer_gets_the_scores_of_an_index_of_their_own() {
                 req.filter.tenant_ids = Some(vec![customer; 1 + i % 2]);
             }
             for (place, eng) in places {
-                assert_eq!(
-                    run(eng, &req),
-                    want,
-                    "{place}: {}",
-                    serde_json::to_string(&req).unwrap()
-                );
+                assert_eq!(run(eng, &req), want, "{place}: {req:?}");
             }
             req.explain = true;
             for h in places[0].1.search(&req).unwrap().hits {
@@ -1653,7 +1647,7 @@ fn counts_and_orders_of_common_words_come_from_the_documents() {
                     .filter(|d| words.is_empty() || words.iter().any(|w| has(d, w)))
                     .filter(|d| !without.iter().any(|w| has(d, w)) && req.filter.matches_doc(d))
                     .collect();
-                let what = format!("{name} {change}: {}", serde_json::to_string(&req).unwrap());
+                let what = format!("{name} {change}: {req:?}");
                 let found = eng.search(&req).unwrap();
                 assert_eq!(found.total_hits, want.len() as u64, "{what}");
                 let facets = found.facets.as_ref().unwrap();

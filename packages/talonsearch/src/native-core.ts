@@ -1,5 +1,12 @@
 import { existsSync } from "node:fs";
-import { assertDocId, fieldWith, MAX_BATCH_DOCS, searchBody, syncFilter } from "./batch.ts";
+import {
+  assertDocId,
+  fieldWith,
+  filterJson,
+  MAX_BATCH_DOCS,
+  searchBody,
+  syncFilter,
+} from "./batch.ts";
 import { readIndexConfig } from "./config.ts";
 import { readIds } from "./ids.ts";
 import { NO_ROOM, writeJson } from "./json-bytes.ts";
@@ -90,12 +97,14 @@ function joinHalves(halves: Uint32Array, slot: number, label: string): number {
   return high * 0x1_0000_0000 + low;
 }
 
+/** Returns how many documents it found, or the answer that says why it did not search. */
 export type FastSearchInvoker = (
   query: string,
   limit: number,
   flags: number,
   customer: number,
-) => number;
+  filter: string | null,
+) => number | string;
 
 export interface NativeBuildInfo {
   version: string;
@@ -241,11 +250,8 @@ export function sendDocs(
   }
 }
 
-/** The error of a search over the binary call, which has only the text of it. */
-export function fastError(text: string): Error {
-  const code = text.includes(" ms (`search_timeout_ms`)") ? { code: "search_timeout" } : {};
-  return Object.assign(new Error(`talonsearch: ${text}`), code);
-}
+const isU32 = (v: unknown): v is number =>
+  typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= MAX_U32;
 
 function readAnswer(raw: string | null): FfiResponse {
   if (!raw) {
@@ -347,7 +353,11 @@ export class TalonNativeIndexBase<
     return readAnswer(backend.execJsonSeveral(handles, text));
   }
 
-  private fastResponse(count: number): SearchResponse<D, Id> {
+  private fastResponse(count: number | string): SearchResponse<D, Id> {
+    if (typeof count === "string") {
+      // This throws what it says.
+      return readAnswer(count).search as SearchResponse<D, Id>;
+    }
     const hits = new Array<SearchHit<D, Id>>(count);
     for (let i = 0; i < count; i++) {
       hits[i] = {
@@ -363,7 +373,7 @@ export class TalonNativeIndexBase<
     query: string,
     opts: SimpleSearchOptions<L>,
   ): SearchResponse<D, Id> | undefined {
-    if (this.hasTextIds || !this.fastSearch) {
+    if (this.hasTextIds) {
       return undefined;
     }
     for (const name in opts) {
@@ -386,21 +396,32 @@ export class TalonNativeIndexBase<
       return undefined;
     }
     let flags = (exact ? FLAG_EXACT_TOTAL : 0) | (near ? FLAG_PROXIMITY_BOOST : 0);
+    const filters = Object.entries(opts.filter ?? {});
     let customer = 0;
-    for (const name in opts.filter) {
-      const v = (opts.filter as Record<string, unknown>)[name];
-      // The engine knows what is wrong with anything else.
-      if (
-        name !== this.customer ||
-        !Number.isInteger(v) ||
-        !(Number(v) >= 0 && Number(v) <= MAX_U32)
-      ) {
-        return undefined;
-      }
-      customer = v as number;
+    let filter: string | null = null;
+    const [name, only] = filters[0] ?? [];
+    if (filters.length === 1 && name === this.customer && isU32(only)) {
+      customer = only;
       flags |= FLAG_HAS_CUSTOMER;
+    } else if (filters.length > 0) {
+      const { json, unset } = filterJson(filters);
+      if (unset.length > 0) {
+        // Only the JSON command can name fields whose values were left out.
+        return this.exec({
+          op: "search",
+          q: query,
+          ...opts,
+          filter: JSON.parse(json) as object,
+          unset_filters: unset,
+        }).search as SearchResponse<D, Id>;
+      }
+      filter = json;
     }
-    return this.fastResponse(this.fastSearch(query, limit, flags, customer));
+    // A `toJSON` of the caller can have closed the index.
+    if (!this.fastSearch) {
+      throw new Error("TalonNativeIndex handle is closed");
+    }
+    return this.fastResponse(this.fastSearch(query, limit, flags, customer, filter));
   }
 
   private searchJson(request: object): SearchResponse<D, Id> {
@@ -448,11 +469,12 @@ export class TalonNativeIndexBase<
    */
   searchIds(query: string | IdsQuery, opts: IdsOptions<L> = {}): MatchingIds<Id> {
     checkIdsOptions(opts);
+    const search = typeof query === "string" ? { q: query } : { query };
+    const command = cstr(JSON.stringify({ ...search, ...searchBody(opts) }));
+    // Last, because a `toJSON` of the caller can close the index.
     if (!this.handle) {
       throw new Error("TalonNativeIndex handle is closed");
     }
-    const search = typeof query === "string" ? { q: query } : { query };
-    const command = cstr(JSON.stringify({ ...search, ...searchBody(opts) }));
     return readIds<Id>(this.backend.searchIds(this.handle, command));
   }
 

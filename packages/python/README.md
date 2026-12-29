@@ -2,7 +2,7 @@
 
 Zero-dependency Python 3.10+ client for [TalonSearch](https://github.com/bompus/talonsearch) with two transports:
 
-- **`TalonNativeIndex`** (stdlib `ctypes`) — in-process search and zero-IPC `open_read_only_live` (`state.shm`) reader calling `libtalonsearch_ffi` directly via preallocated zero-JSON C buffers (`talon_search_customer`), with no PyO3 per-version wheel matrix.
+- **`TalonNativeIndex`** (stdlib `ctypes`) — in-process search and zero-IPC `open_read_only_live` (`state.shm`) reader calling `libtalonsearch_ffi` directly via preallocated zero-JSON C buffers (`talon_search_filtered`), with no PyO3 per-version wheel matrix.
 - **`TalonHttpClient`** (stdlib `http.client`) — persistent keep-alive HTTP/1.1 client supporting both TCP and Unix domain sockets (`unix_socket=...`) with zero third-party dependencies.
 
 ## Install

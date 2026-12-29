@@ -8,7 +8,7 @@ use std::io::{ErrorKind, Write};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use talonsearch_core::{DocMapper, IdsRequest, MatchingIds, SearchRequest};
+use talonsearch_core::{read_asked, DocMapper, IdsRequest, MatchingIds, SearchRequest};
 
 pub(crate) const OPTIONS: &str =
     "q, limit, correct_typos, strict_syntax, search_timeout_ms, weights";
@@ -72,7 +72,7 @@ pub fn parse_http_ids_body(
     body: &[u8],
     mapper: &DocMapper,
 ) -> Result<(SearchRequest, Option<u64>), String> {
-    IdsRequest::from_json(body, mapper).map_err(|e| bad_search(&e))?.into_search(mapper)
+    read_asked::<IdsRequest>(body).map_err(|e| bad_search(&e))?.into_search(mapper)
 }
 
 /// Adds the next piece to `out`, which is then no longer than `PIECE`. Returns whether there is more.

@@ -5,8 +5,8 @@
 //! number that 64 bits do not hold, which can be another number: the filter of another customer's sync.
 
 use crate::number::{self, is_doubtful};
-use serde::de::{DeserializeSeed, Error, MapAccess, SeqAccess, Visitor};
-use serde::Deserializer;
+use serde::de::{DeserializeOwned, DeserializeSeed, Error, MapAccess, SeqAccess, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Number, Value};
 use std::borrow::Cow;
 use std::fmt;
@@ -18,14 +18,8 @@ pub fn read_json(raw: &[u8]) -> serde_json::Result<Value> {
     read::<false>(raw).or_else(|_| {
         // Looking at the numbers, or keeping each name at hand for an error, takes time. So only a text that is
         // wrong, or has numbers of such a size, is read that way.
-        changed_number(raw).map_or_else(
-            || read::<true>(raw),
-            |number| {
-                Err(Error::custom(format!(
-                    "{number} has more digits than a number keeps exactly; send it as text"
-                )))
-            },
-        )
+        changed_number(raw)
+            .map_or_else(|| read::<true>(raw), |number| Err(Error::custom(more_digits(number))))
     })
 }
 
@@ -95,10 +89,73 @@ pub fn read_json_object(raw: &[u8]) -> serde_json::Result<Map<String, Value>> {
     }
 }
 
+/// Reads a JSON text whose fields are known, with what `read_json` refuses in the parts that are `Asked`.
+pub fn read_asked<T: DeserializeOwned>(raw: &[u8]) -> Result<T, String> {
+    if let Some(number) = changed_number(raw) {
+        return Err(more_digits(number));
+    }
+    serde_json::from_slice(raw).map_err(|e| e.to_string())
+}
+
+pub(crate) fn more_digits(number: &str) -> String {
+    format!("{number} has more digits than a number keeps exactly; send it as text")
+}
+
+/// What a caller asks for in its own names, which only the index can read. Nothing for null.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Asked(pub Option<Value>);
+
+impl<'de> Deserialize<'de> for Asked {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = Any::<true>.deserialize(d)?;
+        Ok(Self(Some(value).filter(|value| !value.is_null())))
+    }
+}
+
+/// Reads a document of a type with `#[serde(remote = "Self")]`. Without this, a list of its values such as
+/// `[7, "mug"]` would be one too.
+macro_rules! only_from_an_object {
+    ($doc:ty) => {
+        impl<'de> serde::Deserialize<'de> for $doc {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct Fields;
+                impl<'de> serde::de::Visitor<'de> for Fields {
+                    type Value = $doc;
+
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("a document as an object")
+                    }
+
+                    #[inline]
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        fields: A,
+                    ) -> Result<$doc, A::Error> {
+                        <$doc>::deserialize(serde::de::value::MapAccessDeserializer::new(fields))
+                    }
+                }
+                d.deserialize_map(Fields)
+            }
+        }
+    };
+}
+pub(crate) use only_from_an_object;
+
+/// A filter in the caller's own names, which only the index can read. A null stays one, as that is an error: it can
+/// be what is left of a customer, and must not find the documents of all of them.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct AskedFilter(pub Option<Value>);
+
+impl<'de> Deserialize<'de> for AskedFilter {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Any::<true>.deserialize(d).map(|value| Self(Some(value)))
+    }
+}
+
 /// Reads any value. With `CAREFUL`, the error for a repeated field names it. Without, a very large number is
 /// an error too.
 #[derive(Clone, Copy)]
-struct Any<const CAREFUL: bool>;
+pub(crate) struct Any<const CAREFUL: bool>;
 
 impl<'de, const CAREFUL: bool> DeserializeSeed<'de> for Any<CAREFUL> {
     type Value = Value;

@@ -3,7 +3,6 @@ import type { Pointer } from "bun:ffi";
 import {
   cstr,
   encodeCStringInto,
-  fastError,
   keepAlive,
   type NativeBackend,
   type NativeBuildInfo,
@@ -34,13 +33,14 @@ export function loadBunBackend(ffi: BunFfi, resolvedPath: string): NativeBackend
     talon_open: { args: [FFIType.cstring], returns: FFIType.ptr },
     talon_upgrade: { args: [FFIType.cstring], returns: FFIType.ptr },
     talon_open_read_only_live: { args: [FFIType.cstring], returns: FFIType.ptr },
-    talon_search_customer: {
+    talon_search_filtered: {
       args: [
         FFIType.ptr,
         FFIType.cstring,
         FFIType.u32,
         FFIType.u32,
         FFIType.u32,
+        FFIType.ptr,
         FFIType.ptr,
         FFIType.ptr,
         FFIType.ptr,
@@ -125,15 +125,20 @@ export function loadBunBackend(ffi: BunFfi, resolvedPath: string): NativeBackend
       // typed array, but not of one made over its own ArrayBuffer.
       const scratch = new Uint8Array(new ArrayBuffer(512));
       const scratchPtr = ptr(scratch);
-      return (query, limit, flags, customer) => {
+      const filterScratch = new Uint8Array(new ArrayBuffer(512));
+      const filterScratchPtr = ptr(filterScratch);
+      return (query, limit, flags, customer, filter) => {
         const text = encodeCStringInto(query, scratch);
         const textPtr = text === scratch ? scratchPtr : ptr(text);
-        const count = syms.talon_search_customer(
+        const more = filter === null ? null : encodeCStringInto(filter, filterScratch);
+        const morePtr = more === filterScratch ? filterScratchPtr : more && ptr(more);
+        const count = syms.talon_search_filtered(
           h,
           textPtr,
           limit,
           flags,
           customer,
+          morePtr,
           idsPtr,
           scoresPtr,
           totalPtr,
@@ -142,10 +147,13 @@ export function loadBunBackend(ffi: BunFfi, resolvedPath: string): NativeBackend
         if (text !== scratch) {
           keepAlive(text);
         }
+        if (more && more !== filterScratch) {
+          keepAlive(more);
+        }
         if (count === 0) {
           const errPtr = syms.talon_last_error();
           if (errPtr) {
-            throw fastError(new CString(errPtr).toString());
+            return new CString(errPtr).toString();
           }
         }
         return count;

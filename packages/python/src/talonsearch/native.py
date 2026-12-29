@@ -25,7 +25,6 @@ from ._batch import (
 _FAST_MAX_LIMIT = 256
 _FLAG_EXACT_TOTAL = 1
 _FLAG_PROXIMITY = 2
-_FLAG_HAS_CUSTOMER = 4
 
 _LIB_CACHE: dict[str, ctypes.CDLL] = {}
 
@@ -108,17 +107,18 @@ def _load_library(explicit_path: str | None) -> ctypes.CDLL:
     lib.talon_open_read_only_live.argtypes = [c_char_p]
     lib.talon_open_read_only_live.restype = c_void_p
 
-    lib.talon_search_customer.argtypes = [
+    lib.talon_search_filtered.argtypes = [
         c_void_p,
         c_char_p,
         c_u32,
         c_u32,
         c_u32,
+        c_char_p,
         c_u64_p,
         c_f32_p,
         c_u64_p,
     ]
-    lib.talon_search_customer.restype = c_u32
+    lib.talon_search_filtered.restype = c_u32
 
     # Keep raw pointer (c_void_p) so talon_free_str always receives the exact heap pointer.
     lib.talon_exec_json.argtypes = [c_void_p, c_char_p]
@@ -165,6 +165,15 @@ def _take_answer(lib: ctypes.CDLL, ptr: int | None) -> dict[str, Any]:
         raw = ctypes.string_at(ptr).decode("utf-8")
     finally:
         lib.talon_free_str(ptr)
+    return _read_answer(raw)
+
+
+def _to_json(value: Any) -> bytes:
+    return json.dumps(value, default=str, separators=(",", ":")).encode("utf-8")
+
+
+def _read_answer(raw: str) -> dict[str, Any]:
+    """An error when the answer says what is wrong."""
     decoded = json.loads(raw)
     if not decoded.get("ok"):
         raise RuntimeError(decoded.get("error") or "unknown TalonSearch error")
@@ -183,7 +192,6 @@ class TalonNativeIndex:
         self._fast_total = ctypes.c_uint64(0)
         fields = self._exec_json({"op": "stats"})["schema"]["fields"]
         self._has_text_ids = _name_with(fields, "text_id") is not None
-        self._customer = _name_with(fields, "customer")
 
     def __copy__(self) -> TalonNativeIndex:
         raise TypeError("TalonNativeIndex cannot be copied")
@@ -380,34 +388,35 @@ class TalonNativeIndex:
             "strict_syntax": strict_syntax or None,
         }
         given = {name: value for name, value in others.items() if value is not None}
-        customer = self._only_customer(given)
-        # The call without JSON returns numbers as IDs.
-        if limit <= _FAST_MAX_LIMIT and not self._has_text_ids and customer is not None:
-            flags = (
-                (_FLAG_EXACT_TOTAL if need_exact_total else 0)
-                | (_FLAG_PROXIMITY if enable_proximity_boost else 0)
-                | (_FLAG_HAS_CUSTOMER if given.get("filter") else 0)
+        # The other way says what is wrong with a switch that is neither.
+        are_switches = isinstance(need_exact_total, bool) and isinstance(enable_proximity_boost, bool)
+        # The call without JSON for the answer returns numbers as IDs.
+        is_fast = are_switches and limit <= _FAST_MAX_LIMIT and not self._has_text_ids
+        if is_fast and given.keys() <= {"filter"}:
+            flags = (_FLAG_EXACT_TOTAL if need_exact_total else 0) | (
+                _FLAG_PROXIMITY if enable_proximity_boost else 0
             )
+            only = None if filter is None else _to_json(filter)
             with self._lock:
-                n = self._lib.talon_search_customer(
+                n = self._lib.talon_search_filtered(
                     self._require_handle(),
                     query.encode("utf-8"),
                     limit,
                     flags,
-                    customer,
+                    0,
+                    only,
                     self._fast_ids,
                     self._fast_scores,
                     ctypes.byref(self._fast_total),
                 )
-                if n == 0:
-                    err = self._lib.talon_last_error()
-                    if err:
-                        raise RuntimeError(f"talon_search_customer failed: {err.decode('utf-8', errors='replace')}")
+                err = self._lib.talon_last_error() if n == 0 else None
                 hits = [
                     {"id": int(self._fast_ids[i]), "score": float(self._fast_scores[i])}
                     for i in range(n)
                 ]
                 total = int(self._fast_total.value)
+            if err:
+                _read_answer(err.decode("utf-8", errors="replace"))
             return {"hits": hits, "total_hits": total}
 
         command = {
@@ -419,16 +428,6 @@ class TalonNativeIndex:
             **given,
         }
         return self._exec_json(command)["search"]
-
-    def _only_customer(self, given: dict[str, Any]) -> int | None:
-        """The customer when a search asks for nothing else, 0 when for nothing, and otherwise none."""
-        if not given:
-            return 0
-        flt = given.get("filter")
-        if self._customer is None or len(given) > 1 or not isinstance(flt, dict) or list(flt) != [self._customer]:
-            return 0 if given == {"filter": {}} else None
-        value = flt[self._customer]
-        return value if type(value) is int and 0 <= value <= 0xFFFF_FFFF else None
 
     def search_structured(self, request: dict[str, Any]) -> dict[str, Any]:
         """Run a search given as a dict, such as ``{"query": {"kind": "phrase", "terms": [...]}}``.
@@ -575,7 +574,7 @@ class TalonNativeIndex:
         Large inputs are written in batches, so an error partway leaves earlier batches written.
         """
         return sum(
-            self._exec_raw(f'{{"op":"upsert","docs":{b}}}')["count"] for b in json_batches(docs)
+            self._exec_raw(f'{{"op":"upsert","docs":{b}}}'.encode())["count"] for b in json_batches(docs)
         )
 
     def update(
@@ -595,7 +594,7 @@ class TalonNativeIndex:
             return {"count": res["count"], "missing": res["missing"]}
         out: dict[str, Any] = {"count": 0, "missing": []}
         for batch in json_batches(id_or_docs):
-            res = self._exec_raw(f'{{"op":"update","docs":{batch}}}')
+            res = self._exec_raw(f'{{"op":"update","docs":{batch}}}'.encode())
             out["count"] += res["count"]
             out["missing"] += res["missing"]
         return out
@@ -616,7 +615,7 @@ class TalonNativeIndex:
         sync_id = self._exec_json({"op": "sync_begin", "filter": {} if filter is None else filter})["sync_id"]
         try:
             for batch in json_batches(docs):
-                self._exec_raw(f'{{"op":"sync_put","sync_id":"{sync_id}","docs":{batch}}}')
+                self._exec_raw(f'{{"op":"sync_put","sync_id":"{sync_id}","docs":{batch}}}'.encode())
             return self._exec_json(
                 {"op": "sync_commit", "sync_id": sync_id, "allow_empty": allow_empty}
             )["sync"]
@@ -664,10 +663,9 @@ class TalonNativeIndex:
         }
 
     def _exec_json(self, cmd: dict[str, Any]) -> dict[str, Any]:
-        return self._exec_raw(json.dumps(cmd, default=str, separators=(",", ":")))
+        return self._exec_raw(_to_json(cmd))
 
-    def _exec_raw(self, cmd_json: str) -> dict[str, Any]:
-        payload = cmd_json.encode("utf-8")
+    def _exec_raw(self, payload: bytes) -> dict[str, Any]:
         with self._lock:
             h = self._require_handle()
             return _take_answer(self._lib, self._lib.talon_exec_json(h, payload))

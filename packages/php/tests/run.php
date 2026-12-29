@@ -452,6 +452,30 @@ try {
                     [$fast, $slow] = [$outcome($filter, 256), $outcome($filter, 257)];
                     assertTrue($fast === $slow, 'FFI filter ' . var_export([$fields, $filter, $fast, $slow], true));
                 }
+                $said = static function (array $options, int $limit) use ($one): string {
+                    try {
+                        $found = $one->search('alpha', $options + ['filter' => ['status' => 'active'], 'limit' => $limit]);
+                        return 'total ' . $found['total_hits'];
+                    } catch (Throwable $e) {
+                        return preg_replace('/ at line 1 column \d+/', '', $e->getMessage());
+                    }
+                };
+                $switches = ['need_exact_total', 'enable_proximity_boost', 'highlight', 'include_docs', 'explain'];
+                $switches = [...$switches, 'profile', 'correct_typos', 'suggest_spelling', 'strict_syntax'];
+                foreach ($switches as $name) {
+                    foreach ([true, false] as $value) {
+                        $both = [$said([$name => $value], 256), $said([$name => $value], 257)];
+                        assertTrue(str_starts_with($both[0], 'total ') && $both[0] === $both[1], "$name can be on and off");
+                    }
+                    foreach (['false', 'true', '', 0, 1, []] as $value) {
+                        $both = [$said([$name => $value], 256), $said([$name => $value], 257)];
+                        assertTrue(!str_starts_with($both[0], 'total ') && $both[0] === $both[1], "$name is no switch: " . json_encode([$value, $both]));
+                    }
+                }
+                foreach (['sort', 'after', 'facets', 'weights', 'exclude_terms', 'snippet_chars', 'search_timeout_ms'] as $name) {
+                    $both = [$said([$name => false], 256), $said([$name => false], 257)];
+                    assertTrue(!str_starts_with($both[0], 'total ') && $both[0] === $both[1], "$name is not false: " . json_encode($both));
+                }
                 foreach ([256, 257] as $limit) {
                     foreach (['', 'status', 0, 7, 0.0, false, true, new \stdClass(), new \ArrayObject(['shop' => 7])] as $filter) {
                         assertTrue($outcome($filter, $limit) === 'InvalidArgumentException: filter must be an associative array', 'FFI refuses a filter that is none');
@@ -464,6 +488,42 @@ try {
                 assertTrue($n === 0 ? str_contains((string) $mine, 'unknown filter field `shop`') : $mine[1] === 1 && $mine[0][0][0] === 1, 'FFI filters by the customer');
                 $one->close();
             }
+
+            // A value can close the index while it becomes JSON.
+            foreach ([256, 257] as $limit) {
+                $one = TalonNativeIndex::openOrCreate($tmpDir . '/closing' . $limit, ['fields' => ['status' => 'filter']]);
+                $closing = new class ($one) implements \JsonSerializable {
+                    public function __construct(private TalonNativeIndex $index) {}
+
+                    public function jsonSerialize(): string
+                    {
+                        $this->index->close();
+                        return 'active';
+                    }
+                };
+                try {
+                    $one->search('*', ['limit' => $limit, 'filter' => ['status' => $closing]]);
+                    $why = '';
+                } catch (RuntimeException $e) {
+                    $why = $e->getMessage();
+                }
+                assertTrue($why === 'TalonNativeIndex has been closed', "FFI search of an index that its filter closed: {$why}");
+            }
+
+            // A search that is stopped after two seconds is not run again.
+            $one = TalonNativeIndex::openOrCreate($tmpDir . '/slow');
+            $body = 'tea ' . str_repeat('mug ', 500);
+            $one->upsert(array_map(static fn(int $id): array => ['id' => $id, 'body' => $body], range(1, 6000)));
+            $started = microtime(true);
+            try {
+                $one->search('"' . str_repeat('mug ', 200) . 'tea"~32');
+                $why = '';
+            } catch (RuntimeException $e) {
+                $why = $e->getMessage();
+            }
+            $took = microtime(true) - $started;
+            assertTrue(str_contains($why, '`search_timeout_ms`') && $took < 3.5, "FFI stops a search once, after {$took} s: {$why}");
+            $one->close();
 
             // Clone must be prohibited (prevents double-free), non-array filter must fail closed, NUL rejected
             $cloneBlocked = false;

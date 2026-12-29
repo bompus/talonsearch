@@ -1,4 +1,3 @@
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::ops::Deref;
 
 /// A list that is empty in most searches, and then costs no more than a pointer that is copied.
@@ -60,14 +59,4 @@ impl<T> Deref for Few<T> {
     fn deref(&self) -> &[T] {
         self.0.as_deref().map_or(&[], Vec::as_slice)
     }
-}
-
-pub(crate) fn serialize<T: Serialize, S: Serializer>(list: &[T], s: S) -> Result<S::Ok, S::Error> {
-    list.serialize(s)
-}
-
-pub(crate) fn deserialize<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
-    d: D,
-) -> Result<Few<T>, D::Error> {
-    Vec::deserialize(d).map(Few::from)
 }

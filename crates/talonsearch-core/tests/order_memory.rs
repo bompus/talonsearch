@@ -4,7 +4,7 @@
 use serde_json::json;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-use talonsearch_core::{ParsedSearchRequest, SearchRequest, SeveralIndexes, TalonEngine};
+use talonsearch_core::{SearchBody, SearchRequest, SeveralIndexes, TalonEngine};
 
 static NOW: AtomicUsize = AtomicUsize::new(0);
 static MOST: AtomicUsize = AtomicUsize::new(0);
@@ -67,9 +67,8 @@ fn a_long_way_into_an_order_takes_little_memory() {
             })
             .collect();
         let asked = |query: &str, sort: &[&str], offset: u64| -> SearchRequest {
-            let mut asked = json!({ "query": query, "sort": sort, "offset": offset, "limit": 1, "search_timeout_ms": 0 });
-            engines[0].mapper().rewrite_search(&mut asked).unwrap();
-            let asked: ParsedSearchRequest = serde_json::from_value(asked).unwrap();
+            let asked = json!({ "query": query, "sort": sort, "offset": offset, "limit": 1, "search_timeout_ms": 0 });
+            let asked: SearchBody = serde_json::from_value(asked).unwrap();
             asked.into_search_request(engines[0].mapper()).unwrap()
         };
         // To put different texts in order, those of one table are in memory once more.

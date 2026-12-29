@@ -233,9 +233,7 @@ fn one_by_one(query: &QueryKind) -> (FieldMask, Vec<(String, QueryKind)>) {
 #[cfg(test)]
 mod tests {
     use crate::parser::parse_query;
-    use crate::{
-        FieldWeights, IndexSchema, Mapped, ParsedSearchRequest, SearchRequest, TalonEngine,
-    };
+    use crate::{FieldWeights, IndexSchema, Mapped, SearchBody, SearchRequest, TalonEngine};
     use serde_json::{json, Value};
 
     #[test]
@@ -251,9 +249,8 @@ mod tests {
         let schema: IndexSchema = serde_json::from_value(schema).unwrap();
         let engine = TalonEngine::create_empty(&dir, schema).unwrap();
         let ask = |q: &str, filter: Value, explain: bool| -> Value {
-            let mut asked = json!({ "q": q, "filter": filter, "explain": explain });
-            engine.mapper().rewrite_search(&mut asked).unwrap();
-            let asked: ParsedSearchRequest = serde_json::from_value(asked).unwrap();
+            let asked = json!({ "q": q, "filter": filter, "explain": explain });
+            let asked: SearchBody = serde_json::from_value(asked).unwrap();
             let inner =
                 engine.search(&asked.into_search_request(engine.mapper()).unwrap()).unwrap();
             let mapper = std::sync::Arc::clone(engine.mapper());

@@ -2,13 +2,11 @@
 
 use super::values::{self, span, text_of, Values};
 use super::{FieldKind, OwnCount, OwnFields, MAX_VALUES_PER_FIELD};
-use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::borrow::Cow;
 
 /// Which documents a condition lets through, by their values.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum How {
     /// Those with one of the wanted values.
     Any,
@@ -18,8 +16,7 @@ enum How {
     None,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Wanted {
     Texts(Vec<String>),
     /// From a number up to and including another one, each as its bits: JSON has no infinity, and
@@ -38,8 +35,7 @@ impl Wanted {
 }
 
 /// One condition on a field of the caller's own. [`crate::DocMapper::read_filter`] makes them.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct OwnFilter {
     name: String,
     kind: FieldKind,
@@ -398,9 +394,6 @@ mod tests {
             let found = read(name, &given).unwrap();
             let check = |doc: &Value| found.iter().all(|f| f.passes(doc.as_object().unwrap()));
             assert_eq!((check(&doc), check(&none)), (passes, none_passes), "{name}: {given}");
-            let again: Vec<OwnFilter> =
-                serde_json::from_value(serde_json::to_value(&found).unwrap()).unwrap();
-            assert_eq!(again, found, "{given} as JSON");
         }
     }
 

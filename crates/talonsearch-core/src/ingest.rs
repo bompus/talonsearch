@@ -5,14 +5,11 @@ use crate::doc::{DocInput, FilterSpec};
 use crate::mapping::{DocPatch, DocRef, Mapped};
 use crate::own;
 use crate::query::add_live_ids;
-use crate::{
-    default_threads, invalid_input, EngineCore, EngineManifest, EngineSnapshot, SegmentMeta,
-};
+use crate::{default_threads, invalid_input, EngineCore, EngineManifest, EngineSnapshot};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
-use std::io::{self, BufRead};
-use std::ops::Range;
+use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -20,12 +17,6 @@ use std::sync::Arc;
 const DIRECT_SEGMENT_MIN_DOCS: usize = 4_096;
 /// Direct segments are merged once this many have accumulated.
 const DIRECT_SEGMENT_MERGE_AT: usize = 12;
-const IMPORT_BATCH_DOCS: usize = 200_000;
-const IMPORT_BATCH_BYTES: usize = 128 * 1024 * 1024;
-/// Text an import holds at once; a batch is read and parsed in parts of this size.
-const IMPORT_READ_BYTES: usize = 8 * 1024 * 1024;
-/// Lines one thread parses at a time.
-const IMPORT_PARSE_LINES: usize = 64;
 const DELETE_CHUNK: usize = if cfg!(test) { 1_000 } else { 50_000 };
 /// Changes a held sync keeps in memory before it starts writing them.
 const HELD_MAX_BYTES: usize = if cfg!(test) { 1 << 20 } else { 512 << 20 };
@@ -52,7 +43,7 @@ impl io::Write for UpTo<'_> {
     }
 }
 
-fn key_clash(a: &str, b: &str) -> io::Error {
+pub(crate) fn key_clash(a: &str, b: &str) -> io::Error {
     invalid_input(format!("IDs {a:?} and {b:?} have the same hash; change one of them"))
 }
 
@@ -717,85 +708,5 @@ impl EngineCore {
             }
             Ok(out)
         })
-    }
-
-    /// Parses lines of `text` in parallel and appends their documents to `docs` in order.
-    fn parse_lines(
-        &self,
-        text: &str,
-        lines: &[(usize, Range<usize>)],
-        docs: &mut Vec<DocInput>,
-    ) -> io::Result<()> {
-        let parts: Vec<io::Result<Vec<DocInput>>> = lines
-            .par_chunks(IMPORT_PARSE_LINES)
-            .map(|part| {
-                let mut out = Vec::with_capacity(part.len());
-                for (n, at) in part {
-                    self.mapper
-                        .parse_line(&text[at.clone()], &mut out)
-                        .map_err(|e| invalid_input(format!("line {n}: {e}")))?;
-                }
-                Ok(out)
-            })
-            .collect();
-        for part in parts {
-            docs.append(&mut part?);
-        }
-        Ok(())
-    }
-
-    /// Reads NDJSON documents in the caller's field names and writes them in large segments.
-    /// Returns the number of lines imported.
-    pub(crate) fn import_jsonl(&self, mut src: impl BufRead, threads: usize) -> io::Result<usize> {
-        self.ensure_writable()?;
-        let mut total = 0usize;
-        let mut line_no = 0usize;
-        let mut text = String::new();
-        // Line number and place in `text` of each line that is not blank.
-        let mut lines: Vec<(usize, Range<usize>)> = Vec::new();
-        let mut done = false;
-        while !done {
-            let mut docs: Vec<DocInput> = Vec::new();
-            let mut parsed = Ok(());
-            let (mut count, mut bytes) = (0usize, 0usize);
-            // A line can hold many documents.
-            while !done && count.max(docs.len()) < IMPORT_BATCH_DOCS && bytes < IMPORT_BATCH_BYTES {
-                lines.clear();
-                while count < IMPORT_BATCH_DOCS
-                    && bytes < IMPORT_BATCH_BYTES
-                    && text.len() < IMPORT_READ_BYTES
-                {
-                    let start = text.len();
-                    if src.read_line(&mut text)? == 0 {
-                        done = true;
-                        break;
-                    }
-                    line_no += 1;
-                    if text[start..].trim().is_empty() {
-                        text.truncate(start);
-                    } else {
-                        count += 1;
-                        bytes += text.len() - start;
-                        lines.push((line_no, start..text.len()));
-                    }
-                }
-                // Text that cannot be read is reported before a bad document in the same batch.
-                if parsed.is_ok() {
-                    parsed = self.parse_lines(&text, &lines, &mut docs);
-                }
-                // Keeps the usual size, not that of one very long line.
-                text.clear();
-                text.shrink_to(2 * IMPORT_READ_BYTES);
-            }
-            parsed?;
-            if docs.is_empty() {
-                continue;
-            }
-            total += docs.len();
-            let _w = self.write_lock.lock();
-            self.check_key_collisions(&docs)?;
-            let _: SegmentMeta = self.ingest_segment_locked(&docs, threads.max(1))?;
-        }
-        Ok(total)
     }
 }

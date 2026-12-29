@@ -42,9 +42,9 @@ use talonsearch_core::schema::IndexSchema;
 use talonsearch_core::segment::SegmentMeta;
 use talonsearch_core::{
     default_threads, delete_index, is_damaged, is_search_timeout, meant_option, push_number,
-    read_json, read_json_object, spelling_hint, write_answer, ArrivingBatch, CompleteBody,
-    Deadline, DocMapper, DocPatch, DocRef, Mapped, SearchBody, SearchResponse, SyncReport,
-    TalonEngine, DEFAULT_SEARCH_TIMEOUT_MS,
+    read_asked, read_json, read_json_object, spelling_hint, write_answer, ArrivingBatch,
+    CompleteBody, Deadline, DocMapper, DocPatch, DocRef, Mapped, SearchBody, SearchResponse,
+    SyncReport, TalonEngine, DEFAULT_SEARCH_TIMEOUT_MS,
 };
 
 const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
@@ -695,29 +695,6 @@ enum MultiSearchBody {
     Bare(Vec<SearchBody>),
 }
 
-/// Parses a JSON body with the typed reader, falling back to one that translates the caller's
-/// field names. Indexes with their own field names always take the second path.
-fn parse_search_json<T: serde::de::DeserializeOwned>(
-    body: &[u8],
-    mapper: &DocMapper,
-    rewrite: impl Fn(&mut Value) -> Result<(), String>,
-) -> Result<T, String> {
-    if mapper.is_plain() {
-        if let Ok(v) = serde_json::from_slice(body) {
-            return Ok(v);
-        }
-    }
-    let mut v = read_json(body).map_err(|e| e.to_string())?;
-    // Only for the error: a plain index reads most right searches above.
-    let given = mapper.is_plain().then(|| v.clone());
-    rewrite(&mut v)?;
-    if given.is_some_and(|given| given == v) {
-        // Nothing was translated, so the text has the same error, with its line and column.
-        return serde_json::from_slice(body).map_err(|e| e.to_string());
-    }
-    serde_json::from_value(v).map_err(|e| e.to_string())
-}
-
 fn msearch_items(v: &mut Value) -> impl Iterator<Item = (usize, &mut Value)> {
     let items = match v {
         Value::Object(o) => o.get_mut("requests").and_then(Value::as_array_mut),
@@ -728,22 +705,16 @@ fn msearch_items(v: &mut Value) -> impl Iterator<Item = (usize, &mut Value)> {
 }
 
 /// Says what is wrong with the first request of a batch that cannot be read, as for a single one.
-fn wrong_msearch_request(body: &[u8], mapper: &DocMapper) -> Option<String> {
-    let mut v = read_json(body).ok()?;
+fn wrong_msearch_request(body: &[u8]) -> Option<String> {
+    let mut v = match read_json(body) {
+        Ok(v) => v,
+        Err(e) => return Some(format!("invalid msearch JSON: {e}")),
+    };
     let mut items = msearch_items(&mut v).take(MAX_MSEARCH_BATCH);
     items.find_map(|(i, item)| {
-        let read = mapper
-            .rewrite_search(item)
-            .and_then(|()| SearchBody::deserialize(&*item).map(drop).map_err(|e| e.to_string()));
+        let read = SearchBody::deserialize(&*item).map(drop).map_err(|e| e.to_string());
         Some(format!("msearch requests[{i}]: {}", bad_search(&read.err()?)))
     })
-}
-
-fn rewrite_msearch(mapper: &DocMapper, v: &mut Value) -> Result<(), String> {
-    for (i, item) in msearch_items(v) {
-        mapper.rewrite_search(item).map_err(|e| format!("msearch requests[{i}]: {e}"))?;
-    }
-    Ok(())
 }
 
 fn bad_search(error: &str) -> String {
@@ -760,19 +731,17 @@ pub fn parse_http_search_body(body: &[u8], mapper: &DocMapper) -> Result<SearchR
     if let Some(list) = lists::too_long(body) {
         return Err(list.to_string());
     }
-    let flat: SearchBody = parse_search_json(body, mapper, |v| mapper.rewrite_search(v))
-        .map_err(|e| bad_search(&e))?;
+    let flat: SearchBody = read_asked(body).map_err(|e| bad_search(&e))?;
     flat.into_search_request(mapper)
 }
 
 /// Reads the body of `POST /indexes/:name/complete`.
 fn parse_complete_body(body: &[u8], mapper: &DocMapper) -> Result<CompleteRequest, String> {
-    let body: CompleteBody = parse_search_json(body, mapper, |v| mapper.rewrite_search(v))
-        .map_err(|e| {
-            let what = spelling_hint(&e)
-                .unwrap_or_else(|| format!("{e}. Expected {{\"q\":\"...\",\"limit\":5}}"));
-            format!("invalid completion JSON: {what}")
-        })?;
+    let body: CompleteBody = read_asked(body).map_err(|e| {
+        let what = spelling_hint(&e)
+            .unwrap_or_else(|| format!("{e}. Expected {{\"q\":\"...\",\"limit\":5}}"));
+        format!("invalid completion JSON: {what}")
+    })?;
     body.into_complete_request(mapper)
 }
 
@@ -897,9 +866,7 @@ pub(crate) fn read_query_string<T: serde::de::DeserializeOwned>(
         );
     }
     asked.insert("filter".to_owned(), Value::Object(filter));
-    let mut asked = Value::Object(asked);
-    mapper.rewrite_search(&mut asked)?;
-    serde_json::from_value(asked).map_err(|e| e.to_string())
+    serde_json::from_value(Value::Object(asked)).map_err(|e| e.to_string())
 }
 
 fn write_json_err(buf: &mut Vec<u8>, code: &str, msg: &str) {
@@ -2448,12 +2415,10 @@ fn dispatch_http(
                 write_json_err(json_buf, list.code(), &list.to_string());
                 return refuse(reg);
             }
-            let parsed: MultiSearchBody = match parse_search_json(body, mapper, |v| {
-                rewrite_msearch(mapper, v)
-            }) {
+            let parsed: MultiSearchBody = match read_asked(body) {
                 Ok(m) => m,
                 Err(e) => {
-                    let why = wrong_msearch_request(body, mapper).unwrap_or_else(|| {
+                    let why = wrong_msearch_request(body).unwrap_or_else(|| {
                         format!(
                             "invalid msearch JSON: {e}. Expected {{\"requests\":[...]}} or a JSON array"
                         )
@@ -3292,11 +3257,12 @@ mod tests {
                 parse_http_search_body(search.as_bytes(), &mapper).unwrap_err(),
                 parse_complete_body(format!(r#"{{"q":"a",{filter}}}"#).as_bytes(), &mapper)
                     .unwrap_err(),
-                parse_search_json::<MultiSearchBody>(batch.as_bytes(), &mapper, |v| {
-                    rewrite_msearch(&mapper, v)
-                })
-                .err()
-                .unwrap(),
+                match read_asked(batch.as_bytes()).unwrap() {
+                    MultiSearchBody::Wrapped { mut requests }
+                    | MultiSearchBody::Bare(mut requests) => {
+                        requests.remove(0).into_search_request(&mapper).unwrap_err()
+                    }
+                },
             ] {
                 assert!(error.contains(&format!("unknown filter field `{name}`")), "{error}");
             }
@@ -3338,6 +3304,14 @@ mod tests {
             assert!(ask(false, path, &number).0.starts_with("20"), "{path}");
             let text = body.replace('F', r#"{"code":"9007199254740992"}"#);
             assert!(ask(true, path, &text).0.starts_with("20"), "{path}");
+            // What is left of a filter that went missing must not find everything.
+            let (status, said) = ask(false, path, &body.replace('F', "null"));
+            let why = "`filter` must be an object, not null";
+            assert!(status.starts_with("400") && said.contains(why), "{path}: {status} {said}");
+            let without = body.replace(r#","filter":F"#, "").replace(r#""filter":F"#, "");
+            for all in [without, body.replace('F', "{}")] {
+                assert!(ask(false, path, &all).0.starts_with("20"), "{path}, {all}");
+            }
         }
         drop(reg);
         let _ = fs::remove_dir_all(&dir);

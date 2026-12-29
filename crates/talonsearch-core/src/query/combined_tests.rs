@@ -590,7 +590,7 @@ impl World {
                 SearchRequest { need_exact_total: exact, need_facets: facets, ..req.clone() };
             let found = self.engine.search(&asked).unwrap();
             let hits: Vec<_> = found.hits.iter().map(|h| (h.id, h.score)).collect();
-            let text = || serde_json::to_string(&asked).unwrap();
+            let text = || format!("{asked:?}");
             assert_eq!(
                 hits.iter().map(|h| h.0).collect::<Vec<_>>(),
                 page.iter().map(|h| h.0.id).collect::<Vec<_>>(),
@@ -640,7 +640,7 @@ impl World {
     /// that matches looked for it.
     fn check_explained(&self, req: &SearchRequest, plain: &SearchResponse) {
         let found = self.engine.search(req).unwrap();
-        let text = || serde_json::to_string(req).unwrap();
+        let text = || format!("{req:?}");
         // In another order than by score, some searches give every hit the score 1.
         let by_score = req.sort_by == SortBy::Relevance;
         let score = |score: f32| if by_score { score } else { 1.0 };

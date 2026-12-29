@@ -8,7 +8,7 @@
 //! Safety guarantees across the JS/Node boundary:
 //! - Engine handles are opaque `napi_external` values wrapping `RwLock<Option<TalonEngine>>` with
 //!   a GC finalizer (impossible to forge from JS, idempotent double-close, no leak on GC).
-//! - `searchCustomer` verifies exact TypedArray element types (`BigUint64Array` / `Float32Array`) and
+//! - `searchFiltered` verifies exact TypedArray element types (`BigUint64Array` / `Float32Array`) and
 //!   lengths before writing a single byte.
 //! - Every callback catches Rust panics (`catch_unwind`) and turns them into JS exceptions.
 
@@ -27,7 +27,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 use std::ptr;
 use std::sync::OnceLock;
-use talonsearch_core::{default_threads, SeveralIndexes, TalonEngine, MAX_INDEXES};
+use talonsearch_core::{default_threads, IndexSchema, SeveralIndexes, TalonEngine, MAX_INDEXES};
 
 type NapiEnv = *mut c_void;
 type NapiValue = *mut c_void;
@@ -166,13 +166,7 @@ unsafe fn fns() -> &'static NapiFns {
 unsafe fn throw_msg(env: NapiEnv, msg: &str) -> NapiValue {
     let clean =
         CString::new(msg.replace('\0', " ")).unwrap_or_else(|_| c"talonsearch error".to_owned());
-    // The only error that a program has to tell from others by its code here.
-    let code = if msg.contains(" ms (`search_timeout_ms`)") {
-        c"search_timeout".as_ptr()
-    } else {
-        ptr::null()
-    };
-    (fns().throw_error)(env, code, clean.as_ptr());
+    (fns().throw_error)(env, ptr::null(), clean.as_ptr());
     ptr::null_mut()
 }
 
@@ -265,16 +259,33 @@ unsafe fn read_string(env: NapiEnv, val: NapiValue) -> Option<String> {
     with_utf8_str(env, val, ToOwned::to_owned)
 }
 
-unsafe fn read_optional_string(env: NapiEnv, val: NapiValue) -> Option<String> {
-    if val.is_null() {
-        return None;
-    }
-    let mut ty = 0;
-    if (fns().typeof_value)(env, val, &mut ty) != NAPI_OK || ty == NAPI_NULL || ty == NAPI_UNDEFINED
+/// `None` for null and undefined, and an error that is thrown for any other value that is no text.
+unsafe fn read_optional_string(
+    env: NapiEnv,
+    val: NapiValue,
+    name: &str,
+) -> Result<Option<String>, NapiValue> {
+    let mut ty = NAPI_UNDEFINED;
+    if val.is_null()
+        || (fns().typeof_value)(env, val, &mut ty) == NAPI_OK
+            && (ty == NAPI_NULL || ty == NAPI_UNDEFINED)
     {
-        return None;
+        return Ok(None);
     }
-    read_string(env, val)
+    let text = read_string(env, val);
+    text.map(Some).ok_or_else(|| throw_type_msg(env, &format!("{name} must be a string or null")))
+}
+
+/// The settings of a new index, or what the call returns when they are wrong.
+unsafe fn read_schema(env: NapiEnv, val: Option<&NapiValue>) -> Result<IndexSchema, NapiValue> {
+    let raw = match val {
+        Some(&val) => read_optional_string(env, val, "schemaJson")?,
+        None => None,
+    };
+    parse_schema_str(raw.as_deref()).map_err(|e| {
+        set_last_error(e);
+        napi_null(env)
+    })
 }
 
 unsafe fn read_u32(env: NapiEnv, val: NapiValue) -> Option<u32> {
@@ -340,13 +351,9 @@ unsafe extern "C" fn cb_create_empty(env: NapiEnv, info: NapiCallbackInfo) -> Na
         let Some(dir) = (argc >= 1).then(|| read_string(env, argv[0])).flatten() else {
             return throw_msg(env, "createEmpty: indexDir must be a string");
         };
-        let schema_raw = (argc >= 2).then(|| read_optional_string(env, argv[1])).flatten();
-        let schema = match parse_schema_str(schema_raw.as_deref()) {
-            Ok(s) => s,
-            Err(e) => {
-                set_last_error(e);
-                return napi_null(env);
-            }
+        let schema = match read_schema(env, argv[..argc.min(argv.len())].get(1)) {
+            Ok(schema) => schema,
+            Err(answer) => return answer,
         };
         wrap_engine_result(env, TalonEngine::create_empty(Path::new(&dir), schema))
     })
@@ -360,13 +367,9 @@ unsafe extern "C" fn cb_open_or_create(env: NapiEnv, info: NapiCallbackInfo) -> 
         let Some(dir) = (argc >= 1).then(|| read_string(env, argv[0])).flatten() else {
             return throw_msg(env, "openOrCreate: indexDir must be a string");
         };
-        let schema_raw = (argc >= 2).then(|| read_optional_string(env, argv[1])).flatten();
-        let schema = match parse_schema_str(schema_raw.as_deref()) {
-            Ok(s) => s,
-            Err(e) => {
-                set_last_error(e);
-                return napi_null(env);
-            }
+        let schema = match read_schema(env, argv[..argc.min(argv.len())].get(1)) {
+            Ok(schema) => schema,
+            Err(answer) => return answer,
         };
         wrap_engine_result(env, TalonEngine::open_or_create(Path::new(&dir), schema))
     })
@@ -383,18 +386,14 @@ unsafe extern "C" fn cb_build_and_open(env: NapiEnv, info: NapiCallbackInfo) -> 
         let Some(dir) = (argc >= 2).then(|| read_string(env, argv[1])).flatten() else {
             return throw_msg(env, "buildAndOpen: indexDir must be a string");
         };
-        let schema_raw = (argc >= 3).then(|| read_optional_string(env, argv[2])).flatten();
+        let schema = match read_schema(env, argv[..argc.min(argv.len())].get(2)) {
+            Ok(schema) => schema,
+            Err(answer) => return answer,
+        };
         let threads = (argc >= 4)
             .then(|| read_u32(env, argv[3]))
             .flatten()
             .map_or_else(default_threads, |t| if t == 0 { default_threads() } else { t as usize });
-        let schema = match parse_schema_str(schema_raw.as_deref()) {
-            Ok(s) => s,
-            Err(e) => {
-                set_last_error(e);
-                return napi_null(env);
-            }
-        };
         wrap_engine_result(
             env,
             TalonEngine::build_and_open_with_schema(
@@ -447,14 +446,14 @@ unsafe extern "C" fn cb_open_read_only_live(env: NapiEnv, info: NapiCallbackInfo
 
 unsafe extern "C" fn cb_search_fast(env: NapiEnv, info: NapiCallbackInfo) -> NapiValue {
     guard_napi(env, || {
-        let Some((argv, argc)) = get_args::<8>(env, info) else {
-            return throw_msg(env, "searchCustomer: invalid arguments");
+        let Some((argv, argc)) = get_args::<9>(env, info) else {
+            return throw_msg(env, "searchFiltered: invalid arguments");
         };
-        if argc < 8 {
-            return throw_msg(env, "searchCustomer: expected 8 arguments");
+        if argc < 9 {
+            return throw_msg(env, "searchFiltered: expected 9 arguments");
         }
         let Some(ext) = read_external(env, argv[0]) else {
-            return throw_type_msg(env, "searchCustomer: invalid or forged index handle");
+            return throw_type_msg(env, "searchFiltered: invalid or forged index handle");
         };
         let limit = read_u32(env, argv[2]).unwrap_or(20);
         let flags = read_u32(env, argv[3]).unwrap_or(0);
@@ -466,7 +465,7 @@ unsafe extern "C" fn cb_search_fast(env: NapiEnv, info: NapiCallbackInfo) -> Nap
             (ptr::null_mut(), ptr::null_mut(), ptr::null_mut());
         if (fns().get_typedarray_info)(
             env,
-            argv[5],
+            argv[6],
             &mut ids_ty,
             &mut ids_len,
             &mut ids_ptr,
@@ -475,7 +474,7 @@ unsafe extern "C" fn cb_search_fast(env: NapiEnv, info: NapiCallbackInfo) -> Nap
         ) != NAPI_OK
             || (fns().get_typedarray_info)(
                 env,
-                argv[6],
+                argv[7],
                 &mut scores_ty,
                 &mut scores_len,
                 &mut scores_ptr,
@@ -484,7 +483,7 @@ unsafe extern "C" fn cb_search_fast(env: NapiEnv, info: NapiCallbackInfo) -> Nap
             ) != NAPI_OK
             || (fns().get_typedarray_info)(
                 env,
-                argv[7],
+                argv[8],
                 &mut total_ty,
                 &mut total_len,
                 &mut total_ptr,
@@ -492,7 +491,7 @@ unsafe extern "C" fn cb_search_fast(env: NapiEnv, info: NapiCallbackInfo) -> Nap
                 ptr::null_mut(),
             ) != NAPI_OK
         {
-            return throw_type_msg(env, "searchCustomer: output buffers must be typed arrays");
+            return throw_type_msg(env, "searchFiltered: output buffers must be typed arrays");
         }
         if ids_ty != NAPI_BIGUINT64_ARRAY
             || scores_ty != NAPI_FLOAT32_ARRAY
@@ -500,7 +499,7 @@ unsafe extern "C" fn cb_search_fast(env: NapiEnv, info: NapiCallbackInfo) -> Nap
         {
             return throw_type_msg(
                 env,
-                "searchCustomer: expected BigUint64Array (outIds), Float32Array (outScores), BigUint64Array (outTotal)",
+                "searchFiltered: expected BigUint64Array (outIds), Float32Array (outScores), BigUint64Array (outTotal)",
             );
         }
         let lim = (limit as usize).clamp(1, FAST_MAX_LIMIT);
@@ -511,17 +510,21 @@ unsafe extern "C" fn cb_search_fast(env: NapiEnv, info: NapiCallbackInfo) -> Nap
             || scores_ptr.is_null()
             || total_ptr.is_null()
         {
-            return throw_msg(env, "searchCustomer: output typed arrays are too small");
+            return throw_msg(env, "searchFiltered: output typed arrays are too small");
         }
 
         let guard = ext.slot.read();
         let Some(engine) = guard.as_ref() else {
-            return throw_msg(env, "searchCustomer: TalonNativeIndex has been closed");
+            return throw_msg(env, "searchFiltered: TalonNativeIndex has been closed");
         };
         let ids_slice = std::slice::from_raw_parts_mut(ids_ptr.cast::<u64>(), lim);
         let scores_slice = std::slice::from_raw_parts_mut(scores_ptr.cast::<f32>(), lim);
         let total_ref = &mut *total_ptr.cast::<u64>();
 
+        let filter = match read_optional_string(env, argv[5], "searchFiltered: filter") {
+            Ok(filter) => filter,
+            Err(answer) => return answer,
+        };
         let Some(count) = with_utf8_str(env, argv[1], |q_str| {
             run_search_fast(
                 engine,
@@ -529,16 +532,18 @@ unsafe extern "C" fn cb_search_fast(env: NapiEnv, info: NapiCallbackInfo) -> Nap
                 limit,
                 flags,
                 customer,
+                filter.as_deref(),
                 ids_slice,
                 scores_slice,
                 total_ref,
             )
         }) else {
-            return throw_msg(env, "searchCustomer: query must be a string");
+            return throw_msg(env, "searchFiltered: query must be a string");
         };
         let count = match count {
             Ok(n) => n,
-            Err(e) => return throw_msg(env, &e),
+            // The client reads it as it reads every answer.
+            Err(e) => return text_value(env, e.as_bytes()),
         };
         let mut out = ptr::null_mut();
         let _ = (fns().create_uint32)(env, count, &mut out);
@@ -725,7 +730,7 @@ pub unsafe extern "C" fn napi_register_module_v1(env: NapiEnv, exports: NapiValu
         (c"openReadOnlyLive", cb_open_read_only_live),
         // Like the C function, it gets a new name when its arguments change. The client asks for the name that it
         // knows, so another version is refused when it is loaded.
-        (c"searchCustomer", cb_search_fast),
+        (c"searchFiltered", cb_search_fast),
         (c"execJson", cb_exec_json),
         (c"execJsonSeveral", cb_exec_json_several),
         (c"searchIds", cb_search_ids),

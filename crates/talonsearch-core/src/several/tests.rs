@@ -363,7 +363,7 @@ impl Same {
                     all.mapper().read_search(json!({ "facets": facets[rng.below(3)] })).facets;
             }
             req.search_timeout_ms = Some(0);
-            let context = || format!("{state}: {}", serde_json::to_string(&req).unwrap());
+            let context = || format!("{state}: {req:?}");
             // A cursor over several indexes says which one the hit is from.
             let mut of_all = req.clone();
             if !of_all.after.is_empty() {
@@ -530,7 +530,7 @@ fn several_indexes_answer_as_one_with_their_segments() {
             let got = all.search(&req).unwrap();
             found += usize::from(!got.hits.is_empty());
             let want = execute_corrected(&one, &schema, &req, false, false).unwrap();
-            let context = || format!("seed {seed}: {}", serde_json::to_string(&req).unwrap());
+            let context = || format!("seed {seed}: {req:?}");
             assert_eq!(answer(&req, got), answer(&req, want), "{}", context());
         }
     }

@@ -9,6 +9,7 @@ use crate::dict::{build_dicts, TermDict, TermMeta};
 use crate::doc::{deserialize_null_default, DocInput, FilterSpec};
 use crate::infix::InfixDict;
 use crate::maintenance::with_own_threads;
+use crate::mapping::{DocMapper, Places};
 use crate::memtable::{canonical_key, CanonicalKey};
 use crate::own::file::OwnFile;
 use crate::own::{self, sort_key_of, DiskOrder, SortKey, Table};
@@ -25,10 +26,10 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::fs::{self, File};
 use std::hash::{BuildHasher, Hash, Hasher};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufRead, BufWriter, Read, Seek, Write};
 use std::ops::{Deref, Range};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -53,6 +54,8 @@ const ONE_BY_ONE_WITHOUT_SUMS: [u8; 4] = *b"TDS1";
 /// Keeps compaction peak RAM strictly bounded at O(1 wave) even on 10M+ document indexes,
 /// while compacting <= 400K-doc indexes into a single optimal segment.
 pub const COMPACT_WAVE_MAX_DOCS: usize = 400_000;
+/// So many places of documents need no look at how many are for the same ones.
+const FEW_KEYS: usize = 16 * 1024;
 const WAVE_TARGET_BYTES: usize = 256 * 1024 * 1024;
 const TOMBSTONE_DELTA_LIMIT: usize = 256;
 
@@ -343,12 +346,12 @@ impl ChunkPosting {
 }
 
 /// As JSON, a document of an index without settings.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct DocInputBorrowed<'a> {
-    id: u64,
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields, remote = "Self")]
+pub(crate) struct DocInputBorrowed<'a> {
+    pub(crate) id: u64,
     #[serde(skip)]
-    tenant_id: u32,
+    pub(crate) tenant_id: u32,
     #[serde(skip)]
     category: Cow<'a, str>,
     #[serde(skip)]
@@ -356,16 +359,18 @@ struct DocInputBorrowed<'a> {
     #[serde(skip)]
     year: u32,
     #[serde(skip)]
-    code: Cow<'a, str>,
+    pub(crate) code: Cow<'a, str>,
     #[serde(default, borrow, deserialize_with = "deserialize_null_default")]
-    title: Cow<'a, str>,
+    pub(crate) title: Cow<'a, str>,
     #[serde(default, borrow, deserialize_with = "deserialize_null_default")]
-    body: Cow<'a, str>,
+    pub(crate) body: Cow<'a, str>,
     #[serde(skip)]
-    key: Cow<'a, str>,
+    pub(crate) key: Cow<'a, str>,
     #[serde(skip)]
-    extra: Cow<'a, str>,
+    pub(crate) extra: Cow<'a, str>,
 }
+
+crate::json::only_from_an_object!(DocInputBorrowed<'de>);
 
 impl<'a> DocInputBorrowed<'a> {
     fn from_doc(d: &'a DocInput) -> Self {
@@ -380,6 +385,21 @@ impl<'a> DocInputBorrowed<'a> {
             body: Cow::Borrowed(&d.body),
             key: Cow::Borrowed(&d.key),
             extra: Cow::Borrowed(&d.extra),
+        }
+    }
+
+    pub(crate) fn into_owned(self) -> DocInput {
+        DocInput {
+            id: self.id,
+            tenant_id: self.tenant_id,
+            category: self.category.into_owned(),
+            status: self.status.into_owned(),
+            year: self.year,
+            code: self.code.into_owned(),
+            title: self.title.into_owned(),
+            body: self.body.into_owned(),
+            key: self.key.into_owned(),
+            extra: self.extra.into_owned(),
         }
     }
 
@@ -506,7 +526,7 @@ impl<V> ArenaStrMap<V> {
 /// The stored documents of a chunk, and what filters need of them.
 struct ChunkDocs {
     doc_ids: Vec<u64>,
-    docstore_bytes: Vec<u8>,
+    docstore: PackedDocs,
     docstore_blocks: Vec<(u64, u32)>,
     tenants: FxHashMap<u32, Vec<u32>>,
     statuses: FxHashMap<String, Vec<u32>>,
@@ -514,6 +534,63 @@ struct ChunkDocs {
     years: FxHashMap<u32, Vec<u32>>,
     /// The own fields, if the index has some.
     own: Option<Box<Table>>,
+}
+
+/// The blocks of a chunk for `docstore.bin`. An import has the words and the lines of all chunks in memory
+/// too, so these wait in a file.
+#[derive(Default)]
+struct PackedDocs {
+    /// Those that are not in the file.
+    bytes: Vec<u8>,
+    /// Where the file goes, if there can be one.
+    path: Option<PathBuf>,
+    /// It is made when there is enough for it.
+    file: Option<File>,
+    in_file: u64,
+}
+
+impl PackedDocs {
+    const PIECE: usize = 1 << 20;
+
+    /// The name of the file for the chunk that begins with this document.
+    fn aside(first: usize) -> String {
+        format!("docstore.{first}")
+    }
+
+    fn is_aside(name: &str) -> bool {
+        name.strip_prefix("docstore.").is_some_and(|first| first.parse::<usize>().is_ok())
+    }
+
+    fn len(&self) -> u64 {
+        self.in_file + self.bytes.len() as u64
+    }
+
+    fn put_aside(&mut self) -> io::Result<()> {
+        let Some(path) = self.path.as_ref().filter(|_| self.bytes.len() >= Self::PIECE) else {
+            return Ok(());
+        };
+        if self.file.is_none() {
+            let mut how = File::options();
+            self.file = Some(how.read(true).write(true).create_new(true).open(path)?);
+        }
+        if let Some(file) = &mut self.file {
+            file.write_all(&self.bytes)?;
+        }
+        self.in_file += self.bytes.len() as u64;
+        self.bytes.clear();
+        Ok(())
+    }
+
+    /// Writes all of them, and removes the file.
+    fn move_to(self, out: &mut BufWriter<File>) -> io::Result<()> {
+        if let (Some(mut file), Some(path)) = (self.file, self.path) {
+            file.rewind()?;
+            io::copy(&mut file, out)?;
+            drop(file);
+            fs::remove_file(path)?;
+        }
+        out.write_all(&self.bytes)
+    }
 }
 
 /// The words of a chunk of documents, or of a segment that is merged.
@@ -817,6 +894,11 @@ pub(crate) fn reserve_segment(root_dir: &Path, next_seg_id: &AtomicU64) -> io::R
     }
 }
 
+/// Whether a file of a segment has this name, or one that an import leaves when it fails.
+pub(crate) fn can_be_in_segment(name: &str) -> bool {
+    SEGMENT_FILES.contains(&name) || PackedDocs::is_aside(name)
+}
+
 /// Whether a directory can be an unfinished or unused segment: every file in it has a segment
 /// file's name, and the last one written is there only with the first.
 pub(crate) fn looks_like_segment_dir(dir: &Path) -> bool {
@@ -824,12 +906,17 @@ pub(crate) fn looks_like_segment_dir(dir: &Path) -> bool {
         return false;
     };
     let mut names = files.map(|f| f.map(|f| f.file_name().to_string_lossy().into_owned()));
-    names.all(|n| n.is_ok_and(|n| SEGMENT_FILES.contains(&n.as_str())))
+    names.all(|n| n.is_ok_and(|n| can_be_in_segment(&n)))
         && (!dir.join("meta.json").exists() || dir.join("postings.bin").exists())
 }
 
 /// Deletes a segment, but nothing else that may be in its directory.
 pub(crate) fn remove_segment_dir(dir: &Path) {
+    for file in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if PackedDocs::is_aside(&file.file_name().to_string_lossy()) {
+            let _ = fs::remove_file(file.path());
+        }
+    }
     // Backwards, so that what is left after a crash still looks like a segment.
     for name in SEGMENT_FILES.iter().rev() {
         let _ = fs::remove_file(dir.join(name));
@@ -921,7 +1008,175 @@ pub fn build_segments_from_jsonl(
     num_threads: usize,
 ) -> io::Result<Vec<(String, SegmentMeta)>> {
     fs::create_dir_all(root_dir)?;
-    let mut waves = Waves::open(jsonl_path, WAVE_TARGET_BYTES, sort_keys)?;
+    // `PlainLines` only reads whole numbers as IDs and single texts.
+    if !schema.fields.is_given() {
+        return build_from_lines(
+            &PlainLines,
+            jsonl_path,
+            root_dir,
+            first_seg_id,
+            schema,
+            num_threads,
+        );
+    }
+    let mapper = DocMapper::new(schema);
+    let lines = Listed(&mapper, Places::new(&mapper));
+    build_from_lines(&lines, jsonl_path, root_dir, first_seg_id, schema, num_threads)
+        // The threads know no numbers of lines, and one can be ahead of the one with the first error.
+        .map_err(|e| {
+            // An error of the disk stays what it is.
+            let is_wrong_line = e.kind() == io::ErrorKind::InvalidInput;
+            is_wrong_line.then(|| lines.first_error(jsonl_path)).flatten().unwrap_or(e)
+        })
+}
+
+/// How the lines of a file are read.
+trait ReadLines: Sync {
+    /// What decides where a document goes, before its ID.
+    type Order: Copy + Ord + Send + Sync;
+
+    /// Where the documents of a line are in it, with their IDs and what decides where they go.
+    fn places(
+        &self,
+        line: &[u8],
+        add: impl FnMut(u64, Self::Order, Range<usize>),
+    ) -> io::Result<()>;
+
+    fn read<'a>(&self, doc: &'a [u8]) -> io::Result<DocInputBorrowed<'a>>;
+
+    /// The most documents of a wave.
+    const MOST_DOCS: usize = usize::MAX;
+
+    /// Reads a document that a later one replaces, with all checks, and gives its ID if that is a text.
+    fn check(&self, doc: &[u8]) -> io::Result<String> {
+        self.read(doc).map(|_| String::new())
+    }
+}
+
+/// Of an index without settings: a document on each line.
+struct PlainLines;
+
+impl ReadLines for PlainLines {
+    type Order = ();
+
+    fn places(&self, line: &[u8], mut add: impl FnMut(u64, (), Range<usize>)) -> io::Result<()> {
+        if !line.iter().all(|&b| b <= b' ') {
+            let id = match leading_id(line) {
+                Some(id) => id,
+                None => serde_json::from_slice::<IdOfLine>(line).map_err(wrong_line)?.id,
+            };
+            add(id, (), 0..line.len());
+        }
+        Ok(())
+    }
+
+    fn read<'a>(&self, doc: &'a [u8]) -> io::Result<DocInputBorrowed<'a>> {
+        serde_json::from_slice(doc).map_err(wrong_line)
+    }
+}
+
+/// Of an index with a list of fields: a document or an array of them on each line.
+struct Listed<'m>(&'m DocMapper, Places<'m>);
+
+impl Listed<'_> {
+    /// Where a document goes that `Places` cannot read, because of a number that needs a closer look.
+    fn place_of(&self, text: &[u8]) -> io::Result<(u64, (u32, SortKey))> {
+        let (doc, fields) = (self.read(text)?, self.0.fields());
+        let own = sort_key_of(&fields.own, fields.disk_places(), &doc.extra);
+        Ok((doc.id, (doc.tenant_id, own)))
+    }
+
+    /// The error of the first line that is wrong, which it names.
+    fn first_error(&self, path: &Path) -> Option<io::Error> {
+        let mut lines = io::BufReader::new(crate::source::open_unpacked(path).ok()?);
+        let mut line = Vec::new();
+        for number in 1.. {
+            line.clear();
+            let mut part = lines.by_ref().take(crate::source::LONGEST as u64 + 1);
+            if part.read_until(b'\n', &mut line).ok()? == 0 {
+                break;
+            }
+            if line.len() > crate::source::LONGEST {
+                return Some(crate::invalid_input(format!(
+                    "line {number}: {}",
+                    crate::source::TOO_LONG
+                )));
+            }
+            let read = std::str::from_utf8(&line).map_err(|e| e.to_string());
+            let read = read.and_then(|line| match line.trim() {
+                "" => Ok(()),
+                line => self.0.check_line(line.as_bytes()),
+            });
+            if let Err(why) = read {
+                return Some(crate::invalid_input(format!("line {number}: {why}")));
+            }
+        }
+        None
+    }
+}
+
+impl ReadLines for Listed<'_> {
+    type Order = (u32, SortKey);
+
+    fn places(
+        &self,
+        line: &[u8],
+        mut add: impl FnMut(u64, Self::Order, Range<usize>),
+    ) -> io::Result<()> {
+        let from = line.len() - line.trim_ascii_start().len();
+        let end = line.trim_ascii_end().len().max(from);
+        let mut one = |at: Range<usize>| {
+            let text = &line[at.clone()];
+            let (id, order) = self.1.read(text).or_else(|_| self.place_of(text))?;
+            add(id, order, at);
+            Ok(())
+        };
+        match &line[from..end] {
+            [b'{', ..] => one(from..end),
+            [b'[', list @ .., b']'] if !list.trim_ascii().is_empty() => {
+                let mut done = Ok(());
+                crate::mapping::list_items(list, |at| {
+                    if done.is_ok() {
+                        done = one(from + 1 + at.start..from + 1 + at.end);
+                    }
+                })
+                .ok_or_else(|| crate::invalid_input("no list"))?;
+                done
+            }
+            [b'[', .., b']'] => Ok(()),
+            other if std::str::from_utf8(other).is_ok_and(|text| text.trim().is_empty()) => Ok(()),
+            _ => Err(crate::invalid_input("no document")),
+        }
+    }
+
+    fn read<'a>(&self, doc: &'a [u8]) -> io::Result<DocInputBorrowed<'a>> {
+        // The table of own fields looks at their values.
+        let read = self
+            .0
+            .read_text(doc, true)
+            .or_else(|_| self.0.parse_one(doc).map(DocInputBorrowed::from_owned));
+        read.map_err(crate::invalid_input)
+    }
+
+    // Own fields take memory beside the text, also of documents that have hardly any.
+    const MOST_DOCS: usize = COMPACT_WAVE_MAX_DOCS;
+
+    fn check(&self, doc: &[u8]) -> io::Result<String> {
+        let read = self.0.read_text(doc, false).map(DocInputBorrowed::into_owned);
+        read.or_else(|_| self.0.parse_one(doc)).map(|doc| doc.key).map_err(crate::invalid_input)
+    }
+}
+
+fn build_from_lines<R: ReadLines>(
+    reader: &R,
+    jsonl_path: &Path,
+    root_dir: &Path,
+    first_seg_id: u64,
+    schema: &IndexSchema,
+    num_threads: usize,
+) -> io::Result<Vec<(String, SegmentMeta)>> {
+    let look = |lines: &[u8], at: usize| sort_keys(reader, lines, at);
+    let mut waves = Waves::open(jsonl_path, WAVE_TARGET_BYTES, R::MOST_DOCS, &look)?;
     let threads_for = |bytes: usize| (bytes / (256 * 1024)).clamp(1, num_threads.max(1));
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(threads_for(waves.size_at_most()))
@@ -940,21 +1195,21 @@ pub fn build_segments_from_jsonl(
         let lines = waves.current();
         let learn = || {
             let block_size = DOC_STORE_BLOCK_SIZE;
-            let learned = train_docstore_dict_from_jsonl(lines, block_size);
+            let learned = train_docstore_dict_from_jsonl(reader, lines, block_size);
             let ready = (!learned.is_empty()).then(|| PackDict::new(&learned));
             (learned, ready)
         };
         let (learned, sorted) =
-            pool.join(|| dict.is_none().then(learn), || merge_sort_keys(lines, keys));
+            pool.join(|| dict.is_none().then(learn), || merge_sort_keys(reader, lines, keys));
         let (dict, ready) = &*dict.get_or_insert_with(|| learned.unwrap_or_default());
         let sorted = sorted?;
         let chunks = if sorted.is_empty() {
             Vec::new()
         } else {
             fs::write(dir.join("docstore.dict"), dict)?;
-            split_wave(lines, &sorted, schema, &pool, threads, ready.as_ref())?
+            split_wave(reader, lines, &sorted, schema, &pool, threads, ready.as_ref(), &dir)?
         };
-        let raw = sorted.iter().map(|k| (k.end - k.start) as u64).sum();
+        let raw = sorted.iter().map(|doc| doc.len() as u64).sum();
         drop(sorted);
         let write = || {
             if chunks.is_empty() {
@@ -962,72 +1217,132 @@ pub fn build_segments_from_jsonl(
             }
             finalize_chunks_to_segment(raw, &pool, threads, chunks, &dir, schema)
         };
-        let is_last = waves.is_last();
-        waves.release();
-        // A packed file is unpacked beside the writing.
-        let (meta, next) = if is_last {
-            (write(), Ok(Vec::new()))
-        } else if waves.is_packed() {
-            pool.join(write, || waves.advance(&pool))
-        } else {
-            (write(), waves.advance(&pool))
-        };
-        out.push((name, meta?));
-        keys = next?;
-        if is_last {
+        if waves.is_last() {
+            drop(waves);
+            out.push((name, write()?));
             return Ok(out);
         }
+        let (meta, next) = pool.join(write, || waves.read_ahead(&pool));
+        out.push((name, meta?));
+        keys = match next? {
+            Some(keys) => keys,
+            None => waves.advance(&pool)?,
+        };
     }
 }
 
-/// Where the documents in some lines of a wave are and what they are sorted by.
-fn sort_keys(lines: &[u8], at: usize) -> io::Result<Vec<SortLineKey>> {
-    let mut keys = extract_sort_keys_slice(lines, 0, lines.len())?;
+/// Where the documents in some lines of a wave are and what they are sorted by, in the order of the lines
+/// or of the IDs.
+fn sort_keys<R: ReadLines>(
+    reader: &R,
+    lines: &[u8],
+    base: usize,
+) -> io::Result<Vec<SortLineKey<R::Order>>> {
+    // A place is within one wave, at most the target and one more line.
+    const _: () = assert!(WAVE_TARGET_BYTES + crate::source::LONGEST <= u32::MAX as usize);
+    let mut keys = Vec::with_capacity((lines.len() / 420).max(FEW_KEYS));
+    let mut from = 0;
+    for line in crate::source::lines_of(lines) {
+        let text = line.strip_suffix(b"\n").unwrap_or(line);
+        let mut done = Ok(());
+        reader.places(text, |ext_id, order, at| {
+            if keys.len() == keys.capacity() && done.is_ok() {
+                // Many of them can be for the same few documents. Those need no memory.
+                done = drop_replaced(reader, lines, &mut keys);
+                if keys.len() > keys.capacity() / 2 {
+                    keys.reserve(keys.capacity());
+                }
+            }
+            keys.push(SortLineKey {
+                order,
+                ext_id,
+                start: (from + at.start) as u32,
+                end: (from + at.end) as u32,
+            });
+        })?;
+        done?;
+        from += line.len();
+    }
     for key in &mut keys {
-        (key.start, key.end) = (key.start + at, key.end + at);
+        (key.start, key.end) = (key.start + base as u32, key.end + base as u32);
     }
     Ok(keys)
 }
 
-/// The keys of all documents of a wave, in the order of the segment. Of several with the same ID only
-/// the last one in the file.
-fn merge_sort_keys(
+/// Of several documents with the same ID, keeps only the last one in the file.
+fn drop_replaced<R: ReadLines>(
+    reader: &R,
     data: &[u8],
-    found: Vec<io::Result<Vec<SortLineKey>>>,
-) -> io::Result<Vec<SortLineKey>> {
-    let found = found.into_iter().collect::<io::Result<Vec<_>>>()?;
-    let mut keys = found.concat();
-    drop(found);
-    let mut seen_ids = rustc_hash::FxHashSet::with_capacity_and_hasher(keys.len(), FxBuildHasher);
-    let mut keep = vec![false; keys.len()];
-    for (key, keep) in keys.iter().zip(&mut keep).rev() {
-        *keep = seen_ids.insert(key.ext_id);
-        if !*keep {
-            // It is left out, but a line that cannot be read still fails the build.
-            parse_line(data, key)?;
+    keys: &mut Vec<SortLineKey<R::Order>>,
+) -> io::Result<()> {
+    // As most files have them.
+    if keys.is_sorted_by(|a, b| a.ext_id < b.ext_id) {
+        return Ok(());
+    }
+    keys.par_sort_unstable_by_key(|key| (key.ext_id, key.start));
+    // One that is left out and wrong fails the build too, as does one that only has the same number.
+    let check =
+        |key: &SortLineKey<R::Order>| reader.check(&data[key.start as usize..key.end as usize]);
+    keys.par_chunk_by(|a, b| a.ext_id == b.ext_id).try_for_each(|same| match same {
+        [left_out @ .., last] if !left_out.is_empty() => {
+            let last = check(last)?;
+            left_out.par_iter().try_for_each(|key| match check(key)? {
+                key if key != last => Err(crate::ingest::key_clash(&key, &last)),
+                _ => Ok(()),
+            })
         }
+        _ => Ok(()),
+    })?;
+    keys.dedup_by(|next, kept| {
+        let is_same = next.ext_id == kept.ext_id;
+        if is_same {
+            *kept = *next;
+        }
+        is_same
+    });
+    Ok(())
+}
+
+/// Where all documents of a wave are, in the order of the segment. Of several with the same ID only the
+/// last one in the file.
+fn merge_sort_keys<R: ReadLines>(
+    reader: &R,
+    data: &[u8],
+    found: Vec<io::Result<Vec<SortLineKey<R::Order>>>>,
+) -> io::Result<Vec<Range<u32>>> {
+    let found = found.into_iter().collect::<io::Result<Vec<_>>>()?;
+    let mut keys = Vec::with_capacity(found.iter().map(Vec::len).sum());
+    // Gives the memory of each back before it needs that for the next one.
+    for part in found {
+        keys.extend(part);
     }
-    if seen_ids.len() < keys.len() {
-        let mut keep = keep.into_iter();
-        keys.retain(|_| keep.next().unwrap_or(true));
-    }
-    drop(seen_ids);
-    keys.par_sort_unstable_by_key(|k| k.ext_id);
-    Ok(keys)
+    drop_replaced(reader, data, &mut keys)?;
+    keys.par_sort_unstable_by_key(|k| (k.order, k.ext_id));
+    // Without the rest, which takes several times as much, while the documents are read.
+    Ok(keys.iter().map(|key| key.start..key.end).collect())
 }
 
 /// Splits the documents of a wave into words.
-fn split_wave(
+#[expect(clippy::too_many_arguments, reason = "what to split and with what")]
+fn split_wave<R: ReadLines>(
+    reader: &R,
     data: &[u8],
-    keys: &[SortLineKey],
+    places: &[Range<u32>],
     schema: &IndexSchema,
     pool: &rayon::ThreadPool,
     threads: usize,
     dict: Option<&PackDict>,
+    dir: &Path,
 ) -> io::Result<Vec<ChunkOutput>> {
-    let chunks = partition_count(keys.len(), threads, DOC_STORE_BLOCK_SIZE);
+    let chunks = partition_count(places.len(), threads, DOC_STORE_BLOCK_SIZE);
     pool.install(|| {
-        let read = |&(from, to)| process_chunk_sorted_lines(data, &keys[from..to], schema, dict);
+        let read = |&(from, to): &(usize, usize)| {
+            let docs = places[from..to]
+                .iter()
+                .map(|at| reader.read(&data[at.start as usize..at.end as usize]));
+            let aside = Some(dir.join(PackedDocs::aside(from)));
+            process_chunk_docs(to - from, docs, schema, dict, aside)
+        };
         // The first error in the order of the chunks, whichever thread ends first.
         chunks.par_iter().map(read).collect::<Vec<_>>().into_iter().collect()
     })
@@ -1204,8 +1519,8 @@ fn write_segment(
                     for &(rel_off, blen) in &ch.docstore_blocks {
                         docstore_blocks.push((docstore_offset + rel_off, blen));
                     }
-                    docstore_writer.write_all(&ch.docstore_bytes)?;
-                    docstore_offset += ch.docstore_bytes.len() as u64;
+                    docstore_offset += ch.docstore.len();
+                    ch.docstore.move_to(&mut docstore_writer)?;
                 }
                 docids_builder.write_to_file(&index_dir.join("docids.bin"))?;
                 docstore_writer.flush()?;
@@ -1420,7 +1735,9 @@ where
     let chunk_results: Vec<io::Result<ChunkOutput>> = pool.install(|| {
         ranges
             .par_iter()
-            .map(|&(s, e)| process_chunk_docs(e - s, read(s..e), schema, docstore_cdict.as_ref()))
+            .map(|&(s, e)| {
+                process_chunk_docs(e - s, read(s..e), schema, docstore_cdict.as_ref(), None)
+            })
             .collect()
     });
     let mut chunks = Vec::with_capacity(chunk_results.len());
@@ -1926,10 +2243,11 @@ impl<'a> ShardWriter<'a> {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct SortLineKey {
+struct SortLineKey<O> {
+    order: O,
     ext_id: u64,
-    start: usize,
-    end: usize,
+    start: u32,
+    end: u32,
 }
 
 #[derive(Deserialize)]
@@ -1957,28 +2275,6 @@ fn leading_id(line: &[u8]) -> Option<u64> {
     std::str::from_utf8(&digits[..end]).ok().filter(|_| is_whole)?.parse().ok()
 }
 
-fn extract_sort_keys_slice(data: &[u8], start: usize, end: usize) -> io::Result<Vec<SortLineKey>> {
-    let mut keys = Vec::with_capacity(((end - start) / 420).max(64));
-    let mut pos = start;
-    while pos < end {
-        let line_end = match data[pos..end].iter().position(|&b| b == b'\n') {
-            Some(off) => pos + off,
-            None => end,
-        };
-        let line = &data[pos..line_end];
-        let next_pos = if line_end < end { line_end + 1 } else { end };
-        if !line.is_empty() && !line.iter().all(|&b| b <= b' ') {
-            let ext_id = match leading_id(line) {
-                Some(id) => id,
-                None => serde_json::from_slice::<IdOfLine>(line).map_err(wrong_line)?.id,
-            };
-            keys.push(SortLineKey { ext_id, start: pos, end: line_end });
-        }
-        pos = next_pos;
-    }
-    Ok(keys)
-}
-
 fn partition_count(total: usize, threads: usize, align: usize) -> Vec<(usize, usize)> {
     if total == 0 {
         return Vec::new();
@@ -1996,22 +2292,9 @@ fn partition_count(total: usize, threads: usize, align: usize) -> Vec<(usize, us
     out
 }
 
-fn parse_line<'a>(data: &'a [u8], key: &SortLineKey) -> io::Result<DocInputBorrowed<'a>> {
-    serde_json::from_slice(&data[key.start..key.end]).map_err(wrong_line)
-}
-
 fn wrong_line(e: serde_json::Error) -> io::Error {
     let why = format!("invalid JSONL document (expected numeric `id` and texts): {e}");
     io::Error::new(io::ErrorKind::InvalidData, why)
-}
-
-fn process_chunk_sorted_lines(
-    data: &[u8],
-    keys: &[SortLineKey],
-    schema: &IndexSchema,
-    docstore_cdict: Option<&PackDict>,
-) -> io::Result<ChunkOutput> {
-    process_chunk_docs(keys.len(), keys.iter().map(|k| parse_line(data, k)), schema, docstore_cdict)
 }
 
 /// Packs the documents of a chunk for `docstore.bin`, in order.
@@ -2027,12 +2310,21 @@ struct DocPacker<'c, 'a> {
 }
 
 impl<'c, 'a> DocPacker<'c, 'a> {
-    /// For `count` documents.
-    fn new(count: usize, schema: &'c IndexSchema, dict: Option<&'c PackDict>) -> Self {
+    /// For `count` documents. `aside` is where a file can hold their blocks (`PackedDocs`).
+    fn new(
+        count: usize,
+        schema: &'c IndexSchema,
+        dict: Option<&'c PackDict>,
+        aside: Option<PathBuf>,
+    ) -> Self {
         let block_size = DOC_STORE_BLOCK_SIZE;
         let docs = ChunkDocs {
             doc_ids: Vec::with_capacity(count),
-            docstore_bytes: Vec::with_capacity(count * 32),
+            docstore: PackedDocs {
+                bytes: Vec::with_capacity((count * 32).min(PackedDocs::PIECE)),
+                path: aside,
+                ..PackedDocs::default()
+            },
             docstore_blocks: Vec::with_capacity(count.div_ceil(block_size)),
             tenants: FxHashMap::default(),
             statuses: FxHashMap::default(),
@@ -2075,17 +2367,18 @@ impl<'c, 'a> DocPacker<'c, 'a> {
         self.batch.push(doc);
         // Only the last chunk of a segment can end with a smaller block.
         if self.batch.len() == self.block_size || docs.doc_ids.len() == self.count {
-            let off = docs.docstore_bytes.len() as u64;
+            let off = docs.docstore.len();
             encode_doc_block_borrowed_into(
                 &mut self.packer,
                 &self.batch,
                 &mut self.raw,
                 &mut self.scratch,
-                &mut docs.docstore_bytes,
+                &mut docs.docstore.bytes,
             )?;
-            let packed = docs.docstore_bytes.len() as u64 - off;
+            let packed = docs.docstore.len() - off;
             docs.docstore_blocks.push((off, u32::try_from(packed).map_err(|_| too_much_text())?));
             self.batch.clear();
+            docs.docstore.put_aside()?;
         }
         Ok(())
     }
@@ -2096,12 +2389,13 @@ fn process_chunk_docs<'a, I>(
     docs: I,
     schema: &IndexSchema,
     docstore_cdict: Option<&PackDict>,
+    aside: Option<PathBuf>,
 ) -> io::Result<ChunkOutput>
 where
     I: Iterator<Item = io::Result<DocInputBorrowed<'a>>>,
 {
     let analyzer = Analyzer::new(schema.language);
-    let mut packer = DocPacker::new(count, schema, docstore_cdict);
+    let mut packer = DocPacker::new(count, schema, docstore_cdict, aside);
     let mut lens = Vec::with_capacity(count);
 
     let mut term_map: ArenaStrMap<()> = ArenaStrMap::with_capacity(4096);
@@ -2198,7 +2492,11 @@ where
 }
 
 /// Trains a 32 KiB docstore Zstd dictionary using up to 96 blocks strided evenly across the file.
-fn train_docstore_dict_from_jsonl(data: &[u8], block_size: usize) -> Vec<u8> {
+fn train_docstore_dict_from_jsonl(
+    reader: &impl ReadLines,
+    data: &[u8],
+    block_size: usize,
+) -> Vec<u8> {
     let mut samples: Vec<Vec<u8>> = Vec::with_capacity(DICT_SAMPLE_BLOCKS);
     let len = data.len();
     if len == 0 {
@@ -2212,7 +2510,7 @@ fn train_docstore_dict_from_jsonl(data: &[u8], block_size: usize) -> Vec<u8> {
     while next_anchor < len && samples.len() < DICT_SAMPLE_BLOCKS {
         let mut pos = next_anchor;
         if pos > 0 {
-            if let Some(off) = data[pos..].iter().position(|&b| b == b'\n') {
+            if let Some(off) = memchr::memchr(b'\n', &data[pos..]) {
                 pos += off + 1;
             } else {
                 pos = len;
@@ -2220,7 +2518,7 @@ fn train_docstore_dict_from_jsonl(data: &[u8], block_size: usize) -> Vec<u8> {
         }
         batch.clear();
         while pos < len && batch.len() < block_size {
-            let end = match data[pos..].iter().position(|&b| b == b'\n') {
+            let end = match memchr::memchr(b'\n', &data[pos..]) {
                 Some(off) => pos + off,
                 None => len,
             };
@@ -2229,7 +2527,20 @@ fn train_docstore_dict_from_jsonl(data: &[u8], block_size: usize) -> Vec<u8> {
             if line.is_empty() {
                 continue;
             }
-            if let Ok(doc) = serde_json::from_slice::<DocInputBorrowed<'_>>(line) {
+            if let [b'[', rest @ ..] = line.trim_ascii() {
+                if let Some(list) = rest.strip_suffix(b"]") {
+                    crate::mapping::list_prefix(list, |at| {
+                        let item = &list[at];
+                        if !item.trim_ascii_start().starts_with(b"{") {
+                            return false;
+                        }
+                        if let Ok(doc) = reader.read(item) {
+                            batch.push(doc);
+                        }
+                        batch.len() < block_size
+                    });
+                }
+            } else if let Ok(doc) = reader.read(line) {
                 batch.push(doc);
             }
         }
@@ -3686,8 +3997,9 @@ impl StoredSegment {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_segment_from_docs, compact_segments_into_waves, merge_lists, read_merge_keys,
-        MergeKey, MmapSegment, OneByOne, SegmentTombstones, DOC_DECODE_CACHE, KEPT_ROOM,
+        build_segment_from_docs, build_segments_from_jsonl, compact_segments_into_waves,
+        merge_lists, read_merge_keys, MergeKey, MmapSegment, OneByOne, SegmentTombstones,
+        DOC_DECODE_CACHE, KEPT_ROOM,
     };
     use crate::checked::whole;
     use crate::clock::{Clock, Deadline, Ticks};
@@ -3698,6 +4010,26 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Barrier};
+
+    /// Such as one of a full disk, which a wrong line further on has nothing to do with.
+    #[test]
+    fn an_error_of_the_disk_is_not_taken_for_one_of_a_line() {
+        let dir = std::env::temp_dir().join(format!("talon_disk_error_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lines = dir.join("in.jsonl");
+        std::fs::write(&lines, "{\"id\":1}\n{\"id\":\"x\"}\n").unwrap();
+        let schema: IndexSchema = serde_json::from_str(r#"{"fields":{"name":"title"}}"#).unwrap();
+        let build =
+            || build_segments_from_jsonl(&lines, &dir.join("index"), 1, &schema, 2).unwrap_err();
+        assert!(build().to_string().starts_with("line 2: "));
+        // A file where the folder of the segment goes.
+        std::fs::remove_dir_all(dir.join("index")).unwrap();
+        std::fs::create_dir(dir.join("index")).unwrap();
+        std::fs::write(dir.join("index/seg_1"), "").unwrap();
+        assert_eq!(build().kind(), std::io::ErrorKind::AlreadyExists);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     /// A segment with 30,000 words, in a folder of its own.
     fn segment_with_many_words(name: &str) -> (PathBuf, PathBuf) {

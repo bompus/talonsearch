@@ -4,7 +4,7 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use talonsearch_core::{
-    CompleteRequest, DocInput, DocRef, FilterSpec, IdsRequest, IndexSchema, ParsedSearchRequest,
+    CompleteRequest, DocInput, DocRef, FilterSpec, IdsRequest, IndexSchema, SearchBody,
     SearchRequest, SeveralIndexes, SortBy, TalonEngine,
 };
 
@@ -64,8 +64,7 @@ fn damaged(name: &str, texts: bool) -> (PathBuf, TalonEngine, Vec<DocInput>) {
 
 fn ask(engine: &TalonEngine, mut req: serde_json::Value) -> SearchRequest {
     req["limit"] = json!(50);
-    engine.mapper().rewrite_search(&mut req).unwrap();
-    let req: ParsedSearchRequest = serde_json::from_value(req).unwrap();
+    let req: SearchBody = serde_json::from_value(req).unwrap();
     req.into_search_request(engine.mapper()).unwrap()
 }
 
@@ -176,8 +175,9 @@ fn no_filter_is_applied_with_damaged_bitmaps() {
         refused(engine.search(&req).err(), what);
         refused(engine.first_hits(req, None).err(), what);
     }
-    let asked = IdsRequest { q: Some("all".into()), filter: filter.clone(), ..Default::default() };
+    let asked = IdsRequest { q: Some("all".into()), ..Default::default() };
     let (req, limit) = asked.into_search(engine.mapper()).unwrap();
+    let req = SearchRequest { filter: filter.clone(), ..req };
     refused(engine.search_ids(&req, limit).err(), "ids");
     let typed = CompleteRequest { filter: filter.clone(), ..CompleteRequest::new("sauc") };
     refused(engine.complete(&typed).err(), "complete");
@@ -229,17 +229,14 @@ fn writing_the_documents_again_makes_the_index_whole() {
 fn the_reason_for_no_hits_needs_no_document() {
     for texts in [false, true] {
         let (root, engine, docs) = damaged(&format!("reason_{texts}"), texts);
-        let prefix = json!({ "kind": "prefix", "prefix": "mu", "highlight": true });
-        let prefix = SearchRequest {
-            query: serde_json::from_value(prefix).unwrap(),
-            exclude_terms: vec!["mug".to_owned()],
-            explain: true,
-            ..SearchRequest::default()
-        };
+        let prefix = json!({
+            "query": { "kind": "prefix", "prefix": "mu", "highlight": true },
+            "exclude_terms": ["mug"], "explain": true,
+        });
         let mut asked: Vec<SearchRequest> = ["nonexistent", "mug AND nonexistent", "mug -mug"]
             .map(|q| ask(&engine, json!({ "q": q, "explain": true, "highlight": true })))
             .into();
-        asked.push(prefix);
+        asked.push(ask(&engine, prefix));
         let reasons = || -> Vec<serde_json::Value> {
             let why = |req| engine.search(req).unwrap().no_hits.unwrap();
             asked.iter().map(|req| serde_json::to_value(why(req)).unwrap()).collect()
@@ -408,13 +405,8 @@ fn answers(engine: &TalonEngine) -> Vec<Answer> {
         json!({ "kind": "phrase", "terms": ["up", "and", "a", "s"], "open_start": true, "open_end": true,
             "field_mask": "text" }),
     ] {
-        let req = SearchRequest {
-            query: serde_json::from_value(query.clone()).unwrap(),
-            limit: 30,
-            explain: true,
-            ..SearchRequest::default()
-        };
-        let found = engine.search(&req);
+        let req = json!({ "query": query, "limit": 30, "explain": true });
+        let found = engine.search(&ask_as(engine, req));
         add(query.to_string(), found.map(|r| json(serde_json::to_string(&r))));
     }
     let typed = |q: &str| engine.complete(&CompleteRequest::new(q));
@@ -446,9 +438,8 @@ fn answers(engine: &TalonEngine) -> Vec<Answer> {
     out
 }
 
-fn ask_as(engine: &TalonEngine, mut req: serde_json::Value) -> SearchRequest {
-    engine.mapper().rewrite_search(&mut req).unwrap();
-    let req: ParsedSearchRequest = serde_json::from_value(req).unwrap();
+fn ask_as(engine: &TalonEngine, req: serde_json::Value) -> SearchRequest {
+    let req: SearchBody = serde_json::from_value(req).unwrap();
     req.into_search_request(engine.mapper()).unwrap()
 }
 

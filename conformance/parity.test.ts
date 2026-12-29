@@ -125,7 +125,7 @@ describe("TalonSearch conformance suite", () => {
         });
         expect(sortedAll.hits.map((h) => h.id)).toEqual([2, 1]);
 
-        // Bare MatchAll (`""`) over zero-JSON C-ABI fast path (`talon_search_customer`)
+        // Bare MatchAll (`""`) over zero-JSON C-ABI fast path (`talon_search_filtered`)
         const fastMatchAll = eng.search("");
         expect(fastMatchAll.total_hits).toBe(3);
         expect(fastMatchAll.hits.length).toBe(3);

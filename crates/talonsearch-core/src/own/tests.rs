@@ -3,8 +3,8 @@
 
 use super::order::READS;
 use crate::{
-    freeze, CompleteRequest, DocInput, DocMapper, FilterSpec, IndexSchema, Mapped,
-    ParsedSearchRequest, SearchHit, SearchRequest, SeveralIndexes, TalonEngine,
+    freeze, CompleteRequest, DocInput, DocMapper, FilterSpec, IndexSchema, Mapped, SearchBody,
+    SearchHit, SearchRequest, SeveralIndexes, TalonEngine,
 };
 use serde_json::{json, Map, Value};
 use std::cmp::Ordering;
@@ -329,10 +329,13 @@ fn request(engine: &TalonEngine, query: &str, filter: &Value, sort: &str) -> Sea
     request_of(engine, wanted)
 }
 
-fn request_of(engine: &TalonEngine, mut wanted: Value) -> SearchRequest {
-    engine.mapper().rewrite_search(&mut wanted).unwrap();
-    let parsed: crate::ParsedSearchRequest = serde_json::from_value(wanted).unwrap();
-    parsed.into_search_request(engine.mapper()).unwrap()
+fn request_of(engine: &TalonEngine, wanted: Value) -> SearchRequest {
+    asked_of(engine.mapper(), wanted).unwrap()
+}
+
+fn asked_of(mapper: &DocMapper, asked: Value) -> Result<SearchRequest, String> {
+    let body: SearchBody = serde_json::from_value(asked).map_err(|e| e.to_string())?;
+    body.into_search_request(mapper)
 }
 
 /// What a search finds must be the documents that pass, for every way that a search takes.
@@ -590,9 +593,7 @@ fn assert_counts(
     let options = random_options(rng);
     wanted.as_object_mut().unwrap().extend(options.clone());
     let asked = wanted.clone();
-    engine.mapper().rewrite_search(&mut wanted).unwrap();
-    let parsed: crate::ParsedSearchRequest = serde_json::from_value(wanted).unwrap();
-    let found = engine.search(&parsed.into_search_request(engine.mapper()).unwrap()).unwrap();
+    let found = engine.search(&request_of(engine, wanted)).unwrap();
     let found = serde_json::to_value(&found).unwrap();
     for (field, facet) in counted.iter().zip(&facets) {
         let mut others = filter.clone();
@@ -603,13 +604,6 @@ fn assert_counts(
         let right = plain_counts(field, facet, docs.values().map(|(doc, _)| doc).filter(is_found));
         assert_eq!(found["facets"][&field.name], right, "{asked}");
     }
-}
-
-/// A search with its own way of asking, read as a server reads it.
-fn read(engine: &TalonEngine, mut asked: Value) -> SearchRequest {
-    engine.mapper().rewrite_search(&mut asked).unwrap();
-    let parsed: crate::ParsedSearchRequest = serde_json::from_value(asked).unwrap();
-    parsed.into_search_request(engine.mapper()).unwrap()
 }
 
 /// Of a document, one for each field of an order.
@@ -647,12 +641,12 @@ fn assert_sorted(
         for (key, value) in more.as_object().unwrap() {
             asked[key] = value.clone();
         }
-        read(engine, asked)
+        request_of(engine, asked)
     };
 
     // Equal ones come as in a search by relevance.
     let relevance = with_options(json!({ "query": word, "filter": filter, "limit": 1000 }));
-    let by_relevance = SearchRequest { limit: 100_000, ..read(engine, relevance) };
+    let by_relevance = SearchRequest { limit: 100_000, ..request_of(engine, relevance) };
     let ranked = engine.search_unclamped(&by_relevance).unwrap().hits;
     // The value that decides: the lowest, or the highest the other way round.
     let value = |id: u64, field: &Field, down: bool| -> Option<Plain> {
@@ -810,8 +804,8 @@ fn a_page_after_a_hit_of_several_indexes_has_the_other_one_with_the_same_id() {
         assert!(why.to_string().contains("`after` ends with the number of an index"), "{why}");
     }
     let refused = |after: Value| {
-        let mut asked = json!({ "query": "*", "sort": ["price", "id"], "after": after });
-        engines[0].mapper().rewrite_search(&mut asked).unwrap_err()
+        let asked = json!({ "query": "*", "sort": ["price", "id"], "after": after });
+        asked_of(engines[0].mapper(), asked).unwrap_err()
     };
     for wrong in [json!([10, 1, 64]), json!([10, 1, "a"]), json!([10, 1, 0, 0])] {
         assert!(refused(wrong).contains("takes the 2 values"));
@@ -945,11 +939,8 @@ fn javascript_can_send_back_the_values_of_every_page() {
     let mapper = engine.mapper().for_javascript();
     let (mut found, mut after) = (Vec::new(), Value::Null);
     loop {
-        let mut asked =
-            json!({ "query": "*", "sort": ["price", "id"], "limit": 1, "after": after });
-        mapper.rewrite_search(&mut asked).unwrap();
-        let asked: ParsedSearchRequest = serde_json::from_value(asked).unwrap();
-        let page = engine.search(&asked.into_search_request(mapper).unwrap()).unwrap();
+        let asked = json!({ "query": "*", "sort": ["price", "id"], "limit": 1, "after": after });
+        let page = engine.search(&asked_of(mapper, asked).unwrap()).unwrap();
         found.extend(page.hits.iter().map(|hit| hit.id - (1 << 60)));
         let Some(next) = page.next else { break };
         after = json!(next);
@@ -1028,9 +1019,7 @@ fn the_pages_of_every_order_are_together_the_whole_list() {
                 let read = |limit: usize, after: &Value| {
                     let mut asked = asked.clone();
                     (asked["limit"], asked["after"]) = (limit.into(), after.clone());
-                    mapper.rewrite_search(&mut asked).unwrap_or_else(|e| panic!("{e}: {asked}"));
-                    let parsed: ParsedSearchRequest = serde_json::from_value(asked).unwrap();
-                    parsed.into_search_request(mapper).unwrap()
+                    asked_of(mapper, asked).unwrap()
                 };
                 let search = |limit: usize, after: &Value| {
                     let request = read(limit, after);
@@ -1387,7 +1376,7 @@ fn many_equal_values_are_in_the_order_of_the_ids() {
     engine.upsert(docs.values().map(|(_, read)| read.clone()).collect()).unwrap();
     let ids = |sort: &[&str], limit: usize| -> Vec<u64> {
         let asked = json!({ "query": "*", "sort": sort, "limit": limit });
-        engine.search(&read(&engine, asked)).unwrap().hits.iter().map(|hit| hit.id).collect()
+        engine.search(&request_of(&engine, asked)).unwrap().hits.iter().map(|hit| hit.id).collect()
     };
     let right = |by: &dyn Fn(u64) -> (f64, String), down: bool, limit: usize| -> Vec<u64> {
         let mut all: Vec<u64> = docs.keys().copied().collect();
@@ -1426,14 +1415,14 @@ fn accents_do_not_matter_for_the_order_but_make_another_value() {
     engine.upsert(docs).unwrap();
     for place in ["in memory", "in a segment"] {
         let asked = json!({ "query": "*", "sort": ["job", "id"], "facets": ["job"] });
-        let found = engine.search(&read(&engine, asked)).unwrap();
+        let found = engine.search(&request_of(&engine, asked)).unwrap();
         let order: Vec<&str> = found.hits.iter().map(|hit| jobs[hit.id as usize - 1]).collect();
         let wanted = ["Ångström", "Arzt", "Ärzte", "Café", "Cafe", "cafés", "Öl", "Oper", "Zebra"];
         assert_eq!(order, wanted, "{place}");
         let counts = found.counts.unwrap()["job"].values.clone().unwrap();
         assert!(counts.len() == jobs.len() && counts.iter().all(|c| c.count == 1), "{counts:?}");
         let page = json!({ "query": "*", "sort": ["job", "id"], "after": ["CAFÉ", 5] });
-        let next = engine.search(&read(&engine, page)).unwrap().hits;
+        let next = engine.search(&request_of(&engine, page)).unwrap().hits;
         assert_eq!(next[0].id, 6, "{place}");
         assert_eq!(count(&engine, json!({ "job": "Cafe" })), 1);
         engine.flush_l0(1).unwrap();
@@ -1453,7 +1442,7 @@ fn pages_after_a_hit_stay_whole_while_documents_are_written() {
         let (mut seen, mut after) = (Vec::new(), Value::Null);
         loop {
             let asked = json!({ "query": "*", "sort": sort, "limit": 150, "after": after, "filter": { "customer": 1 } });
-            let found = engine.search(&read(&engine, asked)).unwrap();
+            let found = engine.search(&request_of(&engine, asked)).unwrap();
             seen.extend(found.hits.iter().map(|hit| hit.id));
             let Some(next) = found.next else { break };
             after = json!(next);
@@ -1502,12 +1491,14 @@ fn orders_that_do_not_fit_are_refused_by_name() {
         (json!({ "sort": ["price", "id"], "after": [1, "x"] }), "`id` must be a non-negative whole number"),
         (json!({ "sort": ["price", "id"], "after": [1, 1], "offset": 5 }), "`after` or `offset`, not both"),
     ] {
-        let error = engine.mapper().rewrite_search(&mut asked.clone()).unwrap_err();
+        let error = asked_of(engine.mapper(), asked.clone()).unwrap_err();
         assert!(error.contains(wanted), "{asked}: {error}");
     }
     let ids = |sort: Value| -> Vec<u64> {
-        let hits =
-            engine.search(&read(&engine, json!({ "query": "thing", "sort": sort }))).unwrap().hits;
+        let hits = engine
+            .search(&request_of(&engine, json!({ "query": "thing", "sort": sort })))
+            .unwrap()
+            .hits;
         hits.iter().map(|hit| hit.id).collect()
     };
     assert_eq!((ids(json!("-price")), ids(json!(["relevance"]))), (vec![2, 1, 0], ids(json!([]))));
@@ -1518,7 +1509,7 @@ fn facets_that_do_not_fit_are_refused_by_name() {
     let dir = TempDir::new("facets");
     let engine = products(&dir.at("index"), 3);
     let refused = |engine: &TalonEngine, facets: Value| {
-        engine.mapper().rewrite_search(&mut json!({ "facets": facets })).unwrap_err()
+        asked_of(engine.mapper(), json!({ "facets": facets })).unwrap_err()
     };
     for (facets, wanted) in [
         (json!("brand"), "`facets` must be an array of fields, not a string"),
@@ -1807,24 +1798,6 @@ fn the_ends_of_every_period_are_dates_too() {
     }
 }
 
-/// The inner form of a count is no form for a caller, on any index.
-#[test]
-fn a_caller_cannot_write_what_the_mapper_makes() {
-    let read = |json: &str| serde_json::from_str::<ParsedSearchRequest>(json);
-    let inner = r#"{"name": "brand", "kind": "text", "limit": 3, "by": "value"}"#;
-    let error = read(&format!(r#"{{"query": "x", "facets": [{inner}]}}"#)).unwrap_err();
-    assert!(error.to_string().contains("`facets`"), "{error}");
-    for inner in [
-        r#""sort": [{"by": "id", "descending": false}]"#,
-        r#""sort": [{"by": {"field": ["price", "number"]}, "descending": true}]"#,
-        r#""after": ["none"]"#,
-    ] {
-        let error = read(&format!(r#"{{"query": "x", {inner}}}"#)).unwrap_err().to_string();
-        assert!(error.contains(&inner[..inner.len().min(6)].replace('"', "`")[..5]), "{error}");
-    }
-    assert!(read(r#"{"query": "x"}"#).is_ok());
-}
-
 /// Documents that a sync refused were not received, so a commit after them does not empty the index.
 #[test]
 fn a_refused_batch_does_not_count_as_received() {
@@ -1907,12 +1880,12 @@ fn whatever_needs_a_damaged_field_fails_and_the_rest_goes_on() {
     {
         let mut asked = more.clone();
         asked["query"] = json!("thing");
-        let req = read(&engine, asked);
+        let req = request_of(&engine, asked);
         refused(engine.search(&req).err(), &more.to_string());
         refused(engine.first_hits(req, None).err(), &more.to_string());
     }
     let others = json!({ "query": "thing", "facets": ["price"], "sort": ["-price"], "limit": 1 });
-    assert_eq!(engine.search(&read(&engine, others)).unwrap().hits[0].id, 29_999);
+    assert_eq!(engine.search(&request_of(&engine, others)).unwrap().hits[0].id, 29_999);
     assert_eq!(count(&engine, json!({ "price": { "max": 1 }, "brand": { "not": "x" } })), 5);
     // Another file has the documents, so a merge makes the field whole again.
     write(&engine, 30_000..30_001);

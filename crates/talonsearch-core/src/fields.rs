@@ -278,6 +278,17 @@ impl FieldList {
         self.list.iter().map(|(name, role)| (name.as_str(), role))
     }
 
+    /// The field at a place in the list.
+    pub(crate) fn at(&self, at: usize) -> Option<(&str, &Role)> {
+        self.list.get(at).map(|(name, role)| (name.as_str(), role))
+    }
+
+    /// The place of a field in the list, where `hint` is a guess.
+    pub(crate) fn place_of(&self, name: &str, hint: usize) -> Option<usize> {
+        let is_it = |at: &usize| self.list.get(*at).is_some_and(|(own, _)| own == name);
+        Some(hint).filter(is_it).or_else(|| self.list.iter().position(|(own, _)| own == name))
+    }
+
     /// The names in their order.
     pub fn names(&self) -> impl Iterator<Item = &str> {
         self.list.iter().map(|(name, _)| name.as_str())

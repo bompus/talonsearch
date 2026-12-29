@@ -27,12 +27,13 @@ interface NapiAddon {
   open(indexDir: string): unknown;
   upgrade(indexDir: string): unknown;
   openReadOnlyLive(indexDir: string): unknown;
-  searchCustomer(
+  searchFiltered(
     handle: unknown,
     query: string,
     limit: number,
     flags: number,
     customer: number,
+    filter: string | null,
     outIds: BigUint64Array,
     outScores: Float32Array,
     outTotal: BigUint64Array,
@@ -121,7 +122,7 @@ function loadNapiBackend(resolvedPath: string): NativeBackend {
     resolvedPath,
   );
   const addon = mod.exports;
-  if (typeof addon.open !== "function" || typeof addon.searchCustomer !== "function") {
+  if (typeof addon.open !== "function" || typeof addon.searchFiltered !== "function") {
     throw new Error(
       `Loaded ${resolvedPath} via Node-API but expected TalonSearch exports were missing`,
     );
@@ -136,8 +137,19 @@ function loadNapiBackend(resolvedPath: string): NativeBackend {
     open: (indexDir) => addon.open(indexDir) ?? null,
     upgrade: (indexDir) => addon.upgrade(indexDir) ?? null,
     openReadOnlyLive: (indexDir) => addon.openReadOnlyLive(indexDir) ?? null,
-    bindFastSearch: (handle, outIds, outScores, outTotal) => (query, limit, flags, customer) =>
-      addon.searchCustomer(handle, query, limit, flags, customer, outIds, outScores, outTotal),
+    bindFastSearch:
+      (handle, outIds, outScores, outTotal) => (query, limit, flags, customer, filter) =>
+        addon.searchFiltered(
+          handle,
+          query,
+          limit,
+          flags,
+          customer,
+          filter,
+          outIds,
+          outScores,
+          outTotal,
+        ),
     execJson: (handle, command) => addon.execJson(handle, command),
     execJsonSeveral: (handles, command) => addon.execJsonSeveral(command, ...handles),
     searchIds: (handle, command) => addon.searchIds(handle, command),
@@ -163,7 +175,7 @@ function loadBackend(libPath?: string): NativeBackend {
  * Ultra-low-latency in-process native client for TalonSearch (works on BOTH Bun via `bun:ffi`
  * and Node.js via zero-dependency Node-API `process.dlopen`).
  *
- * Uses a zero-JSON binary fast path (`talon_search_customer`) for standard queries (`limit <= 256`,
+ * Uses a zero-JSON binary fast path (`talon_search_filtered`) for standard queries (`limit <= 256`,
  * `offset == 0`, no facets/snippets/docs) and supports both single-writer read-write mode and
  * hybrid `openReadOnlyLive` shared-memory mode (`state.shm`).
  */

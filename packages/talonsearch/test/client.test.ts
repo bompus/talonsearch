@@ -103,7 +103,7 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       ]);
       expect(up).toBe(2);
 
-      // 2. Hybrid native reader sees live HTTP writes immediately via zero-JSON talon_search_customer!
+      // 2. Hybrid native reader sees live HTTP writes immediately via zero-JSON talon_search_filtered!
       const nativeHit = liveReader.search("family | leave", {
         filter: { tenant_id: 7, status: "active", year: { min: 2024 } },
         need_exact_total: true,
@@ -434,13 +434,11 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       }
       expect((await post({ q: "family", filter, limit: 5 }))[0]).toBe(200);
       // A wrong type is named, not the list beside it.
-      const type = 'invalid search JSON: invalid type: string "five", expected usize';
-      expect(await refusal({ q: "family", filter, limit: "five" })).toStartWith(
-        `${type}. Expected`,
-      );
+      const type = 'invalid search JSON: invalid type: string "five", expected usize at line 1';
+      expect(await refusal({ q: "family", filter, limit: "five" })).toStartWith(type);
       // Also when both would have the same text.
       expect(await refusal({ filter, q: ["family"] })).toStartWith(
-        "invalid search JSON: invalid type: sequence, expected a string. Expected",
+        "invalid search JSON: invalid type: sequence, expected a string at line 1",
       );
       // Inside a structured query, a slip gets the same help.
       const query = { kind: "phrase", terms: ["paid", "leave"], slpo: 1 };

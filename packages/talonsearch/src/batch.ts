@@ -104,22 +104,42 @@ export function fieldWith(fields: FieldList, ...words: string[]): string | undef
 export const noFilterValue = (name: string): string => `filter \`${name}\` has no value`;
 
 /**
+ * A filter as JSON, and the names that JSON left out. Each value becomes JSON once, and under its name, which a
+ * `toJSON` is told.
+ */
+export function filterJson(entries: [string, unknown][]): { json: string; unset: string[] } {
+  const parts: string[] = [];
+  const unset: string[] = [];
+  for (const [name, value] of entries) {
+    if (typeof value === "function" || typeof value === "symbol") {
+      throw new TypeError(noFilterValue(name));
+    }
+    const one = JSON.stringify({ [name]: value });
+    if (typeof value === "object" && value !== null && JSON.stringify(JSON.parse(one)) !== one) {
+      throw new TypeError(noFilterValue(name));
+    }
+    if (one === "{}") {
+      unset.push(name);
+    } else {
+      parts.push(one.slice(1, -1));
+    }
+  }
+  return { json: `{${parts.join(",")}}`, unset };
+}
+
+/**
  * A search as JSON has it. That drops a filter that is undefined, and only the index knows which of your
  * names is the customer. So it gets the names that were dropped, and refuses that one.
  */
 export function searchBody<T extends { filter?: object | null }>(
   request: T,
 ): T & { unset_filters?: string[] } {
-  const unset: string[] = [];
-  for (const [name, v] of Object.entries(request.filter ?? {})) {
-    if (typeof v === "function" || typeof v === "symbol") {
-      throw new TypeError(noFilterValue(name));
-    }
-    if ((JSON.stringify(v) as string | undefined) === undefined) {
-      unset.push(name);
-    }
+  if (!request.filter) {
+    return request;
   }
-  return unset.length > 0 ? { ...request, unset_filters: unset } : request;
+  const { json, unset } = filterJson(Object.entries(request.filter));
+  const read = { ...request, filter: JSON.parse(json) as object };
+  return unset.length > 0 ? { ...read, unset_filters: unset } : read;
 }
 
 /**

@@ -4,16 +4,14 @@ use super::values::{span, text_of};
 use super::{FieldKind, OwnFields};
 use crate::mapping::kind_of;
 use crate::several::MAX_INDEXES;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
 
 /// What one search can be sorted by, one after the other.
 pub const MAX_SORTS: usize = 8;
 
-/// One part of an order. [`crate::DocMapper::rewrite_search`] makes them.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// One part of an order. [`crate::DocMapper`] makes them.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct OwnSort {
     pub(crate) by: SortBy,
     /// The largest first, the latest, or the last of the alphabet.
@@ -29,8 +27,7 @@ impl fmt::Display for OwnSort {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum SortBy {
     /// Its name and its kind.
     Field(String, FieldKind),
@@ -38,9 +35,8 @@ pub(crate) enum SortBy {
     Id,
 }
 
-/// A value that a page begins after. [`crate::DocMapper::rewrite_search`] reads them.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// A value that a page begins after. [`crate::DocMapper`] reads them.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum After {
     None,
     /// As its bits.

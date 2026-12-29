@@ -18,7 +18,8 @@ final class TalonNativeIndex
     private const FAST_MAX_LIMIT = 256;
     private const FLAG_EXACT_TOTAL = 1;
     private const FLAG_PROXIMITY = 2;
-    private const FLAG_HAS_CUSTOMER = 4;
+    /** Off when they are left out, so that `false` changes nothing. */
+    private const OFF_WHEN_FALSE = ['highlight', 'include_docs', 'explain', 'profile', 'correct_typos', 'suggest_spelling', 'strict_syntax'];
     /** What a search without JSON can say. */
     private const FAST_OPTIONS = ['limit', 'filter', 'need_exact_total', 'enable_proximity_boost'];
 
@@ -30,12 +31,13 @@ final class TalonNativeIndex
         TalonEngine* talon_open(const char* index_dir);
         TalonEngine* talon_upgrade(const char* index_dir);
         TalonEngine* talon_open_read_only_live(const char* index_dir);
-        uint32_t talon_search_customer(
+        uint32_t talon_search_filtered(
             TalonEngine* handle,
             const char* query,
             uint32_t limit,
             uint32_t flags,
             uint32_t customer,
+            const char* filter,
             uint64_t* out_ids,
             float* out_scores,
             uint64_t* out_total
@@ -60,8 +62,6 @@ final class TalonNativeIndex
     private CData $fastScores;
     private CData $fastTotal;
     private bool $hasTextIds;
-    /** The field that keeps customers apart. */
-    private ?string $customer;
 
     private function __construct(FFI $ffi, CData $handle)
     {
@@ -72,7 +72,6 @@ final class TalonNativeIndex
         $this->fastTotal = $ffi->new('uint64_t[1]');
         $fields = $this->stats()['schema']['fields'];
         $this->hasTextIds = self::nameWith($fields, 'text_id') !== null;
-        $this->customer = self::nameWith($fields, 'customer');
     }
 
     public function __destruct()
@@ -233,7 +232,7 @@ final class TalonNativeIndex
      */
     public function search(string $query, array $options = []): array
     {
-        $h = $this->requireHandle();
+        $this->requireHandle();
         JsonBatches::checkSearchOptions($options);
         if (isset($options['filter']) && !is_array($options['filter'])) {
             throw new InvalidArgumentException('filter must be an associative array');
@@ -243,26 +242,25 @@ final class TalonNativeIndex
         }
         $given = JsonBatches::dropEmptyFilter(array_filter($options, static fn(mixed $v): bool => $v !== null));
         $given['limit'] = max(1, (int) ($given['limit'] ?? 20));
-        $customer = $this->fastCustomer($given);
-        if ($customer !== null) {
+        if ($this->isFast($given)) {
             $flags = (($given['need_exact_total'] ?? false) ? self::FLAG_EXACT_TOTAL : 0)
-                | (($given['enable_proximity_boost'] ?? true) ? self::FLAG_PROXIMITY : 0)
-                | (isset($given['filter']) ? self::FLAG_HAS_CUSTOMER : 0);
-            $n = (int) $this->ffi->talon_search_customer(
-                $h,
+                | (($given['enable_proximity_boost'] ?? true) ? self::FLAG_PROXIMITY : 0);
+            // First, because a value can close the index while it becomes JSON.
+            $filter = isset($given['filter']) ? json_encode($given['filter'], JSON_THROW_ON_ERROR) : null;
+            $n = (int) $this->ffi->talon_search_filtered(
+                $this->requireHandle(),
                 $query,
                 $given['limit'],
                 $flags,
-                $customer,
+                0,
+                $filter,
                 $this->fastIds,
                 $this->fastScores,
                 $this->fastTotal,
             );
-            if ($n === 0) {
-                $err = $this->ffi->talon_last_error();
-                if ($err !== null && $err !== '') {
-                    throw new RuntimeException("talon_search_customer failed: {$err}");
-                }
+            $err = $n === 0 ? $this->ffi->talon_last_error() : null;
+            if ($err !== null && $err !== '') {
+                self::readAnswer($err);
             }
             $hits = [];
             for ($i = 0; $i < $n; $i++) {
@@ -282,28 +280,24 @@ final class TalonNativeIndex
     }
 
     /**
-     * The customer that a search is for, 0 when it names none, and null when it needs JSON.
+     * Whether a search needs no JSON for its answer.
      *
      * @param array<string, mixed> $given
      */
-    private function fastCustomer(array $given): ?int
+    private function isFast(array $given): bool
     {
         foreach ($given as $name => $value) {
-            // An option that is off changes nothing.
-            if ($value !== false && !in_array($name, self::FAST_OPTIONS, true)) {
-                return null;
+            $isOff = $value === false && in_array($name, self::OFF_WHEN_FALSE, true);
+            if (!$isOff && !in_array($name, self::FAST_OPTIONS, true)) {
+                return false;
             }
         }
-        // The call without JSON returns numbers as IDs.
-        if ($given['limit'] > self::FAST_MAX_LIMIT || $this->hasTextIds) {
-            return null;
+        // The other way says what is wrong with a value that is no switch.
+        if (!is_bool($given['need_exact_total'] ?? false) || !is_bool($given['enable_proximity_boost'] ?? true)) {
+            return false;
         }
-        $filter = $given['filter'] ?? [];
-        if ($filter === []) {
-            return 0;
-        }
-        $customer = count($filter) === 1 && $this->customer !== null ? $filter[$this->customer] ?? null : null;
-        return is_int($customer) && $customer >= 0 && $customer <= 4294967295 ? $customer : null;
+        // It returns numbers as IDs.
+        return $given['limit'] <= self::FAST_MAX_LIMIT && !$this->hasTextIds;
     }
 
     /**
@@ -617,6 +611,16 @@ final class TalonNativeIndex
         } finally {
             $ffi->talon_free_str($ptr);
         }
+        return self::readAnswer($raw);
+    }
+
+    /**
+     * An exception when the answer says what is wrong.
+     *
+     * @return array<string, mixed>
+     */
+    private static function readAnswer(string $raw): array
+    {
         /** @var array<string, mixed> $decoded */
         $decoded = JsonBatches::decode($raw);
         if (!($decoded['ok'] ?? false)) {

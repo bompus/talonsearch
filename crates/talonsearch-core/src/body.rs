@@ -1,11 +1,11 @@
 //! What a program sends to search or to complete a word, for the server and for the library.
 
 use crate::doc::{
-    default_limit, default_proximity_boost, CompleteRequest, FieldWeights, FilterSpec,
-    ParsedSearchRequest, QueryKind, SearchRequest, MAX_SEARCH_LIMIT, MAX_SEARCH_OFFSET,
+    default_limit, default_proximity_boost, CompleteRequest, ParsedSearchRequest, QueryKind,
+    SearchRequest, MAX_SEARCH_LIMIT, MAX_SEARCH_OFFSET,
 };
+use crate::json::{Asked, AskedFilter};
 use crate::mapping::DocMapper;
-use crate::own::{self, After, Few, OwnCount, OwnSort};
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{Error, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
@@ -54,23 +54,23 @@ pub struct SearchBody {
     #[serde(default)]
     offset: usize,
     #[serde(default)]
-    filter: FilterSpec,
+    filter: AskedFilter,
     /// Fields that the caller filters by without a value. JavaScript leaves such keys out of JSON, and only
     /// the index knows which of them is the customer.
     #[serde(default)]
     unset_filters: Vec<String>,
     #[serde(default)]
     exclude_terms: Vec<String>,
-    #[serde(default, with = "own::inner::one")]
-    weights: Option<FieldWeights>,
+    #[serde(default)]
+    weights: Asked,
     #[serde(default)]
     need_exact_total: bool,
-    #[serde(default, with = "own::inner")]
-    facets: Few<OwnCount>,
-    #[serde(default, with = "own::inner")]
-    sort: Few<OwnSort>,
-    #[serde(default, with = "own::inner")]
-    after: Few<After>,
+    #[serde(default)]
+    facets: Asked,
+    #[serde(default)]
+    sort: Asked,
+    #[serde(default)]
+    after: Asked,
     #[serde(default = "default_proximity_boost")]
     enable_proximity_boost: bool,
     #[serde(default)]
@@ -104,6 +104,10 @@ impl SearchBody {
         mapper.refuse_unset_filters(&self.unset_filters)?;
         let limit = self.limit.clamp(1, MAX_SEARCH_LIMIT);
         let offset = self.offset.min(MAX_SEARCH_OFFSET);
+        let filter = mapper.read_optional_filter(self.filter)?;
+        let facets = self.facets.0.map_or(Ok(Vec::new()), |facets| mapper.read_facets(&facets))?;
+        let (sort, after) = mapper.read_order(&self.sort, &self.after, offset)?;
+        let field_weights = self.weights.0.map(|given| mapper.read_weights(&given)).transpose()?;
         let text_q = match (self.q, self.query) {
             (Some(_), Some(_)) => return Err("a search takes `q` or `query`, not both".to_owned()),
             (Some(q), None) | (None, Some(RawQueryField::Text(q))) => Some(q),
@@ -116,15 +120,15 @@ impl SearchBody {
                 }
                 let req = SearchRequest {
                     query: kind,
-                    filter: self.filter,
+                    filter,
                     exclude_terms: self.exclude_terms,
-                    field_weights: self.weights,
+                    field_weights,
                     limit,
                     offset,
                     need_exact_total: self.need_exact_total,
-                    facets: self.facets,
-                    sort: self.sort,
-                    after: self.after,
+                    facets: facets.into(),
+                    sort: sort.into(),
+                    after: after.into(),
                     enable_proximity_boost: self.enable_proximity_boost,
                     include_docs: self.include_docs,
                     highlight_pre: self.highlight_pre,
@@ -152,13 +156,13 @@ impl SearchBody {
             query: q,
             limit,
             offset,
-            filter: self.filter,
+            filter,
             exclude_terms: self.exclude_terms,
-            field_weights: self.weights,
+            field_weights,
             need_exact_total: self.need_exact_total,
-            facets: self.facets,
-            sort: self.sort,
-            after: self.after,
+            facets: facets.into(),
+            sort: sort.into(),
+            after: after.into(),
             enable_proximity_boost: self.enable_proximity_boost,
             highlight: self.highlight,
             include_docs: self.include_docs,
@@ -185,7 +189,7 @@ pub struct CompleteBody {
     #[serde(default)]
     limit: Option<usize>,
     #[serde(default)]
-    filter: FilterSpec,
+    filter: AskedFilter,
     /// As for a search.
     #[serde(default)]
     unset_filters: Vec<String>,
@@ -197,8 +201,9 @@ impl CompleteBody {
     /// What to complete, or why it is refused.
     pub fn into_complete_request(self, mapper: &DocMapper) -> Result<CompleteRequest, String> {
         mapper.refuse_unset_filters(&self.unset_filters)?;
+        let filter = mapper.read_optional_filter(self.filter)?;
+        let asked = CompleteRequest { filter, ..CompleteRequest::new(&self.q) };
         let search_timeout_ms = self.search_timeout_ms;
-        let asked = CompleteRequest { filter: self.filter, ..CompleteRequest::new(&self.q) };
         Ok(CompleteRequest { limit: self.limit.unwrap_or(asked.limit), search_timeout_ms, ..asked })
     }
 }

@@ -3,9 +3,7 @@
 use serde_json::json;
 use std::path::PathBuf;
 use talonsearch_core::freeze::freeze;
-use talonsearch_core::{
-    DocInput, FilterSpec, IndexSchema, ParsedSearchRequest, SearchHit, TalonEngine,
-};
+use talonsearch_core::{DocInput, FilterSpec, IndexSchema, SearchBody, SearchHit, TalonEngine};
 
 const MIB: usize = 1 << 20;
 
@@ -29,9 +27,8 @@ fn doc(id: u64, searched: usize, stored: usize) -> DocInput {
 }
 
 fn search(engine: &TalonEngine, query: &str, docs: bool) -> Vec<SearchHit> {
-    let mut asked = json!({ "q": query, "limit": 50, "sort": ["id"], "include_docs": docs, "highlight": true, "search_timeout_ms": 0 });
-    engine.mapper().rewrite_search(&mut asked).unwrap();
-    let asked: ParsedSearchRequest = serde_json::from_value(asked).unwrap();
+    let asked = json!({ "q": query, "limit": 50, "sort": ["id"], "include_docs": docs, "highlight": true, "search_timeout_ms": 0 });
+    let asked: SearchBody = serde_json::from_value(asked).unwrap();
     engine.search(&asked.into_search_request(engine.mapper()).unwrap()).unwrap().hits
 }
 

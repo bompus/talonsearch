@@ -1,9 +1,8 @@
 //! How a caller asks for the IDs of all matching documents, over HTTP and through the C library.
 
-use crate::doc::{FieldWeights, FilterSpec, ParsedSearchRequest, QueryKind};
-use crate::json::read_json;
+use crate::doc::{ParsedSearchRequest, QueryKind};
+use crate::json::{Asked, AskedFilter};
 use crate::mapping::DocMapper;
-use crate::own;
 use crate::SearchRequest;
 use serde::Deserialize;
 
@@ -19,14 +18,14 @@ pub struct IdsRequest {
     #[serde(default)]
     pub query: Option<QueryKind>,
     #[serde(default)]
-    pub filter: FilterSpec,
+    pub filter: AskedFilter,
     /// Filter keys that the caller named without a value.
     #[serde(default)]
     pub unset_filters: Vec<String>,
     #[serde(default)]
     pub exclude_terms: Vec<String>,
-    #[serde(default, rename = "weights", with = "own::inner::one")]
-    pub field_weights: Option<FieldWeights>,
+    #[serde(default)]
+    pub weights: Asked,
     #[serde(default)]
     pub correct_typos: bool,
     #[serde(default)]
@@ -39,22 +38,16 @@ pub struct IdsRequest {
 }
 
 impl IdsRequest {
-    /// Reads JSON whose filters and weights can have the caller's own names of fields.
-    pub fn from_json(raw: &[u8], mapper: &DocMapper) -> Result<Self, String> {
-        let mut request = read_json(raw).map_err(|e| e.to_string())?;
-        mapper.rewrite_search(&mut request)?;
-        serde_json::from_value(request).map_err(|e| e.to_string())
-    }
-
     /// The search and the most IDs to return, for [`crate::EngineCore::search_ids`]. An error says why it is
     /// refused.
     pub fn into_search(self, mapper: &DocMapper) -> Result<(SearchRequest, Option<u64>), String> {
         mapper.refuse_unset_filters(&self.unset_filters)?;
+        let field_weights = self.weights.0.map(|given| mapper.read_weights(&given)).transpose()?;
         let parsed = ParsedSearchRequest {
             strict_syntax: self.strict_syntax,
-            filter: self.filter,
+            filter: mapper.read_optional_filter(self.filter)?,
             exclude_terms: self.exclude_terms,
-            field_weights: self.field_weights,
+            field_weights,
             correct_typos: self.correct_typos,
             search_timeout_ms: self.search_timeout_ms,
             ..ParsedSearchRequest::default()
