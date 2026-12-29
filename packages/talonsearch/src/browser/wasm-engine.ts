@@ -61,6 +61,10 @@ export class WasmEngine {
     return this.#exports.memory.buffer.byteLength;
   }
 
+  get isStopped(): boolean {
+    return this.#stopped !== undefined;
+  }
+
   /** Call it before a write whose `changes` you need. */
   note(deleted: boolean): void {
     this.#call((e) => e.note(deleted ? 1 : 0));

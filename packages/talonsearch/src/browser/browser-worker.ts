@@ -376,6 +376,14 @@ class Index {
     let engine = place && this.#engine;
     for (;;) {
       const entries: Entries | undefined = await this.#docs!.read(await begin(), place);
+      if (this.#failed) {
+        throw this.#failed;
+      }
+      if (engine?.isStopped) {
+        place = undefined;
+        engine = undefined;
+        continue;
+      }
       if (!entries) {
         place = undefined;
         engine = undefined;

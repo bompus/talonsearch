@@ -639,6 +639,18 @@ describe.each(wanted)("%s", (name) => {
     });
     expect(await documents(await kept())).toBe(1);
 
+    // Synchronous-post delete overlapping a faulting read must not resurrect the stopped engine.
+    const overlap = await page.evaluate(async () => {
+      await window.fault("search_ids");
+      const [deleted, readCode] = await Promise.all([
+        window.index.delete(999),
+        window.codeOf(window.index.searchIds("blue")),
+      ]);
+      const hits = (await window.index.search("blue")).hits.map((h) => h.id);
+      return { deleted, readCode, hits };
+    });
+    expect(overlap).toEqual({ deleted: 1, readCode: "engine_stopped", hits: [1] });
+
     // In-memory index: faulting read ends the index cleanly so queued writes fail with engine_stopped.
     const mem = await page.evaluate(async () => {
       window.index.close();
