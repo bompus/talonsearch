@@ -1,8 +1,7 @@
-//! Shared sort helpers that prevent per-closure `core::slice::sort` monomorphization bloat.
+//! Shared sort helpers that eliminate `core::slice::sort` monomorphization bloat on `wasm32`.
 //!
-//! On native targets, each helper delegates to `std`'s `ipnsort`/`driftsort`/`select_nth` through
-//! a dynamic comparator so every call site sorting the same element type `T` shares a single
-//! monomorphization without sacrificing throughput.
+//! On native targets, each helper inlines directly to `std`'s monomorphized
+//! `ipnsort`/`driftsort`/`select_nth` with zero indirect-call overhead.
 //!
 //! On `wasm32`, the helpers share one non-generic indexed implementation across all element types
 //! `T`, avoiding ~200 KiB of duplicated sort code while keeping O(n log n) worst-case bounds and
@@ -11,6 +10,7 @@
 use std::cmp::Ordering;
 
 /// Unstable sort using `Ord`.
+#[inline]
 pub(crate) fn unstable<T: Ord>(slice: &mut [T]) {
     #[cfg(not(target_family = "wasm"))]
     slice.sort_unstable();
@@ -18,14 +18,16 @@ pub(crate) fn unstable<T: Ord>(slice: &mut [T]) {
     unstable_by(slice, Ord::cmp);
 }
 
-/// Unstable sort using a dynamic comparator.
-pub(crate) fn unstable_by<T>(slice: &mut [T], mut cmp: impl FnMut(&T, &T) -> Ordering) {
-    unstable_by_dyn(slice, &mut cmp);
+/// Unstable sort using a dynamic comparator on `wasm32` and `std`'s monomorphized sort on native.
+#[cfg(not(target_family = "wasm"))]
+#[inline]
+pub(crate) fn unstable_by<T>(slice: &mut [T], cmp: impl FnMut(&T, &T) -> Ordering) {
+    slice.sort_unstable_by(cmp);
 }
 
-#[cfg(not(target_family = "wasm"))]
-fn unstable_by_dyn<T>(slice: &mut [T], cmp: &mut dyn FnMut(&T, &T) -> Ordering) {
-    slice.sort_unstable_by(|a, b| cmp(a, b));
+#[cfg(target_family = "wasm")]
+pub(crate) fn unstable_by<T>(slice: &mut [T], mut cmp: impl FnMut(&T, &T) -> Ordering) {
+    unstable_by_dyn(slice, &mut cmp);
 }
 
 #[cfg(target_family = "wasm")]
@@ -37,14 +39,16 @@ fn unstable_by_dyn<T>(slice: &mut [T], cmp: &mut dyn FnMut(&T, &T) -> Ordering) 
     heapsort_indexed(&mut view);
 }
 
-/// Stable sort using a dynamic comparator.
-pub(crate) fn stable_by<T>(slice: &mut [T], mut cmp: impl FnMut(&T, &T) -> Ordering) {
-    stable_by_dyn(slice, &mut cmp);
+/// Stable sort using a dynamic comparator on `wasm32` and `std`'s monomorphized sort on native.
+#[cfg(not(target_family = "wasm"))]
+#[inline]
+pub(crate) fn stable_by<T>(slice: &mut [T], cmp: impl FnMut(&T, &T) -> Ordering) {
+    slice.sort_by(cmp);
 }
 
-#[cfg(not(target_family = "wasm"))]
-fn stable_by_dyn<T>(slice: &mut [T], cmp: &mut dyn FnMut(&T, &T) -> Ordering) {
-    slice.sort_by(|a, b| cmp(a, b));
+#[cfg(target_family = "wasm")]
+pub(crate) fn stable_by<T>(slice: &mut [T], mut cmp: impl FnMut(&T, &T) -> Ordering) {
+    stable_by_dyn(slice, &mut cmp);
 }
 
 #[cfg(target_family = "wasm")]
@@ -57,17 +61,23 @@ fn stable_by_dyn<T>(slice: &mut [T], cmp: &mut dyn FnMut(&T, &T) -> Ordering) {
 }
 
 /// Partitions `slice` so elements before `index` are `<=` `slice[index]` and elements after are `>=`.
+#[cfg(not(target_family = "wasm"))]
+#[inline]
+pub(crate) fn select_nth_unstable_by<T>(
+    slice: &mut [T],
+    index: usize,
+    cmp: impl FnMut(&T, &T) -> Ordering,
+) {
+    slice.select_nth_unstable_by(index, cmp);
+}
+
+#[cfg(target_family = "wasm")]
 pub(crate) fn select_nth_unstable_by<T>(
     slice: &mut [T],
     index: usize,
     mut cmp: impl FnMut(&T, &T) -> Ordering,
 ) {
     select_nth_dyn(slice, index, &mut cmp);
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn select_nth_dyn<T>(slice: &mut [T], index: usize, cmp: &mut dyn FnMut(&T, &T) -> Ordering) {
-    slice.select_nth_unstable_by(index, |a, b| cmp(a, b));
 }
 
 #[cfg(target_family = "wasm")]

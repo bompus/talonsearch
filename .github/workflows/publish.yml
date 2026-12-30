@@ -219,7 +219,7 @@ jobs:
         run: |
           set -euo pipefail
           list=$(bash scripts/sha256s.sh npm-wasm packages/talonsearch/dist/talonsearch.wasm packages/talonsearch/dist/talonsearch-en.wasm)
-          echo "sha256s=$list" >> "$GITHUB_OUTPUT"
+          echo "sha256s=${list//$'\n'/ }" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: npm-wasm
