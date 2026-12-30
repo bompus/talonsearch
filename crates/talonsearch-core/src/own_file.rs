@@ -154,19 +154,34 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn read_regular_returns_error_on_unallocatable_sparse_file() {
+        if std::env::var_os("TALON_OWN_SPARSE_CHILD").is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let status = std::process::Command::new("sh")
+                .args([
+                    "-c",
+                    "ulimit -v 524288 && exec \"$1\" --exact own_file::tests::read_regular_returns_error_on_unallocatable_sparse_file --test-threads=1",
+                    "--",
+                ])
+                .arg(&exe)
+                .env("TALON_OWN_SPARSE_CHILD", "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "child test failed with status {status}");
+            return;
+        }
         let dir = std::env::temp_dir().join(format!("talon_own_sparse_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir(&dir).unwrap();
         let huge = dir.join("sparse.bin");
         let f = File::create(&huge).unwrap();
-        // 8 TiB sparse file occupies no disk blocks on ext4/tmpfs but exceeds allocatable memory.
-        if f.set_len(8 * 1024 * 1024 * 1024 * 1024).is_ok() {
-            drop(f);
-            let err = read_regular(&huge).unwrap_err();
-            assert_eq!(err.kind(), ErrorKind::OutOfMemory);
-        }
+        // 1 GiB sparse file exceeds the 512 MiB virtual-memory cap regardless of overcommit policy.
+        f.set_len(1024 * 1024 * 1024).unwrap();
+        drop(f);
+        let err = read_regular(&huge).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::OutOfMemory);
         fs::remove_dir_all(&dir).unwrap();
     }
 }
