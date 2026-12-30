@@ -2415,8 +2415,11 @@ fn dispatch_http(
         return reg.write_missing(json_buf, idx_name, &hint);
     };
 
-    let doc_writes =
-        s2 == Some("documents") && method != "GET" && (method != "POST" || s3 != Some("get"));
+    let full_sync = s2 == Some("sync") || (s2 == Some("documents") && method == "PUT");
+    let doc_writes = s2 == Some("documents")
+        && !full_sync
+        && method != "GET"
+        && (method != "POST" || s3 != Some("get"));
     if doc_writes && !reg.allows_document_writes(idx_name) && reg.is_managed(idx_name) {
         write_json_err(
             json_buf,
@@ -2425,10 +2428,10 @@ fn dispatch_http(
         );
         return ("403 Forbidden", None);
     }
-    if s2 == Some("sync") && reg.is_managed(idx_name) {
+    if full_sync && reg.is_managed(idx_name) {
         let msg = if reg.allows_document_writes(idx_name) {
             format!(
-                "index '{idx_name}' is synced on a timer from its database; send document writes to /documents instead of /sync"
+                "index '{idx_name}' is synced on a timer from its database; send incremental POST/PATCH/DELETE writes to /documents instead of /sync or PUT /documents"
             )
         } else {
             format!("index '{idx_name}' is filled from its database; change the data there")
@@ -3353,10 +3356,19 @@ mod tests {
         assert_eq!(st, "200");
         assert!(eng_rw.get_doc(1).unwrap().is_none());
 
-        // Full /sync and index deletion remain refused so they never collide with the timer.
+        // Full /sync, PUT /documents (full replacement), and index deletion remain refused so they
+        // never wipe DB-backed rows or displace an active timer sync session.
+        let (st, _) = ask("POST", "/indexes/rw_db/documents", br#"[{"id":1,"title":"kept"}]"#);
+        assert_eq!(st, "200");
+        let sync_id = eng_rw.sync_begin_held(FilterSpec::default()).unwrap();
+        let (st, v) = ask("PUT", "/indexes/rw_db/documents", br#"[{"id":2,"title":"wipe"}]"#);
+        assert_eq!((st.as_str(), v["code"].as_str()), ("403", Some("read_only")));
+        assert!(v["error"].as_str().unwrap().contains("PUT /documents"));
         let (st, v) = ask("POST", "/indexes/rw_db/sync", b"{}");
         assert_eq!((st.as_str(), v["code"].as_str()), ("403", Some("read_only")));
         assert!(v["error"].as_str().unwrap().contains("/documents instead of /sync"));
+        assert_eq!(eng_rw.get_doc(1).unwrap().unwrap().title, "kept");
+        eng_rw.sync_abort(&sync_id).unwrap();
 
         let (st, v) = ask("DELETE", "/indexes/rw_db", b"");
         assert_eq!((st.as_str(), v["code"].as_str()), ("403", Some("read_only")));
