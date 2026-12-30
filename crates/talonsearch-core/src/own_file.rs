@@ -40,8 +40,27 @@ pub fn open_read_regular(path: &Path) -> io::Result<File> {
 pub fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
     let mut file = open_read_regular(path)?;
     let len = file.metadata()?.len();
-    let mut out = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
-    file.read_to_end(&mut out)?;
+    let too_large = || {
+        io::Error::new(
+            ErrorKind::OutOfMemory,
+            format!("'{}' is too large to read into memory", path.display()),
+        )
+    };
+    let hint = usize::try_from(len).map_err(|_| too_large())?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(hint).map_err(|_| too_large())?;
+    let mut chunk = [0u8; 8 * 1024];
+    loop {
+        match file.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                out.try_reserve(n).map_err(|_| too_large())?;
+                out.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
     Ok(out)
 }
 
@@ -132,6 +151,22 @@ mod tests {
         assert!(!dir.join("gone").exists());
         assert!(open_or_create(&dir).is_err());
         open_or_create(&dir.join("new")).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn read_regular_returns_error_on_unallocatable_sparse_file() {
+        let dir = std::env::temp_dir().join(format!("talon_own_sparse_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir(&dir).unwrap();
+        let huge = dir.join("sparse.bin");
+        let f = File::create(&huge).unwrap();
+        // 8 TiB sparse file occupies no disk blocks on ext4/tmpfs but exceeds allocatable memory.
+        if f.set_len(8 * 1024 * 1024 * 1024 * 1024).is_ok() {
+            drop(f);
+            let err = read_regular(&huge).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::OutOfMemory);
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 }
