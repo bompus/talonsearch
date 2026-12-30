@@ -737,6 +737,7 @@ fn has_live_term_in_seg(
                 FieldMask::All => true,
                 FieldMask::TitleAndCode => cursor.current_packed_tf(bp) & 1 != 0,
                 FieldMask::Title => cursor.current_packed_tf(bp) & 2 != 0,
+                FieldMask::Heading => cursor.current_packed_tf(bp) & 4 != 0,
                 FieldMask::Code => {
                     cursor.current_packed_tf(bp) & 1 != 0 && {
                         cursor.current_positions(
@@ -750,7 +751,7 @@ fn has_live_term_in_seg(
                     }
                 }
                 FieldMask::Body => {
-                    cursor.current_packed_tf(bp) & 1 == 0 || {
+                    cursor.current_packed_tf(bp) & 5 == 0 || {
                         cursor.current_positions(
                             bp,
                             &seg.positions,
@@ -815,12 +816,16 @@ pub(super) fn has_prefix_match(
                 }
             }
             let infix = seg.infix();
+            let need = required_mark(field_mask);
             let mut seen_tids = KeyedSet::default();
             for block in infix.blocks_with_prefix(lower.as_bytes()) {
                 ticks.tick(4);
                 let mut found = false;
                 infix.for_each_in_block(block, lower.len()..usize::MAX, |word, spelling| {
-                    if !found && word.starts_with(lower.as_bytes()) && is_in(field_mask, spelling) {
+                    if !found
+                        && word.starts_with(lower.as_bytes())
+                        && (spelling.marks() & need) == need
+                    {
                         let tid = spelling.term();
                         if seen_tids.insert(tid)
                             && has_live_term_in_seg(

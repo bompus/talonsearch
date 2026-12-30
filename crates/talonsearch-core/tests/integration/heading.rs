@@ -503,3 +503,90 @@ fn wal_replay_flush_compact_export_and_upgrade_preserve_heading() {
     assert!(all.total_hits > 50);
     assert!(!all.hits.is_empty());
 }
+
+#[test]
+fn heading_prefix_last_term_and_typo_fallback() {
+    use talonsearch_core::FilterSpec;
+
+    let dir = temp_dir("heading_prefix_last_term");
+    let eng = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+    eng.upsert_batch_live(vec![
+        // Heading-only term `monograph` in two docs (exercises non-pulsed posting lists too).
+        DocInput {
+            id: 1,
+            tenant_id: 1,
+            title: "Guide One".into(),
+            heading: "Monograph Overview".into(),
+            body: "plain body words".into(),
+            ..DocInput::default()
+        },
+        DocInput {
+            id: 2,
+            tenant_id: 2,
+            title: "Guide Two".into(),
+            heading: "Monograph Details".into(),
+            body: "more body words".into(),
+            ..DocInput::default()
+        },
+        // Term `monogram` exists only in body, never in heading.
+        DocInput {
+            id: 3,
+            tenant_id: 1,
+            title: "Design Reference".into(),
+            heading: "Appendix".into(),
+            body: "monogram layout reference".into(),
+            ..DocInput::default()
+        },
+    ])
+    .unwrap();
+
+    for stage in ["l0", "flushed"] {
+        if stage == "flushed" {
+            eng.flush_l0(1).unwrap();
+        }
+        let ask = |q: &str, filter: FilterSpec| {
+            let req = ParsedSearchRequest {
+                query: q.into(),
+                prefix_last_term: true,
+                allow_typos: true,
+                filter,
+                ..ParsedSearchRequest::default()
+            }
+            .into_search_request(eng.mapper())
+            .unwrap();
+            eng.search(&req).unwrap()
+        };
+        let tenant_1 = FilterSpec { tenant_id: Some(1), ..FilterSpec::default() };
+
+        // `@heading monograp` matches both heading docs via prefix expansion.
+        let heading_prefix = ask("@heading monograp", FilterSpec::default());
+        let mut ids: Vec<u64> = heading_prefix.hits.iter().map(|h| h.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![1, 2], "stage={stage}");
+
+        // Filtered `@heading` exercises the cursor loop in `has_live_term_in_seg` and
+        // `has_live_in_field` on non-pulsed lists.
+        let filtered_ids: Vec<u64> =
+            ask("@heading monograp", tenant_1.clone()).hits.iter().map(|h| h.id).collect();
+        assert_eq!(filtered_ids, vec![1], "stage={stage}");
+
+        // `@heading monogrph` (edit distance 1 from `monograph`) has no heading prefix match,
+        // so typo fallback finds both heading docs.
+        let heading_typo = ask("@heading monogrph", FilterSpec::default());
+        let mut typo_ids: Vec<u64> = heading_typo.hits.iter().map(|h| h.id).collect();
+        typo_ids.sort_unstable();
+        assert_eq!(typo_ids, vec![1, 2], "stage={stage}");
+
+        // `@text monograp` is a prefix of heading-only `monograph` (no body prefix match), while
+        // `monogram` in body is edit distance 1 from `monograp`. `FieldMask::Body` must not treat
+        // heading-only postings as body matches and must fall back to find `monogram` in body.
+        let body_ids: Vec<u64> =
+            ask("@text monograp", FilterSpec::default()).hits.iter().map(|h| h.id).collect();
+        assert_eq!(body_ids, vec![3], "stage={stage}");
+
+        // Same check with a customer filter to exercise the filtered cursor branch on `Body`.
+        let filtered_body_ids: Vec<u64> =
+            ask("@text monograp", tenant_1).hits.iter().map(|h| h.id).collect();
+        assert_eq!(filtered_body_ids, vec![3], "stage={stage}");
+    }
+}

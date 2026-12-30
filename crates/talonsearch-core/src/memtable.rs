@@ -557,11 +557,12 @@ impl<'a> L0Parts<'a> {
                     FieldMask::All => true,
                     FieldMask::TitleAndCode => tf & 1 != 0,
                     FieldMask::Title => tf & 2 != 0,
+                    FieldMask::Heading => tf & 4 != 0,
                     FieldMask::Code => {
                         tf & 1 != 0 && part.positions_of(p).iter().any(|&pos| field_mask.has(pos))
                     }
                     FieldMask::Body => {
-                        tf & 1 == 0 || part.positions_of(p).iter().any(|&pos| field_mask.has(pos))
+                        tf & 5 == 0 || part.positions_of(p).iter().any(|&pos| field_mask.has(pos))
                     }
                 };
                 if matched {
@@ -2153,8 +2154,13 @@ impl L0Memtable {
         let tables = self.read();
         for part in tables.iter() {
             for n in ticks.each(part.surfaces.with(&start, part.seen_words)) {
-                let in_field = !field_mask.is_title_or_code()
-                    || part.surfaces.words[n].titled <= part.last_gone;
+                let in_field = match field_mask {
+                    FieldMask::Heading => part.surfaces.words[n].headed <= part.last_gone,
+                    _ if field_mask.is_title_or_code() => {
+                        part.surfaces.words[n].titled <= part.last_gone
+                    }
+                    _ => true,
+                };
                 if in_field
                     && tables.has_live_in_field(part.surfaces.stem(n), field_mask, filter, ticks)
                 {
