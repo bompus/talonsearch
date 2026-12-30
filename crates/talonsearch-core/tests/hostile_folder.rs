@@ -351,5 +351,29 @@ mod links {
                 "open accepted symlinked segment file {name}"
             );
         }
+
+        // Export salvages documents when postings.bin or sums.bin is a dangling symlink and reports it.
+        let root_post = dir.0.join("export_postings_link");
+        copy_dir(&clean, &root_post);
+        let post = root_post.join(&seg_name).join("postings.bin");
+        fs::remove_file(&post).unwrap();
+        symlink(dir.0.join("missing_postings"), &post).unwrap();
+        let exported = talonsearch_core::StoredDocs::open(&root_post).unwrap();
+        assert_eq!(exported.len(), 8);
+        assert!(
+            exported.damaged_lists().iter().any(|m| m.contains("postings.bin")),
+            "damaged_lists={:?}",
+            exported.damaged_lists()
+        );
+
+        let root_sums = dir.0.join("export_sums_link");
+        copy_dir(&clean, &root_sums);
+        let sums = root_sums.join(&seg_name).join("sums.bin");
+        fs::remove_file(&sums).unwrap();
+        symlink(dir.0.join("missing_sums"), &sums).unwrap();
+        assert!(TalonEngine::open(&root_sums).is_err());
+        let exported_sums = talonsearch_core::StoredDocs::open(&root_sums).unwrap();
+        assert_eq!(exported_sums.len(), 8);
+        assert_ne!(exported_sums.problems(), &[] as &[String]);
     }
 }

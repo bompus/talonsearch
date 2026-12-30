@@ -71,8 +71,8 @@ struct Loaded {
     segments: Vec<(StoredSegment, RoaringBitmap)>,
     logged: Vec<DocInput>,
     problems: Vec<String>,
-    /// The other files of each segment.
-    others: Vec<(String, Vec<Checked>)>,
+    /// The other files of each segment (`Err(name)` when an expected file could not be opened).
+    others: Vec<(String, Vec<Result<Checked, &'static str>>)>,
 }
 
 /// The ID of a document, or an error when that part of `docids.bin` is damaged.
@@ -154,8 +154,13 @@ impl StoredDocs {
         let Loaded { segments, logged, problems, others } = loaded;
         let mut damaged_lists = Vec::new();
         for (name, files) in others {
-            let is_wrong = |file: &&Checked| file.all().is_err();
-            let wrong: Vec<_> = files.par_iter().filter(is_wrong).map(Checked::name).collect();
+            let wrong: Vec<&'static str> = files
+                .par_iter()
+                .filter_map(|file| match file {
+                    Ok(checked) => checked.all().is_err().then_some(checked.name()),
+                    Err(file_name) => Some(*file_name),
+                })
+                .collect();
             if !wrong.is_empty() {
                 damaged_lists.push(format!(
                     "damaged in {name}: {}; no document is missing by that, but searches need it",

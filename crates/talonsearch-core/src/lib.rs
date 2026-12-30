@@ -454,7 +454,7 @@ fn load_tombstone_file(root_dir: &Path, rel: Option<&str>) -> std::io::Result<Ro
             "{name} is damaged ({e}), so deleted documents would be found again; restore the index from a backup, or build it again"
         ))
     };
-    let bytes = match own_file::read_regular(&root_dir.join(name), 256 * 1024 * 1024) {
+    let bytes = match own_file::read_regular(&root_dir.join(name)) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Err(wrong(&"it is missing").into()),
         read => read?,
     };
@@ -1220,7 +1220,7 @@ impl EngineCore {
 
     fn read_schema(root_dir: &Path) -> std::io::Result<IndexSchema> {
         let p = root_dir.join("schema.json");
-        let bytes = match own_file::read_regular(&p, 64 * 1024 * 1024) {
+        let bytes = match own_file::read_regular(&p) {
             Err(e) if e.kind() == ErrorKind::NotFound => return Ok(IndexSchema::default()),
             read => read?,
         };
@@ -1242,10 +1242,7 @@ impl EngineCore {
     }
 
     fn read_manifest(root_dir: &Path) -> std::io::Result<EngineManifest> {
-        EngineManifest::read(
-            root_dir,
-            &own_file::read_regular(&root_dir.join("manifest.json"), 64 * 1024 * 1024)?,
-        )
+        EngineManifest::read(root_dir, &own_file::read_regular(&root_dir.join("manifest.json"))?)
     }
 
     fn write_manifest_atomic(root_dir: &Path, manifest: &EngineManifest) -> std::io::Result<()> {

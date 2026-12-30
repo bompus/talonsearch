@@ -75,7 +75,7 @@ fn read_manifest(root: &Path) -> io::Result<(SystemTime, u64, Vec<u8>)> {
     let inode = std::os::unix::fs::MetadataExt::ino(&m);
     #[cfg(not(unix))]
     let inode = 0;
-    let bytes = crate::own_file::read_regular(&path, 64 * 1024 * 1024)?;
+    let bytes = crate::own_file::read_regular(&path)?;
     Ok((m.modified()?, inode, bytes))
 }
 
@@ -94,7 +94,7 @@ fn try_freeze(root: &Path, to: &Path) -> io::Result<Option<Frozen>> {
     let schema_path = root.join("schema.json");
     crate::own_file::check_regular_if_present(&schema_path)?;
     if schema_path.exists() {
-        let schema_bytes = crate::own_file::read_regular(&schema_path, 64 * 1024 * 1024)?;
+        let schema_bytes = crate::own_file::read_regular(&schema_path)?;
         fs::write(to.join("schema.json"), schema_bytes)?;
         files.push("schema.json".into());
     }
@@ -174,7 +174,7 @@ pub struct Contents {
 /// readers need.
 pub fn inspect(frozen: &Path) -> io::Result<Contents> {
     let generation = EngineCore::read_manifest(frozen)?.generation;
-    let log = fs::read(frozen.join("l0.wal"))?;
+    let log = crate::own_file::read_regular(&frozen.join("l0.wal"))?;
     let length = log.len() as u64;
     if whole_writes(&log) != log.len() {
         return Err(io::Error::new(ErrorKind::InvalidData, "l0.wal is damaged"));

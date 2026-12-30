@@ -3824,7 +3824,7 @@ pub(crate) fn format_of(index_dir: &Path) -> Option<u32> {
 /// Whether the segment says that its format came after this program.
 pub(crate) fn is_of_later_version(index_dir: &Path) -> bool {
     // Not compared with checksums, which a later version may have in another form.
-    let meta = crate::own_file::read_regular(&index_dir.join("meta.json"), 1024 * 1024).ok();
+    let meta = crate::own_file::read_regular(&index_dir.join("meta.json")).ok();
     let format = meta.and_then(|meta| serde_json::from_slice::<Format>(&meta).ok());
     format.is_some_and(|format| format.word_rules > WORD_RULES)
 }
@@ -3849,7 +3849,9 @@ impl StoredSegment {
         index_dir: &Path,
     ) -> io::Result<(Self, SegmentSums, Option<io::Error>)> {
         let (sums, why) = match Self::open_sums(index_dir) {
-            Err(e) if is_damaged(&e) => (SegmentSums::unknown(index_dir), Some(e)),
+            Err(e) if is_damaged(&e) || e.kind() == io::ErrorKind::InvalidData => {
+                (SegmentSums::unknown(index_dir), Some(e))
+            }
             sums => (sums?, None),
         };
         let segment = Self::open_with(index_dir, &sums)?;

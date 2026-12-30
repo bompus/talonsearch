@@ -271,10 +271,16 @@ impl SegmentSums {
 
     /// The files of the segment that no document is read from, to look for damage in them. None without
     /// checksums, as nothing would find it.
-    pub(crate) fn files_beside_documents(&self, dir: &Path) -> Vec<Checked> {
+    pub(crate) fn files_beside_documents(&self, dir: &Path) -> Vec<Result<Checked, &'static str>> {
         let names =
             SEGMENT_FILES.iter().filter(|name| self.are_there() && comes_from_documents(name));
-        names.filter_map(|name| self.file(dir, name).ok()).collect()
+        names
+            .filter_map(|&name| match self.file(dir, name) {
+                Ok(file) => Some(Ok(file)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(_) => Some(Err(name)),
+            })
+            .collect()
     }
 
     /// Whether there are checksums. Segments of earlier versions have none.
@@ -301,7 +307,7 @@ pub(crate) fn whole_files(dir: &Path) -> io::Result<Option<Vec<WholeFile>>> {
     let names = SEGMENT_FILES.iter().filter(|&&name| name != SUMS);
     let files = names.zip(files).filter(|(_, file)| file.len != NO_FILE);
     let mut all: Vec<_> = files.map(|(&name, file)| (name, file.len, file.whole)).collect();
-    let own = crate::own_file::read_regular(&dir.join(SUMS), 64 * 1024 * 1024)?;
+    let own = crate::own_file::read_regular(&dir.join(SUMS))?;
     all.push((SUMS, own.len() as u64, whole_sum(own.chunks(BLOCK).map(xxh64))));
     Ok(Some(all))
 }

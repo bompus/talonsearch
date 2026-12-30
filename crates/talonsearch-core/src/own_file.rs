@@ -36,20 +36,12 @@ pub fn open_read_regular(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// Reads an existing regular file up to `max_bytes`, refusing links, special files, and oversized files.
-pub fn read_regular(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
-    let file = open_read_regular(path)?;
+/// Reads an existing regular file, refusing links and special files (such as FIFOs or devices).
+pub fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
+    let mut file = open_read_regular(path)?;
     let len = file.metadata()?.len();
-    if len > max_bytes {
-        let why = format!("'{}' is larger than the allowed {max_bytes} bytes", path.display());
-        return Err(io::Error::new(ErrorKind::InvalidData, why));
-    }
-    let mut out = Vec::with_capacity(len.min(max_bytes) as usize);
-    file.take(max_bytes.saturating_add(1)).read_to_end(&mut out)?;
-    if out.len() as u64 > max_bytes {
-        let why = format!("'{}' is larger than the allowed {max_bytes} bytes", path.display());
-        return Err(io::Error::new(ErrorKind::InvalidData, why));
-    }
+    let mut out = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
+    file.read_to_end(&mut out)?;
     Ok(out)
 }
 
