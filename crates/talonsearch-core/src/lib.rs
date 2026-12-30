@@ -2387,11 +2387,23 @@ impl EngineCore {
     /// The index as it is now.
     pub fn state(&self) -> std::io::Result<IndexState> {
         // Snapshot `private/` before primary so upserted docs are always present in primary.
-        let private = if let Some(priv_eng) = self.private_engine()? {
-            whole(|| priv_eng.maybe_refresh_reader())?;
-            Some((priv_eng.snap.load_full(), priv_eng.schema.clone()))
-        } else {
-            None
+        // If `private/` is half-published, keep public queries working and fail closed only
+        // when a caller requests `include_private: true`.
+        let private = match self.private_engine() {
+            Ok(Some(priv_eng)) => {
+                whole(|| priv_eng.maybe_refresh_reader())?;
+                crate::query::PrivateState::Ready(
+                    priv_eng.snap.load_full(),
+                    priv_eng.schema.clone(),
+                )
+            }
+            Ok(None) => crate::query::PrivateState::None,
+            Err(_) if self.half_published.load(Ordering::Acquire) => {
+                crate::query::PrivateState::Unavailable(
+                    "private index is out of sync after a failed write; reopen the index to rebuild it",
+                )
+            }
+            Err(e) => return Err(e),
         };
         whole(|| self.maybe_refresh_reader())?;
         Ok(IndexState { primary: self.snap.load_full(), private })
@@ -4981,6 +4993,20 @@ mod tests {
         };
         assert_eq!(now_fn(&public_req).unwrap().hits.len(), 1);
         drop(now_fn);
+        // `state()` + `first_hits_in` / `first_hits_by` keep public queries working while
+        // failing closed on `include_private: true` (including `limit == Some(0)`).
+        let st = eng.state().expect("state() must stay available for public queries");
+        assert_eq!(eng.first_hits_in(st.clone(), public_req.clone(), None).unwrap().0.len(), 1);
+        assert_eq!(
+            eng.first_hits_by(st.clone(), public_req.clone(), &|h| h.id.to_string(), false)
+                .unwrap()
+                .0
+                .len(),
+            1
+        );
+        assert!(eng.first_hits_in(st.clone(), req_shop1.clone(), None).is_err());
+        assert!(eng.first_hits_in(st.clone(), req_shop1.clone(), Some(0)).is_err());
+        assert!(eng.first_hits_by(st, req_shop1.clone(), &|h| h.id.to_string(), false).is_err());
         assert!(eng
             .complete(&CompleteRequest {
                 filter: FilterSpec { tenant_id: Some(1), ..FilterSpec::default() },
@@ -4991,7 +5017,7 @@ mod tests {
         eng.half_published.store(false, Ordering::Release);
 
         // 2. Even if primary reassigns ID 1 to shop 2 while companion still matches shop 1,
-        //    `hydrate_private_hits_in` must never return shop 2's document to shop 1.
+        //    neither single-index nor `SeveralIndexes` hydration may return shop 2's doc.
         let d2 = eng
             .mapper()
             .parse_docs(
@@ -5014,6 +5040,22 @@ mod tests {
         assert!(
             stale_hits[0].doc.is_none(),
             "primary doc belonging to shop 2 must never be hydrated into shop 1's hit"
+        );
+
+        // Multi-index hydration guard: companion still holds ID 1 under shop 1 while primary
+        // holds ID 1 under shop 2.
+        let priv_eng = eng.private.as_ref().unwrap().load();
+        let stale_companion = priv_eng
+            .mapper()
+            .parse_docs(br#"[{"id":1,"shop":1,"title":"Alpha","notes":"secretalpha"}]"#)
+            .unwrap();
+        priv_eng.upsert_batch_live(stale_companion).unwrap();
+        let multi = SeveralIndexes::new(vec![("a", &eng)]).unwrap();
+        let multi_resp = multi.search(&req_shop1).unwrap();
+        assert_eq!(multi_resp.hits.len(), 1);
+        assert!(
+            multi_resp.hits[0].doc.is_none(),
+            "SeveralIndexes must never hydrate a primary doc belonging to another customer"
         );
 
         drop(eng);

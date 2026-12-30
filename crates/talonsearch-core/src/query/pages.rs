@@ -53,12 +53,20 @@ pub struct HitPages {
     rest: Rest,
 }
 
+/// State of the companion full-view index captured by [`IndexState`].
+#[derive(Clone)]
+pub(crate) enum PrivateState {
+    None,
+    Ready(Arc<EngineSnapshot>, IndexSchema),
+    Unavailable(&'static str),
+}
+
 /// One state of an index, for searches that belong together. As [`HitPages`], it keeps this state in memory and
 /// on disk.
 #[derive(Clone)]
 pub struct IndexState {
     pub(crate) primary: Arc<EngineSnapshot>,
-    pub(crate) private: Option<(Arc<EngineSnapshot>, IndexSchema)>,
+    pub(crate) private: PrivateState,
 }
 
 impl fmt::Debug for IndexState {
@@ -141,13 +149,18 @@ impl HitPages {
         req: SearchRequest,
         limit: Option<usize>,
     ) -> io::Result<(Vec<SearchHit>, Option<Self>)> {
+        let (snap, hydrate, priv_schema) = match state.private {
+            PrivateState::Ready(ps, pschema) if req.include_private => {
+                (ps, Some(state.primary), Some(pschema))
+            }
+            PrivateState::Unavailable(msg) if req.include_private => {
+                return Err(io::Error::other(msg));
+            }
+            _ => (state.primary, None, None),
+        };
         if limit == Some(0) {
             return Ok((Vec::new(), None));
         }
-        let (snap, hydrate, priv_schema) = match state.private {
-            Some((ps, pschema)) if req.include_private => (ps, Some(state.primary), Some(pschema)),
-            _ => (state.primary, None, None),
-        };
         let eff_schema = priv_schema.as_ref().unwrap_or(schema);
         let clock = req.clock();
         let (mut req, near) = with_near(&snap, eff_schema, req, &clock)?;
@@ -226,7 +239,12 @@ impl HitPages {
         descending: bool,
     ) -> io::Result<(Vec<SearchHit>, Option<Self>)> {
         let (snap, hydrate, priv_schema) = match state.private {
-            Some((ps, pschema)) if req.include_private => (ps, Some(state.primary), Some(pschema)),
+            PrivateState::Ready(ps, pschema) if req.include_private => {
+                (ps, Some(state.primary), Some(pschema))
+            }
+            PrivateState::Unavailable(msg) if req.include_private => {
+                return Err(io::Error::other(msg));
+            }
             _ => (state.primary, None, None),
         };
         let eff_schema = priv_schema.as_ref().unwrap_or(schema);

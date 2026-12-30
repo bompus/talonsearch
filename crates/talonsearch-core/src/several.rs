@@ -143,7 +143,9 @@ impl<'a> SeveralIndexes<'a> {
                     if let Some(pos) =
                         hit.index.as_deref().and_then(|n| self.names.iter().position(|&k| k == n))
                     {
-                        hit.doc = crate::EngineCore::get_doc_in_snap(&primaries[pos], hit.id)?;
+                        let hydrated = crate::EngineCore::get_doc_in_snap(&primaries[pos], hit.id)?;
+                        hit.doc = hydrated
+                            .filter(|doc| req.filter.is_empty() || req.filter.matches_doc(doc));
                     }
                     clock.takes_doc(
                         || hit.doc.as_ref().map_or(0, crate::doc::doc_text_bytes),
