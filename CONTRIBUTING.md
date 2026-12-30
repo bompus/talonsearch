@@ -31,7 +31,7 @@ bun run check
 4. Shell key check, `shfmt -i 2 -bn -ci -d`, and `shellcheck` on tracked shell scripts
 5. `scripts/check-rust.sh` (`cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, workspace tests via `cargo nextest` plus doctests when installed or `cargo test --locked` otherwise, plus `cargo check` for Windows and Clippy for Android and the browser when their respective targets are installed)
 6. `scripts/third-party-licenses.ts --check` (the licenses of the crates match `Cargo.lock`)
-7. `scripts/ensure-native.mjs --quick` (checks the source stamp and builds missing or stale quick binaries into `target/release`. Without Cargo it can reuse existing binaries with a warning. Use `bun run build:native` before benchmarking.)
+7. `scripts/ensure-native.mjs --prefer-quick` (reuses matching release or quick binaries in `target/release` without downgrading a release build; builds quick binaries only when missing or stale. Set `TALONSEARCH_NATIVE_PROFILE=release` to require release binaries, or run `bun run build:native` before benchmarking.)
 8. `bench/check-benchmarked.mjs --docs` (figures in the README and docs match the recorded benchmark)
 9. `bench/render-charts.ts --check` (charts match it too)
 10. `scripts/check-clients-and-tests.ts` (builds `packages/talonsearch/dist` once, then runs `scripts/check-clients.sh --no-build-pkg` for the PHP, Python and Go clients, SQLite extension, Node-API package, browser/benchmark type checks, and `docs/live` tests in parallel with `bun test --timeout 30000 --parallel packages/talonsearch/test/ conformance/`)

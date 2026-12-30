@@ -1,10 +1,12 @@
 // Verifies that target/release native binaries (libtalonsearch_ffi + talonsearchd + talonsearch)
 // match the current `crates/` git tree + dirty diff stamp, rebuilding automatically if stale.
 // Usage:
-//   bun scripts/ensure-native.mjs           # accept matching release or quick build; else build release
-//   bun scripts/ensure-native.mjs --quick   # build with [profile.quick] (fast edit-test loop; never benchmark)
-//   bun scripts/ensure-native.mjs --release # require a matching [profile.release] build
-//   bun scripts/ensure-native.mjs --ffi     # build only libtalonsearch_ffi (combinable with --release/--quick)
+//   bun scripts/ensure-native.mjs               # accept matching release or quick build; else build release
+//   bun scripts/ensure-native.mjs --prefer-quick # accept matching release or quick build; else build quick
+//   bun scripts/ensure-native.mjs --quick       # build with [profile.quick] (fast edit-test loop; never benchmark)
+//   bun scripts/ensure-native.mjs --release     # require a matching [profile.release] build
+//   bun scripts/ensure-native.mjs --ffi         # build only libtalonsearch_ffi (combinable with profile flags)
+// Set TALONSEARCH_NATIVE_PROFILE=release to force [profile.release] (cannot combine with --quick).
 // It uses Bun's zstd where that can be built. TALONSEARCH_BUN_ZSTD in the environment decides instead: empty for
 // the C zstd, or a folder that native/bun-zstd/build.ts printed.
 import { spawnSync } from "node:child_process";
@@ -25,9 +27,35 @@ import { fileURLToPath } from "node:url";
 import { buildLibrary, builtLibrary } from "../native/bun-zstd/build.ts";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const wantQuick = process.argv.includes("--quick");
-const requireRelease = process.argv.includes("--release");
+const forceQuick = process.argv.includes("--quick");
+const preferQuickArg = process.argv.includes("--prefer-quick");
+const releaseArg = process.argv.includes("--release");
 const ffiOnly = process.argv.includes("--ffi");
+
+if ([forceQuick, preferQuickArg, releaseArg].filter(Boolean).length > 1) {
+  console.error(
+    "[ensure-native] conflicting options: pass at most one of --quick, --prefer-quick, or --release",
+  );
+  process.exit(2);
+}
+
+const envProfile = process.env["TALONSEARCH_NATIVE_PROFILE"] ?? "";
+if (envProfile !== "" && envProfile !== "release") {
+  console.error(
+    `[ensure-native] unknown TALONSEARCH_NATIVE_PROFILE=${JSON.stringify(envProfile)}; expected "release" or empty`,
+  );
+  process.exit(2);
+}
+if (envProfile === "release" && forceQuick) {
+  console.error(
+    "[ensure-native] conflicting options: --quick cannot be combined with TALONSEARCH_NATIVE_PROFILE=release",
+  );
+  process.exit(2);
+}
+
+const requireRelease = releaseArg || envProfile === "release";
+const wantQuick = !requireRelease && (forceQuick || preferQuickArg);
+const acceptReleaseForQuick = !requireRelease && preferQuickArg;
 
 const libName =
   process.platform === "darwin"
@@ -161,7 +189,10 @@ if (haveBins && wantStamp !== null) {
   // An `--ffi` check accepts either a matching full build or a matching FFI-only build.
   const matchedProfile = stampMatches(stampFile) || (ffiOnly ? stampMatches(ffiStampFile) : "");
   if (matchedProfile) {
-    if (wantQuick && matchedProfile === "quick") {
+    if (
+      wantQuick &&
+      (matchedProfile === "quick" || (acceptReleaseForQuick && matchedProfile === "release"))
+    ) {
       process.exit(0);
     }
     if (!wantQuick && (!requireRelease || matchedProfile === "release")) {
@@ -175,7 +206,7 @@ if (haveBins && wantStamp !== null) {
   }
 }
 
-if (haveBins && wantStamp === null && !wantQuick && !requireRelease) {
+if (haveBins && wantStamp === null && !forceQuick && !requireRelease) {
   process.exit(0);
 }
 

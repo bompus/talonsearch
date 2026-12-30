@@ -92,6 +92,8 @@ jobs:
       - run: rustup target add wasm32-unknown-unknown
       - run: cargo build --release --locked --workspace
       - run: bun run check
+        env:
+          TALONSEARCH_NATIVE_PROFILE: release
       - run: bun run build:pkg
       - run: bun run build:wasm
       - name: Run browser tests across Chromium, Firefox, and WebKit

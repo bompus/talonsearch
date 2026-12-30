@@ -37,7 +37,12 @@ test.skipIf(process.platform === "win32")("a release build after a quick one is 
   const run = (cmd: string, args: string[]) => {
     // From a Git hook, these would name the repository of the hook.
     const own = withoutGitVariables(process.env);
-    const env = { ...own, CARGO_BIN: cargo, TALONSEARCH_BUN_ZSTD: "" };
+    const env = {
+      ...own,
+      CARGO_BIN: cargo,
+      TALONSEARCH_BUN_ZSTD: "",
+      TALONSEARCH_NATIVE_PROFILE: "",
+    };
     const r = spawnSync(cmd, args, { cwd: dir, env, encoding: "utf8" });
     expect(r.status, `${cmd} ${args.join(" ")}\n${r.stdout}${r.stderr}`).toBe(0);
   };
@@ -62,3 +67,89 @@ test.skipIf(process.platform === "win32")("a release build after a quick one is 
     "release",
   );
 });
+
+test.skipIf(process.platform === "win32")(
+  "--prefer-quick builds quick when absent, preserves release, and honors TALONSEARCH_NATIVE_PROFILE=release",
+  () => {
+    const repo = fs.mkdtempSync(path.join(dir, "prefer_quick_"));
+    for (const file of ["scripts/ensure-native.mjs", "native/bun-zstd/build.ts"]) {
+      fs.cpSync(path.join(ROOT, file), path.join(repo, file));
+    }
+    fs.mkdirSync(path.join(repo, "crates"));
+    fs.writeFileSync(path.join(repo, "crates/lib.rs"), "");
+    fs.writeFileSync(path.join(repo, ".gitignore"), "target\ncargo.mjs\ncargo-calls.log\n");
+    const callsLog = path.join(repo, "cargo-calls.log");
+    const cargo = path.join(repo, "cargo.mjs");
+    fs.writeFileSync(
+      cargo,
+      `${CARGO}fs.appendFileSync(${JSON.stringify(callsLog)}, profile + "\\n");\n`,
+      { mode: 0o755 },
+    );
+    const run = (cmd: string, args: string[], extraEnv: Record<string, string> = {}) => {
+      const own = withoutGitVariables(process.env);
+      const env = {
+        ...own,
+        CARGO_BIN: cargo,
+        TALONSEARCH_BUN_ZSTD: "",
+        TALONSEARCH_NATIVE_PROFILE: "",
+        ...extraEnv,
+      };
+      return spawnSync(cmd, args, { cwd: repo, env, encoding: "utf8" });
+    };
+    const mustPass = (cmd: string, args: string[], extraEnv: Record<string, string> = {}) => {
+      const r = run(cmd, args, extraEnv);
+      expect(r.status, `${cmd} ${args.join(" ")}\n${r.stdout}${r.stderr}`).toBe(0);
+    };
+    const readLib = () =>
+      fs.readFileSync(path.join(repo, "target/release", nativeLibFilename()), "utf8");
+    const cargoCalls = () =>
+      fs.existsSync(callsLog) ? fs.readFileSync(callsLog, "utf8").trim().split("\n") : [];
+
+    mustPass("git", ["init", "-q"]);
+    mustPass("git", ["add", "."]);
+    const author = ["-c", "user.name=t", "-c", "user.email=t@example.com"];
+    mustPass("git", [...author, "commit", "-qm", "first"]);
+
+    // Fresh checkout with no binaries builds quick under --prefer-quick.
+    mustPass(process.execPath, ["scripts/ensure-native.mjs", "--prefer-quick"]);
+    expect(readLib()).toBe("quick");
+    expect(cargoCalls()).toEqual(["quick"]);
+
+    // Second --prefer-quick reuses quick without invoking cargo.
+    mustPass(process.execPath, ["scripts/ensure-native.mjs", "--prefer-quick"]);
+    expect(readLib()).toBe("quick");
+    expect(cargoCalls()).toEqual(["quick"]);
+
+    // TALONSEARCH_NATIVE_PROFILE=release upgrades quick to release under --prefer-quick.
+    mustPass(process.execPath, ["scripts/ensure-native.mjs", "--prefer-quick"], {
+      TALONSEARCH_NATIVE_PROFILE: "release",
+    });
+    expect(readLib()).toBe("release");
+    expect(cargoCalls()).toEqual(["quick", "release"]);
+
+    // --prefer-quick after --release preserves release without overwriting binaries or invoking cargo.
+    mustPass(process.execPath, ["scripts/ensure-native.mjs", "--prefer-quick"]);
+    expect(readLib()).toBe("release");
+    expect(cargoCalls()).toEqual(["quick", "release"]);
+
+    // TALONSEARCH_NATIVE_PROFILE=release with matching release also avoids rebuilding.
+    mustPass(process.execPath, ["scripts/ensure-native.mjs", "--prefer-quick"], {
+      TALONSEARCH_NATIVE_PROFILE: "release",
+    });
+    expect(readLib()).toBe("release");
+    expect(cargoCalls()).toEqual(["quick", "release"]);
+
+    // Reject unknown TALONSEARCH_NATIVE_PROFILE and conflicting --quick + TALONSEARCH_NATIVE_PROFILE=release.
+    const unknown = run(process.execPath, ["scripts/ensure-native.mjs", "--prefer-quick"], {
+      TALONSEARCH_NATIVE_PROFILE: "bogus",
+    });
+    expect(unknown.status).toBe(2);
+    expect(unknown.stderr).toContain("unknown TALONSEARCH_NATIVE_PROFILE");
+
+    const conflict = run(process.execPath, ["scripts/ensure-native.mjs", "--quick"], {
+      TALONSEARCH_NATIVE_PROFILE: "release",
+    });
+    expect(conflict.status).toBe(2);
+    expect(conflict.stderr).toContain("conflicting options");
+  },
+);
