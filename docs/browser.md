@@ -95,6 +95,20 @@ When you pass `wasmUrl` or `wasmModule`, `talonsearch/browser` uses it directly 
 - **Main-thread mode (`worker: false`):** `TalonBrowserIndex.createEmpty({ worker: false, ... })` runs `WasmEngine` directly on the main thread without spawning a worker. `openOrCreate` refuses `worker: false` with a `TypeError` because IndexedDB persistence runs in a web worker.
 - **Cancelling queries (`signal`):** pass `signal?: AbortSignal` to `search`, `searchStructured`, `msearch` (either in the second argument `{ signal }` or on individual items), `searchIds`, or `complete`. If the signal is already aborted or aborts while the worker request is in flight, the returned promise rejects immediately with `signal.reason` (or an `AbortError` `DOMException`), removes its listener, and leaves the worker running for subsequent queries.
 
+### Static-site indexing
+
+For static HTML or Markdown documentation sites, `talonsearch index-site` extracts pages and `<h2>`/`<h3>` sections without a custom crawler script:
+
+```bash
+# Build a new TalonSearch index on disk:
+talonsearch index-site ./dist --out ./site-index --base-url /docs
+
+# Or emit JSON for TalonBrowserIndex.sync():
+talonsearch index-site ./dist --base-url /docs --json > public/search-docs.json
+```
+
+Pass `--exclude <path>` (repeatable) to skip directories or paths, `--language <lang>` to set the stemmer, or `--no-sections` to emit one document per page.
+
 ## What is kept
 
 The documents are in the browser's own storage (IndexedDB), under the name you gave. All pages of one site share them; other sites cannot read them.
