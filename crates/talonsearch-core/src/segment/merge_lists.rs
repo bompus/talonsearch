@@ -10,7 +10,7 @@ use super::{
     DocPacker, FormsOfTerms, Lists, MergeKey, MmapSegment, OlderDict, OwnValues, SegmentMeta,
     SegmentTombstones, WordRef, WordTable, DOC_STORE_BLOCK_SIZE,
 };
-use crate::analyzer::{has_accents, Analyzer};
+use crate::analyzer::{count_ascii_tokens, has_accents, Analyzer};
 use crate::block_zstd::PackDict;
 use crate::codec::{
     decode_block_docs, extract_doc_positions, prepare_checked_positions, BlockHeader,
@@ -106,16 +106,25 @@ pub(super) fn build(
             }
             let mut field = 0;
             lens.push(fields.map(|text| {
-                let mut len = 0u16;
-                Analyzer::tokenize_raw_lower(text, |word, at, written| {
-                    if let Some(written) = written.filter(|_| spellings.looks_for_accents) {
-                        if !with_accents.contains(word) && has_accents(written, word) {
-                            with_accents.insert(word.to_owned());
-                        }
+                let len = if text.is_ascii() {
+                    let count = count_ascii_tokens(text);
+                    for at in 0..count {
+                        sum = sum.wrapping_add(checksum(place, at << 2 | field));
                     }
-                    len = len.saturating_add(1);
-                    sum = sum.wrapping_add(checksum(place, at << 2 | field));
-                });
+                    count.min(u32::from(u16::MAX)) as u16
+                } else {
+                    let mut len = 0u16;
+                    Analyzer::tokenize_raw_lower(text, |word, at, written| {
+                        if let Some(written) = written.filter(|_| spellings.looks_for_accents) {
+                            if !with_accents.contains(word) && has_accents(written, word) {
+                                with_accents.insert(word.to_owned());
+                            }
+                        }
+                        len = len.saturating_add(1);
+                        sum = sum.wrapping_add(checksum(place, at << 2 | field));
+                    });
+                    len
+                };
                 field += 1;
                 len
             }));

@@ -773,7 +773,7 @@ impl<'q> Reader<'q> {
                 let words: Vec<String> = typed_words(token).map(as_typed).collect();
                 Item::Words { fields, words: Some(words).filter(|w| !w.is_empty())?, group: false }
             }
-            Sign::Phrase { inner, slop, open: [open_start, open_end] } => {
+            Sign::Phrase { inner, slop, open: [mut open_start, mut open_end] } => {
                 // No word starts with a mark, but what is left of one after a cut can.
                 let (first, rest) = if open_start {
                     let cut = &inner.trim_start()[1..];
@@ -786,6 +786,10 @@ impl<'q> Reader<'q> {
                 let first = Some(first).filter(|first| !first.is_empty());
                 let mut terms: Vec<String> =
                     first.into_iter().chain(words(rest)).map(as_typed).collect();
+                if terms.len() == 1 && open_start && open_end && lowercase(&terms[0]).len() < 2 {
+                    self.note(text, "a part of a word needs two letters or more");
+                    (open_start, open_end) = (false, false);
+                }
                 if terms.len() == 1 && slop > 0 {
                     self.note(text, "a phrase of one word has no words in between");
                 }
@@ -1900,6 +1904,25 @@ mod tests {
                 highlight: false,
             }
         );
+
+        // Single-letter quoted wildcard after possessive stripping still triggers the 2-byte infix guard.
+        for (q, term) in [("\"*a's*\"", "a"), ("\"*é’s*\"", "é")] {
+            let r = read(q, &BuiltIn);
+            assert_eq!(
+                r.tree,
+                QueryKind::Phrase {
+                    terms: vec![term.into()],
+                    slop: 0,
+                    open_start: false,
+                    open_end: false,
+                    field_mask: FieldMask::All,
+                    highlight: false,
+                },
+                "{q}"
+            );
+            let why = r.note.as_ref().map_or("", |n| n.why.as_ref());
+            assert!(why.contains("two letters or more"), "{q}: {why:?}");
+        }
 
         // Possessive `'s` and `’s` do not require a standalone `s` under default_and.
         let poss = read_with("children's shoes", &BuiltIn, true);

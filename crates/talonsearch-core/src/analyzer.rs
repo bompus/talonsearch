@@ -184,10 +184,10 @@ fn first_word(text: &str) -> &str {
     &text[..word_len(text)]
 }
 
-/// Byte length of a trailing possessive `'s` or `’s` (ASCII `'` or U+2019 `’`, followed by `s`/`S`
-/// and end-of-text or a non-word character) immediately following a word token, or `0` if none.
-#[inline]
-pub(crate) fn possessive_tail_len(after: &str) -> usize {
+/// Cold path for `possessive_tail_len`, called only when the next byte is `'` or `0xE2`.
+#[cold]
+#[inline(never)]
+fn possessive_tail_cold(after: &str) -> usize {
     let bytes = after.as_bytes();
     let apo_len = match bytes {
         [b'\'', ..] => 1,
@@ -216,6 +216,24 @@ pub(crate) fn possessive_tail_len(after: &str) -> usize {
             }
         }
     }
+}
+
+/// Byte length of a trailing possessive `'s` or `’s` (ASCII `'` or U+2019 `’`, followed by `s`/`S`
+/// and end-of-text or a non-word character) immediately following a word token, or `0` if none.
+#[inline]
+pub(crate) fn possessive_tail_len(after: &str) -> usize {
+    match after.as_bytes().first() {
+        Some(b'\'' | 0xE2) => possessive_tail_cold(after),
+        _ => 0,
+    }
+}
+
+/// Cold ASCII-only check for trailing `'s` / `'S` at byte offset `at`.
+#[cold]
+#[inline(never)]
+fn is_ascii_possessive_at(bytes: &[u8], at: usize) -> bool {
+    matches!(bytes.get(at + 1), Some(b's' | b'S'))
+        && bytes.get(at + 2).is_none_or(|b| !b.is_ascii_alphanumeric())
 }
 
 /// The words of `text` as written.
@@ -357,6 +375,77 @@ impl Analyzer {
         F: FnMut(&str, u32, Option<&str>),
     {
         let bytes = text.as_bytes();
+        if memchr::memchr2(b'\'', 0xE2, bytes).is_some() {
+            Self::tokenize_raw_lower_possessive(text, cb);
+            return;
+        }
+        let len = bytes.len();
+        let mut i = 0usize;
+        let mut pos = 0u32;
+        let mut buf = [0u8; 64];
+        let mut long_buf = String::new();
+
+        'words: while i < len {
+            let mut b = bytes[i];
+            while !b.is_ascii_alphanumeric() {
+                if b >= 0x80 {
+                    match non_word_len(&text[i..]) {
+                        0 => break,
+                        n => i += n - 1,
+                    }
+                }
+                i += 1;
+                if i >= len {
+                    return;
+                }
+                b = bytes[i];
+            }
+            let start = i;
+            while i < len {
+                let c = bytes[i];
+                if c >= 0x80 {
+                    let word = first_word(&text[start..]);
+                    if start + word.len() > i {
+                        cb(&lowercase(word), pos, Some(word));
+                        pos += 1;
+                        i = start + word.len();
+                        continue 'words;
+                    }
+                }
+                if !c.is_ascii_alphanumeric() {
+                    break;
+                }
+                i += 1;
+            }
+            let tok_len = i - start;
+            if tok_len <= buf.len() {
+                for (dst, &src) in buf[..tok_len].iter_mut().zip(&bytes[start..i]) {
+                    *dst = src.to_ascii_lowercase();
+                }
+                #[expect(
+                    unsafe_code,
+                    reason = "all bytes in slice verified < 0x80 so lowercased bytes are valid UTF-8"
+                )]
+                let lower = unsafe { std::str::from_utf8_unchecked(&buf[..tok_len]) };
+                cb(lower, pos, None);
+            } else {
+                long_buf.clear();
+                for &src in &bytes[start..i] {
+                    long_buf.push(src.to_ascii_lowercase() as char);
+                }
+                cb(&long_buf, pos, None);
+            }
+            pos += 1;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn tokenize_raw_lower_possessive<F>(text: &str, mut cb: F)
+    where
+        F: FnMut(&str, u32, Option<&str>),
+    {
+        let bytes = text.as_bytes();
         let len = bytes.len();
         let mut i = 0usize;
         let mut pos = 0u32;
@@ -414,7 +503,9 @@ impl Analyzer {
                 }
                 cb(&long_buf, pos, None);
             }
-            i += possessive_tail_len(&text[i..]);
+            if i < len && matches!(bytes[i], b'\'' | 0xE2) {
+                i += possessive_tail_cold(&text[i..]);
+            }
             pos += 1;
         }
     }
@@ -628,6 +719,106 @@ const fn alphanumeric(eight: u64) -> u64 {
     (letter | digit) & (ONES * 0x80)
 }
 
+/// Counts tokens in an ASCII string using 8-byte SWAR (matching `tokenize_raw_lower` and
+/// `for_each_token_span` identically, including possessive `'s` stripping).
+#[inline]
+pub(crate) fn count_ascii_tokens(text: &str) -> u32 {
+    debug_assert!(text.is_ascii());
+    let bytes = text.as_bytes();
+    let (eights, rest) = bytes.as_chunks::<8>();
+    let mut last = [0; 8];
+    last[..rest.len()].copy_from_slice(rest);
+    if memchr::memchr(b'\'', bytes).is_none() {
+        let (mut count, mut before) = (0u32, 0u64);
+        for eight in eights.iter().chain([&last]) {
+            let inside = alphanumeric(u64::from_le_bytes(*eight));
+            // Each transition from non-alphanumeric to alphanumeric starts one token.
+            let starts = inside & !(inside << 8 | before);
+            before = inside >> 56;
+            count += starts.count_ones();
+        }
+        return count;
+    }
+    count_ascii_tokens_possessive(bytes)
+}
+
+#[cold]
+#[inline(never)]
+fn count_ascii_tokens_possessive(bytes: &[u8]) -> u32 {
+    let (eights, rest) = bytes.as_chunks::<8>();
+    let mut last = [0; 8];
+    last[..rest.len()].copy_from_slice(rest);
+    let (mut count, mut in_tok, mut before, mut skip_possessive) = (0u32, false, 0u64, false);
+    for (n, eight) in eights.iter().chain([&last]).enumerate() {
+        let inside = alphanumeric(u64::from_le_bytes(*eight));
+        let mut turns = inside ^ (inside << 8 | before);
+        before = inside >> 56;
+        while turns != 0 {
+            let at = n * 8 + turns.trailing_zeros() as usize / 8;
+            turns &= turns - 1;
+            if in_tok {
+                if skip_possessive {
+                    skip_possessive = false;
+                } else {
+                    count += 1;
+                    if bytes.get(at) == Some(&b'\'') && is_ascii_possessive_at(bytes, at) {
+                        skip_possessive = true;
+                    }
+                }
+            }
+            in_tok = !in_tok;
+        }
+    }
+    count
+}
+
+/// ASCII 8-byte SWAR token-span loop, specialized on whether `text` contains `'`.
+#[inline]
+fn for_each_ascii_span<const CHECK_POSSESSIVE: bool>(
+    bytes: &[u8],
+    ticks: &Ticks<'_>,
+    mut cb: impl FnMut(usize, usize, usize) -> bool,
+) {
+    let mut tok_idx = 0usize;
+    let mut next = LONG;
+    // Eight bytes at a time: where a word starts or ends, a letter or digit has another sign beside it.
+    let (eights, rest) = bytes.as_chunks::<8>();
+    let mut last = [0; 8];
+    last[..rest.len()].copy_from_slice(rest);
+    let (mut start, mut in_tok, mut before, mut skip_possessive) = (0, false, 0, false);
+    for (n, eight) in eights.iter().chain([&last]).enumerate() {
+        let inside = alphanumeric(u64::from_le_bytes(*eight));
+        let mut turns = inside ^ (inside << 8 | before);
+        before = inside >> 56;
+        while turns != 0 {
+            let at = n * 8 + turns.trailing_zeros() as usize / 8;
+            turns &= turns - 1;
+            if in_tok {
+                if CHECK_POSSESSIVE && skip_possessive {
+                    skip_possessive = false;
+                } else {
+                    if at >= next {
+                        next = at + LONG;
+                        ticks.look();
+                    }
+                    if !cb(tok_idx, start, at) {
+                        return;
+                    }
+                    tok_idx += 1;
+                    if CHECK_POSSESSIVE
+                        && bytes.get(at) == Some(&b'\'')
+                        && is_ascii_possessive_at(bytes, at)
+                    {
+                        skip_possessive = true;
+                    }
+                }
+            }
+            start = at;
+            in_tok = !in_tok;
+        }
+    }
+}
+
 /// Walks alphanumeric token byte spans `(tok_idx, start_byte, end_byte)` in `text` (fast ASCII
 /// path + Unicode fallback), stopping early if `cb` returns `false`.
 #[inline]
@@ -640,43 +831,16 @@ pub(crate) fn for_each_token_span(
     if text.len() > LONG {
         ticks.look();
     }
-    let mut tok_idx = 0usize;
-    let mut next = LONG;
     if text.is_ascii() {
-        // Eight bytes at a time: where a word starts or ends, a letter or digit has another sign beside it.
-        let (eights, rest) = text.as_bytes().as_chunks::<8>();
-        let mut last = [0; 8];
-        last[..rest.len()].copy_from_slice(rest);
-        let (mut start, mut in_tok, mut before, mut skip_possessive) = (0, false, 0, false);
-        for (n, eight) in eights.iter().chain([&last]).enumerate() {
-            let inside = alphanumeric(u64::from_le_bytes(*eight));
-            let mut turns = inside ^ (inside << 8 | before);
-            before = inside >> 56;
-            while turns != 0 {
-                let at = n * 8 + turns.trailing_zeros() as usize / 8;
-                turns &= turns - 1;
-                if in_tok {
-                    if skip_possessive {
-                        skip_possessive = false;
-                    } else {
-                        if at >= next {
-                            next = at + LONG;
-                            ticks.look();
-                        }
-                        if !cb(tok_idx, start, at) {
-                            return;
-                        }
-                        tok_idx += 1;
-                        if possessive_tail_len(&text[at..]) > 0 {
-                            skip_possessive = true;
-                        }
-                    }
-                }
-                start = at;
-                in_tok = !in_tok;
-            }
+        let bytes = text.as_bytes();
+        if memchr::memchr(b'\'', bytes).is_none() {
+            for_each_ascii_span::<false>(bytes, ticks, cb);
+        } else {
+            for_each_ascii_span::<true>(bytes, ticks, cb);
         }
     } else {
+        let mut tok_idx = 0usize;
+        let mut next = LONG;
         let mut check = |at| {
             if at >= next {
                 next = at + LONG;
@@ -875,6 +1039,7 @@ mod tests {
             });
             assert_eq!(found, want[..stop.min(want.len())], "{text:?} {stop}");
         }
+        assert_eq!(count_ascii_tokens(text) as usize, want.len(), "count_ascii({text:?})");
     }
 
     #[test]
@@ -939,6 +1104,9 @@ mod tests {
             assert_eq!(from_words, want, "words({text:?})");
             assert_eq!(from_raw, want, "tokenize_raw_lower({text:?})");
             assert_eq!(from_spans, want, "for_each_token_span({text:?})");
+            if text.is_ascii() {
+                assert_eq!(count_ascii_tokens(text) as usize, want.len(), "count_ascii({text:?})");
+            }
         }
         // Irregular plural possessive stems to singular.
         let english = Analyzer::new(StemmerMode::English);
