@@ -146,6 +146,30 @@ final class TalonHttpClient
     }
 
     /**
+     * Runs up to 128 independent searches across different indexes in one HTTP round-trip.
+     * Each item names its own `index` alongside normal search fields (`q` or `query`, `filter`,
+     * `facets`, `sort`, `limit`, `include_private`, etc.).
+     *
+     * @param list<array<string, mixed>> $requests
+     * @return array<string, mixed>
+     */
+    public function msearchIndexes(array $requests): array
+    {
+        foreach ($requests as $request) {
+            if (!is_array($request) || !is_string($request['index'] ?? null) || $request['index'] === '') {
+                throw new \InvalidArgumentException('msearchIndexes: each request requires a non-empty string `index`');
+            }
+            unset($request['index'], $request['q'], $request['query']);
+            JsonBatches::checkSearchOptions($request);
+        }
+        return $this->requestJson(
+            'POST',
+            '/msearch',
+            json_encode(['requests' => array_map(JsonBatches::dropEmptyFilter(...), array_values($requests))], JSON_THROW_ON_ERROR),
+        );
+    }
+
+    /**
      * Finds the IDs of all documents that a search matches, for a database that filters, sorts and pages
      * them itself. They are all there unless you set `limit`. Numbers rise; text IDs have no order.
      * A number above PHP_INT_MAX comes as text.

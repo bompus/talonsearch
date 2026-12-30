@@ -5,10 +5,12 @@ import {
   checkCompleteOptions,
   checkIdsOptions,
   checkIndexOptions,
+  checkIndexRequest,
   checkRequest,
   checkSearchOptions,
 } from "./options.ts";
 import type {
+  AnyDoc,
   CompleteOptions,
   DocId,
   DocInput,
@@ -19,6 +21,7 @@ import type {
   IndexSchema,
   IndexStatsResponse,
   MatchingIds,
+  MultiIndexSearchItem,
   MultiSearchItem,
   QueryKind,
   SearchRequest,
@@ -29,6 +32,8 @@ import type {
   SyncReport,
   UpdateReport,
 } from "./types.ts";
+
+export type { MultiIndexSearchItem } from "./types.ts";
 
 export interface HttpClientOptions {
   /** Base URL of `talonsearchd`, e.g. `http://127.0.0.1:7700`. */
@@ -704,6 +709,20 @@ export class TalonHttpClient {
   ): Promise<{ results: SearchResponse<D, Id>[] }> {
     requests.forEach(checkRequest);
     return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/msearch`, {
+      requests: requests.map(searchBody),
+    });
+  }
+
+  /**
+   * Runs up to 128 independent searches across different indexes in one HTTP round-trip.
+   * Each item names its own `index` alongside normal search fields (`q` or `query`, `filter`,
+   * `facets`, `sort`, `limit`, `include_private`, etc.).
+   */
+  async msearchIndexes<D = AnyDoc, Id extends DocId = DocId>(
+    requests: MultiIndexSearchItem[],
+  ): Promise<{ results: SearchResponse<D, Id>[] }> {
+    requests.forEach(checkIndexRequest);
+    return this.requestJson("POST", "/msearch", {
       requests: requests.map(searchBody),
     });
   }

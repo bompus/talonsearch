@@ -252,6 +252,20 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 				return c.CompleteIndexes(ctx, indexes, q, o)
 			},
 		}, true)
+
+		het, err := c.MSearchIndexes(ctx, []MultiIndexSearchItem{
+			{Index: "articles", Q: "family", SearchOptions: SearchOptions{IncludeDocs: true}},
+			{Index: "products", Q: "mug", SearchOptions: SearchOptions{Filter: Filter{"account_id": 7}, IncludeDocs: true}},
+			{Index: "products", Query: map[string]any{"kind": "match_all"}, SearchOptions: SearchOptions{Limit: 1}},
+		})
+		if err != nil || len(het.Results) != 3 || len(het.Results[0].Hits) != 1 || het.Results[0].Hits[0].ID != 1 || len(het.Results[1].Hits) != 1 || het.Results[1].Hits[0].Key != "0198c7a2/7e5b+7c31" || len(het.Results[2].Hits) != 1 {
+			t.Fatalf("MSearchIndexes unexpected: %+v err=%v", het, err)
+		}
+	}
+	_, err = tcp.MSearchIndexes(ctx, []MultiIndexSearchItem{{Index: "missing_idx", Q: "family"}})
+	var missingErr *TalonHttpError
+	if !errors.As(err, &missingErr) || missingErr.Status != http.StatusNotFound || missingErr.Code != "index_not_found" {
+		t.Fatalf("MSearchIndexes unknown index expected 404 index_not_found, got %v", err)
 	}
 	if err := tcp.Delete(ctx, "articles", 2, 3); err != nil {
 		t.Fatalf("Delete failed: %v", err)

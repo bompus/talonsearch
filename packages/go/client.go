@@ -579,7 +579,15 @@ type MultiSearchItem struct {
 	SearchOptions
 }
 
-// MultiSearchResponse is returned by MultiSearch.
+// MultiIndexSearchItem represents one query targeting its own index inside POST /msearch.
+type MultiIndexSearchItem struct {
+	Index string `json:"index"`
+	Q     string `json:"q,omitempty"`
+	Query any    `json:"query,omitempty"`
+	SearchOptions
+}
+
+// MultiSearchResponse is returned by MultiSearch and MSearchIndexes.
 type MultiSearchResponse struct {
 	Results []SearchResponse `json:"results"`
 }
@@ -747,6 +755,22 @@ func (c *TalonHttpClient) MultiSearch(ctx context.Context, index string, items [
 	}{Requests: items}
 	var out MultiSearchResponse
 	if err := c.doJSON(ctx, http.MethodPost, "/indexes/"+url.PathEscape(index)+"/msearch", payload, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// MSearchIndexes executes up to 128 independent searches across different indexes in one HTTP round-trip.
+// Each item specifies its own Index alongside normal search fields (Q or Query, SearchOptions).
+func (c *TalonHttpClient) MSearchIndexes(ctx context.Context, requests []MultiIndexSearchItem) (*MultiSearchResponse, error) {
+	if requests == nil {
+		requests = []MultiIndexSearchItem{}
+	}
+	payload := struct {
+		Requests []MultiIndexSearchItem `json:"requests"`
+	}{Requests: requests}
+	var out MultiSearchResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/msearch", payload, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil

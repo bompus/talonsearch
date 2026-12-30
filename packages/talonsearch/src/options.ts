@@ -103,6 +103,17 @@ const REQUEST = namesOf<SearchRequest & SimpleSearchOptions & { q: string }>({
   prefix_last_term: true,
 });
 const MSEARCH = namesOf<{ signal?: AbortSignal }>({ signal: true });
+const MULTI_INDEX_REQUEST = namesOf<
+  SearchRequest & SimpleSearchOptions & { q: string; index: string }
+>({
+  index: true,
+  q: true,
+  query: true,
+  ...SHARED,
+  strict_syntax: true,
+  default_operator: true,
+  prefix_last_term: true,
+});
 
 /** Refuses an option that `names` does not have, and an object whose members a loop or JSON can miss. */
 function check(
@@ -257,6 +268,16 @@ export function checkRequest(given: object): void {
 export function checkMsearchOptions(given: object | undefined): void {
   check("msearch", given, MSEARCH);
   checkSignal("msearch", given);
+}
+
+/** A whole search request targeting its own index in a heterogeneous `POST /msearch` batch. */
+export function checkIndexRequest(given: object): void {
+  check("msearchIndexes", given, MULTI_INDEX_REQUEST);
+  const index: unknown = "index" in given ? (given as { index?: unknown }).index : undefined;
+  if (typeof index !== "string" || index.length === 0) {
+    throw new TypeError("msearchIndexes: each request requires a non-empty string `index`");
+  }
+  checkFilter("msearchIndexes", given);
 }
 
 /** Longer names get no hint, as anyone who can reach a search route may send one. */

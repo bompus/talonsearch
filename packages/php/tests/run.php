@@ -333,7 +333,28 @@ try {
     }
     foreach ([$http, $uds] as $client) {
         exerciseSeveral($several, $client->searchIndexes(...), $client->completeIndexes(...), 'HTTP');
+        $het = $client->msearchIndexes([
+            ['index' => 'articles', 'q' => 'family', 'include_docs' => true],
+            ['index' => 'products', 'q' => 'mug', 'filter' => ['account_id' => 7], 'include_docs' => true],
+        ]);
+        assertTrue(count($het['results']) === 2, 'msearchIndexes count');
+        assertTrue(($het['results'][0]['hits'][0]['id'] ?? 0) === 1, 'msearchIndexes numeric id');
+        assertTrue(($het['results'][1]['hits'][0]['id'] ?? '') === '0198c7a2/7e5b+7c31', 'msearchIndexes text_id');
     }
+    $gotBadHet = false;
+    try {
+        $http->msearchIndexes([['index' => '', 'q' => 'family']]);
+    } catch (\InvalidArgumentException) {
+        $gotBadHet = true;
+    }
+    assertTrue($gotBadHet, 'msearchIndexes refuses empty index');
+    $got404Het = false;
+    try {
+        $http->msearchIndexes([['index' => 'missing_idx', 'q' => 'family']]);
+    } catch (TalonHttpException $e) {
+        $got404Het = $e->status === 404 && $e->errorCode === 'index_not_found';
+    }
+    assertTrue($got404Het, 'msearchIndexes unknown index returns 404 index_not_found');
     foreach (array_keys($several['indexes']) as $name) {
         $http->deleteIndex($name);
     }

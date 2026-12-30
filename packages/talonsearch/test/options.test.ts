@@ -126,6 +126,15 @@ test("the HTTP client refuses unknown options before it sends anything", async (
   await expect(client.msearch("docs", [{ q: "mug" }, { q: "mug", ...facets }])).rejects.toThrow(
     right,
   );
+  await expect(
+    client.msearchIndexes([
+      { index: "docs", q: "mug" },
+      { index: "docs", q: "mug", ...facets },
+    ]),
+  ).rejects.toThrow("msearchIndexes: unknown option `facet`; did you mean `facets`?");
+  await expect(client.msearchIndexes([{ index: "", q: "mug" }])).rejects.toThrow(
+    "msearchIndexes: each request requires a non-empty string `index`",
+  );
   await expect(client.search("docs", "mug", { tenant_id: 7 } as object)).rejects.toThrow(
     "a field to filter by goes into `filter`",
   );
@@ -138,8 +147,21 @@ test("the HTTP client refuses unknown options before it sends anything", async (
     { query, highlight: true },
   ];
   await client.msearch("docs", requests as { q: string }[]);
+  await client.msearchIndexes([
+    { index: "docs", q: "mug", facets: ["category"] },
+    { index: "other", query, highlight: true },
+  ]);
   await client.search("docs", "mug", { limit: 1 });
-  expect(sent).toEqual([{ requests }, { q: "mug", limit: 1 }]);
+  expect(sent).toEqual([
+    { requests },
+    {
+      requests: [
+        { index: "docs", q: "mug", facets: ["category"] },
+        { index: "other", query, highlight: true },
+      ],
+    },
+    { q: "mug", limit: 1 },
+  ]);
 });
 
 test("an option that is null counts as left out", () => {

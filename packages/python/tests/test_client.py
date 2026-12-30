@@ -592,6 +592,29 @@ class TalonPythonClientTest(unittest.TestCase):
                     self.assertEqual(len(ms["results"]), 2)
                     self.assertEqual(ms["results"][0]["hits"][0]["doc"]["code"], "LAW-001")
 
+                    # Heterogeneous POST /msearch across numeric-ID and text-ID indexes
+                    http.create_index("catalog", schema=PRODUCTS)
+                    http.upsert("catalog", [MUG])
+                    for client in (http, uds):
+                        het = client.msearch_indexes(
+                            [
+                                {"index": "articles", "q": "family", "include_docs": True},
+                                {
+                                    "index": "catalog",
+                                    "q": "mug",
+                                    "filter": {"account_id": 7},
+                                    "include_docs": True,
+                                },
+                            ]
+                        )
+                        self.assertEqual(len(het["results"]), 2)
+                        self.assertEqual(het["results"][0]["hits"][0]["id"], 1)
+                        self.assertEqual(het["results"][1]["hits"][0]["id"], MUG["uuid"])
+                    with self.assertRaises(TalonHttpError) as missing:
+                        http.msearch_indexes([{"index": "missing_idx", "q": "family"}])
+                    self.assertEqual((missing.exception.status, missing.exception.code), (404, "index_not_found"))
+                    http.delete_index("catalog")
+
                     self.assertEqual(http.get_doc("articles", 1)["code"], "LAW-001")
                     self.assertIsNone(http.get_doc("articles", 999999))
                     docs = http.get_docs("articles", [1, 2, 999999])

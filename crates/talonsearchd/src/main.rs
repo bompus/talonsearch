@@ -32,6 +32,9 @@ fn print_help() {
            GET    /health\n  \
            GET    /metrics\n  \
            GET    /slow\n  \
+           POST   /search\n  \
+           POST   /msearch\n  \
+           POST   /complete\n  \
            GET    /indexes\n  \
            POST   /indexes/:name\n  \
            DELETE /indexes/:name\n  \

@@ -717,6 +717,81 @@ enum MultiSearchBody {
     Bare(Vec<SearchBody>),
 }
 
+#[derive(Debug)]
+struct MultiIndexSearchItem {
+    index: Option<String>,
+    search: SearchBody,
+}
+
+impl<'de> Deserialize<'de> for MultiIndexSearchItem {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct ItemVisitor;
+        impl<'de> serde::de::Visitor<'de> for ItemVisitor {
+            type Value = MultiIndexSearchItem;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a search object with an `index` field")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<MultiIndexSearchItem, A::Error> {
+                struct StripIndex<'a, A> {
+                    map: A,
+                    index: &'a mut Option<String>,
+                }
+
+                impl<'de, A: serde::de::MapAccess<'de>> serde::de::MapAccess<'de> for StripIndex<'_, A> {
+                    type Error = A::Error;
+
+                    fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
+                        &mut self,
+                        seed: K,
+                    ) -> Result<Option<K::Value>, Self::Error> {
+                        while let Some(key) = self.map.next_key::<std::borrow::Cow<'de, str>>()? {
+                            if key == "index" {
+                                if self.index.is_some() {
+                                    return Err(serde::de::Error::duplicate_field("index"));
+                                }
+                                let name: String = self.map.next_value()?;
+                                *self.index = Some(name);
+                                continue;
+                            }
+                            return seed
+                                .deserialize(serde::de::value::StrDeserializer::new(&key))
+                                .map(Some);
+                        }
+                        Ok(None)
+                    }
+
+                    fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
+                        &mut self,
+                        seed: V,
+                    ) -> Result<V::Value, Self::Error> {
+                        self.map.next_value_seed(seed)
+                    }
+                }
+
+                let mut index = None;
+                let search =
+                    SearchBody::deserialize(serde::de::value::MapAccessDeserializer::new(
+                        StripIndex { map, index: &mut index },
+                    ))?;
+                Ok(MultiIndexSearchItem { index, search })
+            }
+        }
+        d.deserialize_map(ItemVisitor)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum MultiIndexSearchBody {
+    Wrapped { requests: Vec<MultiIndexSearchItem> },
+    Bare(Vec<MultiIndexSearchItem>),
+}
+
 fn msearch_items(v: &mut Value) -> impl Iterator<Item = (usize, &mut Value)> {
     let items = match v {
         Value::Object(o) => o.get_mut("requests").and_then(Value::as_array_mut),
@@ -727,16 +802,151 @@ fn msearch_items(v: &mut Value) -> impl Iterator<Item = (usize, &mut Value)> {
 }
 
 /// Says what is wrong with the first request of a batch that cannot be read, as for a single one.
-fn wrong_msearch_request(body: &[u8]) -> Option<String> {
+fn wrong_msearch_request<T: serde::de::DeserializeOwned>(body: &[u8]) -> Option<String> {
     let mut v = match read_json(body) {
         Ok(v) => v,
         Err(e) => return Some(format!("invalid msearch JSON: {e}")),
     };
     let mut items = msearch_items(&mut v).take(MAX_MSEARCH_BATCH);
     items.find_map(|(i, item)| {
-        let read = SearchBody::deserialize(&*item).map(drop).map_err(|e| e.to_string());
+        let read = T::deserialize(&*item).map(drop).map_err(|e| e.to_string());
         Some(format!("msearch requests[{i}]: {}", bad_search(&read.err()?)))
     })
+}
+
+/// Handles top-level heterogeneous `POST /msearch`, where each item specifies its own `index`.
+fn dispatch_heterogeneous_msearch(
+    method: &str,
+    query_str: &str,
+    (body, js_numbers): (&[u8], bool),
+    reg: &IndexRegistry,
+    json_buf: &mut Vec<u8>,
+) -> HttpReply {
+    if method != "POST" {
+        return method_not_allowed(
+            json_buf,
+            "method not allowed; use POST /msearch",
+            "Allow: POST, OPTIONS",
+        );
+    }
+    if !query_str.is_empty() {
+        write_json_err(
+            json_buf,
+            "invalid_query",
+            "this route takes no query parameters; put them in the JSON body",
+        );
+        return refuse(reg);
+    }
+    if let Some(list) = lists::too_long(body) {
+        write_json_err(json_buf, list.code(), &list.to_string());
+        return refuse(reg);
+    }
+    let parsed: MultiIndexSearchBody = match read_asked(body) {
+        Ok(m) => m,
+        Err(e) => {
+            let why = wrong_msearch_request::<MultiIndexSearchItem>(body).unwrap_or_else(|| {
+                format!(
+                    "invalid msearch JSON: {e}. Expected {{\"requests\":[...]}} or a JSON array"
+                )
+            });
+            write_json_err(json_buf, "invalid_query", &why);
+            return refuse(reg);
+        }
+    };
+    let raw_reqs = match parsed {
+        MultiIndexSearchBody::Wrapped { requests } | MultiIndexSearchBody::Bare(requests) => {
+            requests
+        }
+    };
+    if raw_reqs.len() > MAX_MSEARCH_BATCH {
+        let long = TooLong::Batch;
+        write_json_err(json_buf, long.code(), &long.to_string());
+        return refuse(reg);
+    }
+    let mut item_names = Vec::with_capacity(raw_reqs.len());
+    for (idx, item) in raw_reqs.iter().enumerate() {
+        match item.index.as_deref() {
+            Some(name) if !name.is_empty() => item_names.push(name.to_owned()),
+            _ => {
+                write_json_err(
+                    json_buf,
+                    "invalid_query",
+                    &format!("msearch requests[{idx}]: missing required non-empty string `index`"),
+                );
+                return refuse(reg);
+            }
+        }
+    }
+    let map = reg.indexes.load();
+    let mut slots: FxHashMap<String, usize> = FxHashMap::default();
+    let mut resolved: Vec<(String, Arc<Served>, Arc<DocMapper>)> = Vec::new();
+    let mut item_slots = Vec::with_capacity(raw_reqs.len());
+    for name in item_names {
+        if let Some(&slot) = slots.get(&name) {
+            item_slots.push(slot);
+            continue;
+        }
+        let Some(eng) = map.get(&name) else {
+            return reg.write_missing(json_buf, &name, "");
+        };
+        if eng.is_filling() {
+            write_json_err(
+                json_buf,
+                "index_filling",
+                &format!(
+                    "index '{name}' has not been filled from its database yet; try again later"
+                ),
+            );
+            return ("503 Service Unavailable", None);
+        }
+        let slot = resolved.len();
+        let mapper = mapper_for(eng.mapper(), js_numbers);
+        slots.insert(name.clone(), slot);
+        resolved.push((name, Arc::clone(eng), mapper));
+        item_slots.push(slot);
+    }
+    let deadline = Some(reg.deadline());
+    let mut reqs = Vec::with_capacity(raw_reqs.len());
+    for (idx, (item, slot)) in raw_reqs.into_iter().zip(item_slots).enumerate() {
+        match item.search.into_search_request(&resolved[slot].2) {
+            Ok(r) => reqs.push((slot, SearchRequest { deadline: deadline.clone(), ..r })),
+            Err(msg) => {
+                write_json_err(
+                    json_buf,
+                    "invalid_query",
+                    &format!("msearch requests[{idx}]: {msg}"),
+                );
+                return refuse(reg);
+            }
+        }
+    }
+    let searches: Vec<_> = match resolved.iter().map(|(_, eng, _)| eng.search_now()).collect() {
+        Ok(searches) => searches,
+        Err(e) => return write_failed(json_buf, INDEX_DAMAGED, &e),
+    };
+    let run = |(slot, req): &(usize, SearchRequest)| {
+        let (name, eng, _) = &resolved[*slot];
+        reg.search_with(&searches[*slot], name, eng, req)
+    };
+    let results: std::io::Result<Vec<_>> = if reqs.len() >= 4 {
+        reqs.par_iter().map(run).collect()
+    } else {
+        reqs.iter().map(run).collect()
+    };
+    match results {
+        Ok(results) => {
+            json_buf.extend_from_slice(b"{\"results\":[");
+            for (i, (found, (slot, _))) in results.into_iter().zip(&reqs).enumerate() {
+                if i > 0 {
+                    json_buf.push(b',');
+                }
+                write_answer(json_buf, &found, &resolved[*slot].2);
+            }
+            json_buf.extend_from_slice(b"]}");
+            ("200 OK", None)
+        }
+        Err(e) => write_unanswered(reg, json_buf, &e),
+    }
 }
 
 fn bad_search(error: &str) -> String {
@@ -2201,7 +2411,7 @@ fn dispatch_http(
         }
         let _ = write!(
             json_buf,
-            "{{\"ok\":true,\"service\":\"talonsearchd\",\"version\":\"{}\",\"git_sha\":\"{}\",\"routes\":[\"GET /health\",\"GET /metrics\",\"GET /slow\",\"POST /search\",\"POST /complete\",\"GET /indexes\",\"POST|DELETE /indexes/:name\",\"GET /indexes/:name/stats\",\"GET|POST /indexes/:name/search\",\"POST /indexes/:name/msearch\",\"GET|POST /indexes/:name/complete\",\"GET|POST /indexes/:name/ids\",\"POST|PUT|PATCH|DELETE /indexes/:name/documents\",\"POST /indexes/:name/documents/get\",\"GET|PATCH|DELETE /indexes/:name/documents/:id\",\"POST /indexes/:name/sync\",\"POST|DELETE /indexes/:name/sync/:id\",\"POST /indexes/:name/sync/:id/commit\",\"POST /indexes/:name/persist\",\"POST /indexes/:name/flush\",\"POST /indexes/:name/compact\"]}}",
+            "{{\"ok\":true,\"service\":\"talonsearchd\",\"version\":\"{}\",\"git_sha\":\"{}\",\"routes\":[\"GET /health\",\"GET /metrics\",\"GET /slow\",\"POST /search\",\"POST /msearch\",\"POST /complete\",\"GET /indexes\",\"POST|DELETE /indexes/:name\",\"GET /indexes/:name/stats\",\"GET|POST /indexes/:name/search\",\"POST /indexes/:name/msearch\",\"GET|POST /indexes/:name/complete\",\"GET|POST /indexes/:name/ids\",\"POST|PUT|PATCH|DELETE /indexes/:name/documents\",\"POST /indexes/:name/documents/get\",\"GET|PATCH|DELETE /indexes/:name/documents/:id\",\"POST /indexes/:name/sync\",\"POST|DELETE /indexes/:name/sync/:id\",\"POST /indexes/:name/sync/:id/commit\",\"POST /indexes/:name/persist\",\"POST /indexes/:name/flush\",\"POST /indexes/:name/compact\"]}}",
             talonsearch_core::VERSION,
             talonsearch_core::GIT_SHA
         );
@@ -2244,6 +2454,15 @@ fn dispatch_http(
     }
     if path == "/search" || path == "/complete" {
         return several::dispatch(method, path, query_str, (body, js_numbers), reg, json_buf);
+    }
+    if path == "/msearch" {
+        return dispatch_heterogeneous_msearch(
+            method,
+            query_str,
+            (body, js_numbers),
+            reg,
+            json_buf,
+        );
     }
     if path == "/indexes" {
         if method != "GET" {
@@ -2497,7 +2716,7 @@ fn dispatch_http(
             let parsed: MultiSearchBody = match read_asked(body) {
                 Ok(m) => m,
                 Err(e) => {
-                    let why = wrong_msearch_request(body).unwrap_or_else(|| {
+                    let why = wrong_msearch_request::<SearchBody>(body).unwrap_or_else(|| {
                         format!(
                             "invalid msearch JSON: {e}. Expected {{\"requests\":[...]}} or a JSON array"
                         )
@@ -3537,6 +3756,7 @@ mod tests {
             ("/indexes/a/ids", r#"{"q":"*","filter":F}"#),
             ("/indexes/a/sync", r#"{"filter":F}"#),
             ("/search", r#"{"indexes":["a"],"q":"*","filter":F}"#),
+            ("/msearch", r#"{"requests":[{"index":"a","q":"*","filter":F}]}"#),
             ("/complete", r#"{"indexes":["a"],"q":"a","filter":F}"#),
         ] {
             let number = body.replace('F', r#"{"code":9007199254740992}"#);
@@ -4292,6 +4512,258 @@ mod tests {
             assert_eq!(parsed["hits"][0]["highlighted_title"], expected_custom);
             assert_eq!(parsed["hits"][0]["snippet"], expected_custom);
         }
+
+        drop(reg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn heterogeneous_msearch_across_schemas_languages_ids_and_private_fields() {
+        let dir = std::env::temp_dir().join(format!("talon_het_msearch_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        // Index 1: English, numeric id, customer ACL + private notes + number field
+        let articles_schema: IndexSchema = serde_json::from_str(
+            r#"{
+                "language": "english",
+                "fields": {
+                    "id": "id",
+                    "title": "title",
+                    "body": "text",
+                    "secret": "private",
+                    "tenant_id": "customer",
+                    "year": "number"
+                }
+            }"#,
+        )
+        .unwrap();
+        let articles = TalonEngine::create_empty(&dir.join("articles"), articles_schema).unwrap();
+        let article_docs = serde_json::to_vec(&serde_json::json!([
+            {
+                "id": 10,
+                "title": "Running Shoes Guide",
+                "body": "Best shoes for runners.",
+                "secret": "internal-audit-token",
+                "tenant_id": 7,
+                "year": 2025
+            },
+            {
+                "id": 20,
+                "title": "Running Hats",
+                "body": "Lightweight caps.",
+                "secret": "internal-audit-token",
+                "tenant_id": 8,
+                "year": 2026
+            }
+        ]))
+        .unwrap();
+        articles.upsert(articles.mapper().parse_docs(&article_docs).unwrap()).unwrap();
+        drop(articles);
+
+        // Index 2: German, text_id, custom filter + price
+        let products_schema: IndexSchema = serde_json::from_str(
+            r#"{
+                "language": "german",
+                "fields": {
+                    "sku": "text_id",
+                    "name": "title",
+                    "brand": "filter",
+                    "price": "number"
+                }
+            }"#,
+        )
+        .unwrap();
+        let products = TalonEngine::create_empty(&dir.join("products"), products_schema).unwrap();
+        let product_docs = serde_json::to_vec(&serde_json::json!([
+            { "sku": "sku-de-1", "name": "Häuser bauen", "brand": "Acme", "price": 49.5 },
+            { "sku": "sku-de-2", "name": "Tassen blau", "brand": "Beta", "price": 12.0 }
+        ]))
+        .unwrap();
+        products.upsert(products.mapper().parse_docs(&product_docs).unwrap()).unwrap();
+        drop(products);
+
+        let slow = SlowLog::new(None, false);
+        let reg = Arc::new(
+            IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow).unwrap(),
+        );
+        let ask = |method: &str,
+                   path: &str,
+                   qs: &str,
+                   body: &[u8]|
+         -> (&'static str, Option<&'static str>, Value) {
+            let (mut out, plain) = (Vec::new(), (false, ids::Accepted::default()));
+            let (status, hdr) =
+                dispatch_http(method, path, qs, body, plain, &reg, &mut out, &mut None);
+            let parsed = if out.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&out).unwrap_or_else(|e| {
+                    panic!("invalid json ({e}): {}", String::from_utf8_lossy(&out))
+                })
+            };
+            (status, hdr, parsed)
+        };
+
+        // GET / advertises POST /msearch
+        let (st, _, root) = ask("GET", "/", "", b"");
+        assert_eq!(st, "200 OK");
+        let routes: Vec<&str> =
+            root["routes"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(routes.contains(&"POST /msearch"), "routes missing POST /msearch: {routes:?}");
+
+        // Non-POST returns 405 Method Not Allowed; OPTIONS returns 204
+        let (st, hdr, err) = ask("GET", "/msearch", "", b"");
+        assert_eq!(st, "405 Method Not Allowed");
+        assert_eq!(hdr, Some("Allow: POST, OPTIONS"));
+        assert_eq!(err["code"], "method_not_allowed");
+        assert_eq!(ask("OPTIONS", "/msearch", "", b"").0, "204 No Content");
+
+        // Query parameters are refused
+        let (st, _, err) = ask("POST", "/msearch", "limit=5", b"[]");
+        assert_eq!(st, "400 Bad Request");
+        assert_eq!(err["code"], "invalid_query");
+
+        // Empty batch (wrapped and bare)
+        for empty in [br#"{"requests":[]}"#.as_slice(), b"[]".as_slice()] {
+            let (st, _, res) = ask("POST", "/msearch", "", empty);
+            assert_eq!(st, "200 OK");
+            assert_eq!(res, serde_json::json!({ "results": [] }));
+        }
+
+        // Heterogeneous parallel batch (>= 4 items):
+        // [0] articles (English stem "run" -> "Running", numeric id, customer ACL tenant 7, default include_private=false)
+        // [1] products (German stem "haus" -> "Häuser", text_id "sku-de-1", brand filter + include_docs)
+        // [2] articles (query private term with include_private=false -> 0 hits)
+        // [3] articles (query private term with include_private=true, tenant 8 -> hit id 20 with secret)
+        // [4] products (structured match_all with sort & facets)
+        let batch = serde_json::to_vec(&serde_json::json!({
+            "requests": [
+                { "index": "articles", "q": "run", "filter": { "tenant_id": 7 }, "include_docs": true },
+                { "index": "products", "q": "haus", "filter": { "brand": "Acme" }, "include_docs": true },
+                { "index": "articles", "q": "internal-audit-token", "filter": { "tenant_id": 8 } },
+                { "index": "articles", "q": "internal-audit-token", "filter": { "tenant_id": 8 }, "include_private": true, "include_docs": true },
+                { "index": "products", "query": { "kind": "match_all" }, "sort": ["price"], "facets": ["brand"] }
+            ]
+        }))
+        .unwrap();
+        let (st, _, res) = ask("POST", "/msearch", "", &batch);
+        assert_eq!(st, "200 OK", "{res}");
+        let results = res["results"].as_array().unwrap();
+        assert_eq!(results.len(), 5);
+
+        // [0]: English numeric id 10, private field stripped from doc
+        assert_eq!(results[0]["total_hits"], 1);
+        assert_eq!(results[0]["hits"][0]["id"], 10);
+        assert_eq!(results[0]["hits"][0]["doc"]["title"], "Running Shoes Guide");
+        assert!(results[0]["hits"][0]["doc"].get("secret").is_none());
+
+        // [1]: German text_id "sku-de-1"
+        assert_eq!(results[1]["total_hits"], 1);
+        assert_eq!(results[1]["hits"][0]["id"], "sku-de-1");
+        assert_eq!(results[1]["hits"][0]["doc"]["brand"], "Acme");
+
+        // [2]: private field invisible without include_private
+        assert_eq!(results[2]["total_hits"], 0);
+
+        // [3]: private field visible with include_private: true
+        assert_eq!(results[3]["total_hits"], 1);
+        assert_eq!(results[3]["hits"][0]["id"], 20);
+        assert_eq!(results[3]["hits"][0]["doc"]["secret"], "internal-audit-token");
+
+        // [4]: sorted products + facets
+        let sorted_skus: Vec<&str> = results[4]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(sorted_skus, ["sku-de-2", "sku-de-1"]);
+        assert_eq!(results[4]["facets"]["brand"]["values"].as_array().unwrap().len(), 2);
+
+        // Bare JSON array works too (sequential path, < 4 items)
+        let bare = serde_json::to_vec(&serde_json::json!([
+            { "index": "articles", "q": "shoes" },
+            { "index": "products", "q": "tassen" }
+        ]))
+        .unwrap();
+        let (st, _, res) = ask("POST", "/msearch", "", &bare);
+        assert_eq!(st, "200 OK", "{res}");
+        assert_eq!(res["results"][0]["hits"][0]["id"], 10);
+        assert_eq!(res["results"][1]["hits"][0]["id"], "sku-de-2");
+
+        // Unknown index returns 404 index_not_found
+        let missing_idx =
+            br#"{"requests":[{"index":"articles","q":"run"},{"index":"nope","q":"x"}]}"#;
+        let (st, _, err) = ask("POST", "/msearch", "", missing_idx);
+        assert_eq!(st, "404 Not Found");
+        assert_eq!(err["code"], "index_not_found");
+        assert!(err["error"].as_str().unwrap().contains("nope"), "{err}");
+
+        // Missing or empty `index` returns 400 invalid_query naming msearch requests[i]
+        for (body, expected_idx) in [
+            (br#"{"requests":[{"index":"articles","q":"run"},{"q":"run"}]}"#.as_slice(), 1),
+            (br#"[{"index":"","q":"run"}]"#.as_slice(), 0),
+        ] {
+            let (st, _, err) = ask("POST", "/msearch", "", body);
+            assert_eq!(st, "400 Bad Request", "{err}");
+            assert_eq!(err["code"], "invalid_query");
+            assert!(
+                err["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!("msearch requests[{expected_idx}]:")),
+                "{err}"
+            );
+        }
+
+        // Non-string `index` returns 400 invalid_query naming msearch requests[i]
+        let non_str = br#"{"requests":[{"index":"articles","q":"run"},{"index":42,"q":"run"}]}"#;
+        let (st, _, err) = ask("POST", "/msearch", "", non_str);
+        assert_eq!(st, "400 Bad Request");
+        assert_eq!(err["code"], "invalid_query");
+        assert!(err["error"].as_str().unwrap().contains("msearch requests[1]:"), "{err}");
+
+        // Duplicate `index` or duplicate inner filter field refused with 400
+        for dup in [
+            br#"{"requests":[{"index":"articles","index":"products","q":"run"}]}"#.as_slice(),
+            br#"{"requests":[{"index":"articles","q":"run","filter":{"year":2025,"year":2026}}]}"#
+                .as_slice(),
+        ] {
+            let (st, _, err) = ask("POST", "/msearch", "", dup);
+            assert_eq!(st, "400 Bad Request", "{err}");
+            assert_eq!(err["code"], "invalid_query");
+            assert!(err["error"].as_str().unwrap().contains("duplicate field"), "{err}");
+        }
+
+        // Schema-invalid filter for target index returns 400 invalid_query naming msearch requests[i]
+        let bad_filter = br#"{"requests":[{"index":"articles","q":"run","filter":{"year":2025}},{"index":"products","q":"haus","filter":{"year":2025}}]}"#;
+        let (st, _, err) = ask("POST", "/msearch", "", bad_filter);
+        assert_eq!(st, "400 Bad Request");
+        assert_eq!(err["code"], "invalid_query");
+        assert!(err["error"].as_str().unwrap().contains("msearch requests[1]:"), "{err}");
+        assert!(err["error"].as_str().unwrap().contains("year"), "{err}");
+
+        // Unknown search option returns 400 invalid_query naming msearch requests[i] with hint
+        let typo_opt = br#"[{"index":"articles","q":"run","limti":5}]"#;
+        let (st, _, err) = ask("POST", "/msearch", "", typo_opt);
+        assert_eq!(st, "400 Bad Request");
+        assert_eq!(err["code"], "invalid_query");
+        assert!(err["error"].as_str().unwrap().contains("msearch requests[0]:"), "{err}");
+        assert!(err["error"].as_str().unwrap().contains("did you mean `limit`?"), "{err}");
+
+        // > MAX_MSEARCH_BATCH (129 items) refused with 400 batch_too_large (both short and > LEAST_BYTES)
+        let too_many_short = serde_json::to_vec(&vec![serde_json::json!({}); 129]).unwrap();
+        let (st, _, err) = ask("POST", "/msearch", "", &too_many_short);
+        assert_eq!(st, "400 Bad Request");
+        assert_eq!(err["code"], "batch_too_large");
+
+        let too_many_full = serde_json::to_vec(&serde_json::json!({
+            "requests": vec![serde_json::json!({ "index": "articles", "q": "run" }); 129]
+        }))
+        .unwrap();
+        let (st, _, err) = ask("POST", "/msearch", "", &too_many_full);
+        assert_eq!(st, "400 Bad Request");
+        assert_eq!(err["code"], "batch_too_large");
 
         drop(reg);
         let _ = fs::remove_dir_all(&dir);

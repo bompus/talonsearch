@@ -614,3 +614,8 @@ export interface BrowserStatsResponse {
 export type MultiSearchItem<L extends FieldList = FieldList> =
   | ({ q: string } & SimpleSearchOptions<L>)
   | SearchRequest<L>;
+
+/** Single entry in a heterogeneous `POST /msearch` batch targeting its own index. */
+export type MultiIndexSearchItem<L extends FieldList = FieldList> = MultiSearchItem<L> & {
+  index: string;
+};

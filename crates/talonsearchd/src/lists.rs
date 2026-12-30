@@ -196,10 +196,17 @@ mod tests {
         for (start, item, most, long) in [
             ("[", "{}", 128, TooLong::Batch),
             ("{\"requests\":[", "{}", 128, TooLong::Batch),
+            ("{\"requests\":[", "{\"index\":\"a\",\"q\":\"x\"}", 128, TooLong::Batch),
             ("{\"exclude_terms\":[", "\"a\"", 1024, TooLong::Words("exclude_terms")),
             ("[{\"exclude_terms\":[", "\"a\"", 1024, TooLong::Words("exclude_terms")),
             ("{\"q\":\"a\",\"query\":{\"terms\":[", "\"a\"", 1024, TooLong::Words("terms")),
             ("{\"requests\":[{},{\"query\":{\"needles\":[", "0", 1024, TooLong::Words("needles")),
+            (
+                "{\"requests\":[{\"index\":\"a\",\"query\":{\"terms\":[",
+                "\"a\"",
+                1024,
+                TooLong::Words("terms"),
+            ),
         ] {
             let body = |n: usize| [&pad, start, &list(item, n), "!"].concat();
             assert_eq!(too_long(body(most + 1).as_bytes()), Some(long), "{start}");

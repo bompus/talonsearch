@@ -743,7 +743,37 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       liveReader.close();
     }
 
-    // 9. Delete index cleanly
+    // 9. Heterogeneous POST /msearch via msearchIndexes across TCP and Unix socket
+    await http.createIndex("catalog", {
+      schema: {
+        fields: {
+          sku: "text_id",
+          name: "title",
+          brand: "filter",
+          price: "number",
+        },
+        language: "german",
+      },
+    });
+    await http.upsert("catalog", [
+      { sku: "sku-1", name: "Häuser Buch", brand: "Nord", price: 19.5 },
+    ]);
+    for (const client of [http, httpUds]) {
+      const het = await client.msearchIndexes([
+        { index: "articles", q: "family", filter: { tenant_id: 7 }, include_docs: true },
+        { index: "catalog", q: "haus", filter: { brand: "Nord" }, include_docs: true },
+      ]);
+      expect(het.results).toHaveLength(2);
+      expect(het.results[0]?.hits[0]?.id).toBe(1);
+      expect(het.results[1]?.hits[0]?.id).toBe("sku-1");
+      expect(het.results[1]?.hits[0]?.doc?.["brand"]).toBe("Nord");
+    }
+    await expect(
+      http.msearchIndexes([{ index: "does-not-exist", q: "family" }]),
+    ).rejects.toMatchObject({ status: 404, code: "index_not_found" });
+    await http.deleteIndex("catalog");
+
+    // 10. Delete index cleanly
     const delIdx = await http.deleteIndex("articles");
     expect(delIdx.ok).toBe(true);
     expect(await http.listIndexes()).toEqual([]);

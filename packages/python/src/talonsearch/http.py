@@ -210,6 +210,15 @@ class TalonHttpClient:
             {"requests": list(requests)},
         )
 
+    def msearch_indexes(self, requests: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+        """Run up to 128 independent searches across different indexes in one HTTP round-trip.
+
+        Each item names its own ``"index"`` alongside normal search fields (``"q"`` or ``"query"``,
+        ``"filter"``, ``"facets"``, ``"sort"``, ``"limit"``, ``"include_private"``, etc.).
+        """
+        items = [dict(r) if isinstance(r, Mapping) else r for r in requests]
+        return self._request_json("POST", "/msearch", {"requests": items})
+
     def complete(
         self,
         index: str,
