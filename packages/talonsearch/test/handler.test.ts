@@ -1026,4 +1026,69 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     expect(seen[3]!["highlight_escape_html"]).toBe(true);
     expect(seen[4]!["highlight_escape_html"]).toBe(true);
   });
+
+  test("POST handler validates nested any/all filters and merges authorize any clauses safely", async () => {
+    const seenFilters: unknown[] = [];
+    const mockBackend = {
+      search(_q: string, opts?: { filter?: unknown }) {
+        seenFilters.push(opts?.filter);
+        return { hits: [], total_hits: 0, total_hits_exact: true, took_ms: 0 };
+      },
+    };
+    const handler = createTalonHandler(mockBackend, {
+      filterFields: ["kind", "owner", "visible_from"],
+      authorize() {
+        return {
+          any: [{ kind: "public" }, { kind: "draft", owner: 42 }],
+        };
+      },
+    });
+
+    // Caller passes its own `any` date gate; handler combines both via `all` instead of overwriting.
+    const okRes = await handler(
+      new Request("http://localhost/search", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          q: "handbook",
+          filter: {
+            any: [{ visible_from: { exists: false } }, { visible_from: { max: "2026-06-01" } }],
+          },
+        }),
+      }),
+    );
+    expect(okRes.status).toBe(200);
+    expect(seenFilters).toHaveLength(1);
+    expect(seenFilters[0]).toEqual({
+      all: [
+        { any: [{ visible_from: { exists: false } }, { visible_from: { max: "2026-06-01" } }] },
+        { any: [{ kind: "public" }, { kind: "draft", owner: 42 }] },
+      ],
+    });
+
+    // Caller cannot sneak an unpermitted field inside `any`.
+    const badFieldRes = await handler(
+      new Request("http://localhost/search", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          q: "handbook",
+          filter: { any: [{ kind: "public" }, { secret_shop: 9 }] },
+        }),
+      }),
+    );
+    expect(badFieldRes.status).toBe(400);
+
+    // Caller cannot send empty `any` or empty `{}` branch.
+    for (const badFilter of [{ any: [] }, { any: [{}] }, { all: [] }]) {
+      const res = await handler(
+        new Request("http://localhost/search", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ q: "handbook", filter: badFilter }),
+        }),
+      );
+      expect(res.status).toBe(400);
+    }
+  });
 });

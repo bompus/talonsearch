@@ -28,10 +28,53 @@ fn build_filter_bitmap<'a>(
     ticks: &Ticks<'_>,
 ) -> Option<Cow<'a, RoaringBitmap>> {
     let built_in = build_built_in_bitmap(seg, filter, ticks);
-    if filter.own.is_empty() {
-        return built_in;
+    let mut acc = if filter.own.is_empty() {
+        built_in
+    } else {
+        Some(Cow::Owned(own::segment::narrow(
+            seg,
+            &filter.own,
+            built_in.map(Cow::into_owned),
+            ticks,
+        )))
+    };
+    if filter.any.is_empty() {
+        return acc;
     }
-    Some(Cow::Owned(own::segment::narrow(seg, &filter.own, built_in.map(Cow::into_owned), ticks)))
+    if acc.as_ref().is_some_and(|bm| bm.is_empty()) {
+        return acc;
+    }
+    for group in &filter.any {
+        let mut group_bm = RoaringBitmap::new();
+        let mut matches_all = false;
+        for branch in group {
+            ticks.tick(1);
+            match build_filter_bitmap(seg, branch, ticks) {
+                None => {
+                    matches_all = true;
+                    break;
+                }
+                Some(bm) => {
+                    group_bm |= bm.as_ref();
+                }
+            }
+        }
+        if matches_all {
+            continue;
+        }
+        acc = match acc {
+            None => Some(Cow::Owned(group_bm)),
+            Some(existing) => {
+                let mut narrowed = existing.into_owned();
+                narrowed &= &group_bm;
+                Some(Cow::Owned(narrowed))
+            }
+        };
+        if acc.as_ref().is_some_and(|bm| bm.is_empty()) {
+            return acc;
+        }
+    }
+    acc
 }
 
 #[inline(never)]
@@ -82,7 +125,7 @@ fn build_built_in_bitmap<'a>(
     filter: &FilterSpec,
     ticks: &Ticks<'_>,
 ) -> Option<Cow<'a, RoaringBitmap>> {
-    if filter.has_only_own() {
+    if filter.has_only_own_local() {
         return None;
     }
     let mut borrowed: Vec<&'a RoaringBitmap> = Vec::with_capacity(4);
@@ -464,6 +507,9 @@ fn build_pure_exclusion_bitmap(
     filter: &FilterSpec,
     ticks: &Ticks<'_>,
 ) -> Option<RoaringBitmap> {
+    if !filter.any.is_empty() {
+        return None;
+    }
     let has_positive = filter.tenant_id.is_some()
         || filter.tenant_ids.is_some()
         || filter.status.is_some()

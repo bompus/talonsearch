@@ -287,7 +287,13 @@ export function parseStrictBoolField<Default extends boolean | undefined>(
   return raw;
 }
 
-export function parseStrictFilterObject(raw: unknown, filterFields: ReadonlySet<string>): Filter {
+const MAX_FILTER_DEPTH = 4;
+
+export function parseStrictFilterObject(
+  raw: unknown,
+  filterFields: ReadonlySet<string>,
+  depth = 0,
+): Filter {
   // No prototype, so that a field called `__proto__` is one like the others.
   const out = Object.create(null) as Filter;
   if (raw === undefined) {
@@ -298,6 +304,37 @@ export function parseStrictFilterObject(raw: unknown, filterFields: ReadonlySet<
     throw new BadRequestError("invalid_filter", "`filter` must be a JSON object");
   }
   for (const [name, wanted] of Object.entries(raw)) {
+    if ((name === "any" || name === "all") && !filterFields.has(name)) {
+      if (depth >= MAX_FILTER_DEPTH) {
+        throw new BadRequestError(
+          "invalid_filter",
+          `filter \`${name}\` nesting exceeds the limit of ${MAX_FILTER_DEPTH} levels`,
+        );
+      }
+      if (!Array.isArray(wanted) || wanted.length === 0) {
+        throw new BadRequestError(
+          "invalid_filter",
+          `filter \`${name}\` must be a non-empty array of filter objects`,
+        );
+      }
+      out[name] = wanted.map((branch) => {
+        if (typeof branch !== "object" || branch === null || Array.isArray(branch)) {
+          throw new BadRequestError(
+            "invalid_filter",
+            `each item in filter \`${name}\` must be a JSON object`,
+          );
+        }
+        const parsed = parseStrictFilterObject(branch, filterFields, depth + 1);
+        if (Object.keys(parsed).length === 0) {
+          throw new BadRequestError(
+            "invalid_filter",
+            `each item in filter \`${name}\` must have at least one filter condition`,
+          );
+        }
+        return parsed;
+      }) as Filter[string];
+      continue;
+    }
     if (!filterFields.has(name)) {
       refuseField("filter by", name, "filterFields", filterFields);
     }

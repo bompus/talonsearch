@@ -184,14 +184,26 @@ pub struct FilterSpec {
     pub id_filter: Option<Box<IdFilter>>,
     /// Conditions on the caller's own fields. [`DocMapper::read_filter`] makes them.
     pub own: Few<OwnFilter>,
+    /// Disjunctive filter groups (`any` / `all`): each inner `Vec` is an `OR` group of branches,
+    /// and every group must match (`AND` across groups and top-level predicates).
+    pub any: Vec<Vec<FilterSpec>>,
 }
 
 impl FilterSpec {
     /// The customer, when the filter allows only one.
     pub(crate) fn one_customer(&self) -> Option<u32> {
-        self.tenant_id.or_else(|| {
+        let top = self.tenant_id.or_else(|| {
             let (first, others) = self.tenant_ids.as_deref()?.split_first()?;
             others.iter().all(|t| t == first).then_some(*first)
+        });
+        top.or_else(|| {
+            self.any.iter().find_map(|group| {
+                let (first, rest) = group.split_first()?;
+                let customer = first.one_customer()?;
+                rest.iter()
+                    .all(|branch| branch.one_customer() == Some(customer))
+                    .then_some(customer)
+            })
         })
     }
 
@@ -200,13 +212,13 @@ impl FilterSpec {
         self.has_only_own() && self.own.is_empty()
     }
 
-    /// Whether it has no conditions but those on own fields.
-    pub(crate) const fn has_only_own(&self) -> bool {
-        self.tenant_id.is_none() && self.has_only_customer_and_own()
+    /// Whether this node itself has no built-in conditions (ignoring nested `any` groups).
+    pub(crate) const fn has_only_own_local(&self) -> bool {
+        self.tenant_id.is_none() && self.has_only_customer_and_own_local()
     }
 
-    /// Whether it has no conditions but `tenant_id` and those on own fields.
-    pub(crate) const fn has_only_customer_and_own(&self) -> bool {
+    /// Whether this node itself has no built-in conditions besides `tenant_id` (ignoring `any`).
+    pub(crate) const fn has_only_customer_and_own_local(&self) -> bool {
         self.tenant_ids.is_none()
             && self.status.is_none()
             && self.statuses.is_none()
@@ -224,15 +236,19 @@ impl FilterSpec {
         self.id_filter.get_or_insert_with(|| Box::new(IdFilter::default()))
     }
 
-    /// Whether this filter constrains primary document IDs.
+    /// Whether this filter constrains primary document IDs (at root or inside `any` branches).
     pub(crate) fn has_ids(&self) -> bool {
+        self.has_ids_local() || self.any.iter().any(|g| g.iter().any(Self::has_ids))
+    }
+
+    pub(crate) fn has_ids_local(&self) -> bool {
         self.id_filter.as_deref().is_some_and(|idf| {
             idf.ids.is_some() || idf.exclude_ids.as_ref().is_some_and(|v| !v.is_empty())
         })
     }
 
-    /// Whether this filter requires the segment's built-in `roaring.bin` bitmaps.
-    pub(crate) const fn needs_roaring(&self) -> bool {
+    /// Whether this node itself requires the segment's built-in `roaring.bin` bitmaps.
+    pub(crate) const fn needs_roaring_local(&self) -> bool {
         self.tenant_id.is_some()
             || self.tenant_ids.is_some()
             || self.status.is_some()
@@ -251,6 +267,7 @@ impl FilterSpec {
         self.id_filter
             .as_deref()
             .is_some_and(|idf| idf.id_keys.is_some() || idf.exclude_id_keys.is_some())
+            || self.any.iter().any(|g| g.iter().any(Self::has_id_keys))
     }
 
     /// Re-hashes `text_id` filter keys for an index with `key`.
@@ -273,7 +290,29 @@ impl FilterSpec {
                 idf.exclude_ids = Some(hash(keys));
             }
         }
+        for group in &mut rehashed.any {
+            for branch in group {
+                if branch.has_id_keys() {
+                    *branch = branch.with_id_key(key).into_owned();
+                }
+            }
+        }
         std::borrow::Cow::Owned(rehashed)
+    }
+
+    /// Whether it has no conditions but those on own fields (including nested `any` groups).
+    pub(crate) fn has_only_own(&self) -> bool {
+        self.has_only_own_local() && self.any.is_empty()
+    }
+
+    /// Whether it has no conditions but `tenant_id` and those on own fields (no `any` groups).
+    pub(crate) fn has_only_customer_and_own(&self) -> bool {
+        self.has_only_customer_and_own_local() && self.any.is_empty()
+    }
+
+    /// Whether any part of this filter (top-level or nested inside `any`) needs segment roaring maps.
+    pub(crate) fn needs_roaring(&self) -> bool {
+        self.needs_roaring_local() || self.any.iter().any(|g| g.iter().any(Self::needs_roaring))
     }
 
     /// Steps of a search to look for the values of a document in the lists of this filter.
@@ -285,7 +324,8 @@ impl FilterSpec {
             idf.ids.as_ref().map_or(0, Vec::len) + idf.exclude_ids.as_ref().map_or(0, Vec::len)
         });
         let values = texts + self.tenant_ids.as_ref().map_or(0, Vec::len) + id_values;
-        1 + (values / 256) as u32 + self.own.iter().map(OwnFilter::steps).sum::<u32>()
+        let any_steps: u32 = self.any.iter().flat_map(|g| g.iter()).map(Self::steps).sum();
+        1 + (values / 256) as u32 + self.own.iter().map(OwnFilter::steps).sum::<u32>() + any_steps
     }
 
     /// Evaluates every predicate in this `FilterSpec` against a single document. One with extra fields that
@@ -295,6 +335,7 @@ impl FilterSpec {
             && (self.own.is_empty()
                 || try_parse_extra(&doc.extra)
                     .is_some_and(|extra| self.own.iter().all(|own| own.passes(&extra))))
+            && self.any.iter().all(|group| group.iter().any(|branch| branch.matches_doc(doc)))
     }
 
     /// The same without the conditions on own fields.

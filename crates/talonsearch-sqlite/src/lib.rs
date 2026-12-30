@@ -357,6 +357,7 @@ fn merge_filter_spec(dst: &mut FilterSpec, src: FilterSpec) -> bool {
             non_empty &= intersect_sorted(&mut dst_ids.id_keys, keys);
         }
     }
+    dst.any.extend(src.any);
     let customer = src.tenant_id.map(|customer| vec![customer]);
     if let Some(only) = src.tenant_ids.or(customer) {
         non_empty &= narrow_customers(dst, only);
