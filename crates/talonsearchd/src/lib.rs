@@ -4036,7 +4036,9 @@ mod tests {
                 SlowLog::new(None, false),
             )
         };
-        let reader = Arc::new(open(true).unwrap());
+        let mut reader = open(true).unwrap();
+        reader.search_timeout_ms = 0;
+        let reader = Arc::new(reader);
         let (done, ended) = std::sync::mpsc::channel();
         for _ in 0..4 {
             let (reader, done) = (Arc::clone(&reader), done.clone());
@@ -4045,7 +4047,6 @@ mod tests {
                     serde_json::json!({
                         "q": "mug",
                         "need_exact_total": true,
-                        "search_timeout_ms": 30_000,
                     });
                     64
                 ])

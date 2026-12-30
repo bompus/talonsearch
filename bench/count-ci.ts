@@ -167,7 +167,9 @@ if (import.meta.main) {
   const expectedZstd: "bun" | "c" = bunZstd ? "bun" : "c";
   const work = fs.mkdtempSync(path.join(os.tmpdir(), "count-ci-"));
   try {
-    const targetDir = path.join(work, "head-target");
+    const targetDir = process.env["TALONSEARCH_COUNT_TARGET_DIR"]
+      ? path.resolve(process.env["TALONSEARCH_COUNT_TARGET_DIR"])
+      : path.join(work, "head-target");
     let olderLib: string;
     const resolvedBaseLib = baseLibPath ? path.resolve(baseLibPath) : undefined;
     if (resolvedBaseLib && cachedBaseMatches(resolvedBaseLib, sha, expectedZstd)) {

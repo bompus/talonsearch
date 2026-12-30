@@ -68,6 +68,11 @@ lto = false
 codegen-units = 16
 incremental = true
 
+# Keep debug assertions and overflow checks on while cutting heavy fuzz, memory, and snippet test runtimes.
+[profile.test]
+opt-level = 2
+debug = "line-tables-only"
+
 # Release-optimized profile retaining debug symbols for perf/flamegraph profiling.
 [profile.profiling]
 inherits = "release"

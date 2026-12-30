@@ -187,14 +187,14 @@ fn an_honest_slow_upload_works() {
     let mut s = connect(addr);
     let send = |s: &mut TcpStream, part: &str| {
         s.write_all(part.as_bytes()).unwrap();
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(50));
     };
     // In two parts, after an empty line.
     send(&mut s, "\r\n");
     send(&mut s, &head[..50]);
     send(&mut s, &head[50..]);
     let started = Instant::now();
-    for part in body.as_bytes().chunks(320 * 1024) {
+    for part in body.as_bytes().chunks(160 * 1024) {
         send(&mut s, std::str::from_utf8(part).unwrap());
     }
     assert!(started.elapsed() > Duration::from_secs(1));

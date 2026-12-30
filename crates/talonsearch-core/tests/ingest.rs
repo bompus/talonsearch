@@ -890,7 +890,7 @@ fn files(dir: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf
             let path = entry.unwrap().path();
             if path.is_dir() {
                 folders.push(path);
-            } else if path.file_name().is_none_or(|n| n != "index.lock") {
+            } else if path.file_name().is_none_or(|n| n != "writer.lock") {
                 let bytes = std::fs::read(&path).unwrap();
                 found.insert(path.strip_prefix(dir).unwrap().to_path_buf(), bytes);
             }

@@ -22,6 +22,9 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_INCREMENTAL: "0"
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -40,8 +43,28 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.5.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: speed-arm64
+          cache-on-failure: true
+      - name: Resolve base commit for cache key
+        id: base
+        run: |
+          set -euo pipefail
+          ref=$(git describe --tags --abbrev=0 --match='v*' 2>/dev/null || bun -e 'console.log(JSON.parse(await Bun.file("bench/count-accepted.json").text()).base)')
+          sha=$(git rev-parse --verify "${ref}^{commit}")
+          rustc_hash=$(rustc --version | sha256sum | cut -c1-12)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "rustc=$rustc_hash" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/talonsearch-count-base
+          key: count-base-${{ runner.os }}-${{ runner.arch }}-${{ steps.base.outputs.sha }}-${{ steps.base.outputs.rustc }}
       - name: Enable user-space instruction counters
         run: sudo sysctl kernel.perf_event_paranoid=2
       - run: bun install --frozen-lockfile --ignore-scripts
       - name: Count instructions and peak memory against base
+        env:
+          TALONSEARCH_COUNT_BASE_LIB: ${{ runner.temp }}/talonsearch-count-base/libtalonsearch_ffi.so
+          TALONSEARCH_COUNT_TARGET_DIR: ${{ github.workspace }}/target
         run: bun bench/count-ci.ts
