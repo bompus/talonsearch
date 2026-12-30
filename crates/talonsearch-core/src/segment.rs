@@ -3848,7 +3848,8 @@ impl StoredSegment {
     pub(crate) fn open_what_is_left(
         index_dir: &Path,
     ) -> io::Result<(Self, SegmentSums, Option<io::Error>)> {
-        let (sums, why) = match Self::open_sums(index_dir) {
+        Self::reject_later_version(index_dir)?;
+        let (sums, why) = match SegmentSums::open(index_dir) {
             Err(e) if is_damaged(&e) || e.kind() == io::ErrorKind::InvalidData => {
                 (SegmentSums::unknown(index_dir), Some(e))
             }
@@ -3872,14 +3873,19 @@ impl StoredSegment {
         self.has_sums
     }
 
-    /// The checksums of a segment that this version can read, as a later one may have them in another form.
-    fn open_sums(index_dir: &Path) -> io::Result<SegmentSums> {
+    fn reject_later_version(index_dir: &Path) -> io::Result<()> {
         if is_of_later_version(index_dir) {
             let why = format!(
                 "the index was made by a later version of TalonSearch, and this one reads no format after {WORD_RULES}; use the version that made it, or a later one"
             );
             return Err(io::Error::new(io::ErrorKind::InvalidData, why));
         }
+        Ok(())
+    }
+
+    /// The checksums of a segment that this version can read, as a later one may have them in another form.
+    fn open_sums(index_dir: &Path) -> io::Result<SegmentSums> {
+        Self::reject_later_version(index_dir)?;
         SegmentSums::open(index_dir)
     }
 
