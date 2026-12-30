@@ -47,6 +47,7 @@ function setup() {
     add(`npm-types/${name}.d.ts`);
   }
   add("npm-wasm/talonsearch.wasm");
+  add("npm-wasm/talonsearch-en.wasm");
   add(`release-android/talonsearch-android-v${pkg.version}.aar`);
   for (const [platform, library] of Object.entries(PLATFORMS)) {
     add(`npm-${platform}/${library}`);
@@ -125,6 +126,7 @@ test("makes the npm packages from the checkout and the named files only", () => 
     "README.md",
     "package.json",
     "dist/talonsearch.wasm",
+    "dist/talonsearch-en.wasm",
     ...js,
   ].map((f) => `talonsearch/${f}`);
   const notices = [
@@ -239,6 +241,7 @@ test("refuses a file that is not the one its job made", () => {
     ["npm", "npm-types/browser/browser-worker.d.ts"],
     ["npm", "npm-win32-x64/talonsearch_ffi.dll"],
     ["npm", "npm-wasm/talonsearch.wasm"],
+    ["npm", "npm-wasm/talonsearch-en.wasm"],
     ["libraries", "npm-win32-x64/talonsearch_ffi.dll"],
     ["image", `release-linux-arm64/talonsearch-v${pkg.version}-linux-arm64.tar.gz`],
     ["wheels", `release-python/${WHEELS[0]}`],
@@ -291,6 +294,7 @@ test.skipIf(process.platform === "win32")("refuses a link and a missing file", (
     ["npm", "npm-types/browser"],
     ["npm", "npm-wasm"],
     ["npm", "npm-wasm/talonsearch.wasm"],
+    ["npm", "npm-wasm/talonsearch-en.wasm"],
     ["npm", "npm-linux-x64/libtalonsearch_ffi.so"],
     ["npm", "npm-linux-x64"],
     ["npm", ""],

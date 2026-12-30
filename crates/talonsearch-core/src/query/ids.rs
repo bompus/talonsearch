@@ -1,6 +1,8 @@
 //! Finds the IDs of all documents that a search matches, without ranking them.
 
-use super::combined::{search_memory, search_segment};
+use super::combined::search_memory;
+#[cfg(not(target_family = "wasm"))]
+use super::combined::search_segment;
 use super::cursor::{PostingCursor, ScoredMeta};
 use super::expand::{expand_everywhere, Expanded, Lookup, Pattern};
 use super::filter::{
@@ -89,7 +91,7 @@ impl MatchingIds {
         let texts = engine.mapper().has_string_ids();
         let snap = engine.snap.load_full();
         let clock = &req.clock();
-        let (segments, dead, l0) = (&snap.segments, &snap.tombstones, &snap.l0);
+        let (segments, dead, l0) = (snap.segments(), snap.tombstones(), &snap.l0);
         all_of(&snap, clock).check_filter(req)?;
         let req = simplified_with(req, super::typed::is_on(schema, req))
             .map_or(Cow::Borrowed(req), Cow::Owned);
@@ -105,14 +107,22 @@ impl MatchingIds {
         let wanted = Wanted::of(&req, schema, segments, l0, clock, &near);
         let memory = in_memory(&wanted, &req, l0, clock, &excluded, texts);
 
-        let search = |(i, (seg, dead)): (usize, (&Arc<MmapSegment>, &SegmentTombstones))| {
-            (Arc::clone(seg), matching_docs(&wanted, &req, clock, i, seg, dead, &excluded))
+        #[cfg(target_family = "wasm")]
+        let found: Vec<(Arc<MmapSegment>, RoaringBitmap)> = {
+            let _ = dead;
+            Vec::new()
         };
-        let parts = segments.par_iter().zip(dead).enumerate();
-        let found: Vec<_> = if has_work_for_threads(segments) {
-            parts.map(|x| clock.thread(|| search(x))).collect()
-        } else {
-            segments.iter().zip(dead).enumerate().map(search).collect()
+        #[cfg(not(target_family = "wasm"))]
+        let found: Vec<_> = {
+            let search = |(i, (seg, dead)): (usize, (&Arc<MmapSegment>, &SegmentTombstones))| {
+                (Arc::clone(seg), matching_docs(&wanted, &req, clock, i, seg, dead, &excluded))
+            };
+            let parts = segments.par_iter().zip(dead).enumerate();
+            if has_work_for_threads(segments) {
+                parts.map(|x| clock.thread(|| search(x))).collect()
+            } else {
+                segments.iter().zip(dead).enumerate().map(search).collect()
+            }
         };
         let total = found.iter().map(|(_, docs)| docs.len()).sum::<u64>() + memory.len() as u64;
         let left = limit.map_or(total, |l| l.min(total));
@@ -197,14 +207,25 @@ impl MatchingIds {
             let next = slots.iter().rev().take(most.min(16 * TEXTS));
             return Ok(next.map(|&slot| l0.key_at(slot)).collect());
         }
-        let Some((seg, docs)) = segments.last() else { return Ok(Vec::new()) };
-        // In the order they are stored in, so each block of documents is unpacked once.
-        let threads = rayon::current_num_threads().min(most / TEXTS + 1);
-        let next: Vec<u32> = docs.iter().take(most.min(TEXTS * threads)).collect();
-        if threads == 1 {
-            return next.iter().map(|&d| seg.key_by_internal_id(d).map(Some)).collect();
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = segments;
+            Ok(Vec::new())
         }
-        next.par_iter().with_min_len(TEXTS).map(|&d| seg.key_by_internal_id(d).map(Some)).collect()
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let Some((seg, docs)) = segments.last() else { return Ok(Vec::new()) };
+            // In the order they are stored in, so each block of documents is unpacked once.
+            let threads = rayon::current_num_threads().min(most / TEXTS + 1);
+            let next: Vec<u32> = docs.iter().take(most.min(TEXTS * threads)).collect();
+            if threads == 1 {
+                return next.iter().map(|&d| seg.key_by_internal_id(d).map(Some)).collect();
+            }
+            next.par_iter()
+                .with_min_len(TEXTS)
+                .map(|&d| seg.key_by_internal_id(d).map(Some))
+                .collect()
+        }
     }
 
     /// Goes past the first `count` of `next_texts`.
@@ -459,7 +480,7 @@ impl Wanted {
             QueryKind::Infix { needle, .. } => expand(&[Pattern::Parts(&[lowercase(needle)])]),
             QueryKind::InfixTerms { needles, require_all, .. } => {
                 let mut parts: Vec<String> = needles.iter().map(|n| lowercase(n)).collect();
-                parts.sort_unstable();
+                crate::sort::unstable(&mut parts);
                 parts.dedup();
                 if parts.is_empty() || *require_all && parts.iter().any(|n| n.len() < 2) {
                     return Self::Nothing;
@@ -566,6 +587,7 @@ fn in_memory(
 }
 
 /// The live documents of a segment that match.
+#[cfg(not(target_family = "wasm"))]
 fn matching_docs(
     wanted: &Wanted,
     req: &SearchRequest,
@@ -592,7 +614,7 @@ fn matching_docs(
         // The rarest group goes first, so the others only look at documents that are still possible.
         let docs_of = |g: &[ScoredMeta]| g.iter().map(|sm| u64::from(sm.meta.df)).sum::<u64>();
         let mut order: Vec<&[ScoredMeta]> = groups.iter().map(Vec::as_slice).collect();
-        order.sort_by_key(|g| docs_of(g));
+        crate::sort::stable_by(&mut order, |a, b| docs_of(a).cmp(&docs_of(b)));
         let Some((first, others)) = order.split_first() else { return RoaringBitmap::new() };
         let mut docs = docs_with_word(seg, first, fields, allowed, range, ticks);
         if !dead.is_empty() {

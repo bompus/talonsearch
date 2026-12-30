@@ -9,6 +9,10 @@ What changed for users between releases of TalonSearch.
 - **`default_operator: "and"`:** text searches (`search`, `searchIds`, `searchIndexes`, HTTP `GET`/`POST`, `talonsearch/handler`) accept `default_operator: "and"` (default `"or"`) to require every space-separated or punctuation-split word unless separated by `OR` / `|`.
 - **Possessive `'s` / `’s` stripping:** trailing possessive `'s` and `’s` are stripped across tokenization, phrase matching, and highlighting so `children's shoes` and `children shoes` match each other without emitting a stray `s` token. Existing indexes upgrade cleanly via `talonsearch upgrade` or automatic startup upgrade.
 
+### Changed
+
+- **Smaller browser WebAssembly downloads:** `talonsearch/browser` now ships a slim English/`none` build (`talonsearch-en.wasm`, 437 KiB Brotli-11 / 563 KiB gzip / 1.43 MiB raw, down 55.5% from 982 KiB Brotli-11) alongside the full 28-language build (`talonsearch.wasm`, 517 KiB Brotli-11 / 673 KiB gzip / 1.90 MiB raw, down 47.3%), automatically choosing the smaller build for English and `none` indexes and falling back to `talonsearch.wasm` if only that file is hosted. Local WASM builds no longer require `clang`.
+
 ## 0.1.1 - 2026-12-29
 
 First published release (supersedes `v0.1.0`, whose release workflow failed in CI before publishing).

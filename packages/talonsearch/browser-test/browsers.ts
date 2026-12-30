@@ -75,7 +75,8 @@ export function serve(files: Record<string, string | undefined>): { url: string;
       const file = Bun.file(path.join(DIST, subdir || "", name));
       const isMissing =
         (folder === "worker404" && name === "browser-worker.js") ||
-        (folder === "wasm404" && name === "talonsearch.wasm");
+        (folder === "wasm404" && name.endsWith(".wasm")) ||
+        (folder === "fullonly" && name === "talonsearch-en.wasm");
       if (!folder || isMissing || !(await file.exists())) {
         return new Response("not found", { status: 404, headers: HEADERS });
       }
@@ -83,7 +84,7 @@ export function serve(files: Record<string, string | undefined>): { url: string;
         const headers = { ...HEADERS, "content-type": "text/javascript" };
         return new Response(FAULTS + (await file.text()), { headers });
       }
-      if (folder === "untyped" && name === "talonsearch.wasm") {
+      if (folder === "untyped" && name.endsWith(".wasm")) {
         const headers = { ...HEADERS, "content-type": "application/octet-stream" };
         return new Response(file, { headers });
       }

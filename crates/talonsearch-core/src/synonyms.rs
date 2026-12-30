@@ -96,7 +96,7 @@ impl Synonyms {
         }
         table.groups.push(count);
         table.words.push(table.text.len());
-        table.lookup.sort_unstable();
+        crate::sort::unstable(&mut table.lookup);
         table.lookup.dedup();
         Self(Some(Arc::new(table)))
     }

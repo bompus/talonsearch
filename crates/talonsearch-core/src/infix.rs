@@ -15,6 +15,7 @@ use rustc_hash::FxHashMap;
 use std::io;
 use std::ops::Range;
 use std::sync::OnceLock;
+#[cfg(not(target_family = "wasm"))]
 use zstd::bulk::Decompressor;
 
 const MAGIC: u32 = 0x544C_4937;
@@ -92,6 +93,7 @@ fn damaged(what: &str) -> io::Error {
 /// A length of 255 can stand for a much longer word. Read just the block lengths
 /// before making room for the text. Each spelling then has one varint and,
 /// when the index ranks forms, one more byte.
+#[cfg(not(target_family = "wasm"))]
 fn check_long_part(packed: &[u8], size: u64, count: usize) -> io::Result<()> {
     use std::io::Read;
     let mut input = zstd::Decoder::with_buffer(packed)?.take(size);
@@ -185,24 +187,32 @@ impl InfixDict {
     }
 
     fn keys(&self) -> &BlockKeys {
-        let read = || {
-            let blocks = self.block_count();
-            let raw = zstd::bulk::decompress(self.section(1)?, blocks * 10)?;
-            if raw.len() != blocks * 10 {
-                return Err(damaged("the list of its blocks has a wrong length"));
-            }
-            let (first, lengths) = raw.split_at(blocks * 8);
-            let (shortest, longest) = lengths.split_at(blocks);
-            let first = first.as_chunks().0.iter().map(|b| u64::from_be_bytes(*b));
-            Ok(BlockKeys {
-                first: first.collect(),
-                shortest: shortest.to_vec(),
-                longest: longest.to_vec(),
-            })
-        };
-        kept(&self.file, &self.keys, read)
+        #[cfg(target_family = "wasm")]
+        {
+            unreachable!("disk infix index is unavailable in wasm")
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let read = || {
+                let blocks = self.block_count();
+                let raw = zstd::bulk::decompress(self.section(1)?, blocks * 10)?;
+                if raw.len() != blocks * 10 {
+                    return Err(damaged("the list of its blocks has a wrong length"));
+                }
+                let (first, lengths) = raw.split_at(blocks * 8);
+                let (shortest, longest) = lengths.split_at(blocks);
+                let first = first.as_chunks().0.iter().map(|b| u64::from_be_bytes(*b));
+                Ok(BlockKeys {
+                    first: first.collect(),
+                    shortest: shortest.to_vec(),
+                    longest: longest.to_vec(),
+                })
+            };
+            kept(&self.file, &self.keys, read)
+        }
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn read_part(&self, unpacker: &mut Decompressor<'_>, at: usize) -> io::Result<Part> {
         let ends = self.section(0)?;
         let end = |at: usize| u32::from_le_bytes(ends[at * 4..at * 4 + 4].try_into().unwrap());
@@ -253,8 +263,16 @@ impl InfixDict {
     }
 
     fn part(&self, at: usize) -> &Part {
-        let read = || self.read_part(&mut Decompressor::new()?, at).map(Box::new);
-        kept(&self.file, &self.parts[at], read).as_ref()
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = at;
+            unreachable!("disk infix index is unavailable in wasm")
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let read = || self.read_part(&mut Decompressor::new()?, at).map(Box::new);
+            kept(&self.file, &self.parts[at], read).as_ref()
+        }
     }
 
     /// Calls `each` for the words of a block that have a length in `lengths`, in order.
@@ -295,15 +313,23 @@ impl InfixDict {
     /// All spellings in order with their numbers, or 0 in an index without, and without keeping them
     /// unpacked.
     pub(crate) fn for_each(&self, mut each: impl FnMut(&[u8], Spelling, u8)) -> io::Result<()> {
-        let mut unpacker = Decompressor::new()?;
-        for at in 0..self.parts.len() {
-            let part = self.read_part(&mut unpacker, at)?;
-            part.words.for_each_bytes_in_blocks(0, PART_BLOCKS, 0, usize::MAX, |at, word| {
-                let form = part.forms.get(at as usize).copied().unwrap_or(0);
-                each(word, part.of_words[at as usize], form);
-            });
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = (self, &mut each);
+            Err(io::Error::new(io::ErrorKind::Unsupported, "zstd is unavailable in wasm"))
         }
-        Ok(())
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let mut unpacker = Decompressor::new()?;
+            for at in 0..self.parts.len() {
+                let part = self.read_part(&mut unpacker, at)?;
+                part.words.for_each_bytes_in_blocks(0, PART_BLOCKS, 0, usize::MAX, |at, word| {
+                    let form = part.forms.get(at as usize).copied().unwrap_or(0);
+                    each(word, part.of_words[at as usize], form);
+                });
+            }
+            Ok(())
+        }
     }
 
     /// Whether a block has a word with a length from `shortest` to `longest`.

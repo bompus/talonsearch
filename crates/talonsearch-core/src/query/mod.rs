@@ -183,6 +183,7 @@ type ScoreOne<'a> = dyn Fn(
 /// Runs a per-segment scorer either serially (for 1–3 segments, avoiding thread-pool overhead)
 /// or in parallel across Rayon threads (for 4+ segments, e.g. multi-million-doc wave indexes),
 /// which raise each other's [`Cutoff`] as they go.
+#[cfg(not(target_family = "wasm"))]
 #[expect(
     clippy::too_many_arguments,
     clippy::fn_params_excessive_bools,
@@ -384,7 +385,11 @@ fn lookup_terms_across_segments(
         (0..num_segs).map(|_| Vec::with_capacity(stems.len())).collect();
     let mut total_df = 0u64;
     for st in stems {
+        #[cfg(target_family = "wasm")]
+        let gdf = l0.term_df(st);
+        #[cfg(not(target_family = "wasm"))]
         let mut gdf = l0.term_df(st);
+        #[cfg(not(target_family = "wasm"))]
         for (si, seg) in segments.iter().enumerate() {
             let found = seg.dict().lookup_term(st);
             if let Some((_, m)) = found {
@@ -447,30 +452,43 @@ fn customer_idfs_and_matches(
     found: impl Fn(usize, usize) -> Option<(u32, TermMeta)> + Sync,
 ) -> (Vec<f32>, u64) {
     let (mut all, mut dfs) = l0.customer_counts(customer, stems, clock);
-    let count = |(si, seg): (usize, &Arc<MmapSegment>)| {
-        let (range, docs) = CustomerRange::of(seg, customer)?;
-        let ticks = Ticks::new(clock);
-        let df = |i| {
-            ticks.tick(1);
-            found(si, i).map_or(0, |(tid, meta)| range.df(tid, meta))
-        };
-        Some((docs, (0..stems.len()).map(df).collect::<Vec<_>>()))
-    };
-    let counts: Vec<_> = if segments.len() * stems.len() >= 32 {
-        segments.par_iter().enumerate().with_min_len(4).map(|x| clock.thread(|| count(x))).collect()
-    } else {
-        segments.iter().enumerate().map(count).collect()
-    };
-    let mut matches = 0;
-    let mut largest = 0;
-    for (docs, here) in counts.into_iter().flatten() {
-        let n = here.iter().map(|&n| u64::from(n)).sum::<u64>();
-        matches += n;
-        largest = largest.max(n);
-        all += docs;
-        dfs.iter_mut().zip(here).for_each(|(df, n)| *df += n);
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (segments, found, &mut all, &mut dfs);
+        (dfs.iter().map(|&df| idf(all, df.max(1))).collect(), 0)
     }
-    (dfs.iter().map(|&df| idf(all, df.max(1))).collect(), matches - largest)
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let count = |(si, seg): (usize, &Arc<MmapSegment>)| {
+            let (range, docs) = CustomerRange::of(seg, customer)?;
+            let ticks = Ticks::new(clock);
+            let df = |i| {
+                ticks.tick(1);
+                found(si, i).map_or(0, |(tid, meta)| range.df(tid, meta))
+            };
+            Some((docs, (0..stems.len()).map(df).collect::<Vec<_>>()))
+        };
+        let counts: Vec<_> = if segments.len() * stems.len() >= 32 {
+            segments
+                .par_iter()
+                .enumerate()
+                .with_min_len(4)
+                .map(|x| clock.thread(|| count(x)))
+                .collect()
+        } else {
+            segments.iter().enumerate().map(count).collect()
+        };
+        let mut matches = 0;
+        let mut largest = 0;
+        for (docs, here) in counts.into_iter().flatten() {
+            let n = here.iter().map(|&n| u64::from(n)).sum::<u64>();
+            matches += n;
+            largest = largest.max(n);
+            all += docs;
+            dfs.iter_mut().zip(here).for_each(|(df, n)| *df += n);
+        }
+        (dfs.iter().map(|&df| idf(all, df.max(1))).collect(), matches - largest)
+    }
 }
 
 /// What one index has at one moment.
@@ -542,6 +560,11 @@ impl<'a> Part<'a> {
                 "`after` has no number of an index at its end, which a search of several indexes needs, as two can have the same ID; send the whole `next` of the page before"
             }));
         }
+        #[cfg(target_family = "wasm")]
+        {
+            Ok(())
+        }
+        #[cfg(not(target_family = "wasm"))]
         self.segments.iter().try_for_each(|s| {
             if req.need_facets || by_year {
                 s.check_roaring()?;
@@ -562,6 +585,11 @@ impl<'a> Part<'a> {
     /// Where a hit goes among those with equal scores. The documents of its segment from there up to the
     /// number that comes with it differ only in their ID.
     fn canonical_key(&self, h: &InternalHit) -> (CanonicalKey, u32) {
+        #[cfg(target_family = "wasm")]
+        {
+            (self.keys_in_memory(std::slice::from_ref(h))[0], 0)
+        }
+        #[cfg(not(target_family = "wasm"))]
         if h.seg_idx == usize::MAX {
             (self.keys_in_memory(std::slice::from_ref(h))[0], 0)
         } else {
@@ -578,6 +606,11 @@ fn search_parts(
     keys: bool,
     unclamped: bool,
 ) -> io::Result<SearchResponse> {
+    #[cfg(target_family = "wasm")]
+    {
+        execute_search_multi_inner(parts[0], schema, req, keys, unclamped)
+    }
+    #[cfg(not(target_family = "wasm"))]
     match parts {
         [part] => execute_search_multi_inner(*part, schema, req, keys, unclamped),
         _ => many::search(parts, schema, req, keys, unclamped),
@@ -682,6 +715,7 @@ fn execute_search_multi_inner(
 
     // Zero-allocation fast path for the hottest query shape: 1 segment, empty L0, 1 term, no
     // synonyms/highlights/docs/string IDs/offset/exclusions/field_weights/custom-sort/explain/profile (Q1/Q2/Q6/Q7).
+    #[cfg(not(target_family = "wasm"))]
     if single_clean
         && part.name.is_none()
         && !req.include_docs
@@ -807,6 +841,18 @@ fn next_page(
     for last in sorted.iter_mut().rev() {
         let part = &parts[last.index];
         let InternalHit { ext_id, seg_idx, internal_doc, .. } = last.hit;
+        #[cfg(target_family = "wasm")]
+        let id = {
+            let _ = seg_idx;
+            if !schema.fields.has_text_ids() {
+                Value::from(ext_id)
+            } else if let Some(key) = part.l0.key_at(internal_doc) {
+                key.into()
+            } else {
+                continue;
+            }
+        };
+        #[cfg(not(target_family = "wasm"))]
         let id = if !schema.fields.has_text_ids() {
             Value::from(ext_id)
         } else if let Some(seg) = part.segments.get(seg_idx) {
@@ -924,6 +970,8 @@ fn rank(
     recorder: Option<&Recorder>,
 ) -> Ranked {
     let Part { segments, tombstones, l0, l0_excluded, clock, .. } = part;
+    #[cfg(target_family = "wasm")]
+    let (segments, tombstones): (&[Arc<MmapSegment>], &[SegmentTombstones]) = (&[], &[]);
     // Scorers make room for this many hits, and a caller can ask for any number. More than all documents,
     // because writes go on: a batch can come in, and a replaced document is in two places for a moment.
     let most = documents(segments, l0) + 2 * HUGE_BATCH_DOCS;
@@ -1061,217 +1109,76 @@ fn rank(
                 && !use_general;
             let can_share_thr =
                 (!req.need_exact_total || single_unfiltered_all) && !need_facets && !custom_sort;
-            let has_many_matches = || {
-                if let Some(matches) = customer_matches.filter(|_| req.need_exact_total) {
-                    return matches >= SPARE_MATCHES;
-                }
-                // At most this many documents of each segment can be found.
-                let matches = segments.iter().zip(&cached_seg_metas).map(|(seg, metas)| {
-                    let df: u64 = metas.iter().flatten().map(|(_, meta)| u64::from(meta.df)).sum();
-                    let Some(customer) = req.filter.one_customer() else { return df };
-                    df.min(seg.roaring().tenants.get(&customer).map_or(0, RoaringBitmap::len))
-                });
-                beside_largest(matches) >= SPARE_MATCHES
-            };
-            // For unfiltered single-term queries (`Q1`/`Q2`), segment 0 saturates `seed_kth_score`
-            // on the first pass so remaining segments skip in O(1) (~10 ns each) serially without
-            // paying Rayon wakeup latency.
-            // Not when most matches must be read to leave out deleted or excluded documents.
-            let left_out: u64 = tombstones.iter().map(SegmentTombstones::len).sum();
-            let must_read = req.need_exact_total && left_out * 8 >= total_df && left_out > 0;
-            let prefer_parallel = (!single_unfiltered_all || must_read)
-                && (segments.len() >= 8
-                    || need_facets
-                    || must_read
-                    || (req.need_exact_total && flat_stems.len() >= 2)
-                    || (*require_all && flat_stems.len() >= 2)
-                    || !req.filter.is_empty()
-                    || use_general)
-                && has_work_for_threads(segments)
-                && has_many_matches();
-            run_segments_scored(
-                segments,
-                tombstones,
-                clock,
-                &req.filter,
-                if check_word { &[] } else { &exclude_stems },
-                fetch_limit,
-                can_share_thr,
-                need_facets,
-                need_sort_year,
-                prefer_parallel,
-                &mut all_hits,
-                &mut total_hits,
-                &mut merged_facets,
-                recorder,
-                &|seg_idx, seg, ts, filter_bm, filter_range, start, mut facet_bm_out| {
-                    let typed = |stem: &str| typed_words.as_ref().map(|t| t.numbers(seg, stem));
-                    if let Some(groups) = &groups {
-                        let local_idfs: Vec<f32>;
-                        let idfs = if single_clean {
-                            local_idfs = flat_stems
-                                .iter()
-                                .map(|st| {
-                                    let df = seg.dict().lookup_term(st).map_or(1, |(_, m)| m.df);
-                                    idf(seg.meta.doc_count.max(1), df)
-                                })
-                                .collect();
-                            &local_idfs
-                        } else {
-                            &global_idfs
-                        };
-                        search_l1_synonym_and(
-                            seg,
-                            bp,
-                            groups,
-                            &flat_stems,
-                            idfs,
-                            typed,
-                            *field_mask,
-                            req.field_weights,
-                            req.sort_by,
-                            filter_bm,
-                            filter_range,
-                            ts,
-                            fetch_limit,
-                            start.ticks,
-                            facet_bm_out,
-                        )
-                    } else {
-                        let lookup = |idx: usize, stem: &String| {
-                            let meta = if single_clean {
-                                seg.dict().lookup_term(stem).map(|(tid, meta)| {
-                                    ScoredMeta::local(tid, meta, seg.meta.doc_count)
-                                })
+            #[cfg(not(target_family = "wasm"))]
+            {
+                let has_many_matches = || {
+                    if let Some(matches) = customer_matches.filter(|_| req.need_exact_total) {
+                        return matches >= SPARE_MATCHES;
+                    }
+                    // At most this many documents of each segment can be found.
+                    let matches = segments.iter().zip(&cached_seg_metas).map(|(seg, metas)| {
+                        let df: u64 =
+                            metas.iter().flatten().map(|(_, meta)| u64::from(meta.df)).sum();
+                        let Some(customer) = req.filter.one_customer() else { return df };
+                        df.min(seg.roaring().tenants.get(&customer).map_or(0, RoaringBitmap::len))
+                    });
+                    beside_largest(matches) >= SPARE_MATCHES
+                };
+                // For unfiltered single-term queries (`Q1`/`Q2`), segment 0 saturates `seed_kth_score`
+                // on the first pass so remaining segments skip in O(1) (~10 ns each) serially without
+                // paying Rayon wakeup latency.
+                // Not when most matches must be read to leave out deleted or excluded documents.
+                let left_out: u64 = tombstones.iter().map(SegmentTombstones::len).sum();
+                let must_read = req.need_exact_total && left_out * 8 >= total_df && left_out > 0;
+                let prefer_parallel = (!single_unfiltered_all || must_read)
+                    && (segments.len() >= 8
+                        || need_facets
+                        || must_read
+                        || (req.need_exact_total && flat_stems.len() >= 2)
+                        || (*require_all && flat_stems.len() >= 2)
+                        || !req.filter.is_empty()
+                        || use_general)
+                    && has_work_for_threads(segments)
+                    && has_many_matches();
+                run_segments_scored(
+                    segments,
+                    tombstones,
+                    clock,
+                    &req.filter,
+                    if check_word { &[] } else { &exclude_stems },
+                    fetch_limit,
+                    can_share_thr,
+                    need_facets,
+                    need_sort_year,
+                    prefer_parallel,
+                    &mut all_hits,
+                    &mut total_hits,
+                    &mut merged_facets,
+                    recorder,
+                    &|seg_idx, seg, ts, filter_bm, filter_range, start, mut facet_bm_out| {
+                        let typed = |stem: &str| typed_words.as_ref().map(|t| t.numbers(seg, stem));
+                        if let Some(groups) = &groups {
+                            let local_idfs: Vec<f32>;
+                            let idfs = if single_clean {
+                                local_idfs = flat_stems
+                                    .iter()
+                                    .map(|st| {
+                                        let df =
+                                            seg.dict().lookup_term(st).map_or(1, |(_, m)| m.df);
+                                        idf(seg.meta.doc_count.max(1), df)
+                                    })
+                                    .collect();
+                                &local_idfs
                             } else {
-                                cached_seg_metas[seg_idx][idx].map(|(tid, meta)| {
-                                    ScoredMeta::with_global_idf(tid, meta, global_idfs[idx])
-                                })
-                            }?;
-                            Some(typed(stem).map_or(meta, |numbers| meta.with_typed(numbers)))
-                        };
-                        let one;
-                        let mut many;
-                        let metas = if let [stem] = flat_stems.as_slice() {
-                            one = lookup(0, stem);
-                            one.as_slice()
-                        } else {
-                            many = Vec::with_capacity(flat_stems.len());
-                            for (idx, stem) in flat_stems.iter().enumerate() {
-                                if let Some(meta) = lookup(idx, stem) {
-                                    many.push(meta);
-                                } else if *require_all && !has_syn {
-                                    many.clear();
-                                    break;
-                                }
-                            }
-                            many.as_slice()
-                        };
-                        // The bonus is for docs with every word, so a segment without one of them
-                        // has none.
-                        let bonus = req.enable_proximity_boost
-                            && !has_syn
-                            && metas.len() == flat_stems.len();
-                        if !req.sort.is_empty()
-                            && req.after.is_empty()
-                            && !req.need_facets
-                            && req.facets.is_empty()
-                            && (req.filter.is_empty()
-                                || (filter_range.is_some()
-                                    && req.filter.tenant_id.is_some()
-                                    && req.filter.has_only_customer_and_own()
-                                    && req.filter.own.is_empty()))
-                            && exclude_stems.is_empty()
-                            && part.only.is_none()
-                            && weights.is_none()
-                            && req.field_weights.is_none()
-                            && !has_syn
-                            && *field_mask == FieldMask::All
-                            && flat_stems.len() == 1
-                            && metas.len() == 1
-                        {
-                            if let Some(slot) = facet_bm_out.as_deref_mut() {
-                                if let Some((docs, total)) = sorted::leading_word(
-                                    req,
-                                    sorted_end,
-                                    seg,
-                                    metas[0],
-                                    filter_range,
-                                    ts,
-                                    start.ticks,
-                                ) {
-                                    *slot = Some(docs);
-                                    return (Vec::new(), total);
-                                }
-                            }
-                        }
-                        if metas.is_empty() {
-                            (Vec::new(), 0)
-                        } else if check_word {
-                            let lookup = |stem: &String| {
-                                seg.dict().lookup_term(stem).map(|(tid, meta)| ScoredMeta {
-                                    tid,
-                                    meta,
-                                    term_idf: 0.0,
-                                    max_score: 0.0,
-                                    typed: crate::forms::Numbers::NONE,
-                                })
+                                &global_idfs
                             };
-                            let single;
-                            let many;
-                            let excluded = if exclude_stems.len() == 1 {
-                                single = lookup(&exclude_stems[0]);
-                                single.as_slice()
-                            } else {
-                                many = exclude_stems.iter().filter_map(lookup).collect::<Vec<_>>();
-                                many.as_slice()
-                            };
-                            let combined;
-                            let mut dead = ts;
-                            let largest =
-                                excluded.iter().map(|word| word.meta.df).max().unwrap_or(0);
-                            if largest == seg.meta.doc_count {
-                                return (Vec::new(), 0);
-                            }
-                            let mut skip = excluded;
-                            // If every word is rare, their union could be small enough to give
-                            // an exact total by subtracting the overlap.
-                            if !excluded.is_empty()
-                                && (metas[0].meta.is_pulsed()
-                                    || u64::from(largest) * 8 < u64::from(metas[0].meta.df))
-                            {
-                                let extra = build_excluded_bitmap(
-                                    seg,
-                                    &exclude_stems,
-                                    None,
-                                    None,
-                                    start.ticks,
-                                );
-                                combined = ts.with_union_bitmap(&extra);
-                                dead = &combined;
-                                skip = &[];
-                            }
-                            scorers::search_single_term(
-                                seg,
-                                &seg.postings,
-                                bp,
-                                metas[0],
-                                *field_mask,
-                                None,
-                                None,
-                                dead,
-                                fetch_limit,
-                                start.for_lists(metas),
-                                false,
-                                &mut None,
-                                skip,
-                            )
-                        } else if use_general {
-                            search_l1_terms_general(
+                            search_l1_synonym_and(
                                 seg,
                                 bp,
-                                metas,
-                                *require_all && !has_syn,
+                                groups,
+                                &flat_stems,
+                                idfs,
+                                typed,
                                 *field_mask,
                                 req.field_weights,
                                 req.sort_by,
@@ -1279,31 +1186,178 @@ fn rank(
                                 filter_range,
                                 ts,
                                 fetch_limit,
-                                start,
-                                req.need_exact_total,
-                                bonus,
+                                start.ticks,
                                 facet_bm_out,
                             )
                         } else {
-                            search_l1_metas_scored(
-                                seg,
-                                bp,
-                                metas,
-                                *require_all && !has_syn,
-                                *field_mask,
-                                filter_bm,
-                                filter_range,
-                                ts,
-                                fetch_limit,
-                                start,
-                                req.need_exact_total,
-                                bonus,
-                                facet_bm_out,
-                            )
+                            let lookup = |idx: usize, stem: &String| {
+                                let meta = if single_clean {
+                                    seg.dict().lookup_term(stem).map(|(tid, meta)| {
+                                        ScoredMeta::local(tid, meta, seg.meta.doc_count)
+                                    })
+                                } else {
+                                    cached_seg_metas[seg_idx][idx].map(|(tid, meta)| {
+                                        ScoredMeta::with_global_idf(tid, meta, global_idfs[idx])
+                                    })
+                                }?;
+                                Some(typed(stem).map_or(meta, |numbers| meta.with_typed(numbers)))
+                            };
+                            let one;
+                            let mut many;
+                            let metas = if let [stem] = flat_stems.as_slice() {
+                                one = lookup(0, stem);
+                                one.as_slice()
+                            } else {
+                                many = Vec::with_capacity(flat_stems.len());
+                                for (idx, stem) in flat_stems.iter().enumerate() {
+                                    if let Some(meta) = lookup(idx, stem) {
+                                        many.push(meta);
+                                    } else if *require_all && !has_syn {
+                                        many.clear();
+                                        break;
+                                    }
+                                }
+                                many.as_slice()
+                            };
+                            // The bonus is for docs with every word, so a segment without one of them
+                            // has none.
+                            let bonus = req.enable_proximity_boost
+                                && !has_syn
+                                && metas.len() == flat_stems.len();
+                            if !req.sort.is_empty()
+                                && req.after.is_empty()
+                                && !req.need_facets
+                                && req.facets.is_empty()
+                                && (req.filter.is_empty()
+                                    || (filter_range.is_some()
+                                        && req.filter.tenant_id.is_some()
+                                        && req.filter.has_only_customer_and_own()
+                                        && req.filter.own.is_empty()))
+                                && exclude_stems.is_empty()
+                                && part.only.is_none()
+                                && weights.is_none()
+                                && req.field_weights.is_none()
+                                && !has_syn
+                                && *field_mask == FieldMask::All
+                                && flat_stems.len() == 1
+                                && metas.len() == 1
+                            {
+                                if let Some(slot) = facet_bm_out.as_deref_mut() {
+                                    if let Some((docs, total)) = sorted::leading_word(
+                                        req,
+                                        sorted_end,
+                                        seg,
+                                        metas[0],
+                                        filter_range,
+                                        ts,
+                                        start.ticks,
+                                    ) {
+                                        *slot = Some(docs);
+                                        return (Vec::new(), total);
+                                    }
+                                }
+                            }
+                            if metas.is_empty() {
+                                (Vec::new(), 0)
+                            } else if check_word {
+                                let lookup = |stem: &String| {
+                                    seg.dict().lookup_term(stem).map(|(tid, meta)| ScoredMeta {
+                                        tid,
+                                        meta,
+                                        term_idf: 0.0,
+                                        max_score: 0.0,
+                                        typed: crate::forms::Numbers::NONE,
+                                    })
+                                };
+                                let single;
+                                let many;
+                                let excluded = if exclude_stems.len() == 1 {
+                                    single = lookup(&exclude_stems[0]);
+                                    single.as_slice()
+                                } else {
+                                    many =
+                                        exclude_stems.iter().filter_map(lookup).collect::<Vec<_>>();
+                                    many.as_slice()
+                                };
+                                let combined;
+                                let mut dead = ts;
+                                let largest =
+                                    excluded.iter().map(|word| word.meta.df).max().unwrap_or(0);
+                                if largest == seg.meta.doc_count {
+                                    return (Vec::new(), 0);
+                                }
+                                let mut skip = excluded;
+                                // If every word is rare, their union could be small enough to give
+                                // an exact total by subtracting the overlap.
+                                if !excluded.is_empty()
+                                    && (metas[0].meta.is_pulsed()
+                                        || u64::from(largest) * 8 < u64::from(metas[0].meta.df))
+                                {
+                                    let extra = build_excluded_bitmap(
+                                        seg,
+                                        &exclude_stems,
+                                        None,
+                                        None,
+                                        start.ticks,
+                                    );
+                                    combined = ts.with_union_bitmap(&extra);
+                                    dead = &combined;
+                                    skip = &[];
+                                }
+                                scorers::search_single_term(
+                                    seg,
+                                    &seg.postings,
+                                    bp,
+                                    metas[0],
+                                    *field_mask,
+                                    None,
+                                    None,
+                                    dead,
+                                    fetch_limit,
+                                    start.for_lists(metas),
+                                    false,
+                                    &mut None,
+                                    skip,
+                                )
+                            } else if use_general {
+                                search_l1_terms_general(
+                                    seg,
+                                    bp,
+                                    metas,
+                                    *require_all && !has_syn,
+                                    *field_mask,
+                                    req.field_weights,
+                                    req.sort_by,
+                                    filter_bm,
+                                    filter_range,
+                                    ts,
+                                    fetch_limit,
+                                    start,
+                                    req.need_exact_total,
+                                    bonus,
+                                    facet_bm_out,
+                                )
+                            } else {
+                                search_l1_metas_scored(
+                                    seg,
+                                    bp,
+                                    metas,
+                                    *require_all && !has_syn,
+                                    *field_mask,
+                                    filter_bm,
+                                    filter_range,
+                                    ts,
+                                    fetch_limit,
+                                    start,
+                                    req.need_exact_total,
+                                    bonus,
+                                    facet_bm_out,
+                                )
+                            }
                         }
-                    }
-                },
-            );
+                    },
+                );
+            }
 
             if !l0_empty && !flat_stems.is_empty() {
                 let mut l0_fc = merged_facets.for_memory();
@@ -1376,6 +1430,7 @@ fn rank(
             let sort_by = effective_sort(req);
             let by_score = sort_by == SortBy::Relevance;
             let count_all = req.need_exact_total || need_facets || !by_score;
+            #[cfg(not(target_family = "wasm"))]
             run_segments_scored(
                 segments,
                 tombstones,
@@ -1453,6 +1508,7 @@ fn rank(
                     && !need_facets
                     && !custom_sort
                     && req.field_weights.is_none();
+                #[cfg(not(target_family = "wasm"))]
                 run_segments_scored(
                     segments,
                     tombstones,
@@ -1666,6 +1722,7 @@ fn rank(
         }
 
         QueryKind::MatchAll => {
+            #[cfg(not(target_family = "wasm"))]
             run_segments_scored(
                 segments,
                 tombstones,
@@ -1724,7 +1781,7 @@ fn rank(
                 // Sort descending by score; if equal-score hits span multiple segments/L0, break
                 // ties by the exact canonical clustering key, `CanonicalKey`,
                 // so multi-segment / L0 / pagination order matches single-segment internal order 100%.
-                all_hits.sort_by(|a, b| {
+                crate::sort::stable_by(&mut all_hits, |a, b| {
                     b.score
                         .total_cmp(&a.score)
                         .then_with(|| a.seg_idx.cmp(&b.seg_idx))
@@ -1748,12 +1805,15 @@ fn rank(
                 }
             }
             // One call, as the code of a sort is compiled again for each.
-            by => all_hits.sort_by_key(|h| match by {
-                SortBy::YearDesc => (u32::MAX - h.sort_year, h.ext_id),
-                SortBy::YearAsc => (h.sort_year, h.ext_id),
-                SortBy::IdDesc => (0, u64::MAX - h.ext_id),
-                _ => (0, h.ext_id),
-            }),
+            by => {
+                let key = |h: &InternalHit| match by {
+                    SortBy::YearDesc => (u32::MAX - h.sort_year, h.ext_id),
+                    SortBy::YearAsc => (h.sort_year, h.ext_id),
+                    SortBy::IdDesc => (0, u64::MAX - h.ext_id),
+                    _ => (0, h.ext_id),
+                };
+                crate::sort::stable_by(&mut all_hits, |a, b| key(a).cmp(&key(b)));
+            }
         }
     }
     if !l0_empty && all_hits.len() > 1 {
@@ -1870,6 +1930,8 @@ fn read_hits(
     words: &SearchedWords,
 ) -> io::Result<Vec<SearchHit>> {
     let Part { segments, l0, clock, .. } = part;
+    #[cfg(target_family = "wasm")]
+    let segments: &[Arc<MmapSegment>] = &[];
     let SearchedWords { highlight_stems, pattern_stems, combined, .. } = words;
     let SearchedWords { highlight_mode, want_highlight, total_corpus_docs, .. } = *words;
     let mut hits: Vec<SearchHit> = page
@@ -1949,8 +2011,10 @@ fn read_hits(
             ticks.look();
             let h = &page[i];
             let include_doc = req.include_docs && req.only_doc.is_none_or(|id| id == h.ext_id);
+            #[cfg(not(target_family = "wasm"))]
             let seg = segments.get(h.seg_idx);
             // The marks alone need only part of a document on disk.
+            #[cfg(not(target_family = "wasm"))]
             if let (Some(seg), true, false) = (seg, want_marks, include_doc || req.explain) {
                 let marked = seg.with_stored_texts(h.internal_doc, |title, code, body| {
                     marked(title, code, body, h.body_pos)
@@ -1960,6 +2024,9 @@ fn read_hits(
             if !(want_marks || include_doc || req.explain) {
                 return Ok((Marked::default(), None, None));
             }
+            #[cfg(target_family = "wasm")]
+            let (doc, averages) = (l0.doc_at(h.internal_doc), l0.avgdl_at(h.internal_doc));
+            #[cfg(not(target_family = "wasm"))]
             let (doc, averages) = match seg {
                 Some(seg) => {
                     let m = &seg.meta;
@@ -2375,6 +2442,7 @@ fn execute_expanded_multi(
                         lists().map(|list| list.iter().map(|sm| u64::from(sm.meta.df)).sum()),
                     ) >= SPARE_MATCHES
             }));
+    #[cfg(not(target_family = "wasm"))]
     run_segments_scored(
         segments,
         tombstones,
@@ -2540,6 +2608,7 @@ fn execute_infix_and_multi(
         *out = std::mem::take(&mut e.stems);
     }
 
+    #[cfg(not(target_family = "wasm"))]
     run_segments_scored(
         segments,
         tombstones,

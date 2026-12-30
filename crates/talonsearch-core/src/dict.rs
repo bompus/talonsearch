@@ -5,6 +5,7 @@ use rayon::prelude::*;
 use std::cmp::Ordering;
 use std::io::{self, Read};
 use std::sync::OnceLock;
+#[cfg(not(target_family = "wasm"))]
 use zstd::bulk::Compressor;
 
 pub const FC_BLOCK: usize = 32;
@@ -1257,8 +1258,10 @@ impl NewTermDict {
 
 /// Packs words with a checksum, which zstd compares when it unpacks them, because a merge takes them
 /// over. To make one takes as long as packing some kilobytes, so many parts share it.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) struct CheckedPacker(Compressor<'static>);
 
+#[cfg(not(target_family = "wasm"))]
 impl CheckedPacker {
     pub(crate) fn new() -> io::Result<Self> {
         let mut packer = Compressor::new(DICT_ZSTD_LEVEL)?;
@@ -1282,6 +1285,27 @@ impl CheckedPacker {
             packer.as_mut().unwrap().pack(&raw(part))
         };
         parts.map_init(|| None, pack).collect()
+    }
+}
+
+#[cfg(target_family = "wasm")]
+pub(crate) struct CheckedPacker;
+
+#[cfg(target_family = "wasm")]
+impl CheckedPacker {
+    pub(crate) fn new() -> io::Result<Self> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "zstd is unavailable in wasm"))
+    }
+
+    pub(crate) fn pack(&mut self, _raw: &[u8]) -> io::Result<Vec<u8>> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "zstd is unavailable in wasm"))
+    }
+
+    pub(crate) fn pack_all<T>(
+        _parts: impl IndexedParallelIterator<Item = T>,
+        _raw: impl Fn(T) -> Vec<u8> + Sync + Send,
+    ) -> io::Result<Vec<Vec<u8>>> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "zstd is unavailable in wasm"))
     }
 }
 

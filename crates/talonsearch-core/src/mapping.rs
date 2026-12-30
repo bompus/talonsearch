@@ -312,7 +312,9 @@ impl DocMapper {
         let names: Vec<_> =
             fields.iter().map(|(name, _)| format!(",{}:", Value::from(name))).collect();
         let mut by_name: Vec<_> = (0..names.len()).collect();
-        by_name.sort_unstable_by_key(|&at| fields.at(at).map(|(name, _)| name));
+        crate::sort::unstable_by(&mut by_name, |&a, &b| {
+            fields.at(a).map(|(name, _)| name).cmp(&fields.at(b).map(|(name, _)| name))
+        });
         let mut ranks = vec![0; names.len()];
         by_name.iter().zip(0..).for_each(|(&at, rank)| ranks[at] = rank);
         let (js_numbers, for_javascript) = (false, OnceLock::new());
@@ -711,6 +713,11 @@ impl DocMapper {
         let read =
             |(label, m): &LabeledDoc| self.read_doc(m).map_err(|e| self.locate(label, m, &e));
         let items = Self::split_payload(raw)?;
+        #[cfg(target_family = "wasm")]
+        {
+            items.iter().map(read).collect()
+        }
+        #[cfg(not(target_family = "wasm"))]
         if items.len() >= 256 {
             items.par_iter().map(read).collect()
         } else {
@@ -1230,7 +1237,7 @@ impl<'m, 'a> Reading<'m, 'a> {
             return Err(format!("missing required field `{}`", self.mapper.id_name()));
         }
         for (group, mut texts) in Group::ALL.into_iter().zip(std::mem::take(&mut self.texts)) {
-            texts.sort_unstable_by_key(|(at, _)| *at);
+            crate::sort::unstable_by(&mut texts, |a, b| a.0.cmp(&b.0));
             let mut texts = texts.into_iter().map(|(_, text)| text);
             if let Some(first) = texts.next() {
                 let joined = texts.fold(first, |all, text| all + "\n" + &text);
@@ -1239,7 +1246,9 @@ impl<'m, 'a> Reading<'m, 'a> {
         }
         if !self.lost.is_empty() {
             // In the order that `Map` has.
-            self.lost.sort_unstable_by_key(|(at, _)| self.mapper.ranks[*at]);
+            crate::sort::unstable_by(&mut self.lost, |a, b| {
+                self.mapper.ranks[a.0].cmp(&self.mapper.ranks[b.0])
+            });
             let mut extra = Vec::with_capacity(128);
             for (at, given) in &self.lost {
                 let name = &self.mapper.names[*at];
@@ -1478,6 +1487,9 @@ fn parse_in_pieces(
         return None;
     }
     pieces.push(rest);
+    #[cfg(target_family = "wasm")]
+    let read: Vec<Vec<DocInput>> = pieces.into_iter().map(&read).collect::<Option<_>>()?;
+    #[cfg(not(target_family = "wasm"))]
     let read: Vec<Vec<DocInput>> = pieces.into_par_iter().map(&read).collect::<Option<_>>()?;
     let mut docs = Vec::with_capacity(read.iter().map(Vec::len).sum());
     docs.extend(read.into_iter().flatten());
@@ -1641,7 +1653,7 @@ impl<'a> Kept<'a> {
         let mut fields = fields_of(&doc.extra).unwrap_or_default();
         // The writer already orders these by name. Keep equal names in their original order.
         if fields.len() > FEW_FIELDS {
-            fields.sort_by(|a, b| a.0.cmp(&b.0));
+            crate::sort::stable_by(&mut fields, |a, b| a.0.cmp(&b.0));
         }
         Self(fields)
     }

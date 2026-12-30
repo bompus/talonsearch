@@ -182,16 +182,24 @@ impl Pattern<'_> {
             }
         }
         look.take(new, self);
-        let find = |_: usize, seg: &MmapSegment| self.tids_in(seg, field_mask, look);
-        let tids = if many && segments.len() <= super::SERIAL_LIST_LIMIT {
-            let start = super::Instant::now();
-            let first = find(0, &segments[0]);
-            let parallel = super::worth_waking(start, segments.len() - 1);
-            let mut tids = for_each_segment(&segments[1..], parallel, look.clock, find);
-            tids.insert(0, first);
-            tids
-        } else {
-            for_each_segment(segments, many, look.clock, find)
+        #[cfg(target_family = "wasm")]
+        let tids = {
+            let _ = (segments, many);
+            Vec::new()
+        };
+        #[cfg(not(target_family = "wasm"))]
+        let tids = {
+            let find = |_: usize, seg: &MmapSegment| self.tids_in(seg, field_mask, look);
+            if many && segments.len() <= super::SERIAL_LIST_LIMIT {
+                let start = super::Instant::now();
+                let first = find(0, &segments[0]);
+                let parallel = super::worth_waking(start, segments.len() - 1);
+                let mut tids = for_each_segment(&segments[1..], parallel, look.clock, find);
+                tids.insert(0, first);
+                tids
+            } else {
+                for_each_segment(segments, many, look.clock, find)
+            }
         };
         (tids, in_memory)
     }
@@ -203,6 +211,12 @@ fn for_each_segment<T: Send>(
     clock: &Clock,
     run: impl Fn(usize, &MmapSegment) -> T + Sync,
 ) -> Vec<T> {
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (segments, parallel, clock, run);
+        Vec::new()
+    }
+    #[cfg(not(target_family = "wasm"))]
     if parallel {
         segments.par_iter().enumerate().map(|(i, seg)| clock.thread(|| run(i, seg))).collect()
     } else {
@@ -386,28 +400,36 @@ pub(super) fn expand_everywhere(
     let count = stems.texts.len();
     let missing: usize = in_segments.iter().map(|here| count - here.len()).sum();
     if missing > 0 {
-        let others =
-            for_each_segment(segments, many && missing > PARALLEL_WORDS, look.clock, |i, seg| {
-                let mut known = vec![false; count];
-                for &(number, _) in &in_segments[i] {
-                    known[number as usize] = true;
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let others = for_each_segment(
+                segments,
+                many && missing > PARALLEL_WORDS,
+                look.clock,
+                |i, seg| {
+                    let mut known = vec![false; count];
+                    for &(number, _) in &in_segments[i] {
+                        known[number as usize] = true;
+                    }
+                    let unknown = (0..count).filter(|&number| !known[number]);
+                    let ticks = Ticks::new(look.clock);
+                    let found = unknown.filter_map(|number| {
+                        ticks.tick(1);
+                        let (tid, _) = seg.dict().lookup_term(stems.texts[number])?;
+                        Some((number as u32, tid))
+                    });
+                    found.collect::<Vec<_>>()
+                },
+            );
+            for (here, others) in in_segments.iter_mut().zip(others) {
+                if !others.is_empty() {
+                    here.extend(others);
+                    crate::sort::unstable_by(here, |a, b| a.1.cmp(&b.1));
                 }
-                let unknown = (0..count).filter(|&number| !known[number]);
-                let ticks = Ticks::new(look.clock);
-                let found = unknown.filter_map(|number| {
-                    ticks.tick(1);
-                    let (tid, _) = seg.dict().lookup_term(stems.texts[number])?;
-                    Some((number as u32, tid))
-                });
-                found.collect::<Vec<_>>()
-            });
-        for (here, others) in in_segments.iter_mut().zip(others) {
-            if !others.is_empty() {
-                here.extend(others);
-                here.sort_unstable_by_key(|&(_, tid)| tid);
             }
         }
     }
+    #[cfg(not(target_family = "wasm"))]
     for (seg, here) in segments.iter().zip(&in_segments) {
         for &(number, tid) in here {
             ticks.tick(1);
@@ -431,22 +453,29 @@ pub(super) fn expand_everywhere(
     }
     if let Some(customer) = customer {
         (total_docs, stems.dfs) = l0.customer_counts(customer, &stems.texts, look.clock);
-        let words: usize = in_segments.iter().map(Vec::len).sum();
-        let counts =
-            for_each_segment(segments, many && words > PARALLEL_COUNTS, look.clock, |i, seg| {
-                let (range, docs) = CustomerRange::of(seg, customer)?;
-                let ticks = Ticks::new(look.clock);
-                let df = |&(_, tid): &(u32, u32)| {
-                    ticks.tick(1);
-                    range.df(tid, seg.dict().term_meta(tid))
-                };
-                Some((docs, in_segments[i].iter().map(df).collect::<Vec<_>>()))
-            });
-        for (here, found) in in_segments.iter().zip(counts) {
-            let Some((docs, dfs)) = found else { continue };
-            total_docs += docs;
-            for (&(number, _), df) in here.iter().zip(dfs) {
-                stems.dfs[number as usize] += df;
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let words: usize = in_segments.iter().map(Vec::len).sum();
+            let counts = for_each_segment(
+                segments,
+                many && words > PARALLEL_COUNTS,
+                look.clock,
+                |i, seg| {
+                    let (range, docs) = CustomerRange::of(seg, customer)?;
+                    let ticks = Ticks::new(look.clock);
+                    let df = |&(_, tid): &(u32, u32)| {
+                        ticks.tick(1);
+                        range.df(tid, seg.dict().term_meta(tid))
+                    };
+                    Some((docs, in_segments[i].iter().map(df).collect::<Vec<_>>()))
+                },
+            );
+            for (here, found) in in_segments.iter().zip(counts) {
+                let Some((docs, dfs)) = found else { continue };
+                total_docs += docs;
+                for (&(number, _), df) in here.iter().zip(dfs) {
+                    stems.dfs[number as usize] += df;
+                }
             }
         }
         total_docs = total_docs.max(1);
@@ -465,32 +494,44 @@ pub(super) fn expand_everywhere(
         ));
         ticks.sort(&mut all_stems, |a: &Searched, b| a.stem.cmp(&b.stem));
     }
-    let lists_of = |(seg, mut here): (&Arc<MmapSegment>, Vec<(u32, u32)>)| {
-        // The word that matches can be in a title elsewhere, and the stem only in bodies here.
-        let ticks = Ticks::new(look.clock);
-        ticks.tick_list(here.len() as u32);
-        here.retain(|&(_, tid)| in_fields(seg, tid, field_mask));
-        let of = |pattern| -> Vec<ScoredMeta> {
-            ticks.tick_list(here.len() as u32);
-            here.iter()
-                .map(|&(number, tid)| (number as usize, tid))
-                .filter(|&(number, _)| stems.is_of(number, pattern))
-                .map(|(number, tid)| {
-                    ScoredMeta::with_global_idf(tid, seg.dict().term_meta(tid), idfs[number])
-                })
-                .collect()
-        };
-        let lists: Vec<_> = (0..patterns.len()).map(of).collect();
-        if each && lists.iter().any(Vec::is_empty) {
-            return Vec::new();
-        }
-        lists
+    #[cfg(target_family = "wasm")]
+    let segments = {
+        let _ = (segments, in_segments, many, field_mask, each);
+        Vec::new()
     };
-    let words: usize = in_segments.iter().map(Vec::len).sum();
-    let segments = if many && words * patterns.len() > PARALLEL_WORDS {
-        segments.par_iter().zip(in_segments).map(|x| look.clock.thread(|| lists_of(x))).collect()
-    } else {
-        segments.iter().zip(in_segments).map(lists_of).collect()
+    #[cfg(not(target_family = "wasm"))]
+    let segments = {
+        let lists_of = |(seg, mut here): (&Arc<MmapSegment>, Vec<(u32, u32)>)| {
+            // The word that matches can be in a title elsewhere, and the stem only in bodies here.
+            let ticks = Ticks::new(look.clock);
+            ticks.tick_list(here.len() as u32);
+            here.retain(|&(_, tid)| in_fields(seg, tid, field_mask));
+            let of = |pattern| -> Vec<ScoredMeta> {
+                ticks.tick_list(here.len() as u32);
+                here.iter()
+                    .map(|&(number, tid)| (number as usize, tid))
+                    .filter(|&(number, _)| stems.is_of(number, pattern))
+                    .map(|(number, tid)| {
+                        ScoredMeta::with_global_idf(tid, seg.dict().term_meta(tid), idfs[number])
+                    })
+                    .collect()
+            };
+            let lists: Vec<_> = (0..patterns.len()).map(of).collect();
+            if each && lists.iter().any(Vec::is_empty) {
+                return Vec::new();
+            }
+            lists
+        };
+        let words: usize = in_segments.iter().map(Vec::len).sum();
+        if many && words * patterns.len() > PARALLEL_WORDS {
+            segments
+                .par_iter()
+                .zip(in_segments)
+                .map(|x| look.clock.thread(|| lists_of(x)))
+                .collect()
+        } else {
+            segments.iter().zip(in_segments).map(lists_of).collect()
+        }
     };
     let in_memory = |pattern| {
         ticks.tick_list(from_memory.len() as u32);

@@ -702,8 +702,29 @@ describe.each(wanted)("%s", (name) => {
       );
     expect(await opened(await tab("worker404"))).toContain("engine_stopped: the search worker");
     expect(await opened(await tab("wasm404"))).toMatch(/^engine_stopped: .*wasm answered with 404/);
+    expect(await opened(await tab("fullonly"))).toBe("opened");
     expect(await opened(await tab("untyped"))).toBe("opened");
     errors.length = 0;
+  });
+
+  test("loads the full engine for non-English languages and on reopen without schema", async () => {
+    const page = await tab();
+    const hits = await page.evaluate(async () => {
+      const first = await window.T.openOrCreate("german_docs", {
+        schema: { language: "german" },
+      });
+      await first.upsert({ id: 1, title: "Häuser und Gärten", body: "Größere Städte" });
+      const firstHits = (await first.search("haus")).hits.map((h) => h.id);
+      first.close();
+
+      // Reopening without passing schema reads the stored German schema and upgrades to the full WASM.
+      const second = await window.T.openOrCreate("german_docs");
+      const secondHits = (await second.search("stadt")).hits.map((h) => h.id);
+      second.close();
+      await window.T.deleteIndex("german_docs");
+      return { firstHits, secondHits };
+    });
+    expect(hits).toEqual({ firstHits: [1], secondHits: [1] });
   });
 
   test("a wrong call", async () => {

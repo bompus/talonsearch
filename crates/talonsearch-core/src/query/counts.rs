@@ -72,24 +72,35 @@ pub(super) fn rank_and_match(
     let Some(wide) = wide else {
         return (first(&unsorted(&hits)), None);
     };
-    let mut matched = Matched::default();
-    let ranked = rayon::in_place_scope(|scope| {
-        scope.spawn(|_| {
-            matched = clock.thread(|| *second(&wide).matched.unwrap_or_default());
+    #[cfg(target_family = "wasm")]
+    let (ranked, matched) = {
+        let _ = clock;
+        (first(&unsorted(&hits)), *second(&wide).matched.unwrap_or_default())
+    };
+    #[cfg(not(target_family = "wasm"))]
+    let (ranked, matched) = {
+        let mut matched = Matched::default();
+        let ranked = rayon::in_place_scope(|scope| {
+            scope.spawn(|_| {
+                matched = clock.thread(|| *second(&wide).matched.unwrap_or_default());
+            });
+            first(&unsorted(&hits))
         });
-        first(&unsorted(&hits))
-    });
+        (ranked, matched)
+    };
     (ranked, Some(matched))
 }
 
 /// What the search found of one field in one segment or in memory.
 enum Source<'a> {
+    #[cfg(not(target_family = "wasm"))]
     Segment(&'a Part<'a>, usize, Found<'a>),
     Memory(&'a Part<'a>, Cow<'a, [u32]>),
 }
 
 fn tally<'a>(source: &Source<'a>, wanted: &OwnCount, clock: &Clock) -> Vec<Tally<'a>> {
     match source {
+        #[cfg(not(target_family = "wasm"))]
         Source::Segment(part, at, docs) => {
             vec![Tally::of_segment(&part.segments[*at], docs, wanted, clock)]
         }
@@ -105,6 +116,7 @@ fn sources<'a>(
 ) -> Vec<Source<'a>> {
     let mut all = Vec::new();
     for (part, matched) in parts.iter().zip(found) {
+        #[cfg(not(target_family = "wasm"))]
         for (at, docs) in &matched.segments {
             let seg = &part.segments[*at];
             let docs = match resolve_filter_cached(seg, others, &Ticks::new(part.clock)) {
@@ -175,6 +187,9 @@ pub(super) fn count(
             }
         };
         let tally = |source| clock.thread(|| tally(source, wanted, clock));
+        #[cfg(target_family = "wasm")]
+        let tallies: Vec<Tally<'_>> = sources.iter().flat_map(tally).collect();
+        #[cfg(not(target_family = "wasm"))]
         let tallies: Vec<Tally<'_>> = if total_matched < PARALLEL_DOCS {
             sources.iter().flat_map(tally).collect()
         } else {
@@ -187,6 +202,7 @@ pub(super) fn count(
                 let filter =
                     FilterSpec { own: vec![shown.clone()].into(), ..FilterSpec::default() };
                 let having = |source: &Source<'_>| match source {
+                    #[cfg(not(target_family = "wasm"))]
                     Source::Segment(part, at, docs) => {
                         having(&part.segments[*at], &docs.docs, shown, &Ticks::new(clock))
                     }
@@ -194,15 +210,39 @@ pub(super) fn count(
                         part.l0.passing(slots, &filter, clock).len() as u64
                     }
                 };
-                sources.par_iter().map(|source| clock.thread(|| having(source))).sum()
+                #[cfg(target_family = "wasm")]
+                {
+                    sources.iter().map(having).sum()
+                }
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    sources.par_iter().map(|source| clock.thread(|| having(source))).sum()
+                }
             },
             clock,
         );
         clock.takes_strict(|| crate::doc::field_count_bytes(&counts));
         (wanted.name.clone(), counts)
     };
+    #[cfg(target_family = "wasm")]
+    let _ = total_matched;
+    #[cfg(target_family = "wasm")]
+    {
+        let mut out = BTreeMap::new();
+        for wanted in req.facets.iter() {
+            let (name, counts) = of_field(wanted);
+            out.insert(name, counts);
+        }
+        Some(out)
+    }
+    #[cfg(not(target_family = "wasm"))]
     Some(if req.facets.len() == 1 || total_matched < PARALLEL_DOCS {
-        req.facets.iter().map(of_field).collect()
+        let mut out = BTreeMap::new();
+        for wanted in req.facets.iter() {
+            let (name, counts) = of_field(wanted);
+            out.insert(name, counts);
+        }
+        out
     } else {
         req.facets.par_iter().map(|wanted| clock.thread(|| of_field(wanted))).collect()
     })

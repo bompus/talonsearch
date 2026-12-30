@@ -100,8 +100,15 @@ fn cost(typed: &[u8], near: &[u8]) -> f32 {
 /// How many documents have a stem, deleted ones and those that a filter leaves out included.
 fn documents(parts: &[Part<'_>], stem: &str) -> u64 {
     let of = |part: &Part<'_>| {
-        let saved = part.segments.iter().filter_map(|s| s.dict().lookup_term(stem));
-        saved.map(|(_, m)| u64::from(m.df)).sum::<u64>() + u64::from(part.l0.term_df(stem))
+        #[cfg(target_family = "wasm")]
+        {
+            u64::from(part.l0.term_df(stem))
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let saved = part.segments.iter().filter_map(|s| s.dict().lookup_term(stem));
+            saved.map(|(_, m)| u64::from(m.df)).sum::<u64>() + u64::from(part.l0.term_df(stem))
+        }
     };
     parts.iter().map(of).sum()
 }
@@ -109,18 +116,32 @@ fn documents(parts: &[Part<'_>], stem: &str) -> u64 {
 /// Whether some document has `word` in just this form. `apparal` has the stem of `apparent`, but can be in none.
 fn is_written(parts: &[Part<'_>], word: &str) -> bool {
     parts.iter().any(|p| {
-        p.segments.iter().any(|s| s.infix().lookup(word.as_bytes()).is_some())
-            || p.l0.has_word(word)
+        #[cfg(target_family = "wasm")]
+        {
+            p.l0.has_word(word)
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            p.segments.iter().any(|s| s.infix().lookup(word.as_bytes()).is_some())
+                || p.l0.has_word(word)
+        }
     })
 }
 
 /// Whether some document has `word` with accents, or `None` when none has it in this form.
 fn accents_of(parts: &[Part<'_>], word: &str) -> Option<bool> {
     let of_part = |p: &Part<'_>| {
-        let of_segment =
-            |s: &Arc<MmapSegment>| Some(s.infix().lookup(word.as_bytes())?.has_accents());
-        let in_segments = p.segments.iter().filter_map(of_segment);
-        in_segments.chain(p.l0.accents_of(word)).reduce(|a, b| a | b)
+        #[cfg(target_family = "wasm")]
+        {
+            p.l0.accents_of(word)
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let of_segment =
+                |s: &Arc<MmapSegment>| Some(s.infix().lookup(word.as_bytes())?.has_accents());
+            let in_segments = p.segments.iter().filter_map(of_segment);
+            in_segments.chain(p.l0.accents_of(word)).reduce(|a, b| a | b)
+        }
     };
     parts.iter().filter_map(of_part).reduce(|a, b| a | b)
 }
@@ -183,37 +204,50 @@ impl Counts<'_> {
 
     /// In about how many live documents in segments a stem is.
     fn in_segments(&self, stem: &str) -> u64 {
-        if self.filter.is_empty() {
-            let segments = self.parts.iter().flat_map(|part| {
-                part.segments
-                    .iter()
-                    .zip(part.tombstones)
-                    .map(move |(seg, gone)| (seg, gone, part.clock))
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = stem;
+            0
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            if self.filter.is_empty() {
+                let segments = self.parts.iter().flat_map(|part| {
+                    part.segments
+                        .iter()
+                        .zip(part.tombstones)
+                        .map(move |(seg, gone)| (seg, gone, part.clock))
+                });
+                return segments
+                    .filter_map(|(seg, gone, clock)| {
+                        let (_, word) = seg.dict().lookup_term(stem)?;
+                        let ticks = Ticks::new(clock);
+                        Some(complete::count_live(seg, gone, word, &ticks).ceil() as u64)
+                    })
+                    .sum();
+            }
+            let allowed = self.allowed.get_or_init(|| {
+                let of = |part: &Part<'_>| {
+                    let ticks = Ticks::new(part.clock);
+                    let segments = part.segments.iter().zip(part.tombstones);
+                    segments
+                        .map(|(s, gone)| complete::allowed(s, self.filter, gone, &ticks))
+                        .collect()
+                };
+                self.parts.iter().map(of).collect()
             });
-            return segments
-                .filter_map(|(seg, gone, clock)| {
+            let segments = self
+                .parts
+                .iter()
+                .flat_map(|part| part.segments.iter().map(move |s| (s, part.clock)));
+            let found =
+                segments.zip(allowed.iter().flatten()).filter_map(|((seg, clock), allowed)| {
                     let (_, word) = seg.dict().lookup_term(stem)?;
                     let ticks = Ticks::new(clock);
-                    Some(complete::count_live(seg, gone, word, &ticks).ceil() as u64)
-                })
-                .sum();
+                    Some(complete::count_any(seg, allowed, word, &ticks).ceil() as u64)
+                });
+            found.sum()
         }
-        let allowed = self.allowed.get_or_init(|| {
-            let of = |part: &Part<'_>| {
-                let ticks = Ticks::new(part.clock);
-                let segments = part.segments.iter().zip(part.tombstones);
-                segments.map(|(s, gone)| complete::allowed(s, self.filter, gone, &ticks)).collect()
-            };
-            self.parts.iter().map(of).collect()
-        });
-        let segments =
-            self.parts.iter().flat_map(|part| part.segments.iter().map(move |s| (s, part.clock)));
-        let found = segments.zip(allowed.iter().flatten()).filter_map(|((seg, clock), allowed)| {
-            let (_, word) = seg.dict().lookup_term(stem)?;
-            let ticks = Ticks::new(clock);
-            Some(complete::count_any(seg, allowed, word, &ticks).ceil() as u64)
-        });
-        found.sum()
     }
 
     /// In how many documents in memory each of the stems is, which are in order.
@@ -261,7 +295,7 @@ fn apart(
     let of = |at: usize| (having(&word[..at]).min(having(&word[at..])), at);
     let mut splits: Vec<(u64, usize)> =
         (3..=word.len().saturating_sub(3)).map(of).filter(|&(docs, _)| docs >= BESIDE).collect();
-    splits.sort_unstable_by(|a, b| b.cmp(a));
+    crate::sort::unstable_by(&mut splits, |a, b| b.cmp(a));
     for (_, at) in splits {
         let two = [word[..at].to_owned(), word[at..].to_owned()];
         let phrase = SearchRequest {
@@ -331,7 +365,7 @@ fn nearest(
         Candidate { stem, word, cost, rank }
     };
     let mut left: Vec<Candidate> = found.into_iter().map(candidate).collect();
-    left.sort_by(|a, b| a.rank.total_cmp(&b.rank));
+    crate::sort::stable_by(&mut left, |a, b| a.rank.total_cmp(&b.rank));
     let mut best: Vec<Candidate> = Vec::new();
     for mut c in left {
         if best.get(MOST_NEAR - 1).is_some_and(|last| last.rank <= c.rank) {

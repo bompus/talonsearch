@@ -68,6 +68,7 @@ const MAX_DECOMPRESSED_PART: usize = u32::MAX as usize;
 /// Frames declaring more than this stream piece by piece instead of pre-allocating up front.
 const DIRECT_UNPACK_CAP: usize = 16 * 1024 * 1024;
 
+#[cfg(not(target_family = "wasm"))]
 fn decompress_bounded(packed: &[u8], limit: usize) -> std::io::Result<Vec<u8>> {
     use std::io::{Error, ErrorKind, Read};
     let mut decoder = zstd::stream::read::Decoder::new(packed)?;
@@ -96,6 +97,7 @@ fn decompress_bounded(packed: &[u8], limit: usize) -> std::io::Result<Vec<u8>> {
 
 /// Unpacks a block of `docstore.bin` into `out`. Room is made for the size that the block records, unless
 /// so few packed bytes cannot have it. Of that room, only what is written takes memory.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn zstd_decompress_into(
     src: &[u8],
     dict: Option<&UnpackDict>,
@@ -121,7 +123,17 @@ pub(crate) fn zstd_decompress_into(
     }
 }
 
+#[cfg(target_family = "wasm")]
+pub(crate) fn zstd_decompress_into(
+    _src: &[u8],
+    _dict: Option<&UnpackDict>,
+    _out: &mut Buffer,
+) -> bool {
+    false
+}
+
 /// Unpacks a part of a file at once into room of the right size, when the part says what that is.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn unpack_part(packed: &[u8]) -> std::io::Result<Vec<u8>> {
     use std::io::{Error, ErrorKind};
     let most = packed.len().saturating_mul(MOST_PER_PACKED_BYTE).min(MAX_DECOMPRESSED_PART);
@@ -149,6 +161,11 @@ pub(crate) fn unpack_part(packed: &[u8]) -> std::io::Result<Vec<u8>> {
         Ok(None) => decompress_bounded(packed, most),
         Err(_) => Err(Error::new(ErrorKind::InvalidData, "invalid zstd frame header")),
     }
+}
+
+#[cfg(target_family = "wasm")]
+pub(crate) fn unpack_part(_packed: &[u8]) -> std::io::Result<Vec<u8>> {
+    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "zstd is unavailable in wasm"))
 }
 
 /// The bit of a packed frequency that says that the document has the word just as it was typed.

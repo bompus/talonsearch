@@ -253,7 +253,7 @@ pub(crate) fn shown(word: &str) -> String {
     }
     // Only the order of marks of one class says something.
     for marks in parts.split_mut(|&c| class(c) == 0) {
-        marks.sort_by_key(|&mark| class(mark));
+        crate::sort::stable_by(marks, |&a, &b| class(a).cmp(&class(b)));
     }
     // What Unicode calls NFC.
     let mut out: Vec<char> = Vec::with_capacity(parts.len());

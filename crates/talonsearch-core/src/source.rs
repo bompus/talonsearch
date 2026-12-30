@@ -43,7 +43,10 @@ fn unpack<'a>(
     let packed = packed_start(path, &start)?;
     let whole = Cursor::new(start).chain(input);
     if packed {
+        #[cfg(not(target_family = "wasm"))]
         return Ok(Box::new(zstd::Decoder::new(whole)?));
+        #[cfg(target_family = "wasm")]
+        return Err(io::Error::new(io::ErrorKind::Unsupported, "zstd is unavailable in wasm"));
     }
     Ok(Box::new(whole))
 }
@@ -171,7 +174,17 @@ impl<'a, T: Send> Waves<'a, T> {
         };
         file.rewind()?;
         let input: Box<dyn Read + Send> = if is_packed {
-            Box::new(zstd::Decoder::new(BufReader::with_capacity(PIECE, file))?)
+            #[cfg(not(target_family = "wasm"))]
+            {
+                Box::new(zstd::Decoder::new(BufReader::with_capacity(PIECE, file))?)
+            }
+            #[cfg(target_family = "wasm")]
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "zstd is unavailable in wasm",
+                ));
+            }
         } else {
             Box::new(file)
         };

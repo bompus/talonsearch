@@ -436,7 +436,7 @@ impl<'a> Parts<'a> {
 
     /// Apart from `new`, which is compiled again for each kind of iterator.
     fn from_list(mut of: Vec<(usize, &'a [u8])>) -> Self {
-        of.sort_by_key(|(_, part)| std::cmp::Reverse(part.len()));
+        crate::sort::stable_by(&mut of, |a, b| b.1.len().cmp(&a.1.len()));
         let mut starts = [false; 256];
         for first in of.iter().filter_map(|(_, part)| part.first()) {
             starts[usize::from(*first)] = true;

@@ -359,7 +359,7 @@ pub(crate) fn read(kind: FieldKind, value: &Value, js: bool) -> Result<Values<'_
                 texts.push(text);
             }
         }
-        texts.sort_unstable();
+        crate::sort::unstable(&mut texts);
         texts.dedup();
         let count = texts.len();
         (Values::Texts(List::Any(texts)), count)
@@ -372,7 +372,7 @@ pub(crate) fn read(kind: FieldKind, value: &Value, js: bool) -> Result<Values<'_
             }
             numbers.push(first);
         }
-        numbers.sort_unstable_by(f64::total_cmp);
+        crate::sort::unstable_by(&mut numbers, f64::total_cmp);
         numbers.dedup();
         let count = numbers.len();
         (Values::Numbers(List::Any(numbers)), count)

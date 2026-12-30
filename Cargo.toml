@@ -55,8 +55,8 @@ codegen-units = 1
 debug = false
 strip = true
 
-# For web pages, which download it and index their documents at each visit. Level 3 indexes little faster and is
-# a sixth larger when packed; "z" is a tenth smaller and takes a third longer.
+# For web pages, which download it and index their documents at each visit. Level "s" keeps
+# full indexing and query speed while shrinking the module over level 3.
 [profile.wasm]
 inherits = "release"
 opt-level = "s"

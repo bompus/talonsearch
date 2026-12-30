@@ -94,7 +94,9 @@ const LETTERS: usize = usize::MAX;
 
 /// Puts marks in order. Of two that start together the longer one is first.
 fn sort(marks: &mut [Found]) {
-    marks.sort_unstable_by_key(|&(start, end, number)| (start, Reverse(end), number));
+    crate::sort::unstable_by(marks, |&(s1, e1, n1), &(s2, e2, n2)| {
+        (s1, Reverse(e1), n1).cmp(&(s2, Reverse(e2), n2))
+    });
 }
 
 impl<'a> Marker<'a> {

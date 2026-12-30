@@ -60,7 +60,7 @@ enum OneOrMore<T> {
 
 impl<T: Ord> From<Vec<T>> for OneOrMore<T> {
     fn from(mut list: Vec<T>) -> Self {
-        list.sort_unstable();
+        crate::sort::unstable(&mut list);
         list.dedup();
         match <[T; 1]>::try_from(list) {
             Ok([one]) => Self::One(one),
@@ -216,7 +216,7 @@ impl Check {
         };
         if filter.how != How::All {
             spans.retain(|(from, to)| from <= to);
-            spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            crate::sort::unstable_by(&mut spans, |a, b| a.0.total_cmp(&b.0));
             spans.dedup_by(|next, kept| {
                 let touch = next.0 <= kept.1;
                 if touch {
@@ -280,7 +280,7 @@ impl Check {
                 // Of texts in memory, the places are not in order.
                 let mut in_order = Cow::Borrowed(values);
                 if !values.is_sorted() {
-                    in_order.to_mut().sort_unstable_by(f64::total_cmp);
+                    crate::sort::unstable_by(in_order.to_mut(), f64::total_cmp);
                 }
                 self.spans.iter().all(|&(from, to)| {
                     let is_before = |value: &f64| {
