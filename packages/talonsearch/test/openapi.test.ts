@@ -190,14 +190,56 @@ describe("docs/openapi.yaml", () => {
     }
   });
 
-  test("documents v0.2.0 search options and dual JSON/binary /ids responses", () => {
+  test("documents v0.2.0 search options, heading tier, heterogeneous /msearch, and dual /ids responses", () => {
     const spec = loadSpec();
     const searchBase = resolvePointer(spec, "#/components/schemas/SearchRequestBase") as {
-      properties: Record<string, unknown>;
+      properties: Record<string, { default?: unknown }>;
     };
     expect(searchBase.properties).toHaveProperty("default_operator");
     expect(searchBase.properties).toHaveProperty("prefix_last_term");
     expect(searchBase.properties).toHaveProperty("include_private");
+    expect(searchBase.properties["highlight_escape_html"]?.default).toBe(false);
+
+    // Heading searchable field tier across FieldMask, TermExplain, and SegmentMeta.
+    const fieldMask = resolvePointer(spec, "#/components/schemas/FieldMask") as {
+      enum: string[];
+    };
+    expect(fieldMask.enum).toContain("heading");
+
+    const termExplain = resolvePointer(spec, "#/components/schemas/TermExplain") as {
+      required: string[];
+      properties: Record<string, unknown>;
+    };
+    expect(termExplain.required).toContain("tf_heading");
+    expect(termExplain.properties).toHaveProperty("tf_heading");
+
+    const segmentMeta = resolvePointer(spec, "#/components/schemas/SegmentMeta") as {
+      required: string[];
+      properties: Record<string, unknown>;
+    };
+    expect(segmentMeta.required).toContain("avgdl_heading");
+    expect(segmentMeta.properties).toHaveProperty("avgdl_heading");
+
+    // Top-level heterogeneous POST /msearch item schema requires non-empty `index` and composes SearchRequestBase.
+    const heteroItem = resolvePointer(
+      spec,
+      "#/components/schemas/HeterogeneousMultiSearchItem",
+    ) as {
+      allOf: Array<{
+        $ref?: string;
+        required?: string[];
+        properties?: { index?: { type?: string; minLength?: number } };
+      }>;
+      unevaluatedProperties: boolean;
+    };
+    expect(heteroItem.unevaluatedProperties).toBe(false);
+    expect(heteroItem.allOf.map((part) => part.$ref)).toContain(
+      "#/components/schemas/SearchRequestBase",
+    );
+    const indexPart = heteroItem.allOf.find((part) => part.properties?.index);
+    expect(indexPart?.required).toEqual(["index"]);
+    expect(indexPart?.properties?.index?.type).toBe("string");
+    expect(indexPart?.properties?.index?.minLength).toBe(1);
 
     const idsOk = resolvePointer(spec, "#/components/responses/MatchingIdsOk") as {
       content: Record<string, unknown>;

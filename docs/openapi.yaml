@@ -17,7 +17,7 @@ info:
     - `OPTIONS` requests return `204 No Content` with CORS headers when `--cors-origin` is set.
 
     ### Protocol & Limits
-    - **Duplicate JSON keys:** Request bodies parsed through TalonSearch's strict readers (`read_asked`, `read_json`, `read_json_object`, `parse_docs`, `parse_patches`, `read_sync_body`, `read_ids_body`, and multi-index `names_and_rest`) — covering search, msearch, complete, ids, documents, batch delete/`documents/get`, and `POST /indexes/{name}/sync` — reject duplicate object keys with `400` (including inside `filter` and documents) and name the duplicate field. Control/schema endpoints parsed directly via `serde_json::from_slice` (`POST /indexes/{name}`, `POST /indexes/{name}/sync/{id}/commit`, `POST /indexes/{name}/flush`, `POST /indexes/{name}/compact`) reject duplicate top-level struct keys and duplicate field names in `schema.fields`, while nested field-role objects inside `schema.fields` (`{ "is": "...", "weight": ... }`) are parsed via `serde_json::Value` and do not reject duplicate keys.
+    - **Duplicate JSON keys:** Request bodies parsed through TalonSearch's strict readers (`read_asked`, `read_json`, `read_json_object`, `parse_docs`, `parse_patches`, `read_sync_body`, `read_ids_body`, multi-index `names_and_rest`, and heterogeneous `POST /msearch` envelope/item readers) — covering search, msearch, complete, ids, documents, batch delete/`documents/get`, and `POST /indexes/{name}/sync` — reject duplicate object keys with `400` (including inside `filter` and documents) and name the duplicate field. Control/schema endpoints parsed directly via `serde_json::from_slice` (`POST /indexes/{name}`, `POST /indexes/{name}/sync/{id}/commit`, `POST /indexes/{name}/flush`, `POST /indexes/{name}/compact`) reject duplicate top-level struct keys and duplicate field names in `schema.fields`, while nested field-role objects inside `schema.fields` (`{ "is": "...", "weight": ... }`) are parsed via `serde_json::Value` and do not reject duplicate keys.
     - **JavaScript number safety:** Sending `Content-Type: application/json; numbers=javascript` causes the server to reject integer document IDs exceeding `2^53 - 1` (`Number.MAX_SAFE_INTEGER`) so rounded JavaScript numbers cannot collide.
     - **Body size limits:** `64 MiB` for write requests (creating indexes, documents, sync); `4 MiB` for read/query requests (search, msearch, complete, ids, `documents/get`). Larger payloads return `413` (`payload_too_large`).
     - **Header limits:** `16 KiB` per request/header line and `64 KiB` total headers (`431` `header_too_large`).
@@ -36,7 +36,7 @@ tags:
   - name: Service
     description: Service metadata, health, Prometheus metrics, and slow-query log.
   - name: Multi-Index
-    description: Cross-index search and completion across up to 64 loaded indexes.
+    description: Cross-index search (`POST /search`), heterogeneous multi-index batch search (`POST /msearch`), and completion (`POST /complete`).
   - name: Indexes
     description: Index lifecycle and statistics.
   - name: Search
@@ -145,6 +145,46 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/MultiIndexSearchResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "413":
+          $ref: "#/components/responses/PayloadOrAnswerTooLarge"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /msearch:
+    post:
+      operationId: multiSearchHeterogeneous
+      summary: Batch up to 128 independent searches across different indexes
+      description: |
+        Executes up to 128 independent searches across loaded indexes in one HTTP round-trip
+        (parallelized via Rayon when the batch has 4 or more requests). Unlike `POST /search`, each
+        batch item names its own target `"index"` and may target indexes with different schemas,
+        languages, ID types, filters, and `include_private` settings. Accepts `{ "requests": [...] }`
+        or a bare JSON array `[...]`. Query-string parameters are not accepted (`400`
+        `invalid_query`). Each unique index named in the batch is snapshotted once; if any item's
+        index is missing (`404`), filling (`503`), or fails validation/execution, the request
+        returns that error.
+      tags: [Multi-Index]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/HeterogeneousMultiSearchRequest"
+      responses:
+        "200":
+          description: Search responses in the same order as the input requests, each formatted with its target index's schema.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MultiSearchResponse"
         "400":
           $ref: "#/components/responses/BadRequest"
         "404":
@@ -319,6 +359,7 @@ paths:
         - $ref: "#/components/parameters/Highlight"
         - $ref: "#/components/parameters/HighlightPre"
         - $ref: "#/components/parameters/HighlightPost"
+        - $ref: "#/components/parameters/HighlightEscapeHtml"
         - $ref: "#/components/parameters/SnippetChars"
         - $ref: "#/components/parameters/IncludeDocs"
         - $ref: "#/components/parameters/Explain"
@@ -1183,6 +1224,12 @@ components:
       schema:
         type: string
         maxLength: 1024
+    HighlightEscapeHtml:
+      name: highlight_escape_html
+      in: query
+      description: HTML-escape `&`, `<`, `>`, `"`, and `'` in document text inside `snippet` and `highlighted_title` while leaving `highlight_pre`, `highlight_post`, and `...` untouched (default `false`).
+      schema:
+        type: boolean
     SnippetChars:
       name: snippet_chars
       in: query
@@ -1648,9 +1695,9 @@ components:
 
         Available role words:
         - `id`, `text_id`: document identifier (unsigned 64-bit integer or 1–512 byte text).
-        - `title`, `code`, `text`: searchable text groups (ranked from highest to lowest default weight).
-        - `html`: strips HTML tags before indexing (can combine with `title`, `code`, `text`, or `private`; standalone `html` indexes as `text`).
-        - `private` / `private html`: role-scoped text field stored in an isolated companion view excluded from default search, BM25 rarity, `allow_typos`, `did_you_mean`, `complete`, `no_hits`, and public `include_docs` unless `include_private: true` is sent. Cannot combine with `title`, `code`, `text`, `id`, `customer`, or filter roles, and shares the `text` group weight (no custom `weight`).
+        - `title`, `heading`, `code`, `text`: searchable text groups ranked from highest to lowest default BM25F weight (`title` 3.0 > `heading` 2.75 > `code` 2.5 > `text` 1.0).
+        - `html`: strips HTML tags before indexing (can combine with `title`, `heading`, `code`, `text`, or `private`; standalone `html` indexes as `text`).
+        - `private` / `private html`: role-scoped text field stored in an isolated companion view excluded from default search, BM25 rarity, `allow_typos`, `did_you_mean`, `complete`, `no_hits`, and public `include_docs` unless `include_private: true` is sent. Cannot combine with `title`, `heading`, `code`, `text`, `id`, `customer`, or filter roles, and shares the `text` group weight (no custom `weight`).
         - `customer`: tenant isolation field (standalone `u32`).
         - `filter`, `number`, `date`: filterable, facetable, and sortable fields.
         - `keep`: stored and returned in documents without indexing or filtering.
@@ -1660,6 +1707,8 @@ components:
             - id
             - text_id
             - title
+            - heading
+            - heading html
             - text filter
             - title html
             - private
@@ -1677,7 +1726,7 @@ components:
             weight:
               type: number
               exclusiveMinimum: 0
-              description: Positive BM25F weight for searchable (`title`, `code`, `text`, `html`) fields.
+              description: Positive BM25F weight for searchable (`title`, `heading`, `code`, `text`, `html`) fields.
 
     IndexSchema:
       type: object
@@ -1736,6 +1785,7 @@ components:
         - avgdl_title
         - avgdl_code
         - avgdl_body
+        - avgdl_heading
         - unique_stems
         - unique_surfaces
         - docstore_block_size
@@ -1749,6 +1799,8 @@ components:
         avgdl_code:
           type: number
         avgdl_body:
+          type: number
+        avgdl_heading:
           type: number
         unique_stems:
           type: integer
@@ -1827,7 +1879,7 @@ components:
 
     FieldMask:
       type: string
-      enum: [all, title_and_code, title, code, text]
+      enum: [all, title_and_code, title, heading, code, text]
       default: all
 
     FieldFilterScalar:
@@ -2244,7 +2296,7 @@ components:
             type: string
         weights:
           type: object
-          description: Per-field or per-group (`title`, `code`, `text`) weight overrides (`>= 0`).
+          description: Per-field or per-group (`title`, `heading`, `code`, `text`) weight overrides (`>= 0`).
           additionalProperties:
             type: number
             minimum: 0
@@ -2284,6 +2336,10 @@ components:
         highlight_post:
           type: [string, "null"]
           maxLength: 1024
+        highlight_escape_html:
+          type: boolean
+          default: false
+          description: HTML-escape `&`, `<`, `>`, `"`, and `'` in document text inside `snippet` and `highlighted_title`, leaving `highlight_pre`, `highlight_post`, and `...` untouched.
         snippet_chars:
           type: [integer, "null"]
           minimum: 24
@@ -2359,6 +2415,34 @@ components:
           maxItems: 128
           items:
             $ref: "#/components/schemas/SearchRequestBody"
+
+    HeterogeneousMultiSearchItem:
+      allOf:
+        - type: object
+          required: [index]
+          properties:
+            index:
+              type: string
+              minLength: 1
+              description: Target index name for this batch entry.
+        - $ref: "#/components/schemas/SearchRequestBase"
+      unevaluatedProperties: false
+
+    HeterogeneousMultiSearchRequest:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [requests]
+          properties:
+            requests:
+              type: array
+              maxItems: 128
+              items:
+                $ref: "#/components/schemas/HeterogeneousMultiSearchItem"
+        - type: array
+          maxItems: 128
+          items:
+            $ref: "#/components/schemas/HeterogeneousMultiSearchItem"
 
     MultiSearchResponse:
       type: object
@@ -2513,13 +2597,16 @@ components:
     TermExplain:
       type: object
       additionalProperties: false
-      required: [term, idf, tf_title, tf_code, tf_text, score]
+      required: [term, idf, tf_title, tf_heading, tf_code, tf_text, score]
       properties:
         term:
           type: string
         idf:
           type: number
         tf_title:
+          type: integer
+          minimum: 0
+        tf_heading:
           type: integer
           minimum: 0
         tf_code:
