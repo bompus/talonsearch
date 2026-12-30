@@ -405,9 +405,13 @@ impl FrontCodedStrings {
         None
     }
 
+    pub fn decode_block(&self, blk: usize, out_bytes: &mut Vec<u8>, out_offsets: &mut Vec<u32>) {
+        let _ = self.decode_block_bounded(blk, out_bytes, out_offsets, u32::MAX as usize);
+    }
+
     /// Decodes a block into `out_bytes`/`out_offsets` if its expanded size fits in `max_bytes`
     /// and `u32` offsets. Returns `false` without allocating if the block exceeds the budget.
-    pub fn decode_block(
+    fn decode_block_bounded(
         &self,
         blk: usize,
         out_bytes: &mut Vec<u8>,
@@ -423,33 +427,42 @@ impl FrontCodedStrings {
         }
         let max_bytes = max_bytes.min(u32::MAX as usize);
         let start = self.block_offsets[blk] as usize;
-        let mut scan = start;
-        let len0 = read_varint(&self.data, &mut scan) as usize;
-        if len0 > max_bytes {
-            return false;
-        }
-        scan += len0;
-        let mut total = len0;
-        for _ in 1..blk_cnt {
-            let shared = read_varint(&self.data, &mut scan) as usize;
-            let slen = read_varint(&self.data, &mut scan) as usize;
-            scan += slen;
-            let Some(word_len) = shared.checked_add(slen) else {
-                return false;
-            };
-            let Some(next_total) = total.checked_add(word_len) else {
-                return false;
-            };
-            if next_total > max_bytes {
+        // Fast path: when every term in the block is < 255 bytes, total decoded size is at most
+        // FC_BLOCK * 254 (~8 KiB), so no pre-scan is needed.
+        let needs_scan = self.block_max_len.get(blk).copied().unwrap_or(255) == 255
+            || FC_BLOCK * 254 > max_bytes;
+        if needs_scan {
+            let mut scan = start;
+            let len0 = read_varint(&self.data, &mut scan) as usize;
+            if len0 > max_bytes {
                 return false;
             }
-            total = next_total;
-        }
-        if out_bytes.try_reserve(total).is_err() {
-            return false;
+            scan += len0;
+            let mut total = len0;
+            for _ in 1..blk_cnt {
+                let shared = read_varint(&self.data, &mut scan) as usize;
+                let slen = read_varint(&self.data, &mut scan) as usize;
+                scan += slen;
+                let Some(word_len) = shared.checked_add(slen) else {
+                    return false;
+                };
+                let Some(next_total) = total.checked_add(word_len) else {
+                    return false;
+                };
+                if next_total > max_bytes {
+                    return false;
+                }
+                total = next_total;
+            }
+            if out_bytes.try_reserve(total).is_err() {
+                return false;
+            }
         }
         let mut c = start;
         let len0 = read_varint(&self.data, &mut c) as usize;
+        if !needs_scan && out_bytes.try_reserve(len0).is_err() {
+            return false;
+        }
         out_offsets.push(0);
         out_bytes.extend_from_slice(&self.data[c..c + len0]);
         c += len0;
@@ -459,6 +472,9 @@ impl FrontCodedStrings {
             let shared = read_varint(&self.data, &mut c) as usize;
             let slen = read_varint(&self.data, &mut c) as usize;
             let prev_start = out_offsets[slot - 1] as usize;
+            if !needs_scan && out_bytes.try_reserve(shared + slen).is_err() {
+                return false;
+            }
             out_bytes.extend_from_within(prev_start..prev_start + shared);
             out_bytes.extend_from_slice(&self.data[c..c + slen]);
             c += slen;
@@ -615,24 +631,36 @@ impl FrontCodedBlockCache {
 
     #[inline]
     pub fn get(&mut self, table: &FrontCodedStrings, id: u32) -> &str {
+        self.try_get(table, id).unwrap_or("")
+    }
+
+    /// Returns the decoded term string, or `None` if allocating scratch space for an oversized
+    /// block failed.
+    #[inline]
+    pub(crate) fn try_get(&mut self, table: &FrontCodedStrings, id: u32) -> Option<&str> {
         const MAX_CACHED_BLOCK_BYTES: usize = 4 * 1024 * 1024;
         let blk = (id as usize) / FC_BLOCK;
         let slot = (id as usize) % FC_BLOCK;
         if self.cached_blk != blk {
-            if table.decode_block(blk, &mut self.bytes, &mut self.offsets, MAX_CACHED_BLOCK_BYTES) {
+            if table.decode_block_bounded(
+                blk,
+                &mut self.bytes,
+                &mut self.offsets,
+                MAX_CACHED_BLOCK_BYTES,
+            ) {
                 self.cached_blk = blk;
             } else {
                 self.cached_blk = usize::MAX;
                 self.offsets.clear();
                 if !table.decode_one(blk, slot, &mut self.bytes) {
-                    return "";
+                    return None;
                 }
-                return std::str::from_utf8(&self.bytes).unwrap_or("");
+                return Some(std::str::from_utf8(&self.bytes).unwrap_or(""));
             }
         }
         let s = self.offsets[slot] as usize;
         let e = self.offsets[slot + 1] as usize;
-        std::str::from_utf8(&self.bytes[s..e]).unwrap_or("")
+        Some(std::str::from_utf8(&self.bytes[s..e]).unwrap_or(""))
     }
 }
 
@@ -1106,7 +1134,10 @@ impl TermDict {
             cache.fc_cache.reset();
             cache.chunk_idx = ci;
         }
-        cache.fc_cache.get(&chunk.terms, local)
+        cache
+            .fc_cache
+            .try_get(&chunk.terms, local)
+            .unwrap_or_else(|| self.file.why("term exceeds available memory").stop())
     }
 
     #[inline]
