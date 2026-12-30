@@ -764,17 +764,19 @@ fn cmd_sync(args: &Args, cfg: &Config, names: &[String]) -> io::Result<()> {
         // Once no server has the index open. The rows read here can be newer than the position that
         // `serve` saved, and a failover could lose them after it, so `serve` reads the table again. With
         // PostgreSQL it reads all of its group, or it could get changes from before these rows.
-        let sync = |eng: &TalonEngine| {
-            db::forget_position(&cfg.data_dir, &idx.name)?;
+        let sync = |eng: &TalonEngine, forget_fill: bool| {
+            if forget_fill {
+                db::forget_position(&cfg.data_dir, &idx.name)?;
+            }
             if let Some(group) = db::group_key(src)? {
                 db::forget_group(&cfg.data_dir, &group)?;
             }
             db::sync_index(&db, src, eng, args.allow_empty)
         };
         let r = if args.rebuild {
-            rebuild(cfg, idx, args.allow_empty, sync)
+            rebuild(cfg, idx, args.allow_empty, |eng| sync(eng, false))
         } else {
-            cfg.open(idx).and_then(|eng| sync(&eng))
+            cfg.open(idx).and_then(|eng| sync(&eng, true))
         };
         out.push(report_json(idx, r.map_err(|e| at(idx, &e))?));
     }
@@ -821,24 +823,25 @@ fn rebuild(
     for d in [&dir, &next, &prev] {
         config::refuse_foreign(d)?;
     }
-    // Clear any stale `.fill` marker left by a prior `serve` run before rebuilding so a later
-    // `serve` startup/failover never assumes the old saved position still matches the rebuilt index.
-    db::forget_position(&cfg.data_dir, &idx.name)?;
     if next.exists() {
         fs::remove_dir_all(&next)?;
     }
     talonsearch_core::rights::create_dir_for(&next, &dir)?;
     let eng = TalonEngine::create_successor(&next, idx.schema.clone(), &dir)?;
-    let filled = fill(&eng).and_then(|r| {
-        if had != Some(0) && r.written == 0 && !allow_empty {
-            let had = had.map_or("some".to_owned(), |had| had.to_string());
-            return Err(fail(format!(
-                "the source returned no documents, and the index holds {had}; pass --allow-empty if that is intended"
-            )));
-        }
-        eng.compact(default_threads())?;
-        Ok(r)
-    });
+    // Clear any stale `.fill` marker left by a prior `serve` run only after staging succeeds,
+    // right before `fill` begins, so a staging failure preserves the live index's marker.
+    let filled = db::forget_position(&cfg.data_dir, &idx.name)
+        .and_then(|()| fill(&eng))
+        .and_then(|r| {
+            if had != Some(0) && r.written == 0 && !allow_empty {
+                let had = had.map_or("some".to_owned(), |had| had.to_string());
+                return Err(fail(format!(
+                    "the source returned no documents, and the index holds {had}; pass --allow-empty if that is intended"
+                )));
+            }
+            eng.compact(default_threads())?;
+            Ok(r)
+        });
     drop(eng);
     let report = filled.inspect_err(|_| {
         let _ = fs::remove_dir_all(&next);
@@ -1494,8 +1497,39 @@ mod tests {
         eng.upsert(vec![DocInput { id: 1, title: "old".into(), ..DocInput::default() }]).unwrap();
         drop(eng);
 
+        // A staging-creation failure must preserve the live index's valid `.fill` marker and never
+        // invoke `fill`.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let valid_marker = "0123456789abcdef fedcba9876543210";
+            fs::write(&fill_marker, valid_marker).unwrap();
+            let orig_mode = fs::metadata(&cfg.data_dir).unwrap().permissions().mode();
+            fs::set_permissions(&cfg.data_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let probe = cfg.data_dir.join(".perm_probe");
+            let enforces_ro = fs::create_dir(&probe).is_err();
+            let _ = fs::remove_dir(&probe);
+            if enforces_ro {
+                let mut fill_called = false;
+                let res = rebuild(&cfg, idx, false, |_| {
+                    fill_called = true;
+                    Ok(SyncReport { written: 1, ..SyncReport::default() })
+                });
+                fs::set_permissions(&cfg.data_dir, fs::Permissions::from_mode(orig_mode)).unwrap();
+                assert!(res.is_err(), "expected staging creation to fail on read-only data_dir");
+                assert!(!fill_called, "fill must not run when staging creation fails");
+                assert_eq!(
+                    fs::read_to_string(&fill_marker).unwrap(),
+                    valid_marker,
+                    "staging failure must preserve the live index's .fill marker"
+                );
+            } else {
+                fs::set_permissions(&cfg.data_dir, fs::Permissions::from_mode(orig_mode)).unwrap();
+            }
+        }
+
         // Stale markers written by `serve` (position, position + OID, and unfinished) must be
-        // removed BEFORE the rebuild fill callback runs.
+        // removed AFTER staging succeeds and BEFORE the rebuild fill callback runs.
         for stale in [
             "0123456789abcdef fedcba9876543210",
             "0123456789abcdef fedcba9876543210 16384",

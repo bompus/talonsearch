@@ -182,7 +182,16 @@ export function ownLibrary(dir: string, file: string): string | undefined {
 }
 
 export function cstr(s: string): Uint8Array {
+  if (s.includes("\0")) {
+    throw new RangeError("C string argument must not contain embedded NUL bytes");
+  }
   return Buffer.from(`${s}\0`, "utf8");
+}
+
+function assertPath(value: string, label: string): void {
+  if (value.includes("\0")) {
+    throw new RangeError(`${label} must not contain embedded NUL bytes`);
+  }
 }
 
 /**
@@ -783,6 +792,7 @@ export function nativeIndexClass(
       indexDir: string,
       opts?: { schema?: IndexSchema; libPath?: string },
     ): TalonNativeIndex<D, Id> {
+      assertPath(indexDir, "createEmpty: indexDir");
       checkIndexOptions("createEmpty", opts, ["schema", "libPath"]);
       const schemaJson = opts?.schema ? JSON.stringify(opts.schema) : "";
       return TalonNativeIndex.openWith<D, Id>(
@@ -796,6 +806,7 @@ export function nativeIndexClass(
       indexDir: string,
       opts?: { schema?: IndexSchema; libPath?: string },
     ): TalonNativeIndex<D, Id> {
+      assertPath(indexDir, "openOrCreate: indexDir");
       checkIndexOptions("openOrCreate", opts, ["schema", "libPath"]);
       const schemaJson = opts?.schema ? JSON.stringify(opts.schema) : "";
       return TalonNativeIndex.openWith<D, Id>(
@@ -822,6 +833,8 @@ export function nativeIndexClass(
       indexDir: string,
       opts?: { schema?: IndexSchema; threads?: number; libPath?: string },
     ): TalonNativeIndex<D, Id> {
+      assertPath(jsonlPath, "buildAndOpen: jsonlPath");
+      assertPath(indexDir, "buildAndOpen: indexDir");
       checkIndexOptions("buildAndOpen", opts, ["schema", "threads", "libPath"]);
       const schemaJson = opts?.schema ? JSON.stringify(opts.schema) : "";
       return TalonNativeIndex.openWith<D, Id>(
@@ -835,6 +848,7 @@ export function nativeIndexClass(
       indexDir: string,
       opts?: { libPath?: string },
     ): TalonNativeIndex<D, Id> {
+      assertPath(indexDir, "open: indexDir");
       checkIndexOptions("open", opts, ["libPath"]);
       return TalonNativeIndex.openWith<D, Id>(opts?.libPath, `talon_open(${indexDir})`, (b) =>
         b.open(indexDir),
@@ -845,6 +859,7 @@ export function nativeIndexClass(
       indexDir: string,
       opts?: { libPath?: string },
     ): TalonNativeIndex<D, Id> {
+      assertPath(indexDir, "upgrade: indexDir");
       checkIndexOptions("upgrade", opts, ["libPath"]);
       return TalonNativeIndex.openWith<D, Id>(opts?.libPath, `talon_upgrade(${indexDir})`, (b) =>
         b.upgrade(indexDir),
@@ -855,6 +870,7 @@ export function nativeIndexClass(
       indexDir: string,
       opts?: { libPath?: string },
     ): TalonNativeIndex<D, Id> {
+      assertPath(indexDir, "openReadOnlyLive: indexDir");
       checkIndexOptions("openReadOnlyLive", opts, ["libPath"]);
       return TalonNativeIndex.openWith<D, Id>(
         opts?.libPath,
