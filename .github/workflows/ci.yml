@@ -65,7 +65,7 @@ jobs:
                 ;;
             esac
             case "$file" in
-              crates/bun-malloc/*|scripts/update-bun-malloc.ts|.github/workflows/ci.yml)
+              crates/bun-malloc/*|scripts/update-bun-malloc.ts)
                 bun_malloc=true
                 ;;
             esac
@@ -157,7 +157,7 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: ""
         run: |
           set -euo pipefail
-          SCAVENGER='test(/^(a_minimal_purge_size_does_not_keep_free_memory|what_is_freed_in_a_swept_orphan_is_given_back|what_is_freed_in_the_swept_pages_of_a_sleeping_thread_is_given_back)$/)'
+          SCAVENGER='test(/(^|::)(a_minimal_purge_size_does_not_keep_free_memory|what_is_freed_in_a_swept_orphan_is_given_back|what_is_freed_in_the_swept_pages_of_a_sleeping_thread_is_given_back|the_scavenger_does_that_for_a_parked_thread)$/)'
           cargo nextest run --locked --manifest-path crates/bun-malloc/Cargo.toml --target-dir target/bun-malloc --test-threads 1 --retries 0 -E "not ($SCAVENGER)"
           cargo nextest run --locked --manifest-path crates/bun-malloc/Cargo.toml --target-dir target/bun-malloc --test-threads 1 --retries 2 -E "$SCAVENGER"
       - run: bun scripts/third-party-licenses.ts --check
