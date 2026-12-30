@@ -37,15 +37,15 @@ describe.skipIf(!PG_BIN)("PostgreSQL, once a minute", () => {
         .map((d) => d["title"])
         .toSorted()
         .join();
-    const p = start("talonsearch", ["serve"], dir, url, { TALONSEARCH_PG_LOOK_MS: "500" });
+    const p = start("talonsearch", ["serve"], dir, url, { TALONSEARCH_PG_LOOK_MS: "2500" });
     const has = (index: string, wanted: string): Promise<boolean> =>
       until(p.log, async () => titles(index) === wanted, 90);
     try {
       await p.says("following changes for swapped");
       await p.says("following changes for removed");
-      exec("DROP TABLE swapped; CREATE TABLE swapped (id int PRIMARY KEY, title text)");
-      exec("ALTER PUBLICATION listed DROP TABLE removed; DELETE FROM removed WHERE id = 1");
-      exec("INSERT INTO sibling VALUES (3, 'Then')");
+      exec(
+        "DROP TABLE swapped; CREATE TABLE swapped (id int PRIMARY KEY, title text); ALTER PUBLICATION listed DROP TABLE removed; DELETE FROM removed WHERE id = 1; INSERT INTO sibling VALUES (3, 'Then')",
+      );
       await has("sibling", "Gone,Stays,Then");
       // Another server puts it back before this one tries again.
       const left = "public.removed is not in listed any more";

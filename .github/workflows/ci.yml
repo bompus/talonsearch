@@ -273,8 +273,8 @@ jobs:
         run: |
           set -euo pipefail
           cargo nextest run --locked -p talonsearch-ffi -p talonsearchd -p talonsearch-cli -p talonsearch-sqlite
-          cargo nextest run --locked -p talonsearch-core --test working_directory
-          cargo nextest run --locked -p talonsearch-core --test integration -E 'test(/^(hostile_folder|ingest|maintenance|export|waits|live_reader)::/)'
+          cargo nextest run --locked -p talonsearch-core --test working_directory --test live_reader --test waits
+          cargo nextest run --locked -p talonsearch-core --test integration -E 'test(/^(hostile_folder|ingest|maintenance|export)::/)'
       - run: bun install --frozen-lockfile
       - run: bun run build:native:quick
       - run: bun run build:pkg

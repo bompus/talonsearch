@@ -54,7 +54,7 @@ describe.skipIf(!PG_BIN)("PostgreSQL, a publication that is changed", () => {
     let mark = 100;
     return {
       ...{ a, b, plain, dir, tables, indexed },
-      start: () => start("talonsearch", ["serve"], dir, url, { TALONSEARCH_PG_LOOK_MS: "500" }),
+      start: (extra?: Record<string, string>) => start("talonsearch", ["serve"], dir, url, extra),
       asWhole: (on: boolean) =>
         exec(`ALTER PUBLICATION ${name} SET (publish_via_partition_root = ${on})`),
       publish: (kinds: string) => exec(`ALTER PUBLICATION ${name} SET (publish = '${kinds}')`),
@@ -124,18 +124,19 @@ describe.skipIf(!PG_BIN)("PostgreSQL, a publication that is changed", () => {
 
   test.concurrent("one that leaves out deletes is noticed within a minute", async () => {
     const g = await group("minute");
-    let p = g.start();
+    let p = g.start({ TALONSEARCH_PG_LOOK_MS: "2500" });
     try {
       await p.says("following changes");
       await g.isRight(p);
-      await g.publish("insert, update");
-      await exec(`DELETE FROM ${g.plain} WHERE id = 1; INSERT INTO ${g.plain} VALUES (3, 'on')`);
+      await exec(
+        `ALTER PUBLICATION minute SET (publish = 'insert, update'); DELETE FROM ${g.plain} WHERE id = 1; INSERT INTO ${g.plain} VALUES (3, 'on')`,
+      );
       await until(p.log, async () => "3" in g.indexed(g.plain));
       expect("1" in g.indexed(g.plain)).toBe(true);
       await ended(p);
       expect(p.log()).toContain("leaves out some kinds of changes");
       await g.publish(all);
-      p = g.start();
+      p = g.start({ TALONSEARCH_PG_LOOK_MS: "2500" });
       await p.says("following changes");
       await g.isRight(p);
     } finally {

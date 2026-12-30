@@ -1,0 +1,6 @@
+[test-groups.talonsearchd-slow]
+max-threads = 1
+
+[[profile.default.overrides]]
+filter = 'package(talonsearchd) & test(/^slow::/)'
+test-group = 'talonsearchd-slow'
