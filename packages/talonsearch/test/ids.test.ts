@@ -65,6 +65,8 @@ test("every client finds all IDs, or as many as it asks for", async () => {
     ["mug", { weights: { title: 0, code: 1 } }, []],
     ["nothing", undefined, []],
     ["mug AND (re* OR nothing)", undefined, idsWhere((i) => i % 3 === 0)],
+    ["mug red", { default_operator: "and" }, idsWhere((i) => i % 3 === 0)],
+    ["mug-red", { default_operator: "and" }, idsWhere((i) => i % 3 === 0)],
     [
       "mug -(re* nothing)",
       { filter: { tenant_id: 1 } },

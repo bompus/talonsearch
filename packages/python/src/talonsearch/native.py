@@ -363,6 +363,7 @@ class TalonNativeIndex:
         typed_words_first: bool | None = None,
         suggest_spelling: bool = False,
         strict_syntax: bool = False,
+        default_operator: str | None = None,
         search_timeout_ms: int | None = None,
     ) -> dict[str, Any]:
         """Search as text.
@@ -397,6 +398,7 @@ class TalonNativeIndex:
             "typed_words_first": typed_words_first,
             "suggest_spelling": suggest_spelling or None,
             "strict_syntax": strict_syntax or None,
+            "default_operator": default_operator,
         }
         given = {name: value for name, value in others.items() if value is not None}
         # The other way says what is wrong with a switch that is neither.
@@ -548,6 +550,7 @@ class TalonNativeIndex:
         weights: dict[str, float] | None = None,
         allow_typos: bool = False,
         strict_syntax: bool = False,
+        default_operator: str | None = None,
         limit: int | None = None,
         search_timeout_ms: int | None = None,
     ) -> dict[str, Any]:
@@ -564,6 +567,7 @@ class TalonNativeIndex:
             weights,
             allow_typos,
             strict_syntax,
+            default_operator,
             limit,
             search_timeout_ms,
         )

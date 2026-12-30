@@ -1,6 +1,6 @@
 /** Reads and checks what a caller sends to a search route: query parameters and JSON bodies. */
 import { closest } from "./options.ts";
-import type { AnyDoc, Facet, Filter, QueryKind } from "./types.ts";
+import type { AnyDoc, DefaultOperator, Facet, Filter, QueryKind } from "./types.ts";
 
 export class BadRequestError extends Error {
   readonly code: string;
@@ -108,7 +108,7 @@ export const SWITCHES = {
   suggest_spelling: false,
 } as const;
 const EITHER_WAY = [
-  ...["q", "limit", "offset", "sort", "facets", "include_docs", "complete"],
+  ...["q", "limit", "offset", "sort", "facets", "include_docs", "complete", "default_operator"],
   ...["highlight_pre", "highlight_post", "snippet_chars"],
   ...Object.keys(SWITCHES),
 ];
@@ -255,6 +255,19 @@ export function checkNames(
       throw new BadRequestError(code, wrong(name) + (near ? `; did you mean \`${near}\`?` : ""));
     }
   }
+}
+
+export function parseDefaultOperator(raw: unknown): DefaultOperator | undefined {
+  if (raw === undefined || raw === null || raw === "") {
+    return undefined;
+  }
+  if (raw === "or" || raw === "and") {
+    return raw;
+  }
+  throw new BadRequestError(
+    "invalid_param",
+    `invalid \`default_operator\`: expected "or" or "and"`,
+  );
 }
 
 export function parseStrictBoolField<Default extends boolean | undefined>(

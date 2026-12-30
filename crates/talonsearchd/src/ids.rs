@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use talonsearch_core::{read_asked, DocMapper, IdsRequest, MatchingIds, SearchRequest};
 
-pub(crate) const OPTIONS: &str = "q, limit, allow_typos, strict_syntax, search_timeout_ms, weights";
+pub(crate) const OPTIONS: &str =
+    "q, limit, allow_typos, strict_syntax, default_operator, search_timeout_ms, weights";
 /// An answer up to this size is sent like any other. Of a larger one, only so much is made at a time.
 const PIECE: usize = 64 * 1024;
 /// Large answers under way at once. Each keeps a bit for every document, and the files of its state of

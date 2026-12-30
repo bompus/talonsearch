@@ -382,6 +382,16 @@ func exerciseMapped(t *testing.T, idx mappedIndex) {
 	if _, err = idx.search("@nme mug", &SearchOptions{StrictSyntax: true}); err == nil || !strings.Contains(err.Error(), "did you mean `@name`?") {
 		t.Fatalf("a misspelled field with StrictSyntax: %v", err)
 	}
+	res, err = idx.search("mug missingword", &SearchOptions{DefaultOperator: "and"})
+	must(err)
+	if len(res.Hits) != 0 {
+		t.Fatalf("DefaultOperator=and should require both words: %+v", res.Hits)
+	}
+	res, err = idx.search("enamel-mug", &SearchOptions{DefaultOperator: "and"})
+	must(err)
+	if len(res.Hits) != 1 || res.Hits[0].Key != mug.UUID {
+		t.Fatalf("DefaultOperator=and should match hyphen-split words: %+v", res.Hits)
+	}
 	sorted := SearchOptions{
 		Sort: []string{"-price", "id"}, Limit: 1,
 		Facets: []Facet{{Field: "price", Buckets: []any{10}}},

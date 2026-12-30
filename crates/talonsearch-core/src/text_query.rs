@@ -3,7 +3,7 @@
 //! People type anything, so reading never fails: a sign that makes no sense is left out, and a note
 //! says which one and why. `strict_syntax` refuses a text with a note.
 
-use crate::analyzer::{as_typed, lowercase, typed_words, words};
+use crate::analyzer::{as_typed, lowercase, possessive_tail_len, typed_words, words};
 use crate::combined::{combine, too_deep, Lists};
 use crate::doc::{FieldMask, QueryKind, MAX_QUERY_BYTES, MAX_QUERY_WORDS};
 use crate::fold::{in_word, word_len};
@@ -466,7 +466,14 @@ impl Item {
 #[derive(Default)]
 struct Run {
     and: bool,
+    explicit_and: bool,
     items: Vec<Item>,
+}
+
+impl Run {
+    const fn new(default_and: bool) -> Self {
+        Self { and: default_and, explicit_and: false, items: Vec::new() }
+    }
 }
 
 /// What stands last in a list.
@@ -497,12 +504,12 @@ struct List<'q> {
 }
 
 impl<'q> List<'q> {
-    fn new(fields: FieldMask, field: Option<usize>, open: &'q str) -> Self {
+    fn new(fields: FieldMask, field: Option<usize>, open: &'q str, default_and: bool) -> Self {
         Self {
             fields,
             field,
             open,
-            runs: vec![Run::default()],
+            runs: vec![Run::new(default_and)],
             none: Vec::new(),
             star: None,
             waiting: None,
@@ -590,6 +597,7 @@ struct Reader<'q> {
     fields: Vec<(&'q str, bool)>,
     first_note: Option<Note<'q>>,
     words: Vec<&'q str>,
+    default_and: bool,
 }
 
 impl<'q> Reader<'q> {
@@ -605,6 +613,7 @@ impl<'q> Reader<'q> {
     /// `AND` or `OR`.
     fn join(&mut self, sign: Sign<'q>, text: &'q str) {
         let or = matches!(sign, Sign::Or);
+        let default_and = self.default_and;
         let list = self.list();
         let why = match list.last {
             Last::Nothing => Some("it needs a word on both sides; in lower case it is a word"),
@@ -612,9 +621,10 @@ impl<'q> Reader<'q> {
             _ => None,
         };
         if or {
-            list.runs.push(Run::default());
+            list.runs.push(Run::new(default_and));
         } else if let Some(run) = list.runs.last_mut() {
             run.and = true;
+            run.explicit_and = true;
         }
         (list.waiting, list.last) = (Some((sign, text)), Last::Nothing);
         if let Some(why) = why {
@@ -691,7 +701,7 @@ impl<'q> Reader<'q> {
             }
             Sign::Open => {
                 let field = self.list().field;
-                self.lists.push(List::new(fields, field, text));
+                self.lists.push(List::new(fields, field, text, self.default_and));
             }
             Sign::Close => self.close(),
             Sign::Star if !excluded => self.star(text),
@@ -767,7 +777,9 @@ impl<'q> Reader<'q> {
                 // No word starts with a mark, but what is left of one after a cut can.
                 let (first, rest) = if open_start {
                     let cut = &inner.trim_start()[1..];
-                    cut.split_at(word_len(cut))
+                    let len = word_len(cut);
+                    let tail = if len > 0 { possessive_tail_len(&cut[len..]) } else { 0 };
+                    (&cut[..len], &cut[len + tail..])
                 } else {
                     ("", inner)
                 };
@@ -821,9 +833,10 @@ impl<'q> Reader<'q> {
     /// The search for one phrase, pattern or word alone, as the lists would have it.
     fn single(&mut self, piece: &Piece<'q>) -> Option<QueryKind> {
         let highlight = false;
+        let require_all = self.default_and;
         Some(match self.item(piece.sign, piece.text, FieldMask::All, false)? {
             Item::Words { fields: field_mask, words: terms, .. } => {
-                QueryKind::Terms { terms, require_all: false, field_mask, highlight }
+                QueryKind::Terms { terms, require_all, field_mask, highlight }
             }
             Item::Part { fields: field_mask, needle } => {
                 QueryKind::Infix { needle, field_mask, highlight }
@@ -836,7 +849,8 @@ impl<'q> Reader<'q> {
     fn end(&mut self) {
         let list = self.list();
         let has_and = list.runs.iter().any(|run| run.and);
-        let not = list.not.filter(|_| has_and && list.runs.len() > 1);
+        let has_explicit_and = list.runs.iter().any(|run| run.explicit_and);
+        let not = list.not.filter(|_| has_explicit_and && list.runs.len() > 1);
         let has_items = list.runs.iter().any(|run| !run.items.is_empty());
         let star = list.star.filter(|_| has_items);
         let is_required = list.runs.iter().flat_map(|run| &run.items).any(Item::is_required);
@@ -938,11 +952,15 @@ fn plain_words(text: &str) -> Option<Vec<&str>> {
 }
 
 pub(crate) fn read<'q>(text: &'q str, names: &dyn FieldNames) -> Read<'q> {
-    read_by(text, names, true)
+    read_by(text, names, true, false)
+}
+
+pub(crate) fn read_with<'q>(text: &'q str, names: &dyn FieldNames, default_and: bool) -> Read<'q> {
+    read_by(text, names, true, default_and)
 }
 
 /// `read`, which goes the long way with every text unless it can be `direct`. Both ways read the same.
-fn read_by<'q>(text: &'q str, names: &dyn FieldNames, direct: bool) -> Read<'q> {
+fn read_by<'q>(text: &'q str, names: &dyn FieldNames, direct: bool, default_and: bool) -> Read<'q> {
     if text.len() > MAX_QUERY_BYTES {
         return Read::refused(format!(
             "invalid search: its text has {} bytes; the most is {MAX_QUERY_BYTES}",
@@ -952,7 +970,7 @@ fn read_by<'q>(text: &'q str, names: &dyn FieldNames, direct: bool) -> Read<'q> 
     // Most texts are words alone or one pattern, and the lists would take longer than a small search.
     if let Some(words) = direct.then(|| plain_words(text)).flatten() {
         let terms = words.iter().map(|w| as_typed(w)).collect();
-        let (require_all, field_mask) = (false, FieldMask::All);
+        let (require_all, field_mask) = (default_and, FieldMask::All);
         let tree = QueryKind::Terms { terms, require_all, field_mask, highlight: false };
         return Read { words, ..Read::without(tree, None) };
     }
@@ -972,6 +990,7 @@ fn read_by<'q>(text: &'q str, names: &dyn FieldNames, direct: bool) -> Read<'q> 
         fields: Vec::new(),
         first_note,
         words: Vec::new(),
+        default_and,
     };
     if let ([piece], true) = (&pieces[..], direct) {
         if let Some(tree) = reader.single(piece) {
@@ -986,7 +1005,7 @@ fn read_by<'q>(text: &'q str, names: &dyn FieldNames, direct: bool) -> Read<'q> 
     if is_too_deep {
         return Read::without(too_deep(), None);
     }
-    reader.lists.push(List::new(FieldMask::All, None, text));
+    reader.lists.push(List::new(FieldMask::All, None, text, default_and));
     for piece in &pieces {
         reader.take(piece);
     }
@@ -1152,13 +1171,14 @@ mod tests {
                 text += from[below(from.len())];
             }
             let names: &dyn FieldNames = if below(2) == 0 { &BuiltIn } else { &own };
+            let default_and = below(2) == 0;
             let said = |direct| {
                 let Read { tree, exclude_terms, note, words, last_fields, refused } =
-                    read_by(&text, names, direct);
+                    read_by(&text, names, direct, default_and);
                 let note = note.map(|note| note.error(&text));
                 format!("{tree:?} {exclude_terms:?} {note:?} {words:?} {last_fields:?} {refused:?}")
             };
-            assert_eq!(said(true), said(false), "{text}");
+            assert_eq!(said(true), said(false), "{text} (default_and={default_and})");
             if plain_words(&text).is_some() {
                 of_words += 1;
             } else if !text.trim().contains(' ') {
@@ -1832,5 +1852,65 @@ mod tests {
             }
         }
         assert!(compared > 20_000, "{compared}");
+    }
+
+    #[test]
+    fn default_operator_and_requires_all_words_and_splits() {
+        let found_and = |text: &str| {
+            let read = read_with(text, &BuiltIn, true);
+            let words = ["red", "mug", "blue", "tin", "red mug"];
+            let is_found = |doc: &usize| {
+                let has = |w: &str| {
+                    words.iter().zip(0..).any(|(have, i)| *have == w && doc >> i & 1 == 1)
+                };
+                finds(&read.tree, &has) && !read.exclude_terms.iter().any(|t| has(t))
+            };
+            (0..1 << words.len()).filter(is_found).collect::<Vec<_>>()
+        };
+
+        // Whitespace and punctuation-split tokens both require every word.
+        assert_eq!(found_and("red mug"), found("red AND mug"));
+        assert_eq!(found_and("red-mug"), found("red AND mug"));
+        assert_eq!(found_and("red/mug"), found("red AND mug"));
+        assert_eq!(found_and("red-mug OR blue"), found("(red AND mug) OR blue"));
+        assert_eq!(found_and("red mug OR blue tin"), found("(red AND mug) OR (blue AND tin)"));
+        assert_eq!(found_and("(red OR blue) mug"), found("(red OR blue) AND mug"));
+        assert_eq!(found_and("(red mug) blue"), found("red AND mug AND blue"));
+        assert_eq!(found_and("\"red mug\" blue"), found("\"red mug\" AND blue"));
+        assert_eq!(found_and("red mug -blue"), found("red AND mug -blue"));
+        assert_eq!(found_and("red OR mug -blue"), found("red OR mug -blue"));
+
+        // `a OR b -c` under default_and has no explicit AND, so strict_syntax allows it,
+        // whereas explicit `a AND b OR c -d` is still flagged as ambiguous.
+        let ok = read_with("red OR mug -blue", &BuiltIn, true);
+        assert!(ok.note.is_none(), "{:?}", ok.note.as_ref().map(|n| (n.piece, n.why.as_ref())));
+        let ambig = read_with("red AND mug OR blue -tin", &BuiltIn, true);
+        assert!(ambig.note.is_some());
+
+        // Open-start phrase strips possessive `'s` cleanly without emitting a stray `s` token.
+        let open_poss = read("\"*ildren's shoes\"", &BuiltIn);
+        assert_eq!(
+            open_poss.tree,
+            QueryKind::Phrase {
+                terms: vec!["ildren".into(), "shoes".into()],
+                slop: 0,
+                open_start: true,
+                open_end: false,
+                field_mask: FieldMask::All,
+                highlight: false,
+            }
+        );
+
+        // Possessive `'s` and `’s` do not require a standalone `s` under default_and.
+        let poss = read_with("children's shoes", &BuiltIn, true);
+        assert_eq!(
+            poss.tree,
+            QueryKind::Terms {
+                terms: vec!["children".into(), "shoes".into()],
+                require_all: true,
+                field_mask: FieldMask::All,
+                highlight: false,
+            }
+        );
     }
 }

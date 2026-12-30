@@ -542,6 +542,44 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     }
   });
 
+  test("forwards default_operator over GET and POST and refuses invalid values", async () => {
+    const handler = createTalonHandler(index);
+    const orRes = await handler(new Request("http://localhost/search?q=family+confidential"));
+    expect(orRes.status).toBe(200);
+    expect(((await orRes.json()) as SearchResponse).hits).toHaveLength(2);
+
+    const andGet = await handler(
+      new Request("http://localhost/search?q=family+confidential&default_operator=and"),
+    );
+    expect(andGet.status).toBe(200);
+    expect(((await andGet.json()) as SearchResponse).hits.map((h) => h.id)).toEqual([2]);
+
+    const andPost = await handler(
+      new Request("http://localhost/search", {
+        method: "POST",
+        body: JSON.stringify({ q: "family-confidential", default_operator: "and" }),
+      }),
+    );
+    expect(andPost.status).toBe(200);
+    expect(((await andPost.json()) as SearchResponse).hits.map((h) => h.id)).toEqual([2]);
+
+    const badVal = await handler(
+      new Request("http://localhost/search?q=family&default_operator=xor"),
+    );
+    expect(badVal.status).toBe(400);
+
+    const badStructured = await handler(
+      new Request("http://localhost/search", {
+        method: "POST",
+        body: JSON.stringify({
+          query: { kind: "terms", terms: ["family"] },
+          default_operator: "and",
+        }),
+      }),
+    );
+    expect(badStructured.status).toBe(400);
+  });
+
   test("highlights structured searches for part of a word", async () => {
     const handler = createTalonHandler(index);
     for (const query of [

@@ -65,7 +65,11 @@ const SHARED = {
   suggest_spelling: true,
   search_timeout_ms: true,
 } as const;
-const SEARCH = namesOf<SimpleSearchOptions>({ ...SHARED, strict_syntax: true });
+const SEARCH = namesOf<SimpleSearchOptions>({
+  ...SHARED,
+  strict_syntax: true,
+  default_operator: true,
+});
 const COMPLETE = namesOf<CompleteOptions>({ limit: true, filter: true, search_timeout_ms: true });
 const IDS = namesOf<IdsOptions>({
   filter: true,
@@ -73,6 +77,7 @@ const IDS = namesOf<IdsOptions>({
   weights: true,
   allow_typos: true,
   strict_syntax: true,
+  default_operator: true,
   limit: true,
   search_timeout_ms: true,
 });
@@ -81,6 +86,7 @@ const REQUEST = namesOf<SearchRequest & SimpleSearchOptions & { q: string }>({
   query: true,
   ...SHARED,
   strict_syntax: true,
+  default_operator: true,
 });
 
 /** Refuses an option that `names` does not have, and an object whose members a loop or JSON can miss. */

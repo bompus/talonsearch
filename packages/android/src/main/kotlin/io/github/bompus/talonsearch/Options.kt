@@ -18,6 +18,9 @@ public sealed class MatchOptions {
     /** Refuses a query with a sign that has no effect, such as an open quote. */
     public var strictSyntax: Boolean = false
 
+    /** How adjacent words in a text query combine when no AND/OR is written (`"or"` or `"and"`). */
+    public var defaultOperator: String? = null
+
     internal open fun toJson(): Map<String, Any?> =
         mapOf(
             "filter" to filter,
@@ -25,7 +28,10 @@ public sealed class MatchOptions {
             "weights" to weights,
             "allow_typos" to allowTypos,
             "strict_syntax" to strictSyntax,
-        ) + listOfNotNull(searchTimeoutMs?.let { "search_timeout_ms" to it })
+        ) + listOfNotNull(
+            defaultOperator?.let { "default_operator" to it },
+            searchTimeoutMs?.let { "search_timeout_ms" to it },
+        )
 }
 
 /** Options of [TalonNativeIndex.searchIds]. */

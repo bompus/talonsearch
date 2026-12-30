@@ -400,6 +400,32 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       expect(liveReader.search("@title family", strict).hits[0]?.id).toBe(1);
       expect(await http.search("articles", "@titel family")).toHaveProperty("hits.0.id", 1);
 
+      // `default_operator: "and"` requires all space- and punctuation-split words.
+      expect(liveReader.search("family missingword").hits).toHaveLength(1);
+      expect(
+        liveReader.search("family missingword", { default_operator: "and" }).hits,
+      ).toHaveLength(0);
+      expect(
+        (await http.search("articles", "family missingword", { default_operator: "and" })).hits,
+      ).toHaveLength(0);
+      expect(
+        (await http.search("articles", "paid-family", { default_operator: "and" })).hits[0]?.id,
+      ).toBe(1);
+      expect(
+        (
+          (await (
+            await fetch(`${base}/indexes/articles/search?q=family+missingword&default_operator=and`)
+          ).json()) as { hits: unknown[] }
+        ).hits,
+      ).toHaveLength(0);
+      expect(
+        (await fetch(`${base}/indexes/articles/search?q=family&default_operator=xor`)).status,
+      ).toBe(400);
+      const badOp = { ...asTerms, default_operator: "and" } as never;
+      const opOnly = "`default_operator` is for a search as text";
+      await expect(http.searchStructured("articles", badOp)).rejects.toThrow(opOnly);
+      expect(() => liveReader.searchStructured(badOp)).toThrow(opOnly);
+
       const whole = ["paid family"];
       expect(await http.complete("articles", "paid fam")).toEqual(whole);
       expect(liveReader.complete("paid fam")).toEqual(whole);

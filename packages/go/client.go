@@ -178,6 +178,8 @@ type SearchOptions struct {
 	// "mug AND". The error says where it is and what to write. For searches that a program writes, not for
 	// what people type.
 	StrictSyntax bool `json:"strict_syntax,omitempty"`
+	// DefaultOperator controls how adjacent words in a text query combine when no AND/OR is written ("or" or "and").
+	DefaultOperator string `json:"default_operator,omitempty"`
 	// SearchTimeoutMS stops the search with an error after so many milliseconds: 2,000 when it is nil. No limit
 	// when it points to 0. A server has a limit of its own, and a search can ask it for less but not for more.
 	SearchTimeoutMS *uint64 `json:"search_timeout_ms,omitempty"`

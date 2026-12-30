@@ -1,6 +1,6 @@
 //! How a caller asks for the IDs of all matching documents, over HTTP and through the C library.
 
-use crate::doc::{ParsedSearchRequest, QueryKind};
+use crate::doc::{DefaultOperator, ParsedSearchRequest, QueryKind};
 use crate::json::{Asked, AskedFilter};
 use crate::mapping::DocMapper;
 use crate::SearchRequest;
@@ -30,6 +30,8 @@ pub struct IdsRequest {
     pub allow_typos: bool,
     #[serde(default)]
     pub strict_syntax: bool,
+    #[serde(default)]
+    pub default_operator: DefaultOperator,
     /// The most IDs to return. All without it.
     #[serde(default)]
     pub limit: Option<u64>,
@@ -45,6 +47,7 @@ impl IdsRequest {
         let field_weights = self.weights.0.map(|given| mapper.read_weights(&given)).transpose()?;
         let parsed = ParsedSearchRequest {
             strict_syntax: self.strict_syntax,
+            default_operator: self.default_operator,
             filter: mapper.read_filter(self.filter)?,
             exclude_terms: self.exclude_terms,
             field_weights,
@@ -58,6 +61,9 @@ impl IdsRequest {
             }
             (None, Some(_)) if parsed.strict_syntax => {
                 return Err("`strict_syntax` is for a search as text, in `q`; a structured one has no syntax to check".to_owned());
+            }
+            (None, Some(_)) if parsed.default_operator != DefaultOperator::Or => {
+                return Err("`default_operator` is for a search as text, in `q`; a structured one sets `require_all` itself".to_owned());
             }
             (None, Some(query)) => {
                 if query.highlights() {

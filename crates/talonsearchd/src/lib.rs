@@ -64,7 +64,7 @@ const MAX_MSEARCH_BATCH: usize = 128;
 const MAX_GET_DOCS: usize = 1000;
 /// For the texts of an answer, which is in memory as a whole. One document alone can have more.
 const MAX_ANSWER_BYTES: usize = 16 * 1024 * 1024;
-const GET_OPTIONS: &str = "q, limit, offset, need_exact_total, facets, sort, weights, enable_proximity_boost, highlight, highlight_pre, highlight_post, snippet_chars, include_docs, explain, profile, allow_typos, typed_words_first, suggest_spelling, strict_syntax, search_timeout_ms";
+const GET_OPTIONS: &str = "q, limit, offset, need_exact_total, facets, sort, weights, enable_proximity_boost, highlight, highlight_pre, highlight_post, snippet_chars, include_docs, explain, profile, allow_typos, typed_words_first, suggest_spelling, strict_syntax, default_operator, search_timeout_ms";
 const COMPLETE_OPTIONS: &str = "q, limit, search_timeout_ms";
 
 fn has_option(options: &str, name: &str) -> bool {
@@ -860,7 +860,7 @@ pub(crate) fn read_query_string<T: serde::de::DeserializeOwned>(
             continue;
         }
         let read = match &*key {
-            "q" | "highlight_pre" | "highlight_post" => val.into(),
+            "q" | "highlight_pre" | "highlight_post" | "default_operator" => val.into(),
             "facets" | "sort" => names_in(&val),
             "weights" => weights_in(&val)?,
             "limit" | "offset" | "snippet_chars" | "search_timeout_ms" => {

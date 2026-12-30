@@ -70,6 +70,9 @@ function exerciseMapped(callable $call, string $label): void
         $refused = $e->getMessage();
     }
     assertTrue(str_contains($refused, 'did you mean `@name`?'), "{$label}: strict syntax");
+    assertTrue($call('search', 'mug missingword', ['default_operator' => 'and'])['hits'] === [], "{$label}: default_operator and misses partial");
+    assertTrue($call('search', 'enamel-mug', ['default_operator' => 'and'])['hits'][0]['id'] === $mug['uuid'], "{$label}: default_operator and matches split");
+    assertTrue($call('searchIds', 'mug missingword', ['default_operator' => 'and'])['total_hits'] === 0, "{$label}: searchIds default_operator and");
     assertTrue($call('search', 'mug', ['search_timeout_ms' => 500]) === $call('search', 'mug'), "{$label}: a limit of time");
     assertTrue($call('searchIds', 'mug', ['search_timeout_ms' => 0])['total_hits'] === 1 && $call('complete', 'mu', ['search_timeout_ms' => 0]) === ['mug'], "{$label}: no limit of time");
     assertTrue($call('complete', 'Enamel mu', ['limit' => 3, 'filter' => ['account_id' => 7]]) === ['Enamel mug'], "{$label}: complete");

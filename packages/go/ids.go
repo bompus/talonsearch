@@ -17,9 +17,10 @@ type IDsOptions struct {
 	Filter       Filter             `json:"filter,omitempty"`
 	ExcludeTerms []string           `json:"exclude_terms,omitempty"`
 	Weights      map[string]float64 `json:"weights,omitempty"`
-	// AllowTypos and StrictSyntax do what they do in SearchOptions.
-	AllowTypos   bool `json:"allow_typos,omitempty"`
-	StrictSyntax bool `json:"strict_syntax,omitempty"`
+	// AllowTypos, StrictSyntax, and DefaultOperator do what they do in SearchOptions.
+	AllowTypos      bool   `json:"allow_typos,omitempty"`
+	StrictSyntax    bool   `json:"strict_syntax,omitempty"`
+	DefaultOperator string `json:"default_operator,omitempty"`
 	// Limit is the most IDs to return: all when it is nil, and none when it points to 0, which only counts.
 	// When fewer come back than TotalHits, you do not have all of them.
 	Limit *uint64 `json:"limit,omitempty"`

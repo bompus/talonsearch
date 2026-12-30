@@ -12,6 +12,7 @@ import {
   filterFromParams,
   listParam,
   parseBoolParam,
+  parseDefaultOperator,
   parseFacets,
   parseSort,
   parseStrictBoolField,
@@ -381,6 +382,9 @@ export function createTalonHandler(
         if (!filterFields.has("facets")) {
           shared.facets = parseFacets(listParam(params.get("facets")), facetFields);
         }
+        if (!filterFields.has("default_operator")) {
+          shared.default_operator = parseDefaultOperator(params.get("default_operator"));
+        }
         shared.highlight_pre = params.get("highlight_pre") || undefined;
         shared.highlight_post = params.get("highlight_post") || undefined;
         shared.snippet_chars = parseStrictUintParam("snippet_chars", params.get("snippet_chars"));
@@ -438,6 +442,7 @@ export function createTalonHandler(
         filter = parseStrictFilterObject(body["filter"], filterFields);
         shared.sort = parseSort(body["sort"], sortFields);
         shared.facets = parseFacets(body["facets"], facetFields);
+        shared.default_operator = parseDefaultOperator(body["default_operator"]);
         for (const [name, off] of SWITCH_LIST) {
           shared[name] = parseStrictBoolField(name, body[name], off);
         }
@@ -464,9 +469,16 @@ export function createTalonHandler(
           typeof body["query"] === "object" &&
           !Array.isArray(body["query"])
         ) {
+          if (shared.default_operator !== undefined) {
+            throw new BadRequestError(
+              "invalid_query",
+              "`default_operator` is for a search as text, in `q`; a structured one sets `require_all` itself",
+            );
+          }
           const rawQ: unknown = body["query"];
           checkQuery(rawQ);
-          structuredReq = { query: rawQ, ...shared, filter, limit };
+          const { default_operator: _unused, ...structuredShared } = shared;
+          structuredReq = { query: rawQ, ...structuredShared, filter, limit };
         } else {
           throw new BadRequestError(
             "missing_query",

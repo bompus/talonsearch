@@ -147,6 +147,7 @@ class TalonHttpClient:
         typed_words_first: bool | None = None,
         suggest_spelling: bool | None = None,
         strict_syntax: bool | None = None,
+        default_operator: str | None = None,
         search_timeout_ms: int | None = None,
     ) -> dict[str, Any]:
         """Search as text.
@@ -180,6 +181,7 @@ class TalonHttpClient:
             "typed_words_first": typed_words_first,
             "suggest_spelling": suggest_spelling,
             "strict_syntax": strict_syntax,
+            "default_operator": default_operator,
             "search_timeout_ms": search_timeout_ms,
         }
         for k, v in opts.items():
@@ -260,6 +262,7 @@ class TalonHttpClient:
         weights: dict[str, float] | None = None,
         allow_typos: bool = False,
         strict_syntax: bool = False,
+        default_operator: str | None = None,
         limit: int | None = None,
         search_timeout_ms: int | None = None,
     ) -> dict[str, Any]:
@@ -276,6 +279,7 @@ class TalonHttpClient:
             weights,
             allow_typos,
             strict_syntax,
+            default_operator,
             limit,
             search_timeout_ms,
         )

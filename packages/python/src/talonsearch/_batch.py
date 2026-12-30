@@ -35,6 +35,7 @@ def ids_request(
     weights: dict[str, float] | None,
     allow_typos: bool,
     strict_syntax: bool,
+    default_operator: str | None,
     limit: int | None,
     search_timeout_ms: int | None,
 ) -> str:
@@ -46,6 +47,7 @@ def ids_request(
         "weights": weights,
         "allow_typos": allow_typos,
         "strict_syntax": strict_syntax,
+        "default_operator": default_operator,
         "limit": limit,
         "search_timeout_ms": search_timeout_ms,
     }

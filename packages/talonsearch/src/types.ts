@@ -342,11 +342,18 @@ interface SearchSettings {
   /** Refuses a query with a sign that has no effect, such as `@titel mug`, an open quote or `mug AND`. The error
    * says where it is and what to write. For searches that a program writes, not for what people type. */
   strict_syntax?: boolean;
+  /** How adjacent words in a text search (`q`) combine when no `AND`/`OR` operator is written:
+   * `"or"` (default) matches any word and ranks multi-word/close hits higher; `"and"` requires every word,
+   * including tokens split on punctuation such as `foo-bar`. */
+  default_operator?: DefaultOperator;
 }
+
+/** How adjacent words in a text search (`q`) combine when no `AND`/`OR` operator is written. */
+export type DefaultOperator = "or" | "and";
 
 /** A structured search, as `searchStructured` and `POST /indexes/:name/search` take it. */
 export type SearchRequest<L extends FieldList = FieldList> = FieldOptions<L> &
-  Omit<SearchSettings, "strict_syntax"> & { query: QueryKind };
+  Omit<SearchSettings, "strict_syntax" | "default_operator"> & { query: QueryKind };
 
 /** Options for `complete(q, opts)`. */
 export type CompleteOptions<L extends FieldList = FieldList> = Pick<FieldOptions<L>, "filter"> & {
@@ -365,6 +372,8 @@ export type IdsOptions<L extends FieldList = FieldList> = Pick<FieldOptions<L>, 
   allow_typos?: boolean;
   /** As for a search as text. */
   strict_syntax?: boolean;
+  /** As for a search as text (`"or"` or `"and"`). */
+  default_operator?: DefaultOperator;
   /** Return no more than this. With fewer IDs than `total_hits`, you do not have all of them. */
   limit?: number;
   /** As for a search. */

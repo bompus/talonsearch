@@ -1023,3 +1023,70 @@ fn marks_in(text: &str, word: &str) -> bool {
     }
     false
 }
+
+#[test]
+fn possessive_s_and_default_operator_and_work_across_l0_and_segments() {
+    use talonsearch_core::DefaultOperator;
+
+    let dir = temp_dir("possessive_and_default_op");
+    let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+    engine
+        .upsert_batch_live(vec![
+            doc(1, "Children's Running Shoes", "", "Durable children’s shoes for rain."),
+            doc(2, "Children Guide", "", "Only mentions children without footwear."),
+            doc(3, "Running Shoes", "", "Only mentions shoes without kids."),
+            doc(4, "Cafe’s Espresso-Bar", "", "Freshly roasted beans at the cafe's espresso bar."),
+        ])
+        .unwrap();
+
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        // Possessive `'s` and `’s` match bare words and phrases, and highlight cleanly.
+        for q in [
+            "\"children's shoes\"",
+            "\"children’s shoes\"",
+            "\"children shoes\"",
+            "\"child's shoes\"",
+        ] {
+            let hits = search_with(&engine, q, ParsedSearchRequest::default());
+            assert_eq!(hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![1], "{q} flush={flush}");
+            assert_eq!(
+                hits[0].snippet.as_deref(),
+                Some("Durable <mark>children’s shoes</mark> for rain."),
+                "{q} flush={flush}"
+            );
+        }
+        // Single-word search marks the base word without marking stray `'s`.
+        let single = search_with(&engine, "children's", ParsedSearchRequest::default());
+        let doc1 = single.iter().find(|h| h.id == 1).expect("doc 1 matches children's");
+        assert_eq!(
+            doc1.highlighted_title.as_deref(),
+            Some("<mark>Children</mark>'s Running Shoes")
+        );
+
+        // `default_operator: And` requires every whitespace- and punctuation-split token.
+        let and_req = ParsedSearchRequest {
+            default_operator: DefaultOperator::And,
+            ..ParsedSearchRequest::default()
+        };
+        let or_hits = search_with(&engine, "children shoes", ParsedSearchRequest::default());
+        assert_eq!(or_hits.len(), 3, "default OR should match all 3 docs");
+
+        let and_hits = search_with(&engine, "children shoes", and_req.clone());
+        assert_eq!(and_hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![1]);
+
+        let poss_and = search_with(&engine, "children's shoes", and_req.clone());
+        assert_eq!(poss_and.iter().map(|h| h.id).collect::<Vec<_>>(), vec![1]);
+
+        let split_and = search_with(&engine, "espresso-bar", and_req.clone());
+        assert_eq!(split_and.iter().map(|h| h.id).collect::<Vec<_>>(), vec![4]);
+
+        let split_miss = search_with(&engine, "espresso-shoes", and_req);
+        assert!(
+            split_miss.is_empty(),
+            "hyphen-split token must require both words under default AND"
+        );
+    }
+}

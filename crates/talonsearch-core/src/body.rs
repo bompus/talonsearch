@@ -1,8 +1,8 @@
 //! What a program sends to search or to complete a word, for the server and for the library.
 
 use crate::doc::{
-    default_limit, default_proximity_boost, CompleteRequest, ParsedSearchRequest, QueryKind,
-    SearchRequest, MAX_SEARCH_LIMIT, MAX_SEARCH_OFFSET,
+    default_limit, default_proximity_boost, CompleteRequest, DefaultOperator, ParsedSearchRequest,
+    QueryKind, SearchRequest, MAX_SEARCH_LIMIT, MAX_SEARCH_OFFSET,
 };
 use crate::json::{Asked, AskedFilter};
 use crate::mapping::DocMapper;
@@ -96,6 +96,9 @@ pub struct SearchBody {
     /// Only for `q`: a structured search has no syntax that could be wrong.
     #[serde(default)]
     strict_syntax: bool,
+    /// Only for `q`: how adjacent words combine when no `AND`/`OR` is written (`"or"` or `"and"`).
+    #[serde(default)]
+    default_operator: DefaultOperator,
     #[serde(default)]
     search_timeout_ms: Option<u64>,
 }
@@ -119,6 +122,9 @@ impl SearchBody {
                 }
                 if self.strict_syntax {
                     return Err("`strict_syntax` is for a search as text, in `q`; a structured one has no syntax to check".to_owned());
+                }
+                if self.default_operator != DefaultOperator::Or {
+                    return Err("`default_operator` is for a search as text, in `q`; a structured one sets `require_all` itself".to_owned());
                 }
                 let req = SearchRequest {
                     query: kind,
@@ -178,6 +184,7 @@ impl SearchBody {
             typed_words_first: self.typed_words_first,
             suggest_spelling: self.suggest_spelling,
             strict_syntax: self.strict_syntax,
+            default_operator: self.default_operator,
             search_timeout_ms: self.search_timeout_ms,
             ..ParsedSearchRequest::default()
         }

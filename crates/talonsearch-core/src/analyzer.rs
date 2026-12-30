@@ -20,7 +20,7 @@ thread_local! {
 /// that has them. So a change of `docstore.*`, `docids.bin`, `tomb_*.roar` or `l0.wal` raises the number
 /// too, and the reader for the files from before it stays. `tests/formats` has an index of each number;
 /// add one of the old number with the change.
-pub(crate) const WORD_RULES: u32 = 6;
+pub(crate) const WORD_RULES: u32 = 7;
 
 /// Longest word that `RecentStems` keeps, in bytes.
 const STEM_CACHE_WORD: usize = 23;
@@ -184,6 +184,40 @@ fn first_word(text: &str) -> &str {
     &text[..word_len(text)]
 }
 
+/// Byte length of a trailing possessive `'s` or `’s` (ASCII `'` or U+2019 `’`, followed by `s`/`S`
+/// and end-of-text or a non-word character) immediately following a word token, or `0` if none.
+#[inline]
+pub(crate) fn possessive_tail_len(after: &str) -> usize {
+    let bytes = after.as_bytes();
+    let apo_len = match bytes {
+        [b'\'', ..] => 1,
+        // UTF-8 encoding of U+2019 RIGHT SINGLE QUOTATION MARK (`’`).
+        [0xE2, 0x80, 0x99, ..] => 3,
+        _ => return 0,
+    };
+    let s_end = apo_len + 1;
+    if !matches!(bytes.get(apo_len), Some(b's' | b'S')) {
+        return 0;
+    }
+    match bytes.get(s_end) {
+        None => s_end,
+        Some(&b) if b < 0x80 => {
+            if b.is_ascii_alphanumeric() {
+                0
+            } else {
+                s_end
+            }
+        }
+        Some(_) => {
+            if after[s_end..].chars().next().is_some_and(fold::in_word) {
+                0
+            } else {
+                s_end
+            }
+        }
+    }
+}
+
 /// The words of `text` as written.
 pub fn words(text: &str) -> impl Iterator<Item = &str> {
     let mut rest = text;
@@ -198,7 +232,9 @@ pub fn words(text: &str) -> impl Iterator<Item = &str> {
             // No word starts with a mark.
             first_word(rest[start..].trim_start_matches(|c: char| !c.is_alphanumeric()))
         };
-        rest = &rest[word.as_ptr().addr() - rest.as_ptr().addr() + word.len()..];
+        let after = word.as_ptr().addr() - rest.as_ptr().addr() + word.len();
+        let tail = if word.is_empty() { 0 } else { possessive_tail_len(&rest[after..]) };
+        rest = &rest[after + tail..];
         (!word.is_empty()).then_some(word)
     })
 }
@@ -350,7 +386,8 @@ impl Analyzer {
                     if start + word.len() > i {
                         cb(&lowercase(word), pos, Some(word));
                         pos += 1;
-                        i = start + word.len();
+                        let end = start + word.len();
+                        i = end + possessive_tail_len(&text[end..]);
                         continue 'words;
                     }
                 }
@@ -377,6 +414,7 @@ impl Analyzer {
                 }
                 cb(&long_buf, pos, None);
             }
+            i += possessive_tail_len(&text[i..]);
             pos += 1;
         }
     }
@@ -609,7 +647,7 @@ pub(crate) fn for_each_token_span(
         let (eights, rest) = text.as_bytes().as_chunks::<8>();
         let mut last = [0; 8];
         last[..rest.len()].copy_from_slice(rest);
-        let (mut start, mut in_tok, mut before) = (0, false, 0);
+        let (mut start, mut in_tok, mut before, mut skip_possessive) = (0, false, 0, false);
         for (n, eight) in eights.iter().chain([&last]).enumerate() {
             let inside = alphanumeric(u64::from_le_bytes(*eight));
             let mut turns = inside ^ (inside << 8 | before);
@@ -618,14 +656,21 @@ pub(crate) fn for_each_token_span(
                 let at = n * 8 + turns.trailing_zeros() as usize / 8;
                 turns &= turns - 1;
                 if in_tok {
-                    if at >= next {
-                        next = at + LONG;
-                        ticks.look();
+                    if skip_possessive {
+                        skip_possessive = false;
+                    } else {
+                        if at >= next {
+                            next = at + LONG;
+                            ticks.look();
+                        }
+                        if !cb(tok_idx, start, at) {
+                            return;
+                        }
+                        tok_idx += 1;
+                        if possessive_tail_len(&text[at..]) > 0 {
+                            skip_possessive = true;
+                        }
                     }
-                    if !cb(tok_idx, start, at) {
-                        return;
-                    }
-                    tok_idx += 1;
                 }
                 start = at;
                 in_tok = !in_tok;
@@ -651,7 +696,8 @@ pub(crate) fn for_each_token_span(
                 return;
             }
             tok_idx += 1;
-            rest = &rest[len..];
+            let tail = possessive_tail_len(&rest[len..]);
+            rest = &rest[len + tail..];
         }
     }
 }
@@ -730,7 +776,7 @@ mod tests {
             words(text).for_each(|word| hasher.update(analyzer.stem_owned(word).as_bytes()));
         }
         // When this fails, raise `WORD_RULES` and put the new pair here.
-        assert_eq!((WORD_RULES, hasher.finalize()), (6, 2_741_467_891));
+        assert_eq!((WORD_RULES, hasher.finalize()), (7, 51_622_297));
     }
 
     #[test]
@@ -851,5 +897,52 @@ mod tests {
                 check_spans(&format!("{}{b}{b}9", "z".repeat(at)));
             }
         }
+    }
+
+    #[test]
+    fn possessive_s_is_stripped_consistently_across_tokenizers() {
+        let cases: &[(&str, &[&str])] = &[
+            ("children's shoes", &["children", "shoes"]),
+            ("children’s shoes", &["children", "shoes"]),
+            ("CHILDREN'S SHOES", &["children", "shoes"]),
+            ("children’S", &["children"]),
+            ("abcdef's", &["abcdef"]),
+            ("abcdefg's", &["abcdefg"]),
+            ("abcdefgh's", &["abcdefgh"]),
+            ("café's menu", &["cafe", "menu"]),
+            ("café’s menu", &["cafe", "menu"]),
+            ("naïve’s", &["naive"]),
+            // Contractions and non-possessive apostrophes are preserved as before.
+            ("don't stop", &["don", "t", "stop"]),
+            ("o'clock", &["o", "clock"]),
+            ("O'Sullivan", &["o", "sullivan"]),
+            ("'s'", &["s"]),
+            ("'small'", &["small"]),
+            ("foo'small", &["foo", "small"]),
+            ("об'єкт", &["обєкт"]),
+            ("cat's, dog's. bird’s!", &["cat", "dog", "bird"]),
+        ];
+        let clock = Clock::new(Some(0), None);
+        for &(text, want) in cases {
+            let from_words: Vec<String> = words(text).map(lowercase).collect();
+            let mut from_raw = Vec::new();
+            Analyzer::tokenize_raw_lower(text, |w, pos, _| {
+                assert_eq!(pos as usize, from_raw.len(), "{text:?}");
+                from_raw.push(w.to_owned());
+            });
+            let mut from_spans = Vec::new();
+            for_each_token_span(text, &Ticks::new(&clock), |idx, start, end| {
+                assert_eq!(idx, from_spans.len(), "{text:?}");
+                from_spans.push(lowercase(&text[start..end]));
+                true
+            });
+            assert_eq!(from_words, want, "words({text:?})");
+            assert_eq!(from_raw, want, "tokenize_raw_lower({text:?})");
+            assert_eq!(from_spans, want, "for_each_token_span({text:?})");
+        }
+        // Irregular plural possessive stems to singular.
+        let english = Analyzer::new(StemmerMode::English);
+        let stems: Vec<String> = words("children's").map(|w| english.stem_owned(w)).collect();
+        assert_eq!(stems, vec!["child"]);
     }
 }

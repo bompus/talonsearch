@@ -130,9 +130,10 @@ pub use crate::clock::{
     DEFAULT_SEARCH_TIMEOUT_MS,
 };
 pub use crate::doc::{
-    CompleteRequest, Completions, DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec,
-    NoHits, ParsedSearchRequest, PartExplain, QueryKind, ScoreExplain, SearchHit, SearchProfile,
-    SearchRequest, SearchResponse, SegmentProfile, SimilarWords, SortBy, TermExplain, WordCount,
+    CompleteRequest, Completions, DefaultOperator, DocInput, FacetCounts, FieldMask, FieldWeights,
+    FilterSpec, NoHits, ParsedSearchRequest, PartExplain, QueryKind, ScoreExplain, SearchHit,
+    SearchProfile, SearchRequest, SearchResponse, SegmentProfile, SimilarWords, SortBy,
+    TermExplain, WordCount,
 };
 pub use crate::export::StoredDocs;
 pub use crate::fields::FieldList;

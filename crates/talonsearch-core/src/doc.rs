@@ -266,6 +266,17 @@ impl FilterSpec {
     }
 }
 
+/// How adjacent words in a text search (`q`) combine when no `AND`/`OR` operator is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultOperator {
+    /// Any word matches; documents with more words and closer words rank higher.
+    #[default]
+    Or,
+    /// Every word must match (including tokens split on punctuation such as `foo-bar`).
+    And,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum QueryKind {
@@ -674,6 +685,8 @@ pub struct ParsedSearchRequest {
     pub suggest_spelling: bool,
     /// Refuses a `query` with a sign that has no effect, such as `@titel mug` or an open quote.
     pub strict_syntax: bool,
+    /// How adjacent words in `query` combine when no `AND`/`OR` operator is written (`Or` by default).
+    pub default_operator: DefaultOperator,
     /// As in [`SearchRequest`].
     pub search_timeout_ms: Option<u64>,
 }
@@ -705,6 +718,7 @@ impl Default for ParsedSearchRequest {
             typed_words_first: None,
             suggest_spelling: false,
             strict_syntax: false,
+            default_operator: DefaultOperator::Or,
             search_timeout_ms: None,
         }
     }
@@ -714,7 +728,11 @@ impl ParsedSearchRequest {
     /// Reads `query`, which can have the caller's names of fields, as `mapper` says. An error says
     /// why the search is refused.
     pub fn into_search_request(self, mapper: &DocMapper) -> Result<SearchRequest, String> {
-        let read = text_query::read(&self.query, mapper);
+        let read = text_query::read_with(
+            &self.query,
+            mapper,
+            self.default_operator == DefaultOperator::And,
+        );
         if let Some(note) = read.note.as_ref().filter(|_| self.strict_syntax) {
             return Err(note.error(&self.query));
         }

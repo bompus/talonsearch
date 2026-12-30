@@ -2,7 +2,7 @@
 
 - **Ranked multi-field search:** BM25F scoring with [weights](#options) for each field, `3×` title-weighted proximity, and `2.5×` title-phrase boosts.
 - **Rare words count more:** with a filter on one [`customer`](fields.md#customers-who-share-an-index), what is rare is counted in that customer's documents alone. A word that every document of one customer has says little there, however rare it is elsewhere. With several customers in the filter, or without such a filter, all documents of the index count. Scores of the two kinds of search do not compare.
-- **Query operators:** default OR with proximity, `AND`, `OR`, exclusion (`-term` / `NOT`), parentheses, field scopes (`@name`, `@(name,sku)`), and match-all (an empty text or `*`), also between phrases, prefixes, substrings and typos.
+- **Query operators:** default OR with proximity (or `default_operator: "and"`), `AND`, `OR`, exclusion (`-term` / `NOT`), parentheses, field scopes (`@name`, `@(name,sku)`), and match-all (an empty text or `*`), also between phrases, prefixes, substrings and typos.
 - **Phrases, prefixes, substrings, and typos:** exact and slop phrases (`"a b"~3`), prefix (`pol*`), single and multi-term infix (`*sub*`, `*ab*|*cd*`, `*ab* *cd*`), edit-distance 1–2 fuzzy (`term~1`), [typing mistakes](#allowing-typing-mistakes) in any word (`allow_typos: true`), and "Did you mean" (`suggest_spelling: true`).
 - **28 stemmer languages + synonyms:** Snowball stemmers for European languages, Arabic, Hindi, Indonesian, Persian, Tamil and Turkish, plus `"none"` for exact SKU/admin matching and query-time synonyms.
 - **The form that was typed can count more:** in an index with the setting [`typed_words_first`](#the-form-that-was-typed-first), `running` ranks documents with `running` above those with only `runs`.
@@ -50,6 +50,8 @@ All of these go together:
 - **`@name` takes the names of your fields.** The index keeps three groups of words, of all fields that are a `title`, a `code` or a `text`. So the name of a field works when it is the only one in its group, and `@title`, `@code` and `@text` search a whole group.
 - **`@field` holds until the next `@field` or the closing parenthesis.** `@(title,code,text)` goes back to all fields.
 - **Punctuation inside a word splits it.** `e-mail AND policy` needs `e`, `mail` and `policy`.
+- **Possessive `'s` and `’s`:** a trailing `'s` or `’s` at the end of a word is stripped when indexing and searching, so `children's shoes` matches `children shoes` and `"children's shoes"` matches `"children shoes"` (and vice versa). Contractions such as `don't` and `o'clock` stay as before.
+- **Requiring every word by default (`default_operator`):** pass `default_operator: "and"` (instead of the default `"or"`) on any text search (`search`, `searchIds`, `searchIndexes`, HTTP `GET`/`POST`, `talonsearch/handler`) so space-separated words and punctuation-split tokens like `foo-bar` are joined with `AND` unless an explicit `OR` or `|` separates them. `a b OR c d` means `(a AND b) OR (c AND d)`, and `(a OR b) c` means `(a OR b) AND c`. A structured query (`query: { kind: ... }`) sets `require_all` itself and refuses `default_operator`.
 
 More about patterns:
 
@@ -369,7 +371,7 @@ const page = await sql`
 - **Everywhere:** `searchIds` in TypeScript and PHP, `search_ids` in Python and `SearchIDs` in Go, in process and over HTTP at [`/indexes/:name/ids`](http-api.md#all-matching-ids). `talonsearch ids <index> <query>` prints one ID on each line. It fails on a text ID with a line break; the JSON of the server has those too. In TypeScript, PHP and Python a structured search can take the place of the text; in Go it goes in `Structured`.
 - **One index at a time.** For [several indexes](#searching-several-indexes) call it once for each, as their IDs are of different tables.
 - **The same documents** as a search finds with the same text and options, all from one state of the index, also while others write.
-- **Options:** `filter`, `exclude_terms`, `weights`, `allow_typos`, `strict_syntax`, `search_timeout_ms` and `limit`. Any other option of a search is refused, because it would change nothing.
+- **Options:** `filter`, `exclude_terms`, `weights`, `allow_typos`, `strict_syntax`, `default_operator`, `search_timeout_ms` and `limit`. Any other option of a search is refused, because it would change nothing.
 - **All of them, unless you set a `limit`.** `total_hits` always says how many documents match, so with fewer `ids` than that you do not have all. An answer that breaks off on the way is an error.
 - **Not ranked.** Numbers come in rising order, which databases look up fastest. Text IDs come in no order that means anything. For the best matches first, use `search`.
 - **What you get:** a `Float64Array` in TypeScript, an `array` in Python, a list of `int` in PHP and `[]uint64` in Go. Text IDs are lists of texts.
