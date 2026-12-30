@@ -956,9 +956,14 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
 
   test("omits highlight_escape_html when off and forwards true over GET and POST", async () => {
     const seen: Record<string, unknown>[] = [];
+    const seenStructured: Record<string, unknown>[] = [];
     const handler = createTalonHandler({
       search(_q, opts) {
         seen.push({ ...opts });
+        return { hits: [], total_hits: 0, total_hits_exact: true, took_ms: 0 };
+      },
+      searchStructured(req) {
+        seenStructured.push({ ...req });
         return { hits: [], total_hits: 0, total_hits_exact: true, took_ms: 0 };
       },
     });
@@ -993,6 +998,27 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
         )
       ).status,
     ).toBe(200);
+    // Structured POST: omitted and explicit false send no field; true forwards to searchStructured.
+    for (const payload of [
+      { query: { kind: "terms", terms: ["mug"] } },
+      { query: { kind: "terms", terms: ["mug"] }, highlight_escape_html: false },
+      { query: { kind: "terms", terms: ["mug"] }, highlight_escape_html: true },
+    ]) {
+      expect(
+        (
+          await handler(
+            new Request("http://localhost/search", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify(payload),
+            }),
+          )
+        ).status,
+      ).toBe(200);
+    }
+    expect("highlight_escape_html" in seenStructured[0]!).toBe(false);
+    expect("highlight_escape_html" in seenStructured[1]!).toBe(false);
+    expect(seenStructured[2]?.["highlight_escape_html"]).toBe(true);
 
     expect("highlight_escape_html" in seen[0]!).toBe(false);
     expect("highlight_escape_html" in seen[1]!).toBe(false);

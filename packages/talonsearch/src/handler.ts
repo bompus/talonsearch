@@ -403,6 +403,9 @@ export function createTalonHandler(
         for (const [name, off] of SWITCH_LIST) {
           shared[name] = parseBoolParam(name, params.get(name), off);
         }
+        if (!shared.highlight_escape_html) {
+          delete shared.highlight_escape_html;
+        }
         // After a space there is nothing to complete, and a trailing space ends a prefix_last_term word.
         simpleQuery = complete || shared.prefix_last_term ? rawQ : rawQ.trim();
         includeDocs = parseBoolParam("include_docs", params.get("include_docs"), false);
@@ -459,6 +462,9 @@ export function createTalonHandler(
         shared.default_operator = parseDefaultOperator(body["default_operator"]);
         for (const [name, off] of SWITCH_LIST) {
           shared[name] = parseStrictBoolField(name, body[name], off);
+        }
+        if (!shared.highlight_escape_html) {
+          delete shared.highlight_escape_html;
         }
         includeDocs = parseStrictBoolField("include_docs", body["include_docs"], false);
         // The index says what is wrong with one of these.
@@ -561,9 +567,6 @@ export function createTalonHandler(
           ...(includePrivate ? { include_private: true } : {}),
         });
         return jsonResponse(200, { completions }, corsOrigin);
-      }
-      if (!shared.highlight_escape_html) {
-        delete shared.highlight_escape_html;
       }
       const opts = {
         ...shared,
