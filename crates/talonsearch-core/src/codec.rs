@@ -1606,7 +1606,7 @@ mod tests {
             assert_eq!(out.capacity(), 0, "{} bytes", damaged.len());
         }
         let empty_packed = zstd::bulk::compress(b"", 1).unwrap();
-        assert!(unpack_part(&empty_packed).unwrap().is_empty());
+        assert_eq!(unpack_part(&empty_packed).unwrap(), b"");
         // One packed byte, and a size of 1 GiB or of 2^60 in 8 bytes.
         for size in [1u64 << 30, 1 << 60] {
             let mut lie = vec![0x28, 0xb5, 0x2f, 0xfd, 0xe0];

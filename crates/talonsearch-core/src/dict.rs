@@ -180,7 +180,6 @@ impl FrontCodedStrings {
 
     /// Validates front-coded blocks and computes `first_key_u64`, `last_key_u64`, and length bounds.
     fn try_rebuild_block_index(&mut self) -> io::Result<()> {
-        const MAX_FC_BLOCK_DECODED: usize = 64 * 1024 * 1024;
         let bad =
             || io::Error::new(io::ErrorKind::InvalidData, "front-coded dictionary is damaged");
         let nb = self.num_blocks();
@@ -201,9 +200,6 @@ impl FrontCodedStrings {
             let blk_cnt = (self.count as usize - base_id).min(FC_BLOCK);
             let mut r = self.data.get(self.block_offsets[blk] as usize..).ok_or_else(bad)?;
             let len0 = read_varint_stream(&mut r)? as usize;
-            if len0 > MAX_FC_BLOCK_DECODED {
-                return Err(bad());
-            }
             let k0 = r.split_off(..len0).ok_or_else(bad)?;
             let p0 = pack_prefix_u64(k0);
             self.first_key_u64.push(p0);
@@ -211,7 +207,6 @@ impl FrontCodedStrings {
             let n0 = len0.min(8);
             cur_prefix[..n0].copy_from_slice(&k0[..n0]);
             let mut prev_len = len0;
-            let mut block_decoded = len0;
             let mut min_l = len0.min(255) as u8;
             let mut max_l = len0.min(255) as u8;
             for _ in 1..blk_cnt {
@@ -227,10 +222,6 @@ impl FrontCodedStrings {
                     cur_prefix[end..8].fill(0);
                 }
                 let cur_len = shared.checked_add(slen).ok_or_else(bad)?;
-                block_decoded = block_decoded.checked_add(cur_len).ok_or_else(bad)?;
-                if block_decoded > MAX_FC_BLOCK_DECODED {
-                    return Err(bad());
-                }
                 prev_len = cur_len;
                 let full_len = cur_len.min(255) as u8;
                 min_l = min_l.min(full_len);
@@ -414,15 +405,50 @@ impl FrontCodedStrings {
         None
     }
 
-    pub fn decode_block(&self, blk: usize, out_bytes: &mut Vec<u8>, out_offsets: &mut Vec<u32>) {
+    /// Decodes a block into `out_bytes`/`out_offsets` if its expanded size fits in `max_bytes`
+    /// and `u32` offsets. Returns `false` without allocating if the block exceeds the budget.
+    pub fn decode_block(
+        &self,
+        blk: usize,
+        out_bytes: &mut Vec<u8>,
+        out_offsets: &mut Vec<u32>,
+        max_bytes: usize,
+    ) -> bool {
         out_bytes.clear();
         out_offsets.clear();
         let blk_start = blk * FC_BLOCK;
         let blk_cnt = (self.count as usize - blk_start).min(FC_BLOCK);
         if blk_cnt == 0 {
-            return;
+            return true;
         }
-        let mut c = self.block_offsets[blk] as usize;
+        let max_bytes = max_bytes.min(u32::MAX as usize);
+        let start = self.block_offsets[blk] as usize;
+        let mut scan = start;
+        let len0 = read_varint(&self.data, &mut scan) as usize;
+        if len0 > max_bytes {
+            return false;
+        }
+        scan += len0;
+        let mut total = len0;
+        for _ in 1..blk_cnt {
+            let shared = read_varint(&self.data, &mut scan) as usize;
+            let slen = read_varint(&self.data, &mut scan) as usize;
+            scan += slen;
+            let Some(word_len) = shared.checked_add(slen) else {
+                return false;
+            };
+            let Some(next_total) = total.checked_add(word_len) else {
+                return false;
+            };
+            if next_total > max_bytes {
+                return false;
+            }
+            total = next_total;
+        }
+        if out_bytes.try_reserve(total).is_err() {
+            return false;
+        }
+        let mut c = start;
         let len0 = read_varint(&self.data, &mut c) as usize;
         out_offsets.push(0);
         out_bytes.extend_from_slice(&self.data[c..c + len0]);
@@ -433,12 +459,42 @@ impl FrontCodedStrings {
             let shared = read_varint(&self.data, &mut c) as usize;
             let slen = read_varint(&self.data, &mut c) as usize;
             let prev_start = out_offsets[slot - 1] as usize;
-            out_bytes.reserve(shared + slen);
             out_bytes.extend_from_within(prev_start..prev_start + shared);
             out_bytes.extend_from_slice(&self.data[c..c + slen]);
             c += slen;
             out_offsets.push(out_bytes.len() as u32);
         }
+        true
+    }
+
+    /// Decodes a single entry `target_slot` within `blk` in place into `out_bytes` so oversized
+    /// front-coded blocks do not expand all 32 entries at once.
+    fn decode_one(&self, blk: usize, target_slot: usize, out_bytes: &mut Vec<u8>) -> bool {
+        out_bytes.clear();
+        let blk_start = blk * FC_BLOCK;
+        let blk_cnt = (self.count as usize - blk_start).min(FC_BLOCK);
+        if target_slot >= blk_cnt {
+            return false;
+        }
+        let mut c = self.block_offsets[blk] as usize;
+        let len0 = read_varint(&self.data, &mut c) as usize;
+        if out_bytes.try_reserve(len0).is_err() {
+            return false;
+        }
+        out_bytes.extend_from_slice(&self.data[c..c + len0]);
+        c += len0;
+        for _ in 1..=target_slot {
+            let shared = read_varint(&self.data, &mut c) as usize;
+            let slen = read_varint(&self.data, &mut c) as usize;
+            out_bytes.truncate(shared);
+            if out_bytes.try_reserve(slen).is_err() {
+                out_bytes.clear();
+                return false;
+            }
+            out_bytes.extend_from_slice(&self.data[c..c + slen]);
+            c += slen;
+        }
+        true
     }
 
     /// Scans blocks sequentially in `[blk_start..blk_end)` with a stack buffer, invoking
@@ -559,11 +615,20 @@ impl FrontCodedBlockCache {
 
     #[inline]
     pub fn get(&mut self, table: &FrontCodedStrings, id: u32) -> &str {
+        const MAX_CACHED_BLOCK_BYTES: usize = 4 * 1024 * 1024;
         let blk = (id as usize) / FC_BLOCK;
         let slot = (id as usize) % FC_BLOCK;
         if self.cached_blk != blk {
-            table.decode_block(blk, &mut self.bytes, &mut self.offsets);
-            self.cached_blk = blk;
+            if table.decode_block(blk, &mut self.bytes, &mut self.offsets, MAX_CACHED_BLOCK_BYTES) {
+                self.cached_blk = blk;
+            } else {
+                self.cached_blk = usize::MAX;
+                self.offsets.clear();
+                if !table.decode_one(blk, slot, &mut self.bytes) {
+                    return "";
+                }
+                return std::str::from_utf8(&self.bytes).unwrap_or("");
+            }
         }
         let s = self.offsets[slot] as usize;
         let e = self.offsets[slot + 1] as usize;
@@ -1289,5 +1354,20 @@ mod tests {
             vec![0x01, b'a', 0xff, 0xff, 0xff, 0xff, 0x07, 0x00],
         )
         .is_err());
+    }
+
+    #[test]
+    fn oversized_front_coded_block_decodes_on_demand_without_expanding_all_entries() {
+        // 32 entries sharing a 200 KiB prefix expand to > 6.4 MiB (> 4 MiB cache cap) if
+        // materialized together, yet must round-trip cleanly via on-demand decoding.
+        let prefix = "a".repeat(200 * 1024);
+        let words: Vec<String> = (0..FC_BLOCK).map(|i| format!("{prefix}{i:02}")).collect();
+        let (count, offsets, data) = FrontCodedStrings::encode_sorted(&words, words.len());
+        let table = FrontCodedStrings::try_from_raw(count, offsets, data).unwrap();
+        let mut cache = FrontCodedBlockCache::default();
+        for (i, want) in words.iter().enumerate() {
+            assert_eq!(cache.get(&table, i as u32), want.as_str());
+        }
+        assert!(cache.bytes.capacity() < 1024 * 1024);
     }
 }

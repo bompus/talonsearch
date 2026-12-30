@@ -3545,7 +3545,6 @@ impl MmapSegment {
             return Err(io::Error::new(io::ErrorKind::InvalidData, why));
         }
         stored.check_sums(&sums)?;
-        stored.validate_docids_perm()?;
         let open = |name| sums.file(index_dir, name);
         let (postings, positions) = (open("postings.bin")?, open("positions.bin")?);
         let title_postings = open("title_postings.bin")?;
@@ -4021,7 +4020,11 @@ impl StoredSegment {
     #[inline]
     pub fn doc_at_id_rank(&self, rank: usize) -> u32 {
         let p = self.docids_perm_offset + rank * 4;
-        u32::from_le_bytes(self.docids.number(p))
+        let doc = u32::from_le_bytes(self.docids.number(p));
+        if doc >= self.meta.doc_count {
+            self.docids.why("docids.bin permutation entry out of range").stop();
+        }
+        doc
     }
 
     #[inline]
