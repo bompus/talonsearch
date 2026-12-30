@@ -9,6 +9,19 @@ if [[ "${TMPDIR:-}" != */talon_check_* ]]; then
 fi
 cd "$(dirname "$0")/.."
 
+skip_build_pkg=0
+for arg in "$@"; do
+  case "$arg" in
+    --no-build-pkg)
+      skip_build_pkg=1
+      ;;
+    *)
+      echo "Unknown argument: $arg" >&2
+      exit 2
+      ;;
+  esac
+done
+
 # What runs in a browser has other types than the root. `bun run test:browsers` tests the package there.
 bun --check --tsconfig-override packages/talonsearch/tsconfig.browser.json
 bun --check --tsconfig-override bench/browser/tsconfig.json
@@ -63,6 +76,8 @@ if have go "Go client"; then
 fi
 
 if have node "Node-API package"; then
-  bun run build:pkg
+  if [[ "$skip_build_pkg" -eq 0 ]]; then
+    bun run build:pkg
+  fi
   node scripts/test-node-napi.mjs
 fi

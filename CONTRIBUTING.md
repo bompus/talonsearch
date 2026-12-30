@@ -29,13 +29,12 @@ bun run check
 2. `oxlint --deny-warnings .` (type-aware TypeScript lint)
 3. `bun --check --tsconfig-override tsconfig.json` (strict TypeScript type check)
 4. Shell key check, `shfmt -i 2 -bn -ci -d`, and `shellcheck` on tracked shell scripts
-5. `scripts/check-rust.sh` (`cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, plus `cargo check` for Windows and Clippy for Android and the browser when their respective targets are installed)
+5. `scripts/check-rust.sh` (`cargo fmt --check`, `cargo clippy --all-targets --locked -- -D warnings`, workspace tests via `cargo nextest` plus doctests when installed or `cargo test --locked` otherwise, plus `cargo check` for Windows and Clippy for Android and the browser when their respective targets are installed)
 6. `scripts/third-party-licenses.ts --check` (the licenses of the crates match `Cargo.lock`)
-7. `scripts/ensure-native.mjs` (checks the source stamp and builds missing or stale binaries in `target/release`. Matching quick builds also work. Without Cargo it can reuse existing binaries with a warning.)
-8. `scripts/check-clients.sh` (PHP, Python and Go clients, SQLite extension, Node-API package, type checks for the browser package and benchmarks, and type checks and tests for `docs/live`)
-9. `bench/check-benchmarked.mjs --docs` (figures in the README and docs match the recorded benchmark)
-10. `bench/render-charts.ts --check` (charts match it too)
-11. `bun test --timeout 30000 --parallel packages/talonsearch/test/ conformance/` (TypeScript client, hybrid sync, and conformance tests)
+7. `scripts/ensure-native.mjs --quick` (checks the source stamp and builds missing or stale quick binaries into `target/release`. Without Cargo it can reuse existing binaries with a warning. Use `bun run build:native` before benchmarking.)
+8. `bench/check-benchmarked.mjs --docs` (figures in the README and docs match the recorded benchmark)
+9. `bench/render-charts.ts --check` (charts match it too)
+10. `scripts/check-clients-and-tests.ts` (builds `packages/talonsearch/dist` once, then runs `scripts/check-clients.sh --no-build-pkg` for the PHP, Python and Go clients, SQLite extension, Node-API package, browser/benchmark type checks, and `docs/live` tests in parallel with `bun test --timeout 30000 --parallel packages/talonsearch/test/ conformance/`)
 
 The Rust, client and TypeScript tests and `bench:count` each run with a temporary folder of their own, `talon_check_<process number>_…`, which is removed when they end, fail or are stopped (`scripts/own-temp.ts`). So a test need not remove its files. After `kill -9`, and after Ctrl+C in `bun test`, the next run removes the folder and, on Linux, ends the programs that were left. The folder lies where `TMPDIR` says, otherwise in `/var/tmp`.
 

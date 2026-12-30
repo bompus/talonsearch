@@ -43,7 +43,12 @@ check_target x86_64-pc-windows-gnu check --workspace --all-targets
 check_target aarch64-linux-android clippy -p talonsearch-ffi --lib -- -D warnings
 check_target wasm32-unknown-unknown clippy --package talonsearch-wasm --no-deps -- -D warnings
 check_target wasm32-unknown-unknown clippy --package talonsearch-wasm --no-default-features --no-deps -- -D warnings
-"$CARGO_BIN" test --workspace --locked
+if "$CARGO_BIN" nextest --version >/dev/null 2>&1; then
+  "$CARGO_BIN" nextest run --workspace --locked
+  "$CARGO_BIN" test --workspace --doc --locked
+else
+  "$CARGO_BIN" test --workspace --locked
+fi
 # Elsewhere the servers use the system's allocator.
 case "$(uname -m)" in
   x86_64 | amd64 | aarch64 | arm64)
