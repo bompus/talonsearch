@@ -181,11 +181,13 @@ function defaultReply(asked: Asked): Told | undefined {
 
 const originalWorker = globalThis.Worker;
 const originalWasmInstance = WebAssembly.Instance;
+const originalFetch = globalThis.fetch;
 
 afterEach(() => {
   FakeWorker.instances = [];
   globalThis.Worker = originalWorker;
   WebAssembly.Instance = originalWasmInstance;
+  globalThis.fetch = originalFetch;
 });
 
 function installFakeWorker(): void {
@@ -258,6 +260,68 @@ describe("worker loader options (wasmUrl, workerUrl, wasmModule)", () => {
       expect(openB.wasmModule).toBe(mod);
     }
     b.close();
+
+    // Default workerUrl uses the static ./browser/browser-worker.js URL.
+    const c = await TalonBrowserIndex.createEmpty();
+    const workerC = FakeWorker.instances[2]!;
+    expect(workerC.url).toBeInstanceOf(URL);
+    expect(String(workerC.url)).toMatch(/\/browser\/browser-worker\.js$/);
+    c.close();
+  });
+
+  test("resolves relative wasmUrl against document.baseURI before location.href in worker and direct modes", async () => {
+    installFakeWorker();
+    const g = globalThis as Record<string, unknown>;
+    const hadDocument = Object.hasOwn(g, "document");
+    const prevDocument = g["document"];
+    const hadLocation = Object.hasOwn(g, "location");
+    const prevLocation = g["location"];
+    try {
+      g["document"] = { baseURI: "https://cdn.example.com/static/app/" };
+      g["location"] = { href: "https://app.example.com/docs/page.html" };
+
+      const w = await TalonBrowserIndex.createEmpty({ wasmUrl: "./talonsearch-en.abc.wasm" });
+      const openW = FakeWorker.instances[0]!.posted[0]!.data;
+      expect(openW.op).toBe("open");
+      if (openW.op === "open") {
+        expect(openW.wasmUrl).toBe("https://cdn.example.com/static/app/talonsearch-en.abc.wasm");
+      }
+      w.close();
+
+      // Direct mode resolves relative wasmUrl against document.baseURI too.
+      const fetched: string[] = [];
+      globalThis.fetch = ((input: string | URL | Request) => {
+        fetched.push(String(input));
+        return Promise.resolve(
+          new Response(EMPTY_WASM, { headers: { "content-type": "application/wasm" } }),
+        );
+      }) as typeof fetch;
+      await expect(
+        TalonBrowserIndex.createEmpty({ worker: false, wasmUrl: "./talonsearch-en.abc.wasm" }),
+      ).rejects.toMatchObject({ code: "engine_stopped" });
+      expect(fetched[0]).toBe("https://cdn.example.com/static/app/talonsearch-en.abc.wasm");
+
+      // Falls back to location.href when document is absent.
+      delete g["document"];
+      const w2 = await TalonBrowserIndex.createEmpty({ wasmUrl: "./talonsearch-en.def.wasm" });
+      const openW2 = FakeWorker.instances[1]!.posted[0]!.data;
+      expect(openW2.op).toBe("open");
+      if (openW2.op === "open") {
+        expect(openW2.wasmUrl).toBe("https://app.example.com/docs/talonsearch-en.def.wasm");
+      }
+      w2.close();
+    } finally {
+      if (hadDocument) {
+        g["document"] = prevDocument;
+      } else {
+        delete g["document"];
+      }
+      if (hadLocation) {
+        g["location"] = prevLocation;
+      } else {
+        delete g["location"];
+      }
+    }
   });
 });
 
@@ -406,14 +470,24 @@ describe("AbortSignal on TalonBrowserIndex queries", () => {
 });
 
 describe("main-thread mode (worker: false) with DirectBackend", () => {
-  function installFakeWasmEngine(): { commands: string[] } {
+  function installFakeWasmEngine(opts?: {
+    openAnswer?: { ok: boolean; code?: string; error?: string };
+    extraSlots?: number;
+    trapChanges?: boolean;
+    failSecondInstance?: boolean;
+  }): { commands: string[]; instances: () => number } {
     const encoder = new TextEncoder();
     const decoder = new TextDecoder();
     const commands: string[] = [];
+    let instanceCount = 0;
 
     class FakeInstance {
       readonly exports: Record<string, unknown>;
       constructor() {
+        const myIndex = ++instanceCount;
+        if (opts?.failSecondInstance && myIndex >= 2) {
+          throw new WebAssembly.RuntimeError("out of memory");
+        }
         const memory = new WebAssembly.Memory({ initial: 2 });
         let inputLen = 0;
         let answerLen = 0;
@@ -433,7 +507,7 @@ describe("main-thread mode (worker: false) with DirectBackend", () => {
             return 0;
           },
           open(): number {
-            return writeAnswer(encoder.encode(JSON.stringify({ ok: true })));
+            return writeAnswer(encoder.encode(JSON.stringify(opts?.openAnswer ?? { ok: true })));
           },
           run(): number {
             const text = readInput();
@@ -507,16 +581,21 @@ describe("main-thread mode (worker: false) with DirectBackend", () => {
           },
           answer_bytes: () => answerLen,
           documents: () => docs.size,
-          slots: () => docs.size,
+          slots: () => docs.size + (opts?.extraSlots ?? 0),
           note() {},
           clear_changes() {},
-          changes: () => writeAnswer(new Uint8Array()),
+          changes: () => {
+            if (opts?.trapChanges) {
+              throw new WebAssembly.RuntimeError("unreachable");
+            }
+            return writeAnswer(new Uint8Array());
+          },
         };
       }
     }
 
     WebAssembly.Instance = FakeInstance as unknown as typeof WebAssembly.Instance;
-    return { commands };
+    return { commands, instances: () => instanceCount };
   }
 
   test("runs createEmpty({ worker: false }) via wasmModule and wasmUrl without creating a Worker", async () => {
@@ -576,5 +655,98 @@ describe("main-thread mode (worker: false) with DirectBackend", () => {
     } finally {
       await server.stop(true);
     }
+  });
+
+  test("preserves engine_stopped on invalid WASM module and invalid_request on bad schema in direct and worker modes", async () => {
+    const emptyMod = new WebAssembly.Module(EMPTY_WASM);
+
+    // 1. Direct mode: EMPTY_WASM lacks exports -> code: "engine_stopped".
+    await expect(
+      TalonBrowserIndex.createEmpty({ worker: false, wasmModule: emptyMod }),
+    ).rejects.toMatchObject({ code: "engine_stopped" });
+
+    // 2. Worker mode (real browser-worker.ts): EMPTY_WASM -> code: "engine_stopped".
+    const g = globalThis as Record<string, unknown>;
+    const hadOnMessage = Object.hasOwn(g, "onmessage");
+    const prevOnMessage = g["onmessage"];
+    const hadPostMessage = Object.hasOwn(g, "postMessage");
+    const prevPostMessage = g["postMessage"];
+    try {
+      const workerModulePath = "../src/browser/browser-worker.ts";
+      await import(workerModulePath);
+      const sendToWorker = (asked: Asked): Promise<Told> =>
+        new Promise((resolve) => {
+          g["postMessage"] = (told: Told) => resolve(told);
+          (g["onmessage"] as (ev: { data: Asked }) => void)({ data: asked });
+        });
+
+      const badWasmReply = await sendToWorker({
+        id: 1,
+        op: "open",
+        name: undefined,
+        schema: undefined,
+        wasmModule: emptyMod,
+      });
+      expect(badWasmReply).toMatchObject({ id: 1, ok: false, code: "engine_stopped" });
+
+      // 3. Invalid schema preserves engine-reported code: "invalid_request" in both modes.
+      installFakeWasmEngine({
+        openAnswer: { ok: false, code: "invalid_request", error: "unknown field type `titel`" },
+      });
+      await expect(
+        TalonBrowserIndex.createEmpty({ worker: false, wasmModule: emptyMod }),
+      ).rejects.toMatchObject({
+        code: "invalid_request",
+        message: "unknown field type `titel`",
+      });
+      const badSchemaReply = await sendToWorker({
+        id: 2,
+        op: "open",
+        name: undefined,
+        schema: '{"fields":{"a":"titel"}}',
+        wasmModule: emptyMod,
+      });
+      expect(badSchemaReply).toEqual({
+        id: 2,
+        ok: false,
+        code: "invalid_request",
+        error: "unknown field type `titel`",
+      });
+    } finally {
+      if (hadOnMessage) {
+        g["onmessage"] = prevOnMessage;
+      } else {
+        delete g["onmessage"];
+      }
+      if (hadPostMessage) {
+        g["postMessage"] = prevPostMessage;
+      } else {
+        delete g["postMessage"];
+      }
+    }
+  });
+
+  test("propagates engine_stopped when source engine traps during DirectBackend rebuild, and backs off if only replacement fails", async () => {
+    const mod = new WebAssembly.Module(EMPTY_WASM);
+
+    // Source engine traps inside changes() during threshold-triggered #tidy() rebuild.
+    installFakeWasmEngine({ extraSlots: 1500, trapChanges: true });
+    const trapping = await TalonBrowserIndex.createEmpty({ worker: false, wasmModule: mod });
+    await expect(trapping.upsert({ id: 1, title: "Enamel mug" })).rejects.toMatchObject({
+      code: "engine_stopped",
+    });
+    await expect(trapping.search("mug")).rejects.toMatchObject({ code: "engine_stopped" });
+    await expect(trapping.stats()).rejects.toMatchObject({ code: "engine_stopped" });
+
+    // Replacement engine fails (e.g. OOM) while source engine stays usable -> backs off, write & reads succeed.
+    const { instances } = installFakeWasmEngine({ extraSlots: 1500, failSecondInstance: true });
+    const resilient = await TalonBrowserIndex.createEmpty({ worker: false, wasmModule: mod });
+    expect(await resilient.upsert({ id: 1, title: "Steel mug" })).toBe(1);
+    expect(instances()).toBe(2);
+    expect((await resilient.search("steel")).hits.map((h) => h.id)).toEqual([1]);
+    // Backoff prevents immediately retrying the failed rebuild on the next write.
+    expect(await resilient.upsert({ id: 2, title: "Camp mug" })).toBe(1);
+    expect(instances()).toBe(2);
+    resilient.close();
   });
 });

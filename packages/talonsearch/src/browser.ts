@@ -9,6 +9,7 @@ import {
   EngineStopped,
   needsAllStemmers,
   resolveWasmModule,
+  startEngine,
   WasmEngine,
 } from "./browser/wasm-engine.ts";
 import { readIds } from "./ids.ts";
@@ -122,8 +123,15 @@ function resolveUrl(url: string | URL): string {
   if (url instanceof URL) {
     return url.href;
   }
-  const base = (globalThis as { location?: { href?: unknown } }).location?.href;
-  const baseHref = typeof base === "string" ? base : undefined;
+  const g = globalThis as { document?: { baseURI?: unknown }; location?: { href?: unknown } };
+  const docBase = g.document?.baseURI;
+  const locHref = g.location?.href;
+  const baseHref =
+    typeof docBase === "string" && docBase.length > 0
+      ? docBase
+      : typeof locHref === "string" && locHref.length > 0
+        ? locHref
+        : undefined;
   try {
     return baseHref ? new URL(url, baseHref).href : new URL(url).href;
   } catch {
@@ -177,10 +185,10 @@ class IndexWorker implements IndexBackend {
   #closed: Error | undefined;
 
   constructor(workerUrl?: string | URL) {
-    this.#worker = new Worker(
-      workerUrl ?? new URL("./browser/browser-worker.js", import.meta.url),
-      { type: "module" },
-    );
+    this.#worker =
+      workerUrl !== undefined
+        ? new Worker(workerUrl, { type: "module" })
+        : new Worker(new URL("./browser/browser-worker.js", import.meta.url), { type: "module" });
     this.#worker.onmessage = ({ data }: MessageEvent<Told>) => {
       const waiting = this.#waiting.get(data.id);
       if (!waiting) {
@@ -282,7 +290,7 @@ class DirectBackend implements IndexBackend {
       },
     );
     const schemaText = schema ?? "";
-    const engine = new WasmEngine(module, schemaText);
+    const engine = startEngine(module, schemaText);
     return new DirectBackend(module, schemaText, engine);
   }
 
@@ -413,7 +421,10 @@ class DirectBackend implements IndexBackend {
       }
       this.#engine = next;
       this.#few = FEW;
-    } catch {
+    } catch (e) {
+      if (engine.isStopped) {
+        throw e;
+      }
       this.#few = 2 * inVain;
     }
   }

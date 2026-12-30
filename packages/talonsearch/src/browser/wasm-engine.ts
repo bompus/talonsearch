@@ -77,6 +77,20 @@ export async function resolveWasmModule(opts: {
   return loadEngine(opts.allStemmers);
 }
 
+/** Instantiates a `WasmEngine`, wrapping non-engine startup failures with `code: "engine_stopped"`. */
+export function startEngine(module: WebAssembly.Module, schema: string): WasmEngine {
+  try {
+    return new WasmEngine(module, schema);
+  } catch (e) {
+    if (e instanceof Error && "code" in e && typeof e.code === "string") {
+      throw e;
+    }
+    throw Object.assign(new Error(`the search engine did not start: ${String(e)}`, { cause: e }), {
+      code: "engine_stopped",
+    });
+  }
+}
+
 /** The engine in WebAssembly, with one index in its memory. */
 export class WasmEngine {
   readonly #exports: Exports;

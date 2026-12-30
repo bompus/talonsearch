@@ -6,6 +6,7 @@ import {
   loadEngine,
   needsAllStemmers,
   resolveWasmModule,
+  startEngine,
   WasmEngine,
 } from "./wasm-engine.ts";
 
@@ -112,7 +113,7 @@ class Index {
     );
     const index = new Index(module, allStemmers, customModule, name, schema ?? "");
     // Before anything is kept, as it checks the schema.
-    index.#engine = new WasmEngine(module, index.#schema);
+    index.#engine = startEngine(module, index.#schema);
     if (name !== undefined) {
       await index.#openKept(name, schema);
     }
