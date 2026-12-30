@@ -69,9 +69,13 @@ codegen-units = 16
 incremental = true
 
 # Keep debug assertions and overflow checks on while cutting heavy fuzz, memory, and snippet test runtimes.
+# Optimize dependencies at level 2 (cached in CI) and workspace crates at level 1 for faster PR rebuilds.
 [profile.test]
-opt-level = 2
+opt-level = 1
 debug = "line-tables-only"
+
+[profile.test.package."*"]
+opt-level = 2
 
 # Release-optimized profile retaining debug symbols for perf/flamegraph profiling.
 [profile.profiling]

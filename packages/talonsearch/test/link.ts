@@ -67,11 +67,17 @@ export interface Program {
 }
 
 /** Starts `talonsearch` or one of the followers beside it. */
-export function start(name: string, args: string[], cwd: string, url = ""): Program {
+export function start(
+  name: string,
+  args: string[],
+  cwd: string,
+  url = "",
+  extraEnv?: Record<string, string>,
+): Program {
   let log = "";
   const p = spawn(path.join(path.dirname(BIN), name + exe), args, {
     cwd,
-    env: { ...process.env, DATABASE_URL: url, MYSQL_URL: "" },
+    env: { ...process.env, DATABASE_URL: url, MYSQL_URL: "", ...extraEnv },
   });
   p.stdout.on("data", (c) => (log += String(c)));
   p.stderr.on("data", (c) => (log += String(c)));

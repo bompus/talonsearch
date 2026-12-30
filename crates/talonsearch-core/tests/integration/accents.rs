@@ -8,8 +8,7 @@ use talonsearch_core::{
     CompleteRequest, DocInput, FieldMask, IndexSchema, QueryKind, SearchRequest, TalonEngine,
 };
 
-#[path = "support/dir.rs"]
-mod dir;
+use crate::dir;
 use dir::TempDir;
 
 /// Calls `check` with the documents of these titles, numbered from 1, in memory, for a live reader, in

@@ -7,14 +7,11 @@ use talonsearch_core::{
     SearchHit, SearchRequest, SeveralIndexes, StemmerMode, TalonEngine,
 };
 
-#[path = "support/dir.rs"]
-mod dir;
+use crate::dir;
 use dir::TempDir;
 
-impl TempDir {
-    fn new(name: &str) -> Self {
-        Self::of("snip", name, false)
-    }
+fn temp_dir(name: &str) -> TempDir {
+    TempDir::of("snip", name, false)
 }
 
 fn doc(id: u64, title: &str, code: &str, body: &str) -> DocInput {
@@ -33,7 +30,7 @@ fn search_with(engine: &TalonEngine, query: &str, req: ParsedSearchRequest) -> V
 
 #[test]
 fn a_hit_has_its_title_and_a_piece_of_its_body_with_marks() {
-    let dir = TempDir::new("shape");
+    let dir = temp_dir("shape");
     let schema = IndexSchema {
         synonyms: vec![vec!["vacation".into(), "holiday".into()]].into(),
         ..IndexSchema::default()
@@ -132,7 +129,7 @@ fn a_hit_has_its_title_and_a_piece_of_its_body_with_marks() {
 
 #[test]
 fn a_caller_with_own_names_gets_the_title_under_the_same_name() {
-    let dir = TempDir::new("names");
+    let dir = temp_dir("names");
     let schema = serde_json::json!({
         "fields": { "name": "title", "description": "text", "tags": "text" },
     });
@@ -220,7 +217,7 @@ fn unmarked(marked: &str) -> String {
 
 #[test]
 fn random_searches_mark_pieces_of_the_texts_they_find() {
-    let dir = TempDir::new("random");
+    let dir = temp_dir("random");
     let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
     let mut dice = Dice(7);
     let docs: Vec<DocInput> =
@@ -326,7 +323,7 @@ fn with_marks(text: &str, fits: impl Fn(&str) -> bool) -> String {
 #[test]
 fn every_word_that_matches_is_marked_whole_however_its_accents_are_written() {
     for language in [StemmerMode::English, StemmerMode::German, StemmerMode::None] {
-        let dir = TempDir::new(&format!("accents_{language:?}"));
+        let dir = temp_dir(&format!("accents_{language:?}"));
         let schema = IndexSchema { language, ..IndexSchema::default() };
         let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();
         let mut dice = Dice(11);
@@ -386,7 +383,7 @@ fn every_word_that_matches_is_marked_whole_however_its_accents_are_written() {
 
 #[test]
 fn a_part_of_a_long_word_is_marked_with_all_its_accents() {
-    let dir = TempDir::new("parts");
+    let dir = temp_dir("parts");
     let schema = IndexSchema { language: StemmerMode::None, ..IndexSchema::default() };
     let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();
     // Longer than the snippet, or in a script without spaces.
@@ -427,7 +424,7 @@ fn a_part_of_a_long_word_is_marked_with_all_its_accents() {
 
 #[test]
 fn a_letter_in_html_is_found_and_marked_however_it_is_written() {
-    let dir = TempDir::new("html");
+    let dir = temp_dir("html");
     let schema = serde_json::json!({ "fields": { "body": "html" } });
     let engine =
         TalonEngine::create_empty(&dir.0, serde_json::from_value(schema).unwrap()).unwrap();
@@ -473,7 +470,7 @@ fn typed(query: &str) -> QueryKind {
 
 /// Runs `check` with `docs` in memory, and then in a segment.
 fn in_memory_and_saved(name: &str, docs: &[DocInput], check: impl Fn(&TalonEngine)) {
-    let dir = TempDir::new(name);
+    let dir = temp_dir(name);
     let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
     engine.upsert_batch_live(docs.to_vec()).unwrap();
     check(&engine);

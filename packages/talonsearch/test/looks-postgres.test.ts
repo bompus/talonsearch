@@ -37,7 +37,7 @@ describe.skipIf(!PG_BIN)("PostgreSQL, once a minute", () => {
         .map((d) => d["title"])
         .toSorted()
         .join();
-    const p = start("talonsearch", ["serve"], dir, url);
+    const p = start("talonsearch", ["serve"], dir, url, { TALONSEARCH_PG_LOOK_MS: "500" });
     const has = (index: string, wanted: string): Promise<boolean> =>
       until(p.log, async () => titles(index) === wanted, 90);
     try {

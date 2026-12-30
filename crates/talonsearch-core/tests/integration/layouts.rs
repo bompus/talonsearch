@@ -31,14 +31,11 @@ const FAMILIES: [&[&str]; 15] = [
     &["queue", "queues", "queued", "queuing"],
 ];
 
-#[path = "support/dir.rs"]
-mod dir;
+use crate::dir;
 use dir::TempDir;
 
-impl TempDir {
-    fn new(name: &str) -> Self {
-        Self::of("layouts", name, false)
-    }
+fn temp_dir(name: &str) -> TempDir {
+    TempDir::of("layouts", name, false)
 }
 
 struct Rng(u64);
@@ -275,7 +272,7 @@ struct Layouts {
 impl Layouts {
     fn of(rng: &mut Rng, seed: u64, docs: &[DocInput]) -> Self {
         let dirs = ["one", "several", "mixed", "memory", "merged"]
-            .map(|name| TempDir::new(&format!("{seed}_{name}")));
+            .map(|name| temp_dir(&format!("{seed}_{name}")));
         let parts = 2 + rng.below(6);
         let several = split(rng, docs, parts);
         let (saved, live) = several.split_at(1 + rng.below(parts - 1));
@@ -462,7 +459,7 @@ fn taken_for(eng: &TalonEngine, query: &str, tenant_id: Option<u32>) -> Vec<Stri
 /// Most documents with `castle` are ones that the search does not want.
 #[test]
 fn excluded_words_count_when_a_word_is_corrected() {
-    let dir = TempDir::new("excluded");
+    let dir = temp_dir("excluded");
     let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
     let doc = |id: u64| {
         let title = if id <= 90 { "horse castle storm" } else { "horse cattle" };
@@ -508,7 +505,7 @@ fn the_other_words_choose_among_the_words_near_a_misspelled_one() {
         ..DocInput::default()
     };
     let docs: Vec<DocInput> = (1..).zip(texts).map(doc).collect();
-    let dir = TempDir::new("others");
+    let dir = temp_dir("others");
     let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
     for flush in [false, true] {
         engine.upsert_batch_live(docs.clone()).unwrap();
@@ -598,7 +595,7 @@ fn a_suggestion_is_the_search_as_typed_with_the_words_replaced() {
         ..DocInput::default()
     };
     let docs: Vec<DocInput> = (1..).zip(texts).map(doc).collect();
-    let dir = TempDir::new("suggest");
+    let dir = temp_dir("suggest");
     let synonyms = vec![vec!["purchase".to_owned(), "acquisition".to_owned()]];
     let schema = IndexSchema { synonyms: synonyms.into(), ..IndexSchema::default() };
     let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();
@@ -664,7 +661,7 @@ fn a_suggestion_is_the_search_as_typed_with_the_words_replaced() {
 
 #[test]
 fn a_prefix_finds_a_word_after_thousands_of_others() {
-    let dir = TempDir::new("prefix");
+    let dir = temp_dir("prefix");
     let doc = |id, tenant_id, title: &str, body: String| DocInput {
         id,
         tenant_id,
@@ -700,7 +697,7 @@ fn a_prefix_finds_a_word_after_thousands_of_others() {
 #[test]
 fn words_sorted_by_id_score_one_everywhere() {
     let docs = corpus(&mut Rng(7), 40, 300);
-    let dir = TempDir::new("sorted");
+    let dir = temp_dir("sorted");
     let (saved, live) = docs.split_at(20);
     let eng = index(&dir, &[saved.to_vec()], live);
     let req = SearchRequest {
@@ -741,7 +738,7 @@ fn tied(rng: &mut Rng, id: u64, tenants: usize) -> DocInput {
 fn check_ties(seed: u64, docs: usize, tenants: usize, parts: usize, live: usize, every: usize) {
     let mut rng = Rng(seed);
     let docs: Vec<DocInput> = (1..=docs as u64).map(|id| tied(&mut rng, id, tenants)).collect();
-    let dir = TempDir::new(&format!("ties_{seed}_{parts}_{live}"));
+    let dir = temp_dir(&format!("ties_{seed}_{parts}_{live}"));
     let (saved, in_memory) = docs.split_at(if parts == 0 { 0 } else { docs.len() - live });
     let parts = if parts == 0 { Vec::new() } else { split(&mut rng, saved, parts) };
     let eng = index(&dir, &parts, in_memory);
@@ -910,7 +907,7 @@ fn completions_show_nothing_that_only_others_have() {
         ..DocInput::default()
     };
     let docs: Vec<DocInput> = (1..).zip(texts).map(doc).collect();
-    let dir = TempDir::new("complete");
+    let dir = temp_dir("complete");
     let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
     for flush in [false, true] {
         engine.upsert_batch_live(docs.clone()).unwrap();
@@ -968,7 +965,7 @@ fn completes_in_a_large_segment() {
         title: "common cobweb rarity".into(),
         ..DocInput::default()
     }));
-    let dir = TempDir::new("large");
+    let dir = temp_dir("large");
     let engine = index(&dir, &[docs], &[]);
     let of = |q: &str, tenant| {
         complete(&engine, q, &FilterSpec { tenant_id: tenant, ..FilterSpec::default() }, 4)
@@ -988,7 +985,7 @@ fn completes_in_a_large_segment() {
 
 #[test]
 fn completes_to_a_form_that_only_new_documents_have() {
-    let dir = TempDir::new("forms");
+    let dir = temp_dir("forms");
     let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
     let doc = |id, title: &str| DocInput { id, title: title.into(), ..DocInput::default() };
     engine.upsert_batch_live((1..9).map(|id| doc(id, "policy")).collect()).unwrap();
@@ -999,7 +996,7 @@ fn completes_to_a_form_that_only_new_documents_have() {
 
 #[test]
 fn completes_until_a_word_is_typed_in_full() {
-    let dir = TempDir::new("until");
+    let dir = temp_dir("until");
     let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
     let words = "using making hoping caring writing studying copying running changing policies \
                  capability possibilities dying lying skies analyses antennae appendices bacteria calves children \
@@ -1026,7 +1023,7 @@ fn completes_until_a_word_is_typed_in_full() {
 /// `men` has the stem `man`, but no longer word that starts with `men` has one that starts with it.
 #[test]
 fn completes_past_an_irregular_plural() {
-    let dir = TempDir::new("past");
+    let dir = temp_dir("past");
     let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
     let common =
         "many manage manner manual manufacture mandate manifest manipulate mankind mansion \
@@ -1049,7 +1046,7 @@ fn completes_past_an_irregular_plural() {
 /// `polici` is the stem of `policy` too, which does not start with it.
 #[test]
 fn counts_the_same_documents_in_memory_and_on_disk() {
-    let dir = TempDir::new("counts");
+    let dir = temp_dir("counts");
     let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
     let mut ids = 1..;
     let mut add = |words: &[(usize, &str)]| {
@@ -1068,7 +1065,7 @@ fn counts_the_same_documents_in_memory_and_on_disk() {
 /// segment, here every other one of a customer who comes first or last in it.
 #[test]
 fn estimates_a_word_within_what_the_filter_allows() {
-    let dir = TempDir::new("spans");
+    let dir = temp_dir("spans");
     let segment = |word: &str, mine: u64, others: u32, first_id: u64| -> Vec<DocInput> {
         let doc = |i: u64| {
             let is_open = i < mine && i % 2 == 0;
@@ -1092,7 +1089,7 @@ fn estimates_a_word_within_what_the_filter_allows() {
 /// A word that stands in the first documents of a segment only is not taken for one of all.
 #[test]
 fn estimates_no_word_above_what_there_is() {
-    let dir = TempDir::new("cluster");
+    let dir = temp_dir("cluster");
     let doc = |i: u64| {
         let word = if i < 300 { "cobalt" } else { "filler" };
         let title = if i % 50 == 0 { format!("{word} cotton") } else { word.to_owned() };
@@ -1105,7 +1102,7 @@ fn estimates_no_word_above_what_there_is() {
 /// Thousands of documents that do not count come first.
 #[test]
 fn completes_after_many_documents_that_do_not_count() {
-    let dir = TempDir::new("after");
+    let dir = temp_dir("after");
     let doc = |i: u64| DocInput {
         id: i + 1,
         status: if i < 5000 { "archived".into() } else { "open".into() },
@@ -1122,7 +1119,7 @@ fn completes_after_many_documents_that_do_not_count() {
 
 #[test]
 fn completes_no_word_of_absurd_length() {
-    let dir = TempDir::new("long");
+    let dir = temp_dir("long");
     let word = |n: usize| format!("{}ing", "ab".repeat(n));
     let docs = [30, 200].map(|n| DocInput { id: n as u64, title: word(n), ..DocInput::default() });
     let engine = index(&dir, &[docs.to_vec()], &[]);
@@ -1136,7 +1133,7 @@ fn completes_no_word_of_absurd_length() {
 
 #[test]
 fn completes_words_whose_stem_starts_otherwise() {
-    let dir = TempDir::new("german");
+    let dir = temp_dir("german");
     let german = IndexSchema { language: StemmerMode::German, ..IndexSchema::default() };
     let engine = TalonEngine::create_empty(&dir.0, german).unwrap();
     let title = "Häuser und Gärten".to_owned();
@@ -1154,7 +1151,7 @@ fn completes_words_whose_stem_starts_otherwise() {
 /// A prefix, a part or a typo stands for words, and these are what is marked and explained.
 #[test]
 fn a_pattern_marks_and_explains_the_words_it_stands_for() {
-    let dir = TempDir::new("marks");
+    let dir = temp_dir("marks");
     let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
     let doc = |id: u64, title: &str, body: &str| DocInput {
         id,
@@ -1221,7 +1218,7 @@ fn a_pattern_marks_and_explains_the_words_it_stands_for() {
 /// The scores of the words explained add up to that of the hit.
 #[test]
 fn an_explanation_counts_what_the_search_counts() {
-    let dir = TempDir::new("adds_up");
+    let dir = temp_dir("adds_up");
     let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
     let texts = [
         ("cat", "bat"),
@@ -1278,7 +1275,7 @@ fn an_explanation_counts_what_the_search_counts() {
 
 #[test]
 fn an_irregular_plural_finds_its_singular_and_the_other_way() {
-    let dir = TempDir::new("plurals");
+    let dir = temp_dir("plurals");
     let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
     let titles = ["The child sleeps", "Two children sleep", "Childish"];
     let docs = titles.iter().zip(1..).map(|(t, id)| DocInput {
@@ -1332,7 +1329,7 @@ fn a_customer_gets_the_scores_of_an_index_of_their_own() {
     };
     let own = |name: &str, docs: &[DocInput]| {
         [0, 1, 2].map(|c| {
-            let dir = TempDir::new(&format!("own_{name}_{c}"));
+            let dir = temp_dir(&format!("own_{name}_{c}"));
             let eng = index(&dir, &[theirs(docs, c)], &[]);
             (eng, dir)
         })
@@ -1404,7 +1401,7 @@ fn a_sync_deletes_only_in_its_scope() {
         let mut rng = Rng(300 + n as u64);
         let docs = corpus(&mut rng, 240, 12);
         let (saved, live) = docs.split_at(180);
-        let dir = TempDir::new(&format!("sync_scope_{n}"));
+        let dir = temp_dir(&format!("sync_scope_{n}"));
         let eng = index(&dir, &split(&mut rng, saved, 3), live);
         // 1 to 30 are replaced, most by one elsewhere; 31 to 40 and 200 to 204 are deleted.
         let moved = corpus(&mut rng, 30, 12);
@@ -1437,7 +1434,7 @@ fn a_sync_deletes_only_in_its_scope() {
 #[test]
 fn the_log_is_read_in_the_order_it_was_written() {
     let mut rng = Rng(23);
-    let dir = TempDir::new("log_order");
+    let dir = temp_dir("log_order");
     let eng = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
     let mut left: BTreeMap<u64, DocInput> = BTreeMap::new();
     // 5,000 changes of 700 documents, so that most are changed several times within one part.
@@ -1486,7 +1483,7 @@ fn a_merge_keeps_every_document_whole() {
         d.key = format!("key {}", d.id);
         d.extra = format!("{{\"n\":{}}}", d.id);
     }
-    let dir = TempDir::new("merge_whole");
+    let dir = temp_dir("merge_whole");
     let eng = index(&dir, &split(&mut rng, &docs, 5), &[]);
     let mut left: BTreeMap<u64, DocInput> = docs.iter().map(|d| (d.id, d.clone())).collect();
     // Newer copies, some of another customer, in memory and in a segment of their own.
@@ -1558,7 +1555,7 @@ fn counts_and_orders_of_common_words_come_from_the_documents() {
         ("common_several", docs.clone(), 5, 700),
         ("common_memory", docs.clone(), 1, 1_990),
     ] {
-        let dir = TempDir::new(name);
+        let dir = temp_dir(name);
         let (saved, in_memory) = docs.split_at(docs.len() - live);
         let eng = index(&dir, &split(&mut rng, saved, parts), in_memory);
         let mut now: BTreeMap<u64, DocInput> = docs.iter().map(|d| (d.id, d.clone())).collect();

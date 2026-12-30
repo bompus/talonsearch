@@ -7,14 +7,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use talonsearch_core::{DocInput, IndexSchema, Mapped, StoredDocs, TalonEngine};
 
-#[path = "support/dir.rs"]
-mod dir;
+use crate::dir;
 use dir::TempDir;
 
-impl TempDir {
-    fn new(name: &str) -> Self {
-        Self::of("export", name, true)
-    }
+fn temp_dir(name: &str) -> TempDir {
+    TempDir::of("export", name, true)
 }
 
 fn copy(from: &Path, to: &Path) {
@@ -77,7 +74,7 @@ fn documents_of(format: &Path) -> Vec<DocInput> {
 
 #[test]
 fn an_index_of_every_earlier_format_gives_its_documents_to_a_new_one() {
-    let dir = TempDir::new("formats");
+    let dir = temp_dir("formats");
     let mut tried = 0;
     for entry in fs::read_dir(formats()).unwrap() {
         let format = entry.unwrap().path();
@@ -148,7 +145,7 @@ fn make(dir: &Path) -> TalonEngine {
 
 #[test]
 fn every_document_comes_out_once_in_its_last_version_while_a_program_has_it_open() {
-    let dir = TempDir::new("open");
+    let dir = temp_dir("open");
     let eng = make(&dir.0);
     let (docs, errors) = read(&dir.0);
     assert_eq!(errors, [""; 0]);
@@ -175,7 +172,7 @@ fn every_document_comes_out_once_in_its_last_version_while_a_program_has_it_open
 /// Each write puts one number into all documents, so a mix of two moments would show.
 #[test]
 fn it_is_one_moment_of_an_index_that_is_written_to() {
-    let dir = TempDir::new("moment");
+    let dir = temp_dir("moment");
     let eng = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
     let write = |round: u32| {
         let doc = |id| DocInput { id, year: round, ..DocInput::default() };
@@ -219,7 +216,7 @@ fn it_is_one_moment_of_an_index_that_is_written_to() {
 
 #[test]
 fn a_damaged_document_is_named_and_the_rest_comes_out() {
-    let dir = TempDir::new("damaged");
+    let dir = temp_dir("damaged");
     let whole = dir.0.join("whole");
     drop(make(&whole));
     let (want, _) = read(&whole);
@@ -261,7 +258,7 @@ fn a_damaged_document_is_named_and_the_rest_comes_out() {
 
 #[test]
 fn a_damaged_file_costs_only_its_own_documents() {
-    let dir = TempDir::new("files");
+    let dir = temp_dir("files");
     let whole = dir.0.join("whole");
     drop(make(&whole));
     let (want, _) = read(&whole);
@@ -329,7 +326,7 @@ fn a_damaged_file_costs_only_its_own_documents() {
 /// The checksums find what looks right: a letter in a text, an ID, a number in a list.
 #[test]
 fn one_wrong_byte_in_any_file_is_named_and_no_wrong_document_comes_out() {
-    let dir = TempDir::new("bytes");
+    let dir = temp_dir("bytes");
     let whole = dir.0.join("whole");
     drop(make(&whole));
     let (want, _) = read(&whole);
@@ -384,7 +381,7 @@ fn one_wrong_byte_in_any_file_is_named_and_no_wrong_document_comes_out() {
 /// The log has one write of three documents, and nothing behind it.
 #[test]
 fn the_end_of_the_log_is_missed_when_it_is_damaged_or_gone() {
-    let dir = TempDir::new("log");
+    let dir = temp_dir("log");
     let eng = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
     let doc = |id| DocInput { id, title: format!("title {id}"), ..DocInput::default() };
     eng.upsert(vec![doc(1), doc(2), doc(3)]).unwrap();
@@ -414,7 +411,7 @@ fn the_end_of_the_log_is_missed_when_it_is_damaged_or_gone() {
 /// was stopped, which is no loss, or damage, which is one.
 #[test]
 fn a_broken_end_of_the_log_is_named_when_nobody_knows_whether_it_is_a_loss() {
-    let dir = TempDir::new("unsure");
+    let dir = temp_dir("unsure");
     let index = dir.0.join("index");
     let eng = TalonEngine::create_empty(&index, IndexSchema::default()).unwrap();
     let doc = |id| DocInput { id, title: format!("title {id}"), ..DocInput::default() };
@@ -475,7 +472,7 @@ fn a_broken_end_of_the_log_is_named_when_nobody_knows_whether_it_is_a_loss() {
 /// The length of a change says where the next one begins.
 #[test]
 fn a_change_with_a_wrong_length_costs_only_itself() {
-    let dir = TempDir::new("length");
+    let dir = temp_dir("length");
     let eng = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
     let doc = |id| DocInput { id, title: format!("title {id}"), ..DocInput::default() };
     for id in 1..=5 {
@@ -500,7 +497,7 @@ fn a_change_with_a_wrong_length_costs_only_itself() {
 /// The text of two fields is only known by what was sent for each.
 #[test]
 fn a_document_that_the_settings_cannot_give_is_written_and_named() {
-    let dir = TempDir::new("contradicts");
+    let dir = temp_dir("contradicts");
     let schema = serde_json::json!({ "fields": { "name": "text", "notes": "text" } });
     let eng = TalonEngine::create_empty(&dir.0, serde_json::from_value(schema).unwrap()).unwrap();
     let doc = |id, body: &str| DocInput {
@@ -521,7 +518,7 @@ fn a_document_that_the_settings_cannot_give_is_written_and_named() {
 /// file that a filter reads.
 #[test]
 fn own_fields_come_out_as_they_were_sent_and_do_not_need_their_file() {
-    let dir = TempDir::new("own");
+    let dir = temp_dir("own");
     let schema = serde_json::json!({ "fields": {
         "price": "number", "brand": "filter", "at": "date", "new": "filter"
     } });
@@ -587,7 +584,7 @@ fn own_fields_come_out_as_they_were_sent_and_do_not_need_their_file() {
 
 #[test]
 fn says_when_it_cannot_read_an_index_at_all() {
-    let dir = TempDir::new("none");
+    let dir = temp_dir("none");
     let error = StoredDocs::open(&dir.0).unwrap_err().to_string();
     assert!(error.contains("there is no index in"), "{error}");
     drop(make(&dir.0));
@@ -604,7 +601,7 @@ fn says_when_it_cannot_read_an_index_at_all() {
 /// A Rust program can write the JSON of `extra` over several lines. A line of the file is still one document.
 #[test]
 fn values_with_line_breaks_between_them_stay_on_one_line() {
-    let tmp = TempDir::new("line_breaks");
+    let tmp = temp_dir("line_breaks");
     let fields = r#"{"fields": {"id": "id", "title": "title", "brand": "filter", "more": "keep"}}"#;
     let schema: IndexSchema = serde_json::from_str(fields).unwrap();
     let path = tmp.0.join("index");

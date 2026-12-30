@@ -9,14 +9,11 @@ use talonsearch_core::parser::parse_query;
 use talonsearch_core::shm::ShmWriter;
 use talonsearch_core::{DocInput, IndexSchema, SearchRequest, TalonEngine};
 
-#[path = "support/dir.rs"]
-mod dir;
+use crate::dir;
 use dir::TempDir;
 
-impl TempDir {
-    fn new(name: &str) -> Self {
-        Self::of("maint", name, false)
-    }
+fn temp_dir(name: &str) -> TempDir {
+    TempDir::of("maint", name, false)
 }
 
 fn doc(id: u64, version: u64) -> DocInput {
@@ -64,7 +61,7 @@ fn check(eng: &TalonEngine, want: &BTreeMap<u64, u64>, ids: u64) {
 
 #[test]
 fn a_crash_between_the_new_segment_and_the_new_log_loses_nothing() {
-    let dir = TempDir::new("crash");
+    let dir = temp_dir("crash");
     let eng = open(&dir.0);
     eng.upsert((0..50).map(|i| doc(i, 1)).collect()).unwrap();
     eng.flush_l0(1).unwrap();
@@ -104,7 +101,7 @@ fn a_crash_between_the_new_segment_and_the_new_log_loses_nothing() {
 fn writes_flushes_merges_and_readers_run_together() {
     const KEPT: u64 = 40;
     const IDS: u64 = 400;
-    let dir = TempDir::new("together");
+    let dir = temp_dir("together");
     let eng = open(&dir.0);
     eng.upsert((0..KEPT).map(|i| doc(i, 1)).collect()).unwrap();
     let live = TalonEngine::open_read_only_live(&dir.0).unwrap();
@@ -189,7 +186,7 @@ fn writes_flushes_merges_and_readers_run_together() {
 /// Enough small writes to start the background jobs, then a close while they may be running.
 #[test]
 fn background_jobs_move_documents_out_of_memory() {
-    let dir = TempDir::new("background");
+    let dir = temp_dir("background");
     let eng = open(&dir.0);
     let mut want = BTreeMap::new();
     for v in 0..70u64 {
@@ -226,7 +223,7 @@ fn background_jobs_move_documents_out_of_memory() {
 /// A process or a computer can stop at any byte of a write. Then none of that write may be left.
 #[test]
 fn a_write_that_was_stopped_halfway_is_gone_as_a_whole() {
-    let dir = TempDir::new("halves");
+    let dir = temp_dir("halves");
     let from = dir.0.join("from");
     let eng = open(&from);
     let state = |eng: &TalonEngine| -> Vec<Option<u64>> {
@@ -295,7 +292,7 @@ fn a_write_that_was_stopped_halfway_is_gone_as_a_whole() {
 /// opened before the writer has seen that length, and the log can reach it again with other writes.
 #[test]
 fn a_reader_from_before_the_writer_sees_what_replaces_lost_writes() {
-    let dir = TempDir::new("shorter");
+    let dir = temp_dir("shorter");
     let log = dir.0.join("l0.wal");
     for (kept, later) in [(1, 1), (1, 2), (0, 2), (0, 3)] {
         let _ = fs::remove_dir_all(&dir.0);
@@ -331,7 +328,7 @@ fn a_reader_from_before_the_writer_sees_what_replaces_lost_writes() {
 /// a position in the new one.
 #[test]
 fn a_reader_opened_during_a_stalled_flush_sees_later_writes() {
-    let dir = TempDir::new("stalled");
+    let dir = temp_dir("stalled");
     let eng = open(&dir.0);
     eng.upsert_live(doc(1, 1)).unwrap();
     let wal = dir.0.join("l0.wal");
@@ -352,7 +349,7 @@ fn a_reader_opened_during_a_stalled_flush_sees_later_writes() {
 
 #[test]
 fn a_reader_catches_up_with_a_writer_that_stopped_before_publishing() {
-    let dir = TempDir::new("missed");
+    let dir = temp_dir("missed");
     let eng = open(&dir.0);
     eng.upsert_live(doc(1, 1)).unwrap();
     let live = TalonEngine::open_read_only_live(&dir.0).unwrap();
@@ -368,7 +365,7 @@ fn a_reader_catches_up_with_a_writer_that_stopped_before_publishing() {
 
 #[test]
 fn a_failed_background_flush_is_tried_again() {
-    let dir = TempDir::new("failed");
+    let dir = temp_dir("failed");
     let eng = open(&dir.0);
     // The flush cannot create its WAL while a directory has the name.
     let blocker = dir.0.join("l0.wal.tmp");

@@ -29,7 +29,8 @@ describe.skipIf(!PG_BIN)("PostgreSQL, from a standby", () => {
     });
     return { a, b, dir };
   };
-  const serve = (dir: string, url: string): Program => start("talonsearch", ["serve"], dir, url);
+  const serve = (dir: string, url: string): Program =>
+    start("talonsearch", ["serve"], dir, url, { TALONSEARCH_PG_LOOK_MS: "500" });
   const times = (p: Program, text: string): number => p.log().split(text).length - 1;
   /** A new slot waits for snapshots, which an idle primary writes seldom. */
   const ready = (p: Program, a?: Server, count = 1) =>

@@ -9,14 +9,11 @@ use talonsearch_core::{
     DocInput, FilterSpec, IndexSchema, Mapped, SearchBody, SearchResponse, TalonEngine,
 };
 
-#[path = "support/dir.rs"]
-mod dir;
+use crate::dir;
 use dir::TempDir;
 
-impl TempDir {
-    fn new(name: &str) -> Self {
-        Self::of("ingest", name, true)
-    }
+fn temp_dir(name: &str) -> TempDir {
+    TempDir::of("ingest", name, true)
 }
 
 fn products() -> IndexSchema {
@@ -75,7 +72,7 @@ fn mug() -> Value {
 
 #[test]
 fn a_stored_number_comes_back_with_all_its_digits() {
-    let dir = TempDir::new("digits");
+    let dir = temp_dir("digits");
     let schema = serde_json::from_value(json!({ "fields": { "n": "keep" } })).unwrap();
     let eng = TalonEngine::create_empty(&dir.0, schema).unwrap();
     let docs = r#"[{ "id": 1, "n": 920525.4452405323 }, { "id": 2, "n": 0.1234567890123456 }]"#;
@@ -95,7 +92,7 @@ fn xxh64_matches_reference_vectors() {
 
 #[test]
 fn mapped_documents_round_trip_through_wal_segments_and_compaction() {
-    let dir = TempDir::new("roundtrip");
+    let dir = temp_dir("roundtrip");
     let eng = TalonEngine::open_or_create(&dir.0, products()).unwrap();
     upsert(&eng, &mug()).unwrap();
     assert_eq!(get(&eng, UUID), mug());
@@ -127,7 +124,7 @@ fn mapped_documents_round_trip_through_wal_segments_and_compaction() {
 
 #[test]
 fn string_ids_belong_to_their_hits_wherever_documents_are() {
-    let dir = TempDir::new("hit_keys");
+    let dir = temp_dir("hit_keys");
     let eng = TalonEngine::open_or_create(&dir.0, products()).unwrap();
     let row = |i: u32, version: u32| json!({"sku_id": format!("sku-{i}"), "name": format!("Mug v{version} n{i}"), "summary": format!("text {i}")});
     // Two segments and memory. Each part replaces a third of the one before.
@@ -183,7 +180,7 @@ fn a_large_batch_replaces_every_older_copy_wherever_it_is() {
     for id_word in ["id", "text_id"] {
         // IDs in a row, with gaps, and (as strings, by their hash) in no order.
         for step in [1u64, 3] {
-            let dir = TempDir::new(&format!("replace_{id_word}_{step}"));
+            let dir = temp_dir(&format!("replace_{id_word}_{step}"));
             let fields = json!({ "id": id_word, "title": "title" });
             let schema = serde_json::from_value(json!({ "fields": fields })).unwrap();
             let eng = TalonEngine::open_or_create(&dir.0, schema).unwrap();
@@ -209,7 +206,7 @@ fn a_large_batch_replaces_every_older_copy_wherever_it_is() {
 
 #[test]
 fn many_documents_come_back_in_the_order_asked_for_wherever_they_are() {
-    let dir = TempDir::new("get_docs");
+    let dir = temp_dir("get_docs");
     let eng = TalonEngine::create_empty(&dir.0.join("index"), IndexSchema::default()).unwrap();
     let write = |ids: std::ops::Range<u64>, round: &str| {
         // Tenants take turns, so that IDs in order are not in the order of the stored blocks.
@@ -245,7 +242,7 @@ fn many_documents_come_back_in_the_order_asked_for_wherever_they_are() {
 
 #[test]
 fn update_changes_only_the_fields_sent() {
-    let dir = TempDir::new("update");
+    let dir = temp_dir("update");
     let eng = TalonEngine::open_or_create(&dir.0, products()).unwrap();
     upsert(&eng, &mug()).unwrap();
     eng.flush_l0(1).unwrap();
@@ -272,7 +269,7 @@ fn update_changes_only_the_fields_sent() {
 
 #[test]
 fn an_update_of_one_field_keeps_the_others_of_its_group() {
-    let dir = TempDir::new("joined");
+    let dir = temp_dir("joined");
     let schema = r#"{"fields": {"summary": "text", "notes": "text"}}"#;
     let schema: IndexSchema = serde_json::from_str(schema).unwrap();
     let eng = TalonEngine::open_or_create(&dir.0, schema).unwrap();
@@ -284,7 +281,7 @@ fn an_update_of_one_field_keeps_the_others_of_its_group() {
 
 #[test]
 fn a_customer_comes_back_as_it_was_sent_and_never_unasked() {
-    let dir = TempDir::new("customers");
+    let dir = temp_dir("customers");
     let eng = TalonEngine::open_or_create(&dir.0, products()).unwrap();
     for text in ["\u{a0}7", "7\u{2002}", "\u{a0}", "+7", "7.0"] {
         assert!(upsert(&eng, &json!({"sku_id":"a","account_id":text})).is_err(), "{text}");
@@ -299,7 +296,7 @@ fn a_customer_comes_back_as_it_was_sent_and_never_unasked() {
 }
 
 fn batch(name: &str) -> (TempDir, TalonEngine, Vec<Value>) {
-    let dir = TempDir::new(name);
+    let dir = temp_dir(name);
     let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
     let docs: Vec<_> = (1..=100).map(|id| json!({"id": id, "title": "old"})).collect();
     upsert(&eng, &Value::Array(docs)).unwrap();
@@ -343,7 +340,7 @@ fn a_refused_update_reports_the_first_error_and_writes_nothing() {
 
 #[test]
 fn update_works_on_plain_indexes() {
-    let dir = TempDir::new("plain_update");
+    let dir = temp_dir("plain_update");
     let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
     upsert(&eng, &json!({"id": 1, "title": "Leave", "body": "long"})).unwrap();
     update(&eng, &json!({"id": 1, "body": "short"})).unwrap();
@@ -352,7 +349,7 @@ fn update_works_on_plain_indexes() {
 
 #[test]
 fn sync_deletes_only_what_is_missing_and_skips_unchanged() {
-    let dir = TempDir::new("sync");
+    let dir = temp_dir("sync");
     let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
     let doc = |id: u64, tenant_id: u32, title: &str| DocInput {
         id,
@@ -398,7 +395,7 @@ fn sync_deletes_only_what_is_missing_and_skips_unchanged() {
 
 #[test]
 fn large_upserts_build_segments_and_stay_bounded() {
-    let dir = TempDir::new("bulk");
+    let dir = temp_dir("bulk");
     let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
     for b in 0..20u64 {
         let docs = (0..4_096u64)
@@ -419,7 +416,7 @@ fn large_upserts_build_segments_and_stay_bounded() {
 
 #[test]
 fn errors_name_the_document_and_the_likely_field() {
-    let dir = TempDir::new("errors");
+    let dir = temp_dir("errors");
     let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
     let e =
         upsert(&eng, &json!([{"id": 4, "title": "ok"}, {"id": 5, "titel": "bad"}])).unwrap_err();
@@ -443,7 +440,7 @@ fn errors_name_the_document_and_the_likely_field() {
 
 #[test]
 fn filters_have_the_names_of_the_fields_and_refuse_to_widen() {
-    let dir = TempDir::new("filters");
+    let dir = temp_dir("filters");
     let eng = TalonEngine::open_or_create(&dir.0, products()).unwrap();
     for (id, acct, state, year) in [
         ("a", 1, "active", "2024-01-01"),
@@ -476,7 +473,7 @@ fn filters_have_the_names_of_the_fields_and_refuse_to_widen() {
 
 #[test]
 fn changed_and_invalid_fields_are_refused() {
-    let dir = TempDir::new("schema");
+    let dir = temp_dir("schema");
     drop(TalonEngine::open_or_create(&dir.0, products()).unwrap());
     let other: IndexSchema = serde_json::from_value(json!({"fields": {"name": "title"}})).unwrap();
     assert!(TalonEngine::open_or_create(&dir.0, other)
@@ -503,7 +500,7 @@ fn changed_and_invalid_fields_are_refused() {
 #[test]
 fn an_html_field_is_searched_as_it_is_seen_and_returned_as_it_came() {
     let schema = |v: Value| serde_json::from_value::<IndexSchema>(v).unwrap();
-    let dir = TempDir::new("html");
+    let dir = temp_dir("html");
     let shape = schema(json!({
         "fields": {"name": "title html", "notes": "html", "size": "text", "state": "filter"}
     }));
@@ -558,7 +555,7 @@ fn an_html_field_is_searched_as_it_is_seen_and_returned_as_it_came() {
 
 #[test]
 fn mapped_jsonl_build_matches_live_writes() {
-    let dir = TempDir::new("jsonl");
+    let dir = temp_dir("jsonl");
     let path = dir.0.join("in.jsonl");
     let mut text = String::new();
     for i in 0..5_000 {
@@ -581,7 +578,7 @@ fn mapped_jsonl_build_matches_live_writes() {
 
 #[test]
 fn a_build_with_the_usual_fields_written_out_reads_what_a_write_does() {
-    let dir = TempDir::new("usual_fields");
+    let dir = temp_dir("usual_fields");
     let docs = [
         json!({"id": 1, "title": ["Red", "Mug"], "body": "camping"}),
         json!({"id": "2", "title": "Blue mug", "body": null}),
@@ -608,7 +605,7 @@ fn a_build_with_the_usual_fields_written_out_reads_what_a_write_does() {
 
 #[test]
 fn a_mapped_build_reads_every_kind_of_line() {
-    let dir = TempDir::new("lines");
+    let dir = temp_dir("lines");
     let path = dir.0.join("in.jsonl");
     // Enough text to be read in several parts, with a last copy of `big` far from its first.
     let long = "é".repeat(150_000);
@@ -636,7 +633,7 @@ fn a_mapped_build_reads_every_kind_of_line() {
 /// The order on disk is decided before the documents are read, so both ways have to agree on it.
 #[test]
 fn a_build_from_a_file_has_the_same_files_as_one_from_documents() {
-    let dir = TempDir::new("same_files");
+    let dir = temp_dir("same_files");
     for (at, fields) in [
         json!({"sku": "text_id", "shop": "customer", "name": "title", "kind": "text filter", "at": "date", "price": "number", "more": "keep"}),
         json!({"id": "id", "name": "title", "price": "number", "kind": "filter", "at": "date"}),
@@ -710,7 +707,7 @@ fn a_build_from_a_file_has_the_same_files_as_one_from_documents() {
 /// While it is read, much stored text waits in files.
 #[test]
 fn a_build_from_a_large_file_is_the_same_with_more_threads() {
-    let dir = TempDir::new("large_file");
+    let dir = temp_dir("large_file");
     let path = dir.0.join("in.jsonl");
     let mut seed = 5u64;
     let mut noise = || {
@@ -760,7 +757,7 @@ fn a_build_from_a_large_file_is_the_same_with_more_threads() {
 
 #[test]
 fn a_mapped_build_names_the_bad_line() {
-    let dir = TempDir::new("bad_lines");
+    let dir = temp_dir("bad_lines");
     let path = dir.0.join("in.jsonl");
     let fails = |text: &[u8]| {
         std::fs::write(&path, text).unwrap();
@@ -822,7 +819,7 @@ fn doc(id: u64, tenant_id: u32, title: &str) -> DocInput {
 
 #[test]
 fn a_sync_never_overwrites_someone_elses_newer_write() {
-    let dir = TempDir::new("touched");
+    let dir = temp_dir("touched");
     let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
     eng.upsert(vec![doc(1, 1, "v1"), doc(2, 1, "v1"), doc(3, 1, "v1")]).unwrap();
     for held in [false, true] {
@@ -847,7 +844,7 @@ fn a_sync_never_overwrites_someone_elses_newer_write() {
 
 #[test]
 fn a_sync_leaves_documents_that_were_read_later_and_found_unchanged() {
-    let dir = TempDir::new("newer");
+    let dir = temp_dir("newer");
     let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
     eng.upsert(vec![doc(1, 1, "now"), doc(2, 1, "now"), doc(3, 1, "old")]).unwrap();
     let t = eng.sync_begin_held(FilterSpec::default()).unwrap();
@@ -864,7 +861,7 @@ fn a_sync_leaves_documents_that_were_read_later_and_found_unchanged() {
 
 #[test]
 fn a_held_sync_changes_nothing_until_commit() {
-    let dir = TempDir::new("held");
+    let dir = temp_dir("held");
     let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
     eng.upsert(vec![doc(1, 1, "old"), doc(2, 1, "old")]).unwrap();
     let t = eng.sync_begin_held(FilterSpec::default()).unwrap();
@@ -902,7 +899,7 @@ fn files(dir: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf
 #[test]
 fn the_same_documents_make_the_same_files() {
     let write = |name: &str| {
-        let dir = TempDir::new(name);
+        let dir = temp_dir(name);
         let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
         let docs = |ids: std::ops::Range<u64>, word: &str| -> Vec<DocInput> {
             let title = |id: u64| format!("{word}{} running {word} number{}", id % 7, id * 31 % 97);
@@ -931,7 +928,7 @@ fn the_same_documents_make_the_same_files() {
 
 #[test]
 fn a_scoped_sync_cannot_take_another_tenants_document() {
-    let dir = TempDir::new("takeover");
+    let dir = temp_dir("takeover");
     let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
     eng.upsert(vec![doc(3, 8, "theirs")]).unwrap();
     let t = eng.sync_begin(FilterSpec { tenant_id: Some(7), ..FilterSpec::default() }).unwrap();
@@ -943,7 +940,7 @@ fn a_scoped_sync_cannot_take_another_tenants_document() {
 
 #[test]
 fn a_held_sync_keeps_only_the_last_copy_of_a_repeated_id() {
-    let dir = TempDir::new("repeat");
+    let dir = temp_dir("repeat");
     let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
     eng.upsert(vec![doc(1, 1, "original"), doc(2, 1, "x")]).unwrap();
     let t = eng.sync_begin_held(FilterSpec::default()).unwrap();
@@ -973,7 +970,7 @@ fn a_blank_customer_is_refused_instead_of_meaning_customer_zero() {
 /// Its documents would be others when they are read again from what they give back.
 #[test]
 fn an_id_is_searched_as_it_comes_back() {
-    let dir = TempDir::new("id_text");
+    let dir = temp_dir("id_text");
     for (i, (word, sent, wanted)) in [
         ("id", "7.0", "7"),
         ("id", r#""7""#, "7"),
@@ -998,7 +995,7 @@ fn an_id_is_searched_as_it_comes_back() {
 
 #[test]
 fn an_index_with_settings_of_an_older_version_does_not_open() {
-    let dir = TempDir::new("older");
+    let dir = temp_dir("older");
     drop(TalonEngine::open_or_create(&dir.0, products()).unwrap());
     let p = dir.0.join("schema.json");
     let mut on_disk: Value = serde_json::from_slice(&std::fs::read(&p).unwrap()).unwrap();
@@ -1010,7 +1007,7 @@ fn an_index_with_settings_of_an_older_version_does_not_open() {
 
 #[test]
 fn only_the_engines_own_files_count_as_index_files() {
-    let dir = TempDir::new("own_files");
+    let dir = temp_dir("own_files");
     let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
     for title in ["a", "b"] {
         eng.upsert((0..5_000).map(|i| doc(i, 1, title)).collect()).unwrap();
@@ -1065,7 +1062,7 @@ fn wordy_engine(dir: &TempDir) -> TalonEngine {
 #[test]
 fn skipping_never_changes_the_results() {
     use talonsearch_core::{parser::parse_query, SortBy};
-    let dir = TempDir::new("skipping");
+    let dir = temp_dir("skipping");
     let eng = wordy_engine(&dir);
     let queries = [
         "*ov*",
@@ -1107,7 +1104,7 @@ fn skipping_never_changes_the_results() {
 fn many_words_score_as_the_sum_of_each() {
     use std::collections::BTreeMap;
     use talonsearch_core::parser::parse_query;
-    let dir = TempDir::new("windows");
+    let dir = temp_dir("windows");
     let eng = wordy_engine(&dir);
     for status in [None, Some("active")] {
         let run = |q: &str| {
@@ -1145,7 +1142,7 @@ fn many_words_score_as_the_sum_of_each() {
 #[test]
 fn close_words_win_behind_many_better_plain_scores() {
     use talonsearch_core::{doc::FieldWeights, parser::parse_query};
-    let dir = TempDir::new("closeness");
+    let dir = temp_dir("closeness");
     let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
     let gap = "lorem ipsum dolor amet ".repeat(8);
     let docs = (1..=6_000u64).map(|id| {
@@ -1266,7 +1263,7 @@ fn a_word_that_a_segment_lacks_earns_no_bonus_there() {
 #[test]
 fn scores_do_not_depend_on_which_word_is_rarest_in_a_segment() {
     use talonsearch_core::parser::parse_query;
-    let dir = TempDir::new("order");
+    let dir = temp_dir("order");
     let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
     let mut id = 0;
     for counts in [[3, 5, 4], [5, 4, 6]] {
@@ -1310,7 +1307,7 @@ fn random_pages_are_the_top_of_the_whole_list() {
     };
     for round in 0..12 {
         seed.set(round as u64);
-        let dir = TempDir::new("random");
+        let dir = temp_dir("random");
         let synonyms = if round % 2 == 0 {
             vec![vec!["apple".to_owned(), "plum".to_owned()], vec!["fig".into(), "x".into()]]
         } else {
@@ -1410,7 +1407,7 @@ fn random_pages_are_the_top_of_the_whole_list() {
 #[test]
 fn rounding_does_not_hide_a_better_doc() {
     use talonsearch_core::parser::parse_query;
-    let dir = TempDir::new("rounding");
+    let dir = temp_dir("rounding");
     let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
     let docs = (1..=5_008).map(|id| {
         let body = match id {
@@ -1437,7 +1434,7 @@ fn rounding_does_not_hide_a_better_doc() {
 #[test]
 fn live_docs_rank_as_they_will_once_written() {
     use talonsearch_core::{doc::FieldWeights, parser::parse_query};
-    let dir = TempDir::new("live");
+    let dir = temp_dir("live");
     let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
     let texts = ["apple x pear", "apple pear x", "pear x apple", "x pear apple", "plum pear apple"];
     let docs = (0..60u64).map(|i| {
@@ -1512,7 +1509,7 @@ fn a_title_match_does_not_displace_an_equal_earlier_doc() {
 #[test]
 fn rounding_does_not_hide_a_better_doc_in_a_long_query() {
     use talonsearch_core::parser::parse_query;
-    let dir = TempDir::new("rounding_long");
+    let dir = temp_dir("rounding_long");
     let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
     let common: Vec<String> = (0..150).map(|i| format!("c{i}")).collect();
     let rare: Vec<String> = (0..10).map(|i| format!("r{i}")).collect();
@@ -1543,7 +1540,7 @@ fn rounding_does_not_hide_a_better_doc_in_a_long_query() {
 fn repeated_substrings_are_looked_up_once() {
     use talonsearch_core::doc::{FieldMask, QueryKind};
     use talonsearch_core::parser::parse_query;
-    let dir = TempDir::new("many_substrings");
+    let dir = temp_dir("many_substrings");
     let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
     let letters = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
     let word = letters.join("");
@@ -1627,7 +1624,7 @@ fn substring_scores_do_not_depend_on_where_docs_are() {
 #[test]
 fn a_huge_field_weight_does_not_hide_better_docs() {
     use talonsearch_core::{doc::FieldWeights, parser::parse_query};
-    let dir = TempDir::new("huge_weight");
+    let dir = temp_dir("huge_weight");
     let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
     eng.upsert(vec![
         row(1, 0, "", "", "alpha bravo"),
@@ -1675,7 +1672,7 @@ fn extreme_weights_keep_the_order_of_required_groups() {
         parser::parse_query,
         SearchRequest,
     };
-    let dir = TempDir::new("extreme");
+    let dir = temp_dir("extreme");
     let schema = IndexSchema {
         synonyms: vec![vec!["apex".into(), "alias".into()]].into(),
         ..IndexSchema::default()
@@ -1732,7 +1729,7 @@ fn a_higher_count_never_scores_less() {
 fn wide_substrings_score_as_their_words_do() {
     use std::collections::BTreeMap;
     use talonsearch_core::{doc::FieldWeights, parser::parse_query, SortBy};
-    let dir = TempDir::new("wide");
+    let dir = temp_dir("wide");
     let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
     let docs = (0..600u64).map(|i| {
         let title = if i % 3 == 0 { format!("ab{i}q") } else { "x".to_owned() };
@@ -1792,7 +1789,7 @@ fn wide_substrings_score_as_their_words_do() {
 /// Changes that were only in the WAL when the index was reopened must outlast the flush after it.
 #[test]
 fn changes_replayed_after_a_restart_still_replace_older_copies() {
-    let dir = TempDir::new("restart");
+    let dir = temp_dir("restart");
     let open = || TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
     let eng = open();
     eng.upsert((0..10).map(|i| doc(i, 1, "old")).collect()).unwrap();
@@ -1820,7 +1817,7 @@ fn changes_replayed_after_a_restart_still_replace_older_copies() {
 /// whose search matched the version before.
 #[test]
 fn a_hit_is_the_version_that_matched_the_filter() {
-    let dir = TempDir::new("matched");
+    let dir = temp_dir("matched");
     let eng = {
         let fields = json!({"title": "title", "customer": "customer"});
         let schema = serde_json::from_value(json!({ "fields": fields })).unwrap();
@@ -1857,7 +1854,7 @@ fn a_hit_is_the_version_that_matched_the_filter() {
 
 #[test]
 fn building_over_an_existing_index_leaves_it_as_it_was() {
-    let dir = TempDir::new("occupied");
+    let dir = temp_dir("occupied");
     let index = dir.0.join("index");
     let eng = TalonEngine::open_or_create(&index, IndexSchema::default()).unwrap();
     eng.upsert(vec![doc(1, 1, "flushed")]).unwrap();
@@ -1885,7 +1882,7 @@ fn building_over_an_existing_index_leaves_it_as_it_was() {
 /// Not a list of the values of its fields either.
 #[test]
 fn a_document_is_an_object_in_an_index_without_settings_too() {
-    let dir = TempDir::new("object");
+    let dir = temp_dir("object");
     let eng = TalonEngine::create_empty(&dir.0.join("live"), IndexSchema::default()).unwrap();
     for wrong in ["[[7]]", r#"[[7,"mug","tea"]]"#, r#"[{"id":1},[7,"mug"]]"#] {
         let why = eng.mapper().parse_docs(wrong.as_bytes()).unwrap_err();
@@ -1905,7 +1902,7 @@ fn a_document_is_an_object_in_an_index_without_settings_too() {
 /// Of two lines with one ID the last counts, but both must be readable.
 #[test]
 fn a_build_refuses_a_malformed_line_that_a_later_one_replaces() {
-    let dir = TempDir::new("replaced");
+    let dir = temp_dir("replaced");
     let file = dir.0.join("docs.jsonl");
     for (n, first, ok) in
         [(0, r#"{"id":1,"title":"old"}"#, true), (1, r#"{"id":1,"title":5}"#, false)]
@@ -1923,7 +1920,7 @@ fn a_build_refuses_a_malformed_line_that_a_later_one_replaces() {
 
 #[test]
 fn a_failed_build_can_be_tried_again_in_the_same_directory() {
-    let dir = TempDir::new("retry");
+    let dir = temp_dir("retry");
     let line = |n: usize| format!("{{\"sku_id\":\"sku-{n}\",\"name\":\"Mug\"}}\n");
     let good = dir.0.join("good.jsonl");
     std::fs::write(&good, line(1) + &line(2)).unwrap();
@@ -1951,7 +1948,7 @@ fn a_failed_build_can_be_tried_again_in_the_same_directory() {
 
 #[test]
 fn a_profile_adds_up_and_changes_no_result() {
-    let dir = TempDir::new("profile");
+    let dir = temp_dir("profile");
     let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
     for part in 0..3 {
         let docs = (0..700).map(|i| doc(part * 1000 + i, 1, &format!("common word{} text", i % 7)));
@@ -1998,7 +1995,7 @@ fn a_profile_adds_up_and_changes_no_result() {
 /// repeats once. It finds the same documents as in memory.
 #[test]
 fn a_phrase_reads_a_word_that_it_repeats_once() {
-    let dir = TempDir::new("repeated_words");
+    let dir = temp_dir("repeated_words");
     let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
     let texts = ["row row row your boat", "row your row row boat", "your boat row row row row row"];
     let docs = (0..90).map(|i| doc(i, 1, &format!("{} {}", texts[i as usize % 3], "x ".repeat(3))));
@@ -2038,7 +2035,7 @@ fn a_phrase_reads_a_word_that_it_repeats_once() {
 
 #[test]
 fn searches_that_run_together_keep_their_own_counts() {
-    let dir = TempDir::new("profile_parallel");
+    let dir = temp_dir("profile_parallel");
     let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
     for part in 0..4 {
         let docs = (0..5_000).map(|i| {
@@ -2080,7 +2077,7 @@ fn searches_that_run_together_keep_their_own_counts() {
 
 #[test]
 fn a_complete_index_stays_so_through_merges_and_in_its_files() {
-    let dir = TempDir::new("complete");
+    let dir = temp_dir("complete");
     let open = || TalonEngine::open(&dir.0).unwrap();
     let doc = |id| DocInput { id, title: "word".into(), ..DocInput::default() };
     let eng = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();

@@ -54,7 +54,7 @@ describe.skipIf(!PG_BIN)("PostgreSQL, a publication that is changed", () => {
     let mark = 100;
     return {
       ...{ a, b, plain, dir, tables, indexed },
-      start: () => start("talonsearch", ["serve"], dir, url),
+      start: () => start("talonsearch", ["serve"], dir, url, { TALONSEARCH_PG_LOOK_MS: "500" }),
       asWhole: (on: boolean) =>
         exec(`ALTER PUBLICATION ${name} SET (publish_via_partition_root = ${on})`),
       publish: (kinds: string) => exec(`ALTER PUBLICATION ${name} SET (publish = '${kinds}')`),

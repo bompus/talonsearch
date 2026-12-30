@@ -146,6 +146,14 @@ pub type Look = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
 /// How often to look. What is left out in between and put back is not noticed.
 const LOOK_EVERY: Duration = Duration::from_secs(60);
 
+fn look_every() -> Duration {
+    std::env::var("TALONSEARCH_PG_LOOK_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&ms| ms >= 100)
+        .map_or(LOOK_EVERY, Duration::from_millis)
+}
+
 impl CdcProcessor {
     /// Creates a processor where each table goes to its own index.
     pub fn new_multi(entries: TableEngines, checkpoint_path: Option<PathBuf>) -> io::Result<Self> {
@@ -210,7 +218,7 @@ impl CdcProcessor {
 
     /// How long until `look_again`.
     pub(crate) fn looks_in(&self) -> Option<Duration> {
-        self.look.as_ref().map(|_| LOOK_EVERY.saturating_sub(self.looked_at.elapsed()))
+        self.look.as_ref().map(|_| look_every().saturating_sub(self.looked_at.elapsed()))
     }
 
     pub(crate) fn look_again(&mut self) -> io::Result<()> {

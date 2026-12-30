@@ -1,7 +1,7 @@
 //! Makes `src/fold/tables.rs`, and fails when the file differs from what this makes:
 //!
 //! ```sh
-//! TALONSEARCH_WRITE_TABLES=1 cargo test -p talonsearch-core --test fold_tables   # write it
+//! TALONSEARCH_WRITE_TABLES=1 cargo test -p talonsearch-core --test integration fold_tables::   # write it
 //! ```
 //!
 //! The data are those of the two `unicode-*` crates in `Cargo.lock`, so every machine makes the same.

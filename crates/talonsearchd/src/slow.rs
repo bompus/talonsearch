@@ -185,17 +185,17 @@ fn an_honest_slow_upload_works() {
     let head = "POST /indexes/docs/documents HTTP/1.1\r\nConnection: close\r\n";
     let head = format!("{head}Content-Length: {}\r\n\r\n", body.len());
     let mut s = connect(addr);
-    let send = |s: &mut TcpStream, part: &str| {
+    let send = |s: &mut TcpStream, part: &str, pause_ms: u64| {
         s.write_all(part.as_bytes()).unwrap();
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(pause_ms));
     };
-    // In two parts, after an empty line.
-    send(&mut s, "\r\n");
-    send(&mut s, &head[..50]);
-    send(&mut s, &head[50..]);
+    // In two parts, after an empty line, well inside HEAD_TIMEOUT even on busy runners.
+    send(&mut s, "\r\n", 20);
+    send(&mut s, &head[..50], 20);
+    send(&mut s, &head[50..], 20);
     let started = Instant::now();
-    for part in body.as_bytes().chunks(160 * 1024) {
-        send(&mut s, std::str::from_utf8(part).unwrap());
+    for part in body.as_bytes().chunks(100 * 1024) {
+        send(&mut s, std::str::from_utf8(part).unwrap(), 35);
     }
     assert!(started.elapsed() > Duration::from_secs(1));
     assert!(answer(s).contains("\"count\":1"));

@@ -1,7 +1,7 @@
 name: CI
 
 # While the repository is private, the jobs run only when the workflow is started by hand, because
-# hosted minutes are free only for public repositories. `bun run check` is the Linux job, also locally.
+# hosted minutes are free only for public repositories. `bun run check` remains the single local entry point.
 on:
   push:
     branches: [main]
@@ -20,18 +20,60 @@ env:
   CARGO_INCREMENTAL: "0"
 
 jobs:
-  linux:
-    name: Every check on Linux
+  changes:
+    name: Detect changed areas
     if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 35
+    timeout-minutes: 5
+    outputs:
+      code: ${{ steps.detect.outputs.code }}
+      browsers: ${{ steps.detect.outputs.browsers }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+          fetch-depth: 2
+      - id: detect
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" != "pull_request" ] || ! git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            echo "browsers=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          changed=$(git diff --name-only HEAD^1 HEAD)
+          code=false
+          browsers=false
+          while IFS= read -r file; do
+            [ -z "$file" ] && continue
+            case "$file" in
+              docs/live/*|README.md|llms.txt)
+                code=true
+                ;;
+              docs/*|CHANGELOG.md|CONTRIBUTING.md|SECURITY.md|packages/*/README.md|bench/results/*.svg)
+                ;;
+              *)
+                code=true
+                ;;
+            esac
+            case "$file" in
+              crates/*|packages/talonsearch/*|Cargo.toml|Cargo.lock|package.json|bun.lock|scripts/build-wasm.sh|scripts/ensure-native.mjs|.github/workflows/ci.yml)
+                browsers=true
+                ;;
+            esac
+          done <<< "$changed"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "browsers=$browsers" >> "$GITHUB_OUTPUT"
+
+  lint:
+    name: Lint, types, docs & shell
+    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          node-version: "26"
+          persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.5.0
@@ -48,19 +90,110 @@ jobs:
           echo "f2492d84c0608cccadabf7b1f94f0b669352f17c5d19ecac5f1418b6835f5e41  $bin/shfmt" | sha256sum -c
           chmod +x "$bin/shfmt"
           echo "$bin" >> "$GITHUB_PATH"
+      - run: bun install --frozen-lockfile
+      - name: Format, lint, typecheck, shell, and docs checks
+        run: |
+          set -euo pipefail
+          bun fmt --no-script --check
+          ./node_modules/.bin/oxlint --deny-warnings .
+          bun --check --tsconfig-override tsconfig.json
+          bun --check --tsconfig-override packages/talonsearch/tsconfig.browser.json
+          bun --check --tsconfig-override bench/browser/tsconfig.json
+          bun --check --tsconfig-override docs/live/tsconfig.json
+          git ls-files -z '*.sh' '*.bash' | xargs -0 -r bun scripts/check-shell-keys.ts
+          git ls-files -z '*.sh' '*.bash' | xargs -0 -r shfmt -i 2 -bn -ci -d
+          git ls-files -z '*.sh' '*.bash' | xargs -0 -r shellcheck
+          bun bench/check-benchmarked.mjs --docs
+          bun bench/render-charts.ts --check
+          bun test docs/live/
+
+  rust-check:
+    name: Rust fmt, clippy & allocator (Linux)
+    needs: changes
+    if: ${{ (!github.event.repository.private || github.event_name == 'workflow_dispatch') && needs.changes.outputs.code == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
       - run: rustup target add wasm32-unknown-unknown
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
+        with:
+          tool: mold
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: linux-check
+          shared-key: linux-rust-check
           cache-on-failure: true
           workspaces: |
             .
             crates/bun-malloc -> target/bun-malloc
+      - run: cargo fmt -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Clippy WebAssembly crate
+        run: |
+          env TALONSEARCH_BUN_ZSTD= CC_wasm32_unknown_unknown=true CXX_wasm32_unknown_unknown=true AR_wasm32_unknown_unknown=true \
+            cargo clippy --locked --target wasm32-unknown-unknown --package talonsearch-wasm --no-deps -- -D warnings
+      - run: cargo test --locked --manifest-path crates/bun-malloc/Cargo.toml --target-dir target/bun-malloc -- --test-threads=2
+      - run: bun scripts/third-party-licenses.ts --check
+
+  rust-tests:
+    name: Rust workspace tests (Linux)
+    needs: changes
+    if: ${{ (!github.event.repository.private || github.event_name == 'workflow_dispatch') && needs.changes.outputs.code == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
+        with:
+          tool: nextest, mold
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-rust-tests
+          cache-on-failure: true
+      - run: cargo nextest run --workspace --locked
+      - run: cargo test --doc --workspace --locked
+
+  clients-and-db:
+    name: Clients, SQLite, Node-API & Postgres (Linux)
+    needs: changes
+    if: ${{ (!github.event.repository.private || github.event_name == 'workflow_dispatch') && needs.changes.outputs.code == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "26"
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
+        with:
+          tool: mold
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-clients
+          cache-on-failure: true
       - run: bun install --frozen-lockfile
-      - name: Build quick native binaries for CI checks (release fat-LTO runs in publish and speed workflows)
+      - name: Build quick native binaries (release fat-LTO runs in publish and speed workflows)
         run: bun run build:native:quick
-      - name: Check, which builds the programs and tests the clients and the runner's PostgreSQL
-        run: bun run check
+      - run: bash scripts/check-clients.sh
+      - run: bun test --timeout 30000 --parallel packages/talonsearch/test/ conformance/
       - name: Load the built package in Node.js
         run: |
           node -e 'import("./packages/talonsearch/dist/index.js").then(async (m) => {
@@ -71,9 +204,12 @@ jobs:
 
   browsers:
     name: The package in Chromium, Firefox and WebKit
-    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    needs: changes
+    if: ${{ (!github.event.repository.private || github.event_name == 'workflow_dispatch') && needs.changes.outputs.browsers == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    env:
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -82,6 +218,9 @@ jobs:
         with:
           bun-version: 1.5.0
       - run: rustup target add wasm32-unknown-unknown
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
+        with:
+          tool: mold
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: browsers-wasm
@@ -97,14 +236,17 @@ jobs:
 
   cross-platform:
     name: Cross-platform Rust + Node-API (${{ matrix.os }})
-    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    needs: changes
+    if: ${{ (!github.event.repository.private || github.event_name == 'workflow_dispatch') && needs.changes.outputs.code == 'true' }}
     strategy:
       fail-fast: false
       matrix:
-        # With the Linux job, one of each platform that a release has.
+        # With the Linux jobs, one of each platform that a release has.
         os: [ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 35
+    env:
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -115,11 +257,24 @@ jobs:
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: 1.5.0
+      - uses: taiki-e/install-action@fe39cc19c8f6b1bc171c48a13a5da942d7cdecbd # v2.91.13
+        with:
+          tool: ${{ matrix.os == 'ubuntu-24.04-arm' && 'nextest, mold' || 'nextest' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: cross-${{ matrix.os }}
           cache-on-failure: true
-      - run: cargo test --workspace --locked
+      - name: Run full workspace Rust tests (ARM64 Linux, push to main, and manual dispatch)
+        if: ${{ matrix.os == 'ubuntu-24.04-arm' || github.event_name != 'pull_request' }}
+        run: cargo nextest run --workspace --locked
+      - name: Run OS-sensitive Rust tests on PRs (full workspace suite runs on main)
+        if: ${{ matrix.os != 'ubuntu-24.04-arm' && github.event_name == 'pull_request' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo nextest run --locked -p talonsearch-ffi -p talonsearchd -p talonsearch-cli -p talonsearch-sqlite
+          cargo nextest run --locked -p talonsearch-core --test working_directory
+          cargo nextest run --locked -p talonsearch-core --test integration -E 'test(/^(hostile_folder|ingest|maintenance|export|waits|live_reader)::/)'
       - run: bun install --frozen-lockfile
       - run: bun run build:native:quick
       - run: bun run build:pkg

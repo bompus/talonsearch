@@ -7,14 +7,11 @@ use std::path::{Path, PathBuf};
 use talonsearch_core::freeze::freeze;
 use talonsearch_core::{DocInput, IndexSchema, StoredDocs, TalonEngine};
 
-#[path = "support/dir.rs"]
-mod dir;
+use crate::dir;
 use dir::TempDir;
 
-impl TempDir {
-    fn new(name: &str) -> Self {
-        Self::of("hostile", name, true)
-    }
+fn temp_dir(name: &str) -> TempDir {
+    TempDir::of("hostile", name, true)
 }
 
 fn doc(id: u64, title: &str) -> DocInput {
@@ -64,7 +61,7 @@ fn is_refused(root: &Path, why: &str) {
 
 #[test]
 fn a_manifest_names_only_parts_of_its_own_index() {
-    let dir = TempDir::new("names");
+    let dir = temp_dir("names");
     let (mine, theirs) = (dir.0.join("mine"), dir.0.join("theirs"));
     make(&mine, "ledger");
     make(&theirs, "mug");
@@ -102,7 +99,7 @@ mod links {
 
     #[test]
     fn a_segment_that_is_a_link_is_refused() {
-        let dir = TempDir::new("segment");
+        let dir = temp_dir("segment");
         let (mine, theirs) = (dir.0.join("mine"), dir.0.join("theirs"));
         make(&mine, "ledger");
         make(&theirs, "mug");
@@ -150,7 +147,7 @@ mod links {
         for name in NAMES {
             // The target is a file, or is not there and would be created.
             for is_there in [true, false] {
-                let dir = TempDir::new(&format!("link_{name}_{is_there}"));
+                let dir = temp_dir(&format!("link_{name}_{is_there}"));
                 let (outside, index, old) =
                     (dir.0.join("outside"), dir.0.join("index"), dir.0.join("old"));
                 fs::create_dir(&outside).unwrap();
@@ -186,7 +183,7 @@ mod links {
             }
         }
         // Symlinked valid non-empty l0.wal with lagging state.shm must also be refused untouched.
-        let dir = TempDir::new("link_wal_lagging");
+        let dir = temp_dir("link_wal_lagging");
         let (outside, old) = (dir.0.join("outside"), dir.0.join("old"));
         fs::create_dir(&outside).unwrap();
         copy_dir(&formats, &old);
@@ -217,7 +214,7 @@ mod links {
 
             // (1) state.shm symlinked to a valid state.shm with same generation and higher wal_offset,
             // with l0.wal removed: must fail before creating l0.wal or bumping manifest.json.
-            let dir = TempDir::new(&format!("open_shm_{label}"));
+            let dir = temp_dir(&format!("open_shm_{label}"));
             let (outside, root) = (dir.0.join("outside"), dir.0.join("index"));
             fs::create_dir(&outside).unwrap();
             make(&root, "mug");
@@ -238,7 +235,7 @@ mod links {
 
             // (2) l0.wal symlinked to a FIFO: must fail immediately without opening/reading it.
             // Bounded on a worker thread so a regression fails promptly instead of blocking forever.
-            let dir = TempDir::new(&format!("open_wal_fifo_{label}"));
+            let dir = temp_dir(&format!("open_wal_fifo_{label}"));
             let (outside, root) = (dir.0.join("outside"), dir.0.join("index"));
             fs::create_dir(&outside).unwrap();
             make(&root, "mug");
@@ -282,7 +279,7 @@ mod links {
 
     #[test]
     fn a_new_index_does_not_write_through_links_that_are_there() {
-        let dir = TempDir::new("new");
+        let dir = temp_dir("new");
         let (outside, root) = (dir.0.join("outside"), dir.0.join("index"));
         fs::create_dir(&outside).unwrap();
         fs::write(outside.join("target"), [b'x'; 5000]).unwrap();
@@ -300,7 +297,7 @@ mod links {
 
     #[test]
     fn read_only_export_and_segment_files_reject_symlinks() {
-        let dir = TempDir::new("readonly_links");
+        let dir = temp_dir("readonly_links");
         let (clean, other) = (dir.0.join("clean"), dir.0.join("other"));
         make(&clean, "clean");
         make(&other, "secret");
