@@ -1002,10 +1002,32 @@ impl DocMapper {
 
     /// Reads a filter of the caller: for a field to filter by a value, an array of which one is enough, or
     /// an object with `all`, `not`, `exists`, and for numbers and dates `min` and `max`; for the customer a
-    /// value or an array.
+    /// value or an array; for the primary ID a value, an array, or `{"not": ...}`.
     pub fn read_filter(&self, filter: impl Into<AskedFilter>) -> Result<FilterSpec, String> {
         let mut spec = FilterSpec::default();
         let mut own = Vec::new();
+        let parse_id_list = |v: Value| -> Result<(Vec<u64>, Option<Vec<String>>), String> {
+            let items = match v {
+                Value::Array(list) => list,
+                single => vec![single],
+            };
+            let mut ids = Vec::with_capacity(items.len());
+            let mut keys = self.has_string_ids().then(|| Vec::with_capacity(items.len()));
+            for item in &items {
+                let (id, key) = self.parse_id(item).map_err(|e| format!("filter {e}"))?;
+                ids.push(id);
+                if let Some(ref mut ks) = keys {
+                    ks.push(key);
+                }
+            }
+            ids.sort_unstable();
+            ids.dedup();
+            if let Some(ref mut ks) = keys {
+                ks.sort_unstable();
+                ks.dedup();
+            }
+            Ok((ids, keys))
+        };
         filter.into().read(|name, given| {
             if let Some((name, kind)) = self.fields.own.named(name) {
                 own::read_filter(name, kind, given, self.js_numbers, &mut own)?;
@@ -1028,6 +1050,28 @@ impl DocMapper {
                         return Err(format!("filter `{name}` takes a value or an array"))
                     }
                     Wish::One(v) => spec.tenant_id = Some(one(v)?),
+                }
+            } else if self.id_name() == name {
+                match given {
+                    Wish::One(v) => {
+                        let (ids, keys) = parse_id_list(v)?;
+                        spec.ids = Some(ids);
+                        spec.id_keys = keys;
+                    }
+                    Wish::All(mut pairs) => {
+                        if pairs.len() == 1 && pairs[0].0 == crate::json::Key::Not {
+                            let (_, v) = pairs.remove(0);
+                            let (ids, keys) = parse_id_list(v)?;
+                            if !ids.is_empty() {
+                                spec.exclude_ids = Some(ids);
+                                spec.exclude_id_keys = keys;
+                            }
+                        } else {
+                            return Err(format!(
+                                "filter `{name}` takes a value, an array of values, or {{\"not\": ...}}"
+                            ));
+                        }
+                    }
                 }
             } else {
                 return Err(self.not_filterable(name));
@@ -1071,15 +1115,19 @@ impl DocMapper {
 
     /// Whether a search can filter by `name`.
     pub fn has_filter(&self, name: &str) -> bool {
-        self.kind_of(name).is_some() || self.fields.customer() == Some(name)
+        self.kind_of(name).is_some()
+            || self.fields.customer() == Some(name)
+            || self.id_name() == name
     }
 
     /// The names of the fields that a filter is about.
     pub fn names_in_filter(&self, filter: &FilterSpec) -> Vec<String> {
         let by_customer = filter.tenant_id.is_some() || filter.tenant_ids.is_some();
+        let id = filter.has_ids().then(|| self.id_name());
         let customer = self.fields.customer().filter(|_| by_customer);
         let own = filter.own.iter().map(OwnFilter::name);
-        let mut names: Vec<String> = customer.into_iter().chain(own).map(str::to_owned).collect();
+        let mut names: Vec<String> =
+            id.into_iter().chain(customer).chain(own).map(str::to_owned).collect();
         // A range with something left out is two conditions on one field.
         names.dedup();
         names
@@ -1087,7 +1135,8 @@ impl DocMapper {
 
     fn not_filterable(&self, name: &str) -> String {
         let own = self.fields.own.iter().map(|(name, _)| name);
-        let names: Vec<&str> = self.fields.customer().into_iter().chain(own).collect();
+        let names: Vec<&str> =
+            std::iter::once(self.id_name()).chain(self.fields.customer()).chain(own).collect();
         if self.has_field(name) {
             return format!(
                 "cannot filter by `{name}`; add `filter`, `number` or `date` to it in `fields`"
@@ -1095,7 +1144,6 @@ impl DocMapper {
         }
         let hint = match closest(name, names.iter().copied()) {
             Some(near) => format!("; did you mean `{near}`?"),
-            None if names.is_empty() => "; `fields` of the index has none to filter by. Add it there as a \"filter\", \"number\", \"date\" or \"customer\"".to_owned(),
             None => format!("; the fields to filter by are {}", names.join(", ")),
         };
         format!("unknown filter field `{name}`{hint}")

@@ -533,6 +533,8 @@ pub(crate) struct Part<'a> {
     pub(crate) l0_excluded: Option<&'a FxHashSet<u32>>,
     /// The only documents that a search looks at. They have to pass its filter.
     pub(crate) only: Option<&'a Only>,
+    /// Key used to hash string IDs in this index (for re-hashing `text_id` filters in `SeveralIndexes`).
+    pub(crate) id_key: Option<crate::id_key::IdKey>,
     /// Says when the search has to be done.
     pub(crate) clock: &'a Clock,
     /// The words near those of the search, which it also takes.
@@ -556,10 +558,30 @@ impl<'a> Part<'a> {
             l0,
             l0_excluded: None,
             only: None,
+            id_key: None,
             clock,
             similar: None,
             similar_words: &[],
         }
+    }
+
+    pub(crate) const fn with_id_key(self, id_key: Option<crate::id_key::IdKey>) -> Self {
+        Self { id_key, ..self }
+    }
+
+    pub(crate) fn filter_for<'f>(&self, filter: &'f FilterSpec) -> Cow<'f, FilterSpec> {
+        match self.id_key {
+            Some(key) => filter.with_id_key(key),
+            None => Cow::Borrowed(filter),
+        }
+    }
+
+    pub(crate) fn request_for<'r>(&self, req: &'r SearchRequest) -> Cow<'r, SearchRequest> {
+        let Some(key) = self.id_key.filter(|_| req.filter.has_id_keys()) else {
+            return Cow::Borrowed(req);
+        };
+        let filter = req.filter.with_id_key(key).into_owned();
+        Cow::Owned(SearchRequest { filter, ..req.clone() })
     }
 
     fn with_near(self, found: &'a near::Found) -> Self {

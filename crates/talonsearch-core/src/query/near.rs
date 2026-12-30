@@ -229,9 +229,10 @@ impl Counts<'_> {
             let allowed = self.allowed.get_or_init(|| {
                 let of = |part: &Part<'_>| {
                     let ticks = Ticks::new(part.clock);
+                    let part_filter = part.filter_for(self.filter);
                     let segments = part.segments.iter().zip(part.tombstones);
                     segments
-                        .map(|(s, gone)| complete::allowed(s, self.filter, gone, &ticks))
+                        .map(|(s, gone)| complete::allowed(s, &part_filter, gone, &ticks))
                         .collect()
                 };
                 self.parts.iter().map(of).collect()
@@ -257,7 +258,8 @@ impl Counts<'_> {
             return counts;
         }
         for part in self.parts {
-            for (stem, n, _) in complete::in_memory(0, part, self.filter, &[], stems) {
+            let part_filter = part.filter_for(self.filter);
+            for (stem, n, _) in complete::in_memory(0, part, &part_filter, &[], stems) {
                 *counts.entry(stem).or_default() += n as u64;
             }
         }

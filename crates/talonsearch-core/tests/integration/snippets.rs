@@ -2642,3 +2642,321 @@ fn infix_terms_no_hits_combined_single_infix_clause_order() {
         }
     }
 }
+
+#[test]
+fn primary_id_filter_works_for_numeric_text_and_several_indexes() {
+    use talonsearch_core::{CompleteBody, IdsRequest, IndexSchema, SearchBody, SeveralIndexes};
+
+    // 1. Numeric IDs (L0 + flushed segment), combined with customer & own filters.
+    let dir = temp_dir("primary_id_filter_num");
+    let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+        "fields": {
+            "id": "id",
+            "title": "title",
+            "body": "text",
+            "shop": "customer",
+            "tag": "filter",
+        }
+    }))
+    .unwrap();
+    let engine = TalonEngine::open_or_create(&dir.0, schema).unwrap();
+    let docs: Vec<DocInput> = [
+        serde_json::json!({"id": 1, "title": "Blue mug", "body": "ceramic", "shop": 7, "tag": "a"}),
+        serde_json::json!({"id": 2, "title": "Red mug", "body": "ceramic", "shop": 7, "tag": "b"}),
+        serde_json::json!({"id": 3, "title": "Green mug", "body": "ceramic", "shop": 8, "tag": "a"}),
+        serde_json::json!({"id": 4, "title": "Yellow mug", "body": "ceramic", "shop": 7, "tag": "a"}),
+    ]
+    .into_iter()
+    .map(|v| engine.mapper().read_doc(v.as_object().unwrap()).unwrap())
+    .collect();
+    engine.upsert_batch_live(docs).unwrap();
+
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        let search_ids = |filter: serde_json::Value| -> Vec<u64> {
+            let body: SearchBody = serde_json::from_value(serde_json::json!({
+                "q": "mug",
+                "filter": filter,
+                "sort": ["id"]
+            }))
+            .unwrap();
+            let req = body.into_search_request(engine.mapper()).unwrap();
+            engine.search(&req).unwrap().hits.into_iter().map(|h| h.id).collect()
+        };
+        assert_eq!(search_ids(serde_json::json!({ "id": 2 })), vec![2], "flush={flush}");
+        assert_eq!(search_ids(serde_json::json!({ "id": [4, 1] })), vec![1, 4], "flush={flush}");
+        assert_eq!(search_ids(serde_json::json!({ "id": [] })), Vec::<u64>::new(), "flush={flush}");
+        assert_eq!(
+            search_ids(serde_json::json!({ "id": { "not": 2 } })),
+            vec![1, 3, 4],
+            "flush={flush}"
+        );
+        assert_eq!(
+            search_ids(serde_json::json!({ "id": { "not": [1, 3] } })),
+            vec![2, 4],
+            "flush={flush}"
+        );
+        assert_eq!(
+            search_ids(serde_json::json!({ "id": { "not": [] } })),
+            vec![1, 2, 3, 4],
+            "flush={flush}"
+        );
+        assert_eq!(
+            search_ids(serde_json::json!({ "id": { "not": 1 }, "shop": 7, "tag": "a" })),
+            vec![4],
+            "flush={flush}"
+        );
+        assert_eq!(
+            search_ids(serde_json::json!({ "id": [1, 2, 3], "shop": 7 })),
+            vec![1, 2],
+            "flush={flush}"
+        );
+
+        // `search_ids` honors primary `id` filter too.
+        let (ids_req, lim) = serde_json::from_value::<IdsRequest>(serde_json::json!({
+            "q": "mug",
+            "filter": { "id": { "not": [2, 4] } }
+        }))
+        .unwrap()
+        .into_search(engine.mapper())
+        .unwrap();
+        let mut found = engine.search_ids(&ids_req, lim).unwrap();
+        let mut out = Vec::new();
+        while found.left() > 0 {
+            found.read_numbers(&mut out);
+        }
+        assert_eq!(out, vec![1, 3], "flush={flush}");
+    }
+
+    // Invalid primary ID filter shapes are rejected cleanly.
+    for bad in [
+        serde_json::json!({ "id": {} }),
+        serde_json::json!({ "id": { "min": 1 } }),
+        serde_json::json!({ "id": null }),
+        serde_json::json!({ "id": "abc" }),
+    ] {
+        assert!(engine.mapper().read_filter(bad.clone()).is_err(), "expected error for {bad}");
+    }
+
+    // 2. Custom-named `text_id` across two `SeveralIndexes` engines (each has its own random `IdKey`).
+    let text_schema: IndexSchema = serde_json::from_value(serde_json::json!({
+        "fields": { "sku": "text_id", "title": "title", "body": "text" }
+    }))
+    .unwrap();
+    let dir_a = temp_dir("primary_id_filter_text_a");
+    let dir_b = temp_dir("primary_id_filter_text_b");
+    let eng_a = TalonEngine::open_or_create(&dir_a.0, text_schema.clone()).unwrap();
+    let eng_b = TalonEngine::open_or_create(&dir_b.0, text_schema).unwrap();
+    let put = |eng: &TalonEngine, rows: &[serde_json::Value]| {
+        let docs: Vec<DocInput> =
+            rows.iter().map(|v| eng.mapper().read_doc(v.as_object().unwrap()).unwrap()).collect();
+        eng.upsert_batch_live(docs).unwrap();
+    };
+    put(
+        &eng_a,
+        &[
+            serde_json::json!({"sku": "a-1", "title": "Alpha mug", "body": "alabaster"}),
+            serde_json::json!({"sku": "a-2", "title": "Alpine mug", "body": "cobalt"}),
+        ],
+    );
+    put(
+        &eng_b,
+        &[
+            serde_json::json!({"sku": "b-1", "title": "Beta mug", "body": "basalt"}),
+            serde_json::json!({"sku": "b-2", "title": "Beryl mug", "body": "emerald"}),
+        ],
+    );
+    eng_b.flush_l0(1).unwrap();
+
+    let both = SeveralIndexes::new(vec![("a", &eng_a), ("b", &eng_b)]).unwrap();
+    let req_in: SearchBody = serde_json::from_value(serde_json::json!({
+        "q": "mug",
+        "filter": { "sku": ["a-1", "b-2"] }
+    }))
+    .unwrap();
+    let mut keys: Vec<String> = both
+        .search(&req_in.into_search_request(both.mapper()).unwrap())
+        .unwrap()
+        .hits
+        .into_iter()
+        .map(|h| h.key.unwrap())
+        .collect();
+    keys.sort();
+    assert_eq!(keys, vec!["a-1", "b-2"]);
+
+    let req_not: SearchBody = serde_json::from_value(serde_json::json!({
+        "q": "mug",
+        "filter": { "sku": { "not": ["a-1", "b-1"] } }
+    }))
+    .unwrap();
+    let mut keys_not: Vec<String> = both
+        .search(&req_not.into_search_request(both.mapper()).unwrap())
+        .unwrap()
+        .hits
+        .into_iter()
+        .map(|h| h.key.unwrap())
+        .collect();
+    keys_not.sort();
+    assert_eq!(keys_not, vec!["a-2", "b-2"]);
+
+    // `complete` across `SeveralIndexes` also re-hashes `text_id` filters per index.
+    let comp_body: CompleteBody = serde_json::from_value(serde_json::json!({
+        "q": "em",
+        "filter": { "sku": ["b-2"] }
+    }))
+    .unwrap();
+    let comp = both.complete(&comp_body.into_complete_request(both.mapper()).unwrap()).unwrap();
+    assert_eq!(comp.completions, vec!["emerald"]);
+}
+
+#[test]
+fn search_ids_include_scores_ranks_by_relevance_and_streams_json() {
+    use talonsearch_core::{command, IdsRequest, IndexSchema};
+
+    // Numeric IDs + `private` field + `typed_words_first`.
+    let dir = temp_dir("search_ids_scored_num");
+    let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+        "fields": { "id": "id", "title": "title", "body": "text", "notes": "private" },
+        "typed_words_first": true
+    }))
+    .unwrap();
+    let engine = TalonEngine::open_or_create(&dir.0, schema).unwrap();
+    let docs: Vec<DocInput> = [
+        serde_json::json!({"id": 1, "title": "Kitchen supply", "body": "has a mug inside", "notes": ""}),
+        serde_json::json!({"id": 5, "title": "Travel mug", "body": "insulated mug", "notes": ""}),
+        serde_json::json!({"id": 10, "title": "Private only", "body": "plain cup", "notes": "secretmug"}),
+    ]
+    .into_iter()
+    .map(|v| engine.mapper().read_doc(v.as_object().unwrap()).unwrap())
+    .collect();
+    engine.upsert_batch_live(docs).unwrap();
+
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        let asked = serde_json::json!({
+            "q": "mug",
+            "include_scores": true,
+            "typed_words_first": false
+        });
+        let (req, lim, scored) = serde_json::from_value::<IdsRequest>(asked.clone())
+            .unwrap()
+            .into_search_with_scores(engine.mapper())
+            .unwrap();
+        assert!(scored);
+        let mut found = engine.search_ids_scored(&req, lim).unwrap();
+        assert!(found.has_scores());
+        assert_eq!(found.total(), 2, "flush={flush}");
+        // Stream in tiny 24-byte pieces to exercise chunk boundary logic thoroughly.
+        let mut json_bytes = Vec::new();
+        loop {
+            let mut piece = Vec::new();
+            let more = found.write_json(&mut piece, 24).unwrap();
+            assert!(piece.len() <= 24, "piece exceeded budget: {}", piece.len());
+            json_bytes.extend(piece);
+            if !more {
+                break;
+            }
+        }
+        let v: serde_json::Value = serde_json::from_slice(&json_bytes).unwrap();
+        assert_eq!(v["total_hits"], 2);
+        // Doc 5 (title + body match) must outrank Doc 1 (body-only match), reversing numeric ID order!
+        assert_eq!(v["ids"], serde_json::json!([5, 1]), "flush={flush}");
+        let scores = v["scores"].as_array().unwrap();
+        assert_eq!(scores.len(), 2);
+        assert!(scores[0].as_f64().unwrap() > scores[1].as_f64().unwrap());
+
+        // `limit: 1` returns top-1 while keeping exact `total_hits: 2`; `limit: 0` returns empty arrays.
+        let (req1, lim1, _) = serde_json::from_value::<IdsRequest>(serde_json::json!({
+            "q": "mug", "include_scores": true, "limit": 1
+        }))
+        .unwrap()
+        .into_search_with_scores(engine.mapper())
+        .unwrap();
+        let mut f1 = engine.search_ids_scored(&req1, lim1).unwrap();
+        let mut b1 = Vec::new();
+        while f1.write_json(&mut b1, usize::MAX).unwrap() {}
+        let v1: serde_json::Value = serde_json::from_slice(&b1).unwrap();
+        assert_eq!(v1["total_hits"], 2);
+        assert_eq!(v1["ids"], serde_json::json!([5]));
+        assert_eq!(v1["scores"].as_array().unwrap().len(), 1);
+
+        let (req0, lim0, _) = serde_json::from_value::<IdsRequest>(serde_json::json!({
+            "q": "mug", "include_scores": true, "limit": 0
+        }))
+        .unwrap()
+        .into_search_with_scores(engine.mapper())
+        .unwrap();
+        let mut f0 = engine.search_ids_scored(&req0, lim0).unwrap();
+        let mut b0 = Vec::new();
+        while f0.write_json(&mut b0, usize::MAX).unwrap() {}
+        let v0: serde_json::Value = serde_json::from_slice(&b0).unwrap();
+        assert_eq!(v0["total_hits"], 2);
+        assert_eq!(v0["ids"], serde_json::json!([]));
+        assert_eq!(v0["scores"], serde_json::json!([]));
+
+        // `command::search_ids` packed JSON round-trip (used by FFI/N-API/WASM) carries `ids` + `scores`.
+        let packed = command::search_ids(&engine, engine.mapper(), &asked.to_string());
+        let json_len = packed[0] as usize;
+        let bytes: Vec<u8> = packed[1..].iter().flat_map(|w| w.to_ne_bytes()).collect();
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes[..json_len]).unwrap();
+        assert_eq!(parsed["ids"], serde_json::json!([5, 1]));
+        assert_eq!(parsed["scores"].as_array().unwrap().len(), 2);
+
+        // `include_private: true` with `include_scores: true`.
+        let (req_p, lim_p, _) = serde_json::from_value::<IdsRequest>(serde_json::json!({
+            "q": "secretmug", "include_scores": true, "include_private": true
+        }))
+        .unwrap()
+        .into_search_with_scores(engine.mapper())
+        .unwrap();
+        let mut fp = engine.search_ids_scored(&req_p, lim_p).unwrap();
+        let mut bp = Vec::new();
+        while fp.write_json(&mut bp, usize::MAX).unwrap() {}
+        let vp: serde_json::Value = serde_json::from_slice(&bp).unwrap();
+        assert_eq!(vp["ids"], serde_json::json!([10]));
+        assert_eq!(vp["scores"].as_array().unwrap().len(), 1);
+    }
+
+    // `typed_words_first` without `include_scores: true` is refused.
+    let err = serde_json::from_value::<IdsRequest>(serde_json::json!({
+        "q": "mug", "typed_words_first": true
+    }))
+    .unwrap()
+    .into_search_with_scores(engine.mapper())
+    .unwrap_err();
+    assert!(err.contains("include_scores"), "{err}");
+
+    // Text IDs with `include_scores: true`.
+    let tdir = temp_dir("search_ids_scored_text");
+    let tschema: IndexSchema = serde_json::from_value(serde_json::json!({
+        "fields": { "sku": "text_id", "title": "title", "body": "text" }
+    }))
+    .unwrap();
+    let teng = TalonEngine::open_or_create(&tdir.0, tschema).unwrap();
+    let tdocs: Vec<DocInput> = [
+        serde_json::json!({"sku": "low", "title": "Other", "body": "one kettle"}),
+        serde_json::json!({"sku": "high", "title": "Kettle Pro", "body": "electric kettle"}),
+    ]
+    .into_iter()
+    .map(|v| teng.mapper().read_doc(v.as_object().unwrap()).unwrap())
+    .collect();
+    teng.upsert_batch_live(tdocs).unwrap();
+    teng.flush_l0(1).unwrap();
+    let (treq, tlim, _) = serde_json::from_value::<IdsRequest>(serde_json::json!({
+        "q": "kettle", "include_scores": true
+    }))
+    .unwrap()
+    .into_search_with_scores(teng.mapper())
+    .unwrap();
+    let mut tf = teng.search_ids_scored(&treq, tlim).unwrap();
+    let mut tb = Vec::new();
+    while tf.write_json(&mut tb, usize::MAX).unwrap() {}
+    let tv: serde_json::Value = serde_json::from_slice(&tb).unwrap();
+    assert_eq!(tv["ids"], serde_json::json!(["high", "low"]));
+    let ts = tv["scores"].as_array().unwrap();
+    assert!(ts[0].as_f64().unwrap() > ts[1].as_f64().unwrap());
+}

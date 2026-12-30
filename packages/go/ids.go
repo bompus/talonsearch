@@ -23,6 +23,10 @@ type IDsOptions struct {
 	DefaultOperator string `json:"default_operator,omitempty"`
 	PrefixLastTerm  bool   `json:"prefix_last_term,omitempty"`
 	IncludePrivate  bool   `json:"include_private,omitempty"`
+	// IncludeScores ranks matching IDs by descending relevance and populates MatchingIDs.Scores.
+	IncludeScores bool `json:"include_scores,omitempty"`
+	// TypedWordsFirst matches SearchOptions (only valid when IncludeScores is true).
+	TypedWordsFirst *bool `json:"typed_words_first,omitempty"`
 	// Limit is the most IDs to return: all when it is nil, and none when it points to 0, which only counts.
 	// When fewer come back than TotalHits, you do not have all of them.
 	Limit *uint64 `json:"limit,omitempty"`
@@ -30,12 +34,14 @@ type IDsOptions struct {
 	SearchTimeoutMS *uint64 `json:"search_timeout_ms,omitempty"`
 }
 
-// MatchingIDs has the IDs of the documents that a search matches, not ranked.
+// MatchingIDs has the IDs of the documents that a search matches (unranked unless IDsOptions.IncludeScores is true).
 type MatchingIDs struct {
-	// IDs rise. They are nil on an index with text IDs.
+	// IDs rise when unranked, or come in descending score order with IncludeScores. Nil on an index with text IDs.
 	IDs []uint64
-	// Keys has the IDs on an index with text IDs, in no order that means anything.
+	// Keys has the IDs on an index with text IDs (ranked with IncludeScores, otherwise unordered).
 	Keys []string
+	// Scores holds parallel BM25F relevance scores in descending order when IncludeScores is true.
+	Scores []float32
 	// TotalHits is how many documents match.
 	TotalHits uint64
 	// SimilarWords is set with IDsOptions.AllowTypos, when a word also found others.
@@ -60,14 +66,15 @@ func newIDsRequest(query string, opts *IDsOptions) (*idsRequest, error) {
 	return &req, nil
 }
 
-// readIDsJSON reads the JSON of an answer, which has the IDs only when they are strings.
+// readIDsJSON reads the JSON of an answer, which has the IDs when they are strings or when IncludeScores is set.
 func readIDsJSON(raw []byte) (*MatchingIDs, error) {
 	var w struct {
-		OK           *bool          `json:"ok"`
-		Error        string         `json:"error"`
-		TotalHits    uint64         `json:"total_hits"`
-		SimilarWords []SimilarWords `json:"similar_words"`
-		IDs          []string       `json:"ids"`
+		OK           *bool             `json:"ok"`
+		Error        string            `json:"error"`
+		TotalHits    uint64            `json:"total_hits"`
+		SimilarWords []SimilarWords    `json:"similar_words"`
+		IDs          []json.RawMessage `json:"ids"`
+		Scores       []float32         `json:"scores"`
 	}
 	if err := json.Unmarshal(raw, &w); err != nil {
 		return nil, err
@@ -75,7 +82,36 @@ func readIDsJSON(raw []byte) (*MatchingIDs, error) {
 	if w.OK != nil && !*w.OK {
 		return nil, errors.New(w.Error)
 	}
-	return &MatchingIDs{Keys: w.IDs, TotalHits: w.TotalHits, SimilarWords: w.SimilarWords}, nil
+	out := &MatchingIDs{
+		Scores:       w.Scores,
+		TotalHits:    w.TotalHits,
+		SimilarWords: w.SimilarWords,
+	}
+	if w.IDs != nil {
+		if len(w.IDs) == 0 {
+			if w.Scores != nil {
+				out.IDs = []uint64{}
+				out.Keys = []string{}
+			} else {
+				out.Keys = []string{}
+			}
+		} else if w.IDs[0][0] == '"' {
+			out.Keys = make([]string, len(w.IDs))
+			for i, item := range w.IDs {
+				if err := json.Unmarshal(item, &out.Keys[i]); err != nil {
+					return nil, err
+				}
+			}
+		} else {
+			out.IDs = make([]uint64, len(w.IDs))
+			for i, item := range w.IDs {
+				if err := json.Unmarshal(item, &out.IDs[i]); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+	return out, nil
 }
 
 // readIDs reads what the engine packs: how many bytes of JSON follow, the JSON, then 8 bytes for each
@@ -86,7 +122,7 @@ func readIDs(packed []byte) (*MatchingIDs, error) {
 	}
 	end := 8 + int(binary.LittleEndian.Uint64(packed))
 	found, err := readIDsJSON(packed[8:end])
-	if err != nil || found.Keys != nil {
+	if err != nil || found.Keys != nil || found.IDs != nil {
 		return found, err
 	}
 	packed = packed[end:]

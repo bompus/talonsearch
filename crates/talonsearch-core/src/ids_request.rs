@@ -36,6 +36,13 @@ pub struct IdsRequest {
     pub prefix_last_term: bool,
     #[serde(default)]
     pub include_private: bool,
+    /// When `true`, return matching IDs ranked by descending relevance score together with a
+    /// parallel `scores` array (in JSON).
+    #[serde(default)]
+    pub include_scores: bool,
+    /// Whether exact typed words rank ahead of other forms (only allowed with `include_scores: true`).
+    #[serde(default)]
+    pub typed_words_first: Option<bool>,
     /// The most IDs to return. All without it.
     #[serde(default)]
     pub limit: Option<u64>,
@@ -47,6 +54,21 @@ impl IdsRequest {
     /// The search and the most IDs to return, for [`crate::EngineCore::search_ids`]. An error says why it is
     /// refused.
     pub fn into_search(self, mapper: &DocMapper) -> Result<(SearchRequest, Option<u64>), String> {
+        let (req, limit, _) = self.into_search_with_scores(mapper)?;
+        Ok((req, limit))
+    }
+
+    /// Like [`Self::into_search`], also returning whether the caller asked for ranked `scores`.
+    pub fn into_search_with_scores(
+        self,
+        mapper: &DocMapper,
+    ) -> Result<(SearchRequest, Option<u64>, bool), String> {
+        if self.typed_words_first.is_some() && !self.include_scores {
+            return Err(
+                "`typed_words_first` only affects ranking; set `include_scores: true` or leave it out"
+                    .to_owned(),
+            );
+        }
         mapper.refuse_unset_filters(&self.unset_filters)?;
         let field_weights = self.weights.0.map(|given| mapper.read_weights(&given)).transpose()?;
         let parsed = ParsedSearchRequest {
@@ -54,6 +76,7 @@ impl IdsRequest {
             default_operator: self.default_operator,
             prefix_last_term: self.prefix_last_term,
             include_private: self.include_private,
+            typed_words_first: self.typed_words_first,
             filter: mapper.read_filter(self.filter)?,
             exclude_terms: self.exclude_terms,
             field_weights,
@@ -84,6 +107,7 @@ impl IdsRequest {
                     exclude_terms: parsed.exclude_terms,
                     field_weights: parsed.field_weights,
                     allow_typos: parsed.allow_typos,
+                    typed_words_first: parsed.typed_words_first,
                     include_private: parsed.include_private,
                     search_timeout_ms: parsed.search_timeout_ms,
                     ..SearchRequest::default()
@@ -93,6 +117,6 @@ impl IdsRequest {
             }
             _ => return Err("the request needs either `q`, a search as text, or `query`, a structured one such as {\"kind\":\"terms\",...}".to_owned()),
         };
-        Ok((request, self.limit))
+        Ok((request, self.limit, self.include_scores))
     }
 }

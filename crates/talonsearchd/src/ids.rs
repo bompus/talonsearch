@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use talonsearch_core::{read_asked, DocMapper, IdsRequest, MatchingIds, SearchRequest};
 
 pub(crate) const OPTIONS: &str =
-    "q, limit, allow_typos, strict_syntax, default_operator, prefix_last_term, include_private, search_timeout_ms, weights";
+    "q, limit, allow_typos, strict_syntax, default_operator, prefix_last_term, include_private, include_scores, typed_words_first, search_timeout_ms, weights";
 /// An answer up to this size is sent like any other. Of a larger one, only so much is made at a time.
 const PIECE: usize = 64 * 1024;
 /// Large answers under way at once. Each keeps a bit for every document, and the files of its state of
@@ -75,6 +75,14 @@ pub fn parse_http_ids_body(
     read_asked::<IdsRequest>(body).map_err(|e| bad_search(&e))?.into_search(mapper)
 }
 
+/// Like [`parse_http_ids_body`], also returning whether `include_scores` was requested.
+pub fn parse_http_ids_body_with_scores(
+    body: &[u8],
+    mapper: &DocMapper,
+) -> Result<(SearchRequest, Option<u64>, bool), String> {
+    read_asked::<IdsRequest>(body).map_err(|e| bad_search(&e))?.into_search_with_scores(mapper)
+}
+
 /// Adds the next piece to `out`, which is then no longer than `PIECE`. Returns whether there is more.
 fn next_piece(
     found: &mut MatchingIds,
@@ -98,11 +106,11 @@ pub(crate) fn dispatch(
     large: &mut Option<Answer>,
 ) -> HttpReply {
     let asked = match asked {
-        Ok(body) => parse_http_ids_body(body, mapper),
+        Ok(body) => parse_http_ids_body_with_scores(body, mapper),
         Err(query) => read_query_string::<IdsRequest>(query, mapper, OPTIONS)
-            .and_then(|asked| asked.into_search(mapper)),
+            .and_then(|asked| asked.into_search_with_scores(mapper)),
     };
-    let (mut req, limit) = match asked {
+    let (mut req, limit, include_scores) = match asked {
         Ok(asked) => asked,
         Err(msg) => {
             write_json_err(out, "invalid_query", &msg);
@@ -111,7 +119,11 @@ pub(crate) fn dispatch(
     };
     let started = Instant::now();
     req.deadline = Some(reg.deadline());
-    let mut found = match index.search_ids(&req, limit) {
+    let mut found = match if include_scores {
+        index.search_ids_scored(&req, limit)
+    } else {
+        index.search_ids(&req, limit)
+    } {
         Ok(found) => found,
         Err(e) => {
             reg.slow.add(name, mapper, &req, started.elapsed(), Err(&e));
@@ -123,7 +135,7 @@ pub(crate) fn dispatch(
     req.limit = found.left() as usize;
     reg.slow.add(name, mapper, &req, took, Ok(found.total()));
 
-    let is_packed = accepted.is_packed() && !found.are_texts();
+    let is_packed = accepted.is_packed() && !found.are_texts() && !found.has_scores();
     let mut length = 0;
     if is_packed {
         let head = found.packed_head();
@@ -557,5 +569,41 @@ mod tests {
             assert!(json.len() < PIECE && packed < PIECE, "{} and {packed} bytes", json.len());
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scored_ids_return_ranked_json_even_when_client_accepts_packed() {
+        let docs = vec![
+            DocInput {
+                id: 1,
+                title: "Plain cup".into(),
+                body: "a mug".into(),
+                ..Default::default()
+            },
+            DocInput {
+                id: 9,
+                title: "Ceramic mug".into(),
+                body: "hot mug".into(),
+                ..Default::default()
+            },
+        ];
+        let server = Server::new("scored_ids", IndexSchema::default(), docs);
+        let (head, body) =
+            server.get("q=mug&include_scores=true", "Accept: application/octet-stream\r\n");
+        assert!(head.contains("200 OK"), "{head}");
+        assert!(head.contains(JSON_TYPE), "{head}");
+        let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(answer["total_hits"], 2);
+        assert_eq!(answer["ids"], serde_json::json!([9, 1]));
+        let scores = answer["scores"].as_array().unwrap();
+        assert_eq!(scores.len(), 2);
+        assert!(scores[0].as_f64().unwrap() > scores[1].as_f64().unwrap());
+
+        // Primary `id` filter works via query string on `/ids` too.
+        let (head, body) = server.get("q=mug&id=1&include_scores=true", "");
+        assert!(head.contains("200 OK"), "{head}");
+        let filtered: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(filtered["ids"], serde_json::json!([1]));
     }
 }

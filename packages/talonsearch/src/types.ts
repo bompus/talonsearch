@@ -196,10 +196,14 @@ type FilterOn<W> = "customer" extends W
       ? Several<string | Date> | (Conditions<string | Date> & Range<string | Date>)
       : Several<string | number | boolean> | Conditions<string | number | boolean>;
 
+type IdFilter<Id extends DocId> = Several<Id> | { not?: Several<Id> };
+
 /** Conditions by the names of your fields, such as `{ shop: 7, price: { max: 20 } }`. All must hold. */
 export type Filter<L extends FieldList = FieldList> = IfKnown<
   L,
-  { [N in NamesWith<L, FilterWord | "customer">]?: FilterOn<WordsOf<L[N]>> },
+  { [N in NamesWith<L, FilterWord | "customer">]?: FilterOn<WordsOf<L[N]>> } & {
+    [N in IdName<L>]?: IdFilter<IdOf<L>>;
+  },
   Record<string, FieldFilter | undefined>
 >;
 
@@ -405,6 +409,10 @@ export type IdsOptions<L extends FieldList = FieldList> = Pick<FieldOptions<L>, 
   prefix_last_term?: boolean;
   /** Opt in to matching `private` text fields. */
   include_private?: boolean;
+  /** Return matching IDs ranked by descending relevance score together with a parallel `scores` array. */
+  include_scores?: boolean;
+  /** Same as in `search` (only allowed when `include_scores: true`). */
+  typed_words_first?: boolean;
   /** Return no more than this. With fewer IDs than `total_hits`, you do not have all of them. */
   limit?: number;
   /** As for a search. */
@@ -416,10 +424,12 @@ export type IdsOptions<L extends FieldList = FieldList> = Pick<FieldOptions<L>, 
 /** A structured search for `searchIds`, which has no snippets that could be marked. */
 export type IdsQuery<Q = QueryKind> = Q extends QueryKind ? Omit<Q, "highlight"> : never;
 
-/** The IDs of the documents that a search matches, not ranked. */
+/** The IDs of the documents that a search matches. Unranked unless `include_scores: true`. */
 export interface MatchingIds<Id extends DocId = number> {
-  /** Numbers in rising order. Text IDs come in no order that means anything. */
-  ids: Id extends string ? string[] : Float64Array;
+  /** Numbers in rising order (or ranked by descending score when `include_scores: true`). */
+  ids: Id extends string ? string[] : Float64Array | number[];
+  /** Parallel BM25F relevance scores in descending order (present when `include_scores: true`). */
+  scores?: number[];
   /** How many documents match. As many as there are `ids`, unless you set a `limit`. */
   total_hits: number;
   /** With `allow_typos: true`: the words that also found others, each with those. */

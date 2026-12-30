@@ -620,6 +620,8 @@ class TalonNativeIndex:
         default_operator: str | None = None,
         prefix_last_term: bool = False,
         include_private: bool = False,
+        include_scores: bool = False,
+        typed_words_first: bool | None = None,
         limit: int | None = None,
         search_timeout_ms: int | None = None,
     ) -> dict[str, Any]:
@@ -627,7 +629,8 @@ class TalonNativeIndex:
 
         For a database that filters, sorts and pages them itself. ``query`` is a search as text, or a
         structured one as a dict. Returns ``{"ids": ..., "total_hits": n}``: an ``array`` of numbers in
-        rising order, or a list of text IDs. They are all there unless you set ``limit``.
+        rising order, or a list of text IDs. With ``include_scores=True``, returns ranked ``ids`` and
+        parallel ``scores`` in descending relevance order.
         """
         request = ids_request(
             query,
@@ -641,6 +644,8 @@ class TalonNativeIndex:
             include_private,
             limit,
             search_timeout_ms,
+            include_scores=include_scores,
+            typed_words_first=typed_words_first,
         )
         length = ctypes.c_uint64(0)
         with self._lock:

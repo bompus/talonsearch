@@ -43,21 +43,14 @@ fn build_built_in_bitmap<'a>(
     if filter.has_only_own() {
         return None;
     }
-    let rm = seg.roaring();
     let mut borrowed: Vec<&'a RoaringBitmap> = Vec::with_capacity(4);
     let mut owned_conjuncts: Vec<RoaringBitmap> = Vec::new();
-    if let Some(t) = filter.tenant_id {
-        match rm.tenants.get(&t) {
-            Some(bm) => borrowed.push(bm),
-            None => return Some(Cow::Owned(RoaringBitmap::new())),
-        }
-    }
-    if let Some(ref ts) = filter.tenant_ids {
+    if let Some(ref ids) = filter.ids {
         let mut u = RoaringBitmap::new();
-        for &t in ts {
+        for &ext_id in ids {
             ticks.tick(1);
-            if let Some(bm) = rm.tenants.get(&t) {
-                u |= bm;
+            if let Some(doc) = seg.find_internal_id_by_ext_id(ext_id) {
+                u.insert(doc);
             }
         }
         if u.is_empty() {
@@ -65,47 +58,70 @@ fn build_built_in_bitmap<'a>(
         }
         owned_conjuncts.push(u);
     }
-    if let Some(ref s) = filter.status {
-        match rm.statuses.get(s) {
-            Some(bm) => borrowed.push(bm),
-            None => return Some(Cow::Owned(RoaringBitmap::new())),
-        }
-    }
-    if let Some(ref ss) = filter.statuses {
-        let mut u = RoaringBitmap::new();
-        for s in ss {
-            ticks.tick(1);
-            if let Some(bm) = rm.statuses.get(s) {
-                u |= bm;
+    let rm = filter.needs_roaring().then(|| seg.roaring());
+    if let Some(rm) = rm {
+        if let Some(t) = filter.tenant_id {
+            match rm.tenants.get(&t) {
+                Some(bm) => borrowed.push(bm),
+                None => return Some(Cow::Owned(RoaringBitmap::new())),
             }
         }
-        if u.is_empty() {
-            return Some(Cow::Owned(u));
+        if let Some(ref ts) = filter.tenant_ids {
+            let mut u = RoaringBitmap::new();
+            for &t in ts {
+                ticks.tick(1);
+                if let Some(bm) = rm.tenants.get(&t) {
+                    u |= bm;
+                }
+            }
+            if u.is_empty() {
+                return Some(Cow::Owned(u));
+            }
+            owned_conjuncts.push(u);
         }
-        owned_conjuncts.push(u);
-    }
-    if let Some(ref c) = filter.category {
-        match rm.categories.get(c) {
-            Some(bm) => borrowed.push(bm),
-            None => return Some(Cow::Owned(RoaringBitmap::new())),
-        }
-    }
-    if let Some(ref cs) = filter.categories {
-        let mut u = RoaringBitmap::new();
-        for c in cs {
-            ticks.tick(1);
-            if let Some(bm) = rm.categories.get(c) {
-                u |= bm;
+        if let Some(ref s) = filter.status {
+            match rm.statuses.get(s) {
+                Some(bm) => borrowed.push(bm),
+                None => return Some(Cow::Owned(RoaringBitmap::new())),
             }
         }
-        if u.is_empty() {
-            return Some(Cow::Owned(u));
+        if let Some(ref ss) = filter.statuses {
+            let mut u = RoaringBitmap::new();
+            for s in ss {
+                ticks.tick(1);
+                if let Some(bm) = rm.statuses.get(s) {
+                    u |= bm;
+                }
+            }
+            if u.is_empty() {
+                return Some(Cow::Owned(u));
+            }
+            owned_conjuncts.push(u);
         }
-        owned_conjuncts.push(u);
+        if let Some(ref c) = filter.category {
+            match rm.categories.get(c) {
+                Some(bm) => borrowed.push(bm),
+                None => return Some(Cow::Owned(RoaringBitmap::new())),
+            }
+        }
+        if let Some(ref cs) = filter.categories {
+            let mut u = RoaringBitmap::new();
+            for c in cs {
+                ticks.tick(1);
+                if let Some(bm) = rm.categories.get(c) {
+                    u |= bm;
+                }
+            }
+            if u.is_empty() {
+                return Some(Cow::Owned(u));
+            }
+            owned_conjuncts.push(u);
+        }
     }
 
     let has_exclusions = filter.exclude_statuses.as_ref().is_some_and(|v| !v.is_empty())
-        || filter.exclude_categories.as_ref().is_some_and(|v| !v.is_empty());
+        || filter.exclude_categories.as_ref().is_some_and(|v| !v.is_empty())
+        || filter.exclude_ids.as_ref().is_some_and(|v| !v.is_empty());
 
     let mut has_year = filter.year_min.is_some() || filter.year_max.is_some();
     let ymin = filter.year_min.unwrap_or(0);
@@ -114,7 +130,7 @@ fn build_built_in_bitmap<'a>(
         return Some(Cow::Owned(RoaringBitmap::new()));
     }
     if has_year && ymin == ymax {
-        match rm.years.get(&ymin) {
+        match rm.and_then(|rm| rm.years.get(&ymin)) {
             Some(bm) => borrowed.push(bm),
             None => return Some(Cow::Owned(RoaringBitmap::new())),
         }
@@ -151,10 +167,12 @@ fn build_built_in_bitmap<'a>(
         a
     } else if has_year {
         let mut a = RoaringBitmap::new();
-        for (&y, bm) in &rm.years {
-            ticks.tick(1);
-            if y >= ymin && y <= ymax {
-                a |= bm;
+        if let Some(rm) = rm {
+            for (&y, bm) in &rm.years {
+                ticks.tick(1);
+                if y >= ymin && y <= ymax {
+                    a |= bm;
+                }
             }
         }
         has_year = false;
@@ -166,49 +184,61 @@ fn build_built_in_bitmap<'a>(
     };
 
     if has_year {
-        let mut inc_cnt = 0usize;
-        let mut exc_cnt = 0usize;
-        for &y in rm.years.keys() {
-            ticks.tick(1);
-            if y >= ymin && y <= ymax {
-                inc_cnt += 1;
+        if let Some(rm) = rm {
+            let mut inc_cnt = 0usize;
+            let mut exc_cnt = 0usize;
+            for &y in rm.years.keys() {
+                ticks.tick(1);
+                if y >= ymin && y <= ymax {
+                    inc_cnt += 1;
+                } else {
+                    exc_cnt += 1;
+                }
+            }
+            if inc_cnt == 0 {
+                acc.clear();
+            } else if exc_cnt <= inc_cnt {
+                for (&y, bm) in &rm.years {
+                    ticks.tick(1);
+                    if y < ymin || y > ymax {
+                        acc -= bm;
+                    }
+                }
             } else {
-                exc_cnt += 1;
+                let mut filtered = RoaringBitmap::new();
+                for (&y, bm) in &rm.years {
+                    ticks.tick(1);
+                    if y >= ymin && y <= ymax {
+                        filtered |= &acc & bm;
+                    }
+                }
+                acc = filtered;
             }
         }
-        if inc_cnt == 0 {
-            acc.clear();
-        } else if exc_cnt <= inc_cnt {
-            for (&y, bm) in &rm.years {
+    }
+    if let Some(rm) = rm {
+        if let Some(ref ex_s) = filter.exclude_statuses {
+            for s in ex_s {
                 ticks.tick(1);
-                if y < ymin || y > ymax {
+                if let Some(bm) = rm.statuses.get(s) {
                     acc -= bm;
                 }
             }
-        } else {
-            let mut filtered = RoaringBitmap::new();
-            for (&y, bm) in &rm.years {
+        }
+        if let Some(ref ex_c) = filter.exclude_categories {
+            for c in ex_c {
                 ticks.tick(1);
-                if y >= ymin && y <= ymax {
-                    filtered |= &acc & bm;
+                if let Some(bm) = rm.categories.get(c) {
+                    acc -= bm;
                 }
             }
-            acc = filtered;
         }
     }
-    if let Some(ref ex_s) = filter.exclude_statuses {
-        for s in ex_s {
+    if let Some(ref ex_ids) = filter.exclude_ids {
+        for &ext_id in ex_ids {
             ticks.tick(1);
-            if let Some(bm) = rm.statuses.get(s) {
-                acc -= bm;
-            }
-        }
-    }
-    if let Some(ref ex_c) = filter.exclude_categories {
-        for c in ex_c {
-            ticks.tick(1);
-            if let Some(bm) = rm.categories.get(c) {
-                acc -= bm;
+            if let Some(doc) = seg.find_internal_id_by_ext_id(ext_id) {
+                acc.remove(doc);
             }
         }
     }
@@ -391,8 +421,8 @@ pub(super) fn build_excluded_bitmap(
 }
 
 /// Returns `Some(excluded_bitmap)` when `filter` contains ONLY `exclude_statuses`,
-/// `exclude_categories` and own fields that leave out some documents (no positive
-/// tenant/status/category/year constraints), avoiding a full `0..doc_count` inclusion bitmap
+/// `exclude_categories`, `exclude_ids`, and own fields that leave out some documents (no positive
+/// tenant/status/category/year/id constraints), avoiding a full `0..doc_count` inclusion bitmap
 /// allocation.
 fn build_pure_exclusion_bitmap(
     seg: &MmapSegment,
@@ -407,12 +437,14 @@ fn build_pure_exclusion_bitmap(
         || filter.categories.is_some()
         || filter.year_min.is_some()
         || filter.year_max.is_some()
+        || filter.ids.is_some()
         || !filter.own.iter().all(OwnFilter::is_exclusion);
     if has_positive {
         return None;
     }
     let has_exclusions = filter.exclude_statuses.as_ref().is_some_and(|v| !v.is_empty())
         || filter.exclude_categories.as_ref().is_some_and(|v| !v.is_empty())
+        || filter.exclude_ids.as_ref().is_some_and(|v| !v.is_empty())
         || !filter.own.is_empty();
     if !has_exclusions {
         return None;
@@ -421,20 +453,30 @@ fn build_pure_exclusion_bitmap(
     if filter.has_only_own() {
         return Some(excl);
     }
-    let rm = seg.roaring();
-    if let Some(ref ex_s) = filter.exclude_statuses {
-        for s in ex_s {
-            ticks.tick(1);
-            if let Some(bm) = rm.statuses.get(s) {
-                excl |= bm;
+    if filter.needs_roaring() {
+        let rm = seg.roaring();
+        if let Some(ref ex_s) = filter.exclude_statuses {
+            for s in ex_s {
+                ticks.tick(1);
+                if let Some(bm) = rm.statuses.get(s) {
+                    excl |= bm;
+                }
+            }
+        }
+        if let Some(ref ex_c) = filter.exclude_categories {
+            for c in ex_c {
+                ticks.tick(1);
+                if let Some(bm) = rm.categories.get(c) {
+                    excl |= bm;
+                }
             }
         }
     }
-    if let Some(ref ex_c) = filter.exclude_categories {
-        for c in ex_c {
+    if let Some(ref ex_ids) = filter.exclude_ids {
+        for &ext_id in ex_ids {
             ticks.tick(1);
-            if let Some(bm) = rm.categories.get(c) {
-                excl |= bm;
+            if let Some(doc) = seg.find_internal_id_by_ext_id(ext_id) {
+                excl.insert(doc);
             }
         }
     }

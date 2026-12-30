@@ -3488,7 +3488,13 @@ fn check_words(dir: &Path, [id_words, a_words, b_words]: [&str; 3]) {
                     let wanted = |own: &Value| is_searched && id(own) == id(doc);
                     same(find(&engine, asked), &wanted, &format!("the word of {field}"));
                 }
-                if !has(field, &["filter", "number", "date"]) {
+                if field == "id" {
+                    let is = |own: &Value| id(own) == id(doc);
+                    let asked = json!({ "filter": { field: value } });
+                    same(find(&engine, asked), &is, &format!("the value of {field}"));
+                    let range = mapper.read_filter(json!({ field: { "min": word, "max": word } }));
+                    assert!(range.is_err(), "{what}: range on {field}");
+                } else if !has(field, &["filter", "number", "date"]) {
                     let asked = mapper.read_filter(json!({ field: value }));
                     assert!(asked.is_err(), "{what}: {field}");
                 } else if !value.is_null() {

@@ -40,6 +40,8 @@ def ids_request(
     include_private: bool,
     limit: int | None,
     search_timeout_ms: int | None,
+    include_scores: bool = False,
+    typed_words_first: bool | None = None,
 ) -> str:
     """The JSON that asks for the IDs of all documents that a search matches."""
     request = {
@@ -52,6 +54,8 @@ def ids_request(
         "default_operator": default_operator,
         "prefix_last_term": prefix_last_term or None,
         "include_private": include_private or None,
+        "include_scores": include_scores or None,
+        "typed_words_first": typed_words_first,
         "limit": limit,
         "search_timeout_ms": search_timeout_ms,
     }

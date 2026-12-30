@@ -9,7 +9,8 @@ interface Head {
   code?: string;
   error?: string;
   total_hits: number;
-  ids?: string[];
+  ids?: (string | number)[];
+  scores?: number[];
 }
 
 /**

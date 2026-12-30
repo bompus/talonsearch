@@ -3516,9 +3516,19 @@ fn filter_spec_approx_bytes(f: &FilterSpec) -> usize {
     if let Some(ref v) = f.tenant_ids {
         b += v.len() * std::mem::size_of::<u32>();
     }
-    for v in [&f.statuses, &f.exclude_statuses, &f.categories, &f.exclude_categories]
-        .into_iter()
-        .flatten()
+    for v in [&f.ids, &f.exclude_ids].into_iter().flatten() {
+        b += v.len() * std::mem::size_of::<u64>();
+    }
+    for v in [
+        &f.statuses,
+        &f.exclude_statuses,
+        &f.categories,
+        &f.exclude_categories,
+        &f.id_keys,
+        &f.exclude_id_keys,
+    ]
+    .into_iter()
+    .flatten()
     {
         b += v.len() * std::mem::size_of::<String>();
         for s in v {
@@ -3530,15 +3540,20 @@ fn filter_spec_approx_bytes(f: &FilterSpec) -> usize {
 
 fn canonicalize_filter_key(filter: &FilterSpec) -> Cow<'_, FilterSpec> {
     let needs_u32 = filter.tenant_ids.as_ref().is_some_and(|v| !v.is_sorted());
+    let needs_u64 = [&filter.ids, &filter.exclude_ids]
+        .into_iter()
+        .any(|opt| opt.as_ref().is_some_and(|v| !v.is_sorted()));
     let needs_str = [
         &filter.statuses,
         &filter.exclude_statuses,
         &filter.categories,
         &filter.exclude_categories,
+        &filter.id_keys,
+        &filter.exclude_id_keys,
     ]
     .into_iter()
     .any(|opt| opt.as_ref().is_some_and(|v| !v.is_sorted()));
-    if !needs_u32 && !needs_str {
+    if !needs_u32 && !needs_u64 && !needs_str {
         return Cow::Borrowed(filter);
     }
     let mut c = filter.clone();
@@ -3546,10 +3561,20 @@ fn canonicalize_filter_key(filter: &FilterSpec) -> Cow<'_, FilterSpec> {
         v.sort_unstable();
         v.dedup();
     }
-    for v in
-        [&mut c.statuses, &mut c.exclude_statuses, &mut c.categories, &mut c.exclude_categories]
-            .into_iter()
-            .flatten()
+    for v in [&mut c.ids, &mut c.exclude_ids].into_iter().flatten() {
+        v.sort_unstable();
+        v.dedup();
+    }
+    for v in [
+        &mut c.statuses,
+        &mut c.exclude_statuses,
+        &mut c.categories,
+        &mut c.exclude_categories,
+        &mut c.id_keys,
+        &mut c.exclude_id_keys,
+    ]
+    .into_iter()
+    .flatten()
     {
         v.sort_unstable();
         v.dedup();
@@ -3747,13 +3772,15 @@ impl MmapSegment {
         }
     }
 
-    /// An error when a filter needs the bitmaps and they cannot be read.
+    /// An error when a filter needs the bitmaps or doc IDs and they cannot be read.
     pub(crate) fn check_filter(&self, filter: &FilterSpec) -> io::Result<()> {
-        if filter.has_only_own() {
-            Ok(())
-        } else {
-            self.check_roaring()
+        if filter.needs_roaring() {
+            self.check_roaring()?;
         }
+        if filter.has_ids() {
+            self.check_ids()?;
+        }
+        Ok(())
     }
 
     /// The own fields, when some of them order the documents.

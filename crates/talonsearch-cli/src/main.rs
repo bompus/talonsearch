@@ -934,16 +934,29 @@ fn cmd_search(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
 fn cmd_ids(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
     let (eng, query, body) = search_args("ids", args, cfg, words)?;
     let request = match body {
-        Some(body) => talonsearchd::parse_http_ids_body(&body, eng.mapper()),
+        Some(body) => talonsearchd::parse_http_ids_body_with_scores(&body, eng.mapper()),
         None => IdsRequest {
             q: Some(query.to_owned()),
             limit: args.limit.map(|n| n as u64),
             ..IdsRequest::default()
         }
-        .into_search(eng.mapper()),
+        .into_search_with_scores(eng.mapper()),
     };
-    let (request, limit) = request.map_err(fail)?;
-    let mut found = eng.search_ids(&request, limit)?;
+    let (request, limit, include_scores) = request.map_err(fail)?;
+    let mut found = if include_scores {
+        eng.search_ids_scored(&request, limit)?
+    } else {
+        eng.search_ids(&request, limit)?
+    };
+    if include_scores {
+        let mut json = Vec::new();
+        while found.write_json(&mut json, usize::MAX)? {}
+        let mut out = io::BufWriter::new(io::stdout().lock());
+        out.write_all(&json)?;
+        out.write_all(b"\n")?;
+        out.flush()?;
+        return Ok(());
+    }
     let (total, printed) = (found.total(), found.left());
     let mut out = io::BufWriter::new(io::stdout().lock());
     let (mut numbers, mut texts) = (Vec::new(), Vec::new());

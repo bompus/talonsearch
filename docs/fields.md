@@ -90,6 +90,7 @@ Filter by the names of your fields. Several conditions must all hold:
 | `{ "price": { "exists": false } }`               | without a value                           |
 
 - Texts are compared exactly: `"José"` and `"Jose"` are two values, and so are `"Acme"` and `"acme"`.
+- **Primary IDs** (your `id` or `text_id` field) can also be filtered by a single ID, an array of IDs, or `{ "not": ... }` (for example `{ "id": [1, 2, 3] }` or `{ "id": { "not": 42 } }`), without duplicating the ID into a second `filter` field.
 - An empty list finds nothing. A `null` is an error, and so is a name that the index does not have.
 - Dates without a time zone are in UTC.
 - In a query string, write `brand=Acme`. For lists and ranges, send JSON.

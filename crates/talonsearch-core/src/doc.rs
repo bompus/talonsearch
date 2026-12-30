@@ -166,6 +166,14 @@ pub struct FilterSpec {
     pub exclude_categories: Option<Vec<String>>,
     pub year_min: Option<u32>,
     pub year_max: Option<u32>,
+    /// Positive primary-ID filter (engine `u64` IDs). `Some([])` matches nothing.
+    pub ids: Option<Vec<u64>>,
+    /// Excluded primary-ID filter (engine `u64` IDs).
+    pub exclude_ids: Option<Vec<u64>>,
+    /// Raw string keys for `ids` on `text_id` indexes (re-hashed per index in `SeveralIndexes`).
+    pub id_keys: Option<Vec<String>>,
+    /// Raw string keys for `exclude_ids` on `text_id` indexes.
+    pub exclude_id_keys: Option<Vec<String>>,
     /// Conditions on the caller's own fields. [`DocMapper::read_filter`] makes them.
     pub own: Few<OwnFilter>,
 }
@@ -200,6 +208,54 @@ impl FilterSpec {
             && self.exclude_categories.is_none()
             && self.year_min.is_none()
             && self.year_max.is_none()
+            && self.ids.is_none()
+            && self.exclude_ids.is_none()
+    }
+
+    /// Whether this filter constrains primary document IDs.
+    pub(crate) fn has_ids(&self) -> bool {
+        self.ids.is_some() || self.exclude_ids.as_ref().is_some_and(|v| !v.is_empty())
+    }
+
+    /// Whether this filter requires the segment's built-in `roaring.bin` bitmaps.
+    pub(crate) const fn needs_roaring(&self) -> bool {
+        self.tenant_id.is_some()
+            || self.tenant_ids.is_some()
+            || self.status.is_some()
+            || self.statuses.is_some()
+            || self.exclude_statuses.is_some()
+            || self.category.is_some()
+            || self.categories.is_some()
+            || self.exclude_categories.is_some()
+            || self.year_min.is_some()
+            || self.year_max.is_some()
+    }
+
+    /// Whether this filter carries raw string ID keys that must be re-hashed per index in
+    /// multi-index searches.
+    pub(crate) const fn has_id_keys(&self) -> bool {
+        self.id_keys.is_some() || self.exclude_id_keys.is_some()
+    }
+
+    /// Re-hashes `text_id` filter keys for an index with `key`.
+    pub(crate) fn with_id_key(&self, key: crate::id_key::IdKey) -> std::borrow::Cow<'_, Self> {
+        if !self.has_id_keys() {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let hash = |keys: &[String]| {
+            let mut ids: Vec<u64> = keys.iter().map(|k| key.number_of(k)).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        };
+        let mut rehashed = self.clone();
+        if let Some(ref keys) = self.id_keys {
+            rehashed.ids = Some(hash(keys));
+        }
+        if let Some(ref keys) = self.exclude_id_keys {
+            rehashed.exclude_ids = Some(hash(keys));
+        }
+        std::borrow::Cow::Owned(rehashed)
     }
 
     /// Steps of a search to look for the values of a document in the lists of this filter.
@@ -207,7 +263,10 @@ impl FilterSpec {
         let texts =
             [&self.statuses, &self.exclude_statuses, &self.categories, &self.exclude_categories];
         let texts = texts.into_iter().flatten().map(Vec::len).sum::<usize>();
-        let values = texts + self.tenant_ids.as_ref().map_or(0, Vec::len);
+        let values = texts
+            + self.tenant_ids.as_ref().map_or(0, Vec::len)
+            + self.ids.as_ref().map_or(0, Vec::len)
+            + self.exclude_ids.as_ref().map_or(0, Vec::len);
         1 + (values / 256) as u32 + self.own.iter().map(OwnFilter::steps).sum::<u32>()
     }
 
@@ -223,6 +282,16 @@ impl FilterSpec {
     /// The same without the conditions on own fields.
     #[inline]
     pub(crate) fn matches_built_in(&self, doc: &DocInput) -> bool {
+        if let Some(ref ids) = self.ids {
+            if !ids.contains(&doc.id) {
+                return false;
+            }
+        }
+        if let Some(ref ex) = self.exclude_ids {
+            if ex.contains(&doc.id) {
+                return false;
+            }
+        }
         if let Some(t) = self.tenant_id {
             if doc.tenant_id != t {
                 return false;
