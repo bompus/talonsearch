@@ -189,7 +189,7 @@ impl SegmentSums {
 
     pub(crate) fn open(dir: &Path) -> io::Result<Self> {
         let mut sums = Self::unknown(dir);
-        match File::open(dir.join(SUMS)) {
+        match crate::own_file::open_read_regular(&dir.join(SUMS)) {
             Ok(file) => {
                 #[expect(unsafe_code, reason = "read-only mmap of an immutable segment file")]
                 let bytes = unsafe { Mmap::map(&file)? };
@@ -228,7 +228,7 @@ impl SegmentSums {
         // Segments of earlier versions do not say whether they had a dictionary for the documents.
         let was_there = known.map_or(name != "docstore.dict", |known| known.len != NO_FILE);
         let mut missing = None;
-        let mmap = match File::open(&path) {
+        let mmap = match crate::own_file::open_read_regular(&path) {
             #[expect(unsafe_code, reason = "read-only mmap of an immutable segment file")]
             Ok(file) => unsafe { Mmap::map(&file)? },
             Err(e) if e.kind() == io::ErrorKind::NotFound && was_there => {
@@ -301,7 +301,7 @@ pub(crate) fn whole_files(dir: &Path) -> io::Result<Option<Vec<WholeFile>>> {
     let names = SEGMENT_FILES.iter().filter(|&&name| name != SUMS);
     let files = names.zip(files).filter(|(_, file)| file.len != NO_FILE);
     let mut all: Vec<_> = files.map(|(&name, file)| (name, file.len, file.whole)).collect();
-    let own = fs::read(dir.join(SUMS))?;
+    let own = crate::own_file::read_regular(&dir.join(SUMS), 64 * 1024 * 1024)?;
     all.push((SUMS, own.len() as u64, whole_sum(own.chunks(BLOCK).map(xxh64))));
     Ok(Some(all))
 }
@@ -314,7 +314,7 @@ pub(crate) fn check_whole(dir: &Path, name: &str) -> io::Result<()> {
     let Some((_, recorded)) = of_file.into_iter().find(|(known, _)| **known == name) else {
         return Ok(());
     };
-    let mut file = File::open(dir.join(name))?;
+    let mut file = crate::own_file::open_read_regular(&dir.join(name))?;
     let (mut len, mut blocks, mut block) = (0, Vec::new(), Vec::with_capacity(BLOCK));
     while file.by_ref().take(BLOCK as u64).read_to_end(&mut block)? > 0 {
         len += block.len() as u64;

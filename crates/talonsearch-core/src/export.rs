@@ -110,14 +110,16 @@ impl StoredDocs {
     /// one of the `problems`. A copy without `state.shm` does not say how long its log was, so one that was
     /// cut off just between two writes looks whole.
     pub fn open(root_dir: &Path) -> io::Result<Self> {
-        if !root_dir.join("manifest.json").exists() {
+        if std::fs::symlink_metadata(root_dir.join("manifest.json")).is_err() {
             let why = format!("there is no index in '{}'", root_dir.display());
             return Err(io::Error::new(ErrorKind::NotFound, why));
         }
         let schema = EngineCore::read_schema(root_dir)?;
         let mapper = EngineCore::read_mapper(root_dir, &schema)?;
         // A copy of an index can lack it. Then no program has the index open for writing.
-        let shm = ShmReader::open(&root_dir.join("state.shm")).ok();
+        let shm_path = root_dir.join("state.shm");
+        crate::own_file::check_regular_if_present(&shm_path)?;
+        let shm = ShmReader::open(&shm_path).ok();
         let loaded = EngineCore::until_one_moment(|| {
             let Some(shm) = &shm else {
                 let (generation, loaded) = Self::load(root_dir, Access::Write, false)?;
@@ -137,7 +139,9 @@ impl StoredDocs {
     pub(crate) fn open_locked(root_dir: &Path) -> io::Result<Self> {
         let schema = EngineCore::read_schema(root_dir)?;
         let mapper = EngineCore::read_mapper(root_dir, &schema)?;
-        let shm = ShmReader::open(&root_dir.join("state.shm")).ok();
+        let shm_path = root_dir.join("state.shm");
+        crate::own_file::check_regular_if_present(&shm_path)?;
+        let shm = ShmReader::open(&shm_path).ok();
         let access = shm.map_or(Access::Write, |shm| {
             let (generation, offset) = shm.snapshot_versions();
             Access::Read(generation, offset)

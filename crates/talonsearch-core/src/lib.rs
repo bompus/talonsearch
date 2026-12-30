@@ -454,7 +454,7 @@ fn load_tombstone_file(root_dir: &Path, rel: Option<&str>) -> std::io::Result<Ro
             "{name} is damaged ({e}), so deleted documents would be found again; restore the index from a backup, or build it again"
         ))
     };
-    let bytes = match fs::read(root_dir.join(name)) {
+    let bytes = match own_file::read_regular(&root_dir.join(name), 256 * 1024 * 1024) {
         Err(e) if e.kind() == ErrorKind::NotFound => return Err(wrong(&"it is missing").into()),
         read => read?,
     };
@@ -956,9 +956,9 @@ impl TalonEngine {
         let schema = EngineCore::read_schema(root_dir)?;
         let mapper = EngineCore::read_mapper(root_dir, &schema)?;
         let shm_path = root_dir.join("state.shm");
+        own_file::check_regular_if_present(&shm_path)?;
+        own_file::check_regular_if_present(&root_dir.join("l0.wal"))?;
         let (snapshot, shm_writer, shm_reader) = if writable {
-            own_file::check_regular_if_present(&shm_path)?;
-            own_file::check_regular_if_present(&root_dir.join("l0.wal"))?;
             let mut s =
                 EngineCore::load_snapshot_from_manifest(root_dir, &schema, Access::Write, None)?;
             // The WAL may be new, or may have replaced another just before a failure. Its name must
@@ -1220,10 +1220,10 @@ impl EngineCore {
 
     fn read_schema(root_dir: &Path) -> std::io::Result<IndexSchema> {
         let p = root_dir.join("schema.json");
-        if !p.exists() {
-            return Ok(IndexSchema::default());
-        }
-        let bytes = fs::read(&p)?;
+        let bytes = match own_file::read_regular(&p, 64 * 1024 * 1024) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(IndexSchema::default()),
+            read => read?,
+        };
         serde_json::from_slice(&bytes).map_err(|e| {
             if schema::is_from_before_the_list(&bytes) {
                 return made_before(root_dir);
@@ -1242,7 +1242,10 @@ impl EngineCore {
     }
 
     fn read_manifest(root_dir: &Path) -> std::io::Result<EngineManifest> {
-        EngineManifest::read(root_dir, &fs::read(root_dir.join("manifest.json"))?)
+        EngineManifest::read(
+            root_dir,
+            &own_file::read_regular(&root_dir.join("manifest.json"), 64 * 1024 * 1024)?,
+        )
     }
 
     fn write_manifest_atomic(root_dir: &Path, manifest: &EngineManifest) -> std::io::Result<()> {

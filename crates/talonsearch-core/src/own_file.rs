@@ -4,11 +4,53 @@
 //! would change a file of this user that has nothing to do with the index.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read};
 use std::path::Path;
 
 fn is_missing(e: &io::Error) -> bool {
     e.kind() == ErrorKind::NotFound
+}
+
+fn non_regular_err(path: &Path) -> io::Error {
+    let why = format!(
+        "'{}' is a link or no file at all, and nothing is opened through a link; delete it, or put the file itself there",
+        path.display()
+    );
+    io::Error::new(ErrorKind::InvalidData, why)
+}
+
+/// Opens an existing regular file for reading, refusing links and special files (such as FIFOs or devices).
+pub fn open_read_regular(path: &Path) -> io::Result<File> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file() {
+        return Err(non_regular_err(path));
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(non_regular_err(path));
+    }
+    Ok(file)
+}
+
+/// Reads an existing regular file up to `max_bytes`, refusing links, special files, and oversized files.
+pub fn read_regular(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    let file = open_read_regular(path)?;
+    let len = file.metadata()?.len();
+    if len > max_bytes {
+        let why = format!("'{}' is larger than the allowed {max_bytes} bytes", path.display());
+        return Err(io::Error::new(ErrorKind::InvalidData, why));
+    }
+    let mut out = Vec::with_capacity(len.min(max_bytes) as usize);
+    file.take(max_bytes.saturating_add(1)).read_to_end(&mut out)?;
+    if out.len() as u64 > max_bytes {
+        let why = format!("'{}' is larger than the allowed {max_bytes} bytes", path.display());
+        return Err(io::Error::new(ErrorKind::InvalidData, why));
+    }
+    Ok(out)
 }
 
 /// Creates an empty file for reading and writing, in place of a file or a link that has the name.

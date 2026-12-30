@@ -297,4 +297,59 @@ mod links {
         make(&root, "mug");
         assert_eq!(files(&outside), before);
     }
+
+    #[test]
+    fn read_only_export_and_segment_files_reject_symlinks() {
+        let dir = TempDir::new("readonly_links");
+        let (clean, other) = (dir.0.join("clean"), dir.0.join("other"));
+        make(&clean, "clean");
+        make(&other, "secret");
+
+        // Top-level symlinks rejected by open_read_only_live, StoredDocs::open, and open.
+        for name in ["manifest.json", "schema.json", "state.shm", "l0.wal"] {
+            let root = dir.0.join(format!("top_{name}"));
+            copy_dir(&clean, &root);
+            let target = root.join(name);
+            let _ = fs::remove_file(&target);
+            symlink(other.join(name), &target).unwrap();
+            assert!(
+                TalonEngine::open_read_only_live(&root).is_err(),
+                "open_read_only_live accepted symlink {name}"
+            );
+            assert!(
+                talonsearch_core::StoredDocs::open(&root).is_err(),
+                "StoredDocs::open accepted symlink {name}"
+            );
+            assert!(TalonEngine::open(&root).is_err(), "open accepted symlink {name}");
+        }
+
+        // Symlinked files inside a real seg_N/ directory rejected.
+        let seg_name = fs::read_dir(&clean)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .find(|n| n.starts_with("seg_"))
+            .unwrap();
+        let other_seg = fs::read_dir(&other)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .find(|n| n.starts_with("seg_"))
+            .unwrap();
+        for name in ["sums.bin", "docstore.bin", "meta.json"] {
+            let root = dir.0.join(format!("seg_{name}"));
+            copy_dir(&clean, &root);
+            let target = root.join(&seg_name).join(name);
+            fs::remove_file(&target).unwrap();
+            symlink(other.join(&other_seg).join(name), &target).unwrap();
+            assert!(
+                TalonEngine::open_read_only_live(&root).is_err(),
+                "open_read_only_live accepted symlinked segment file {name}"
+            );
+            assert!(
+                TalonEngine::open(&root).is_err(),
+                "open accepted symlinked segment file {name}"
+            );
+        }
+    }
 }

@@ -588,7 +588,7 @@ fn deletes(ids: &[u64], last: u8) -> std::io::Result<(Vec<u8>, Prepared)> {
 /// Reads WAL bytes `from..upto`, or up to the end of a shorter file.
 pub(crate) fn read_wal(path: &Path, from: u64, upto: u64) -> std::io::Result<Vec<u8>> {
     let mut raw = Vec::new();
-    match File::open(path) {
+    match crate::own_file::open_read_regular(path) {
         Ok(mut f) => {
             f.seek(SeekFrom::Start(from))?;
             f.take(upto.saturating_sub(from)).read_to_end(&mut raw)?;

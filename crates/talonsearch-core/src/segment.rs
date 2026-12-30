@@ -3824,7 +3824,7 @@ pub(crate) fn format_of(index_dir: &Path) -> Option<u32> {
 /// Whether the segment says that its format came after this program.
 pub(crate) fn is_of_later_version(index_dir: &Path) -> bool {
     // Not compared with checksums, which a later version may have in another form.
-    let meta = fs::read(index_dir.join("meta.json")).ok();
+    let meta = crate::own_file::read_regular(&index_dir.join("meta.json"), 1024 * 1024).ok();
     let format = meta.and_then(|meta| serde_json::from_slice::<Format>(&meta).ok());
     format.is_some_and(|format| format.word_rules > WORD_RULES)
 }

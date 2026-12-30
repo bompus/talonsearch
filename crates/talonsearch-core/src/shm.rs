@@ -1,6 +1,5 @@
 use crate::own_file;
 use memmap2::{Mmap, MmapMut, MmapOptions};
-use std::fs::File;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -94,7 +93,7 @@ fn file_id(m: &std::fs::Metadata) -> (u64, u64) {
 
 impl ShmReader {
     pub fn open(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
+        let file = crate::own_file::open_read_regular(path)?;
         let metadata = file.metadata()?;
         if metadata.len() < SHM_SIZE as u64 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "state.shm too small"));

@@ -62,32 +62,40 @@ fn published(root: &Path) -> Option<(u64, u64)> {
 }
 
 fn has_writer(root: &Path) -> bool {
-    fs::File::open(root.join("writer.lock")).is_ok_and(|f| f.try_lock_shared().is_err())
+    crate::own_file::open_read_regular(&root.join("writer.lock"))
+        .is_ok_and(|f| f.try_lock_shared().is_err())
 }
 
 /// The manifest, when it was written, and which file it is.
 fn read_manifest(root: &Path) -> io::Result<(SystemTime, u64, Vec<u8>)> {
     let path = root.join("manifest.json");
-    let m = fs::metadata(&path)?;
+    let file = crate::own_file::open_read_regular(&path)?;
+    let m = file.metadata()?;
     #[cfg(unix)]
     let inode = std::os::unix::fs::MetadataExt::ino(&m);
     #[cfg(not(unix))]
     let inode = 0;
-    Ok((m.modified()?, inode, fs::read(path)?))
+    let bytes = crate::own_file::read_regular(&path, 64 * 1024 * 1024)?;
+    Ok((m.modified()?, inode, bytes))
 }
 
 /// `None` when the writer replaced the segments or the log meanwhile.
 fn try_freeze(root: &Path, to: &Path) -> io::Result<Option<Frozen>> {
     // Kept open, so that no other file can get its number.
-    let _manifest = fs::File::open(root.join("manifest.json"))?;
+    let _manifest = crate::own_file::open_read_regular(&root.join("manifest.json"))?;
+    crate::own_file::check_regular_if_present(&root.join("state.shm"))?;
+    crate::own_file::check_regular_if_present(&root.join("l0.wal"))?;
     let read = read_manifest(root)?;
     let raw_manifest = &read.2;
     let manifest = EngineManifest::read(root, raw_manifest)?;
     let before = published(root);
     fs::write(to.join("manifest.json"), raw_manifest)?;
     let mut files = vec![PathBuf::from("manifest.json"), PathBuf::from("l0.wal")];
-    if root.join("schema.json").exists() {
-        fs::copy(root.join("schema.json"), to.join("schema.json"))?;
+    let schema_path = root.join("schema.json");
+    crate::own_file::check_regular_if_present(&schema_path)?;
+    if schema_path.exists() {
+        let schema_bytes = crate::own_file::read_regular(&schema_path, 64 * 1024 * 1024)?;
+        fs::write(to.join("schema.json"), schema_bytes)?;
         files.push("schema.json".into());
     }
     for segment in &manifest.segments {
@@ -95,13 +103,20 @@ fn try_freeze(root: &Path, to: &Path) -> io::Result<Option<Frozen>> {
         let mut parts: Vec<PathBuf> = segment.tombstone_file.iter().map(PathBuf::from).collect();
         for file in SEGMENT_FILES {
             let file = Path::new(&segment.name).join(file);
-            if root.join(&file).exists() {
+            let full = root.join(&file);
+            crate::own_file::check_regular_if_present(&full)?;
+            if full.exists() {
                 parts.push(file);
             }
         }
         for file in parts {
             let (from, to) = (root.join(&file), to.join(&file));
-            fs::hard_link(&from, &to).or_else(|_| fs::copy(&from, &to).map(|_| ()))?;
+            crate::own_file::check_regular_if_present(&from)?;
+            fs::hard_link(&from, &to).or_else(|_| {
+                let mut src = crate::own_file::open_read_regular(&from)?;
+                let mut dst = crate::own_file::create_anew(&to)?;
+                io::copy(&mut src, &mut dst).map(|_| ())
+            })?;
             files.push(file);
         }
     }
@@ -120,7 +135,7 @@ fn try_freeze(root: &Path, to: &Path) -> io::Result<Option<Frozen>> {
         _ => None,
     };
     let mut log = Vec::new();
-    match fs::File::open(root.join("l0.wal")) {
+    match crate::own_file::open_read_regular(&root.join("l0.wal")) {
         Ok(f) => f.take(length.unwrap_or(u64::MAX)).read_to_end(&mut log).map(|_| ())?,
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(e),
