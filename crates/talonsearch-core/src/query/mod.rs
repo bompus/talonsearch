@@ -2079,7 +2079,7 @@ fn read_hits(
         .collect();
 
     let (pre, post) = (req.highlight_pre.as_deref(), req.highlight_post.as_deref());
-    let snippet = SnippetOpts::new(pre, post, req.snippet_chars);
+    let snippet = SnippetOpts::new(pre, post, req.snippet_chars, req.highlight_escape_html);
     let ticks = &Ticks::new(clock);
     let marks = Marks::new(
         highlight_stems,

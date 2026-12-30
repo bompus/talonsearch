@@ -24,6 +24,9 @@ pub(crate) struct SnippetOpts<'a> {
     post: &'a str,
     /// Characters of the text. The marks and the dots come on top.
     pub(crate) max_chars: usize,
+    /// Escapes `&`, `<`, `>`, `"`, and `'` in document text slices while leaving `pre`, `post`,
+    /// and `"..."` untouched.
+    pub(crate) escape_html: bool,
 }
 
 impl<'a> SnippetOpts<'a> {
@@ -32,11 +35,13 @@ impl<'a> SnippetOpts<'a> {
         pre: Option<&'a str>,
         post: Option<&'a str>,
         max_chars: Option<usize>,
+        escape_html: bool,
     ) -> Self {
         Self {
             pre: pre.unwrap_or("<mark>"),
             post: post.unwrap_or("</mark>"),
             max_chars: max_chars.unwrap_or(180).clamp(MIN_CHARS, MAX_CHARS),
+            escape_html,
         }
     }
 }
@@ -196,6 +201,28 @@ pub(crate) fn opening(text: &str, opts: SnippetOpts<'_>) -> Option<String> {
     Some(render(text, from, to, &Marked::new(opts), opts))
 }
 
+fn push_text(out: &mut String, s: &str, escape_html: bool) {
+    if !escape_html {
+        out.push_str(s);
+        return;
+    }
+    let mut from = 0;
+    for (i, &b) in s.as_bytes().iter().enumerate() {
+        let entity = match b {
+            b'&' => "&amp;",
+            b'<' => "&lt;",
+            b'>' => "&gt;",
+            b'"' => "&quot;",
+            b'\'' => "&#39;",
+            _ => continue,
+        };
+        out.push_str(&s[from..i]);
+        out.push_str(entity);
+        from = i + 1;
+    }
+    out.push_str(&s[from..]);
+}
+
 fn render(text: &str, from: usize, to: usize, marked: &Marked, opts: SnippetOpts<'_>) -> String {
     let marks = marked.places.len() * (opts.pre.len() + opts.post.len());
     let mut out = String::with_capacity(to - from + marks + 6);
@@ -205,13 +232,13 @@ fn render(text: &str, from: usize, to: usize, marked: &Marked, opts: SnippetOpts
     let mut at = from;
     for &(start, end) in &marked.places {
         let end = end.min(to);
-        out.push_str(&text[at..start]);
+        push_text(&mut out, &text[at..start], opts.escape_html);
         out.push_str(opts.pre);
-        out.push_str(&text[start..end]);
+        push_text(&mut out, &text[start..end], opts.escape_html);
         out.push_str(opts.post);
         at = end;
     }
-    out.push_str(&text[at..to]);
+    push_text(&mut out, &text[at..to], opts.escape_html);
     if !text[to..].trim_end().is_empty() {
         out.push_str("...");
     }
@@ -626,7 +653,7 @@ mod tests {
     }
 
     fn opts(max_chars: usize) -> SnippetOpts<'static> {
-        SnippetOpts { pre: "⟦", post: "⟧", max_chars }
+        SnippetOpts { pre: "⟦", post: "⟧", max_chars, escape_html: false }
     }
 
     /// Checks what holds for every snippet, and returns where it stands in `text`.
@@ -900,5 +927,71 @@ mod tests {
             parts.find_in(&word, false, ticks, |f| found.push((f.0, f.1)));
             assert_eq!(found.len(), 1, "pad={pad}");
         }
+    }
+
+    #[test]
+    fn escape_html_escapes_document_text_and_keeps_tags_and_ellipsis_raw() {
+        let text = r#"<script>alert("x")</script> & 'quoted'"#;
+        let start = text.find("alert").unwrap();
+        let end = start + "alert".len();
+
+        let raw_opts = SnippetOpts::new(None, None, Some(180), false);
+        assert_eq!(
+            best_piece(text, &[(start, end, 0)], 1, raw_opts),
+            r#"<script><mark>alert</mark>("x")</script> & 'quoted'"#
+        );
+
+        let esc_opts = SnippetOpts::new(None, None, Some(180), true);
+        assert_eq!(
+            best_piece(text, &[(start, end, 0)], 1, esc_opts),
+            "&lt;script&gt;<mark>alert</mark>(&quot;x&quot;)&lt;/script&gt; &amp; &#39;quoted&#39;"
+        );
+
+        // Escaping applies inside the matched span too, while custom tags stay untouched.
+        let custom = SnippetOpts::new(Some(r#"<em class="h">"#), Some("</em>"), Some(180), true);
+        let amp_start = text.find('x').unwrap() - 1;
+        let amp_end = text.find("'quoted'").unwrap() + "'quoted'".len();
+        let mut all = Marked::new(custom);
+        all.add(text, amp_start, amp_end);
+        assert_eq!(
+            mark_all(text, &all, custom),
+            r#"&lt;script&gt;alert(<em class="h">&quot;x&quot;)&lt;/script&gt; &amp; &#39;quoted&#39;</em>"#
+        );
+
+        // Opening snippet without matches still escapes document text and leaves "..." raw.
+        let long = format!("<b>a & b</b> {}", "word ".repeat(30));
+        let opened = opening(&long, SnippetOpts::new(None, None, Some(24), true)).unwrap();
+        assert!(opened.starts_with("&lt;b&gt;a &amp; b&lt;/b&gt; "), "{opened:?}");
+        assert!(opened.ends_with("..."), "{opened:?}");
+        assert!(!opened.contains("<b>"));
+
+        // `max_chars` counts unescaped source characters, not expanded HTML entities.
+        let lead = "Intro sentence here. ";
+        let target = r#"<a&"'>match<a&"'>"#;
+        let tail = " trailing sentence here that goes past the window.";
+        let full = format!("{lead}{target}{tail}");
+        let m_start = full.find("match").unwrap();
+        let m_end = m_start + "match".len();
+        let raw = best_piece(
+            &full,
+            &[(m_start, m_end, 0)],
+            1,
+            SnippetOpts::new(None, None, Some(24), false),
+        );
+        let esc = best_piece(
+            &full,
+            &[(m_start, m_end, 0)],
+            1,
+            SnippetOpts::new(None, None, Some(24), true),
+        );
+        // Unescaping the escaped snippet (outside <mark>/</mark>) must recover the exact raw snippet.
+        let unescaped = esc
+            .replace("&quot;", "\"")
+            .replace("&#39;", "'")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&");
+        assert_eq!(unescaped, raw);
+        assert!(esc.starts_with("...") || esc.ends_with("..."), "{esc:?}");
     }
 }

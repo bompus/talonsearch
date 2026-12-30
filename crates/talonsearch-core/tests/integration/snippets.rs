@@ -2134,3 +2134,108 @@ fn prefix_last_term_typo_fallback_respects_filter_and_isolates_tenants() {
     engine.flush_l0(1).unwrap();
     assert_tenant_1_falls_back("flushed");
 }
+
+#[test]
+fn highlight_escape_html_escapes_document_text_and_preserves_tags() {
+    use talonsearch_core::SearchBody;
+
+    let docs = [
+        doc(
+            1,
+            r#"<script>alert("x")</script> & 'quoted'"#,
+            "",
+            r#"<script>alert("x")</script> & 'quoted'"#,
+        ),
+        doc(
+            2,
+            r#"<b>Safe & "clean"</b>"#,
+            "",
+            "Intro <i>tag</i> & 'apostrophe' with matching needle here",
+        ),
+    ];
+    in_memory_and_saved("escape_html", &docs, |engine| {
+        // Default (`highlight_escape_html: false`) stays raw.
+        let raw_hits = search(engine, "alert");
+        assert_eq!(raw_hits.len(), 1);
+        assert_eq!(
+            raw_hits[0].highlighted_title.as_deref(),
+            Some(r#"<script><mark>alert</mark>("x")</script> & 'quoted'"#)
+        );
+        assert_eq!(
+            raw_hits[0].snippet.as_deref(),
+            Some(r#"<script><mark>alert</mark>("x")</script> & 'quoted'"#)
+        );
+
+        // `highlight_escape_html: true` escapes `<`, `>`, `&`, `"`, `'` while leaving `<mark>`/`</mark>` raw.
+        let esc_req =
+            ParsedSearchRequest { highlight_escape_html: true, ..ParsedSearchRequest::default() };
+        let esc_hits = search_with(engine, "alert", esc_req);
+        assert_eq!(esc_hits.len(), 1);
+        let expected_default =
+            "&lt;script&gt;<mark>alert</mark>(&quot;x&quot;)&lt;/script&gt; &amp; &#39;quoted&#39;";
+        assert_eq!(esc_hits[0].highlighted_title.as_deref(), Some(expected_default));
+        assert_eq!(esc_hits[0].snippet.as_deref(), Some(expected_default));
+
+        // Custom `highlight_pre` and `highlight_post` remain unescaped in both title and snippet.
+        let custom_req = ParsedSearchRequest {
+            highlight_pre: Some(r#"<span class="hl">"#.into()),
+            highlight_post: Some("</span>".into()),
+            highlight_escape_html: true,
+            ..ParsedSearchRequest::default()
+        };
+        let custom_hits = search_with(engine, "alert", custom_req);
+        let expected_custom = r#"&lt;script&gt;<span class="hl">alert</span>(&quot;x&quot;)&lt;/script&gt; &amp; &#39;quoted&#39;"#;
+        assert_eq!(custom_hits[0].highlighted_title.as_deref(), Some(expected_custom));
+        assert_eq!(custom_hits[0].snippet.as_deref(), Some(expected_custom));
+
+        // Unmatched title still escapes when match is only in body, and opening snippet escapes when match is only in title.
+        let body_only = search_with(
+            engine,
+            "needle",
+            ParsedSearchRequest { highlight_escape_html: true, ..ParsedSearchRequest::default() },
+        );
+        assert_eq!(
+            body_only[0].highlighted_title.as_deref(),
+            Some("&lt;b&gt;Safe &amp; &quot;clean&quot;&lt;/b&gt;")
+        );
+        assert_eq!(
+            body_only[0].snippet.as_deref(),
+            Some("Intro &lt;i&gt;tag&lt;/i&gt; &amp; &#39;apostrophe&#39; with matching <mark>needle</mark> here")
+        );
+
+        let title_only = search_with(
+            engine,
+            "clean",
+            ParsedSearchRequest { highlight_escape_html: true, ..ParsedSearchRequest::default() },
+        );
+        assert_eq!(
+            title_only[0].highlighted_title.as_deref(),
+            Some("&lt;b&gt;Safe &amp; &quot;<mark>clean</mark>&quot;&lt;/b&gt;")
+        );
+        assert_eq!(
+            title_only[0].snippet.as_deref(),
+            Some(
+                "Intro &lt;i&gt;tag&lt;/i&gt; &amp; &#39;apostrophe&#39; with matching needle here"
+            )
+        );
+
+        // `SearchBody` JSON deserialization forwards `highlight_escape_html` for both text and structured queries.
+        for body in [
+            serde_json::json!({
+                "q": "alert",
+                "highlight": true,
+                "highlight_escape_html": true
+            }),
+            serde_json::json!({
+                "query": { "kind": "terms", "terms": ["alert"], "highlight": true },
+                "highlight_escape_html": true
+            }),
+        ] {
+            let parsed: SearchBody = serde_json::from_value(body).unwrap();
+            let req = parsed.into_search_request(engine.mapper()).unwrap();
+            let hits = engine.search(&req).unwrap().hits;
+            assert_eq!(hits[0].highlighted_title.as_deref(), Some(expected_default));
+            assert_eq!(hits[0].snippet.as_deref(), Some(expected_default));
+        }
+    });
+}

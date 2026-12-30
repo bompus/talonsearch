@@ -101,6 +101,7 @@ export const SWITCHES = {
   need_exact_total: false,
   enable_proximity_boost: true,
   highlight: false,
+  highlight_escape_html: false,
   explain: false,
   allow_typos: false,
   // As the index has it.

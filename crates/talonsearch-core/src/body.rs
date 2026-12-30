@@ -82,6 +82,8 @@ pub struct SearchBody {
     #[serde(default)]
     highlight_post: Option<String>,
     #[serde(default)]
+    pub highlight_escape_html: bool,
+    #[serde(default)]
     snippet_chars: Option<usize>,
     #[serde(default)]
     explain: bool,
@@ -150,6 +152,7 @@ impl SearchBody {
                     include_docs: self.include_docs,
                     highlight_pre: self.highlight_pre,
                     highlight_post: self.highlight_post,
+                    highlight_escape_html: self.highlight_escape_html,
                     snippet_chars: self.snippet_chars,
                     explain: self.explain,
                     profile: self.profile,
@@ -187,6 +190,7 @@ impl SearchBody {
             include_docs: self.include_docs,
             highlight_pre: self.highlight_pre,
             highlight_post: self.highlight_post,
+            highlight_escape_html: self.highlight_escape_html,
             snippet_chars: self.snippet_chars,
             explain: self.explain,
             profile: self.profile,

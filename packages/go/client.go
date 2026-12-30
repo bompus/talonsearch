@@ -161,6 +161,9 @@ type SearchOptions struct {
 	IncludeDocs   bool   `json:"include_docs,omitempty"`
 	HighlightPre  string `json:"highlight_pre,omitempty"`
 	HighlightPost string `json:"highlight_post,omitempty"`
+	// HighlightEscapeHTML HTML-escapes &, <, >, ", and ' in document text inside Snippet and
+	// HighlightedTitle while leaving HighlightPre, HighlightPost, and "..." untouched.
+	HighlightEscapeHTML bool `json:"highlight_escape_html,omitempty"`
 	// SnippetChars is the most characters of text in a snippet, from 24 to 4096: 180 when it is 0.
 	SnippetChars int  `json:"snippet_chars,omitempty"`
 	Explain      bool `json:"explain,omitempty"`

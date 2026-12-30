@@ -57,6 +57,7 @@ const SHARED = {
   include_docs: true,
   highlight_pre: true,
   highlight_post: true,
+  highlight_escape_html: true,
   snippet_chars: true,
   explain: true,
   profile: true,

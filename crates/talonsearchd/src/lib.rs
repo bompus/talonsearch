@@ -64,7 +64,7 @@ const MAX_MSEARCH_BATCH: usize = 128;
 const MAX_GET_DOCS: usize = 1000;
 /// For the texts of an answer, which is in memory as a whole. One document alone can have more.
 const MAX_ANSWER_BYTES: usize = 16 * 1024 * 1024;
-const GET_OPTIONS: &str = "q, limit, offset, need_exact_total, facets, sort, weights, enable_proximity_boost, highlight, highlight_pre, highlight_post, snippet_chars, include_docs, explain, profile, allow_typos, typed_words_first, suggest_spelling, strict_syntax, default_operator, prefix_last_term, include_private, search_timeout_ms";
+const GET_OPTIONS: &str = "q, limit, offset, need_exact_total, facets, sort, weights, enable_proximity_boost, highlight, highlight_pre, highlight_post, highlight_escape_html, snippet_chars, include_docs, explain, profile, allow_typos, typed_words_first, suggest_spelling, strict_syntax, default_operator, prefix_last_term, include_private, search_timeout_ms";
 const COMPLETE_OPTIONS: &str = "q, limit, include_private, search_timeout_ms";
 
 fn has_option(options: &str, name: &str) -> bool {
@@ -4190,6 +4190,110 @@ mod tests {
         for _ in 0..4 {
             ended.recv_timeout(Duration::from_secs(20)).expect("the searches hang");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_get_and_post_highlight_escape_html() {
+        let dir =
+            std::env::temp_dir().join(format!("talon_http_escape_html_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let engine = TalonEngine::create_empty(&dir.join("docs"), IndexSchema::default()).unwrap();
+        engine
+            .upsert_live(talonsearch_core::doc::DocInput {
+                id: 1,
+                title: r#"<script>alert("x")</script> & 'quoted'"#.to_owned(),
+                body: r#"<script>alert("x")</script> & 'quoted'"#.to_owned(),
+                ..Default::default()
+            })
+            .unwrap();
+        engine.flush_l0(1).unwrap();
+        drop(engine);
+
+        let reg = IndexRegistry::open(
+            dir.clone(),
+            false,
+            false,
+            Vec::new(),
+            None,
+            SlowLog::new(None, false),
+        )
+        .unwrap();
+        let plain = (false, ids::Accepted::default());
+        let expected_raw = r#"<script><mark>alert</mark>("x")</script> & 'quoted'"#;
+        let expected_esc =
+            "&lt;script&gt;<mark>alert</mark>(&quot;x&quot;)&lt;/script&gt; &amp; &#39;quoted&#39;";
+
+        // GET without highlight_escape_html keeps raw behavior.
+        let mut out = Vec::new();
+        let (status, _) = dispatch_http(
+            "GET",
+            "/indexes/docs/search",
+            "q=alert&highlight=true",
+            &[],
+            plain,
+            &reg,
+            &mut out,
+            &mut None,
+        );
+        assert_eq!(status, "200 OK");
+        let parsed: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["hits"][0]["highlighted_title"], expected_raw);
+        assert_eq!(parsed["hits"][0]["snippet"], expected_raw);
+
+        // GET with highlight_escape_html=true escapes document text and leaves <mark> untouched.
+        out.clear();
+        let (status, _) = dispatch_http(
+            "GET",
+            "/indexes/docs/search",
+            "q=alert&highlight=true&highlight_escape_html=true",
+            &[],
+            plain,
+            &reg,
+            &mut out,
+            &mut None,
+        );
+        assert_eq!(status, "200 OK");
+        let parsed: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["hits"][0]["highlighted_title"], expected_esc);
+        assert_eq!(parsed["hits"][0]["snippet"], expected_esc);
+
+        // POST with custom tags and highlight_escape_html=true leaves custom tags unescaped.
+        let expected_custom = r#"&lt;script&gt;<b class="m">alert</b>(&quot;x&quot;)&lt;/script&gt; &amp; &#39;quoted&#39;"#;
+        for body in [
+            serde_json::json!({
+                "q": "alert",
+                "highlight": true,
+                "highlight_pre": r#"<b class="m">"#,
+                "highlight_post": "</b>",
+                "highlight_escape_html": true,
+            }),
+            serde_json::json!({
+                "query": { "kind": "terms", "terms": ["alert"], "highlight": true },
+                "highlight_pre": r#"<b class="m">"#,
+                "highlight_post": "</b>",
+                "highlight_escape_html": true,
+            }),
+        ] {
+            out.clear();
+            let bytes = serde_json::to_vec(&body).unwrap();
+            let (status, _) = dispatch_http(
+                "POST",
+                "/indexes/docs/search",
+                "",
+                &bytes,
+                plain,
+                &reg,
+                &mut out,
+                &mut None,
+            );
+            assert_eq!(status, "200 OK");
+            let parsed: Value = serde_json::from_slice(&out).unwrap();
+            assert_eq!(parsed["hits"][0]["highlighted_title"], expected_custom);
+            assert_eq!(parsed["hits"][0]["snippet"], expected_custom);
+        }
+
+        drop(reg);
         let _ = fs::remove_dir_all(&dir);
     }
 }

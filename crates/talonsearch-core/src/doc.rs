@@ -454,6 +454,9 @@ pub struct SearchRequest {
     pub include_docs: bool,
     pub highlight_pre: Option<String>,
     pub highlight_post: Option<String>,
+    /// Escapes `&`, `<`, `>`, `"`, and `'` in document text inside `snippet` and `highlighted_title`
+    /// while leaving `highlight_pre`, `highlight_post`, and `"..."` untouched.
+    pub highlight_escape_html: bool,
     /// The most characters of text in a snippet, from 24 to 4,096: 180 when left out.
     pub snippet_chars: Option<usize>,
     pub explain: bool,
@@ -549,6 +552,7 @@ impl Default for SearchRequest {
             include_docs: false,
             highlight_pre: None,
             highlight_post: None,
+            highlight_escape_html: false,
             snippet_chars: None,
             explain: false,
             profile: false,
@@ -694,6 +698,9 @@ pub struct ParsedSearchRequest {
     pub include_docs: bool,
     pub highlight_pre: Option<String>,
     pub highlight_post: Option<String>,
+    /// Escapes `&`, `<`, `>`, `"`, and `'` in document text inside `snippet` and `highlighted_title`
+    /// while leaving `highlight_pre`, `highlight_post`, and `"..."` untouched.
+    pub highlight_escape_html: bool,
     /// The most characters of text in a snippet, from 24 to 4,096: 180 when left out.
     pub snippet_chars: Option<usize>,
     pub explain: bool,
@@ -740,6 +747,7 @@ impl Default for ParsedSearchRequest {
             include_docs: false,
             highlight_pre: None,
             highlight_post: None,
+            highlight_escape_html: false,
             snippet_chars: None,
             explain: false,
             profile: false,
@@ -791,6 +799,7 @@ impl ParsedSearchRequest {
         req.include_docs = self.include_docs;
         req.highlight_pre = self.highlight_pre;
         req.highlight_post = self.highlight_post;
+        req.highlight_escape_html = self.highlight_escape_html;
         req.snippet_chars = self.snippet_chars;
         req.explain = self.explain;
         req.profile = self.profile;
