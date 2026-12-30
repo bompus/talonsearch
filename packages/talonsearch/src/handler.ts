@@ -579,7 +579,9 @@ export function createTalonNodeHandler(
   return async (req: NodeIncomingMessageLike, res: NodeServerResponseLike): Promise<void> => {
     const method = (req.method ?? "GET").toUpperCase();
     const isDisconnectedWriteError = (err: unknown): boolean => {
-      if (res.destroyed || res.writableEnded) return true;
+      if (res.destroyed || res.writableEnded) {
+        return true;
+      }
       const code =
         err && typeof err === "object" && "code" in err
           ? (err as { code?: unknown }).code
@@ -608,7 +610,9 @@ export function createTalonNodeHandler(
           res.end(JSON.stringify(payload));
         }
       } catch (err) {
-        if (!isDisconnectedWriteError(err)) throw err;
+        if (!isDisconnectedWriteError(err)) {
+          throw err;
+        }
       }
     };
 
@@ -704,7 +708,9 @@ export function createTalonNodeHandler(
         res.end(outBytes);
       }
     } catch (err) {
-      if (!isDisconnectedWriteError(err)) throw err;
+      if (!isDisconnectedWriteError(err)) {
+        throw err;
+      }
     }
   };
 }

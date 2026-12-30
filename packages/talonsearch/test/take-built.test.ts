@@ -75,7 +75,9 @@ function setup() {
       const env: Record<string, string | undefined> = { ...process.env };
       delete env["SHA256S"];
       for (const k of Object.keys(env)) {
-        if (k.startsWith("SHA256S_")) delete env[k];
+        if (k.startsWith("SHA256S_")) {
+          delete env[k];
+        }
       }
       if (typeof sha256s === "string") {
         env["SHA256S"] = sha256s;
