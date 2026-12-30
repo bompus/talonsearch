@@ -62,6 +62,21 @@ if (MARIADB_DIR) {
         const alone = check(replica, at);
         expect(alone.code, alone.out + alone.err).toBe(0);
       }
+      // A named multi-source channel (no default channel) must still be refused both running and stopped.
+      replica.exec(`CHANGE MASTER 'ch1' TO MASTER_HOST='127.0.0.1', MASTER_PORT=${ports[0]}, MASTER_USER='app',
+        MASTER_PASSWORD='pw', MASTER_SSL=0, MASTER_USE_GTID=slave_pos; START SLAVE 'ch1'`);
+      for (const change of ["DO 1", "STOP SLAVE 'ch1'"]) {
+        replica.exec(change);
+        for (const at of [dir, tableDir]) {
+          const r = check(replica, at);
+          expect([r.code, r.out + r.err]).toEqual([1, expect.stringContaining(only)]);
+        }
+      }
+      replica.exec("RESET SLAVE 'ch1' ALL");
+      for (const at of [dir, tableDir]) {
+        const cleared = check(replica, at);
+        expect(cleared.code, cleared.out + cleared.err).toBe(0);
+      }
     } finally {
       servers.forEach((s) => s.process.kill("SIGKILL"));
     }

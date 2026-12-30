@@ -196,7 +196,14 @@ impl Database {
             return Some(why.to_owned());
         }
         let ask = |sql| self.rows(sql);
-        if let Ok(rows) = ask("SHOW REPLICA STATUS").or_else(|_| ask("SHOW SLAVE STATUS")) {
+        // On MariaDB, `SHOW SLAVE/REPLICA STATUS` only inspects the default connection; named
+        // multi-source async replication channels require `SHOW ALL REPLICAS/SLAVES STATUS`.
+        let status_rows = if is_mariadb(settings) {
+            ask("SHOW ALL REPLICAS STATUS").or_else(|_| ask("SHOW ALL SLAVES STATUS"))
+        } else {
+            ask("SHOW REPLICA STATUS").or_else(|_| ask("SHOW SLAVE STATUS"))
+        };
+        if let Ok(rows) = status_rows {
             return (!rows.is_empty()).then(|| why.to_owned());
         }
         // MariaDB wants a right for this that following does not need. What anyone may see tells of a
