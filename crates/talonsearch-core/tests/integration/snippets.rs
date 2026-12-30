@@ -2323,7 +2323,7 @@ fn infix_terms_mixed_length_tokens_fallback_to_exact_stem() {
         // 3. Field weights: zeroing body weight excludes doc 2 (whose only "a" is in body).
         let req_weighted = SearchRequest {
             query: infix_terms(&["a", "queen"], true, FieldMask::All, true),
-            field_weights: Some(FieldWeights { title: 1.0, code: 1.0, body: 0.0 }),
+            field_weights: Some(FieldWeights { title: 1.0, heading: 1.0, code: 1.0, body: 0.0 }),
             ..Default::default()
         };
         assert_eq!(collect_ids(engine, &req_weighted), [1]);
