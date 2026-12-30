@@ -14,7 +14,7 @@ members = [
 exclude = ["crates/bun-malloc"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.90"
 license = "MIT"
@@ -42,6 +42,8 @@ too_many_lines = "allow"
 struct_excessive_bools = "allow"
 doc_markdown = "allow"
 needless_pass_by_value = "allow"
+# Keep `% n == 0` checks consistent across Rust 1.90+ toolchains.
+manual_is_multiple_of = "allow"
 # `talonsearch_core::log!` goes on when stderr cannot be written.
 print_stderr = "warn"
 

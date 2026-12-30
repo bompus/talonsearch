@@ -70,7 +70,7 @@ Every table lists **TalonSearch** first, then the other 11 engines in alphabetic
 
 | Engine                  | Version                | Runtime               | Official clients                     | License       |
 | ----------------------- | ---------------------- | --------------------- | ------------------------------------ | ------------- |
-| **TalonSearch**         | **0.1.0**              | **Rust binary / lib** | **TS, Py, PHP, Go, Kotlin (0 deps)** | **MIT**       |
+| **TalonSearch**         | **0.1.1**              | **Rust binary / lib** | **TS, Py, PHP, Go, Kotlin (0 deps)** | **MIT**       |
 | Apache Solr             | 9.11.0                 | JVM                   | Java + community clients             | Apache-2.0    |
 | Elasticsearch           | 9.6.0                  | JVM                   | Many languages                       | ELv2 / AGPL   |
 | Manticore Search RT     | 32.1.3                 | C++ daemon            | Many languages + MySQL wire          | GPLv3         |

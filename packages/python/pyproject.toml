@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "talonsearch"
-version = "0.1.0"
+version = "0.1.1"
 description = "Zero-dependency Python client (ctypes in-process/state.shm + stdlib HTTP/Unix socket) for TalonSearch."
 readme = "README.md"
 license = "MIT"

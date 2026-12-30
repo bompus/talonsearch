@@ -2,9 +2,13 @@
 
 What changed for users between releases of TalonSearch.
 
-## 0.1.0 - 2026-12-29
+## 0.1.1 - 2026-12-29
 
-The first release.
+First published release (supersedes `v0.1.0`, whose release workflow failed in CI before publishing).
+
+### Fixed
+
+- Allow `clippy::manual_is_multiple_of` at the workspace level so CI lint checks stay consistent across Rust 1.90+ toolchains.
 
 ### Added
 
