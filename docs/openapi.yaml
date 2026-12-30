@@ -441,7 +441,6 @@ paths:
             type: integer
             minimum: 1
             maximum: 20
-            default: 5
         - $ref: "#/components/parameters/IncludePrivate"
         - $ref: "#/components/parameters/SearchTimeoutMs"
       responses:
@@ -1126,7 +1125,6 @@ components:
         type: integer
         minimum: 1
         maximum: 1000
-        default: 20
     SearchOffset:
       name: offset
       in: query
@@ -1135,14 +1133,12 @@ components:
         type: integer
         minimum: 0
         maximum: 10000
-        default: 0
     NeedExactTotal:
       name: need_exact_total
       in: query
-      description: Compute exact `total_hits` without early termination (`true`, `false`, `1`, or `0`).
+      description: Compute exact `total_hits` without early termination (`true`, `false`, `1`, or `0`; default `false`).
       schema:
         type: boolean
-        default: false
     FacetsQuery:
       name: facets
       in: query
@@ -1167,14 +1163,12 @@ components:
       description: Boost multi-word matches when terms appear close together (default `true`).
       schema:
         type: boolean
-        default: true
     Highlight:
       name: highlight
       in: query
-      description: Return `snippet` and `highlighted_title` on each hit.
+      description: Return `snippet` and `highlighted_title` on each hit (default `false`).
       schema:
         type: boolean
-        default: false
     HighlightPre:
       name: highlight_pre
       in: query
@@ -1197,75 +1191,67 @@ components:
         type: integer
         minimum: 24
         maximum: 4096
-        default: 180
     IncludeDocs:
       name: include_docs
       in: query
-      description: Attach the stored document to each hit (`private` fields remain omitted unless `include_private=true`).
+      description: Attach the stored document to each hit (`private` fields remain omitted unless `include_private=true`; default `false`).
       schema:
         type: boolean
-        default: false
     Explain:
       name: explain
       in: query
-      description: Attach per-hit `explanation` (or `no_hits` diagnosis when zero documents match).
+      description: Attach per-hit `explanation` (or `no_hits` diagnosis when zero documents match; default `false`).
       schema:
         type: boolean
-        default: false
     Profile:
       name: profile
       in: query
-      description: Attach per-stage and per-segment timing breakdown in `profile`.
+      description: Attach per-stage and per-segment timing breakdown in `profile` (default `false`).
       schema:
         type: boolean
-        default: false
     AllowTypos:
       name: allow_typos
       in: query
-      description: Match rare or missing words against nearby spellings and report them in `similar_words`.
+      description: Match rare or missing words against nearby spellings and report them in `similar_words` (default `false`).
       schema:
         type: boolean
-        default: false
     TypedWordsFirst:
       name: typed_words_first
       in: query
-      description: Rank exact surface-form matches above stemmed forms (requires `typed_words_first` on the index when `true`).
+      description: Rank exact surface-form matches above stemmed forms (requires `typed_words_first` on the index when `true`; inherits the index setting when omitted).
       schema:
         type: boolean
     SuggestSpelling:
       name: suggest_spelling
       in: query
-      description: Return a `did_you_mean` replacement query when terms have better spellings.
+      description: Return a `did_you_mean` replacement query when terms have better spellings (default `false`).
       schema:
         type: boolean
-        default: false
     StrictSyntax:
       name: strict_syntax
       in: query
-      description: Reject queries with ineffective syntax (such as unknown `@field`, unclosed quotes, or dangling operators).
+      description: Reject queries with ineffective syntax (such as unknown `@field`, unclosed quotes, or dangling operators; default `false`).
       schema:
         type: boolean
-        default: false
     DefaultOperatorParam:
       name: default_operator
       in: query
       description: How adjacent words in `q` combine when no `AND`/`OR` operator is written (`"or"` default, or `"and"`).
       schema:
-        $ref: "#/components/schemas/DefaultOperator"
+        type: string
+        enum: [or, and]
     PrefixLastTerm:
       name: prefix_last_term
       in: query
-      description: Match a trailing plain word (>= 2 letters, no trailing space) as a prefix while ranking exact/stemmed matches ahead of prefix-only matches.
+      description: Match a trailing plain word (>= 2 letters, no trailing space) as a prefix while ranking exact/stemmed matches ahead of prefix-only matches (default `false`).
       schema:
         type: boolean
-        default: false
     IncludePrivate:
       name: include_private
       in: query
-      description: Opt in to searching, completing, spelling, and returning `private` / `private html` schema fields.
+      description: Opt in to searching, completing, spelling, and returning `private` / `private html` schema fields (default `false`).
       schema:
         type: boolean
-        default: false
     SearchTimeoutMs:
       name: search_timeout_ms
       in: query
@@ -2061,6 +2047,14 @@ components:
       type: object
       additionalProperties: false
       required: [kind, needles]
+      description: |
+        Substring (`*needle*`) search across one or more needles. Over HTTP, `needles` may contain
+        at most 1,024 raw items. When `require_all` is `false` (default), up to 1,024 needles are
+        allowed; when `require_all` is `true`, at most 64 distinct case-folded (lowercased) needles
+        are allowed (`MAX_REQUIRED_SUBSTRINGS`). Duplicate needles (including case variants such as
+        `"Health"` and `"health"`) count once toward the 64-distinct limit, so the `if`/`then`
+        below enforces `maxItems: 64` only when `needles` has no exact duplicates (`uniqueItems:
+        true`) to avoid rejecting valid repeated needles.
       properties:
         kind:
           type: string
@@ -2068,6 +2062,7 @@ components:
         needles:
           type: array
           maxItems: 1024
+          description: "Substrings to match (at most 1,024 raw items over HTTP; at most 64 distinct case-folded needles when `require_all: true`, or 1,024 when `require_all: false`)."
           items:
             type: string
         require_all:
@@ -2078,6 +2073,17 @@ components:
         highlight:
           type: boolean
           default: false
+      if:
+        required: [require_all]
+        properties:
+          require_all:
+            const: true
+          needles:
+            uniqueItems: true
+      then:
+        properties:
+          needles:
+            maxItems: 64
 
     QueryFuzzy:
       type: object
@@ -2185,7 +2191,7 @@ components:
       description: |
         Provide either `q` (query text) or `query` (query text or structured `QueryKind`), never
         both. `strict_syntax`, `default_operator: "and"`, and `prefix_last_term: true` apply only to
-        text queries (`q`) and are rejected on structured `query` objects.
+        text queries (`q` or string `query`) and are rejected on structured object `query` payloads.
       oneOf:
         - required: [q]
           not:
@@ -2193,6 +2199,19 @@ components:
         - required: [query]
           not:
             required: [q]
+      if:
+        required: [query]
+        properties:
+          query:
+            type: object
+      then:
+        properties:
+          strict_syntax:
+            const: false
+          default_operator:
+            const: or
+          prefix_last_term:
+            const: false
       properties:
         q:
           type: string
@@ -2405,7 +2424,7 @@ components:
       description: |
         Provide either `q` (query text) or `query` (structured `QueryKind` without `highlight: true`),
         never both. `strict_syntax`, `default_operator: "and"`, and `prefix_last_term: true` apply
-        only to `q`.
+        only to `q` and are rejected when a structured `query` object is sent.
       oneOf:
         - required: [q]
           not:
@@ -2413,6 +2432,23 @@ components:
         - required: [query]
           not:
             required: [q]
+      if:
+        required: [query]
+        properties:
+          query:
+            type: object
+      then:
+        properties:
+          query:
+            properties:
+              highlight:
+                const: false
+          strict_syntax:
+            const: false
+          default_operator:
+            const: or
+          prefix_last_term:
+            const: false
       properties:
         q:
           type: string

@@ -7,9 +7,15 @@ const OPENAPI_PATH = path.join(REPO_ROOT, "docs/openapi.yaml");
 const SERVER_LIB_PATH = path.join(REPO_ROOT, "crates/talonsearchd/src/lib.rs");
 const SERVER_IDS_PATH = path.join(REPO_ROOT, "crates/talonsearchd/src/ids.rs");
 
+interface OpenApiSchema {
+  default?: unknown;
+  $ref?: string;
+}
+
 interface OpenApiParam {
   name?: string;
   in?: string;
+  schema?: OpenApiSchema;
   $ref?: string;
 }
 
@@ -313,5 +319,83 @@ describe("docs/openapi.yaml", () => {
       return clause;
     });
     expect(clauses.sort()).toEqual(["all", "any", "none", "prefer"]);
+
+    // Structured object `query` restricts text-only options to neutral values, and `/ids` also
+    // disallows `highlight: true` on structured queries.
+    const searchBase = resolvePointer(spec, "#/components/schemas/SearchRequestBase") as {
+      if?: { required?: string[]; properties?: { query?: { type?: string } } };
+      then?: {
+        properties?: Record<string, { const?: unknown }>;
+      };
+    };
+    expect(searchBase.if?.required).toEqual(["query"]);
+    expect(searchBase.if?.properties?.query?.type).toBe("object");
+    expect(searchBase.then?.properties?.["strict_syntax"]?.const).toBe(false);
+    expect(searchBase.then?.properties?.["default_operator"]?.const).toBe("or");
+    expect(searchBase.then?.properties?.["prefix_last_term"]?.const).toBe(false);
+
+    const idsBody = resolvePointer(spec, "#/components/schemas/IdsRequestBody") as {
+      if?: { required?: string[]; properties?: { query?: { type?: string } } };
+      then?: {
+        properties?: {
+          query?: { properties?: { highlight?: { const?: unknown } } };
+          strict_syntax?: { const?: unknown };
+          default_operator?: { const?: unknown };
+          prefix_last_term?: { const?: unknown };
+        };
+      };
+    };
+    expect(idsBody.if?.required).toEqual(["query"]);
+    expect(idsBody.if?.properties?.query?.type).toBe("object");
+    expect(idsBody.then?.properties?.query?.properties?.highlight?.const).toBe(false);
+    expect(idsBody.then?.properties?.strict_syntax?.const).toBe(false);
+    expect(idsBody.then?.properties?.default_operator?.const).toBe("or");
+    expect(idsBody.then?.properties?.prefix_last_term?.const).toBe(false);
+
+    // QueryInfixTerms caps raw needles at 1,024 and enforces 64 unique needles when require_all is true.
+    const infixTerms = resolvePointer(spec, "#/components/schemas/QueryInfixTerms") as {
+      properties: { needles: { maxItems: number } };
+      if?: {
+        required?: string[];
+        properties?: { require_all?: { const?: unknown }; needles?: { uniqueItems?: boolean } };
+      };
+      then?: { properties?: { needles?: { maxItems?: number } } };
+    };
+    expect(infixTerms.properties.needles.maxItems).toBe(1024);
+    expect(infixTerms.if?.required).toEqual(["require_all"]);
+    expect(infixTerms.if?.properties?.require_all?.const).toBe(true);
+    expect(infixTerms.if?.properties?.needles?.uniqueItems).toBe(true);
+    expect(infixTerms.then?.properties?.needles?.maxItems).toBe(64);
+  });
+
+  test("omits machine default values from GET query parameters that can shadow filter fields", () => {
+    const spec = loadSpec();
+    for (const [pathKey, item] of Object.entries(spec.paths)) {
+      const getOp = item["get"] as OpenApiOperation | undefined;
+      if (!getOp) {
+        continue;
+      }
+      for (const raw of getOp.parameters ?? []) {
+        const param = raw.$ref ? (resolvePointer(spec, raw.$ref) as OpenApiParam | undefined) : raw;
+        expect(param).toBeDefined();
+        if (param!.in !== "query") {
+          continue;
+        }
+        const rawSchema = param!.schema;
+        expect(rawSchema, `GET ${pathKey} param ${param!.name} missing schema`).toBeDefined();
+        expect(
+          "default" in rawSchema!,
+          `GET ${pathKey} query param ${param!.name} must not emit machine default`,
+        ).toBe(false);
+        if (rawSchema!.$ref) {
+          const target = resolvePointer(spec, rawSchema!.$ref) as OpenApiSchema | undefined;
+          expect(target).toBeDefined();
+          expect(
+            "default" in target!,
+            `GET ${pathKey} query param ${param!.name} inherits machine default from ${rawSchema!.$ref}`,
+          ).toBe(false);
+        }
+      }
+    }
   });
 });
