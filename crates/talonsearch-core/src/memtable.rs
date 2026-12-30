@@ -2031,6 +2031,30 @@ impl L0Memtable {
         }
     }
 
+    /// Whether any live document in memory has a word starting with `prefix` in `field_mask`.
+    pub(crate) fn has_prefix(
+        &self,
+        prefix: &str,
+        field_mask: FieldMask,
+        ticks: &Ticks<'_>,
+    ) -> bool {
+        if self.is_empty() || prefix.is_empty() || prefix.contains('\0') {
+            return false;
+        }
+        let start = format!("\0{prefix}");
+        let tables = self.read();
+        for part in tables.iter() {
+            for n in ticks.each(part.surfaces.with(&start, part.seen_words)) {
+                let in_field = !field_mask.is_title_or_code()
+                    || part.surfaces.words[n].titled <= part.last_gone;
+                if in_field && tables.live_df(part.surfaces.stem(n)) > 0 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub(crate) fn stems_with_end(
         &self,
         end: &str,

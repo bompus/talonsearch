@@ -668,6 +668,57 @@ fn resolve_prefix_tids(
     }
 }
 
+/// Whether `prefix` matches at least one exact/synonym stem or dictionary prefix in `parts`.
+pub(super) fn has_prefix_match(
+    parts: &[super::Part<'_>],
+    schema: &crate::schema::IndexSchema,
+    prefix: &str,
+    field_mask: FieldMask,
+) -> bool {
+    let lower = crate::analyzer::lowercase(prefix);
+    if lower.is_empty() {
+        return true;
+    }
+    let analyzer = Analyzer::new(schema.language);
+    let exact_stems = schema.synonyms.stems(&lower, analyzer);
+    for stem in &exact_stems {
+        if parts.iter().any(|p| {
+            p.l0.term_df(stem) > 0
+                || p.segments.iter().zip(p.tombstones).any(|(seg, ts)| {
+                    u64::from(seg.meta.doc_count) > ts.len()
+                        && seg.dict().lookup_term(stem).is_some()
+                })
+        }) {
+            return true;
+        }
+    }
+    for part in parts {
+        let ticks = Ticks::new(part.clock);
+        if part.l0.has_prefix(&lower, field_mask, &ticks) {
+            return true;
+        }
+        for (seg, ts) in part.segments.iter().zip(part.tombstones) {
+            if u64::from(seg.meta.doc_count) <= ts.len() {
+                continue;
+            }
+            let infix = seg.infix();
+            for block in infix.blocks_with_prefix(lower.as_bytes()) {
+                ticks.tick(4);
+                let mut found = false;
+                infix.for_each_in_block(block, lower.len()..usize::MAX, |word, spelling| {
+                    if !found && word.starts_with(lower.as_bytes()) && is_in(field_mask, spelling) {
+                        found = true;
+                    }
+                });
+                if found {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn resolve_end_tids(seg: &MmapSegment, end: &[u8], field_mask: FieldMask, out: &mut Collected<'_>) {
     if end.is_empty() {
         return;

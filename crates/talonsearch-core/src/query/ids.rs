@@ -93,13 +93,16 @@ impl MatchingIds {
         let clock = &req.clock();
         let (segments, dead, l0) = (snap.segments(), snap.tombstones(), &snap.l0);
         all_of(&snap, clock).check_filter(req)?;
-        let req = simplified_with(req, super::typed::is_on(schema, req))
-            .map_or(Cow::Borrowed(req), Cow::Owned);
-        let near::Found { near, similar, apart } = if req.allow_typos {
-            near::find(&[all_of(&snap, clock)], schema, &req)?
-        } else {
-            near::Found::default()
-        };
+        let part = [all_of(&snap, clock)];
+        let demoted = req
+            .allow_typos
+            .then(|| super::demote_dead_prefer_exact_prefixes(&part, schema, req))
+            .flatten();
+        let req_ref = demoted.as_ref().unwrap_or(req);
+        let req = simplified_with(req_ref, super::typed::is_on(schema, req_ref))
+            .map_or(Cow::Borrowed(req_ref), Cow::Owned);
+        let near::Found { near, similar, apart } =
+            if req.allow_typos { near::find(&part, schema, &req)? } else { near::Found::default() };
         let req = apart.map_or(req, Cow::Owned);
         let analyzer = Analyzer::new(schema.language);
         let excluded: Vec<String> =

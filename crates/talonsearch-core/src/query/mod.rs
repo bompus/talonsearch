@@ -659,6 +659,93 @@ pub fn execute_search_multi(
     whole(|| execute_spelled(&part, schema, req, keys, false))
 }
 
+/// Rewrites any positive `QueryKind::Prefix { prefer_exact: true }` whose prefix matches zero
+/// exact/synonym stems or dictionary words in `parts` back into a plain `QueryKind::Terms` node so
+/// `allow_typos` and `suggest_spelling` can correct trailing typos while valid live prefixes stay
+/// untouched.
+pub(super) fn demote_dead_prefer_exact_prefixes(
+    parts: &[Part<'_>],
+    schema: &IndexSchema,
+    req: &SearchRequest,
+) -> Option<SearchRequest> {
+    fn has_prefer_exact(query: &QueryKind) -> bool {
+        match query {
+            QueryKind::Prefix { prefer_exact: true, .. } => true,
+            QueryKind::Combined { all, any, prefer, .. } => {
+                all.iter().chain(any).chain(prefer).any(has_prefer_exact)
+            }
+            _ => false,
+        }
+    }
+    fn collapse_pair(list: &mut Vec<QueryKind>, expect_all: bool) {
+        if list.len() == 2 {
+            let can_merge = matches!(
+                (&list[0], &list[1]),
+                (
+                    QueryKind::Terms { terms: t0, require_all: r0, field_mask: f0, .. },
+                    QueryKind::Terms { terms: t1, field_mask: f1, .. }
+                ) if (*r0 == expect_all || t0.len() == 1) && f0 == f1 && t1.len() == 1
+            );
+            if can_merge {
+                if let Some(QueryKind::Terms { mut terms, .. }) = list.pop() {
+                    if let Some(QueryKind::Terms { terms: dst, require_all, .. }) = list.first_mut()
+                    {
+                        dst.append(&mut terms);
+                        *require_all = expect_all;
+                    }
+                }
+            }
+        }
+    }
+    fn rewrite(query: &mut QueryKind, parts: &[Part<'_>], schema: &IndexSchema) -> bool {
+        match query {
+            QueryKind::Prefix { prefix, field_mask, highlight, prefer_exact: true } => {
+                if expand::has_prefix_match(parts, schema, prefix, *field_mask) {
+                    false
+                } else {
+                    *query = QueryKind::Terms {
+                        terms: vec![std::mem::take(prefix)],
+                        require_all: false,
+                        field_mask: *field_mask,
+                        highlight: *highlight,
+                    };
+                    true
+                }
+            }
+            QueryKind::Combined { all, any, none, prefer, highlight } => {
+                let mut changed = false;
+                for child in all.iter_mut().chain(any.iter_mut()).chain(prefer.iter_mut()) {
+                    changed |= rewrite(child, parts, schema);
+                }
+                if changed && none.is_empty() && prefer.is_empty() {
+                    if any.is_empty() {
+                        collapse_pair(all, true);
+                        if all.len() == 1 {
+                            let mut only = all.remove(0);
+                            only.set_highlight(*highlight);
+                            *query = only;
+                        }
+                    } else if all.is_empty() {
+                        collapse_pair(any, false);
+                        if any.len() == 1 {
+                            let mut only = any.remove(0);
+                            only.set_highlight(*highlight);
+                            *query = only;
+                        }
+                    }
+                }
+                changed
+            }
+            _ => false,
+        }
+    }
+    if !has_prefer_exact(&req.query) {
+        return None;
+    }
+    let mut cloned = req.clone();
+    rewrite(&mut cloned.query, parts, schema).then_some(cloned)
+}
+
 /// Runs a search, which also finds near words or suggests a better spelling when it asks for that.
 pub(crate) fn execute_spelled(
     parts: &[Part<'_>],
@@ -670,6 +757,10 @@ pub(crate) fn execute_spelled(
     typed::check(schema, req)?;
     // No text says what a combined search in JSON does.
     let has_text = req.typed.is_some() || !matches!(req.query, QueryKind::Combined { .. });
+    let demoted = (req.allow_typos || req.suggest_spelling)
+        .then(|| demote_dead_prefer_exact_prefixes(parts, schema, req))
+        .flatten();
+    let req = demoted.as_ref().unwrap_or(req);
     let simpler = simplified_with(req, typed::is_on(schema, req));
     let req = simpler.as_ref().unwrap_or(req);
     let search = |req: &SearchRequest| search_parts(parts, schema, req, keys, unclamped);

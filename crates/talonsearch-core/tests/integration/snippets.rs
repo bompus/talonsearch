@@ -1429,6 +1429,157 @@ fn prefix_last_term_ranks_exact_first_and_preserves_monotonicity() {
 }
 
 #[test]
+fn prefix_last_term_falls_back_to_typos_when_prefix_matches_nothing() {
+    use talonsearch_core::doc::DefaultOperator;
+    use talonsearch_core::{IdsRequest, IndexSchema, SeveralIndexes};
+
+    let dir = temp_dir("prefix_last_term_typo_fallback");
+    let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+        "fields": {
+            "id": "id",
+            "title": "title",
+            "body": "text",
+            "secret": "private",
+        }
+    }))
+    .unwrap();
+    let engine = TalonEngine::open_or_create(&dir.0, schema.clone()).unwrap();
+    let docs: Vec<serde_json::Value> = (1..=35)
+        .map(|i| {
+            serde_json::json!({
+                "id": i,
+                "title": if i == 1 { "Compound Microscope Pro" } else { "Student Microscope Kit" },
+                "body": "Optical laboratory microscope with precision lenses",
+                "secret": if i == 2 { "mikroscope private token" } else { "" },
+            })
+        })
+        .collect();
+    let parsed: Vec<DocInput> = docs
+        .into_iter()
+        .map(|v| engine.mapper().read_doc(v.as_object().unwrap()).unwrap())
+        .collect();
+    engine.upsert_batch_live(parsed).unwrap();
+
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        let ask = |q: &str, default_and: bool| {
+            let req = ParsedSearchRequest {
+                query: q.into(),
+                default_operator: if default_and {
+                    DefaultOperator::And
+                } else {
+                    DefaultOperator::Or
+                },
+                prefix_last_term: true,
+                allow_typos: true,
+                suggest_spelling: true,
+                ..ParsedSearchRequest::default()
+            }
+            .into_search_request(engine.mapper())
+            .unwrap();
+            engine.search(&req).unwrap()
+        };
+
+        // 1. Single-word trailing typo with 0 public prefix matches falls back to allow_typos + did_you_mean.
+        //    Even though `mikroscope` exists in a `private` field, public search does not see it.
+        let single = ask("mikroscope", false);
+        assert_eq!(single.total_hits, 35, "flush={flush}: {single:?}");
+        assert_eq!(single.did_you_mean.as_deref(), Some("microscope"), "flush={flush}");
+        assert!(
+            single.similar_words.iter().any(|s| s.word == "mikroscope"),
+            "flush={flush}: {:?}",
+            single.similar_words
+        );
+
+        // 2. Multi-word AND query where both earlier and trailing words are typos matches rank #1.
+        let multi = ask("Compund Mikroscope", true);
+        assert_eq!(multi.hits.first().map(|h| h.id), Some(1), "flush={flush}: {multi:?}");
+        assert_eq!(multi.total_hits, 1, "flush={flush}");
+        assert_eq!(multi.did_you_mean.as_deref(), Some("compound microscope"), "flush={flush}");
+        assert!(
+            multi.similar_words.iter().any(|s| s.word == "mikroscope"),
+            "flush={flush}: {:?}",
+            multi.similar_words
+        );
+
+        // 3. Valid trailing prefix (`micro`) stays a prefix (no typo/did_you_mean on tail),
+        //    while earlier completed typo (`compund`) still gets corrected.
+        let live_prefix = ask("compund micro", true);
+        assert_eq!(live_prefix.hits.first().map(|h| h.id), Some(1), "flush={flush}");
+        assert_eq!(live_prefix.did_you_mean.as_deref(), Some("compound micro"), "flush={flush}");
+        assert!(
+            live_prefix.similar_words.iter().all(|s| s.word != "micro"),
+            "flush={flush}: {:?}",
+            live_prefix.similar_words
+        );
+
+        // 4. Explicit trailing wildcard `*` (`prefer_exact: false`) stays untouched (no typo fallback).
+        let explicit_wild = ask("mikroscope*", false);
+        assert_eq!(explicit_wild.total_hits, 0, "flush={flush}");
+        assert_eq!(explicit_wild.did_you_mean, None, "flush={flush}");
+        assert!(explicit_wild.similar_words.is_empty(), "flush={flush}");
+
+        // 5. `search_ids` with `prefix_last_term: true` + `allow_typos: true` also falls back.
+        let (ids_req, ids_limit) = serde_json::from_value::<IdsRequest>(serde_json::json!({
+            "q": "Compund Mikroscope",
+            "default_operator": "and",
+            "prefix_last_term": true,
+            "allow_typos": true,
+        }))
+        .unwrap()
+        .into_search(engine.mapper())
+        .unwrap();
+        let mut ids = engine.search_ids(&ids_req, ids_limit).unwrap();
+        let mut got = Vec::new();
+        while ids.left() > 0 {
+            ids.read_numbers(&mut got);
+        }
+        assert_eq!(got, vec![1], "flush={flush}");
+    }
+
+    // 6. Multi-index `SeveralIndexes`: if another index HAS a prefix match for the tail, keep it as a
+    //    prefix across all indexes; if neither index has one, fall back to typos/suggestions.
+    let dir_b = temp_dir("prefix_last_term_typo_fallback_b");
+    let eng_b = TalonEngine::open_or_create(&dir_b.0, schema).unwrap();
+    let doc_b_val = serde_json::json!({
+        "id": 100,
+        "title": "Mikroscopist Handbook",
+        "body": "Notes from a mikroscopist",
+    });
+    let doc_b = eng_b.mapper().read_doc(doc_b_val.as_object().unwrap()).unwrap();
+    eng_b.upsert_live(doc_b).unwrap();
+    let both = SeveralIndexes::new(vec![("a", &engine), ("b", &eng_b)]).unwrap();
+    let req_b_matches = ParsedSearchRequest {
+        query: "mikroscop".into(),
+        prefix_last_term: true,
+        allow_typos: true,
+        suggest_spelling: true,
+        ..ParsedSearchRequest::default()
+    }
+    .into_search_request(engine.mapper())
+    .unwrap();
+    let res_b = both.search(&req_b_matches).unwrap();
+    assert_eq!(res_b.hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![100]);
+    assert_eq!(res_b.did_you_mean, None);
+    assert!(res_b.similar_words.is_empty(), "{:?}", res_b.similar_words);
+
+    let req_neither = ParsedSearchRequest {
+        query: "mikroscope".into(),
+        prefix_last_term: true,
+        allow_typos: true,
+        suggest_spelling: true,
+        ..ParsedSearchRequest::default()
+    }
+    .into_search_request(engine.mapper())
+    .unwrap();
+    let res_neither = both.search(&req_neither).unwrap();
+    assert_eq!(res_neither.total_hits, 35);
+    assert_eq!(res_neither.did_you_mean.as_deref(), Some("microscope"));
+}
+
+#[test]
 fn private_text_fields_stay_isolated_unless_opted_in() {
     use talonsearch_core::{
         freeze, write_answer, CompleteBody, CompleteRequest, IdsRequest, IndexSchema, Mapped,
