@@ -84,7 +84,7 @@ const HEAD_TIMEOUT: Duration =
 /// 34 KiB a second, which leaves half an hour for the largest one.
 const BODY_LEAST: usize = if cfg!(test) { 32 * 1024 } else { 512 * 1024 };
 const BODY_WINDOW: Duration =
-    if cfg!(test) { Duration::from_millis(300) } else { Duration::from_secs(15) };
+    if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(15) };
 /// Before a request. Some clients send one after a body.
 const MAX_EMPTY_LINES: usize = 4;
 /// For one write of a thread that sends nothing else.

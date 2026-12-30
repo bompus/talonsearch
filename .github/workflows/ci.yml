@@ -139,7 +139,7 @@ jobs:
         run: |
           env TALONSEARCH_BUN_ZSTD= CC_wasm32_unknown_unknown=true CXX_wasm32_unknown_unknown=true AR_wasm32_unknown_unknown=true \
             cargo clippy --locked --target wasm32-unknown-unknown --package talonsearch-wasm --no-deps -- -D warnings
-      - run: cargo test --locked --manifest-path crates/bun-malloc/Cargo.toml --target-dir target/bun-malloc -- --test-threads=2
+      - run: cargo test --locked --manifest-path crates/bun-malloc/Cargo.toml --target-dir target/bun-malloc -- --test-threads=1
       - run: bun scripts/third-party-licenses.ts --check
 
   rust-tests:

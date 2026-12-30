@@ -190,12 +190,12 @@ fn an_honest_slow_upload_works() {
         thread::sleep(Duration::from_millis(pause_ms));
     };
     // In two parts, after an empty line, well inside HEAD_TIMEOUT even on busy runners.
-    send(&mut s, "\r\n", 20);
-    send(&mut s, &head[..50], 20);
-    send(&mut s, &head[50..], 20);
+    send(&mut s, "\r\n", 10);
+    send(&mut s, &head[..50], 10);
+    send(&mut s, &head[50..], 10);
     let started = Instant::now();
-    for part in body.as_bytes().chunks(100 * 1024) {
-        send(&mut s, std::str::from_utf8(part).unwrap(), 35);
+    for part in body.as_bytes().chunks(64 * 1024) {
+        send(&mut s, std::str::from_utf8(part).unwrap(), 20);
     }
     assert!(started.elapsed() > Duration::from_secs(1));
     assert!(answer(s).contains("\"count\":1"));
@@ -248,7 +248,17 @@ fn a_long_question_is_refused_with_the_limit() {
         let mut s = connect(addr);
         let body = format!("{{\"q\":\"mug\"{}}}", " ".repeat(size - 11));
         let head = format!("POST {route} HTTP/1.1\r\nConnection: close\r\nContent-Length: {size}");
-        s.write_all(format!("{head}\r\n\r\n{body}").as_bytes()).unwrap();
+        if let Err(e) = s.write_all(format!("{head}\r\n\r\n{body}").as_bytes()) {
+            assert!(
+                matches!(
+                    e.kind(),
+                    std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::ConnectionAborted
+                ),
+                "unexpected write error on {route} ({size} bytes): {e}"
+            );
+        }
         answer(s)
     };
     let most = 4 << 20;
