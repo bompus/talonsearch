@@ -693,6 +693,71 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
       expect(authEnded).toBe(true);
       expect(authStatus).toBe(500);
       expect(JSON.parse(authBody)).toMatchObject({ code: "internal_error" });
+
+      // HEAD (405) and OPTIONS (204) must call res.end() with no chunk so
+      // Node's rejectNonStandardBodyWrites completes cleanly, and unexpected
+      // write errors on a live response must propagate instead of hanging.
+      const corsNodeHandler = createTalonNodeHandler(index, { corsOrigin: "*" });
+      for (const [method, expectedStatus] of [
+        ["HEAD", 405],
+        ["OPTIONS", 204],
+      ] as const) {
+        let status = 0;
+        const headers: Record<string, string> = {};
+        let endArgs: unknown[] = [];
+        let ended = false;
+        await corsNodeHandler(
+          {
+            method,
+            url: "/search?q=paid",
+            headers: { host: "127.0.0.1" },
+            async *[Symbol.asyncIterator]() {},
+          },
+          {
+            set statusCode(s: number) {
+              status = s;
+            },
+            setHeader(k: string, v: string) {
+              headers[k.toLowerCase()] = v;
+            },
+            end(...args: unknown[]) {
+              if (args.length > 0) {
+                throw Object.assign(new Error("Body not allowed"), {
+                  code: "ERR_HTTP_BODY_NOT_ALLOWED",
+                });
+              }
+              endArgs = args;
+              ended = true;
+            },
+          },
+        );
+        expect(ended).toBe(true);
+        expect(status).toBe(expectedStatus);
+        expect(endArgs).toEqual([]);
+        if (method === "HEAD") {
+          expect(headers["allow"]).toBe("GET, POST, OPTIONS");
+        }
+      }
+
+      await expect(
+        corsNodeHandler(
+          {
+            method: "GET",
+            url: "/search?q=paid",
+            headers: { host: "127.0.0.1" },
+            async *[Symbol.asyncIterator]() {},
+          },
+          {
+            statusCode: 200,
+            destroyed: false,
+            writableEnded: false,
+            setHeader() {},
+            end() {
+              throw new Error("unexpected live write failure");
+            },
+          },
+        ),
+      ).rejects.toThrow("unexpected live write failure");
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

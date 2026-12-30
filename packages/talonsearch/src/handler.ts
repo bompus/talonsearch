@@ -106,6 +106,8 @@ export interface NodeIncomingMessageLike {
 /** Minimal structural type matching `node:http.ServerResponse` with zero `@types/node` coupling. */
 export interface NodeServerResponseLike {
   statusCode: number;
+  readonly destroyed?: boolean;
+  readonly writableEnded?: boolean;
   setHeader(name: string, value: string): unknown;
   end(chunk?: string | Uint8Array): unknown;
 }
@@ -575,6 +577,22 @@ export function createTalonNodeHandler(
   const corsOrigin = options.corsOrigin;
 
   return async (req: NodeIncomingMessageLike, res: NodeServerResponseLike): Promise<void> => {
+    const method = (req.method ?? "GET").toUpperCase();
+    const isDisconnectedWriteError = (err: unknown): boolean => {
+      if (res.destroyed || res.writableEnded) return true;
+      const code =
+        err && typeof err === "object" && "code" in err
+          ? (err as { code?: unknown }).code
+          : undefined;
+      return (
+        code === "EPIPE" ||
+        code === "ECONNRESET" ||
+        code === "ERR_STREAM_DESTROYED" ||
+        code === "ERR_STREAM_WRITE_AFTER_END"
+      );
+    };
+    const isBodyless = (status: number): boolean =>
+      method === "HEAD" || status < 200 || status === 204 || status === 304;
     const sendJson = (status: number, payload: unknown, extra?: Record<string, string>): void => {
       try {
         res.statusCode = status;
@@ -584,13 +602,16 @@ export function createTalonNodeHandler(
         }).forEach((value, key) => {
           res.setHeader(key, value);
         });
-        res.end(JSON.stringify(payload));
-      } catch {
-        // The client closed the socket before the response could be written.
+        if (isBodyless(status)) {
+          res.end();
+        } else {
+          res.end(JSON.stringify(payload));
+        }
+      } catch (err) {
+        if (!isDisconnectedWriteError(err)) throw err;
       }
     };
 
-    const method = (req.method ?? "GET").toUpperCase();
     if (method !== "GET" && method !== "POST" && method !== "OPTIONS") {
       sendJson(
         405,
@@ -677,9 +698,13 @@ export function createTalonNodeHandler(
       webRes.headers.forEach((value, key) => {
         res.setHeader(key, value);
       });
-      res.end(outBytes);
-    } catch {
-      // The client closed the socket before the response finished writing.
+      if (isBodyless(webRes.status) || outBytes.byteLength === 0) {
+        res.end();
+      } else {
+        res.end(outBytes);
+      }
+    } catch (err) {
+      if (!isDisconnectedWriteError(err)) throw err;
     }
   };
 }
