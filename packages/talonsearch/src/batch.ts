@@ -192,16 +192,18 @@ export function filterJson(entries: [string, unknown][]): { json: string; unset:
 
 /**
  * A search as JSON has it. That drops a filter that is undefined, and only the index knows which of your
- * names is the customer. So it gets the names that were dropped, and refuses that one.
+ * names is the customer. So it gets the names that were dropped, and refuses that one. Client-side
+ * `signal` is stripped before serializing to the engine.
  */
-export function searchBody<T extends { filter?: object | null }>(
+export function searchBody<T extends { filter?: object | null; signal?: unknown }>(
   request: T,
-): T & { unset_filters?: string[] } {
-  if (!request.filter) {
-    return request;
+): Omit<T, "signal"> & { unset_filters?: string[] } {
+  const { signal, ...rest } = request;
+  if (!rest.filter) {
+    return rest;
   }
-  const { json, unset } = filterJson(Object.entries(request.filter));
-  const read = { ...request, filter: JSON.parse(json) as object };
+  const { json, unset } = filterJson(Object.entries(rest.filter));
+  const read = { ...rest, filter: JSON.parse(json) as object };
   return unset.length > 0 ? { ...read, unset_filters: unset } : read;
 }
 

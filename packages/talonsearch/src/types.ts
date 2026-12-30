@@ -358,6 +358,8 @@ interface SearchSettings {
   prefix_last_term?: boolean;
   /** Opt in to searching `private` text fields (and including them in `include_docs` / `allow_typos` / `suggest_spelling`). */
   include_private?: boolean;
+  /** Cancels an in-flight browser search without stopping the worker. Ignored by other clients. */
+  signal?: AbortSignal;
 }
 
 /** How adjacent words in a text search (`q`) combine when no `AND`/`OR` operator is written. */
@@ -377,6 +379,8 @@ export type CompleteOptions<L extends FieldList = FieldList> = Pick<FieldOptions
   include_private?: boolean;
   /** As for a search. */
   search_timeout_ms?: number;
+  /** Cancels an in-flight browser completion without stopping the worker. Ignored by other clients. */
+  signal?: AbortSignal;
 };
 
 /** Options for `searchIds(q, opts)`: all that decides which documents match, and `limit`. */
@@ -398,6 +402,8 @@ export type IdsOptions<L extends FieldList = FieldList> = Pick<FieldOptions<L>, 
   limit?: number;
   /** As for a search. */
   search_timeout_ms?: number;
+  /** Cancels an in-flight browser ID search without stopping the worker. Ignored by other clients. */
+  signal?: AbortSignal;
 };
 
 /** A structured search for `searchIds`, which has no snippets that could be marked. */

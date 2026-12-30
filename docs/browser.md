@@ -25,12 +25,12 @@ const { hits } = await products.search("enamel mug", { filter: { price: { max: 2
 
 | Call                                                             | What it does                                                                |
 | ---------------------------------------------------------------- | --------------------------------------------------------------------------- |
-| `openOrCreate(name, { schema })`                                 | Opens the index that this browser keeps under `name`, or makes an empty one |
-| `createEmpty({ schema })`                                        | An index that is gone with the page and keeps nothing                       |
+| `openOrCreate(name, opts)`                                       | Opens the index that this browser keeps under `name`, or makes an empty one |
+| `createEmpty(opts)`                                              | An index that is gone with the page and keeps nothing                       |
 | `deleteIndex(name)`                                              | Deletes what is kept, for example when somebody logs out                    |
 | `upsert`, `update`, `delete`, `sync`                             | Resolve once the change can be found and is kept                            |
 | `persist()`                                                      | Waits until earlier writes survive a power loss                             |
-| `search`, `searchStructured`, `msearch`, `searchIds`, `complete` | Search, as in the other clients                                             |
+| `search`, `searchStructured`, `msearch`, `searchIds`, `complete` | Search, as in the other clients; also take `signal?: AbortSignal`           |
 | `getDoc`, `getDocs`                                              | Documents by their ID                                                       |
 | `stats()`                                                        | The schema, the number of documents and the memory of the engine in bytes   |
 | `close()`                                                        | Ends the worker and gives its memory back. What is kept stays               |
@@ -66,6 +66,33 @@ The bundler has to leave `talonsearch/browser` as it is: `--external:talonsearch
 - **Content security policy:** the page needs `script-src 'self' 'wasm-unsafe-eval'`, and `connect-src 'self'` to load the engine. With an import map in the page, allow that by its hash or a nonce. It works without `unsafe-eval` and without the headers for cross-origin isolation.
 - **The type of the file:** serve `.wasm` as `application/wasm`. With another type it works too, but starts later, because the file is then asked for a second time.
 - **Compression:** let your server send the `.wasm` with Brotli or gzip.
+
+## Custom asset URLs, main-thread mode, and cancelling queries
+
+Static sites and content-hashed deploys can tell `openOrCreate` or `createEmpty` where the worker and WebAssembly files live, pass a pre-compiled `WebAssembly.Module`, or run an in-memory index on the main thread:
+
+| Option       | Type                 | What it does                                                                                           |
+| ------------ | -------------------- | ------------------------------------------------------------------------------------------------------ |
+| `wasmUrl`    | `string \| URL`      | Custom URL for the `.wasm` file instead of the bundled default                                         |
+| `workerUrl`  | `string \| URL`      | Custom URL for `browser-worker.js` when running in a web worker                                        |
+| `wasmModule` | `WebAssembly.Module` | Pre-compiled module to instantiate instead of fetching a `.wasm` file; takes precedence over `wasmUrl` |
+| `worker`     | `boolean`            | Run in a web worker (`true`, default) or directly on the main thread (`false`, `createEmpty` only)     |
+
+```ts
+import { TalonBrowserIndex } from "talonsearch/browser";
+
+const products = await TalonBrowserIndex.openOrCreate("products", {
+  schema: { fields: { name: "title", price: "number" } },
+  workerUrl: "/assets/browser-worker.8f2a1b.js",
+  wasmUrl: "/assets/talonsearch-en.9c3d4e.wasm",
+});
+```
+
+When you pass `wasmUrl` or `wasmModule`, `talonsearch/browser` uses it directly instead of looking for the default bundled `.wasm` files. For non-English stemming languages, point `wasmUrl` or `wasmModule` at the full `talonsearch.wasm` build.
+
+- **Pre-compiled module:** compile once with `WebAssembly.compileStreaming(fetch(url))` and pass `wasmModule` to `openOrCreate` (cloned into the worker) or `createEmpty` (worker or main thread).
+- **Main-thread mode (`worker: false`):** `TalonBrowserIndex.createEmpty({ worker: false, ... })` runs `WasmEngine` directly on the main thread without spawning a worker. `openOrCreate` refuses `worker: false` with a `TypeError` because IndexedDB persistence runs in a web worker.
+- **Cancelling queries (`signal`):** pass `signal?: AbortSignal` to `search`, `searchStructured`, `msearch` (either in the second argument `{ signal }` or on individual items), `searchIds`, or `complete`. If the signal is already aborted or aborts while the worker request is in flight, the returned promise rejects immediately with `signal.reason` (or an `AbortError` `DOMException`), removes its listener, and leaves the worker running for subsequent queries.
 
 ## What is kept
 

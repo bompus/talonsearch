@@ -72,6 +72,21 @@ export function serve(files: Record<string, string | undefined>): { url: string;
       }
       const [, folder, subdir] = /^\/(\w+)\/(browser\/|)[\w.-]+$/.exec(pathname) ?? [];
       const name = path.basename(pathname);
+      if (folder === "hashed" && !subdir) {
+        const mapped: Record<string, string> = {
+          "worker-abc123.js": "browser/browser-worker.js",
+          "kept-docs.js": "browser/kept-docs.js",
+          "wasm-engine.js": "browser/wasm-engine.js",
+          "engine-d4e5f6.wasm": "talonsearch-en.wasm",
+          "engine-full-f7e8d9.wasm": "talonsearch.wasm",
+        };
+        const target = mapped[name];
+        const hashedFile = target ? Bun.file(path.join(DIST, target)) : undefined;
+        if (!hashedFile || !(await hashedFile.exists())) {
+          return new Response("not found", { status: 404, headers: HEADERS });
+        }
+        return new Response(hashedFile, { headers: HEADERS });
+      }
       const file = Bun.file(path.join(DIST, subdir || "", name));
       const isMissing =
         (folder === "worker404" && name === "browser-worker.js") ||

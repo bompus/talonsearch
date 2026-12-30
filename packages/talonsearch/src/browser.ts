@@ -1,15 +1,22 @@
 /**
- * Search in the browser itself, without a server. The index is in the memory of a web worker, and its
+ * Search in the browser itself, without a server. By default the index runs in a web worker, and its
  * documents can be kept in the browser's storage for the next visit.
  */
 import { assertDocId, fieldWith, searchBody, sendBatches, syncFilter } from "./batch.ts";
 import type { Asked, Question, Told } from "./browser/browser-worker.ts";
-import { readIds } from "./ids.ts";
 import { databaseName, done } from "./browser/kept-docs.ts";
+import {
+  EngineStopped,
+  needsAllStemmers,
+  resolveWasmModule,
+  WasmEngine,
+} from "./browser/wasm-engine.ts";
+import { readIds } from "./ids.ts";
 import {
   checkCompleteOptions,
   checkIdsOptions,
   checkIndexOptions,
+  checkMsearchOptions,
   checkRequest,
   checkSearchOptions,
 } from "./options.ts";
@@ -38,55 +45,383 @@ import type {
 // A consumer that emits declarations can only name types this entry point exports.
 export type { BrowserStatsResponse, DocInput } from "./types.ts";
 
+/** Options for opening a `TalonBrowserIndex`. */
+export interface BrowserOpenOptions {
+  /** The settings of the index. */
+  schema?: IndexSchema;
+  /** Custom URL for the `.wasm` module instead of the bundled asset. */
+  wasmUrl?: string | URL;
+  /** Custom URL for `browser-worker.js` when running in a web worker. */
+  workerUrl?: string | URL;
+  /** Pre-compiled `WebAssembly.Module` to instantiate instead of fetching a `.wasm` file. Takes precedence over `wasmUrl`. */
+  wasmModule?: WebAssembly.Module;
+  /** Run the index in a web worker (`true`, default) or directly on the main thread (`false`, `createEmpty` only). */
+  worker?: boolean;
+}
+
+const OPEN_OPTIONS = ["schema", "wasmUrl", "workerUrl", "wasmModule", "worker"];
+const FEW = 1000;
+const encoder = new TextEncoder();
+
 interface Waiting {
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
 }
 
+interface IndexBackend {
+  ask<T>(question: Question, signals?: readonly (AbortSignal | null | undefined)[]): Promise<T>;
+  close(why: Error): void;
+}
+
+function abortReason(signal: AbortSignal): Error {
+  return (signal.reason ?? new DOMException("Aborted", "AbortError")) as Error;
+}
+
+function watchSignals(
+  signals: readonly (AbortSignal | null | undefined)[],
+  onAbort: (reason: Error) => void,
+): { aborted: true; reason: Error } | { aborted: false; cleanup: () => void } {
+  const active: AbortSignal[] = [];
+  for (const s of signals) {
+    if (!s) {
+      continue;
+    }
+    if (s.aborted) {
+      return { aborted: true, reason: abortReason(s) };
+    }
+    if (!active.includes(s)) {
+      active.push(s);
+    }
+  }
+  if (active.length === 0) {
+    return { aborted: false, cleanup: () => {} };
+  }
+  let finished = false;
+  const handlers: [AbortSignal, () => void][] = [];
+  const cleanup = (): void => {
+    if (finished) {
+      return;
+    }
+    finished = true;
+    for (const [s, fn] of handlers) {
+      s.removeEventListener("abort", fn);
+    }
+  };
+  for (const s of active) {
+    const fn = (): void => {
+      cleanup();
+      onAbort(abortReason(s));
+    };
+    handlers.push([s, fn]);
+    s.addEventListener("abort", fn, { once: true });
+  }
+  return { aborted: false, cleanup };
+}
+
+function resolveUrl(url: string | URL): string {
+  if (url instanceof URL) {
+    return url.href;
+  }
+  const base = (globalThis as { location?: { href?: unknown } }).location?.href;
+  const baseHref = typeof base === "string" ? base : undefined;
+  try {
+    return baseHref ? new URL(url, baseHref).href : new URL(url).href;
+  } catch {
+    return url;
+  }
+}
+
+function checkUrlOption(call: string, name: string, value: unknown): void {
+  if (value === undefined) {
+    return;
+  }
+  if (typeof value === "string") {
+    if (value.trim() === "") {
+      throw new TypeError(`${call}: \`${name}\` must be a non-empty string or URL`);
+    }
+    return;
+  }
+  if (!(value instanceof URL)) {
+    throw new TypeError(`${call}: \`${name}\` must be a non-empty string or URL`);
+  }
+}
+
+function checkBrowserOpenOptions(
+  call: "openOrCreate" | "createEmpty",
+  opts: BrowserOpenOptions | undefined,
+): void {
+  checkIndexOptions(call, opts, OPEN_OPTIONS);
+  if (!opts) {
+    return;
+  }
+  if (opts.worker !== undefined && typeof opts.worker !== "boolean") {
+    throw new TypeError(`${call}: \`worker\` must be a boolean`);
+  }
+  if (call === "openOrCreate" && opts.worker === false) {
+    throw new TypeError(
+      "openOrCreate: `worker: false` is not supported because IndexedDB persistence runs in a web worker; use createEmpty({ worker: false }) for an in-memory index on the main thread",
+    );
+  }
+  checkUrlOption(call, "wasmUrl", opts.wasmUrl);
+  checkUrlOption(call, "workerUrl", opts.workerUrl);
+  if (opts.wasmModule !== undefined && !(opts.wasmModule instanceof WebAssembly.Module)) {
+    throw new TypeError(`${call}: \`wasmModule\` must be a WebAssembly.Module`);
+  }
+}
+
 /** The worker of one index, which answers each question by its number. */
-class IndexWorker {
-  readonly #worker = new Worker(new URL("./browser/browser-worker.js", import.meta.url), {
-    type: "module",
-  });
+class IndexWorker implements IndexBackend {
+  readonly #worker: Worker;
   readonly #waiting = new Map<number, Waiting>();
   #asked = 0;
   #closed: Error | undefined;
 
-  constructor() {
+  constructor(workerUrl?: string | URL) {
+    this.#worker = new Worker(
+      workerUrl ?? new URL("./browser/browser-worker.js", import.meta.url),
+      { type: "module" },
+    );
     this.#worker.onmessage = ({ data }: MessageEvent<Told>) => {
       const waiting = this.#waiting.get(data.id);
-      this.#waiting.delete(data.id);
+      if (!waiting) {
+        return;
+      }
       if (data.ok) {
-        waiting?.resolve(data.value);
+        waiting.resolve(data.value);
       } else {
-        waiting?.reject(withCode(new Error(data.error), data.code));
+        waiting.reject(withCode(new Error(data.error), data.code));
       }
     };
     // Nothing in the worker throws outside an answer, so it did not start.
+    const target = workerUrl ? String(workerUrl) : "browser/browser-worker.js";
     this.#worker.onerror = (event) => {
-      const why = event.message || "is browser/browser-worker.js installed?";
+      const why = event.message || `is ${target} installed?`;
       this.close(withCode(new Error(`the search worker did not start: ${why}`), "engine_stopped"));
     };
   }
 
-  ask<T>(question: Question): Promise<T> {
+  ask<T>(
+    question: Question,
+    signals: readonly (AbortSignal | null | undefined)[] = [],
+  ): Promise<T> {
+    for (const s of signals) {
+      if (s?.aborted) {
+        return Promise.reject(abortReason(s));
+      }
+    }
     if (this.#closed) {
       return Promise.reject(this.#closed);
     }
     const asked: Asked = { ...question, id: this.#asked++ };
     return new Promise<T>((resolve, reject) => {
-      this.#waiting.set(asked.id, { resolve: resolve as Waiting["resolve"], reject });
-      this.#worker.postMessage(asked);
+      let cleanup = (): void => {};
+      const settle = (fn: () => void): void => {
+        this.#waiting.delete(asked.id);
+        cleanup();
+        fn();
+      };
+      const watched = watchSignals(signals, (reason) => {
+        settle(() => reject(reason));
+      });
+      if (watched.aborted) {
+        reject(watched.reason);
+        return;
+      }
+      cleanup = watched.cleanup;
+      this.#waiting.set(asked.id, {
+        resolve: (value) => settle(() => resolve(value as T)),
+        reject: (error) => settle(() => reject(error)),
+      });
+      try {
+        this.#worker.postMessage(asked);
+      } catch (e) {
+        settle(() => reject(e instanceof Error ? e : new Error(String(e), { cause: e })));
+      }
     });
   }
 
   close(why: Error): void {
     this.#closed ??= why;
     this.#worker.terminate();
-    for (const { reject } of this.#waiting.values()) {
+    const pending = [...this.#waiting.values()];
+    this.#waiting.clear();
+    for (const { reject } of pending) {
       reject(this.#closed);
     }
-    this.#waiting.clear();
+  }
+}
+
+/** Main-thread in-memory backend for `createEmpty({ worker: false })`. */
+class DirectBackend implements IndexBackend {
+  readonly #module: WebAssembly.Module;
+  readonly #schema: string;
+  #engine: WasmEngine | undefined;
+  #closed: Error | undefined;
+  #few = FEW;
+  readonly #syncs = new Map<number, string[]>();
+
+  private constructor(module: WebAssembly.Module, schema: string, engine: WasmEngine) {
+    this.#module = module;
+    this.#schema = schema;
+    this.#engine = engine;
+  }
+
+  static async open(
+    schema: string | undefined,
+    wasmUrl: string | undefined,
+    wasmModule: WebAssembly.Module | undefined,
+  ): Promise<DirectBackend> {
+    const customModule = wasmModule !== undefined || wasmUrl !== undefined;
+    const allStemmers = customModule || needsAllStemmers(schema);
+    const module = await resolveWasmModule({ allStemmers, wasmUrl, wasmModule }).catch(
+      (e: unknown) => {
+        throw withCode(
+          new Error(`the search engine did not start: ${String(e)}`, { cause: e }),
+          "engine_stopped",
+        );
+      },
+    );
+    const schemaText = schema ?? "";
+    const engine = new WasmEngine(module, schemaText);
+    return new DirectBackend(module, schemaText, engine);
+  }
+
+  async ask<T>(
+    question: Question,
+    signals: readonly (AbortSignal | null | undefined)[] = [],
+  ): Promise<T> {
+    for (const s of signals) {
+      if (s?.aborted) {
+        throw abortReason(s);
+      }
+    }
+    if (this.#closed) {
+      throw this.#closed;
+    }
+    const engine = this.#engine;
+    if (!engine) {
+      throw withCode(
+        new Error("the search engine stopped, and its index was only in memory"),
+        "engine_stopped",
+      );
+    }
+    try {
+      switch (question.op) {
+        case "open":
+          return undefined as T;
+        case "read":
+          return engine.run(encoder.encode(question.command)) as T;
+        case "ids":
+          return engine.searchIds(encoder.encode(question.request)) as T;
+        case "write":
+        case "update": {
+          const answer = engine.run(encoder.encode(question.command));
+          this.#tidy();
+          return answer as T;
+        }
+        case "sync_docs": {
+          const batches = this.#syncs.get(question.sync);
+          if (batches) {
+            batches.push(question.docs);
+          } else {
+            this.#syncs.set(question.sync, [question.docs]);
+          }
+          return undefined as T;
+        }
+        case "sync": {
+          const batches = this.#syncs.get(question.sync) ?? [];
+          this.#syncs.delete(question.sync);
+          const runChecked = (command: string): { answer: string; sync_id?: string } => {
+            const answer = engine.run(encoder.encode(command));
+            const parsed = JSON.parse(answer) as {
+              ok: boolean;
+              code?: string;
+              error?: string;
+              sync_id?: string;
+            };
+            if (!parsed.ok) {
+              throw withCode(
+                new Error(parsed.error ?? "the search engine gave no reason"),
+                parsed.code ?? "error",
+              );
+            }
+            return { answer, sync_id: parsed.sync_id };
+          };
+          const begun = runChecked(`{"op":"sync_begin","filter":${question.filter}}`);
+          const id = JSON.stringify(begun.sync_id);
+          try {
+            for (const docs of batches) {
+              runChecked(`{"op":"sync_put","sync_id":${id},"docs":${docs}}`);
+            }
+            const committed = runChecked(
+              `{"op":"sync_commit","sync_id":${id},"allow_empty":${question.allowEmpty}}`,
+            );
+            this.#tidy();
+            return committed.answer as T;
+          } catch (e) {
+            if (!(e instanceof EngineStopped)) {
+              engine.run(encoder.encode(`{"op":"sync_abort","sync_id":${id}}`));
+            }
+            throw e;
+          }
+        }
+        case "sync_end":
+          this.#syncs.delete(question.sync);
+          return undefined as T;
+        case "persist":
+          throw new Error("this index is only in memory; `openOrCreate` keeps one");
+        case "memory":
+          return engine.memoryBytes as T;
+      }
+    } catch (e) {
+      if (e instanceof EngineStopped) {
+        const stopped = withCode(
+          new Error("the search engine stopped, and its index was only in memory", { cause: e }),
+          "engine_stopped",
+        );
+        this.close(stopped);
+        throw stopped;
+      }
+      throw e;
+    }
+  }
+
+  #tidy(): void {
+    const engine = this.#engine;
+    if (!engine) {
+      return;
+    }
+    const { documents, slots } = engine;
+    const inVain = slots - documents;
+    if (inVain <= Math.max(documents, this.#few)) {
+      return;
+    }
+    try {
+      const next = new WasmEngine(this.#module, this.#schema);
+      for (const command of engine.allDocuments()) {
+        const parsed = JSON.parse(next.run(command)) as {
+          ok: boolean;
+          code?: string;
+          error?: string;
+        };
+        if (!parsed.ok) {
+          throw withCode(
+            new Error(parsed.error ?? "the search engine gave no reason"),
+            parsed.code ?? "error",
+          );
+        }
+      }
+      this.#engine = next;
+      this.#few = FEW;
+    } catch {
+      this.#few = 2 * inVain;
+    }
+  }
+
+  close(why: Error): void {
+    this.#closed ??= why;
+    this.#engine = undefined;
+    this.#syncs.clear();
   }
 }
 
@@ -106,12 +441,12 @@ export class TalonBrowserIndex<
   Id extends DocId = number,
   L extends FieldList = FieldList,
 > {
-  readonly #worker: IndexWorker;
+  readonly #worker: IndexBackend;
   /** The field that holds the ID of a document. */
   readonly #idField: string;
   #syncs = 0;
 
-  private constructor(worker: IndexWorker, idField: string) {
+  private constructor(worker: IndexBackend, idField: string) {
     this.#worker = worker;
     this.#idField = idField;
   }
@@ -123,53 +458,64 @@ export class TalonBrowserIndex<
    */
   static openOrCreate<const L extends FieldList>(
     name: string,
-    opts: { schema: IndexSchema<L> & { fields: L } },
+    opts: Omit<BrowserOpenOptions, "schema"> & { schema: IndexSchema<L> & { fields: L } },
   ): Promise<TalonBrowserIndex<DocOf<L>, IdOf<L>, L>>;
   static openOrCreate<D extends object = DocInput, Id extends DocId = number>(
     name: string,
-    opts?: { schema?: IndexSchema },
+    opts?: BrowserOpenOptions,
   ): Promise<TalonBrowserIndex<D, Id>>;
   static async openOrCreate(
     name: string,
-    opts?: { schema?: IndexSchema },
+    opts?: BrowserOpenOptions,
   ): Promise<TalonBrowserIndex<AnyDoc, DocId>> {
     if (typeof name !== "string" || name === "") {
       throw new TypeError(
         "openOrCreate(name, { schema }) needs a name to keep the documents under",
       );
     }
-    checkIndexOptions("openOrCreate", opts, ["schema"]);
-    return TalonBrowserIndex.#open(name, opts?.schema);
+    checkBrowserOpenOptions("openOrCreate", opts);
+    return TalonBrowserIndex.#open(name, opts);
   }
 
   /** Opens an empty index that is gone with the page. */
-  static createEmpty<const L extends FieldList>(opts: {
-    schema: IndexSchema<L> & { fields: L };
-  }): Promise<TalonBrowserIndex<DocOf<L>, IdOf<L>, L>>;
-  static createEmpty<D extends object = DocInput, Id extends DocId = number>(opts?: {
-    schema?: IndexSchema;
-  }): Promise<TalonBrowserIndex<D, Id>>;
-  static async createEmpty(opts?: {
-    schema?: IndexSchema;
-  }): Promise<TalonBrowserIndex<AnyDoc, DocId>> {
-    checkIndexOptions("createEmpty", opts, ["schema"]);
-    return TalonBrowserIndex.#open(undefined, opts?.schema);
+  static createEmpty<const L extends FieldList>(
+    opts: Omit<BrowserOpenOptions, "schema"> & { schema: IndexSchema<L> & { fields: L } },
+  ): Promise<TalonBrowserIndex<DocOf<L>, IdOf<L>, L>>;
+  static createEmpty<D extends object = DocInput, Id extends DocId = number>(
+    opts?: BrowserOpenOptions,
+  ): Promise<TalonBrowserIndex<D, Id>>;
+  static async createEmpty(opts?: BrowserOpenOptions): Promise<TalonBrowserIndex<AnyDoc, DocId>> {
+    checkBrowserOpenOptions("createEmpty", opts);
+    return TalonBrowserIndex.#open(undefined, opts);
   }
 
   static async #open(
     name: string | undefined,
-    schema: IndexSchema | undefined,
+    opts: BrowserOpenOptions | undefined,
   ): Promise<TalonBrowserIndex<AnyDoc, DocId>> {
-    const worker = new IndexWorker();
+    const schemaJson = opts?.schema && JSON.stringify(opts.schema);
+    const resolvedWasmUrl = opts?.wasmUrl !== undefined ? resolveUrl(opts.wasmUrl) : undefined;
+    const useWorker = opts?.worker !== false;
+    const backend: IndexBackend = useWorker
+      ? new IndexWorker(opts?.workerUrl)
+      : await DirectBackend.open(schemaJson, resolvedWasmUrl, opts.wasmModule);
     try {
-      await worker.ask({ op: "open", name, schema: schema && JSON.stringify(schema) });
-      const { fields } = (await stats(worker)).schema;
+      if (useWorker) {
+        await backend.ask({
+          op: "open",
+          name,
+          schema: schemaJson,
+          wasmUrl: resolvedWasmUrl,
+          wasmModule: opts?.wasmModule,
+        });
+      }
+      const { fields } = (await stats(backend)).schema;
       return new TalonBrowserIndex<AnyDoc, DocId>(
-        worker,
+        backend,
         fieldWith(fields ?? {}, "id", "text_id") ?? "id",
       );
     } catch (e) {
-      worker.close(e as Error);
+      backend.close(e as Error);
       throw e;
     }
   }
@@ -190,9 +536,15 @@ export class TalonBrowserIndex<
     }
   }
 
-  async #run<T>(op: "read" | "write" | "update", command: object | string): Promise<T> {
+  async #run<T>(
+    op: "read" | "write" | "update",
+    command: object | string,
+    signals?: readonly (AbortSignal | null | undefined)[],
+  ): Promise<T> {
     const text = typeof command === "string" ? command : JSON.stringify(command);
-    const answer = JSON.parse(await this.#worker.ask<string>({ op, command: text })) as T & {
+    const answer = JSON.parse(
+      await this.#worker.ask<string>({ op, command: text }, signals),
+    ) as T & {
       ok: boolean;
       code?: string;
       error?: string;
@@ -302,26 +654,51 @@ export class TalonBrowserIndex<
     return (await this.#run<{ docs: (D | null)[] }>("read", { op: "get_docs", ids })).docs;
   }
 
-  async #search(request: object): Promise<SearchResponse<D, Id>> {
+  async #search(
+    request: object,
+    signals: readonly (AbortSignal | null | undefined)[] = [],
+  ): Promise<SearchResponse<D, Id>> {
+    for (const s of signals) {
+      if (s?.aborted) {
+        throw abortReason(s);
+      }
+    }
     const command = { op: "search", ...searchBody(request) };
-    return (await this.#run<{ search: SearchResponse<D, Id> }>("read", command)).search;
+    return (await this.#run<{ search: SearchResponse<D, Id> }>("read", command, signals)).search;
   }
 
   async search(query: string, opts: SimpleSearchOptions<L> = {}): Promise<SearchResponse<D, Id>> {
     checkSearchOptions(opts);
     // `null` is the same as none.
     const given = Object.entries(opts).filter(([, value]) => value !== null);
-    return this.#search({ q: query, ...Object.fromEntries(given) });
+    return this.#search({ q: query, ...Object.fromEntries(given) }, [opts.signal]);
   }
 
   async searchStructured(request: SearchRequest<L>): Promise<SearchResponse<D, Id>> {
     checkRequest(request);
-    return this.#search(request);
+    return this.#search(request, [request.signal]);
   }
 
-  async msearch(requests: MultiSearchItem<L>[]): Promise<{ results: SearchResponse<D, Id>[] }> {
+  async msearch(
+    requests: MultiSearchItem<L>[],
+    opts?: { signal?: AbortSignal },
+  ): Promise<{ results: SearchResponse<D, Id>[] }> {
     requests.forEach(checkRequest);
-    return { results: await Promise.all(requests.map((request) => this.#search(request))) };
+    checkMsearchOptions(opts);
+    const shared = opts?.signal;
+    if (shared?.aborted) {
+      throw abortReason(shared);
+    }
+    for (const request of requests) {
+      if (request.signal?.aborted) {
+        throw abortReason(request.signal);
+      }
+    }
+    return {
+      results: await Promise.all(
+        requests.map((request) => this.#search(request, [shared, request.signal])),
+      ),
+    };
   }
 
   /**
@@ -330,9 +707,12 @@ export class TalonBrowserIndex<
    */
   async searchIds(query: string | IdsQuery, opts: IdsOptions<L> = {}): Promise<MatchingIds<Id>> {
     checkIdsOptions(opts);
+    if (opts.signal?.aborted) {
+      throw abortReason(opts.signal);
+    }
     const search = typeof query === "string" ? { q: query } : { query };
     const request = JSON.stringify({ ...search, ...searchBody(opts) });
-    return readIds<Id>(await this.#worker.ask<ArrayBuffer>({ op: "ids", request }));
+    return readIds<Id>(await this.#worker.ask<ArrayBuffer>({ op: "ids", request }, [opts.signal]));
   }
 
   /**
@@ -341,8 +721,11 @@ export class TalonBrowserIndex<
    */
   async complete(query: string, opts: CompleteOptions<L> = {}): Promise<string[]> {
     checkCompleteOptions(opts);
+    if (opts.signal?.aborted) {
+      throw abortReason(opts.signal);
+    }
     const command = { op: "complete", q: query, ...searchBody(opts) };
-    return (await this.#run<{ completions: string[] }>("read", command)).completions;
+    return (await this.#run<{ completions: string[] }>("read", command, [opts.signal])).completions;
   }
 
   stats(): Promise<BrowserStatsResponse> {
@@ -359,7 +742,7 @@ export class TalonBrowserIndex<
   }
 }
 
-async function stats(worker: IndexWorker): Promise<BrowserStatsResponse> {
+async function stats(worker: IndexBackend): Promise<BrowserStatsResponse> {
   const [answer, memory_bytes] = await Promise.all([
     worker.ask<string>({ op: "read", command: '{"op":"stats"}' }),
     worker.ask<number>({ op: "memory" }),

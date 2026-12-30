@@ -1,11 +1,23 @@
 /** The worker of `browser.ts`: one index in the memory of the engine, and its documents in the browser's
  * storage when it has a name. */
 import { type Entries, Gone, type Kept, KeptDocs, type Place } from "./kept-docs.ts";
-import { EngineStopped, WasmEngine } from "./wasm-engine.ts";
+import {
+  EngineStopped,
+  loadEngine,
+  needsAllStemmers,
+  resolveWasmModule,
+  WasmEngine,
+} from "./wasm-engine.ts";
 
 /** What the page asks. All JSON is text. */
 export type Question =
-  | { op: "open"; name: string | undefined; schema: string | undefined }
+  | {
+      op: "open";
+      name: string | undefined;
+      schema: string | undefined;
+      wasmUrl?: string;
+      wasmModule?: WebAssembly.Module;
+    }
   /** A command that changes nothing. */
   | { op: "read"; command: string }
   | { op: "ids"; request: string }
@@ -51,53 +63,10 @@ function checked(answer: string): Answer {
   return parsed;
 }
 
-function needsAllStemmers(schema: string | undefined): boolean {
-  if (!schema) {
-    return false;
-  }
-  try {
-    const parsed = JSON.parse(schema) as { language?: unknown };
-    return (
-      typeof parsed.language === "string" &&
-      parsed.language !== "english" &&
-      parsed.language !== "none"
-    );
-  } catch {
-    return false;
-  }
-}
-
-async function compileWasm(url: URL): Promise<WebAssembly.Module> {
-  try {
-    return await WebAssembly.compileStreaming(fetch(url));
-  } catch {
-    // Also when the server does not say that it is `application/wasm`.
-    const response = await fetch(url);
-    if (!response.ok) {
-      throw new Error(`${url} answered with ${response.status}`);
-    }
-    return WebAssembly.compile(await response.arrayBuffer());
-  }
-}
-
-async function loadEngine(allStemmers: boolean): Promise<WebAssembly.Module> {
-  // Keep both `new URL(..., import.meta.url)` literals so bundlers emit both `.wasm` assets.
-  const fullUrl = new URL("../talonsearch.wasm", import.meta.url);
-  if (allStemmers) {
-    return compileWasm(fullUrl);
-  }
-  const enUrl = new URL("../talonsearch-en.wasm", import.meta.url);
-  try {
-    return await compileWasm(enUrl);
-  } catch {
-    // Fall back to the full bundle if the host only serves `talonsearch.wasm`.
-    return compileWasm(fullUrl);
-  }
-}
-
 class Index {
   #module: WebAssembly.Module;
   #allStemmers: boolean;
+  readonly #customModule: boolean;
   readonly #name: string | undefined;
   #schema: string;
   #docs: KeptDocs | undefined;
@@ -117,21 +86,31 @@ class Index {
   constructor(
     module: WebAssembly.Module,
     allStemmers: boolean,
+    customModule: boolean,
     name: string | undefined,
     schema: string,
   ) {
     this.#module = module;
     this.#allStemmers = allStemmers;
+    this.#customModule = customModule;
     this.#name = name;
     this.#schema = schema;
   }
 
-  static async open(name: string | undefined, schema: string | undefined): Promise<Index> {
-    const allStemmers = needsAllStemmers(schema);
-    const module = await loadEngine(allStemmers).catch((e: unknown) => {
-      throw failure("engine_stopped", `the search engine did not start: ${String(e)}`, e);
-    });
-    const index = new Index(module, allStemmers, name, schema ?? "");
+  static async open(
+    name: string | undefined,
+    schema: string | undefined,
+    wasmUrl?: string,
+    wasmModule?: WebAssembly.Module,
+  ): Promise<Index> {
+    const customModule = wasmModule !== undefined || wasmUrl !== undefined;
+    const allStemmers = customModule || needsAllStemmers(schema);
+    const module = await resolveWasmModule({ allStemmers, wasmUrl, wasmModule }).catch(
+      (e: unknown) => {
+        throw failure("engine_stopped", `the search engine did not start: ${String(e)}`, e);
+      },
+    );
+    const index = new Index(module, allStemmers, customModule, name, schema ?? "");
     // Before anything is kept, as it checks the schema.
     index.#engine = new WasmEngine(module, index.#schema);
     if (name !== undefined) {
@@ -141,7 +120,7 @@ class Index {
   }
 
   async #ensureModuleForSchema(schema: string): Promise<void> {
-    if (!this.#allStemmers && needsAllStemmers(schema)) {
+    if (!this.#customModule && !this.#allStemmers && needsAllStemmers(schema)) {
       this.#module = await loadEngine(true).catch((e: unknown) => {
         throw failure("engine_stopped", `the search engine did not start: ${String(e)}`, e);
       });
@@ -606,7 +585,7 @@ let opened: Promise<Index> | undefined;
 
 async function answer(asked: Asked): Promise<unknown> {
   if (asked.op === "open") {
-    opened = Index.open(asked.name, asked.schema);
+    opened = Index.open(asked.name, asked.schema, asked.wasmUrl, asked.wasmModule);
     await opened;
     return undefined;
   }

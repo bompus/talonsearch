@@ -19,6 +19,64 @@ const decoder = new TextDecoder();
 /** An engine that ended in the middle of its work. Its memory can be half written, so it takes no more calls. */
 export class EngineStopped extends Error {}
 
+export function needsAllStemmers(schema: string | undefined): boolean {
+  if (!schema) {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(schema) as { language?: unknown };
+    return (
+      typeof parsed.language === "string" &&
+      parsed.language !== "english" &&
+      parsed.language !== "none"
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function compileWasm(url: URL | string): Promise<WebAssembly.Module> {
+  try {
+    return await WebAssembly.compileStreaming(fetch(url));
+  } catch {
+    // Also when the server does not say that it is `application/wasm`.
+    const response = await fetch(url);
+    if (!response.ok) {
+      throw new Error(`${String(url)} answered with ${response.status}`);
+    }
+    return WebAssembly.compile(await response.arrayBuffer());
+  }
+}
+
+export async function loadEngine(allStemmers: boolean): Promise<WebAssembly.Module> {
+  // Keep both `new URL(..., import.meta.url)` literals so bundlers emit both `.wasm` assets.
+  const fullUrl = new URL("../talonsearch.wasm", import.meta.url);
+  if (allStemmers) {
+    return compileWasm(fullUrl);
+  }
+  const enUrl = new URL("../talonsearch-en.wasm", import.meta.url);
+  try {
+    return await compileWasm(enUrl);
+  } catch {
+    // Fall back to the full bundle if the host only serves `talonsearch.wasm`.
+    return compileWasm(fullUrl);
+  }
+}
+
+export async function resolveWasmModule(opts: {
+  allStemmers: boolean;
+  wasmUrl?: string;
+  wasmModule?: WebAssembly.Module;
+}): Promise<WebAssembly.Module> {
+  if (opts.wasmModule !== undefined) {
+    return opts.wasmModule;
+  }
+  if (opts.wasmUrl !== undefined) {
+    return compileWasm(opts.wasmUrl);
+  }
+  return loadEngine(opts.allStemmers);
+}
+
 /** The engine in WebAssembly, with one index in its memory. */
 export class WasmEngine {
   readonly #exports: Exports;

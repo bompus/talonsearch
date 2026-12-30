@@ -774,4 +774,133 @@ describe.each(wanted)("%s", (name) => {
       0,
     ]);
   });
+
+  test("loads custom workerUrl, wasmUrl, wasmModule, and worker: false main-thread mode", async () => {
+    // Load browser.js from `/worker404/` so default worker URL would 404 if accidentally used.
+    const page = await tab("worker404");
+    const result = await page.evaluate(async () => {
+      const hashed = await window.T.openOrCreate("hashed_kept", {
+        schema: { fields: { name: "title", price: "number" } },
+        workerUrl: "/hashed/worker-abc123.js",
+        wasmUrl: "/hashed/engine-d4e5f6.wasm",
+      });
+      await hashed.upsert([
+        { id: 1, name: "Enamel mug", price: 12 },
+        { id: 2, name: "Camp stove", price: 45 },
+      ]);
+      const hashedIds = (await hashed.search("mug")).hits.map((h) => h.id);
+      hashed.close();
+
+      // Pre-compiled WebAssembly.Module works in both worker and main-thread modes.
+      const compiled = await WebAssembly.compileStreaming(fetch("/hashed/engine-d4e5f6.wasm"));
+      const withModule = await window.T.createEmpty({
+        workerUrl: new URL("/hashed/worker-abc123.js", location.href),
+        wasmModule: compiled,
+      });
+      await withModule.upsert({ id: 10, title: "Steel mug" });
+      const moduleHits = (await withModule.search("steel")).hits.map((h) => h.id);
+      withModule.close();
+
+      const mainThread = await window.T.createEmpty({
+        schema: { fields: { name: "title", tag: "filter" } },
+        wasmUrl: new URL("/hashed/engine-d4e5f6.wasm", location.href),
+        worker: false,
+      });
+      await mainThread.upsert([
+        { id: 1, name: "Blue mug", tag: "cups" },
+        { id: 2, name: "Red tent", tag: "camp" },
+      ]);
+      await mainThread.update(1, { name: "Cobalt mug" });
+      const mainHits = (await mainThread.search("cobalt", { filter: { tag: "cups" } })).hits.map(
+        (h) => h.id,
+      );
+      const mainIds = [...(await mainThread.searchIds("tent")).ids];
+      const mainCompletions = await mainThread.complete("coba");
+      const mainStats = (await mainThread.stats()).documents;
+      const persistErr = await mainThread.persist().then(String, String);
+      mainThread.close();
+
+      const mainModule = await window.T.createEmpty({ wasmModule: compiled, worker: false });
+      await mainModule.upsert({ id: 7, title: "Lantern" });
+      const mainModuleHits = (await mainModule.search("lantern")).hits.map((h) => h.id);
+      mainModule.close();
+
+      const refused = await window.T.openOrCreate("nope", { worker: false }).then(String, String);
+      await window.T.deleteIndex("hashed_kept");
+      return {
+        hashedIds,
+        moduleHits,
+        mainHits,
+        mainIds,
+        mainCompletions,
+        mainStats,
+        persistErr,
+        mainModuleHits,
+        refused,
+      };
+    });
+    expect(result).toEqual({
+      hashedIds: [1],
+      moduleHits: [10],
+      mainHits: [1],
+      mainIds: [2],
+      mainCompletions: ["cobalt"],
+      mainStats: 2,
+      persistErr: "Error: this index is only in memory; `openOrCreate` keeps one",
+      mainModuleHits: [7],
+      refused: expect.stringContaining("openOrCreate: `worker: false` is not supported"),
+    });
+  });
+
+  test("honors AbortSignal before send and in flight without stopping the worker", async () => {
+    const page = await tab();
+    const result = await page.evaluate(async () => {
+      const index = await window.T.createEmpty();
+      await index.upsert([
+        { id: 1, title: "Enamel mug", body: "Warm coffee" },
+        { id: 2, title: "Steel mug", body: "Cold water" },
+      ]);
+
+      const reasonOf = (p: Promise<unknown>): Promise<string> =>
+        p.then(
+          () => "resolved",
+          (e: unknown) => (e instanceof Error ? `${e.name}:${e.message}` : String(e)),
+        );
+
+      // Already-aborted signals reject immediately with signal.reason across all 5 query methods.
+      const pre = new AbortController();
+      pre.abort(new DOMException("stop now", "AbortError"));
+      const preResults = [
+        await reasonOf(index.search("mug", { signal: pre.signal })),
+        await reasonOf(
+          index.searchStructured({ query: { kind: "match_all" }, signal: pre.signal }),
+        ),
+        await reasonOf(index.msearch([{ q: "mug" }], { signal: pre.signal })),
+        await reasonOf(index.searchIds("mug", { signal: pre.signal })),
+        await reasonOf(index.complete("en", { signal: pre.signal })),
+      ];
+
+      // In-flight abort rejects caller immediately without terminating the worker.
+      const inFlight = new AbortController();
+      const pending = index.search("mug", { signal: inFlight.signal });
+      inFlight.abort("user-cancelled");
+      const inFlightReason = await reasonOf(pending);
+
+      // Subsequent queries on the same worker still work normally.
+      const after = (await index.search("mug")).hits.map((h) => h.id);
+      const afterMsearch = (
+        await index.msearch([{ q: "enamel" }, { q: "steel" }], {
+          signal: new AbortController().signal,
+        })
+      ).results.map((r) => r.total_hits);
+      index.close();
+      return { preResults, inFlightReason, after, afterMsearch };
+    });
+    expect(result).toEqual({
+      preResults: Array(5).fill("AbortError:stop now"),
+      inFlightReason: "user-cancelled",
+      after: [1, 2],
+      afterMsearch: [1, 1],
+    });
+  });
 });

@@ -323,3 +323,42 @@ test("objects of a class are refused everywhere, as what they inherit can go unn
   expect(fs.existsSync(at)).toBe(false);
   expect(index.search("mug", { filter: { tenant_id: 8 } }).hits).toHaveLength(1);
 });
+
+test("signal option is validated and stripped before serializing to native and HTTP engines", async () => {
+  const signal = new AbortController().signal;
+  expect(index.search("backpack", { signal }).hits).toHaveLength(1);
+  expect(index.searchStructured({ query: { kind: "match_all" }, signal }).hits).toHaveLength(2);
+  expect(index.msearch([{ q: "mug", signal }]).results).toHaveLength(1);
+  expect([...index.searchIds("mug", { signal }).ids]).toEqual([2]);
+  expect(index.complete("backp", { signal })).toEqual(["backpack"]);
+
+  const sent: unknown[] = [];
+  const client = new TalonHttpClient({
+    fetch: ((_url: string, init: RequestInit) => {
+      sent.push(JSON.parse(init.body as string));
+      return Promise.resolve(
+        Response.json({ hits: [], total_hits: 0, results: [], ids: [], completions: [] }),
+      );
+    }) as unknown as typeof fetch,
+  });
+  await client.search("docs", "mug", { limit: 1, signal });
+  await client.searchStructured("docs", { query: { kind: "match_all" }, signal });
+  await client.msearch("docs", [{ q: "mug", signal }]);
+  await client.searchIds("docs", "mug", { signal });
+  await client.complete("docs", "mu", { signal });
+  expect(sent).toEqual([
+    { q: "mug", limit: 1 },
+    { query: { kind: "match_all" } },
+    { requests: [{ q: "mug" }] },
+    { q: "mug" },
+    { q: "mu" },
+  ]);
+
+  const bad = { signal: "not-a-signal" } as unknown as SimpleSearchOptions;
+  expect(() => index.search("mug", bad)).toThrow("search: `signal` must be an AbortSignal");
+  expect(() => index.searchStructured({ query: { kind: "match_all" }, ...bad })).toThrow(
+    "search: `signal` must be an AbortSignal",
+  );
+  expect(() => index.searchIds("mug", bad)).toThrow("searchIds: `signal` must be an AbortSignal");
+  expect(() => index.complete("mu", bad)).toThrow("complete: `signal` must be an AbortSignal");
+});

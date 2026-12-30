@@ -65,6 +65,7 @@ const SHARED = {
   suggest_spelling: true,
   include_private: true,
   search_timeout_ms: true,
+  signal: true,
 } as const;
 const SEARCH = namesOf<SimpleSearchOptions>({
   ...SHARED,
@@ -77,6 +78,7 @@ const COMPLETE = namesOf<CompleteOptions>({
   filter: true,
   include_private: true,
   search_timeout_ms: true,
+  signal: true,
 });
 const IDS = namesOf<IdsOptions>({
   filter: true,
@@ -89,6 +91,7 @@ const IDS = namesOf<IdsOptions>({
   include_private: true,
   limit: true,
   search_timeout_ms: true,
+  signal: true,
 });
 const REQUEST = namesOf<SearchRequest & SimpleSearchOptions & { q: string }>({
   q: true,
@@ -98,6 +101,7 @@ const REQUEST = namesOf<SearchRequest & SimpleSearchOptions & { q: string }>({
   default_operator: true,
   prefix_last_term: true,
 });
+const MSEARCH = namesOf<{ signal?: AbortSignal }>({ signal: true });
 
 /** Refuses an option that `names` does not have, and an object whose members a loop or JSON can miss. */
 function check(
@@ -143,6 +147,28 @@ function checkFilter(call: string, given: object | undefined): void {
   const filter: unknown = given && "filter" in given ? given.filter : undefined;
   if (filter !== undefined && filter !== null) {
     checkPlain(call, filter, "`filter`");
+  }
+}
+
+function isAbortSignal(value: unknown): value is AbortSignal {
+  if (value instanceof AbortSignal) {
+    return true;
+  }
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const candidate = value as Record<string, unknown>;
+  return (
+    typeof candidate["aborted"] === "boolean" &&
+    typeof candidate["addEventListener"] === "function" &&
+    typeof candidate["removeEventListener"] === "function"
+  );
+}
+
+function checkSignal(call: string, given: object | undefined): void {
+  const signal: unknown = given && "signal" in given ? given.signal : undefined;
+  if (signal !== undefined && signal !== null && !isAbortSignal(signal)) {
+    throw new TypeError(`${call}: \`signal\` must be an AbortSignal`);
   }
 }
 
@@ -197,11 +223,13 @@ export function checkClientOptions(given: object): void {
 export function checkSearchOptions(given: object | undefined): void {
   check("search", given, SEARCH);
   checkFilter("search", given);
+  checkSignal("search", given);
 }
 
 export function checkCompleteOptions(given: object | undefined): void {
   check("complete", given, COMPLETE);
   checkFilter("complete", given);
+  checkSignal("complete", given);
 }
 
 export function checkIdsOptions(given: { limit?: number } | undefined): void {
@@ -214,12 +242,20 @@ export function checkIdsOptions(given: { limit?: number } | undefined): void {
     );
   }
   checkFilter("searchIds", given);
+  checkSignal("searchIds", given);
 }
 
 /** A whole search request, which takes every option beside either kind of query. */
 export function checkRequest(given: object): void {
   check("search", given, REQUEST);
   checkFilter("search", given);
+  checkSignal("search", given);
+}
+
+/** Options passed alongside a batch of requests in `msearch(requests, opts)`. */
+export function checkMsearchOptions(given: object | undefined): void {
+  check("msearch", given, MSEARCH);
+  checkSignal("msearch", given);
 }
 
 /** Longer names get no hint, as anyone who can reach a search route may send one. */
