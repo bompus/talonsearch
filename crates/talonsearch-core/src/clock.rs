@@ -224,6 +224,76 @@ impl Clock {
     fn look(&self) {
         let _ = self;
     }
+
+    /// Captures the remaining active-work budget after a synchronous phase so lazy streaming
+    /// batches share the same budget without charging consumer idle time between reads.
+    pub(crate) fn into_active_budget(
+        self,
+        #[cfg(not(target_family = "wasm"))] started: Instant,
+    ) -> ActiveBudget {
+        #[cfg(not(target_family = "wasm"))]
+        let remaining = {
+            let now = Instant::now();
+            let elapsed = now.saturating_duration_since(started);
+            let own = (self.ms > 0).then(|| Duration::from_millis(self.ms).saturating_sub(elapsed));
+            let whole = self.whole.until.map(|(until, _)| until.saturating_duration_since(now));
+            [own, whole].into_iter().flatten().min()
+        };
+        #[cfg(target_family = "wasm")]
+        let remaining = None;
+        let ms = match (self.ms > 0, self.whole.until) {
+            (true, Some((_, w))) => self.ms.min(w),
+            (true, None) => self.ms,
+            (false, Some((_, w))) => w,
+            (false, None) => 0,
+        };
+        ActiveBudget {
+            remaining,
+            ms,
+            #[cfg(test)]
+            looks: self.whole.looks,
+        }
+    }
+}
+
+/// Remaining active-work budget shared across ranking and lazy streaming batches without charging
+/// time spent waiting on the consumer between reads.
+pub(crate) struct ActiveBudget {
+    remaining: Option<Duration>,
+    ms: u64,
+    #[cfg(test)]
+    looks: Option<Arc<tests::Looks>>,
+}
+
+impl ActiveBudget {
+    /// Runs `f` under a fresh `Clock` bounded by `self.remaining` and deducts only the active
+    /// duration of `f`, leaving consumer wait time between calls outside the search timeout.
+    pub(crate) fn run<T>(&mut self, f: impl FnOnce(&Clock) -> io::Result<T>) -> io::Result<T> {
+        #[cfg(not(target_family = "wasm"))]
+        let started = Instant::now();
+        if let Some(rem) = self.remaining {
+            if rem.is_zero() {
+                return Err(Stopped::Time(self.ms).into());
+            }
+        }
+        #[cfg(not(target_family = "wasm"))]
+        let until = self.remaining.and_then(|rem| started.checked_add(rem)).map(|u| (u, self.ms));
+        #[cfg(target_family = "wasm")]
+        let until = None;
+        let whole = Deadline {
+            until,
+            room: None,
+            #[cfg(test)]
+            looks: self.looks.clone(),
+        };
+        let clock = Clock { ms: 0, whole, until: OnceLock::new(), damaged: OnceLock::new() };
+        let res = crate::checked::whole(|| f(&clock));
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(rem) = &mut self.remaining {
+            *rem = rem.saturating_sub(started.elapsed());
+        }
+        res
+    }
 }
 
 thread_local! {
