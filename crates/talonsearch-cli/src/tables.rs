@@ -77,7 +77,11 @@ impl Database {
     }
 
     /// What must change before the tables of a query can be followed without missing anything.
-    pub(crate) fn missing_for(&self, tables: &[FollowedTable]) -> io::Result<Vec<String>> {
+    pub(crate) fn missing_for(
+        &self,
+        tables: &[FollowedTable],
+        publication: &str,
+    ) -> io::Result<Vec<String>> {
         let mut out = Vec::new();
         for followed @ FollowedTable { schema, table, column } in tables {
             let (s, t) = (db::quote_literal(schema), db::quote_literal(table));
@@ -136,7 +140,7 @@ impl Database {
                         "the column `{column}` of {schema}.{table} is {of_type}, whose values differ between a copy and a change; use a column of another type, such as varbinary or varchar"
                     ));
             }
-            out.extend(self.without_identity(followed)?);
+            out.extend(self.without_identity(followed, publication)?);
         }
         out.extend(self.missing_server_settings(true)?);
         Ok(out)
@@ -400,35 +404,61 @@ impl Database {
         Ok(out)
     }
 
-    /// The table, and each of its partitions, that lacks the column or whose deleted rows do not
-    /// tell what they had in it.
-    fn without_identity(&self, t: &FollowedTable) -> io::Result<Vec<String>> {
+    /// The table, and each of its partitions, that lacks the column, omits it because it is a
+    /// generated column not published by `publication`, or whose deleted rows do not carry it.
+    fn without_identity(&self, t: &FollowedTable, publication: &str) -> io::Result<Vec<String>> {
         let Self::Pg(_) = self else { return Ok(Vec::new()) };
+        let gen_kind = "COALESCE(to_jsonb(a) ->> 'attgenerated', '')";
+        let pub_stored = format!(
+            "EXISTS (SELECT 1 FROM pg_publication p WHERE p.pubname = {} AND to_jsonb(p) ->> 'pubgencols' = 's')",
+            db::quote_literal(publication)
+        );
+        let omitted_gen = format!("({gen_kind} <> '' AND NOT ({gen_kind} = 's' AND {pub_stored}))");
+        let missing_ident = "c.relreplident <> 'f' AND NOT EXISTS (\
+             SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid \
+             AND ((c.relreplident = 'd' AND i.indisprimary AND i.indimmediate) OR (c.relreplident = 'i' AND i.indisreplident)) \
+             AND EXISTS (SELECT 1 FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) WHERE k.attnum = a.attnum AND k.ord <= i.indnkeyatts))";
         let rows = self.rows(&format!(
             "WITH RECURSIVE t AS (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = {} AND c.relname = {} \
              UNION ALL SELECT i.inhrelid FROM t JOIN pg_inherits i ON i.inhparent = t.oid JOIN pg_class c ON c.oid = i.inhrelid AND c.relispartition) \
-             SELECT n.nspname, c.relname, a.attnum IS NULL FROM t JOIN pg_class c ON c.oid = t.oid JOIN pg_namespace n ON n.oid = c.relnamespace \
-             LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = {} AND NOT a.attisdropped AND a.attnum > 0 \
-             WHERE a.attnum IS NULL OR (c.relreplident <> 'f' AND NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid \
-             AND ((c.relreplident = 'd' AND i.indisprimary) OR (c.relreplident = 'i' AND i.indisreplident)) \
-             AND EXISTS (SELECT 1 FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) WHERE k.attnum = a.attnum AND k.ord <= i.indnkeyatts))) \
+             SELECT n.nspname, c.relname, a.attnum IS NULL, CASE WHEN {omitted_gen} THEN {gen_kind} ELSE '' END, ({missing_ident}) \
+             FROM t JOIN pg_class c ON c.oid = t.oid JOIN pg_namespace n ON n.oid = c.relnamespace \
+             LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname::text = {}::text AND NOT a.attisdropped AND a.attnum > 0 \
+             WHERE a.attnum IS NULL OR {omitted_gen} OR ({missing_ident}) \
              ORDER BY 1, 2",
             db::quote_literal(&t.schema),
             db::quote_literal(&t.table),
             db::quote_literal(&t.column)
         ))?;
-        let why = |row: db::Row| {
-            let [Some(schema), Some(table), missing] = &row[..] else { return None };
-            if missing.as_deref() == Some("t") {
-                Some(format!(
+        let mut problems = Vec::new();
+        for row in rows {
+            let [Some(schema), Some(table), missing_col, omitted, missing_id] = &row[..] else {
+                continue;
+            };
+            if missing_col.as_deref() == Some("t") {
+                problems.push(format!(
                     "{schema}.{table} has no column `{}` (required for the document ID)",
                     t.column
-                ))
-            } else {
-                Some(talonsearch_pg_cdc::no_identity(schema, table))
+                ));
+                continue;
             }
-        };
-        Ok(rows.into_iter().filter_map(why).collect())
+            match omitted.as_deref() {
+                Some("v") => problems.push(format!(
+                    "column `{}` of {schema}.{table} is a virtual generated column, which PostgreSQL logical replication does not publish; use a non-generated column",
+                    t.column
+                )),
+                Some(kind) if !kind.is_empty() => problems.push(format!(
+                    "column `{}` of {schema}.{table} is a generated column omitted by publication `{publication}`; use a non-generated column or on PostgreSQL 18+ run: ALTER PUBLICATION {} SET (publish_generated_columns = stored)",
+                    t.column,
+                    self.quote(publication)
+                )),
+                _ => {}
+            }
+            if missing_id.as_deref() == Some("t") {
+                problems.push(talonsearch_pg_cdc::no_identity(schema, table));
+            }
+        }
+        Ok(problems)
     }
 
     /// The tables whose changes a source needs.
@@ -447,7 +477,7 @@ impl Database {
         src: &Source,
         tables: &[FollowedTable],
     ) -> io::Result<Vec<String>> {
-        let mut missing = self.missing_for(tables)?;
+        let mut missing = self.missing_for(tables, self.publication(src))?;
         if let Some(name) = &src.table {
             let (schema, table) = self.table_parts(name)?;
             if !self.is_view(&schema, &table)? {
@@ -480,8 +510,9 @@ impl Database {
                 column: mapper.id_name().to_owned(),
             })
             .collect();
+        let publication = self.publication(src);
         for table in &tables {
-            problems.extend(self.without_identity(table)?);
+            problems.extend(self.without_identity(table, publication)?);
         }
         problems.extend(self.missing_rights(src, &tables, published)?);
         if problems.is_empty() {
@@ -931,7 +962,13 @@ mod tests {
             s.write_all(&body).unwrap();
         };
 
-        let run_check = |identity_rows: &'static [(&'static str, &'static str, &'static str)]| {
+        let run_check = |identity_rows: &'static [(
+            &'static str,
+            &'static str,
+            &'static str,
+            &'static str,
+            &'static str,
+        )]| {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             let seen = Arc::new(Mutex::new(Vec::new()));
@@ -968,8 +1005,13 @@ mod tests {
                                 if sql.contains("pg_settings") {
                                     write_row(&mut s, &["wal_level", "logical"]);
                                 } else if sql.contains("relreplident") {
-                                    for &(sc, tb, missing_col) in identity_rows {
-                                        write_row(&mut s, &[sc, tb, missing_col]);
+                                    for &(sc, tb, missing_col, omitted_gen, missing_id) in
+                                        identity_rows
+                                    {
+                                        write_row(
+                                            &mut s,
+                                            &[sc, tb, missing_col, omitted_gen, missing_id],
+                                        );
                                     }
                                 } else if sql.contains("pg_roles") {
                                     write_row(&mut s, &["t"]);
@@ -999,21 +1041,44 @@ mod tests {
             (res, queries)
         };
 
-        let (err, queries) = run_check(&[("public", "items", "f")]);
+        let (err, queries) = run_check(&[("public", "items", "f", "", "t")]);
         assert!(err
             .unwrap_err()
             .to_string()
             .contains(r#"ALTER TABLE "public"."items" REPLICA IDENTITY FULL"#));
         let id_sql = queries.iter().find(|q| q.contains("relreplident")).unwrap();
-        assert!(id_sql.contains("LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = 'slug' AND NOT a.attisdropped AND a.attnum > 0"), "{id_sql}");
-        assert!(id_sql.contains("WHERE a.attnum IS NULL OR (c.relreplident <> 'f'"), "{id_sql}");
+        assert!(
+            id_sql.contains("LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname::text = 'slug'::text AND NOT a.attisdropped AND a.attnum > 0"),
+            "{id_sql}"
+        );
+        assert!(
+            id_sql.contains("c.relreplident = 'd' AND i.indisprimary AND i.indimmediate"),
+            "{id_sql}"
+        );
         assert!(id_sql.contains("unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) WHERE k.attnum = a.attnum AND k.ord <= i.indnkeyatts"), "{id_sql}");
+        assert!(id_sql.contains("to_jsonb(a) ->> 'attgenerated'"), "{id_sql}");
+        assert!(id_sql.contains("to_jsonb(p) ->> 'pubgencols' = 's'"), "{id_sql}");
 
         // Empty table missing the mapped ID column is reported even under REPLICA IDENTITY FULL.
-        let (missing_err, _) = run_check(&[("public", "items", "t")]);
+        let (missing_err, _) = run_check(&[("public", "items", "t", "", "f")]);
         let missing_msg = missing_err.unwrap_err().to_string();
         assert!(missing_msg.contains("public.items has no column `slug`"), "{missing_msg}");
         assert!(!missing_msg.contains("REPLICA IDENTITY FULL"), "{missing_msg}");
+
+        // Generated ID column omitted by publication is reported with a clear diagnostic.
+        let (gen_err, _) = run_check(&[("public", "items", "f", "s", "f")]);
+        let gen_msg = gen_err.unwrap_err().to_string();
+        assert!(
+            gen_msg.contains(
+                "column `slug` of public.items is a generated column omitted by publication"
+            ),
+            "{gen_msg}"
+        );
+        assert!(gen_msg.contains("publish_generated_columns = stored"), "{gen_msg}");
+
+        let (virt_err, _) = run_check(&[("public", "items", "f", "v", "f")]);
+        let virt_msg = virt_err.unwrap_err().to_string();
+        assert!(virt_msg.contains("virtual generated column"), "{virt_msg}");
 
         assert!(run_check(&[]).0.is_ok());
     }
