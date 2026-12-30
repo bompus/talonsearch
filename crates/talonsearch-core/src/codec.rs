@@ -63,8 +63,8 @@ const MAX_PFOR_EXC: usize = 32;
 
 /// Bytes that one packed byte stands for at most: four of them can be a block of 128 KiB.
 pub(crate) const MOST_PER_PACKED_BYTE: usize = 32 * 1024;
-/// Upper bound on any single unpacked zstd part or block.
-const MAX_DECOMPRESSED_PART: usize = 256 * 1024 * 1024;
+/// Upper bound on any single unpacked zstd part or block (matches the format's u32 block limit).
+const MAX_DECOMPRESSED_PART: usize = u32::MAX as usize;
 
 fn decompress_bounded(packed: &[u8], limit: usize) -> std::io::Result<Vec<u8>> {
     use std::io::Read;

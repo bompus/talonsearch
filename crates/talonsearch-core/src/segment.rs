@@ -3836,7 +3836,9 @@ impl StoredSegment {
     pub fn open(index_dir: &Path) -> io::Result<Self> {
         let sums = Self::open_sums(index_dir)?;
         let segment = Self::open_with(index_dir, &sums)?;
-        segment.check_sums(&sums).map(|()| segment)
+        segment.check_sums(&sums)?;
+        segment.validate_docids_perm()?;
+        Ok(segment)
     }
 
     /// `open` for whoever wants all documents that are left. Without right checksums, it goes on and says why
@@ -3914,15 +3916,6 @@ impl StoredSegment {
         {
             return Err(docids.why("truncated docids.bin").into());
         }
-        if !docids_monotonic {
-            let perm = docids.try_slice(needed_docids_len, order_len)?;
-            for &chunk in perm.as_chunks::<4>().0 {
-                let doc = u32::from_le_bytes(chunk);
-                if doc >= meta.doc_count {
-                    return Err(docids.why("docids.bin permutation entry out of range").into());
-                }
-            }
-        }
 
         let docstore_dict_file = match open("docstore.dict") {
             Ok(file) => (!file.is_empty()).then_some(file),
@@ -3980,9 +3973,26 @@ impl StoredSegment {
         self.docstore_dict_file.as_ref().is_some_and(|file| file.all().is_ok())
     }
 
+    /// Validates that every permutation entry in a non-monotonic `docids.bin` is `< doc_count`.
+    fn validate_docids_perm(&self) -> io::Result<()> {
+        if self.docids_monotonic {
+            return Ok(());
+        }
+        let order_len = (self.meta.doc_count as usize) * 4;
+        let perm = self.docids.try_slice(self.docids_perm_offset, order_len)?;
+        for &chunk in perm.as_chunks::<4>().0 {
+            let doc = u32::from_le_bytes(chunk);
+            if doc >= self.meta.doc_count {
+                return Err(self.docids.why("docids.bin permutation entry out of range").into());
+            }
+        }
+        Ok(())
+    }
+
     /// Checks the IDs of all documents, for whatever cannot stop in the middle.
     pub(crate) fn check_ids(&self) -> io::Result<()> {
-        Ok(self.docids.all().map(drop)?)
+        self.docids.all().map(drop)?;
+        self.validate_docids_perm()
     }
 
     #[inline]
