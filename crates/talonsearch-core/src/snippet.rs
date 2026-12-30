@@ -404,8 +404,14 @@ impl Stretch {
 
     /// Forgets the letters before the one that has `from` in it, and returns where that is then.
     fn forget(&mut self, from: usize) -> usize {
+        if self.letters.is_empty() {
+            return from;
+        }
         let first = self.letters.partition_point(|&(at, _)| at <= from).saturating_sub(1);
         let gone = self.letters[first].0;
+        if !self.indexed.is_char_boundary(gone) {
+            return from;
+        }
         self.indexed.drain(..gone);
         self.letters.drain(..first);
         for letter in &mut self.letters {
@@ -473,6 +479,14 @@ impl<'a> Parts<'a> {
                 }
             } else {
                 push_indexed(&mut here.indexed, c);
+                // A combining mark can replace the previous character with a longer UTF-8 sequence.
+                while here
+                    .letters
+                    .last()
+                    .is_some_and(|&(off, _)| !here.indexed.is_char_boundary(off))
+                {
+                    here.letters.pop();
+                }
             }
             before = Some(c);
         }
@@ -872,6 +886,19 @@ mod tests {
                 };
                 assert_eq!(found, want, "{c:?}, {count}");
             }
+        }
+    }
+
+    #[test]
+    fn dropped_char_before_combining_pair_does_not_panic_on_forget() {
+        let clock = Clock::new(Some(0), None);
+        let ticks = &Ticks::new(&clock);
+        let parts = Parts::new([(0, "xy")].into_iter());
+        for pad in [4095, 4096, 4097, 4098] {
+            let word = format!("{}\u{017f}\u{0640}\u{0307}bbbxy", "a".repeat(pad));
+            let mut found = Vec::new();
+            parts.find_in(&word, false, ticks, |f| found.push((f.0, f.1)));
+            assert_eq!(found.len(), 1, "pad={pad}");
         }
     }
 }

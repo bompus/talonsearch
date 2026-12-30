@@ -3163,6 +3163,7 @@ fn read_roaring_map<K: RoaringKey>(
     buf: &[u8],
     cur: &mut usize,
     is_wanted: bool,
+    doc_count: u32,
 ) -> io::Result<KeyedMap<K, RoaringBitmap>> {
     let n = read_u32_checked(buf, cur)? as usize;
     // Each has two lengths, or a number and a length. A damaged count must not reserve gigabytes.
@@ -3175,7 +3176,14 @@ fn read_roaring_map<K: RoaringKey>(
             io::Error::new(io::ErrorKind::UnexpectedEof, "roaring bitmap truncated")
         })?;
         if is_wanted {
-            m.insert(k, RoaringBitmap::deserialize_from(slice)?);
+            let bm = RoaringBitmap::deserialize_from(slice)?;
+            if bm.max().is_some_and(|max| max >= doc_count) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "roaring bitmap contains a document ID past doc_count",
+                ));
+            }
+            m.insert(k, bm);
         }
         *cur += sz;
     }
@@ -3212,11 +3220,15 @@ pub struct RoaringMaps {
     pub years: KeyedMap<u32, RoaringBitmap>,
 }
 
-fn read_roaring(file: &Checked, with_categories: bool) -> io::Result<RoaringMaps> {
-    decode_roaring_slice(file.all()?, with_categories)
+fn read_roaring(file: &Checked, with_categories: bool, doc_count: u32) -> io::Result<RoaringMaps> {
+    decode_roaring_slice(file.all()?, with_categories, doc_count)
 }
 
-fn decode_roaring_slice(file_bytes: &[u8], with_categories: bool) -> io::Result<RoaringMaps> {
+fn decode_roaring_slice(
+    file_bytes: &[u8],
+    with_categories: bool,
+    doc_count: u32,
+) -> io::Result<RoaringMaps> {
     if file_bytes.len() < 4
         || u32::from_le_bytes(file_bytes[0..4].try_into().unwrap()) != ROARING_ZSTD_MAGIC
     {
@@ -3224,10 +3236,10 @@ fn decode_roaring_slice(file_bytes: &[u8], with_categories: bool) -> io::Result<
     }
     let raw = unpack_part(&file_bytes[4..])?;
     let mut c = 0usize;
-    let tenants = read_roaring_map(&raw, &mut c, true)?;
-    let statuses = read_roaring_map(&raw, &mut c, true)?;
-    let categories = read_roaring_map(&raw, &mut c, with_categories)?;
-    let years = read_roaring_map(&raw, &mut c, true)?;
+    let tenants = read_roaring_map(&raw, &mut c, true, doc_count)?;
+    let statuses = read_roaring_map(&raw, &mut c, true, doc_count)?;
+    let categories = read_roaring_map(&raw, &mut c, with_categories, doc_count)?;
+    let years = read_roaring_map(&raw, &mut c, true, doc_count)?;
     Ok(RoaringMaps { tenants, statuses, categories, years })
 }
 
@@ -3622,7 +3634,7 @@ impl MmapSegment {
     #[inline]
     pub fn roaring(&self) -> &RoaringMaps {
         self.roaring_lazy.get_or_init(|| {
-            read_roaring(&self.roaring_file, true).unwrap_or_else(|err| {
+            read_roaring(&self.roaring_file, true, self.meta.doc_count).unwrap_or_else(|err| {
                 let _ = self.roaring_damage.set(self.roaring_file.told(&err));
                 RoaringMaps::default()
             })
@@ -3703,7 +3715,7 @@ impl MmapSegment {
             // The runs do not need the bitmaps to stay in memory.
             (None, None) => {
                 let new = || {
-                    let maps = read_roaring(&self.roaring_file, false).ok()?;
+                    let maps = read_roaring(&self.roaring_file, false, docs).ok()?;
                     SortRuns::new(&maps, self.own_order(), docs)
                 };
                 self.sort_runs.get_or_init(new).as_ref()
@@ -3901,6 +3913,15 @@ impl StoredSegment {
             || docids_count != meta.doc_count as usize
         {
             return Err(docids.why("truncated docids.bin").into());
+        }
+        if !docids_monotonic {
+            let perm = docids.try_slice(needed_docids_len, order_len)?;
+            for &chunk in perm.as_chunks::<4>().0 {
+                let doc = u32::from_le_bytes(chunk);
+                if doc >= meta.doc_count {
+                    return Err(docids.why("docids.bin permutation entry out of range").into());
+                }
+            }
         }
 
         let docstore_dict_file = match open("docstore.dict") {

@@ -235,6 +235,7 @@ impl<'a, L: List> CutPhrase<'a, L> {
         let number = |at: usize| (ranks[at / 64] + asked.before(at)) as usize - first;
         let mut left = if docs > 1 { MOST_PLACES } else { usize::MAX };
         for &(slot, word) in used {
+            ticks.tick(1);
             let (mut list, found) = ((self.slots[slot].open)(word), &mut self.places[slot].found);
             let mut fits = true;
             asked.each_of(&mut list, self.start, (from, to), |list, at| {

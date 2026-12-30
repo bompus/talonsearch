@@ -248,7 +248,7 @@ impl InfixDict {
         if !forms.is_empty() && forms.len() != count {
             return Err(damaged("a part has a wrong length"));
         }
-        let words = FrontCodedStrings::from_raw(count as u32, block_ends, words);
+        let words = FrontCodedStrings::try_from_raw(count as u32, block_ends, words)?;
         Ok(Part { words, of_words, forms })
     }
 

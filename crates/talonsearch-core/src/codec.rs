@@ -63,6 +63,22 @@ const MAX_PFOR_EXC: usize = 32;
 
 /// Bytes that one packed byte stands for at most: four of them can be a block of 128 KiB.
 pub(crate) const MOST_PER_PACKED_BYTE: usize = 32 * 1024;
+/// Upper bound on any single unpacked zstd part or block.
+const MAX_DECOMPRESSED_PART: usize = 256 * 1024 * 1024;
+
+fn decompress_bounded(packed: &[u8], limit: usize) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut decoder = zstd::stream::read::Decoder::new(packed)?;
+    let mut out = Vec::new();
+    decoder.by_ref().take((limit as u64).saturating_add(1)).read_to_end(&mut out)?;
+    if out.len() > limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "packed block exceeds maximum decompressed size",
+        ));
+    }
+    Ok(out)
+}
 
 /// Unpacks a block of `docstore.bin` into `out`. Room is made for the size that the block records, unless
 /// so few packed bytes cannot have it. Of that room, only what is written takes memory.
@@ -72,15 +88,15 @@ pub(crate) fn zstd_decompress_into(
     out: &mut Buffer,
 ) -> bool {
     out.clear();
+    let most = src.len().saturating_mul(MOST_PER_PACKED_BYTE).min(MAX_DECOMPRESSED_PART);
     match zstd::zstd_safe::get_frame_content_size(src) {
         Ok(Some(size)) => {
-            let most = src.len().saturating_mul(MOST_PER_PACKED_BYTE);
             let size = usize::try_from(size).unwrap_or(usize::MAX);
             size <= most && make_room(out, size) && unpack(src, dict, out)
         }
-        // Only a block that is packed without a dictionary can lack it. Unpacked piece by piece, so that
-        // a damaged one takes no more room than what comes before the damage.
-        Ok(None) => match zstd::decode_all(src) {
+        // Only a block that is packed without a dictionary can lack it. Unpacked piece by piece, bounded
+        // so a crafted frame without a content size cannot exhaust memory.
+        Ok(None) => match decompress_bounded(src, most) {
             Ok(raw) => fill(out, &raw),
             Err(_) => false,
         },
@@ -90,11 +106,22 @@ pub(crate) fn zstd_decompress_into(
 
 /// Unpacks a part of a file at once into room of the right size, when the part says what that is.
 pub(crate) fn unpack_part(packed: &[u8]) -> std::io::Result<Vec<u8>> {
-    let size = zstd::zstd_safe::get_frame_content_size(packed).ok().flatten();
-    let size = size.and_then(|size| usize::try_from(size).ok());
-    match size.filter(|&size| size <= packed.len().saturating_mul(MOST_PER_PACKED_BYTE)) {
-        Some(size) => zstd::bulk::decompress(packed, size),
-        None => zstd::decode_all(packed),
+    let most = packed.len().saturating_mul(MOST_PER_PACKED_BYTE).min(MAX_DECOMPRESSED_PART);
+    match zstd::zstd_safe::get_frame_content_size(packed) {
+        Ok(Some(size)) => {
+            let size = usize::try_from(size).unwrap_or(usize::MAX);
+            if size > most {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "packed part declares more bytes than allowed",
+                ));
+            }
+            zstd::bulk::decompress(packed, size)
+        }
+        Ok(None) => decompress_bounded(packed, most),
+        Err(_) => {
+            Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid zstd frame header"))
+        }
     }
 }
 
@@ -1217,42 +1244,56 @@ pub fn prepare_block_positions(
 
     // How the documents with several places are given: as a list or as bits, and with two places each or a number.
     let mode = slice[0];
+    assert!(mode <= 3, "a position block has an invalid mode");
     let mut c = 1usize;
     cache.doubles = mode == 0 || mode == 2;
     let mut several = 0u128;
     let mut count = 0usize;
-    let mut sum = 0u32;
+    let max_positions = slice.len().saturating_mul(64);
+    let mut sum = 0u64;
     if mode < 2 {
+        assert!(c < slice.len(), "a position block is truncated");
         let listed = slice[c] as usize;
+        assert!(listed <= BLOCK_LEN, "a position block lists too many documents");
         c += 1;
         for _ in 0..listed {
-            several |= 1u128 << slice[c];
+            assert!(c < slice.len(), "a position block is truncated");
+            let slot = slice[c];
+            assert!((slot as usize) < BLOCK_LEN, "a position block slot is out of range");
+            several |= 1u128 << slot;
             c += 1;
             if mode == 1 {
-                sum += read_varint(slice, &mut c) + 1;
+                let extra = u64::from(read_varint(slice, &mut c)) + 1;
+                sum = sum.checked_add(extra).expect("position block count overflow");
+                assert!(sum as usize <= max_positions, "a position block is damaged");
                 count += 1;
-                cache.more[count] = sum;
+                cache.more[count] = sum as u32;
             }
         }
     } else {
         let mut bits = [0u8; BLOCK_LEN / 8];
         let given = n.div_ceil(8);
+        assert!(c + given <= slice.len(), "a position block is truncated");
         bits[..given].copy_from_slice(&slice[c..c + given]);
         c += given;
         several = u128::from_le_bytes(bits);
         if mode == 3 {
             for more in &mut cache.more[1..=several.count_ones() as usize] {
-                sum += read_varint(slice, &mut c) + 1;
-                *more = sum;
+                let extra = u64::from(read_varint(slice, &mut c)) + 1;
+                sum = sum.checked_add(extra).expect("position block count overflow");
+                assert!(sum as usize <= max_positions, "a position block is damaged");
+                *more = sum as u32;
             }
         }
     }
     cache.several = [several as u64, (several >> 64) as u64];
     cache.before = [0, cache.several[0].count_ones()];
-    let total_pos = n as u32 + if cache.doubles { several.count_ones() } else { sum };
+    let total_pos = (n as u64)
+        .checked_add(if cache.doubles { u64::from(several.count_ones()) } else { sum })
+        .expect("position block count overflow");
 
     // Two bytes hold at most 128 places. A damaged count must not reserve gigabytes for them.
-    assert!(total_pos as usize <= slice.len() * 64, "a position block is damaged");
+    assert!(total_pos as usize <= max_positions, "a position block is damaged");
     cache.total_positions = total_pos as usize;
     cache.stream_cursor = start + c;
     cache.deltas.reserve(cache.total_positions);
@@ -1547,6 +1588,22 @@ mod tests {
             let mut out = Buffer::default();
             assert!(!zstd_decompress_into(&lie, None, &mut out));
             assert_eq!(out.capacity(), 0);
+            assert!(unpack_part(&lie).is_err());
         }
+    }
+
+    #[test]
+    fn wrapping_position_block_counts_do_not_bypass_limit() {
+        let mut block = vec![1u8, 2u8]; // mode=1, listed=2
+        block.push(0); // slot 0
+        write_varint(0x7FFF_FFFE, &mut block);
+        block.push(1); // slot 1
+        write_varint(0x8000_0000, &mut block);
+        block.extend_from_slice(&[0u8, 0u8]);
+        let res = std::panic::catch_unwind(|| {
+            let mut cache = DecodedPosBlock::default();
+            prepare_block_positions(&block, 0, block.len() as u32, 2, &mut cache);
+        });
+        assert!(res.is_err());
     }
 }

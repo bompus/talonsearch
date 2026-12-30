@@ -144,6 +144,9 @@ impl Extra<'_> {
 
 /// Rows are kept beside the documents until the segment is written, so a larger `extra` stays as it is.
 const LARGEST_ROW: usize = 64 * 1024;
+const MAX_ROW_NAMES: usize = 1024;
+const MAX_PACKED_NAMES_BYTES: usize = 64 * 1024;
+const MAX_NAME_REBUILDS: u32 = 32;
 
 /// The rows of documents that a segment is made of.
 #[derive(Default)]
@@ -154,6 +157,7 @@ pub(super) struct Rows {
     /// Those that the last rows have, in order, and as a block has them.
     names: Vec<String>,
     packed_names: Option<Arc<[u8]>>,
+    rebuilds: u32,
 }
 
 impl Rows {
@@ -193,6 +197,29 @@ impl Rows {
             if !fields.is_sorted_by(|(a, _), (b, _)| a < b) {
                 return None;
             }
+            if self.rebuilds >= MAX_NAME_REBUILDS {
+                return None;
+            }
+            let new_count = fields
+                .iter()
+                .filter(|(name, _)| {
+                    self.names.binary_search_by(|own| own.as_str().cmp(name)).is_err()
+                })
+                .count();
+            if self.names.len() + new_count > MAX_ROW_NAMES {
+                return None;
+            }
+            let current_packed = self.packed_names.as_deref().map_or(0, <[u8]>::len);
+            let added_bytes: usize = fields
+                .iter()
+                .filter(|(name, _)| {
+                    self.names.binary_search_by(|own| own.as_str().cmp(name)).is_err()
+                })
+                .map(|(name, _)| name.len() + 8)
+                .sum();
+            if current_packed + added_bytes > MAX_PACKED_NAMES_BYTES {
+                return None;
+            }
             for (name, _) in fields {
                 if let Err(at) = self.names.binary_search_by(|own| own.as_str().cmp(name)) {
                     self.names.insert(at, name.clone().into_owned());
@@ -201,6 +228,7 @@ impl Rows {
             let mut packed = Vec::new();
             write_names(&self.names, &mut packed);
             self.packed_names = Some(packed.into());
+            self.rebuilds += 1;
         }
         None
     }

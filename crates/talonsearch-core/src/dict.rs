@@ -150,7 +150,11 @@ pub struct FrontCodedStrings {
 }
 
 impl FrontCodedStrings {
-    pub(crate) fn from_raw(count: u32, block_offsets: Vec<u32>, data: Vec<u8>) -> Self {
+    pub(crate) fn try_from_raw(
+        count: u32,
+        block_offsets: Vec<u32>,
+        data: Vec<u8>,
+    ) -> io::Result<Self> {
         let mut fc = Self {
             count,
             block_offsets,
@@ -160,13 +164,33 @@ impl FrontCodedStrings {
             block_min_len: Vec::new(),
             block_max_len: Vec::new(),
         };
-        fc.rebuild_block_index();
-        fc
+        fc.try_rebuild_block_index()?;
+        Ok(fc)
     }
 
-    /// Computes `first_key_u64`, `last_key_u64` and the shortest and longest length of each block.
+    #[cfg(test)]
+    pub(crate) fn from_raw(count: u32, block_offsets: Vec<u32>, data: Vec<u8>) -> Self {
+        Self::try_from_raw(count, block_offsets, data).expect("valid front-coded strings")
+    }
+
+    /// Rebuilds the block index for freshly encoded front-coded strings.
     pub(crate) fn rebuild_block_index(&mut self) {
+        self.try_rebuild_block_index().expect("valid front-coded strings");
+    }
+
+    /// Validates front-coded blocks and computes `first_key_u64`, `last_key_u64`, and length bounds.
+    fn try_rebuild_block_index(&mut self) -> io::Result<()> {
+        let bad =
+            || io::Error::new(io::ErrorKind::InvalidData, "front-coded dictionary is damaged");
         let nb = self.num_blocks();
+        if self.block_offsets.len() < nb + 1 {
+            return Err(bad());
+        }
+        for &off in &self.block_offsets[..=nb] {
+            if off as usize > self.data.len() {
+                return Err(bad());
+            }
+        }
         self.first_key_u64 = Vec::with_capacity(nb);
         self.last_key_u64 = Vec::with_capacity(nb);
         self.block_min_len = Vec::with_capacity(nb);
@@ -174,36 +198,40 @@ impl FrontCodedStrings {
         for blk in 0..nb {
             let base_id = blk * FC_BLOCK;
             let blk_cnt = (self.count as usize - base_id).min(FC_BLOCK);
-            let mut c = self.block_offsets[blk] as usize;
-            let len0 = read_varint(&self.data, &mut c) as usize;
-            let k0 = &self.data[c..c + len0];
+            let mut r = self.data.get(self.block_offsets[blk] as usize..).ok_or_else(bad)?;
+            let len0 = read_varint_stream(&mut r)? as usize;
+            let k0 = r.split_off(..len0).ok_or_else(bad)?;
             let p0 = pack_prefix_u64(k0);
             self.first_key_u64.push(p0);
             let mut cur_prefix = [0u8; 8];
             let n0 = len0.min(8);
             cur_prefix[..n0].copy_from_slice(&k0[..n0]);
+            let mut prev_len = len0;
             let mut min_l = len0.min(255) as u8;
             let mut max_l = len0.min(255) as u8;
-            c += len0;
             for _ in 1..blk_cnt {
-                let shared = read_varint(&self.data, &mut c) as usize;
-                let slen = read_varint(&self.data, &mut c) as usize;
-                let suffix = &self.data[c..c + slen];
+                let shared = read_varint_stream(&mut r)? as usize;
+                let slen = read_varint_stream(&mut r)? as usize;
+                if shared > prev_len {
+                    return Err(bad());
+                }
+                let suffix = r.split_off(..slen).ok_or_else(bad)?;
                 if shared < 8 {
                     let end = (shared + slen).min(8);
                     cur_prefix[shared..end].copy_from_slice(&suffix[..end - shared]);
                     cur_prefix[end..8].fill(0);
                 }
-                let cur_len = shared + slen;
+                let cur_len = shared.checked_add(slen).ok_or_else(bad)?;
+                prev_len = cur_len;
                 let full_len = cur_len.min(255) as u8;
                 min_l = min_l.min(full_len);
                 max_l = max_l.max(full_len);
-                c += slen;
             }
             self.last_key_u64.push(u64::from_be_bytes(cur_prefix));
             self.block_min_len.push(min_l);
             self.block_max_len.push(max_l);
         }
+        Ok(())
     }
 
     /// Fast builder for serialization-only paths (skips `rebuild_block_index()` since the table
@@ -603,7 +631,7 @@ fn read_fc(r: &mut &[u8]) -> io::Result<FrontCodedStrings> {
     if (count as usize).div_ceil(FC_BLOCK) != n_off.saturating_sub(1) || count as usize > dlen {
         return Err(too_many("words"));
     }
-    Ok(FrontCodedStrings::from_raw(count, block_offsets, data.to_vec()))
+    FrontCodedStrings::try_from_raw(count, block_offsets, data.to_vec())
 }
 
 #[derive(Debug)]
@@ -1209,5 +1237,20 @@ mod tests {
             }
         }
         assert!(absent > 10_000, "{absent}");
+    }
+
+    #[test]
+    fn malformed_front_coded_strings_are_rejected() {
+        // Out-of-bounds block offset
+        assert!(FrontCodedStrings::try_from_raw(1, vec![128, 128], vec![0x00]).is_err());
+        // Prefix length exceeding data
+        assert!(FrontCodedStrings::try_from_raw(1, vec![0, 1], vec![0x7f]).is_err());
+        // Shared prefix exceeding prior key length
+        assert!(FrontCodedStrings::try_from_raw(
+            2,
+            vec![0, 8],
+            vec![0x01, b'a', 0xff, 0xff, 0xff, 0xff, 0x07, 0x00],
+        )
+        .is_err());
     }
 }

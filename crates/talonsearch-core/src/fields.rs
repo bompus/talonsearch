@@ -234,6 +234,10 @@ impl FieldList {
             if name.trim().is_empty() {
                 return Err("the names in `fields` cannot be empty".to_owned());
             }
+            if name.len() > 256 {
+                let preview: String = name.chars().take(32).collect();
+                return Err(format!("field name `{preview}...` exceeds the 256-byte limit"));
+            }
             if list[..at].iter().any(|(before, _)| before == name) {
                 return Err(format!("duplicate field `{name}` in `fields`"));
             }

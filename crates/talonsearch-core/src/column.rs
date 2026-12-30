@@ -59,18 +59,22 @@ impl Entry {
         let near = |bound: f64| {
             ((bound.clamp(self.least, self.most)) * tens(self.decimals)).round() - least
         };
-        let (mut start, mut end) = (near(from).max(0.0) as u64, near(to).max(0.0) as u64);
+        let max_dist = near(self.most).max(0.0).min((1u64 << WIDEST) as f64) as u64;
+        let (mut start, mut end) = (
+            near(from).max(0.0).min(max_dist as f64) as u64,
+            near(to).max(0.0).min(max_dist as f64) as u64,
+        );
         // Rounding can be some off on each side.
         start = start.saturating_sub(2);
-        while self.value(start) < from {
+        while start <= max_dist && self.value(start) < from {
             start += 1;
         }
         // A block has none after its largest. A search without an end would take those before the first.
-        end = (end + 2).min(near(self.most) as u64);
+        end = end.saturating_add(2).min(max_dist);
         while end > 0 && self.value(end) > to {
             end -= 1;
         }
-        start..(end + 1).max(start)
+        start..(end.saturating_add(1)).max(start)
     }
 }
 
@@ -138,12 +142,36 @@ pub(crate) struct Column<'a> {
 }
 
 impl<'a> Column<'a> {
-    /// Reads what `pack` wrote. `None` for bytes that are too short.
+    /// Reads what `pack` wrote. `None` for bytes that are too short or have invalid block metadata.
     pub(crate) fn open(bytes: &'a [u8]) -> Option<Self> {
         let (len, rest) = bytes.split_first_chunk()?;
         let len = u32::from_le_bytes(*len) as usize;
-        let (entries, data) = rest.split_at_checked(len.div_ceil(BLOCK) * ENTRY)?;
-        Some(Self { len, entries, data })
+        let blocks = len.div_ceil(BLOCK);
+        let (entries, data) = rest.split_at_checked(blocks.checked_mul(ENTRY)?)?;
+        let col = Self { len, entries, data };
+        for block in 0..blocks {
+            let e = col.entry(block);
+            let blen = col.block_len(block);
+            if e.bits == RAW {
+                if e.decimals != 0 || e.at.checked_add(blen.checked_mul(8)?)? > data.len() {
+                    return None;
+                }
+            } else {
+                if e.bits > WIDEST || e.decimals > MOST_DECIMALS {
+                    return None;
+                }
+                let least_s = scaled(e.least, e.decimals)?;
+                let most_s = scaled(e.most, e.decimals)?;
+                if most_s < least_s || (most_s - least_s) >= (1i64 << WIDEST) {
+                    return None;
+                }
+                let packed_len = (BLOCK / 8).checked_mul(usize::from(e.bits))?;
+                if e.at.checked_add(packed_len)? > data.len() {
+                    return None;
+                }
+            }
+        }
+        Some(col)
     }
 
     pub(crate) const fn len(&self) -> usize {
@@ -560,5 +588,17 @@ mod tests {
         assert!(size("prices") < 2.6 && size("dates") < 3.7 && size("yes or no") < 0.2);
         assert!(size("moments") < 5.0);
         assert!(size("one value") == 0.0 && size("thirds") <= 8.1);
+    }
+
+    #[test]
+    fn malformed_column_metadata_is_rejected() {
+        // Out-of-range least/most that would overflow u64 distance arithmetic must not open.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        raw.extend_from_slice(&(-2e19_f64).to_le_bytes());
+        raw.extend_from_slice(&100.0_f64.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&[0u8, 0u8]);
+        assert!(Column::open(&raw).is_none());
     }
 }
