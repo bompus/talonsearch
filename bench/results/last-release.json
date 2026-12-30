@@ -1,7 +1,7 @@
 {
   "version": "0.1.1",
   "previousTag": "v0.1.0",
-  "cratesTree": "45eb7caa2fe932ecaea233963e9b86457ead4562",
+  "cratesTree": "a02b6479a75c752d345c5ae2df0cde4de9e750f6",
   "nativeTree": "ef73e250c8f3c493e3b32c6abb4f2c006022cf06",
   "packagesTree": "46eb5d688e453b0172a6d54b5d5dd7294b5a1f01",
   "buildInputsHash": "3e8ae9bf7e80e8038fc314f78acc0264a1fb8708de715430dd7464c81eb448a4",
@@ -10,75 +10,75 @@
     "limitPercent": 0.5,
     "instructions": {
       "one word": {
-        "before": 138182,
-        "after": 138182,
-        "changePercent": 0,
+        "before": 138238,
+        "after": 138158,
+        "changePercent": -0.05787120762742459,
         "over": false
       },
       "one rare word": {
-        "before": 57594,
-        "after": 57592,
-        "changePercent": -0.003472583949715169,
+        "before": 57618,
+        "after": 57594,
+        "changePercent": -0.04165364990107445,
         "over": false
       },
       "two words": {
-        "before": 366644,
-        "after": 366644,
-        "changePercent": 0,
+        "before": 366647,
+        "after": 366638,
+        "changePercent": -0.0024546771145050883,
         "over": false
       },
       "either of two words": {
-        "before": 528786,
-        "after": 528800,
-        "changePercent": 0.002647573876757292,
+        "before": 528800,
+        "after": 528783,
+        "changePercent": -0.0032148260211806168,
         "over": false
       },
       "phrase": {
-        "before": 727756,
+        "before": 727781,
         "after": 727742,
-        "changePercent": -0.0019237216869361085,
+        "changePercent": -0.005358754900164353,
         "over": false
       },
       "part of a word": {
-        "before": 200454,
-        "after": 200508,
-        "changePercent": 0.02693884881319608,
+        "before": 200478,
+        "after": 200492,
+        "changePercent": 0.006983309889374567,
         "over": false
       },
       "typo": {
-        "before": 250327,
+        "before": 250348,
         "after": 250324,
-        "changePercent": -0.0011984324503555577,
+        "changePercent": -0.009586655375715125,
         "over": false
       },
       "newest first": {
-        "before": 621629,
-        "after": 621635,
-        "changePercent": 0.0009652059347331488,
+        "before": 621665,
+        "after": 621629,
+        "changePercent": -0.005790900243696218,
         "over": false
       },
       "with documents": {
-        "before": 485970,
-        "after": 485962,
-        "changePercent": -0.0016461921517829659,
+        "before": 485956,
+        "after": 485946,
+        "changePercent": -0.002057799471555377,
         "over": false
       },
       "with highlights": {
-        "before": 940362,
-        "after": 940337,
-        "changePercent": -0.002658550643264146,
+        "before": 940357,
+        "after": 940356,
+        "changePercent": -0.0001063425911662641,
         "over": false
       },
       "customer filter": {
-        "before": 129888.95,
-        "after": 129887.75,
-        "changePercent": -0.0009238661179411523,
+        "before": 129889.95,
+        "after": 129889.55,
+        "changePercent": -0.0003079530017435772,
         "over": false
       },
       "customer filter, most": {
-        "before": 140689,
-        "after": 140688,
-        "changePercent": -0.0007107876237699706,
+        "before": 140674,
+        "after": 140684,
+        "changePercent": 0.007108634147034998,
         "over": false
       },
       "status": {
@@ -118,53 +118,53 @@
         "over": false
       },
       "write": {
-        "before": 709218304,
-        "after": 709166553,
-        "changePercent": -0.007296906990150731,
+        "before": 709174462,
+        "after": 709251195,
+        "changePercent": 0.010820045575754556,
         "over": false
       },
       "merge": {
-        "before": 11518256870,
-        "after": 11517977526,
-        "changePercent": -0.002425228080538133,
+        "before": 11518226354,
+        "after": 11518241273,
+        "changePercent": 0.00012952515031638967,
         "over": false
       }
     },
     "memoryMiB": {
       "import": {
-        "before": 152.9453125,
-        "after": 153,
-        "changePercent": 0.03575624457270443,
+        "before": 154.2265625,
+        "after": 153.96875,
+        "changePercent": -0.16716478395217838,
         "over": false
       },
       "own fields": {
-        "before": 129.15625,
-        "after": 129.54296875,
-        "changePercent": 0.2994193080087193,
+        "before": 129.33984375,
+        "after": 129.16015625,
+        "changePercent": -0.13892664069342642,
         "over": false
       },
       "one ID": {
-        "before": 80.94140625,
-        "after": 80.96484375,
-        "changePercent": 0.028956131460833312,
+        "before": 81.11328125,
+        "after": 81.15625,
+        "changePercent": 0.05297375391284387,
         "over": false
       },
       "one ID, own": {
-        "before": 64.31640625,
-        "after": 64.8203125,
-        "changePercent": 0.7834801093228094,
+        "before": 63.66796875,
+        "after": 63.6953125,
+        "changePercent": 0.04294742008712493,
         "over": false
       },
       "searches": {
-        "before": 58.796875,
-        "after": 58.7890625,
-        "changePercent": -0.013287270794581918,
+        "before": 58.76953125,
+        "after": 58.89453125,
+        "changePercent": 0.21269524759055525,
         "over": false
       },
       "merge of all": {
-        "before": 121.41015625,
-        "after": 121.33203125,
-        "changePercent": -0.06434799395128588,
+        "before": 123.0625,
+        "after": 121.35546875,
+        "changePercent": -1.3871254443880154,
         "over": false
       }
     }
@@ -172,156 +172,156 @@
   "growth": {
     "rows": {
       "word": {
-        "before": 0.0005905000000439031,
-        "after": 0.0006100000000515138,
-        "growth": 1.033022861991805,
+        "before": 0.0005825000000641012,
+        "after": 0.000607000000059088,
+        "growth": 1.042060085823675,
         "limit": 2,
         "over": false
       },
       "changing word": {
-        "before": 0.0006730000000061409,
-        "after": 0.000672499999836873,
-        "growth": 0.9992570576979742,
+        "before": 0.0006725000000642467,
+        "after": 0.0006889999999657448,
+        "growth": 1.0245353158363149,
         "limit": null,
         "over": false
       },
       "exclude": {
-        "before": 0.0025154999999585925,
-        "after": 0.002559000000019296,
-        "growth": 1.0172927847590616,
+        "before": 0.0024519999999483844,
+        "after": 0.002467499999966094,
+        "growth": 1.0063213703173066,
         "limit": 2,
         "over": false
       },
       "IDs": {
-        "before": 0.005879999999933716,
-        "after": 0.025098999999954685,
-        "growth": 4.268537415006398,
+        "before": 0.005793000000039683,
+        "after": 0.02506449999987126,
+        "growth": 4.326687381270424,
         "limit": null,
         "over": false
       },
       "newest": {
-        "before": 0.004353499999979249,
-        "after": 0.008044500000096377,
-        "growth": 1.8478235902457154,
+        "before": 0.0043304999999236315,
+        "after": 0.008091999999805921,
+        "growth": 1.868606396478149,
         "limit": null,
         "over": false
       },
       "year": {
-        "before": 0.00129850000000431,
-        "after": 0.0013099999999894862,
-        "growth": 1.0088563727263289,
+        "before": 0.0012404999999944266,
+        "after": 0.0012940000001435692,
+        "growth": 1.043127771180478,
         "limit": 2,
         "over": false
       },
       "new price": {
-        "before": 0.01717150000001766,
-        "after": 0.13634799999977076,
-        "growth": 7.94036630461116,
+        "before": 0.017388500000151907,
+        "after": 0.13743499999986852,
+        "growth": 7.903786985574827,
         "limit": null,
         "over": false
       },
       "phrase": {
-        "before": 0.0016259999999874708,
-        "after": 0.0016519999999218271,
-        "growth": 1.015990159861351,
+        "before": 0.0015889999999672,
+        "after": 0.0016219999999975698,
+        "growth": 1.0207677784965707,
         "limit": 2,
         "over": false
       },
       "year exact": {
-        "before": 0.0018050000000044975,
-        "after": 0.002145499999983258,
-        "growth": 1.1886426592675414,
+        "before": 0.0018039999998791245,
+        "after": 0.0021010000000387663,
+        "growth": 1.1646341464409877,
         "limit": 2,
         "over": false
       },
       "new price exact": {
-        "before": 0.019933000000037282,
-        "after": 0.15794649999998,
-        "growth": 7.923869964364852,
+        "before": 0.02013350000004266,
+        "after": 0.15797650000013164,
+        "growth": 7.846449946596316,
         "limit": null,
         "over": false
       },
       "phrase exact": {
-        "before": 0.09009649999984504,
-        "after": 0.8452339999998912,
-        "growth": 9.381429911276742,
+        "before": 0.09001200000000154,
+        "after": 0.8394000000000119,
+        "growth": 9.325423276896387,
         "limit": null,
         "over": false
       },
       "updated word": {
-        "before": 0.0016085000000032323,
-        "after": 0.0016175000000089312,
-        "growth": 1.0055952751045576,
+        "before": 0.0015930000001844746,
+        "after": 0.0016309999998611602,
+        "growth": 1.0238543626316918,
         "limit": 2,
         "over": false
       },
       "updated changing word": {
-        "before": 0.005734500000016851,
-        "after": 0.021764999999732026,
-        "growth": 3.795448600517581,
+        "before": 0.005805000000009386,
+        "after": 0.021998499999995147,
+        "growth": 3.789577950036103,
         "limit": null,
         "over": false
       },
       "updated exclude": {
-        "before": 0.0032759999999143474,
-        "after": 0.003189999999904103,
-        "growth": 0.9737484737446602,
+        "before": 0.0033855000000073687,
+        "after": 0.003287999999997737,
+        "growth": 0.9712007089028447,
         "limit": 2,
         "over": false
       },
       "updated IDs": {
-        "before": 0.008298999999965417,
-        "after": 0.0335499999998774,
-        "growth": 4.042655741657694,
+        "before": 0.008177500000101645,
+        "after": 0.03371400000014546,
+        "growth": 4.122775909474338,
         "limit": null,
         "over": false
       },
       "updated newest": {
-        "before": 0.0073005000000421205,
-        "after": 0.028866999999991094,
-        "growth": 3.954112731980624,
+        "before": 0.007268500000009226,
+        "after": 0.029305499999964013,
+        "growth": 4.031849762664486,
         "limit": null,
         "over": false
       },
       "updated year": {
-        "before": 0.002124500000007856,
-        "after": 0.0021575000000666478,
-        "growth": 1.0155330666315225,
+        "before": 0.0020610000001397566,
+        "after": 0.0021554999998443236,
+        "growth": 1.0458515282378258,
         "limit": 2,
         "over": false
       },
       "updated new price": {
-        "before": 0.01964349999997239,
-        "after": 0.14379399999995712,
-        "growth": 7.320182248589061,
+        "before": 0.019649500000014086,
+        "after": 0.14384450000011384,
+        "growth": 7.3205170615033825,
         "limit": null,
         "over": false
       },
       "updated phrase": {
-        "before": 0.0027880000000095606,
-        "after": 0.0027709999999387946,
-        "growth": 0.9939024389990289,
+        "before": 0.002765000000181317,
+        "after": 0.0027755000000979635,
+        "growth": 1.0037974683240354,
         "limit": 2,
         "over": false
       },
       "updated year exact": {
-        "before": 0.009505000000018526,
-        "after": 0.022232499999972788,
-        "growth": 2.3390320883671176,
+        "before": 0.009522500000002765,
+        "after": 0.022250999999869236,
+        "growth": 2.3366762929758758,
         "limit": 5,
         "over": false
       },
       "updated new price exact": {
-        "before": 0.022340499999927488,
-        "after": 0.17058349999979328,
-        "growth": 7.635616928911482,
+        "before": 0.022323500000084096,
+        "after": 0.17028350000009596,
+        "growth": 7.6279929222323775,
         "limit": null,
         "over": false
       },
       "updated phrase exact": {
-        "before": 0.11639400000001388,
-        "after": 1.3447945000000345,
-        "growth": 11.553812911317372,
+        "before": 0.11605050000002848,
+        "after": 1.3451469999999972,
+        "growth": 11.591048724474838,
         "limit": null,
         "over": false
       }

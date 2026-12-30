@@ -4042,7 +4042,11 @@ mod tests {
             let (reader, done) = (Arc::clone(&reader), done.clone());
             thread::spawn(move || {
                 let body = serde_json::to_vec(&vec![
-                    serde_json::json!({ "q": "mug", "need_exact_total": true });
+                    serde_json::json!({
+                        "q": "mug",
+                        "need_exact_total": true,
+                        "search_timeout_ms": 30_000,
+                    });
                     64
                 ])
                 .unwrap();
@@ -4054,8 +4058,12 @@ mod tests {
                     dispatch_http("POST", path, "", &body, plain, &reader, &mut out, &mut None);
                     let found: Value = serde_json::from_slice(&out).unwrap();
                     let total = |r: &Value| r["total_hits"].as_u64().unwrap();
-                    let totals: Vec<u64> =
-                        found["results"].as_array().unwrap().iter().map(total).collect();
+                    let totals: Vec<u64> = found["results"]
+                        .as_array()
+                        .unwrap_or_else(|| panic!("{found}"))
+                        .iter()
+                        .map(total)
+                        .collect();
                     // All of one moment, and never of an earlier one than before.
                     assert!(totals.iter().all(|t| *t == totals[0]), "{totals:?}");
                     assert!(totals[0] % 500 == 0 && totals[0] >= seen * 500, "{totals:?}");

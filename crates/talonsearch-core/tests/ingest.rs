@@ -890,7 +890,7 @@ fn files(dir: &std::path::Path) -> std::collections::BTreeMap<std::path::PathBuf
             let path = entry.unwrap().path();
             if path.is_dir() {
                 folders.push(path);
-            } else {
+            } else if path.file_name().is_none_or(|n| n != "index.lock") {
                 let bytes = std::fs::read(&path).unwrap();
                 found.insert(path.strip_prefix(dir).unwrap().to_path_buf(), bytes);
             }
@@ -974,15 +974,18 @@ fn a_blank_customer_is_refused_instead_of_meaning_customer_zero() {
 #[test]
 fn an_id_is_searched_as_it_comes_back() {
     let dir = TempDir::new("id_text");
-    for (word, sent, wanted) in [
+    for (i, (word, sent, wanted)) in [
         ("id", "7.0", "7"),
         ("id", r#""7""#, "7"),
         ("id", "7", "7"),
         ("text_id", r#""7.0""#, "7.0"),
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let schema = json!({ "fields": { "id": format!("{word} code") } });
         let eng = TalonEngine::create_empty(
-            &dir.0.join(format!("{word} {sent}")),
+            &dir.0.join(format!("{word}_{i}")),
             serde_json::from_value(schema).unwrap(),
         )
         .unwrap();
