@@ -2119,6 +2119,11 @@ impl EngineCore {
         let Some(slot) = &self.private else {
             return Ok(None);
         };
+        if self.half_published.load(Ordering::Acquire) {
+            return Err(std::io::Error::other(
+                "private index is out of sync after a failed write; reopen the index to rebuild it",
+            ));
+        }
         let cur = slot.load_full();
         let priv_shm = self.root_dir.join("private").join("state.shm");
         let replaced = self.shm_reader.is_some()
@@ -2191,10 +2196,15 @@ impl EngineCore {
                 clock.check_room();
             }
             ticks.look();
-            hits[i].doc = match place {
+            let hydrated = match place {
                 None => snap.l0.get_doc(hits[i].id),
                 Some((seg, internal)) => Some(snap.segments[seg].get_doc_by_internal_id(internal)?),
             };
+            // Never expose a primary document that no longer satisfies the caller's filter (e.g.
+            // an ID concurrently reassigned to another customer between companion search and
+            // primary hydration).
+            hits[i].doc =
+                hydrated.filter(|doc| req.filter.is_empty() || req.filter.matches_doc(doc));
             clock.takes_doc(|| hits[i].doc.as_ref().map_or(0, doc::doc_text_bytes), is_first);
         }
         Ok(())
@@ -2238,12 +2248,19 @@ impl EngineCore {
     ) -> std::io::Result<impl Fn(&SearchRequest) -> std::io::Result<SearchResponse> + Sync + '_>
     {
         // Snapshot `private/` before primary so upserted docs are always present in primary.
+        // If `private/` is half-published, keep public queries working and fail closed on
+        // `include_private: true` queries.
         let priv_snap = whole(|| {
-            let priv_snap = if let Some(priv_eng) = self.private_engine()? {
-                priv_eng.maybe_refresh_reader()?;
-                Some((priv_eng.snap.load_full(), priv_eng.schema.clone()))
-            } else {
-                None
+            let priv_snap = match self.private_engine() {
+                Ok(Some(priv_eng)) => {
+                    priv_eng.maybe_refresh_reader()?;
+                    Ok(Some((priv_eng.snap.load_full(), priv_eng.schema.clone())))
+                }
+                Ok(None) => Ok(None),
+                Err(_) if self.half_published.load(Ordering::Acquire) => Err(
+                    "private index is out of sync after a failed write; reopen the index to rebuild it",
+                ),
+                Err(e) => return Err(e),
             };
             self.maybe_refresh_reader()?;
             Ok(priv_snap)
@@ -2253,7 +2270,8 @@ impl EngineCore {
         Ok(move |req: &SearchRequest| {
             whole(|| {
                 if req.include_private {
-                    if let Some((ref ps, ref pschema)) = priv_snap {
+                    let priv_opt = priv_snap.as_ref().map_err(|&msg| std::io::Error::other(msg))?;
+                    if let Some((ref ps, ref pschema)) = priv_opt {
                         let mut resp = if req.include_docs {
                             let allow_first = req.clock().used_bytes() == 0;
                             let inner = SearchRequest { include_docs: false, ..req.clone() };
@@ -4913,6 +4931,92 @@ mod tests {
         assert!(comp.completions.iter().any(|c| c == "v2secret"), "{comp:?}");
 
         drop((reader, writer));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn private_search_fails_closed_when_half_published_and_never_hydrates_wrong_customer() {
+        let dir = std::env::temp_dir()
+            .join(format!("talon_private_hydration_customer_guard_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+            "fields": { "shop": "customer", "title": "title", "notes": "private" }
+        }))
+        .unwrap();
+        let eng = TalonEngine::create_empty(&dir, schema).unwrap();
+        let d1 = eng
+            .mapper()
+            .parse_docs(br#"[{"id":1,"shop":1,"title":"Alpha","notes":"secretalpha"}]"#)
+            .unwrap();
+        eng.upsert_batch_live(d1).unwrap();
+
+        // 1. Half-published writer (companion write failed) must fail closed on `include_private`.
+        eng.half_published.store(true, Ordering::Release);
+        let req_shop1 = SearchRequest {
+            query: QueryKind::Terms {
+                terms: vec!["secretalpha".into()],
+                require_all: true,
+                field_mask: FieldMask::All,
+                highlight: false,
+            },
+            filter: FilterSpec { tenant_id: Some(1), ..FilterSpec::default() },
+            include_docs: true,
+            include_private: true,
+            ..Default::default()
+        };
+        assert!(eng.search(&req_shop1).is_err(), "half_published must fail closed");
+        assert!(eng.search_unclamped(&req_shop1).is_err());
+        let now_fn = eng.search_now().unwrap();
+        assert!(now_fn(&req_shop1).is_err(), "private search_now must fail closed");
+        let public_req = SearchRequest {
+            query: QueryKind::Terms {
+                terms: vec!["alpha".into()],
+                require_all: true,
+                field_mask: FieldMask::All,
+                highlight: false,
+            },
+            filter: FilterSpec { tenant_id: Some(1), ..FilterSpec::default() },
+            include_private: false,
+            ..Default::default()
+        };
+        assert_eq!(now_fn(&public_req).unwrap().hits.len(), 1);
+        drop(now_fn);
+        assert!(eng
+            .complete(&CompleteRequest {
+                filter: FilterSpec { tenant_id: Some(1), ..FilterSpec::default() },
+                include_private: true,
+                ..CompleteRequest::new("secret")
+            })
+            .is_err());
+        eng.half_published.store(false, Ordering::Release);
+
+        // 2. Even if primary reassigns ID 1 to shop 2 while companion still matches shop 1,
+        //    `hydrate_private_hits_in` must never return shop 2's document to shop 1.
+        let d2 = eng
+            .mapper()
+            .parse_docs(
+                br#"[{"id":1,"shop":2,"title":"Beta Other Customer","notes":"secretbeta"}]"#,
+            )
+            .unwrap();
+        eng.upsert_batch_live(d2).unwrap();
+        let snap = eng.snap.load();
+        let mut stale_hits = vec![SearchHit {
+            index: None,
+            id: 1,
+            key: None,
+            score: 1.0,
+            snippet: None,
+            highlighted_title: None,
+            doc: None,
+            explanation: None,
+        }];
+        EngineCore::hydrate_private_hits_in(&snap, &mut stale_hits, &req_shop1, true).unwrap();
+        assert!(
+            stale_hits[0].doc.is_none(),
+            "primary doc belonging to shop 2 must never be hydrated into shop 1's hit"
+        );
+
+        drop(eng);
         let _ = fs::remove_dir_all(&dir);
     }
 }
