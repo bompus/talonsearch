@@ -139,7 +139,12 @@ jobs:
         run: |
           env TALONSEARCH_BUN_ZSTD= CC_wasm32_unknown_unknown=true CXX_wasm32_unknown_unknown=true AR_wasm32_unknown_unknown=true \
             cargo clippy --locked --target wasm32-unknown-unknown --package talonsearch-wasm --no-deps -- -D warnings
-      - run: cargo nextest run --locked --manifest-path crates/bun-malloc/Cargo.toml --target-dir target/bun-malloc --test-threads 1 --retries 2
+      - name: Test bun-malloc allocator
+        run: |
+          set -euo pipefail
+          SCAVENGER='test(/^(a_minimal_purge_size_does_not_keep_free_memory|what_is_freed_in_a_swept_orphan_is_given_back|what_is_freed_in_the_swept_pages_of_a_sleeping_thread_is_given_back)$/)'
+          cargo nextest run --locked --manifest-path crates/bun-malloc/Cargo.toml --target-dir target/bun-malloc --test-threads 1 --retries 0 -E "not ($SCAVENGER)"
+          cargo nextest run --locked --manifest-path crates/bun-malloc/Cargo.toml --target-dir target/bun-malloc --test-threads 1 --retries 2 -E "$SCAVENGER"
       - run: bun scripts/third-party-licenses.ts --check
 
   rust-tests:
