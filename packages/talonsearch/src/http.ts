@@ -744,9 +744,12 @@ export class TalonHttpClient {
       { ...this.jsonHeaders, accept: "application/octet-stream" },
       JSON.stringify({ ...search, ...searchBody(opts ?? {}) }),
     );
-    // Text IDs always come as JSON; numeric IDs (scored or unscored) come packed.
+    // Text IDs and scored IDs come as JSON; unscored numeric IDs come packed.
     const isPacked = resp.headers.get("content-type") === "application/octet-stream";
-    return isPacked ? readIds<Id>(await resp.arrayBuffer()) : readIdsJson<Id>(await resp.json());
+    const isNumeric = resp.headers.get("x-talonsearch-id-type") === "number";
+    return isPacked
+      ? readIds<Id>(await resp.arrayBuffer())
+      : readIdsJson<Id>(await resp.json(), isNumeric);
   }
 
   /**

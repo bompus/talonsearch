@@ -18,13 +18,13 @@ interface Head {
  * `Number.isSafeInteger` (rejecting unsafe >2^53 integers) and returned as a `Float64Array`,
  * while text IDs stay `string[]`.
  */
-export function readIdsJson<Id extends DocId>(raw: unknown): MatchingIds<Id> {
+export function readIdsJson<Id extends DocId>(raw: unknown, numeric = false): MatchingIds<Id> {
   const { ok, code, error, ...head } = raw as Head;
   if (ok === false) {
     throw Object.assign(new Error(error), { code });
   }
   const list = head.ids;
-  if (Array.isArray(list) && list.length > 0 && typeof list[0] === "number") {
+  if (Array.isArray(list) && (numeric || (list.length > 0 && typeof list[0] === "number"))) {
     const out = new Float64Array(list.length);
     for (let i = 0; i < list.length; i++) {
       const id = list[i]!;

@@ -67,7 +67,7 @@ func newIDsRequest(query string, opts *IDsOptions) (*idsRequest, error) {
 }
 
 // readIDsJSON reads the JSON of an answer, which has the IDs when they are strings or when IncludeScores is set.
-func readIDsJSON(raw []byte) (*MatchingIDs, error) {
+func readIDsJSON(raw []byte, numeric bool) (*MatchingIDs, error) {
 	var w struct {
 		OK           *bool             `json:"ok"`
 		Error        string            `json:"error"`
@@ -89,7 +89,11 @@ func readIDsJSON(raw []byte) (*MatchingIDs, error) {
 	}
 	if w.IDs != nil {
 		if len(w.IDs) == 0 {
-			out.Keys = []string{}
+			if numeric {
+				out.IDs = []uint64{}
+			} else {
+				out.Keys = []string{}
+			}
 		} else if w.IDs[0][0] == '"' {
 			out.Keys = make([]string, len(w.IDs))
 			for i, item := range w.IDs {
@@ -116,7 +120,7 @@ func readIDs(packed []byte) (*MatchingIDs, error) {
 		return nil, errors.New("the answer with IDs is not whole")
 	}
 	end := 8 + int(binary.LittleEndian.Uint64(packed))
-	found, err := readIDsJSON(packed[8:end])
+	found, err := readIDsJSON(packed[8:end], false)
 	if err != nil || found.Keys != nil || found.IDs != nil {
 		return found, err
 	}
@@ -135,13 +139,13 @@ func (c *TalonHttpClient) SearchIDs(ctx context.Context, index, query string, op
 	if err != nil {
 		return nil, err
 	}
-	body, contentType, err := c.send(ctx, http.MethodPost, indexRoute(index, "ids"), req, packedType)
+	body, hdr, err := c.sendWithHeaders(ctx, http.MethodPost, indexRoute(index, "ids"), req, packedType)
 	if err != nil {
 		return nil, err
 	}
-	// String IDs always come as JSON.
-	if contentType == packedType {
+	// Text IDs and scored IDs come as JSON; unscored numeric IDs come packed.
+	if hdr.Get("Content-Type") == packedType {
 		return readIDs(body)
 	}
-	return readIDsJSON(body)
+	return readIDsJSON(body, hdr.Get("X-TalonSearch-Id-Type") == "number")
 }
