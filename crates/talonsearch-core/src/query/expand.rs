@@ -669,32 +669,68 @@ fn resolve_prefix_tids(
     }
 }
 
-/// Whether `tid` in `seg` has at least one non-tombstoned posting matching `field_mask`.
+#[inline]
+fn doc_allowed_by_filter(doc: u32, cf: Option<&crate::segment::CachedFilter>) -> bool {
+    use crate::segment::CachedFilter;
+    match cf {
+        None => true,
+        Some(CachedFilter::Empty) => false,
+        Some(CachedFilter::Range(lo, hi)) => doc >= *lo && doc <= *hi,
+        Some(CachedFilter::Bitmap(bm)) => bm.contains(doc),
+        Some(CachedFilter::Exclude(ex)) => !ex.contains(doc),
+    }
+}
+
+/// Whether `tid` in `seg` has at least one non-tombstoned posting allowed by `cf` and matching
+/// `field_mask`.
 fn has_live_term_in_seg(
     seg: &MmapSegment,
     ts: &SegmentTombstones,
+    cf: Option<&crate::segment::CachedFilter>,
     tid: u32,
     meta: TermMeta,
     field_mask: FieldMask,
     ticks: &Ticks<'_>,
 ) -> bool {
-    if !in_fields(seg, tid, field_mask) {
+    use crate::segment::CachedFilter;
+    if matches!(cf, Some(CachedFilter::Empty)) || !in_fields(seg, tid, field_mask) {
         return false;
     }
     if meta.is_pulsed() {
-        return !ts.contains(meta.pulsed_doc()) && field_mask.has(meta.pulsed_pos());
+        let doc = meta.pulsed_doc();
+        return !ts.contains(doc)
+            && doc_allowed_by_filter(doc, cf)
+            && field_mask.has(meta.pulsed_pos());
     }
-    if ts.is_empty() {
+    if ts.is_empty() && cf.is_none() {
         return true;
     }
+    let bounds = match cf {
+        Some(CachedFilter::Range(lo, hi)) => Some((*lo, *hi)),
+        Some(CachedFilter::Bitmap(bm)) => bm.min().zip(bm.max()),
+        None | Some(CachedFilter::Empty | CachedFilter::Exclude(_)) => None,
+    };
     let bp = BitPacker4x::new();
     let mut cursor = PostingCursor::new(&seg.postings, ScoredMeta::with_global_idf(tid, meta, 1.0));
+    if let Some((lo, _)) = bounds {
+        if !cursor.seek_block(lo) {
+            return false;
+        }
+        while !cursor.exhausted && cursor.current_doc() < lo {
+            cursor.next_doc(bp);
+        }
+    }
     let mut pos_block = DecodedPosBlock::default();
     let mut positions = Vec::new();
     while !cursor.exhausted {
         ticks.tick(1);
         let doc = cursor.current_doc();
-        if !ts.contains(doc) {
+        if let Some((_, hi)) = bounds {
+            if doc > hi {
+                break;
+            }
+        }
+        if !ts.contains(doc) && doc_allowed_by_filter(doc, cf) {
             let matched = match field_mask {
                 FieldMask::All => true,
                 FieldMask::TitleAndCode => cursor.current_packed_tf(bp) & 1 != 0,
@@ -734,41 +770,47 @@ fn has_live_term_in_seg(
 }
 
 /// Whether `prefix` matches at least one live exact/synonym stem or dictionary prefix in `parts`
-/// within `field_mask`.
+/// allowed by `filter` and within `field_mask`.
 pub(super) fn has_prefix_match(
     parts: &[super::Part<'_>],
     schema: &crate::schema::IndexSchema,
     prefix: &str,
     field_mask: FieldMask,
+    filter: &crate::doc::FilterSpec,
 ) -> bool {
+    use crate::segment::CachedFilter;
     let lower = crate::analyzer::lowercase(prefix);
     if lower.is_empty() {
         return true;
     }
     let analyzer = Analyzer::new(schema.language);
     let exact_stems = schema.synonyms.stems(&lower, analyzer);
-    for stem in &exact_stems {
-        if parts.iter().any(|p| {
-            let ticks = Ticks::new(p.clock);
-            p.l0.has_live_term(stem, field_mask, &ticks)
-                || p.segments.iter().zip(p.tombstones).any(|(seg, ts)| {
-                    u64::from(seg.meta.doc_count) > ts.len()
-                        && seg.dict().lookup_term(stem).is_some_and(|(tid, meta)| {
-                            has_live_term_in_seg(seg, ts, tid, meta, field_mask, &ticks)
-                        })
-                })
-        }) {
-            return true;
-        }
-    }
     for part in parts {
         let ticks = Ticks::new(part.clock);
-        if part.l0.has_prefix(&lower, field_mask, &ticks) {
+        if exact_stems.iter().any(|stem| part.l0.has_live_term(stem, field_mask, filter, &ticks))
+            || part.l0.has_prefix(&lower, field_mask, filter, &ticks)
+        {
             return true;
         }
         for (seg, ts) in part.segments.iter().zip(part.tombstones) {
             if u64::from(seg.meta.doc_count) <= ts.len() {
                 continue;
+            }
+            let cf = if filter.is_empty() {
+                None
+            } else {
+                let resolved = super::filter::resolve_filter_cached(seg, filter, &ticks);
+                if matches!(resolved, Some(CachedFilter::Empty)) {
+                    continue;
+                }
+                resolved
+            };
+            for stem in &exact_stems {
+                if seg.dict().lookup_term(stem).is_some_and(|(tid, meta)| {
+                    has_live_term_in_seg(seg, ts, cf.as_ref(), tid, meta, field_mask, &ticks)
+                }) {
+                    return true;
+                }
             }
             let infix = seg.infix();
             let mut seen_tids = KeyedSet::default();
@@ -782,6 +824,7 @@ pub(super) fn has_prefix_match(
                             && has_live_term_in_seg(
                                 seg,
                                 ts,
+                                cf.as_ref(),
                                 tid,
                                 seg.dict().term_meta(tid),
                                 field_mask,

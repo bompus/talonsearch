@@ -2062,3 +2062,71 @@ fn private_text_fields_stay_isolated_unless_opted_in() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     t.join().unwrap();
 }
+
+#[test]
+fn prefix_last_term_typo_fallback_respects_filter_and_isolates_tenants() {
+    let dir = temp_dir("prefix_last_term_filter_isolation");
+    let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+        "fields": { "shop": "customer", "title": "title", "body": "text" }
+    }))
+    .unwrap();
+    let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();
+    let mut docs = Vec::new();
+    for id in 1..=35 {
+        docs.push(serde_json::json!({
+            "id": id,
+            "shop": 1,
+            "title": format!("Compound Microscope {id}"),
+            "body": "optical instrument for lab work"
+        }));
+    }
+    // Tenant 2 owns the misspelled word and a prefix extension of it.
+    docs.push(serde_json::json!({
+        "id": 100,
+        "shop": 2,
+        "title": "Mikroscope Manual",
+        "body": "mikroscopist notes"
+    }));
+    let parsed = engine.mapper().parse_docs(&serde_json::to_vec(&docs).unwrap()).unwrap();
+    engine.upsert_batch_live(parsed).unwrap();
+
+    let assert_tenant_1_falls_back = |stage: &str| {
+        let with_prefix: talonsearch_core::SearchBody = serde_json::from_value(serde_json::json!({
+            "q": "mikroscope",
+            "filter": { "shop": 1 },
+            "prefix_last_term": true,
+            "allow_typos": true,
+            "suggest_spelling": true,
+            "limit": 5
+        }))
+        .unwrap();
+        let without_prefix: talonsearch_core::SearchBody =
+            serde_json::from_value(serde_json::json!({
+                "q": "mikroscope",
+                "filter": { "shop": 1 },
+                "prefix_last_term": false,
+                "allow_typos": true,
+                "suggest_spelling": true,
+                "limit": 5
+            }))
+            .unwrap();
+        let got =
+            engine.search(&with_prefix.into_search_request(engine.mapper()).unwrap()).unwrap();
+        let expected =
+            engine.search(&without_prefix.into_search_request(engine.mapper()).unwrap()).unwrap();
+        assert!(!got.hits.is_empty(), "{stage}: tenant 1 must fall back to microscope");
+        assert_eq!(
+            got.hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+            expected.hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+            "{stage}: hits must match prefix_last_term: false"
+        );
+        assert_eq!(got.did_you_mean, expected.did_you_mean, "{stage}: did_you_mean mismatch");
+    };
+
+    // 1. L0 memtable only
+    assert_tenant_1_falls_back("l0");
+
+    // 2. Flushed segment
+    engine.flush_l0(1).unwrap();
+    assert_tenant_1_falls_back("flushed");
+}

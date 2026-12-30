@@ -697,10 +697,15 @@ pub(super) fn demote_dead_prefer_exact_prefixes(
             }
         }
     }
-    fn rewrite(query: &mut QueryKind, parts: &[Part<'_>], schema: &IndexSchema) -> bool {
+    fn rewrite(
+        query: &mut QueryKind,
+        parts: &[Part<'_>],
+        schema: &IndexSchema,
+        filter: &FilterSpec,
+    ) -> bool {
         match query {
             QueryKind::Prefix { prefix, field_mask, highlight, prefer_exact: true } => {
-                if expand::has_prefix_match(parts, schema, prefix, *field_mask) {
+                if expand::has_prefix_match(parts, schema, prefix, *field_mask, filter) {
                     false
                 } else {
                     *query = QueryKind::Terms {
@@ -715,7 +720,7 @@ pub(super) fn demote_dead_prefer_exact_prefixes(
             QueryKind::Combined { all, any, none, prefer, highlight } => {
                 let mut changed = false;
                 for child in all.iter_mut().chain(any.iter_mut()).chain(prefer.iter_mut()) {
-                    changed |= rewrite(child, parts, schema);
+                    changed |= rewrite(child, parts, schema, filter);
                 }
                 if changed && none.is_empty() && prefer.is_empty() {
                     if any.is_empty() {
@@ -743,7 +748,7 @@ pub(super) fn demote_dead_prefer_exact_prefixes(
         return None;
     }
     let mut cloned = req.clone();
-    rewrite(&mut cloned.query, parts, schema).then_some(cloned)
+    rewrite(&mut cloned.query, parts, schema, &req.filter).then_some(cloned)
 }
 
 /// Runs a search, which also finds near words or suggests a better spelling when it asks for that.

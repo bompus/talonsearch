@@ -483,16 +483,30 @@ impl<'a> L0Parts<'a> {
         self.iter().map(|p| p.postings.get(stem).map_or(0, |list| p.live_df(list))).sum()
     }
 
-    /// Whether any live document has `stem` in `field_mask`.
-    fn has_live_in_field(&self, stem: &str, field_mask: FieldMask, ticks: &Ticks<'_>) -> bool {
+    /// Whether any live document allowed by `filter` has `stem` in `field_mask`.
+    fn has_live_in_field(
+        &self,
+        stem: &str,
+        field_mask: FieldMask,
+        filter: &FilterSpec,
+        ticks: &Ticks<'_>,
+    ) -> bool {
+        let filtered = !filter.is_empty();
         for part in self.iter() {
             let Some(plist) = part.postings.get(stem) else { continue };
             let all_live = part.len() == part.docs.len();
             let live = (!all_live).then(|| part.live());
+            let table_filter = filtered.then(|| TableFilter::new(part, filter, ticks));
             for (i, p) in plist.iter().enumerate() {
                 ticks.turn(i);
+                let place = p.local_idx();
                 if let Some(ref live) = live {
-                    if !live.has(p.local_idx()) {
+                    if !live.has(place) {
+                        continue;
+                    }
+                }
+                if let Some(ref tf_filter) = table_filter {
+                    if !tf_filter.allows(part, place) {
                         continue;
                     }
                 }
@@ -2064,21 +2078,24 @@ impl L0Memtable {
         }
     }
 
-    /// Whether any live document in memory has `stem` in `field_mask`.
+    /// Whether any live document in memory allowed by `filter` has `stem` in `field_mask`.
     pub(crate) fn has_live_term(
         &self,
         stem: &str,
         field_mask: FieldMask,
+        filter: &FilterSpec,
         ticks: &Ticks<'_>,
     ) -> bool {
-        !self.is_empty() && self.read().has_live_in_field(stem, field_mask, ticks)
+        !self.is_empty() && self.read().has_live_in_field(stem, field_mask, filter, ticks)
     }
 
-    /// Whether any live document in memory has a word starting with `prefix` in `field_mask`.
+    /// Whether any live document in memory allowed by `filter` has a word starting with `prefix`
+    /// in `field_mask`.
     pub(crate) fn has_prefix(
         &self,
         prefix: &str,
         field_mask: FieldMask,
+        filter: &FilterSpec,
         ticks: &Ticks<'_>,
     ) -> bool {
         if self.is_empty() || prefix.is_empty() || prefix.contains('\0') {
@@ -2090,7 +2107,9 @@ impl L0Memtable {
             for n in ticks.each(part.surfaces.with(&start, part.seen_words)) {
                 let in_field = !field_mask.is_title_or_code()
                     || part.surfaces.words[n].titled <= part.last_gone;
-                if in_field && tables.has_live_in_field(part.surfaces.stem(n), field_mask, ticks) {
+                if in_field
+                    && tables.has_live_in_field(part.surfaces.stem(n), field_mask, filter, ticks)
+                {
                     return true;
                 }
             }
