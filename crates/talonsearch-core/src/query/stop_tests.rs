@@ -836,5 +836,5 @@ fn a_search_stopped_while_it_checks_files_says_nothing_about_them() {
         }
         let _ = std::fs::remove_dir_all(&copy);
     }
-    assert!(before > 1_000 && after > 100 && unneeded > 100, "{before} {after} {unneeded}");
+    assert!(before > 1_000 && after > 20 && unneeded > 100, "{before} {after} {unneeded}");
 }

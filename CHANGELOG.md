@@ -9,6 +9,7 @@ First published release (supersedes `v0.1.0`, whose release workflow failed in C
 ### Fixed
 
 - Allow `clippy::manual_is_multiple_of` at the workspace level so CI lint checks stay consistent across Rust 1.90+ toolchains.
+- Handle zero-length and missing repairable segment files without calling `Mmap` on empty mappings, fixing `InvalidInput` errors on Windows.
 
 ### Added
 

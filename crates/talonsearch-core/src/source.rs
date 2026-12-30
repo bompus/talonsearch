@@ -742,10 +742,12 @@ mod tests {
             input.advance(&pool).unwrap();
             assert_eq!(input.room.len, 2 * target);
             assert_eq!(input.consumed, input.current().len() - 1);
-            let mut writer = std::fs::File::options().append(true).open(&path).unwrap();
+            // Windows denies `set_len` on an append-only handle; open with write access and seek.
+            let mut writer = std::fs::File::options().write(true).open(&path).unwrap();
             if !append {
                 writer.set_len((2 * target) as u64).unwrap();
             }
+            std::io::Seek::seek(&mut writer, std::io::SeekFrom::End(0)).unwrap();
             writer.write_all(b"]").unwrap();
             drop(writer);
             assert!(input.advance(&pool).is_err());

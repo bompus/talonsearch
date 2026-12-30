@@ -18,7 +18,9 @@ use crate::own::file::FILE as OWN_FIELDS;
 use crate::segment::SEGMENT_FILES;
 #[cfg(unix)]
 use memmap2::Advice;
-use memmap2::{Mmap, MmapMut};
+use memmap2::Mmap;
+#[cfg(not(windows))]
+use memmap2::MmapMut;
 use rayon::prelude::*;
 use std::fmt;
 use std::fs::{self, File};
@@ -175,6 +177,64 @@ fn said(
     why
 }
 
+/// Zero-overhead mmap wrapper: direct `Mmap` on Unix; `Option<Mmap>` on Windows where zero-length
+/// mappings fail with `InvalidInput`.
+struct Backing {
+    #[cfg(not(windows))]
+    inner: Mmap,
+    #[cfg(windows)]
+    inner: Option<Mmap>,
+}
+
+impl Backing {
+    fn map(file: &File) -> io::Result<Self> {
+        #[cfg(windows)]
+        if file.metadata()?.len() == 0 {
+            return Ok(Self { inner: None });
+        }
+        #[expect(unsafe_code, reason = "read-only mmap of an immutable segment file")]
+        let mmap = unsafe { Mmap::map(file)? };
+        #[cfg(not(windows))]
+        return Ok(Self { inner: mmap });
+        #[cfg(windows)]
+        return Ok(Self { inner: Some(mmap) });
+    }
+
+    fn empty() -> io::Result<Self> {
+        #[cfg(not(windows))]
+        return Ok(Self { inner: MmapMut::map_anon(0)?.make_read_only()? });
+        #[cfg(windows)]
+        return Ok(Self { inner: None });
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        #[cfg(not(windows))]
+        return &self.inner;
+        #[cfg(windows)]
+        return self.inner.as_deref().unwrap_or(&[]);
+    }
+
+    #[cfg(unix)]
+    fn advise_random(&self) {
+        let _ = self.inner.advise(Advice::Random);
+    }
+
+    #[cfg(unix)]
+    fn advise_will_need(&self, from: usize, len: usize) {
+        let _ = self.inner.advise_range(Advice::WillNeed, from, len);
+    }
+}
+
+/// Maps `file` when non-empty; Windows rejects mapping a zero-length file with `InvalidInput`.
+fn map_non_empty(file: &File) -> io::Result<Option<Mmap>> {
+    if file.metadata()?.len() == 0 {
+        return Ok(None);
+    }
+    #[expect(unsafe_code, reason = "read-only mmap of an immutable segment file")]
+    Ok(Some(unsafe { Mmap::map(file)? }))
+}
+
 impl SegmentSums {
     /// For files that are not checked.
     pub(crate) fn none() -> Self {
@@ -191,10 +251,9 @@ impl SegmentSums {
         let mut sums = Self::unknown(dir);
         match crate::own_file::open_read_regular(&dir.join(SUMS)) {
             Ok(file) => {
-                #[expect(unsafe_code, reason = "read-only mmap of an immutable segment file")]
-                let bytes = unsafe { Mmap::map(&file)? };
                 let wrong =
                     || Damaged(format!("{}/{SUMS} is damaged; {}", sums.segment, remedy(SUMS)));
+                let bytes = map_non_empty(&file)?.ok_or_else(wrong)?;
                 sums.files = Some(parse(&bytes).ok_or_else(wrong)?);
                 sums.recorded = Some(Arc::new(bytes));
             }
@@ -229,15 +288,14 @@ impl SegmentSums {
         let was_there = known.map_or(name != "docstore.dict", |known| known.len != NO_FILE);
         let mut missing = None;
         let mmap = match crate::own_file::open_read_regular(&path) {
-            #[expect(unsafe_code, reason = "read-only mmap of an immutable segment file")]
-            Ok(file) => unsafe { Mmap::map(&file)? },
+            Ok(file) => Backing::map(&file)?,
             Err(e) if e.kind() == io::ErrorKind::NotFound && was_there => {
                 let why = said(&self.segment, name, &self.damaged, "it is missing");
                 if name != DOCUMENTS && !comes_from_documents(name) {
                     return Err(why.into());
                 }
                 missing = Some(why);
-                MmapMut::map_anon(0)?.make_read_only()?
+                Backing::empty()?
             }
             Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
         };
@@ -256,7 +314,7 @@ impl SegmentSums {
             damaged: Arc::clone(&self.damaged),
             broken: missing,
         };
-        if file.broken.is_none() && known.is_some_and(|known| known.len != file.mmap.len() as u64) {
+        if file.broken.is_none() && known.is_some_and(|known| known.len != file.len() as u64) {
             let why = file.why("it has another length than was written");
             // Each block of documents is found and checked by itself.
             if name != DOCUMENTS {
@@ -382,8 +440,8 @@ pub(crate) fn write_sums(dir: &Path, blocks: &[u32]) -> io::Result<()> {
             }
             Err(e) => return Err(e),
         };
-        #[expect(unsafe_code, reason = "read-only mmap of a finished segment file")]
-        let bytes = unsafe { Mmap::map(&file)? };
+        let mapped = map_non_empty(&file)?;
+        let bytes: &[u8] = mapped.as_deref().unwrap_or(&[]);
         // Both in one pass, while a block is in the cache of the processor.
         let of_block = |block: &[u8]| {
             let pieces = if *name == DOCUMENTS { &[][..] } else { block };
@@ -411,7 +469,7 @@ pub(crate) fn write_sums(dir: &Path, blocks: &[u32]) -> io::Result<()> {
 
 /// A file of a segment in memory. Every read checks the pieces that no read before it has checked.
 pub(crate) struct Checked {
-    mmap: Mmap,
+    mmap: Backing,
     sums: Option<Sums>,
     segment: String,
     name: &'static str,
@@ -422,7 +480,7 @@ pub(crate) struct Checked {
 
 impl fmt::Debug for Checked {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}/{} ({} bytes)", self.segment, self.name, self.mmap.len())
+        write!(f, "{}/{} ({} bytes)", self.segment, self.name, self.len())
     }
 }
 
@@ -430,10 +488,14 @@ impl Checked {
     /// A file without checksums.
     #[cfg(test)]
     pub(crate) fn unchecked(path: &Path) -> io::Result<Self> {
-        #[expect(unsafe_code, reason = "read-only mmap of a file of a test")]
-        let mmap = unsafe { Mmap::map(&File::open(path)?)? };
+        let mmap = Backing::map(&File::open(path)?)?;
         let (segment, damaged) = ("a test".to_owned(), Arc::default());
         Ok(Self { mmap, sums: None, segment, name: "its file", damaged, broken: None })
+    }
+
+    #[inline]
+    fn bytes(&self) -> &[u8] {
+        self.mmap.as_slice()
     }
 
     pub(crate) const fn name(&self) -> &'static str {
@@ -441,16 +503,16 @@ impl Checked {
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.mmap.len()
+        self.bytes().len()
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.mmap.is_empty()
+        self.bytes().is_empty()
     }
 
     #[cfg(unix)]
     pub(crate) fn advise_random(&self) {
-        let _ = self.mmap.advise(Advice::Random);
+        self.mmap.advise_random();
     }
 
     /// Why nothing can be read from this file, or from a part of it.
@@ -477,7 +539,7 @@ impl Checked {
 
     #[inline]
     pub(crate) fn try_slice(&self, from: usize, len: usize) -> Result<&[u8], Damaged> {
-        let bytes = from.checked_add(len).and_then(|to| self.mmap.get(from..to));
+        let bytes = from.checked_add(len).and_then(|to| self.bytes().get(from..to));
         match bytes {
             Some(bytes) if self.was_right(from, len) => Ok(bytes),
             _ => self.check_slice(from, len),
@@ -496,7 +558,7 @@ impl Checked {
 
     #[inline(never)]
     fn check_slice(&self, from: usize, len: usize) -> Result<&[u8], Damaged> {
-        let bytes = from.checked_add(len).and_then(|to| self.mmap.get(from..to));
+        let bytes = from.checked_add(len).and_then(|to| self.bytes().get(from..to));
         let Some(bytes) = bytes else {
             return Err(match &self.broken {
                 Some(why) => why.clone(),
@@ -531,7 +593,7 @@ impl Checked {
     /// All bytes, of which only those are checked that a `slice` had before.
     #[inline]
     pub(crate) fn raw(&self) -> &[u8] {
-        &self.mmap
+        self.bytes()
     }
 
     /// Whether the `nth` block of `docstore.bin` is as it was written. `bytes` are what its checksum is of.
@@ -561,11 +623,12 @@ impl Checked {
             // The file is opened for reads in random places, which would wait for each page.
             let from = first * PIECE;
             let to = self.len().min(pieces.end * PIECE);
-            let _ = self.mmap.advise_range(Advice::WillNeed, from, to - from);
+            self.mmap.advise_will_need(from, to - from);
         }
+        let all = self.bytes();
         for piece in (first..pieces.end).filter(|&piece| !is_right(piece)) {
             let from = piece * PIECE;
-            let bytes = &self.mmap[from..self.len().min(from + PIECE)];
+            let bytes = &all[from..all.len().min(from + PIECE)];
             if Some(crc32fast::hash(bytes)) != sums.of_piece(piece) {
                 return Err(self.why(format_args!("bytes {from} to {}", from + bytes.len())));
             }
@@ -654,6 +717,9 @@ mod tests {
         assert_ne!(sum_of(&path).1, before.2);
         fs::remove_file(dir.join(SUMS)).unwrap();
         assert_eq!(whole_files(&dir).unwrap(), None);
+        fs::write(dir.join(SUMS), []).unwrap();
+        let err = SegmentSums::open(&dir).err().expect("empty sums.bin must fail");
+        assert!(err.to_string().contains("sums.bin is damaged"), "{err}");
         fs::remove_dir_all(&dir).unwrap();
     }
 }

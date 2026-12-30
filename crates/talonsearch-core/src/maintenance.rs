@@ -1851,11 +1851,18 @@ pub(crate) mod tests {
         // One whole frame of a batch whose next frame is about to fail.
         let mut wal = File::options().append(true).open(dir.0.join(WAL)).unwrap();
         wal.write_all(&frame).unwrap();
+        drop(wal);
         let opened_now = TalonEngine::open_read_only_live(&dir.0).unwrap();
         for reader in [&live, &opened_now] {
             assert_eq!((year(reader, 1), year(reader, 2)), (Some(1), Some(1)));
         }
-        wal.set_len(eng.snap.load().wal_offset).unwrap();
+        // Windows denies `set_len` on an append-only handle; reopen with write access to truncate.
+        File::options()
+            .write(true)
+            .open(dir.0.join(WAL))
+            .unwrap()
+            .set_len(eng.snap.load().wal_offset)
+            .unwrap();
         eng.upsert_live(doc(1, 3)).unwrap();
         for reader in [&live, &opened_now] {
             assert_eq!(year(reader, 1), Some(3));

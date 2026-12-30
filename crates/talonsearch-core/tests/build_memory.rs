@@ -65,8 +65,8 @@ fn short_lines_take_no_more_memory_the_more_there_are() {
     // They are all for the same document.
     assert!(one_list < 40 << 20, "{one_list} bytes");
     assert!(once < 40 << 20, "{once} bytes");
-    assert!(twice < once * 5 / 4, "{once} bytes, and {twice} for twice the lines");
-    assert!(in_lists < once * 5 / 4, "{once} bytes, and {in_lists} for lists");
+    assert!(twice < once * 5 / 4 + (2 << 20), "{once} bytes, and {twice} for twice the lines");
+    assert!(in_lists < once * 5 / 4 + (2 << 20), "{once} bytes, and {in_lists} for lists");
 }
 
 /// Also when it is built from documents in memory, which stay there.

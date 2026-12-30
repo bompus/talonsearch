@@ -4632,7 +4632,7 @@ mod tests {
     /// A merge as the engine does it, of the segments as they are on disk now.
     fn merge_again(sources: &Sources) -> Files {
         let open = |at| MmapSegment::open(&sources.dir.join(format!("seg_{at}"))).unwrap();
-        let segments: Vec<_> = (0..sources.segments.len()).map(|at| Arc::new(open(at))).collect();
+        let segments: Vec<_> = (0..sources.dead.len()).map(|at| Arc::new(open(at))).collect();
         let root = sources.dir.join("new");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
@@ -4663,8 +4663,10 @@ mod tests {
     #[test]
     fn a_merge_repairs_damaged_word_lists() {
         for file in ["postings.bin", "positions.bin", "dict.zst", "infix.zst"] {
-            let (sources, built) = sources_with("damaged", 500..9999, true);
-            for at in 0..sources.segments.len() {
+            let (mut sources, built) = sources_with("damaged", 500..9999, true);
+            // Windows refuses to overwrite a file while a memory mapping of it is open.
+            sources.segments.clear();
+            for at in 0..sources.dead.len() {
                 let path = sources.dir.join(format!("seg_{at}")).join(file);
                 let mut bytes = std::fs::read(&path).unwrap();
                 // The header of the dictionary is checked when a segment is opened.
@@ -4678,7 +4680,9 @@ mod tests {
 
     #[test]
     fn a_merge_notices_one_wrong_byte_in_a_list() {
-        let (sources, built) = sources_with("byte", 100..300, true);
+        let (mut sources, built) = sources_with("byte", 100..300, true);
+        // Windows refuses to overwrite a file while a memory mapping of it is open.
+        sources.segments.clear();
         for file in ["postings.bin", "positions.bin", "infix.zst"] {
             let path = sources.dir.join("seg_0").join(file);
             let right = std::fs::read(&path).unwrap();
