@@ -3497,6 +3497,8 @@ pub struct StoredSegment {
     docids_monotonic: bool,
     /// Where the documents are listed in the order of their IDs, when that is another order.
     docids_perm_offset: usize,
+    /// Set once the ID permutation has been checked on this mapping.
+    docids_perm_checked: AtomicBool,
     pub min_ext_id: u64,
     pub max_ext_id: u64,
     docstore_idx: MmapDocstoreIndex,
@@ -3942,6 +3944,7 @@ impl StoredSegment {
             docids_mode,
             docids_monotonic,
             docids_perm_offset: needed_docids_len,
+            docids_perm_checked: AtomicBool::new(docids_monotonic),
             min_ext_id,
             max_ext_id,
             docstore_idx,
@@ -3974,8 +3977,9 @@ impl StoredSegment {
     }
 
     /// Validates that every permutation entry in a non-monotonic `docids.bin` is `< doc_count`.
+    /// Cached per opened mapping so repeated `check_ids()` calls stay O(1).
     fn validate_docids_perm(&self) -> io::Result<()> {
-        if self.docids_monotonic {
+        if self.docids_monotonic || self.docids_perm_checked.load(Ordering::Acquire) {
             return Ok(());
         }
         let order_len = (self.meta.doc_count as usize) * 4;
@@ -3986,6 +3990,7 @@ impl StoredSegment {
                 return Err(self.docids.why("docids.bin permutation entry out of range").into());
             }
         }
+        self.docids_perm_checked.store(true, Ordering::Release);
         Ok(())
     }
 
