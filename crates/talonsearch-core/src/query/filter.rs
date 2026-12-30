@@ -28,7 +28,7 @@ fn build_filter_bitmap<'a>(
     ticks: &Ticks<'_>,
 ) -> Option<Cow<'a, RoaringBitmap>> {
     let built_in = build_built_in_bitmap(seg, filter, ticks);
-    let mut acc = if filter.own.is_empty() {
+    let acc = if filter.own.is_empty() {
         built_in
     } else {
         Some(Cow::Owned(own::segment::narrow(
@@ -38,13 +38,25 @@ fn build_filter_bitmap<'a>(
             ticks,
         )))
     };
-    if filter.any.is_empty() {
-        return acc;
+    if let Some(ref groups) = filter.any {
+        if !groups.is_empty() {
+            return narrow_any_groups(seg, acc, groups, ticks);
+        }
     }
+    acc
+}
+
+#[inline(never)]
+fn narrow_any_groups<'a>(
+    seg: &'a MmapSegment,
+    mut acc: Option<Cow<'a, RoaringBitmap>>,
+    groups: &[Vec<FilterSpec>],
+    ticks: &Ticks<'_>,
+) -> Option<Cow<'a, RoaringBitmap>> {
     if acc.as_ref().is_some_and(|bm| bm.is_empty()) {
         return acc;
     }
-    for group in &filter.any {
+    for group in groups {
         let mut group_bm = RoaringBitmap::new();
         let mut matches_all = false;
         for branch in group {
@@ -507,7 +519,7 @@ fn build_pure_exclusion_bitmap(
     filter: &FilterSpec,
     ticks: &Ticks<'_>,
 ) -> Option<RoaringBitmap> {
-    if !filter.any.is_empty() {
+    if filter.has_any() {
         return None;
     }
     let has_positive = filter.tenant_id.is_some()

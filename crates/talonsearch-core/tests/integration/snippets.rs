@@ -3336,4 +3336,46 @@ fn disjunctive_any_and_all_filters_work_across_l0_segments_and_validation() {
     let hits = shadow_eng.search(&sreq.into_search_request(shadow_eng.mapper()).unwrap()).unwrap();
     assert_eq!(hits.hits.len(), 1);
     assert_eq!(hits.hits[0].id, 1);
+
+    // 7. Facets ignore their own field in nested `all`/`any` just like flat filters while keeping `shop`.
+    let facet_counts = |filter_json: serde_json::Value| {
+        let body: talonsearch_core::SearchBody = serde_json::from_value(serde_json::json!({
+            "q": "handbook",
+            "filter": filter_json,
+            "facets": ["kind"]
+        }))
+        .unwrap();
+        let req = body.into_search_request(engine.mapper()).unwrap();
+        engine.search(&req).unwrap().counts.unwrap()
+    };
+    let flat_facets = facet_counts(serde_json::json!({ "shop": 1, "kind": "public" }));
+    let nested_facets =
+        facet_counts(serde_json::json!({ "shop": 1, "all": [{ "kind": "public" }] }));
+    assert_eq!(flat_facets, nested_facets);
+    // Must only count shop=1 docs (6 total across public/draft/archived), never shop=2 (doc 4).
+    let kind_sum: u64 = nested_facets["kind"].values.as_deref().unwrap().iter().map(|v| v.count).sum();
+    assert_eq!(kind_sum, 6);
+
+    // 8. HTTP sync body reader (`read_sync_body`) accepts `any`/`all` and preserves out-of-scope docs.
+    let sync_raw = serde_json::to_vec(&serde_json::json!({
+        "filter": { "any": [{ "shop": 2 }] }
+    }))
+    .unwrap();
+    let sync_scope = engine.mapper().read_sync_body(&sync_raw).unwrap();
+    let tok = engine.sync_begin(sync_scope).unwrap();
+    engine.sync_commit(&tok, true).unwrap();
+    assert!(engine.get_doc(4).unwrap().is_none(), "in-scope shop=2 doc removed on empty sync");
+    assert!(engine.get_doc(1).unwrap().is_some(), "out-of-scope shop=1 doc preserved");
+
+    // 9. Cross-index `sync_begin` / `sync_begin_held` rejects incompatible nested own fields without
+    // clobbering an active sync token.
+    let bad_scope = engine
+        .mapper()
+        .read_filter(serde_json::json!({ "any": [{ "owner": { "not": 1 } }] }))
+        .unwrap();
+    let active_tok = shadow_eng.sync_begin(talonsearch_core::FilterSpec::default()).unwrap();
+    assert!(shadow_eng.sync_begin(bad_scope.clone()).is_err());
+    assert!(shadow_eng.sync_begin_held(bad_scope).is_err());
+    // Prior active sync token on `shadow_eng` remains usable after rejected open.
+    shadow_eng.sync_abort(&active_tok).unwrap();
 }

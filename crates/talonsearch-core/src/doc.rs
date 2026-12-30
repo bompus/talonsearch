@@ -186,25 +186,46 @@ pub struct FilterSpec {
     pub own: Few<OwnFilter>,
     /// Disjunctive filter groups (`any` / `all`): each inner `Vec` is an `OR` group of branches,
     /// and every group must match (`AND` across groups and top-level predicates).
-    pub any: Vec<Vec<FilterSpec>>,
+    /// Boxed to keep `FilterSpec` compact on the common non-OR filter path.
+    pub any: Option<Box<Vec<Vec<FilterSpec>>>>,
 }
 
 impl FilterSpec {
+    /// Returns all disjunctive `OR` groups (empty slice when none).
+    #[inline]
+    pub(crate) fn any_groups(&self) -> &[Vec<FilterSpec>] {
+        self.any.as_deref().map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether this filter has at least one disjunctive group.
+    #[inline]
+    pub(crate) fn has_any(&self) -> bool {
+        self.any.as_deref().is_some_and(|g| !g.is_empty())
+    }
+
+    /// Appends one disjunctive `OR` group of branches.
+    pub fn push_any_group(&mut self, group: Vec<FilterSpec>) {
+        self.any.get_or_insert_with(|| Box::new(Vec::new())).push(group);
+    }
+
+    /// Appends several disjunctive `OR` groups.
+    pub fn extend_any_groups(&mut self, groups: impl IntoIterator<Item = Vec<FilterSpec>>) {
+        let mut iter = groups.into_iter().peekable();
+        if iter.peek().is_some() {
+            self.any.get_or_insert_with(|| Box::new(Vec::new())).extend(iter);
+        }
+    }
+
     /// The customer, when the filter allows only one.
     pub(crate) fn one_customer(&self) -> Option<u32> {
         let top = self.tenant_id.or_else(|| {
             let (first, others) = self.tenant_ids.as_deref()?.split_first()?;
             others.iter().all(|t| t == first).then_some(*first)
         });
-        top.or_else(|| {
-            self.any.iter().find_map(|group| {
-                let (first, rest) = group.split_first()?;
-                let customer = first.one_customer()?;
-                rest.iter()
-                    .all(|branch| branch.one_customer() == Some(customer))
-                    .then_some(customer)
-            })
-        })
+        if top.is_some() || self.any.is_none() {
+            return top;
+        }
+        one_customer_in_any(self.any_groups())
     }
 
     #[inline]
@@ -238,7 +259,7 @@ impl FilterSpec {
 
     /// Whether this filter constrains primary document IDs (at root or inside `any` branches).
     pub(crate) fn has_ids(&self) -> bool {
-        self.has_ids_local() || self.any.iter().any(|g| g.iter().any(Self::has_ids))
+        self.has_ids_local() || self.any_groups().iter().any(|g| g.iter().any(Self::has_ids))
     }
 
     pub(crate) fn has_ids_local(&self) -> bool {
@@ -267,7 +288,7 @@ impl FilterSpec {
         self.id_filter
             .as_deref()
             .is_some_and(|idf| idf.id_keys.is_some() || idf.exclude_id_keys.is_some())
-            || self.any.iter().any(|g| g.iter().any(Self::has_id_keys))
+            || self.any_groups().iter().any(|g| g.iter().any(Self::has_id_keys))
     }
 
     /// Re-hashes `text_id` filter keys for an index with `key`.
@@ -290,10 +311,12 @@ impl FilterSpec {
                 idf.exclude_ids = Some(hash(keys));
             }
         }
-        for group in &mut rehashed.any {
-            for branch in group {
-                if branch.has_id_keys() {
-                    *branch = branch.with_id_key(key).into_owned();
+        if let Some(ref mut groups) = rehashed.any {
+            for group in groups.iter_mut() {
+                for branch in group {
+                    if branch.has_id_keys() {
+                        *branch = branch.with_id_key(key).into_owned();
+                    }
                 }
             }
         }
@@ -302,17 +325,61 @@ impl FilterSpec {
 
     /// Whether it has no conditions but those on own fields (including nested `any` groups).
     pub(crate) fn has_only_own(&self) -> bool {
-        self.has_only_own_local() && self.any.is_empty()
+        self.has_only_own_local() && !self.has_any()
     }
 
     /// Whether it has no conditions but `tenant_id` and those on own fields (no `any` groups).
     pub(crate) fn has_only_customer_and_own(&self) -> bool {
-        self.has_only_customer_and_own_local() && self.any.is_empty()
+        self.has_only_customer_and_own_local() && !self.has_any()
     }
 
     /// Whether any part of this filter (top-level or nested inside `any`) needs segment roaring maps.
     pub(crate) fn needs_roaring(&self) -> bool {
-        self.needs_roaring_local() || self.any.iter().any(|g| g.iter().any(Self::needs_roaring))
+        self.needs_roaring_local() || (self.any.is_some() && any_needs_roaring(self.any_groups()))
+    }
+
+    /// Checks all own-field filters (root and nested `any` branches) against `fields`.
+    pub(crate) fn check_own_fields(&self, fields: &crate::own::OwnFields) -> Result<(), String> {
+        fields.check(&self.own)?;
+        for group in self.any_groups() {
+            for branch in group {
+                branch.check_own_fields(fields)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether any own-field predicate in this filter tree matches `pred`.
+    pub(crate) fn has_own_matching(&self, pred: &impl Fn(&OwnFilter) -> bool) -> bool {
+        self.own.iter().any(pred)
+            || self.any_groups().iter().any(|g| g.iter().any(|b| b.has_own_matching(pred)))
+    }
+
+    /// Returns a copy of this filter with all own-field predicates matching `drop_pred` removed.
+    /// Any disjunctive group containing a branch that becomes empty (unconstrained) is satisfied
+    /// for all documents and dropped, preserving all other predicates and customer restrictions.
+    pub(crate) fn without_own_matching(&self, drop_pred: &impl Fn(&OwnFilter) -> bool) -> Self {
+        let own = self.own.iter().filter(|f| !drop_pred(f)).cloned().collect();
+        let any = self.any.as_deref().and_then(|groups| {
+            let mut kept = Vec::new();
+            for group in groups {
+                let mut next_group = Vec::with_capacity(group.len());
+                let mut tautology = false;
+                for branch in group {
+                    let stripped = branch.without_own_matching(drop_pred);
+                    if stripped.is_empty() {
+                        tautology = true;
+                        break;
+                    }
+                    next_group.push(stripped);
+                }
+                if !tautology && !next_group.is_empty() {
+                    kept.push(next_group);
+                }
+            }
+            (!kept.is_empty()).then(|| Box::new(kept))
+        });
+        Self { own, any, ..self.clone() }
     }
 
     /// Steps of a search to look for the values of a document in the lists of this filter.
@@ -324,7 +391,7 @@ impl FilterSpec {
             idf.ids.as_ref().map_or(0, Vec::len) + idf.exclude_ids.as_ref().map_or(0, Vec::len)
         });
         let values = texts + self.tenant_ids.as_ref().map_or(0, Vec::len) + id_values;
-        let any_steps: u32 = self.any.iter().flat_map(|g| g.iter()).map(Self::steps).sum();
+        let any_steps = if self.any.is_some() { steps_in_any(self.any_groups()) } else { 0 };
         1 + (values / 256) as u32 + self.own.iter().map(OwnFilter::steps).sum::<u32>() + any_steps
     }
 
@@ -335,7 +402,7 @@ impl FilterSpec {
             && (self.own.is_empty()
                 || try_parse_extra(&doc.extra)
                     .is_some_and(|extra| self.own.iter().all(|own| own.passes(&extra))))
-            && self.any.iter().all(|group| group.iter().any(|branch| branch.matches_doc(doc)))
+            && (self.any.is_none() || matches_any_groups(self.any_groups(), doc))
     }
 
     /// The same without the conditions on own fields.
@@ -413,6 +480,30 @@ fn matches_id_filter(idf: &IdFilter, id: u64) -> bool {
         }
     }
     true
+}
+
+#[inline(never)]
+fn one_customer_in_any(groups: &[Vec<FilterSpec>]) -> Option<u32> {
+    groups.iter().find_map(|group| {
+        let (first, rest) = group.split_first()?;
+        let customer = first.one_customer()?;
+        rest.iter().all(|branch| branch.one_customer() == Some(customer)).then_some(customer)
+    })
+}
+
+#[inline(never)]
+fn any_needs_roaring(groups: &[Vec<FilterSpec>]) -> bool {
+    groups.iter().any(|g| g.iter().any(FilterSpec::needs_roaring))
+}
+
+#[inline(never)]
+fn steps_in_any(groups: &[Vec<FilterSpec>]) -> u32 {
+    groups.iter().flat_map(|g| g.iter()).map(FilterSpec::steps).sum()
+}
+
+#[inline(never)]
+fn matches_any_groups(groups: &[Vec<FilterSpec>], doc: &DocInput) -> bool {
+    groups.iter().all(|group| group.iter().any(|branch| branch.matches_doc(doc)))
 }
 
 /// How adjacent words in a text search (`q`) combine when no `AND`/`OR` operator is written.

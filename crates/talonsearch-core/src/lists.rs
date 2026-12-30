@@ -102,6 +102,12 @@ enum At<'a> {
     IdList,
     /// A value in a list, or next to one.
     Single(&'a str),
+    /// An `any` / `all` combinator array of nested filter objects.
+    CombinatorList(&'a str),
+    /// A nested filter object inside an `any` / `all` combinator.
+    CombinatorFilter,
+    /// Any JSON value inside a combinator branch (preserving duplicate-field detection).
+    CombinatorValue,
 }
 
 struct Reader<'a, const CAREFUL: bool> {
@@ -199,6 +205,25 @@ impl<'de, const CAREFUL: bool> Visitor<'de> for Reader<'_, CAREFUL> {
                 }
                 Ok(Value::Null)
             }
+            At::CombinatorList(name) => {
+                let mut part = Vec::new();
+                while let Some(value) = items.next_element_seed(self.child(At::CombinatorFilter))? {
+                    if part.len() >= 64 {
+                        return Err(self.wrong(format!(
+                            "filter has more than 64 branches across `any`/`all` (in `{name}`)"
+                        )));
+                    }
+                    part.push(value);
+                }
+                Ok(Value::Array(part))
+            }
+            At::CombinatorFilter | At::CombinatorValue => {
+                let mut part = Vec::new();
+                while let Some(value) = items.next_element_seed(self.child(At::CombinatorValue))? {
+                    part.push(value);
+                }
+                Ok(Value::Array(part))
+            }
             At::Field(name) | At::Named(name, _) => {
                 let mut part = Vec::new();
                 while let Some(value) = items.next_element_seed(self.child(At::Single(name)))? {
@@ -259,6 +284,33 @@ impl<'de, const CAREFUL: bool> Visitor<'de> for Reader<'_, CAREFUL> {
                 Ok(Value::Null)
             }
             At::IdList => Err(self.wrong("expected an array of IDs, got an object".to_owned())),
+            At::CombinatorList(_) | At::CombinatorValue => {
+                let mut out = Map::new();
+                while let Some(key) = fields.next_key::<String>()? {
+                    if out.contains_key(&key) {
+                        return Err(twice(&key));
+                    }
+                    let value = fields.next_value_seed(self.child(At::CombinatorValue))?;
+                    out.insert(key, value);
+                }
+                Ok(Value::Object(out))
+            }
+            At::CombinatorFilter => {
+                let mut out = Map::new();
+                while let Some(key) = fields.next_key::<String>()? {
+                    if out.contains_key(&key) {
+                        return Err(twice(&key));
+                    }
+                    let at = if (key == "any" || key == "all") && !self.mapper.has_filter(&key) {
+                        At::CombinatorList(&key)
+                    } else {
+                        At::CombinatorValue
+                    };
+                    let value = fields.next_value_seed(self.child(at))?;
+                    out.insert(key, value);
+                }
+                Ok(Value::Object(out))
+            }
             At::Named(name, _) | At::Single(name) => {
                 Err(self.wrong(format!("`{name}` cannot have an object here")))
             }
@@ -270,6 +322,9 @@ impl<'de, const CAREFUL: bool> Visitor<'de> for Reader<'_, CAREFUL> {
                     }
                     let at = match self.at {
                         At::Field(name) => At::Named(name, &key),
+                        _ if (key == "any" || key == "all") && !self.mapper.has_filter(&key) => {
+                            At::CombinatorList(&key)
+                        }
                         _ => At::Field(&key),
                     };
                     let value = fields.next_value_seed(self.child(at))?;
@@ -310,6 +365,9 @@ impl FilterSpec {
             join(&mut dst.exclude_ids, more_ids.exclude_ids);
             join(&mut dst.id_keys, more_ids.id_keys);
             join(&mut dst.exclude_id_keys, more_ids.exclude_id_keys);
+        }
+        if let Some(groups) = more.any {
+            self.extend_any_groups(*groups);
         }
         merge_filters(&mut self.own, more.own);
     }

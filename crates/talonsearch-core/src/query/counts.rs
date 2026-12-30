@@ -40,12 +40,12 @@ impl Matched {
 /// count when they are not those of the first.
 pub(super) fn searches(req: &SearchRequest) -> (Cow<'_, SearchRequest>, Option<SearchRequest>) {
     let is_counted = |filter: &OwnFilter| req.facets.iter().any(|c| c.field() == filter.field());
-    if !req.filter.own.iter().any(is_counted) {
+    if !req.filter.has_own_matching(&is_counted) {
         return (Cow::Borrowed(req), None);
     }
-    let own = req.filter.own.iter().filter(|filter| !is_counted(filter)).cloned().collect();
+    let filter = req.filter.without_own_matching(&is_counted);
     let wide = SearchRequest {
-        filter: FilterSpec { own, ..req.filter.clone() },
+        filter,
         sort_by: SortBy::IdAsc,
         sort: Few::NONE,
         after: Few::NONE,
@@ -155,17 +155,21 @@ pub(super) fn count(
         return None;
     }
     let clock = parts.first()?.clock;
-    let is_counted = |filter: &&OwnFilter| req.facets.iter().any(|c| c.field() == filter.field());
-    let filtered: Vec<&OwnFilter> = req.filter.own.iter().filter(is_counted).collect();
+    let is_counted = |filter: &OwnFilter| req.facets.iter().any(|c| c.field() == filter.field());
+    let any_has_counted =
+        req.filter.any_groups().iter().any(|g| g.iter().any(|b| b.has_own_matching(&is_counted)));
+    let filtered: Vec<&OwnFilter> = req.filter.own.iter().filter(|f| is_counted(f)).collect();
     let total_matched: u64 = found.iter().map(Matched::len).sum();
     // Unfiltered facets borrow `all` when no counted field is filtered; a single filtered field
     // also borrows `all` because excluding itself leaves no filters.
-    let need_all =
-        filtered.is_empty() || filtered.iter().all(|filter| filter.field() == filtered[0].field());
+    let need_all = !any_has_counted
+        && (filtered.is_empty()
+            || filtered.iter().all(|filter| filter.field() == filtered[0].field()));
     let all = need_all.then(|| sources(parts, found, &FilterSpec::default()));
-    // When at least one counted field is filtered, every counted field without its own filter
-    // shares the same narrowed set. Build it once and borrow it for all of them.
-    let has_unfiltered_facet = !filtered.is_empty()
+    // When at least one counted field is filtered at root (and none in `any`), every counted field
+    // without its own filter shares the same narrowed set.
+    let has_unfiltered_facet = !any_has_counted
+        && !filtered.is_empty()
         && req.facets.iter().any(|c| !filtered.iter().any(|f| f.field() == c.field()));
     let shared_narrowed = has_unfiltered_facet.then(|| {
         let own: Few<OwnFilter> = filtered.iter().map(|&filter| filter.clone()).collect();
@@ -173,7 +177,11 @@ pub(super) fn count(
     });
     let of_field = |wanted: &OwnCount| {
         let narrowed;
-        let sources = if filtered.is_empty() {
+        let sources = if any_has_counted {
+            let effective = req.filter.without_own_matching(&|f| f.field() == wanted.field());
+            narrowed = sources(parts, found, &effective);
+            &narrowed
+        } else if filtered.is_empty() {
             all.as_ref().unwrap()
         } else if !filtered.iter().any(|filter| filter.field() == wanted.field()) {
             shared_narrowed.as_ref().unwrap()

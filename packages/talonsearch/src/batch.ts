@@ -154,7 +154,10 @@ export function lacksValue(v: unknown): boolean {
   if (v instanceof Date) {
     return Number.isNaN(v.getTime());
   }
-  const inner = isPlainObject(v) ? Object.values(v) : [];
+  if (!isPlainObject(v) || Object.getOwnPropertyNames(v).length !== Object.keys(v).length) {
+    return true;
+  }
+  const inner = Object.values(v);
   return inner.length === 0 || inner.some(lacksValue);
 }
 
@@ -178,6 +181,9 @@ export function filterJson(entries: [string, unknown][]): { json: string; unset:
       throw new TypeError(noFilterValue(name));
     }
     if (Array.isArray(value) && value.some(lacksValue)) {
+      throw new TypeError(noFilterValue(name));
+    }
+    if (typeof value === "object" && value !== null && !Array.isArray(value) && lacksValue(value)) {
       throw new TypeError(noFilterValue(name));
     }
     const one = JSON.stringify({ [name]: value });

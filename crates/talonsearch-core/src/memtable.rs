@@ -290,7 +290,7 @@ impl<'a> TableFilter<'a> {
     pub(crate) fn new(table: &L0Inner, filter: &'a FilterSpec, ticks: &'a Ticks<'a>) -> Self {
         let own = if filter.own.is_empty() { Vec::new() } else { table.own.checks(filter, ticks) };
         let any = filter
-            .any
+            .any_groups()
             .iter()
             .map(|group| {
                 group.iter().map(|branch| TableFilter::new(table, branch, ticks)).collect()

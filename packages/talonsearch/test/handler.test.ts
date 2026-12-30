@@ -1044,7 +1044,7 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
       },
     });
 
-    // Caller passes its own `any` date gate; handler combines both via `all` instead of overwriting.
+    // Caller passes its own `any` date gate; handler keeps one `any` at root and puts the other under `all`.
     const okRes = await handler(
       new Request("http://localhost/search", {
         method: "POST",
@@ -1060,10 +1060,8 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     expect(okRes.status).toBe(200);
     expect(seenFilters).toHaveLength(1);
     expect(seenFilters[0]).toEqual({
-      all: [
-        { any: [{ visible_from: { exists: false } }, { visible_from: { max: "2026-06-01" } }] },
-        { any: [{ kind: "public" }, { kind: "draft", owner: 42 }] },
-      ],
+      any: [{ visible_from: { exists: false } }, { visible_from: { max: "2026-06-01" } }],
+      all: [{ any: [{ kind: "public" }, { kind: "draft", owner: 42 }] }],
     });
 
     // Caller cannot sneak an unpermitted field inside `any`.
@@ -1079,8 +1077,13 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     );
     expect(badFieldRes.status).toBe(400);
 
-    // Caller cannot send empty `any` or empty `{}` branch.
-    for (const badFilter of [{ any: [] }, { any: [{}] }, { all: [] }]) {
+    // Caller cannot send empty `any`, empty `{}` branch, or >64 branches.
+    for (const badFilter of [
+      { any: [] },
+      { any: [{}] },
+      { all: [] },
+      { any: Array.from({ length: 65 }, (_, i) => ({ owner: i })) },
+    ]) {
       const res = await handler(
         new Request("http://localhost/search", {
           method: "POST",
@@ -1090,5 +1093,151 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
       );
       expect(res.status).toBe(400);
     }
+
+    // Ordinary schema fields literally named `all` / `any`: authorization overrides caller values.
+    const shadowSeen: unknown[] = [];
+    const shadowHandler = createTalonHandler(
+      {
+        search(_q: string, opts?: { filter?: unknown }) {
+          shadowSeen.push(opts?.filter);
+          return { hits: [], total_hits: 0, total_hits_exact: true, took_ms: 0 };
+        },
+      },
+      {
+        filterFields: ["all", "any"],
+        authorize() {
+          return { all: [1], any: ["allowed"] };
+        },
+      },
+    );
+    const shadowRes = await shadowHandler(
+      new Request("http://localhost/search", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ q: "x", filter: { all: [2], any: ["other"] } }),
+      }),
+    );
+    expect(shadowRes.status).toBe(200);
+    expect(shadowSeen[0]).toEqual({ all: [1], any: ["allowed"] });
+
+    // Empty authorization `all: []` is never erased by caller's `all` (fails closed as 500).
+    const emptyAuthHandler = createTalonHandler(
+      {
+        search(_q: string, opts?: { filter?: { all?: unknown[] } }) {
+          if (Array.isArray(opts?.filter?.all) && opts.filter.all.length === 0) {
+            throw new Error("filter `all` must be a non-empty array of filter objects");
+          }
+          return { hits: [], total_hits: 0, total_hits_exact: true, took_ms: 0 };
+        },
+      },
+      {
+        filterFields: ["kind"],
+        authorize() {
+          return { all: [] };
+        },
+      },
+    );
+    const emptyAuthRes = await emptyAuthHandler(
+      new Request("http://localhost/search", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ q: "x", filter: { all: [{ kind: "public" }] } }),
+      }),
+    );
+    expect(emptyAuthRes.status).toBe(500);
+
+    // Hidden non-enumerable property inside nested branch is rejected by authorize, filterJson & syncFilter.
+    const hiddenBranch: Record<string, unknown> = { kind: "draft" };
+    Object.defineProperty(hiddenBranch, "shop", { value: 7, enumerable: false });
+    const hiddenHandler = createTalonHandler(mockBackend, {
+      filterFields: ["kind"],
+      authorize() {
+        return { any: [hiddenBranch] };
+      },
+    });
+    const hiddenRes = await hiddenHandler(
+      new Request("http://localhost/search", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ q: "x" }),
+      }),
+    );
+    expect(hiddenRes.status).toBe(500);
+
+    // Shared field in caller + nested authorize: bad caller returns 400; bad policy returns 500.
+    const checkShop = (f: unknown): void => {
+      if (!f || typeof f !== "object") {
+        return;
+      }
+      for (const [k, v] of Object.entries(f as Record<string, unknown>)) {
+        if (k === "shop" && typeof v !== "number") {
+          throw Object.assign(new Error("filter `shop` must be a whole number"), {
+            code: "invalid_request",
+          });
+        }
+        if ((k === "any" || k === "all") && Array.isArray(v)) {
+          v.forEach(checkShop);
+        }
+      }
+    };
+    const overlapBackend = {
+      search(_q: string, opts?: { filter?: unknown }) {
+        checkShop(opts?.filter);
+        return { hits: [], total_hits: 0, total_hits_exact: true, took_ms: 0 };
+      },
+    };
+    const validPolicyHandler = createTalonHandler(overlapBackend, {
+      filterFields: ["shop"],
+      authorize: () => ({ any: [{ shop: 7 }] }),
+    });
+    const badCallerRes = await validPolicyHandler(
+      new Request("http://localhost/search", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ q: "x", filter: { shop: "invalid" } }),
+      }),
+    );
+    expect(badCallerRes.status).toBe(400);
+
+    const badPolicyHandler = createTalonHandler(overlapBackend, {
+      filterFields: ["shop"],
+      authorize: () => ({ any: [{ shop: "invalid" }] }),
+    });
+    const badPolicyRes = await badPolicyHandler(
+      new Request("http://localhost/search", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ q: "x", filter: { shop: 7 } }),
+      }),
+    );
+    expect(badPolicyRes.status).toBe(500);
+
+    // Depth & branch budget preservation: 4-level caller `any` + 1-level auth `any` keeps depth 4 at root.
+    const deepSeen: unknown[] = [];
+    const deepHandler = createTalonHandler(
+      {
+        search(_q: string, opts?: { filter?: unknown }) {
+          deepSeen.push(opts?.filter);
+          return { hits: [], total_hits: 0, total_hits_exact: true, took_ms: 0 };
+        },
+      },
+      {
+        filterFields: ["kind", "owner"],
+        authorize: () => ({ any: [{ owner: 42 }] }),
+      },
+    );
+    const deepCaller = { any: [{ any: [{ any: [{ any: [{ kind: "public" }] }] }] }] };
+    const deepRes = await deepHandler(
+      new Request("http://localhost/search", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ q: "x", filter: deepCaller }),
+      }),
+    );
+    expect(deepRes.status).toBe(200);
+    expect(deepSeen[0]).toEqual({
+      any: deepCaller.any,
+      all: [{ any: [{ owner: 42 }] }],
+    });
   });
 });

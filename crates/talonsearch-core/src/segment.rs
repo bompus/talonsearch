@@ -3537,7 +3537,17 @@ fn filter_spec_approx_bytes(f: &FilterSpec) -> usize {
             b += s.len();
         }
     }
-    b + f.own.iter().map(own::OwnFilter::size).sum::<usize>()
+    let mut total = b + f.own.iter().map(own::OwnFilter::size).sum::<usize>();
+    if let Some(ref groups) = f.any {
+        total += std::mem::size_of::<Vec<Vec<FilterSpec>>>()
+            + groups.len() * std::mem::size_of::<Vec<FilterSpec>>();
+        for group in groups.iter() {
+            for branch in group {
+                total += filter_spec_approx_bytes(branch);
+            }
+        }
+    }
+    total
 }
 
 fn canonicalize_filter_key(filter: &FilterSpec) -> Cow<'_, FilterSpec> {
