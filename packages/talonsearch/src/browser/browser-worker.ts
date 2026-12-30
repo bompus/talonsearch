@@ -139,7 +139,25 @@ class Index {
       throw storageError(e, name);
     });
     this.#docs = docs;
-    this.#schema = schema ?? about.schema;
+    const keptSchema = parseSchemaObject(about.schema);
+    if (schema === undefined) {
+      this.#schema = about.schema;
+    } else if (keptSchema.require_customer_filter === true) {
+      const given = parseSchemaObject(schema);
+      if (given.require_customer_filter === false) {
+        docs.close();
+        throw failure(
+          "schema_changed",
+          `the kept index \`${name}\` was created with \`require_customer_filter\`; delete it to turn it off`,
+        );
+      }
+      this.#schema =
+        given.require_customer_filter === true
+          ? schema
+          : JSON.stringify({ ...given, require_customer_filter: true });
+    } else {
+      this.#schema = schema;
+    }
     await this.#ensureModuleForSchema(this.#schema);
     this.#others = new BroadcastChannel(`talonsearch:${name}`);
     this.#others.onmessage = () => this.#follow();
@@ -341,6 +359,16 @@ class Index {
         await kept.add(command, last);
       }
       if (last !== about.last || schema !== undefined) {
+        if (
+          schema !== undefined &&
+          parseSchemaObject(about.schema).require_customer_filter === true &&
+          parseSchemaObject(schema).require_customer_filter !== true
+        ) {
+          throw failure(
+            "schema_changed",
+            `the kept index \`${this.#name}\` was created with \`require_customer_filter\`; delete it to turn it off`,
+          );
+        }
         kept.setAbout({ ...about, last, schema: schema ?? about.schema });
       }
       await kept.finished;
@@ -561,6 +589,18 @@ class Index {
       : e instanceof DOMException || e instanceof Gone
         ? storageError(e, this.#name ?? "")
         : (e as Error);
+  }
+}
+
+function parseSchemaObject(raw: string | undefined): Record<string, unknown> {
+  if (!raw) {
+    return {};
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return typeof parsed === "object" && parsed !== null ? (parsed as Record<string, unknown>) : {};
+  } catch {
+    return {};
   }
 }
 

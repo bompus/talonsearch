@@ -1334,6 +1334,56 @@ def main() -> int:
         with TalonNativeIndex.open_or_create(path) as idx:
             assert idx.get_doc(1) == {"nr": 1, "name": "Cup", "live": True}
 
+        # Schema-enforced require_customer_filter: row-ID lookups (present and absent, with and
+        # without MATCH) and LIMIT 0 must refuse unscoped queries while allowing scoped ones.
+        strict_path = Path(tmp) / "strict_tenant"
+        strict_schema = {
+            "fields": {"title": "title", "shop": "customer"},
+            "require_customer_filter": True,
+        }
+        with TalonNativeIndex.open_or_create(strict_path, schema=strict_schema) as idx:
+            idx.upsert([
+                {"id": 1, "title": "enamel mug", "shop": 7},
+                {"id": 2, "title": "ceramic mug", "shop": 8},
+            ])
+        con4 = connect()
+        con4.execute(f"CREATE VIRTUAL TABLE strict USING talonsearch(path='{strict_path}')")
+        for bad_sql in (
+            "SELECT rowid FROM strict WHERE rowid = 1",
+            "SELECT rowid FROM strict WHERE rowid = 999",
+            "SELECT rowid FROM strict WHERE strict MATCH 'mug' AND rowid = 1",
+            "SELECT rowid FROM strict WHERE strict MATCH 'mug' AND rowid = 999",
+            "SELECT rowid FROM strict WHERE strict MATCH 'mug'",
+            "SELECT rowid FROM strict LIMIT 1",
+        ):
+            try:
+                con4.execute(bad_sql).fetchall()
+            except sqlite3.Error as e:
+                assert "require_customer_filter" in str(e) and "`shop`" in str(e), (bad_sql, e)
+            else:
+                raise AssertionError(f"unscoped query should fail: {bad_sql}")
+
+        assert con4.execute("SELECT rowid FROM strict WHERE rowid = 1 AND shop = 7").fetchall() == [(1,)]
+        assert con4.execute("SELECT rowid FROM strict WHERE rowid = 1 AND shop = 8").fetchall() == []
+        assert con4.execute("SELECT rowid FROM strict WHERE rowid = 999 AND shop = 7").fetchall() == []
+        assert con4.execute(
+            "SELECT rowid FROM strict WHERE strict MATCH 'mug' AND rowid = 1 AND shop = 7"
+        ).fetchall() == [(1,)]
+        assert con4.execute(
+            "SELECT rowid FROM strict WHERE strict MATCH 'mug' AND rowid = 1 AND shop = 8"
+        ).fetchall() == []
+        assert con4.execute(
+            "SELECT rowid FROM strict WHERE strict MATCH 'mug' AND rowid = 999 AND shop = 7"
+        ).fetchall() == []
+        assert con4.execute(
+            "SELECT rowid FROM strict WHERE strict MATCH 'mug' AND shop = 7"
+        ).fetchall() == [(1,)]
+        assert con4.execute(
+            """SELECT rowid FROM strict WHERE strict MATCH 'mug' AND filter = '{"shop":[7,8]}' ORDER BY rowid"""
+        ).fetchall() == [(1,), (2,)]
+        assert con4.execute("SELECT rowid FROM strict WHERE shop = 7 LIMIT 0").fetchall() == []
+        con4.close()
+
     print(f"SQLite extension tests passed ({ver})")
     return 0
 

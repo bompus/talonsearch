@@ -736,6 +736,64 @@ describe.each(wanted)("%s", (name) => {
     expect(hits).toEqual({ firstHits: [1], secondHits: [1] });
   });
 
+  test("preserves require_customer_filter when reopening a kept browser index", async () => {
+    const page = await tab();
+    const out = await page.evaluate(async () => {
+      const said = (call: Promise<unknown>) => call.then(() => "ok", String);
+      const fields = { title: "title", shop: "customer" } as const;
+      const first = await window.T.openOrCreate("strict_kept", {
+        schema: { fields, require_customer_filter: true },
+      });
+      await first.upsert([
+        { id: 1, title: "enamel mug", shop: 7 },
+        { id: 2, title: "ceramic mug", shop: 8 },
+      ]);
+      first.close();
+
+      // Reopen with just the original fields (omitting require_customer_filter): must stay strict.
+      const withFields = await window.T.openOrCreate("strict_kept", {
+        schema: { fields },
+      });
+      const fieldsUnscoped = await said(withFields.search("mug"));
+      const fieldsScoped = (await withFields.search("mug", { filter: { shop: 7 } })).hits.map(
+        (h) => h.id,
+      );
+      withFields.close();
+
+      // Explicit downgrade attempt must be rejected before persisting.
+      const downgradeErr = await window.T.openOrCreate("strict_kept", {
+        schema: { fields, require_customer_filter: false },
+      }).then(
+        () => "ok",
+        (e: unknown) => {
+          const err = e as Error & { code?: string };
+          return `${err.code}: ${err.message}`;
+        },
+      );
+
+      // Reopen without a schema: stored schema must still enforce require_customer_filter.
+      const withoutSchema = await window.T.openOrCreate("strict_kept");
+      const noSchemaUnscoped = await said(withoutSchema.search("mug"));
+      const noSchemaScoped = (await withoutSchema.search("mug", { filter: { shop: 8 } })).hits.map(
+        (h) => h.id,
+      );
+      withoutSchema.close();
+      await window.T.deleteIndex("strict_kept");
+      return {
+        fieldsUnscoped,
+        fieldsScoped,
+        downgradeErr,
+        noSchemaUnscoped,
+        noSchemaScoped,
+      };
+    });
+    expect(out.fieldsUnscoped).toContain("require_customer_filter");
+    expect(out.fieldsScoped).toEqual([1]);
+    expect(out.downgradeErr).toContain("schema_changed");
+    expect(out.noSchemaUnscoped).toContain("require_customer_filter");
+    expect(out.noSchemaScoped).toEqual([2]);
+  });
+
   test("complete checks past high-frequency non-completing stems in WASM", async () => {
     const page = await tab();
     const completions = await page.evaluate(async () => {

@@ -595,11 +595,8 @@ pub fn run_search_fast(
     let refused =
         |e: String| said(Answer::err_code("invalid_request", spelling_hint(&e).unwrap_or(e)));
     *out_total = 0;
-    if limit == 0 || out_ids.is_empty() || out_scores.is_empty() {
-        return Ok(0);
-    }
-    let lim = (limit as usize).clamp(1, FAST_MAX_LIMIT).min(out_ids.len()).min(out_scores.len());
-    let mut req = parse_query_for(q_str, lim, engine.mapper());
+    let lim = (limit as usize).min(FAST_MAX_LIMIT).min(out_ids.len()).min(out_scores.len());
+    let mut req = parse_query_for(q_str, lim.max(1), engine.mapper());
     req.need_exact_total = (flags & FLAG_EXACT_TOTAL) != 0;
     req.enable_proximity_boost = (flags & FLAG_PROXIMITY_BOOST) != 0;
     req.typed_words_first = (flags & FLAG_TYPED_WORDS_OFF != 0).then_some(false);
@@ -620,7 +617,11 @@ pub fn run_search_fast(
         }
         req.filter.tenant_id = Some(customer);
     }
+    engine.schema().check_customer_filter(&req.filter).map_err(|e| said(unanswered(e)))?;
     req.check_size().map_err(refused)?;
+    if lim == 0 {
+        return Ok(0);
+    }
     let resp = engine.search(&req).map_err(|e| said(unanswered(e)))?;
     *out_total = resp.total_hits;
     let n = resp.hits.len().min(lim);

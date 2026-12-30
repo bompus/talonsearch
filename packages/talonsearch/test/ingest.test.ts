@@ -191,6 +191,47 @@ describe("mapped documents, update and sync", () => {
     expect(() => TalonNativeIndex.fromConfig("nope", { config })).toThrow("it has products");
   });
 
+  test("fromConfig readOnly enforces require_customer_filter mismatch and recovers after rebuild", () => {
+    const dir = path.join(tmpDir, "strict_cfg");
+    fs.mkdirSync(dir, { recursive: true });
+    const config = path.join(dir, "talonsearch.json");
+    const openCfg = {
+      data_dir: "embedded",
+      indexes: {
+        shops: { fields: { name: "title", shop: "customer" } },
+      },
+    };
+    fs.writeFileSync(config, JSON.stringify(openCfg));
+    type ShopDoc = { id: number; name: string; shop: number };
+    {
+      using writer = TalonNativeIndex.fromConfig<ShopDoc>("shops", { config });
+      writer.upsert({ id: 1, name: "Mug", shop: 7 });
+    }
+    const strictCfg = {
+      data_dir: "embedded",
+      indexes: {
+        shops: { fields: { name: "title", shop: "customer" }, require_customer_filter: true },
+      },
+    };
+    fs.writeFileSync(config, JSON.stringify(strictCfg));
+    expect(() => TalonNativeIndex.fromConfig("shops", { config, readOnly: true })).toThrow(
+      "without `require_customer_filter`",
+    );
+
+    // Rebuild index with strict schema and verify readOnly open now succeeds and enforces filtering.
+    fs.rmSync(path.join(dir, "embedded", "shops"), { recursive: true, force: true });
+    {
+      using writer = TalonNativeIndex.fromConfig<ShopDoc>("shops", { config });
+      writer.upsert([
+        { id: 1, name: "Mug", shop: 7 },
+        { id: 2, name: "Mug", shop: 8 },
+      ]);
+      using reader = TalonNativeIndex.fromConfig<ShopDoc>("shops", { config, readOnly: true });
+      expect(() => reader.search("mug")).toThrow("require_customer_filter");
+      expect(reader.search("mug", { filter: { shop: 7 } }).hits.map((h) => h.id)).toEqual([1]);
+    }
+  });
+
   test("TALONSEARCH_LIB_PATH must name a library that exists", () => {
     const before = process.env["TALONSEARCH_LIB_PATH"];
     const missing = path.join(tmpDir, "missing.so");

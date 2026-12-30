@@ -274,9 +274,21 @@ class TalonNativeIndex:
             if not data_dir:
                 raise RuntimeError(f"environment variable {variable} is not set")
         index_dir = Path(config).parent / data_dir / name
-        if read_only:
-            return cls.open_read_only_live(index_dir, lib_path=lib_path)
         schema = {k: v for k, v in indexes[name].items() if k != "source"}
+        if read_only:
+            idx = cls.open_read_only_live(index_dir, lib_path=lib_path)
+            if schema.get("require_customer_filter") is True:
+                try:
+                    strict = bool((idx.stats().get("schema") or {}).get("require_customer_filter"))
+                except Exception:
+                    idx.close()
+                    raise
+                if not strict:
+                    idx.close()
+                    raise RuntimeError(
+                        f"index '{index_dir}' was created without `require_customer_filter`; rebuild it to change it"
+                    )
+            return idx
         return cls.open_or_create(index_dir, schema=schema, lib_path=lib_path)
 
     @classmethod

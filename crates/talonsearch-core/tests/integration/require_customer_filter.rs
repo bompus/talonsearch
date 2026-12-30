@@ -358,3 +358,70 @@ fn several_indexes_and_command_layer_enforce_require_customer_filter() {
     let direct = IndexSchema { fields, require_customer_filter: true, ..IndexSchema::default() };
     assert!(direct.validate().is_ok());
 }
+
+#[test]
+fn public_execute_search_multi_enforces_require_customer_filter() {
+    use std::sync::Arc;
+    use talonsearch_core::memtable::L0Memtable;
+    use talonsearch_core::query::{execute_search_multi, execute_search_multi_unclamped};
+    use talonsearch_core::segment::{MmapSegment, SegmentTombstones};
+
+    let dir = TempDir::of("req_cust", "exec_multi", false);
+    let schema = strict_schema();
+    let docs = talonsearch_core::DocMapper::new(&schema)
+        .parse_docs(
+            br#"[
+                {"id": 1, "title": "enamel mug", "brand": "Acme", "shop": 7},
+                {"id": 2, "title": "ceramic mug", "brand": "Acme", "shop": 8}
+            ]"#,
+        )
+        .unwrap();
+    let idx_dir = dir.0.join("idx");
+    let (eng, _) =
+        TalonEngine::build_from_docs_with_schema(&docs, &idx_dir, schema.clone(), 1).unwrap();
+    drop(eng);
+    let seg = Arc::new(MmapSegment::open(&idx_dir.join("seg_1")).unwrap());
+    let (l0, _, _) = L0Memtable::open_with_mode(None, true, 0, &schema, [6.0, 3.0, 40.0]).unwrap();
+    let tombstones = [SegmentTombstones::empty()];
+
+    let unscoped = SearchRequest {
+        query: QueryKind::Terms {
+            terms: vec!["mug".into()],
+            require_all: false,
+            field_mask: FieldMask::default(),
+            highlight: false,
+        },
+        ..SearchRequest::default()
+    };
+    assert_required_err(
+        "execute_search_multi",
+        execute_search_multi(&[Arc::clone(&seg)], &tombstones, &l0, &schema, &unscoped, false)
+            .unwrap_err(),
+    );
+    assert_required_err(
+        "execute_search_multi_unclamped",
+        execute_search_multi_unclamped(
+            &[Arc::clone(&seg)],
+            &tombstones,
+            &l0,
+            &schema,
+            &unscoped,
+            false,
+        )
+        .unwrap_err(),
+    );
+
+    let scoped = SearchRequest {
+        filter: FilterSpec { tenant_id: Some(7), ..FilterSpec::default() },
+        ..unscoped
+    };
+    let r1 = execute_search_multi(&[Arc::clone(&seg)], &tombstones, &l0, &schema, &scoped, false)
+        .unwrap();
+    assert_eq!(r1.hits.len(), 1);
+    assert_eq!(r1.hits[0].id, 1);
+
+    let r2 =
+        execute_search_multi_unclamped(&[seg], &tombstones, &l0, &schema, &scoped, false).unwrap();
+    assert_eq!(r2.hits.len(), 1);
+    assert_eq!(r2.hits[0].id, 1);
+}

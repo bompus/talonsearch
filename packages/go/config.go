@@ -58,9 +58,30 @@ func OpenFromConfig(name, configPath string) (*TalonNativeIndex, error) {
 
 // OpenReadOnlyFromConfig opens an index that a server or another process writes to.
 func OpenReadOnlyFromConfig(name, configPath string) (*TalonNativeIndex, error) {
-	dir, _, err := readIndexConfig(name, configPath)
+	dir, schemaRaw, err := readIndexConfig(name, configPath)
 	if err != nil {
 		return nil, err
 	}
-	return OpenReadOnlyLive(dir, nil)
+	var cfgSchema struct {
+		RequireCustomerFilter bool `json:"require_customer_filter"`
+	}
+	if err := json.Unmarshal(schemaRaw, &cfgSchema); err != nil {
+		return nil, err
+	}
+	idx, err := OpenReadOnlyLive(dir, nil)
+	if err != nil {
+		return nil, err
+	}
+	if cfgSchema.RequireCustomerFilter {
+		stats, err := idx.Stats()
+		if err != nil {
+			idx.Close()
+			return nil, err
+		}
+		if !stats.Schema.RequireCustomerFilter {
+			idx.Close()
+			return nil, fmt.Errorf("index '%s' was created without `require_customer_filter`; rebuild it to change it", dir)
+		}
+	}
+	return idx, nil
 }

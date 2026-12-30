@@ -364,6 +364,63 @@ func TestOpenFromConfig(t *testing.T) {
 	}
 }
 
+func TestOpenReadOnlyFromConfigRequireCustomerFilter(t *testing.T) {
+	dir := t.TempDir()
+	config := filepath.Join(dir, "talonsearch.json")
+	openCfg := `{"data_dir": "data", "indexes": {"shops": {"fields": {"name": "title", "shop": "customer"}}}}`
+	if err := os.WriteFile(config, []byte(openCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writer, err := OpenFromConfig("shops", config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := writer.Upsert(map[string]any{"id": 1, "name": "Mug", "shop": 7}); err != nil {
+		writer.Close()
+		t.Fatal(err)
+	}
+	writer.Close()
+
+	strictCfg := `{"data_dir": "data", "indexes": {"shops": {"fields": {"name": "title", "shop": "customer"}, "require_customer_filter": true}}}`
+	if err := os.WriteFile(config, []byte(strictCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := OpenReadOnlyFromConfig("shops", config); err == nil {
+		r.Close()
+		t.Fatal("expected OpenReadOnlyFromConfig to reject index built without require_customer_filter")
+	} else if !strings.Contains(err.Error(), "without `require_customer_filter`") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// Rebuild with strict schema and confirm OpenReadOnlyFromConfig succeeds and enforces customer filter.
+	if err := os.RemoveAll(filepath.Join(dir, "data", "shops")); err != nil {
+		t.Fatal(err)
+	}
+	strictWriter, err := OpenFromConfig("shops", config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer strictWriter.Close()
+	if _, err := strictWriter.Upsert([]map[string]any{
+		{"id": 1, "name": "Mug", "shop": 7},
+		{"id": 2, "name": "Mug", "shop": 8},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := OpenReadOnlyFromConfig("shops", config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reader.Close()
+	if _, err := reader.Search("mug", nil); err == nil || !strings.Contains(err.Error(), "require_customer_filter") {
+		t.Fatalf("expected unscoped search to fail, got %v", err)
+	}
+	res, err := reader.Search("mug", &SearchOptions{Filter: Filter{"shop": 7}})
+	if err != nil || len(res.Hits) != 1 || res.Hits[0].ID != 1 {
+		t.Fatalf("scoped search got %+v err=%v", res, err)
+	}
+}
+
 func TestOpenFromConfigDropsNoSetting(t *testing.T) {
 	open := func(settings string) (*TalonNativeIndex, error) {
 		config := filepath.Join(t.TempDir(), "talonsearch.json")

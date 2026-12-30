@@ -760,6 +760,7 @@ pub(crate) fn execute_spelled(
     keys: bool,
     unclamped: bool,
 ) -> io::Result<SearchResponse> {
+    schema.check_customer_filter(&req.filter)?;
     typed::check(schema, req)?;
     // No text says what a combined search in JSON does.
     let has_text = req.typed.is_some() || !matches!(req.query, QueryKind::Combined { .. });

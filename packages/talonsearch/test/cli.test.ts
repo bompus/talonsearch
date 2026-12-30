@@ -1181,4 +1181,50 @@ describe("rebuild", () => {
     expect(fs.readFileSync(path.join(data, "b", "letters.txt"), "utf8")).toBe("mine");
     expect(run(dir, ["import", "a", "a.jsonl", "--rebuild"]).err).toContain("only works with");
   });
+
+  test("search and ids refuse a non-strict index when config sets require_customer_filter, then recover after rebuild", () => {
+    const dir = project("strict_cli", {
+      indexes: { shops: { fields: { name: "title", shop: "customer" } } },
+    });
+    const docs = path.join(dir, "shops.jsonl");
+    fs.writeFileSync(
+      docs,
+      '{"id":1,"name":"enamel mug","shop":7}\n{"id":2,"name":"ceramic mug","shop":8}\n',
+    );
+    expect(run(dir, ["import", "shops", "shops.jsonl"]).code).toBe(0);
+
+    // Enable require_customer_filter in config without rebuilding yet: CLI reads must refuse.
+    fs.writeFileSync(
+      path.join(dir, "talonsearch.json"),
+      JSON.stringify({
+        indexes: {
+          shops: { fields: { name: "title", shop: "customer" }, require_customer_filter: true },
+        },
+      }),
+    );
+    const reqFile = path.join(dir, "req.json");
+    fs.writeFileSync(reqFile, '{"q":"mug","filter":{"shop":7}}');
+    for (const cmd of [
+      ["search", "shops", "mug"],
+      ["search", "shops", "--request", reqFile],
+      ["ids", "shops", "mug"],
+      ["ids", "shops", "--request", reqFile],
+    ]) {
+      const r = run(dir, cmd);
+      expect(r.code).not.toBe(0);
+      expect(r.err).toContain("without `require_customer_filter`");
+    }
+
+    // Rebuild index with strict schema: unscoped CLI reads are rejected, scoped --request succeeds.
+    fs.rmSync(path.join(dir, "talonsearch-data", "shops"), { recursive: true, force: true });
+    expect(run(dir, ["import", "shops", "shops.jsonl"]).code).toBe(0);
+    expect(run(dir, ["search", "shops", "mug"]).err).toContain("require_customer_filter");
+    expect(run(dir, ["ids", "shops", "mug"]).err).toContain("require_customer_filter");
+    const searched = run(dir, ["search", "shops", "--request", reqFile]);
+    expect(searched.code).toBe(0);
+    expect(searched.json.hits.map((h: { id: number }) => h.id)).toEqual([1]);
+    const ids = run(dir, ["ids", "shops", "--request", reqFile]);
+    expect(ids.code).toBe(0);
+    expect(ids.out.trim()).toBe("1");
+  });
 });

@@ -162,10 +162,25 @@ final class TalonNativeIndex
         }
         $absolute = preg_match('#^(/|\\\\|[A-Za-z]:)#', $dataDir) === 1;
         $dir = ($absolute ? $dataDir : dirname($config) . '/' . $dataDir) . '/' . $name;
-        if ($readOnly) {
-            return self::openReadOnlyLive($dir, $libPath);
-        }
         unset($schema['source']);
+        if ($readOnly) {
+            $index = self::openReadOnlyLive($dir, $libPath);
+            if (($schema['require_customer_filter'] ?? false) === true) {
+                try {
+                    $strict = (bool) ($index->stats()['schema']['require_customer_filter'] ?? false);
+                } catch (\Throwable $e) {
+                    $index->close();
+                    throw $e;
+                }
+                if (!$strict) {
+                    $index->close();
+                    throw new RuntimeException(
+                        "index '{$dir}' was created without `require_customer_filter`; rebuild it to change it",
+                    );
+                }
+            }
+            return $index;
+        }
         return self::openOrCreate($dir, $schema, $libPath);
     }
 

@@ -1109,10 +1109,7 @@ unsafe extern "C" fn x_filter(
                 }
                 TAG_LIMIT => {
                     // A negative limit means none.
-                    match (a.value_int64)(val) {
-                        0 => return SQLITE_OK,
-                        v => pushed_limit = usize::try_from(v).ok(),
-                    }
+                    pushed_limit = usize::try_from((a.value_int64)(val)).ok();
                 }
                 TAG_OFFSET => {
                     // A negative offset means none.
@@ -1120,6 +1117,14 @@ unsafe extern "C" fn x_filter(
                 }
                 _ => {}
             }
+        }
+
+        if let Err(e) = vt.engine.schema().check_customer_filter(&filter) {
+            set_vtab_err(a, cur.base.pVtab, &e.to_string());
+            return SQLITE_ERROR;
+        }
+        if pushed_limit == Some(0) {
+            return SQLITE_OK;
         }
 
         if (idx_num & IDX_BY_ROWID) != 0 {

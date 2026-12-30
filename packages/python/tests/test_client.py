@@ -2,6 +2,7 @@ import itertools
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -177,6 +178,30 @@ class TalonPythonClientTest(unittest.TestCase):
                     self.assertEqual(reader.get_doc(1)["price"], 3)
             with self.assertRaisesRegex(KeyError, "it has products"):
                 TalonNativeIndex.from_config("nope", config=config)
+
+            # Read-only config open refuses mismatch when require_customer_filter is enabled, and recovers after rebuild.
+            config.write_text(
+                '{"data_dir": "strict_data", "indexes": {"shops": {"fields": {"name": "title", "shop": "customer"}}}}'
+            )
+            with TalonNativeIndex.from_config("shops", config=config) as idx:
+                idx.upsert({"id": 1, "name": "Mug", "shop": 7})
+            config.write_text(
+                '{"data_dir": "strict_data", "indexes": {"shops": {"fields": {"name": "title", "shop": "customer"}, "require_customer_filter": true}}}'
+            )
+            with self.assertRaisesRegex(RuntimeError, "without `require_customer_filter`"):
+                TalonNativeIndex.from_config("shops", config=config, read_only=True)
+            shutil.rmtree(Path(tmp) / "strict_data" / "shops")
+            with TalonNativeIndex.from_config("shops", config=config) as idx:
+                idx.upsert([{"id": 1, "name": "Mug", "shop": 7}, {"id": 2, "name": "Mug", "shop": 8}])
+                with TalonNativeIndex.from_config(
+                    "shops", config=config, read_only=True
+                ) as reader:
+                    with self.assertRaisesRegex(RuntimeError, "require_customer_filter"):
+                        reader.search("mug")
+                    self.assertEqual(
+                        [h["id"] for h in reader.search("mug", filter={"shop": 7})["hits"]],
+                        [1],
+                    )
 
             config.write_text('{"data_dir": "${TALON_TEST_DIR}", "indexes": {"products": {}}}')
             for env in ({}, {"TALON_TEST_DIR": ""}):

@@ -680,6 +680,48 @@ try {
             $reader->close();
             $fromConfig->close();
 
+            $strictCfg = $tmpDir . '/strict.json';
+            file_put_contents($strictCfg, '{"data_dir": "strict_data", "indexes": {"shops": {"fields": {"name": "title", "shop": "customer"}}}}');
+            $openShops = TalonNativeIndex::fromConfig('shops', $strictCfg);
+            $openShops->upsert(['id' => 1, 'name' => 'Mug', 'shop' => 7]);
+            $openShops->close();
+            file_put_contents($strictCfg, '{"data_dir": "strict_data", "indexes": {"shops": {"fields": {"name": "title", "shop": "customer"}, "require_customer_filter": true}}}');
+            try {
+                TalonNativeIndex::fromConfig('shops', $strictCfg, true);
+                assertTrue(false, 'fromConfig readOnly must reject require_customer_filter mismatch');
+            } catch (RuntimeException $e) {
+                assertTrue(str_contains($e->getMessage(), 'without `require_customer_filter`'), $e->getMessage());
+            }
+            $rmTree = static function (string $path) use (&$rmTree): void {
+                if (!file_exists($path)) {
+                    return;
+                }
+                if (is_dir($path)) {
+                    foreach (scandir($path) ?: [] as $entry) {
+                        if ($entry !== '.' && $entry !== '..') {
+                            $rmTree($path . '/' . $entry);
+                        }
+                    }
+                    rmdir($path);
+                } else {
+                    unlink($path);
+                }
+            };
+            $rmTree($tmpDir . '/strict_data/shops');
+            $strictShops = TalonNativeIndex::fromConfig('shops', $strictCfg);
+            $strictShops->upsert([['id' => 1, 'name' => 'Mug', 'shop' => 7], ['id' => 2, 'name' => 'Mug', 'shop' => 8]]);
+            $strictReader = TalonNativeIndex::fromConfig('shops', $strictCfg, true);
+            try {
+                $strictReader->search('mug');
+                assertTrue(false, 'strict readOnly reader must reject unscoped search');
+            } catch (RuntimeException $e) {
+                assertTrue(str_contains($e->getMessage(), 'require_customer_filter'), $e->getMessage());
+            }
+            $scopedHits = $strictReader->search('mug', ['filter' => ['shop' => 7]])['hits'];
+            assertTrue(count($scopedHits) === 1 && $scopedHits[0]['id'] === 1, 'strict readOnly scoped search');
+            $strictReader->close();
+            $strictShops->close();
+
             $refusalOf = static function (callable $call): string {
                 try {
                     $call();

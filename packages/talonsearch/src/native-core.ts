@@ -824,9 +824,26 @@ export function nativeIndexClass(
       checkIndexOptions("fromConfig", opts, ["config", "readOnly", "libPath"]);
       const { dir, schema } = readIndexConfig(name, opts?.config);
       const libPath = opts?.libPath;
-      return opts?.readOnly
-        ? TalonNativeIndex.openReadOnlyLive<D, Id>(dir, { libPath })
-        : TalonNativeIndex.openOrCreate<D, Id>(dir, { schema, libPath });
+      if (opts?.readOnly) {
+        const index = TalonNativeIndex.openReadOnlyLive<D, Id>(dir, { libPath });
+        if (schema.require_customer_filter) {
+          let strict: boolean;
+          try {
+            strict = Boolean(index.stats().schema.require_customer_filter);
+          } catch (e) {
+            index.close();
+            throw e;
+          }
+          if (!strict) {
+            index.close();
+            throw new Error(
+              `index '${dir}' was created without \`require_customer_filter\`; rebuild it to change it`,
+            );
+          }
+        }
+        return index;
+      }
+      return TalonNativeIndex.openOrCreate<D, Id>(dir, { schema, libPath });
     }
 
     static buildAndOpen<D extends object = DocInput, Id extends DocId = number>(

@@ -319,15 +319,10 @@ pub unsafe extern "C" fn talon_search_filtered(
     }
     if handle.is_null()
         || query.is_null()
-        || out_ids.is_null()
-        || out_scores.is_null()
+        || (limit > 0 && (out_ids.is_null() || out_scores.is_null()))
         || out_total.is_null()
     {
         set_last_error(refusal("null pointer passed to talon_search_filtered"));
-        return 0;
-    }
-    if limit == 0 {
-        clear_last_error();
         return 0;
     }
     if let Ok(n) = catch_unwind(AssertUnwindSafe(|| {
@@ -349,9 +344,11 @@ pub unsafe extern "C" fn talon_search_filtered(
                 return 0;
             }
         };
-        let lim = (limit as usize).clamp(1, FAST_MAX_LIMIT);
-        let ids_slice = std::slice::from_raw_parts_mut(out_ids, lim);
-        let scores_slice = std::slice::from_raw_parts_mut(out_scores, lim);
+        let lim = (limit as usize).min(FAST_MAX_LIMIT);
+        let ids_slice =
+            if lim == 0 { &mut [] } else { std::slice::from_raw_parts_mut(out_ids, lim) };
+        let scores_slice =
+            if lim == 0 { &mut [] } else { std::slice::from_raw_parts_mut(out_scores, lim) };
         clear_last_error();
         run_search_fast(
             &*handle,
@@ -1202,5 +1199,130 @@ mod tests {
             talon_close(handle);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn talon_search_filtered_enforces_require_customer_filter_at_limit_zero_and_one() {
+        let dir = std::env::temp_dir().join(format!("talon_ffi_req_cust_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let schema: IndexSchema = serde_json::from_str(
+            r#"{"fields":{"title":"title","shop":"customer"},"require_customer_filter":true}"#,
+        )
+        .unwrap();
+        let mut engine = TalonEngine::create_empty(&dir, schema).unwrap();
+        assert!(exec_json(
+            &engine,
+            r#"{"op":"upsert","docs":[{"id":1,"title":"mug","shop":7},{"id":2,"title":"mug","shop":8}]}"#,
+        )
+        .starts_with(br#"{"ok":true"#));
+
+        let q = std::ffi::CString::new("mug").unwrap();
+        let good_filter = std::ffi::CString::new(r#"{"shop":7}"#).unwrap();
+        let empty_filter = std::ffi::CString::new("{}").unwrap();
+        let last_err = || {
+            let ptr = talon_last_error();
+            if ptr.is_null() {
+                None
+            } else {
+                #[expect(unsafe_code, reason = "C-ABI test reads NUL-terminated error")]
+                Some(unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned())
+            }
+        };
+
+        // Unscoped limit == 0 and limit == 1 both fail with require_customer_filter and never touch buffers.
+        for limit in [0u32, 1u32] {
+            for filter_ptr in [std::ptr::null(), empty_filter.as_ptr()] {
+                let mut ids = [u64::MAX];
+                let mut scores = [f32::NEG_INFINITY];
+                let mut total = 99u64;
+                #[expect(unsafe_code, reason = "C-ABI test invokes talon_search_filtered")]
+                let n = unsafe {
+                    talon_search_filtered(
+                        &raw mut engine,
+                        q.as_ptr(),
+                        limit,
+                        0,
+                        0,
+                        filter_ptr,
+                        ids.as_mut_ptr(),
+                        scores.as_mut_ptr(),
+                        &raw mut total,
+                    )
+                };
+                assert_eq!(n, 0, "limit={limit}");
+                assert_eq!(total, 0, "limit={limit}");
+                assert_eq!(ids[0], u64::MAX, "buffer must stay untouched on error (limit={limit})");
+                assert_eq!(
+                    scores[0],
+                    f32::NEG_INFINITY,
+                    "buffer must stay untouched (limit={limit})"
+                );
+                let err = last_err().expect("expected required customer filter error");
+                assert!(
+                    err.contains("require_customer_filter") && err.contains("`shop`"),
+                    "limit={limit}: {err}"
+                );
+            }
+        }
+
+        // Valid scoped limit == 0 (JSON filter, FLAG_HAS_CUSTOMER, and null zero-cap buffers) succeeds with 0 writes.
+        let mut ids = [u64::MAX];
+        let mut scores = [f32::NEG_INFINITY];
+        let mut total = 99u64;
+        #[expect(unsafe_code, reason = "C-ABI test invokes talon_search_filtered")]
+        let n = unsafe {
+            talon_search_filtered(
+                &raw mut engine,
+                q.as_ptr(),
+                0,
+                0,
+                0,
+                good_filter.as_ptr(),
+                ids.as_mut_ptr(),
+                scores.as_mut_ptr(),
+                &raw mut total,
+            )
+        };
+        assert_eq!(
+            (n, total, ids[0], scores[0], last_err()),
+            (0, 0, u64::MAX, f32::NEG_INFINITY, None)
+        );
+
+        let flag_has_customer: u32 = 4;
+        #[expect(unsafe_code, reason = "C-ABI test invokes talon_search_filtered")]
+        let n = unsafe {
+            talon_search_filtered(
+                &raw mut engine,
+                q.as_ptr(),
+                0,
+                flag_has_customer,
+                7,
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &raw mut total,
+            )
+        };
+        assert_eq!((n, total, last_err()), (0, 0, None));
+
+        // Valid scoped limit == 1 returns the customer's doc.
+        #[expect(unsafe_code, reason = "C-ABI test invokes talon_search_filtered")]
+        let n = unsafe {
+            talon_search_filtered(
+                &raw mut engine,
+                q.as_ptr(),
+                1,
+                0,
+                0,
+                good_filter.as_ptr(),
+                ids.as_mut_ptr(),
+                scores.as_mut_ptr(),
+                &raw mut total,
+            )
+        };
+        assert_eq!((n, ids[0], last_err()), (1, 1, None));
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
