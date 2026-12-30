@@ -84,6 +84,8 @@ enum Ids {
 #[derive(Serialize)]
 struct Head<'a> {
     total_hits: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scores: Option<&'a [f32]>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     similar_words: &'a [SimilarWords],
 }
@@ -208,30 +210,53 @@ impl MatchingIds {
             suggest_spelling: false,
             ..req.clone()
         };
-        let mut found =
-            super::execute_search_multi_unclamped(segments, dead, l0, schema, &scored_req, texts)?;
+        let (mut ranked_hits, total, similar) =
+            super::rank_scored_ids(segments, dead, l0, schema, &scored_req, eff_limit)?;
         if limit == Some(0) {
-            found.hits.clear();
+            ranked_hits.clear();
         }
-        let total = found.total_hits;
-        let left = found.hits.len() as u64;
-        let similar = found.similar_words;
-        let ids = if texts {
-            let mut ids = Vec::with_capacity(found.hits.len());
-            let mut scores = Vec::with_capacity(found.hits.len());
-            for hit in found.hits {
-                ids.push(hit.key.unwrap_or_default());
-                scores.push(hit.score);
+        let clean_score = |s: f32| if s.is_finite() { s } else { 0.0 };
+        let (ids, left) = if texts {
+            let clock = scored_req.clock();
+            let ticks = Ticks::new(&clock);
+            let mut order: Vec<usize> = (0..ranked_hits.len()).collect();
+            super::InternalHit::by_segment(&mut order, &ranked_hits);
+            let mut keys: Vec<Option<String>> = vec![None; ranked_hits.len()];
+            crate::checked::whole(|| -> io::Result<()> {
+                for i in order {
+                    ticks.look();
+                    let h = &ranked_hits[i];
+                    #[cfg(target_family = "wasm")]
+                    let key = l0.key_at(h.internal_doc);
+                    #[cfg(not(target_family = "wasm"))]
+                    let key = if h.seg_idx == usize::MAX {
+                        l0.key_at(h.internal_doc)
+                    } else {
+                        Some(segments[h.seg_idx].key_by_internal_id(h.internal_doc)?)
+                    };
+                    keys[i] = key;
+                }
+                Ok(())
+            })?;
+            let mut ids = Vec::with_capacity(ranked_hits.len());
+            let mut scores = Vec::with_capacity(ranked_hits.len());
+            for (h, key) in ranked_hits.into_iter().zip(keys) {
+                if let Some(key) = key {
+                    ids.push(key);
+                    scores.push(clean_score(h.score));
+                }
             }
-            Ids::ScoredTexts { ids, scores, id_at: 0, score_at: 0, in_scores: false }
+            let left = ids.len() as u64;
+            (Ids::ScoredTexts { ids, scores, id_at: 0, score_at: 0, in_scores: false }, left)
         } else {
-            let mut ids = Vec::with_capacity(found.hits.len());
-            let mut scores = Vec::with_capacity(found.hits.len());
-            for hit in found.hits {
-                ids.push(hit.id);
-                scores.push(hit.score);
+            let mut ids = Vec::with_capacity(ranked_hits.len());
+            let mut scores = Vec::with_capacity(ranked_hits.len());
+            for h in ranked_hits {
+                ids.push(h.ext_id);
+                scores.push(clean_score(h.score));
             }
-            Ids::ScoredNumbers { ids, scores, id_at: 0, score_at: 0, in_scores: false }
+            let left = ids.len() as u64;
+            (Ids::ScoredNumbers { ids, scores, id_at: 0, score_at: 0, in_scores: false }, left)
         };
         Ok(Self {
             total,
@@ -360,7 +385,7 @@ impl MatchingIds {
 
     /// What comes before the IDs, as in `{"total_hits":3}`, with the near words if there are any.
     pub fn head_json(&self) -> Vec<u8> {
-        let head = Head { total_hits: self.total, similar_words: &self.similar };
+        let head = Head { total_hits: self.total, scores: None, similar_words: &self.similar };
         serde_json::to_vec(&head).unwrap_or_default()
     }
 
@@ -373,7 +398,7 @@ impl MatchingIds {
             out.extend(b",\"ids\":[");
         }
         if self.has_scores() {
-            return Ok(self.write_scored(out, most));
+            return self.write_scored(out, most);
         }
         // The end needs room, too.
         let most = most - 2;
@@ -389,9 +414,12 @@ impl MatchingIds {
     }
 
     /// Streams `ids` followed by `],"scores":[...` and closing `]}` within `most` bytes per piece.
-    fn write_scored(&mut self, out: &mut Vec<u8>, most: usize) -> bool {
+    fn write_scored(&mut self, out: &mut Vec<u8>, most: usize) -> io::Result<bool> {
         let end_room = most.saturating_sub(2);
         let sep = b"],\"scores\":[";
+        let too_small = || {
+            io::Error::new(io::ErrorKind::InvalidInput, "piece size too small for next scored ID")
+        };
         match &mut self.ids {
             Ids::ScoredNumbers { ids, scores, id_at, score_at, in_scores } => {
                 if !*in_scores {
@@ -403,14 +431,14 @@ impl MatchingIds {
                         push_number(out, ids[*id_at]);
                         if out.len() > most {
                             out.truncate(before);
-                            return true;
+                            return if before == 0 { Err(too_small()) } else { Ok(true) };
                         }
                         self.follows = true;
                         *id_at += 1;
                         self.left -= 1;
                     }
                     if out.len() + sep.len() > end_room {
-                        return true;
+                        return if out.is_empty() { Err(too_small()) } else { Ok(true) };
                     }
                     out.extend_from_slice(sep);
                     *in_scores = true;
@@ -421,18 +449,16 @@ impl MatchingIds {
                     if self.follows {
                         out.push(b',');
                     }
-                    let s = scores[*score_at];
-                    let clean = if s.is_finite() { s } else { 0.0 };
-                    let _ = serde_json::to_writer(&mut *out, &clean);
+                    let _ = serde_json::to_writer(&mut *out, &scores[*score_at]);
                     if out.len() > end_room {
                         out.truncate(before);
-                        return true;
+                        return if before == 0 { Err(too_small()) } else { Ok(true) };
                     }
                     self.follows = true;
                     *score_at += 1;
                 }
                 out.extend_from_slice(b"]}");
-                false
+                Ok(false)
             }
             Ids::ScoredTexts { ids, scores, id_at, score_at, in_scores } => {
                 if !*in_scores {
@@ -444,14 +470,14 @@ impl MatchingIds {
                         let _ = serde_json::to_writer(&mut *out, &ids[*id_at]);
                         if out.len() > most {
                             out.truncate(before);
-                            return true;
+                            return if before == 0 { Err(too_small()) } else { Ok(true) };
                         }
                         self.follows = true;
                         *id_at += 1;
                         self.left -= 1;
                     }
                     if out.len() + sep.len() > end_room {
-                        return true;
+                        return if out.is_empty() { Err(too_small()) } else { Ok(true) };
                     }
                     out.extend_from_slice(sep);
                     *in_scores = true;
@@ -462,20 +488,18 @@ impl MatchingIds {
                     if self.follows {
                         out.push(b',');
                     }
-                    let s = scores[*score_at];
-                    let clean = if s.is_finite() { s } else { 0.0 };
-                    let _ = serde_json::to_writer(&mut *out, &clean);
+                    let _ = serde_json::to_writer(&mut *out, &scores[*score_at]);
                     if out.len() > end_room {
                         out.truncate(before);
-                        return true;
+                        return if before == 0 { Err(too_small()) } else { Ok(true) };
                     }
                     self.follows = true;
                     *score_at += 1;
                 }
                 out.extend_from_slice(b"]}");
-                false
+                Ok(false)
             }
-            _ => false,
+            _ => Ok(false),
         }
     }
 
@@ -556,14 +580,20 @@ impl MatchingIds {
     }
 
     /// The start of the packed form, in whole numbers of 8 bytes: how many bytes of JSON follow, then
-    /// `head_json` with spaces after it. The IDs come next, 8 bytes each. All low byte first.
+    /// the head JSON (including `scores` for scored numeric IDs) with spaces after it. The IDs come next,
+    /// 8 bytes each. All low byte first.
     pub fn packed_head(&self) -> Vec<u64> {
-        pack_json(self.head_json())
+        let scores = match &self.ids {
+            Ids::ScoredNumbers { scores, .. } => Some(scores.as_slice()),
+            _ => None,
+        };
+        let head = Head { total_hits: self.total, scores, similar_words: &self.similar };
+        pack_json(serde_json::to_vec(&head).unwrap_or_default())
     }
 
-    /// The whole answer as `packed_head` says. With texts or scores, the JSON has the IDs and none follow.
+    /// The whole answer as `packed_head` says. With text IDs, the JSON has the IDs and none follow.
     pub fn into_packed(mut self) -> io::Result<Vec<u64>> {
-        if !self.are_texts() && !self.has_scores() {
+        if !self.are_texts() {
             let mut all = self.packed_head();
             all.reserve_exact(self.left() as usize + BLOCK);
             while self.left() > 0 {

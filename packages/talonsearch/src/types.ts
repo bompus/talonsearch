@@ -414,7 +414,7 @@ export type IdsQuery<Q = QueryKind> = Q extends QueryKind ? Omit<Q, "highlight">
 /** The IDs of the documents that a search matches. Unranked unless `include_scores: true`. */
 export interface MatchingIds<Id extends DocId = number> {
   /** Numbers in rising order (or ranked by descending score when `include_scores: true`). */
-  ids: Id extends string ? string[] : Float64Array | number[];
+  ids: Id extends string ? string[] : Float64Array;
   /** Parallel BM25F relevance scores in descending order (present when `include_scores: true`). */
   scores?: number[];
   /** How many documents match. As many as there are `ids`, unless you set a `limit`. */

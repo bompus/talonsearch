@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { createTalonHandler } from "../src/handler.ts";
 import { TalonHttpClient } from "../src/http.ts";
+import { readIdsJson } from "../src/ids.ts";
 import { TalonNativeIndex } from "../src/native-bun.ts";
 import type { IdsOptions, IdsQuery } from "../src/types.ts";
 import { addressOf } from "./address.ts";
@@ -253,6 +254,43 @@ test("an answer that breaks off is an error", async () => {
   const cut = new TalonHttpClient({ baseUrl: `http://127.0.0.1:${port}` });
   await expect(cut.searchIds("a", "mug")).rejects.toThrow();
   server.close();
+});
+
+test("scored searchIds returns Float64Array with descending scores and safe-integer checks", async () => {
+  for (const find of [
+    () => http.searchIds("a", "red mug", { include_scores: true, limit: 5 }),
+    () => unix.searchIds("a", "red mug", { include_scores: true, limit: 5 }),
+    () => native.searchIds("red mug", { include_scores: true, limit: 5 }),
+  ]) {
+    const res = await find();
+    expect(res.ids).toBeInstanceOf(Float64Array);
+    expect(res.ids.subarray(0, 1).length).toBe(1);
+    expect(res.scores?.length).toBe(5);
+    expect(res.total_hits).toBe(DOCS);
+    for (let i = 1; i < (res.scores?.length ?? 0); i++) {
+      expect(res.scores![i - 1]!).toBeGreaterThanOrEqual(res.scores![i]!);
+    }
+  }
+
+  // Primary `id` filter narrows scored and unscored `searchIds`.
+  const narrowed = await http.searchIds("a", "mug", {
+    include_scores: true,
+    filter: { id: [0, 100_003] },
+  });
+  expect(narrowed.ids).toBeInstanceOf(Float64Array);
+  expect(narrowed.total_hits).toBe(2);
+  expect(Array.from(narrowed.ids).sort((a, b) => a - b)).toEqual([0, 100_003]);
+
+  // JSON fallback rejects > Number.MAX_SAFE_INTEGER and normalizes safe numeric IDs to Float64Array.
+  const ok = readIdsJson<number>({ total_hits: 2, ids: [9, 1], scores: [2.5, 1.0] });
+  expect(ok.ids).toBeInstanceOf(Float64Array);
+  expect(Array.from(ok.ids)).toEqual([9, 1]);
+  expect(() =>
+    readIdsJson<number>(JSON.parse('{"total_hits":1,"ids":[9007199254740992]}')),
+  ).toThrow(RangeError);
+  expect(() =>
+    readIdsJson<number>(JSON.parse('{"total_hits":1,"ids":[9007199254740993]}')),
+  ).toThrow(RangeError);
 });
 
 test("a search route does not offer it", async () => {

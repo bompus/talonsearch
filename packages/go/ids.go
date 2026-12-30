@@ -89,12 +89,7 @@ func readIDsJSON(raw []byte) (*MatchingIDs, error) {
 	}
 	if w.IDs != nil {
 		if len(w.IDs) == 0 {
-			if w.Scores != nil {
-				out.IDs = []uint64{}
-				out.Keys = []string{}
-			} else {
-				out.Keys = []string{}
-			}
+			out.Keys = []string{}
 		} else if w.IDs[0][0] == '"' {
 			out.Keys = make([]string, len(w.IDs))
 			for i, item := range w.IDs {

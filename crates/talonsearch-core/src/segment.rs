@@ -3443,19 +3443,21 @@ fn filter_spec_approx_bytes(f: &FilterSpec) -> usize {
     if let Some(ref v) = f.tenant_ids {
         b += v.len() * std::mem::size_of::<u32>();
     }
-    for v in [&f.ids, &f.exclude_ids].into_iter().flatten() {
-        b += v.len() * std::mem::size_of::<u64>();
+    if let Some(ref idf) = f.id_filter {
+        b += std::mem::size_of::<crate::doc::IdFilter>();
+        for v in [&idf.ids, &idf.exclude_ids].into_iter().flatten() {
+            b += v.len() * std::mem::size_of::<u64>();
+        }
+        for v in [&idf.id_keys, &idf.exclude_id_keys].into_iter().flatten() {
+            b += v.len() * std::mem::size_of::<String>();
+            for s in v {
+                b += s.len();
+            }
+        }
     }
-    for v in [
-        &f.statuses,
-        &f.exclude_statuses,
-        &f.categories,
-        &f.exclude_categories,
-        &f.id_keys,
-        &f.exclude_id_keys,
-    ]
-    .into_iter()
-    .flatten()
+    for v in [&f.statuses, &f.exclude_statuses, &f.categories, &f.exclude_categories]
+        .into_iter()
+        .flatten()
     {
         b += v.len() * std::mem::size_of::<String>();
         for s in v {
@@ -3467,20 +3469,23 @@ fn filter_spec_approx_bytes(f: &FilterSpec) -> usize {
 
 fn canonicalize_filter_key(filter: &FilterSpec) -> Cow<'_, FilterSpec> {
     let needs_u32 = filter.tenant_ids.as_ref().is_some_and(|v| !v.is_sorted());
-    let needs_u64 = [&filter.ids, &filter.exclude_ids]
-        .into_iter()
-        .any(|opt| opt.as_ref().is_some_and(|v| !v.is_sorted()));
+    let needs_id = filter.id_filter.as_deref().is_some_and(|idf| {
+        [&idf.ids, &idf.exclude_ids]
+            .into_iter()
+            .any(|opt| opt.as_ref().is_some_and(|v| !v.is_sorted()))
+            || [&idf.id_keys, &idf.exclude_id_keys]
+                .into_iter()
+                .any(|opt| opt.as_ref().is_some_and(|v| !v.is_sorted()))
+    });
     let needs_str = [
         &filter.statuses,
         &filter.exclude_statuses,
         &filter.categories,
         &filter.exclude_categories,
-        &filter.id_keys,
-        &filter.exclude_id_keys,
     ]
     .into_iter()
     .any(|opt| opt.as_ref().is_some_and(|v| !v.is_sorted()));
-    if !needs_u32 && !needs_u64 && !needs_str {
+    if !needs_u32 && !needs_id && !needs_str {
         return Cow::Borrowed(filter);
     }
     let mut c = filter.clone();
@@ -3488,20 +3493,20 @@ fn canonicalize_filter_key(filter: &FilterSpec) -> Cow<'_, FilterSpec> {
         v.sort_unstable();
         v.dedup();
     }
-    for v in [&mut c.ids, &mut c.exclude_ids].into_iter().flatten() {
-        v.sort_unstable();
-        v.dedup();
+    if let Some(ref mut idf) = c.id_filter {
+        for v in [&mut idf.ids, &mut idf.exclude_ids].into_iter().flatten() {
+            v.sort_unstable();
+            v.dedup();
+        }
+        for v in [&mut idf.id_keys, &mut idf.exclude_id_keys].into_iter().flatten() {
+            v.sort_unstable();
+            v.dedup();
+        }
     }
-    for v in [
-        &mut c.statuses,
-        &mut c.exclude_statuses,
-        &mut c.categories,
-        &mut c.exclude_categories,
-        &mut c.id_keys,
-        &mut c.exclude_id_keys,
-    ]
-    .into_iter()
-    .flatten()
+    for v in
+        [&mut c.statuses, &mut c.exclude_statuses, &mut c.categories, &mut c.exclude_categories]
+            .into_iter()
+            .flatten()
     {
         v.sort_unstable();
         v.dedup();

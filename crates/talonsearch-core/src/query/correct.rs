@@ -241,7 +241,10 @@ pub(super) fn corrections(
         if !is_one && matches!(all.query, QueryKind::Combined { .. }) {
             return total(search_parts(&parts, schema, &all, false, false));
         }
-        let count = |p| total(execute_search_multi_inner(p, schema, &all, false, false));
+        let count = |p: Part<'_>| {
+            let part_req = p.request_for(&all);
+            total(execute_search_multi_inner(p, schema, &part_req, false, false))
+        };
         parts.iter().map(|p| count(*p)).sum::<u64>()
     };
     let documents = documents_with(&[]) as f64;

@@ -1,5 +1,5 @@
 import { assertDocId, searchBody, sendBatches, syncFilter } from "./batch.ts";
-import { readIds } from "./ids.ts";
+import { readIds, readIdsJson } from "./ids.ts";
 import {
   checkClientOptions,
   checkCompleteOptions,
@@ -725,11 +725,9 @@ export class TalonHttpClient {
       { ...this.jsonHeaders, accept: "application/octet-stream" },
       JSON.stringify({ ...search, ...searchBody(opts ?? {}) }),
     );
-    // Text IDs always come as JSON.
+    // Text IDs always come as JSON; numeric IDs (scored or unscored) come packed.
     const isPacked = resp.headers.get("content-type") === "application/octet-stream";
-    return isPacked
-      ? readIds<Id>(await resp.arrayBuffer())
-      : ((await resp.json()) as MatchingIds<Id>);
+    return isPacked ? readIds<Id>(await resp.arrayBuffer()) : readIdsJson<Id>(await resp.json());
   }
 
   /**

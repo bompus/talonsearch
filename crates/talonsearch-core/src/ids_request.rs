@@ -52,8 +52,14 @@ pub struct IdsRequest {
 
 impl IdsRequest {
     /// The search and the most IDs to return, for [`crate::EngineCore::search_ids`]. An error says why it is
-    /// refused.
+    /// refused (including `include_scores: true`, which requires [`Self::into_search_with_scores`]).
     pub fn into_search(self, mapper: &DocMapper) -> Result<(SearchRequest, Option<u64>), String> {
+        if self.include_scores {
+            return Err(
+                "`include_scores: true` requires `into_search_with_scores` / `search_ids_scored`"
+                    .to_owned(),
+            );
+        }
         let (req, limit, _) = self.into_search_with_scores(mapper)?;
         Ok((req, limit))
     }

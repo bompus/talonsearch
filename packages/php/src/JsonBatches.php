@@ -128,8 +128,9 @@ final class JsonBatches
         if (!isset($found['ids']) && ($found['ok'] ?? true)) {
             $hasIds = strlen($packed) > 8 + $jsonBytes;
             $ids = $hasIds ? array_values(unpack('P*', $packed, 8 + $jsonBytes)) : [];
-            // They rise, so when there are negative ones, the last is.
-            $found['ids'] = $hasIds && end($ids) < 0 ? array_map(self::unsigned(...), $ids) : $ids;
+            // Unranked IDs rise (so any negative unsigned-overflow ID is last); scored IDs are ranked.
+            $hasNegative = $hasIds && (isset($found['scores']) ? min($ids) < 0 : end($ids) < 0);
+            $found['ids'] = $hasNegative ? array_map(self::unsigned(...), $ids) : $ids;
         }
         return $found;
     }
