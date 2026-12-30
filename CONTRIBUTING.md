@@ -68,8 +68,8 @@ A feature costs a search that does not use it next to nothing. `bench:count` sho
 
 Stored documents are packed with the C zstd, or on Linux x86-64 with that of Bun, which is faster. Both read and write the same files. You need Bun's only to work on it or to measure speed.
 
-- `cargo build` and `cargo test` use C, and need nothing else.
-- `bun run build:native`, `bun run check` (for the client tests) and `scripts/install-local.sh` use Bun's if they can build it, and say what is missing if they cannot. The first build downloads its source and takes about a minute; after that it comes from `~/.cache/talonsearch/bun-zstd`.
+- `cargo build` and `cargo test` automatically link the cached Bun zstd on Linux x86-64 once it has been built (and fall back to C when it is not cached); set `TALONSEARCH_BUN_ZSTD=` to force C.
+- `bun run build:native` (or `bun scripts/ensure-native.mjs --release --ffi` for `talonsearch-ffi` alone), `bun run check` (for the client tests) and `scripts/install-local.sh` use Bun's if they can build it, and say what is missing if they cannot. The first build downloads its source and takes about a minute; after that it comes from `~/.cache/talonsearch/bun-zstd`.
 - `bun native/bun-zstd/build.ts` builds it, installs the Rust nightly and its `rust-src` component with `rustup`, and prints the folder of the library.
 - `TALONSEARCH_BUN_ZSTD` decides for all of them: that folder, or an empty value for C. With a folder that does not work, the build fails.
 

@@ -4,7 +4,7 @@
 // clients. Then compares the most memory of imports, a merge and searches. Needs Linux and a C library built with
 // `bun run build:native` for each side.
 // Usage: bun bench/count.ts <older libtalonsearch_ffi.so> [--limit <percent, 0.5 unless given>] [--record[=<file>]]
-//        [--lib <this libtalonsearch_ffi.so>] [--no-build] [--accepted <file> --base-ref <ref>]
+//        [--lib <this libtalonsearch_ffi.so>] [--no-build] [--allow-zstd-mismatch] [--accepted <file> --base-ref <ref>]
 // Exits 1 when a row of instructions grew by more than the limit, or one of memory by more than its own.
 import { cc, CString, dlopen, type Pointer } from "bun:ffi";
 import { spawnSync } from "node:child_process";
@@ -469,16 +469,29 @@ function fastCore(): string {
   }
 }
 
+export function assertMatchingZstd(
+  older: Pick<BuildIdentity, "zstd">,
+  target: Pick<BuildIdentity, "zstd">,
+  allowMismatch = false,
+): void {
+  if (!allowMismatch && older.zstd !== target.zstd) {
+    throw new Error(
+      `zstd mismatch: older library uses "${older.zstd}" zstd while target library uses "${target.zstd}"; rebuild with \`bun run build:native\` (or \`bun scripts/ensure-native.mjs --release --ffi\`), or pass \`--allow-zstd-mismatch\``,
+    );
+  }
+}
+
 interface CompareOptions {
   limit: number;
   record?: { file?: string };
   library?: string;
   noBuild?: boolean;
+  allowZstdMismatch?: boolean;
   accepted?: AcceptedLimits;
 }
 
 function compare(older: string, options: CompareOptions): boolean {
-  const { limit, record, noBuild, accepted } = options;
+  const { limit, record, noBuild, allowZstdMismatch, accepted } = options;
   const targetLibrary = options.library ?? ownLibrary;
   const root = path.resolve(import.meta.dir, "..");
   if (record) {
@@ -488,6 +501,9 @@ function compare(older: string, options: CompareOptions): boolean {
     if (noBuild || options.library) {
       throw new Error("--record cannot be combined with --no-build or --lib");
     }
+    if (allowZstdMismatch) {
+      throw new Error("--record cannot be combined with --allow-zstd-mismatch");
+    }
     if (limit > COUNT_LIMIT_PERCENT) {
       throw new Error(
         `--record requires --limit <= ${COUNT_LIMIT_PERCENT} (got ${limit}); document accepted regressions under accepted in last-release.json instead`,
@@ -496,29 +512,28 @@ function compare(older: string, options: CompareOptions): boolean {
     assertCleanReleaseInputs(root);
   }
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "count_"));
+  // Copy before building so rebuilding target/release cannot overwrite `older`.
+  const kept = path.join(tmp, "older.so");
+  fs.copyFileSync(older, kept);
+  if (!noBuild) {
+    ensureReleaseNative();
+  }
+  const olderInfo = readBuildInfo(kept);
+  const targetInfo = readBuildInfo(targetLibrary);
+  assertMatchingZstd(olderInfo, targetInfo, allowZstdMismatch);
+  let resolvedRecord:
+    | { file?: string; previousTag: string; expectedInputs: ReleaseInputs }
+    | undefined;
+  if (record) {
+    const { previousTag, inputs } = verifyRecordLibraries(root, targetInfo, olderInfo);
+    resolvedRecord = { ...record, previousTag, expectedInputs: inputs };
+  }
   const corpus = path.join(tmp, "corpus.jsonl");
   generateProtocolV2Corpus(corpus, DOCS + (SEGMENTS + 1) * SMALL + WRITTEN);
   const lines = fs.readFileSync(corpus, "utf8").trimEnd().split("\n");
   fs.writeFileSync(corpus, `${lines.slice(0, DOCS).join("\n")}\n`);
   generateProtocolV2Corpus(path.join(tmp, "plain.jsonl"), DOCS, { hasCustomer: false });
   fs.writeFileSync(path.join(tmp, "more.json"), `[${lines.slice(DOCS).join(",")}]`);
-  // The build can replace it, when it lies in this checkout.
-  const kept = path.join(tmp, "older.so");
-  fs.copyFileSync(older, kept);
-  if (!noBuild) {
-    ensureReleaseNative();
-  }
-  let resolvedRecord:
-    | { file?: string; previousTag: string; expectedInputs: ReleaseInputs }
-    | undefined;
-  if (record) {
-    const { previousTag, inputs } = verifyRecordLibraries(
-      root,
-      readBuildInfo(targetLibrary),
-      readBuildInfo(kept),
-    );
-    resolvedRecord = { ...record, previousTag, expectedInputs: inputs };
-  }
   const libraries = [kept, targetLibrary];
   const instructionsOf = (library: string): Counts => {
     const best: Counts = {};
@@ -591,6 +606,7 @@ if (import.meta.main) {
   let older: string | undefined;
   let library: string | undefined;
   let noBuild = false;
+  let allowZstdMismatch = false;
   let acceptedFile: string | undefined;
   let baseRef: string | undefined;
   let record: { file?: string } | undefined;
@@ -608,6 +624,8 @@ if (import.meta.main) {
       library = requireValue(arg, args[++i]);
     } else if (arg === "--no-build") {
       noBuild = true;
+    } else if (arg === "--allow-zstd-mismatch") {
+      allowZstdMismatch = true;
     } else if (arg === "--accepted") {
       acceptedFile = requireValue(arg, args[++i]);
     } else if (arg === "--base-ref") {
@@ -628,7 +646,7 @@ if (import.meta.main) {
   }
   if (!older || !Number.isFinite(limit) || limit < 0) {
     throw new Error(
-      "usage: bun bench/count.ts <older libtalonsearch_ffi.so> [--limit <non-negative percent>] [--lib <this.so>] [--no-build] [--accepted <file> --base-ref <ref>] [--record[=<file>]]",
+      "usage: bun bench/count.ts <older libtalonsearch_ffi.so> [--limit <non-negative percent>] [--lib <this.so>] [--no-build] [--allow-zstd-mismatch] [--accepted <file> --base-ref <ref>] [--record[=<file>]]",
     );
   }
   if ((acceptedFile !== undefined) !== (baseRef !== undefined)) {
@@ -647,6 +665,7 @@ if (import.meta.main) {
     record,
     library: library ? path.resolve(library) : undefined,
     noBuild,
+    allowZstdMismatch,
     accepted,
   })
     ? 0

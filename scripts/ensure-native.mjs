@@ -4,6 +4,7 @@
 //   bun scripts/ensure-native.mjs           # accept matching release or quick build; else build release
 //   bun scripts/ensure-native.mjs --quick   # build with [profile.quick] (fast edit-test loop; never benchmark)
 //   bun scripts/ensure-native.mjs --release # require a matching [profile.release] build
+//   bun scripts/ensure-native.mjs --ffi     # build only libtalonsearch_ffi (combinable with --release/--quick)
 // It uses Bun's zstd where that can be built. TALONSEARCH_BUN_ZSTD in the environment decides instead: empty for
 // the C zstd, or a folder that native/bun-zstd/build.ts printed.
 import { spawnSync } from "node:child_process";
@@ -26,6 +27,7 @@ import { buildLibrary, builtLibrary } from "../native/bun-zstd/build.ts";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const wantQuick = process.argv.includes("--quick");
 const requireRelease = process.argv.includes("--release");
+const ffiOnly = process.argv.includes("--ffi");
 
 const libName =
   process.platform === "darwin"
@@ -48,6 +50,7 @@ const sqliteLibPath = path.join(releaseDir, sqliteLibName);
 const daemonPath = path.join(releaseDir, daemonName);
 const cliPath = path.join(releaseDir, cliName);
 const stampFile = path.join(releaseDir, ".talonsearch-native.stamp");
+const ffiStampFile = path.join(releaseDir, ".talonsearch-ffi.stamp");
 
 const sources = [".cargo", "crates", "native", "Cargo.toml", "Cargo.lock"];
 
@@ -137,26 +140,32 @@ const wantStamp = cratesSourceStamp();
 const chosenZstd = process.env["TALONSEARCH_BUN_ZSTD"];
 /** @param {string | undefined} dir */
 const zstdStamp = (dir) => (dir ? path.basename(dir) : "c");
-const haveBins =
-  existsSync(libPath) && existsSync(sqliteLibPath) && existsSync(daemonPath) && existsSync(cliPath);
+const targetPaths = ffiOnly ? [libPath] : [libPath, sqliteLibPath, daemonPath, cliPath];
+const haveBins = targetPaths.every((p) => existsSync(p));
+
+/** @param {string} file */
+function stampMatches(file) {
+  if (!existsSync(file)) {
+    return "";
+  }
+  const parts = readFileSync(file, "utf8").trim().split(/\s+/);
+  const [haveStamp = "", haveProfile = "", haveZstd = ""] = parts;
+  if (haveStamp !== wantStamp || haveZstd !== zstdStamp(chosenZstd ?? builtLibrary())) {
+    return "";
+  }
+  return haveProfile;
+}
 
 if (haveBins && wantStamp !== null) {
-  let haveStamp = "";
-  let haveProfile = "";
-  let haveZstd = "";
-  if (existsSync(stampFile)) {
-    const parts = readFileSync(stampFile, "utf8").trim().split(/\s+/);
-    haveStamp = parts[0] ?? "";
-    haveProfile = parts[1] ?? "";
-    haveZstd = parts[2] ?? "";
-  }
   // Binaries with the C zstd stay in use until Bun's library is there.
-  if (haveStamp === wantStamp && haveZstd === zstdStamp(chosenZstd ?? builtLibrary())) {
-    if (wantQuick && haveProfile === "quick") {
+  // An `--ffi` check accepts either a matching full build or a matching FFI-only build.
+  const matchedProfile = stampMatches(stampFile) || (ffiOnly ? stampMatches(ffiStampFile) : "");
+  if (matchedProfile) {
+    if (wantQuick && matchedProfile === "quick") {
       process.exit(0);
     }
-    if (!wantQuick && (!requireRelease || haveProfile === "release")) {
-      if (haveProfile === "quick") {
+    if (!wantQuick && (!requireRelease || matchedProfile === "release")) {
+      if (matchedProfile === "quick") {
         console.log(
           "[ensure-native] using quick (unoptimized) native build; run `bun run build:native` before benchmarking",
         );
@@ -183,22 +192,26 @@ if (!cargo) {
 }
 
 const profile = wantQuick ? "quick" : "release";
-const pkgArgs = [
-  "-p",
-  "talonsearch-ffi",
-  "-p",
-  "talonsearch-sqlite",
-  "-p",
-  "talonsearchd",
-  "-p",
-  "talonsearch-cli",
-];
+const pkgArgs = ffiOnly
+  ? ["-p", "talonsearch-ffi"]
+  : [
+      "-p",
+      "talonsearch-ffi",
+      "-p",
+      "talonsearch-sqlite",
+      "-p",
+      "talonsearchd",
+      "-p",
+      "talonsearch-cli",
+    ];
 const cargoArgs = wantQuick
   ? ["build", "--profile", "quick", "--locked", ...pkgArgs]
   : ["build", "--release", "--locked", ...pkgArgs];
 
 console.log(
-  `[ensure-native] building talonsearch-ffi + talonsearch-sqlite + talonsearchd + talonsearch (${profile})...`,
+  ffiOnly
+    ? `[ensure-native] building talonsearch-ffi (${profile})...`
+    : `[ensure-native] building talonsearch-ffi + talonsearch-sqlite + talonsearchd + talonsearch (${profile})...`,
 );
 const zstd = chosenZstd ?? (await buildLibrary(true)) ?? "";
 const env = { ...process.env, TALONSEARCH_BUN_ZSTD: zstd };
@@ -210,7 +223,7 @@ if (build.status !== 0) {
 if (wantQuick) {
   const quickDir = path.join(root, "target", "quick");
   mkdirSync(releaseDir, { recursive: true });
-  for (const to of [libPath, sqliteLibPath, daemonPath, cliPath]) {
+  for (const to of targetPaths) {
     // Cargo's own copy of the release build can be the same file under a second name, and Cargo
     // would take what is written into it for that build.
     rmSync(to, { force: true });
@@ -219,5 +232,14 @@ if (wantQuick) {
 }
 
 if (wantStamp !== null) {
-  writeFileSync(stampFile, `${wantStamp} ${profile} ${zstdStamp(zstd)}\n`);
+  const line = `${wantStamp} ${profile} ${zstdStamp(zstd)}\n`;
+  if (ffiOnly) {
+    // Do not mark the other three binaries fresh; invalidate a stale full stamp so a later
+    // full `ensure-native.mjs` still rebuilds them if profile or zstd changed.
+    rmSync(stampFile, { force: true });
+    writeFileSync(ffiStampFile, line);
+  } else {
+    writeFileSync(stampFile, line);
+    writeFileSync(ffiStampFile, line);
+  }
 }

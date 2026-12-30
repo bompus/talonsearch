@@ -3,7 +3,12 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { isOverMemory, isOverPercent, parseAcceptedLimits } from "../../../bench/count.ts";
+import {
+  assertMatchingZstd,
+  isOverMemory,
+  isOverPercent,
+  parseAcceptedLimits,
+} from "../../../bench/count.ts";
 import { cachedBaseMatches } from "../../../bench/count-ci.ts";
 
 const root = path.resolve(import.meta.dir, "../../..");
@@ -128,6 +133,20 @@ describe("bench/count-accepted.json and parseAcceptedLimits", () => {
     const withLib = run("bench/count.ts", ["older.so", "--record", "--lib", "head.so"]);
     expect(withLib.status).not.toBe(0);
     expect(withLib.stderr).toContain("--record cannot be combined with --no-build or --lib");
+
+    const mismatchWithRecord = run("bench/count.ts", [
+      "older.so",
+      "--record",
+      "--allow-zstd-mismatch",
+    ]);
+    expect(mismatchWithRecord.status).not.toBe(0);
+    expect(mismatchWithRecord.stderr).toContain(
+      "--record cannot be combined with --allow-zstd-mismatch",
+    );
+
+    expect(() => assertMatchingZstd({ zstd: "bun" }, { zstd: "bun" })).not.toThrow();
+    expect(() => assertMatchingZstd({ zstd: "bun" }, { zstd: "c" })).toThrow("zstd mismatch");
+    expect(() => assertMatchingZstd({ zstd: "bun" }, { zstd: "c" }, true)).not.toThrow();
 
     const missingLib = run("bench/count.ts", ["older.so", "--no-build", "--lib"]);
     expect(missingLib.status).not.toBe(0);

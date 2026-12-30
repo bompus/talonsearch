@@ -50,4 +50,15 @@ test.skipIf(process.platform === "win32")("a release build after a quick one is 
     const built = fs.readFileSync(path.join(dir, "target/release", nativeLibFilename()), "utf8");
     expect(built).toBe(profile);
   }
+
+  // `--ffi` rebuilds only libtalonsearch_ffi and does not leave a stale full-build stamp.
+  run(process.execPath, ["scripts/ensure-native.mjs", "--quick", "--ffi"]);
+  expect(fs.readFileSync(path.join(dir, "target/release", nativeLibFilename()), "utf8")).toBe(
+    "quick",
+  );
+  expect(fs.existsSync(path.join(dir, "target/release/.talonsearch-native.stamp"))).toBe(false);
+  run(process.execPath, ["scripts/ensure-native.mjs", "--release"]);
+  expect(fs.readFileSync(path.join(dir, "target/release", nativeLibFilename()), "utf8")).toBe(
+    "release",
+  );
 });

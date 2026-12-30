@@ -63,6 +63,10 @@ announcing wait for the maintainer's go. So does making the repository public.
   release profiles so prebuilt shared libraries stay portable and panic-safe.
 - Keep `crates/talonsearch-core` free of HTTP/async runtime bloat; network I/O
   belongs in `talonsearchd`, `talonsearch-pg-cdc`, and `talonsearch-mysql-cdc`.
+- On Linux x86_64, build release binaries with `bun run build:native` (or
+  `bun scripts/ensure-native.mjs --release --ffi` for `talonsearch-ffi` alone)
+  rather than bare `cargo build --release` so Bun's zstd is built and linked
+  consistently; set `TALONSEARCH_BUN_ZSTD=` only when explicitly requesting C zstd.
 
 ## Public repository
 
