@@ -133,7 +133,8 @@ function take(artifact: string, file: string, to: string): void {
 }
 
 const natives = Object.keys(pkg.optionalDependencies).map((name) => {
-  const [, platform = "", os = "", cpu = ""] = /^@talonsearch\/((\w+)-(\w+))$/.exec(name) ?? [];
+  const [, platform = "", os = "", cpu = ""] =
+    /^@bompus\/talonsearch-((\w+)-(\w+))$/.exec(name) ?? [];
   const library = LIBRARIES[os];
   if (!library) {
     throw new Error(`packages/talonsearch/package.json names an unknown platform: ${name}`);

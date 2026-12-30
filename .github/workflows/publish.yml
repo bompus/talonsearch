@@ -54,7 +54,7 @@ jobs:
             const pkg = JSON.parse(fs.readFileSync("packages/talonsearch/package.json", "utf8"));
             if (pkg.version !== expected) throw new Error(`packages/talonsearch/package.json version ${pkg.version} !== ${expected}`);
             for (const [dep, ver] of Object.entries(pkg.optionalDependencies || {})) {
-              if (dep.startsWith("@talonsearch/") && ver !== expected) {
+              if (dep.startsWith("@bompus/talonsearch-") && ver !== expected) {
                 throw new Error(`optionalDependencies[${dep}] = ${ver} !== ${expected}`);
               }
             }
@@ -380,7 +380,7 @@ jobs:
               echo "verified $spec"
             done
           }
-          publish staged/@talonsearch/*
+          publish staged/@bompus/talonsearch-*
           publish staged/talonsearch
 
   publish-pypi:

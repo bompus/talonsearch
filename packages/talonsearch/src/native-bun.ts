@@ -27,8 +27,8 @@ const backendCache = new Map<string, NativeBackend>();
  * 1. Explicit `explicitPath` argument
  * 2. `TALONSEARCH_LIB_PATH` environment variable, which must name an existing file
  * 3. In a program made with `bun build --compile`, beside it: `<file>`, `lib/<file>` or
- *    `node_modules/@talonsearch/<platform>-<arch>/<file>`. Otherwise the library of the installed release
- *    or of the checkout that this file is in, then the installed `@talonsearch/<platform>-<arch>`
+ *    `node_modules/@bompus/talonsearch-<platform>-<arch>/<file>`. Otherwise the library of the installed release
+ *    or of the checkout that this file is in, then the installed `@bompus/talonsearch-<platform>-<arch>`
  * 4. User-installed atomic release (`${TALONSEARCH_PREFIX:-$HOME/.local}/share/talonsearch/current/lib/<file>` / `~/.local/lib/<file>`)
  *
  * Never in the current folder: whoever made it could have put any code there.
@@ -43,7 +43,7 @@ export function resolveNativeLibraryPath(explicitPath?: string): string {
   }
 
   const file = nativeLibFilename();
-  const pkg = `@talonsearch/${process.platform}-${process.arch}`;
+  const pkg = `@bompus/talonsearch-${process.platform}-${process.arch}`;
   const candidates: string[] = [];
   if (Bun.isStandaloneExecutable) {
     // Bun would look for the package in the current folder too, and `import.meta.dir` can be the folder

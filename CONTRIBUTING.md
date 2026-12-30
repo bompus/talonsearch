@@ -111,7 +111,7 @@ The tests run in an app on every phone and emulator that is connected. One of th
 
 ## Releasing
 
-Tagging `vX.Y.Z` on `main` triggers `.github/workflows/publish.yml`, which verifies version parity across `Cargo.toml`, `packages/talonsearch/package.json` (including `@talonsearch/*` optional dependencies), and `packages/python/pyproject.toml`, builds the 5 native targets and the Python wheels, publishes to npm and PyPI via OIDC trusted publishing, pushes the server's image to `ghcr.io`, and creates the GitHub Release with `SHA256SUMS.txt` and the changelog section of the version.
+Tagging `vX.Y.Z` on `main` triggers `.github/workflows/publish.yml`, which verifies version parity across `Cargo.toml`, `packages/talonsearch/package.json` (including `@bompus/talonsearch-*` optional dependencies), and `packages/python/pyproject.toml`, builds the 5 native targets and the Python wheels, publishes to npm and PyPI via OIDC trusted publishing, pushes the server's image to `ghcr.io`, and creates the GitHub Release with `SHA256SUMS.txt` and the changelog section of the version.
 
 The jobs that can publish install no packages. They run `scripts/take-built.ts`, which makes each package folder from the tagged commit and takes only named files from the build jobs. Keep it that way: a dependency that runs in those jobs could publish under our name.
 

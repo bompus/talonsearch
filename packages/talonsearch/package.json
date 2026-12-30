@@ -61,11 +61,11 @@
     "prepack": "npm run build"
   },
   "optionalDependencies": {
-    "@talonsearch/darwin-arm64": "0.1.0",
-    "@talonsearch/darwin-x64": "0.1.0",
-    "@talonsearch/linux-arm64": "0.1.0",
-    "@talonsearch/linux-x64": "0.1.0",
-    "@talonsearch/win32-x64": "0.1.0"
+    "@bompus/talonsearch-darwin-arm64": "0.1.0",
+    "@bompus/talonsearch-darwin-x64": "0.1.0",
+    "@bompus/talonsearch-linux-arm64": "0.1.0",
+    "@bompus/talonsearch-linux-x64": "0.1.0",
+    "@bompus/talonsearch-win32-x64": "0.1.0"
   },
   "engines": {
     "bun": ">=1.4.4",

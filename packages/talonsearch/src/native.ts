@@ -58,7 +58,7 @@ function moduleDir(): string {
  * 2. `TALONSEARCH_LIB_PATH` environment variable, which must name an existing file
  * 3. The library of the installed release (`lib/<file>`) or of the checkout (`target/release/<file>`) that
  *    this file is in
- * 4. Precompiled `@talonsearch/<platform>-<arch>` optionalDependency
+ * 4. Precompiled `@bompus/talonsearch-<platform>-<arch>` optionalDependency
  * 5. User-installed current release (`~/.local/share/talonsearch/current/lib/<file>` / `~/.local/lib/<file>`)
  */
 export function resolveNativeLibraryPath(explicitPath?: string): string {
@@ -76,7 +76,7 @@ export function resolveNativeLibraryPath(explicitPath?: string): string {
     return own;
   }
 
-  const pkgName = `@talonsearch/${process.platform}-${process.arch}`;
+  const pkgName = `@bompus/talonsearch-${process.platform}-${process.arch}`;
   try {
     const req = createRequire(import.meta.url);
     const candidate = req.resolve(`${pkgName}/${file}`);

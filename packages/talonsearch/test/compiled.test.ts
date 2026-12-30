@@ -6,7 +6,7 @@ import path from "node:path";
 import { nativeLibFilename } from "../src/native-core.ts";
 
 const LIB = nativeLibFilename();
-const PACKAGE = `node_modules/@talonsearch/${process.platform}-${process.arch}`;
+const PACKAGE = `node_modules/@bompus/talonsearch-${process.platform}-${process.arch}`;
 const exe = process.platform === "win32" ? ".exe" : "";
 
 test("a compiled program takes the library beside it or the installed one, never one in the current folder", () => {

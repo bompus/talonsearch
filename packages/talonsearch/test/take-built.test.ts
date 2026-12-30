@@ -115,7 +115,7 @@ test("makes the npm packages from the checkout and the named files only", () => 
   expect(code).toBe(0);
   const native = Object.entries(PLATFORMS).flatMap(([platform, library]) =>
     ["LICENSE", "LICENSE-third-party.txt", "README.md", library, "package.json"].map(
-      (f) => `@talonsearch/${platform}/${f}`,
+      (f) => `@bompus/talonsearch-${platform}/${f}`,
     ),
   );
   const js = MODULES.flatMap((name) => [`dist/${name}.d.ts`, `dist/${name}.js`]);
@@ -131,21 +131,23 @@ test("makes the npm packages from the checkout and the named files only", () => 
     "linux-x64/LICENSE-bun-zstd",
     "linux-x64/LICENSE-bun-malloc",
     "linux-arm64/LICENSE-bun-malloc",
-  ].map((f) => `@talonsearch/${f}`);
+  ].map((f) => `@bompus/talonsearch-${f}`);
   expect(files).toEqual([...native, ...notices, ...main].toSorted());
 
   const read = (file: string): string => fs.readFileSync(path.join(dir, "out", file), "utf8");
   expect(JSON.parse(read("talonsearch/package.json"))).toEqual(pkg);
   expect(read("talonsearch/dist/http.d.ts")).toBe("http.d.ts");
   expect(read("talonsearch/dist/http.js")).toContain("class TalonHttpClient");
-  expect(JSON.parse(read("@talonsearch/win32-x64/package.json"))).toMatchObject({
-    name: "@talonsearch/win32-x64",
+  expect(JSON.parse(read("@bompus/talonsearch-win32-x64/package.json"))).toMatchObject({
+    name: "@bompus/talonsearch-win32-x64",
     version: pkg.version,
     os: ["win32"],
     cpu: ["x64"],
     files: ["talonsearch_ffi.dll", "LICENSE", "README.md", "LICENSE-third-party.txt"],
   });
-  expect(read("@talonsearch/linux-x64/README.md")).toContain("Precompiled native FFI binary");
+  expect(read("@bompus/talonsearch-linux-x64/README.md")).toContain(
+    "Precompiled native FFI binary",
+  );
 });
 
 test("makes the JavaScript that tsc makes, and it loads in Node and Bun", () => {
@@ -278,7 +280,9 @@ test("Bun finds the library of the installed package from any folder", () => {
     ["-p", `(await import(${JSON.stringify(dist)})).resolveNativeLibraryPath()`],
     { cwd: elsewhere, encoding: "utf8", env: { ...process.env, TALONSEARCH_LIB_PATH: "" } },
   );
-  expect(r.stdout.trim(), r.stderr).toContain(path.join("node_modules", "@talonsearch", platform));
+  expect(r.stdout.trim(), r.stderr).toContain(
+    path.join("node_modules", "@bompus", `talonsearch-${platform}`),
+  );
 });
 
 test.skipIf(process.platform === "win32")("refuses a link and a missing file", () => {

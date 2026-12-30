@@ -2,7 +2,7 @@
 
 Prebuilt packages are published for TypeScript/JavaScript (`npm`), Python (`PyPI`), Go (`go get`), and Docker (`ghcr.io`), with archives for the server, CLI, shared library, SQLite extension, and Android `.aar` on [GitHub Releases](https://github.com/bompus/talonsearch/releases).
 
-- **TypeScript / JavaScript:** `npm install talonsearch` (or `bun add talonsearch`) — includes the matching `@talonsearch/<os>-<arch>` native binary and the browser WebAssembly build.
+- **TypeScript / JavaScript:** `npm install talonsearch` (or `bun add talonsearch`) — includes the matching `@bompus/talonsearch-<os>-<arch>` native binary and the browser WebAssembly build.
 - **Python:** `pip install talonsearch` — prebuilt wheels include `libtalonsearch_ffi`.
 - **Server & CLI:** `docker pull ghcr.io/bompus/talonsearch` or unpack an archive from [GitHub Releases](https://github.com/bompus/talonsearch/releases).
 
@@ -58,7 +58,7 @@ npm install talonsearch
 # or: bun add talonsearch
 ```
 
-This installs the prebuilt `@talonsearch/<os>-<arch>` native library for Bun and Node.js and the WebAssembly build for [the browser](browser.md). To install from a local source checkout instead, run `(cd ~/talonsearch && bun install --frozen-lockfile && bun run build:pkg)` and `npm install ~/talonsearch/packages/talonsearch` (plus `rustup target add wasm32-unknown-unknown && bun run build:wasm` for a local WASM build, which needs clang).
+This installs the prebuilt `@bompus/talonsearch-<os>-<arch>` native library for Bun and Node.js and the WebAssembly build for [the browser](browser.md). To install from a local source checkout instead, run `(cd ~/talonsearch && bun install --frozen-lockfile && bun run build:pkg)` and `npm install ~/talonsearch/packages/talonsearch` (plus `rustup target add wasm32-unknown-unknown && bun run build:wasm` for a local WASM build, which needs clang).
 
 A program made with `bun build --compile` takes the library beside itself, or in a folder `lib` there, and otherwise the one in `~/.local/lib`. It never takes one from the folder where it is started. Compile it with `--no-compile-autoload-dotenv --no-compile-autoload-bunfig` when people start it in folders that others made: otherwise Bun reads `.env` and `bunfig.toml` there, and these can name code to run.
 

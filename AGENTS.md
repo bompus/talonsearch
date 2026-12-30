@@ -30,7 +30,7 @@ Figures of a speed-up belong in its pull request.
 
 Prepare the release commit first (moving `Unreleased` entries into a dated
 version section and setting `Cargo.toml`, `packages/talonsearch/package.json`
-including `@talonsearch/*` `optionalDependencies`, and
+including `@bompus/talonsearch-*` `optionalDependencies`, and
 `packages/python/pyproject.toml` versions to match). On that clean local release
 commit, run `bun run build:native` first (so the native library carries the
 clean commit SHA), then re-run the benchmarks (`bun run bench:quick` or the full
