@@ -22,6 +22,7 @@ import {
   type QueryTiming,
 } from "./common.ts";
 import { CORPUS_FIELDS } from "../corpus.ts";
+import { readBuildInfo } from "../count.ts";
 import { dirSizeBytes, dropFromCache } from "../measure.ts";
 import { save } from "./finish.ts";
 const RELEASE = path.resolve(import.meta.dir, "../../target/release");
@@ -90,10 +91,25 @@ async function searches(
   });
   return { q, m };
 }
+function measuredVersion(): string {
+  if (kind === "server") {
+    const res = spawnSync(DAEMON, ["--version"], { encoding: "utf8" });
+    const match = res.status === 0 ? res.stdout.trim().match(/^talonsearchd\s+(\S+)/) : null;
+    if (!match?.[1]) {
+      throw new Error(`cannot read version from ${DAEMON}: ${res.stderr || res.stdout}`);
+    }
+    return `TalonSearch ${match[1]}`;
+  }
+  const version = readBuildInfo(libPath).version.trim();
+  if (!version) {
+    throw new Error(`${libPath}: talon_build_info() returned empty version`);
+  }
+  return `TalonSearch ${version}`;
+}
 const done = (b: any, m: any, queries: any, restartSec?: number) =>
   save(out, {
     arm: `talonsearch_${kind}`,
-    version: "TalonSearch 0.1.0",
+    version: measuredVersion(),
     round,
     mode: kind,
     build: {

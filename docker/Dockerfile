@@ -1,8 +1,9 @@
 # The image of the server. It takes the programs from the archives of a release and compiles nothing:
-#   docker build --build-arg VERSION=0.1.0 -t talonsearch --build-context health=docker \
+#   VERSION=$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)
+#   docker build --build-arg "VERSION=$VERSION" -t talonsearch --build-context health=docker \
 #     -f docker/Dockerfile <folder>
-# <folder> has talonsearch-v0.1.0-linux-x64.tar.gz, or the one for linux-arm64 on such a machine.
-# For a build of your own, scripts/make-archive.sh makes that file.
+# <folder> has talonsearch-v<VERSION>-linux-x64.tar.gz, or the one for linux-arm64 on such a machine.
+# For a build of your own, scripts/make-archive.sh makes that file. See docs/install.md for the full steps.
 
 # Runs on the machine that builds, whatever the image is for, so no emulator is needed.
 FROM --platform=$BUILDPLATFORM debian:13-slim AS files
