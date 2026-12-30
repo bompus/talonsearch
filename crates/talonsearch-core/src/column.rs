@@ -142,18 +142,23 @@ pub(crate) struct Column<'a> {
 }
 
 impl<'a> Column<'a> {
-    /// Reads what `pack` wrote. `None` for bytes that are too short or have invalid block metadata.
+    /// Reads what `pack` wrote in O(1). Call `open_checked` once per segment before reading blocks.
     pub(crate) fn open(bytes: &'a [u8]) -> Option<Self> {
         let (len, rest) = bytes.split_first_chunk()?;
         let len = u32::from_le_bytes(*len) as usize;
-        let blocks = len.div_ceil(BLOCK);
-        let (entries, data) = rest.split_at_checked(blocks.checked_mul(ENTRY)?)?;
-        let col = Self { len, entries, data };
+        let (entries, data) = rest.split_at_checked(len.div_ceil(BLOCK).checked_mul(ENTRY)?)?;
+        Some(Self { len, entries, data })
+    }
+
+    /// Reads what `pack` wrote and validates every block's metadata and byte range.
+    pub(crate) fn open_checked(bytes: &'a [u8]) -> Option<Self> {
+        let col = Self::open(bytes)?;
+        let blocks = col.block_count();
         for block in 0..blocks {
             let e = col.entry(block);
             let blen = col.block_len(block);
             if e.bits == RAW {
-                if e.decimals != 0 || e.at.checked_add(blen.checked_mul(8)?)? > data.len() {
+                if e.decimals != 0 || e.at.checked_add(blen.checked_mul(8)?)? > col.data.len() {
                     return None;
                 }
             } else {
@@ -166,7 +171,7 @@ impl<'a> Column<'a> {
                     return None;
                 }
                 let packed_len = (BLOCK / 8).checked_mul(usize::from(e.bits))?;
-                if e.at.checked_add(packed_len)? > data.len() {
+                if e.at.checked_add(packed_len)? > col.data.len() {
                     return None;
                 }
             }
@@ -599,6 +604,6 @@ mod tests {
         raw.extend_from_slice(&100.0_f64.to_le_bytes());
         raw.extend_from_slice(&0u32.to_le_bytes());
         raw.extend_from_slice(&[0u8, 0u8]);
-        assert!(Column::open(&raw).is_none());
+        assert!(Column::open_checked(&raw).is_none());
     }
 }

@@ -471,7 +471,7 @@ impl OwnFile {
             }
             let column = |is: Is| {
                 let range = self.parts[at][is as usize].clone()?;
-                Some(Column::open(&self.file.raw()[range]).unwrap_or_else(|| {
+                Some(Column::open_checked(&self.file.raw()[range]).unwrap_or_else(|| {
                     self.file.why("a field column has a count that does not fit its bytes").stop()
                 }))
             };
