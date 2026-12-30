@@ -180,8 +180,22 @@ const noValue = (key: string): string => `returned no value for filter field \`$
 const badValue = (key: string): string =>
   `returned a value for filter field \`${key}\` that cannot be used`;
 
+function collectFilterKeys(obj: AnyDoc, out: Set<string>): void {
+  for (const key of Object.getOwnPropertyNames(obj)) {
+    out.add(key);
+    if ((key === "any" || key === "all") && Array.isArray(obj[key])) {
+      for (const branch of obj[key]) {
+        if (isPlainObject(branch)) {
+          collectFilterKeys(branch, out);
+        }
+      }
+    }
+  }
+}
+
 function mergeFilter(base: Filter, override: AnyDoc): Filter {
   const merged = new Map<string, unknown>(Object.entries(base));
+  const combinedAll: unknown[] = [];
   // Also the properties that a loop would skip: a filter that goes unnoticed widens the search.
   for (const key of Object.getOwnPropertyNames(override)) {
     const value = override[key];
@@ -193,7 +207,29 @@ function mergeFilter(base: Filter, override: AnyDoc): Filter {
     } catch {
       throw new AuthorizeError(badValue(key));
     }
-    merged.set(key, value);
+    if (
+      key === "any" &&
+      merged.has("any") &&
+      Array.isArray(merged.get("any")) &&
+      Array.isArray(value)
+    ) {
+      combinedAll.push({ any: merged.get("any") }, { any: value });
+      merged.delete("any");
+    } else if (
+      key === "all" &&
+      merged.has("all") &&
+      Array.isArray(merged.get("all")) &&
+      Array.isArray(value)
+    ) {
+      combinedAll.push(...(merged.get("all") as unknown[]), ...value);
+      merged.delete("all");
+    } else {
+      merged.set(key, value);
+    }
+  }
+  if (combinedAll.length > 0) {
+    const existingAll = merged.get("all");
+    merged.set("all", Array.isArray(existingAll) ? [...existingAll, ...combinedAll] : combinedAll);
   }
   return Object.fromEntries(merged) as Filter;
 }
@@ -240,7 +276,9 @@ async function decide(
       throw new AuthorizeError("must return a plain object as the filter");
     }
     const filter = mergeFilter(asked, override);
-    const decided = Object.getOwnPropertyNames(override);
+    const decidedSet = new Set<string>();
+    collectFilterKeys(override, decidedSet);
+    const decided = [...decidedSet];
     let limit = askedLimit;
     if (wrapped && decision["limit"] !== undefined) {
       try {

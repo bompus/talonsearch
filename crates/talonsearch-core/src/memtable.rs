@@ -280,6 +280,7 @@ pub(crate) struct TableFilter<'a> {
     /// Whether it has conditions that neither `allows` nor `own` has.
     has_more: bool,
     own: Vec<(usize, Check)>,
+    any: Vec<Vec<TableFilter<'a>>>,
     /// Of asking whether it allows one.
     steps: u32,
     ticks: &'a Ticks<'a>,
@@ -288,9 +289,16 @@ pub(crate) struct TableFilter<'a> {
 impl<'a> TableFilter<'a> {
     pub(crate) fn new(table: &L0Inner, filter: &'a FilterSpec, ticks: &'a Ticks<'a>) -> Self {
         let own = if filter.own.is_empty() { Vec::new() } else { table.own.checks(filter, ticks) };
-        let has_more = !filter.has_only_customer_and_own();
+        let any = filter
+            .any
+            .iter()
+            .map(|group| {
+                group.iter().map(|branch| TableFilter::new(table, branch, ticks)).collect()
+            })
+            .collect();
+        let has_more = !filter.has_only_customer_and_own_local();
         let steps = filter.steps();
-        Self { filter: (!filter.is_empty()).then_some(filter), has_more, own, steps, ticks }
+        Self { filter: (!filter.is_empty()).then_some(filter), has_more, own, any, steps, ticks }
     }
 
     /// Whether it allows the document at a place in the table it was made for.
@@ -313,6 +321,7 @@ impl<'a> TableFilter<'a> {
         }
         (!self.has_more || filter.matches_built_in(&table.docs[place as usize].doc))
             && table.own.passes(place, &self.own)
+            && self.any.iter().all(|group| group.iter().any(|branch| branch.allows(table, place)))
     }
 }
 

@@ -302,6 +302,7 @@ fn read_filter_json(mapper: &DocMapper, raw: &str) -> Result<FilterSpec, String>
 /// `false` when no document passes both.
 fn merge_filter_spec(dst: &mut FilterSpec, src: FilterSpec) -> bool {
     dst.own.extend(src.own);
+    dst.any.extend(src.any);
     let customer = src.tenant_id.map(|customer| vec![customer]);
     src.tenant_ids.or(customer).is_none_or(|only| narrow_customers(dst, only))
 }

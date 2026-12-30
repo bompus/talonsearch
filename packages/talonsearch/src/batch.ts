@@ -177,6 +177,9 @@ export function filterJson(entries: [string, unknown][]): { json: string; unset:
     if (typeof value === "function" || typeof value === "symbol") {
       throw new TypeError(noFilterValue(name));
     }
+    if (Array.isArray(value) && value.some(lacksValue)) {
+      throw new TypeError(noFilterValue(name));
+    }
     const one = JSON.stringify({ [name]: value });
     if (typeof value === "object" && value !== null && JSON.stringify(JSON.parse(one)) !== one) {
       throw new TypeError(noFilterValue(name));

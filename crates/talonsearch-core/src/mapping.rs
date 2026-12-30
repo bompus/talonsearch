@@ -16,7 +16,7 @@ use crate::json::{
     fields_of, is_too_deep, on_one_line, read_json, read_json_object, short_number, text_end,
     value_end, Any, Asked, AskedFilter, Wish,
 };
-use crate::own::{self, After, OwnCount, OwnFilter, OwnSort, SortKey};
+use crate::own::{self, After, OwnCount, OwnSort, SortKey};
 use crate::schema::IndexSchema;
 use crate::segment::{DocInputBorrowed, Extra};
 use crate::text_query::FieldNames;
@@ -293,6 +293,11 @@ fn starts_with(text: &[u8], name: &[u8]) -> bool {
         (_, _, start) => start == Some(name),
     }
 }
+
+/// Maximum nesting depth of `any` / `all` filter combinators.
+const MAX_FILTER_DEPTH: usize = 4;
+/// Maximum total branch count across all `any` / `all` groups in one filter.
+const MAX_FILTER_BRANCHES: usize = 64;
 
 impl DocMapper {
     /// For documents of no index yet. With text IDs it makes up a key, so the numbers it gives them are not
@@ -1002,11 +1007,21 @@ impl DocMapper {
 
     /// Reads a filter of the caller: for a field to filter by a value, an array of which one is enough, or
     /// an object with `all`, `not`, `exists`, and for numbers and dates `min` and `max`; for the customer a
-    /// value or an array.
+    /// value or an array; and `any` / `all` arrays of nested filter objects for disjunctive / combined clauses.
     pub fn read_filter(&self, filter: impl Into<AskedFilter>) -> Result<FilterSpec, String> {
+        let mut branches = 0usize;
+        self.read_filter_inner(filter.into(), 0, &mut branches)
+    }
+
+    fn read_filter_inner(
+        &self,
+        filter: AskedFilter,
+        depth: usize,
+        branches: &mut usize,
+    ) -> Result<FilterSpec, String> {
         let mut spec = FilterSpec::default();
         let mut own = Vec::new();
-        filter.into().read(|name, given| {
+        filter.read(|name, given| {
             if let Some((name, kind)) = self.fields.own.named(name) {
                 own::read_filter(name, kind, given, self.js_numbers, &mut own)?;
             } else if self.fields.customer() == Some(name) {
@@ -1028,6 +1043,56 @@ impl DocMapper {
                         return Err(format!("filter `{name}` takes a value or an array"))
                     }
                     Wish::One(v) => spec.tenant_id = Some(one(v)?),
+                }
+            } else if name == "any" || name == "all" {
+                if depth >= MAX_FILTER_DEPTH {
+                    return Err(format!(
+                        "filter `{name}` nesting exceeds the limit of {MAX_FILTER_DEPTH} levels"
+                    ));
+                }
+                let Wish::One(Value::Array(items)) = given else {
+                    return Err(format!(
+                        "filter `{name}` must be a non-empty array of filter objects"
+                    ));
+                };
+                if items.is_empty() {
+                    return Err(format!(
+                        "filter `{name}` must be a non-empty array of filter objects"
+                    ));
+                }
+                if branches.saturating_add(items.len()) > MAX_FILTER_BRANCHES {
+                    return Err(format!(
+                        "filter has more than {MAX_FILTER_BRANCHES} branches across `any`/`all`"
+                    ));
+                }
+                *branches += items.len();
+                let mut parsed = Vec::with_capacity(items.len());
+                for item in items {
+                    if !item.is_object() {
+                        return Err(format!(
+                            "each item in filter `{name}` must be a filter object, not {}",
+                            kind_of(&item)
+                        ));
+                    }
+                    let branch =
+                        self.read_filter_inner(AskedFilter::from(item), depth + 1, branches)?;
+                    if branch.is_empty() {
+                        return Err(format!(
+                            "each item in filter `{name}` must have at least one filter condition"
+                        ));
+                    }
+                    parsed.push(branch);
+                }
+                if name == "any" {
+                    spec.any.push(parsed);
+                } else {
+                    for branch in parsed {
+                        if branch.has_only_own_local() && branch.own.is_empty() {
+                            spec.any.extend(branch.any);
+                        } else {
+                            spec.any.push(vec![branch]);
+                        }
+                    }
                 }
             } else {
                 return Err(self.not_filterable(name));
@@ -1076,13 +1141,27 @@ impl DocMapper {
 
     /// The names of the fields that a filter is about.
     pub fn names_in_filter(&self, filter: &FilterSpec) -> Vec<String> {
-        let by_customer = filter.tenant_id.is_some() || filter.tenant_ids.is_some();
-        let customer = self.fields.customer().filter(|_| by_customer);
-        let own = filter.own.iter().map(OwnFilter::name);
-        let mut names: Vec<String> = customer.into_iter().chain(own).map(str::to_owned).collect();
-        // A range with something left out is two conditions on one field.
+        let mut names = Vec::new();
+        self.collect_filter_names(filter, &mut names);
+        // A range with something left out or repeated across `any` branches is deduplicated.
+        names.sort();
         names.dedup();
         names
+    }
+
+    fn collect_filter_names(&self, filter: &FilterSpec, names: &mut Vec<String>) {
+        let by_customer = filter.tenant_id.is_some() || filter.tenant_ids.is_some();
+        if by_customer {
+            if let Some(customer) = self.fields.customer() {
+                names.push(customer.to_owned());
+            }
+        }
+        names.extend(filter.own.iter().map(|own| own.name().to_owned()));
+        for group in &filter.any {
+            for branch in group {
+                self.collect_filter_names(branch, names);
+            }
+        }
     }
 
     fn not_filterable(&self, name: &str) -> String {

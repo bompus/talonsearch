@@ -2642,3 +2642,149 @@ fn infix_terms_no_hits_combined_single_infix_clause_order() {
         }
     }
 }
+
+#[test]
+fn disjunctive_any_and_all_filters_work_across_l0_segments_and_validation() {
+    let dir = temp_dir("disjunctive_any_all_filters");
+    let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+        "fields": {
+            "shop": "customer",
+            "title": "title",
+            "kind": "filter",
+            "owner": "number",
+            "visible_from": "date"
+        }
+    }))
+    .unwrap();
+    let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();
+    let docs_1 = engine
+        .mapper()
+        .parse_docs(
+            serde_json::to_vec(&serde_json::json!([
+                {"id": 1, "shop": 1, "title": "handbook", "kind": "public", "owner": 10},
+                {"id": 2, "shop": 1, "title": "handbook", "kind": "draft", "owner": 42, "visible_from": "2026-01-15"},
+                {"id": 3, "shop": 1, "title": "handbook", "kind": "draft", "owner": 99, "visible_from": "2026-01-15"},
+                {"id": 4, "shop": 2, "title": "handbook", "kind": "public", "owner": 42}
+            ]))
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap();
+    engine.upsert_batch_live(docs_1).unwrap();
+    engine.flush_l0(1).unwrap();
+
+    // Second batch stays in L0 to exercise segment + L0 together.
+    let docs_2 = engine
+        .mapper()
+        .parse_docs(
+            serde_json::to_vec(&serde_json::json!([
+                {"id": 5, "shop": 1, "title": "handbook", "kind": "public", "visible_from": "2027-01-01"},
+                {"id": 6, "shop": 1, "title": "handbook", "kind": "draft", "owner": 42},
+                {"id": 7, "shop": 1, "title": "handbook", "kind": "archived", "owner": 42, "visible_from": "2026-02-01"}
+            ]))
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap();
+    engine.upsert_batch_live(docs_2).unwrap();
+
+    let run = |filter_json: serde_json::Value| -> Vec<u64> {
+        let body: talonsearch_core::SearchBody = serde_json::from_value(serde_json::json!({
+            "q": "handbook",
+            "filter": filter_json,
+            "limit": 20,
+            "sort": ["id"]
+        }))
+        .unwrap();
+        let req = body.into_search_request(engine.mapper()).unwrap();
+        engine.search(&req).unwrap().hits.into_iter().map(|h| h.id).collect()
+    };
+
+    // 1. Mixed ACL OR scoped to shop=1: (kind = public) OR (kind = draft AND owner = 42).
+    assert_eq!(
+        run(serde_json::json!({
+            "shop": 1,
+            "any": [
+                { "kind": "public" },
+                { "kind": "draft", "owner": 42 }
+            ]
+        })),
+        vec![1, 2, 5, 6]
+    );
+
+    // 2. Nullable date gate: (visible_from exists false) OR (visible_from <= 2026-06-01).
+    assert_eq!(
+        run(serde_json::json!({
+            "shop": 1,
+            "any": [
+                { "visible_from": { "exists": false } },
+                { "visible_from": { "max": "2026-06-01" } }
+            ]
+        })),
+        vec![1, 2, 3, 6, 7]
+    );
+
+    // 3. Combining TWO OR groups via `all`: mixed ACL AND nullable date gate.
+    assert_eq!(
+        run(serde_json::json!({
+            "shop": 1,
+            "all": [
+                { "any": [{ "kind": "public" }, { "kind": "draft", "owner": 42 }] },
+                { "any": [{ "visible_from": { "exists": false } }, { "visible_from": { "max": "2026-06-01" } }] }
+            ]
+        })),
+        vec![1, 2, 6]
+    );
+
+    // 4. Top-level customer cannot be widened by an `any` branch naming another shop.
+    assert_eq!(
+        run(serde_json::json!({
+            "shop": 1,
+            "any": [{ "shop": 2 }, { "kind": "archived" }]
+        })),
+        vec![7]
+    );
+
+    // 5. Validation errors: empty array, empty branch, non-object branch, unknown field, depth, branch count.
+    for bad in [
+        serde_json::json!({ "any": [] }),
+        serde_json::json!({ "all": [] }),
+        serde_json::json!({ "any": [{}] }),
+        serde_json::json!({ "any": "public" }),
+        serde_json::json!({ "any": [123] }),
+        serde_json::json!({ "any": [{ "unknown_field": "x" }] }),
+        serde_json::json!({ "any": [{ "any": [{ "any": [{ "any": [{ "any": [{ "kind": "public" }] }] }] }] }] }),
+    ] {
+        assert!(engine.mapper().read_filter(bad.clone()).is_err(), "expected error for {bad}");
+    }
+    let too_many: Vec<_> = (0..65).map(|i| serde_json::json!({ "owner": i })).collect();
+    assert!(engine.mapper().read_filter(serde_json::json!({ "any": too_many })).is_err());
+
+    // 6. Schema with a real field literally named `any` still filters that field normally.
+    let shadow_dir = temp_dir("disjunctive_any_field_shadow");
+    let shadow_schema: IndexSchema = serde_json::from_value(serde_json::json!({
+        "fields": { "title": "title", "any": "filter" }
+    }))
+    .unwrap();
+    let shadow_eng = TalonEngine::create_empty(&shadow_dir.0, shadow_schema).unwrap();
+    let sdocs = shadow_eng
+        .mapper()
+        .parse_docs(
+            serde_json::to_vec(&serde_json::json!([
+                {"id": 1, "title": "item", "any": "yes"},
+                {"id": 2, "title": "item", "any": "no"}
+            ]))
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap();
+    shadow_eng.upsert_batch_live(sdocs).unwrap();
+    let sreq: talonsearch_core::SearchBody = serde_json::from_value(serde_json::json!({
+        "q": "item",
+        "filter": { "any": "yes" }
+    }))
+    .unwrap();
+    let hits = shadow_eng.search(&sreq.into_search_request(shadow_eng.mapper()).unwrap()).unwrap();
+    assert_eq!(hits.hits.len(), 1);
+    assert_eq!(hits.hits[0].id, 1);
+}

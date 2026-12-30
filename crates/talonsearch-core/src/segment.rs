@@ -3749,10 +3749,10 @@ impl MmapSegment {
 
     /// An error when a filter needs the bitmaps and they cannot be read.
     pub(crate) fn check_filter(&self, filter: &FilterSpec) -> io::Result<()> {
-        if filter.has_only_own() {
-            Ok(())
-        } else {
+        if filter.needs_roaring() {
             self.check_roaring()
+        } else {
+            Ok(())
         }
     }
 

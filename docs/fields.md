@@ -77,20 +77,23 @@ Texts from an editor, such as a blog post, hold tags and signs written as names:
 
 Filter by the names of your fields. Several conditions must all hold:
 
-| Filter                                           | Finds the documents                       |
-| ------------------------------------------------ | ----------------------------------------- |
-| `{ "brand": "Acme" }`                            | with this value                           |
-| `{ "brand": ["Acme", "Bolt"] }`                  | with one of these                         |
-| `{ "tags": { "all": ["hiking", "sale"] } }`      | with all of these, in a field with a list |
-| `{ "brand": { "not": ["Acme", "Bolt"] } }`       | with none of these, or without a value    |
-| `{ "price": { "min": 10, "max": 20 } }`          | from 10 up to and including 20            |
-| `{ "added": "2026-03" }`                         | of this month. A year or a day works too  |
-| `{ "added": { "min": "2026-03-01T09:00:00Z" } }` | from this moment on                       |
-| `{ "in_stock": true }`                           | with yes                                  |
-| `{ "price": { "exists": false } }`               | without a value                           |
+| Filter                                                                | Finds the documents                          |
+| --------------------------------------------------------------------- | -------------------------------------------- |
+| `{ "brand": "Acme" }`                                                 | with this value                              |
+| `{ "brand": ["Acme", "Bolt"] }`                                       | with one of these                            |
+| `{ "tags": { "all": ["hiking", "sale"] } }`                           | with all of these, in a field with a list    |
+| `{ "brand": { "not": ["Acme", "Bolt"] } }`                            | with none of these, or without a value       |
+| `{ "price": { "min": 10, "max": 20 } }`                               | from 10 up to and including 20               |
+| `{ "added": "2026-03" }`                                              | of this month. A year or a day works too     |
+| `{ "added": { "min": "2026-03-01T09:00:00Z" } }`                      | from this moment on                          |
+| `{ "in_stock": true }`                                                | with yes                                     |
+| `{ "price": { "exists": false } }`                                    | without a value                              |
+| `{ "any": [{ "kind": "public" }, { "kind": "draft", "owner": 42 }] }` | matching at least one branch (OR)            |
+| `{ "all": [{ "any": [...] }, { "any": [...] }] }`                     | matching every branch (AND of nested groups) |
 
 - Texts are compared exactly: `"José"` and `"Jose"` are two values, and so are `"Acme"` and `"acme"`.
 - An empty list finds nothing. A `null` is an error, and so is a name that the index does not have.
+- `any` and `all` must be non-empty arrays of non-empty filter objects (up to 4 levels deep and 64 total branches). If your schema defines a filter field literally named `any` or `all`, that field takes precedence.
 - Dates without a time zone are in UTC.
 - In a query string, write `brand=Acme`. For lists and ranges, send JSON.
 

@@ -196,11 +196,14 @@ type FilterOn<W> = "customer" extends W
       ? Several<string | Date> | (Conditions<string | Date> & Range<string | Date>)
       : Several<string | number | boolean> | Conditions<string | number | boolean>;
 
-/** Conditions by the names of your fields, such as `{ shop: 7, price: { max: 20 } }`. All must hold. */
+/** Conditions by the names of your fields, such as `{ shop: 7, price: { max: 20 } }`. All must hold. Use `any` for OR groups and `all` to combine nested groups. */
 export type Filter<L extends FieldList = FieldList> = IfKnown<
   L,
-  { [N in NamesWith<L, FilterWord | "customer">]?: FilterOn<WordsOf<L[N]>> },
-  Record<string, FieldFilter | undefined>
+  { [N in NamesWith<L, FilterWord | "customer">]?: FilterOn<WordsOf<L[N]>> } & Omit<
+    { any?: Filter<L>[]; all?: Filter<L>[] },
+    NamesWith<L, FilterWord | "customer">
+  >,
+  Record<string, FieldFilter | Filter[] | undefined>
 >;
 
 /** How much a match counts, by the names of your fields. Those of one word share a weight. */
