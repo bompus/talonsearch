@@ -1962,12 +1962,16 @@ fn rank(
     }
 
     if !single_clean || custom_sort {
+        let ticks = (all_hits.len() > LONG).then(|| Ticks::new(clock));
         match effective_sort(req) {
             SortBy::Relevance => {
                 // Sort descending by score; if equal-score hits span multiple segments/L0, break
                 // ties by the exact canonical clustering key, `CanonicalKey`,
                 // so multi-segment / L0 / pagination order matches single-segment internal order 100%.
                 crate::sort::stable_by(&mut all_hits, |a, b| {
+                    if let Some(ref t) = ticks {
+                        t.tick(1);
+                    }
                     b.score
                         .total_cmp(&a.score)
                         .then_with(|| a.seg_idx.cmp(&b.seg_idx))
@@ -1998,13 +2002,26 @@ fn rank(
                     SortBy::IdDesc => (0, u64::MAX - h.ext_id),
                     _ => (0, h.ext_id),
                 };
-                crate::sort::stable_by(&mut all_hits, |a, b| key(a).cmp(&key(b)));
+                crate::sort::stable_by(&mut all_hits, |a, b| {
+                    if let Some(ref t) = ticks {
+                        t.tick(1);
+                    }
+                    key(a).cmp(&key(b))
+                });
             }
         }
     }
     if !l0_empty && all_hits.len() > 1 {
+        let ticks = (all_hits.len() > LONG).then(|| Ticks::new(clock));
         let mut seen = KeyedSet::with_capacity_and_hasher(all_hits.len(), KeyedState::default());
-        all_hits.retain(|h| seen.insert(h.ext_id));
+        let mut idx = 0usize;
+        all_hits.retain(|h| {
+            if let Some(ref t) = ticks {
+                t.turn(idx);
+            }
+            idx += 1;
+            seen.insert(h.ext_id)
+        });
         if total_hits < all_hits.len() as u64 {
             total_hits = all_hits.len() as u64;
         }

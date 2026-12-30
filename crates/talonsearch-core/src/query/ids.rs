@@ -228,16 +228,23 @@ impl MatchingIds {
         }
         let clean_score = |s: f32| if s.is_finite() { s } else { 0.0 };
         let (ids, left) = if texts {
+            let (locs, scores) = crate::checked::whole(|| -> io::Result<_> {
+                let ticks = (ranked_hits.len() > crate::clock::LONG).then(|| Ticks::new(&clock));
+                let mut locs = Vec::with_capacity(ranked_hits.len());
+                let mut scores = Vec::with_capacity(ranked_hits.len());
+                for (i, h) in ranked_hits.into_iter().enumerate() {
+                    if let Some(ref t) = ticks {
+                        t.turn(i);
+                    }
+                    locs.push((h.seg_idx, h.internal_doc));
+                    scores.push(clean_score(h.score));
+                }
+                Ok((locs, scores))
+            })?;
             #[cfg(not(target_family = "wasm"))]
             let budget = clock.into_active_budget(started);
             #[cfg(target_family = "wasm")]
             let budget = clock.into_active_budget();
-            let mut locs = Vec::with_capacity(ranked_hits.len());
-            let mut scores = Vec::with_capacity(ranked_hits.len());
-            for h in ranked_hits {
-                locs.push((h.seg_idx, h.internal_doc));
-                scores.push(clean_score(h.score));
-            }
             let left = locs.len() as u64;
             (
                 Ids::ScoredTexts {
@@ -254,12 +261,19 @@ impl MatchingIds {
                 left,
             )
         } else {
-            let mut ids = Vec::with_capacity(ranked_hits.len());
-            let mut scores = Vec::with_capacity(ranked_hits.len());
-            for h in ranked_hits {
-                ids.push(h.ext_id);
-                scores.push(clean_score(h.score));
-            }
+            let (ids, scores) = crate::checked::whole(|| -> io::Result<_> {
+                let ticks = (ranked_hits.len() > crate::clock::LONG).then(|| Ticks::new(&clock));
+                let mut ids = Vec::with_capacity(ranked_hits.len());
+                let mut scores = Vec::with_capacity(ranked_hits.len());
+                for (i, h) in ranked_hits.into_iter().enumerate() {
+                    if let Some(ref t) = ticks {
+                        t.turn(i);
+                    }
+                    ids.push(h.ext_id);
+                    scores.push(clean_score(h.score));
+                }
+                Ok((ids, scores))
+            })?;
             let left = ids.len() as u64;
             (Ids::ScoredNumbers { ids, scores, id_at: 0, score_at: 0, in_scores: false }, left)
         };
@@ -1745,6 +1759,13 @@ mod tests {
         let mut timed = eng_one.search_ids_scored(&tight_req, None).unwrap();
         let err = timed.read_texts(&mut Vec::new()).unwrap_err();
         assert!(crate::is_search_timeout(&err), "expected timeout, got {err}");
+
+        // Expiring one look earlier stops synchronous scored preparation before returning Ok.
+        let (early_deadline, _) = crate::clock::Deadline::at_look(rank_looks - 1);
+        let mut early_req = crate::parser::parse_query(WORDS[0], 20);
+        early_req.deadline = Some(early_deadline);
+        let err = eng_one.search_ids_scored(&early_req, None).unwrap_err();
+        assert!(crate::is_search_timeout(&err), "expected prep timeout, got {err}");
         drop(eng_one);
         let _ = std::fs::remove_dir_all(&dir_one);
     }

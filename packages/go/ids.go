@@ -66,15 +66,38 @@ func newIDsRequest(query string, opts *IDsOptions) (*idsRequest, error) {
 	return &req, nil
 }
 
-// readIDsJSON reads the JSON of an answer, which has the IDs when they are strings or when IncludeScores is set.
+// readIDsJSON reads the JSON of an answer, decoding directly into []uint64 or []string without
+// retaining an intermediate []json.RawMessage copy of every element.
 func readIDsJSON(raw []byte, numeric bool) (*MatchingIDs, error) {
+	if numeric {
+		var w struct {
+			OK           *bool          `json:"ok"`
+			Error        string         `json:"error"`
+			TotalHits    uint64         `json:"total_hits"`
+			SimilarWords []SimilarWords `json:"similar_words"`
+			IDs          []uint64       `json:"ids"`
+			Scores       []float32      `json:"scores"`
+		}
+		if err := json.Unmarshal(raw, &w); err != nil {
+			return nil, err
+		}
+		if w.OK != nil && !*w.OK {
+			return nil, errors.New(w.Error)
+		}
+		return &MatchingIDs{
+			IDs:          w.IDs,
+			Scores:       w.Scores,
+			TotalHits:    w.TotalHits,
+			SimilarWords: w.SimilarWords,
+		}, nil
+	}
 	var w struct {
-		OK           *bool             `json:"ok"`
-		Error        string            `json:"error"`
-		TotalHits    uint64            `json:"total_hits"`
-		SimilarWords []SimilarWords    `json:"similar_words"`
-		IDs          []json.RawMessage `json:"ids"`
-		Scores       []float32         `json:"scores"`
+		OK           *bool          `json:"ok"`
+		Error        string         `json:"error"`
+		TotalHits    uint64         `json:"total_hits"`
+		SimilarWords []SimilarWords `json:"similar_words"`
+		Keys         []string       `json:"ids"`
+		Scores       []float32      `json:"scores"`
 	}
 	if err := json.Unmarshal(raw, &w); err != nil {
 		return nil, err
@@ -82,35 +105,12 @@ func readIDsJSON(raw []byte, numeric bool) (*MatchingIDs, error) {
 	if w.OK != nil && !*w.OK {
 		return nil, errors.New(w.Error)
 	}
-	out := &MatchingIDs{
+	return &MatchingIDs{
+		Keys:         w.Keys,
 		Scores:       w.Scores,
 		TotalHits:    w.TotalHits,
 		SimilarWords: w.SimilarWords,
-	}
-	if w.IDs != nil {
-		if len(w.IDs) == 0 {
-			if numeric {
-				out.IDs = []uint64{}
-			} else {
-				out.Keys = []string{}
-			}
-		} else if w.IDs[0][0] == '"' {
-			out.Keys = make([]string, len(w.IDs))
-			for i, item := range w.IDs {
-				if err := json.Unmarshal(item, &out.Keys[i]); err != nil {
-					return nil, err
-				}
-			}
-		} else {
-			out.IDs = make([]uint64, len(w.IDs))
-			for i, item := range w.IDs {
-				if err := json.Unmarshal(item, &out.IDs[i]); err != nil {
-					return nil, err
-				}
-			}
-		}
-	}
-	return out, nil
+	}, nil
 }
 
 // readIDs reads what the engine packs: how many bytes of JSON follow, the JSON, then 8 bytes for each
