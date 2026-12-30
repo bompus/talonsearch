@@ -966,10 +966,13 @@ enum Docs {
 
 impl TopK {
     pub(super) fn new(limit: usize) -> Self {
+        // Bound initial reservation so unlimited scored queries do not pre-allocate a
+        // corpus-sized heap per segment when few documents match.
+        const INITIAL_MANY_CAPACITY: usize = 4_096;
         let docs = if limit <= 64 {
             Docs::Few(Vec::with_capacity(limit))
         } else {
-            Docs::Many(BinaryHeap::with_capacity(limit))
+            Docs::Many(BinaryHeap::with_capacity(limit.min(INITIAL_MANY_CAPACITY)))
         };
         Self { docs, len: 0, last: 0 }
     }

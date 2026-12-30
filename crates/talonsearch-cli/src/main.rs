@@ -931,6 +931,23 @@ fn cmd_search(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
     Ok(())
 }
 
+fn write_scored_ids_json(
+    found: &mut talonsearch_core::MatchingIds,
+    out: &mut impl Write,
+    piece_size: usize,
+) -> io::Result<()> {
+    let mut piece = Vec::with_capacity(piece_size);
+    loop {
+        piece.clear();
+        let more = found.write_json(&mut piece, piece_size)?;
+        out.write_all(&piece)?;
+        if !more {
+            break;
+        }
+    }
+    out.write_all(b"\n")
+}
+
 fn cmd_ids(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
     let (eng, query, body) = search_args("ids", args, cfg, words)?;
     let request = match body {
@@ -949,11 +966,8 @@ fn cmd_ids(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
         eng.search_ids(&request, limit)?
     };
     if include_scores {
-        let mut json = Vec::new();
-        while found.write_json(&mut json, usize::MAX)? {}
         let mut out = io::BufWriter::new(io::stdout().lock());
-        out.write_all(&json)?;
-        out.write_all(b"\n")?;
+        write_scored_ids_json(&mut found, &mut out, 64 * 1024)?;
         out.flush()?;
         return Ok(());
     }
@@ -1753,5 +1767,32 @@ mod tests {
 
         drop((item, eng));
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn write_scored_ids_json_streams_in_bounded_pieces() {
+        let dir = std::env::temp_dir().join(format!("talon_cli_scored_ids_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let schema: talonsearch_core::IndexSchema = serde_json::from_value(serde_json::json!({
+            "fields": { "id": "text_id", "title": "title" }
+        }))
+        .unwrap();
+        let eng = TalonEngine::open_or_create(&dir, schema).unwrap();
+        let docs: Vec<_> = (0..40)
+            .map(|i| serde_json::json!({ "id": format!("item-{i:03}"), "title": format!("mug {i}") }))
+            .collect();
+        let parsed = eng.mapper().parse_docs(&serde_json::to_vec(&docs).unwrap()).unwrap();
+        eng.upsert_batch_live(parsed).unwrap();
+        let req = talonsearch_core::parser::parse_query("mug", 20);
+        let mut found = eng.search_ids_scored(&req, None).unwrap();
+        let mut out = Vec::new();
+        write_scored_ids_json(&mut found, &mut out, 128).unwrap();
+        assert!(out.ends_with(b"\n"));
+        let answer: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(answer["total_hits"], 40);
+        assert_eq!(answer["ids"].as_array().unwrap().len(), 40);
+        assert_eq!(answer["scores"].as_array().unwrap().len(), 40);
+        drop(eng);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

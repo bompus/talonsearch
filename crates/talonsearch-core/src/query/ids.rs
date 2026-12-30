@@ -13,7 +13,7 @@ use super::phrase::search_l1_phrase_scored;
 use super::plan::{Plan, Planner};
 use super::{documents, has_work_for_threads, near, Cutoff};
 use crate::analyzer::{lowercase, Analyzer};
-use crate::clock::{Clock, Ticks};
+use crate::clock::{ActiveBudget, Clock, Ticks};
 use crate::codec::DecodedPosBlock;
 use crate::combined::simplified_with;
 use crate::doc::{FieldMask, FieldWeights, QueryKind, SearchRequest, SimilarWords, SortBy};
@@ -83,7 +83,7 @@ enum Ids {
         kept_scores: usize,
         score_at: usize,
         batch: VecDeque<String>,
-        clock: Clock,
+        budget: ActiveBudget,
         in_scores: bool,
     },
 }
@@ -218,6 +218,8 @@ impl MatchingIds {
             suggest_spelling: false,
             ..req.clone()
         };
+        #[cfg(not(target_family = "wasm"))]
+        let started = std::time::Instant::now();
         let clock = scored_req.clock();
         let (mut ranked_hits, total, similar) =
             super::rank_scored_ids(segments, dead, l0, schema, &scored_req, eff_limit, &clock)?;
@@ -226,6 +228,10 @@ impl MatchingIds {
         }
         let clean_score = |s: f32| if s.is_finite() { s } else { 0.0 };
         let (ids, left) = if texts {
+            #[cfg(not(target_family = "wasm"))]
+            let budget = clock.into_active_budget(started);
+            #[cfg(target_family = "wasm")]
+            let budget = clock.into_active_budget();
             let mut locs = Vec::with_capacity(ranked_hits.len());
             let mut scores = Vec::with_capacity(ranked_hits.len());
             for h in ranked_hits {
@@ -242,7 +248,7 @@ impl MatchingIds {
                     kept_scores: 0,
                     score_at: 0,
                     batch: VecDeque::new(),
-                    clock,
+                    budget,
                     in_scores: false,
                 },
                 left,
@@ -319,7 +325,7 @@ impl MatchingIds {
     /// Hydrates the next bounded batch of ranked text IDs in segment/block order while
     /// preserving descending rank order and compacting parallel `scores` if any L0 key is absent.
     fn fill_scored_text_batch(&mut self) -> io::Result<()> {
-        let Ids::ScoredTexts { snap, locs, scores, loc_at, kept_scores, batch, clock, .. } =
+        let Ids::ScoredTexts { snap, locs, scores, loc_at, kept_scores, batch, budget, .. } =
             &mut self.ids
         else {
             return Ok(());
@@ -332,7 +338,7 @@ impl MatchingIds {
             order.sort_unstable_by_key(|&i| chunk[i]);
             let mut keys: Vec<Option<String>> = vec![None; chunk.len()];
             let (segments, l0) = (snap.segments(), &snap.l0);
-            crate::checked::whole(|| -> io::Result<()> {
+            budget.run(|clock| {
                 let ticks = Ticks::new(clock);
                 for i in order {
                     ticks.look();
@@ -1668,7 +1674,21 @@ mod tests {
         }
         drop(found);
 
-        // Streaming across small JSON pieces emits every key and matching score in rank order.
+        // Streaming across small JSON pieces emits every key and matching score in rank order,
+        // and survives a consumer pause longer than `search_timeout_ms` between batches.
+        let mut paused_req = req.clone();
+        paused_req.search_timeout_ms = Some(25);
+        let mut stream = eng.search_ids_scored(&paused_req, None).unwrap();
+        let mut batch1 = Vec::new();
+        stream.read_texts(&mut batch1).unwrap();
+        assert_eq!(batch1.len(), SCORED_TEXT_BATCH);
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let mut all_ids = batch1;
+        while stream.left() > 0 {
+            stream.read_texts(&mut all_ids).unwrap();
+        }
+        assert_eq!(all_ids.len() as u64, stream.total());
+
         let mut stream = eng.search_ids_scored(&req, None).unwrap();
         let mut full = Vec::new();
         loop {
