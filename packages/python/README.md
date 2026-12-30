@@ -7,7 +7,11 @@ Zero-dependency Python 3.10+ client for [TalonSearch](https://github.com/bompus/
 
 ## Install
 
-The first release is not out yet. Until then, [install it from source](https://github.com/bompus/talonsearch/blob/main/docs/install.md). `TalonNativeIndex` needs the library from that page; `TalonHttpClient` does not.
+```bash
+pip install talonsearch
+```
+
+Prebuilt wheels include `libtalonsearch_ffi` for Linux, macOS, and Windows. See [Install](https://docs.bompus.com/talonsearch/install/) for source builds and platform details.
 
 ## Quick start
 

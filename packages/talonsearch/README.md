@@ -9,7 +9,12 @@ Zero-dependency TypeScript client and framework handlers for [TalonSearch](https
 
 ## Install
 
-The first release is not out yet. Until then, [install it from source](https://github.com/bompus/talonsearch/blob/main/docs/install.md).
+```bash
+npm install talonsearch
+# or: bun add talonsearch
+```
+
+Prebuilt native binaries (`@talonsearch/<os>-<arch>`) and the browser WebAssembly build are included. See [Install](https://docs.bompus.com/talonsearch/install/) for source builds and platform details.
 
 ```ts
 import { TalonHttpClient } from "talonsearch";

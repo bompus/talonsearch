@@ -2,7 +2,7 @@
 
 What changed for users between releases of TalonSearch.
 
-## Unreleased
+## 0.1.0 - 2026-12-29
 
 The first release.
 

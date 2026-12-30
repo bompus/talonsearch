@@ -1,6 +1,12 @@
 # Install
 
-The first release is not out yet, so there is nothing to install from npm, PyPI or the other registries. Build TalonSearch once, then add it to your project from the folder you built it in. This works on Linux and macOS, and you need Git and Rust 1.100 or later:
+Prebuilt packages are published for TypeScript/JavaScript (`npm`), Python (`PyPI`), Go (`go get`), and Docker (`ghcr.io`), with archives for the server, CLI, shared library, SQLite extension, and Android `.aar` on [GitHub Releases](https://github.com/bompus/talonsearch/releases).
+
+- **TypeScript / JavaScript:** `npm install talonsearch` (or `bun add talonsearch`) — includes the matching `@talonsearch/<os>-<arch>` native binary and the browser WebAssembly build.
+- **Python:** `pip install talonsearch` — prebuilt wheels include `libtalonsearch_ffi`.
+- **Server & CLI:** `docker pull ghcr.io/bompus/talonsearch` or unpack an archive from [GitHub Releases](https://github.com/bompus/talonsearch/releases).
+
+Need to build from source instead? You need Git and Rust 1.100 or later:
 
 ```bash
 git clone https://github.com/bompus/talonsearch ~/talonsearch
@@ -8,7 +14,7 @@ cd ~/talonsearch
 cargo build --release --workspace
 ```
 
-The programs `talonsearch` and `talonsearchd` are now in `~/talonsearch/target/release`. They need no installation. Call them by that path from the folder of your project, or copy them to a folder in your `PATH`.
+The programs `talonsearch` and `talonsearchd` are then in `~/talonsearch/target/release` (or unpacked from a release archive). They need no installation. Call them by path from your project folder, or copy them to a folder in your `PATH`.
 
 Keep your data out of `~/talonsearch`, so that you can delete or replace that folder. A program puts its indexes in the folder it is started in, unless you name another:
 
@@ -47,21 +53,12 @@ Run these in the folder of your project.
 
 ### TypeScript and JavaScript
 
-Needs Bun, to compile the package:
-
 ```bash
-(cd ~/talonsearch && bun install --frozen-lockfile && bun run build:pkg)
-npm install ~/talonsearch/packages/talonsearch
+npm install talonsearch
+# or: bun add talonsearch
 ```
 
-`bun add ~/talonsearch/packages/talonsearch` does the same for a Bun project.
-
-To [search in the browser](browser.md), run these commands in the TalonSearch source directory before installing the package. The build needs clang.
-
-```bash
-rustup target add wasm32-unknown-unknown
-bun run build:wasm
-```
+This installs the prebuilt `@talonsearch/<os>-<arch>` native library for Bun and Node.js and the WebAssembly build for [the browser](browser.md). To install from a local source checkout instead, run `(cd ~/talonsearch && bun install --frozen-lockfile && bun run build:pkg)` and `npm install ~/talonsearch/packages/talonsearch` (plus `rustup target add wasm32-unknown-unknown && bun run build:wasm` for a local WASM build, which needs clang).
 
 A program made with `bun build --compile` takes the library beside itself, or in a folder `lib` there, and otherwise the one in `~/.local/lib`. It never takes one from the folder where it is started. Compile it with `--no-compile-autoload-dotenv --no-compile-autoload-bunfig` when people start it in folders that others made: otherwise Bun reads `.env` and `bunfig.toml` there, and these can name code to run.
 
@@ -70,34 +67,34 @@ A program made with `bun build --compile` takes the library beside itself, or in
 Needs Python 3.10 or later:
 
 ```bash
-python3 -m venv .venv
-.venv/bin/pip install ~/talonsearch/packages/python
+pip install talonsearch
 ```
+
+Prebuilt wheels include `libtalonsearch_ffi` for Linux, macOS, and Windows. To install from a local checkout instead: `.venv/bin/pip install ~/talonsearch/packages/python`.
 
 ### PHP
 
-Needs PHP 8.1 or later, with `ext-ffi` to search inside your app or `ext-curl` to use a server:
+Needs PHP 8.1 or later, with `ext-ffi` to search inside your app or `ext-curl` to use a server. Add the GitHub repository in Composer (or a local checkout):
 
 ```bash
-composer config repositories.talonsearch path ~/talonsearch
-composer require talonsearch/talonsearch:@dev
+composer config repositories.talonsearch vcs https://github.com/bompus/talonsearch
+composer require talonsearch/talonsearch:^0.1
 ```
 
-PHP allows FFI on the command line. For a web server, set `ffi.enable=true` in `php.ini`.
+For `TalonNativeIndex`, place `libtalonsearch_ffi` from the matching [GitHub Release archive](https://github.com/bompus/talonsearch/releases) (or a source build) in `~/.local/lib` or `/usr/local/lib`. PHP allows FFI on the command line. For a web server, set `ffi.enable=true` in `php.ini`.
 
 ### Go
 
-Needs Go 1.22 or later. Searching inside your app also needs cgo, which means a C compiler where you build it; the HTTP client does not.
+Needs Go 1.22 or later. Searching inside your app also needs cgo (a C compiler) and `libtalonsearch_ffi` from the matching [GitHub Release archive](https://github.com/bompus/talonsearch/releases); the HTTP client needs neither.
 
 ```bash
-go mod edit -replace github.com/bompus/talonsearch/packages/go=$HOME/talonsearch/packages/go
-go get github.com/bompus/talonsearch/packages/go
+go get github.com/bompus/talonsearch/packages/go@v0.1.0
 ```
 
 ### Rust
 
 ```bash
-cargo add --path ~/talonsearch/crates/talonsearch-core
+cargo add --git https://github.com/bompus/talonsearch --tag v0.1.0 talonsearch-core
 ```
 
 ```rust
@@ -144,14 +141,19 @@ Load `~/talonsearch/target/release/libtalonsearch_sqlite` as an extension: [Talo
 
 ## The server in Docker
 
-This makes the image from the programs that you built, on Linux. On an ARM machine, write `linux-arm64`:
+Pull the multi-architecture image (`linux/amd64` and `linux/arm64`) from GitHub Container Registry:
+
+```bash
+docker network create talonsearch
+docker run -d --name talonsearch --network talonsearch -p 127.0.0.1:7700:7700 -v talonsearch:/data ghcr.io/bompus/talonsearch:latest
+```
+
+To build the image locally from your own release build instead (use `linux-arm64` on ARM):
 
 ```bash
 cd ~/talonsearch
 bash scripts/make-archive.sh target/release linux-x64 target/image
 docker build --build-arg VERSION=0.1.0 -t talonsearch --build-context health=docker -f docker/Dockerfile target/image
-docker network create talonsearch
-docker run -d --name talonsearch --network talonsearch -p 127.0.0.1:7700:7700 -v talonsearch:/data talonsearch
 ```
 
 The indexes are in the volume `talonsearch`.

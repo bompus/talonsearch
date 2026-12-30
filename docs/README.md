@@ -32,4 +32,5 @@ New to TalonSearch? Do these two in order:
 ## Compare and look inside
 
 - [Benchmarks](benchmarks.md): 12 search engines on the same documents, and how it was measured.
+- [Feature comparison](comparison.md): how TalonSearch compares to 11 other search engines on platforms, features, sync, and trade-offs.
 - [Architecture](architecture.md): the code, the file format, and how searches and writes work.

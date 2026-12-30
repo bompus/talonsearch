@@ -11,12 +11,12 @@
 </p>
 
 <p align="center">
+  <a href="https://docs.bompus.com/talonsearch/">Documentation</a>&nbsp;·
   <a href="#quick-start">Quick start</a>&nbsp;·
-  <a href="docs/first-search.md">Make a first search</a>&nbsp;·
-  <a href="#adding-and-changing-documents">Load your data</a>&nbsp;·
-  <a href="#languages">Pick a language</a>&nbsp;·
-  <a href="#benchmarks">Compare speed</a>&nbsp;·
-  <a href="docs/README.md">Read the docs</a>
+  <a href="docs/benchmarks.md"><strong>Benchmarks</strong></a>&nbsp;·
+  <a href="docs/comparison.md"><strong>Feature comparison</strong></a>&nbsp;·
+  <a href="#languages">Languages</a>&nbsp;·
+  <a href="docs/first-search.md">First search</a>
 </p>
 
 **TalonSearch is a fast full-text search engine for any stack.** Use it from TypeScript and JavaScript (Bun, Node.js, Deno, browsers), PHP, Python, Go, Kotlin on Android, SQLite or Rust, or call it over HTTP from anything else. It gives you ranked keyword search, phrases, typo tolerance, substring matching, highlighted snippets and per-customer filters, in an index smaller than a third of your raw data.
@@ -57,6 +57,9 @@ console.log(found.hits[0]?.doc?.name); // Enamel mug
 - Vector or semantic search.
 - Chinese, Japanese or Korean text, which it does not split into words.
 
+> **Compare TalonSearch across 12 search engines:**
+> [12-Engine Benchmarks (1M & 10M docs)](docs/benchmarks.md) · [12-Engine Feature Comparison](docs/comparison.md) · [Full Documentation on docs.bompus.com](https://docs.bompus.com/talonsearch/)
+
 ## Benchmarks
 
 <picture>
@@ -68,11 +71,15 @@ At **1,000,000 documents** (607 MiB of JSON), TalonSearch is the fastest of 12 e
 
 At **10,000,000 documents** (5.9 GiB of JSON) it is still first on 9 of 10, and first in build time, index size and memory. The server builds in **8.4 s**, takes **1.72 GiB** on disk and **89 MiB** of memory, and answers a common word in 0.024 ms. Meilisearch, next in memory, uses 11.9 times as much.
 
-The chart shows TalonSearch as a server, measured on 2026-12-22 to 2026-12-29. [The benchmarks page](docs/benchmarks.md) has every query for every engine, [what each engine can do](docs/benchmarks.md#what-each-engine-can-do), the versions and settings used, and how to repeat TalonSearch's own runs.
+The chart shows TalonSearch as a server, measured on 2026-12-22 to 2026-12-29.
+
+> **[Read the full 12-engine benchmarks](docs/benchmarks.md)** — 1M and 10M charts, 200K–10M scaling, every query for every engine, and methodology.
+>
+> **[See the 12-engine feature comparison](docs/comparison.md)** — where each engine runs, search and ranking capabilities, database sync, clustering, and when to pick something else.
 
 ## Quick start
 
-The first release is not out yet. Until then, build TalonSearch once with Rust and [add it to your project](docs/install.md).
+Install a prebuilt package (`npm install talonsearch`, `pip install talonsearch`, `docker pull ghcr.io/bompus/talonsearch`), or grab the server binaries, shared libraries, and Android `.aar` from [GitHub Releases](https://github.com/bompus/talonsearch/releases). [Install](docs/install.md) has the commands for every language and platform.
 
 ### Inside your app
 
@@ -237,7 +244,7 @@ One list says what each field of your documents is: a `title`, `code`, `text` or
 
 ## Documentation
 
-The [overview](docs/README.md) lists every page: filling an index, searching, running the server, backups, and benchmarks.
+Read it on [docs.bompus.com](https://docs.bompus.com/talonsearch/), with search, or here: the [overview](docs/README.md) lists every page: filling an index, searching, running the server, backups, [benchmarks](docs/benchmarks.md), and [feature comparison](docs/comparison.md).
 
 ## Security
 
