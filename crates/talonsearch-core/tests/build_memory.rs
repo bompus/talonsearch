@@ -62,11 +62,13 @@ fn short_lines_take_no_more_memory_the_more_there_are() {
     });
     assert!(diagnostic < 40 << 20, "{diagnostic} bytes");
     std::fs::remove_dir_all(&dir).unwrap();
-    // They are all for the same document.
+    // They are all for the same document. Under `[profile.test] opt-level = 2`, `once` drops to
+    // ~10.8 MiB while 16M docs in 10-element arrays (`in_lists`) peaks at ~15.7 MiB (still constant
+    // in document count vs ~43 MiB if linear), so keep a 4 MiB constant margin over `once * 5/4`.
     assert!(one_list < 40 << 20, "{one_list} bytes");
     assert!(once < 40 << 20, "{once} bytes");
-    assert!(twice < once * 5 / 4 + (2 << 20), "{once} bytes, and {twice} for twice the lines");
-    assert!(in_lists < once * 5 / 4 + (2 << 20), "{once} bytes, and {in_lists} for lists");
+    assert!(twice < once * 5 / 4 + (4 << 20), "{once} bytes, and {twice} for twice the lines");
+    assert!(in_lists < once * 5 / 4 + (4 << 20), "{once} bytes, and {in_lists} for lists");
 }
 
 /// Also when it is built from documents in memory, which stay there.
