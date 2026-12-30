@@ -288,11 +288,13 @@ export function parseStrictBoolField<Default extends boolean | undefined>(
 }
 
 const MAX_FILTER_DEPTH = 4;
+const MAX_FILTER_BRANCHES = 64;
 
 export function parseStrictFilterObject(
   raw: unknown,
   filterFields: ReadonlySet<string>,
   depth = 0,
+  budget: { remaining: number } = { remaining: MAX_FILTER_BRANCHES },
 ): Filter {
   // No prototype, so that a field called `__proto__` is one like the others.
   const out = Object.create(null) as Filter;
@@ -317,6 +319,13 @@ export function parseStrictFilterObject(
           `filter \`${name}\` must be a non-empty array of filter objects`,
         );
       }
+      if (wanted.length > budget.remaining) {
+        throw new BadRequestError(
+          "invalid_filter",
+          `filter has more than ${MAX_FILTER_BRANCHES} branches across \`any\`/\`all\``,
+        );
+      }
+      budget.remaining -= wanted.length;
       out[name] = wanted.map((branch) => {
         if (typeof branch !== "object" || branch === null || Array.isArray(branch)) {
           throw new BadRequestError(
@@ -324,7 +333,7 @@ export function parseStrictFilterObject(
             `each item in filter \`${name}\` must be a JSON object`,
           );
         }
-        const parsed = parseStrictFilterObject(branch, filterFields, depth + 1);
+        const parsed = parseStrictFilterObject(branch, filterFields, depth + 1, budget);
         if (Object.keys(parsed).length === 0) {
           throw new BadRequestError(
             "invalid_filter",

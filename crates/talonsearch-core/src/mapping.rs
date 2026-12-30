@@ -1084,13 +1084,15 @@ impl DocMapper {
                     parsed.push(branch);
                 }
                 if name == "any" {
-                    spec.any.push(parsed);
+                    spec.push_any_group(parsed);
                 } else {
                     for branch in parsed {
                         if branch.has_only_own_local() && branch.own.is_empty() {
-                            spec.any.extend(branch.any);
+                            if let Some(groups) = branch.any {
+                                spec.extend_any_groups(*groups);
+                            }
                         } else {
-                            spec.any.push(vec![branch]);
+                            spec.push_any_group(vec![branch]);
                         }
                     }
                 }
@@ -1157,7 +1159,7 @@ impl DocMapper {
             }
         }
         names.extend(filter.own.iter().map(|own| own.name().to_owned()));
-        for group in &filter.any {
+        for group in filter.any_groups() {
             for branch in group {
                 self.collect_filter_names(branch, names);
             }

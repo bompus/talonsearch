@@ -408,7 +408,7 @@ impl EngineCore {
         held: Option<KeyedMap<u64, DocInput>>,
     ) -> io::Result<String> {
         self.ensure_writable()?;
-        self.schema().fields.own.check(&scope.own).map_err(invalid_input)?;
+        scope.check_own_fields(&self.schema().fields.own).map_err(invalid_input)?;
         // WebAssembly has no processes, and asking for one ends the program.
         let process = if cfg!(target_family = "wasm") { 0 } else { std::process::id() };
         let token = format!("{process:x}-{:x}", NEXT_SYNC.fetch_add(1, Ordering::Relaxed));

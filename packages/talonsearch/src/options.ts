@@ -156,10 +156,30 @@ function checkPlain(call: string, given: unknown, what = "the options"): void {
   }
 }
 
+/**
+ * Recursively verifies that a filter and every nested object inside it (operator objects or
+ * `any`/`all` branches) is a plain object with only enumerable own members so `JSON.stringify`
+ * cannot silently drop a customer constraint.
+ */
+export function checkFilterPlain(call: string, given: unknown, what = "`filter`"): void {
+  checkPlain(call, given, what);
+  for (const val of Object.values(given as Record<string, unknown>)) {
+    if (Array.isArray(val)) {
+      for (const item of val) {
+        if (typeof item === "object" && item !== null && !(item instanceof Date)) {
+          checkFilterPlain(call, item, what);
+        }
+      }
+    } else if (typeof val === "object" && val !== null && !(val instanceof Date)) {
+      checkFilterPlain(call, val, what);
+    }
+  }
+}
+
 function checkFilter(call: string, given: object | undefined): void {
   const filter: unknown = given && "filter" in given ? given.filter : undefined;
   if (filter !== undefined && filter !== null) {
-    checkPlain(call, filter, "`filter`");
+    checkFilterPlain(call, filter, "`filter`");
   }
 }
 

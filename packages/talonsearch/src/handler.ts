@@ -180,25 +180,82 @@ const noValue = (key: string): string => `returned no value for filter field \`$
 const badValue = (key: string): string =>
   `returned a value for filter field \`${key}\` that cannot be used`;
 
-function collectFilterKeys(obj: AnyDoc, out: Set<string>): void {
+function isBranchArray(value: unknown): value is AnyDoc[] {
+  return Array.isArray(value) && value.length > 0 && value.every(isPlainObject);
+}
+
+function checkOverrideBranches(key: string, value: unknown): void {
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (typeof item === "object" && item !== null && !(item instanceof Date)) {
+        checkOverrideBranches(key, item);
+      }
+    }
+    return;
+  }
+  if (typeof value === "object" && value !== null && !(value instanceof Date)) {
+    if (
+      !isPlainObject(value) ||
+      Object.getOwnPropertyNames(value).length !== Object.keys(value).length
+    ) {
+      throw new AuthorizeError(badValue(key));
+    }
+    for (const k of Object.keys(value)) {
+      checkOverrideBranches(key, value[k]);
+    }
+  }
+}
+
+function combinatorStats(branches: AnyDoc[]): { depth: number; count: number } {
+  let maxChild = 0;
+  let count = branches.length;
+  for (const branch of branches) {
+    for (const key of ["any", "all"] as const) {
+      const child = branch[key];
+      if (isBranchArray(child)) {
+        const sub = combinatorStats(child);
+        if (sub.depth > maxChild) {
+          maxChild = sub.depth;
+        }
+        count += sub.count;
+      }
+    }
+  }
+  return { depth: 1 + maxChild, count };
+}
+
+function collectFilterKeys(
+  obj: AnyDoc,
+  out: Set<string>,
+  filterFields?: ReadonlySet<string>,
+): void {
   for (const key of Object.getOwnPropertyNames(obj)) {
     out.add(key);
-    if ((key === "any" || key === "all") && Array.isArray(obj[key])) {
+    if ((key === "any" || key === "all") && !filterFields?.has(key) && isBranchArray(obj[key])) {
       for (const branch of obj[key]) {
-        if (isPlainObject(branch)) {
-          collectFilterKeys(branch, out);
-        }
+        collectFilterKeys(branch, out, filterFields);
       }
     }
   }
 }
 
-function mergeFilter(base: Filter, override: AnyDoc): Filter {
+function mergeFilter(
+  base: Filter,
+  override: AnyDoc,
+  filterFields: ReadonlySet<string>,
+): { filter: Filter; overwrittenTop: Set<string> } {
   const merged = new Map<string, unknown>(Object.entries(base));
   const combinedAll: unknown[] = [];
+  const overwrittenTop = new Set<string>();
+  const isAllOrdinary = (): boolean =>
+    filterFields.has("all") ||
+    (merged.has("all") && !isBranchArray(merged.get("all"))) ||
+    (Object.hasOwn(override, "all") && !isBranchArray(override["all"]));
+
   // Also the properties that a loop would skip: a filter that goes unnoticed widens the search.
   for (const key of Object.getOwnPropertyNames(override)) {
     const value = override[key];
+    checkOverrideBranches(key, value);
     if (lacksValue(value)) {
       throw new AuthorizeError(noValue(key));
     }
@@ -209,29 +266,49 @@ function mergeFilter(base: Filter, override: AnyDoc): Filter {
     }
     if (
       key === "any" &&
+      !filterFields.has("any") &&
       merged.has("any") &&
-      Array.isArray(merged.get("any")) &&
-      Array.isArray(value)
+      isBranchArray(merged.get("any")) &&
+      isBranchArray(value)
     ) {
-      combinedAll.push({ any: merged.get("any") }, { any: value });
-      merged.delete("any");
+      if (isAllOrdinary()) {
+        throw new AuthorizeError(
+          "cannot combine `any` filters when `all` is an ordinary filter field",
+        );
+      }
+      // Keep the deeper (or larger) `any` at root and nest only the other under `all` so depth and
+      // branch budgets are preserved.
+      const baseAny = merged.get("any") as AnyDoc[];
+      const bs = combinatorStats(baseAny);
+      const os = combinatorStats(value);
+      const keepBase = bs.depth > os.depth || (bs.depth === os.depth && bs.count >= os.count);
+      if (keepBase) {
+        merged.set("any", baseAny);
+        combinedAll.push({ any: value });
+      } else {
+        merged.set("any", value);
+        combinedAll.push({ any: baseAny });
+      }
     } else if (
       key === "all" &&
+      !filterFields.has("all") &&
       merged.has("all") &&
-      Array.isArray(merged.get("all")) &&
-      Array.isArray(value)
+      isBranchArray(merged.get("all")) &&
+      isBranchArray(value)
     ) {
       combinedAll.push(...(merged.get("all") as unknown[]), ...value);
       merged.delete("all");
     } else {
+      // Ordinary field override (including fields named `all`/`any` or empty arrays) always wins.
       merged.set(key, value);
+      overwrittenTop.add(key);
     }
   }
   if (combinedAll.length > 0) {
     const existingAll = merged.get("all");
-    merged.set("all", Array.isArray(existingAll) ? [...existingAll, ...combinedAll] : combinedAll);
+    merged.set("all", isBranchArray(existingAll) ? [...existingAll, ...combinedAll] : combinedAll);
   }
-  return Object.fromEntries(merged) as Filter;
+  return { filter: Object.fromEntries(merged) as Filter, overwrittenTop };
 }
 
 function isFilterOverrideWrapper(value: AnyDoc): boolean {
@@ -254,8 +331,18 @@ async function decide(
   input: TalonAuthorizeInput,
   defaultLimit: number,
   maxLimit: number,
+  filterFields: ReadonlySet<string>,
 ): Promise<
-  Response | { filter: Filter; limit: number; includePrivate: boolean; decided: string[] }
+  | Response
+  | {
+      filter: Filter;
+      limit: number;
+      includePrivate: boolean;
+      decided: string[];
+      authOnlyKeys: string[];
+      sharedAuthKeys: string[];
+      override: Filter;
+    }
 > {
   const { filter: asked, limit: askedLimit } = input;
   try {
@@ -275,10 +362,21 @@ async function decide(
     if (!isPlainObject(override)) {
       throw new AuthorizeError("must return a plain object as the filter");
     }
-    const filter = mergeFilter(asked, override);
+    const { filter, overwrittenTop } = mergeFilter(asked, override, filterFields);
     const decidedSet = new Set<string>();
-    collectFilterKeys(override, decidedSet);
+    collectFilterKeys(override, decidedSet, filterFields);
+    const askedSet = new Set<string>();
+    collectFilterKeys(asked, askedSet, filterFields);
     const decided = [...decidedSet];
+    const authOnlyKeys: string[] = [];
+    const sharedAuthKeys: string[] = [];
+    for (const key of decided) {
+      if (overwrittenTop.has(key) || !askedSet.has(key)) {
+        authOnlyKeys.push(key);
+      } else {
+        sharedAuthKeys.push(key);
+      }
+    }
     let limit = askedLimit;
     if (wrapped && decision["limit"] !== undefined) {
       try {
@@ -294,7 +392,15 @@ async function decide(
       }
       includePrivate = decision["include_private"];
     }
-    return { filter, limit, includePrivate, decided };
+    return {
+      filter,
+      limit,
+      includePrivate,
+      decided,
+      authOnlyKeys,
+      sharedAuthKeys,
+      override: override as Filter,
+    };
   } catch (err) {
     throw err instanceof AuthorizeError ? err : new AuthorizeError("failed", { cause: err });
   }
@@ -394,6 +500,9 @@ export function createTalonHandler(
     }
 
     let decided: string[] = [];
+    let authOnlyKeys: string[] = [];
+    let sharedAuthKeys: string[] = [];
+    let authOverride: Filter | undefined;
     try {
       let simpleQuery: string | undefined;
       let structuredReq: SearchRequest | undefined;
@@ -570,7 +679,7 @@ export function createTalonHandler(
       let includePrivate = false;
       if (options.authorize) {
         const input = { query: simpleQuery, request: structuredReq, filter, limit };
-        const decision = await decide(options, req, input, defaultLimit, maxLimit);
+        const decision = await decide(options, req, input, defaultLimit, maxLimit, filterFields);
         if (decision instanceof Response) {
           if (corsOrigin && !decision.headers.has("access-control-allow-origin")) {
             const headers = new Headers(decision.headers);
@@ -585,7 +694,15 @@ export function createTalonHandler(
           }
           return decision;
         }
-        ({ filter, limit, includePrivate, decided } = decision);
+        ({
+          filter,
+          limit,
+          includePrivate,
+          decided,
+          authOnlyKeys,
+          sharedAuthKeys,
+          override: authOverride,
+        } = decision);
       }
       // Its count would show what the filter of `authorize` hides.
       const hidden = shared.facets
@@ -619,7 +736,21 @@ export function createTalonHandler(
           : await resolved.search(simpleQuery ?? "", opts);
       return jsonResponse(200, result, corsOrigin);
     } catch (err) {
-      const unusable = err instanceof AuthorizeError ? err.message : refusedField(err, decided);
+      let unusable = err instanceof AuthorizeError ? err.message : refusedField(err, authOnlyKeys);
+      if (
+        unusable === undefined &&
+        authOverride !== undefined &&
+        sharedAuthKeys.length > 0 &&
+        refusedField(err, sharedAuthKeys) !== undefined
+      ) {
+        // Both caller and a nested `authorize()` branch referenced this field; validate the
+        // authorization filter alone to tell a bad caller value (400) from a bad policy (500).
+        try {
+          await resolved.search("", { filter: authOverride, limit: 1 });
+        } catch (probeErr) {
+          unusable = refusedField(probeErr, decided) ?? "returned an unusable filter";
+        }
+      }
       if (unusable !== undefined) {
         const why = err instanceof AuthorizeError && "cause" in err ? [err.cause] : [];
         console.error(`talonsearch/handler: authorize() ${unusable}`, ...why);
