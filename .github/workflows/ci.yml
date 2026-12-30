@@ -120,10 +120,15 @@ jobs:
           bun -e '
             const pkg = JSON.parse(await Bun.file("package.json").text());
             const want = pkg.devDependencies["playwright-core"];
-            const yml = await Bun.file(".github/workflows/ci.yml").text();
-            const match = yml.match(/mcr\.microsoft\.com\/playwright:v([0-9.]+)-noble@sha256:[0-9a-f]{64}/);
-            if (!match || match[1] !== want) {
-              console.error(`Playwright container tag (${match?.[1] ?? "missing"}) does not match package.json playwright-core (${want})`);
+            const re = /mcr\.microsoft\.com\/playwright:v([0-9.]+)-noble@sha256:[0-9a-f]{64}/;
+            const ci = (await Bun.file(".github/workflows/ci.yml").text()).match(re);
+            const pub = (await Bun.file(".github/workflows/publish.yml").text()).match(re);
+            if (!ci || ci[1] !== want) {
+              console.error(`ci.yml Playwright container (${ci?.[1] ?? "missing"}) does not match package.json playwright-core (${want})`);
+              process.exit(1);
+            }
+            if (!pub || pub[0] !== ci[0]) {
+              console.error(`publish.yml Playwright container (${pub?.[0] ?? "missing"}) does not match ci.yml (${ci[0]})`);
               process.exit(1);
             }
           '

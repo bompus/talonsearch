@@ -400,23 +400,33 @@ impl Database {
         Ok(out)
     }
 
-    /// The table, and each of its partitions, whose deleted rows do not tell what they had in a column.
+    /// The table, and each of its partitions, that lacks the column or whose deleted rows do not
+    /// tell what they had in it.
     fn without_identity(&self, t: &FollowedTable) -> io::Result<Vec<String>> {
         let Self::Pg(_) = self else { return Ok(Vec::new()) };
         let rows = self.rows(&format!(
             "WITH RECURSIVE t AS (SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = {} AND c.relname = {} \
              UNION ALL SELECT i.inhrelid FROM t JOIN pg_inherits i ON i.inhparent = t.oid JOIN pg_class c ON c.oid = i.inhrelid AND c.relispartition) \
-             SELECT n.nspname, c.relname FROM t JOIN pg_class c ON c.oid = t.oid JOIN pg_namespace n ON n.oid = c.relnamespace \
-             JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = {} \
-             WHERE c.relreplident <> 'f' AND NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid AND a.attnum = ANY(i.indkey) \
-             AND ((c.relreplident = 'd' AND i.indisprimary) OR (c.relreplident = 'i' AND i.indisreplident))) ORDER BY 1, 2",
+             SELECT n.nspname, c.relname, a.attnum IS NULL FROM t JOIN pg_class c ON c.oid = t.oid JOIN pg_namespace n ON n.oid = c.relnamespace \
+             LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = {} AND NOT a.attisdropped AND a.attnum > 0 \
+             WHERE a.attnum IS NULL OR (c.relreplident <> 'f' AND NOT EXISTS (SELECT 1 FROM pg_index i WHERE i.indrelid = c.oid \
+             AND ((c.relreplident = 'd' AND i.indisprimary) OR (c.relreplident = 'i' AND i.indisreplident)) \
+             AND EXISTS (SELECT 1 FROM unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) WHERE k.attnum = a.attnum AND k.ord <= i.indnkeyatts))) \
+             ORDER BY 1, 2",
             db::quote_literal(&t.schema),
             db::quote_literal(&t.table),
             db::quote_literal(&t.column)
         ))?;
         let why = |row: db::Row| {
-            let mut row = row.into_iter().flatten();
-            Some(talonsearch_pg_cdc::no_identity(&row.next()?, &row.next()?))
+            let [Some(schema), Some(table), missing] = &row[..] else { return None };
+            if missing.as_deref() == Some("t") {
+                Some(format!(
+                    "{schema}.{table} has no column `{}` (required for the document ID)",
+                    t.column
+                ))
+            } else {
+                Some(talonsearch_pg_cdc::no_identity(schema, table))
+            }
         };
         Ok(rows.into_iter().filter_map(why).collect())
     }
@@ -921,7 +931,7 @@ mod tests {
             s.write_all(&body).unwrap();
         };
 
-        let run_check = |missing: &'static [(&'static str, &'static str)]| {
+        let run_check = |identity_rows: &'static [(&'static str, &'static str, &'static str)]| {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             let seen = Arc::new(Mutex::new(Vec::new()));
@@ -958,8 +968,8 @@ mod tests {
                                 if sql.contains("pg_settings") {
                                     write_row(&mut s, &["wal_level", "logical"]);
                                 } else if sql.contains("relreplident") {
-                                    for &(sc, tb) in missing {
-                                        write_row(&mut s, &[sc, tb]);
+                                    for &(sc, tb, missing_col) in identity_rows {
+                                        write_row(&mut s, &[sc, tb, missing_col]);
                                     }
                                 } else if sql.contains("pg_roles") {
                                     write_row(&mut s, &["t"]);
@@ -989,14 +999,22 @@ mod tests {
             (res, queries)
         };
 
-        let (err, queries) = run_check(&[("public", "items")]);
+        let (err, queries) = run_check(&[("public", "items", "f")]);
         assert!(err
             .unwrap_err()
             .to_string()
             .contains(r#"ALTER TABLE "public"."items" REPLICA IDENTITY FULL"#));
-        assert!(queries
-            .iter()
-            .any(|q| q.contains("relreplident") && q.contains("a.attname = 'slug'")));
+        let id_sql = queries.iter().find(|q| q.contains("relreplident")).unwrap();
+        assert!(id_sql.contains("LEFT JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = 'slug' AND NOT a.attisdropped AND a.attnum > 0"), "{id_sql}");
+        assert!(id_sql.contains("WHERE a.attnum IS NULL OR (c.relreplident <> 'f'"), "{id_sql}");
+        assert!(id_sql.contains("unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) WHERE k.attnum = a.attnum AND k.ord <= i.indnkeyatts"), "{id_sql}");
+
+        // Empty table missing the mapped ID column is reported even under REPLICA IDENTITY FULL.
+        let (missing_err, _) = run_check(&[("public", "items", "t")]);
+        let missing_msg = missing_err.unwrap_err().to_string();
+        assert!(missing_msg.contains("public.items has no column `slug`"), "{missing_msg}");
+        assert!(!missing_msg.contains("REPLICA IDENTITY FULL"), "{missing_msg}");
+
         assert!(run_check(&[]).0.is_ok());
     }
 }
