@@ -73,6 +73,9 @@ function exerciseMapped(callable $call, string $label): void
     assertTrue($call('search', 'mug missingword', ['default_operator' => 'and'])['hits'] === [], "{$label}: default_operator and misses partial");
     assertTrue($call('search', 'enamel-mug', ['default_operator' => 'and'])['hits'][0]['id'] === $mug['uuid'], "{$label}: default_operator and matches split");
     assertTrue($call('searchIds', 'mug missingword', ['default_operator' => 'and'])['total_hits'] === 0, "{$label}: searchIds default_operator and");
+    assertTrue($call('search', 'enamel mu', ['default_operator' => 'and', 'prefix_last_term' => true])['hits'][0]['id'] === $mug['uuid'], "{$label}: prefix_last_term matches trailing prefix");
+    assertTrue($call('search', 'enamel mu ', ['default_operator' => 'and', 'prefix_last_term' => true])['hits'] === [], "{$label}: prefix_last_term respects trailing space");
+    assertTrue($call('searchIds', 'enamel mu', ['default_operator' => 'and', 'prefix_last_term' => true])['total_hits'] === 1, "{$label}: searchIds prefix_last_term");
     assertTrue($call('search', 'mug', ['search_timeout_ms' => 500]) === $call('search', 'mug'), "{$label}: a limit of time");
     assertTrue($call('searchIds', 'mug', ['search_timeout_ms' => 0])['total_hits'] === 1 && $call('complete', 'mu', ['search_timeout_ms' => 0]) === ['mug'], "{$label}: no limit of time");
     assertTrue($call('complete', 'Enamel mu', ['limit' => 3, 'filter' => ['account_id' => 7]]) === ['Enamel mug'], "{$label}: complete");

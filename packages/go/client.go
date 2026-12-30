@@ -180,6 +180,9 @@ type SearchOptions struct {
 	StrictSyntax bool `json:"strict_syntax,omitempty"`
 	// DefaultOperator controls how adjacent words in a text query combine when no AND/OR is written ("or" or "and").
 	DefaultOperator string `json:"default_operator,omitempty"`
+	// PrefixLastTerm turns a trailing plain word (at least 2 letters, no trailing space) into a prefix search
+	// that still ranks exact/stemmed matches ahead of prefix-only matches.
+	PrefixLastTerm bool `json:"prefix_last_term,omitempty"`
 	// SearchTimeoutMS stops the search with an error after so many milliseconds: 2,000 when it is nil. No limit
 	// when it points to 0. A server has a limit of its own, and a search can ask it for less but not for more.
 	SearchTimeoutMS *uint64 `json:"search_timeout_ms,omitempty"`

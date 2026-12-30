@@ -224,6 +224,7 @@ pub(super) struct Expanded {
 }
 
 /// A stem that was searched for.
+#[derive(Clone)]
 pub(super) struct Searched {
     pub(super) stem: String,
     pub(super) idf: f32,

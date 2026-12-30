@@ -21,6 +21,9 @@ public sealed class MatchOptions {
     /** How adjacent words in a text query combine when no AND/OR is written (`"or"` or `"and"`). */
     public var defaultOperator: String? = null
 
+    /** Turns a trailing plain word (at least 2 letters, no trailing space) into a prefix search that ranks exact matches first. */
+    public var prefixLastTerm: Boolean = false
+
     internal open fun toJson(): Map<String, Any?> =
         mapOf(
             "filter" to filter,
@@ -28,6 +31,7 @@ public sealed class MatchOptions {
             "weights" to weights,
             "allow_typos" to allowTypos,
             "strict_syntax" to strictSyntax,
+            "prefix_last_term" to prefixLastTerm,
         ) + listOfNotNull(
             defaultOperator?.let { "default_operator" to it },
             searchTimeoutMs?.let { "search_timeout_ms" to it },

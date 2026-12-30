@@ -254,7 +254,13 @@ export type QueryKind =
       field_mask?: FieldMask;
       highlight?: boolean;
     }
-  | { kind: "prefix"; prefix: string; field_mask?: FieldMask; highlight?: boolean }
+  | {
+      kind: "prefix";
+      prefix: string;
+      field_mask?: FieldMask;
+      highlight?: boolean;
+      prefer_exact?: boolean;
+    }
   | { kind: "infix"; needle: string; field_mask?: FieldMask; highlight?: boolean }
   | {
       kind: "infix_terms";
@@ -346,6 +352,9 @@ interface SearchSettings {
    * `"or"` (default) matches any word and ranks multi-word/close hits higher; `"and"` requires every word,
    * including tokens split on punctuation such as `foo-bar`. */
   default_operator?: DefaultOperator;
+  /** Turns a trailing plain word of `q` (at least 2 letters, with no trailing space) into a prefix search
+   * that still ranks exact/stemmed matches ahead of prefix-only matches. */
+  prefix_last_term?: boolean;
 }
 
 /** How adjacent words in a text search (`q`) combine when no `AND`/`OR` operator is written. */
@@ -353,7 +362,9 @@ export type DefaultOperator = "or" | "and";
 
 /** A structured search, as `searchStructured` and `POST /indexes/:name/search` take it. */
 export type SearchRequest<L extends FieldList = FieldList> = FieldOptions<L> &
-  Omit<SearchSettings, "strict_syntax" | "default_operator"> & { query: QueryKind };
+  Omit<SearchSettings, "strict_syntax" | "default_operator" | "prefix_last_term"> & {
+    query: QueryKind;
+  };
 
 /** Options for `complete(q, opts)`. */
 export type CompleteOptions<L extends FieldList = FieldList> = Pick<FieldOptions<L>, "filter"> & {
@@ -374,6 +385,8 @@ export type IdsOptions<L extends FieldList = FieldList> = Pick<FieldOptions<L>, 
   strict_syntax?: boolean;
   /** As for a search as text (`"or"` or `"and"`). */
   default_operator?: DefaultOperator;
+  /** As for a search as text. */
+  prefix_last_term?: boolean;
   /** Return no more than this. With fewer IDs than `total_hits`, you do not have all of them. */
   limit?: number;
   /** As for a search. */

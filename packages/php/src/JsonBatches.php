@@ -14,11 +14,11 @@ final class JsonBatches
         'sort', 'after', 'enable_proximity_boost', 'highlight', 'include_docs', 'highlight_pre',
         'highlight_post', 'snippet_chars', 'explain', 'profile', 'allow_typos',
         'typed_words_first', 'suggest_spelling', 'strict_syntax', 'default_operator',
-        'search_timeout_ms',
+        'prefix_last_term', 'search_timeout_ms',
     ];
     private const IDS_OPTIONS = [
         'filter', 'exclude_terms', 'weights', 'allow_typos', 'strict_syntax', 'default_operator',
-        'limit', 'search_timeout_ms',
+        'prefix_last_term', 'limit', 'search_timeout_ms',
     ];
     private const COMPLETE_OPTIONS = ['limit', 'filter', 'search_timeout_ms'];
 

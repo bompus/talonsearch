@@ -130,7 +130,7 @@ fn query(rng: &mut Rng, field_mask: FieldMask) -> QueryKind {
     match rng.below(6) {
         0 | 1 => {
             let prefix = if rng.below(4) == 0 { "w".to_owned() } else { piece(rng, true) };
-            QueryKind::Prefix { prefix, field_mask, highlight }
+            QueryKind::Prefix { prefix, field_mask, highlight, prefer_exact: false }
         }
         2 => {
             // One letter finds nothing.
@@ -684,6 +684,7 @@ fn a_prefix_finds_a_word_after_thousands_of_others() {
                 prefix: "p".into(),
                 field_mask: FieldMask::All,
                 highlight: false,
+                prefer_exact: false,
             },
             need_exact_total: true,
             ..SearchRequest::default()

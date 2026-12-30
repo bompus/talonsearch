@@ -106,6 +106,7 @@ export const SWITCHES = {
   // As the index has it.
   typed_words_first: undefined,
   suggest_spelling: false,
+  prefix_last_term: false,
 } as const;
 const EITHER_WAY = [
   ...["q", "limit", "offset", "sort", "facets", "include_docs", "complete", "default_operator"],

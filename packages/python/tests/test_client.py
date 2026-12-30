@@ -71,6 +71,18 @@ class TalonPythonClientTest(unittest.TestCase):
             idx.search_ids("@nme mug", strict_syntax=True)
         self.assertEqual(idx.search_ids("mug missingword", default_operator="and")["total_hits"], 0)
         self.assertEqual(idx.search_ids("enamel-mug", default_operator="and")["total_hits"], 1)
+        self.assertEqual(
+            idx.search_ids("enamel mu", default_operator="and", prefix_last_term=True)[
+                "total_hits"
+            ],
+            1,
+        )
+        self.assertEqual(
+            idx.search_ids("enamel mu ", default_operator="and", prefix_last_term=True)[
+                "total_hits"
+            ],
+            0,
+        )
         self.assertEqual(idx.search_ids("mug", search_timeout_ms=0)["total_hits"], 1)
 
     def exercise_mapped(self, idx) -> None:
@@ -105,6 +117,13 @@ class TalonPythonClientTest(unittest.TestCase):
         self.assertEqual(idx.search("mug missingword", default_operator="and")["hits"], [])
         self.assertEqual(
             idx.search("enamel-mug", default_operator="and")["hits"][0]["id"], MUG["uuid"]
+        )
+        self.assertEqual(
+            idx.search("enamel mu", default_operator="and", prefix_last_term=True)["hits"][0]["id"],
+            MUG["uuid"],
+        )
+        self.assertEqual(
+            idx.search("enamel mu ", default_operator="and", prefix_last_term=True)["hits"], []
         )
         self.assertEqual(idx.search("mug", search_timeout_ms=500), idx.search("mug"))
         self.assertEqual(idx.complete("mu", search_timeout_ms=0), ["mug"])

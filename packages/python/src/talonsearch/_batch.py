@@ -36,6 +36,7 @@ def ids_request(
     allow_typos: bool,
     strict_syntax: bool,
     default_operator: str | None,
+    prefix_last_term: bool,
     limit: int | None,
     search_timeout_ms: int | None,
 ) -> str:
@@ -48,6 +49,7 @@ def ids_request(
         "allow_typos": allow_typos,
         "strict_syntax": strict_syntax,
         "default_operator": default_operator,
+        "prefix_last_term": prefix_last_term or None,
         "limit": limit,
         "search_timeout_ms": search_timeout_ms,
     }

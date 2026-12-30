@@ -99,6 +99,10 @@ pub struct SearchBody {
     /// Only for `q`: how adjacent words combine when no `AND`/`OR` is written (`"or"` or `"and"`).
     #[serde(default)]
     default_operator: DefaultOperator,
+    /// Only for `q`: turns a trailing plain word (at least 2 letters, no trailing space) into a
+    /// prefix search that ranks exact/stemmed matches ahead of prefix-only matches.
+    #[serde(default)]
+    prefix_last_term: bool,
     #[serde(default)]
     search_timeout_ms: Option<u64>,
 }
@@ -125,6 +129,9 @@ impl SearchBody {
                 }
                 if self.default_operator != DefaultOperator::Or {
                     return Err("`default_operator` is for a search as text, in `q`; a structured one sets `require_all` itself".to_owned());
+                }
+                if self.prefix_last_term {
+                    return Err("`prefix_last_term` is for a search as text, in `q`; a structured one writes `prefix` itself".to_owned());
                 }
                 let req = SearchRequest {
                     query: kind,
@@ -185,6 +192,7 @@ impl SearchBody {
             suggest_spelling: self.suggest_spelling,
             strict_syntax: self.strict_syntax,
             default_operator: self.default_operator,
+            prefix_last_term: self.prefix_last_term,
             search_timeout_ms: self.search_timeout_ms,
             ..ParsedSearchRequest::default()
         }

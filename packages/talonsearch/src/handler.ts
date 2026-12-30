@@ -371,8 +371,6 @@ export function createTalonHandler(
         if (complete) {
           checkCompleteKeys(params.keys(), filterFields);
         }
-        // After a space there is nothing to complete.
-        simpleQuery = complete ? rawQ : rawQ.trim();
         limit = clampLimit(params.get("limit"), complete ? 5 : defaultLimit, maxLimit);
         shared.offset = clampOffset(params.get("offset"));
         // On an index with a field of that name, these are filters.
@@ -391,6 +389,8 @@ export function createTalonHandler(
         for (const [name, off] of SWITCH_LIST) {
           shared[name] = parseBoolParam(name, params.get(name), off);
         }
+        // After a space there is nothing to complete, and a trailing space ends a prefix_last_term word.
+        simpleQuery = complete || shared.prefix_last_term ? rawQ : rawQ.trim();
         includeDocs = parseBoolParam("include_docs", params.get("include_docs"), false);
       } else {
         const contentLen = Number(req.headers.get("content-length") ?? "0");
@@ -462,7 +462,7 @@ export function createTalonHandler(
               ? body["query"]
               : undefined;
         if (textQ !== undefined) {
-          simpleQuery = complete ? textQ : textQ.trim();
+          simpleQuery = complete || shared.prefix_last_term ? textQ : textQ.trim();
         } else if (
           !complete &&
           body["query"] &&
@@ -475,9 +475,19 @@ export function createTalonHandler(
               "`default_operator` is for a search as text, in `q`; a structured one sets `require_all` itself",
             );
           }
+          if (shared.prefix_last_term) {
+            throw new BadRequestError(
+              "invalid_query",
+              "`prefix_last_term` is for a search as text, in `q`; a structured one writes `prefix` itself",
+            );
+          }
           const rawQ: unknown = body["query"];
           checkQuery(rawQ);
-          const { default_operator: _unused, ...structuredShared } = shared;
+          const {
+            default_operator: _unusedOp,
+            prefix_last_term: _unusedPrefix,
+            ...structuredShared
+          } = shared;
           structuredReq = { query: rawQ, ...structuredShared, filter, limit };
         } else {
           throw new BadRequestError(

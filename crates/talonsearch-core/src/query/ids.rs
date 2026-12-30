@@ -974,7 +974,7 @@ mod tests {
                 },
                 2 => {
                     let prefix = word[..=self.below(4)].to_owned();
-                    QueryKind::Prefix { prefix, field_mask, highlight }
+                    QueryKind::Prefix { prefix, field_mask, highlight, prefer_exact: false }
                 }
                 3 => QueryKind::Infix { needle: part, field_mask, highlight },
                 4 => {

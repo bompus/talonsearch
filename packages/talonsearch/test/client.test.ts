@@ -426,6 +426,38 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       await expect(http.searchStructured("articles", badOp)).rejects.toThrow(opOnly);
       expect(() => liveReader.searchStructured(badOp)).toThrow(opOnly);
 
+      // `prefix_last_term: true` prefix-matches the trailing plain word unless followed by space.
+      expect(liveReader.search("paid fam").hits).toHaveLength(1);
+      expect(liveReader.search("paid fam", { default_operator: "and" }).hits).toHaveLength(0);
+      expect(
+        liveReader.search("paid fam", { default_operator: "and", prefix_last_term: true }).hits[0]
+          ?.id,
+      ).toBe(1);
+      expect(
+        liveReader.search("paid fam ", { default_operator: "and", prefix_last_term: true }).hits,
+      ).toHaveLength(0);
+      expect(
+        (
+          await http.search("articles", "paid fam", {
+            default_operator: "and",
+            prefix_last_term: true,
+          })
+        ).hits[0]?.id,
+      ).toBe(1);
+      expect(
+        (
+          (await (
+            await fetch(
+              `${base}/indexes/articles/search?q=paid+fam&default_operator=and&prefix_last_term=true`,
+            )
+          ).json()) as { hits: Array<{ id: number }> }
+        ).hits[0]?.id,
+      ).toBe(1);
+      const badPrefix = { ...asTerms, prefix_last_term: true } as never;
+      const prefixOnly = "`prefix_last_term` is for a search as text";
+      await expect(http.searchStructured("articles", badPrefix)).rejects.toThrow(prefixOnly);
+      expect(() => liveReader.searchStructured(badPrefix)).toThrow(prefixOnly);
+
       const whole = ["paid family"];
       expect(await http.complete("articles", "paid fam")).toEqual(whole);
       expect(liveReader.complete("paid fam")).toEqual(whole);

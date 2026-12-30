@@ -32,6 +32,8 @@ pub struct IdsRequest {
     pub strict_syntax: bool,
     #[serde(default)]
     pub default_operator: DefaultOperator,
+    #[serde(default)]
+    pub prefix_last_term: bool,
     /// The most IDs to return. All without it.
     #[serde(default)]
     pub limit: Option<u64>,
@@ -48,6 +50,7 @@ impl IdsRequest {
         let parsed = ParsedSearchRequest {
             strict_syntax: self.strict_syntax,
             default_operator: self.default_operator,
+            prefix_last_term: self.prefix_last_term,
             filter: mapper.read_filter(self.filter)?,
             exclude_terms: self.exclude_terms,
             field_weights,
@@ -64,6 +67,9 @@ impl IdsRequest {
             }
             (None, Some(_)) if parsed.default_operator != DefaultOperator::Or => {
                 return Err("`default_operator` is for a search as text, in `q`; a structured one sets `require_all` itself".to_owned());
+            }
+            (None, Some(_)) if parsed.prefix_last_term => {
+                return Err("`prefix_last_term` is for a search as text, in `q`; a structured one writes `prefix` itself".to_owned());
             }
             (None, Some(query)) => {
                 if query.highlights() {

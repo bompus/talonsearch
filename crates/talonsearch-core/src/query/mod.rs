@@ -434,7 +434,20 @@ fn customer_idfs(
     stems: &[String],
     found: impl Fn(usize, usize) -> Option<(u32, TermMeta)> + Sync,
 ) -> Vec<f32> {
-    customer_idfs_and_matches(segments, l0, clock, customer, stems, found).0
+    customer_idfs_inner(segments, l0, clock, customer, stems, found).0
+}
+
+/// Rarity and presence of each word among the documents of one customer.
+fn customer_idfs_and_present(
+    segments: &[Arc<MmapSegment>],
+    l0: &L0Memtable,
+    clock: &Clock,
+    customer: u32,
+    stems: &[String],
+    found: impl Fn(usize, usize) -> Option<(u32, TermMeta)> + Sync,
+) -> (Vec<f32>, Vec<bool>) {
+    let (idfs, present, _) = customer_idfs_inner(segments, l0, clock, customer, stems, found);
+    (idfs, present)
 }
 
 /// Rarity of each word for one customer, and how many postings lie outside the busiest segment.
@@ -446,6 +459,18 @@ fn customer_idfs_and_matches(
     stems: &[String],
     found: impl Fn(usize, usize) -> Option<(u32, TermMeta)> + Sync,
 ) -> (Vec<f32>, u64) {
+    let (idfs, _, matches) = customer_idfs_inner(segments, l0, clock, customer, stems, found);
+    (idfs, matches)
+}
+
+fn customer_idfs_inner(
+    segments: &[Arc<MmapSegment>],
+    l0: &L0Memtable,
+    clock: &Clock,
+    customer: u32,
+    stems: &[String],
+    found: impl Fn(usize, usize) -> Option<(u32, TermMeta)> + Sync,
+) -> (Vec<f32>, Vec<bool>, u64) {
     let (mut all, mut dfs) = l0.customer_counts(customer, stems, clock);
     let count = |(si, seg): (usize, &Arc<MmapSegment>)| {
         let (range, docs) = CustomerRange::of(seg, customer)?;
@@ -470,7 +495,9 @@ fn customer_idfs_and_matches(
         all += docs;
         dfs.iter_mut().zip(here).for_each(|(df, n)| *df += n);
     }
-    (dfs.iter().map(|&df| idf(all, df.max(1))).collect(), matches - largest)
+    let idfs = dfs.iter().map(|&df| idf(all, df.max(1))).collect();
+    let present = dfs.iter().map(|&df| df > 0).collect();
+    (idfs, present, matches - largest)
 }
 
 /// What one index has at one moment.
@@ -1517,7 +1544,7 @@ fn rank(
             (stems, HighlightMode::Phrase, *highlight)
         }
 
-        QueryKind::Prefix { prefix, field_mask, highlight } => {
+        QueryKind::Prefix { prefix, field_mask, highlight, .. } => {
             let lower = lowercase(prefix);
             execute_expanded_multi(
                 segments,

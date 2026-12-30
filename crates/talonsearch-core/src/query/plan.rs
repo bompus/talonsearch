@@ -6,7 +6,7 @@ use super::expand::{expand_everywhere, expand_weighed, Lookup, Pattern, Searched
 use super::many::Weights;
 use super::parts::{Mark, Shown};
 use super::scorers::{MAX_BOOSTED_TERMS, PROXIMITY_SHARE};
-use super::{customer_idfs, lookup_terms_across_segments};
+use super::{customer_idfs, customer_idfs_and_present, lookup_terms_across_segments};
 use crate::analyzer::{lowercase, Analyzer};
 use crate::clock::Clock;
 use crate::combined::{in_fields, text_of};
@@ -164,6 +164,9 @@ pub(super) fn stems_of_words(query: &QueryKind, schema: &IndexSchema, out: &mut 
             for part in all.iter().chain(any).chain(none).chain(prefer) {
                 stems_of_words(part, schema, out);
             }
+        }
+        QueryKind::Prefix { prefix, prefer_exact: true, .. } => {
+            out.extend(schema.synonyms.stems(&lowercase(prefix), analyzer));
         }
         QueryKind::Prefix { .. }
         | QueryKind::Infix { .. }
@@ -352,6 +355,149 @@ impl Planner<'_> {
         Plan::Part(Part { segments, stems: Arc::new(stems), idfs: Arc::new(idfs), ..part })
     }
 
+    /// A trailing prefix term that still includes the exact stem (and synonyms) at full weight,
+    /// discounting prefix-only stems below it when any exact stem exists in the index.
+    fn prefer_exact_prefix(
+        &self,
+        prefix: &str,
+        query: &QueryKind,
+        scored: bool,
+        patterns: &Patterns,
+        out: &mut Vec<Shown>,
+    ) -> Plan {
+        /// Leaves so little on prefix-only stems that exact/stemmed matches rank ahead of them.
+        const PREFIX_FALLBACK: f32 = 0.01;
+        let fields = query.field_mask();
+        let lower = lowercase(prefix);
+        if lower.is_empty() {
+            return self.pattern(Asked::Start(lower), query, scored, patterns, out);
+        }
+        let meant = patterns.get(&(Asked::Start(lower.clone()), fields));
+        let mut exact_stems: Vec<String> = if scored {
+            self.schema.synonyms.stems(&lower, self.analyzer)
+        } else {
+            vec![self.analyzer.stem_lower(&lower).into_owned()]
+        };
+        let mut seen = KeyedSet::default();
+        exact_stems.retain(|s| seen.insert(s.clone()));
+        let (mut exact_idfs, exact_found, _) =
+            lookup_terms_across_segments(self.segments, self.l0, self.documents, &exact_stems);
+        let exact_present: Vec<bool> = if let Some(counted) = self.counted {
+            exact_idfs = counted.of(&exact_stems);
+            exact_stems.iter().map(|s| counted.has(s)).collect()
+        } else if let Some(customer) = self.customer {
+            let (idfs, present) = customer_idfs_and_present(
+                self.segments,
+                self.l0,
+                self.clock,
+                customer,
+                &exact_stems,
+                |seg, i| exact_found[seg][i],
+            );
+            exact_idfs = idfs;
+            present
+        } else {
+            (0..exact_stems.len())
+                .map(|i| {
+                    exact_found.iter().any(|seg| seg[i].is_some())
+                        || self.l0.term_df(&exact_stems[i]) > 0
+                })
+                .collect()
+        };
+        let exact_floor = if scored {
+            exact_idfs
+                .iter()
+                .zip(&exact_present)
+                .filter_map(|(&idf, &present)| present.then_some(idf))
+                .reduce(f32::min)
+        } else {
+            None
+        };
+        let discount = |idf: f32| match exact_floor {
+            Some(floor) => idf.min(floor) * PREFIX_FALLBACK,
+            None => idf,
+        };
+
+        let mut segments = Vec::with_capacity(self.segments.len());
+        for (seg_idx, found_in_seg) in exact_found.iter().enumerate() {
+            let mut added = vec![false; exact_stems.len()];
+            let mut metas: Vec<ScoredMeta> = meant
+                .and_then(|m| m.segments.get(seg_idx))
+                .into_iter()
+                .flatten()
+                .map(|m| {
+                    if let Some(j) =
+                        found_in_seg.iter().position(|e| e.is_some_and(|(tid, _)| tid == m.tid))
+                    {
+                        added[j] = true;
+                        ScoredMeta::with_global_idf(m.tid, m.meta, exact_idfs[j])
+                    } else {
+                        ScoredMeta::with_global_idf(m.tid, m.meta, discount(m.term_idf))
+                    }
+                })
+                .collect();
+            for (j, entry) in found_in_seg.iter().enumerate() {
+                if !added[j] {
+                    if let Some((tid, meta)) = *entry {
+                        metas.push(ScoredMeta::with_global_idf(tid, meta, exact_idfs[j]));
+                    }
+                }
+            }
+            metas.sort_unstable_by_key(|m| m.tid);
+            segments.push(metas);
+        }
+
+        let mut mem_stems: Vec<String> = Vec::new();
+        let mut mem_idfs: Vec<f32> = Vec::new();
+        if let Some(m) = meant {
+            for (stem, &idf) in m.stems.iter().zip(m.idfs.iter()) {
+                let adj = match exact_stems.iter().position(|s| s == stem) {
+                    Some(j) => exact_idfs[j],
+                    None => discount(idf),
+                };
+                mem_stems.push(stem.clone());
+                mem_idfs.push(adj);
+            }
+        }
+        for (stem, &idf) in exact_stems.iter().zip(&exact_idfs) {
+            if self.l0.term_df(stem) > 0 && !mem_stems.iter().any(|s| s == stem) {
+                mem_stems.push(stem.clone());
+                mem_idfs.push(idf);
+            }
+        }
+
+        if self.keep && scored {
+            let mut words: Vec<Searched> = meant
+                .into_iter()
+                .flat_map(|m| m.words.iter())
+                .map(|w| match exact_stems.iter().position(|s| s == &w.stem) {
+                    Some(j) => Searched { idf: exact_idfs[j], ..w.clone() },
+                    None => Searched { idf: discount(w.idf), ..w.clone() },
+                })
+                .collect();
+            for ((stem, &idf), &present) in exact_stems.iter().zip(&exact_idfs).zip(&exact_present)
+            {
+                if present && !words.iter().any(|w| w.stem == *stem) {
+                    words.push(Searched { stem: stem.clone(), idf, patterns: 0 });
+                }
+            }
+            out.push(Shown {
+                text: text_of(query),
+                fields,
+                mark: Mark::Start(lower),
+                words: Arc::new(words),
+                best: true,
+            });
+        }
+
+        Plan::Part(Part {
+            segments: Arc::new(segments),
+            stems: Arc::new(mem_stems),
+            idfs: Arc::new(mem_idfs),
+            ..self.part(Look::Best, fields, scored)
+        })
+    }
+
     fn pattern(
         &self,
         asked: Asked,
@@ -510,6 +656,9 @@ impl Planner<'_> {
                 let stems = terms.iter().map(|t| self.analyzer.stem_owned(t)).collect();
                 let part = self.part(Look::Phrase { slop: *slop }, *field_mask, scored);
                 self.words(part, stems, text_of(query), out)
+            }
+            QueryKind::Prefix { prefix, prefer_exact: true, .. } => {
+                self.prefer_exact_prefix(prefix, query, scored, patterns, out)
             }
             QueryKind::Prefix { prefix, .. } => {
                 self.pattern(Asked::Start(lowercase(prefix)), query, scored, patterns, out)

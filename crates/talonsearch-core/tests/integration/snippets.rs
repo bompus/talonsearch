@@ -700,7 +700,12 @@ fn random_patterns_and_weights_mark_what_a_plain_look_at_each_word_finds() {
             for weights in [None, Some((0.0, 1.0)), Some((1.0, 0.0))] {
                 for max in [24, 4096] {
                     let query = if only_start {
-                        QueryKind::Prefix { prefix: needles[0].into(), field_mask, highlight }
+                        QueryKind::Prefix {
+                            prefix: needles[0].into(),
+                            field_mask,
+                            highlight,
+                            prefer_exact: false,
+                        }
                     } else {
                         let needles = needles.iter().map(|&n| n.into()).collect();
                         let require_all = false;
@@ -940,7 +945,10 @@ fn a_word_of_any_length_is_marked_in_every_place_of_a_search() {
                 ));
             }
             for prefix in [start.clone(), huge.clone()] {
-                parts.push((QueryKind::Prefix { prefix, field_mask: mask, highlight }, true));
+                parts.push((
+                    QueryKind::Prefix { prefix, field_mask: mask, highlight, prefer_exact: false },
+                    true,
+                ));
             }
             for needle in [end.clone(), huge.clone()] {
                 parts.push((QueryKind::Infix { needle, field_mask: mask, highlight }, true));
@@ -959,6 +967,7 @@ fn a_word_of_any_length_is_marked_in_every_place_of_a_search() {
                         prefix: prefix.to_owned(),
                         field_mask: mask,
                         highlight,
+                        prefer_exact: false,
                     };
                     // Before and behind others, required, one of several, and only raising.
                     for (all, any, prefer) in [
@@ -1089,4 +1098,234 @@ fn possessive_s_and_default_operator_and_work_across_l0_and_segments() {
             "hyphen-split token must require both words under default AND"
         );
     }
+}
+
+#[test]
+fn prefix_last_term_ranks_exact_first_and_preserves_monotonicity() {
+    use talonsearch_core::{DefaultOperator, IdsRequest, IndexSchema, SearchBody, SeveralIndexes};
+
+    let dir = temp_dir("prefix_last_term");
+    let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+        "synonyms": [["tv", "television"]],
+    }))
+    .unwrap();
+    let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();
+    engine
+        .upsert_batch_live(vec![
+            // Common exact word `bolt` in body (lower IDF, lower field weight than title).
+            DocInput {
+                id: 1,
+                tenant_id: 1,
+                title: "Hardware".into(),
+                body: "stainless steel bolt for outdoor mounting".into(),
+                ..DocInput::default()
+            },
+            // Rare prefix-only word `bolton` in title (higher IDF AND title boost).
+            DocInput {
+                id: 2,
+                tenant_id: 1,
+                title: "Bolton Industrial".into(),
+                body: "steel supplier in bolton".into(),
+                ..DocInput::default()
+            },
+            // Another `bolt` exact match so `bolt` is even more common than `bolton`.
+            DocInput {
+                id: 3,
+                tenant_id: 1,
+                title: "Bolts Catalog".into(),
+                body: "assorted steel bolts and nuts".into(),
+                ..DocInput::default()
+            },
+            // Stemming monotonicity: doc has `run` (stem of `running`), not `running*`.
+            DocInput {
+                id: 4,
+                tenant_id: 1,
+                title: "Operations".into(),
+                body: "how to run a server cleanly".into(),
+                ..DocInput::default()
+            },
+            DocInput {
+                id: 5,
+                tenant_id: 1,
+                title: "Runningback Drills".into(),
+                body: "football runningback footwork".into(),
+                ..DocInput::default()
+            },
+            // Synonym monotonicity: `tv` -> `television` alongside prefix-only `tvbox`.
+            DocInput {
+                id: 6,
+                tenant_id: 1,
+                title: "Living Room".into(),
+                body: "smart television display".into(),
+                ..DocInput::default()
+            },
+            DocInput {
+                id: 7,
+                tenant_id: 1,
+                title: "Tvbox Streaming".into(),
+                body: "smart tvbox adapter".into(),
+                ..DocInput::default()
+            },
+            // Partial word with no exact match (`widg` -> `widget`).
+            DocInput {
+                id: 8,
+                tenant_id: 1,
+                title: "Steel Widget".into(),
+                body: "compact widget assembly".into(),
+                ..DocInput::default()
+            },
+            // Second customer that only has prefix-only `bolton`.
+            DocInput {
+                id: 9,
+                tenant_id: 2,
+                title: "Bolton Hardware".into(),
+                body: "bolton parts".into(),
+                ..DocInput::default()
+            },
+        ])
+        .unwrap();
+
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        let ask = |q: &str, opts: ParsedSearchRequest| {
+            let req = ParsedSearchRequest { query: q.into(), highlight: true, ..opts }
+                .into_search_request(engine.mapper())
+                .unwrap();
+            engine.search(&req).unwrap()
+        };
+        let plt = ParsedSearchRequest { prefix_last_term: true, ..ParsedSearchRequest::default() };
+
+        // 1. Exact/stemmed `bolt` (even in body) ranks strictly ahead of rare title `bolton`.
+        let res = ask("bolt", ParsedSearchRequest { explain: true, ..plt.clone() });
+        let ids: Vec<u64> = res.hits.iter().map(|h| h.id).collect();
+        assert_eq!(ids.len(), 4, "flush={flush} ids={ids:?}");
+        assert!(ids[..2].contains(&1) && ids[..2].contains(&3), "exact first: {ids:?}");
+        assert!(ids[2..].contains(&2) && ids[2..].contains(&9), "prefix below: {ids:?}");
+        for hit in &res.hits {
+            let ex = hit.explanation.as_ref().unwrap();
+            assert!((ex.total_score - hit.score).abs() < 1e-4, "{hit:?}");
+        }
+
+        // 2. Trailing space disables prefix expansion on the finished word.
+        let spaced = ask("bolt ", plt.clone());
+        let spaced_ids: Vec<u64> = spaced.hits.iter().map(|h| h.id).collect();
+        assert!(spaced_ids.contains(&1) && spaced_ids.contains(&3));
+        assert!(!spaced_ids.contains(&2), "trailing space must not match bolton: {spaced_ids:?}");
+
+        // 3. Single-letter trailing word does not prefix-expand.
+        let short = ask(
+            "steel b",
+            ParsedSearchRequest { default_operator: DefaultOperator::And, ..plt.clone() },
+        );
+        assert!(short.hits.is_empty(), "single-letter tail must not prefix-expand");
+
+        // 4. Stemming monotonicity: `running` matches both `run` (exact stem, ranked first)
+        //    and `runningback` (prefix-only, ranked below), and highlights both.
+        let run = ask("running", plt.clone());
+        let run_ids: Vec<u64> = run.hits.iter().map(|h| h.id).collect();
+        assert_eq!(run_ids, vec![4, 5], "flush={flush}");
+        assert!(run.hits[0].snippet.as_deref().unwrap().contains("<mark>run</mark>"));
+        assert!(
+            run.hits[1].highlighted_title.as_deref().unwrap().contains("<mark>Runningback</mark>")
+                || run.hits[1].snippet.as_deref().unwrap().contains("<mark>runningback</mark>")
+        );
+
+        // 5. Synonym monotonicity: `tv` matches `television` (ranked first) and `tvbox` (below).
+        let tv = ask("tv", plt.clone());
+        let tv_ids: Vec<u64> = tv.hits.iter().map(|h| h.id).collect();
+        assert_eq!(tv_ids, vec![6, 7], "flush={flush}");
+
+        // 6. Partial word with no exact match (`widg` -> `widget`, `assemb` -> `assembly`) does
+        //    NOT trigger bogus typos or did_you_mean on the partial tail, while still fixing a
+        //    typo on an earlier completed word (`compcat` -> `compact`).
+        let partial = ask(
+            "compcat widg",
+            ParsedSearchRequest {
+                default_operator: DefaultOperator::And,
+                allow_typos: true,
+                suggest_spelling: true,
+                ..plt.clone()
+            },
+        );
+        assert_eq!(partial.hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![8], "flush={flush}");
+        assert_eq!(partial.did_you_mean.as_deref(), Some("compact widg"));
+        assert!(
+            partial.similar_words.iter().all(|s| s.word != "widg"),
+            "trailing prefix must not be typo-expanded: {:?}",
+            partial.similar_words
+        );
+        // Even a 6-letter partial prefix (`assemb` -> `assembly`) must not trigger did_you_mean or typos.
+        let six_char_prefix = ask(
+            "assemb",
+            ParsedSearchRequest { allow_typos: true, suggest_spelling: true, ..plt.clone() },
+        );
+        assert_eq!(
+            six_char_prefix.hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+            vec![8],
+            "flush={flush}"
+        );
+        assert_eq!(six_char_prefix.did_you_mean, None);
+        assert!(six_char_prefix.similar_words.is_empty(), "{:?}", six_char_prefix.similar_words);
+
+        // 7. Customer-filtered search keeps customer 2's prefix-only `bolton` working cleanly.
+        let mut cust2 = plt.clone();
+        cust2.filter.tenant_id = Some(2);
+        let c2 = ask("bolt", cust2);
+        assert_eq!(c2.hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![9]);
+
+        // 8. `search_ids` matches exact stem + prefix (`running` -> 4, 5) and refuses structured.
+        let ids_req: IdsRequest =
+            serde_json::from_value(serde_json::json!({ "q": "running", "prefix_last_term": true }))
+                .unwrap();
+        let (sreq, lim) = ids_req.into_search(engine.mapper()).unwrap();
+        let mut buf = Vec::new();
+        engine.search_ids(&sreq, lim).unwrap().write_json(&mut buf, usize::MAX).unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+        assert_eq!(v["total_hits"], 2, "flush={flush}");
+        let bad_struct: SearchBody = serde_json::from_value(serde_json::json!({
+            "query": { "kind": "terms", "terms": ["bolt"] },
+            "prefix_last_term": true
+        }))
+        .unwrap();
+        assert!(bad_struct
+            .into_search_request(engine.mapper())
+            .unwrap_err()
+            .contains("`prefix_last_term` is for a search as text"));
+    }
+
+    // 9. Multi-index (`SeveralIndexes`): exact `bolt` in index A outranks rare title `bolton` in index B.
+    let dir_a = temp_dir("prefix_last_term_a");
+    let dir_b = temp_dir("prefix_last_term_b");
+    let eng_a = TalonEngine::create_empty(&dir_a.0, IndexSchema::default()).unwrap();
+    let eng_b = TalonEngine::create_empty(&dir_b.0, IndexSchema::default()).unwrap();
+    eng_a
+        .upsert_batch_live(vec![DocInput {
+            id: 10,
+            title: "Parts".into(),
+            body: "steel bolt".into(),
+            ..DocInput::default()
+        }])
+        .unwrap();
+    eng_b
+        .upsert_batch_live(vec![DocInput {
+            id: 20,
+            title: "Bolton Industrial".into(),
+            body: "bolton parts".into(),
+            ..DocInput::default()
+        }])
+        .unwrap();
+    eng_a.flush_l0(1).unwrap();
+    eng_b.flush_l0(1).unwrap();
+    let req = ParsedSearchRequest {
+        query: "bolt".into(),
+        prefix_last_term: true,
+        ..ParsedSearchRequest::default()
+    }
+    .into_search_request(eng_a.mapper())
+    .unwrap();
+    let many =
+        SeveralIndexes::new(vec![("a", &eng_a), ("b", &eng_b)]).unwrap().search(&req).unwrap();
+    assert_eq!(many.hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![10, 20]);
 }

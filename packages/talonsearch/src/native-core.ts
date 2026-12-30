@@ -84,6 +84,7 @@ const OFF_WHEN_FALSE = new Set([
   "allow_typos",
   "suggest_spelling",
   "strict_syntax",
+  "prefix_last_term",
 ]);
 const textEncoder = new TextEncoder();
 

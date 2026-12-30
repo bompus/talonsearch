@@ -159,7 +159,7 @@ impl Rng {
             },
             6 | 7 => {
                 let prefix = if self.one_in(5) { "w".to_owned() } else { self.piece(true) };
-                QueryKind::Prefix { prefix, field_mask, highlight }
+                QueryKind::Prefix { prefix, field_mask, highlight, prefer_exact: false }
             }
             8 => QueryKind::Infix { needle: self.piece(false), field_mask, highlight },
             9 => QueryKind::InfixTerms {

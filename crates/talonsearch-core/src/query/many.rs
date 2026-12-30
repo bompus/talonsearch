@@ -64,6 +64,7 @@ struct Counts {
 pub(super) struct Weights {
     pub(super) stems: Stems,
     pub(super) idfs: Vec<f32>,
+    present: Vec<bool>,
     /// The same words for the snippets and explanations of every index.
     shown: OnceLock<Vec<Arc<Vec<Searched>>>>,
 }
@@ -151,7 +152,8 @@ impl Weights {
     /// The words of a combined search over several indexes, which all count the same.
     pub(super) fn alike(parts: &[Part<'_>], schema: &IndexSchema, query: &QueryKind) -> Self {
         let stems = stems_of_tree(parts, schema, query);
-        Self { idfs: vec![1.0; stems.all.len()], stems, shown: OnceLock::new() }
+        let len = stems.all.len();
+        Self { idfs: vec![1.0; len], present: vec![true; len], stems, shown: OnceLock::new() }
     }
 
     fn new(stems: Stems, counts: &Counts) -> Self {
@@ -159,7 +161,8 @@ impl Weights {
         let documents = small(counts.documents).max(1);
         let weight = |&with: &u64| idf(documents, small(with).clamp(1, documents));
         let idfs = counts.with.iter().map(weight).collect();
-        Self { stems, idfs, shown: OnceLock::new() }
+        let present = counts.with.iter().map(|&with| with > 0).collect();
+        Self { stems, idfs, present, shown: OnceLock::new() }
     }
 
     /// The words that a pattern stands for.
@@ -177,6 +180,10 @@ impl Weights {
     pub(super) fn of(&self, stems: &[String]) -> Vec<f32> {
         let of = |stem| self.stems.all.binary_search(stem).map_or(0.0, |i| self.idfs[i]);
         stems.iter().map(of).collect()
+    }
+
+    pub(super) fn has(&self, stem: &str) -> bool {
+        self.stems.all.binary_search_by(|s| s.as_str().cmp(stem)).is_ok_and(|i| self.present[i])
     }
 
     /// The stems that the patterns stand for, for an explanation or for highlighting.

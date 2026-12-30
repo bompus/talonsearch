@@ -678,13 +678,32 @@ impl<'q> Reader<'q> {
         }
     }
 
-    fn take(&mut self, piece: &Piece<'q>) {
+    fn take(&mut self, piece: &Piece<'q>, prefix_end: Option<usize>) {
         let Piece { sign, text } = *piece;
         if self.excluded.is_some() {
             return self.leave_out(sign, text);
         }
         let excluded = matches!(self.list().waiting, Some((Sign::Not { .. }, _)));
         let fields = if excluded { FieldMask::All } else { self.list().fields };
+        if let (Sign::Words(token), false, Some(end)) = (sign, excluded, prefix_end) {
+            let mut found: Vec<&'q str> = typed_words(token).collect();
+            if let Some(last) = found.pop_if(|w| is_trailing_prefix(w, end)) {
+                self.use_field();
+                if !found.is_empty() {
+                    self.words.extend(found.iter().copied());
+                    let words = found.into_iter().map(as_typed).collect();
+                    self.put(Item::Words { fields, words, group: false });
+                }
+                let tree = QueryKind::Prefix {
+                    prefix: as_typed(last),
+                    field_mask: fields,
+                    highlight: false,
+                    prefer_exact: true,
+                };
+                self.put(Item::Other { tree, required: false });
+                return;
+            }
+        }
         match sign {
             Sign::And | Sign::Or => self.join(sign, text),
             Sign::Not { .. } => self.not(sign, text),
@@ -805,9 +824,12 @@ impl<'q> Reader<'q> {
                     (1, true, true) => {
                         return Some(Item::Part { fields, needle: terms.remove(0) });
                     }
-                    (1, false, true) => {
-                        QueryKind::Prefix { prefix: terms.remove(0), field_mask: fields, highlight }
-                    }
+                    (1, false, true) => QueryKind::Prefix {
+                        prefix: terms.remove(0),
+                        field_mask: fields,
+                        highlight,
+                        prefer_exact: false,
+                    },
                     _ => QueryKind::Phrase {
                         terms,
                         slop,
@@ -822,7 +844,12 @@ impl<'q> Reader<'q> {
             Sign::Part(needle) => Item::Part { fields, needle: lowercase(needle) },
             Sign::Prefix(start) => {
                 let prefix = as_typed(start);
-                let tree = QueryKind::Prefix { prefix, field_mask: fields, highlight };
+                let tree = QueryKind::Prefix {
+                    prefix,
+                    field_mask: fields,
+                    highlight,
+                    prefer_exact: false,
+                };
                 Item::Other { tree, required: false }
             }
             Sign::Typo { word, max_dist } => {
@@ -955,24 +982,69 @@ fn plain_words(text: &str) -> Option<Vec<&str>> {
     is_plain.then_some(found)
 }
 
-pub(crate) fn read<'q>(text: &'q str, names: &dyn FieldNames) -> Read<'q> {
-    read_by(text, names, true, false)
+/// Whether `word` touches the end of the search text (`text_end`) and has at least 2 folded
+/// characters, making it eligible for `prefix_last_term`.
+fn is_trailing_prefix(word: &str, text_end: usize) -> bool {
+    word.as_ptr().addr() + word.len() == text_end && lowercase(word).chars().nth(1).is_some()
 }
 
-pub(crate) fn read_with<'q>(text: &'q str, names: &dyn FieldNames, default_and: bool) -> Read<'q> {
-    read_by(text, names, true, default_and)
+pub(crate) fn read<'q>(text: &'q str, names: &dyn FieldNames) -> Read<'q> {
+    read_by(text, names, true, false, false)
+}
+
+pub(crate) fn read_with<'q>(
+    text: &'q str,
+    names: &dyn FieldNames,
+    default_and: bool,
+    prefix_last_term: bool,
+) -> Read<'q> {
+    read_by(text, names, true, default_and, prefix_last_term)
 }
 
 /// `read`, which goes the long way with every text unless it can be `direct`. Both ways read the same.
-fn read_by<'q>(text: &'q str, names: &dyn FieldNames, direct: bool, default_and: bool) -> Read<'q> {
+fn read_by<'q>(
+    text: &'q str,
+    names: &dyn FieldNames,
+    direct: bool,
+    default_and: bool,
+    prefix_last_term: bool,
+) -> Read<'q> {
     if text.len() > MAX_QUERY_BYTES {
         return Read::refused(format!(
             "invalid search: its text has {} bytes; the most is {MAX_QUERY_BYTES}",
             text.len()
         ));
     }
+    let text_end = text.as_ptr().addr() + text.len();
     // Most texts are words alone or one pattern, and the lists would take longer than a small search.
-    if let Some(words) = direct.then(|| plain_words(text)).flatten() {
+    if let Some(mut words) = direct.then(|| plain_words(text)).flatten() {
+        if let Some(last) =
+            prefix_last_term.then(|| words.pop_if(|w| is_trailing_prefix(w, text_end))).flatten()
+        {
+            let prefix = QueryKind::Prefix {
+                prefix: as_typed(last),
+                field_mask: FieldMask::All,
+                highlight: false,
+                prefer_exact: true,
+            };
+            let tree = if words.is_empty() {
+                prefix
+            } else {
+                let terms = words.iter().map(|w| as_typed(w)).collect();
+                let before = QueryKind::Terms {
+                    terms,
+                    require_all: default_and,
+                    field_mask: FieldMask::All,
+                    highlight: false,
+                };
+                if default_and {
+                    combine(Lists { all: vec![before, prefix], ..Lists::default() })
+                } else {
+                    combine(Lists { any: vec![before, prefix], ..Lists::default() })
+                }
+            };
+            return Read { words, ..Read::without(tree, None) };
+        }
         let terms = words.iter().map(|w| as_typed(w)).collect();
         let (require_all, field_mask) = (default_and, FieldMask::All);
         let tree = QueryKind::Terms { terms, require_all, field_mask, highlight: false };
@@ -996,7 +1068,7 @@ fn read_by<'q>(text: &'q str, names: &dyn FieldNames, direct: bool, default_and:
         words: Vec::new(),
         default_and,
     };
-    if let ([piece], true) = (&pieces[..], direct) {
+    if let ([piece], true, false) = (&pieces[..], direct, prefix_last_term) {
         if let Some(tree) = reader.single(piece) {
             let Reader { first_note: note, words, .. } = reader;
             return Read { note, words, ..Read::without(tree, None) };
@@ -1010,8 +1082,10 @@ fn read_by<'q>(text: &'q str, names: &dyn FieldNames, direct: bool, default_and:
         return Read::without(too_deep(), None);
     }
     reader.lists.push(List::new(FieldMask::All, None, text, default_and));
-    for piece in &pieces {
-        reader.take(piece);
+    let last_piece = pieces.len().saturating_sub(1);
+    for (idx, piece) in pieces.iter().enumerate() {
+        let prefix_end = (prefix_last_term && idx == last_piece).then_some(text_end);
+        reader.take(piece, prefix_end);
     }
     reader.end();
     if let Some(field) = reader.fields.iter().find(|f| !f.1).map(|f| f.0) {
@@ -1176,13 +1250,18 @@ mod tests {
             }
             let names: &dyn FieldNames = if below(2) == 0 { &BuiltIn } else { &own };
             let default_and = below(2) == 0;
+            let prefix_last_term = below(2) == 0;
             let said = |direct| {
                 let Read { tree, exclude_terms, note, words, last_fields, refused } =
-                    read_by(&text, names, direct, default_and);
+                    read_by(&text, names, direct, default_and, prefix_last_term);
                 let note = note.map(|note| note.error(&text));
                 format!("{tree:?} {exclude_terms:?} {note:?} {words:?} {last_fields:?} {refused:?}")
             };
-            assert_eq!(said(true), said(false), "{text} (default_and={default_and})");
+            assert_eq!(
+                said(true),
+                said(false),
+                "{text} (default_and={default_and}, prefix_last_term={prefix_last_term})"
+            );
             if plain_words(&text).is_some() {
                 of_words += 1;
             } else if !text.trim().contains(' ') {
@@ -1861,7 +1940,7 @@ mod tests {
     #[test]
     fn default_operator_and_requires_all_words_and_splits() {
         let found_and = |text: &str| {
-            let read = read_with(text, &BuiltIn, true);
+            let read = read_with(text, &BuiltIn, true, false);
             let words = ["red", "mug", "blue", "tin", "red mug"];
             let is_found = |doc: &usize| {
                 let has = |w: &str| {
@@ -1886,9 +1965,9 @@ mod tests {
 
         // `a OR b -c` under default_and has no explicit AND, so strict_syntax allows it,
         // whereas explicit `a AND b OR c -d` is still flagged as ambiguous.
-        let ok = read_with("red OR mug -blue", &BuiltIn, true);
+        let ok = read_with("red OR mug -blue", &BuiltIn, true, false);
         assert!(ok.note.is_none(), "{:?}", ok.note.as_ref().map(|n| (n.piece, n.why.as_ref())));
-        let ambig = read_with("red AND mug OR blue -tin", &BuiltIn, true);
+        let ambig = read_with("red AND mug OR blue -tin", &BuiltIn, true, false);
         assert!(ambig.note.is_some());
 
         // Open-start phrase strips possessive `'s` cleanly without emitting a stray `s` token.
@@ -1925,7 +2004,7 @@ mod tests {
         }
 
         // Possessive `'s` and `’s` do not require a standalone `s` under default_and.
-        let poss = read_with("children's shoes", &BuiltIn, true);
+        let poss = read_with("children's shoes", &BuiltIn, true, false);
         assert_eq!(
             poss.tree,
             QueryKind::Terms {
@@ -1935,5 +2014,90 @@ mod tests {
                 highlight: false,
             }
         );
+    }
+
+    #[test]
+    fn prefix_last_term_rewrites_only_eligible_trailing_words() {
+        let pref = |prefix: &str, field_mask: FieldMask| QueryKind::Prefix {
+            prefix: prefix.into(),
+            field_mask,
+            highlight: false,
+            prefer_exact: true,
+        };
+        let terms = |words: &[&str], require_all: bool, field_mask: FieldMask| QueryKind::Terms {
+            terms: words.iter().map(|w| (*w).into()).collect(),
+            require_all,
+            field_mask,
+            highlight: false,
+        };
+
+        // Single trailing word (>= 2 chars) becomes prefer_exact prefix.
+        assert_eq!(read_with("bolt", &BuiltIn, false, true).tree, pref("bolt", FieldMask::All));
+        assert_eq!(read_with("bolt", &BuiltIn, true, true).tree, pref("bolt", FieldMask::All));
+
+        // Trailing space, single letter, possessive, punctuation, quotes, parens, exclusions, and
+        // explicit wildcards/fuzzies are NOT rewritten.
+        for untouched in [
+            "bolt ",
+            "blue bolt ",
+            "a",
+            "blue a",
+            "blue é",
+            "cat's",
+            "bolt.",
+            "\"blue bolt\"",
+            "(blue bolt)",
+            "blue -bolt",
+            "blue NOT bolt",
+            "blue bolt*",
+            "blue *bolt*",
+            "blue bolt~1",
+        ] {
+            assert_eq!(
+                read_with(untouched, &BuiltIn, false, true).tree,
+                read_with(untouched, &BuiltIn, false, false).tree,
+                "should stay untouched: {untouched:?}"
+            );
+            assert_eq!(
+                read_with(untouched, &BuiltIn, true, true).tree,
+                read_with(untouched, &BuiltIn, true, false).tree,
+                "should stay untouched (AND): {untouched:?}"
+            );
+        }
+
+        // Multi-word AND / OR and punctuation-split trailing tokens preserve operator and field mask.
+        assert_eq!(
+            read_with("steel bolt", &BuiltIn, true, true).tree,
+            QueryKind::Combined {
+                all: vec![terms(&["steel"], true, FieldMask::All), pref("bolt", FieldMask::All)],
+                any: vec![],
+                none: vec![],
+                prefer: vec![],
+                highlight: false,
+            }
+        );
+        assert_eq!(
+            read_with("steel bolt", &BuiltIn, false, true).tree,
+            QueryKind::Combined {
+                all: vec![],
+                any: vec![terms(&["steel"], false, FieldMask::All), pref("bolt", FieldMask::All)],
+                none: vec![],
+                prefer: vec![],
+                highlight: false,
+            }
+        );
+        assert_eq!(
+            read_with("M12-10", &BuiltIn, true, true).tree,
+            QueryKind::Combined {
+                all: vec![terms(&["m12"], true, FieldMask::All), pref("10", FieldMask::All)],
+                any: vec![],
+                none: vec![],
+                prefer: vec![],
+                highlight: false,
+            }
+        );
+        let titled = read_with("@title widg", &BuiltIn, false, true);
+        assert_eq!(titled.tree, pref("widg", FieldMask::Title));
+        assert!(titled.note.is_none());
     }
 }

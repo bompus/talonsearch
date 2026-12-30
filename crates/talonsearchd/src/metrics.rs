@@ -305,6 +305,7 @@ mod tests {
                 prefix: word.to_owned(),
                 field_mask: FieldMask::Title,
                 highlight: false,
+                prefer_exact: false,
             },
             filter: mapper.read_filter(serde_json::json!({ "shop": 7 })).unwrap(),
             ..SearchRequest::default()

@@ -364,6 +364,7 @@ class TalonNativeIndex:
         suggest_spelling: bool = False,
         strict_syntax: bool = False,
         default_operator: str | None = None,
+        prefix_last_term: bool = False,
         search_timeout_ms: int | None = None,
     ) -> dict[str, Any]:
         """Search as text.
@@ -399,6 +400,7 @@ class TalonNativeIndex:
             "suggest_spelling": suggest_spelling or None,
             "strict_syntax": strict_syntax or None,
             "default_operator": default_operator,
+            "prefix_last_term": prefix_last_term or None,
         }
         given = {name: value for name, value in others.items() if value is not None}
         # The other way says what is wrong with a switch that is neither.
@@ -551,6 +553,7 @@ class TalonNativeIndex:
         allow_typos: bool = False,
         strict_syntax: bool = False,
         default_operator: str | None = None,
+        prefix_last_term: bool = False,
         limit: int | None = None,
         search_timeout_ms: int | None = None,
     ) -> dict[str, Any]:
@@ -568,6 +571,7 @@ class TalonNativeIndex:
             allow_typos,
             strict_syntax,
             default_operator,
+            prefix_last_term,
             limit,
             search_timeout_ms,
         )

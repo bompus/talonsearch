@@ -120,7 +120,7 @@ impl Random {
             6 => {
                 let prefix =
                     self.one(&["mu", "polic", "he", "h", "nurs", "ü", "zz", "x", "x"]).to_owned();
-                QueryKind::Prefix { prefix, field_mask, highlight }
+                QueryKind::Prefix { prefix, field_mask, highlight, prefer_exact: false }
             }
             7 => {
                 let needle = self.one(&["ea", "ab", "ic", "nd", "zz", "b", "e"]).to_owned();
@@ -187,6 +187,7 @@ impl Random {
                 prefix: "x".to_owned(),
                 field_mask: FieldMask::All,
                 highlight: false,
+                prefer_exact: false,
             };
             query = QueryKind::Combined {
                 all: vec![],
@@ -381,7 +382,7 @@ impl World {
                 is(&if *open_start {
                     QueryKind::Infix { needle: word, field_mask, highlight }
                 } else {
-                    QueryKind::Prefix { prefix: word, field_mask, highlight }
+                    QueryKind::Prefix { prefix: word, field_mask, highlight, prefer_exact: false }
                 })
             }
             QueryKind::Phrase { slop, field_mask, .. } => {
@@ -754,8 +755,12 @@ fn a_snippet_and_the_title_mark_every_part_that_is_found() {
         doc(3, "", "paid and very long leave, mugs, a handbok"),
         doc(4, "東京の休暇規定", "これは休暇規定の説明です"),
     ];
-    let start =
-        QueryKind::Prefix { prefix: "over".into(), field_mask: FieldMask::All, highlight: false };
+    let start = QueryKind::Prefix {
+        prefix: "over".into(),
+        field_mask: FieldMask::All,
+        highlight: false,
+        prefer_exact: false,
+    };
     let title = |word| terms(&[word], false, FieldMask::Title);
     let typo = QueryKind::Fuzzy {
         term: "handbook".into(),
@@ -773,6 +778,7 @@ fn a_snippet_and_the_title_mark_every_part_that_is_found() {
             prefix: "東京".into(),
             field_mask: FieldMask::Title,
             highlight: false,
+            prefer_exact: false,
         };
         let (dir, engine) = engine_with("combined_marks", &docs, flush);
         for (req, id, title, snippet) in [
@@ -881,7 +887,12 @@ fn an_explanation_says_what_each_part_added() {
         ..DocInput::default()
     }];
     let (dir, engine) = engine_with("combined_parts", &docs, true);
-    let part = |n| QueryKind::Prefix { prefix: n, field_mask: FieldMask::Title, highlight: false };
+    let part = |n| QueryKind::Prefix {
+        prefix: n,
+        field_mask: FieldMask::Title,
+        highlight: false,
+        prefer_exact: false,
+    };
     let group = combined([
         vec![terms(&["nurse"], false, FieldMask::All), phrase(&["zz"], 0)],
         vec![],
@@ -1299,8 +1310,12 @@ fn single_words_before_the_filter_are_passed() {
     };
     let (dir, engine) =
         engine_with("combined_single", &(0..edge + 20).map(doc).collect::<Vec<_>>(), true);
-    let start =
-        QueryKind::Prefix { prefix: "w".into(), field_mask: FieldMask::All, highlight: false };
+    let start = QueryKind::Prefix {
+        prefix: "w".into(),
+        field_mask: FieldMask::All,
+        highlight: false,
+        prefer_exact: false,
+    };
     let req = SearchRequest {
         filter: FilterSpec { tenant_id: Some(2), ..FilterSpec::default() },
         sort_by: SortBy::IdAsc,
@@ -1322,8 +1337,12 @@ fn a_json_search_keeps_its_scores_parts_and_spelling_when_it_is_made_simpler() {
         DocInput { id: 2, body: "leader draft".into(), ..DocInput::default() },
     ];
     let (dir, engine) = engine_with("combined_simpler", &docs, true);
-    let start =
-        QueryKind::Prefix { prefix: "lea".into(), field_mask: FieldMask::All, highlight: false };
+    let start = QueryKind::Prefix {
+        prefix: "lea".into(),
+        field_mask: FieldMask::All,
+        highlight: false,
+        prefer_exact: false,
+    };
     let score = |req: &SearchRequest| {
         engine.search(req).unwrap().hits.iter().find(|h| h.id == 1).unwrap().score
     };
@@ -1658,6 +1677,7 @@ fn an_empty_prefix_marks_nothing() {
             prefix: String::new(),
             field_mask: fields,
             highlight: false,
+            prefer_exact: false,
         };
         let mug = vec![terms(&["mug"], false, FieldMask::All)];
         let req =
@@ -1678,6 +1698,7 @@ fn an_explanation_has_only_the_words_that_made_the_score() {
             prefix: prefix.into(),
             field_mask: FieldMask::All,
             highlight: false,
+            prefer_exact: false,
         };
         let two = parse_query("ca* AND dog AND *ea*", 10);
         for (req, words) in [(combined([vec![start("ca")], vec![], vec![], vec![]]), 1), (two, 3)] {

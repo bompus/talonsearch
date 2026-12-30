@@ -310,6 +310,10 @@ pub enum QueryKind {
         field_mask: FieldMask,
         #[serde(default)]
         highlight: bool,
+        /// Matches the word itself (and its synonyms) at full weight, and longer words starting
+        /// with it below them when the word itself exists in the index.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        prefer_exact: bool,
     },
     Infix {
         needle: String,
@@ -687,6 +691,9 @@ pub struct ParsedSearchRequest {
     pub strict_syntax: bool,
     /// How adjacent words in `query` combine when no `AND`/`OR` operator is written (`Or` by default).
     pub default_operator: DefaultOperator,
+    /// Turns a trailing plain word of `query` (at least 2 letters, with no trailing space) into a
+    /// prefix search that still ranks exact/stemmed matches ahead of prefix-only matches.
+    pub prefix_last_term: bool,
     /// As in [`SearchRequest`].
     pub search_timeout_ms: Option<u64>,
 }
@@ -719,6 +726,7 @@ impl Default for ParsedSearchRequest {
             suggest_spelling: false,
             strict_syntax: false,
             default_operator: DefaultOperator::Or,
+            prefix_last_term: false,
             search_timeout_ms: None,
         }
     }
@@ -732,6 +740,7 @@ impl ParsedSearchRequest {
             &self.query,
             mapper,
             self.default_operator == DefaultOperator::And,
+            self.prefix_last_term,
         );
         if let Some(note) = read.note.as_ref().filter(|_| self.strict_syntax) {
             return Err(note.error(&self.query));

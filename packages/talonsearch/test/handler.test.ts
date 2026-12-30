@@ -580,6 +580,63 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     expect(badStructured.status).toBe(400);
   });
 
+  test("forwards prefix_last_term over GET and POST, preserves trailing space, and refuses structured", async () => {
+    const handler = createTalonHandler(index);
+    const getHit = await handler(
+      new Request(
+        "http://localhost/search?q=family+confid&default_operator=and&prefix_last_term=true",
+      ),
+    );
+    expect(getHit.status).toBe(200);
+    expect(((await getHit.json()) as SearchResponse).hits.map((h) => h.id)).toEqual([2]);
+
+    // Trailing space ends the word and disables prefix expansion on `confid`.
+    const getTrailingSpace = await handler(
+      new Request(
+        "http://localhost/search?q=family+confid+&default_operator=and&prefix_last_term=true",
+      ),
+    );
+    expect(getTrailingSpace.status).toBe(200);
+    expect(((await getTrailingSpace.json()) as SearchResponse).hits).toEqual([]);
+
+    const postHit = await handler(
+      new Request("http://localhost/search", {
+        method: "POST",
+        body: JSON.stringify({
+          q: "family confid",
+          default_operator: "and",
+          prefix_last_term: true,
+        }),
+      }),
+    );
+    expect(postHit.status).toBe(200);
+    expect(((await postHit.json()) as SearchResponse).hits.map((h) => h.id)).toEqual([2]);
+
+    const postTrailingSpace = await handler(
+      new Request("http://localhost/search", {
+        method: "POST",
+        body: JSON.stringify({
+          q: "family confid ",
+          default_operator: "and",
+          prefix_last_term: true,
+        }),
+      }),
+    );
+    expect(postTrailingSpace.status).toBe(200);
+    expect(((await postTrailingSpace.json()) as SearchResponse).hits).toEqual([]);
+
+    const badStructured = await handler(
+      new Request("http://localhost/search", {
+        method: "POST",
+        body: JSON.stringify({
+          query: { kind: "terms", terms: ["family"] },
+          prefix_last_term: true,
+        }),
+      }),
+    );
+    expect(badStructured.status).toBe(400);
+  });
+
   test("highlights structured searches for part of a word", async () => {
     const handler = createTalonHandler(index);
     for (const query of [
