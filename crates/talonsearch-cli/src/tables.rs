@@ -932,16 +932,14 @@ mod tests {
                     if s.read_exact(&mut len_buf).is_err() {
                         break;
                     }
-                    let mut startup = vec![0u8; (u32::from_be_bytes(len_buf) as usize) - 4];
-                    s.read_exact(&mut startup).unwrap();
+                    s.read_exact(&mut vec![0u8; (u32::from_be_bytes(len_buf) as usize) - 4])
+                        .unwrap();
                     s.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").unwrap();
                     let (mut hdr, mut parsed_sql) = ([0u8; 5], String::new());
                     while s.read_exact(&mut hdr).is_ok() {
                         let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
                         let mut body = vec![0u8; len.saturating_sub(4)];
-                        if !body.is_empty() {
-                            s.read_exact(&mut body).unwrap();
-                        }
+                        s.read_exact(&mut body).unwrap();
                         match hdr[0] {
                             b'X' => break,
                             b'Q' => s.write_all(b"Z\0\0\0\x05I").unwrap(),
