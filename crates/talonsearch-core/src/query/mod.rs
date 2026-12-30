@@ -1383,7 +1383,8 @@ fn rank(
 
         QueryKind::Combined { highlight, .. }
         | QueryKind::Phrase { open_start: true, highlight, .. }
-        | QueryKind::Phrase { open_end: true, highlight, .. } => {
+        | QueryKind::Phrase { open_end: true, highlight, .. }
+        | QueryKind::Prefix { prefer_exact: true, highlight, .. } => {
             let planner = plan::Planner {
                 segments,
                 l0,

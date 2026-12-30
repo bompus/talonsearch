@@ -197,16 +197,8 @@ fn simplify(query: QueryKind) -> QueryKind {
 pub(crate) fn simplified_with(req: &SearchRequest, typed_on: bool) -> Option<SearchRequest> {
     let QueryKind::Combined { highlight, .. } = &req.query else {
         let is_cut = matches!(&req.query, QueryKind::Phrase { terms, open_end: true, .. } if terms.len() == 1);
-        if is_cut {
-            return Some(SearchRequest { query: simpler_phrase(req.query.clone()), ..req.clone() });
-        }
-        if let QueryKind::Prefix { highlight, prefer_exact: true, .. } = &req.query {
-            let mut inner = req.query.clone();
-            inner.set_highlight(false);
-            let query = Lists { all: vec![inner], ..Lists::default() }.into_query(*highlight);
-            return Some(SearchRequest { query, ..req.clone() });
-        }
-        return None;
+        return is_cut
+            .then(|| SearchRequest { query: simpler_phrase(req.query.clone()), ..req.clone() });
     };
     let mut req = SearchRequest { query: simplify(req.query.clone()), ..req.clone() };
     if let QueryKind::Combined { all, any, none, prefer, .. } = &mut req.query {

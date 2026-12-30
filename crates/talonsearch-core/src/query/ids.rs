@@ -414,7 +414,8 @@ impl Wanted {
             QueryKind::MatchAll => Self::Everything,
             QueryKind::Combined { .. }
             | QueryKind::Phrase { open_start: true, .. }
-            | QueryKind::Phrase { open_end: true, .. } => {
+            | QueryKind::Phrase { open_end: true, .. }
+            | QueryKind::Prefix { prefer_exact: true, .. } => {
                 let planner = Planner {
                     segments,
                     l0,

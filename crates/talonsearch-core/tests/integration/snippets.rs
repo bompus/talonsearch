@@ -1293,28 +1293,88 @@ fn prefix_last_term_ranks_exact_first_and_preserves_monotonicity() {
             .into_search_request(engine.mapper())
             .unwrap_err()
             .contains("`prefix_last_term` is for a search as text"));
+
+        // 8b. Bare `Prefix { prefer_exact: true }` in `no_hits` (after `no_hits::one_by_one`
+        //     unwraps `Combined`) still counts exact stems (`running` -> `run`) and synonyms
+        //     (`tv` -> `television`), rather than falsely reporting 0 documents and blaming them.
+        let miss_run = ask(
+            "missing running",
+            ParsedSearchRequest {
+                default_operator: DefaultOperator::And,
+                explain: true,
+                ..plt.clone()
+            },
+        );
+        assert!(miss_run.hits.is_empty(), "flush={flush}");
+        let nh_run = miss_run.no_hits.as_ref().expect("no_hits for missing running");
+        let run_count = nh_run.words.iter().find(|w| w.word == "running*").map(|w| w.documents);
+        assert_eq!(run_count, Some(2), "flush={flush} {nh_run:?}");
+        assert!(!nh_run.reason.contains("running*"), "flush={flush} {nh_run:?}");
+
+        let excl_run =
+            ask("-server -football running", ParsedSearchRequest { explain: true, ..plt.clone() });
+        assert!(excl_run.hits.is_empty(), "flush={flush}");
+        let nh_excl = excl_run.no_hits.as_ref().expect("no_hits for excluded running");
+        assert_eq!(nh_excl.without_excluded, Some(2), "flush={flush} {nh_excl:?}");
+        let excl_count = nh_excl.words.iter().find(|w| w.word == "running*").map(|w| w.documents);
+        assert_eq!(excl_count, Some(2), "flush={flush} {nh_excl:?}");
+
+        let miss_tv = ask(
+            "missing tv",
+            ParsedSearchRequest {
+                default_operator: DefaultOperator::And,
+                explain: true,
+                ..plt.clone()
+            },
+        );
+        assert!(miss_tv.hits.is_empty(), "flush={flush}");
+        let nh_tv = miss_tv.no_hits.as_ref().expect("no_hits for missing tv");
+        let tv_count = nh_tv.words.iter().find(|w| w.word == "tv*").map(|w| w.documents);
+        assert_eq!(tv_count, Some(2), "flush={flush} {nh_tv:?}");
+        assert!(!nh_tv.reason.contains("tv*"), "flush={flush} {nh_tv:?}");
     }
 
-    // 9. Multi-index (`SeveralIndexes`): exact `bolt` in index A outranks rare title `bolton` in index B.
+    // 9. Multi-index (`SeveralIndexes`): exact `bolt` in index A outranks rare title `bolton` in index B,
+    //    and `no_hits` counts exact stems (`running` -> `run`) and synonyms (`tv` -> `television`) cleanly.
     let dir_a = temp_dir("prefix_last_term_a");
     let dir_b = temp_dir("prefix_last_term_b");
-    let eng_a = TalonEngine::create_empty(&dir_a.0, IndexSchema::default()).unwrap();
-    let eng_b = TalonEngine::create_empty(&dir_b.0, IndexSchema::default()).unwrap();
+    let many_schema: IndexSchema = serde_json::from_value(serde_json::json!({
+        "synonyms": [["tv", "television"]],
+    }))
+    .unwrap();
+    let eng_a = TalonEngine::create_empty(&dir_a.0, many_schema.clone()).unwrap();
+    let eng_b = TalonEngine::create_empty(&dir_b.0, many_schema).unwrap();
     eng_a
-        .upsert_batch_live(vec![DocInput {
-            id: 10,
-            title: "Parts".into(),
-            body: "steel bolt".into(),
-            ..DocInput::default()
-        }])
+        .upsert_batch_live(vec![
+            DocInput {
+                id: 10,
+                title: "Parts".into(),
+                body: "steel bolt".into(),
+                ..DocInput::default()
+            },
+            DocInput {
+                id: 11,
+                title: "Server".into(),
+                body: "how to run a server cleanly".into(),
+                ..DocInput::default()
+            },
+        ])
         .unwrap();
     eng_b
-        .upsert_batch_live(vec![DocInput {
-            id: 20,
-            title: "Bolton Industrial".into(),
-            body: "bolton parts".into(),
-            ..DocInput::default()
-        }])
+        .upsert_batch_live(vec![
+            DocInput {
+                id: 20,
+                title: "Bolton Industrial".into(),
+                body: "bolton parts".into(),
+                ..DocInput::default()
+            },
+            DocInput {
+                id: 21,
+                title: "Screen".into(),
+                body: "widescreen television display".into(),
+                ..DocInput::default()
+            },
+        ])
         .unwrap();
     eng_a.flush_l0(1).unwrap();
     eng_b.flush_l0(1).unwrap();
@@ -1325,7 +1385,45 @@ fn prefix_last_term_ranks_exact_first_and_preserves_monotonicity() {
     }
     .into_search_request(eng_a.mapper())
     .unwrap();
-    let many =
-        SeveralIndexes::new(vec![("a", &eng_a), ("b", &eng_b)]).unwrap().search(&req).unwrap();
+    let several = SeveralIndexes::new(vec![("a", &eng_a), ("b", &eng_b)]).unwrap();
+    let many = several.search(&req).unwrap();
     assert_eq!(many.hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![10, 20]);
+
+    for (q, word) in [("missing running", "running*"), ("missing tv", "tv*")] {
+        let req = ParsedSearchRequest {
+            query: q.into(),
+            default_operator: DefaultOperator::And,
+            prefix_last_term: true,
+            explain: true,
+            ..ParsedSearchRequest::default()
+        }
+        .into_search_request(eng_a.mapper())
+        .unwrap();
+        let resp = several.search(&req).unwrap();
+        assert!(resp.hits.is_empty(), "{q}");
+        let nh = resp.no_hits.as_ref().expect("no_hits on SeveralIndexes");
+        assert_eq!(
+            nh.words.iter().find(|w| w.word == word).map(|w| w.documents),
+            Some(1),
+            "{q}: {nh:?}"
+        );
+        assert!(!nh.reason.contains(word), "{q}: {nh:?}");
+    }
+    let excl_many_req = ParsedSearchRequest {
+        query: "-server running".into(),
+        prefix_last_term: true,
+        explain: true,
+        ..ParsedSearchRequest::default()
+    }
+    .into_search_request(eng_a.mapper())
+    .unwrap();
+    let excl_many = several.search(&excl_many_req).unwrap();
+    assert!(excl_many.hits.is_empty());
+    let nh_em = excl_many.no_hits.as_ref().expect("no_hits for running -server");
+    assert_eq!(nh_em.without_excluded, Some(1), "{nh_em:?}");
+    assert_eq!(
+        nh_em.words.iter().find(|w| w.word == "running*").map(|w| w.documents),
+        Some(1),
+        "{nh_em:?}"
+    );
 }

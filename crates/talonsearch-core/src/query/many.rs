@@ -258,7 +258,12 @@ fn stems_of_words(
 
 /// Whether `Planner` looks up the words of a search. It has whole words and patterns together.
 const fn is_planned(query: &QueryKind) -> bool {
-    matches!(query, QueryKind::Combined { .. } | QueryKind::Phrase { .. })
+    matches!(
+        query,
+        QueryKind::Combined { .. }
+            | QueryKind::Phrase { .. }
+            | QueryKind::Prefix { prefer_exact: true, .. }
+    )
 }
 
 /// The stems of its whole words, and those that each of its patterns stands for in any index.
