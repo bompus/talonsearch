@@ -54,21 +54,27 @@ impl fmt::Display for TooLong {
 /// The first list in the body of a search or an `msearch` that is too long. Reads no further, and
 /// leaves all other faults to the reader of the search.
 pub(crate) fn too_long(body: &[u8]) -> Option<TooLong> {
+    look(body, At::Body).map(|(list, _)| list)
+}
+
+/// Like [`too_long`], also reporting the 0-based `msearch` request index when a word list inside a
+/// batch item exceeds `MAX_QUERY_WORDS`.
+pub(crate) fn too_long_at(body: &[u8]) -> Option<(TooLong, Option<usize>)> {
     look(body, At::Body)
 }
 
 /// The same for the IDs of documents to get.
 pub(crate) fn too_many_ids(body: &[u8]) -> Option<TooLong> {
-    look(body, At::Get)
+    look(body, At::Get).map(|(list, _)| list)
 }
 
-fn look(body: &[u8], at: At) -> Option<TooLong> {
+fn look(body: &[u8], at: At) -> Option<(TooLong, Option<usize>)> {
     if body.len() < LEAST_BYTES {
         return None;
     }
     let found = Cell::new(None);
     let mut text = serde_json::Deserializer::from_slice(body);
-    let _ = Look { at, found: &found }.deserialize(&mut text);
+    let _ = Look { at, item: None, found: &found }.deserialize(&mut text);
     found.get()
 }
 
@@ -88,7 +94,8 @@ enum At {
 #[derive(Clone, Copy)]
 struct Look<'a> {
     at: At,
-    found: &'a Cell<Option<TooLong>>,
+    item: Option<usize>,
+    found: &'a Cell<Option<(TooLong, Option<usize>)>>,
 }
 
 impl<'de> DeserializeSeed<'de> for Look<'_> {
@@ -107,28 +114,34 @@ impl<'de> Visitor<'de> for Look<'_> {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut items: A) -> Result<(), A::Error> {
-        let (list, most, item) = match self.at {
-            At::Body => (TooLong::Batch, MAX_MSEARCH_BATCH, Some(At::Search)),
-            At::List(list @ TooLong::Batch) => (list, MAX_MSEARCH_BATCH, Some(At::Search)),
-            At::Get | At::List(TooLong::Ids) => (TooLong::Ids, MAX_GET_DOCS, None),
-            At::List(list) => (list, MAX_QUERY_WORDS, None),
+        let (list, most, child, is_batch) = match self.at {
+            At::Body => (TooLong::Batch, MAX_MSEARCH_BATCH, Some(At::Search), true),
+            At::List(list @ TooLong::Batch) => (list, MAX_MSEARCH_BATCH, Some(At::Search), true),
+            At::Get | At::List(TooLong::Ids) => (TooLong::Ids, MAX_GET_DOCS, None, false),
+            At::List(list) => (list, MAX_QUERY_WORDS, None, false),
             // serde also reads a search from a list of its values, and one of them is a list of words.
-            At::Search => (TooLong::Words("exclude_terms"), MAX_QUERY_WORDS, Some(At::Search)),
+            At::Search => {
+                (TooLong::Words("exclude_terms"), MAX_QUERY_WORDS, Some(At::Search), false)
+            }
             At::Query => {
                 while items.next_element::<IgnoredAny>()?.is_some() {}
                 return Ok(());
             }
         };
         for count in 0.. {
-            let more = match item {
-                Some(at) if count < most => items.next_element_seed(Self { at, ..self })?.is_some(),
+            let more = match child {
+                Some(at) if count < most => {
+                    let item = if is_batch { Some(count) } else { self.item };
+                    items.next_element_seed(Self { at, item, ..self })?.is_some()
+                }
                 _ => items.next_element::<IgnoredAny>()?.is_some(),
             };
             if !more {
                 break;
             }
             if count == most {
-                self.found.set(Some(list));
+                let item = if is_batch { None } else { self.item };
+                self.found.set(Some((list, item)));
                 return Err(A::Error::custom("too long"));
             }
         }
@@ -241,6 +254,22 @@ mod tests {
         ] {
             assert_eq!(too_long(other.as_bytes()), None, "{other}");
         }
+        // `too_long_at` preserves the batch item index for oversized word lists.
+        let batch_item1 = format!(
+            r#"{{"requests":[{{"index":"a","q":"x"}},{{"index":"b","exclude_terms":[{}]}}!]}}"#,
+            list("\"w\"", 1025)
+        );
+        assert_eq!(
+            too_long_at(batch_item1.as_bytes()),
+            Some((TooLong::Words("exclude_terms"), Some(1)))
+        );
+        let bare_item1 = format!(
+            r#"[{{"index":"a","q":"x"}},{{"index":"b","query":{{"kind":"terms","terms":[{}]}}!}}]"#,
+            list("\"w\"", 1025)
+        );
+        assert_eq!(too_long_at(bare_item1.as_bytes()), Some((TooLong::Words("terms"), Some(1))));
+        let batch_many = format!(r#"{{"requests":[{}!]}}"#, list(r#"{"index":"a","q":"x"}"#, 129));
+        assert_eq!(too_long_at(batch_many.as_bytes()), Some((TooLong::Batch, None)));
     }
 
     struct Rng(u64);

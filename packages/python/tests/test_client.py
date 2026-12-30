@@ -1,3 +1,4 @@
+import itertools
 import json
 import os
 import re
@@ -613,6 +614,12 @@ class TalonPythonClientTest(unittest.TestCase):
                     with self.assertRaises(TalonHttpError) as missing:
                         http.msearch_indexes([{"index": "missing_idx", "q": "family"}])
                     self.assertEqual((missing.exception.status, missing.exception.code), (404, "index_not_found"))
+                    with self.assertRaises(TalonHttpError) as too_many:
+                        http.msearch_indexes(itertools.repeat({"index": "articles", "q": "family"}))
+                    self.assertEqual(
+                        (too_many.exception.status, too_many.exception.code),
+                        (400, "batch_too_large"),
+                    )
                     http.delete_index("catalog")
 
                     self.assertEqual(http.get_doc("articles", 1)["code"], "LAW-001")

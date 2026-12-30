@@ -142,9 +142,10 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 
 	ms, err := uds.MultiSearch(ctx, "articles", []MultiSearchItem{
 		{Q: "family", SearchOptions: SearchOptions{IncludeDocs: true}},
+		{Q: "", SearchOptions: SearchOptions{Filter: Filter{"tenant_id": 7, "category": "law"}}},
 		{Q: "overtime", SearchOptions: SearchOptions{Limit: 5}},
 	})
-	if err != nil || len(ms.Results) != 2 || len(ms.Results[0].Hits) != 1 || ms.Results[0].Hits[0].Doc == nil {
+	if err != nil || len(ms.Results) != 3 || len(ms.Results[0].Hits) != 1 || ms.Results[0].Hits[0].Doc == nil || len(ms.Results[1].Hits) != 1 || ms.Results[1].Hits[0].ID != 1 {
 		t.Fatalf("MultiSearch unexpected: %+v err=%v", ms, err)
 	}
 
@@ -255,10 +256,11 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 
 		het, err := c.MSearchIndexes(ctx, []MultiIndexSearchItem{
 			{Index: "articles", Q: "family", SearchOptions: SearchOptions{IncludeDocs: true}},
+			{Index: "articles", Q: "", SearchOptions: SearchOptions{Filter: Filter{"tenant_id": 7, "category": "law"}}},
 			{Index: "products", Q: "mug", SearchOptions: SearchOptions{Filter: Filter{"account_id": 7}, IncludeDocs: true}},
 			{Index: "products", Query: map[string]any{"kind": "match_all"}, SearchOptions: SearchOptions{Limit: 1}},
 		})
-		if err != nil || len(het.Results) != 3 || len(het.Results[0].Hits) != 1 || het.Results[0].Hits[0].ID != 1 || len(het.Results[1].Hits) != 1 || het.Results[1].Hits[0].Key != "0198c7a2/7e5b+7c31" || len(het.Results[2].Hits) != 1 {
+		if err != nil || len(het.Results) != 4 || len(het.Results[0].Hits) != 1 || het.Results[0].Hits[0].ID != 1 || len(het.Results[1].Hits) != 1 || het.Results[1].Hits[0].ID != 1 || len(het.Results[2].Hits) != 1 || het.Results[2].Hits[0].Key != "0198c7a2/7e5b+7c31" || len(het.Results[3].Hits) != 1 {
 			t.Fatalf("MSearchIndexes unexpected: %+v err=%v", het, err)
 		}
 	}

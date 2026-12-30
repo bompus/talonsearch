@@ -575,7 +575,7 @@ type CreateIndexOptions struct {
 
 // MultiSearchItem represents one query inside POST /indexes/:name/msearch.
 type MultiSearchItem struct {
-	Q string `json:"q,omitempty"`
+	Q string `json:"q"`
 	SearchOptions
 }
 
@@ -585,6 +585,25 @@ type MultiIndexSearchItem struct {
 	Q     string `json:"q,omitempty"`
 	Query any    `json:"query,omitempty"`
 	SearchOptions
+}
+
+// MarshalJSON emits "q": "" for empty text queries and omits "q" only when Query is set.
+func (m MultiIndexSearchItem) MarshalJSON() ([]byte, error) {
+	wire := struct {
+		Index string  `json:"index"`
+		Q     *string `json:"q,omitempty"`
+		Query any     `json:"query,omitempty"`
+		SearchOptions
+	}{
+		Index:         m.Index,
+		Query:         m.Query,
+		SearchOptions: m.SearchOptions,
+	}
+	if m.Query == nil || m.Q != "" {
+		q := m.Q
+		wire.Q = &q
+	}
+	return json.Marshal(wire)
 }
 
 // MultiSearchResponse is returned by MultiSearch and MSearchIndexes.

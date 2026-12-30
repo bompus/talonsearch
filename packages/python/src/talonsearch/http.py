@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import http.client
+import itertools
 import json
 import re
 import socket
@@ -29,6 +30,8 @@ _READ_ROUTE = re.compile(r"(/indexes/[^/]+)?/(search|msearch|complete|ids)")
 
 # The most that the server takes in one `documents/get`.
 _MAX_GET_DOCS = 1000
+# The most searches that the server takes in one `msearch`.
+_MAX_MSEARCH_BATCH = 128
 
 
 class TalonHttpError(RuntimeError):
@@ -216,7 +219,10 @@ class TalonHttpClient:
         Each item names its own ``"index"`` alongside normal search fields (``"q"`` or ``"query"``,
         ``"filter"``, ``"facets"``, ``"sort"``, ``"limit"``, ``"include_private"``, etc.).
         """
-        items = [dict(r) if isinstance(r, Mapping) else r for r in requests]
+        items = [
+            dict(r) if isinstance(r, Mapping) else r
+            for r in itertools.islice(requests, _MAX_MSEARCH_BATCH + 1)
+        ]
         return self._request_json("POST", "/msearch", {"requests": items})
 
     def complete(

@@ -785,11 +785,53 @@ impl<'de> Deserialize<'de> for MultiIndexSearchItem {
     }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
-enum MultiIndexSearchBody {
-    Wrapped { requests: Vec<MultiIndexSearchItem> },
-    Bare(Vec<MultiIndexSearchItem>),
+/// Parses the outer wrapper of an `msearch` body (`{"requests":[...]}` or `[...]`) into raw JSON
+/// item slices without buffering into `serde_json::Value`, preserving duplicate keys and exact
+/// numeric literals for per-item validation.
+fn raw_msearch_items(body: &[u8]) -> Result<Vec<&serde_json::value::RawValue>, serde_json::Error> {
+    use serde::Deserializer;
+
+    struct Items;
+    impl<'de> serde::de::Visitor<'de> for Items {
+        type Value = Vec<&'de serde_json::value::RawValue>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON array or an object with `requests`")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut items = Vec::new();
+            while let Some(raw) = seq.next_element::<&'de serde_json::value::RawValue>()? {
+                items.push(raw);
+            }
+            Ok(items)
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut requests = None;
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                if key == "requests" {
+                    if requests.is_some() {
+                        return Err(serde::de::Error::duplicate_field("requests"));
+                    }
+                    requests = Some(map.next_value::<Vec<&'de serde_json::value::RawValue>>()?);
+                } else {
+                    return Err(serde::de::Error::unknown_field(&key, &["requests"]));
+                }
+            }
+            requests.ok_or_else(|| serde::de::Error::missing_field("requests"))
+        }
+    }
+    let mut de = serde_json::Deserializer::from_slice(body);
+    let items = de.deserialize_any(Items)?;
+    de.end()?;
+    Ok(items)
 }
 
 fn msearch_items(v: &mut Value) -> impl Iterator<Item = (usize, &mut Value)> {
@@ -812,6 +854,21 @@ fn wrong_msearch_request<T: serde::de::DeserializeOwned>(body: &[u8]) -> Option<
         let read = T::deserialize(&*item).map(drop).map_err(|e| e.to_string());
         Some(format!("msearch requests[{i}]: {}", bad_search(&read.err()?)))
     })
+}
+
+/// Reports a per-item search failure inside an `msearch` batch, prefixing `invalid_query` errors
+/// with the failing item ordinal while preserving HTTP status and machine error code.
+fn write_msearch_unanswered(
+    reg: &IndexRegistry,
+    json_buf: &mut Vec<u8>,
+    idx: usize,
+    e: &std::io::Error,
+) -> HttpReply {
+    if e.kind() == ErrorKind::InvalidInput && !is_damaged(e) {
+        write_json_err(json_buf, "invalid_query", &format!("msearch requests[{idx}]: {e}"));
+        return refuse(reg);
+    }
+    write_unanswered(reg, json_buf, e)
 }
 
 /// Handles top-level heterogeneous `POST /msearch`, where each item specifies its own `index`.
@@ -837,31 +894,44 @@ fn dispatch_heterogeneous_msearch(
         );
         return refuse(reg);
     }
-    if let Some(list) = lists::too_long(body) {
-        write_json_err(json_buf, list.code(), &list.to_string());
+    if let Some((list, item)) = lists::too_long_at(body) {
+        let msg = match item {
+            Some(idx) if list.code() == "invalid_query" => {
+                format!("msearch requests[{idx}]: {list}")
+            }
+            _ => list.to_string(),
+        };
+        write_json_err(json_buf, list.code(), &msg);
         return refuse(reg);
     }
-    let parsed: MultiIndexSearchBody = match read_asked(body) {
-        Ok(m) => m,
+    let raw_items = match raw_msearch_items(body) {
+        Ok(items) => items,
         Err(e) => {
-            let why = wrong_msearch_request::<MultiIndexSearchItem>(body).unwrap_or_else(|| {
-                format!(
-                    "invalid msearch JSON: {e}. Expected {{\"requests\":[...]}} or a JSON array"
-                )
-            });
+            let why = format!(
+                "invalid msearch JSON: {e}. Expected {{\"requests\":[...]}} or a JSON array"
+            );
             write_json_err(json_buf, "invalid_query", &why);
             return refuse(reg);
         }
     };
-    let raw_reqs = match parsed {
-        MultiIndexSearchBody::Wrapped { requests } | MultiIndexSearchBody::Bare(requests) => {
-            requests
-        }
-    };
-    if raw_reqs.len() > MAX_MSEARCH_BATCH {
+    if raw_items.len() > MAX_MSEARCH_BATCH {
         let long = TooLong::Batch;
         write_json_err(json_buf, long.code(), &long.to_string());
         return refuse(reg);
+    }
+    let mut raw_reqs = Vec::with_capacity(raw_items.len());
+    for (idx, raw) in raw_items.into_iter().enumerate() {
+        match read_asked::<MultiIndexSearchItem>(raw.get().as_bytes()) {
+            Ok(item) => raw_reqs.push(item),
+            Err(e) => {
+                write_json_err(
+                    json_buf,
+                    "invalid_query",
+                    &format!("msearch requests[{idx}]: {}", bad_search(&e)),
+                );
+                return refuse(reg);
+            }
+        }
     }
     let mut item_names = Vec::with_capacity(raw_reqs.len());
     for (idx, item) in raw_reqs.iter().enumerate() {
@@ -928,25 +998,27 @@ fn dispatch_heterogeneous_msearch(
         let (name, eng, _) = &resolved[*slot];
         reg.search_with(&searches[*slot], name, eng, req)
     };
-    let results: std::io::Result<Vec<_>> = if reqs.len() >= 4 {
+    let outcomes: Vec<std::io::Result<SearchResponse>> = if reqs.len() >= 4 {
         reqs.par_iter().map(run).collect()
     } else {
         reqs.iter().map(run).collect()
     };
-    match results {
-        Ok(results) => {
-            json_buf.extend_from_slice(b"{\"results\":[");
-            for (i, (found, (slot, _))) in results.into_iter().zip(&reqs).enumerate() {
-                if i > 0 {
-                    json_buf.push(b',');
-                }
-                write_answer(json_buf, &found, &resolved[*slot].2);
-            }
-            json_buf.extend_from_slice(b"]}");
-            ("200 OK", None)
+    let mut results = Vec::with_capacity(outcomes.len());
+    for (idx, outcome) in outcomes.into_iter().enumerate() {
+        match outcome {
+            Ok(found) => results.push(found),
+            Err(e) => return write_msearch_unanswered(reg, json_buf, idx, &e),
         }
-        Err(e) => write_unanswered(reg, json_buf, &e),
     }
+    json_buf.extend_from_slice(b"{\"results\":[");
+    for (i, (found, (slot, _))) in results.into_iter().zip(&reqs).enumerate() {
+        if i > 0 {
+            json_buf.push(b',');
+        }
+        write_answer(json_buf, &found, &resolved[*slot].2);
+    }
+    json_buf.extend_from_slice(b"]}");
+    ("200 OK", None)
 }
 
 fn bad_search(error: &str) -> String {
@@ -4723,16 +4795,71 @@ mod tests {
         assert_eq!(err["code"], "invalid_query");
         assert!(err["error"].as_str().unwrap().contains("msearch requests[1]:"), "{err}");
 
-        // Duplicate `index` or duplicate inner filter field refused with 400
-        for dup in [
-            br#"{"requests":[{"index":"articles","index":"products","q":"run"}]}"#.as_slice(),
-            br#"{"requests":[{"index":"articles","q":"run","filter":{"year":2025,"year":2026}}]}"#
-                .as_slice(),
+        // Duplicate `index`, duplicate search option, or duplicate inner filter field refused with
+        // 400 naming the failing `msearch requests[i]` item.
+        for (dup, expected_idx) in [
+            (
+                br#"{"requests":[{"index":"articles","index":"products","q":"run"}]}"#.as_slice(),
+                0,
+            ),
+            (
+                br#"{"requests":[{"index":"articles","q":"run"},{"index":"products","q":"haus","limit":5,"limit":10}]}"#
+                    .as_slice(),
+                1,
+            ),
+            (
+                br#"{"requests":[{"index":"products","q":"haus"},{"index":"articles","q":"run","filter":{"year":2025,"year":2026}}]}"#
+                    .as_slice(),
+                1,
+            ),
         ] {
             let (st, _, err) = ask("POST", "/msearch", "", dup);
             assert_eq!(st, "400 Bad Request", "{err}");
             assert_eq!(err["code"], "invalid_query");
-            assert!(err["error"].as_str().unwrap().contains("duplicate field"), "{err}");
+            let msg = err["error"].as_str().unwrap();
+            assert!(msg.contains(&format!("msearch requests[{expected_idx}]:")), "{err}");
+            assert!(msg.contains("duplicate field"), "{err}");
+        }
+
+        // Oversized word list in item 1 returns 400 invalid_query naming msearch requests[1]
+        let too_many_words = serde_json::to_vec(&serde_json::json!({
+            "requests": [
+                { "index": "articles", "q": "run" },
+                { "index": "products", "q": "haus", "exclude_terms": vec!["x"; 1025] }
+            ]
+        }))
+        .unwrap();
+        let (st, _, err) = ask("POST", "/msearch", "", &too_many_words);
+        assert_eq!(st, "400 Bad Request", "{err}");
+        assert_eq!(err["code"], "invalid_query");
+        assert!(err["error"].as_str().unwrap().starts_with("msearch requests[1]:"), "{err}");
+        assert!(err["error"].as_str().unwrap().contains("exclude_terms"), "{err}");
+
+        // Per-item execution error (`typed_words_first: true` on an index built without it) names
+        // `msearch requests[1]` on both sequential (< 4) and parallel (>= 4) execution paths.
+        for batch in [
+            serde_json::json!({
+                "requests": [
+                    { "index": "articles", "q": "run" },
+                    { "index": "products", "q": "haus", "typed_words_first": true }
+                ]
+            }),
+            serde_json::json!({
+                "requests": [
+                    { "index": "articles", "q": "run" },
+                    { "index": "products", "q": "haus", "typed_words_first": true },
+                    { "index": "articles", "q": "shoes" },
+                    { "index": "products", "q": "tassen" }
+                ]
+            }),
+        ] {
+            let body = serde_json::to_vec(&batch).unwrap();
+            let (st, _, err) = ask("POST", "/msearch", "", &body);
+            assert_eq!(st, "400 Bad Request", "{err}");
+            assert_eq!(err["code"], "invalid_query");
+            let msg = err["error"].as_str().unwrap();
+            assert!(msg.starts_with("msearch requests[1]:"), "{err}");
+            assert!(msg.contains("typed_words_first"), "{err}");
         }
 
         // Schema-invalid filter for target index returns 400 invalid_query naming msearch requests[i]

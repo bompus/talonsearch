@@ -24,6 +24,7 @@ export type {
   IndexStatsResponse,
   Language,
   MatchingIds,
+  MultiIndexSearchItem,
   MultiSearchItem,
   NativeStatsResponse,
   NoHits,
