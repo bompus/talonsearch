@@ -199,4 +199,119 @@ describe("docs/openapi.yaml", () => {
     expect(idsOk.content).toHaveProperty("application/json");
     expect(idsOk.content).toHaveProperty("application/octet-stream");
   });
+
+  test("enforces structured schema invariants (discriminator, facets, q/query, unique indexes, combined)", () => {
+    const spec = loadSpec();
+
+    // QueryKind discriminator maps all 8 variants to named component schemas.
+    const queryKind = resolvePointer(spec, "#/components/schemas/QueryKind") as {
+      discriminator: { propertyName: string; mapping: Record<string, string> };
+      oneOf: Array<{ $ref?: string }>;
+    };
+    expect(queryKind.discriminator.propertyName).toBe("kind");
+    const expectedKinds = [
+      "terms",
+      "phrase",
+      "prefix",
+      "infix",
+      "infix_terms",
+      "fuzzy",
+      "combined",
+      "match_all",
+    ];
+    expect(Object.keys(queryKind.discriminator.mapping).sort()).toEqual([...expectedKinds].sort());
+    const mappedRefs = Object.values(queryKind.discriminator.mapping);
+    for (const ref of mappedRefs) {
+      expect(resolvePointer(spec, ref)).toBeDefined();
+    }
+    expect(queryKind.oneOf.map((v) => v.$ref).sort()).toEqual([...mappedRefs].sort());
+
+    // FacetSpec separates string, value-count, calendar-period, and explicit-buckets forms.
+    const facetSpec = resolvePointer(spec, "#/components/schemas/FacetSpec") as {
+      oneOf: Array<{ type?: string; $ref?: string }>;
+    };
+    expect(facetSpec.oneOf).toHaveLength(4);
+    expect(facetSpec.oneOf[0]?.type).toBe("string");
+    const facetValue = resolvePointer(spec, "#/components/schemas/FacetValueSpec") as {
+      additionalProperties: boolean;
+      properties: Record<string, { default?: unknown; maximum?: number }>;
+    };
+    expect(facetValue.additionalProperties).toBe(false);
+    expect(facetValue.properties["limit"]?.default).toBe(10);
+    expect(facetValue.properties["limit"]?.maximum).toBe(1000);
+    expect(facetValue.properties).not.toHaveProperty("buckets");
+    expect(facetValue.properties).not.toHaveProperty("every");
+
+    const facetPeriod = resolvePointer(spec, "#/components/schemas/FacetPeriodSpec") as {
+      additionalProperties: boolean;
+      required: string[];
+      properties: Record<string, { default?: unknown }>;
+    };
+    expect(facetPeriod.additionalProperties).toBe(false);
+    expect(facetPeriod.required).toEqual(["field", "every"]);
+    expect(facetPeriod.properties["limit"]?.default).toBe(1000);
+    expect(facetPeriod.properties).not.toHaveProperty("buckets");
+
+    const facetBuckets = resolvePointer(spec, "#/components/schemas/FacetBucketsSpec") as {
+      additionalProperties: boolean;
+      required: string[];
+      properties: Record<string, unknown>;
+    };
+    expect(facetBuckets.additionalProperties).toBe(false);
+    expect(facetBuckets.required).toEqual(["field", "buckets"]);
+    expect(facetBuckets.properties).not.toHaveProperty("limit");
+    expect(facetBuckets.properties).not.toHaveProperty("every");
+
+    // SearchRequestBase (used by SearchRequestBody, MultiIndexSearchRequest, msearch) and IdsRequestBody
+    // both enforce mutually exclusive q vs query.
+    const expectedMutualExclusion = [
+      { required: ["q"], not: { required: ["query"] } },
+      { required: ["query"], not: { required: ["q"] } },
+    ];
+    for (const schemaRef of [
+      "#/components/schemas/SearchRequestBase",
+      "#/components/schemas/IdsRequestBody",
+    ]) {
+      const schema = resolvePointer(spec, schemaRef) as { oneOf?: unknown };
+      expect(schema.oneOf).toEqual(expectedMutualExclusion);
+    }
+    const searchBody = resolvePointer(spec, "#/components/schemas/SearchRequestBody") as {
+      allOf: Array<{ $ref?: string }>;
+    };
+    expect(searchBody.allOf.map((item) => item.$ref)).toContain(
+      "#/components/schemas/SearchRequestBase",
+    );
+
+    // Multi-index requests share MultiIndexNames with uniqueItems: true.
+    const multiIndexNames = resolvePointer(spec, "#/components/schemas/MultiIndexNames") as {
+      minItems: number;
+      maxItems: number;
+      uniqueItems: boolean;
+    };
+    expect(multiIndexNames.minItems).toBe(1);
+    expect(multiIndexNames.maxItems).toBe(64);
+    expect(multiIndexNames.uniqueItems).toBe(true);
+    for (const reqRef of [
+      "#/components/schemas/MultiIndexSearchRequest",
+      "#/components/schemas/MultiIndexCompleteRequest",
+    ]) {
+      const req = resolvePointer(spec, reqRef) as {
+        allOf: Array<{ properties?: { indexes?: { $ref?: string } } }>;
+      };
+      const indexesProp = req.allOf.find((part) => part.properties?.indexes)?.properties?.indexes;
+      expect(indexesProp?.$ref).toBe("#/components/schemas/MultiIndexNames");
+    }
+
+    // QueryCombined requires at least one non-empty clause array.
+    const queryCombined = resolvePointer(spec, "#/components/schemas/QueryCombined") as {
+      anyOf: Array<{ required: string[]; properties: Record<string, { minItems?: number }> }>;
+    };
+    const clauses = queryCombined.anyOf.map((branch) => {
+      expect(branch.required).toHaveLength(1);
+      const clause = branch.required[0]!;
+      expect(branch.properties[clause]?.minItems).toBe(1);
+      return clause;
+    });
+    expect(clauses.sort()).toEqual(["all", "any", "none", "prefer"]);
+  });
 });

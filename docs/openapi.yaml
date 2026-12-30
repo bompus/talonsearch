@@ -8,11 +8,16 @@ info:
 
     ### Security & Origin Checks
     - `talonsearchd` has no built-in authentication. Bind it to loopback (`127.0.0.1`) or a local Unix socket, or place `talonsearch/handler` or an authenticated reverse proxy in front of it.
-    - Over TCP, requests with a disallowed `Origin` or cross-site `Sec-Fetch-Site` header are rejected with `403` (`origin_not_allowed`), and requests with a disallowed `Host` header (when listening on loopback or when `allowed_hosts` is configured) are rejected with `403` (`host_not_allowed`). Unix sockets skip browser origin/host checks.
+    - Over TCP, `Host` is checked when listening on a loopback address or when `allowed_hosts` is configured; disallowed `Host` headers return `403` (`host_not_allowed`).
+    - Over TCP, browser cross-site requests (identified by `Origin` or `Sec-Fetch-Site` other than `same-origin` / `none`) are governed by `cors_origin`:
+      - When `cors_origin` is unset, cross-site requests are rejected with `403` (`origin_not_allowed`); only same-origin requests (matching `Host` and not marked cross-site by `Sec-Fetch-Site`) or non-browser requests without `Origin`/cross-site `Sec-Fetch-Site` are answered.
+      - When `cors_origin` is set to a specific origin (for example `https://app.example.com`), requests with that matching `Origin` are admitted on both read and write routes; cross-site requests without a matching `Origin` (including cross-site `Sec-Fetch-Site` without `Origin`) are rejected with `403` (`origin_not_allowed`).
+      - When `cors_origin` is set to `*`, cross-site requests from any origin (including cross-site `Sec-Fetch-Site` without `Origin`) are admitted on both read and write routes as long as `Host` checks pass.
+    - Unix sockets skip browser `Origin`, `Sec-Fetch-Site`, and `Host` checks.
     - `OPTIONS` requests return `204 No Content` with CORS headers when `--cors-origin` is set.
 
     ### Protocol & Limits
-    - **Duplicate JSON keys** in any request body object (including inside `filter` and documents) are rejected with `400`.
+    - **Duplicate JSON keys:** Request bodies parsed through TalonSearch's strict readers (`read_asked`, `read_json`, `read_json_object`, `parse_docs`, `parse_patches`, `read_sync_body`, `read_ids_body`, and multi-index `names_and_rest`) — covering search, msearch, complete, ids, documents, batch delete/`documents/get`, and `POST /indexes/{name}/sync` — reject duplicate object keys with `400` (including inside `filter` and documents) and name the duplicate field. Control/schema endpoints parsed directly via `serde_json::from_slice` (`POST /indexes/{name}`, `POST /indexes/{name}/sync/{id}/commit`, `POST /indexes/{name}/flush`, `POST /indexes/{name}/compact`) reject duplicate top-level struct keys and duplicate field names in `schema.fields`, while nested field-role objects inside `schema.fields` (`{ "is": "...", "weight": ... }`) are parsed via `serde_json::Value` and do not reject duplicate keys.
     - **JavaScript number safety:** Sending `Content-Type: application/json; numbers=javascript` causes the server to reject integer document IDs exceeding `2^53 - 1` (`Number.MAX_SAFE_INTEGER`) so rounded JavaScript numbers cannot collide.
     - **Body size limits:** `64 MiB` for write requests (creating indexes, documents, sync); `4 MiB` for read/query requests (search, msearch, complete, ids, `documents/get`). Larger payloads return `413` (`payload_too_large`).
     - **Header limits:** `16 KiB` per request/header line and `64 KiB` total headers (`431` `header_too_large`).
@@ -121,9 +126,11 @@ paths:
       operationId: searchMultiIndex
       summary: Search several indexes as one
       description: |
-        Searches 1 to 64 loaded indexes together and merges hits into a single ranked response where
-        each hit includes its `index` name. Query-string parameters are not accepted; pass all
-        parameters in the JSON body.
+        Searches 1 to 64 distinct loaded indexes together and merges hits into a single ranked
+        response where each hit includes its `index` name. All named indexes must share identical
+        `fields`, `language`, and `synonyms` schemas, and matching `typed_words_first` unless the
+        request explicitly sets `"typed_words_first": false`. Query-string parameters are not
+        accepted; pass all parameters in the JSON body.
       tags: [Multi-Index]
       requestBody:
         required: true
@@ -156,8 +163,9 @@ paths:
       operationId: completeMultiIndex
       summary: Complete the last word across several indexes
       description: |
-        Returns prefix completions across 1 to 64 loaded indexes. Query-string parameters are not
-        accepted; pass all parameters in the JSON body.
+        Returns prefix completions across 1 to 64 distinct loaded indexes. All named indexes must
+        share identical `fields`, `language`, and `synonyms` schemas. Query-string parameters are
+        not accepted; pass all parameters in the JSON body.
       tags: [Multi-Index]
       requestBody:
         required: true
@@ -605,14 +613,24 @@ paths:
       operationId: replaceDocuments
       summary: Replace all documents in the index
       description: |
-        Atomically syncs the entire index to match the submitted documents, deleting any stored
-        documents absent from the payload. An empty document list is rejected unless
+        Syncs the entire index to match the submitted documents by running `sync_begin` (not held in
+        memory), `sync_put`, and `sync_commit` in sequence. This operation is **not atomic**:
+        upserts written during `sync_put` become visible to searches immediately, stale documents
+        absent from the payload are deleted only when `sync_commit` runs, and aborting on error or
+        interruption leaves already-written upserts in place with no rollback guarantee.
+
+        Documents concurrently written or updated after `sync_begin` are preserved by `sync_commit`
+        (they are not deleted even if omitted from the replacement payload — newer write wins).
+
+        `allow_empty` authorizes an empty payload to delete **existing** documents: if `0` live
+        documents exist in the index, an empty payload returns `200` with `0` changes even without
+        `allow_empty`; if `>= 1` live document exists, an empty payload returns `400` unless
         `?allow_empty=true` is passed. Refused on database-managed indexes (`403` `read_only`).
       tags: [Documents]
       parameters:
         - name: allow_empty
           in: query
-          description: Allow an empty document payload to delete every document in the index (`true`, `false`, `1`, or `0`).
+          description: Authorize an empty document payload to delete existing live documents (`true`, `false`, `1`, or `0`). Not needed when the index already has `0` live documents.
           schema:
             type: boolean
             default: false
@@ -831,9 +849,12 @@ paths:
       operationId: beginSync
       summary: Start a sync session
       description: |
-        Starts a multi-batch sync session optionally scoped by `filter`. Documents matching the
-        scope that are not sent before `POST /indexes/{name}/sync/{id}/commit` are deleted on
-        commit. Refused on database-managed indexes (`403` `read_only`).
+        Starts a multi-batch sync session optionally scoped by `filter`. In-scope documents that
+        existed before `sync_begin` and are not sent before `POST /indexes/{name}/sync/{id}/commit`
+        are deleted on commit. Documents concurrently written or updated after `sync_begin` are
+        preserved by `sync_commit` even if omitted from the sync session (newer write wins).
+        Starting a new sync replaces any unfinished sync session. Refused on database-managed
+        indexes (`403` `read_only`).
       tags: [Sync]
       requestBody:
         required: false
@@ -928,9 +949,15 @@ paths:
       operationId: commitSync
       summary: Commit a sync session
       description: |
-        Deletes every in-scope document that was not sent during the session and closes the session.
-        Committing a session that received zero documents fails with `400` unless
-        `{ "allow_empty": true }` is sent.
+        Deletes every in-scope document that was not sent during the session (preserving documents
+        concurrently written or updated after `sync_begin` — newer write wins), fsyncs the WAL, and
+        closes the session.
+
+        `allow_empty` authorizes a session that received zero documents to delete **existing**
+        in-scope documents: if `0` live documents exist in scope, committing an empty session
+        returns `200` with `0` changes even without `allow_empty`; if `>= 1` live document exists
+        in scope, committing an empty session returns `400` unless `{ "allow_empty": true }` is
+        sent.
       tags: [Sync]
       requestBody:
         required: false
@@ -1874,37 +1901,68 @@ components:
               $ref: "#/components/schemas/FieldFilterScalar"
           - $ref: "#/components/schemas/FieldFilterCondition"
 
+    FacetValueSpec:
+      type: object
+      additionalProperties: false
+      required: [field]
+      description: Count the most common values of a `filter`, `number`, or `date` field.
+      properties:
+        field:
+          type: string
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 1000
+          default: 10
+          description: Maximum distinct values to return (default `10`, maximum `1,000`).
+
+    FacetPeriodSpec:
+      type: object
+      additionalProperties: false
+      required: [field, every]
+      description: Count a `date` field grouped by calendar period (only periods with documents are returned).
+      properties:
+        field:
+          type: string
+        every:
+          type: string
+          enum: [hour, day, week, month, quarter, year]
+          description: Calendar bucket interval for a `date` field.
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 1000
+          default: 1000
+          description: Maximum periods to return (default `1,000`, maximum `1,000`).
+
+    FacetBucketsSpec:
+      type: object
+      additionalProperties: false
+      required: [field, buckets]
+      description: Count a `number` or `date` field across explicit ascending range boundaries (all buckets are returned; `limit` and `every` are not allowed).
+      properties:
+        field:
+          type: string
+        buckets:
+          type: array
+          minItems: 1
+          maxItems: 999
+          description: Strictly rising boundary values for a `number` or `date` field.
+          items:
+            oneOf:
+              - type: number
+              - type: string
+
     FacetSpec:
       description: |
-        A filterable field name (counts top 10 values) or an options object configuring value limit,
-        range buckets (`number`/`date`), or calendar periods (`date`).
+        A filterable field name (counts top 10 values) or an options object configuring value
+        counts (`limit`), calendar periods (`every` with optional `limit`), or explicit range
+        boundaries (`buckets`, with neither `limit` nor `every`).
       oneOf:
         - type: string
-        - type: object
-          additionalProperties: false
-          required: [field]
-          properties:
-            field:
-              type: string
-            limit:
-              type: integer
-              minimum: 1
-              maximum: 1000
-              default: 10
-              description: Maximum values or periods to return (cannot be combined with `buckets`).
-            buckets:
-              type: array
-              minItems: 1
-              maxItems: 999
-              description: Strictly rising boundary values for `number` or `date` fields (cannot be combined with `every` or `limit`).
-              items:
-                oneOf:
-                  - type: number
-                  - type: string
-            every:
-              type: string
-              enum: [hour, day, week, month, quarter, year]
-              description: Calendar bucket interval for `date` fields (cannot be combined with `buckets`).
+        - $ref: "#/components/schemas/FacetValueSpec"
+        - $ref: "#/components/schemas/FacetPeriodSpec"
+        - $ref: "#/components/schemas/FacetBucketsSpec"
 
     SortValue:
       oneOf:
@@ -1913,161 +1971,214 @@ components:
         - type: boolean
         - type: "null"
 
+    QueryTerms:
+      type: object
+      additionalProperties: false
+      required: [kind, terms]
+      properties:
+        kind:
+          type: string
+          const: terms
+        terms:
+          type: array
+          maxItems: 1024
+          items:
+            type: string
+        require_all:
+          type: boolean
+          default: false
+        field_mask:
+          $ref: "#/components/schemas/FieldMask"
+        highlight:
+          type: boolean
+          default: false
+
+    QueryPhrase:
+      type: object
+      additionalProperties: false
+      required: [kind, terms]
+      properties:
+        kind:
+          type: string
+          const: phrase
+        terms:
+          type: array
+          maxItems: 256
+          items:
+            type: string
+        slop:
+          type: integer
+          minimum: 0
+          default: 0
+        open_start:
+          type: boolean
+          default: false
+        open_end:
+          type: boolean
+          default: false
+        field_mask:
+          $ref: "#/components/schemas/FieldMask"
+        highlight:
+          type: boolean
+          default: false
+
+    QueryPrefix:
+      type: object
+      additionalProperties: false
+      required: [kind, prefix]
+      properties:
+        kind:
+          type: string
+          const: prefix
+        prefix:
+          type: string
+        field_mask:
+          $ref: "#/components/schemas/FieldMask"
+        highlight:
+          type: boolean
+          default: false
+        prefer_exact:
+          type: boolean
+          default: false
+
+    QueryInfix:
+      type: object
+      additionalProperties: false
+      required: [kind, needle]
+      properties:
+        kind:
+          type: string
+          const: infix
+        needle:
+          type: string
+        field_mask:
+          $ref: "#/components/schemas/FieldMask"
+        highlight:
+          type: boolean
+          default: false
+
+    QueryInfixTerms:
+      type: object
+      additionalProperties: false
+      required: [kind, needles]
+      properties:
+        kind:
+          type: string
+          const: infix_terms
+        needles:
+          type: array
+          maxItems: 1024
+          items:
+            type: string
+        require_all:
+          type: boolean
+          default: false
+        field_mask:
+          $ref: "#/components/schemas/FieldMask"
+        highlight:
+          type: boolean
+          default: false
+
+    QueryFuzzy:
+      type: object
+      additionalProperties: false
+      required: [kind, term]
+      properties:
+        kind:
+          type: string
+          const: fuzzy
+        term:
+          type: string
+        max_dist:
+          type: integer
+          minimum: 0
+          maximum: 255
+          default: 1
+        field_mask:
+          $ref: "#/components/schemas/FieldMask"
+        highlight:
+          type: boolean
+          default: false
+
+    QueryCombined:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      description: |
+        Combines up to 32 query parts up to 8 levels deep. At least one of `all`, `any`, `none`, or
+        `prefer` must be non-empty (`highlight` is only permitted on the outermost `combined`).
+      properties:
+        kind:
+          type: string
+          const: combined
+        all:
+          type: array
+          items:
+            $ref: "#/components/schemas/QueryKind"
+        any:
+          type: array
+          items:
+            $ref: "#/components/schemas/QueryKind"
+        none:
+          type: array
+          items:
+            $ref: "#/components/schemas/QueryKind"
+        prefer:
+          type: array
+          items:
+            $ref: "#/components/schemas/QueryKind"
+        highlight:
+          type: boolean
+          default: false
+      anyOf:
+        - required: [all]
+          properties:
+            all:
+              minItems: 1
+        - required: [any]
+          properties:
+            any:
+              minItems: 1
+        - required: [none]
+          properties:
+            none:
+              minItems: 1
+        - required: [prefer]
+          properties:
+            prefer:
+              minItems: 1
+
+    QueryMatchAll:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      properties:
+        kind:
+          type: string
+          const: match_all
+
     QueryKind:
       description: Tagged structured query discriminated by `kind`.
       discriminator:
         propertyName: kind
+        mapping:
+          terms: "#/components/schemas/QueryTerms"
+          phrase: "#/components/schemas/QueryPhrase"
+          prefix: "#/components/schemas/QueryPrefix"
+          infix: "#/components/schemas/QueryInfix"
+          infix_terms: "#/components/schemas/QueryInfixTerms"
+          fuzzy: "#/components/schemas/QueryFuzzy"
+          combined: "#/components/schemas/QueryCombined"
+          match_all: "#/components/schemas/QueryMatchAll"
       oneOf:
-        - type: object
-          additionalProperties: false
-          required: [kind, terms]
-          properties:
-            kind:
-              type: string
-              const: terms
-            terms:
-              type: array
-              maxItems: 1024
-              items:
-                type: string
-            require_all:
-              type: boolean
-              default: false
-            field_mask:
-              $ref: "#/components/schemas/FieldMask"
-            highlight:
-              type: boolean
-              default: false
-        - type: object
-          additionalProperties: false
-          required: [kind, terms]
-          properties:
-            kind:
-              type: string
-              const: phrase
-            terms:
-              type: array
-              maxItems: 256
-              items:
-                type: string
-            slop:
-              type: integer
-              minimum: 0
-              default: 0
-            open_start:
-              type: boolean
-              default: false
-            open_end:
-              type: boolean
-              default: false
-            field_mask:
-              $ref: "#/components/schemas/FieldMask"
-            highlight:
-              type: boolean
-              default: false
-        - type: object
-          additionalProperties: false
-          required: [kind, prefix]
-          properties:
-            kind:
-              type: string
-              const: prefix
-            prefix:
-              type: string
-            field_mask:
-              $ref: "#/components/schemas/FieldMask"
-            highlight:
-              type: boolean
-              default: false
-            prefer_exact:
-              type: boolean
-              default: false
-        - type: object
-          additionalProperties: false
-          required: [kind, needle]
-          properties:
-            kind:
-              type: string
-              const: infix
-            needle:
-              type: string
-            field_mask:
-              $ref: "#/components/schemas/FieldMask"
-            highlight:
-              type: boolean
-              default: false
-        - type: object
-          additionalProperties: false
-          required: [kind, needles]
-          properties:
-            kind:
-              type: string
-              const: infix_terms
-            needles:
-              type: array
-              maxItems: 1024
-              items:
-                type: string
-            require_all:
-              type: boolean
-              default: false
-            field_mask:
-              $ref: "#/components/schemas/FieldMask"
-            highlight:
-              type: boolean
-              default: false
-        - type: object
-          additionalProperties: false
-          required: [kind, term]
-          properties:
-            kind:
-              type: string
-              const: fuzzy
-            term:
-              type: string
-            max_dist:
-              type: integer
-              minimum: 0
-              maximum: 255
-              default: 1
-            field_mask:
-              $ref: "#/components/schemas/FieldMask"
-            highlight:
-              type: boolean
-              default: false
-        - type: object
-          additionalProperties: false
-          required: [kind]
-          properties:
-            kind:
-              type: string
-              const: combined
-            all:
-              type: array
-              items:
-                $ref: "#/components/schemas/QueryKind"
-            any:
-              type: array
-              items:
-                $ref: "#/components/schemas/QueryKind"
-            none:
-              type: array
-              items:
-                $ref: "#/components/schemas/QueryKind"
-            prefer:
-              type: array
-              items:
-                $ref: "#/components/schemas/QueryKind"
-            highlight:
-              type: boolean
-              default: false
-        - type: object
-          additionalProperties: false
-          required: [kind]
-          properties:
-            kind:
-              type: string
-              const: match_all
+        - $ref: "#/components/schemas/QueryTerms"
+        - $ref: "#/components/schemas/QueryPhrase"
+        - $ref: "#/components/schemas/QueryPrefix"
+        - $ref: "#/components/schemas/QueryInfix"
+        - $ref: "#/components/schemas/QueryInfixTerms"
+        - $ref: "#/components/schemas/QueryFuzzy"
+        - $ref: "#/components/schemas/QueryCombined"
+        - $ref: "#/components/schemas/QueryMatchAll"
 
     SearchRequestBase:
       type: object
@@ -2075,6 +2186,13 @@ components:
         Provide either `q` (query text) or `query` (query text or structured `QueryKind`), never
         both. `strict_syntax`, `default_operator: "and"`, and `prefix_last_term: true` apply only to
         text queries (`q`) and are rejected on structured `query` objects.
+      oneOf:
+        - required: [q]
+          not:
+            required: [query]
+        - required: [query]
+          not:
+            required: [q]
       properties:
         q:
           type: string
@@ -2180,6 +2298,18 @@ components:
           type: [integer, "null"]
           minimum: 0
 
+    MultiIndexNames:
+      type: array
+      minItems: 1
+      maxItems: 64
+      uniqueItems: true
+      items:
+        type: string
+      description: |
+        1 to 64 distinct names of loaded indexes to query together. All named indexes must share
+        identical `fields`, `language`, and `synonyms` schemas. For `POST /search`, they must also
+        share `typed_words_first` unless the search explicitly sets `"typed_words_first": false`.
+
     SearchRequestBody:
       allOf:
         - $ref: "#/components/schemas/SearchRequestBase"
@@ -2191,12 +2321,7 @@ components:
           required: [indexes]
           properties:
             indexes:
-              type: array
-              minItems: 1
-              maxItems: 64
-              items:
-                type: string
-              description: Names of 1 to 64 loaded indexes to search together.
+              $ref: "#/components/schemas/MultiIndexNames"
         - $ref: "#/components/schemas/SearchRequestBase"
       unevaluatedProperties: false
 
@@ -2260,12 +2385,7 @@ components:
           required: [indexes]
           properties:
             indexes:
-              type: array
-              minItems: 1
-              maxItems: 64
-              items:
-                type: string
-              description: Names of 1 to 64 loaded indexes to complete across.
+              $ref: "#/components/schemas/MultiIndexNames"
         - $ref: "#/components/schemas/CompleteRequestBase"
       unevaluatedProperties: false
 
@@ -2283,8 +2403,16 @@ components:
       type: object
       additionalProperties: false
       description: |
-        Provide either `q` (query text) or `query` (structured `QueryKind` without `highlight: true`).
-        `strict_syntax`, `default_operator: "and"`, and `prefix_last_term: true` apply only to `q`.
+        Provide either `q` (query text) or `query` (structured `QueryKind` without `highlight: true`),
+        never both. `strict_syntax`, `default_operator: "and"`, and `prefix_last_term: true` apply
+        only to `q`.
+      oneOf:
+        - required: [q]
+          not:
+            required: [query]
+        - required: [query]
+          not:
+            required: [q]
       properties:
         q:
           type: string
@@ -2712,6 +2840,7 @@ components:
         allow_empty:
           type: boolean
           default: false
+          description: Authorize an empty sync session to delete existing in-scope documents. Not needed when `0` live documents exist in scope.
 
     SyncResponse:
       type: object
