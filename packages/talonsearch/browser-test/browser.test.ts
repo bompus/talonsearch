@@ -727,6 +727,25 @@ describe.each(wanted)("%s", (name) => {
     expect(hits).toEqual({ firstHits: [1], secondHits: [1] });
   });
 
+  test("complete checks past high-frequency non-completing stems in WASM", async () => {
+    const page = await tab();
+    const completions = await page.evaluate(async () => {
+      const index = await window.T.createEmpty();
+      const docs = [
+        ...Array.from({ length: 5 }, (_, i) => ({ id: i + 1, title: "can" })),
+        ...Array.from({ length: 4 }, (_, i) => ({ id: i + 10, title: "cane" })),
+        ...Array.from({ length: 3 }, (_, i) => ({ id: i + 20, title: "ca" })),
+        ...Array.from({ length: 2 }, (_, i) => ({ id: i + 30, title: "cae" })),
+        { id: 40, title: "cancel" },
+      ];
+      await index.upsert(docs);
+      const out = await index.complete("canc", { limit: 1 });
+      index.close();
+      return out;
+    });
+    expect(completions).toEqual(["cancel"]);
+  });
+
   test("a wrong call", async () => {
     const page = await tab();
     expect(

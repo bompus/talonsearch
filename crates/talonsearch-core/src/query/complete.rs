@@ -553,7 +553,9 @@ pub(crate) fn complete<'a>(
     crate::sort::unstable(&mut short);
     short.dedup();
 
-    #[cfg_attr(target_family = "wasm", expect(unused_mut, reason = "no segments on wasm"))]
+    #[cfg(target_family = "wasm")]
+    let want = MOST_NAMED;
+    #[cfg(not(target_family = "wasm"))]
     let mut want = limit * 2;
     #[cfg(target_family = "wasm")]
     let (mut segments, mut named, many): (Vec<Words<'_>>, Vec<Vec<Found>>, bool) =
