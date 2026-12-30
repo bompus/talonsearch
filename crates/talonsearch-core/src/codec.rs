@@ -65,19 +65,33 @@ const MAX_PFOR_EXC: usize = 32;
 pub(crate) const MOST_PER_PACKED_BYTE: usize = 32 * 1024;
 /// Upper bound on any single unpacked zstd part or block (matches the format's u32 block limit).
 const MAX_DECOMPRESSED_PART: usize = u32::MAX as usize;
+/// Frames declaring more than this stream piece by piece instead of pre-allocating up front.
+const DIRECT_UNPACK_CAP: usize = 16 * 1024 * 1024;
 
 fn decompress_bounded(packed: &[u8], limit: usize) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
+    use std::io::{Error, ErrorKind, Read};
     let mut decoder = zstd::stream::read::Decoder::new(packed)?;
     let mut out = Vec::new();
-    decoder.by_ref().take((limit as u64).saturating_add(1)).read_to_end(&mut out)?;
-    if out.len() > limit {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "packed block exceeds maximum decompressed size",
-        ));
+    let mut chunk = [0u8; 8 * 1024];
+    loop {
+        match decoder.read(&mut chunk) {
+            Ok(0) => return Ok(out),
+            Ok(n) => {
+                if out.len().saturating_add(n) > limit {
+                    return Err(Error::new(
+                        ErrorKind::InvalidData,
+                        "packed block exceeds maximum decompressed size",
+                    ));
+                }
+                out.try_reserve(n).map_err(|_| {
+                    Error::new(ErrorKind::OutOfMemory, "packed block exceeds available memory")
+                })?;
+                out.extend_from_slice(&chunk[..n]);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
     }
-    Ok(out)
 }
 
 /// Unpacks a block of `docstore.bin` into `out`. Room is made for the size that the block records, unless
@@ -92,36 +106,48 @@ pub(crate) fn zstd_decompress_into(
     match zstd::zstd_safe::get_frame_content_size(src) {
         Ok(Some(size)) => {
             let size = usize::try_from(size).unwrap_or(usize::MAX);
-            size <= most && make_room(out, size) && unpack(src, dict, out)
+            if size > most {
+                return false;
+            }
+            if size > DIRECT_UNPACK_CAP && dict.is_none() {
+                return decompress_bounded(src, size).is_ok_and(|raw| fill(out, &raw));
+            }
+            make_room(out, size) && unpack(src, dict, out)
         }
         // Only a block that is packed without a dictionary can lack it. Unpacked piece by piece, bounded
         // so a crafted frame without a content size cannot exhaust memory.
-        Ok(None) => match decompress_bounded(src, most) {
-            Ok(raw) => fill(out, &raw),
-            Err(_) => false,
-        },
+        Ok(None) => decompress_bounded(src, most).is_ok_and(|raw| fill(out, &raw)),
         Err(_) => false,
     }
 }
 
 /// Unpacks a part of a file at once into room of the right size, when the part says what that is.
 pub(crate) fn unpack_part(packed: &[u8]) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind};
     let most = packed.len().saturating_mul(MOST_PER_PACKED_BYTE).min(MAX_DECOMPRESSED_PART);
     match zstd::zstd_safe::get_frame_content_size(packed) {
         Ok(Some(size)) => {
             let size = usize::try_from(size).unwrap_or(usize::MAX);
             if size > most {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
+                return Err(Error::new(
+                    ErrorKind::InvalidData,
                     "packed part declares more bytes than allowed",
                 ));
             }
-            zstd::bulk::decompress(packed, size)
+            if size > DIRECT_UNPACK_CAP {
+                return decompress_bounded(packed, size);
+            }
+            let mut out = Vec::new();
+            out.try_reserve_exact(size).map_err(|_| {
+                Error::new(ErrorKind::OutOfMemory, "packed part exceeds available memory")
+            })?;
+            zstd::zstd_safe::decompress(&mut out, packed).map_err(|code| {
+                Error::new(ErrorKind::InvalidData, zstd::zstd_safe::get_error_name(code))
+            })?;
+            Ok(out)
         }
         Ok(None) => decompress_bounded(packed, most),
-        Err(_) => {
-            Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid zstd frame header"))
-        }
+        Err(_) => Err(Error::new(ErrorKind::InvalidData, "invalid zstd frame header")),
     }
 }
 
@@ -1579,6 +1605,8 @@ mod tests {
             assert!(!zstd_decompress_into(damaged, None, &mut out));
             assert_eq!(out.capacity(), 0, "{} bytes", damaged.len());
         }
+        let empty_packed = zstd::bulk::compress(b"", 1).unwrap();
+        assert!(unpack_part(&empty_packed).unwrap().is_empty());
         // One packed byte, and a size of 1 GiB or of 2^60 in 8 bytes.
         for size in [1u64 << 30, 1 << 60] {
             let mut lie = vec![0x28, 0xb5, 0x2f, 0xfd, 0xe0];

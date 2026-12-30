@@ -44,13 +44,17 @@ impl Docs {
         list: &mut L,
         start: u32,
         (from, to): (usize, usize),
-        mut each: impl FnMut(&mut L, usize),
+        ticks: &Ticks<'_>,
+        mut each: impl FnMut(&mut L, usize) -> bool,
     ) -> u32 {
         let mut doc = list.seek(start + from as u32);
         while doc < start + to as u32 {
+            ticks.tick(1);
             let at = (doc - start) as usize;
             if self.has(at) {
-                each(list, at);
+                if !each(list, at) {
+                    break;
+                }
                 doc = list.next();
             } else {
                 match self.first_from(at + 1) {
@@ -238,15 +242,12 @@ impl<'a, L: List> CutPhrase<'a, L> {
             ticks.tick(1);
             let (mut list, found) = ((self.slots[slot].open)(word), &mut self.places[slot].found);
             let mut fits = true;
-            asked.each_of(&mut list, self.start, (from, to), |list, at| {
-                if !fits {
-                    return;
-                }
+            asked.each_of(&mut list, self.start, (from, to), ticks, |list, at| {
                 ticks.tick(PLACES_STEPS);
                 list.places(buffer, ticks);
                 fits = buffer.len() <= left;
                 if !fits {
-                    return;
+                    return false;
                 }
                 left -= buffer.len();
                 let score = match weigh.weights {
@@ -259,6 +260,7 @@ impl<'a, L: List> CutPhrase<'a, L> {
                 };
                 let wanted = buffer.iter().filter(|&&place| weigh.has(place));
                 found.extend(wanted.map(|&place| (number(at) as u16, place, score)));
+                true
             });
             if !fits {
                 self.places.iter_mut().for_each(|p| p.found.clear());
@@ -296,15 +298,17 @@ impl<'a, L: List> CutPhrase<'a, L> {
         for &slot in &self.order {
             let mut here = Docs(vec![0; DOCS / 64]);
             for (word, next) in self.next[slot].iter_mut().enumerate() {
+                ticks.tick(1);
                 if *next >= start + STRETCH {
                     continue;
                 }
                 ticks.tick(PLACES_STEPS);
                 let mut any = false;
                 let mut list = (self.slots[slot].open)(word);
-                let stopped = self.seen.each_of(&mut list, start, (0, DOCS), |_, at| {
+                let stopped = self.seen.each_of(&mut list, start, (0, DOCS), ticks, |_, at| {
                     any = true;
                     here.0[at / 64] |= 1 << (at % 64);
+                    true
                 });
                 *next = (*next).max(stopped);
                 if any {

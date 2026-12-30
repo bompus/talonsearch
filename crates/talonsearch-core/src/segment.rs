@@ -3545,6 +3545,7 @@ impl MmapSegment {
             return Err(io::Error::new(io::ErrorKind::InvalidData, why));
         }
         stored.check_sums(&sums)?;
+        stored.validate_docids_perm()?;
         let open = |name| sums.file(index_dir, name);
         let (postings, positions) = (open("postings.bin")?, open("positions.bin")?);
         let title_postings = open("title_postings.bin")?;
@@ -3914,6 +3915,9 @@ impl StoredSegment {
         let docids_monotonic = docids_mmap[9] != 0;
         let min_ext_id = u64::from_le_bytes(docids_mmap[12..20].try_into().unwrap());
         let max_ext_id = u64::from_le_bytes(docids_mmap[20..28].try_into().unwrap());
+        if docids_count > 0 && min_ext_id > max_ext_id {
+            return Err(docids.why("bad docids.bin min/max id range").into());
+        }
         let needed_docids_len = match docids_mode {
             DOCID_MODE_CONSECUTIVE => DOCID_FILE_HDR,
             DOCID_MODE_U32_OFFSET => DOCID_FILE_HDR + docids_count * 4,
@@ -4052,6 +4056,9 @@ impl StoredSegment {
         }
         let from = ids.partition_point(|&(id, _)| id < self.min_ext_id);
         let to = ids.partition_point(|&(id, _)| id <= self.max_ext_id);
+        if from >= to {
+            return;
+        }
         let ids = &ids[from..to];
         if self.docids_mode == DOCID_MODE_CONSECUTIVE || ids.len() < n / 16 {
             for &(id, caller) in ids {
@@ -4257,6 +4264,9 @@ impl StoredSegment {
             return live.map(|slot| read(slot).map(DocInputBorrowed::from_owned)).collect();
         }
         self.with_docstore_block_raw(block_idx, 0, |raw, _| {
+            if usize::from(*raw.first()?) > slots {
+                return None;
+            }
             let id = |slot| self.external_id(base_doc + slot as u32);
             stored::documents(raw, &self.docstore_idx.names, live, id)
         })

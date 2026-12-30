@@ -180,6 +180,7 @@ impl FrontCodedStrings {
 
     /// Validates front-coded blocks and computes `first_key_u64`, `last_key_u64`, and length bounds.
     fn try_rebuild_block_index(&mut self) -> io::Result<()> {
+        const MAX_FC_BLOCK_DECODED: usize = 64 * 1024 * 1024;
         let bad =
             || io::Error::new(io::ErrorKind::InvalidData, "front-coded dictionary is damaged");
         let nb = self.num_blocks();
@@ -200,6 +201,9 @@ impl FrontCodedStrings {
             let blk_cnt = (self.count as usize - base_id).min(FC_BLOCK);
             let mut r = self.data.get(self.block_offsets[blk] as usize..).ok_or_else(bad)?;
             let len0 = read_varint_stream(&mut r)? as usize;
+            if len0 > MAX_FC_BLOCK_DECODED {
+                return Err(bad());
+            }
             let k0 = r.split_off(..len0).ok_or_else(bad)?;
             let p0 = pack_prefix_u64(k0);
             self.first_key_u64.push(p0);
@@ -207,6 +211,7 @@ impl FrontCodedStrings {
             let n0 = len0.min(8);
             cur_prefix[..n0].copy_from_slice(&k0[..n0]);
             let mut prev_len = len0;
+            let mut block_decoded = len0;
             let mut min_l = len0.min(255) as u8;
             let mut max_l = len0.min(255) as u8;
             for _ in 1..blk_cnt {
@@ -222,6 +227,10 @@ impl FrontCodedStrings {
                     cur_prefix[end..8].fill(0);
                 }
                 let cur_len = shared.checked_add(slen).ok_or_else(bad)?;
+                block_decoded = block_decoded.checked_add(cur_len).ok_or_else(bad)?;
+                if block_decoded > MAX_FC_BLOCK_DECODED {
+                    return Err(bad());
+                }
                 prev_len = cur_len;
                 let full_len = cur_len.min(255) as u8;
                 min_l = min_l.min(full_len);
@@ -642,11 +651,17 @@ struct DictChunk {
 }
 
 impl DictChunk {
-    fn decode_zstd(comp: &[u8]) -> io::Result<Self> {
+    fn decode_zstd(comp: &[u8], max_terms: usize, exact: bool) -> io::Result<Self> {
         let raw = unpack_part(comp)?;
         let mut r = raw.as_slice();
         let terms = read_fc(&mut r)?;
         let cnt = terms.len();
+        if cnt > max_terms || (exact && cnt != max_terms) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "dict.zst chunk term count does not match chunk_terms",
+            ));
+        }
         if cnt > r.len() / (TermMeta::BYTES + 3) {
             return Err(too_many("words"));
         }
@@ -702,6 +717,12 @@ impl TermDict {
         let title_section_len = u32::from_le_bytes(mmap[24..28].try_into().unwrap()) as usize;
         if chunk_terms == 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "dict.zst zero chunk_terms"));
+        }
+        if u64::from(num_chunks)
+            .checked_mul(u64::from(chunk_terms))
+            .is_none_or(|n| n > u64::from(u32::MAX))
+        {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "dict.zst term count overflow"));
         }
         let n_off = (num_chunks as usize)
             .checked_add(1)
@@ -781,18 +802,24 @@ impl TermDict {
         let s = u32::from_le_bytes(file[p..p + 4].try_into().unwrap()) as usize;
         let e = u32::from_le_bytes(file[p + 4..p + 8].try_into().unwrap()) as usize;
         let packed = self.file.try_slice(self.chunks_data_start + s, e.saturating_sub(s))?;
-        DictChunk::decode_zstd(packed).map_err(|e| self.file.why(e).into())
+        let exact = chunk_idx + 1 < self.num_chunks as usize;
+        DictChunk::decode_zstd(packed, self.chunk_terms as usize, exact)
+            .map_err(|e| self.file.why(e).into())
     }
 
     /// Ends the request when the chunk is damaged. Without it, its words would look as if no document
     /// had them.
     #[inline]
     fn get_chunk(&self, chunk_idx: usize) -> &DictChunk {
+        let slot = self
+            .chunks
+            .get(chunk_idx)
+            .unwrap_or_else(|| self.file.why("term id out of range").stop());
         let read = || {
             let chunk = self.read_chunk(chunk_idx);
             Box::new(chunk.unwrap_or_else(|e| self.file.stop(&e)))
         };
-        self.chunks[chunk_idx].get_or_init(read).as_ref()
+        slot.get_or_init(read).as_ref()
     }
 
     /// Reads the whole file.
@@ -988,7 +1015,12 @@ impl TermDict {
     /// The chunk that holds a term, and where in it.
     #[inline]
     fn chunk_of(&self, tid: u32) -> (&DictChunk, usize) {
-        (self.get_chunk((tid / self.chunk_terms) as usize), (tid % self.chunk_terms) as usize)
+        let chunk = self.get_chunk((tid / self.chunk_terms) as usize);
+        let i = (tid % self.chunk_terms) as usize;
+        if i >= chunk.term_metas.len() {
+            self.file.why("term id out of range").stop();
+        }
+        (chunk, i)
     }
 
     #[inline]
@@ -1000,11 +1032,16 @@ impl TermDict {
     #[inline]
     pub fn get_term_cached<'a>(&'a self, tid: u32, cache: &'a mut TermStringCache) -> &'a str {
         let ci = (tid / self.chunk_terms) as usize;
+        let local = tid % self.chunk_terms;
+        let chunk = self.get_chunk(ci);
+        if (local as usize) >= chunk.terms.len() {
+            self.file.why("term id out of range").stop();
+        }
         if cache.chunk_idx != ci {
             cache.fc_cache.reset();
             cache.chunk_idx = ci;
         }
-        cache.fc_cache.get(&self.get_chunk(ci).terms, tid % self.chunk_terms)
+        cache.fc_cache.get(&chunk.terms, local)
     }
 
     #[inline]

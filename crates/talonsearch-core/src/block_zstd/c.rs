@@ -59,6 +59,9 @@ pub(crate) type Buffer = Vec<u8>;
 #[cfg(not(bun_zstd))]
 pub(crate) fn fill(out: &mut Buffer, raw: &[u8]) -> bool {
     out.clear();
+    if out.try_reserve(raw.len()).is_err() {
+        return false;
+    }
     out.extend_from_slice(raw);
     true
 }
