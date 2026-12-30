@@ -708,6 +708,8 @@ struct StatsResp<'a> {
     meta: SegmentMeta,
     l0_docs: usize,
     segment_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    writer_health: Option<talonsearch_core::WriterHealth>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2813,6 +2815,7 @@ fn dispatch_http(
                 meta,
                 l0_docs: sizes.memory_documents,
                 segment_count: sizes.segments,
+                writer_health: eng.writer_health(),
             };
             let _ = serde_json::to_writer(&mut *json_buf, &resp);
             ("200 OK", None)
@@ -5193,6 +5196,57 @@ mod tests {
         assert!(b["schema"].get("require_customer_filter").is_none(), "{b}");
 
         drop(reg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stats_includes_writer_health_on_read_only_live_reader_only_when_set() {
+        let dir = std::env::temp_dir().join(format!("talon_stats_health_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let writer = TalonEngine::create_empty(&dir.join("a"), IndexSchema::default()).unwrap();
+        let reader = IndexRegistry::open(
+            dir.clone(),
+            false,
+            true,
+            Vec::new(),
+            None,
+            SlowLog::new(None, false),
+        )
+        .unwrap();
+        let ask_stats = || -> Value {
+            let mut out = Vec::new();
+            let plain = (false, ids::Accepted::default());
+            let (status, _) = dispatch_http(
+                "GET",
+                "/indexes/a/stats",
+                "",
+                b"",
+                plain,
+                &reader,
+                &mut out,
+                &mut None,
+            );
+            assert_eq!(status, "200 OK");
+            serde_json::from_slice(&out).unwrap()
+        };
+
+        let before = ask_stats();
+        assert_eq!(before["ok"], true);
+        assert!(before.get("writer_health").is_none(), "{before}");
+
+        writer.set_writer_health(
+            talonsearch_core::WriterHealthState::Ready,
+            1_700_000_005_000,
+            1_700_000_004_000,
+            0x42_0001,
+        );
+        let after = ask_stats();
+        assert_eq!(after["writer_health"]["state"], "ready");
+        assert_eq!(after["writer_health"]["heartbeat_ms"], 1_700_000_005_000u64);
+        assert_eq!(after["writer_health"]["last_sync_ms"], 1_700_000_004_000u64);
+        assert_eq!(after["writer_health"]["source_lsn"], 0x42_0001u64);
+
+        drop((reader, writer));
         let _ = fs::remove_dir_all(&dir);
     }
 }

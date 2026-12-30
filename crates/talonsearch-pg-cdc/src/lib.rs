@@ -19,6 +19,7 @@ use talonsearch_cdc_common::{Column, ColumnKind, RowLayout, RowReader};
 use talonsearch_core::doc::DocInput;
 use talonsearch_core::keyed::KeyedMap;
 use talonsearch_core::mapping::DocRef;
+use talonsearch_core::{now_unix_ms, WriterHealthState};
 
 /// Reads one row's current document from the database, or `None` when the row is gone.
 /// The number is that of the transaction whose change needs it, which the answer must include. With the row
@@ -281,6 +282,29 @@ impl CdcProcessor {
         self.stats.last_lsn
     }
 
+    pub(crate) fn current_lsn(&self) -> u64 {
+        self.applied.max(self.stats.last_lsn)
+    }
+
+    /// Publishes live writer health/staleness metadata into every managed engine's `state.shm`.
+    /// When `force_ready` is false, an engine already marked `Stale` (for example by a failed
+    /// followed-query comparison) stays `Stale` while still refreshing its heartbeat and LSN.
+    pub(crate) fn publish_health(&self, sync_completed: bool, force_ready: bool) {
+        let now = now_unix_ms();
+        let lsn = self.current_lsn();
+        for engine in self.targets.engines() {
+            let prev = engine.writer_health().unwrap_or_default();
+            let state = if !force_ready && prev.state == WriterHealthState::Stale {
+                WriterHealthState::Stale
+            } else {
+                WriterHealthState::Ready
+            };
+            let last_sync_ms = if sync_completed { now } else { prev.last_sync_ms };
+            let source_lsn = if lsn > 0 { lsn } else { prev.source_lsn };
+            engine.set_writer_health(state, now, last_sync_ms, source_lsn);
+        }
+    }
+
     /// Keeps in `path` a limit of how far the indexes may be, for the next start to tell whether a
     /// failover lost a change that they have. `server` names the system and the timeline, and `read_to` is
     /// how far they may be already.
@@ -373,7 +397,9 @@ impl CdcProcessor {
         }
         self.unread_xids.clear();
         let at = std::mem::take(&mut self.after_reading);
-        self.arrived(at)
+        self.arrived(at)?;
+        self.publish_health(true, false);
+        Ok(())
     }
 
     /// Notes a position between two transactions, or keeps it until the queries have read what changed
@@ -551,6 +577,7 @@ impl CdcProcessor {
                     self.unread_xids.push(self.xid);
                 }
                 self.arrived(end_lsn)?;
+                self.publish_health(true, false);
             }
             PgOutputMsg::Truncate { rel_ids } => {
                 self.stats.truncates += 1;
@@ -1250,6 +1277,58 @@ mod tests {
         let text = fs::read_to_string(&file).unwrap();
         assert_eq!((text.as_str(), proc.last_lsn()), ("system 1 1000", 0));
         drop((proc, direct, by_query));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_publishes_ready_health_and_lsn_without_clearing_stale_override() {
+        let dir = std::env::temp_dir().join(format!("talon_pg_health_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let engine = Arc::new(TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap());
+        let reader = TalonEngine::open_read_only_live(&dir).unwrap();
+        let map =
+            TableMapping { schema: "public".into(), table: "t".into(), ..TableMapping::default() };
+        let mut proc = CdcProcessor::new_multi(vec![(map, Arc::clone(&engine))], None).unwrap();
+        proc.apply_message(PgOutputMsg::Begin { final_lsn: 0x2000, commit_ts_us: 0, xid: 1 })
+            .unwrap();
+        proc.apply_message(PgOutputMsg::Commit {
+            flags: 0,
+            commit_lsn: 0x2000,
+            end_lsn: 0x2040,
+            commit_ts_us: 0,
+        })
+        .unwrap();
+
+        let h = reader.writer_health().expect("commit must publish writer health");
+        assert_eq!(h.state, WriterHealthState::Ready);
+        assert!(h.heartbeat_ms > 0);
+        assert!(h.last_sync_ms > 0);
+        assert_eq!(h.source_lsn, 0x2040);
+
+        // Non-forced ticks keep an engine marked Stale (e.g. failed followed-query compare) Stale
+        // while refreshing heartbeat_ms and advancing source_lsn.
+        engine.set_writer_health(
+            WriterHealthState::Stale,
+            h.heartbeat_ms,
+            h.last_sync_ms,
+            h.source_lsn,
+        );
+        proc.apply_message(PgOutputMsg::Commit {
+            flags: 0,
+            commit_lsn: 0x3000,
+            end_lsn: 0x3080,
+            commit_ts_us: 0,
+        })
+        .unwrap();
+        let h2 = reader.writer_health().unwrap();
+        assert_eq!(h2.state, WriterHealthState::Stale);
+        assert_eq!(h2.source_lsn, 0x3080);
+
+        // Forced ready (stream start/recovery) restores Ready.
+        proc.publish_health(true, true);
+        assert_eq!(reader.writer_health().unwrap().state, WriterHealthState::Ready);
+
+        drop((proc, reader, engine));
         let _ = fs::remove_dir_all(&dir);
     }
 }

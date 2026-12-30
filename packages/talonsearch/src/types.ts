@@ -580,6 +580,20 @@ export interface SegmentMeta {
   raw_bytes?: number;
 }
 
+/** Lifecycle state published by a single writer into `state.shm`. */
+export type WriterHealthState = "unknown" | "ready" | "filling" | "stale";
+
+/** Live writer health/staleness metadata read from `state.shm` without HTTP or sockets. */
+export interface WriterHealth {
+  state: WriterHealthState;
+  /** Unix epoch milliseconds when the writer last updated health or sent a heartbeat. */
+  heartbeat_ms: number;
+  /** Unix epoch milliseconds when the last CDC commit, timer sync, or write completed (`0` if none yet). */
+  last_sync_ms: number;
+  /** Monotonic source LSN or replication cursor (`0` when unset). */
+  source_lsn: number;
+}
+
 /** Response from `GET /indexes/:name/stats`. */
 export interface IndexStatsResponse {
   ok: boolean;
@@ -590,6 +604,8 @@ export interface IndexStatsResponse {
   meta: SegmentMeta;
   l0_docs: number;
   segment_count: number;
+  /** Present when the writer has published live health metadata into `state.shm`. */
+  writer_health?: WriterHealth;
 }
 
 /** Stats returned by `TalonNativeIndex.stats()`. */
@@ -600,6 +616,8 @@ export interface NativeStatsResponse {
   meta: SegmentMeta;
   l0_docs: number;
   segment_count: number;
+  /** Present when the writer has published live health metadata into `state.shm`. */
+  writer_health?: WriterHealth;
 }
 
 /** What `TalonBrowserIndex.stats()` resolves to. */

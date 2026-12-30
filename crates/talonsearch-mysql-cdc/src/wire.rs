@@ -1058,6 +1058,7 @@ fn run_replication_session(
     // The server answers at once, even when idle: with the reason it refuses, or with the name of the file and
     // then its beginning, which tells whether the position is still one of it.
     let mut accepted = false;
+    let mut last_heartbeat = Instant::now();
     let mut rows = Rows { cfg, seen: None, conn: None };
     loop {
         if !processor.is_saved() && !conn.stream.is_ready_within(SAVE_EVERY, READ_TIMEOUT)? {
@@ -1069,6 +1070,7 @@ fn run_replication_session(
             if wait.is_zero() {
                 rows.seen = processor.after_reading().cloned();
                 processor.read_followed(&mut rows)?;
+                last_heartbeat = Instant::now();
                 continue;
             }
             if !conn.stream.is_ready_within(wait.min(READ_TIMEOUT), READ_TIMEOUT)? {
@@ -1076,6 +1078,10 @@ fn run_replication_session(
             }
         }
         let Some((pkt, _)) = conn.read_packet_opt(true)? else {
+            if accepted {
+                processor.publish_health(false, false);
+                last_heartbeat = Instant::now();
+            }
             continue;
         };
         if pkt.is_empty() {
@@ -1085,11 +1091,18 @@ fn run_replication_session(
             0x00 => {
                 let before = processor.stats.commits;
                 processor.apply_raw_event(&pkt[1..])?;
+                let commits = processor.stats.commits;
                 if !accepted && processor.knows_file() {
                     accepted = true;
+                    processor.publish_health(true, true);
+                    last_heartbeat = Instant::now();
                     on_stream();
+                } else if accepted && commits > before {
+                    last_heartbeat = Instant::now();
+                } else if accepted && last_heartbeat.elapsed() >= Duration::from_secs(1) {
+                    processor.publish_health(false, false);
+                    last_heartbeat = Instant::now();
                 }
-                let commits = processor.stats.commits;
                 if commits > before && commits.is_multiple_of(COMPACT_EVERY) {
                     processor.targets.compact_all_tiered(default_cdc_threads())?;
                 }

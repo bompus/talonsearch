@@ -158,6 +158,7 @@ pub use crate::own::{FieldCounts, FieldKind, LeftOut, RangeCount, ValueCount};
 pub use crate::schema::{IndexSchema, StemmerMode};
 pub use crate::segment::SegmentMeta;
 pub use crate::several::{SeveralIndexes, MAX_INDEXES};
+pub use crate::shm::{now_unix_ms, WriterHealth, WriterHealthState};
 pub use crate::source::{json_array_cut, open_unpacked, unpacked, unpacked_file};
 pub use crate::synonyms::Synonyms;
 pub use crate::upgrade::{open_upgraded_aloud, Upgrade};
@@ -1671,6 +1672,44 @@ impl EngineCore {
 
     pub fn is_read_only(&self) -> bool {
         self.shm_reader.is_some()
+    }
+
+    /// Publishes live writer health/staleness metadata into `state.shm` for zero-IPC
+    /// `open_read_only_live` readers. No-op on read-only or in-memory handles.
+    pub fn set_writer_health(
+        &self,
+        state: WriterHealthState,
+        heartbeat_ms: u64,
+        last_sync_ms: u64,
+        source_lsn: u64,
+    ) {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(ref shm) = self.shm_writer {
+            shm.publish_health(state, heartbeat_ms, last_sync_ms, source_lsn);
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = (state, heartbeat_ms, last_sync_ms, source_lsn);
+        }
+    }
+
+    /// Reads live writer health/staleness metadata from `state.shm` in ~1 ns without IPC.
+    /// Returns `None` when no writer has published health metadata (all slots zero) or on
+    /// in-memory handles without `state.shm`.
+    pub fn writer_health(&self) -> Option<WriterHealth> {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let health = if let Some(ref shm) = self.shm_reader {
+                shm.writer_health()
+            } else {
+                self.shm_writer.as_ref()?.writer_health()
+            };
+            (!health.is_unset()).then_some(health)
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            None
+        }
     }
 
     /// Fast ~1 ns check for `read_only_live` readers against `state.shm`.

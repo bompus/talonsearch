@@ -8,7 +8,7 @@ use crate::{
     changed_number, default_threads, is_damaged, is_search_timeout, is_search_too_large, pack_json,
     read_asked, read_json, spelling_hint, write_answer, AskedFilter, CompleteBody, DocMapper,
     DocPatch, DocRef, IdsRequest, IndexSizes, Mapped, MatchingIds, PlainDoc, SearchBody,
-    SeveralIndexes, SyncReport, TalonEngine,
+    SeveralIndexes, SyncReport, TalonEngine, WriterHealth,
 };
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{IgnoredAny, MapAccess, Visitor};
@@ -126,6 +126,8 @@ struct Answer {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub segment_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub writer_health: Option<WriterHealth>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub count: Option<usize>,
     /// IDs an update did not find.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -153,6 +155,7 @@ impl Answer {
             documents: None,
             l0_docs: None,
             segment_count: None,
+            writer_health: None,
             count: None,
             missing: None,
             sync_id: None,
@@ -174,13 +177,19 @@ impl Answer {
     fn ok_meta(meta: SegmentMeta) -> Self {
         Self { meta: Some(meta), ..Self::empty_ok() }
     }
-    fn ok_stats(schema: IndexSchema, meta: SegmentMeta, sizes: &IndexSizes) -> Self {
+    fn ok_stats(
+        schema: IndexSchema,
+        meta: SegmentMeta,
+        sizes: &IndexSizes,
+        writer_health: Option<WriterHealth>,
+    ) -> Self {
         Self {
             schema: Some(schema),
             meta: Some(meta),
             documents: Some(sizes.documents),
             l0_docs: Some(sizes.memory_documents),
             segment_count: Some(sizes.segments),
+            writer_health,
             ..Self::empty_ok()
         }
     }
@@ -412,7 +421,9 @@ fn execute(engine: &TalonEngine, mapper: &DocMapper, cmd: Command) -> Answer {
             Err(e) => Answer::failed(&e),
         },
         Command::Stats {} => match engine.stats() {
-            Ok((meta, sizes)) => Answer::ok_stats(engine.schema().clone(), meta, &sizes),
+            Ok((meta, sizes)) => {
+                Answer::ok_stats(engine.schema().clone(), meta, &sizes, engine.writer_health())
+            }
             Err(e) => Answer::failed(&e),
         },
     }

@@ -14,7 +14,7 @@ use talonsearch_cdc_common::followed::{
     names, rows_with_ids, Compare, Dialect, FollowedQuery, FollowedTable,
 };
 use talonsearch_cdc_common::is_connection_error;
-use talonsearch_core::{DocMapper, DocRef};
+use talonsearch_core::{DocMapper, DocRef, WriterHealthState};
 use talonsearch_pg_cdc::wire as pg;
 
 /// From here on, a search server feels slow to follow, and the database has work with each change.
@@ -695,7 +695,13 @@ fn compare(
         });
         // Until it succeeds, the index may lack what only a comparison finds.
         gate.pass(|| {
-            l.stale.store(res.is_err(), Ordering::Relaxed);
+            let is_err = res.is_err();
+            l.stale.store(is_err, Ordering::Relaxed);
+            if is_err {
+                l.publish_health(WriterHealthState::Stale, false, None);
+            } else {
+                l.publish_health(WriterHealthState::Ready, true, None);
+            }
             Ok(())
         })?;
         match res {

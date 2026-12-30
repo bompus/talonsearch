@@ -42,6 +42,7 @@ import type {
   SyncOptions,
   SyncReport,
   UpdateReport,
+  WriterHealth,
 } from "./types.ts";
 
 interface FfiResponse {
@@ -56,6 +57,7 @@ interface FfiResponse {
   documents?: number;
   l0_docs?: number;
   segment_count?: number;
+  writer_health?: WriterHealth;
   count?: number;
   missing?: DocId[];
   sync_id?: string;
@@ -658,6 +660,7 @@ export class TalonNativeIndexBase<
       documents: r.documents ?? 0,
       l0_docs: r.l0_docs ?? 0,
       segment_count: r.segment_count ?? 1,
+      ...(r.writer_health !== undefined ? { writer_health: r.writer_health } : {}),
     };
   }
 

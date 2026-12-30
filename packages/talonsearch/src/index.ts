@@ -46,4 +46,6 @@ export type {
   TermExplain,
   UpdateReport,
   Weights,
+  WriterHealth,
+  WriterHealthState,
 } from "./types.ts";

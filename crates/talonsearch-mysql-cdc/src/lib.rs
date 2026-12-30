@@ -22,6 +22,21 @@ use talonsearch_cdc_common::{write_atomic_file, TableEngines};
 use talonsearch_cdc_common::{Column, ColumnKind, RowLayout, RowReader};
 use talonsearch_core::doc::DocInput;
 use talonsearch_core::mapping::DocRef;
+use talonsearch_core::{now_unix_ms, WriterHealthState};
+
+/// Encodes a MySQL/MariaDB binlog position into a monotonic `u64` cursor for `state.shm`:
+/// `(file_seq << 32) | pos` when `file` ends in `.<digits>` and `pos <= u32::MAX`, else `pos`.
+pub(crate) fn checkpoint_cursor(ckpt: &BinlogCheckpoint) -> u64 {
+    if ckpt.pos == 0 {
+        return 0;
+    }
+    if u32::try_from(ckpt.pos).is_ok() {
+        if let Some(seq) = ckpt.file.rsplit_once('.').and_then(|(_, ext)| ext.parse::<u32>().ok()) {
+            return (u64::from(seq) << 32) | ckpt.pos;
+        }
+    }
+    ckpt.pos
+}
 
 /// Durable binlog replication checkpoint persisted atomically after WAL fsync.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -220,7 +235,30 @@ impl MysqlCdcProcessor {
         if self.targets.is_unread() {
             return Ok(());
         }
-        self.after_reading.take().map_or(Ok(()), |at| self.arrived(at))
+        if let Some(at) = self.after_reading.take() {
+            self.arrived(at)?;
+        }
+        self.publish_health(true, false);
+        Ok(())
+    }
+
+    /// Publishes live writer health/staleness metadata into every managed engine's `state.shm`.
+    /// When `force_ready` is false, an engine already marked `Stale` (for example by a failed
+    /// followed-query comparison) stays `Stale` while still refreshing its heartbeat and cursor.
+    pub(crate) fn publish_health(&self, sync_completed: bool, force_ready: bool) {
+        let now = now_unix_ms();
+        let cursor = checkpoint_cursor(&self.checkpoint);
+        for engine in self.targets.engines() {
+            let prev = engine.writer_health().unwrap_or_default();
+            let state = if !force_ready && prev.state == WriterHealthState::Stale {
+                WriterHealthState::Stale
+            } else {
+                WriterHealthState::Ready
+            };
+            let last_sync_ms = if sync_completed { now } else { prev.last_sync_ms };
+            let source_lsn = if cursor > 0 { cursor } else { prev.source_lsn };
+            engine.set_writer_health(state, now, last_sync_ms, source_lsn);
+        }
     }
 
     fn note_rows<'a>(&mut self, table_id: u64, rows: impl Iterator<Item = &'a Vec<RowValue>>) {
@@ -347,6 +385,7 @@ impl MysqlCdcProcessor {
                             self.after_reading = Some(ckpt);
                         } else {
                             self.record_checkpoint(ckpt)?;
+                            self.publish_health(false, false);
                         }
                     }
                 }
@@ -523,10 +562,11 @@ impl MysqlCdcProcessor {
 
     fn arrived(&mut self, at: BinlogCheckpoint) -> io::Result<()> {
         self.note_checkpoint(at);
-        if self.last_save.is_some_and(|at| at.elapsed() < SAVE_EVERY) {
-            return Ok(());
+        if self.last_save.is_none_or(|at| at.elapsed() >= SAVE_EVERY) {
+            self.save_checkpoint()?;
         }
-        self.save_checkpoint()
+        self.publish_health(true, false);
+        Ok(())
     }
 
     fn resolve_table_map(&mut self, tm: &TableMapInfo) -> io::Result<()> {
@@ -1058,5 +1098,46 @@ mod tests {
         proc.save_checkpoint().unwrap();
         assert_eq!(saved(), 9_100);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn commit_publishes_monotonic_binlog_cursor_and_health_to_live_reader() {
+        let c1 = checkpoint_cursor(&BinlogCheckpoint {
+            file: "mysql-bin.000001".into(),
+            pos: 531,
+            ..BinlogCheckpoint::default()
+        });
+        let c2 = checkpoint_cursor(&BinlogCheckpoint {
+            file: "mysql-bin.000001".into(),
+            pos: 831,
+            ..BinlogCheckpoint::default()
+        });
+        let c3 = checkpoint_cursor(&BinlogCheckpoint {
+            file: "mysql-bin.000002".into(),
+            pos: 4,
+            ..BinlogCheckpoint::default()
+        });
+        assert!(c1 > 0 && c1 < c2 && c2 < c3, "{c1:#x} < {c2:#x} < {c3:#x}");
+
+        let dir = std::env::temp_dir().join(format!("talon_mysql_health_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let engine = Arc::new(TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap());
+        let reader = TalonEngine::open_read_only_live(&dir).unwrap();
+        let map =
+            TableMapping { schema: "app".into(), table: "t".into(), ..TableMapping::default() };
+        let mut proc =
+            MysqlCdcProcessor::new_multi(vec![(map, Arc::clone(&engine))], None).unwrap();
+        proc.apply_raw_event(&rotate_frame("mysql-bin.000001", 4, 0)).unwrap();
+        proc.apply_raw_event(&fde_crc32_frame()).unwrap();
+        proc.apply_raw_event(&xid_frame(1, 531)).unwrap();
+
+        let h = reader.writer_health().expect("Xid commit must publish writer health");
+        assert_eq!(h.state, WriterHealthState::Ready);
+        assert!(h.heartbeat_ms > 0);
+        assert!(h.last_sync_ms > 0);
+        assert_eq!(h.source_lsn, c1);
+
+        drop((proc, reader, engine));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

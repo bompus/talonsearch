@@ -26,8 +26,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 use talonsearch_core::own_file::create_anew;
 use talonsearch_core::{
-    default_threads, DocInput, DocMapper, DocRef, FramePacker, IdsRequest, Mapped,
-    ParsedSearchRequest, StoredDocs, SyncReport, TalonEngine, Upgrade,
+    default_threads, now_unix_ms, DocInput, DocMapper, DocRef, FramePacker, IdsRequest, Mapped,
+    ParsedSearchRequest, StoredDocs, SyncReport, TalonEngine, Upgrade, WriterHealthState,
 };
 use talonsearchd::{ManagedIndex, ServerOptions};
 
@@ -1148,9 +1148,21 @@ impl ToUpgrade {
             io::Error::new(e.kind(), why)
         })?;
         engine.write_from(&self.rows_id);
+        publish_initial_health(&engine, &self.rows_id);
         let _ = self.engine.set(Arc::new(engine));
         Ok(())
     }
+}
+
+fn publish_initial_health(engine: &TalonEngine, rows_id: &str) {
+    let now = now_unix_ms();
+    let prev = engine.writer_health().unwrap_or_default();
+    let state = if engine.is_complete(rows_id) {
+        WriterHealthState::Stale
+    } else {
+        WriterHealthState::Filling
+    };
+    engine.set_writer_health(state, now, prev.last_sync_ms, prev.source_lsn);
 }
 
 fn cmd_serve(cfg: &Config) -> io::Result<()> {
@@ -1188,7 +1200,9 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
         // Either an index of a group, or one that is read again on a timer.
         let turn = group.clone().unwrap_or_else(|| format!("polled {}", idx.name));
         if let Some(eng) = eng {
-            eng.write_from(&db.rows_id(src));
+            let rows_id = db.rows_id(src);
+            eng.write_from(&rows_id);
+            publish_initial_health(&eng, &rows_id);
             let _ = engine.set(Arc::new(eng));
             locks.push(Arc::new(lock));
         } else {
@@ -1359,6 +1373,7 @@ fn keep_in_step(
 
 /// Makes an index equal to its source every so often, in a thread of its own.
 fn read_on_a_timer(item: LiveIndex, db: Database, every: Duration, tell: Tell) {
+    const HEARTBEAT_EVERY: Duration = Duration::from_secs(5);
     talonsearch_core::log!(
         "talonsearch: `{}` is read from {} every {}s",
         item.name,
@@ -1367,13 +1382,28 @@ fn read_on_a_timer(item: LiveIndex, db: Database, every: Duration, tell: Tell) {
     );
     let mut is_filled = false;
     thread::spawn(move || loop {
+        if !db::has_copy(&item) {
+            item.publish_health(WriterHealthState::Filling, false, None);
+        }
         // One that has held its whole source also follows it to empty.
         let read = |engine| db::sync_index(&db, &item.source, engine, db::has_copy(&item));
         let res = item.engine().and_then(|engine| read(engine));
         item.stale.store(res.is_err(), Ordering::Relaxed);
-        if res.is_ok() && !std::mem::replace(&mut is_filled, true) {
-            let _ = tell.filled.send(());
-        }
+        let state = if res.is_ok() {
+            item.publish_health(WriterHealthState::Ready, true, None);
+            if !std::mem::replace(&mut is_filled, true) {
+                let _ = tell.filled.send(());
+            }
+            WriterHealthState::Ready
+        } else {
+            let state = if db::has_copy(&item) {
+                WriterHealthState::Stale
+            } else {
+                WriterHealthState::Filling
+            };
+            item.publish_health(state, false, None);
+            state
+        };
         // Nothing can be found before the first round, so that one is tried again sooner.
         let is_awaited = tell.only_follows && !is_filled;
         let wait = if is_awaited { every.min(Duration::from_secs(5)) } else { every };
@@ -1398,7 +1428,15 @@ fn read_on_a_timer(item: LiveIndex, db: Database, every: Duration, tell: Tell) {
                 wait.as_secs()
             ),
         }
-        thread::sleep(wait);
+        let mut remaining = wait;
+        while !remaining.is_zero() {
+            let step = remaining.min(HEARTBEAT_EVERY);
+            thread::sleep(step);
+            remaining = remaining.saturating_sub(step);
+            if !remaining.is_zero() {
+                item.publish_health(state, false, None);
+            }
+        }
     });
 }
 

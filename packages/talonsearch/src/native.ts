@@ -17,7 +17,7 @@ import type { DocId, DocInput } from "./types.ts";
 
 // A consumer that emits declarations can only name types this entry point exports.
 export type { NativeBuildInfo, NativeIndexClass, TalonNativeIndexBase } from "./native-core.ts";
-export type { DocInput } from "./types.ts";
+export type { DocInput, WriterHealth, WriterHealthState } from "./types.ts";
 
 interface NapiAddon {
   version(): string;

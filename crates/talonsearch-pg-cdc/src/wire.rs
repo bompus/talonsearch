@@ -1364,6 +1364,7 @@ fn run_replication_session(
         cfg.slot,
         cfg.publication
     );
+    processor.publish_health(true, true);
     on_stream();
 
     // The setting that makes this a standby can change at any time, and the server releases the commits
@@ -1432,6 +1433,7 @@ fn run_replication_session(
         }
         let Some((tag, payload)) = read_pg_frame_opt(&mut stream, true)? else {
             rows.close_idle();
+            processor.publish_health(false, false);
             send_standby_ack(&mut stream, told)?;
             continue;
         };
@@ -1466,12 +1468,15 @@ fn run_replication_session(
                         }
                         let wal_end =
                             u64::from_be_bytes(payload[1..9].try_into().expect("8-byte slice"));
+                        let before_lsn = processor.current_lsn();
                         // When no transaction is open and no ops are buffered, advance the durable
                         // checkpoint to `wal_end` so PostgreSQL can recycle WAL even while mapped
                         // tables are idle on a busy primary.
                         if processor.targets.is_idle() {
                             processor.arrived(wal_end)?;
                         }
+                        let advanced = processor.current_lsn() > before_lsn;
+                        processor.publish_health(advanced, false);
                         if payload[17] != 0 {
                             send_standby_ack(&mut stream, told)?;
                         }

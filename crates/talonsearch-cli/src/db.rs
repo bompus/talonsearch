@@ -19,7 +19,8 @@ use talonsearch_cdc_common::{write_atomic_file, Column, RowLayout, RowReader, Ta
 use talonsearch_core::keyed::KeyedSet;
 use talonsearch_core::mapping::xxh64;
 use talonsearch_core::{
-    sync_dir, DocInput, DocMapper, FillThreads, FilterSpec, SyncReport, TalonEngine,
+    now_unix_ms, sync_dir, DocInput, DocMapper, FillThreads, FilterSpec, SyncReport, TalonEngine,
+    WriterHealthState,
 };
 use talonsearch_mysql_cdc::wire::{self as mysql, MysqlReplConfig, SslMode};
 use talonsearch_mysql_cdc::{MysqlCdcProcessor, BINLOG_BEGAN_AGAIN, READ_AGAIN, SCHEMA_DRIFT};
@@ -484,6 +485,22 @@ impl LiveIndex {
         let missing = || io::Error::other(format!("index `{}` is not open", self.name));
         self.engine.get().ok_or_else(missing)
     }
+
+    /// Publishes live writer health into `state.shm`, preserving `last_sync_ms` and `source_lsn`
+    /// unless updated.
+    pub(crate) fn publish_health(
+        &self,
+        state: WriterHealthState,
+        sync_completed: bool,
+        source_lsn: Option<u64>,
+    ) {
+        let Ok(eng) = self.engine() else { return };
+        let now = now_unix_ms();
+        let prev = eng.writer_health().unwrap_or_default();
+        let last_sync_ms = if sync_completed { now } else { prev.last_sync_ms };
+        let lsn = source_lsn.filter(|&v| v > 0).unwrap_or(prev.source_lsn);
+        eng.set_writer_health(state, now, last_sync_ms, lsn);
+    }
 }
 
 fn table_entry(db: &Database, l: &LiveIndex) -> io::Result<(TableMapping, Arc<TalonEngine>)> {
@@ -662,6 +679,7 @@ fn fill(
         )));
     }
     write_atomic_file(&state, UNFINISHED)?;
+    l.publish_health(WriterHealthState::Filling, false, None);
     // An index that has held its whole table also follows it to empty.
     let r = sync_index(db, &l.source, l.engine()?, has_copy(l))
         .map_err(|e| io::Error::new(e.kind(), format!("index `{}`: {e}", l.name)))?;
@@ -746,6 +764,11 @@ pub(crate) fn keep_following(
     let mark = |stale: bool| {
         for l in live {
             l.stale.store(stale, Ordering::Relaxed);
+            if stale {
+                let state =
+                    if has_copy(l) { WriterHealthState::Stale } else { WriterHealthState::Filling };
+                l.publish_health(state, false, None);
+            }
         }
     };
     let mut wait = 1;
