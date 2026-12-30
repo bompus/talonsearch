@@ -910,92 +910,67 @@ mod tests {
         use std::io::{Read as _, Write as _};
         use std::net::TcpListener;
 
-        fn encode_data_row(cols: &[&str]) -> Vec<u8> {
-            let mut body = Vec::new();
-            body.extend_from_slice(&(cols.len() as u16).to_be_bytes());
+        let write_row = |s: &mut std::net::TcpStream, cols: &[&str]| {
+            let mut body = (cols.len() as u16).to_be_bytes().to_vec();
             for col in cols {
                 body.extend_from_slice(&(col.len() as i32).to_be_bytes());
                 body.extend_from_slice(col.as_bytes());
             }
-            let mut frame = Vec::with_capacity(5 + body.len());
-            frame.push(b'D');
-            frame.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
-            frame.extend_from_slice(&body);
-            frame
-        }
+            s.write_all(b"D").unwrap();
+            s.write_all(&((body.len() + 4) as u32).to_be_bytes()).unwrap();
+            s.write_all(&body).unwrap();
+        };
 
-        fn run_check(
-            missing_identity_rows: Vec<(&'static str, &'static str)>,
-        ) -> (io::Result<()>, Vec<String>) {
+        let run_check = |missing: &'static [(&'static str, &'static str)]| {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
-            let seen_queries = Arc::new(Mutex::new(Vec::new()));
-            let log = Arc::clone(&seen_queries);
-            // `check_live_table` runs 6 queries on PG: wal_level, wrong_slot, is_view, without_identity,
-            // pg_roles, and publication_change (which queries pg_publication + pg_publication_tables).
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::clone(&seen);
             let server = std::thread::spawn(move || {
-                for stream in listener.incoming() {
-                    let mut stream = stream.unwrap();
+                for mut s in listener.incoming().map(Result::unwrap) {
                     let mut len_buf = [0u8; 4];
-                    if stream.read_exact(&mut len_buf).is_err() {
+                    if s.read_exact(&mut len_buf).is_err() {
                         break;
                     }
-                    let startup_len = u32::from_be_bytes(len_buf) as usize;
-                    let mut startup = vec![0u8; startup_len.saturating_sub(4)];
-                    stream.read_exact(&mut startup).unwrap();
-                    stream.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").unwrap();
-                    let mut hdr = [0u8; 5];
-                    let mut parsed_sql = String::new();
-                    while stream.read_exact(&mut hdr).is_ok() {
-                        let tag = hdr[0];
+                    let mut startup = vec![0u8; (u32::from_be_bytes(len_buf) as usize) - 4];
+                    s.read_exact(&mut startup).unwrap();
+                    s.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").unwrap();
+                    let (mut hdr, mut parsed_sql) = ([0u8; 5], String::new());
+                    while s.read_exact(&mut hdr).is_ok() {
                         let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
                         let mut body = vec![0u8; len.saturating_sub(4)];
                         if !body.is_empty() {
-                            stream.read_exact(&mut body).unwrap();
+                            s.read_exact(&mut body).unwrap();
                         }
-                        match tag {
+                        match hdr[0] {
                             b'X' => break,
-                            b'Q' => {
-                                // Used by `SET default_transaction_read_only = on`.
-                                stream.write_all(b"Z\0\0\0\x05I").unwrap();
-                            }
+                            b'Q' => s.write_all(b"Z\0\0\0\x05I").unwrap(),
                             b'P' => {
-                                // Parse: "\0<sql>\0<param_count:u16>"
-                                let after_stmt = body.strip_prefix(&[0]).unwrap_or(&body);
-                                let end = after_stmt
-                                    .iter()
-                                    .position(|&b| b == 0)
-                                    .unwrap_or(after_stmt.len());
-                                parsed_sql =
-                                    String::from_utf8_lossy(&after_stmt[..end]).into_owned();
+                                let rest = body.strip_prefix(&[0]).unwrap_or(&body);
+                                let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+                                parsed_sql = String::from_utf8_lossy(&rest[..end]).into_owned();
                             }
                             b'S' => {
                                 let sql = std::mem::take(&mut parsed_sql);
                                 if sql == "SELECT '__done__'" {
-                                    stream.write_all(b"Z\0\0\0\x05I").unwrap();
+                                    s.write_all(b"Z\0\0\0\x05I").unwrap();
                                     return;
                                 }
                                 log.lock().unwrap().push(sql.clone());
                                 if sql.contains("pg_settings") {
-                                    stream
-                                        .write_all(&encode_data_row(&["wal_level", "logical"]))
-                                        .unwrap();
+                                    write_row(&mut s, &["wal_level", "logical"]);
                                 } else if sql.contains("relreplident") {
-                                    for &(schema, table) in &missing_identity_rows {
-                                        stream
-                                            .write_all(&encode_data_row(&[schema, table]))
-                                            .unwrap();
+                                    for &(sc, tb) in missing {
+                                        write_row(&mut s, &[sc, tb]);
                                     }
                                 } else if sql.contains("pg_roles") {
-                                    stream.write_all(&encode_data_row(&["t"])).unwrap();
+                                    write_row(&mut s, &["t"]);
                                 } else if sql.contains("pg_publication_tables") {
-                                    stream
-                                        .write_all(&encode_data_row(&["public", "items"]))
-                                        .unwrap();
+                                    write_row(&mut s, &["public", "items"]);
                                 } else if sql.contains("pg_publication") {
-                                    stream.write_all(&encode_data_row(&["1"])).unwrap();
+                                    write_row(&mut s, &["1"]);
                                 }
-                                stream.write_all(b"Z\0\0\0\x05I").unwrap();
+                                s.write_all(b"Z\0\0\0\x05I").unwrap();
                             }
                             _ => {}
                         }
@@ -1005,35 +980,25 @@ mod tests {
 
             let url = format!("postgres://repl@127.0.0.1:{port}/app?sslmode=disable");
             let db = Database::connect_info(&url).unwrap();
-            let src: Source = serde_json::from_value(json!({
-                "url": url,
-                "table": "items"
-            }))
-            .unwrap();
+            let src: Source =
+                serde_json::from_value(json!({ "url": url, "table": "items" })).unwrap();
             let schema: talonsearch_core::IndexSchema =
                 serde_json::from_value(json!({ "fields": { "slug": "id" } })).unwrap();
-            let mapper = DocMapper::new(&schema);
-            let published = Publishes::default();
-
-            let res = db.check_live_table(&src, &mapper, &published);
+            let res = db.check_live_table(&src, &DocMapper::new(&schema), &Publishes::default());
             let _ = db.rows("SELECT '__done__'");
             server.join().unwrap();
-            let queries = seen_queries.lock().unwrap().clone();
+            let queries = seen.lock().unwrap().clone();
             (res, queries)
-        }
+        };
 
-        let (err, queries) = run_check(vec![("public", "items")]);
-        let msg = err.unwrap_err().to_string();
-        assert!(
-            msg.contains(r#"ALTER TABLE "public"."items" REPLICA IDENTITY FULL"#),
-            "expected replica identity error, got: {msg}"
-        );
-        assert!(
-            queries.iter().any(|q| q.contains("relreplident") && q.contains("a.attname = 'slug'")),
-            "expected replica identity query checking mapped id column 'slug': {queries:?}"
-        );
-
-        let (ok, _) = run_check(Vec::new());
-        assert!(ok.is_ok(), "expected ok when replica identity covers id column: {ok:?}");
+        let (err, queries) = run_check(&[("public", "items")]);
+        assert!(err
+            .unwrap_err()
+            .to_string()
+            .contains(r#"ALTER TABLE "public"."items" REPLICA IDENTITY FULL"#));
+        assert!(queries
+            .iter()
+            .any(|q| q.contains("relreplident") && q.contains("a.attname = 'slug'")));
+        assert!(run_check(&[]).0.is_ok());
     }
 }
