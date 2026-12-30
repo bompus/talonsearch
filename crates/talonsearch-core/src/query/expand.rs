@@ -97,6 +97,12 @@ pub(super) enum Pattern<'a> {
     End(&'a str),
     /// Any one of these substrings.
     Parts(&'a [String]),
+    /// Any one of these substrings (`InfixTerms`), falling back to exact-stem lookup for
+    /// non-empty 1-byte needles.
+    InfixTerms {
+        parts: &'a [String],
+        analyzer: Analyzer,
+    },
     Typo {
         word: &'a str,
         max_dist: u8,
@@ -113,6 +119,11 @@ impl Pattern<'_> {
             Self::Parts(parts) => {
                 parts.iter().map(|part| format!("*{part}*")).collect::<Vec<_>>().join(" OR ")
             }
+            Self::InfixTerms { parts, .. } => parts
+                .iter()
+                .map(|part| if part.len() >= 2 { format!("*{part}*") } else { part.clone() })
+                .collect::<Vec<_>>()
+                .join(" OR "),
             Self::Typo { word, max_dist, .. } => format!("{word}~{max_dist}"),
         }
     }
@@ -132,6 +143,15 @@ impl Pattern<'_> {
             Self::Parts(parts) => {
                 for part in parts {
                     resolve_infix_tids(seg, part, field_mask, &mut out);
+                }
+            }
+            Self::InfixTerms { parts, analyzer } => {
+                for part in parts {
+                    if part.len() >= 2 {
+                        resolve_infix_tids(seg, part, field_mask, &mut out);
+                    } else if !part.is_empty() {
+                        resolve_exact_tid(seg, analyzer, part, field_mask, &mut out);
+                    }
                 }
             }
             Self::Typo { word, max_dist, analyzer } => {
@@ -175,6 +195,21 @@ impl Pattern<'_> {
                 let mut found = found;
                 for part in parts {
                     l0.stems_with_infix(part, field_mask, ticks, &mut found);
+                }
+            }
+            Self::InfixTerms { parts, analyzer } => {
+                let mut found = found;
+                for part in parts {
+                    if part.len() >= 2 {
+                        l0.stems_with_infix(part, field_mask, ticks, &mut found);
+                    } else if !part.is_empty() {
+                        ticks.tick(1);
+                        analyzer.with_stem_lower(part, |stem| {
+                            if l0.term_df(stem) > 0 {
+                                found(stem);
+                            }
+                        });
+                    }
                 }
             }
             Self::Typo { word, max_dist, analyzer } => {
@@ -905,6 +940,23 @@ fn long_contains(word: &[u8], needle: &[u8], ticks: &Ticks<'_>) -> bool {
         ticks.look();
         finder.find(&word[from..word.len().min(from + piece + more)]).is_some()
     })
+}
+
+fn resolve_exact_tid(
+    seg: &MmapSegment,
+    analyzer: Analyzer,
+    needle: &str,
+    field_mask: FieldMask,
+    out: &mut Collected<'_>,
+) {
+    out.ticks.tick(1);
+    analyzer.with_stem_lower(needle, |stem| {
+        if let Some((tid, _)) = seg.dict().lookup_term(stem) {
+            if in_fields(seg, tid, field_mask) {
+                out.tids.push(tid);
+            }
+        }
+    });
 }
 
 fn resolve_infix_tids(

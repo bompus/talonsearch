@@ -107,6 +107,8 @@ Structured JSON (`query.kind` is lowercase `"terms" | "phrase" | "prefix" | "inf
 
 A phrase takes `slop` (words in between), and `open_start` and `open_end` for a first or last word that can be cut: `{ "kind": "phrase", "terms": ["mily", "leav"], "open_start": true, "open_end": true }`.
 
+In `infix_terms`, needles of two or more UTF-8 bytes match as substrings, while non-empty single-byte needles (such as `"a"` in `["a", "queen"]` or `"i"` and `"9"` in `["i", "9"]`) fall back to exact-stem word matching; empty needles match nothing.
+
 ### Phrases, words and patterns in one search
 
 The kind `combined` has four lists of queries, of any kind and also of this one:

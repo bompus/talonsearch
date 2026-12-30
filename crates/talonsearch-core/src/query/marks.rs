@@ -226,7 +226,8 @@ impl<'a> Marks<'a> {
                 self.letters(text, max, |word, letters| word.starts_with(letters), out);
             }
             HighlightMode::Infix => {
-                // One letter alone is not looked for.
+                // One-byte needles in `InfixTerms` match only as exact stems via `pattern_stems`,
+                // not as substrings inside longer words.
                 let fits = |word: &str, letters: &str| letters.len() >= 2 && word.contains(letters);
                 self.letters(text, max, fits, out);
             }

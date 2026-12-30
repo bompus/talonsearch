@@ -489,12 +489,23 @@ fn a_pattern_marks_every_form_of_the_words_it_stands_for() {
             ];
             assert_eq!(shown(engine, typed(query), SearchRequest::default()), want, "{query}");
         }
-        // One letter is too short to look for, so it is not marked either.
+        // In `InfixTerms`, a 1-byte needle falls back to exact-stem matching (marking standalone
+        // `a`, not the `a` inside `lamp`), while an empty needle is ignored.
         let needles = vec!["a".into(), "leave".into()];
         let (require_all, field_mask, highlight) = (false, FieldMask::All, true);
         let query = QueryKind::InfixTerms { needles, require_all, field_mask, highlight };
         let titles: Vec<String> =
             shown(engine, query, SearchRequest::default()).into_iter().map(|h| h.0).collect();
+        assert_eq!(titles, ["<mark>Leaving</mark>", "<mark>Leave</mark> <mark>a</mark> lamp"]);
+
+        let empty_or = QueryKind::InfixTerms {
+            needles: vec![String::new(), "leave".into()],
+            require_all,
+            field_mask,
+            highlight,
+        };
+        let titles: Vec<String> =
+            shown(engine, empty_or, SearchRequest::default()).into_iter().map(|h| h.0).collect();
         assert_eq!(titles, ["<mark>Leaving</mark>", "<mark>Leave</mark> a lamp"]);
     });
 }
@@ -690,8 +701,15 @@ fn random_patterns_and_weights_mark_what_a_plain_look_at_each_word_finds() {
         ] {
             let fits = |word: &&str| {
                 let word = lowercase(word);
-                let long = needles.iter().filter(|n| only_start || n.len() >= 2);
-                long.into_iter().any(|n| word.starts_with(n) || !only_start && word.contains(n))
+                needles.iter().any(|n| {
+                    if only_start {
+                        word.starts_with(n)
+                    } else if n.len() >= 2 {
+                        word.contains(n)
+                    } else {
+                        !n.is_empty() && word == *n
+                    }
+                })
             };
             let looked_for: Vec<&str> = needles.iter().copied().filter(|n| n.len() >= 2).collect();
             let texts = docs.iter().flat_map(|d| [&d.title, &d.body]);
@@ -2238,4 +2256,258 @@ fn highlight_escape_html_escapes_document_text_and_preserves_tags() {
             assert_eq!(hits[0].snippet.as_deref(), Some(expected_default));
         }
     });
+}
+
+#[test]
+fn infix_terms_mixed_length_tokens_fallback_to_exact_stem() {
+    let docs = [
+        doc(1, "a.queen", "I-9", "Contact a queen or mcqueen about form I-9."),
+        doc(2, "lamp queen", "ID-90", "A lamp beside queen without standalone digit nine."),
+        doc(3, "a solo", "I-8", "Just a standalone letter and roman i."),
+        doc(4, "queen only", "Q-9", "Only queen and digit 9 appear here."),
+        doc(5, "中国 queen", "C-1", "Multibyte single char 中 inside 中国 with queen."),
+    ];
+
+    let infix_terms =
+        |needles: &[&str], require_all: bool, field_mask: FieldMask, highlight: bool| {
+            QueryKind::InfixTerms {
+                needles: needles.iter().map(|&s| s.to_owned()).collect(),
+                require_all,
+                field_mask,
+                highlight,
+            }
+        };
+
+    let collect_ids = |engine: &TalonEngine, req: &SearchRequest| -> Vec<u64> {
+        let mut ids: Vec<u64> =
+            engine.search(req).unwrap().hits.into_iter().map(|h| h.id).collect();
+        ids.sort_unstable();
+        let mut stream_ids = Vec::new();
+        let mut reader = engine.search_ids(req, None).unwrap();
+        while reader.left() > 0 {
+            reader.read_numbers(&mut stream_ids);
+        }
+        stream_ids.sort_unstable();
+        assert_eq!(ids, stream_ids, "search_ids must match search for {:?}", req.query);
+        ids
+    };
+
+    in_memory_and_saved("infix_mixed", &docs, |engine| {
+        // 1. Mixed 1-char + 2+ char AND: "a" + "queen" matches "a.queen" (doc 1) and doc 2 (body
+        //    has standalone "A" + "queen"), NOT doc 4 ("queen only" without standalone "a").
+        let req_aq = SearchRequest {
+            query: infix_terms(&["a", "queen"], true, FieldMask::All, true),
+            ..Default::default()
+        };
+        assert_eq!(collect_ids(engine, &req_aq), [1, 2]);
+        let hits = engine.search(&req_aq).unwrap().hits;
+        let hit1 = hits.iter().find(|h| h.id == 1).unwrap();
+        assert_eq!(hit1.highlighted_title.as_deref(), Some("<mark>a</mark>.<mark>queen</mark>"));
+        let hit2 = hits.iter().find(|h| h.id == 2).unwrap();
+        // `lamp` contains 'a' as a substring, so it must NOT be marked by exact-stem fallback `a`.
+        assert_eq!(hit2.highlighted_title.as_deref(), Some("lamp <mark>queen</mark>"));
+        assert!(
+            hit2.snippet.as_deref().unwrap().contains("<mark>A</mark> lamp"),
+            "body standalone `A` should be marked without marking `lamp`: {:?}",
+            hit2.snippet
+        );
+
+        // 2. Title-only field mask: doc 1 has "a.queen" in title; doc 2 only has "lamp queen"
+        //    in title ("A" is in body), so only doc 1 matches.
+        let req_title = SearchRequest {
+            query: infix_terms(&["a", "queen"], true, FieldMask::Title, true),
+            ..Default::default()
+        };
+        assert_eq!(collect_ids(engine, &req_title), [1]);
+
+        // 3. Field weights: zeroing body weight excludes doc 2 (whose only "a" is in body).
+        let req_weighted = SearchRequest {
+            query: infix_terms(&["a", "queen"], true, FieldMask::All, true),
+            field_weights: Some(FieldWeights { title: 1.0, code: 1.0, body: 0.0 }),
+            ..Default::default()
+        };
+        assert_eq!(collect_ids(engine, &req_weighted), [1]);
+
+        // 4. Both 1-char needles: "i" + "9" matches "I-9" (doc 1), not "I-8" (doc 3) or "Q-9" (doc 4).
+        let req_i9 = SearchRequest {
+            query: infix_terms(&["I", "9"], true, FieldMask::Code, true),
+            ..Default::default()
+        };
+        assert_eq!(collect_ids(engine, &req_i9), [1]);
+        let hit_i9 = &engine.search(&req_i9).unwrap().hits[0];
+        assert_eq!(hit_i9.snippet.as_deref(), Some("<mark>I</mark>-<mark>9</mark>"));
+
+        // 5. OR mode (`require_all: false`): "a" | "ueen" matches docs with exact "a" or `*ueen*`.
+        let req_or = SearchRequest {
+            query: infix_terms(&["a", "ueen"], false, FieldMask::Title, true),
+            ..Default::default()
+        };
+        assert_eq!(collect_ids(engine, &req_or), [1, 2, 3, 4, 5]);
+        let hits_or = engine.search(&req_or).unwrap().hits;
+        let hit3 = hits_or.iter().find(|h| h.id == 3).unwrap();
+        assert_eq!(hit3.highlighted_title.as_deref(), Some("<mark>a</mark> solo"));
+
+        // 6. Empty needles: AND with "" returns 0 hits; OR ignores "" and matches the rest.
+        let req_empty_and = SearchRequest {
+            query: infix_terms(&["", "queen"], true, FieldMask::All, false),
+            ..Default::default()
+        };
+        assert_eq!(collect_ids(engine, &req_empty_and), [] as [u64; 0]);
+        let req_empty_or = SearchRequest {
+            query: infix_terms(&["", "a"], false, FieldMask::Title, true),
+            ..Default::default()
+        };
+        assert_eq!(collect_ids(engine, &req_empty_or), [1, 3]);
+
+        // 7. Single-needle `QueryKind::Infix` preserves existing 0-hit behavior for 1-byte needles.
+        let req_single_infix = SearchRequest {
+            query: QueryKind::Infix {
+                needle: "a".into(),
+                field_mask: FieldMask::All,
+                highlight: false,
+            },
+            ..Default::default()
+        };
+        assert_eq!(collect_ids(engine, &req_single_infix), [] as [u64; 0]);
+
+        // 8. Multibyte 1-char UTF-8 needle ("中", 3 bytes >= 2) still uses bigram infix expansion.
+        let req_cjk = SearchRequest {
+            query: infix_terms(&["中", "ueen"], true, FieldMask::Title, true),
+            ..Default::default()
+        };
+        assert_eq!(collect_ids(engine, &req_cjk), [5]);
+
+        // 9. Combined query containing mixed-length `InfixTerms` (all, none, highlight).
+        let req_combined = SearchRequest {
+            query: QueryKind::Combined {
+                all: vec![infix_terms(&["a", "ueen"], true, FieldMask::All, false)],
+                any: vec![],
+                none: vec![infix_terms(&["i", "9"], true, FieldMask::Code, false)],
+                prefer: vec![],
+                highlight: true,
+            },
+            ..Default::default()
+        };
+        assert_eq!(collect_ids(engine, &req_combined), [2]);
+        let hit_comb = &engine.search(&req_combined).unwrap().hits[0];
+        assert_eq!(hit_comb.highlighted_title.as_deref(), Some("lamp <mark>queen</mark>"));
+        assert!(
+            hit_comb.snippet.as_deref().unwrap().contains("<mark>A</mark> lamp"),
+            "combined highlight must mark exact `A` without marking `lamp`: {:?}",
+            hit_comb.snippet
+        );
+
+        // 10. `no_hits` explanation reports accurate counts for 1-byte exact needles.
+        let req_no_hits = SearchRequest {
+            query: infix_terms(&["a", "zzzz"], true, FieldMask::Title, false),
+            explain: true,
+            ..Default::default()
+        };
+        let resp = engine.search(&req_no_hits).unwrap();
+        assert!(resp.hits.is_empty());
+        let why = resp.no_hits.expect("no_hits explanation");
+        assert_eq!(why.words.len(), 2);
+        assert_eq!(why.words[0].word, "a");
+        assert_eq!(why.words[0].documents, 2);
+        assert_eq!(why.words[1].word, "*zzzz*");
+        assert_eq!(why.words[1].documents, 0);
+        assert!(why.reason.contains("`*zzzz*`"), "unexpected reason: {}", why.reason);
+        assert!(!why.reason.contains("`a`"), "unexpected blame for `a`: {}", why.reason);
+    });
+
+    // 11. Multi-segment + live L0 split parity (seg 0 + seg 1 + L0).
+    let split_dir = temp_dir("infix_mixed_multi_seg");
+    let split_eng = TalonEngine::create_empty(&split_dir.0, IndexSchema::default()).unwrap();
+    split_eng.upsert_batch_live(docs[..2].to_vec()).unwrap();
+    split_eng.flush_l0(1).unwrap();
+    split_eng.upsert_batch_live(docs[2..4].to_vec()).unwrap();
+    split_eng.flush_l0(1).unwrap();
+    split_eng.upsert_batch_live(docs[4..].to_vec()).unwrap();
+    assert_eq!(
+        collect_ids(
+            &split_eng,
+            &SearchRequest {
+                query: infix_terms(&["a", "queen"], true, FieldMask::All, true),
+                ..Default::default()
+            }
+        ),
+        [1, 2]
+    );
+    assert_eq!(
+        collect_ids(
+            &split_eng,
+            &SearchRequest {
+                query: infix_terms(&["a", "ueen"], false, FieldMask::Title, true),
+                ..Default::default()
+            }
+        ),
+        [1, 2, 3, 4, 5]
+    );
+
+    // 12. `SeveralIndexes` parity (split across two indexes, both L0 and flushed, AND/OR + highlight).
+    let dir_a = temp_dir("infix_mixed_many_a");
+    let dir_b = temp_dir("infix_mixed_many_b");
+    let eng_a = TalonEngine::create_empty(&dir_a.0, IndexSchema::default()).unwrap();
+    let eng_b = TalonEngine::create_empty(&dir_b.0, IndexSchema::default()).unwrap();
+    eng_a.upsert_batch_live(docs[..2].to_vec()).unwrap();
+    eng_b.upsert_batch_live(docs[2..].to_vec()).unwrap();
+    for flush in [false, true] {
+        if flush {
+            eng_a.flush_l0(1).unwrap();
+            eng_b.flush_l0(1).unwrap();
+        }
+        let many = SeveralIndexes::new(vec![("a", &eng_a), ("b", &eng_b)]).unwrap();
+        for req in [
+            SearchRequest {
+                query: infix_terms(&["a", "queen"], true, FieldMask::All, true),
+                ..Default::default()
+            },
+            SearchRequest {
+                query: infix_terms(&["i", "9"], true, FieldMask::Code, true),
+                ..Default::default()
+            },
+            SearchRequest {
+                query: infix_terms(&["a", "ueen"], false, FieldMask::Title, true),
+                ..Default::default()
+            },
+            SearchRequest {
+                query: QueryKind::Combined {
+                    all: vec![infix_terms(&["a", "ueen"], true, FieldMask::All, false)],
+                    any: vec![],
+                    none: vec![],
+                    prefer: vec![],
+                    highlight: true,
+                },
+                ..Default::default()
+            },
+        ] {
+            let res = many.search(&req).unwrap();
+            let mut ids: Vec<u64> = res.hits.iter().map(|h| h.id).collect();
+            ids.sort_unstable();
+            match &req.query {
+                QueryKind::InfixTerms { needles, require_all: true, .. } if needles[0] == "a" => {
+                    assert_eq!(ids, [1, 2]);
+                    let h1 = res.hits.iter().find(|h| h.id == 1).unwrap();
+                    assert_eq!(
+                        h1.highlighted_title.as_deref(),
+                        Some("<mark>a</mark>.<mark>queen</mark>")
+                    );
+                }
+                QueryKind::InfixTerms { require_all: true, .. } => {
+                    assert_eq!(ids, [1]);
+                    assert_eq!(
+                        res.hits[0].snippet.as_deref(),
+                        Some("<mark>I</mark>-<mark>9</mark>")
+                    );
+                }
+                QueryKind::InfixTerms { require_all: false, .. } => {
+                    assert_eq!(ids, [1, 2, 3, 4, 5]);
+                }
+                QueryKind::Combined { .. } => {
+                    assert_eq!(ids, [1, 2]);
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
 }

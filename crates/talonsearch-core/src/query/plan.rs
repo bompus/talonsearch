@@ -122,7 +122,13 @@ fn patterns_in(query: &QueryKind, out: &mut Vec<(Asked, FieldMask)>) {
         QueryKind::Prefix { prefix, .. } => out.push((Asked::Start(lowercase(prefix)), fields)),
         QueryKind::Infix { needle, .. } => out.push((Asked::Inside(lowercase(needle)), fields)),
         QueryKind::InfixTerms { needles, .. } => {
-            out.extend(needles.iter().map(|n| (Asked::Inside(lowercase(n)), fields)));
+            out.extend(
+                needles
+                    .iter()
+                    .map(|n| lowercase(n))
+                    .filter(|n| n.len() >= 2)
+                    .map(|n| (Asked::Inside(n), fields)),
+            );
         }
         QueryKind::Fuzzy { term, max_dist, .. } => {
             out.push((Asked::Typo(lowercase(term), *max_dist), fields));
@@ -168,9 +174,16 @@ pub(super) fn stems_of_words(query: &QueryKind, schema: &IndexSchema, out: &mut 
         QueryKind::Prefix { prefix, prefer_exact: true, .. } => {
             out.extend(schema.synonyms.stems(&lowercase(prefix), analyzer));
         }
+        QueryKind::InfixTerms { needles, .. } => {
+            for needle in needles {
+                let lower = lowercase(needle);
+                if !lower.is_empty() && lower.len() < 2 {
+                    out.push(analyzer.stem_lower(&lower).into_owned());
+                }
+            }
+        }
         QueryKind::Prefix { .. }
         | QueryKind::Infix { .. }
-        | QueryKind::InfixTerms { .. }
         | QueryKind::Fuzzy { .. }
         | QueryKind::MatchAll => {}
     }
@@ -671,9 +684,18 @@ impl Planner<'_> {
                 let mut parts = Vec::new();
                 for needle in needles.iter().map(|n| lowercase(n)) {
                     if seen.insert(needle.clone()) {
-                        let (field_mask, highlight) = (*field_mask, false);
-                        let one = QueryKind::Infix { needle, field_mask, highlight };
-                        parts.push(self.plan_one(&one, scored, patterns, out));
+                        if needle.is_empty() {
+                            parts.push(Plan::Nothing);
+                        } else if needle.len() < 2 {
+                            let stem = self.analyzer.stem_lower(&needle).into_owned();
+                            let part = self.part(Look::Best, *field_mask, scored);
+                            let text = in_fields(*field_mask, &needle);
+                            parts.push(self.words(part, vec![stem], text, out));
+                        } else {
+                            let (field_mask, highlight) = (*field_mask, false);
+                            let one = QueryKind::Infix { needle, field_mask, highlight };
+                            parts.push(self.plan_one(&one, scored, patterns, out));
+                        }
                     }
                 }
                 if *require_all {

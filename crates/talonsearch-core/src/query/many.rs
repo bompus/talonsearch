@@ -308,15 +308,19 @@ fn stems_of_patterns(parts: &[Part<'_>], schema: &IndexSchema, query: &QueryKind
         }
         _ => (Vec::new(), false),
     };
+    let analyzer = Analyzer::new(schema.language);
     let patterns: Vec<Pattern<'_>> = match query {
         QueryKind::Prefix { .. } => vec![Pattern::Prefix(&words[0])],
-        QueryKind::Fuzzy { max_dist, .. } => vec![Pattern::Typo {
-            word: &words[0],
-            max_dist: *max_dist,
-            analyzer: Analyzer::new(schema.language),
-        }],
-        _ if together => words.iter().map(|w| Pattern::Parts(std::slice::from_ref(w))).collect(),
-        _ => vec![Pattern::Parts(&words)],
+        QueryKind::Infix { .. } => vec![Pattern::Parts(&words)],
+        QueryKind::Fuzzy { max_dist, .. } => {
+            vec![Pattern::Typo { word: &words[0], max_dist: *max_dist, analyzer }]
+        }
+        QueryKind::InfixTerms { .. } if together => words
+            .iter()
+            .map(|w| Pattern::InfixTerms { parts: std::slice::from_ref(w), analyzer })
+            .collect(),
+        QueryKind::InfixTerms { .. } => vec![Pattern::InfixTerms { parts: &words, analyzer }],
+        _ => Vec::new(),
     };
     let fields = query.field_mask();
     let Some(look) = parts.first().map(|p| Lookup::new(p.clock)) else { return Stems::default() };
@@ -329,6 +333,7 @@ fn stems_of_patterns(parts: &[Part<'_>], schema: &IndexSchema, query: &QueryKind
 /// is of, or nothing for other searches. The search itself takes the parts as one pattern.
 pub(super) fn parts_of_stems(
     parts: &[Part<'_>],
+    schema: &IndexSchema,
     req: &SearchRequest,
     needles: &[String],
     searched: &[Searched],
@@ -340,6 +345,7 @@ pub(super) fn parts_of_stems(
     if needles.len() < 2 || searched.is_empty() {
         return Vec::new();
     }
+    let analyzer = Analyzer::new(schema.language);
     // Where each stem is in the dictionary of each segment, in order. No huge word is marked by its stem.
     let known = searched.iter().enumerate().filter(|(_, s)| s.stem.len() <= STRETCH);
     let Some(ticks) = parts.first().map(|part| Ticks::new(part.clock)) else { return Vec::new() };
@@ -357,7 +363,7 @@ pub(super) fn parts_of_stems(
         let mut places = places.iter();
         let mut add = |at: usize| of[at] = of[at].min(number);
         for part in parts {
-            let pattern = Pattern::Parts(std::slice::from_ref(needle));
+            let pattern = Pattern::InfixTerms { parts: std::slice::from_ref(needle), analyzer };
             let (tids, in_memory) =
                 pattern.matches(part.segments, part.l0, field_mask, &Lookup::new(part.clock));
             for (tids, places) in tids.into_iter().zip(&mut places) {
@@ -546,7 +552,7 @@ pub(super) fn search(
             words.highlight_stems = words.pattern_stems.iter().map(|s| s.stem.clone()).collect();
         }
         words.parts_of_stems =
-            parts_of_stems(parts, req, &words.highlight_stems, &words.pattern_stems);
+            parts_of_stems(parts, schema, req, &words.highlight_stems, &words.pattern_stems);
     }
 
     let (mut total_hits, mut facets, mut own) = (0, None::<FacetCounts>, Vec::new());

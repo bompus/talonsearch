@@ -486,13 +486,16 @@ impl Wanted {
                 let mut parts: Vec<String> = needles.iter().map(|n| lowercase(n)).collect();
                 crate::sort::unstable(&mut parts);
                 parts.dedup();
-                if parts.is_empty() || *require_all && parts.iter().any(|n| n.len() < 2) {
+                if parts.is_empty() || *require_all && parts.iter().any(String::is_empty) {
                     return Self::Nothing;
                 }
                 let each: Vec<_> = if *require_all {
-                    parts.iter().map(|p| Pattern::Parts(std::slice::from_ref(p))).collect()
+                    parts
+                        .iter()
+                        .map(|p| Pattern::InfixTerms { parts: std::slice::from_ref(p), analyzer })
+                        .collect()
                 } else {
-                    vec![Pattern::Parts(&parts)]
+                    vec![Pattern::InfixTerms { parts: &parts, analyzer }]
                 };
                 expand(&each)
             }

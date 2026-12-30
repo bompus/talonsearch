@@ -1766,7 +1766,7 @@ fn rank(
             let mut seen = KeyedSet::default();
             let lowered: Vec<String> =
                 needles.iter().map(|n| lowercase(n)).filter(|n| seen.insert(n.clone())).collect();
-            if !lowered.is_empty() && (!*require_all || lowered.iter().all(|n| n.len() >= 2)) {
+            if !lowered.is_empty() && (!*require_all || lowered.iter().all(|n| !n.is_empty())) {
                 if !*require_all || lowered.len() == 1 {
                     execute_expanded_multi(
                         segments,
@@ -1785,7 +1785,7 @@ fn rank(
                         total_corpus_docs,
                         req.need_exact_total,
                         need_facets,
-                        Pattern::Parts(&lowered),
+                        Pattern::InfixTerms { parts: &lowered, analyzer },
                         &mut all_hits,
                         &mut total_hits,
                         &mut merged_facets,
@@ -1801,6 +1801,7 @@ fn rank(
                         weights,
                         bp,
                         &lowered,
+                        analyzer,
                         *field_mask,
                         &req.filter,
                         &exclude_stems,
@@ -1965,7 +1966,7 @@ fn rank(
     let parts_of_stems = if weights.is_some() || page.is_empty() {
         Vec::new()
     } else {
-        many::parts_of_stems(&[part], req, &highlight_stems, &pattern_stems)
+        many::parts_of_stems(&[part], schema, req, &highlight_stems, &pattern_stems)
     };
     let words = SearchedWords {
         idfs: term_idfs.or_else(|| weights.filter(|_| req.explain).map(|w| w.of(&highlight_stems))),
@@ -2710,6 +2711,7 @@ fn execute_infix_and_multi(
     weights: Option<&Weights>,
     bp: BitPacker4x,
     needles: &[String],
+    analyzer: Analyzer,
     field_mask: FieldMask,
     filter: &FilterSpec,
     exclude_stems: &[String],
@@ -2731,8 +2733,10 @@ fn execute_infix_and_multi(
     let look = Lookup::new(clock);
     let n = total_corpus_docs.max(1);
 
-    let patterns: Vec<Pattern<'_>> =
-        needles.iter().map(|part| Pattern::Parts(std::slice::from_ref(part))).collect();
+    let patterns: Vec<Pattern<'_>> = needles
+        .iter()
+        .map(|part| Pattern::InfixTerms { parts: std::slice::from_ref(part), analyzer })
+        .collect();
     let keep = stems_out.is_some();
     let mut expanded =
         (!single_clean || keep || filter.one_customer().is_some()).then(|| match weights {
