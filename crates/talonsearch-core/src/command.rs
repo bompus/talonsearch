@@ -511,9 +511,14 @@ pub fn run(engine: &TalonEngine, mapper: &DocMapper, raw: &str) -> Vec<u8> {
 /// in the same form.
 pub fn search_ids(engine: &TalonEngine, mapper: &DocMapper, raw: &str) -> Vec<u64> {
     let request = read_asked::<IdsRequest>(raw.as_bytes());
-    let error = match request.and_then(|r| r.into_search(mapper)) {
-        Ok((request, limit)) => {
-            match engine.search_ids(&request, limit).and_then(MatchingIds::into_packed) {
+    let error = match request.and_then(|r| r.into_search_with_scores(mapper)) {
+        Ok((request, limit, include_scores)) => {
+            let found = if include_scores {
+                engine.search_ids_scored(&request, limit)
+            } else {
+                engine.search_ids(&request, limit)
+            };
+            match found.and_then(MatchingIds::into_packed) {
                 Ok(ids) => return ids,
                 Err(e) => unanswered(e),
             }

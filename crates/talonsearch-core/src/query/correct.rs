@@ -319,8 +319,9 @@ fn without(
     #[cfg(not(target_family = "wasm"))]
     {
         let Part { segments, tombstones, clock, .. } = part;
+        let filter = part.filter_for(filter);
         let one = |(seg, deleted): (&Arc<MmapSegment>, &SegmentTombstones)| {
-            let allowed = resolve_filter_cached(seg, filter, &Ticks::new(clock));
+            let allowed = resolve_filter_cached(seg, &filter, &Ticks::new(clock));
             let (bitmap, range) = match &allowed {
                 Some(CachedFilter::Empty) => return deleted.clone(),
                 Some(CachedFilter::Bitmap(bm)) => (Some(bm.as_ref()), None),

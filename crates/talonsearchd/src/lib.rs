@@ -9,7 +9,7 @@ mod sites;
 #[cfg(test)]
 mod slow;
 
-pub use crate::ids::parse_http_ids_body;
+pub use crate::ids::{parse_http_ids_body, parse_http_ids_body_with_scores};
 use crate::lists::TooLong;
 use crate::place::{Patient, Place};
 pub use crate::sites::host_name;

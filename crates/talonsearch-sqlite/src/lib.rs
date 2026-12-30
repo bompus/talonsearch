@@ -302,6 +302,32 @@ fn read_filter_json(mapper: &DocMapper, raw: &str) -> Result<FilterSpec, String>
 /// `false` when no document passes both.
 fn merge_filter_spec(dst: &mut FilterSpec, src: FilterSpec) -> bool {
     dst.own.extend(src.own);
+    if let Some(ex) = src.exclude_ids {
+        let dst_ex = dst.exclude_ids.get_or_insert_with(Vec::new);
+        dst_ex.extend(ex);
+        dst_ex.sort_unstable();
+        dst_ex.dedup();
+    }
+    if let Some(ex_keys) = src.exclude_id_keys {
+        let dst_ex = dst.exclude_id_keys.get_or_insert_with(Vec::new);
+        dst_ex.extend(ex_keys);
+        dst_ex.sort_unstable();
+        dst_ex.dedup();
+    }
+    if let Some(ids) = src.ids {
+        let allowed = dst.ids.get_or_insert_with(|| ids.clone());
+        allowed.retain(|id| ids.contains(id));
+        if allowed.is_empty() {
+            return false;
+        }
+    }
+    if let Some(keys) = src.id_keys {
+        let allowed = dst.id_keys.get_or_insert_with(|| keys.clone());
+        allowed.retain(|k| keys.contains(k));
+        if allowed.is_empty() {
+            return false;
+        }
+    }
     let customer = src.tenant_id.map(|customer| vec![customer]);
     src.tenant_ids.or(customer).is_none_or(|only| narrow_customers(dst, only))
 }

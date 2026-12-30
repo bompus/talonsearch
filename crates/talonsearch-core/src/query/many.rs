@@ -499,9 +499,10 @@ pub(super) fn search(
         || matches!(req.query, QueryKind::MatchAll);
     let fetch_limit = limit.saturating_add(offset);
     let found = in_each(parts, parallel, |p| {
-        let recorder = req.profile.then(Recorder::new);
+        let req_p = p.request_for(req);
+        let recorder = req_p.profile.then(Recorder::new);
         let (mut ranked, to_count) = rank_and_match(
-            req,
+            &req_p,
             |req| {
                 let limit = if req.sort.is_empty() { fetch_limit } else { 0 };
                 rank(p, schema, req, Some(&weights), (0, limit), None, recorder.as_ref())
@@ -524,7 +525,8 @@ pub(super) fn search(
             let parts: Vec<_> =
                 only.map(|(&part, only)| Part { only: Some(only), ..part }).collect();
             let ranked = in_each(&parts, parallel, |part| {
-                (rank(part, schema, &scored, Some(&weights), (0, count), None, None), None)
+                let scored_p = part.request_for(&scored);
+                (rank(part, schema, &scored_p, Some(&weights), (0, count), None, None), None)
             });
             best(&parts, &ranked, SortBy::Relevance, 0, count)
         });

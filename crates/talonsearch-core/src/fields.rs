@@ -162,7 +162,7 @@ impl Role {
             .find(|by| seen.contains(by));
         if let Some(by) = by.filter(|_| role.is_id) {
             return Err(format!(
-                "cannot be the ID and `{by}`: `sort` takes the ID as it is, and for anything else send the value in a second field as well"
+                "cannot be the ID and `{by}`: `filter` and `sort` take the ID as it is, and for anything else send the value in a second field as well"
             ));
         }
         Ok(role)

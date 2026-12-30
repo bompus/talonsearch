@@ -18,7 +18,8 @@ final class JsonBatches
     ];
     private const IDS_OPTIONS = [
         'filter', 'exclude_terms', 'weights', 'allow_typos', 'strict_syntax', 'default_operator',
-        'prefix_last_term', 'include_private', 'limit', 'search_timeout_ms',
+        'prefix_last_term', 'include_private', 'include_scores', 'typed_words_first', 'limit',
+        'search_timeout_ms',
     ];
     private const COMPLETE_OPTIONS = ['limit', 'filter', 'include_private', 'search_timeout_ms'];
 

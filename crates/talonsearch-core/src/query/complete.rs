@@ -572,10 +572,11 @@ pub(crate) fn complete<'a>(
             .collect();
         let start =
             |&(at, seg, deleted): &((usize, usize), &'a Arc<MmapSegment>, &SegmentTombstones)| {
+                let part_filter = parts[at.0].filter_for(filter);
                 let mut words = Words::new(
                     at,
                     seg,
-                    allowed(seg, filter, deleted, &Ticks::new(clock)),
+                    allowed(seg, &part_filter, deleted, &Ticks::new(clock)),
                     &starts,
                     &short,
                     spelled,
@@ -595,7 +596,8 @@ pub(crate) fn complete<'a>(
     let ticks = &Ticks::new(clock);
     let mut all: KeyedMap<String, Known> = KeyedMap::default();
     for (p, part) in parts.iter().enumerate() {
-        for (stem, n, places) in in_memory(p, part, filter, &starts, &short) {
+        let part_filter = part.filter_for(filter);
+        for (stem, n, places) in in_memory(p, part, &part_filter, &starts, &short) {
             ticks.tick(1);
             all.entry(stem).or_default().add(n, places);
         }

@@ -116,10 +116,11 @@ fn sources<'a>(
 ) -> Vec<Source<'a>> {
     let mut all = Vec::new();
     for (part, matched) in parts.iter().zip(found) {
+        let others = part.filter_for(others);
         #[cfg(not(target_family = "wasm"))]
         for (at, docs) in &matched.segments {
             let seg = &part.segments[*at];
-            let docs = match resolve_filter_cached(seg, others, &Ticks::new(part.clock)) {
+            let docs = match resolve_filter_cached(seg, &others, &Ticks::new(part.clock)) {
                 None => Cow::Borrowed(docs),
                 Some(CachedFilter::Empty) => continue,
                 Some(CachedFilter::Range(first, last)) => {
@@ -136,7 +137,7 @@ fn sources<'a>(
             let slots = if others.is_empty() {
                 Cow::Borrowed(&matched.slots[..])
             } else {
-                Cow::Owned(part.l0.passing(&matched.slots, others, part.clock))
+                Cow::Owned(part.l0.passing(&matched.slots, &others, part.clock))
             };
             all.push(Source::Memory(part, slots));
         }

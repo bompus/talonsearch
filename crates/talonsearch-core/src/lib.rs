@@ -2395,6 +2395,21 @@ impl EngineCore {
         })
     }
 
+    /// Like [`Self::search_ids`], returning matching IDs ranked by descending BM25F relevance
+    /// together with a parallel `scores` array.
+    pub fn search_ids_scored(
+        &self,
+        req: &SearchRequest,
+        limit: Option<u64>,
+    ) -> std::io::Result<MatchingIds> {
+        let priv_eng = if req.include_private { self.private_engine()? } else { None };
+        let target: &Self = priv_eng.as_deref().map_or(self, |p| p);
+        whole(|| {
+            target.maybe_refresh_reader()?;
+            MatchingIds::find_scored(target, req, limit)
+        })
+    }
+
     /// The hits after the last page, and how to read those after them, if there are more.
     pub fn next_hits(
         &self,

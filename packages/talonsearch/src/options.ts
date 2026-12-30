@@ -87,6 +87,8 @@ const IDS = namesOf<IdsOptions>({
   default_operator: true,
   prefix_last_term: true,
   include_private: true,
+  include_scores: true,
+  typed_words_first: true,
   limit: true,
   search_timeout_ms: true,
 });

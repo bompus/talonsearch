@@ -185,9 +185,11 @@ impl<'a> SeveralIndexes<'a> {
     }
 
     fn parts<'b>(&'b self, now: &'b [Arc<EngineSnapshot>], clock: &'b Clock) -> Vec<Part<'b>> {
-        let part = |(name, s): (&&'b str, &'b Arc<EngineSnapshot>)| {
-            Part::new(Some(*name), &s.segments, &s.tombstones, &s.l0, clock)
-        };
-        self.names.iter().zip(now).map(part).collect()
+        let part =
+            |((name, engine), s): ((&&'b str, &&'a TalonEngine), &'b Arc<EngineSnapshot>)| {
+                Part::new(Some(*name), &s.segments, &s.tombstones, &s.l0, clock)
+                    .with_id_key(engine.mapper().id_key())
+            };
+        self.names.iter().zip(&self.engines).zip(now).map(part).collect()
     }
 }
