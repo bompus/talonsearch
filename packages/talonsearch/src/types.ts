@@ -22,6 +22,7 @@ type Word =
   | "code"
   | "text"
   | "html"
+  | "private"
   | "customer"
   | "filter"
   | "number"
@@ -355,6 +356,8 @@ interface SearchSettings {
   /** Turns a trailing plain word of `q` (at least 2 letters, with no trailing space) into a prefix search
    * that still ranks exact/stemmed matches ahead of prefix-only matches. */
   prefix_last_term?: boolean;
+  /** Opt in to searching `private` text fields (and including them in `include_docs` / `allow_typos` / `suggest_spelling`). */
+  include_private?: boolean;
 }
 
 /** How adjacent words in a text search (`q`) combine when no `AND`/`OR` operator is written. */
@@ -370,6 +373,8 @@ export type SearchRequest<L extends FieldList = FieldList> = FieldOptions<L> &
 export type CompleteOptions<L extends FieldList = FieldList> = Pick<FieldOptions<L>, "filter"> & {
   /** How many completions to return: 5 when left out, 20 at most. */
   limit?: number;
+  /** Opt in to completing words from `private` text fields as well. */
+  include_private?: boolean;
   /** As for a search. */
   search_timeout_ms?: number;
 };
@@ -387,6 +392,8 @@ export type IdsOptions<L extends FieldList = FieldList> = Pick<FieldOptions<L>, 
   default_operator?: DefaultOperator;
   /** As for a search as text. */
   prefix_last_term?: boolean;
+  /** Opt in to matching `private` text fields. */
+  include_private?: boolean;
   /** Return no more than this. With fewer IDs than `total_hits`, you do not have all of them. */
   limit?: number;
   /** As for a search. */

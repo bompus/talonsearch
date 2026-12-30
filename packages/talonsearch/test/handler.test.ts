@@ -637,6 +637,102 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     expect(badStructured.status).toBe(400);
   });
 
+  test("private text fields stay hidden from visitors and unlock only via authorize()", async () => {
+    const privDir = fs.mkdtempSync(path.join(os.tmpdir(), "talon-handler-priv-"));
+    const privIdx = TalonNativeIndex.createEmpty(privDir, {
+      schema: {
+        fields: {
+          id: "id",
+          name: "title",
+          notes: "text",
+          internal_notes: "private",
+        },
+      },
+    });
+    try {
+      privIdx.upsert({
+        id: 1,
+        name: "Blue Widget",
+        notes: "public outdoor widget",
+        internal_notes: "secret vendor alpha99",
+      });
+
+      const handler = createTalonHandler(privIdx, {
+        allowIncludeDocs: true,
+        authorize: (req) =>
+          req.headers.get("x-role") === "admin" ? { include_private: true } : {},
+      });
+
+      // Untrusted visitors cannot pass include_private in GET or POST.
+      expect(
+        (await handler(new Request("http://localhost/search?q=alpha99&include_private=true")))
+          .status,
+      ).toBe(400);
+      expect(
+        (
+          await handler(
+            new Request("http://localhost/search", {
+              method: "POST",
+              body: JSON.stringify({ q: "alpha99", include_private: true }),
+            }),
+          )
+        ).status,
+      ).toBe(400);
+
+      // Non-admin search misses private text and omits private fields from include_docs.
+      const pubMiss = (await (
+        await handler(new Request("http://localhost/search?q=alpha99"))
+      ).json()) as SearchResponse;
+      expect(pubMiss.hits).toEqual([]);
+
+      const pubDoc = (await (
+        await handler(new Request("http://localhost/search?q=widget&include_docs=true"))
+      ).json()) as SearchResponse<AnyDoc>;
+      expect(pubDoc.hits).toHaveLength(1);
+      expect(pubDoc.hits[0]?.doc).toEqual({
+        id: 1,
+        name: "Blue Widget",
+        notes: "public outdoor widget",
+      });
+
+      // Non-admin complete hides private vocabulary.
+      const pubComp = (await (
+        await handler(new Request("http://localhost/search?q=alpha&complete=1"))
+      ).json()) as { completions: string[] };
+      expect(pubComp.completions).toEqual([]);
+
+      // Admin authorized with { include_private: true } searches, hydrates, and completes private fields.
+      const adminHeaders = { "x-role": "admin" };
+      const privHit = (await (
+        await handler(
+          new Request(
+            "http://localhost/search?q=widget+alpha99&default_operator=and&include_docs=true",
+            {
+              headers: adminHeaders,
+            },
+          ),
+        )
+      ).json()) as SearchResponse<AnyDoc>;
+      expect(privHit.hits).toHaveLength(1);
+      expect(privHit.hits[0]?.doc).toEqual({
+        id: 1,
+        name: "Blue Widget",
+        notes: "public outdoor widget",
+        internal_notes: "secret vendor alpha99",
+      });
+
+      const privComp = (await (
+        await handler(
+          new Request("http://localhost/search?q=alpha&complete=1", { headers: adminHeaders }),
+        )
+      ).json()) as { completions: string[] };
+      expect(privComp.completions).toEqual(["alpha99"]);
+    } finally {
+      privIdx.close();
+      fs.rmSync(privDir, { recursive: true, force: true });
+    }
+  });
+
   test("highlights structured searches for part of a word", async () => {
     const handler = createTalonHandler(index);
     for (const query of [

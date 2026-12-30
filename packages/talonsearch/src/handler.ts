@@ -57,7 +57,10 @@ export interface TalonAuthorizeInput {
   limit: number;
 }
 
-export type TalonAuthorizeResult = Response | AnyDoc | { filter?: AnyDoc; limit?: number };
+export type TalonAuthorizeResult =
+  | Response
+  | AnyDoc
+  | { filter?: AnyDoc; limit?: number; include_private?: boolean };
 
 export interface TalonHandlerOptions {
   /** Maximum `limit` accepted from callers (default `100`). */
@@ -197,10 +200,12 @@ function mergeFilter(base: Filter, override: AnyDoc): Filter {
 
 function isFilterOverrideWrapper(value: AnyDoc): boolean {
   const keys = Object.keys(value);
-  const wrapperKeys = keys.filter((k) => k === "filter" || k === "limit").length;
+  const wrapperKeys = keys.filter(
+    (k) => k === "filter" || k === "limit" || k === "include_private",
+  ).length;
   if (wrapperKeys > 0 && wrapperKeys < keys.length) {
     throw new AuthorizeError(
-      "mixed filter fields with `filter` or `limit`; return { filter: {...}, limit }",
+      "mixed filter fields with `filter`, `limit`, or `include_private`; return { filter: {...}, limit, include_private }",
     );
   }
   return wrapperKeys > 0;
@@ -213,7 +218,9 @@ async function decide(
   input: TalonAuthorizeInput,
   defaultLimit: number,
   maxLimit: number,
-): Promise<Response | { filter: Filter; limit: number; decided: string[] }> {
+): Promise<
+  Response | { filter: Filter; limit: number; includePrivate: boolean; decided: string[] }
+> {
   const { filter: asked, limit: askedLimit } = input;
   try {
     const decision: unknown = await options.authorize?.(req, input);
@@ -242,7 +249,14 @@ async function decide(
         throw new AuthorizeError("returned a `limit` that is no integer >= 1");
       }
     }
-    return { filter, limit, decided };
+    let includePrivate = false;
+    if (wrapped && decision["include_private"] !== undefined) {
+      if (typeof decision["include_private"] !== "boolean") {
+        throw new AuthorizeError("returned `include_private` that is not a boolean");
+      }
+      includePrivate = decision["include_private"];
+    }
+    return { filter, limit, includePrivate, decided };
   } catch (err) {
     throw err instanceof AuthorizeError ? err : new AuthorizeError("failed", { cause: err });
   }
@@ -509,6 +523,7 @@ export function createTalonHandler(
         );
       }
 
+      let includePrivate = false;
       if (options.authorize) {
         const input = { query: simpleQuery, request: structuredReq, filter, limit };
         const decision = await decide(options, req, input, defaultLimit, maxLimit);
@@ -526,7 +541,7 @@ export function createTalonHandler(
           }
           return decision;
         }
-        ({ filter, limit, decided } = decision);
+        ({ filter, limit, includePrivate, decided } = decision);
       }
       // Its count would show what the filter of `authorize` hides.
       const hidden = shared.facets
@@ -540,10 +555,20 @@ export function createTalonHandler(
       }
 
       if (complete) {
-        const completions = await resolved.complete(simpleQuery ?? "", { limit, filter });
+        const completions = await resolved.complete(simpleQuery ?? "", {
+          limit,
+          filter,
+          ...(includePrivate ? { include_private: true } : {}),
+        });
         return jsonResponse(200, { completions }, corsOrigin);
       }
-      const opts = { ...shared, include_docs: includeDocs, filter, limit };
+      const opts = {
+        ...shared,
+        include_docs: includeDocs,
+        ...(includePrivate ? { include_private: true } : {}),
+        filter,
+        limit,
+      };
       const result =
         structuredReq !== undefined
           ? await resolved.searchStructured({ ...structuredReq, ...opts })

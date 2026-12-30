@@ -507,7 +507,7 @@ fn several_indexes_answer_as_one_with_their_segments() {
         several[3].upsert_batch_live(live).unwrap();
 
         let all = SeveralIndexes::new(NAMES.into_iter().zip(&several).collect()).unwrap();
-        let now = all.now().unwrap();
+        let now = all.now(false).unwrap();
         let segments: Vec<_> = now.iter().flat_map(|s| &s.segments).cloned().collect();
         let tombstones: Vec<_> = now.iter().flat_map(|s| &s.tombstones).cloned().collect();
         let l0: &L0Memtable = &now[3].l0;

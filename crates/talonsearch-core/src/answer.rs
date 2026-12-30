@@ -21,6 +21,7 @@ pub fn write_answer(out: &mut Vec<u8>, answer: &SearchResponse, mapper: &DocMapp
         similar_words,
         did_you_mean,
         no_hits,
+        include_private,
     } = answer;
     out.reserve(128 + hits.iter().map(room).sum::<usize>());
     out.extend_from_slice(b"{\"hits\":[");
@@ -28,7 +29,7 @@ pub fn write_answer(out: &mut Vec<u8>, answer: &SearchResponse, mapper: &DocMapp
         if i > 0 {
             out.push(b',');
         }
-        write_hit(out, hit, mapper);
+        write_hit(out, hit, mapper, *include_private);
     }
     write_number(out, "],\"total_hits\":", *total_hits);
     write_some(out, ",\"facets\":", counts.as_ref());
@@ -50,7 +51,7 @@ fn room(hit: &SearchHit) -> usize {
     64 + len(&hit.index) + len(&hit.key) + len(&hit.snippet) + len(&hit.highlighted_title) + doc
 }
 
-fn write_hit(out: &mut Vec<u8>, hit: &SearchHit, mapper: &DocMapper) {
+fn write_hit(out: &mut Vec<u8>, hit: &SearchHit, mapper: &DocMapper, include_private: bool) {
     let SearchHit { index, id, key, score, snippet, highlighted_title, doc, explanation } = hit;
     out.push(b'{');
     if let Some(index) = index {
@@ -71,7 +72,7 @@ fn write_hit(out: &mut Vec<u8>, hit: &SearchHit, mapper: &DocMapper) {
     }
     if let Some(doc) = doc {
         out.extend_from_slice(b",\"doc\":");
-        write_doc(out, doc, mapper);
+        write_doc(out, doc, mapper, include_private);
     }
     write_some(out, ",\"explanation\":", explanation.as_ref());
     out.push(b'}');
@@ -79,9 +80,9 @@ fn write_hit(out: &mut Vec<u8>, hit: &SearchHit, mapper: &DocMapper) {
 
 /// Apart from `write_hit`, as most hits have no document.
 #[inline(never)]
-fn write_doc(out: &mut Vec<u8>, doc: &DocInput, mapper: &DocMapper) {
+fn write_doc(out: &mut Vec<u8>, doc: &DocInput, mapper: &DocMapper, include_private: bool) {
     let start = out.len();
-    mapper.each_sent(doc, |_, name, sent| match sent {
+    mapper.each_sent_for(doc, include_private, |_, name, sent| match sent {
         Sent::Number(number) => write_number(out, name, number),
         Sent::Text(text) => write_text(out, name, text),
         Sent::Other { named: Some(named), .. } => {
@@ -284,6 +285,7 @@ mod tests {
                     not_searched: Vec::new(),
                 })
             }),
+            include_private: false,
         }
     }
 

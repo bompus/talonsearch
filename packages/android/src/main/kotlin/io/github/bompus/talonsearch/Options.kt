@@ -23,6 +23,8 @@ public sealed class MatchOptions {
 
     /** Turns a trailing plain word (at least 2 letters, no trailing space) into a prefix search that ranks exact matches first. */
     public var prefixLastTerm: Boolean = false
+    /** Opt in to searching `private` text fields and returning them in `includeDocs`. */
+    public var includePrivate: Boolean = false
 
     internal open fun toJson(): Map<String, Any?> =
         mapOf(
@@ -32,6 +34,7 @@ public sealed class MatchOptions {
             "allow_typos" to allowTypos,
             "strict_syntax" to strictSyntax,
             "prefix_last_term" to prefixLastTerm,
+            "include_private" to includePrivate,
         ) + listOfNotNull(
             defaultOperator?.let { "default_operator" to it },
             searchTimeoutMs?.let { "search_timeout_ms" to it },

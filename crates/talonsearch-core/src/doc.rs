@@ -464,6 +464,8 @@ pub struct SearchRequest {
     /// Gives hits in another order than relevance their scores too, which are 1 otherwise. For programs that
     /// read page by page, with [`first_hits`](crate::TalonEngine::first_hits).
     pub need_scores: bool,
+    /// Whether to include `private` text fields in matching, ranking, spelling, and `include_docs`.
+    pub include_private: bool,
     /// The most ms that the search can take. Then it is stopped with an error (see
     /// [`crate::is_search_timeout`]). 0 for no limit, and 2,000 when left out.
     pub search_timeout_ms: Option<u64>,
@@ -542,6 +544,7 @@ impl Default for SearchRequest {
             typed: None,
             only_doc: None,
             need_scores: false,
+            include_private: false,
             search_timeout_ms: None,
             deadline: None,
             refused: None,
@@ -620,6 +623,8 @@ pub struct CompleteRequest {
     pub q: String,
     pub filter: FilterSpec,
     pub limit: usize,
+    /// Whether to complete words from `private` text fields as well.
+    pub include_private: bool,
     /// As for a search.
     pub search_timeout_ms: Option<u64>,
     pub deadline: Option<Deadline>,
@@ -635,6 +640,7 @@ impl CompleteRequest {
             q: q.to_owned(),
             filter: FilterSpec::default(),
             limit: default_completions(),
+            include_private: false,
             search_timeout_ms: None,
             deadline: None,
         }
@@ -694,6 +700,8 @@ pub struct ParsedSearchRequest {
     /// Turns a trailing plain word of `query` (at least 2 letters, with no trailing space) into a
     /// prefix search that still ranks exact/stemmed matches ahead of prefix-only matches.
     pub prefix_last_term: bool,
+    /// Whether to include `private` text fields in matching, ranking, spelling, and `include_docs`.
+    pub include_private: bool,
     /// As in [`SearchRequest`].
     pub search_timeout_ms: Option<u64>,
 }
@@ -727,6 +735,7 @@ impl Default for ParsedSearchRequest {
             strict_syntax: false,
             default_operator: DefaultOperator::Or,
             prefix_last_term: false,
+            include_private: false,
             search_timeout_ms: None,
         }
     }
@@ -774,6 +783,7 @@ impl ParsedSearchRequest {
         req.allow_typos = self.allow_typos;
         req.typed_words_first = self.typed_words_first;
         req.suggest_spelling = self.suggest_spelling;
+        req.include_private = self.include_private;
         req.search_timeout_ms = self.search_timeout_ms;
         req.typed = self.suggest_spelling.then_some(self.query);
         if self.highlight {
@@ -895,6 +905,9 @@ pub struct SearchResponse {
     /// With `explain`, when the search found nothing: why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_hits: Option<Box<NoHits>>,
+    /// Whether the search opted into `private` fields (controls `hit.doc` serialization).
+    #[serde(skip)]
+    pub include_private: bool,
 }
 
 /// Why a search found nothing. All counts are of documents that its filter allows.

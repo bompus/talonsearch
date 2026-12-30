@@ -109,6 +109,11 @@ impl IndexSchema {
         self.fields == FieldList::default()
     }
 
+    /// Full-view schema with `private` fields indexed into `text`, for `include_private: true`.
+    pub(crate) fn full_view(&self) -> Self {
+        Self { fields: self.fields.with_private_searchable(), ..self.clone() }
+    }
+
     /// The first setting that differs in `other`, of those that a search or its answer depends on.
     pub fn differs_in(&self, other: &Self) -> Option<&'static str> {
         // Without `..`, so that a new setting is decided on here.

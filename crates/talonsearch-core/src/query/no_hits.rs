@@ -56,7 +56,9 @@ pub(super) fn explain(
     let not_searched = schema
         .fields
         .iter()
-        .filter(|(_, role)| role.group.is_none() && !role.is_id && !role.is_customer)
+        .filter(|(_, role)| {
+            role.group.is_none() && !role.is_id && !role.is_customer && !role.is_private
+        })
         .map(|(name, _)| name.to_owned())
         .collect();
 

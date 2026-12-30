@@ -1427,3 +1427,227 @@ fn prefix_last_term_ranks_exact_first_and_preserves_monotonicity() {
         "{nh_em:?}"
     );
 }
+
+#[test]
+fn private_text_fields_stay_isolated_unless_opted_in() {
+    use talonsearch_core::{
+        freeze, write_answer, CompleteBody, CompleteRequest, IdsRequest, IndexSchema, Mapped,
+        SearchBody, SeveralIndexes,
+    };
+
+    let dir = temp_dir("private_text_fields");
+    let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+        "fields": {
+            "id": "id",
+            "name": "title",
+            "notes": "text",
+            "internal_notes": "private",
+            "internal_html": "private html",
+            "sku": "code",
+            "tag": "filter"
+        }
+    }))
+    .unwrap();
+    let engine = TalonEngine::create_empty(&dir.0, schema.clone()).unwrap();
+    let raw_docs = [
+        serde_json::json!({
+            "id": 1,
+            "name": "Blue Widget",
+            "sku": "BW-100",
+            "notes": "durable outdoor plastic widget",
+            "internal_notes": "supplied by xylophonecorp margin secretalpha",
+            "internal_html": "<p>confidential <b>quasarnotes</b> memo</p>",
+            "tag": "hardware"
+        }),
+        serde_json::json!({
+            "id": 2,
+            "name": "Red Gasket",
+            "sku": "RG-200",
+            "notes": "rubber sealing gasket",
+            "internal_notes": "regular vendor",
+            "internal_html": "",
+            "tag": "hardware"
+        }),
+    ];
+    let docs: Vec<DocInput> = raw_docs
+        .iter()
+        .map(|v| engine.mapper().read_doc(v.as_object().unwrap()).unwrap())
+        .collect();
+    engine.upsert_batch_live(docs).unwrap();
+
+    let reader = TalonEngine::open_read_only_live(&dir.0).unwrap();
+
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        for target in [&engine, &reader] {
+            let ask = |body: serde_json::Value| -> serde_json::Value {
+                let parsed: SearchBody = serde_json::from_value(body).unwrap();
+                let req = parsed.into_search_request(target.mapper()).unwrap();
+                let resp = target.search(&req).unwrap();
+                let mut fast = Vec::new();
+                write_answer(&mut fast, &resp, target.mapper());
+                let from_fast = String::from_utf8(fast).unwrap();
+                let from_serde = serde_json::to_string(&Mapped {
+                    mapper: std::sync::Arc::clone(target.mapper()),
+                    inner: resp,
+                })
+                .unwrap();
+                assert_eq!(from_fast, from_serde, "write_answer and Mapped must agree");
+                serde_json::from_str(&from_fast).unwrap()
+            };
+
+            // 1. Default (public) search cannot match private text or private HTML.
+            let pub_miss = ask(serde_json::json!({
+                "q": "secretalpha",
+                "allow_typos": true,
+                "suggest_spelling": true,
+                "explain": true
+            }));
+            assert_eq!(pub_miss["hits"].as_array().unwrap().len(), 0, "flush={flush}");
+            assert!(pub_miss.get("did_you_mean").is_none());
+            assert!(pub_miss.get("similar_words").is_none());
+            // Public no_hits must not reveal private field names.
+            let not_searched = pub_miss["no_hits"]["not_searched"].as_array().unwrap();
+            assert!(
+                !not_searched.iter().any(|v| v == "internal_notes" || v == "internal_html"),
+                "no_hits leaked private field name: {not_searched:?}"
+            );
+
+            // 2. Public typo & spelling suggestion must not see private vocabulary.
+            let pub_typo = ask(serde_json::json!({
+                "q": "xylophonecorq",
+                "allow_typos": true,
+                "suggest_spelling": true
+            }));
+            assert_eq!(pub_typo["hits"].as_array().unwrap().len(), 0);
+            assert!(pub_typo.get("did_you_mean").is_none());
+            assert!(pub_typo.get("similar_words").is_none());
+
+            // 3. Public complete must not autocomplete private words.
+            let pub_comp = target.complete(&CompleteRequest::new("secretal")).unwrap();
+            assert!(pub_comp.completions.is_empty(), "public complete leaked: {pub_comp:?}");
+
+            // 4. Public include_docs omits private fields while preserving public fields.
+            let pub_hit = ask(serde_json::json!({ "q": "widget", "include_docs": true }));
+            assert_eq!(pub_hit["hits"][0]["id"], 1);
+            let pub_doc = pub_hit["hits"][0]["doc"].as_object().unwrap();
+            assert_eq!(pub_doc["notes"], "durable outdoor plastic widget");
+            assert!(!pub_doc.contains_key("internal_notes"));
+            assert!(!pub_doc.contains_key("internal_html"));
+
+            // 5. get_doc still returns the full stored document for backend ownership.
+            let stored = target.get_doc(1).unwrap().unwrap();
+            let stored_json = serde_json::to_value(Mapped {
+                mapper: std::sync::Arc::clone(target.mapper()),
+                inner: stored,
+            })
+            .unwrap();
+            assert_eq!(
+                stored_json["internal_notes"],
+                "supplied by xylophonecorp margin secretalpha"
+            );
+
+            // 6. Opt-in include_private: true matches private text, private HTML (stripped),
+            //    and cross-field AND (public + private), while keeping public `notes` intact.
+            let priv_and = ask(serde_json::json!({
+                "q": "widget secretalpha quasarnotes",
+                "default_operator": "and",
+                "include_private": true,
+                "include_docs": true,
+                "highlight": true
+            }));
+            assert_eq!(priv_and["hits"].as_array().unwrap().len(), 1, "flush={flush}");
+            assert_eq!(priv_and["hits"][0]["id"], 1);
+            let priv_doc = priv_and["hits"][0]["doc"].as_object().unwrap();
+            assert_eq!(priv_doc["notes"], "durable outdoor plastic widget");
+            assert_eq!(priv_doc["internal_notes"], "supplied by xylophonecorp margin secretalpha");
+            assert_eq!(priv_doc["internal_html"], "<p>confidential <b>quasarnotes</b> memo</p>");
+            assert!(priv_and["hits"][0]["snippet"]
+                .as_str()
+                .unwrap()
+                .contains("<mark>secretalpha</mark>"));
+
+            // 7. Opt-in include_private works for allow_typos, suggest_spelling, complete, search_ids.
+            let priv_typo = ask(serde_json::json!({
+                "q": "xylophonecorq",
+                "allow_typos": true,
+                "suggest_spelling": true,
+                "include_private": true
+            }));
+            assert_eq!(priv_typo["hits"][0]["id"], 1);
+            assert_eq!(priv_typo["did_you_mean"], "xylophonecorp");
+
+            let comp_body: CompleteBody = serde_json::from_value(serde_json::json!({
+                "q": "secretal",
+                "include_private": true
+            }))
+            .unwrap();
+            let priv_comp = target
+                .complete(&comp_body.into_complete_request(target.mapper()).unwrap())
+                .unwrap();
+            assert_eq!(priv_comp.completions, vec!["secretalpha"]);
+
+            let pub_ids: IdsRequest =
+                serde_json::from_value(serde_json::json!({ "q": "secretalpha" })).unwrap();
+            let (req_pub, lim) = pub_ids.into_search(target.mapper()).unwrap();
+            let mut buf = Vec::new();
+            target.search_ids(&req_pub, lim).unwrap().write_json(&mut buf, usize::MAX).unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+            assert_eq!(v["total_hits"], 0);
+
+            let priv_ids: IdsRequest = serde_json::from_value(serde_json::json!({
+                "q": "secretalpha",
+                "include_private": true
+            }))
+            .unwrap();
+            let (req_priv, lim) = priv_ids.into_search(target.mapper()).unwrap();
+            buf.clear();
+            target.search_ids(&req_priv, lim).unwrap().write_json(&mut buf, usize::MAX).unwrap();
+            let v: serde_json::Value = serde_json::from_slice(&buf).unwrap();
+            assert_eq!(v["total_hits"], 1);
+        }
+    }
+
+    // 8. SeveralIndexes respects include_private on search and complete.
+    let dir2 = temp_dir("private_text_fields_b");
+    let eng2 = TalonEngine::create_empty(&dir2.0, schema).unwrap();
+    let many = SeveralIndexes::new(vec![("a", &engine), ("b", &eng2)]).unwrap();
+    let req_pub: SearchBody =
+        serde_json::from_value(serde_json::json!({ "q": "secretalpha" })).unwrap();
+    assert!(many
+        .search(&req_pub.into_search_request(many.mapper()).unwrap())
+        .unwrap()
+        .hits
+        .is_empty());
+    let req_priv: SearchBody = serde_json::from_value(serde_json::json!({
+        "q": "secretalpha",
+        "include_private": true,
+        "include_docs": true
+    }))
+    .unwrap();
+    let found_many = many.search(&req_priv.into_search_request(many.mapper()).unwrap()).unwrap();
+    assert_eq!(found_many.hits.len(), 1);
+    assert_eq!(found_many.hits[0].doc.as_ref().unwrap().body, "durable outdoor plastic widget");
+
+    // 9. freeze() and foreign_file() handle private/ cleanly.
+    assert_eq!(talonsearch_core::foreign_file(&dir.0, false).unwrap(), None);
+    let frozen_dir = temp_dir("private_text_fields_frozen");
+    let frozen = freeze::freeze(&dir.0, &frozen_dir.0).unwrap();
+    assert_eq!(frozen.documents, 2);
+    assert!(frozen.files.iter().any(|p| p.starts_with("private")));
+
+    // 10. Deleting a document removes it from both public and private views.
+    engine.delete_live(1).unwrap();
+    let after_del: SearchBody = serde_json::from_value(serde_json::json!({
+        "q": "secretalpha",
+        "include_private": true
+    }))
+    .unwrap();
+    assert!(engine
+        .search(&after_del.into_search_request(engine.mapper()).unwrap())
+        .unwrap()
+        .hits
+        .is_empty());
+}

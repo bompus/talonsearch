@@ -68,3 +68,7 @@ createTalonHandler(
 ```
 
 A field that `authorize` filters by cannot be counted, because a count leaves out the filter on its own field and would show what is hidden.
+
+## Private text fields
+
+Fields marked `private` or `private html` in the schema are never searched, completed, or returned by default, and visitors cannot pass `include_private` in query strings or POST bodies. To unlock them for privileged roles, return `{ filter: ..., include_private: true }` from `authorize`.

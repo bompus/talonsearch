@@ -624,7 +624,7 @@ impl DocMapper {
     ) -> Result<DocInput, String> {
         try_parse_extra(&doc.extra)
             .ok_or("its stored fields cannot be read, so an update would lose them; send the whole document")?;
-        let Ok(Value::Object(mut whole)) = serde_json::to_value(Written(self, doc)) else {
+        let Ok(Value::Object(mut whole)) = serde_json::to_value(Written(self, doc, true)) else {
             return Err("the document cannot be read".to_owned());
         };
         whole.extend(row.into_iter().map(|(name, v)| (name.clone(), v.clone())));
@@ -859,12 +859,55 @@ impl DocMapper {
         is_whole.then_some(Sent::Text(text))
     }
 
+    /// Whether the schema defines any `private` text fields.
+    pub fn has_private(&self) -> bool {
+        self.fields.has_private()
+    }
+
+    /// Derives the companion full-view document by appending all `private` text fields (stripping
+    /// HTML when declared `private html`) onto `body`.
+    pub(crate) fn doc_with_private(&self, doc: &DocInput) -> DocInput {
+        let mut out = doc.clone();
+        if !self.fields.has_private() || doc.extra.is_empty() {
+            return out;
+        }
+        let mut extra_texts: Vec<String> = Vec::new();
+        for (name, role) in self.fields.private_fields() {
+            let val = self.value_of(doc, name);
+            if let Ok(text) = text_of(name, &val, role.is_html) {
+                if !text.is_empty() {
+                    extra_texts.push(text);
+                }
+            }
+        }
+        if !extra_texts.is_empty() {
+            if !out.body.is_empty() {
+                out.body.push('\n');
+            }
+            for (i, text) in extra_texts.iter().enumerate() {
+                if i > 0 {
+                    out.body.push('\n');
+                }
+                out.body.push_str(text);
+            }
+        }
+        out
+    }
+
     /// Calls `each` with every value of a document as it was sent, in the order of the list, and with the JSON of
-    /// its name and the colon.
-    pub(crate) fn each_sent(&self, doc: &DocInput, mut each: impl FnMut(&str, &str, Sent<'_>)) {
+    /// its name and the colon, omitting `private` fields when `include_private` is `false`.
+    pub(crate) fn each_sent_for(
+        &self,
+        doc: &DocInput,
+        include_private: bool,
+        mut each: impl FnMut(&str, &str, Sent<'_>),
+    ) {
         let mut places = [(0, 0); FEW_FIELDS];
         let all = self.kept_places(&doc.extra, &mut places).is_none().then(|| Kept::of(doc));
         for (at, ((name, role), json)) in self.fields.iter().zip(&self.names).enumerate() {
+            if role.is_private && !include_private {
+                continue;
+            }
             let kept = match &all {
                 Some(all) => all.get(name),
                 None => places.get(at).filter(|(_, end)| *end > 0).map(|&(start, end)| {
@@ -1616,14 +1659,14 @@ pub struct Mapped<T> {
 }
 
 /// A document as its caller sent it.
-struct Written<'a>(&'a DocMapper, &'a DocInput);
+struct Written<'a>(&'a DocMapper, &'a DocInput, bool);
 
 impl Serialize for Written<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        let Self(mapper, doc) = self;
+        let Self(mapper, doc, include_private) = *self;
         let mut out = s.serialize_map(None)?;
         let mut result = Ok(());
-        mapper.each_sent(doc, |name, _, sent| {
+        mapper.each_sent_for(doc, include_private, |name, _, sent| {
             if result.is_ok() {
                 result = out.serialize_entry(name, &sent);
             }
@@ -1686,30 +1729,30 @@ impl Serialize for Sent<'_> {
 
 impl Serialize for Mapped<&DocInput> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        Written(&self.mapper, self.inner).serialize(s)
+        Written(&self.mapper, self.inner, true).serialize(s)
     }
 }
 
 impl Serialize for Mapped<DocInput> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        Written(&self.mapper, &self.inner).serialize(s)
+        Written(&self.mapper, &self.inner, true).serialize(s)
     }
 }
 
 impl Serialize for Mapped<Vec<Option<DocInput>>> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        s.collect_seq(self.inner.iter().map(|d| d.as_ref().map(|d| Written(&self.mapper, d))))
+        s.collect_seq(self.inner.iter().map(|d| d.as_ref().map(|d| Written(&self.mapper, d, true))))
     }
 }
 
-struct MappedHits<'a>(&'a DocMapper, &'a [SearchHit]);
+struct MappedHits<'a>(&'a DocMapper, &'a [SearchHit], bool);
 
 impl Serialize for MappedHits<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        struct Hit<'a>(&'a DocMapper, &'a SearchHit);
+        struct Hit<'a>(&'a DocMapper, &'a SearchHit, bool);
         impl Serialize for Hit<'_> {
             fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-                let Self(mapper, h) = self;
+                let Self(mapper, h, include_private) = *self;
                 let mut m = s.serialize_map(None)?;
                 if let Some(index) = &h.index {
                     m.serialize_entry("index", index)?;
@@ -1726,7 +1769,7 @@ impl Serialize for MappedHits<'_> {
                     m.serialize_entry("highlighted_title", title)?;
                 }
                 if let Some(doc) = &h.doc {
-                    m.serialize_entry("doc", &Written(mapper, doc))?;
+                    m.serialize_entry("doc", &Written(mapper, doc, include_private))?;
                 }
                 if let Some(ex) = &h.explanation {
                     m.serialize_entry("explanation", ex)?;
@@ -1736,7 +1779,7 @@ impl Serialize for MappedHits<'_> {
         }
         let mut seq = s.serialize_seq(Some(self.1.len()))?;
         for h in self.1 {
-            seq.serialize_element(&Hit(self.0, h))?;
+            seq.serialize_element(&Hit(self.0, h, self.2))?;
         }
         seq.end()
     }
@@ -1745,7 +1788,10 @@ impl Serialize for MappedHits<'_> {
 impl Serialize for Mapped<SearchResponse> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut m = s.serialize_map(None)?;
-        m.serialize_entry("hits", &MappedHits(&self.mapper, &self.inner.hits))?;
+        m.serialize_entry(
+            "hits",
+            &MappedHits(&self.mapper, &self.inner.hits, self.inner.include_private),
+        )?;
         m.serialize_entry("total_hits", &self.inner.total_hits)?;
         if let Some(counts) = &self.inner.counts {
             m.serialize_entry("facets", counts)?;
@@ -1798,7 +1844,7 @@ mod tests {
             extra: format!(r#"{{{},"f0":2}}"#, pairs.join(",")),
             ..Default::default()
         };
-        let written = serde_json::to_string(&Written(&mapper, &doc)).unwrap();
+        let written = serde_json::to_string(&Written(&mapper, &doc, true)).unwrap();
         assert!(written.starts_with(r#"{"id":3,"f0":2,"f1":1,"f2":1,"#));
         assert_eq!(mapper.value_of(&doc, "f63"), 1);
     }
@@ -1986,7 +2032,7 @@ mod tests {
 
     fn json(docs: &[DocInput]) -> String {
         let mapper = DocMapper::new(&IndexSchema::default());
-        let docs: Vec<_> = docs.iter().map(|doc| Written(&mapper, doc)).collect();
+        let docs: Vec<_> = docs.iter().map(|doc| Written(&mapper, doc, true)).collect();
         serde_json::to_string(&docs).unwrap()
     }
 

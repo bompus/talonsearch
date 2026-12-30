@@ -104,6 +104,8 @@ pub struct SearchBody {
     #[serde(default)]
     prefix_last_term: bool,
     #[serde(default)]
+    include_private: bool,
+    #[serde(default)]
     search_timeout_ms: Option<u64>,
 }
 
@@ -154,6 +156,7 @@ impl SearchBody {
                     allow_typos: self.allow_typos,
                     typed_words_first: self.typed_words_first,
                     suggest_spelling: self.suggest_spelling,
+                    include_private: self.include_private,
                     search_timeout_ms: self.search_timeout_ms,
                     ..SearchRequest::default()
                 };
@@ -193,6 +196,7 @@ impl SearchBody {
             strict_syntax: self.strict_syntax,
             default_operator: self.default_operator,
             prefix_last_term: self.prefix_last_term,
+            include_private: self.include_private,
             search_timeout_ms: self.search_timeout_ms,
             ..ParsedSearchRequest::default()
         }
@@ -213,6 +217,8 @@ pub struct CompleteBody {
     #[serde(default)]
     unset_filters: Vec<String>,
     #[serde(default)]
+    include_private: bool,
+    #[serde(default)]
     search_timeout_ms: Option<u64>,
 }
 
@@ -223,6 +229,11 @@ impl CompleteBody {
         let filter = mapper.read_filter(self.filter)?;
         let asked = CompleteRequest { filter, ..CompleteRequest::new(&self.q) };
         let search_timeout_ms = self.search_timeout_ms;
-        Ok(CompleteRequest { limit: self.limit.unwrap_or(asked.limit), search_timeout_ms, ..asked })
+        Ok(CompleteRequest {
+            limit: self.limit.unwrap_or(asked.limit),
+            include_private: self.include_private,
+            search_timeout_ms,
+            ..asked
+        })
     }
 }

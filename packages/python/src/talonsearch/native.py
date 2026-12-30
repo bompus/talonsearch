@@ -365,6 +365,7 @@ class TalonNativeIndex:
         strict_syntax: bool = False,
         default_operator: str | None = None,
         prefix_last_term: bool = False,
+        include_private: bool = False,
         search_timeout_ms: int | None = None,
     ) -> dict[str, Any]:
         """Search as text.
@@ -401,6 +402,7 @@ class TalonNativeIndex:
             "strict_syntax": strict_syntax or None,
             "default_operator": default_operator,
             "prefix_last_term": prefix_last_term or None,
+            "include_private": include_private or None,
         }
         given = {name: value for name, value in others.items() if value is not None}
         # The other way says what is wrong with a switch that is neither.
@@ -472,6 +474,7 @@ class TalonNativeIndex:
         *,
         limit: int | None = None,
         filter: dict[str, Any] | None = None,
+        include_private: bool = False,
         search_timeout_ms: int | None = None,
     ) -> list[str]:
         """Complete the last word of a search while someone types it.
@@ -483,6 +486,7 @@ class TalonNativeIndex:
             "q": query,
             "limit": limit,
             "filter": filter,
+            "include_private": include_private or None,
             "search_timeout_ms": search_timeout_ms,
         }
         return self._exec_json({k: v for k, v in cmd.items() if v is not None})["completions"]
@@ -507,10 +511,16 @@ class TalonNativeIndex:
         *,
         limit: int | None = None,
         filter: dict[str, Any] | None = None,
+        include_private: bool = False,
         search_timeout_ms: int | None = None,
     ) -> list[str]:
         """Complete the last word of a search from several open indexes. See ``complete``."""
-        options = {"limit": limit, "filter": filter, "search_timeout_ms": search_timeout_ms}
+        options = {
+            "limit": limit,
+            "filter": filter,
+            "include_private": include_private or None,
+            "search_timeout_ms": search_timeout_ms,
+        }
         request = several_request(query, options)
         return TalonNativeIndex._exec_several(indexes, {"op": "complete", **request})["completions"]
 
@@ -554,6 +564,7 @@ class TalonNativeIndex:
         strict_syntax: bool = False,
         default_operator: str | None = None,
         prefix_last_term: bool = False,
+        include_private: bool = False,
         limit: int | None = None,
         search_timeout_ms: int | None = None,
     ) -> dict[str, Any]:
@@ -572,6 +583,7 @@ class TalonNativeIndex:
             strict_syntax,
             default_operator,
             prefix_last_term,
+            include_private,
             limit,
             search_timeout_ms,
         )

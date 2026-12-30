@@ -13,9 +13,9 @@ use std::fmt;
 /// Fields that an index can have.
 pub const MAX_FIELDS: usize = 1024;
 
-const WORDS: [&str; 11] = [
-    "id", "text_id", "title", "code", "text", "html", "customer", "filter", "number", "date",
-    "keep",
+const WORDS: [&str; 12] = [
+    "id", "text_id", "title", "code", "text", "html", "private", "customer", "filter", "number",
+    "date", "keep",
 ];
 
 /// The words of a field are searched together with those of the others in its group.
@@ -55,6 +55,9 @@ pub(crate) struct Role {
     pub(crate) is_customer: bool,
     pub(crate) group: Option<Group>,
     pub(crate) is_html: bool,
+    /// Role-scoped text field: excluded from default search, `allow_typos`, `did_you_mean`,
+    /// `complete`, and public `include_docs` unless the request opts in with `include_private`.
+    pub(crate) is_private: bool,
     /// Of a field to filter, count and sort by.
     pub(crate) kind: Option<FieldKind>,
     weight: Option<f32>,
@@ -79,6 +82,7 @@ impl Role {
                     (role.is_id, role.has_text_ids) = (true, word == "text_id");
                 }
                 "html" => role.is_html = true,
+                "private" => role.is_private = true,
                 "keep" => {}
                 "title" | "code" | "text" => {
                     let group = Group::ALL.into_iter().find(|group| group.word() == word);
@@ -118,10 +122,31 @@ impl Role {
         if seen.contains(&"keep") && seen.len() > 1 {
             return Err("is returned anyway, so leave out `keep`".to_owned());
         }
+        if role.is_private {
+            if let Some(other) = role.group {
+                return Err(format!("is `private` or `{}`, not both", other.word()));
+            }
+            if role.is_id {
+                return Err("cannot be `private` and the ID".to_owned());
+            }
+            if role.is_customer {
+                return Err("cannot be `private` and `customer`".to_owned());
+            }
+            if let Some(kind) = role.kind {
+                let word = match kind {
+                    FieldKind::Text => "filter",
+                    FieldKind::Number => "number",
+                    FieldKind::Date => "date",
+                };
+                return Err(format!(
+                    "cannot be `private` and `{word}`: a filter field can be filtered or counted by any search"
+                ));
+            }
+        }
         if role.is_html && role.kind.is_some() {
             return Err("cannot be `html` and one to filter by: a filter compares the value as it was sent, with its tags".to_owned());
         }
-        if role.is_html && role.group.is_none() {
+        if role.is_html && role.group.is_none() && !role.is_private {
             role.group = Some(Group::Text);
         }
         if role.is_customer && role.group.is_some() {
@@ -152,6 +177,7 @@ impl Role {
         let group = self.group.filter(|group| !(self.is_html && *group == Group::Text));
         let words: Vec<&str> = [
             self.is_id.then_some(if self.has_text_ids { "text_id" } else { "id" }),
+            self.is_private.then_some("private"),
             group.map(Group::word),
             self.is_html.then_some("html"),
             self.is_customer.then_some("customer"),
@@ -196,6 +222,7 @@ impl PartialEq for FieldList {
         self.list.len() == other.list.len()
             && self.list.iter().all(|(name, role)| other.role(name) == Some(role))
             && Group::ALL.into_iter().all(|group| self.group(group).eq(other.group(group)))
+            && self.private_fields().eq(other.private_fields())
             && self.disk_names().eq(other.disk_names())
     }
 }
@@ -354,6 +381,34 @@ impl FieldList {
     pub(crate) fn group(&self, group: Group) -> impl Iterator<Item = (&str, &Role)> {
         self.iter().filter(move |(_, role)| role.group == Some(group))
     }
+
+    /// Whether the schema defines any `private` text fields.
+    pub fn has_private(&self) -> bool {
+        self.list.iter().any(|(_, role)| role.is_private)
+    }
+
+    /// The `private` text fields in schema order.
+    pub(crate) fn private_fields(&self) -> impl Iterator<Item = (&str, &Role)> {
+        self.iter().filter(|(_, role)| role.is_private)
+    }
+
+    /// A copy of this field list with `private` fields promoted into `Group::Text`, for the
+    /// companion full-view index used by `include_private: true` searches.
+    pub(crate) fn with_private_searchable(&self) -> Self {
+        let list = self
+            .list
+            .iter()
+            .map(|(name, role)| {
+                let mut role = role.clone();
+                if role.is_private {
+                    role.is_private = false;
+                    role.group = Some(Group::Text);
+                }
+                (name.clone(), role)
+            })
+            .collect();
+        Self { list, own: self.own.clone(), weights: self.weights, is_given: self.is_given }
+    }
 }
 
 impl Serialize for FieldList {
@@ -440,6 +495,11 @@ fn read_role(name: &str, given: &Value) -> Result<Role, String> {
         wrong(why + &hint)
     })?;
     if let Some(weight) = weight {
+        if role.is_private {
+            return Err(wrong(
+                "has a `weight`, but `private` shares the weight of `text`".to_owned(),
+            ));
+        }
         if role.group.is_none() {
             return Err(wrong("has a `weight`, but is not searched".to_owned()));
         }
@@ -476,6 +536,10 @@ mod tests {
                 r#"{"id":"id","name":{"is":"title","weight":5}}"#,
                 r#"{"id":"id","name":{"is":"title","weight":5.0}}"#,
             ),
+            (
+                r#"{"id":"id","notes":"private","rich":"html private"}"#,
+                r#"{"id":"id","notes":"private","rich":"private html"}"#,
+            ),
         ] {
             let list = read(given).unwrap();
             assert_eq!(serde_json::to_string(&list).unwrap(), written);
@@ -509,7 +573,7 @@ mod tests {
     #[test]
     fn what_cannot_be_is_refused_by_the_name_of_the_field() {
         for (given, wanted) in [
-            (r#"{"price":"numbr"}"#, "`fields.price` `numbr` is not one of id, text_id, title, code, text, html, customer, filter, number, date, keep; did you mean `number`?"),
+            (r#"{"price":"numbr"}"#, "`fields.price` `numbr` is not one of id, text_id, title, code, text, html, private, customer, filter, number, date, keep; did you mean `number`?"),
             (r#"{"price":"filter number"}"#, "`fields.price` is `filter` or `number`, not both"),
             (r#"{"a":"title text"}"#, "`fields.a` is `title` or `text`, not both"),
             (r#"{"a":"text text"}"#, "`fields.a` has `text` twice"),
@@ -552,6 +616,11 @@ mod tests {
             (r#"{"a":{"is":"html","weight":1e-60}}"#, "needs a `weight` above 0"),
             (r#"{"a":{"is":"keep","weight":1}}"#, "has a `weight`, but is not searched"),
             (r#"{"a":{"is":"text","weight":1},"b":{"is":"html","weight":2}}"#, "`a` and `b` are both `text`, and fields of one word share a weight"),
+            (r#"{"a":"private text"}"#, "`fields.a` is `private` or `text`, not both"),
+            (r#"{"a":"private filter"}"#, "`fields.a` cannot be `private` and `filter`"),
+            (r#"{"a":"private id"}"#, "`fields.a` cannot be `private` and the ID"),
+            (r#"{"a":"private customer"}"#, "`fields.a` cannot be `private` and `customer`"),
+            (r#"{"a":{"is":"private","weight":2}}"#, "`fields.a` has a `weight`, but `private` shares the weight of `text`"),
             (r#"["name"]"#, "`fields` as an object such as"),
         ] {
             let error = read(given).unwrap_err();

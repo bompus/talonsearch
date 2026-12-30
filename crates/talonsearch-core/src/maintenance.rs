@@ -414,7 +414,11 @@ impl EngineCore {
 
     /// Moves the documents in memory into a new segment. Writes made meanwhile stay in memory.
     pub fn flush_l0(&self, num_threads: usize) -> io::Result<Option<SegmentMeta>> {
-        self.flush(num_threads).map(|(_, meta)| meta)
+        let meta = self.flush(num_threads).map(|(_, meta)| meta)?;
+        if let Some(priv_eng) = &self.private {
+            let _ = priv_eng.flush_l0(num_threads)?;
+        }
+        Ok(meta)
     }
 
     /// `flush_l0`, and whether there was anything to do.
@@ -760,10 +764,15 @@ impl EngineCore {
         let flushed = self.flush_l0(num_threads)?;
         let cur = self.snap.load_full();
         let picked = merge_candidates(&cur, usize::from(flushed.is_some()));
+        if !picked.is_empty() {
+            self.merge(cur, &picked, num_threads)?;
+        }
+        if let Some(priv_eng) = &self.private {
+            let _ = priv_eng.compact_tiered(num_threads)?;
+        }
         if picked.is_empty() {
             return Ok(flushed);
         }
-        self.merge(cur, &picked, num_threads)?;
         Ok(Some(self.snap.load().meta.clone()))
     }
 
@@ -784,6 +793,9 @@ impl EngineCore {
         {
             let all: Vec<usize> = (0..cur.segments.len()).collect();
             self.merge(cur, &all, num_threads)?;
+        }
+        if let Some(priv_eng) = &self.private {
+            let _ = priv_eng.compact(num_threads)?;
         }
         Ok(self.snap.load().meta.clone())
     }
@@ -952,6 +964,9 @@ impl EngineCore {
     /// Refuses writes from now on, and returns once nothing writes to the index's directory any
     /// more. Searches keep working. Call it before deleting the directory.
     pub fn close(&self) {
+        if let Some(priv_eng) = &self.private {
+            priv_eng.close();
+        }
         self.stop_maintenance();
         // Whoever held one of these has finished. Whoever takes one later is refused.
         drop(self.maintenance.merge_lock.lock());
@@ -964,6 +979,9 @@ impl EngineCore {
     /// Stops the background jobs and waits for them. Work in progress is abandoned; the WAL still
     /// has the documents.
     pub(crate) fn stop_maintenance(&self) {
+        if let Some(priv_eng) = &self.private {
+            priv_eng.stop_maintenance();
+        }
         self.maintenance.closing.store(true, Ordering::Release);
         for job in [Job::Flush, Job::Merge] {
             let thread = self.worker(job).state.lock().thread.take();

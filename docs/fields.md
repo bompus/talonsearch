@@ -23,22 +23,23 @@ products.search("mug", { filter: { shop: 7, price: { max: 20 } }, sort: ["-added
 
 ## The words
 
-| Word       | What the field is                                                                                          |
-| ---------- | ---------------------------------------------------------------------------------------------------------- |
-| `id`       | What identifies a document: a whole number. Only needed when the field is not called `id`                  |
-| `text_id`  | The same, but a text, such as a UUID or a slug                                                             |
-| `title`    | Searched, and counts most. Results can show it whole, with its matches marked                              |
-| `code`     | Searched, and counts nearly as much: a SKU, an email address, a path                                       |
-| `text`     | Searched. Snippets come from it                                                                            |
-| `html`     | The same as `text`, for [text with tags](#fields-that-hold-html)                                           |
-| `customer` | Keeps [customers who share an index](#customers-who-share-an-index) apart: a whole number, 0 to 4294967295 |
-| `filter`   | A text or a yes/no to filter, count and sort by: a brand, a status, tags                                   |
-| `number`   | The same for numbers, with ranges                                                                          |
-| `date`     | The same for dates, with ranges and counts for each month                                                  |
-| `keep`     | Only returned with the results: an image, a link                                                           |
+| Word       | What the field is                                                                                                                                                                             |
+| ---------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `id`       | What identifies a document: a whole number. Only needed when the field is not called `id`                                                                                                     |
+| `text_id`  | The same, but a text, such as a UUID or a slug                                                                                                                                                |
+| `title`    | Searched, and counts most. Results can show it whole, with its matches marked                                                                                                                 |
+| `code`     | Searched, and counts nearly as much: a SKU, an email address, a path                                                                                                                          |
+| `text`     | Searched. Snippets come from it                                                                                                                                                               |
+| `html`     | The same as `text`, for [text with tags](#fields-that-hold-html)                                                                                                                              |
+| `private`  | Role-scoped text field: excluded from default search, `allow_typos`, `did_you_mean`, `complete`, and public `include_docs` unless `include_private: true` is passed (supports `private html`) |
+| `customer` | Keeps [customers who share an index](#customers-who-share-an-index) apart: a whole number, 0 to 4294967295                                                                                    |
+| `filter`   | A text or a yes/no to filter, count and sort by: a brand, a status, tags                                                                                                                      |
+| `number`   | The same for numbers, with ranges                                                                                                                                                             |
+| `date`     | The same for dates, with ranges and counts for each month                                                                                                                                     |
+| `keep`     | Only returned with the results: an image, a link                                                                                                                                              |
 
 - **Several words,** in any order: `"brand": "text filter"` is searched and filtered, `"name": "title html"` is a title with tags, and `"sku": "text_id code"` can be found by its ID.
-- **What goes together:** at most one of `title`, `code` and `text`, and at most one of `filter`, `number` and `date`. A field to filter by cannot be `html`. The ID can be a `title` or a `code` too, but no `html`, and `customer` stands alone. An error says what does not go together. To use a value in two such ways, send it in two fields.
+- **What goes together:** at most one of `title`, `code` and `text`, and at most one of `filter`, `number` and `date`. A field to filter by cannot be `html`. `private` stands apart from `title`, `code`, `text`, `id`, `customer`, and filter fields, and pairs only with `html` (`"private html"`). The ID can be a `title` or a `code` too, but no `html`, and `customer` stands alone. An error says what does not go together. To use a value in two such ways, send it in two fields.
 - **Several fields** can have the same word. Their texts are searched together, in the order of the list, and each comes back by itself. Only one field is the ID, and at most one the customer.
 - **Lists:** a field can have one value or a list, whatever its word is: `"tags": ["hiking", "gear"]`.
 - **Every field comes back as you sent it,** with `include_docs: true`, `getDoc` and the rest, and a `null` as `null`. `keep` is only for a field that is nothing else.

@@ -384,7 +384,7 @@ fn aggregate_meta(segments: &[Arc<MmapSegment>], tombstones: &[SegmentTombstones
 pub fn is_index_file(name: &str) -> bool {
     // Only the files replaced in one step are first written under a temporary name.
     let whole = name.strip_suffix(".tmp").unwrap_or(name);
-    matches!(name, "writer.lock" | "state.shm")
+    matches!(name, "writer.lock" | "state.shm" | "private")
         || matches!(name, "l0.wal.locked.tmp" | memtable::LOG_AGAIN)
         || matches!(whole, "manifest.json" | "schema.json" | "l0.wal")
         || is_segment_name(name)
@@ -394,21 +394,38 @@ pub fn is_index_file(name: &str) -> bool {
 /// `true` when `name`, with `/` between its parts, is a file of an index: one at the top of its
 /// directory, or one in a segment.
 pub fn is_file_of_index(name: &str) -> bool {
+    if let Some(rest) = name.strip_prefix("private/") {
+        return !rest.starts_with("private/") && is_file_of_index(rest);
+    }
     match name.split_once('/') {
         Some((dir, file)) => is_segment_name(dir) && segment::SEGMENT_FILES.contains(&file),
-        None => is_index_file(name) && !is_segment_name(name),
+        None => is_index_file(name) && !is_segment_name(name) && name != "private",
     }
 }
 
 /// The first file in an index directory that the engine did not write. `partial` is for a directory
 /// that copying or deleting may have left with some of an index's files.
 pub fn foreign_file(dir: &Path, partial: bool) -> std::io::Result<Option<PathBuf>> {
+    foreign_file_inner(dir, partial, true)
+}
+
+fn foreign_file_inner(
+    dir: &Path,
+    partial: bool,
+    allow_private: bool,
+) -> std::io::Result<Option<PathBuf>> {
     for e in fs::read_dir(dir)? {
         let e = e?;
         let name = e.file_name();
         let name = name.to_str().unwrap_or("/");
+        if name == "private" && allow_private && e.file_type()?.is_dir() {
+            if let Some(found) = foreign_file_inner(&e.path(), partial, false)? {
+                return Ok(Some(found));
+            }
+            continue;
+        }
         let segment = is_segment_name(name);
-        if !is_index_file(name) || e.file_type()?.is_dir() != segment {
+        if !is_index_file(name) || name == "private" || e.file_type()?.is_dir() != segment {
             return Ok(Some(e.path()));
         }
         if segment {
@@ -559,6 +576,9 @@ pub struct EngineCore {
     complete: Mutex<Option<String>>,
     /// See `write_from`.
     writes_from: Mutex<Option<String>>,
+    /// Companion full-view index holding `private` text fields alongside public ones, only present
+    /// when `schema.fields.has_private()` is `true`.
+    private: Option<Box<TalonEngine>>,
     #[cfg(test)]
     crash_test: Mutex<Option<maintenance::Hook>>,
     me: Weak<Self>,
@@ -599,7 +619,9 @@ pub fn delete_index(root_dir: &Path) -> std::io::Result<()> {
     for f in fs::read_dir(root_dir)?.flatten() {
         // Not through a link, whose target is someone else's.
         let is_dir = f.file_type().is_ok_and(|t| t.is_dir());
-        if is_dir && f.file_name().to_str().is_some_and(is_segment_name) {
+        if is_dir && f.file_name().to_str() == Some("private") {
+            let _ = delete_index(&f.path());
+        } else if is_dir && f.file_name().to_str().is_some_and(is_segment_name) {
             segment::remove_segment_dir(&f.path());
         }
     }
@@ -695,7 +717,25 @@ impl TalonEngine {
         // the new one for theirs.
         for f in fs::read_dir(root_dir)? {
             let f = f?;
-            if !f.file_name().to_str().is_some_and(is_segment_name) {
+            let name = f.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if name == "private" {
+                let dir = f.path();
+                // Not through a link, whose target is someone else's.
+                if f.file_type()?.is_dir() && foreign_file_inner(&dir, true, false)?.is_none() {
+                    let _ = delete_index(&dir);
+                }
+                if fs::symlink_metadata(&dir).is_ok() {
+                    return Err(std::io::Error::other(format!(
+                        "'{}' is in the way of the new index; delete it, or use another directory",
+                        dir.display()
+                    )));
+                }
+                continue;
+            }
+            if !is_segment_name(name) {
                 continue;
             }
             let dir = f.path();
@@ -740,6 +780,11 @@ impl TalonEngine {
             l0: Arc::new(l0),
             meta,
         };
+        let private = if schema.fields.has_private() {
+            Some(Box::new(Self::in_memory(schema.full_view())?))
+        } else {
+            None
+        };
         let core = Arc::new_cyclic(|me| EngineCore {
             root_dir: PathBuf::new(),
             mapper: Arc::new(DocMapper::new(&schema)),
@@ -754,6 +799,7 @@ impl TalonEngine {
             half_published: AtomicBool::new(false),
             complete: Mutex::new(None),
             writes_from: Mutex::new(None),
+            private,
             #[cfg(test)]
             crash_test: Mutex::new(None),
             me: Weak::clone(me),
@@ -983,6 +1029,19 @@ impl TalonEngine {
         };
         let manifest = EngineCore::read_manifest(root_dir)?;
         let next_seg_id = manifest.effective_next_seg_id();
+        let private = if schema.fields.has_private() {
+            let primary_docs = EngineCore::sizes_of(&snapshot).documents;
+            Some(Box::new(Self::open_or_build_private(
+                root_dir,
+                &schema,
+                &mapper,
+                manifest.id_key,
+                primary_docs,
+                writable,
+            )?))
+        } else {
+            None
+        };
 
         let core = Arc::new_cyclic(|me| EngineCore {
             root_dir: root_dir.clone(),
@@ -998,6 +1057,7 @@ impl TalonEngine {
             half_published: AtomicBool::new(false),
             complete: Mutex::new(manifest.complete),
             writes_from: Mutex::new(None),
+            private,
             #[cfg(test)]
             crash_test: Mutex::new(None),
             me: Weak::clone(me),
@@ -1006,6 +1066,49 @@ impl TalonEngine {
             core.remove_leftovers();
         }
         Ok(Self { core })
+    }
+
+    fn open_or_build_private(
+        root_dir: &Path,
+        schema: &IndexSchema,
+        mapper: &DocMapper,
+        id_key: Option<IdKey>,
+        primary_docs: usize,
+        writable: bool,
+    ) -> std::io::Result<Self> {
+        let priv_dir = root_dir.join("private");
+        if !writable {
+            return Self::open_read_only_live(&priv_dir);
+        }
+        let full_schema = schema.full_view();
+        if priv_dir.join("manifest.json").exists() {
+            if let Ok(existing) = Self::open(&priv_dir) {
+                if existing.schema().differs_in(&full_schema).is_none()
+                    && existing.sizes().documents == primary_docs
+                {
+                    return Ok(existing);
+                }
+            }
+            let _ = delete_index(&priv_dir);
+        }
+        if primary_docs == 0 {
+            return Self::create_with_key(&priv_dir, full_schema, id_key);
+        }
+        let eng = Self::create_with_key(&priv_dir, full_schema, id_key)?;
+        let stored = StoredDocs::open(root_dir)?;
+        let mut batch = Vec::with_capacity(4096);
+        stored.each(|doc| {
+            let doc = doc?;
+            batch.push(mapper.doc_with_private(&doc));
+            if batch.len() >= 4096 {
+                eng.upsert_batch_live(std::mem::take(&mut batch))?;
+            }
+            Ok(())
+        })?;
+        if !batch.is_empty() {
+            eng.upsert_batch_live(batch)?;
+        }
+        Ok(eng)
     }
 
     /// Open an existing index in read-write mode (single writer), publishing atomic versions to `state.shm`.
@@ -1260,7 +1363,11 @@ impl EngineCore {
             return Err(std::io::Error::other("injected"));
         }
         // Documents that have left this memtable since are in a segment or a WAL already on disk.
-        self.snap.load_full().l0.sync_wal()
+        self.snap.load_full().l0.sync_wal()?;
+        if let Some(priv_eng) = &self.private {
+            priv_eng.sync_wal()?;
+        }
+        Ok(())
     }
 
     /// Translator between the caller's field names and the engine's.
@@ -1552,9 +1659,19 @@ impl EngineCore {
         let cur = self.snap.load();
         let mut ids: Vec<u64> = docs.iter().map(|d| d.id).collect();
         let count = docs.len();
+        let priv_docs: Option<Vec<DocInput>> = self
+            .private
+            .as_ref()
+            .map(|_| docs.iter().map(|d| self.mapper.doc_with_private(d)).collect());
         // Once all documents are known to be right. It also looks again whether the index has failed or
         // closed while the caller waited for the lock.
-        let new_off = cur.l0.insert_batch(docs, gone, &self.schema, || self.before_write())?;
+        let new_off = cur.l0.insert_batch(docs, gone, &self.schema, || {
+            self.before_write()?;
+            if let (Some(priv_eng), Some(priv_docs)) = (&self.private, priv_docs) {
+                priv_eng.write_batch_live(priv_docs, gone)?;
+            }
+            Ok(())
+        })?;
         ids.extend(gone);
         self.publish_wal_mutation(&cur, new_off, &ids);
         self.flush_soon_if_full();
@@ -1582,6 +1699,9 @@ impl EngineCore {
     fn delete_batch_locked(&self, doc_ids: &[u64]) -> std::io::Result<usize> {
         self.before_write()?;
         let cur = self.snap.load();
+        if let Some(priv_eng) = &self.private {
+            priv_eng.delete_batch_live(doc_ids)?;
+        }
         let new_off = cur.l0.delete_batch(doc_ids)?;
         self.publish_wal_mutation(&cur, new_off, doc_ids);
         self.flush_soon_if_full();
@@ -1803,19 +1923,66 @@ impl EngineCore {
 
         next.push(seg_name, None, new_seg, SegmentTombstones::empty());
         self.before_write()?;
+        if let Some(priv_eng) = &self.private {
+            let priv_docs: Vec<DocInput> =
+                docs.iter().map(|d| self.mapper.doc_with_private(d)).collect();
+            priv_eng.ingest_segment_from_docs(&priv_docs, num_threads)?;
+        }
         self.commit_generation_locked(&cur, next, &mut built, None)?;
         self.sync_note_written(docs.iter().map(|d| &d.id));
         Ok(meta)
+    }
+
+    /// The engine view to search or complete against: the companion full-view index when
+    /// `include_private` is requested and the schema has `private` fields, otherwise `self`.
+    pub(crate) fn view(&self, include_private: bool) -> &Self {
+        if include_private {
+            if let Some(priv_eng) = &self.private {
+                return priv_eng;
+            }
+        }
+        self
+    }
+
+    /// Hydrates `hit.doc` from the primary index so private fields and original public text fields
+    /// stay exact (not concatenated from the companion index's `body`).
+    fn hydrate_private_hits(&self, hits: &mut [SearchHit]) -> std::io::Result<()> {
+        if hits.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<u64> = hits.iter().map(|h| h.id).collect();
+        let docs = self.get_docs(&ids)?;
+        for (hit, doc) in hits.iter_mut().zip(docs) {
+            hit.doc = doc;
+        }
+        Ok(())
     }
 
     /// An error when it needs a stored document that cannot be read: for a snippet, `include_docs` or a
     /// text ID. Other searches are not affected.
     pub fn search(&self, req: &SearchRequest) -> std::io::Result<SearchResponse> {
         whole(|| {
+            if req.include_private {
+                if let Some(priv_eng) = &self.private {
+                    let mut resp = if req.include_docs {
+                        let inner = SearchRequest { include_docs: false, ..req.clone() };
+                        let mut found = priv_eng.search(&inner)?;
+                        self.hydrate_private_hits(&mut found.hits)?;
+                        found
+                    } else {
+                        priv_eng.search(req)?
+                    };
+                    resp.include_private = true;
+                    return Ok(resp);
+                }
+            }
             self.maybe_refresh_reader()?;
             let s = self.snap.load();
             let keys = self.mapper.has_string_ids();
-            execute_search_multi(&s.segments, &s.tombstones, &s.l0, &self.schema, req, keys)
+            let mut resp =
+                execute_search_multi(&s.segments, &s.tombstones, &s.l0, &self.schema, req, keys)?;
+            resp.include_private = req.include_private;
+            Ok(resp)
         })
     }
 
@@ -1825,12 +1992,58 @@ impl EngineCore {
         &self,
     ) -> std::io::Result<impl Fn(&SearchRequest) -> std::io::Result<SearchResponse> + Sync + '_>
     {
-        whole(|| self.maybe_refresh_reader())?;
+        whole(|| {
+            self.maybe_refresh_reader()?;
+            if let Some(priv_eng) = &self.private {
+                priv_eng.maybe_refresh_reader()?;
+            }
+            Ok(())
+        })?;
         let s = self.snap.load_full();
+        let priv_snap = self.private.as_ref().map(|p| (p.snap.load_full(), &p.schema));
         let keys = self.mapper.has_string_ids();
         Ok(move |req: &SearchRequest| {
             whole(|| {
-                execute_search_multi(&s.segments, &s.tombstones, &s.l0, &self.schema, req, keys)
+                if req.include_private {
+                    if let Some((ref ps, pschema)) = priv_snap {
+                        let mut resp = if req.include_docs {
+                            let inner = SearchRequest { include_docs: false, ..req.clone() };
+                            let mut found = execute_search_multi(
+                                &ps.segments,
+                                &ps.tombstones,
+                                &ps.l0,
+                                pschema,
+                                &inner,
+                                keys,
+                            )?;
+                            for hit in &mut found.hits {
+                                hit.doc = Self::get_doc_in_snap(&s, hit.id)?;
+                            }
+                            found
+                        } else {
+                            execute_search_multi(
+                                &ps.segments,
+                                &ps.tombstones,
+                                &ps.l0,
+                                pschema,
+                                req,
+                                keys,
+                            )?
+                        };
+                        resp.include_private = true;
+                        return Ok(resp);
+                    }
+                }
+                let mut resp = execute_search_multi(
+                    &s.segments,
+                    &s.tombstones,
+                    &s.l0,
+                    &self.schema,
+                    req,
+                    keys,
+                )?;
+                resp.include_private = req.include_private;
+                Ok(resp)
             })
         })
     }
@@ -1838,16 +2051,32 @@ impl EngineCore {
     /// Search without clamping `limit`/`offset` to HTTP/API DoS caps.
     pub fn search_unclamped(&self, req: &SearchRequest) -> std::io::Result<SearchResponse> {
         whole(|| {
+            if req.include_private {
+                if let Some(priv_eng) = &self.private {
+                    let mut resp = if req.include_docs {
+                        let inner = SearchRequest { include_docs: false, ..req.clone() };
+                        let mut found = priv_eng.search_unclamped(&inner)?;
+                        self.hydrate_private_hits(&mut found.hits)?;
+                        found
+                    } else {
+                        priv_eng.search_unclamped(req)?
+                    };
+                    resp.include_private = true;
+                    return Ok(resp);
+                }
+            }
             self.maybe_refresh_reader()?;
             let s = self.snap.load();
-            crate::query::execute_search_multi_unclamped(
+            let mut resp = crate::query::execute_search_multi_unclamped(
                 &s.segments,
                 &s.tombstones,
                 &s.l0,
                 &self.schema,
                 req,
                 self.mapper.has_string_ids(),
-            )
+            )?;
+            resp.include_private = req.include_private;
+            Ok(resp)
         })
     }
 
@@ -1901,9 +2130,10 @@ impl EngineCore {
         req: &SearchRequest,
         limit: Option<u64>,
     ) -> std::io::Result<MatchingIds> {
+        let target = self.view(req.include_private);
         whole(|| {
-            self.maybe_refresh_reader()?;
-            MatchingIds::find(self, req, limit)
+            target.maybe_refresh_reader()?;
+            MatchingIds::find(target, req, limit)
         })
     }
 
@@ -1921,10 +2151,11 @@ impl EngineCore {
     /// first. The words before stay as typed and decide nothing. Nothing for fewer than two
     /// letters, after a space, and for a search that starts with `@field`.
     pub fn complete(&self, req: &CompleteRequest) -> std::io::Result<Completions> {
+        let target = self.view(req.include_private);
         whole(|| {
-            self.maybe_refresh_reader()?;
-            let s = self.snap.load();
-            let (schema, limit) = (&self.schema, req.limit.clamp(1, doc::MAX_COMPLETIONS));
+            target.maybe_refresh_reader()?;
+            let s = target.snap.load();
+            let (schema, limit) = (&target.schema, req.limit.clamp(1, doc::MAX_COMPLETIONS));
             Ok(Completions {
                 completions: query::complete(
                     &[query::Part::new(None, &s.segments, &s.tombstones, &s.l0, &req.clock())],

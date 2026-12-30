@@ -34,6 +34,8 @@ pub struct IdsRequest {
     pub default_operator: DefaultOperator,
     #[serde(default)]
     pub prefix_last_term: bool,
+    #[serde(default)]
+    pub include_private: bool,
     /// The most IDs to return. All without it.
     #[serde(default)]
     pub limit: Option<u64>,
@@ -51,6 +53,7 @@ impl IdsRequest {
             strict_syntax: self.strict_syntax,
             default_operator: self.default_operator,
             prefix_last_term: self.prefix_last_term,
+            include_private: self.include_private,
             filter: mapper.read_filter(self.filter)?,
             exclude_terms: self.exclude_terms,
             field_weights,
@@ -81,6 +84,7 @@ impl IdsRequest {
                     exclude_terms: parsed.exclude_terms,
                     field_weights: parsed.field_weights,
                     allow_typos: parsed.allow_typos,
+                    include_private: parsed.include_private,
                     search_timeout_ms: parsed.search_timeout_ms,
                     ..SearchRequest::default()
                 };

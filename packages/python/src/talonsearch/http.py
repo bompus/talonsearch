@@ -149,6 +149,7 @@ class TalonHttpClient:
         strict_syntax: bool | None = None,
         default_operator: str | None = None,
         prefix_last_term: bool | None = None,
+        include_private: bool | None = None,
         search_timeout_ms: int | None = None,
     ) -> dict[str, Any]:
         """Search as text.
@@ -184,6 +185,7 @@ class TalonHttpClient:
             "strict_syntax": strict_syntax,
             "default_operator": default_operator,
             "prefix_last_term": prefix_last_term,
+            "include_private": include_private,
             "search_timeout_ms": search_timeout_ms,
         }
         for k, v in opts.items():
@@ -213,6 +215,7 @@ class TalonHttpClient:
         *,
         limit: int | None = None,
         filter: dict[str, Any] | None = None,
+        include_private: bool | None = None,
         search_timeout_ms: int | None = None,
     ) -> list[str]:
         """Complete the last word of a search while someone types it.
@@ -223,6 +226,7 @@ class TalonHttpClient:
             "q": query,
             "limit": limit,
             "filter": filter,
+            "include_private": include_private,
             "search_timeout_ms": search_timeout_ms,
         }
         payload = {k: v for k, v in payload.items() if v is not None}
@@ -246,10 +250,16 @@ class TalonHttpClient:
         *,
         limit: int | None = None,
         filter: dict[str, Any] | None = None,
+        include_private: bool | None = None,
         search_timeout_ms: int | None = None,
     ) -> list[str]:
         """Complete the last word of a search from several indexes. See ``complete``."""
-        options = {"limit": limit, "filter": filter, "search_timeout_ms": search_timeout_ms}
+        options = {
+            "limit": limit,
+            "filter": filter,
+            "include_private": include_private,
+            "search_timeout_ms": search_timeout_ms,
+        }
         request = several_request(query, options)
         body = {"indexes": names_of(indexes), **request}
         return self._request_json("POST", "/complete", body)["completions"]
@@ -266,6 +276,7 @@ class TalonHttpClient:
         strict_syntax: bool = False,
         default_operator: str | None = None,
         prefix_last_term: bool = False,
+        include_private: bool = False,
         limit: int | None = None,
         search_timeout_ms: int | None = None,
     ) -> dict[str, Any]:
@@ -284,6 +295,7 @@ class TalonHttpClient:
             strict_syntax,
             default_operator,
             prefix_last_term,
+            include_private,
             limit,
             search_timeout_ms,
         )

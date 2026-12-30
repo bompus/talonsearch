@@ -158,6 +158,16 @@ fn try_freeze(root: &Path, to: &Path) -> io::Result<Option<Frozen>> {
     fs::write(to.join("l0.wal"), &log)?;
     // It is read twice more, and can be large.
     drop(log);
+    let priv_src = root.join("private");
+    if fs::symlink_metadata(&priv_src).is_ok_and(|m| m.is_dir())
+        && priv_src.join("manifest.json").exists()
+    {
+        let priv_frozen = freeze(&priv_src, &to.join("private"))?;
+        for f in priv_frozen.files {
+            files.push(Path::new("private").join(f));
+        }
+        files.sort_unstable();
+    }
     let documents = inspect(to)?.documents;
     Ok(Some(Frozen { generation: manifest.generation, documents, files }))
 }
@@ -173,6 +183,12 @@ pub struct Contents {
 /// Opens every segment and reads the log, all of which must be whole. Leaves a `state.shm`, which
 /// readers need.
 pub fn inspect(frozen: &Path) -> io::Result<Contents> {
+    let priv_dir = frozen.join("private");
+    if fs::symlink_metadata(&priv_dir).is_ok_and(|m| m.is_dir())
+        && priv_dir.join("manifest.json").exists()
+    {
+        let _ = inspect(&priv_dir)?;
+    }
     let generation = EngineCore::read_manifest(frozen)?.generation;
     let log = crate::own_file::read_regular(&frozen.join("l0.wal"))?;
     let length = log.len() as u64;
@@ -193,6 +209,9 @@ pub fn inspect(frozen: &Path) -> io::Result<Contents> {
 /// An error if `file`, one of those in [`Frozen`], is a file of a segment that has changed since it was
 /// written. Reads all of it. [`inspect`] finds only what is missing or cut.
 pub fn check_file(frozen: &Path, file: &Path) -> io::Result<()> {
+    if let Ok(rest) = file.strip_prefix("private") {
+        return check_file(&frozen.join("private"), rest);
+    }
     match (file.parent(), file.file_name().and_then(|name| name.to_str())) {
         (Some(segment), Some(name)) if segment != Path::new("") => {
             check_whole(&frozen.join(segment), name)

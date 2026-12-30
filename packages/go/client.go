@@ -183,6 +183,8 @@ type SearchOptions struct {
 	// PrefixLastTerm turns a trailing plain word (at least 2 letters, no trailing space) into a prefix search
 	// that still ranks exact/stemmed matches ahead of prefix-only matches.
 	PrefixLastTerm bool `json:"prefix_last_term,omitempty"`
+	// IncludePrivate opts in to searching `private` text fields and returning them in include_docs.
+	IncludePrivate bool `json:"include_private,omitempty"`
 	// SearchTimeoutMS stops the search with an error after so many milliseconds: 2,000 when it is nil. No limit
 	// when it points to 0. A server has a limit of its own, and a search can ask it for less but not for more.
 	SearchTimeoutMS *uint64 `json:"search_timeout_ms,omitempty"`
@@ -234,6 +236,8 @@ type CompleteOptions struct {
 	// Limit is how many completions to return: 5 when it is 0, and 20 at most.
 	Limit  int    `json:"limit,omitempty"`
 	Filter Filter `json:"filter,omitempty"`
+	// IncludePrivate opts in to completing words from `private` text fields as well.
+	IncludePrivate bool `json:"include_private,omitempty"`
 	// SearchTimeoutMS does what it does in SearchOptions.
 	SearchTimeoutMS *uint64 `json:"search_timeout_ms,omitempty"`
 }

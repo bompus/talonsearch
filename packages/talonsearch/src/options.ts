@@ -63,6 +63,7 @@ const SHARED = {
   allow_typos: true,
   typed_words_first: true,
   suggest_spelling: true,
+  include_private: true,
   search_timeout_ms: true,
 } as const;
 const SEARCH = namesOf<SimpleSearchOptions>({
@@ -71,7 +72,12 @@ const SEARCH = namesOf<SimpleSearchOptions>({
   default_operator: true,
   prefix_last_term: true,
 });
-const COMPLETE = namesOf<CompleteOptions>({ limit: true, filter: true, search_timeout_ms: true });
+const COMPLETE = namesOf<CompleteOptions>({
+  limit: true,
+  filter: true,
+  include_private: true,
+  search_timeout_ms: true,
+});
 const IDS = namesOf<IdsOptions>({
   filter: true,
   exclude_terms: true,
@@ -80,6 +86,7 @@ const IDS = namesOf<IdsOptions>({
   strict_syntax: true,
   default_operator: true,
   prefix_last_term: true,
+  include_private: true,
   limit: true,
   search_timeout_ms: true,
 });

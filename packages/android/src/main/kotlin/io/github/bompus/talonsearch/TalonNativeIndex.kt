@@ -57,8 +57,9 @@ public class TalonNativeIndex private constructor(private var engine: Long) : Au
         limit: Int = 5,
         filter: Map<String, Any?> = emptyMap(),
         searchTimeoutMs: Long? = null,
+        includePrivate: Boolean = false,
     ): List<String> =
-        run("complete", completion(query, limit, filter, searchTimeoutMs)).part("completions")
+        run("complete", completion(query, limit, filter, searchTimeoutMs, includePrivate)).part("completions")
 
     /** Adds or replaces a document. */
     public fun upsert(doc: Map<String, Any?>): Int = upsert(listOf(doc))
@@ -237,14 +238,24 @@ public class TalonNativeIndex private constructor(private var engine: Long) : Au
             limit: Int = 5,
             filter: Map<String, Any?> = emptyMap(),
             searchTimeoutMs: Long? = null,
+            includePrivate: Boolean = false,
         ): List<String> {
-            val request = completion(query, limit, filter, searchTimeoutMs) + ("op" to "complete")
+            val request = completion(query, limit, filter, searchTimeoutMs, includePrivate) + ("op" to "complete")
             return execSeveral(indexes, request).part("completions")
         }
 
-        private fun completion(query: String, limit: Int, filter: Map<String, Any?>, searchTimeoutMs: Long?) =
+        private fun completion(
+            query: String,
+            limit: Int,
+            filter: Map<String, Any?>,
+            searchTimeoutMs: Long?,
+            includePrivate: Boolean = false,
+        ) =
             mapOf("q" to query, "limit" to limit, "filter" to filter) +
-                listOfNotNull(searchTimeoutMs?.let { "search_timeout_ms" to it })
+                listOfNotNull(
+                    searchTimeoutMs?.let { "search_timeout_ms" to it },
+                    if (includePrivate) "include_private" to true else null,
+                )
 
         private fun execSeveral(indexes: Map<String, TalonNativeIndex>, request: Map<String, Any?>): Map<String, Any?> {
             val entries = indexes.entries.map { it.key to it.value }
