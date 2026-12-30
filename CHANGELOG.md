@@ -14,7 +14,7 @@ What changed for users between releases of TalonSearch.
 
 ### Changed
 
-- **Smaller browser WebAssembly downloads:** `talonsearch/browser` now ships a slim English/`none` build (`talonsearch-en.wasm`, 437 KiB Brotli-11 / 563 KiB gzip / 1.43 MiB raw, down 55.5% from 982 KiB Brotli-11) alongside the full 28-language build (`talonsearch.wasm`, 517 KiB Brotli-11 / 673 KiB gzip / 1.90 MiB raw, down 47.3%), automatically choosing the smaller build for English and `none` indexes and falling back to `talonsearch.wasm` if only that file is hosted. Local WASM builds no longer require `clang`.
+- **Smaller browser WebAssembly downloads:** `talonsearch/browser` now ships a slim English/`none` build (`talonsearch-en.wasm`, 451 KiB Brotli-11 / 583 KiB gzip / 1.48 MiB raw, down 54.1% from 982 KiB Brotli-11) alongside the full 28-language build (`talonsearch.wasm`, 531 KiB Brotli-11 / 692 KiB gzip / 1.95 MiB raw, down 45.9%), automatically choosing the smaller build for English and `none` indexes and falling back to `talonsearch.wasm` if only that file is hosted. Local WASM builds no longer require `clang`.
 
 ### Fixed
 

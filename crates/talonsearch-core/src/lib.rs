@@ -2224,14 +2224,8 @@ impl EngineCore {
             self.maybe_refresh_reader()?;
             let s = self.snap.load();
             let keys = self.mapper.has_string_ids();
-            let mut resp = execute_search_multi(
-                s.segments(),
-                s.tombstones(),
-                &s.l0,
-                &self.schema,
-                req,
-                keys,
-            )?;
+            let mut resp =
+                execute_search_multi(s.segments(), s.tombstones(), &s.l0, &self.schema, req, keys)?;
             resp.include_private = req.include_private;
             Ok(resp)
         })
