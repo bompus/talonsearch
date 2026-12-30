@@ -207,7 +207,7 @@ The same calls work in every language, over HTTP and in process ([how each langu
 
 ### Your fields
 
-One list says what each field of your documents is: a `title`, `code`, `text` or `html` to search, a `filter`, `number` or `date` to filter, count and sort by, the `customer` it belongs to, or something to `keep` and show. `text_id` is for IDs that are texts, such as UUIDs. Searches, filters and results use your names. [Your fields](docs/fields.md) has the whole list.
+One list says what each field of your documents is: a `title`, `heading`, `code`, `text` or `html` to search, a `filter`, `number` or `date` to filter, count and sort by, the `customer` it belongs to, or something to `keep` and show. `text_id` is for IDs that are texts, such as UUIDs. Searches, filters and results use your names. [Your fields](docs/fields.md) has the whole list.
 
 ## Ways to run it
 

@@ -458,7 +458,7 @@ fn the_places_of_a_word_that_a_phrase_repeats_are_counted_once() {
     let engine = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
     let body = "mug tea ".repeat(1_000);
     engine.upsert_batch_live(vec![DocInput { id: 1, body, ..DocInput::default() }]).unwrap();
-    let weights = Some(FieldWeights { title: 1.0, code: 2.0, body: 3.0 });
+    let weights = Some(FieldWeights { title: 1.0, code: 2.0, body: 3.0, heading: 2.5 });
     for place in ["memory", "a segment"] {
         let count = |typed: &str| {
             let before = COUNTED.get();
@@ -527,7 +527,8 @@ fn a_long_document_has_looks_in_it() {
         ] {
             let mut req = parse_query(typed, 10);
             if weigh {
-                req.field_weights = Some(FieldWeights { title: 1.0, code: 2.0, body: 3.0 });
+                req.field_weights =
+                    Some(FieldWeights { title: 1.0, code: 2.0, body: 3.0, heading: 2.5 });
             }
             for way in 0..=usize::from(ids) {
                 // Places are read faster than they are compared, and memory has them as they are.

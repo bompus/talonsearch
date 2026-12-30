@@ -6,7 +6,7 @@ use crate::codec::{
 };
 use crate::doc::{DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, SortBy};
 use crate::fields::FieldList;
-use crate::infix::{HAS_ACCENTS, IN_TITLE_CODE};
+use crate::infix::{HAS_ACCENTS, IN_HEADING, IN_TITLE_CODE};
 use crate::keyed::{hash_of, KeyedMap, KeyedSet, KeyedState};
 use crate::own::order::{Order as SortOrder, SortValue, TableOrder};
 use crate::own::tally::Tally;
@@ -54,7 +54,12 @@ struct WalExtDoc<D, S> {
 
 /// About how many bytes the frame of `doc` takes: its text, the field names and some escapes.
 fn wal_frame_size(doc: &DocInput) -> usize {
-    let text = doc.title.len() + doc.code.len() + doc.body.len() + doc.key.len() + doc.extra.len();
+    let text = doc.title.len()
+        + doc.heading.len()
+        + doc.code.len()
+        + doc.body.len()
+        + doc.key.len()
+        + doc.extra.len();
     text + text / 16 + 192
 }
 
@@ -82,8 +87,8 @@ fn decode_wal_doc(tag: u8, payload: &[u8]) -> Option<DocInput> {
 /// A document that has a word. There are about 60 for each document, so it takes only 8 bytes.
 #[derive(Debug, Clone, Copy)]
 pub struct L0Posting {
-    /// `pack_bm25f_tf` in the low 8 bits, and above them the place of the document in its table. No table
-    /// gets 2^24 places: `make_room` empties a full one, and `HUGE_BATCH_DOCS` limits a batch.
+    /// `pack_bm25f_tf` in the low 9 bits, and above them the place of the document in its table. No table
+    /// gets 2^23 places: `make_room` empties a full one, and `HUGE_BATCH_DOCS` limits a batch.
     place_and_tf: u32,
     /// The position if there is one, as for most. Else `MANY` and where `L0Inner::positions` has their
     /// number, which they follow.
@@ -95,18 +100,18 @@ impl L0Posting {
 
     /// The place of the document in its table.
     pub const fn local_idx(self) -> u32 {
-        self.place_and_tf >> 8
+        self.place_and_tf >> 9
     }
 
     pub(crate) const fn packed_tf(self) -> u32 {
-        self.place_and_tf & 0xFF
+        self.place_and_tf & 0x1FF
     }
 
     /// The posting of a document at `place`, whose own positions begin at `base` in the table.
     fn moved(self, place: u32, base: u32) -> Self {
-        debug_assert!(place < 1 << 24);
+        debug_assert!(place < 1 << 23);
         let at = if self.at & Self::MANY == 0 { self.at } else { self.at + base };
-        Self { place_and_tf: place << 8 | self.packed_tf(), at }
+        Self { place_and_tf: place << 9 | self.packed_tf(), at }
     }
 }
 
@@ -144,8 +149,8 @@ pub struct L0Inner {
     /// For each posting that has several positions, how many, then the positions.
     positions: Vec<u32>,
     surfaces: Surfaces,
-    /// The lengths of title, code and body, each added up over `docs`.
-    lengths: [u64; 3],
+    /// The lengths of title, code, body and heading, each added up over `docs`.
+    lengths: [u64; 4],
     /// The own fields of `docs`.
     pub(crate) own: Table,
 }
@@ -259,6 +264,8 @@ struct Surface {
     stem_end: usize,
     /// The change of the table that brought the word in a title or code, or `LIVE`.
     titled: u32,
+    /// The change of the table that brought the word in a heading, or `LIVE`.
+    headed: u32,
 }
 
 impl Surfaces {
@@ -272,20 +279,23 @@ impl Surfaces {
         &self.stems[before..self.words[n].stem_end]
     }
 
-    fn add(&mut self, word: &str, stem: &str, titled: u32, has_accents: bool) {
+    fn add(&mut self, word: &str, stem: &str, titled: u32, headed: u32, has_accents: bool) {
         let number = number_of(&self.numbers, &self.hash, word, |n| self.word(n));
         if has_accents {
             self.with_accents.insert(number.unwrap_or(self.words.len()));
         }
         match number {
-            Ok(n) => self.words[n].titled = self.words[n].titled.min(titled),
+            Ok(n) => {
+                self.words[n].titled = self.words[n].titled.min(titled);
+                self.words[n].headed = self.words[n].headed.min(headed);
+            }
             Err(key) => {
                 self.numbers.insert(key, self.words.len());
                 self.text.push('\0');
                 self.text.push_str(word);
                 self.stems.push_str(stem);
                 let (end, stem_end) = (self.text.len(), self.stems.len());
-                self.words.push(Surface { end, stem_end, titled });
+                self.words.push(Surface { end, stem_end, titled, headed });
             }
         }
     }
@@ -313,7 +323,11 @@ impl Surfaces {
         last: u32,
         found: &mut impl FnMut(&str),
     ) {
-        let is_in = |n: &usize| !field_mask.is_title_or_code() || self.words[*n].titled <= last;
+        let is_in = |n: &usize| match field_mask {
+            FieldMask::Heading => self.words[*n].headed <= last,
+            _ if field_mask.is_title_or_code() => self.words[*n].titled <= last,
+            _ => true,
+        };
         words.filter(is_in).for_each(|n| found(self.stem(n)));
     }
 }
@@ -872,17 +886,17 @@ pub(crate) fn between_steps(run: Option<Box<dyn Fn()>>) {
 pub(crate) struct L0Table {
     /// Average field lengths that word counts here are scaled by. They stay the same for as long as
     /// the table has documents.
-    avgdl: RwLock<[f32; 3]>,
+    avgdl: RwLock<[f32; 4]>,
     inner: RwLock<L0Inner>,
 }
 
 impl L0Table {
-    fn new(avgdl: [f32; 3]) -> Self {
+    fn new(avgdl: [f32; 4]) -> Self {
         Self { avgdl: RwLock::new(avgdl), inner: RwLock::new(L0Inner::default()) }
     }
 
     /// How many documents came in, and the lengths of their fields added up.
-    pub(crate) fn lengths(&self) -> (usize, [u64; 3]) {
+    pub(crate) fn lengths(&self) -> (usize, [u64; 4]) {
         let inner = self.inner.read();
         (inner.docs.len(), inner.lengths)
     }
@@ -1148,11 +1162,11 @@ pub(crate) fn whole_writes(raw: &[u8]) -> usize {
 }
 
 impl L0Memtable {
-    pub(crate) fn empty(avgdl: [f32; 3]) -> Self {
+    pub(crate) fn empty(avgdl: [f32; 4]) -> Self {
         Self::with_log(avgdl, WalLog::default())
     }
 
-    pub(crate) fn with_log(avgdl: [f32; 3], log: WalLog) -> Self {
+    pub(crate) fn with_log(avgdl: [f32; 4], log: WalLog) -> Self {
         Self {
             fresh: Arc::new(L0Table::new(avgdl)),
             older: None,
@@ -1188,7 +1202,7 @@ impl L0Memtable {
 
     /// The same documents, with an empty table for new ones. `wal_end` is the length of the log. The
     /// caller keeps writes away, and there is no older table yet.
-    pub(crate) fn split(&self, wal_end: u64, avgdl: [f32; 3]) -> Self {
+    pub(crate) fn split(&self, wal_end: u64, avgdl: [f32; 4]) -> Self {
         debug_assert!(self.older.is_none(), "two flushes at once");
         let table = Arc::clone(&self.fresh);
         let docs = self.seen.docs;
@@ -1222,7 +1236,7 @@ impl L0Memtable {
         writable: bool,
         wal_upto: u64,
         schema: &IndexSchema,
-        avgdl: [f32; 3],
+        avgdl: [f32; 4],
     ) -> std::io::Result<(Self, KeyedSet<u64>, u64)> {
         let mut ids = Vec::new();
         let mut mem = Self::empty(avgdl);
@@ -1334,23 +1348,23 @@ impl L0Memtable {
     }
 
     /// The averages that new documents get.
-    pub(crate) fn avgdl(&self) -> [f32; 3] {
+    pub(crate) fn avgdl(&self) -> [f32; 4] {
         *self.fresh.avgdl.read()
     }
 
     /// The averages of the document in a slot.
-    pub(crate) fn avgdl_at(&self, slot: u32) -> [f32; 3] {
+    pub(crate) fn avgdl_at(&self, slot: u32) -> [f32; 4] {
         let in_older = self.older.as_ref().filter(|o| slot < o.docs);
         *in_older.map_or(&self.fresh, |o| &o.table).avgdl.read()
     }
 
     /// The averages of the documents that the log starts with.
-    pub(crate) fn wal_avgdl(&self) -> [f32; 3] {
+    pub(crate) fn wal_avgdl(&self) -> [f32; 4] {
         *self.older.as_ref().map_or(&self.fresh, |o| &o.table).avgdl.read()
     }
 
     /// Only while the WAL is empty.
-    pub(crate) fn set_avgdl(&self, avgdl: [f32; 3]) {
+    pub(crate) fn set_avgdl(&self, avgdl: [f32; 4]) {
         *self.fresh.avgdl.write() = avgdl;
     }
 
@@ -1745,7 +1759,7 @@ impl L0Memtable {
                             positions.push(part.places_of(&list[i], &ticks));
                         }
                     }
-                    if let Some(factor) = best_weighted_proximity_masked(&positions, 0b111, &ticks)
+                    if let Some(factor) = best_weighted_proximity_masked(&positions, 0b1111, &ticks)
                     {
                         score += near * factor;
                     }
@@ -1884,7 +1898,8 @@ impl L0Memtable {
                         if let Some((typed, groups, most)) = &typed {
                             if page.takes((score + most) * SLACK) {
                                 ticks.tick(READ_STEPS);
-                                let found = typed.found([&doc.title, &doc.code, &doc.body]);
+                                let found =
+                                    typed.found([&doc.title, &doc.code, &doc.body, &doc.heading]);
                                 let of = |&((list, idf), at): &(Rest<'_>, Option<usize>)| {
                                     let here = list.binary_search_by_key(&place, |p| p.local_idx());
                                     let is_typed = at.is_some_and(|at| found >> at & 1 != 0);
@@ -1939,8 +1954,8 @@ impl L0Memtable {
         'parts: for guard in parts.iter() {
             let score_of = |idf: f32, p: &L0Posting| match field_weights {
                 Some(fw) => {
-                    let (title, code, body) = count_field_tfs(guard.places_of(p, &ticks));
-                    bm25f_weighted_score(idf, title, code, body, fw)
+                    let (title, code, body, heading) = count_field_tfs(guard.places_of(p, &ticks));
+                    bm25f_weighted_score(idf, title, code, body, heading, fw)
                 }
                 None => bm25f_score_from_qtf(idf, p.packed_tf()),
             };
@@ -2464,6 +2479,7 @@ impl<'a> Wanted<'a> {
             FieldMask::All => true,
             FieldMask::TitleAndCode => p.packed_tf() & 1 != 0,
             FieldMask::Title => p.packed_tf() & 2 != 0,
+            FieldMask::Heading => p.packed_tf() & 4 != 0,
             FieldMask::Code => in_field(1),
             FieldMask::Body => in_field(2),
         };
@@ -2473,8 +2489,8 @@ impl<'a> Wanted<'a> {
         let Some(weights) = self.field_weights else {
             return Some(bm25f_score_from_qtf(term_idf, p.packed_tf() | typed));
         };
-        let (title, code, body) = count_field_tfs(self.part.places_of(&p, self.ticks));
-        let score = bm25f_weighted_score(term_idf, title, code, body, weights);
+        let (title, code, body, heading) = count_field_tfs(self.part.places_of(&p, self.ticks));
+        let score = bm25f_weighted_score(term_idf, title, code, body, heading, weights);
         (score > 0.0).then(|| score + typed_gain(term_idf, typed))
     }
 
@@ -2491,7 +2507,7 @@ impl<'a> Wanted<'a> {
     ) -> f32 {
         self.ticks.tick(READ_STEPS);
         let doc = &self.part.docs[place as usize].doc;
-        let found = typed.found([&doc.title, &doc.code, &doc.body]);
+        let found = typed.found([&doc.title, &doc.code, &doc.body, &doc.heading]);
         let of = |(&(list, idf), at): (&Rest<'_>, &Option<usize>)| {
             let here = list.binary_search_by_key(&place, |p| p.local_idx()).ok()?;
             let is_typed = at.is_some_and(|at| found >> at & 1 != 0);
@@ -2528,8 +2544,8 @@ fn take_window<'a>(list: &mut Rest<'a>, base: u32) -> &'a [L0Posting] {
 
 /// What a write or a frame of the WAL does.
 enum Change {
-    /// The document, and how many words its title, code and body have.
-    Upsert(Arc<DocInput>, [u16; 3]),
+    /// The document, and how many words its title, code, body and heading have.
+    Upsert(Arc<DocInput>, [u16; 4]),
     Delete(u64),
 }
 
@@ -2589,7 +2605,7 @@ fn number_of<'a>(
 /// Prepares documents one after another.
 struct Group<'a> {
     schema: &'a IndexSchema,
-    avgdl: [f32; 3],
+    avgdl: [f32; 4],
     analyzer: Analyzer,
     word_numbers: FxHashMap<u64, usize>,
     stem_numbers: FxHashMap<u64, usize>,
@@ -2605,7 +2621,7 @@ struct Group<'a> {
 
 impl<'a> Group<'a> {
     /// `bytes` is how much text will come.
-    fn new(schema: &'a IndexSchema, avgdl: [f32; 3], bytes: usize) -> Self {
+    fn new(schema: &'a IndexSchema, avgdl: [f32; 4], bytes: usize) -> Self {
         // Room for the words of a short text. A long one repeats most of its words.
         let bytes = bytes.min(4096);
         let words = bytes / 8;
@@ -2635,7 +2651,11 @@ impl<'a> Group<'a> {
         let has_own = !self.schema.fields.own.is_empty();
         let own = if has_own {
             let extra = Extras::read(&doc.extra);
-            let read = self.own.push(self.schema, [&doc.title, &doc.code, &doc.body], &extra);
+            let read = self.own.push(
+                self.schema,
+                [&doc.title, &doc.code, &doc.body, &doc.heading],
+                &extra,
+            );
             self.own.keep_key();
             read
         } else {
@@ -2651,9 +2671,16 @@ impl<'a> Group<'a> {
         let Self { analyzer, word_numbers, stem_numbers, hash, found, .. } = self;
         let Words { text, surfaces, stems, postings, positions } = &mut self.words;
         found.clear();
-        let mut field_lens = [0u16; 3];
-        for (field_idx, field) in [&doc.title, &doc.code, &doc.body].into_iter().enumerate() {
-            let title = if field_idx == 2 { 0 } else { IN_TITLE_CODE };
+        let mut field_lens = [0u16; 4];
+        for (field_idx, (field, of_field)) in [
+            (&doc.title, IN_TITLE_CODE),
+            (&doc.code, IN_TITLE_CODE),
+            (&doc.body, 0u8),
+            (&doc.heading, IN_HEADING),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let mut add = |word: &str, p: u32, marks: u8| {
                 field_lens[field_idx] = field_lens[field_idx].saturating_add(1);
                 let known =
@@ -2687,28 +2714,31 @@ impl<'a> Group<'a> {
             };
             Analyzer::tokenize_raw_lower(field, |word, p, written| {
                 let accented = written.is_some_and(|text| has_accents(text, word));
-                add(word, p, title | if accented { HAS_ACCENTS } else { 0 });
+                add(word, p, of_field | if accented { HAS_ACCENTS } else { 0 });
             });
         }
 
         found.sort_unstable();
         for found in found.chunk_by(|a, b| a >> 32 == b >> 32) {
-            let mut tfs = [0u32; 3];
+            let mut tfs = [0u32; 4];
             for f in found {
                 tfs[(f & 3) as usize] += 1;
             }
-            let [title, code, body] = tfs.map(|n| n.min(u32::from(u16::MAX)));
+            let [title, code, body, heading] = tfs.map(|n| n.min(u32::from(u16::MAX)));
             let packed_tf = pack_bm25f_tf(
                 self.schema,
                 title,
                 code,
                 body,
+                heading,
                 f32::from(field_lens[0]),
                 f32::from(field_lens[1]),
                 f32::from(field_lens[2]),
+                f32::from(field_lens[3]),
                 self.avgdl[0],
                 self.avgdl[1],
                 self.avgdl[2],
+                self.avgdl[3],
             );
             let at = match found {
                 [only] if *only as u32 & L0Posting::MANY == 0 => *only as u32,
@@ -2733,7 +2763,7 @@ impl<'a> Group<'a> {
 }
 
 /// Puts a document into the table, all but its words. Returns its place.
-fn add_doc(table: &mut L0Inner, doc: Arc<DocInput>, lengths: [u16; 3]) -> u32 {
+fn add_doc(table: &mut L0Inner, doc: Arc<DocInput>, lengths: [u16; 4]) -> u32 {
     let local_idx = table.docs.len() as u32;
     let before = table.id_to_local.insert(doc.id, local_idx).unwrap_or(NONE);
     if before != NONE {
@@ -2778,10 +2808,12 @@ fn add_surfaces(surfaces: &mut Surfaces, new: &[(Vec<u32>, Words)], change: u32)
     for (_, Words { text, surfaces: words, stems, .. }) in new {
         for PreparedWord { word, stem, marks } in words {
             let titled = if marks & IN_TITLE_CODE != 0 { change } else { LIVE };
+            let headed = if marks & IN_HEADING != 0 { change } else { LIVE };
             surfaces.add(
                 &text[word.clone()],
                 &text[stems[*stem].clone()],
                 titled,
+                headed,
                 marks & HAS_ACCENTS != 0,
             );
         }
@@ -2821,22 +2853,24 @@ thread_local! {
     pub(crate) static COUNTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Counts `(tf_title, tf_code, tf_body)` directly from `(pos << 2) | field` positions.
+/// Counts `(tf_title, tf_code, tf_body, tf_heading)` directly from `(pos << 2) | field` positions.
 #[inline]
-pub fn count_field_tfs(positions: &[u32]) -> (u32, u32, u32) {
+pub fn count_field_tfs(positions: &[u32]) -> (u32, u32, u32, u32) {
     #[cfg(test)]
     COUNTED.set(COUNTED.get() + positions.len());
     let mut t = 0u32;
     let mut c = 0u32;
     let mut b = 0u32;
+    let mut h = 0u32;
     for &ep in positions {
         match ep & 3 {
             0 => t += 1,
             1 => c += 1,
-            _ => b += 1,
+            2 => b += 1,
+            _ => h += 1,
         }
     }
-    (t, c, b)
+    (t, c, b, h)
 }
 
 /// Computes BM25F score with query-time per-field weights `fw`.
@@ -2846,16 +2880,19 @@ pub fn bm25f_weighted_score(
     tf_t: u32,
     tf_c: u32,
     tf_b: u32,
+    tf_h: u32,
     fw: FieldWeights,
 ) -> f32 {
     let wt = if fw.title.is_finite() && fw.title > 0.0 { fw.title } else { 0.0 };
     let wc = if fw.code.is_finite() && fw.code > 0.0 { fw.code } else { 0.0 };
     let wb = if fw.body.is_finite() && fw.body > 0.0 { fw.body } else { 0.0 };
+    let wh = if fw.heading.is_finite() && fw.heading > 0.0 { fw.heading } else { 0.0 };
     // In double precision, where no weight and count can overflow: a larger count must never score
     // less.
     let wtf = f64::from(wt) * f64::from(tf_t)
         + f64::from(wc) * f64::from(tf_c)
-        + f64::from(wb) * f64::from(tf_b);
+        + f64::from(wb) * f64::from(tf_b)
+        + f64::from(wh) * f64::from(tf_h);
     if wtf > 0.0 {
         // Each step only grows with `wtf`, and so does its rounding, so bounds taken from the
         // largest counts hold.
@@ -2921,7 +2958,10 @@ fn match_phrase_with_slop(term_positions: &[&[u32]], max_slop: u32) -> Option<(b
     for &p0_enc in term_positions[0] {
         let field = p0_enc & 3;
         if matched
-            && ((field == 0 && in_title) || (field == 2 && first_body.is_some()) || field == 1)
+            && ((field == 0 && in_title)
+                || (field == 2 && first_body.is_some())
+                || field == 1
+                || field == 3)
         {
             continue;
         }
@@ -3020,7 +3060,10 @@ fn match_exact_phrase(term_positions: &[&[u32]]) -> Option<(bool, Option<u32>)> 
     for &pd in term_positions[drive_idx] {
         let field = pd & 3;
         if matched
-            && ((field == 0 && in_title) || (field == 2 && first_body.is_some()) || field == 1)
+            && ((field == 0 && in_title)
+                || (field == 2 && first_body.is_some())
+                || field == 1
+                || field == 3)
         {
             continue;
         }
@@ -3115,13 +3158,12 @@ pub(crate) fn has_pair_at_delta(pos_a: &[u32], pos_b: &[u32], delta: i32) -> boo
 #[expect(clippy::inline_always, reason = "with two callers it is a call in the hot one")]
 #[inline(always)]
 fn best_weighted_proximity_2(a: &[u32], b: &[u32], allowed_fields: u8) -> Option<f32> {
-    let field_weights = [3.0f32, 2.0f32, 1.0f32];
+    let field_weights = [(0u32, 3.0f32), (3, 2.5), (1, 2.0), (2, 1.0)];
     let mut best_factor = 0.0f32;
-    for (field_idx, &fw) in field_weights.iter().enumerate() {
-        if (allowed_fields & (1u8 << field_idx)) == 0 || fw <= best_factor {
+    for (field, fw) in field_weights {
+        if (allowed_fields & (1u8 << field)) == 0 || fw <= best_factor {
             continue;
         }
-        let field = field_idx as u32;
         let mut ia = 0usize;
         while ia < a.len() && (a[ia] & 3) != field {
             ia += 1;
@@ -3187,11 +3229,11 @@ fn closest_in_long(a: &[u32], b: &[u32], allowed_fields: u8, ticks: &Ticks<'_>) 
         ticks.look();
         best_weighted_proximity_2(a, b, allowed_fields & (1 << field))
     };
-    (0..3).filter_map(in_field).max_by(f32::total_cmp)
+    (0..4).filter_map(in_field).max_by(f32::total_cmp)
 }
 
-/// Internal field-masked proximity scorer (`bit 0 = title`, `bit 1 = code`, `bit 2 = body`) that
-/// skips fields ruled out by packed-TF flags and exits early on the maximum `3.0` title factor.
+/// Internal field-masked proximity scorer (`bit 0 = title`, `bit 1 = code`, `bit 2 = body`, `bit 3 = heading`)
+/// that skips fields ruled out by packed-TF flags and exits early on the maximum `3.0` title factor.
 pub(crate) fn best_weighted_proximity_masked(
     term_positions: &[&[u32]],
     allowed_fields: u8,
@@ -3208,14 +3250,13 @@ pub(crate) fn best_weighted_proximity_masked(
     if !(2..=16).contains(&n) {
         return None;
     }
-    let field_weights = [3.0f32, 2.0f32, 1.0f32];
+    let field_weights = [(0u32, 3.0f32), (3, 2.5), (1, 2.0), (2, 1.0)];
     let mut best_factor = 0.0f32;
 
-    for (field_idx, &fw) in field_weights.iter().enumerate() {
-        if (allowed_fields & (1u8 << field_idx)) == 0 || fw <= best_factor {
+    for (field, fw) in field_weights {
+        if (allowed_fields & (1u8 << field)) == 0 || fw <= best_factor {
             continue;
         }
-        let field = field_idx as u32;
         let mut ptrs = [0usize; 16];
         let mut all_present = true;
         for (i, &pl) in term_positions.iter().enumerate() {
@@ -3325,7 +3366,7 @@ mod tests {
             let _ = std::fs::remove_file(&path);
             let schema = IndexSchema::default();
             let (mem, ..) =
-                L0Memtable::open_with_mode(Some(&path), true, u64::MAX, &schema, [1.0; 3]).unwrap();
+                L0Memtable::open_with_mode(Some(&path), true, u64::MAX, &schema, [1.0; 4]).unwrap();
             let docs = (0..pairs).flat_map(|_| [plain.clone(), mapped.clone()]).collect();
             mem.insert_batch(docs, &[], &schema, || Ok(())).unwrap();
             let wanted = [pair(false).repeat(pairs - 1), pair(true)].concat();
@@ -3344,7 +3385,7 @@ mod tests {
             ..DocInput::default()
         };
         let schema = IndexSchema::default();
-        let mut group = Group::new(&schema, [1.0; 3], 0);
+        let mut group = Group::new(&schema, [1.0; 4], 0);
         group.add(doc).unwrap();
         let p = group.finish().words;
         let of = |r: &Range<usize>| p.text[r.clone()].to_owned();
@@ -3376,7 +3417,7 @@ mod tests {
         assert_eq!(positions[1].1, [(1 << 2) | title, (3 << 2) | body]);
         assert_eq!(positions[3].0, "a");
         assert_eq!(positions[3].1.len(), 70_000);
-        assert_eq!(count_field_tfs(positions[0].1), (1, 1, 2));
+        assert_eq!(count_field_tfs(positions[0].1), (1, 1, 2, 0));
     }
 
     /// A large batch goes in on two threads, and its documents may replace each other.
@@ -3386,13 +3427,14 @@ mod tests {
             id: i % 290,
             tenant_id: (i % 3) as u32,
             title: format!("Report number{i} leaves"),
+            heading: format!("Section {}", i % 5),
             code: format!("RP-{}", i % 7),
             body: format!("leaving {} words word leave number{}", "again ".repeat(3), i / 2),
             ..DocInput::default()
         };
         let docs: Vec<DocInput> = (0..DOCS_FOR_TWO_THREADS as u64 + 100).map(doc).collect();
         let schema = IndexSchema::default();
-        let (together, single) = (L0Memtable::empty([1.0; 3]), L0Memtable::empty([1.0; 3]));
+        let (together, single) = (L0Memtable::empty([1.0; 4]), L0Memtable::empty([1.0; 4]));
         together.insert_batch(docs[..50].to_vec(), &[], &schema, || Ok(())).unwrap();
         together.insert_batch(docs[50..].to_vec(), &[], &schema, || Ok(())).unwrap();
         for d in docs {
@@ -3438,7 +3480,7 @@ mod tests {
         let keys = || {
             let mut words = Surfaces::default();
             for word in ["one", "two", "three"] {
-                words.add(word, word, LIVE, false);
+                words.add(word, word, LIVE, LIVE, false);
             }
             let mut keys: Vec<u64> = words.numbers.keys().copied().collect();
             keys.sort_unstable();
@@ -3456,9 +3498,10 @@ mod tests {
                 word,
                 word.get(..2).unwrap_or(word),
                 if i % 2 == 0 { 0 } else { LIVE },
+                if i % 3 == 0 { 0 } else { LIVE },
                 false,
             );
-            words.add(word, word.get(..2).unwrap_or(word), LIVE, false);
+            words.add(word, word.get(..2).unwrap_or(word), LIVE, LIVE, false);
         }
         let found = |letters| {
             words.with(letters, words.words.len()).map(|n| words.word(n)).collect::<Vec<_>>()

@@ -85,7 +85,7 @@ impl TermMeta {
     #[inline]
     pub fn max_q6(&self) -> u8 {
         if self.is_pulsed() {
-            ((self.pulsed_tf() >> 2) as u8).min(63)
+            ((self.pulsed_tf() >> 3) as u8).min(63)
         } else {
             ((self.len_and_qtf >> Self::MAX_Q6_SHIFT) & 63) as u8
         }
@@ -675,7 +675,7 @@ impl Default for TermStringCache {
     }
 }
 
-const TERM_DICT_MAGIC: u32 = 0x544C_4E37;
+const TERM_DICT_MAGIC: u32 = 0x544C_4E38;
 const TERM_DICT_HDR: usize = 32;
 
 fn read_u32_stream<R: Read>(r: &mut R) -> io::Result<u32> {
@@ -738,7 +738,7 @@ fn read_fc(r: &mut &[u8]) -> io::Result<FrontCodedStrings> {
 struct DictChunk {
     terms: FrontCodedStrings,
     term_metas: Vec<TermMeta>,
-    term_max_field_tfs: Vec<[u8; 3]>,
+    term_max_field_tfs: Vec<[u8; 4]>,
 }
 
 impl DictChunk {
@@ -753,7 +753,7 @@ impl DictChunk {
                 "dict.zst chunk term count does not match chunk_terms",
             ));
         }
-        if cnt > r.len() / (TermMeta::BYTES + 3) {
+        if cnt > r.len() / (TermMeta::BYTES + 4) {
             return Err(too_many("words"));
         }
         let mut term_metas = Vec::with_capacity(cnt);
@@ -765,10 +765,12 @@ impl DictChunk {
         let mut p0 = vec![0u8; cnt];
         let mut p1 = vec![0u8; cnt];
         let mut p2 = vec![0u8; cnt];
+        let mut p3 = vec![0u8; cnt];
         r.read_exact(&mut p0)?;
         r.read_exact(&mut p1)?;
         r.read_exact(&mut p2)?;
-        let term_max_field_tfs = (0..cnt).map(|i| [p0[i], p1[i], p2[i]]).collect();
+        r.read_exact(&mut p3)?;
+        let term_max_field_tfs = (0..cnt).map(|i| [p0[i], p1[i], p2[i], p3[i]]).collect();
         Ok(Self { terms, term_metas, term_max_field_tfs })
     }
 }
@@ -947,7 +949,7 @@ impl TermDict {
 pub struct NewTermDict {
     terms: FrontCodedStrings,
     term_metas: Vec<TermMeta>,
-    term_max_field_tfs: Vec<[u8; 3]>,
+    term_max_field_tfs: Vec<[u8; 4]>,
     title_metas: Vec<(u32, TermMeta)>,
 }
 
@@ -988,7 +990,7 @@ pub struct SortedSpelling<'a> {
 /// in parallel without allocating a global `stem -> tid` HashMap, `gram_map`, or query-time block indexes.
 /// `number` gives the number of a spelling among those of its term (`forms`), when they have one.
 pub fn build_dicts(
-    sorted_terms: &[(&str, TermMeta, [u8; 3])],
+    sorted_terms: &[(&str, TermMeta, [u8; 4])],
     sorted_title_terms: &[(&str, TermMeta)],
     sorted_surfaces: &[SortedSpelling<'_>],
     number: Option<&(dyn Fn(u16, u32) -> u8 + Sync)>,
@@ -1144,9 +1146,9 @@ impl TermDict {
         metas.binary_search_by_key(&tid, |&(id, _)| id).ok().map(|i| metas[i].1)
     }
 
-    /// The most often that one document has the term in its title, code and body, 255 for more.
+    /// The most often that one document has the term in its title, code, body and heading, 255 for more.
     #[inline]
-    pub fn max_field_tfs(&self, tid: u32) -> [u8; 3] {
+    pub fn max_field_tfs(&self, tid: u32) -> [u8; 4] {
         let (chunk, i) = self.chunk_of(tid);
         chunk.term_max_field_tfs[i]
     }
@@ -1188,7 +1190,7 @@ impl NewTermDict {
             let data_slice = &terms.data[base_off as usize..end_off as usize];
 
             let mut raw = Vec::with_capacity(
-                32 + (end_blk - start_blk + 1) * 2 + data_slice.len() + cnt * (TermMeta::BYTES + 3),
+                32 + (end_blk - start_blk + 1) * 2 + data_slice.len() + cnt * (TermMeta::BYTES + 4),
             );
             raw.extend_from_slice(&(cnt as u32).to_le_bytes());
             raw.extend_from_slice(&((end_blk - start_blk + 1) as u32).to_le_bytes());
@@ -1203,7 +1205,7 @@ impl NewTermDict {
             for m in &term_metas[start_tid..end_tid] {
                 m.write_to(&mut raw);
             }
-            for plane in 0..3 {
+            for plane in 0..4 {
                 for mft in &term_max_field_tfs[start_tid..end_tid] {
                     raw.push(mft[plane]);
                 }
@@ -1320,9 +1322,9 @@ mod tests {
     #[test]
     fn a_lookup_unpacks_one_chunk() {
         let names: Vec<String> = (0..3500).map(|i| format!("term_{i:05}")).collect();
-        let sorted_terms: Vec<(&str, TermMeta, [u8; 3])> = (0u32..)
+        let sorted_terms: Vec<(&str, TermMeta, [u8; 4])> = (0u32..)
             .zip(&names)
-            .map(|(i, name)| (name.as_str(), TermMeta::new_pulsed(i, 3, i), [1, 0, 2]))
+            .map(|(i, name)| (name.as_str(), TermMeta::new_pulsed(i, 3, i), [1, 0, 2, 0]))
             .collect();
         let (td, _) = build_dicts(&sorted_terms, &[], &[], None);
         let bytes = td.serialize_zstd().unwrap();
@@ -1344,7 +1346,7 @@ mod tests {
 
         let mut cache = TermStringCache::default();
         assert_eq!(opened.get_term_cached(2500, &mut cache), "term_02500");
-        assert_eq!(opened.max_field_tfs(2500), [1, 0, 2]);
+        assert_eq!(opened.max_field_tfs(2500), [1, 0, 2, 0]);
         assert_eq!(opened.decoded_chunk_count(), 1);
 
         let _ = std::fs::remove_file(&tmp);

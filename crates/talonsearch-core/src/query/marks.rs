@@ -110,11 +110,13 @@ fn letter_bit(letter: u8) -> u64 {
 /// for the text of a field with this number, of which so many characters are shown at most. Their kinds
 /// are below `kinds`.
 ///
-/// Without a match in the body, the piece is its beginning, or the code when only that matches.
+/// Without a match in the body, the piece is the heading, the code when title does not match, or the
+/// beginning of the body.
 pub(super) fn marked(
     title: &str,
     code: &str,
     body: &str,
+    heading: &str,
     kinds: usize,
     opts: SnippetOpts<'_>,
     find: impl Fn(&str, u32, usize, &mut dyn FnMut(Found)),
@@ -128,6 +130,9 @@ pub(super) fn marked(
     find(title, 0, usize::MAX, &mut |(start, end, _)| in_title.add(title, start, end));
     let whole = (!title.is_empty()).then(|| mark_all(title, &in_title, opts));
     let mut snippet = piece(body, 2);
+    if snippet.is_none() {
+        snippet = piece(heading, 3);
+    }
     if snippet.is_none() && in_title.is_empty() {
         snippet = piece(code, 1);
     }
@@ -182,8 +187,15 @@ impl<'a> Marks<'a> {
 
     /// The snippet and the title of a document with marks. `at` is the word of the body where a phrase
     /// starts, if that is known.
-    pub(super) fn of(&self, title: &str, code: &str, body: &str, at: Option<u32>) -> super::Marked {
-        marked(title, code, body, self.words.len(), self.opts, |text, field, max, out| {
+    pub(super) fn of(
+        &self,
+        title: &str,
+        code: &str,
+        body: &str,
+        heading: &str,
+        at: Option<u32>,
+    ) -> super::Marked {
+        marked(title, code, body, heading, self.words.len(), self.opts, |text, field, max, out| {
             self.find(text, field, at.filter(|_| field == 2), max, &mut |found| out(found));
         })
     }

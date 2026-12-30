@@ -391,7 +391,7 @@ pub(super) fn as_documents_write_it(
         let found = search_parts(parts, &schema, &req, false, false)?.hits;
         for doc in found.into_iter().filter_map(|h| h.doc) {
             ticks.look();
-            for text in [&doc.title, &doc.code, &doc.body] {
+            for text in [&doc.title, &doc.heading, &doc.code, &doc.body] {
                 if is_done {
                     break;
                 }

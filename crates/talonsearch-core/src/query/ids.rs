@@ -721,21 +721,22 @@ impl Fields {
         (block, positions): (&mut DecodedPosBlock, &mut Vec<u32>),
         ticks: &Ticks<'_>,
     ) -> bool {
-        // Bit 0 says that the word is in the title or code, and bit 1 that it is in the title.
+        // Bit 0: title or code, bit 1: title, bit 2: heading.
         let packed = list.current_packed_tf(bp);
         match (self.mask, self.weights) {
             (FieldMask::All, None) => return true,
             (FieldMask::TitleAndCode, None) => return packed & 1 != 0,
             (FieldMask::Title, None) => return packed & 2 != 0,
+            (FieldMask::Heading, None) => return packed & 4 != 0,
             _ => {}
         }
-        let counts = if packed & 1 == 0 {
-            [0, 0, 1]
+        let counts: [u32; 4] = if packed & 5 == 0 {
+            [0, 0, 1, 0]
         } else {
             list.current_positions(bp, &seg.positions, block, positions, ticks);
             count_field_tfs(positions).into()
         };
-        let any = |has: &dyn Fn(u32) -> bool| (0..3).any(|f| counts[f as usize] > 0 && has(f));
+        let any = |has: &dyn Fn(u32) -> bool| (0..4).any(|f| counts[f as usize] > 0 && has(f));
         any(&|f| self.mask.has(f)) && self.weights.is_none_or(|w| any(&|f| w.has(f)))
     }
 }
@@ -954,7 +955,8 @@ mod tests {
         }
 
         fn doc(&mut self, id: u64) -> DocInput {
-            let (title, code) = (self.words(2).join(" "), self.words(1).concat());
+            let (title, code, heading) =
+                (self.words(2).join(" "), self.words(1).concat(), self.words(2).join(" "));
             let body =
                 (0..=self.below(3)).flat_map(|_| self.words(5)).collect::<Vec<_>>().join(" ");
             let one_of = |n: usize, all: &[&str]| all[n % all.len()].to_owned();
@@ -962,6 +964,7 @@ mod tests {
                 id,
                 key: format!("key-{id}"),
                 title: if self.one_in(4) { String::new() } else { title },
+                heading: if self.one_in(2) { String::new() } else { heading },
                 code: if self.one_in(2) { String::new() } else { code },
                 body,
                 tenant_id: self.below(4) as u32,
@@ -973,8 +976,8 @@ mod tests {
         }
 
         fn mask(&mut self) -> FieldMask {
-            use FieldMask::{All, Body, Code, Title, TitleAndCode};
-            [All, All, All, Title, Code, Body, TitleAndCode][self.below(7)]
+            use FieldMask::{All, Body, Code, Heading, Title, TitleAndCode};
+            [All, All, All, Title, Heading, Code, Body, TitleAndCode][self.below(8)]
         }
 
         fn query(&mut self) -> QueryKind {
@@ -1044,7 +1047,8 @@ mod tests {
                 _ => FilterSpec::default(),
             };
             let mut weight = || [0.0, 0.0, 1.0, 2.5][self.below(4)];
-            let weights = FieldWeights { title: weight(), code: weight(), body: weight() };
+            let weights =
+                FieldWeights { title: weight(), code: weight(), body: weight(), heading: weight() };
             SearchRequest {
                 query: self.query(),
                 filter,

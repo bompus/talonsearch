@@ -425,7 +425,7 @@ fn read_forms(
     forms: &mut Forms,
     ticks: &Ticks<'_>,
 ) {
-    for text in [&doc.title, &doc.code, &doc.body] {
+    for text in [&doc.title, &doc.heading, &doc.code, &doc.body] {
         for_each_token_span(text, ticks, |_, start, end| {
             let written = &text[start..end];
             if written.len() > LONGEST {

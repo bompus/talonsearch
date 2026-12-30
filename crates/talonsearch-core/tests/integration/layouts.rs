@@ -75,6 +75,7 @@ fn corpus(rng: &mut Rng, docs: usize, filler: usize) -> Vec<DocInput> {
             title: text(rng, 6, 6),
             code: text(rng, 3, 6),
             body: text(rng, 40, 20),
+            heading: text(rng, 8, 6),
             ..DocInput::default()
         })
         .collect()
@@ -155,6 +156,7 @@ fn request(rng: &mut Rng) -> SearchRequest {
         FieldMask::All,
         FieldMask::TitleAndCode,
         FieldMask::Title,
+        FieldMask::Heading,
         FieldMask::Code,
         FieldMask::Body,
     ];
@@ -175,6 +177,7 @@ fn request(rng: &mut Rng) -> SearchRequest {
             title: 3.0,
             code: 2.0,
             body: 0.5,
+            heading: 2.5,
         }),
         sort_by: sorts[rng.below(8).saturating_sub(3)],
         limit: [3, 10, 1000][rng.below(3)],
@@ -184,8 +187,8 @@ fn request(rng: &mut Rng) -> SearchRequest {
     }
 }
 
-/// A document, and the words of its title, code and body, each with its stem.
-type Read = (DocInput, [BTreeSet<(String, String)>; 3]);
+/// A document, and the words of its title, code, body and heading, each with its stem.
+type Read = (DocInput, [BTreeSet<(String, String)>; 4]);
 
 fn read(docs: &[DocInput]) -> Vec<Read> {
     let analyzer = Analyzer::new(IndexSchema::default().language);
@@ -196,7 +199,7 @@ fn read(docs: &[DocInput]) -> Vec<Read> {
         });
         out
     };
-    docs.iter().map(|d| (d.clone(), [&d.title, &d.code, &d.body].map(words))).collect()
+    docs.iter().map(|d| (d.clone(), [&d.title, &d.code, &d.body, &d.heading].map(words))).collect()
 }
 
 /// What `req` must find, from the texts alone: the documents with a stem of a matching word in the
@@ -210,11 +213,14 @@ fn expected(docs: &[Read], req: &SearchRequest) -> BTreeSet<u64> {
     else {
         unreachable!()
     };
-    let title_code = !matches!(field_mask, FieldMask::All | FieldMask::Body);
-    let words_in = |fields: std::ops::Range<usize>| -> BTreeSet<&(String, String)> {
-        docs.iter().flat_map(|(_, words)| &words[fields.clone()]).flatten().collect()
+    let words_in = |fields: &[usize]| -> BTreeSet<&(String, String)> {
+        docs.iter().flat_map(|(_, words)| fields.iter().flat_map(|&f| &words[f])).collect()
     };
-    let listed = words_in(if title_code { 0..2 } else { 0..3 });
+    let listed = match field_mask {
+        FieldMask::All | FieldMask::Body => words_in(&[0, 1, 2, 3]),
+        FieldMask::TitleAndCode | FieldMask::Title | FieldMask::Code => words_in(&[0, 1]),
+        FieldMask::Heading => words_in(&[3]),
+    };
     let stems = |matches: &dyn Fn(&str) -> bool| -> BTreeSet<String> {
         listed.iter().filter(|(w, _)| matches(w)).map(|(_, s)| s.clone()).collect()
     };
@@ -245,19 +251,20 @@ fn expected(docs: &[Read], req: &SearchRequest) -> BTreeSet<u64> {
         _ => unreachable!(),
     };
     let fields: &[usize] = match field_mask {
-        FieldMask::All => &[0, 1, 2],
+        FieldMask::All => &[0, 1, 2, 3],
         FieldMask::TitleAndCode => &[0, 1],
         FieldMask::Title => &[0],
         FieldMask::Code => &[1],
         FieldMask::Body => &[2],
+        FieldMask::Heading => &[3],
     };
     let has =
-        |words: &[BTreeSet<(String, String)>; 3], fields: &[usize], set: &BTreeSet<String>| {
+        |words: &[BTreeSet<(String, String)>; 4], fields: &[usize], set: &BTreeSet<String>| {
             fields.iter().any(|&f| words[f].iter().any(|(_, stem)| set.contains(stem)))
         };
     let excluded = req.exclude_terms.iter().map(|t| analyzer.stem_owned(t)).collect();
     docs.iter()
-        .filter(|(d, words)| req.filter.matches_doc(d) && !has(words, &[0, 1, 2], &excluded))
+        .filter(|(d, words)| req.filter.matches_doc(d) && !has(words, &[0, 1, 2, 3], &excluded))
         .filter(|(_, words)| wanted.iter().all(|set| has(words, fields, set)))
         .map(|(d, _)| d.id)
         .collect()

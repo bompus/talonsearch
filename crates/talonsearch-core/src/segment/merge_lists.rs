@@ -18,7 +18,7 @@ use crate::codec::{
 };
 use crate::dict::TermMeta;
 use crate::forms::{FormsOfList, NewForms, WordForms, NOT_KEPT};
-use crate::infix::{HAS_ACCENTS, IN_TITLE_CODE};
+use crate::infix::{HAS_ACCENTS, IN_HEADING, IN_TITLE_CODE};
 use crate::keyed::KeyedSet;
 use crate::schema::IndexSchema;
 use bitpacking::{BitPacker, BitPacker4x};
@@ -100,7 +100,7 @@ pub(super) fn build(
         let mut with_accents: KeyedSet<String> = KeyedSet::default();
         for (place, doc) in (start as u32..).zip(read(start..end)) {
             let doc = doc?;
-            let fields = [&*doc.title, &*doc.code, &*doc.body];
+            let fields = [&*doc.title, &*doc.code, &*doc.body, &*doc.heading];
             if spellings.left.load(Ordering::Relaxed) > 0 {
                 spellings.find_in(fields);
             }
@@ -135,7 +135,7 @@ pub(super) fn build(
         Ok((packer.docs, lens))
     };
     let ranges = partition_count(keys.len(), threads, block_size);
-    let packed: Vec<io::Result<(ChunkDocs, Vec<[u16; 3]>)>> =
+    let packed: Vec<io::Result<(ChunkDocs, Vec<[u16; 4]>)>> =
         pool.install(|| ranges.par_iter().map(pack).collect());
     let (mut docs, mut lens) = (Vec::new(), Vec::with_capacity(keys.len()));
     for part in packed {
@@ -391,8 +391,8 @@ impl ListReader {
 }
 
 /// How many of the positions are in each field.
-fn count_fields(positions: &[u32]) -> [u32; 3] {
-    let mut counts = [0; 3];
+fn count_fields(positions: &[u32]) -> [u32; 4] {
+    let mut counts = [0; 4];
     for position in positions {
         counts[(position & 3) as usize] += 1;
     }
@@ -441,11 +441,12 @@ impl SegmentLists<'_> {
         };
         let found = found.load(Ordering::Relaxed);
         let in_title = if found & IN_TITLE != 0 { IN_TITLE_CODE } else { 0 };
+        let in_heading = if found & IN_HEADING_FOUND != 0 { IN_HEADING } else { 0 };
         let has_accents = || {
             let word = std::str::from_utf8(tables[part].surf_bytes(at)).unwrap_or_default();
             marks & HAS_ACCENTS != 0 && self.spellings.with_accents.lock().contains(word)
         };
-        (found != 0).then(|| in_title | if has_accents() { HAS_ACCENTS } else { 0 })
+        (found != 0).then(|| in_title | in_heading | if has_accents() { HAS_ACCENTS } else { 0 })
     }
 
     /// As `Lists::read`.
@@ -498,8 +499,10 @@ impl SegmentLists<'_> {
                 for &position in &room.positions {
                     room.sum = room.sum.wrapping_add(checksum(place, position));
                 }
-                let [title, code, body] = count_fields(&room.positions);
-                reader.found |= if title | code != 0 { IS_THERE | IN_TITLE } else { IS_THERE };
+                let [title, code, body, heading] = count_fields(&room.positions);
+                reader.found |= IS_THERE
+                    | if title | code != 0 { IN_TITLE } else { 0 }
+                    | if heading != 0 { IN_HEADING_FOUND } else { 0 };
                 if let Some((words, lists)) = &mut forms {
                     let from = reader.from;
                     let (of_list, first_is_usual) = &mut forms_of[from];
@@ -519,7 +522,7 @@ impl SegmentLists<'_> {
                         }
                     }
                 }
-                each(place, Counts { title, code, body }, &room.positions);
+                each(place, Counts { title, code, body, heading }, &room.positions);
                 reader.slot += 1;
                 place = reader.find(part);
                 if place >= until {
@@ -539,6 +542,8 @@ impl SegmentLists<'_> {
 const IS_THERE: u8 = 1;
 /// The same, in a title or code.
 const IN_TITLE: u8 = 2;
+/// The same, in a heading.
+const IN_HEADING_FOUND: u8 = 4;
 
 /// Stands for a spelling that is the only one of its term in a source.
 const ONLY: u32 = u32::MAX;
@@ -583,7 +588,8 @@ impl Spellings {
                     wanted.push(IS_THERE);
                     words.insert(word, ())
                 });
-                wanted[id] |= if marks & IN_TITLE_CODE != 0 { IN_TITLE } else { 0 };
+                wanted[id] |= if marks & IN_TITLE_CODE != 0 { IN_TITLE } else { 0 }
+                    | if marks & IN_HEADING != 0 { IN_HEADING_FOUND } else { 0 };
                 id as u32
             };
             Some(table.surf_entries.iter().enumerate().map::<u32, _>(place).collect())
@@ -595,9 +601,14 @@ impl Spellings {
         Self { words, of_parts, found, wanted, left, looks_for_accents, with_accents }
     }
 
-    /// Notes the spellings that are in the title, code and body of a document that stays.
-    fn find_in(&self, fields: [&str; 3]) {
-        for (field, bits) in fields.into_iter().zip([3, 3, IS_THERE]) {
+    /// Notes the spellings that are in the title, code, body and heading of a document that stays.
+    fn find_in(&self, fields: [&str; 4]) {
+        for (field, bits) in fields.into_iter().zip([
+            IS_THERE | IN_TITLE,
+            IS_THERE | IN_TITLE,
+            IS_THERE,
+            IS_THERE | IN_HEADING_FOUND,
+        ]) {
             Analyzer::tokenize_raw_lower(field, |word, _, _| {
                 let Some(id) = self.words.get_idx(word) else {
                     return;

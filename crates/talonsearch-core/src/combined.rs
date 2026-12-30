@@ -272,6 +272,7 @@ pub(crate) fn in_fields(fields: FieldMask, text: &str) -> String {
         FieldMask::All => "",
         FieldMask::TitleAndCode => "@(title,code) ",
         FieldMask::Title => "@title ",
+        FieldMask::Heading => "@heading ",
         FieldMask::Code => "@code ",
         FieldMask::Body => "@body ",
     };

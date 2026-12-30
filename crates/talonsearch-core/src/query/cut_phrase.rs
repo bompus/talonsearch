@@ -253,8 +253,8 @@ impl<'a, L: List> CutPhrase<'a, L> {
                 let score = match weigh.weights {
                     // Words outside the wanted fields count too.
                     Some(weights) => {
-                        let (title, code, body) = count_field_tfs(buffer);
-                        bm25f_weighted_score(list.idf(), title, code, body, weights)
+                        let (title, code, body, heading) = count_field_tfs(buffer);
+                        bm25f_weighted_score(list.idf(), title, code, body, heading, weights)
                     }
                     None => bm25f_score_from_qtf(list.idf(), list.tf()),
                 };

@@ -13,9 +13,9 @@ use std::fmt;
 /// Fields that an index can have.
 pub const MAX_FIELDS: usize = 1024;
 
-const WORDS: [&str; 12] = [
-    "id", "text_id", "title", "code", "text", "html", "private", "customer", "filter", "number",
-    "date", "keep",
+const WORDS: [&str; 13] = [
+    "id", "text_id", "title", "heading", "code", "text", "html", "private", "customer", "filter",
+    "number", "date", "keep",
 ];
 
 /// The words of a field are searched together with those of the others in its group.
@@ -24,16 +24,18 @@ pub(crate) enum Group {
     Title,
     Code,
     Text,
+    Heading,
 }
 
 impl Group {
-    pub(crate) const ALL: [Self; 3] = [Self::Title, Self::Code, Self::Text];
+    pub(crate) const ALL: [Self; 4] = [Self::Title, Self::Code, Self::Text, Self::Heading];
 
     pub(crate) const fn word(self) -> &'static str {
         match self {
             Self::Title => "title",
             Self::Code => "code",
             Self::Text => "text",
+            Self::Heading => "heading",
         }
     }
 
@@ -42,6 +44,7 @@ impl Group {
             Self::Title => &mut weights.title,
             Self::Code => &mut weights.code,
             Self::Text => &mut weights.body,
+            Self::Heading => &mut weights.heading,
         }
     }
 }
@@ -84,7 +87,7 @@ impl Role {
                 "html" => role.is_html = true,
                 "private" => role.is_private = true,
                 "keep" => {}
-                "title" | "code" | "text" => {
+                "title" | "heading" | "code" | "text" => {
                     let group = Group::ALL.into_iter().find(|group| group.word() == word);
                     if let Some(other) = role.group {
                         return Err(format!("is `{}` or `{word}`, not both", other.word()));
@@ -253,7 +256,7 @@ impl FieldList {
             return Err(format!("`fields` has more than {MAX_FIELDS} fields, with the ID"));
         }
         let mut weights = FieldWeights::default();
-        let mut weighted = [None; 3];
+        let mut weighted = [None; 4];
         for (at, (name, role)) in list.iter().enumerate() {
             let has = |found: fn(&Role) -> bool| {
                 list[..at].iter().find(|(_, role)| found(role)).map(|(other, _)| other)
@@ -366,7 +369,7 @@ impl FieldList {
     }
 
     /// The place in `own` of each field that is the only one with the words of a group.
-    pub(crate) fn texts_in_filters(&self) -> [Option<usize>; 3] {
+    pub(crate) fn texts_in_filters(&self) -> [Option<usize>; 4] {
         Group::ALL.map(|group| {
             let mut fields = self.group(group);
             let (name, _) = fields.next()?;
@@ -573,7 +576,9 @@ mod tests {
     #[test]
     fn what_cannot_be_is_refused_by_the_name_of_the_field() {
         for (given, wanted) in [
-            (r#"{"price":"numbr"}"#, "`fields.price` `numbr` is not one of id, text_id, title, code, text, html, private, customer, filter, number, date, keep; did you mean `number`?"),
+            (r#"{"price":"numbr"}"#, "`fields.price` `numbr` is not one of id, text_id, title, heading, code, text, html, private, customer, filter, number, date, keep; did you mean `number`?"),
+            (r#"{"a":"title heading"}"#, "`fields.a` is `title` or `heading`, not both"),
+            (r#"{"a":"private heading"}"#, "`fields.a` is `private` or `heading`, not both"),
             (r#"{"price":"filter number"}"#, "`fields.price` is `filter` or `number`, not both"),
             (r#"{"a":"title text"}"#, "`fields.a` is `title` or `text`, not both"),
             (r#"{"a":"text text"}"#, "`fields.a` has `text` twice"),

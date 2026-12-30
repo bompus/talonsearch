@@ -209,7 +209,7 @@ impl Rng {
     fn request(&mut self) -> SearchRequest {
         let sorts =
             [SortBy::YearDesc, SortBy::YearAsc, SortBy::IdAsc, SortBy::IdDesc, SortBy::Relevance];
-        let weights = FieldWeights { title: 3.0, code: 0.0, body: 0.5 };
+        let weights = FieldWeights { title: 3.0, code: 0.0, body: 0.5, heading: 1.0 };
         let spelling = self.below(6);
         SearchRequest {
             query: self.query(),

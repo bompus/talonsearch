@@ -952,7 +952,7 @@ fn public_functions_return_the_error_of_a_damaged_file() {
     std::fs::write(&path, bytes).unwrap();
     let (schema, none) = (IndexSchema::default(), [SegmentTombstones::empty()]);
     let req = talonsearch_core::parser::parse_query("mug", 10);
-    let (l0, ..) = L0Memtable::open_with_mode(None, false, 0, &schema, [1.0; 3]).unwrap();
+    let (l0, ..) = L0Memtable::open_with_mode(None, false, 0, &schema, [1.0; 4]).unwrap();
     let segments = [Arc::new(MmapSegment::open(&segment).unwrap())];
     damage(execute_search_multi(&segments, &none, &l0, &schema, &req, false), "search");
     let all = execute_search_multi_unclamped(&segments, &none, &l0, &schema, &req, false);

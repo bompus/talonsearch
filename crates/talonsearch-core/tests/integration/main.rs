@@ -10,6 +10,7 @@ mod damaged;
 mod export;
 mod fold_tables;
 mod guide;
+mod heading;
 mod hostile_folder;
 mod ingest;
 mod large;

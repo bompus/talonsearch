@@ -13,16 +13,27 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-const CUSTOMER: u8 = 1;
-const YEAR: u8 = 1 << 1;
-const CATEGORY: u8 = 1 << 2;
-const STATUS: u8 = 1 << 3;
-const TITLE: u8 = 1 << 4;
-const CODE: u8 = 1 << 5;
-const KEY: u8 = 1 << 6;
-const EXTRA: u8 = 1 << 7;
+const CUSTOMER: u16 = 1;
+const YEAR: u16 = 1 << 1;
+const CATEGORY: u16 = 1 << 2;
+const STATUS: u16 = 1 << 3;
+const TITLE: u16 = 1 << 4;
+const CODE: u16 = 1 << 5;
+const KEY: u16 = 1 << 6;
+const EXTRA: u16 = 1 << 7;
+const HEADING: u16 = 1 << 8;
 /// Of what every block has.
-const BODY: u8 = 0;
+const BODY: u16 = 0;
+/// Stored in bit 7 of `raw[0]` (the document count byte) when any document in the block has a
+/// heading. Older formats never set bit 7 (`DOC_STORE_BLOCK_SIZE` is 8), so 3-field blocks stay
+/// bit-for-bit compatible with earlier versions.
+const HAS_HEADING_BIT: u8 = 0x80;
+
+/// How many documents a raw unpacked block declares.
+#[inline]
+pub(super) fn block_count(raw: &[u8]) -> Option<usize> {
+    Some(usize::from(*raw.first()? & !HAS_HEADING_BIT))
+}
 
 /// In place of the names of a block: none, as each `extra` is as it was sent, or those of the segment. Any other
 /// number is one more than there are names.
@@ -33,10 +44,10 @@ const SAME_NAMES: u8 = 1;
 /// are those of the segment.
 pub(super) fn pack(docs: &[DocInputBorrowed<'_>], names: &[u8], raw: &mut Vec<u8>) {
     raw.clear();
-    debug_assert!(u8::try_from(docs.len()).is_ok());
+    debug_assert!(docs.len() < usize::from(HAS_HEADING_BIT));
     raw.push(docs.len() as u8);
     raw.extend_from_slice(&[0; 5]);
-    let mut has = 0;
+    let mut has: u16 = 0;
     if docs.iter().any(|d| d.tenant_id > 0) {
         has |= CUSTOMER;
         for doc in docs {
@@ -53,6 +64,7 @@ pub(super) fn pack(docs: &[DocInputBorrowed<'_>], names: &[u8], raw: &mut Vec<u8
     has |= pack_texts(STATUS, docs, raw, |d| &d.status);
     has |= pack_texts(TITLE, docs, raw, |d| &d.title);
     has |= pack_texts(CODE, docs, raw, |d| &d.code);
+    has |= pack_texts(HEADING, docs, raw, |d| &d.heading);
     has |= pack_texts(KEY, docs, raw, |d| &d.key);
     if docs.iter().any(|d| !d.extra.is_empty()) {
         has |= EXTRA;
@@ -61,18 +73,21 @@ pub(super) fn pack(docs: &[DocInputBorrowed<'_>], names: &[u8], raw: &mut Vec<u8
     let bodies = raw.len() as u32;
     // The longest are the last ones, so that nobody has to pass over them.
     pack_texts(BODY, docs, raw, |d| &d.body);
+    if has & HEADING != 0 {
+        raw[0] |= HAS_HEADING_BIT;
+    }
     raw[1..5].copy_from_slice(&bodies.to_le_bytes());
-    raw[5] = has;
+    raw[5] = has as u8;
 }
 
 /// Gives the column, or 0 when it is left out.
 #[inline]
 fn pack_texts<'d, 'a>(
-    column: u8,
+    column: u16,
     docs: &'d [DocInputBorrowed<'a>],
     raw: &mut Vec<u8>,
     text: impl Fn(&'d DocInputBorrowed<'a>) -> &'d str,
-) -> u8 {
+) -> u16 {
     if column != BODY && docs.iter().all(|d| text(d).is_empty()) {
         return 0;
     }
@@ -450,13 +465,16 @@ impl<'a> Bytes<'a> {
 struct Columns<'a> {
     bytes: Bytes<'a>,
     count: usize,
-    has: u8,
+    has: u16,
 }
 
 impl<'a> Columns<'a> {
     fn open(raw: &'a [u8]) -> Option<Self> {
-        let &[count, _, _, _, _, has, ..] = raw else { return None };
-        Some(Self { bytes: Bytes { raw, at: 6 }, count: count.into(), has })
+        let &[count_and_flags, _, _, _, _, has_lo, ..] = raw else { return None };
+        let count = usize::from(count_and_flags & !HAS_HEADING_BIT);
+        let has =
+            u16::from(has_lo) | if count_and_flags & HAS_HEADING_BIT != 0 { HEADING } else { 0 };
+        Some(Self { bytes: Bytes { raw, at: 6 }, count, has })
     }
 
     /// The same for a block that has a document in this slot.
@@ -464,13 +482,13 @@ impl<'a> Columns<'a> {
         Self::open(raw).filter(|columns| slot < columns.count)
     }
 
-    const fn has(&self, column: u8) -> bool {
+    const fn has(&self, column: u16) -> bool {
         self.has & column == column
     }
 
     /// Calls `each` for every document with a number in this column.
     #[inline]
-    fn numbers(&mut self, column: u8, mut each: impl FnMut(usize, u32)) -> Option<()> {
+    fn numbers(&mut self, column: u16, mut each: impl FnMut(usize, u32)) -> Option<()> {
         if self.has(column) {
             for slot in 0..self.count {
                 each(slot, self.bytes.number()?);
@@ -481,7 +499,7 @@ impl<'a> Columns<'a> {
 
     /// The same for texts.
     #[inline]
-    fn texts(&mut self, column: u8, mut each: impl FnMut(usize, &'a [u8])) -> Option<()> {
+    fn texts(&mut self, column: u16, mut each: impl FnMut(usize, &'a [u8])) -> Option<()> {
         if self.has(column) {
             for slot in 0..self.count {
                 each(slot, self.bytes.text()?);
@@ -491,14 +509,14 @@ impl<'a> Columns<'a> {
     }
 
     /// The number of one document. Passes over the column.
-    fn number_at(&mut self, column: u8, slot: usize) -> Option<u32> {
+    fn number_at(&mut self, column: u16, slot: usize) -> Option<u32> {
         let mut found = 0;
         self.numbers(column, |at, number| found = if at == slot { number } else { found })?;
         Some(found)
     }
 
     /// The same for a text.
-    fn text_at(&mut self, column: u8, slot: usize) -> Option<&'a [u8]> {
+    fn text_at(&mut self, column: u16, slot: usize) -> Option<&'a [u8]> {
         let mut found: &[u8] = &[];
         self.texts(column, |at, text| found = if at == slot { text } else { found })?;
         Some(found)
@@ -521,12 +539,12 @@ pub(super) fn document(raw: &[u8], names: &[u8], slot: usize, id: u64) -> Option
     let (tenant_id, year) = (columns.number_at(CUSTOMER, slot)?, columns.number_at(YEAR, slot)?);
     let mut text = |column| columns.text_at(column, slot).map(|text| text_of(text).into_owned());
     let (category, status) = (text(CATEGORY)?, text(STATUS)?);
-    let (title, code, key) = (text(TITLE)?, text(CODE)?, text(KEY)?);
+    let (title, code, heading, key) = (text(TITLE)?, text(CODE)?, text(HEADING)?, text(KEY)?);
     let names = columns.names(names)?;
     let extra = columns.text_at(EXTRA, slot)?;
     let extra = if names.is_empty() { text_of(extra).into_owned() } else { json_of(names, extra)? };
     let body = text_of(columns.bytes.nth_text(slot)?).into_owned();
-    Some(DocInput { id, tenant_id, category, status, year, code, title, body, key, extra })
+    Some(DocInput { id, tenant_id, category, status, year, code, title, heading, body, key, extra })
 }
 
 /// The documents whose slot is `live`, each with the ID that `id` has for it.
@@ -559,6 +577,7 @@ pub(super) fn documents(
     texts(STATUS, |doc, text| doc.status = text)?;
     texts(TITLE, |doc, text| doc.title = text)?;
     texts(CODE, |doc, text| doc.code = text)?;
+    texts(HEADING, |doc, text| doc.heading = text)?;
     texts(KEY, |doc, text| doc.key = text)?;
     let names = columns.names(of_segment)?;
     let names = if *names == **of_segment { Arc::clone(of_segment) } else { names.into() };
@@ -585,7 +604,7 @@ pub(super) fn customers_and_sizes(raw: &[u8], names: &[u8]) -> Option<Vec<(u32, 
     let mut docs = vec![(0, 64); columns.count];
     columns.numbers(CUSTOMER, |slot, number| docs[slot].0 = number)?;
     columns.numbers(YEAR, |_, _| ())?;
-    for column in [CATEGORY, STATUS, TITLE, CODE, KEY] {
+    for column in [CATEGORY, STATUS, TITLE, CODE, HEADING, KEY] {
         columns.texts(column, |slot, text| docs[slot].1 += text.len())?;
     }
     let (names, mut are_whole) = (columns.names(names)?, true);
@@ -613,20 +632,20 @@ pub(super) fn key(raw: &[u8], slot: usize) -> Option<String> {
     }
     columns.numbers(CUSTOMER, |_, _| ())?;
     columns.numbers(YEAR, |_, _| ())?;
-    for column in [CATEGORY, STATUS, TITLE, CODE] {
+    for column in [CATEGORY, STATUS, TITLE, CODE, HEADING] {
         columns.texts(column, |_, _| ())?;
     }
     columns.text_at(KEY, slot).map(|key| text_of(key).into_owned())
 }
 
-pub(super) fn title_and_code(raw: &[u8], slot: usize) -> Option<(&str, &str)> {
+pub(super) fn title_code_and_heading(raw: &[u8], slot: usize) -> Option<(&str, &str, &str)> {
     let mut columns = Columns::open_at(raw, slot)?;
     columns.numbers(CUSTOMER, |_, _| ())?;
     columns.numbers(YEAR, |_, _| ())?;
     columns.text_at(CATEGORY, slot)?;
     columns.text_at(STATUS, slot)?;
     let mut text = |column| std::str::from_utf8(columns.text_at(column, slot)?).ok();
-    Some((text(TITLE)?, text(CODE)?))
+    Some((text(TITLE)?, text(CODE)?, text(HEADING)?))
 }
 
 #[cfg(test)]
@@ -684,12 +703,15 @@ mod tests {
             assert_eq!(document(raw, names, slot, doc.id).as_ref(), Some(doc));
             assert_eq!(body(raw, slot), Some(doc.body.as_str()));
             assert_eq!(key(raw, slot).as_ref(), Some(&doc.key));
-            assert_eq!(title_and_code(raw, slot), Some((&*doc.title, &*doc.code)));
+            assert_eq!(
+                title_code_and_heading(raw, slot),
+                Some((&*doc.title, &*doc.code, &*doc.heading))
+            );
             assert_eq!(sizes[slot], (doc.tenant_id, est_doc_raw_bytes(doc)));
         }
         let none = docs.len();
         assert!(document(raw, names, none, 1).is_none() && body(raw, none).is_none());
-        assert!(key(raw, none).is_none() && title_and_code(raw, none).is_none());
+        assert!(key(raw, none).is_none() && title_code_and_heading(raw, none).is_none());
         ours
     }
 
@@ -733,16 +755,17 @@ mod tests {
                 year: if n & 8 == 0 { 0 } else { 2024 },
                 code: text(n & 16 > 0, "A-1"),
                 title: text(n & 32 > 0, "é "),
+                heading: text(n & 256 > 0, "sec "),
                 body: text(n & 64 > 0, "body"),
                 key: text(n & 128 > 0, "k"),
                 extra: extra.to_owned(),
             }
         };
-        for n in 0..256 {
+        for n in 0..512 {
             // Documents that all have the same fields, and those that have others.
             check(&vec![doc(n, ""); 8]);
             check(
-                &(0..8).map(|i| doc((n + i * 37) % 256, EXTRAS[(n + i) % 24])).collect::<Vec<_>>(),
+                &(0..8).map(|i| doc((n + i * 37) % 512, EXTRAS[(n + i) % 24])).collect::<Vec<_>>(),
             );
         }
         for first in 0..EXTRAS.len() {

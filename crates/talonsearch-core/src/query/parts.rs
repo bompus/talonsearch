@@ -335,8 +335,8 @@ impl<'a> Marker<'a> {
     }
 
     /// The snippet and the title of a document with marks.
-    pub(super) fn of(&self, title: &str, code: &str, body: &str) -> Marked {
-        marked(title, code, body, self.count, self.opts, |text, field, max, out| {
+    pub(super) fn of(&self, title: &str, code: &str, body: &str, heading: &str) -> Marked {
+        marked(title, code, body, heading, self.count, self.opts, |text, field, max, out| {
             self.find(text, field, max, out);
         })
     }
@@ -357,13 +357,13 @@ impl Combined {
     pub(super) fn contributions(
         &self,
         parts: &[(bool, f32)],
-        explain: impl Fn(&Searched, [bool; 3]) -> Option<TermExplain>,
-    ) -> (Vec<TermExplain>, f32, [bool; 3]) {
-        let (mut terms, mut sum, mut found) = (Vec::new(), 0.0, [false; 3]);
+        explain: impl Fn(&Searched, [bool; 4]) -> Option<TermExplain>,
+    ) -> (Vec<TermExplain>, f32, [bool; 4]) {
+        let (mut terms, mut sum, mut found) = (Vec::new(), 0.0, [false; 4]);
         let mut seen = KeyedSet::default();
         let better = |a: &TermExplain, b: &TermExplain| a.score.total_cmp(&b.score);
         for (shown, _) in self.shown.iter().zip(parts).filter(|(_, &(_, score))| score > 0.0) {
-            let fields = [0, 1, 2].map(|f| shown.fields.has(f));
+            let fields = [0, 1, 2, 3].map(|f| shown.fields.has(f));
             for words in shown.places() {
                 let words = words.iter().filter_map(|word| explain(word, fields));
                 let counted: Vec<TermExplain> = if shown.best {
@@ -373,8 +373,8 @@ impl Combined {
                 };
                 for term in counted {
                     sum += term.score;
-                    let here = [term.tf_title, term.tf_code, term.tf_body];
-                    for f in 0..3 {
+                    let here = [term.tf_title, term.tf_code, term.tf_body, term.tf_heading];
+                    for f in 0..4 {
                         found[f] |= fields[f] && here[f] > 0;
                     }
                     if seen.insert(term.term.clone()) {

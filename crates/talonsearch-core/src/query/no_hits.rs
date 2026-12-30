@@ -353,7 +353,12 @@ mod tests {
             let many = ask(&format!("{absent} mug -red -blue"), json!({}), true);
             assert_eq!(many["reason"], "every document that matches has an excluded word");
             let weightless = SearchRequest {
-                field_weights: Some(FieldWeights { title: 0.0, code: 1.0, body: 1.0 }),
+                field_weights: Some(FieldWeights {
+                    title: 0.0,
+                    code: 1.0,
+                    body: 1.0,
+                    heading: 1.0,
+                }),
                 explain: true,
                 ..parse_query("@title mug", 5)
             };

@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 #[cfg(not(target_family = "wasm"))]
 use zstd::bulk::Decompressor;
 
-const MAGIC: u32 = 0x544C_4937;
+const MAGIC: u32 = 0x544C_4938;
 const PART_BLOCKS: usize = 8;
 /// How many numbers the header has: the magic, a checksum of the rest of the header and the first
 /// section, how many spellings there are, and how long each of the sections is that follow it.
@@ -28,7 +28,9 @@ const HEADER: usize = 10;
 pub(crate) const IN_TITLE_CODE: u8 = 1;
 /// A document writes it in another way than it is indexed, mostly with accents.
 pub(crate) const HAS_ACCENTS: u8 = 2;
-const MARKS: u32 = 2;
+/// A document has it in a heading.
+pub(crate) const IN_HEADING: u8 = 4;
+const MARKS: u32 = 3;
 
 /// A spelling's term, with the bits above under it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,7 +46,7 @@ impl Spelling {
     }
 
     pub(crate) const fn marks(self) -> u8 {
-        self.0 as u8 & (IN_TITLE_CODE | HAS_ACCENTS)
+        self.0 as u8 & (IN_TITLE_CODE | HAS_ACCENTS | IN_HEADING)
     }
 
     pub const fn in_title_code(self) -> bool {
@@ -53,6 +55,10 @@ impl Spelling {
 
     pub(crate) const fn has_accents(self) -> bool {
         self.marks() & HAS_ACCENTS != 0
+    }
+
+    pub const fn in_heading(self) -> bool {
+        self.marks() & IN_HEADING != 0
     }
 }
 

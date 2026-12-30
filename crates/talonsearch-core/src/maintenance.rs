@@ -2326,8 +2326,12 @@ pub(crate) mod tests {
                     req.need_facets = true;
                     req.include_docs = true;
                     req.explain = true;
-                    req.field_weights =
-                        weighted.then_some(FieldWeights { title: 3.0, code: 0.5, body: 1.0 });
+                    req.field_weights = weighted.then_some(FieldWeights {
+                        title: 3.0,
+                        code: 0.5,
+                        body: 1.0,
+                        heading: 2.75,
+                    });
                     let found = serde_json::to_string(&eng.search(&req).unwrap()).unwrap();
                     out.push(format!("{q} {filter:?} {sort_by:?} {weighted}: {found}"));
                 }

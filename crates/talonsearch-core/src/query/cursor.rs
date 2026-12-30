@@ -589,7 +589,7 @@ impl<'a> PostingCursor<'a> {
     }
 
     /// Advances to the next doc at or after `pos_in_block` that has `(qtf & 2) != 0` and
-    /// `(qtf >> 2) > min_q6`, skipping non-competitive strides, blocks, and slots without
+    /// `(qtf >> 3) > min_q6`, skipping non-competitive strides, blocks, and slots without
     /// decoding `docs` until a competitive title slot is found.
     #[inline]
     pub(super) fn advance_to_next_title_doc(&mut self, bp: BitPacker4x, min_q6: u8) -> u32 {
@@ -605,7 +605,7 @@ impl<'a> PostingCursor<'a> {
             let cnt = self.hdr.count();
             while self.pos_in_block < cnt {
                 let qtf = self.tfs[self.pos_in_block];
-                if (qtf & 2) != 0 && ((qtf % TYPED) >> 2) > min_q {
+                if (qtf & 2) != 0 && ((qtf % TYPED) >> 3) > min_q {
                     self.cur_doc = if self.hdr.is_consecutive() {
                         self.hdr.first_doc + self.pos_in_block as u32
                     } else {

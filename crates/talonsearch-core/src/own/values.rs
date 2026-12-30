@@ -434,8 +434,8 @@ pub(crate) fn check(name: &str, kind: FieldKind, value: &Value, js: bool) -> Res
 /// makes a document by itself leaves it out.
 pub(crate) fn read_new(
     fields: &OwnFields,
-    texts_in: [Option<usize>; 3],
-    texts: [&str; 3],
+    texts_in: [Option<usize>; 4],
+    texts: [&str; 4],
     extra: &Extras<'_>,
     mut each: impl FnMut(usize, Values<'_>),
 ) -> Result<(), String> {

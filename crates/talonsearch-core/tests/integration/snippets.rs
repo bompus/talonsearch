@@ -509,7 +509,7 @@ fn a_field_of_weight_0_has_no_marks() {
                 (0.0, 1.0, 0.0, ("Paid leave", "<mark>Paid leave</mark> 7")),
                 (0.0, 0.0, 1.0, ("Paid leave", "The <mark>paid leave</mark>.")),
             ] {
-                let field_weights = Some(FieldWeights { title, code, body });
+                let field_weights = Some(FieldWeights { title, code, body, heading: 0.0 });
                 let req = SearchRequest { field_weights, ..SearchRequest::default() };
                 let found = shown(engine, typed(query), req);
                 assert_eq!(found, [(want.0.to_owned(), Some(want.1.to_owned()))], "{query}");
@@ -711,8 +711,12 @@ fn random_patterns_and_weights_mark_what_a_plain_look_at_each_word_finds() {
                         let require_all = false;
                         QueryKind::InfixTerms { needles, require_all, field_mask, highlight }
                     };
-                    let field_weights =
-                        weights.map(|(title, body)| FieldWeights { title, code: 1.0, body });
+                    let field_weights = weights.map(|(title, body)| FieldWeights {
+                        title,
+                        code: 1.0,
+                        body,
+                        heading: 1.0,
+                    });
                     let req = SearchRequest {
                         query,
                         field_weights,

@@ -16,7 +16,7 @@ pub(crate) struct Table {
     /// Of each document that `keep_key` was called for.
     keys: Vec<SortKey>,
     /// See `texts_in_filters`.
-    texts_in: [Option<usize>; 3],
+    texts_in: [Option<usize>; 4],
     pub(super) fields: Vec<Field>,
 }
 
@@ -85,7 +85,7 @@ impl Table {
     pub(crate) fn push(
         &mut self,
         schema: &IndexSchema,
-        texts: [&str; 3],
+        texts: [&str; 4],
         extra: &Extras<'_>,
     ) -> io::Result<()> {
         let fields = &schema.fields.own;

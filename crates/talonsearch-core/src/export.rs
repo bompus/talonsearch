@@ -368,8 +368,9 @@ impl StoredDocs {
             });
             in_pieces(docs).map(move |(docs, bytes)| (Piece::Stored(segment, dead, docs), bytes))
         });
-        let bytes =
-            |doc: &DocInput| doc.title.len() + doc.code.len() + doc.body.len() + doc.extra.len();
+        let bytes = |doc: &DocInput| {
+            doc.title.len() + doc.heading.len() + doc.code.len() + doc.body.len() + doc.extra.len()
+        };
         let logged = self.logged.iter().zip(0..).map(move |(doc, at)| (at..at + 1, bytes(doc)));
         stored.chain(in_pieces(logged).map(|(docs, bytes)| {
             (Piece::Logged(&self.logged[docs.start as usize..docs.end as usize]), bytes)

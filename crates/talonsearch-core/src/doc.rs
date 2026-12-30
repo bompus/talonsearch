@@ -56,6 +56,8 @@ pub struct DocInput {
     pub code: String,
     #[serde(default)]
     pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub heading: String,
     #[serde(default)]
     pub body: String,
     /// The caller's ID when it is a text (`id` holds its hash); empty otherwise.
@@ -73,6 +75,7 @@ pub enum FieldMask {
     All,
     TitleAndCode,
     Title,
+    Heading,
     Code,
     #[serde(rename = "text")]
     Body,
@@ -90,10 +93,11 @@ impl FieldMask {
         let field = position & 3;
         match self {
             Self::All => true,
-            Self::TitleAndCode => field != 2,
+            Self::TitleAndCode => field < 2,
             Self::Title => field == 0,
             Self::Code => field == 1,
             Self::Body => field == 2,
+            Self::Heading => field == 3,
         }
     }
 }
@@ -115,11 +119,12 @@ pub struct FieldWeights {
     pub title: f32,
     pub code: f32,
     pub body: f32,
+    pub heading: f32,
 }
 
 impl Default for FieldWeights {
     fn default() -> Self {
-        Self { title: 3.0, code: 2.5, body: 1.0 }
+        Self { title: 3.0, code: 2.5, body: 1.0, heading: 2.75 }
     }
 }
 
@@ -128,7 +133,12 @@ impl FieldWeights {
     #[must_use]
     pub fn sanitized(self) -> Self {
         let clean = |v: f32| if v.is_finite() && v > 0.0 { v } else { 0.0 };
-        Self { title: clean(self.title), code: clean(self.code), body: clean(self.body) }
+        Self {
+            title: clean(self.title),
+            code: clean(self.code),
+            body: clean(self.body),
+            heading: clean(self.heading),
+        }
     }
 
     /// Whether the field of a word at `position`, stored as `(position << 2) | field`, counts.
@@ -137,7 +147,8 @@ impl FieldWeights {
         match position & 3 {
             0 => self.title > 0.0,
             1 => self.code > 0.0,
-            _ => self.body > 0.0,
+            2 => self.body > 0.0,
+            _ => self.heading > 0.0,
         }
     }
 }
@@ -479,7 +490,7 @@ pub struct SearchRequest {
 
 /// About how many bytes one stored document's texts take in an answer.
 pub(crate) fn doc_text_bytes(d: &DocInput) -> usize {
-    let texts = [&d.category, &d.status, &d.title, &d.code, &d.body, &d.key, &d.extra];
+    let texts = [&d.category, &d.status, &d.title, &d.heading, &d.code, &d.body, &d.key, &d.extra];
     128 + texts.into_iter().map(String::len).sum::<usize>()
 }
 
@@ -809,6 +820,8 @@ pub struct TermExplain {
     pub term: String,
     pub idf: f32,
     pub tf_title: u32,
+    #[serde(default)]
+    pub tf_heading: u32,
     pub tf_code: u32,
     #[serde(rename = "tf_text")]
     pub tf_body: u32,

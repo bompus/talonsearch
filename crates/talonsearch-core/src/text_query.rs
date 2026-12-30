@@ -26,22 +26,26 @@ const MOST_PIECES: usize = 8 * MAX_QUERY_WORDS;
 /// The fields that a name in a text stands for.
 pub(crate) trait FieldNames {
     /// `None` when no text field has the name.
-    fn find(&self, name: &str) -> Option<[bool; 3]>;
+    fn find(&self, name: &str) -> Option<[bool; 4]>;
     /// The names of the text fields, the caller's own among them.
     fn all(&self) -> Vec<&str>;
+    /// Whether the index has a `heading` field; without one, `@(title,code,body)` covers all fields.
+    fn has_heading(&self) -> bool {
+        true
+    }
 }
 
 /// The names that an index has when nothing is mapped.
 pub(crate) struct BuiltIn;
 
 impl FieldNames for BuiltIn {
-    fn find(&self, name: &str) -> Option<[bool; 3]> {
-        let found = ["title", "code", "body"].map(|f| f.eq_ignore_ascii_case(name));
+    fn find(&self, name: &str) -> Option<[bool; 4]> {
+        let found = ["title", "code", "body", "heading"].map(|f| f.eq_ignore_ascii_case(name));
         found.contains(&true).then_some(found)
     }
 
     fn all(&self) -> Vec<&str> {
-        vec!["code", "title", "body"]
+        vec!["code", "title", "heading", "body"]
     }
 }
 
@@ -135,12 +139,13 @@ fn is_word(text: &str) -> bool {
     !text.is_empty() && word_len(text) == text.len()
 }
 
-const fn mask_of([title, code, body]: [bool; 3]) -> FieldMask {
-    match (title, code, body) {
-        (true, false, false) => FieldMask::Title,
-        (false, true, false) => FieldMask::Code,
-        (false, false, true) => FieldMask::Body,
-        (true, true, false) => FieldMask::TitleAndCode,
+const fn mask_of([title, code, body, heading]: [bool; 4]) -> FieldMask {
+    match (title, code, body, heading) {
+        (true, false, false, false) => FieldMask::Title,
+        (false, true, false, false) => FieldMask::Code,
+        (false, false, true, false) => FieldMask::Body,
+        (false, false, false, true) => FieldMask::Heading,
+        (true, true, false, false) => FieldMask::TitleAndCode,
         _ => FieldMask::All,
     }
 }
@@ -278,11 +283,11 @@ impl<'q> Lexer<'q, '_> {
             self.note(names, why);
             return false;
         }
-        let mut found = [false; 3];
+        let mut found = [false; 4];
         let mut known = false;
         for name in names.split([',', ' ']).filter(|n| !n.is_empty()) {
             let one = if !grouped && name.eq_ignore_ascii_case("title_and_code") {
-                Some([true, true, false])
+                Some([true, true, false, false])
             } else {
                 self.names.find(name)
             };
@@ -309,7 +314,15 @@ impl<'q> Lexer<'q, '_> {
         if grouped && names.split(',').any(|name| name.trim().is_empty()) {
             self.note(names, "the name of a field is missing beside a comma");
         }
-        if found[2] && found[0] != found[1] {
+        let is_valid = matches!(
+            found,
+            [true, false | true, false, false]
+                | [false, true, false, false]
+                | [false, false, true, false]
+                | [false, false, false, true]
+                | [true, true, true, true]
+        ) || (found == [true, true, true, false] && !self.names.has_heading());
+        if !is_valid {
             let why = "a search is in one field, in title and code together, or in all";
             self.note(names, why);
         }
@@ -1320,9 +1333,10 @@ mod tests {
             ("(red OR blue) mug* tin", "(any: [red blue tin], mug*)"),
             ("nurse OR (doctor -intern)", "(any: [nurse], (any: [doctor]; none: [intern]))"),
             (
-                "@title (red OR \"blue mug\") AND @(title,code,body) tin",
+                "@title (red OR \"blue mug\") AND @(title,heading,code,body) tin",
                 "(all: (any: [@title red], @title \"blue mug\"), [tin])",
             ),
+            ("@heading section AND @body detail", "(all: [@heading section], [@body detail])"),
             ("(@title red OR tin*) AND mug", "(all: (any: [@title red], @title tin*), [mug])"),
             ("mug* AND -(@title draft)", "(all: mug*; none: [@title draft])"),
             ("@title mug* -draft", "@title mug* -draft"),
@@ -1445,7 +1459,8 @@ mod tests {
             "a AND NOT b",
             "-a AND b",
             "a OR b -c",
-            "@(title,code,body) mug",
+            "@(title,heading,code,body) mug",
+            "@heading mug",
             "@title body (x)",
             "family -overtime",
             "-overtime",
@@ -1491,7 +1506,7 @@ mod tests {
         let mapper = DocMapper::new(&IndexSchema::default());
         for (query, piece, at, why) in [
             ("@titel backpack", "titel", 2, "did you mean `@title`?"),
-            ("@price mug", "price", 2, "are title, code, text, body"),
+            ("@price mug", "price", 2, "are title, code, text, heading, body"),
             ("@(title,cod) mug", "cod", 9, "did you mean `@code`?"),
             ("mug @(title,cod) red", "cod", 13, "did you mean `@code`?"),
             ("@(title mug", "@(title mug", 1, "no `)`"),
@@ -1499,6 +1514,7 @@ mod tests {
             ("@title,code mug", "title,code", 2, "in parentheses"),
             ("@title, mug", "title,", 2, "in parentheses"),
             ("@(title, body) mug", "title, body", 3, "together, or in all"),
+            ("@(title, heading) mug", "title, heading", 3, "together, or in all"),
             ("@(code,body) mug", "code,body", 3, "together, or in all"),
             ("@title", "@title", 1, "nothing to search for"),
             ("mug @title", "@title", 5, "nothing to search for"),

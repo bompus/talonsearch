@@ -1441,7 +1441,8 @@ fn the_first_year_keeps_all_ties_and_the_total_of_the_word() {
         assert!(hits.iter().take(all.hits.len()).map(|h| h.id).eq(all.hits.iter().map(|h| h.id)));
 
         // Only the title has the word. Turning it off must exclude every hit.
-        req.field_weights = Some(crate::FieldWeights { title: 0.0, body: 1.0, code: 0.0 });
+        req.field_weights =
+            Some(crate::FieldWeights { title: 0.0, body: 1.0, code: 0.0, heading: 0.0 });
         assert_eq!(engine.search(&req).unwrap().total_hits, 0);
     }
 }
@@ -1726,8 +1727,12 @@ fn sorted_words_respect_zero_field_weights() {
             &engine,
             json!({"query":"word","sort":[order,"id"],"limit":1+rng.below(20)}),
         );
-        req.field_weights =
-            Some(crate::FieldWeights { title: title as f32, body: body as f32, code: 0.0 });
+        req.field_weights = Some(crate::FieldWeights {
+            title: title as f32,
+            body: body as f32,
+            code: 0.0,
+            heading: 0.0,
+        });
         let page = engine.search(&req).unwrap();
         req.limit = 100;
         let full = engine.search(&req).unwrap();
@@ -1789,6 +1794,7 @@ fn sorted_words_reach_the_end_with_deletions_and_memory_hits() {
                             title: (1 - parity) as f32,
                             body: parity as f32,
                             code: 0.0,
+                            heading: 0.0,
                         });
                     }
                     req

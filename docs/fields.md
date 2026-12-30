@@ -28,6 +28,7 @@ products.search("mug", { filter: { shop: 7, price: { max: 20 } }, sort: ["-added
 | `id`       | What identifies a document: a whole number. Only needed when the field is not called `id`                                                                                                     |
 | `text_id`  | The same, but a text, such as a UUID or a slug                                                                                                                                                |
 | `title`    | Searched, and counts most. Results can show it whole, with its matches marked                                                                                                                 |
+| `heading`  | Searched, ranked between `title` and `code` (for section headings such as `h2`–`h3`); pairs with `html`                                                                                       |
 | `code`     | Searched, and counts nearly as much: a SKU, an email address, a path                                                                                                                          |
 | `text`     | Searched. Snippets come from it                                                                                                                                                               |
 | `html`     | The same as `text`, for [text with tags](#fields-that-hold-html)                                                                                                                              |
@@ -38,14 +39,14 @@ products.search("mug", { filter: { shop: 7, price: { max: 20 } }, sort: ["-added
 | `date`     | The same for dates, with ranges and counts for each month                                                                                                                                     |
 | `keep`     | Only returned with the results: an image, a link                                                                                                                                              |
 
-- **Several words,** in any order: `"brand": "text filter"` is searched and filtered, `"name": "title html"` is a title with tags, and `"sku": "text_id code"` can be found by its ID.
-- **What goes together:** at most one of `title`, `code` and `text`, and at most one of `filter`, `number` and `date`. A field to filter by cannot be `html`. `private` stands apart from `title`, `code`, `text`, `id`, `customer`, and filter fields, and pairs only with `html` (`"private html"`). The ID can be a `title` or a `code` too, but no `html`, and `customer` stands alone. An error says what does not go together. To use a value in two such ways, send it in two fields.
+- **Several words,** in any order: `"brand": "text filter"` is searched and filtered, `"name": "title html"` is a title with tags, `"sections": "heading html"` is section headings with tags, and `"sku": "text_id code"` can be found by its ID.
+- **What goes together:** at most one of `title`, `heading`, `code` and `text`, and at most one of `filter`, `number` and `date`. A field to filter by cannot be `html`. `private` stands apart from `title`, `heading`, `code`, `text`, `id`, `customer`, and filter fields, and pairs only with `html` (`"private html"`). The ID can be a `title`, a `heading` or a `code` too, but no `html`, and `customer` stands alone. An error says what does not go together. To use a value in two such ways, send it in two fields.
 - **Several fields** can have the same word. Their texts are searched together, in the order of the list, and each comes back by itself. Only one field is the ID, and at most one the customer.
 - **Lists:** a field can have one value or a list, whatever its word is: `"tags": ["hiking", "gear"]`.
 - **Every field comes back as you sent it,** with `include_docs: true`, `getDoc` and the rest, and a `null` as `null`. `keep` is only for a field that is nothing else.
 - **A field that is not in the list** is refused when a program sends it, and the error has the line to add. In a table of a database it is left out.
 - **Without a list,** documents have an `id`, a `title` and a `body`. It is the same as to write `{ "id": "id", "title": "title", "body": "text" }`, and either way an empty or `null` `title` or `body` is left out of what you get back.
-- **How much a match counts:** 3 in a `title`, 2.5 in a `code` and 1 in a `text`. The longer form changes that: `"name": { "is": "title", "weight": 5 }`, with any number above 0. Fields with the same word share a weight, and [a search can bring its own](searching.md#options).
+- **How much a match counts:** 3 in a `title`, 2.75 in a `heading`, 2.5 in a `code` and 1 in a `text`. The longer form changes that: `"name": { "is": "title", "weight": 5 }`, with any number above 0. Fields with the same word share a weight, and [a search can bring its own](searching.md#options).
 - **Loose types:** texts of digits are taken for numbers, and numbers or yes/no values for texts, because database drivers return both.
 
 The list is fixed when the index is made. To change it, make the index again: with a database, `talonsearch sync <index> --rebuild`.

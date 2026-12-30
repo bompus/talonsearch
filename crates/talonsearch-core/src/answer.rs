@@ -44,10 +44,9 @@ pub fn write_answer(out: &mut Vec<u8>, answer: &SearchResponse, mapper: &DocMapp
 /// About how many bytes a hit takes, so that the answer rarely has to move.
 fn room(hit: &SearchHit) -> usize {
     let len = |text: &Option<String>| text.as_ref().map_or(0, |text| text.len() + 24);
-    let doc = hit
-        .doc
-        .as_ref()
-        .map_or(0, |d| 128 + d.title.len() + d.code.len() + d.body.len() + d.extra.len());
+    let doc = hit.doc.as_ref().map_or(0, |d| {
+        128 + d.title.len() + d.heading.len() + d.code.len() + d.body.len() + d.extra.len()
+    });
     64 + len(&hit.index) + len(&hit.key) + len(&hit.snippet) + len(&hit.highlighted_title) + doc
 }
 
@@ -245,6 +244,7 @@ mod tests {
             year: 2024,
             code: text.to_owned(),
             title: text.to_owned(),
+            heading: text.to_owned(),
             body: text.repeat(3),
             key: text.to_owned(),
             extra: r#"{"color":"red"}"#.to_owned(),

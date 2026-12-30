@@ -174,9 +174,9 @@ impl Random {
             _ => FilterSpec::default(),
         };
         let weights = [
-            FieldWeights { title: 1.0, code: 0.0, body: 2.0 },
-            FieldWeights { title: 5.0, code: 1.0, body: 0.0 },
-            FieldWeights { title: 0.0, code: 0.0, body: 1.0 },
+            FieldWeights { title: 1.0, code: 0.0, body: 2.0, heading: 0.0 },
+            FieldWeights { title: 5.0, code: 1.0, body: 0.0, heading: 2.0 },
+            FieldWeights { title: 0.0, code: 0.0, body: 1.0, heading: 0.0 },
         ];
         let sorts = [SortBy::YearDesc, SortBy::YearAsc, SortBy::IdAsc, SortBy::IdDesc];
         let mut query = self.tree(0);
@@ -854,7 +854,7 @@ fn an_explanation_says_what_each_part_added() {
         let mut seen = 0;
         for _ in 0..300 {
             let query = random.tree(0);
-            let weights = FieldWeights { title: 5.0, code: 1.0, body: 0.5 };
+            let weights = FieldWeights { title: 5.0, code: 1.0, body: 0.5, heading: 2.0 };
             let req = SearchRequest {
                 query,
                 explain: true,
@@ -1514,7 +1514,7 @@ fn a_pattern_marks_every_form_of_its_words_and_nothing_in_a_field_without_weight
     }];
     for flush in [false, true] {
         let (dir, engine) = engine_with("combined_forms", &docs, flush);
-        let weights = FieldWeights { title: 1.0, code: 1.0, body: 0.0 };
+        let weights = FieldWeights { title: 1.0, code: 1.0, body: 0.0, heading: 1.0 };
         for (query, field_weights, title, body) in [
             (
                 "leavin* AND earl*",

@@ -1154,7 +1154,7 @@ fn close_words_win_behind_many_better_plain_scores() {
         DocInput { id, title: title.into(), body, ..DocInput::default() }
     });
     eng.upsert(docs.collect()).unwrap();
-    let weights = FieldWeights { title: 2.0, code: 1.0, body: 1.0 };
+    let weights = FieldWeights { title: 2.0, code: 1.0, body: 1.0, heading: 1.5 };
     for q in [
         "apple | pear",
         "apple AND pear",
@@ -1371,7 +1371,7 @@ fn random_pages_are_the_top_of_the_whole_list() {
                 Some((1.0, 1e-7, 1e-14)),
                 Some((2e38, 1.0, 0.0)),
             ][pick(6)]
-            .map(|(title, code, body)| FieldWeights { title, code, body });
+            .map(|(title, code, body)| FieldWeights { title, code, body, heading: 1.0 });
             let run = |req: &mut SearchRequest, limit: usize, exact: bool, facets: bool| {
                 (req.limit, req.need_exact_total, req.need_facets) = (limit, exact, facets);
                 let found = eng.search_unclamped(req).unwrap();
@@ -1443,7 +1443,7 @@ fn live_docs_rank_as_they_will_once_written() {
     });
     eng.upsert(docs.collect()).unwrap();
     assert_eq!(eng.l0_len(), 60);
-    let weights = FieldWeights { title: 2.0, code: 3.0, body: 1.0 };
+    let weights = FieldWeights { title: 2.0, code: 3.0, body: 1.0, heading: 2.5 };
     let mut before = Vec::new();
     for terms in [
         "apple | pear",
@@ -1591,7 +1591,7 @@ fn substring_scores_do_not_depend_on_where_docs_are() {
     use talonsearch_core::doc::{FieldMask, FieldWeights, QueryKind};
     use talonsearch_core::parser::parse_query;
     let mut req = parse_query("*cha* *del* *alp* *bra*", 2);
-    req.field_weights = Some(FieldWeights { title: 0.2, code: 0.8, body: 2.7e-17 });
+    req.field_weights = Some(FieldWeights { title: 0.2, code: 0.8, body: 2.7e-17, heading: 0.5 });
     let docs = [
         row(1, 0, "alpha", "bravo", "charlie delta"),
         row(2, 0, "alpha", "bravo", "charlie delta"),
@@ -1605,7 +1605,7 @@ fn substring_scores_do_not_depend_on_where_docs_are() {
     let same = |id| row(id, 0, "zzalpha", "zzbravo", "zzcharlie");
     let other = |id| row(id, 0, "other", "", "");
     for needles in [vec!["zz"], vec!["zz", "ZZ"]] {
-        req.field_weights = Some(FieldWeights { title: 2.0, code: 2.0, body: 1.0 });
+        req.field_weights = Some(FieldWeights { title: 2.0, code: 2.0, body: 1.0, heading: 1.5 });
         req.query = QueryKind::InfixTerms {
             needles: needles.into_iter().map(str::to_owned).collect(),
             require_all: true,
@@ -1637,7 +1637,7 @@ fn a_huge_field_weight_does_not_hide_better_docs() {
         let mut req = parse_query("alpha AND bravo", 1);
         req.enable_proximity_boost = false;
         req.need_exact_total = exact;
-        req.field_weights = Some(FieldWeights { title: 2e38, code: 1.0, body: 1.0 });
+        req.field_weights = Some(FieldWeights { title: 2e38, code: 1.0, body: 1.0, heading: 1.0 });
         let hits = eng.search(&req).unwrap().hits;
         assert_eq!(hits[0].id, 3, "{exact}");
         assert!(hits[0].score.is_finite());
@@ -1692,7 +1692,7 @@ fn extreme_weights_keep_the_order_of_required_groups() {
         terms.resize(400_001, "apex".to_owned());
     }
     let ids = |mut req: SearchRequest, title: f32, body: f32| -> Vec<u64> {
-        req.field_weights = Some(FieldWeights { title, code: 1.0, body });
+        req.field_weights = Some(FieldWeights { title, code: 1.0, body, heading: 1.0 });
         req.search_timeout_ms = Some(0);
         let hits = eng.search(&req).unwrap().hits;
         assert!(hits.iter().all(|h| h.score > 0.0 && h.score.is_finite()), "{hits:?}");
@@ -1710,13 +1710,19 @@ fn a_higher_count_never_scores_less() {
     use talonsearch_core::doc::FieldWeights;
     use talonsearch_core::memtable::bm25f_weighted_score;
     for fw in [
-        FieldWeights { title: 1.000_904_1, code: 1.032_415_26e-7, body: 2.220_446e-16 },
-        FieldWeights { title: 1.0, code: 1e-7, body: 1e-9 },
-        FieldWeights { title: 2e38, code: 1.0, body: 3e-8 },
+        FieldWeights {
+            title: 1.000_904_1,
+            code: 1.032_415_26e-7,
+            body: 2.220_446e-16,
+            heading: 0.0,
+        },
+        FieldWeights { title: 1.0, code: 1e-7, body: 1e-9, heading: 0.0 },
+        FieldWeights { title: 2e38, code: 1.0, body: 3e-8, heading: 0.0 },
     ] {
         for (title, code) in [(0, 0), (0, 1), (1, 0), (1, 1), (2, 3)] {
-            let scores: Vec<f32> =
-                (0..2_000).map(|body| bm25f_weighted_score(1.0, title, code, body, fw)).collect();
+            let scores: Vec<f32> = (0..2_000)
+                .map(|body| bm25f_weighted_score(1.0, title, code, body, 0, fw))
+                .collect();
             assert!(scores.windows(2).all(|w| w[0] <= w[1]), "{fw:?} {title} {code}");
         }
     }
@@ -1741,7 +1747,9 @@ fn wide_substrings_score_as_their_words_do() {
     eng.delete_batch_live(&[5, 6, 7, 300]).unwrap();
     for tenant in [None, Some(2)] {
         for field in ["", "@title ", "@body ", "@(title,code) "] {
-            for weights in [None, Some(FieldWeights { title: 2.0, code: 3.0, body: 1.0 })] {
+            for weights in
+                [None, Some(FieldWeights { title: 2.0, code: 3.0, body: 1.0, heading: 2.5 })]
+            {
                 let run = |q: &str, sort_by: SortBy| {
                     let mut req = parse_query(&format!("{field}{q}"), 1);
                     (req.limit, req.need_exact_total, req.need_facets) = (1_000, true, true);

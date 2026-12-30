@@ -19,6 +19,7 @@ type Word =
   | "id"
   | "text_id"
   | "title"
+  | "heading"
   | "code"
   | "text"
   | "html"
@@ -32,7 +33,7 @@ type Word =
 /**
  * What a field is, in one word or several, such as `"text filter"`:
  * - `id`, `text_id`: what identifies a document, a whole number or a text;
- * - `title`, `code`, `text`: searched, from what counts most to what counts least;
+ * - `title`, `heading`, `code`, `text`: searched, from what counts most to what counts least;
  * - `html`: the same, for text with tags;
  * - `customer`: keeps customers apart;
  * - `filter`, `number`, `date`: to filter, count and sort by;
@@ -203,8 +204,9 @@ export type Filter<L extends FieldList = FieldList> = IfKnown<
 /** How much a match counts, by the names of your fields. Those of one word share a weight. */
 export type Weights<L extends FieldList = FieldList> = Partial<
   Record<
-    | IfKnown<L, NamesWith<L, "title" | "code" | "text" | "html">, string>
+    | IfKnown<L, NamesWith<L, "title" | "heading" | "code" | "text" | "html">, string>
     | "title"
+    | "heading"
     | "code"
     | "text",
     number
@@ -233,7 +235,7 @@ export type Facet<L extends FieldList = FieldList> =
 export type SortValue = string | number | boolean | null;
 
 /** Field scope restriction for term, prefix, and infix queries. */
-export type FieldMask = "all" | "title_and_code" | "title" | "code" | "text";
+export type FieldMask = "all" | "title_and_code" | "title" | "heading" | "code" | "text";
 
 /** Tagged structured query discriminated by `kind`. */
 export type QueryKind =
@@ -426,6 +428,7 @@ export interface TermExplain {
   tf_title: number;
   tf_code: number;
   tf_text: number;
+  tf_heading: number;
   score: number;
 }
 
@@ -564,6 +567,7 @@ export interface SegmentMeta {
   avgdl_title: number;
   avgdl_code: number;
   avgdl_body: number;
+  avgdl_heading?: number;
   unique_stems: number;
   unique_surfaces: number;
   docstore_block_size?: number;

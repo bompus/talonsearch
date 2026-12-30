@@ -85,24 +85,26 @@ impl PackedLists {
     /// Adds a document to a list, later than the ones before it. `entries` hold a position in their
     /// low half, in ascending order.
     pub(super) fn push(&mut self, list: usize, local_doc: u32, entries: &[u64]) -> io::Result<()> {
-        let (mut tf_title, mut tf_code) = (0u32, 0u32);
+        let (mut tf_title, mut tf_code, mut tf_heading) = (0u32, 0u32, 0u32);
         for &e in entries {
             match e & 3 {
                 0 => tf_title += 1,
                 1 => tf_code += 1,
+                3 => tf_heading += 1,
                 _ => {}
             }
         }
-        let in_title_code = tf_title | tf_code != 0;
+        let has_non_body = tf_title | tf_code | tf_heading != 0;
         let single = entries.len() == 1;
         let doc_delta = local_doc - self.lists[list].last_doc;
         self.lists[list].last_doc = local_doc;
         let out = &mut self.posting;
         out.clear();
-        write_varint(doc_delta << 2 | u32::from(in_title_code) << 1 | u32::from(single), out);
-        if in_title_code {
+        write_varint(doc_delta << 2 | u32::from(has_non_body) << 1 | u32::from(single), out);
+        if has_non_body {
             write_varint(tf_title, out);
             write_varint(tf_code, out);
+            write_varint(tf_heading, out);
         }
         if !single {
             write_varint(entries.len() as u32, out);
@@ -217,10 +219,11 @@ fn unpack(bytes: &[u8], cur: &mut usize, before: u32, positions: &mut Vec<u32>) 
 #[expect(clippy::inline_always, reason = "it is most of the loop that calls it")]
 #[inline(always)]
 fn unpack_rest(bytes: &[u8], cur: &mut usize, head: u32, positions: &mut Vec<u32>) -> ChunkPosting {
-    let (mut tf_title, mut tf_code) = (0, 0);
+    let (mut tf_title, mut tf_code, mut tf_heading) = (0, 0, 0);
     if head & 2 != 0 {
         tf_title = read_varint(bytes, cur);
         tf_code = read_varint(bytes, cur);
+        tf_heading = read_varint(bytes, cur);
     }
     let pos_len = if head & 1 != 0 { 1 } else { read_varint(bytes, cur) };
     let mut pos = 0u32;
@@ -228,7 +231,7 @@ fn unpack_rest(bytes: &[u8], cur: &mut usize, head: u32, positions: &mut Vec<u32
         pos += read_varint(bytes, cur);
         positions.push(pos);
     }
-    ChunkPosting { local_doc: 0, pos_len, tf_title, tf_code }
+    ChunkPosting { local_doc: 0, pos_len, tf_title, tf_code, tf_heading }
 }
 
 /// Goes through several lists at once, in the order of the documents.
@@ -318,6 +321,7 @@ impl ListsTogether {
             all.pos_len += part.pos_len;
             all.tf_title += part.tf_title;
             all.tf_code += part.tf_code;
+            all.tf_heading += part.tf_heading;
             count += 1;
             let mut at = self.tree.len() / 2 + list;
             self.tree[at] = u64::from(cursor.next()) << 32 | list as u64;
@@ -366,7 +370,10 @@ mod tests {
                 let (doc, entries) = left.next().unwrap();
                 let count = |field| entries.iter().filter(|&e| e & 3 == field).count();
                 assert_eq!(p.local_doc, *doc);
-                assert_eq!((p.tf_title as usize, p.tf_code as usize), (count(0), count(1)));
+                assert_eq!(
+                    (p.tf_title as usize, p.tf_code as usize, p.tf_heading as usize),
+                    (count(0), count(1), count(3))
+                );
                 assert_eq!(p.pos_len as usize, entries.len());
                 assert_eq!(kept.len(), entries.len());
                 assert!(kept.iter().zip(entries).all(|(&k, &e)| u64::from(k) == e));
@@ -432,7 +439,7 @@ mod tests {
                             let mut at = 0;
                             let entries = (0..count).map(|_| {
                                 at += 1 + random(1 << 10);
-                                at << 2 | random(3)
+                                at << 2 | random(4)
                             });
                             (doc, entries.collect())
                         })

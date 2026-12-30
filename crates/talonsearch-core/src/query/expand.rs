@@ -294,13 +294,14 @@ type Found = (u32, u32);
 
 /// Whether some document in `seg` has the stem in the fields searched.
 fn in_fields(seg: &MmapSegment, tid: u32, field_mask: FieldMask) -> bool {
-    let [title, code, body] = seg.dict().max_field_tfs(tid);
+    let [title, code, body, heading] = seg.dict().max_field_tfs(tid);
     match field_mask {
         FieldMask::All => true,
         FieldMask::TitleAndCode => title > 0 || code > 0,
         FieldMask::Title => title > 0,
         FieldMask::Code => code > 0,
         FieldMask::Body => body > 0,
+        FieldMask::Heading => heading > 0,
     }
 }
 
@@ -869,7 +870,11 @@ fn resolve_end_tids(seg: &MmapSegment, end: &[u8], field_mask: FieldMask, out: &
 }
 
 fn is_in(field_mask: FieldMask, spelling: Spelling) -> bool {
-    !field_mask.is_title_or_code() || spelling.in_title_code()
+    match field_mask {
+        FieldMask::Heading => spelling.in_heading(),
+        _ if field_mask.is_title_or_code() => spelling.in_title_code(),
+        _ => true,
+    }
 }
 
 /// `str::contains` prepares a search first, which takes longer than comparing a single word.

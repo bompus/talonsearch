@@ -532,6 +532,7 @@ type SegmentMeta struct {
 	AvgdlTitle        float32 `json:"avgdl_title"`
 	AvgdlCode         float32 `json:"avgdl_code"`
 	AvgdlBody         float32 `json:"avgdl_body"`
+	AvgdlHeading      float32 `json:"avgdl_heading,omitempty"`
 	UniqueStems       uint32  `json:"unique_stems"`
 	UniqueSurfaces    uint32  `json:"unique_surfaces"`
 	DocstoreBlockSize uint16  `json:"docstore_block_size,omitempty"`

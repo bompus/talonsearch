@@ -215,6 +215,20 @@ struct ManifestSegment {
     tombstone_file: Option<String>,
 }
 
+fn deserialize_wal_avgdl<'de, D>(deserializer: D) -> Result<Option<[f32; 4]>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let Some(vals) = Option::<Vec<f32>>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    match *vals.as_slice() {
+        [t, c, b] => Ok(Some([t, c, b, 8.0])),
+        [t, c, b, h] => Ok(Some([t, c, b, h])),
+        _ => Err(serde::de::Error::invalid_length(vals.len(), &"3 or 4 floats")),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct EngineManifest {
     generation: u64,
@@ -224,8 +238,12 @@ struct EngineManifest {
     next_seg_id: u64,
     /// `L0Memtable::avgdl` for the WAL that goes with these segments. Without it, the segments'
     /// own averages apply.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    wal_avgdl: Option<[f32; 3]>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_wal_avgdl"
+    )]
+    wal_avgdl: Option<[f32; 4]>,
     /// See `EngineCore::is_complete`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     complete: Option<String>,
@@ -354,6 +372,7 @@ fn aggregate_meta(segments: &[Arc<MmapSegment>], tombstones: &[SegmentTombstones
     let mut sum_t = 0.0f64;
     let mut sum_c = 0.0f64;
     let mut sum_b = 0.0f64;
+    let mut sum_h = 0.0f64;
     let mut raw_bytes = 0u64;
     let mut unique_stems = 0u32;
     let mut unique_surfaces = 0u32;
@@ -364,6 +383,7 @@ fn aggregate_meta(segments: &[Arc<MmapSegment>], tombstones: &[SegmentTombstones
         sum_t += f64::from(seg.meta.avgdl_title) * w;
         sum_c += f64::from(seg.meta.avgdl_code) * w;
         sum_b += f64::from(seg.meta.avgdl_body) * w;
+        sum_h += f64::from(seg.meta.avgdl_heading) * w;
         raw_bytes += seg.meta.raw_bytes;
         unique_stems = unique_stems.max(seg.meta.unique_stems);
         unique_surfaces = unique_surfaces.max(seg.meta.unique_surfaces);
@@ -375,6 +395,7 @@ fn aggregate_meta(segments: &[Arc<MmapSegment>], tombstones: &[SegmentTombstones
         avgdl_title: if raw_total > 0.0 { (sum_t / denom) as f32 } else { 6.0 },
         avgdl_code: if raw_total > 0.0 { (sum_c / denom) as f32 } else { 3.0 },
         avgdl_body: if raw_total > 0.0 { (sum_b / denom) as f32 } else { 40.0 },
+        avgdl_heading: if raw_total > 0.0 { (sum_h / denom) as f32 } else { 8.0 },
         unique_stems,
         unique_surfaces,
         docstore_block_size: segments
@@ -3532,12 +3553,14 @@ mod tests {
 
         // 1. Query-time field_weights: body-heavy flips ranking over title-heavy!
         let mut fw_title = parse_query("policy", 10);
-        fw_title.field_weights = Some(FieldWeights { title: 10.0, code: 0.0, body: 0.1 });
+        fw_title.field_weights =
+            Some(FieldWeights { title: 10.0, code: 0.0, body: 0.1, heading: 0.0 });
         let r_t = eng.search(&fw_title).unwrap();
         assert!(r_t.hits[0].id == 1 || r_t.hits[0].id == 3 || r_t.hits[0].id == 4);
 
         let mut fw_body_only = parse_query("policy", 10);
-        fw_body_only.field_weights = Some(FieldWeights { title: 0.0, code: 0.0, body: 5.0 });
+        fw_body_only.field_weights =
+            Some(FieldWeights { title: 0.0, code: 0.0, body: 5.0, heading: 0.0 });
         let r_b = eng.search(&fw_body_only).unwrap();
         assert_eq!(r_b.hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![2]);
 
@@ -3673,7 +3696,7 @@ mod tests {
                         field_mask: FieldMask::All,
                         highlight: false,
                     };
-                    req.field_weights = Some(FieldWeights { title, code: 0.0, body });
+                    req.field_weights = Some(FieldWeights { title, code: 0.0, body, heading: 0.0 });
                     eng.search(&req).unwrap().hits
                 };
                 let ids = |title, body| -> Vec<u64> {
@@ -3834,7 +3857,8 @@ mod tests {
         ])
         .unwrap();
         let mut syn_l0 = parse_query("writeup AND leave", 10);
-        syn_l0.field_weights = Some(FieldWeights { title: 4.0, code: 1.0, body: 1.0 });
+        syn_l0.field_weights =
+            Some(FieldWeights { title: 4.0, code: 1.0, body: 1.0, heading: 2.5 });
         assert_eq!(
             eng.search(&syn_l0).unwrap().hits.iter().map(|h| h.id).collect::<Vec<_>>(),
             vec![10]
@@ -3972,11 +3996,11 @@ mod tests {
         // Verify bit-exact parity of TitlePass1 (`need_exact_total = false`) vs exhaustive Pass 2
         // (`need_exact_total = true`) across AND/OR and multiple FieldWeights profiles.
         let profiles = [
-            FieldWeights { title: 4.0, code: 2.0, body: 1.0 },
-            FieldWeights { title: 10.0, code: 5.0, body: 1.0 },
-            FieldWeights { title: 1.0, code: 1.0, body: 10.0 },
-            FieldWeights { title: 10.0, code: 0.0, body: 0.0 },
-            FieldWeights { title: 1.0, code: 10.0, body: 1.0 },
+            FieldWeights { title: 4.0, code: 2.0, body: 1.0, heading: 2.5 },
+            FieldWeights { title: 10.0, code: 5.0, body: 1.0, heading: 6.0 },
+            FieldWeights { title: 1.0, code: 1.0, body: 10.0, heading: 1.0 },
+            FieldWeights { title: 10.0, code: 0.0, body: 0.0, heading: 0.0 },
+            FieldWeights { title: 1.0, code: 10.0, body: 1.0, heading: 1.0 },
         ];
         for query_str in ["family AND leave", "family | leave"] {
             for fw in profiles {

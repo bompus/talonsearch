@@ -59,6 +59,7 @@ fn sync_not_found() -> io::Error {
 fn held_size(d: &DocInput) -> usize {
     std::mem::size_of::<DocInput>()
         + d.title.len()
+        + d.heading.len()
         + d.body.len()
         + d.code.len()
         + d.category.len()
@@ -539,7 +540,7 @@ impl EngineCore {
         // Before they count as received: a commit deletes what was not.
         let texts_in = self.schema().fields.texts_in_filters();
         for doc in &changed {
-            let texts = [&*doc.title, &doc.code, &doc.body];
+            let texts = [&*doc.title, &doc.code, &doc.body, &doc.heading];
             own::read_new(
                 &self.schema().fields.own,
                 texts_in,

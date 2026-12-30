@@ -12,7 +12,8 @@ use super::filter::{filter_doc_bounds, select_sorted_docs, DocCollector};
 use super::many::Weights;
 use super::plan::{Look, Part, Plan, Planner};
 use super::scorers::{
-    ScoreWindow, SlotSet, MAX_BOOSTED_TERMS, PLACES_STEPS, WINDOW, WINDOW_LAST, WINDOW_STEPS,
+    max_prox_weight, ScoreWindow, SlotSet, MAX_BOOSTED_TERMS, PLACES_STEPS, WINDOW, WINDOW_LAST,
+    WINDOW_STEPS,
 };
 use crate::analyzer::Analyzer;
 use crate::checked::Checked;
@@ -134,9 +135,11 @@ impl List for OnDisk<'_> {
             most = most.max(score);
             if score > 0.0 {
                 let block = self.cursor.shallow_block(at);
-                fields |= u32::from(block.has_title()) << 1 | u32::from(block.has_title_code());
+                fields |= u32::from(block.has_heading()) << 2
+                    | u32::from(block.has_title()) << 1
+                    | u32::from(block.has_title_code());
             }
-            if end == u32::MAX || (fields == 3 && most >= self.cursor.term_max_score) {
+            if end == u32::MAX || (fields == 7 && most >= self.cursor.term_max_score) {
                 break;
             }
             at = end + 1;
@@ -224,7 +227,7 @@ impl List for InMemory<'_> {
     }
 
     fn most(&mut self, _base: u32, _last: u32) -> (f32, u32) {
-        (f32::INFINITY, 3)
+        (f32::INFINITY, 7)
     }
 
     fn top(&self) -> f32 {
@@ -249,21 +252,22 @@ impl Weigh {
             FieldMask::All | FieldMask::Body => true,
             FieldMask::TitleAndCode | FieldMask::Code => tf & 1 != 0,
             FieldMask::Title => tf & 2 != 0,
+            FieldMask::Heading => tf & 4 != 0,
         };
         if !maybe {
             return None;
         }
         if let Some(weights) = self.weights {
             list.places(places, ticks);
-            let (title, code, body) = count_field_tfs(places);
+            let (title, code, body, heading) = count_field_tfs(places);
             let found = places.iter().any(|&p| self.fields.has(p));
-            let score = bm25f_weighted_score(list.idf(), title, code, body, weights);
+            let score = bm25f_weighted_score(list.idf(), title, code, body, heading, weights);
             return (found && score > 0.0).then_some(score);
         }
         let look = match self.fields {
             FieldMask::Code => true,
-            // Without the title and the code, only the body is left.
-            FieldMask::Body => tf & 1 != 0,
+            // Without title, code or heading, only the body is left.
+            FieldMask::Body => tf & 5 != 0,
             _ => false,
         };
         if look {
@@ -692,7 +696,7 @@ impl<'a> Reader<'a> {
                 window.drain(|slot, mut score, words, fields| {
                     let slot = slot as usize;
                     if let Some(near) = near.as_mut().filter(|_| words as usize == lists.len()) {
-                        let most = 1.0 + fields.count_ones() as f32;
+                        let most = max_prox_weight(fields);
                         if f64::from(score + near.unit * most) * SLACK <= cut {
                             return;
                         }
@@ -771,7 +775,7 @@ impl<'a> Reader<'a> {
                 let mut doc = list.seek(base);
                 while doc <= last {
                     if let Some(score) = weigh.word(list, &mut self.places, self.ticks) {
-                        shared.found.push(((doc - base) as u16, (list.tf() & 3) as u8, score));
+                        shared.found.push(((doc - base) as u16, (list.tf() & 7) as u8, score));
                     }
                     doc = list.next();
                 }
@@ -789,6 +793,7 @@ impl<'a> Reader<'a> {
             FieldMask::All => Some(0),
             FieldMask::TitleAndCode => Some(1),
             FieldMask::Title => Some(2),
+            FieldMask::Heading => Some(4),
             FieldMask::Code | FieldMask::Body => None,
         };
         let bits = bits.filter(|_| weigh.weights.is_none() && !best);
@@ -828,14 +833,14 @@ impl<'a> Reader<'a> {
         cut: f64,
     ) -> Option<f32> {
         self.parts.clear();
-        let mut fields = 3;
+        let mut fields = 7u32;
         for list in &mut *lists {
             self.parts.push(weigh.word(list, &mut self.places, self.ticks)?);
             fields &= list.tf();
         }
         let score = self.parts.iter().sum::<f32>();
         let Some(unit) = near else { return Some(score) };
-        if f64::from(score + unit * (1.0 + fields.count_ones() as f32)) * SLACK <= cut {
+        if f64::from(score + unit * max_prox_weight(fields as u8)) * SLACK <= cut {
             return None;
         }
         Some(score + unit * closeness(lists, places, self.ticks))
@@ -979,19 +984,19 @@ fn closeness<L: List>(lists: &mut [L], places: &mut Vec<Vec<u32>>, ticks: &Ticks
         list.places(places, ticks);
         *slice = places;
     }
-    best_weighted_proximity_masked(&slices[..lists.len()], 0b111, ticks).unwrap_or(0.0)
+    best_weighted_proximity_masked(&slices[..lists.len()], 0b1111, ticks).unwrap_or(0.0)
 }
 
 /// The highest sum that documents of a window have for all `lists`, and the highest closeness.
 fn most_together<L: List>(lists: &mut [L], base: u32, last: u32) -> (f64, f64) {
-    let (mut sum, mut fields, mut all) = (0.0, 3, true);
+    let (mut sum, mut fields, mut all) = (0.0, 7u32, true);
     for list in lists {
         let (most, in_fields) = list.most(base, last);
         sum += f64::from(most);
         fields &= in_fields;
         all &= most > 0.0;
     }
-    (sum, if all { f64::from(1 + fields.count_ones()) } else { 0.0 })
+    (sum, if all { f64::from(max_prox_weight(fields as u8)) } else { 0.0 })
 }
 
 /// Calls `hit` for each document in `within` that all lists have.
@@ -1031,7 +1036,7 @@ fn phrase<L: List>(
     cut: f64,
     ticks: &Ticks<'_>,
 ) -> Option<f32> {
-    let (mut score, mut flags) = (0.0f32, 3u32);
+    let (mut score, mut flags) = (0.0f32, 7u32);
     for &i in same {
         let list = &mut lists[i];
         let tf = list.tf();
@@ -1040,6 +1045,7 @@ fn phrase<L: List>(
     }
     let maybe = match weigh.fields {
         FieldMask::Title => flags & 2 != 0,
+        FieldMask::Heading => flags & 4 != 0,
         FieldMask::TitleAndCode | FieldMask::Code => flags & 1 != 0,
         FieldMask::All | FieldMask::Body => true,
     };
@@ -1054,8 +1060,8 @@ fn phrase<L: List>(
             let list = &mut lists[i];
             // Words outside the wanted fields count too.
             list.places(&mut places[0], ticks);
-            let (title, code, body) = count_field_tfs(&places[0]);
-            weighted += bm25f_weighted_score(list.idf(), title, code, body, weights);
+            let (title, code, body, heading) = count_field_tfs(&places[0]);
+            weighted += bm25f_weighted_score(list.idf(), title, code, body, heading, weights);
         }
         score = weighted;
     }

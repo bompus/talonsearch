@@ -1215,7 +1215,10 @@ fn rank(
 
             let use_general = req.field_weights.is_some()
                 || custom_sort
-                || matches!(field_mask, FieldMask::Title | FieldMask::Code | FieldMask::Body);
+                || matches!(
+                    field_mask,
+                    FieldMask::Title | FieldMask::Heading | FieldMask::Code | FieldMask::Body
+                );
             // A few negative words can follow the candidates of the positive word in order.
             let check_word = matches!(exclude_stems.len(), 1..=8)
                 && !has_syn
@@ -2123,10 +2126,11 @@ fn read_hits(
         let marker =
             marker.map(|c| parts::Marker::new(&c.shown, req, schema.language, snippet, ticks));
         let want_marks = marker.is_some() || (want_highlight && !highlight_stems.is_empty());
-        let marked = |title: &str, code: &str, body: &str, at: Option<u32>| match &marker {
-            Some(marker) => marker.of(title, code, body),
-            None => marks.of(title, code, body, at),
-        };
+        let marked =
+            |title: &str, code: &str, body: &str, heading: &str, at: Option<u32>| match &marker {
+                Some(marker) => marker.of(title, code, body, heading),
+                None => marks.of(title, code, body, heading, at),
+            };
         let of_parts = combined
             .as_ref()
             .filter(|_| req.explain)
@@ -2143,8 +2147,8 @@ fn read_hits(
             // The marks alone need only part of a document on disk.
             #[cfg(not(target_family = "wasm"))]
             if let (Some(seg), true, false) = (seg, want_marks, include_doc || req.explain) {
-                let marked = seg.with_stored_texts(h.internal_doc, |title, code, body| {
-                    marked(title, code, body, h.body_pos)
+                let marked = seg.with_stored_texts(h.internal_doc, |title, code, body, heading| {
+                    marked(title, code, body, heading, h.body_pos)
                 });
                 return Ok((marked?, None, None));
             }
@@ -2157,7 +2161,7 @@ fn read_hits(
             let (doc, averages) = match seg {
                 Some(seg) => {
                     let m = &seg.meta;
-                    let averages = [m.avgdl_title, m.avgdl_code, m.avgdl_body];
+                    let averages = [m.avgdl_title, m.avgdl_code, m.avgdl_body, m.avgdl_heading];
                     (Some(seg.get_doc_by_internal_id(h.internal_doc)?), averages)
                 }
                 None => (l0.doc_at(h.internal_doc), l0.avgdl_at(h.internal_doc)),
@@ -2166,7 +2170,7 @@ fn read_hits(
                 return Ok((Marked::default(), None, None));
             };
             let marked = if want_marks {
-                marked(&doc.title, &doc.code, &doc.body, h.body_pos)
+                marked(&doc.title, &doc.code, &doc.body, &doc.heading, h.body_pos)
             } else {
                 Marked::default()
             };
@@ -2243,15 +2247,15 @@ fn build_hit_explanation(
     combined: Option<(&parts::Combined, &[(bool, f32)])>,
     schema: &IndexSchema,
     field_weights: Option<FieldWeights>,
-    [avgdl_title, avgdl_code, avgdl_body]: [f32; 3],
+    [avgdl_title, avgdl_code, avgdl_body, avgdl_heading]: [f32; 4],
     typed: Option<&TypedWords>,
     analyzer: Analyzer,
     ticks: &Ticks<'_>,
 ) -> ScoreExplain {
-    let mut counts = vec![[0u32; 3]; searched.len()];
-    let mut field_lens = [0u16; 3];
+    let mut counts = vec![[0u32; 4]; searched.len()];
+    let mut field_lens = [0u16; 4];
     let longest = searched.iter().map(|s| s.stem.len()).max().unwrap_or(0);
-    for (field, text) in [&doc.title, &doc.code, &doc.body].into_iter().enumerate() {
+    for (field, text) in [&doc.title, &doc.code, &doc.body, &doc.heading].into_iter().enumerate() {
         let mut count = |at: Option<usize>| {
             field_lens[field] = field_lens[field].saturating_add(1);
             if let Some(at) = at {
@@ -2269,27 +2273,38 @@ fn build_hit_explanation(
             true
         });
     }
-    let as_typed = typed.map_or(0, |typed| typed.found([&doc.title, &doc.code, &doc.body]));
-    let explain_in = |s: &Searched, wanted: [bool; 3]| {
-        let [tf_title, tf_code, tf_body] = counts[searched_at[s.stem.as_str()]];
-        let tfs = [tf_title, tf_code, tf_body];
+    let as_typed =
+        typed.map_or(0, |typed| typed.found([&doc.title, &doc.code, &doc.body, &doc.heading]));
+    let explain_in = |s: &Searched, wanted: [bool; 4]| {
+        let [tf_title, tf_code, tf_body, tf_heading] = counts[searched_at[s.stem.as_str()]];
+        let tfs = [tf_title, tf_code, tf_body, tf_heading];
         // A word counts with all its places, once one of them is in a field that is searched.
-        let score = if !(0..3).any(|f| tfs[f] > 0 && wanted[f]) {
+        let score = if !(0..4).any(|f| tfs[f] > 0 && wanted[f]) {
             0.0
         } else if let Some(custom_fw) = field_weights {
-            bm25f_weighted_score(s.idf, tf_title, tf_code, tf_body, custom_fw.sanitized())
+            bm25f_weighted_score(
+                s.idf,
+                tf_title,
+                tf_code,
+                tf_body,
+                tf_heading,
+                custom_fw.sanitized(),
+            )
         } else {
             let qtf = pack_bm25f_tf(
                 schema,
                 tf_title,
                 tf_code,
                 tf_body,
+                tf_heading,
                 f32::from(field_lens[0]),
                 f32::from(field_lens[1]),
                 f32::from(field_lens[2]),
+                f32::from(field_lens[3]),
                 avgdl_title,
                 avgdl_code,
                 avgdl_body,
+                avgdl_heading,
             );
             bm25f_score_from_qtf(s.idf, qtf)
         };
@@ -2299,15 +2314,23 @@ fn build_hit_explanation(
         } else {
             score
         };
-        TermExplain { term: s.stem.clone(), idf: s.idf, tf_title, tf_code, tf_body, score }
+        TermExplain {
+            term: s.stem.clone(),
+            idf: s.idf,
+            tf_title,
+            tf_heading,
+            tf_code,
+            tf_body,
+            score,
+        }
     };
     if let Some((combined, parts)) = combined {
-        let has = |s: &Searched| counts[searched_at[s.stem.as_str()]] != [0; 3];
+        let has = |s: &Searched| counts[searched_at[s.stem.as_str()]] != [0; 4];
         let explain = |s: &Searched, fields| {
             Some(s).filter(|s| has(s)).map(|s| explain_in(s, fields)).filter(|t| t.score > 0.0)
         };
         let (terms, base_score, found) = combined.contributions(parts, explain);
-        let names = ["title", "code", "body"].into_iter().zip(found);
+        let names = ["title", "code", "body", "heading"].into_iter().zip(found);
         return ScoreExplain {
             total_score,
             base_score,
@@ -2317,11 +2340,11 @@ fn build_hit_explanation(
             parts: Vec::new(),
         };
     }
-    let wanted = [0, 1, 2].map(|f| field_mask.has(f));
+    let wanted = [0, 1, 2, 3].map(|f| field_mask.has(f));
     let explain_one = |s: &Searched| explain_in(s, wanted);
     let patterns = searched.iter().fold(0, |all, s| all | s.patterns);
     // A pattern can stand for thousands of words, of which the document has a few.
-    let found = || searched.iter().zip(&counts).filter(|(_, c)| **c != [0; 3]).map(|(s, _)| s);
+    let found = || searched.iter().zip(&counts).filter(|(_, c)| **c != [0; 4]).map(|(s, _)| s);
     let terms: Vec<TermExplain> = if patterns == 0 {
         searched.iter().map(explain_one).collect()
     } else if patterns.count_ones() > 1 {
@@ -2336,11 +2359,11 @@ fn build_hit_explanation(
         found().map(explain_one).filter(|t| t.score > 0.0).collect()
     };
     let base_score: f32 = terms.iter().map(|t| t.score).sum();
-    let matched_fields = ["title", "code", "text"]
+    let matched_fields = ["title", "code", "text", "heading"]
         .into_iter()
         .zip(0..)
         .filter(|&(_, f)| {
-            let has = |t: &TermExplain| [t.tf_title, t.tf_code, t.tf_body][f] > 0;
+            let has = |t: &TermExplain| [t.tf_title, t.tf_code, t.tf_body, t.tf_heading][f] > 0;
             wanted[f] && terms.iter().any(has)
         })
         .map(|(name, _)| name.to_owned())
@@ -2512,7 +2535,10 @@ fn execute_expanded_multi(
     let need_sort_year = matches!(sort_by, SortBy::YearDesc | SortBy::YearAsc);
     let use_general = field_weights.is_some()
         || custom_sort
-        || matches!(field_mask, FieldMask::Title | FieldMask::Code | FieldMask::Body);
+        || matches!(
+            field_mask,
+            FieldMask::Title | FieldMask::Heading | FieldMask::Code | FieldMask::Body
+        );
     let can_share_thr = !need_exact_total && !need_facets && !custom_sort;
     let single_clean = segments.len() == 1 && l0.is_empty() && weights.is_none();
 

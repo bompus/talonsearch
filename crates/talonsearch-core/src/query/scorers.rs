@@ -251,8 +251,14 @@ pub(super) fn search_l1_terms_general(
     let hi_bound = bounds.map_or(u32::MAX, |(_, hi)| hi);
     let use_title_index = field_mask == FieldMask::Title && field_weights.is_none();
     let body_weight_zero = field_weights.is_some_and(|fw| fw.body <= 0.0);
-    let need_tc_block = matches!(field_mask, FieldMask::TitleAndCode | FieldMask::Code)
-        || (body_weight_zero && field_mask != FieldMask::Body);
+    let need_tc_block = matches!(field_mask, FieldMask::TitleAndCode | FieldMask::Code);
+    let need_heading_block = field_mask == FieldMask::Heading;
+    let need_non_body_block = body_weight_zero && field_mask != FieldMask::Body;
+    let skip_block = |hdr: &BlockHeader| -> bool {
+        (need_tc_block && !hdr.has_title_code())
+            || (need_heading_block && !hdr.has_heading())
+            || (need_non_body_block && !hdr.has_non_body())
+    };
 
     let eval_term_doc = |cursor: &mut PostingCursor<'_>,
                          positions_ref: &Checked,
@@ -264,12 +270,13 @@ pub(super) fn search_l1_terms_general(
             FieldMask::All | FieldMask::Body => true,
             FieldMask::TitleAndCode | FieldMask::Code => (qtf & 1) != 0,
             FieldMask::Title => (qtf & 2) != 0,
+            FieldMask::Heading => (qtf & 4) != 0,
         };
         if !quick_ok {
             return None;
         }
         // Body-only fast path when no custom `field_weights` are active.
-        if (qtf & 1) == 0 {
+        if (qtf & 5) == 0 {
             if body_weight_zero {
                 return None;
             }
@@ -281,17 +288,19 @@ pub(super) fn search_l1_terms_general(
             field_weights.is_some() || matches!(field_mask, FieldMask::Code | FieldMask::Body);
         if need_pos {
             // Zero-PFOR exact field TF resolution:
-            // - `(qtf & 1) == 0` => body-only: `(0, 0, cnt)` without decoding PFOR deltas.
-            // - `cnt == 1` => single occurrence: `(qtf & 2) != 0` => `(1, 0, 0)`, else `(0, 1, 0)`.
-            // Only docs with `(qtf & 1) != 0 && cnt >= 2` decode PFOR positions.
+            // - `(qtf & 5) == 0` => body-only: `(0, 0, cnt, 0)` without decoding PFOR deltas.
+            // - `cnt == 1` => single occurrence: bit flags uniquely identify title/heading/code.
+            // Only docs with `(qtf & 5) != 0 && cnt >= 2` decode PFOR positions.
             let cnt = cursor.current_pos_count(positions_ref, pos_cache);
-            let (tf_t, tf_c, tf_b) = if (qtf & 1) == 0 {
-                (0, 0, cnt)
+            let (tf_t, tf_c, tf_b, tf_h) = if (qtf & 5) == 0 {
+                (0, 0, cnt, 0)
             } else if cnt <= 1 {
                 if (qtf & 2) != 0 {
-                    (cnt, 0, 0)
+                    (cnt, 0, 0, 0)
+                } else if (qtf & 4) != 0 {
+                    (0, 0, 0, cnt)
                 } else {
-                    (0, cnt, 0)
+                    (0, cnt, 0, 0)
                 }
             } else {
                 cursor.current_positions(bp, positions_ref, pos_cache, pos_vec, start.ticks);
@@ -303,11 +312,12 @@ pub(super) fn search_l1_terms_general(
                 FieldMask::Title => tf_t > 0,
                 FieldMask::Code => tf_c > 0,
                 FieldMask::Body => tf_b > 0,
+                FieldMask::Heading => tf_h > 0,
             };
             if !mask_ok {
                 None
             } else if let Some(fw) = field_weights {
-                let s = bm25f_weighted_score(cursor.term_idf, tf_t, tf_c, tf_b, fw);
+                let s = bm25f_weighted_score(cursor.term_idf, tf_t, tf_c, tf_b, tf_h, fw);
                 (s > 0.0).then_some(s + typed_gain(cursor.term_idf, qtf))
             } else {
                 Some(bm25f_score_from_qtf(cursor.term_idf, qtf))
@@ -347,16 +357,24 @@ pub(super) fn search_l1_terms_general(
     let mut settled: Option<Vec<ScoredDoc>> = None;
     let mut threshold = if can_prune && !boosted { initial_threshold } else { 0.0f32 };
     let mut total = 0u64;
-    let exact_fw_ub = |sm: ScoredMeta, [mt, mc, mb]: [u8; 3], fw: FieldWeights| -> f32 {
+    let exact_fw_ub = |sm: ScoredMeta, [mt, mc, mb, mh]: [u8; 4], fw: FieldWeights| -> f32 {
         let term_idf = sm.term_idf;
-        let gain = typed_gain(term_idf, u32::from(sm.lift()) << 2);
+        let gain = typed_gain(term_idf, u32::from(sm.lift()) << 3);
         if (mt == 255 && fw.title > 0.0)
             || (mc == 255 && fw.code > 0.0)
             || (mb == 255 && fw.body > 0.0)
+            || (mh == 255 && fw.heading > 0.0)
         {
             return term_idf * 2.200_1 + gain;
         }
-        bm25f_weighted_score(term_idf, u32::from(mt), u32::from(mc), u32::from(mb), fw) + gain
+        bm25f_weighted_score(
+            term_idf,
+            u32::from(mt),
+            u32::from(mc),
+            u32::from(mb),
+            u32::from(mh),
+            fw,
+        ) + gain
     };
     let max_term_ub = |sm: ScoredMeta| -> f32 {
         if let Some(fw) = field_weights {
@@ -389,8 +407,15 @@ pub(super) fn search_l1_terms_general(
                 let idf_sum = m0.term_idf + m1.term_idf;
                 let prox_unit = 0.85 * idf_sum;
                 let max_base_sum = exact_fw_ub(m0, mft0, fw) + exact_fw_ub(m1, mft1, fw);
+                let both_heading_possible = mft0[3] > 0 && mft1[3] > 0;
                 let both_code_possible = mft0[1] > 0 && mft1[1] > 0;
-                let min_title_wf = if both_code_possible { 2.0 } else { 1.0 };
+                let min_title_wf = if both_heading_possible {
+                    2.5
+                } else if both_code_possible {
+                    2.0
+                } else {
+                    1.0
+                };
                 let non_title_max = max_base_sum + prox_unit * min_title_wf;
                 let max_both_title_score = max_base_sum + prox_unit * 3.0;
                 let (t_first, t_second, f_first, f_second) = if tm0.df <= tm1.df {
@@ -555,7 +580,7 @@ pub(super) fn search_l1_terms_general(
             if target > hi_bound {
                 break;
             }
-            if need_tc_block && !cursors[0].hdr.has_title_code() {
+            if skip_block(&cursors[0].hdr) {
                 let skip_to = cursors[0].hdr.last_doc.saturating_add(1);
                 cursors[0].advance_to(bp, skip_to);
                 continue;
@@ -583,7 +608,7 @@ pub(super) fn search_l1_terms_general(
                     && !boosted
                     && (heap.len() == limit || initial_threshold > 0.0);
                 let mut total_sc = 0.0f64;
-                let mut flags = 3u32;
+                let mut flags = 7u32;
                 let mut all_ok = true;
                 for (i, c) in cursors.iter_mut().enumerate() {
                     if let Some(sc) =
@@ -646,7 +671,7 @@ pub(super) fn search_l1_terms_general(
                     }
                     turns += 1;
                     start.ticks.turn(turns);
-                    if need_tc_block && !cursor.hdr.has_title_code() {
+                    if skip_block(&cursor.hdr) {
                         let skip_to = cursor.hdr.last_doc.saturating_add(1);
                         cursor.advance_to(bp, skip_to);
                         continue;
@@ -792,21 +817,23 @@ fn group_word_score(
         FieldMask::All | FieldMask::Body => true,
         FieldMask::TitleAndCode | FieldMask::Code => (qtf & 1) != 0,
         FieldMask::Title => (qtf & 2) != 0,
+        FieldMask::Heading => (qtf & 4) != 0,
     };
-    if !quick_ok || ((qtf & 1) == 0 && fw.is_some_and(|fw| fw.body <= 0.0)) {
+    if !quick_ok || ((qtf & 5) == 0 && fw.is_some_and(|fw| fw.body <= 0.0)) {
         return None;
     }
     if fw.is_none() && !matches!(field_mask, FieldMask::Code | FieldMask::Body) {
         return Some(bm25f_score_from_qtf(cursor.term_idf, qtf));
     }
     cursor.current_positions(bp, &seg.positions, pos_cache, pos_vec, ticks);
-    let (tf_t, tf_c, tf_b) = count_field_tfs(pos_vec);
+    let (tf_t, tf_c, tf_b, tf_h) = count_field_tfs(pos_vec);
     let mask_ok = match field_mask {
         FieldMask::All => true,
         FieldMask::TitleAndCode => tf_t > 0 || tf_c > 0,
         FieldMask::Title => tf_t > 0,
         FieldMask::Code => tf_c > 0,
         FieldMask::Body => tf_b > 0,
+        FieldMask::Heading => tf_h > 0,
     };
     if !mask_ok {
         return None;
@@ -814,7 +841,7 @@ fn group_word_score(
     let Some(fw) = fw else {
         return Some(bm25f_score_from_qtf(cursor.term_idf, qtf));
     };
-    let s = bm25f_weighted_score(cursor.term_idf, tf_t, tf_c, tf_b, fw);
+    let s = bm25f_weighted_score(cursor.term_idf, tf_t, tf_c, tf_b, tf_h, fw);
     (s > 0.0).then_some(s + typed_gain(cursor.term_idf, qtf))
 }
 
@@ -1123,14 +1150,14 @@ fn search_and_boosted(
         }
         // Added up in the order of the query, because which word is rarest differs by segment and
         // the last bits of a sum depend on its order.
-        let (mut parts, mut flags) = ([0.0f32; MAX_BOOSTED_TERMS], 3u32);
+        let (mut parts, mut flags) = ([0.0f32; MAX_BOOSTED_TERMS], 7u32);
         for (c, &i) in cursors.iter_mut().zip(&order) {
             let qtf = c.current_packed_tf(bp);
             parts[i] = bm25f_score_from_qtf(c.term_idf, qtf);
             flags &= qtf;
         }
         let score = parts[..n].iter().sum::<f32>();
-        // Bit 0: every word is in the title or code. Bit 1: every word is in the title.
+        // Bit 0: every word is in title or code. Bit 1: title. Bit 2: heading.
         if field_mask == FieldMask::TitleAndCode && flags & 1 == 0 {
             continue;
         }
@@ -1145,7 +1172,29 @@ fn search_and_boosted(
     (bonus.best(found, limit, start), seen)
 }
 
-/// The bonus for words close together: up to `unit` times 3 in the title, 2 in the code, 1 in the body.
+/// Highest proximity field weight possible given shared packed-TF flags
+/// (`bit 0 = title/code, bit 1 = title, bit 2 = heading`).
+#[inline]
+pub(super) const fn max_prox_weight(flags: u8) -> f32 {
+    if flags & 2 != 0 {
+        3.0
+    } else if flags & 4 != 0 {
+        2.5
+    } else if flags & 1 != 0 {
+        2.0
+    } else {
+        1.0
+    }
+}
+
+/// Maps shared packed-TF flags (`bit 0 = title/code, bit 1 = title, bit 2 = heading`) to the
+/// 4-bit field mask expected by `best_weighted_proximity_masked`.
+#[inline]
+const fn allowed_prox_fields(flags: u8) -> u8 {
+    0b0100 | ((flags & 1) << 1) | ((flags & 2) >> 1) | ((flags & 4) << 1)
+}
+
+/// The bonus for words close together: up to `unit` times 3 in the title, 2.5 in heading, 2 in code, 1 in body.
 struct Bonus<'a> {
     seg: &'a MmapSegment,
     bp: BitPacker4x,
@@ -1154,11 +1203,10 @@ struct Bonus<'a> {
 }
 
 impl Bonus<'_> {
-    /// The highest score a doc can reach. In `flags`, bit 0 says that every word is in the title or
-    /// code, and bit 1 that every word is in the title.
+    /// The highest score a doc can reach.
     #[inline]
     fn most(unit: f32, score: f32, flags: u32) -> f32 {
-        score + unit * (1.0 + flags.count_ones() as f32)
+        score + unit * max_prox_weight(flags as u8)
     }
 
     /// The best `limit` docs once the bonus is added. `found` holds `(doc, plain score, flags)` for
@@ -1204,8 +1252,8 @@ impl Bonus<'_> {
                 for (slot, list) in slices.iter_mut().zip(&positions) {
                     *slot = list;
                 }
-                let fields = 0b100 | (flags & 1) << 1 | flags >> 1;
-                let bonus = best_weighted_proximity_masked(&slices[..n], fields as u8, start.ticks)
+                let fields = allowed_prox_fields(flags as u8);
+                let bonus = best_weighted_proximity_masked(&slices[..n], fields, start.ticks)
                     .unwrap_or(0.0);
                 let score = score + unit * bonus;
                 push_top_k(&mut heap, &mut threshold, limit, doc, score, None, true);
@@ -2087,7 +2135,7 @@ pub(super) fn search_single_term(
                 let is_consec = hdr.is_consecutive();
                 let mut cutoff = has_cutoff;
                 for (i, &qtf) in tfs_buf.iter().enumerate().take(cnt) {
-                    if cutoff && (qtf >> 2) <= u32::from(threshold_q6) {
+                    if cutoff && (qtf >> 3) <= u32::from(threshold_q6) {
                         continue;
                     }
                     let d = if is_consec {
@@ -2203,7 +2251,7 @@ pub(super) fn search_single_term(
                         start.ticks.turn(i);
                         cursor.advance_to(bp, d);
                         let qtf = cursor.current_packed_tf(bp);
-                        if (seeded || heap.len() == limit) && (qtf >> 2) <= u32::from(threshold_q6)
+                        if (seeded || heap.len() == limit) && (qtf >> 3) <= u32::from(threshold_q6)
                         {
                             continue;
                         }
@@ -2230,7 +2278,7 @@ pub(super) fn search_single_term(
             let is_consec = hdr.is_consecutive();
             let mut cutoff = has_cutoff;
             for (i, &qtf) in tfs_buf.iter().enumerate().take(cnt) {
-                if cutoff && (qtf >> 2) <= u32::from(threshold_q6) {
+                if cutoff && (qtf >> 3) <= u32::from(threshold_q6) {
                     continue;
                 }
                 let d = if is_consec {
@@ -2339,7 +2387,7 @@ fn keep_best_of_block<const LIFT: u8>(
     threshold: &mut f32,
     threshold_q6: &mut u8,
 ) {
-    let least = |q6: u8| (u32::from(q6) + 1) << 2;
+    let least = |q6: u8| (u32::from(q6) + 1) << 3;
     // The same for documents that do not have the word as typed.
     let mut plain_q6 = 0;
     if LIFT != 0 {
@@ -2431,8 +2479,11 @@ pub(super) fn run_title_pair_pass1(
     }
     let has_tombstones = !tombstones.is_empty();
     let max_pair = c0.term_max_score + c1.term_max_score + max_prox_3;
-    // Bound any non-title or sub-2.0-title match using FULL segment max scores.
-    let non_title_max = m0.max_score + m1.max_score + prox_unit * 2.0;
+    let mft0 = seg.dict().max_field_tfs(m0.tid);
+    let mft1 = seg.dict().max_field_tfs(m1.tid);
+    let non_title_wf = if mft0[3] > 0 && mft1[3] > 0 { 2.5 } else { 2.0 };
+    // Bound any non-title or sub-non-title-wf title match using FULL segment max scores.
+    let non_title_max = m0.max_score + m1.max_score + prox_unit * non_title_wf;
     // The word counts that cannot beat `applied`.
     let (mut min_q0, mut min_q1, mut applied) = (0, 0, 0.0f32);
     let mut had_ambiguous_title = false;
@@ -2501,7 +2552,7 @@ pub(super) fn run_title_pair_pass1(
             continue;
         }
         let q1 = c1.current_packed_tf(bp);
-        if ((q1 % TYPED) >> 2) > u32::from(min_q1)
+        if ((q1 % TYPED) >> 3) > u32::from(min_q1)
             && doc_passes_filter(target, filter_bm, filter_range, has_tombstones, tombstones)
         {
             let q0 = c0.current_packed_tf(bp);
@@ -2516,7 +2567,7 @@ pub(super) fn run_title_pair_pass1(
                     0b001,
                     start.ticks,
                 ) {
-                    Some(wf) if wf >= 2.0 => {
+                    Some(wf) if wf >= non_title_wf => {
                         let sc = base_sc + prox_unit * wf;
                         push_top_k(heap, threshold, limit, target, sc, None, true);
                         start.offer(sc);
@@ -2617,10 +2668,16 @@ pub(super) fn search_or_bmw_2(
         };
         // A doc from the title pass can hold the place of an equal one that comes before it.
         let cut = |t: f32| if skip_both_title { just_below(t) } else { t };
+        let non_title_wf =
+            if seg.dict().max_field_tfs(m0.tid)[3] > 0 && seg.dict().max_field_tfs(m1.tid)[3] > 0 {
+                2.5
+            } else {
+                2.0
+            };
         let pass2_max_prox = if !inline_proximity {
             0.0
         } else if skip_both_title {
-            prox_unit * 2.0
+            prox_unit * non_title_wf
         } else {
             max_prox_3
         };
@@ -2629,6 +2686,8 @@ pub(super) fn search_or_bmw_2(
                 0.0
             } else if !skip_both_title && ha.has_title() && hb.has_title() {
                 max_prox_3
+            } else if ha.has_heading() && hb.has_heading() {
+                prox_unit * 2.5
             } else if ha.has_title_code() && hb.has_title_code() {
                 prox_unit * 2.0
             } else {
@@ -2670,7 +2729,7 @@ pub(super) fn search_or_bmw_2(
                 if doc_passes_filter(da, filter_bm, filter_range, has_tombstones, tombstones) {
                     let q0 = a.current_packed_tf(bp);
                     let q1 = b.current_packed_tf(bp);
-                    let fflags = ((q0 & q1) & 3) as u8;
+                    let fflags = ((q0 & q1) & 7) as u8;
                     // `both_title` docs were already scored in exact Pass 1 when `skip_both_title`.
                     if !(skip_both_title && (fflags & 2) != 0) {
                         let base_sc = bm25f_score_from_qtf(a.term_idf, q0)
@@ -2678,17 +2737,22 @@ pub(super) fn search_or_bmw_2(
                         eval_count += 1;
                         if inline_proximity {
                             let both_title = !skip_both_title && (fflags & 2) != 0;
+                            let both_heading = (fflags & 4) != 0;
                             let both_tc = (fflags & 1) != 0;
                             let doc_max_prox = if both_title {
                                 max_prox_3
+                            } else if both_heading {
+                                prox_unit * 2.5
                             } else if both_tc {
                                 prox_unit * 2.0
                             } else {
                                 prox_unit
                             };
                             if !has_cutoff || base_sc + doc_max_prox > cut(threshold) {
-                                let allowed_fields =
-                                    u8::from(both_title) | (u8::from(both_tc) << 1) | 0b100;
+                                let allowed_fields = u8::from(both_title)
+                                    | (u8::from(both_tc) << 1)
+                                    | 0b0100
+                                    | (u8::from(both_heading) << 3);
                                 a.current_positions(bp, &seg.positions, pa, sa, start.ticks);
                                 b.current_positions(bp, &seg.positions, pb, sb, start.ticks);
                                 let sc = if let Some(wf) = best_weighted_proximity_masked(
@@ -3072,7 +3136,7 @@ impl ScoreWindow {
     pub(crate) fn add(&mut self, slot: usize, score: f32, field_flags: u32) {
         self.seen.insert(slot);
         self.scores[slot] += score;
-        self.matched[slot] = (self.matched[slot] + 4) | (!field_flags & 3);
+        self.matched[slot] = (self.matched[slot] + 8) | (!field_flags & 7);
     }
 
     /// Keeps the highest score a doc is given instead of their sum.
@@ -3091,7 +3155,7 @@ impl ScoreWindow {
                 bits &= bits - 1;
                 let score = std::mem::take(&mut self.scores[slot]);
                 let matched = std::mem::take(&mut self.matched[slot]);
-                hit(slot as u32, score, matched >> 2, (!matched & 3) as u8);
+                hit(slot as u32, score, matched >> 3, (!matched & 7) as u8);
             }
         }
     }
@@ -3378,10 +3442,16 @@ pub(super) fn search_and_2(
         }
         // A doc from the title pass can hold the place of an equal one that comes before it.
         let cut = |t: f32| if skip_both_title { just_below(t) } else { t };
+        let non_title_wf =
+            if seg.dict().max_field_tfs(m0.tid)[3] > 0 && seg.dict().max_field_tfs(m1.tid)[3] > 0 {
+                2.5
+            } else {
+                2.0
+            };
         let pass2_max_prox = if !inline_proximity {
             0.0
         } else if skip_both_title {
-            prox_unit * 2.0
+            prox_unit * non_title_wf
         } else {
             max_prox_3
         };
@@ -3390,6 +3460,8 @@ pub(super) fn search_and_2(
                 0.0
             } else if !skip_both_title && ha.has_title() && hb.has_title() {
                 max_prox_3
+            } else if ha.has_heading() && hb.has_heading() {
+                prox_unit * 2.5
             } else if ha.has_title_code() && hb.has_title_code() {
                 prox_unit * 2.0
             } else {
@@ -3442,24 +3514,29 @@ pub(super) fn search_and_2(
             if doc_passes_filter(target, filter_bm, filter_range, has_tombstones, tombstones) {
                 let q0 = c0.current_packed_tf(bp);
                 let q1 = c1.current_packed_tf(bp);
-                let fflags = ((q0 & q1) & 3) as u8;
+                let fflags = ((q0 & q1) & 7) as u8;
                 if !(skip_both_title && (fflags & 2) != 0) {
                     let base_sc = bm25f_score_from_qtf(c0.term_idf, q0)
                         + bm25f_score_from_qtf(c1.term_idf, q1);
                     total_hits += 1;
                     if inline_proximity {
                         let both_title = !skip_both_title && (fflags & 2) != 0;
+                        let both_heading = (fflags & 4) != 0;
                         let both_tc = (fflags & 1) != 0;
                         let doc_max_prox = if both_title {
                             max_prox_3
+                        } else if both_heading {
+                            prox_unit * 2.5
                         } else if both_tc {
                             prox_unit * 2.0
                         } else {
                             prox_unit
                         };
                         if !has_cutoff || base_sc + doc_max_prox > cut(threshold) {
-                            let allowed_fields =
-                                u8::from(both_title) | (u8::from(both_tc) << 1) | 0b100;
+                            let allowed_fields = u8::from(both_title)
+                                | (u8::from(both_tc) << 1)
+                                | 0b0100
+                                | (u8::from(both_heading) << 3);
                             c0.current_positions(bp, &seg.positions, p0, s0, start.ticks);
                             c1.current_positions(bp, &seg.positions, p1, s1, start.ticks);
                             let sc = if let Some(wf) = best_weighted_proximity_masked(

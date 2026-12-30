@@ -83,7 +83,7 @@ pub struct DocMapper {
     /// Where each field is in `by_name`.
     ranks: Vec<usize>,
     /// The place of the only field of each group, if it has one.
-    alone: [Option<usize>; 3],
+    alone: [Option<usize>; 4],
     /// The caller's numbers come from JavaScript.
     js_numbers: bool,
     /// With text IDs.
@@ -860,6 +860,7 @@ impl DocMapper {
             Group::Title => &doc.title,
             Group::Code => &doc.code,
             Group::Text => &doc.body,
+            Group::Heading => &doc.heading,
         };
         // Of several fields, or of HTML, the text is not what was sent.
         let is_whole = !text.is_empty() && !role.is_html && self.alone[group as usize] == Some(at);
@@ -1116,7 +1117,7 @@ impl DocMapper {
             return Err(format!("`weights` must be an object of fields, not {}", kind_of(given)));
         };
         let mut weights = self.fields.weights;
-        let mut seen: [Option<(&str, f64)>; 3] = [None; 3];
+        let mut seen: [Option<(&str, f64)>; 4] = [None; 4];
         for (name, v) in given {
             let group = self.fields.role(name).and_then(|role| role.group);
             let group = group.or_else(|| Group::ALL.into_iter().find(|group| group.word() == name));
@@ -1145,7 +1146,7 @@ impl DocMapper {
 }
 
 impl FieldNames for DocMapper {
-    fn find(&self, name: &str) -> Option<[bool; 3]> {
+    fn find(&self, name: &str) -> Option<[bool; 4]> {
         let mut groups = Group::ALL.into_iter();
         let by_name = groups.clone().find(|group| self.alone(*group) == Some(name));
         let found = by_name.or_else(|| groups.find(|group| group.word() == name))?;
@@ -1154,6 +1155,10 @@ impl FieldNames for DocMapper {
 
     fn all(&self) -> Vec<&str> {
         self.text_fields()
+    }
+
+    fn has_heading(&self) -> bool {
+        self.fields.iter().any(|(_, role)| role.group == Some(Group::Heading))
     }
 }
 
@@ -1179,7 +1184,7 @@ struct Reading<'m, 'a> {
     doc: DocInputBorrowed<'a>,
     has_id: bool,
     /// The texts of each group, with the place of their field in the list.
-    texts: [Vec<(usize, String)>; 3],
+    texts: [Vec<(usize, String)>; 4],
     /// What `Written` would not give back as it was sent, with the places of the fields in the list.
     lost: Vec<(usize, Given<'a>)>,
 }
@@ -1210,6 +1215,7 @@ impl<'m, 'a> Reading<'m, 'a> {
             Group::Title => &mut self.doc.title,
             Group::Code => &mut self.doc.code,
             Group::Text => &mut self.doc.body,
+            Group::Heading => &mut self.doc.heading,
         }
     }
 

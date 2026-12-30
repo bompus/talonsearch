@@ -6,7 +6,7 @@ use crate::codec::{pack_bm25f_tf, unpack_part, zstd_decompress_into, ListEncoder
 use crate::dict::{build_dicts, SortedSpelling, TermDict, TermMeta};
 use crate::doc::{deserialize_null_default, DocInput, FilterSpec};
 use crate::forms::{NewForms, WordForms, MOST_NUMBERS};
-use crate::infix::{InfixDict, HAS_ACCENTS, IN_TITLE_CODE};
+use crate::infix::{InfixDict, HAS_ACCENTS, IN_HEADING, IN_TITLE_CODE};
 use crate::keyed::{hash_of, KeyedMap, KeyedSet, KeyedState};
 use crate::maintenance::with_own_threads;
 use crate::mapping::{DocMapper, Places};
@@ -326,6 +326,8 @@ pub struct SegmentMeta {
     pub avgdl_title: f32,
     pub avgdl_code: f32,
     pub avgdl_body: f32,
+    #[serde(default)]
+    pub avgdl_heading: f32,
     pub unique_stems: u32,
     pub unique_surfaces: u32,
     pub docstore_block_size: u16,
@@ -358,9 +360,9 @@ impl SegmentMeta {
             || self.raw_bytes >= WAVE_TARGET_BYTES as u64 / 2
     }
 
-    /// Average length of the title, code and body.
-    pub(crate) const fn avgdl(&self) -> [f32; 3] {
-        [self.avgdl_title, self.avgdl_code, self.avgdl_body]
+    /// Average length of the title, code, body and heading.
+    pub(crate) const fn avgdl(&self) -> [f32; 4] {
+        [self.avgdl_title, self.avgdl_code, self.avgdl_body, self.avgdl_heading]
     }
 }
 
@@ -370,12 +372,13 @@ struct ChunkPosting {
     pos_len: u32,
     tf_title: u32,
     tf_code: u32,
+    tf_heading: u32,
 }
 
 impl ChunkPosting {
     #[inline]
     fn tf_body(self) -> u32 {
-        self.pos_len - self.tf_title - self.tf_code
+        self.pos_len - self.tf_title - self.tf_code - self.tf_heading
     }
 }
 
@@ -397,6 +400,8 @@ pub(crate) struct DocInputBorrowed<'a> {
     #[serde(default, borrow, deserialize_with = "deserialize_null_default")]
     pub(crate) title: Cow<'a, str>,
     #[serde(default, borrow, deserialize_with = "deserialize_null_default")]
+    pub(crate) heading: Cow<'a, str>,
+    #[serde(default, borrow, deserialize_with = "deserialize_null_default")]
     pub(crate) body: Cow<'a, str>,
     #[serde(skip)]
     pub(crate) key: Cow<'a, str>,
@@ -416,6 +421,7 @@ impl<'a> DocInputBorrowed<'a> {
             year: d.year,
             code: Cow::Borrowed(&d.code),
             title: Cow::Borrowed(&d.title),
+            heading: Cow::Borrowed(&d.heading),
             body: Cow::Borrowed(&d.body),
             key: Cow::Borrowed(&d.key),
             extra: Extra::Json(Cow::Borrowed(&d.extra)),
@@ -431,6 +437,7 @@ impl<'a> DocInputBorrowed<'a> {
             year: self.year,
             code: self.code.into_owned(),
             title: self.title.into_owned(),
+            heading: self.heading.into_owned(),
             body: self.body.into_owned(),
             key: self.key.into_owned(),
             extra: self.extra.into_json(),
@@ -446,6 +453,7 @@ impl<'a> DocInputBorrowed<'a> {
             year: d.year,
             code: Cow::Owned(d.code),
             title: Cow::Owned(d.title),
+            heading: Cow::Owned(d.heading),
             body: Cow::Owned(d.body),
             key: Cow::Owned(d.key),
             extra: Extra::Json(Cow::Owned(d.extra)),
@@ -720,6 +728,7 @@ struct Counts {
     title: u32,
     code: u32,
     body: u32,
+    heading: u32,
 }
 
 /// Where the postings of a new segment come from.
@@ -754,7 +763,12 @@ impl Lists<'_> {
             let (first_doc, lists) = &chunks[usize::from(w.chunk)];
             let table = &tables[usize::from(w.chunk)];
             let mut each = |p: ChunkPosting, positions: &[u32]| {
-                let counts = Counts { title: p.tf_title, code: p.tf_code, body: p.tf_body() };
+                let counts = Counts {
+                    title: p.tf_title,
+                    code: p.tf_code,
+                    body: p.tf_body(),
+                    heading: p.tf_heading,
+                };
                 each(first_doc + p.local_doc, counts, positions);
             };
             if let Some((words, forms)) = &mut forms {
@@ -843,6 +857,7 @@ fn read_spellings(
         posting.pos_len += other.pos_len;
         posting.tf_title += other.tf_title;
         posting.tf_code += other.tf_code;
+        posting.tf_heading += other.tf_heading;
         of_others.extend_from_slice(positions);
         of_others.sort_unstable();
         end(all, before, has_usual, posting.tf_title != 0);
@@ -861,8 +876,8 @@ struct ChunkOutput {
     docs: ChunkDocs,
     words: WordTable,
     postings: PackedLists,
-    /// How many words the title, the code and the body of each document have.
-    lens: Vec<[u16; 3]>,
+    /// How many words the title, code, body and heading of each document have.
+    lens: Vec<[u16; 4]>,
 }
 
 /// The text of a word, whose bytes come from a `str`.
@@ -967,7 +982,7 @@ impl<'a, F: Fn(&'a WordTable, usize) -> &'a [u8] + Sync> WordShards<'a, F> {
 }
 
 struct ShardEncoded<'a> {
-    metas: Vec<(&'a str, TermMeta, [u8; 3])>,
+    metas: Vec<(&'a str, TermMeta, [u8; 4])>,
     postings: Vec<u8>,
     positions: Vec<u8>,
     title_metas: Vec<(&'a str, TermMeta)>,
@@ -975,7 +990,7 @@ struct ShardEncoded<'a> {
     title_positions: Vec<u8>,
 }
 
-type EncodedTermsResult<'a> = (Vec<(&'a str, TermMeta, [u8; 3])>, Vec<(&'a str, TermMeta)>);
+type EncodedTermsResult<'a> = (Vec<(&'a str, TermMeta, [u8; 4])>, Vec<(&'a str, TermMeta)>);
 
 /// Flat O(1) `docids.bin` writer: stores zero payload bytes when consecutive, `[u32]` offsets
 /// relative to `min_ext_id` when span fits in `u32`, or raw `[u64]` otherwise.
@@ -1181,6 +1196,7 @@ fn empty_segment(index_dir: &Path, schema: &IndexSchema) -> io::Result<SegmentMe
         avgdl_title: 6.0,
         avgdl_code: 3.0,
         avgdl_body: 40.0,
+        avgdl_heading: 8.0,
         unique_stems: 0,
         unique_surfaces: 0,
         docstore_block_size: DOC_STORE_BLOCK_SIZE as u16,
@@ -1651,7 +1667,7 @@ fn write_segment(
     threads: usize,
     mut chunks: Vec<ChunkDocs>,
     own: Option<OwnValues<'_>>,
-    lens: &[[u16; 3]],
+    lens: &[[u16; 4]],
     tables: Vec<WordTable>,
     lists: Lists<'_>,
     index_dir: &Path,
@@ -1666,11 +1682,12 @@ fn write_segment(
         docids_builder.push_slice(&ch.doc_ids);
     }
     let sum = |field: usize| lens.iter().map(|len| u64::from(len[field])).sum::<u64>();
-    let (sum_t, sum_c, sum_b) = (sum(0), sum(1), sum(2));
+    let (sum_t, sum_c, sum_b, sum_h) = (sum(0), sum(1), sum(2), sum(3));
 
     let avgdl_title = (sum_t as f32) / (global_docs.max(1) as f32);
     let avgdl_code = (sum_c as f32) / (global_docs.max(1) as f32);
     let avgdl_body = (sum_b as f32) / (global_docs.max(1) as f32);
+    let avgdl_heading = (sum_h as f32) / (global_docs.max(1) as f32);
 
     // Run two finalization tracks concurrently on `pool`:
     // Track A: Roaring filter merge + `docids.bin` + `docstore.bin`/`.idx` + `roaring.bin` I/O
@@ -1780,6 +1797,7 @@ fn write_segment(
                     avgdl_title,
                     avgdl_code,
                     avgdl_body,
+                    avgdl_heading,
                     index_dir,
                 )
             };
@@ -1822,6 +1840,7 @@ fn write_segment(
         avgdl_title,
         avgdl_code,
         avgdl_body,
+        avgdl_heading,
         unique_stems,
         unique_surfaces,
         docstore_block_size: block_size as u16,
@@ -1912,7 +1931,7 @@ pub fn build_segment_from_docs_with_older_dict<D: Borrow<DocInput> + Sync>(
         for doc in docs {
             let doc = doc.borrow();
             let extra = Extras::read(&doc.extra);
-            table.push(schema, [&doc.title, &doc.code, &doc.body], &extra)?;
+            table.push(schema, [&doc.title, &doc.code, &doc.body, &doc.heading], &extra)?;
             table.keep_key();
             rows.add(&extra);
         }
@@ -2053,6 +2072,7 @@ where
 #[inline]
 fn est_doc_raw_bytes(d: &DocInput) -> usize {
     d.title.len()
+        + d.heading.len()
         + d.code.len()
         + d.body.len()
         + d.status.len()
@@ -2369,11 +2389,12 @@ fn encode_final_sharded<'a>(
     threads: usize,
     tables: &'a [WordTable],
     source: &Lists<'_>,
-    lens: &[[u16; 3]],
+    lens: &[[u16; 4]],
     schema: &IndexSchema,
     avgdl_title: f32,
     avgdl_code: f32,
     avgdl_body: f32,
+    avgdl_heading: f32,
     index_dir: &Path,
 ) -> io::Result<EncodedTermsResult<'a>> {
     // Fine-grained sharding (4× threads, 64..=128) eliminates Zipfian tail-straggler shards where
@@ -2411,6 +2432,7 @@ fn encode_final_sharded<'a>(
                 let mut max_tf_t = 0u8;
                 let mut max_tf_c = 0u8;
                 let mut max_tf_b = 0u8;
+                let mut max_tf_h = 0u8;
                 let has_forms = schema.typed_words_first && find_words(&mut words, tables, of_term);
                 if has_forms {
                     source.choose_usual(tables, of_term, &mut words);
@@ -2422,19 +2444,24 @@ fn encode_final_sharded<'a>(
                     max_tf_t = max_tf_t.max(tf.title.min(255) as u8);
                     max_tf_c = max_tf_c.max(tf.code.min(255) as u8);
                     max_tf_b = max_tf_b.max(tf.body.min(255) as u8);
-                    let [dl_title, dl_code, dl_body] = lens[doc as usize].map(f32::from);
+                    max_tf_h = max_tf_h.max(tf.heading.min(255) as u8);
+                    let [dl_title, dl_code, dl_body, dl_heading] =
+                        lens[doc as usize].map(f32::from);
                     let qtf = pack_bm25f_tf(
                         schema,
                         // As for documents in memory, and as the lengths of the fields.
                         tf.title.min(u32::from(u16::MAX)),
                         tf.code.min(u32::from(u16::MAX)),
                         tf.body.min(u32::from(u16::MAX)),
+                        tf.heading.min(u32::from(u16::MAX)),
                         dl_title,
                         dl_code,
                         dl_body,
+                        dl_heading,
                         avgdl_title,
                         avgdl_code,
                         avgdl_body,
+                        avgdl_heading,
                     );
                     lists.push(doc, qtf, positions.iter().copied());
                     if tf.title != 0 {
@@ -2462,7 +2489,7 @@ fn encode_final_sharded<'a>(
                     if has_forms && !in_one_place {
                         lists.append(|out| forms[0].write(&numbers, out));
                     }
-                    metas.push((term, meta, [max_tf_t, max_tf_c, max_tf_b]));
+                    metas.push((term, meta, [max_tf_t, max_tf_c, max_tf_b, max_tf_h]));
                 }
                 if let Some(meta) = title_lists.finish().map_err(|len| too_long(term, len))? {
                     if has_forms && !meta.is_pulsed() {
@@ -2524,7 +2551,7 @@ struct ShardWriter<'a> {
     next: usize,
     /// Shards that were ready before the one that is next.
     early: BTreeMap<usize, ShardEncoded<'a>>,
-    terms: Vec<(&'a str, TermMeta, [u8; 3])>,
+    terms: Vec<(&'a str, TermMeta, [u8; 4])>,
     title_terms: Vec<(&'a str, TermMeta)>,
 }
 
@@ -2701,7 +2728,11 @@ impl<'c, 'a> DocPacker<'c, 'a> {
         let docs = &mut self.docs;
         if let Some(own) = &mut docs.own {
             let extra = doc.extra.json();
-            own.push(self.schema, [&doc.title, &doc.code, &doc.body], &Extras::read(&extra))?;
+            own.push(
+                self.schema,
+                [&doc.title, &doc.code, &doc.body, &doc.heading],
+                &Extras::read(&extra),
+            )?;
         }
         let local_doc = docs.doc_ids.len() as u32;
         docs.doc_ids.push(doc.id);
@@ -2774,19 +2805,22 @@ fn process_chunk_docs(
 
         let local_doc = lens.len() as u32;
         doc_term_entries.clear();
-        let mut field_lens = [0u16; 3];
+        let mut field_lens = [0u16; 4];
 
-        for (field_idx, (text, in_tc)) in
-            [(doc.title.as_ref(), true), (doc.code.as_ref(), true), (doc.body.as_ref(), false)]
-                .into_iter()
-                .enumerate()
+        for (field_idx, (text, of_field)) in [
+            (doc.title.as_ref(), IN_TITLE_CODE),
+            (doc.code.as_ref(), IN_TITLE_CODE),
+            (doc.body.as_ref(), 0u8),
+            (doc.heading.as_ref(), IN_HEADING),
+        ]
+        .into_iter()
+        .enumerate()
         {
-            let of_field = if in_tc { IN_TITLE_CODE } else { 0 };
             Analyzer::tokenize_raw_lower(text, |surf, p, written| {
                 field_lens[field_idx] = field_lens[field_idx].saturating_add(1);
                 let list = if let Some(entry) = surface_cache.get_mut(surf) {
-                    if in_tc {
-                        entry.1 |= IN_TITLE_CODE;
+                    if of_field != 0 {
+                        entry.1 |= of_field;
                     }
                     if let Some(written) = written.filter(|_| entry.1 & HAS_ACCENTS == 0) {
                         entry.1 |= if has_accents(written, surf) { HAS_ACCENTS } else { 0 };
@@ -2977,8 +3011,8 @@ fn compress_raw_block_into(
 }
 
 fn text_bytes(doc: &DocInputBorrowed<'_>) -> usize {
-    let DocInputBorrowed { category, status, code, title, body, key, extra, .. } = doc;
-    [category, status, code, title, body, key].map(|text| text.len()).iter().sum::<usize>()
+    let DocInputBorrowed { category, status, code, title, heading, body, key, extra, .. } = doc;
+    [category, status, code, title, heading, body, key].map(|text| text.len()).iter().sum::<usize>()
         + extra.len()
 }
 
@@ -4295,7 +4329,7 @@ impl StoredSegment {
             return live.map(|slot| read(slot).map(DocInputBorrowed::from_owned)).collect();
         }
         self.with_docstore_block_raw(block_idx, 0, |raw, _| {
-            if usize::from(*raw.first()?) > slots {
+            if stored::block_count(raw)? > slots {
                 return None;
             }
             let id = |slot| self.external_id(base_doc + slot as u32);
@@ -4303,17 +4337,17 @@ impl StoredSegment {
         })
     }
 
-    /// Calls `f` with the title, code and body of a document, without a copy of them.
+    /// Calls `f` with the title, code, body and heading of a document, without a copy of them.
     pub(crate) fn with_stored_texts<R>(
         &self,
         internal_doc: u32,
-        f: impl FnOnce(&str, &str, &str) -> R,
+        f: impl FnOnce(&str, &str, &str, &str) -> R,
     ) -> io::Result<R> {
         let block_size = self.docstore_block_size();
         let doc = internal_doc as usize;
         self.with_docstore_block_raw(doc / block_size, doc % block_size, |raw, at| {
-            let (title, code) = stored::title_and_code(raw, at)?;
-            Some(f(title, code, stored::body(raw, at)?))
+            let (title, code, heading) = stored::title_code_and_heading(raw, at)?;
+            Some(f(title, code, stored::body(raw, at)?, heading))
         })
     }
 }

@@ -773,7 +773,7 @@ mod tests {
                 r#"{{"one": {one}, "several": ["a{tag}", "b"], "few": {tag}, "many": {}}}"#,
                 f64::from(doc) / 8.0
             );
-            tables[usize::from(doc > 170)].push(&schema, [""; 3], &Extras::read(&extra)).unwrap();
+            tables[usize::from(doc > 170)].push(&schema, [""; 4], &Extras::read(&extra)).unwrap();
         }
         let sources = tables.each_ref().map(Source::Table);
         let places = || (0..300).map(|doc| if doc < 171 { (0, doc) } else { (1, doc - 171) });
@@ -805,7 +805,7 @@ mod tests {
         table
             .push(
                 &schema,
-                [""; 3],
+                [""; 4],
                 &Extras::read(r#"{"one":"text 1","several":["a1","b"],"few":1,"many":0.125}"#),
             )
             .unwrap();

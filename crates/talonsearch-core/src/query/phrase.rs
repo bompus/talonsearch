@@ -348,6 +348,7 @@ pub(super) fn search_l1_phrase_scored(
             if doc_passes_filter(target, filter_bm, filter_range, has_tombstones, tombstones) {
                 let mut score = 0.0f32;
                 let mut all_in_title = true;
+                let mut mask_ok = true;
                 for c in cursors.iter_mut() {
                     let qtf = c.current_packed_tf(bp);
                     if (qtf & 2) == 0 {
@@ -356,10 +357,20 @@ pub(super) fn search_l1_phrase_scored(
                             break;
                         }
                     }
+                    let field_ok = match field_mask {
+                        FieldMask::All | FieldMask::Body => true,
+                        FieldMask::Title => (qtf & 2) != 0,
+                        FieldMask::TitleAndCode | FieldMask::Code => (qtf & 1) != 0,
+                        FieldMask::Heading => (qtf & 4) != 0,
+                    };
+                    if !field_ok {
+                        mask_ok = false;
+                        break;
+                    }
                     score += bm25f_score_from_qtf(c.term_idf, qtf);
                 }
-                let eligible =
-                    if title_only { all_in_title } else { !(skip_all_title && all_in_title) };
+                let eligible = mask_ok
+                    && if title_only { all_in_title } else { !(skip_all_title && all_in_title) };
                 if eligible {
                     let doc_upper = if all_in_title { score * 2.5 } else { score };
                     let competitive = need_all_matches || !has_cutoff || doc_upper > cut(threshold);
@@ -449,9 +460,11 @@ pub(super) fn search_l1_phrase_scored(
                                             &mut pos_scratch[k],
                                             start.ticks,
                                         );
-                                        let (title, code, body) = count_field_tfs(&pos_scratch[k]);
-                                        let of_word =
-                                            bm25f_weighted_score(c.term_idf, title, code, body, fw);
+                                        let (title, code, body, heading) =
+                                            count_field_tfs(&pos_scratch[k]);
+                                        let of_word = bm25f_weighted_score(
+                                            c.term_idf, title, code, body, heading, fw,
+                                        );
                                         score += of_word;
                                         if repeats {
                                             scores[k] = of_word;

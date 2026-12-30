@@ -81,7 +81,7 @@ impl TypedWords {
     }
 
     /// A bit for each stem of which a document has a word as typed.
-    pub(crate) fn found(&self, texts: [&str; 3]) -> u64 {
+    pub(crate) fn found(&self, texts: [&str; 4]) -> u64 {
         let all = u64::MAX >> (MOST_STEMS - self.stems.len().clamp(1, MOST_STEMS));
         let mut found = 0u64;
         for text in texts {
