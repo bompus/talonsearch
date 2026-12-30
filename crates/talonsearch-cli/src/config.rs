@@ -93,6 +93,10 @@ pub(crate) struct Source {
     #[serde(default, deserialize_with = "read_follow")]
     pub follow: Option<BTreeMap<String, String>>,
     pub every: Option<String>,
+    /// Allow HTTP document writes (`POST`/`PATCH`/`DELETE /documents`) alongside periodic `every`
+    /// reconciliation. Only valid for polled (`every` or `query` without `follow`) sources.
+    #[serde(default)]
+    pub allow_writes: bool,
     pub soft_delete: Option<String>,
     /// PostgreSQL replication slot (default `talonsearch_` and the name of the database) and publication
     /// (default `talonsearch`).
@@ -160,7 +164,13 @@ impl Source {
             }
         }
         self.compare_every()?;
-        self.mode().map(|_| ())
+        let mode = self.mode()?;
+        if self.allow_writes && !matches!(mode, Mode::Poll(_)) {
+            return Err(fail(
+                "`allow_writes` goes with `every` (polled sync), not live change following; set `every` and leave `follow` out",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -900,9 +910,27 @@ mod tests {
                 r#"{"indexes": {"a": {"source": {"url": "x", "table": "t", "every": "soon"}}}}"#,
                 "`every` must look like",
             ),
+            (
+                r#"{"indexes": {"a": {"source": {"url": "x", "table": "t", "allow_writes": true}}}}"#,
+                "`allow_writes` goes with `every`",
+            ),
+            (
+                r#"{"indexes": {"a": {"source": {"url": "x", "query": "SELECT 1", "follow": {"t": "id"}, "every": "5m", "allow_writes": true}}}}"#,
+                "`allow_writes` goes with `every`",
+            ),
         ] {
             let e = parse(json).unwrap_err().to_string();
             assert!(e.contains(want), "{json}: {e}");
         }
+        let ok_table = parse(
+            r#"{"indexes": {"a": {"source": {"url": "x", "table": "t", "every": "5m", "allow_writes": true}}}}"#,
+        )
+        .unwrap();
+        assert!(ok_table.index("a").unwrap().source.as_ref().unwrap().allow_writes);
+        let ok_query = parse(
+            r#"{"indexes": {"a": {"source": {"url": "x", "query": "SELECT 1", "allow_writes": true}}}}"#,
+        )
+        .unwrap();
+        assert!(ok_query.index("a").unwrap().source.as_ref().unwrap().allow_writes);
     }
 }

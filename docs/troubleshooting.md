@@ -120,7 +120,7 @@ A join without `GROUP BY` gives a row for each variant or field. A text ID is no
 
 ### `this server's binlog has only what is written here`
 
-The database is a replica, or a node of a Galera cluster. Set `log_slave_updates = ON` in its configuration file and start it again, or connect to the server that takes the writes.
+The database is an async replica, or a MySQL/Percona Galera node with `log_slave_updates = OFF`. Set `log_slave_updates = ON` in its configuration file and start it again, or connect to the server that takes the writes. (MariaDB Galera with `log_bin = ON` already logs Galera writesets even when `log_slave_updates = OFF`, unless the node is also an async replica.)
 
 ### `the replication slot ... belongs to the database ...`
 
@@ -128,7 +128,7 @@ PostgreSQL keeps a slot for one database, but its name counts for the whole serv
 
 ### `is filled from its database; change the data there`
 
-An index with a `source` refuses writes over HTTP, with the code `read_only`. Change the row in the database, and the index follows.
+An index with a `source` refuses writes over HTTP by default, with the code `read_only`. Change the row in the database, and the index follows. If you use a timed source (`every`, or `query` without `follow`) and want to push real-time document updates over HTTP between timer runs, set `"allow_writes": true` on the `source` in `talonsearch.json`.
 
 ### `has not been filled from its database yet`
 

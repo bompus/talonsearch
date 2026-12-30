@@ -138,6 +138,14 @@ impl Database {
             }
             out.extend(self.without_identity(followed)?);
         }
+        out.extend(self.missing_server_settings(true)?);
+        Ok(out)
+    }
+
+    /// Server-level settings that live change following depends on (`wal_level`, binlog format,
+    /// GTIDs for `follow`, and replica/Galera binlog completeness).
+    pub(crate) fn missing_server_settings(&self, has_follow: bool) -> io::Result<Vec<String>> {
+        let mut out = Vec::new();
         let settings = self.settings()?;
         let is = |name: &str, value: &str| {
             settings.get(name).is_some_and(|v| v.eq_ignore_ascii_case(value))
@@ -163,7 +171,7 @@ impl Database {
             }
         }
         // MariaDB has no such variable, and tells what is visible without it.
-        if settings.contains_key("gtid_mode") && !is("gtid_mode", "ON") {
+        if has_follow && settings.contains_key("gtid_mode") && !is("gtid_mode", "ON") {
             out.push("MySQL must run with GTIDs, or it does not tell when others can see a change: set gtid_mode = ON and enforce_gtid_consistency = ON in the server's configuration file, and start it again. Or remove `follow` and set `every`, to read everything on a timer".to_owned());
         }
         out.extend(self.misses_others(&settings));
@@ -184,7 +192,7 @@ impl Database {
             return None;
         }
         let why = "this server's binlog has only what is written here, not the changes that it gets from other servers: set log_slave_updates = ON in its configuration file and start it again, or follow the server that takes the writes";
-        if is("wsrep_on", "ON") {
+        if wsrep_requires_log_slave_updates(settings) {
             return Some(why.to_owned());
         }
         let ask = |sql| self.rows(sql);
@@ -203,7 +211,7 @@ impl Database {
         let sql = match self {
             Self::Pg(_) => "SELECT name, setting FROM pg_settings WHERE name = 'wal_level'",
             Self::Mysql(_) => {
-                "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('log_bin', 'binlog_format', 'binlog_row_image', \
+                "SHOW GLOBAL VARIABLES WHERE Variable_name IN ('version', 'log_bin', 'binlog_format', 'binlog_row_image', \
                  'gtid_mode', 'log_slave_updates', 'log_replica_updates', 'wsrep_on')"
             }
         };
@@ -439,6 +447,34 @@ impl Database {
         Ok(missing)
     }
 
+    /// Fails when a plain `table` source cannot be followed live, reporting all missing server
+    /// settings, publication/slot issues, and replication rights up front during `talonsearch check`.
+    pub(crate) fn check_live_table(
+        &self,
+        src: &Source,
+        mapper: &DocMapper,
+        published: &Publishes,
+    ) -> io::Result<()> {
+        let mut problems = self.missing_server_settings(false)?;
+        problems.extend(published.problems.iter().cloned());
+        problems.extend(self.wrong_slot(src)?);
+        let tables: Vec<FollowedTable> = self
+            .needs(src)?
+            .into_iter()
+            .map(|(schema, table)| FollowedTable {
+                schema,
+                table,
+                column: mapper.id_name().to_owned(),
+            })
+            .collect();
+        problems.extend(self.missing_rights(src, &tables, published)?);
+        if problems.is_empty() {
+            Ok(())
+        } else {
+            Err(fail(problems.join("; ")))
+        }
+    }
+
     /// Fails when a query cannot be followed, with all that must change.
     pub(crate) fn require_for(&self, src: &Source) -> io::Result<()> {
         let missing = self.missing_for_source(src, &self.followed(src)?)?;
@@ -647,6 +683,21 @@ impl Database {
     }
 }
 
+/// MariaDB reports `"MariaDB"` in `version` and has no MySQL `gtid_mode` variable.
+fn is_mariadb(settings: &BTreeMap<String, String>) -> bool {
+    !settings.contains_key("gtid_mode")
+        && settings.get("version").is_some_and(|v| v.to_ascii_lowercase().contains("mariadb"))
+}
+
+/// MariaDB Galera (`wsrep_on = ON`, `log_bin = ON`) sets `OPTION_BIN_LOG` on wsrep applier threads
+/// regardless of `log_slave_updates`, so replicated Galera writesets are already written into the
+/// local binlog (async replica threads on MariaDB still need `log_slave_updates = ON` and are
+/// checked separately). MySQL and Percona XtraDB Cluster require `log_slave_updates = ON` for
+/// wsrep writesets.
+fn wsrep_requires_log_slave_updates(settings: &BTreeMap<String, String>) -> bool {
+    settings.get("wsrep_on").is_some_and(|v| v.eq_ignore_ascii_case("ON")) && !is_mariadb(settings)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -756,5 +807,42 @@ mod tests {
             drop((l, engine));
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    #[test]
+    fn mariadb_galera_does_not_require_log_slave_updates_while_percona_does() {
+        let map = |pairs: &[(&str, &str)]| -> BTreeMap<String, String> {
+            pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+        };
+        let mariadb_galera = map(&[
+            ("version", "13.0.2-MariaDB"),
+            ("log_bin", "ON"),
+            ("log_slave_updates", "OFF"),
+            ("wsrep_on", "ON"),
+        ]);
+        assert!(is_mariadb(&mariadb_galera));
+        assert!(!wsrep_requires_log_slave_updates(&mariadb_galera));
+
+        let percona_galera = map(&[
+            ("version", "8.0.36-28.1"),
+            ("gtid_mode", "ON"),
+            ("log_bin", "ON"),
+            ("log_slave_updates", "OFF"),
+            ("wsrep_on", "ON"),
+        ]);
+        assert!(!is_mariadb(&percona_galera));
+        assert!(wsrep_requires_log_slave_updates(&percona_galera));
+
+        let unknown_galera = map(&[("wsrep_on", "ON"), ("log_slave_updates", "OFF")]);
+        assert!(!is_mariadb(&unknown_galera));
+        assert!(wsrep_requires_log_slave_updates(&unknown_galera));
+
+        let standalone_mysql = map(&[
+            ("version", "8.4.0"),
+            ("gtid_mode", "ON"),
+            ("wsrep_on", "OFF"),
+            ("log_slave_updates", "OFF"),
+        ]);
+        assert!(!wsrep_requires_log_slave_updates(&standalone_mysql));
     }
 }

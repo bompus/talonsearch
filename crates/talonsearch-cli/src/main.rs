@@ -393,10 +393,7 @@ fn cmd_check(cfg: &Config, names: &[String]) -> io::Result<()> {
                 published.problems.push("changes may be missing already, so run `talonsearch sync` after that and before `talonsearch serve`".to_owned());
             }
             if src.follow.is_none() {
-                if let Some(why) = db.wrong_slot(src)? {
-                    return Err(fail(why));
-                }
-                return published.require_right().map(|()| Value::Null);
+                return db.check_live_table(src, &mapper, &published).map(|()| Value::Null);
             }
             let some: Vec<DocRef> =
                 sample.iter().map(|d| DocRef { id: d.id, key: d.key.clone() }).collect();
@@ -407,6 +404,9 @@ fn cmd_check(cfg: &Config, names: &[String]) -> io::Result<()> {
             Mode::Poll(d) => format!("every {}s", d.as_secs()),
         };
         let mut entry = json!({"index": idx.name, "source": src.describe(), "mode": mode});
+        if src.allow_writes {
+            entry["allow_writes"] = json!(true);
+        }
         match read {
             Ok(follow) => {
                 if follow != Value::Null {
@@ -1182,6 +1182,7 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
             engine: Arc::clone(&engine),
             source: db.rows_id(src),
             stale: Arc::clone(&stale),
+            allow_writes: src.allow_writes,
         });
         let item = LiveIndex {
             name: idx.name.clone(),

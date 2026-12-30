@@ -9,7 +9,12 @@ What changed for users between releases of TalonSearch.
 - **`default_operator: "and"`:** text searches (`search`, `searchIds`, `searchIndexes`, HTTP `GET`/`POST`, `talonsearch/handler`) accept `default_operator: "and"` (default `"or"`) to require every space-separated or punctuation-split word unless separated by `OR` / `|`.
 - **`prefix_last_term: true`:** opt-in search-as-you-type prefix matching on a trailing plain word (`>= 2` letters, no trailing space) across text searches (`search`, `searchIds`, `searchIndexes`, HTTP `GET`/`POST`, `talonsearch/handler`, and all clients), keeping exact/stemmed matches (and synonyms) ranked ahead of prefix-only matches without triggering `allow_typos` or `suggest_spelling` on the partial tail.
 - **Role-scoped `private` text fields:** schema fields marked `"private"` or `"private html"` live in an isolated companion view excluded from default search, BM25 rarity, `allow_typos`, `did_you_mean`, `complete`, `no_hits`, and public `include_docs` unless the caller opts in with `include_private: true` (and in `talonsearch/handler`, only server-side `authorize()` can enable `include_private: true`).
+- **Hybrid `every` + HTTP document writes (`allow_writes: true`):** polled `source` configs (`every`, or `query` without `follow`) accept `"allow_writes": true` so applications can push real-time `POST`/`PATCH`/`DELETE /documents` updates while `talonsearch serve` reconciles against the database on its timer (preserving concurrent HTTP writes across in-progress syncs while keeping `/sync` and index deletion config-owned).
 - **Possessive `'s` / `’s` stripping:** trailing possessive `'s` and `’s` are stripped across tokenization, phrase matching, and highlighting so `children's shoes` and `children shoes` match each other without emitting a stray `s` token. Existing indexes upgrade cleanly via `talonsearch upgrade` or automatic startup upgrade.
+
+### Fixed
+
+- **MariaDB Galera binlog following & `talonsearch check` diagnostics:** MariaDB Galera nodes with `log_bin = ON` and `wsrep_on = ON` are no longer falsely refused when `log_slave_updates = OFF` (MariaDB's wsrep applier unconditionally enables binlogging for Galera writesets; async replicas and MySQL/Percona Galera still require `log_slave_updates = ON`), and `talonsearch check` now runs server-setting and replication-grant checks for live `table` sources up front just as it does for `follow`.
 
 ## 0.1.1 - 2026-12-29
 

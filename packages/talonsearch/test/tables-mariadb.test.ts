@@ -31,10 +31,15 @@ if (MARIADB_DIR) {
       const dir = project("tables-pair-index", {
         indexes: { t: { source: { url: "$DATABASE_URL", query, follow: { t: "id" } } } },
       });
-      const check = (db: MariaDb) =>
-        run(dir, ["check"], { DATABASE_URL: db.url.replace("app:", "search:") });
+      const tableDir = project("tables-pair-plain", {
+        indexes: { t: { source: { url: "$DATABASE_URL", table: "t" } } },
+      });
+      const check = (db: MariaDb, at = dir) =>
+        run(at, ["check"], { DATABASE_URL: db.url.replace("app:", "search:") });
       const plain = check(source);
       expect(plain.code, plain.out + plain.err).toBe(0);
+      const plainTable = check(source, tableDir);
+      expect(plainTable.code, plainTable.out + plainTable.err).toBe(0);
 
       replica.exec(`CHANGE MASTER TO MASTER_HOST='127.0.0.1', MASTER_PORT=${ports[0]}, MASTER_USER='app',
         MASTER_PASSWORD='pw', MASTER_SSL=0, MASTER_USE_GTID=slave_pos; START SLAVE`);
@@ -45,14 +50,18 @@ if (MARIADB_DIR) {
       const only = "binlog has only what is written here";
       for (const change of ["DO 1", "STOP SLAVE"]) {
         replica.exec(change);
-        const r = check(replica);
-        expect([r.code, r.out + r.err]).toEqual([1, expect.stringContaining(only)]);
-        expect(r.out + r.err).toContain("GRANT SLAVE MONITOR");
+        for (const at of [dir, tableDir]) {
+          const r = check(replica, at);
+          expect([r.code, r.out + r.err]).toEqual([1, expect.stringContaining(only)]);
+          expect(r.out + r.err).toContain("GRANT SLAVE MONITOR");
+        }
       }
       // One that became the server for the writes says so once the login may ask.
       replica.exec("RESET SLAVE ALL; GRANT SLAVE MONITOR ON *.* TO search@'127.0.0.1'");
-      const alone = check(replica);
-      expect(alone.code, alone.out + alone.err).toBe(0);
+      for (const at of [dir, tableDir]) {
+        const alone = check(replica, at);
+        expect(alone.code, alone.out + alone.err).toBe(0);
+      }
     } finally {
       servers.forEach((s) => s.process.kill("SIGKILL"));
     }

@@ -402,6 +402,12 @@ impl IndexRegistry {
         self.managed.iter().any(|m| m.name == name)
     }
 
+    /// Whether HTTP document writes (`POST`/`PATCH`/`DELETE /documents`) are permitted on `name`.
+    fn allows_document_writes(&self, name: &str) -> bool {
+        !self.read_only_live
+            && self.managed.iter().find(|m| m.name == name).is_none_or(|m| m.allow_writes)
+    }
+
     /// Indexes that may lag their database.
     fn stale(&self) -> Vec<&str> {
         let lagging = self.managed.iter().filter(|m| m.stale.load(Ordering::Relaxed));
@@ -2409,17 +2415,25 @@ fn dispatch_http(
         return reg.write_missing(json_buf, idx_name, &hint);
     };
 
-    let writes = match s2 {
-        Some("documents") => method != "GET" && (method != "POST" || s3 != Some("get")),
-        Some("sync") => true,
-        _ => false,
-    };
-    if writes && reg.is_managed(idx_name) {
+    let doc_writes =
+        s2 == Some("documents") && method != "GET" && (method != "POST" || s3 != Some("get"));
+    if doc_writes && !reg.allows_document_writes(idx_name) && reg.is_managed(idx_name) {
         write_json_err(
             json_buf,
             "read_only",
             &format!("index '{idx_name}' is filled from its database; change the data there"),
         );
+        return ("403 Forbidden", None);
+    }
+    if s2 == Some("sync") && reg.is_managed(idx_name) {
+        let msg = if reg.allows_document_writes(idx_name) {
+            format!(
+                "index '{idx_name}' is synced on a timer from its database; send document writes to /documents instead of /sync"
+            )
+        } else {
+            format!("index '{idx_name}' is filled from its database; change the data there")
+        };
+        write_json_err(json_buf, "read_only", &msg);
         return ("403 Forbidden", None);
     }
 
@@ -2860,6 +2874,9 @@ pub struct ManagedIndex {
     pub source: String,
     /// Set while the index may lag its database. `GET /health` lists such indexes.
     pub stale: Arc<AtomicBool>,
+    /// Allow HTTP document writes (`POST`/`PATCH`/`DELETE /documents`) alongside periodic timer
+    /// reconciliation (`allow_writes: true` in `talonsearch.json`).
+    pub allow_writes: bool,
 }
 
 /// Listener and storage settings for [`serve`].
@@ -3252,6 +3269,7 @@ mod tests {
             ))),
             source: "table".to_owned(),
             stale: Arc::default(),
+            allow_writes: false,
         }];
         let reg = IndexRegistry::open(dir.clone(), false, false, managed, None, slow).unwrap();
         drop(reg.create_or_build("a", IndexSchema::default(), None, 1).unwrap());
@@ -3271,6 +3289,78 @@ mod tests {
                 }
             }
         }
+        drop(reg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hybrid_managed_index_allows_document_writes_but_keeps_sync_and_delete_blocked() {
+        let dir = std::env::temp_dir().join(format!("talon_hybrid_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let slow = SlowLog::new(None, false);
+        let eng_ro = Arc::new(
+            TalonEngine::create_empty(&dir.join("ro_db"), IndexSchema::default()).unwrap(),
+        );
+        eng_ro.write_from("table");
+        eng_ro.mark_complete("table").unwrap();
+        let eng_rw = Arc::new(
+            TalonEngine::create_empty(&dir.join("rw_db"), IndexSchema::default()).unwrap(),
+        );
+        eng_rw.write_from("query");
+        let managed = vec![
+            ManagedIndex {
+                name: "ro_db".to_owned(),
+                engine: Arc::new(OnceLock::from(Arc::clone(&eng_ro))),
+                source: "table".to_owned(),
+                stale: Arc::default(),
+                allow_writes: false,
+            },
+            ManagedIndex {
+                name: "rw_db".to_owned(),
+                engine: Arc::new(OnceLock::from(Arc::clone(&eng_rw))),
+                source: "query".to_owned(),
+                stale: Arc::default(),
+                allow_writes: true,
+            },
+        ];
+        let reg =
+            Arc::new(IndexRegistry::open(dir.clone(), false, false, managed, None, slow).unwrap());
+        let ask = |method: &str, path: &str, body: &[u8]| -> (String, Value) {
+            let (mut out, plain) = (Vec::new(), (false, ids::Accepted::default()));
+            let (status, _) =
+                dispatch_http(method, path, "", body, plain, &reg, &mut out, &mut None);
+            (status[..3].to_owned(), serde_json::from_slice(&out).unwrap())
+        };
+        // Default managed index rejects HTTP document writes with 403 read_only.
+        let (st, v) = ask("POST", "/indexes/ro_db/documents", br#"[{"id":1,"title":"x"}]"#);
+        assert_eq!((st.as_str(), v["code"].as_str()), ("403", Some("read_only")));
+
+        // Hybrid managed index blocks writes until initial fill completes (503 index_filling).
+        let (st, v) = ask("POST", "/indexes/rw_db/documents", br#"[{"id":1,"title":"x"}]"#);
+        assert_eq!((st.as_str(), v["code"].as_str()), ("503", Some("index_filling")));
+
+        // Once filled, HTTP POST/PATCH/DELETE /documents succeed immediately.
+        eng_rw.mark_complete("query").unwrap();
+        let (st, _) = ask("POST", "/indexes/rw_db/documents", br#"[{"id":1,"title":"alpha"}]"#);
+        assert_eq!(st, "200");
+        assert_eq!(eng_rw.get_doc(1).unwrap().unwrap().title, "alpha");
+
+        let (st, _) = ask("PATCH", "/indexes/rw_db/documents/1", br#"{"title":"beta"}"#);
+        assert_eq!(st, "200");
+        assert_eq!(eng_rw.get_doc(1).unwrap().unwrap().title, "beta");
+
+        let (st, _) = ask("DELETE", "/indexes/rw_db/documents/1", b"");
+        assert_eq!(st, "200");
+        assert!(eng_rw.get_doc(1).unwrap().is_none());
+
+        // Full /sync and index deletion remain refused so they never collide with the timer.
+        let (st, v) = ask("POST", "/indexes/rw_db/sync", b"{}");
+        assert_eq!((st.as_str(), v["code"].as_str()), ("403", Some("read_only")));
+        assert!(v["error"].as_str().unwrap().contains("/documents instead of /sync"));
+
+        let (st, v) = ask("DELETE", "/indexes/rw_db", b"");
+        assert_eq!((st.as_str(), v["code"].as_str()), ("403", Some("read_only")));
+
         drop(reg);
         let _ = fs::remove_dir_all(&dir);
     }
