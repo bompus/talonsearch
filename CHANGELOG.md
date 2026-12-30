@@ -16,6 +16,7 @@ What changed for users between releases of TalonSearch.
 - **Hybrid `every` + HTTP document writes (`allow_writes: true`):** polled `source` configs (`every`, or `query` without `follow`) accept `"allow_writes": true` so applications can push real-time `POST`/`PATCH`/`DELETE /documents` updates while `talonsearch serve` reconciles against the database on its timer (preserving concurrent HTTP writes across in-progress syncs while keeping `/sync` and index deletion config-owned).
 - **Possessive `'s` / `’s` stripping:** trailing possessive `'s` and `’s` are stripped across tokenization, phrase matching, and highlighting so `children's shoes` and `children shoes` match each other without emitting a stray `s` token. Existing indexes upgrade cleanly via `talonsearch upgrade` or automatic startup upgrade.
 - **Browser loader ergonomics and query `AbortSignal`:** `TalonBrowserIndex.openOrCreate` and `createEmpty` accept `wasmUrl`, `workerUrl`, `wasmModule` (pre-compiled `WebAssembly.Module`), and `worker: false` (main-thread mode for `createEmpty`; refused on `openOrCreate` because IndexedDB persistence runs in a web worker), and browser queries (`search`, `searchStructured`, `msearch`, `searchIds`, `complete`) accept `signal?: AbortSignal` to reject aborted calls immediately without stopping the worker.
+- **OpenAPI 3.1.0 specification (`docs/openapi.yaml`):** machine-readable schema for every `talonsearchd` HTTP route, query parameter, request/response payload (including packed binary `/ids`), and error response.
 
 ### Changed
 

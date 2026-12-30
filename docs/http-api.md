@@ -1,5 +1,7 @@
 # HTTP API (`talonsearchd`)
 
+Machine-readable specification: [openapi.yaml](openapi.yaml) (OpenAPI 3.1.0).
+
 ```bash
 talonsearchd \
   --data-dir ./data \
@@ -97,7 +99,7 @@ curl 'http://127.0.0.1:7700/indexes/products/ids?q=mug&status=active'
 { "total_hits": 3, "ids": [4, 17, 52] }
 ```
 
-- **In a query string:** `q`, your fields to filter by, `weights`, `limit`, `allow_typos`, `strict_syntax`, `default_operator` and `search_timeout_ms`. A field that has the name of an option is a filter there, so send that option as JSON. **As JSON:** `q` or `query`, `filter`, `exclude_terms`, `weights`, `allow_typos`, `strict_syntax`, `default_operator`, `search_timeout_ms` and `limit`.
+- **In a query string:** `q`, your fields to filter by, `weights`, `limit`, `allow_typos`, `strict_syntax`, `default_operator`, `prefix_last_term`, `include_private`, and `search_timeout_ms`. A field that has the name of an option is a filter there, so send that option as JSON. **As JSON:** `q` or `query`, `filter`, `exclude_terms`, `weights`, `allow_typos`, `strict_syntax`, `default_operator`, `prefix_last_term`, `include_private`, `search_timeout_ms`, and `limit`.
 - **Without `limit`, all IDs.** With one, `total_hits` still counts every match. `similar_words` is there when `allow_typos` found [similar words](searching.md#allowing-typing-mistakes).
 - **Packed:** with `Accept: application/octet-stream`, the answer has 8 bytes that say how long the JSON after them is, that JSON (`{"total_hits":3}` and spaces up to a multiple of 8 bytes), and then 8 bytes for each ID. All numbers have their low byte first. Text IDs still come as JSON, so look at the `Content-Type`.
 - **Large answers** come in pieces, JSON with `Transfer-Encoding: chunked`. When the server cannot finish one it closes the connection, so treat an answer without its end as failed.

@@ -1,0 +1,2732 @@
+openapi: 3.1.0
+info:
+  title: TalonSearch HTTP API (`talonsearchd`)
+  version: 0.2.0
+  summary: HTTP/1.1 API for TalonSearch full-text search indexes.
+  description: |
+    Complete HTTP/1.1 API specification for `talonsearchd` and `talonsearch serve`.
+
+    ### Security & Origin Checks
+    - `talonsearchd` has no built-in authentication. Bind it to loopback (`127.0.0.1`) or a local Unix socket, or place `talonsearch/handler` or an authenticated reverse proxy in front of it.
+    - Over TCP, requests with a disallowed `Origin` or cross-site `Sec-Fetch-Site` header are rejected with `403` (`origin_not_allowed`), and requests with a disallowed `Host` header (when listening on loopback or when `allowed_hosts` is configured) are rejected with `403` (`host_not_allowed`). Unix sockets skip browser origin/host checks.
+    - `OPTIONS` requests return `204 No Content` with CORS headers when `--cors-origin` is set.
+
+    ### Protocol & Limits
+    - **Duplicate JSON keys** in any request body object (including inside `filter` and documents) are rejected with `400`.
+    - **JavaScript number safety:** Sending `Content-Type: application/json; numbers=javascript` causes the server to reject integer document IDs exceeding `2^53 - 1` (`Number.MAX_SAFE_INTEGER`) so rounded JavaScript numbers cannot collide.
+    - **Body size limits:** `64 MiB` for write requests (creating indexes, documents, sync); `4 MiB` for read/query requests (search, msearch, complete, ids, `documents/get`). Larger payloads return `413` (`payload_too_large`).
+    - **Header limits:** `16 KiB` per request/header line and `64 KiB` total headers (`431` `header_too_large`).
+    - **Answer size limit:** `16 MiB` for the texts of a search or `documents/get` answer (`413` `answer_too_large`); a single document is always returned.
+    - **Transfer encoding:** `Transfer-Encoding: chunked` on requests is not supported (`501` `unsupported_transfer_encoding`); send `Content-Length`.
+    - **Timeouts:** `10 s` for request headers, at least `512 KiB` every `15 s` for request bodies (`408` `request_too_slow`), default `2,000 ms` search timeout (`503` `search_timeout`).
+    - **Query-string filters:** On `GET /indexes/{name}/search`, `GET /indexes/{name}/complete`, and `GET /indexes/{name}/ids`, any query parameter not listed as an option is parsed as an equality filter on a filterable schema field (e.g. `brand=Acme`). If a schema filter field shares a name with an option (other than `q`), it acts as a filter in query strings—use `POST` to set that option.
+  license:
+    name: MIT
+    identifier: MIT
+servers:
+  - url: http://127.0.0.1:7700
+    description: Default local `talonsearchd` listener
+
+tags:
+  - name: Service
+    description: Service metadata, health, Prometheus metrics, and slow-query log.
+  - name: Multi-Index
+    description: Cross-index search and completion across up to 64 loaded indexes.
+  - name: Indexes
+    description: Index lifecycle and statistics.
+  - name: Search
+    description: Full-text search, batch search, prefix completion, and matching-ID streaming.
+  - name: Documents
+    description: Document ingestion, partial updates, retrieval, and deletion.
+  - name: Sync
+    description: Scoped full-sync sessions that delete documents absent from the sync.
+  - name: Maintenance
+    description: Durability (`persist`), memtable flushing (`flush`), and segment compaction (`compact`).
+
+paths:
+  /:
+    get:
+      operationId: getServiceInfo
+      summary: Service info and supported routes
+      tags: [Service]
+      responses:
+        "200":
+          description: Service metadata and supported route patterns.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ServiceInfoResponse"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+
+  /health:
+    get:
+      operationId: getHealth
+      summary: Server health and index readiness
+      description: |
+        Returns the server version, git SHA, sorted loaded index names, and optional lists of
+        indexes that are `stale` (lagging their database source), `upgrading` (rebuilding from an
+        earlier on-disk format), or `outdated` (waiting for a writer upgrade or failed to rebuild).
+      tags: [Service]
+      responses:
+        "200":
+          description: Health status and index inventory.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+
+  /metrics:
+    get:
+      operationId: getMetrics
+      summary: Prometheus metrics
+      description: |
+        Exposes build info, open HTTP connections, refused searches, per-index document/memory/segment
+        counts, database-sync staleness, background flush/merge job counters, and search latency
+        histograms (`index="*"` aggregates multi-index searches).
+      tags: [Service]
+      responses:
+        "200":
+          description: Prometheus text exposition format (version 0.0.4).
+          content:
+            text/plain; version=0.0.4; charset=utf-8:
+              schema:
+                type: string
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+
+  /slow:
+    get:
+      operationId: getSlowSearches
+      summary: Recent slow searches
+      description: |
+        Returns up to the 128 most recent slow searches (newest first) that met or exceeded the
+        server's slow-query threshold (`--slow-ms`, default `100 ms`). Query text is omitted unless
+        `--slow-words` is enabled.
+      tags: [Service]
+      responses:
+        "200":
+          description: Slow-query threshold and recent entries.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SlowSearchesResponse"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+
+  /search:
+    post:
+      operationId: searchMultiIndex
+      summary: Search several indexes as one
+      description: |
+        Searches 1 to 64 loaded indexes together and merges hits into a single ranked response where
+        each hit includes its `index` name. Query-string parameters are not accepted; pass all
+        parameters in the JSON body.
+      tags: [Multi-Index]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MultiIndexSearchRequest"
+      responses:
+        "200":
+          description: Merged search results across the requested indexes.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MultiIndexSearchResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "413":
+          $ref: "#/components/responses/PayloadOrAnswerTooLarge"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /complete:
+    post:
+      operationId: completeMultiIndex
+      summary: Complete the last word across several indexes
+      description: |
+        Returns prefix completions across 1 to 64 loaded indexes. Query-string parameters are not
+        accepted; pass all parameters in the JSON body.
+      tags: [Multi-Index]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MultiIndexCompleteRequest"
+      responses:
+        "200":
+          description: Ranked completion strings.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CompletionsResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "413":
+          $ref: "#/components/responses/PayloadOrAnswerTooLarge"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /indexes:
+    get:
+      operationId: listIndexes
+      summary: List loaded indexes
+      tags: [Indexes]
+      responses:
+        "200":
+          description: Sorted array of loaded index names.
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  type: string
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+
+  /indexes/{name}:
+    parameters:
+      - $ref: "#/components/parameters/IndexName"
+    post:
+      operationId: createIndex
+      summary: Create an empty index or build from local JSONL
+      description: |
+        Creates a new empty index with an optional `schema`, or builds an index from a local
+        `jsonl_path` file (requires starting `talonsearchd` with `--allow-local-import`). An empty
+        request body creates an index with the default schema (`id`, `title`, `body`).
+      tags: [Indexes]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CreateIndexRequest"
+      responses:
+        "201":
+          description: Index created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MetaResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "500":
+          $ref: "#/components/responses/InternalError"
+    delete:
+      operationId: deleteIndex
+      summary: Unload and delete an index
+      description: |
+        Unloads the index and removes its directory on disk. Refused with `403` (`read_only`) in
+        `--read-only-live` mode or for database-managed indexes, and `503` (`index_busy`) while the
+        index is upgrading or locked by another writer.
+      tags: [Indexes]
+      responses:
+        "200":
+          description: Index deleted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkResponse"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /indexes/{name}/stats:
+    parameters:
+      - $ref: "#/components/parameters/IndexName"
+    get:
+      operationId: getIndexStats
+      summary: Get index statistics and schema
+      tags: [Indexes]
+      responses:
+        "200":
+          description: Index schema, live document count, memtable count, and segment statistics.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IndexStatsResponse"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /indexes/{name}/search:
+    parameters:
+      - $ref: "#/components/parameters/IndexName"
+    get:
+      operationId: searchIndexGet
+      summary: Search an index via query string
+      description: |
+        Executes a text search (`q`) with query-string options. Any additional query parameter whose
+        name is not a built-in option (or that matches a filterable schema field) is treated as an
+        equality filter on that field. For ranges, lists, exclusions, structured queries, or
+        keyset pagination (`after`), use `POST /indexes/{name}/search`.
+      tags: [Search]
+      parameters:
+        - $ref: "#/components/parameters/QueryQ"
+        - $ref: "#/components/parameters/SearchLimit"
+        - $ref: "#/components/parameters/SearchOffset"
+        - $ref: "#/components/parameters/NeedExactTotal"
+        - $ref: "#/components/parameters/FacetsQuery"
+        - $ref: "#/components/parameters/SortQuery"
+        - $ref: "#/components/parameters/WeightsQuery"
+        - $ref: "#/components/parameters/EnableProximityBoost"
+        - $ref: "#/components/parameters/Highlight"
+        - $ref: "#/components/parameters/HighlightPre"
+        - $ref: "#/components/parameters/HighlightPost"
+        - $ref: "#/components/parameters/SnippetChars"
+        - $ref: "#/components/parameters/IncludeDocs"
+        - $ref: "#/components/parameters/Explain"
+        - $ref: "#/components/parameters/Profile"
+        - $ref: "#/components/parameters/AllowTypos"
+        - $ref: "#/components/parameters/TypedWordsFirst"
+        - $ref: "#/components/parameters/SuggestSpelling"
+        - $ref: "#/components/parameters/StrictSyntax"
+        - $ref: "#/components/parameters/DefaultOperatorParam"
+        - $ref: "#/components/parameters/PrefixLastTerm"
+        - $ref: "#/components/parameters/IncludePrivate"
+        - $ref: "#/components/parameters/SearchTimeoutMs"
+      responses:
+        "200":
+          description: Ranked search hits and requested metadata.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SearchResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "413":
+          $ref: "#/components/responses/PayloadOrAnswerTooLarge"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    post:
+      operationId: searchIndexPost
+      summary: Search an index via JSON body
+      description: |
+        Executes a text search (`q` or string `query`) or structured query (`query: { kind: ... }`)
+        with full filtering, faceting, sorting, keyset pagination (`after`), field weights,
+        highlighting, typo tolerance, spelling suggestions, explanation, profiling, and `v0.2.0`
+        options (`default_operator`, `prefix_last_term`, `include_private`).
+      tags: [Search]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SearchRequestBody"
+      responses:
+        "200":
+          description: Ranked search hits and requested metadata.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SearchResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "413":
+          $ref: "#/components/responses/PayloadOrAnswerTooLarge"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /indexes/{name}/msearch:
+    parameters:
+      - $ref: "#/components/parameters/IndexName"
+    post:
+      operationId: multiSearchIndex
+      summary: Batch up to 128 searches on one index
+      description: |
+        Executes up to 128 searches against a single consistent index snapshot in one round-trip
+        (parallelized via Rayon when the batch has 4 or more requests). Accepts either
+        `{ "requests": [...] }` or a bare JSON array `[...]`.
+      tags: [Search]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MultiSearchRequest"
+      responses:
+        "200":
+          description: Search responses in the same order as the input requests.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MultiSearchResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "413":
+          $ref: "#/components/responses/PayloadOrAnswerTooLarge"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /indexes/{name}/complete:
+    parameters:
+      - $ref: "#/components/parameters/IndexName"
+    get:
+      operationId: completeIndexGet
+      summary: Complete the last word via query string
+      description: |
+        Completes the last word of `q` using indexed terms matching any optional query-string
+        filters.
+      tags: [Search]
+      parameters:
+        - $ref: "#/components/parameters/QueryQ"
+        - name: limit
+          in: query
+          description: Maximum completions to return (1 to 20, default 5).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 20
+            default: 5
+        - $ref: "#/components/parameters/IncludePrivate"
+        - $ref: "#/components/parameters/SearchTimeoutMs"
+      responses:
+        "200":
+          description: Ranked completion strings.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CompletionsResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "413":
+          $ref: "#/components/responses/PayloadOrAnswerTooLarge"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    post:
+      operationId: completeIndexPost
+      summary: Complete the last word via JSON body
+      tags: [Search]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CompleteRequestBody"
+      responses:
+        "200":
+          description: Ranked completion strings.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CompletionsResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "413":
+          $ref: "#/components/responses/PayloadOrAnswerTooLarge"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /indexes/{name}/ids:
+    parameters:
+      - $ref: "#/components/parameters/IndexName"
+    get:
+      operationId: searchIdsGet
+      summary: Fetch all matching document IDs via query string
+      description: |
+        Returns all (or up to `limit`) document IDs matching a search without ranking or scoring,
+        for joining against an external database.
+
+        - Supports content negotiation via `Accept`: `application/json` (default) or
+          `application/octet-stream` (packed little-endian binary for numeric IDs; text-ID indexes
+          always return `application/json`). Responses include `Vary: Accept`.
+        - Large responses (> 64 KiB) stream incrementally (chunked JSON or fixed `Content-Length`
+          binary). At most 64 concurrent large ID streams are allowed (`503` `server_busy` beyond
+          that); each stream has a 5-minute read deadline.
+        - Any query parameter outside the built-in options is treated as an equality filter on a
+          filterable schema field.
+      tags: [Search]
+      parameters:
+        - $ref: "#/components/parameters/QueryQ"
+        - name: limit
+          in: query
+          description: Maximum number of IDs to return. Omit to return all matching IDs; `total_hits` always counts all matches.
+          schema:
+            type: integer
+            minimum: 0
+        - $ref: "#/components/parameters/WeightsQuery"
+        - $ref: "#/components/parameters/AllowTypos"
+        - $ref: "#/components/parameters/StrictSyntax"
+        - $ref: "#/components/parameters/DefaultOperatorParam"
+        - $ref: "#/components/parameters/PrefixLastTerm"
+        - $ref: "#/components/parameters/IncludePrivate"
+        - $ref: "#/components/parameters/SearchTimeoutMs"
+        - $ref: "#/components/parameters/AcceptIds"
+      responses:
+        "200":
+          $ref: "#/components/responses/MatchingIdsOk"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "413":
+          $ref: "#/components/responses/PayloadOrAnswerTooLarge"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    post:
+      operationId: searchIdsPost
+      summary: Fetch all matching document IDs via JSON body
+      description: |
+        Returns all (or up to `limit`) document IDs matching a text or structured search. Only
+        match-determining options and `limit` are accepted; ranking, highlight, sort, offset, and
+        facet options are rejected with `400` (`invalid_query`). Supports both `application/json`
+        and packed `application/octet-stream` responses via the `Accept` header.
+      tags: [Search]
+      parameters:
+        - $ref: "#/components/parameters/AcceptIds"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IdsRequestBody"
+      responses:
+        "200":
+          $ref: "#/components/responses/MatchingIdsOk"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "413":
+          $ref: "#/components/responses/PayloadOrAnswerTooLarge"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /indexes/{name}/documents:
+    parameters:
+      - $ref: "#/components/parameters/IndexName"
+    post:
+      operationId: upsertDocuments
+      summary: Add or replace documents
+      description: |
+        Upserts one JSON document object, a JSON array of documents, or newline-delimited JSON
+        (NDJSON). Query-string parameters are not accepted (`400` `invalid_param`).
+      tags: [Documents]
+      requestBody:
+        $ref: "#/components/requestBodies/DocumentsPayload"
+      responses:
+        "200":
+          description: Number of documents upserted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CountResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    put:
+      operationId: replaceDocuments
+      summary: Replace all documents in the index
+      description: |
+        Atomically syncs the entire index to match the submitted documents, deleting any stored
+        documents absent from the payload. An empty document list is rejected unless
+        `?allow_empty=true` is passed. Refused on database-managed indexes (`403` `read_only`).
+      tags: [Documents]
+      parameters:
+        - name: allow_empty
+          in: query
+          description: Allow an empty document payload to delete every document in the index (`true`, `false`, `1`, or `0`).
+          schema:
+            type: boolean
+            default: false
+      requestBody:
+        $ref: "#/components/requestBodies/DocumentsPayload"
+      responses:
+        "200":
+          description: Sync summary (`written`, `unchanged`, `deleted`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SyncResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    patch:
+      operationId: patchDocuments
+      summary: Partially update one or more documents
+      description: |
+        Updates only the provided fields on existing documents identified by their ID field. Missing
+        documents are not created; their IDs are returned in `missing`.
+      tags: [Documents]
+      requestBody:
+        $ref: "#/components/requestBodies/DocumentsPayload"
+      responses:
+        "200":
+          description: Count of updated documents and list of missing IDs.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PatchDocumentsResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    delete:
+      operationId: deleteDocuments
+      summary: Batch delete documents by ID
+      description: 'Accepts `{ "ids": [...] }` or a bare JSON array of document IDs.'
+      tags: [Documents]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/IdsBatchRequest"
+      responses:
+        "200":
+          description: Number of documents deleted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CountResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /indexes/{name}/documents/get:
+    parameters:
+      - $ref: "#/components/parameters/IndexName"
+    post:
+      operationId: getDocumentsBatch
+      summary: Batch fetch up to 1,000 stored documents by ID
+      description: |
+        Fetches up to 1,000 stored documents in one request (`{ "ids": [...] }` or bare JSON array).
+        Returns `docs` in the same order as `ids`, with `null` where a document is missing or
+        deleted. Combined document JSON exceeding `16 MiB` is rejected with `413`
+        (`answer_too_large`), except when fetching a single document.
+      tags: [Documents]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/GetDocumentsBatchRequest"
+      responses:
+        "200":
+          description: Documents aligned to the requested IDs.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/GetDocumentsResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "413":
+          $ref: "#/components/responses/PayloadOrAnswerTooLarge"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /indexes/{name}/documents/{id}:
+    parameters:
+      - $ref: "#/components/parameters/IndexName"
+      - $ref: "#/components/parameters/DocumentId"
+    get:
+      operationId: getDocument
+      summary: Fetch one stored document by ID
+      tags: [Documents]
+      responses:
+        "200":
+          description: Stored document JSON object.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Document"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    patch:
+      operationId: patchDocument
+      summary: Partially update one document by ID
+      description: |
+        Updates only the provided fields of the document named in the path. If the JSON body also
+        includes the ID field, its value must match `{id}`. Returns `404` (`document_not_found`) if
+        the document does not exist.
+      tags: [Documents]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Document"
+      responses:
+        "200":
+          description: "Document updated (`count: 1`, `missing: []`)."
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PatchDocumentsResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    delete:
+      operationId: deleteDocument
+      summary: Delete one document by ID
+      tags: [Documents]
+      responses:
+        "200":
+          description: Document deleted (idempotent).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /indexes/{name}/sync:
+    parameters:
+      - $ref: "#/components/parameters/IndexName"
+    post:
+      operationId: beginSync
+      summary: Start a sync session
+      description: |
+        Starts a multi-batch sync session optionally scoped by `filter`. Documents matching the
+        scope that are not sent before `POST /indexes/{name}/sync/{id}/commit` are deleted on
+        commit. Refused on database-managed indexes (`403` `read_only`).
+      tags: [Sync]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/BeginSyncRequest"
+      responses:
+        "201":
+          description: Sync session created.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/BeginSyncResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /indexes/{name}/sync/{id}:
+    parameters:
+      - $ref: "#/components/parameters/IndexName"
+      - $ref: "#/components/parameters/SyncId"
+    post:
+      operationId: putSyncBatch
+      summary: Send a batch of documents to a sync session
+      description: |
+        Upserts changed documents and records every sent ID in the sync session. Accepts a single
+        JSON document, a JSON array of documents, or NDJSON.
+      tags: [Sync]
+      requestBody:
+        $ref: "#/components/requestBodies/DocumentsPayload"
+      responses:
+        "200":
+          description: Batch sync counts (`written`, `unchanged`, `deleted`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SyncResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    delete:
+      operationId: abortSync
+      summary: Abandon a sync session
+      description: Closes the sync session without deleting unseen documents.
+      tags: [Sync]
+      responses:
+        "200":
+          description: Sync session aborted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkResponse"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /indexes/{name}/sync/{id}/commit:
+    parameters:
+      - $ref: "#/components/parameters/IndexName"
+      - $ref: "#/components/parameters/SyncId"
+    post:
+      operationId: commitSync
+      summary: Commit a sync session
+      description: |
+        Deletes every in-scope document that was not sent during the session and closes the session.
+        Committing a session that received zero documents fails with `400` unless
+        `{ "allow_empty": true }` is sent.
+      tags: [Sync]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CommitSyncRequest"
+      responses:
+        "200":
+          description: Final sync summary (`written`, `unchanged`, `deleted`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SyncResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /indexes/{name}/persist:
+    parameters:
+      - $ref: "#/components/parameters/IndexName"
+    post:
+      operationId: persistIndex
+      summary: Fsync the write-ahead log
+      description: Returns once every write that finished before the call is durable on disk.
+      tags: [Maintenance]
+      responses:
+        "200":
+          description: WAL synced to disk.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkResponse"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /indexes/{name}/flush:
+    parameters:
+      - $ref: "#/components/parameters/IndexName"
+    post:
+      operationId: flushIndex
+      summary: Flush L0 memtable into an immutable segment
+      description: Flushes in-memory L0 documents into a new immutable sorted segment in `O(N_L0)` time.
+      tags: [Maintenance]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MaintenanceRequest"
+      responses:
+        "200":
+          description: Updated segment metadata after flush.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MetaResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+  /indexes/{name}/compact:
+    parameters:
+      - $ref: "#/components/parameters/IndexName"
+    post:
+      operationId: compactIndex
+      summary: Compact segments and L0 WAL
+      description: |
+        Compacts all segments and the L0 WAL into wave-bounded segments (one segment up to 400,000
+        documents, multiple 400,000-document waves above that).
+      tags: [Maintenance]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MaintenanceRequest"
+      responses:
+        "200":
+          description: Updated segment metadata after compaction.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MetaResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+
+components:
+  parameters:
+    IndexName:
+      name: name
+      in: path
+      required: true
+      description: Index name (1–64 ASCII letters, digits, `-`, or `_`).
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 64
+        pattern: "^[A-Za-z0-9_-]{1,64}$"
+    DocumentId:
+      name: id
+      in: path
+      required: true
+      description: Document ID (non-negative integer or percent-encoded text ID; `+` is treated literally in paths).
+      schema:
+        type: string
+        minLength: 1
+    SyncId:
+      name: id
+      in: path
+      required: true
+      description: Sync session token returned by `POST /indexes/{name}/sync`.
+      schema:
+        type: string
+        minLength: 1
+    QueryQ:
+      name: q
+      in: query
+      required: true
+      description: Search or completion query text (e.g. `mug`, `"enamel mug"`, `*` for match-all).
+      schema:
+        type: string
+    SearchLimit:
+      name: limit
+      in: query
+      description: Maximum hits to return (1 to 1,000, default 20).
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 1000
+        default: 20
+    SearchOffset:
+      name: offset
+      in: query
+      description: Number of top hits to skip (0 to 10,000, default 0).
+      schema:
+        type: integer
+        minimum: 0
+        maximum: 10000
+        default: 0
+    NeedExactTotal:
+      name: need_exact_total
+      in: query
+      description: Compute exact `total_hits` without early termination (`true`, `false`, `1`, or `0`).
+      schema:
+        type: boolean
+        default: false
+    FacetsQuery:
+      name: facets
+      in: query
+      description: Comma-separated list of filterable field names to count (e.g. `brand,kind`).
+      schema:
+        type: string
+    SortQuery:
+      name: sort
+      in: query
+      description: Comma-separated sort fields, prefixing `-` for descending (e.g. `-price,id`).
+      schema:
+        type: string
+    WeightsQuery:
+      name: weights
+      in: query
+      description: Comma-separated `field:weight` overrides (e.g. `name:5,summary:0.5`).
+      schema:
+        type: string
+    EnableProximityBoost:
+      name: enable_proximity_boost
+      in: query
+      description: Boost multi-word matches when terms appear close together (default `true`).
+      schema:
+        type: boolean
+        default: true
+    Highlight:
+      name: highlight
+      in: query
+      description: Return `snippet` and `highlighted_title` on each hit.
+      schema:
+        type: boolean
+        default: false
+    HighlightPre:
+      name: highlight_pre
+      in: query
+      description: Opening highlight marker (max 1,024 bytes).
+      schema:
+        type: string
+        maxLength: 1024
+    HighlightPost:
+      name: highlight_post
+      in: query
+      description: Closing highlight marker (max 1,024 bytes).
+      schema:
+        type: string
+        maxLength: 1024
+    SnippetChars:
+      name: snippet_chars
+      in: query
+      description: Maximum characters in a highlighted snippet (24 to 4,096, default 180).
+      schema:
+        type: integer
+        minimum: 24
+        maximum: 4096
+        default: 180
+    IncludeDocs:
+      name: include_docs
+      in: query
+      description: Attach the stored document to each hit (`private` fields remain omitted unless `include_private=true`).
+      schema:
+        type: boolean
+        default: false
+    Explain:
+      name: explain
+      in: query
+      description: Attach per-hit `explanation` (or `no_hits` diagnosis when zero documents match).
+      schema:
+        type: boolean
+        default: false
+    Profile:
+      name: profile
+      in: query
+      description: Attach per-stage and per-segment timing breakdown in `profile`.
+      schema:
+        type: boolean
+        default: false
+    AllowTypos:
+      name: allow_typos
+      in: query
+      description: Match rare or missing words against nearby spellings and report them in `similar_words`.
+      schema:
+        type: boolean
+        default: false
+    TypedWordsFirst:
+      name: typed_words_first
+      in: query
+      description: Rank exact surface-form matches above stemmed forms (requires `typed_words_first` on the index when `true`).
+      schema:
+        type: boolean
+    SuggestSpelling:
+      name: suggest_spelling
+      in: query
+      description: Return a `did_you_mean` replacement query when terms have better spellings.
+      schema:
+        type: boolean
+        default: false
+    StrictSyntax:
+      name: strict_syntax
+      in: query
+      description: Reject queries with ineffective syntax (such as unknown `@field`, unclosed quotes, or dangling operators).
+      schema:
+        type: boolean
+        default: false
+    DefaultOperatorParam:
+      name: default_operator
+      in: query
+      description: How adjacent words in `q` combine when no `AND`/`OR` operator is written (`"or"` default, or `"and"`).
+      schema:
+        $ref: "#/components/schemas/DefaultOperator"
+    PrefixLastTerm:
+      name: prefix_last_term
+      in: query
+      description: Match a trailing plain word (>= 2 letters, no trailing space) as a prefix while ranking exact/stemmed matches ahead of prefix-only matches.
+      schema:
+        type: boolean
+        default: false
+    IncludePrivate:
+      name: include_private
+      in: query
+      description: Opt in to searching, completing, spelling, and returning `private` / `private html` schema fields.
+      schema:
+        type: boolean
+        default: false
+    SearchTimeoutMs:
+      name: search_timeout_ms
+      in: query
+      description: Maximum search duration in milliseconds (`0` for no limit, default `2000`; cannot exceed the server's configured ceiling).
+      schema:
+        type: integer
+        minimum: 0
+    AcceptIds:
+      name: Accept
+      in: header
+      description: |
+        Set to `application/octet-stream` to receive packed little-endian binary IDs for numeric-ID
+        indexes; defaults to `application/json`. Text-ID indexes always return `application/json`.
+      schema:
+        type: string
+        enum:
+          - application/json
+          - application/octet-stream
+
+  requestBodies:
+    DocumentsPayload:
+      required: true
+      description: One JSON document object, a JSON array of documents, or NDJSON (one JSON object per line).
+      content:
+        application/json:
+          schema:
+            oneOf:
+              - $ref: "#/components/schemas/Document"
+              - type: array
+                items:
+                  $ref: "#/components/schemas/Document"
+        application/x-ndjson:
+          schema:
+            type: string
+            description: Newline-delimited JSON objects, one document per non-empty line.
+
+  responses:
+    MatchingIdsOk:
+      description: |
+        Matching document IDs in JSON or packed binary format depending on the `Accept` header and
+        index ID type.
+      headers:
+        Vary:
+          description: Always `Accept` because one URL serves both JSON and packed binary representations.
+          schema:
+            type: string
+            const: Accept
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/MatchingIdsResponse"
+        application/octet-stream:
+          schema:
+            type: string
+            format: binary
+            description: |
+              Packed little-endian binary format (numeric-ID indexes only):
+              1. 8-byte unsigned little-endian integer `L`: byte length of the JSON header (multiple of 8).
+              2. `L` bytes of UTF-8 JSON (`{"total_hits":N}` with optional `"similar_words":[...]`), right-padded with ASCII spaces to a multiple of 8 bytes.
+              3. Zero or more 8-byte unsigned little-endian document IDs (`u64`).
+    BadRequest:
+      description: |
+        Malformed request, invalid parameter, invalid document, duplicate JSON field, or batch limit
+        exceeded. Codes: `invalid_query`, `invalid_body`, `invalid_document`, `invalid_id`,
+        `invalid_param`, `invalid_index_name`, `invalid_request_line`, `invalid_header`,
+        `invalid_host`, `invalid_content_length`, `batch_too_large`, `build_failed`, `create_failed`.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Forbidden:
+      description: |
+        Request refused by access/mode rules. Codes: `read_only`, `local_import_disabled`,
+        `origin_not_allowed`, `host_not_allowed`.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    NotFound:
+      description: |
+        Resource not found. Codes: `not_found`, `index_not_found`, `document_not_found`,
+        `sync_not_found`.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    MethodNotAllowed:
+      description: HTTP method is not supported on this route (`method_not_allowed`).
+      headers:
+        Allow:
+          description: Comma-separated list of supported HTTP methods for this path.
+          schema:
+            type: string
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    Conflict:
+      description: Index already exists (`index_exists`).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    PayloadTooLarge:
+      description: Request body exceeds size limit (`payload_too_large`).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    PayloadOrAnswerTooLarge:
+      description: |
+        Request body exceeds the 4 MiB query limit (`payload_too_large`) or response texts exceed
+        the 16 MiB answer limit (`answer_too_large`).
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    InternalError:
+      description: |
+        Server or storage error. Codes: `index_damaged`, `create_failed`, `write_failed`,
+        `delete_failed`, `sync_failed`, `persist_failed`, `flush_failed`, `compact_failed`.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+    ServiceUnavailable:
+      description: |
+        Index or server temporarily unavailable, or search timed out. Codes: `server_busy`,
+        `index_upgrading`, `index_outdated`, `index_filling`, `index_busy`, `search_timeout`.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+
+  schemas:
+    OkResponse:
+      type: object
+      additionalProperties: false
+      required: [ok]
+      properties:
+        ok:
+          type: boolean
+          const: true
+
+    CountResponse:
+      type: object
+      additionalProperties: false
+      required: [ok, count]
+      properties:
+        ok:
+          type: boolean
+          const: true
+        count:
+          type: integer
+          minimum: 0
+
+    ErrorResponse:
+      type: object
+      additionalProperties: false
+      required: [ok, code, error]
+      properties:
+        ok:
+          type: boolean
+          const: false
+        code:
+          type: string
+          description: Machine-readable error code.
+          examples:
+            - invalid_query
+            - index_not_found
+            - read_only
+            - search_timeout
+            - payload_too_large
+            - answer_too_large
+            - server_busy
+        error:
+          type: string
+          description: Human-readable explanation of the failure.
+
+    ServiceInfoResponse:
+      type: object
+      additionalProperties: false
+      required: [ok, service, version, git_sha, routes]
+      properties:
+        ok:
+          type: boolean
+          const: true
+        service:
+          type: string
+          const: talonsearchd
+        version:
+          type: string
+        git_sha:
+          type: string
+        routes:
+          type: array
+          items:
+            type: string
+
+    HealthResponse:
+      type: object
+      additionalProperties: false
+      required: [ok, version, git_sha, indexes]
+      properties:
+        ok:
+          type: boolean
+          const: true
+        version:
+          type: string
+        git_sha:
+          type: string
+        indexes:
+          type: array
+          items:
+            type: string
+          description: Sorted names of loaded, searchable indexes.
+        stale:
+          type: array
+          items:
+            type: string
+          description: Database-managed indexes that may lag their source (omitted when empty).
+        upgrading:
+          type: array
+          items:
+            type: string
+          description: Earlier-version indexes currently being rebuilt (omitted when empty).
+        outdated:
+          type: array
+          items:
+            type: string
+          description: Earlier-version indexes waiting for a writer or whose rebuild failed (omitted when empty).
+
+    SlowSearchesResponse:
+      type: object
+      additionalProperties: false
+      required: [slow_ms, searches]
+      properties:
+        slow_ms:
+          type: [number, "null"]
+          description: Threshold in milliseconds, or `null` when slow logging is disabled.
+        searches:
+          type: array
+          maxItems: 128
+          description: Slow searches, newest first.
+          items:
+            $ref: "#/components/schemas/SlowSearchEntry"
+
+    SlowSearchEntry:
+      type: object
+      additionalProperties: false
+      required:
+        - at
+        - index
+        - ms
+        - kind
+        - words
+        - fields
+        - filters
+        - excluded_words
+        - limit
+        - offset
+        - need_exact_total
+        - include_docs
+        - highlight
+        - allow_typos
+        - suggest_spelling
+        - total_hits
+      properties:
+        at:
+          type: integer
+          minimum: 0
+          description: Unix epoch timestamp in milliseconds.
+        index:
+          type: string
+          description: Index name, or comma-separated names for a multi-index search.
+        ms:
+          type: number
+          minimum: 0
+        kind:
+          type: string
+          enum:
+            - terms
+            - phrase
+            - prefix
+            - infix
+            - infix_terms
+            - fuzzy
+            - match_all
+            - combined
+        words:
+          type: integer
+          minimum: 0
+        query:
+          type: string
+          description: JSON-encoded query (truncated at 2,048 bytes); present only when `--slow-words` is enabled.
+        fields:
+          $ref: "#/components/schemas/FieldMask"
+        filters:
+          type: array
+          items:
+            type: string
+          description: Filter field names used by the search, without their values.
+        excluded_words:
+          type: integer
+          minimum: 0
+        sort:
+          type: array
+          items:
+            type: string
+        facets:
+          type: array
+          items:
+            type: string
+        limit:
+          type: integer
+          minimum: 0
+        offset:
+          type: integer
+          minimum: 0
+        need_exact_total:
+          type: boolean
+        include_docs:
+          type: boolean
+        highlight:
+          type: boolean
+        allow_typos:
+          type: boolean
+        typed_words_first:
+          type: boolean
+        suggest_spelling:
+          type: boolean
+        total_hits:
+          type: integer
+          minimum: 0
+        stopped:
+          type: boolean
+          description: Present and `true` when the search was stopped by its timeout.
+
+    DocId:
+      oneOf:
+        - type: integer
+          minimum: 0
+          description: Unsigned 64-bit integer ID (`<= 2^53 - 1` when `numbers=javascript` is set).
+        - type: string
+          minLength: 1
+          maxLength: 512
+          description: UTF-8 text ID (1–512 bytes) on indexes with a `text_id` field.
+
+    Document:
+      type: object
+      description: |
+        A document whose keys match the index's `fields` schema (including its ID field). Unknown
+        fields are rejected with `400` (`invalid_document`).
+      additionalProperties: true
+
+    Language:
+      type: string
+      default: english
+      description: Stemming language (28 Snowball languages, or `"none"` for exact unstemmed forms).
+      enum:
+        - english
+        - none
+        - arabic
+        - catalan
+        - czech
+        - danish
+        - dutch
+        - estonian
+        - finnish
+        - french
+        - german
+        - greek
+        - hindi
+        - hungarian
+        - indonesian
+        - italian
+        - lithuanian
+        - norwegian
+        - persian
+        - polish
+        - portuguese
+        - romanian
+        - russian
+        - serbian
+        - spanish
+        - swedish
+        - tamil
+        - turkish
+        - ukrainian
+
+    FieldSpec:
+      description: |
+        Space-separated role words for a schema field, or an object `{ "is": "<roles>", "weight": <number> }`.
+
+        Available role words:
+        - `id`, `text_id`: document identifier (unsigned 64-bit integer or 1–512 byte text).
+        - `title`, `code`, `text`: searchable text groups (ranked from highest to lowest default weight).
+        - `html`: strips HTML tags before indexing (can combine with `title`, `code`, `text`, or `private`; standalone `html` indexes as `text`).
+        - `private` / `private html`: role-scoped text field stored in an isolated companion view excluded from default search, BM25 rarity, `allow_typos`, `did_you_mean`, `complete`, `no_hits`, and public `include_docs` unless `include_private: true` is sent. Cannot combine with `title`, `code`, `text`, `id`, `customer`, or filter roles, and shares the `text` group weight (no custom `weight`).
+        - `customer`: tenant isolation field (standalone `u32`).
+        - `filter`, `number`, `date`: filterable, facetable, and sortable fields.
+        - `keep`: stored and returned in documents without indexing or filtering.
+      oneOf:
+        - type: string
+          examples:
+            - id
+            - text_id
+            - title
+            - text filter
+            - title html
+            - private
+            - private html
+            - customer
+            - number
+            - date
+            - keep
+        - type: object
+          additionalProperties: false
+          required: [is]
+          properties:
+            is:
+              type: string
+            weight:
+              type: number
+              exclusiveMinimum: 0
+              description: Positive BM25F weight for searchable (`title`, `code`, `text`, `html`) fields.
+
+    IndexSchema:
+      type: object
+      additionalProperties: false
+      properties:
+        fields:
+          type: object
+          maxProperties: 1024
+          description: |
+            Map of document field names to their roles (up to 1,024 fields total, up to 128
+            filterable fields). Defaults to `{"id":"id","title":"title","body":"text"}`.
+          additionalProperties:
+            $ref: "#/components/schemas/FieldSpec"
+        language:
+          $ref: "#/components/schemas/Language"
+        synonyms:
+          type: array
+          description: Groups of words treated as interchangeable during search.
+          items:
+            type: array
+            items:
+              type: string
+        typed_words_first:
+          type: boolean
+          default: false
+          description: When `true`, rank documents containing the exact typed surface form ahead of stemmed variants.
+
+    CreateIndexRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        schema:
+          $ref: "#/components/schemas/IndexSchema"
+        jsonl_path:
+          type: [string, "null"]
+          description: Optional local path to a JSONL file to build from (requires `--allow-local-import`).
+        threads:
+          type: integer
+          minimum: 1
+          description: Worker threads used for building from `jsonl_path`.
+
+    MaintenanceRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        threads:
+          type: integer
+          minimum: 1
+          description: Worker threads to use (capped at available processors).
+
+    SegmentMeta:
+      type: object
+      additionalProperties: false
+      required:
+        - doc_count
+        - avgdl_title
+        - avgdl_code
+        - avgdl_body
+        - unique_stems
+        - unique_surfaces
+        - docstore_block_size
+        - raw_bytes
+      properties:
+        doc_count:
+          type: integer
+          minimum: 0
+        avgdl_title:
+          type: number
+        avgdl_code:
+          type: number
+        avgdl_body:
+          type: number
+        unique_stems:
+          type: integer
+          minimum: 0
+        unique_surfaces:
+          type: integer
+          minimum: 0
+        docstore_block_size:
+          type: integer
+          minimum: 0
+        raw_bytes:
+          type: integer
+          minimum: 0
+          description: Total uncompressed document bytes across segments.
+        word_rules:
+          type: integer
+          minimum: 0
+          description: Tokenization rule version (omitted when 0).
+        has_sums:
+          type: boolean
+          description: Whether segment checksums (`sums.bin`) are present (omitted when false).
+        own_fields:
+          type: integer
+          minimum: 0
+          description: Number of filterable/sortable own fields in `fields.bin` (omitted when 0).
+        typed_words:
+          type: boolean
+          description: Whether exact surface-form data is stored (omitted when false).
+
+    MetaResponse:
+      type: object
+      additionalProperties: false
+      required: [ok, meta]
+      properties:
+        ok:
+          type: boolean
+          const: true
+        meta:
+          $ref: "#/components/schemas/SegmentMeta"
+
+    IndexStatsResponse:
+      type: object
+      additionalProperties: false
+      required: [ok, name, schema, documents, meta, l0_docs, segment_count]
+      properties:
+        ok:
+          type: boolean
+          const: true
+        name:
+          type: string
+        schema:
+          $ref: "#/components/schemas/IndexSchema"
+        documents:
+          type: integer
+          minimum: 0
+          description: Total searchable live documents across disk segments and L0 memory.
+        meta:
+          $ref: "#/components/schemas/SegmentMeta"
+        l0_docs:
+          type: integer
+          minimum: 0
+          description: Documents currently in the in-memory L0 memtable.
+        segment_count:
+          type: integer
+          minimum: 0
+          description: Number of immutable segments on disk.
+
+    DefaultOperator:
+      type: string
+      enum: [or, and]
+      default: or
+      description: |
+        How adjacent words in a text query (`q`) combine when no `AND`/`OR` operator is written:
+        - `"or"` (default): any word matches; documents with more and closer words rank higher.
+        - `"and"`: every word (including punctuation-split tokens) must match unless joined by `OR` / `|`.
+
+    FieldMask:
+      type: string
+      enum: [all, title_and_code, title, code, text]
+      default: all
+
+    FieldFilterScalar:
+      oneOf:
+        - type: string
+        - type: number
+        - type: boolean
+
+    FieldFilterCondition:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      description: |
+        Compound predicate on one filterable field; all specified keys must hold. `min` and `max`
+        are valid only on `number` and `date` fields.
+      properties:
+        all:
+          oneOf:
+            - $ref: "#/components/schemas/FieldFilterScalar"
+            - type: array
+              minItems: 1
+              items:
+                $ref: "#/components/schemas/FieldFilterScalar"
+          description: Document must contain every listed value.
+        not:
+          oneOf:
+            - $ref: "#/components/schemas/FieldFilterScalar"
+            - type: array
+              items:
+                $ref: "#/components/schemas/FieldFilterScalar"
+          description: Document must not contain any listed value (documents without a value pass).
+        exists:
+          type: boolean
+          description: Match documents that have (`true`) or lack (`false`) a value for this field.
+        min:
+          oneOf:
+            - type: number
+            - type: string
+          description: Inclusive lower bound (`number` or ISO-8601 `date` string).
+        max:
+          oneOf:
+            - type: number
+            - type: string
+          description: Inclusive upper bound (`number` or ISO-8601 `date` string).
+
+    FilterObject:
+      type: object
+      description: |
+        Map of filterable or `customer` schema field names to a scalar value, an array of values
+        (OR semantics), or a `FieldFilterCondition` object (not supported on `customer` fields).
+        All field entries must hold (AND semantics).
+      additionalProperties:
+        oneOf:
+          - $ref: "#/components/schemas/FieldFilterScalar"
+          - type: array
+            items:
+              $ref: "#/components/schemas/FieldFilterScalar"
+          - $ref: "#/components/schemas/FieldFilterCondition"
+
+    FacetSpec:
+      description: |
+        A filterable field name (counts top 10 values) or an options object configuring value limit,
+        range buckets (`number`/`date`), or calendar periods (`date`).
+      oneOf:
+        - type: string
+        - type: object
+          additionalProperties: false
+          required: [field]
+          properties:
+            field:
+              type: string
+            limit:
+              type: integer
+              minimum: 1
+              maximum: 1000
+              default: 10
+              description: Maximum values or periods to return (cannot be combined with `buckets`).
+            buckets:
+              type: array
+              minItems: 1
+              maxItems: 999
+              description: Strictly rising boundary values for `number` or `date` fields (cannot be combined with `every` or `limit`).
+              items:
+                oneOf:
+                  - type: number
+                  - type: string
+            every:
+              type: string
+              enum: [hour, day, week, month, quarter, year]
+              description: Calendar bucket interval for `date` fields (cannot be combined with `buckets`).
+
+    SortValue:
+      oneOf:
+        - type: string
+        - type: number
+        - type: boolean
+        - type: "null"
+
+    QueryKind:
+      description: Tagged structured query discriminated by `kind`.
+      discriminator:
+        propertyName: kind
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [kind, terms]
+          properties:
+            kind:
+              type: string
+              const: terms
+            terms:
+              type: array
+              maxItems: 1024
+              items:
+                type: string
+            require_all:
+              type: boolean
+              default: false
+            field_mask:
+              $ref: "#/components/schemas/FieldMask"
+            highlight:
+              type: boolean
+              default: false
+        - type: object
+          additionalProperties: false
+          required: [kind, terms]
+          properties:
+            kind:
+              type: string
+              const: phrase
+            terms:
+              type: array
+              maxItems: 256
+              items:
+                type: string
+            slop:
+              type: integer
+              minimum: 0
+              default: 0
+            open_start:
+              type: boolean
+              default: false
+            open_end:
+              type: boolean
+              default: false
+            field_mask:
+              $ref: "#/components/schemas/FieldMask"
+            highlight:
+              type: boolean
+              default: false
+        - type: object
+          additionalProperties: false
+          required: [kind, prefix]
+          properties:
+            kind:
+              type: string
+              const: prefix
+            prefix:
+              type: string
+            field_mask:
+              $ref: "#/components/schemas/FieldMask"
+            highlight:
+              type: boolean
+              default: false
+            prefer_exact:
+              type: boolean
+              default: false
+        - type: object
+          additionalProperties: false
+          required: [kind, needle]
+          properties:
+            kind:
+              type: string
+              const: infix
+            needle:
+              type: string
+            field_mask:
+              $ref: "#/components/schemas/FieldMask"
+            highlight:
+              type: boolean
+              default: false
+        - type: object
+          additionalProperties: false
+          required: [kind, needles]
+          properties:
+            kind:
+              type: string
+              const: infix_terms
+            needles:
+              type: array
+              maxItems: 1024
+              items:
+                type: string
+            require_all:
+              type: boolean
+              default: false
+            field_mask:
+              $ref: "#/components/schemas/FieldMask"
+            highlight:
+              type: boolean
+              default: false
+        - type: object
+          additionalProperties: false
+          required: [kind, term]
+          properties:
+            kind:
+              type: string
+              const: fuzzy
+            term:
+              type: string
+            max_dist:
+              type: integer
+              minimum: 0
+              maximum: 255
+              default: 1
+            field_mask:
+              $ref: "#/components/schemas/FieldMask"
+            highlight:
+              type: boolean
+              default: false
+        - type: object
+          additionalProperties: false
+          required: [kind]
+          properties:
+            kind:
+              type: string
+              const: combined
+            all:
+              type: array
+              items:
+                $ref: "#/components/schemas/QueryKind"
+            any:
+              type: array
+              items:
+                $ref: "#/components/schemas/QueryKind"
+            none:
+              type: array
+              items:
+                $ref: "#/components/schemas/QueryKind"
+            prefer:
+              type: array
+              items:
+                $ref: "#/components/schemas/QueryKind"
+            highlight:
+              type: boolean
+              default: false
+        - type: object
+          additionalProperties: false
+          required: [kind]
+          properties:
+            kind:
+              type: string
+              const: match_all
+
+    SearchRequestBase:
+      type: object
+      description: |
+        Provide either `q` (query text) or `query` (query text or structured `QueryKind`), never
+        both. `strict_syntax`, `default_operator: "and"`, and `prefix_last_term: true` apply only to
+        text queries (`q`) and are rejected on structured `query` objects.
+      properties:
+        q:
+          type: string
+          description: Search query text (supports phrases, `@field`, `AND`/`OR`/`-`, prefixes, infixes, and `*`).
+        query:
+          oneOf:
+            - type: string
+            - $ref: "#/components/schemas/QueryKind"
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 1000
+          default: 20
+        offset:
+          type: integer
+          minimum: 0
+          maximum: 10000
+          default: 0
+        filter:
+          $ref: "#/components/schemas/FilterObject"
+        unset_filters:
+          type: array
+          items:
+            type: string
+          description: Filter keys explicitly omitted by the caller (rejected if one names the `customer` field or an unknown field).
+        exclude_terms:
+          type: array
+          maxItems: 1024
+          items:
+            type: string
+        weights:
+          type: object
+          description: Per-field or per-group (`title`, `code`, `text`) weight overrides (`>= 0`).
+          additionalProperties:
+            type: number
+            minimum: 0
+        need_exact_total:
+          type: boolean
+          default: false
+        facets:
+          type: array
+          maxItems: 32
+          items:
+            $ref: "#/components/schemas/FacetSpec"
+        sort:
+          description: Field name or array of up to 8 field names (prefix `-` for descending; `"relevance"` or `"id"`/`"-id"` allowed last).
+          oneOf:
+            - type: string
+            - type: array
+              maxItems: 8
+              items:
+                type: string
+        after:
+          type: array
+          items:
+            $ref: "#/components/schemas/SortValue"
+          description: Keyset cursor from the previous page's `next` (requires `sort` ending with `id`/`-id` and `offset == 0`).
+        enable_proximity_boost:
+          type: boolean
+          default: true
+        highlight:
+          type: boolean
+          default: false
+        include_docs:
+          type: boolean
+          default: false
+        highlight_pre:
+          type: [string, "null"]
+          maxLength: 1024
+        highlight_post:
+          type: [string, "null"]
+          maxLength: 1024
+        snippet_chars:
+          type: [integer, "null"]
+          minimum: 24
+          maximum: 4096
+        explain:
+          type: boolean
+          default: false
+        profile:
+          type: boolean
+          default: false
+        allow_typos:
+          type: boolean
+          default: false
+        typed_words_first:
+          type: [boolean, "null"]
+        suggest_spelling:
+          type: boolean
+          default: false
+        strict_syntax:
+          type: boolean
+          default: false
+        default_operator:
+          $ref: "#/components/schemas/DefaultOperator"
+        prefix_last_term:
+          type: boolean
+          default: false
+        include_private:
+          type: boolean
+          default: false
+        search_timeout_ms:
+          type: [integer, "null"]
+          minimum: 0
+
+    SearchRequestBody:
+      allOf:
+        - $ref: "#/components/schemas/SearchRequestBase"
+      unevaluatedProperties: false
+
+    MultiIndexSearchRequest:
+      allOf:
+        - type: object
+          required: [indexes]
+          properties:
+            indexes:
+              type: array
+              minItems: 1
+              maxItems: 64
+              items:
+                type: string
+              description: Names of 1 to 64 loaded indexes to search together.
+        - $ref: "#/components/schemas/SearchRequestBase"
+      unevaluatedProperties: false
+
+    MultiSearchRequest:
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [requests]
+          properties:
+            requests:
+              type: array
+              maxItems: 128
+              items:
+                $ref: "#/components/schemas/SearchRequestBody"
+        - type: array
+          maxItems: 128
+          items:
+            $ref: "#/components/schemas/SearchRequestBody"
+
+    MultiSearchResponse:
+      type: object
+      additionalProperties: false
+      required: [results]
+      properties:
+        results:
+          type: array
+          items:
+            $ref: "#/components/schemas/SearchResponse"
+
+    CompleteRequestBase:
+      type: object
+      required: [q]
+      properties:
+        q:
+          type: string
+        limit:
+          type: [integer, "null"]
+          minimum: 1
+          maximum: 20
+        filter:
+          $ref: "#/components/schemas/FilterObject"
+        unset_filters:
+          type: array
+          items:
+            type: string
+        include_private:
+          type: boolean
+          default: false
+        search_timeout_ms:
+          type: [integer, "null"]
+          minimum: 0
+
+    CompleteRequestBody:
+      allOf:
+        - $ref: "#/components/schemas/CompleteRequestBase"
+      unevaluatedProperties: false
+
+    MultiIndexCompleteRequest:
+      allOf:
+        - type: object
+          required: [indexes]
+          properties:
+            indexes:
+              type: array
+              minItems: 1
+              maxItems: 64
+              items:
+                type: string
+              description: Names of 1 to 64 loaded indexes to complete across.
+        - $ref: "#/components/schemas/CompleteRequestBase"
+      unevaluatedProperties: false
+
+    CompletionsResponse:
+      type: object
+      additionalProperties: false
+      required: [completions]
+      properties:
+        completions:
+          type: array
+          items:
+            type: string
+
+    IdsRequestBody:
+      type: object
+      additionalProperties: false
+      description: |
+        Provide either `q` (query text) or `query` (structured `QueryKind` without `highlight: true`).
+        `strict_syntax`, `default_operator: "and"`, and `prefix_last_term: true` apply only to `q`.
+      properties:
+        q:
+          type: string
+        query:
+          $ref: "#/components/schemas/QueryKind"
+        filter:
+          $ref: "#/components/schemas/FilterObject"
+        unset_filters:
+          type: array
+          items:
+            type: string
+        exclude_terms:
+          type: array
+          maxItems: 1024
+          items:
+            type: string
+        weights:
+          type: object
+          additionalProperties:
+            type: number
+            minimum: 0
+        allow_typos:
+          type: boolean
+          default: false
+        strict_syntax:
+          type: boolean
+          default: false
+        default_operator:
+          $ref: "#/components/schemas/DefaultOperator"
+        prefix_last_term:
+          type: boolean
+          default: false
+        include_private:
+          type: boolean
+          default: false
+        limit:
+          type: [integer, "null"]
+          minimum: 0
+          description: Maximum number of IDs to return. Omit or set `null` to return all matches.
+        search_timeout_ms:
+          type: [integer, "null"]
+          minimum: 0
+
+    MatchingIdsResponse:
+      type: object
+      additionalProperties: false
+      required: [total_hits, ids]
+      properties:
+        total_hits:
+          type: integer
+          minimum: 0
+        ids:
+          type: array
+          items:
+            $ref: "#/components/schemas/DocId"
+          description: Numeric IDs in ascending order, or text IDs in unspecified order.
+        similar_words:
+          type: array
+          items:
+            $ref: "#/components/schemas/SimilarWords"
+
+    TermExplain:
+      type: object
+      additionalProperties: false
+      required: [term, idf, tf_title, tf_code, tf_text, score]
+      properties:
+        term:
+          type: string
+        idf:
+          type: number
+        tf_title:
+          type: integer
+          minimum: 0
+        tf_code:
+          type: integer
+          minimum: 0
+        tf_text:
+          type: integer
+          minimum: 0
+        score:
+          type: number
+
+    PartExplain:
+      type: object
+      additionalProperties: false
+      required: [part, matched, score]
+      properties:
+        part:
+          type: string
+        matched:
+          type: boolean
+        score:
+          type: number
+
+    ScoreExplain:
+      type: object
+      additionalProperties: false
+      required: [total_score, base_score, proximity_or_phrase_boost, matched_fields, terms]
+      properties:
+        total_score:
+          type: number
+        base_score:
+          type: number
+        proximity_or_phrase_boost:
+          type: number
+        matched_fields:
+          type: array
+          items:
+            type: string
+        terms:
+          type: array
+          items:
+            $ref: "#/components/schemas/TermExplain"
+        parts:
+          type: array
+          items:
+            $ref: "#/components/schemas/PartExplain"
+
+    SearchHit:
+      type: object
+      additionalProperties: false
+      required: [id, score]
+      properties:
+        index:
+          type: string
+          description: Present on multi-index (`POST /search`) responses to identify the source index.
+        id:
+          $ref: "#/components/schemas/DocId"
+        score:
+          type: number
+        snippet:
+          type: string
+        highlighted_title:
+          type: string
+        doc:
+          $ref: "#/components/schemas/Document"
+        explanation:
+          $ref: "#/components/schemas/ScoreExplain"
+
+    MultiIndexSearchHit:
+      allOf:
+        - $ref: "#/components/schemas/SearchHit"
+        - type: object
+          required: [index]
+
+    FieldCounts:
+      type: object
+      additionalProperties: false
+      required: [left_out, without_value]
+      properties:
+        values:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [value, count]
+            properties:
+              value:
+                $ref: "#/components/schemas/FieldFilterScalar"
+              count:
+                type: integer
+                minimum: 0
+        ranges:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [count]
+            properties:
+              from:
+                oneOf:
+                  - type: number
+                  - type: string
+              to:
+                oneOf:
+                  - type: number
+                  - type: string
+              count:
+                type: integer
+                minimum: 0
+        lowest:
+          oneOf:
+            - type: number
+            - type: string
+        highest:
+          oneOf:
+            - type: number
+            - type: string
+        left_out:
+          type: object
+          additionalProperties: false
+          required: [values, documents]
+          properties:
+            values:
+              type: integer
+              minimum: 0
+            documents:
+              type: integer
+              minimum: 0
+        without_value:
+          type: integer
+          minimum: 0
+
+    SimilarWords:
+      type: object
+      additionalProperties: false
+      required: [word, similar]
+      properties:
+        word:
+          type: string
+        similar:
+          type: array
+          items:
+            type: string
+
+    NoHits:
+      type: object
+      additionalProperties: false
+      required: [reason, documents, words, fields]
+      properties:
+        reason:
+          type: string
+        documents:
+          type: integer
+          minimum: 0
+        words:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [word, documents]
+            properties:
+              word:
+                type: string
+              documents:
+                type: integer
+                minimum: 0
+        without_excluded:
+          type: integer
+          minimum: 0
+        fields:
+          type: array
+          items:
+            type: string
+        not_searched:
+          type: array
+          items:
+            type: string
+
+    SegmentProfile:
+      type: object
+      additionalProperties: false
+      required: [docs, ms, matched, doc_blocks, position_blocks]
+      properties:
+        docs:
+          type: integer
+          minimum: 0
+        ms:
+          type: number
+          minimum: 0
+        matched:
+          type: integer
+          minimum: 0
+        doc_blocks:
+          type: integer
+          minimum: 0
+        position_blocks:
+          type: integer
+          minimum: 0
+
+    SearchProfile:
+      type: object
+      additionalProperties: false
+      required:
+        [total_ms, prepare_ms, segments_ms, memory_ms, finish_ms, parallel, memory_docs, segments]
+      properties:
+        total_ms:
+          type: number
+          minimum: 0
+        prepare_ms:
+          type: number
+          minimum: 0
+        segments_ms:
+          type: number
+          minimum: 0
+        memory_ms:
+          type: number
+          minimum: 0
+        finish_ms:
+          type: number
+          minimum: 0
+        parallel:
+          type: boolean
+        memory_docs:
+          type: integer
+          minimum: 0
+        segments:
+          type: array
+          items:
+            $ref: "#/components/schemas/SegmentProfile"
+
+    SearchResponse:
+      type: object
+      additionalProperties: false
+      required: [hits, total_hits]
+      properties:
+        hits:
+          type: array
+          items:
+            $ref: "#/components/schemas/SearchHit"
+        total_hits:
+          type: integer
+          minimum: 0
+        facets:
+          type: object
+          additionalProperties:
+            $ref: "#/components/schemas/FieldCounts"
+        next:
+          type: array
+          items:
+            $ref: "#/components/schemas/SortValue"
+          description: Keyset pagination cursor to pass as `after` for the next page.
+        profile:
+          $ref: "#/components/schemas/SearchProfile"
+        similar_words:
+          type: array
+          items:
+            $ref: "#/components/schemas/SimilarWords"
+        did_you_mean:
+          type: string
+        no_hits:
+          $ref: "#/components/schemas/NoHits"
+
+    MultiIndexSearchResponse:
+      allOf:
+        - $ref: "#/components/schemas/SearchResponse"
+        - type: object
+          properties:
+            hits:
+              type: array
+              items:
+                $ref: "#/components/schemas/MultiIndexSearchHit"
+
+    PatchDocumentsResponse:
+      type: object
+      additionalProperties: false
+      required: [ok, count, missing]
+      properties:
+        ok:
+          type: boolean
+          const: true
+        count:
+          type: integer
+          minimum: 0
+        missing:
+          type: array
+          items:
+            $ref: "#/components/schemas/DocId"
+
+    IdsBatchRequest:
+      oneOf:
+        - type: object
+          required: [ids]
+          properties:
+            ids:
+              type: array
+              items:
+                $ref: "#/components/schemas/DocId"
+        - type: array
+          items:
+            $ref: "#/components/schemas/DocId"
+
+    GetDocumentsBatchRequest:
+      oneOf:
+        - type: object
+          required: [ids]
+          properties:
+            ids:
+              type: array
+              maxItems: 1000
+              items:
+                $ref: "#/components/schemas/DocId"
+        - type: array
+          maxItems: 1000
+          items:
+            $ref: "#/components/schemas/DocId"
+
+    GetDocumentsResponse:
+      type: object
+      additionalProperties: false
+      required: [ok, docs]
+      properties:
+        ok:
+          type: boolean
+          const: true
+        docs:
+          type: array
+          items:
+            oneOf:
+              - $ref: "#/components/schemas/Document"
+              - type: "null"
+
+    BeginSyncRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        filter:
+          $ref: "#/components/schemas/FilterObject"
+
+    BeginSyncResponse:
+      type: object
+      additionalProperties: false
+      required: [ok, sync_id]
+      properties:
+        ok:
+          type: boolean
+          const: true
+        sync_id:
+          type: string
+
+    CommitSyncRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        allow_empty:
+          type: boolean
+          default: false
+
+    SyncResponse:
+      type: object
+      additionalProperties: false
+      required: [ok, written, unchanged, deleted]
+      properties:
+        ok:
+          type: boolean
+          const: true
+        written:
+          type: integer
+          minimum: 0
+        unchanged:
+          type: integer
+          minimum: 0
+        deleted:
+          type: integer
+          minimum: 0
