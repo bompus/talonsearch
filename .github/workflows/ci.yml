@@ -288,11 +288,13 @@ jobs:
   cross-platform:
     name: Cross-platform Rust + Node-API (${{ matrix.os }})
     needs: changes
-    if: ${{ (!github.event.repository.private || github.event_name == 'workflow_dispatch') && needs.changes.outputs.code == 'true' }}
+    if: ${{ (!github.event.repository.private || github.event_name == 'workflow_dispatch') && github.event_name != 'pull_request' && needs.changes.outputs.code == 'true' }}
     strategy:
       fail-fast: false
       matrix:
         # With the Linux jobs, one of each platform that a release has.
+        # Runs on pushes to main and manual workflow_dispatch (plus publish.yml on v* tags) so slow
+        # macOS/Windows runners do not block PR pushes and linear rebases.
         os: [ubuntu-24.04-arm, macos-latest, macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
@@ -315,17 +317,8 @@ jobs:
         with:
           shared-key: cross-${{ matrix.os }}
           cache-on-failure: true
-      - name: Run full workspace Rust tests (ARM64 Linux, push to main, and manual dispatch)
-        if: ${{ matrix.os == 'ubuntu-24.04-arm' || github.event_name != 'pull_request' }}
+      - name: Run full workspace Rust tests
         run: cargo nextest run --workspace --locked
-      - name: Run OS-sensitive Rust tests on PRs (full workspace suite runs on main)
-        if: ${{ matrix.os != 'ubuntu-24.04-arm' && github.event_name == 'pull_request' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo nextest run --locked -p talonsearch-ffi -p talonsearchd -p talonsearch-cli -p talonsearch-sqlite
-          cargo nextest run --locked -p talonsearch-core --test working_directory --test live_reader --test waits
-          cargo nextest run --locked -p talonsearch-core --test integration -E 'test(/^(hostile_folder|ingest|maintenance|export)::/)'
       - run: bun install --frozen-lockfile
       - run: bun run build:native:quick
       - run: bun run build:pkg
