@@ -934,12 +934,17 @@ paths:
       description: |
         Upserts changed documents and records every sent ID in the sync session. Accepts a single
         JSON document, a JSON array of documents, or NDJSON.
+
+        Returns the **cumulative running totals** for the sync session so far (not per-batch deltas):
+        for example, sending two batches that each insert one new document returns `written: 1` on
+        the first upload, `written: 2` on the second upload, and `written: 2` again on
+        `POST /indexes/{name}/sync/{id}/commit`.
       tags: [Sync]
       requestBody:
         $ref: "#/components/requestBodies/DocumentsPayload"
       responses:
         "200":
-          description: Batch sync counts (`written`, `unchanged`, `deleted`).
+          description: Cumulative running sync session totals so far (`written`, `unchanged`, `deleted`).
           content:
             application/json:
               schema:
@@ -1007,7 +1012,7 @@ paths:
               $ref: "#/components/schemas/CommitSyncRequest"
       responses:
         "200":
-          description: Final sync summary (`written`, `unchanged`, `deleted`).
+          description: Final cumulative sync session totals (`written`, `unchanged`, `deleted`).
           content:
             application/json:
               schema:
@@ -2967,6 +2972,11 @@ components:
 
     SyncResponse:
       type: object
+      description: |
+        Cumulative sync session totals (`written`, `unchanged`, `deleted`). `putSyncBatch` returns
+        running session totals accumulated across all batches received so far (for two single-insert
+        batches followed by commit, `written` is `1`, `2`, and `2`); `commitSync` returns the final
+        session totals including `deleted`.
       additionalProperties: false
       required: [ok, written, unchanged, deleted]
       properties:
