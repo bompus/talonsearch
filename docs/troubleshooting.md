@@ -120,7 +120,7 @@ A join without `GROUP BY` gives a row for each variant or field. A text ID is no
 
 ### `this server's binlog has only what is written here`
 
-The database is an async replica, or a MySQL/Percona Galera node with `log_slave_updates = OFF`. Set `log_slave_updates = ON` in its configuration file and start it again, or connect to the server that takes the writes. (MariaDB Galera with `log_bin = ON` already logs Galera writesets even when `log_slave_updates = OFF`, unless the node is also an async replica.)
+The database is an async replica, or a MySQL/Percona Galera node with `log_slave_updates = OFF`. Set `log_slave_updates = ON` in its configuration file and start it again, or connect to the server that takes the writes. (MariaDB Galera with `log_bin = ON` already logs Galera writesets even when `log_slave_updates = OFF`, provided the login has `SLAVE MONITOR` so TalonSearch can confirm no async replication channels are configured.)
 
 ### `the replication slot ... belongs to the database ...`
 

@@ -187,30 +187,25 @@ impl Database {
         let is = |name: &str, value: &str| {
             settings.get(name).is_some_and(|v| v.eq_ignore_ascii_case(value))
         };
-        let own_only = is("log_slave_updates", "OFF") || is("log_replica_updates", "OFF");
-        if !own_only {
+        if !(is("log_slave_updates", "OFF") || is("log_replica_updates", "OFF")) {
             return None;
-        }
-        let why = "this server's binlog has only what is written here, not the changes that it gets from other servers: set log_slave_updates = ON in its configuration file and start it again, or follow the server that takes the writes";
-        if wsrep_requires_log_slave_updates(settings) {
-            return Some(why.to_owned());
         }
         let ask = |sql| self.rows(sql);
         // On MariaDB, `SHOW SLAVE/REPLICA STATUS` only inspects the default connection; named
         // multi-source async replication channels require `SHOW ALL REPLICAS/SLAVES STATUS`.
-        let status_rows = if is_mariadb(settings) {
-            ask("SHOW ALL REPLICAS STATUS").or_else(|_| ask("SHOW ALL SLAVES STATUS"))
+        let status_rows = if wsrep_requires_log_slave_updates(settings) {
+            None
+        } else if is_mariadb(settings) {
+            Some(ask("SHOW ALL REPLICAS STATUS").or_else(|_| ask("SHOW ALL SLAVES STATUS")))
         } else {
-            ask("SHOW REPLICA STATUS").or_else(|_| ask("SHOW SLAVE STATUS"))
+            Some(ask("SHOW REPLICA STATUS").or_else(|_| ask("SHOW SLAVE STATUS")))
         };
-        if let Ok(rows) = status_rows {
-            return (!rows.is_empty()).then(|| why.to_owned());
-        }
-        // MariaDB wants a right for this that following does not need. What anyone may see tells of a
-        // server that runs as a replica, or did.
-        let is_or_was = ask("SELECT 1 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'SLAVE_RUNNING' AND VARIABLE_VALUE = 'ON' UNION SELECT 1 FROM DUAL WHERE @@global.gtid_slave_pos <> ''")
-            .is_ok_and(|rows| !rows.is_empty());
-        is_or_was.then(|| format!("{why}. If it no longer gets any, let the login see that: GRANT SLAVE MONITOR ON *.* TO the login of `url`"))
+        let has_channels = status_rows.map(|res| res.map(|rows| !rows.is_empty()));
+        let is_or_was = || {
+            ask("SELECT 1 FROM INFORMATION_SCHEMA.GLOBAL_STATUS WHERE VARIABLE_NAME = 'SLAVE_RUNNING' AND VARIABLE_VALUE = 'ON' UNION SELECT 1 FROM DUAL WHERE @@global.gtid_slave_pos <> ''")
+                .is_ok_and(|rows| !rows.is_empty())
+        };
+        misses_others_from(settings, has_channels, is_or_was)
     }
 
     /// The settings of the server that following depends on, by name.
@@ -705,6 +700,40 @@ fn wsrep_requires_log_slave_updates(settings: &BTreeMap<String, String>) -> bool
     settings.get("wsrep_on").is_some_and(|v| v.eq_ignore_ascii_case("ON")) && !is_mariadb(settings)
 }
 
+/// Evaluates whether a server with `log_slave_updates = OFF` / `log_replica_updates = OFF` can miss
+/// replicated changes.
+///
+/// `has_channels` is `None` when `wsrep_requires_log_slave_updates` already failed, `Some(Ok(bool))`
+/// when `SHOW [ALL] REPLICAS/SLAVES STATUS` succeeded, and `Some(Err(_))` when inspection was denied.
+fn misses_others_from<E>(
+    settings: &BTreeMap<String, String>,
+    has_channels: Option<Result<bool, E>>,
+    is_or_was: impl FnOnce() -> bool,
+) -> Option<String> {
+    let is =
+        |name: &str, value: &str| settings.get(name).is_some_and(|v| v.eq_ignore_ascii_case(value));
+    if !(is("log_slave_updates", "OFF") || is("log_replica_updates", "OFF")) {
+        return None;
+    }
+    let why = "this server's binlog has only what is written here, not the changes that it gets from other servers: set log_slave_updates = ON in its configuration file and start it again, or follow the server that takes the writes";
+    if wsrep_requires_log_slave_updates(settings) {
+        return Some(why.to_owned());
+    }
+    if let Some(Ok(found)) = has_channels {
+        return found.then(|| why.to_owned());
+    }
+    if is("wsrep_on", "ON") {
+        // On MariaDB Galera, only grant the exemption when all-channel inspection confirmed no
+        // async replication channels (including stopped, never-started ones) are configured.
+        return Some(format!(
+            "{why}. On MariaDB Galera without async replication channels, let the login confirm none are configured: GRANT SLAVE MONITOR ON *.* TO the login of `url`"
+        ));
+    }
+    // MariaDB wants a right for this that following does not need. What anyone may see tells of a
+    // server that runs as a replica, or did.
+    is_or_was().then(|| format!("{why}. If it no longer gets any, let the login see that: GRANT SLAVE MONITOR ON *.* TO the login of `url`"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -851,5 +880,24 @@ mod tests {
             ("log_slave_updates", "OFF"),
         ]);
         assert!(!wsrep_requires_log_slave_updates(&standalone_mysql));
+
+        // Confirmed channel-free MariaDB Galera node is accepted.
+        assert_eq!(misses_others_from::<()>(&mariadb_galera, Some(Ok(false)), || false), None);
+        // Configured async channel (started or stopped) on MariaDB Galera is refused.
+        assert!(misses_others_from::<()>(&mariadb_galera, Some(Ok(true)), || false).is_some());
+        // Denied all-channel inspection on MariaDB Galera is refused even when SLAVE_RUNNING is
+        // OFF and gtid_slave_pos is empty (e.g., configured, never-started async channel).
+        let denied = misses_others_from(&mariadb_galera, Some(Err(())), || false)
+            .expect("Galera without monitoring rights must be refused");
+        assert!(denied.contains("GRANT SLAVE MONITOR ON *.*"), "{denied}");
+        // Non-Galera MariaDB still falls back to SLAVE_RUNNING / gtid_slave_pos when denied.
+        let standalone_mariadb = map(&[
+            ("version", "11.8.6-MariaDB"),
+            ("log_bin", "ON"),
+            ("log_slave_updates", "OFF"),
+            ("wsrep_on", "OFF"),
+        ]);
+        assert_eq!(misses_others_from(&standalone_mariadb, Some(Err(())), || false), None);
+        assert!(misses_others_from(&standalone_mariadb, Some(Err(())), || true).is_some());
     }
 }
