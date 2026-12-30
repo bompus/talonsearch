@@ -12,6 +12,10 @@ What changed for users between releases of TalonSearch.
 - **Hybrid `every` + HTTP document writes (`allow_writes: true`):** polled `source` configs (`every`, or `query` without `follow`) accept `"allow_writes": true` so applications can push real-time `POST`/`PATCH`/`DELETE /documents` updates while `talonsearch serve` reconciles against the database on its timer (preserving concurrent HTTP writes across in-progress syncs while keeping `/sync` and index deletion config-owned).
 - **Possessive `'s` / `’s` stripping:** trailing possessive `'s` and `’s` are stripped across tokenization, phrase matching, and highlighting so `children's shoes` and `children shoes` match each other without emitting a stray `s` token. Existing indexes upgrade cleanly via `talonsearch upgrade` or automatic startup upgrade.
 
+### Changed
+
+- **Smaller browser WebAssembly downloads:** `talonsearch/browser` now ships a slim English/`none` build (`talonsearch-en.wasm`, 437 KiB Brotli-11 / 563 KiB gzip / 1.43 MiB raw, down 55.5% from 982 KiB Brotli-11) alongside the full 28-language build (`talonsearch.wasm`, 517 KiB Brotli-11 / 673 KiB gzip / 1.90 MiB raw, down 47.3%), automatically choosing the smaller build for English and `none` indexes and falling back to `talonsearch.wasm` if only that file is hosted. Local WASM builds no longer require `clang`.
+
 ### Fixed
 
 - **MariaDB Galera binlog following & `talonsearch check` diagnostics:** MariaDB Galera nodes with `log_bin = ON` and `wsrep_on = ON` are no longer falsely refused when `log_slave_updates = OFF` (MariaDB's wsrep applier unconditionally enables binlogging for Galera writesets; async replicas and MySQL/Percona Galera still require `log_slave_updates = ON`), and `talonsearch check` now runs server-setting and replication-grant checks for live `table` sources up front just as it does for `follow`.

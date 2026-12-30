@@ -142,14 +142,21 @@ pub(super) fn corrections(
         (Vec::new(), Vec::new());
     for word in searched {
         let stem = analyzer.stem_owned(&word.text);
-        let in_segments =
-            parts.iter().flat_map(|p| p.segments).filter_map(|s| s.dict().lookup_term(&stem));
         let in_memory = parts.iter().map(|p| p.l0.term_df(&stem));
-        let docs = in_segments.map(|(_, m)| m.df).chain(in_memory).fold(0, u32::saturating_add);
+        #[cfg(target_family = "wasm")]
+        let docs = in_memory.fold(0, u32::saturating_add);
+        #[cfg(not(target_family = "wasm"))]
+        let docs = {
+            let in_segments =
+                parts.iter().flat_map(|p| p.segments).filter_map(|s| s.dict().lookup_term(&stem));
+            in_segments.map(|(_, m)| m.df).chain(in_memory).fold(0, u32::saturating_add)
+        };
         if docs > 0 {
             if taken.insert(stem.clone()) {
                 others.push((docs, stem, word));
-                others.sort_unstable_by(|(n, _, a), (m, _, b)| (n, &a.text).cmp(&(m, &b.text)));
+                crate::sort::unstable_by(&mut others, |(n, _, a), (m, _, b)| {
+                    (n, &a.text).cmp(&(m, &b.text))
+                });
                 others.truncate(MAX_OTHERS);
             } else if let Some((.., known)) = others.iter_mut().find(|(_, s, _)| *s == stem) {
                 known.add(word.scopes);
@@ -304,28 +311,36 @@ fn without(
     if excluded.is_empty() {
         return None;
     }
-    let Part { segments, tombstones, clock, .. } = part;
-    let one = |(seg, deleted): (&Arc<MmapSegment>, &SegmentTombstones)| {
-        let allowed = resolve_filter_cached(seg, filter, &Ticks::new(clock));
-        let (bitmap, range) = match &allowed {
-            Some(CachedFilter::Empty) => return deleted.clone(),
-            Some(CachedFilter::Bitmap(bm)) => (Some(bm.as_ref()), None),
-            Some(CachedFilter::Range(lo, hi)) => (None, Some((*lo, *hi))),
-            Some(CachedFilter::Exclude(_)) | None => (None, None),
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (part, filter);
+        Some(Vec::new())
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let Part { segments, tombstones, clock, .. } = part;
+        let one = |(seg, deleted): (&Arc<MmapSegment>, &SegmentTombstones)| {
+            let allowed = resolve_filter_cached(seg, filter, &Ticks::new(clock));
+            let (bitmap, range) = match &allowed {
+                Some(CachedFilter::Empty) => return deleted.clone(),
+                Some(CachedFilter::Bitmap(bm)) => (Some(bm.as_ref()), None),
+                Some(CachedFilter::Range(lo, hi)) => (None, Some((*lo, *hi))),
+                Some(CachedFilter::Exclude(_)) | None => (None, None),
+            };
+            deleted.with_union_bitmap(&build_excluded_bitmap(
+                seg,
+                excluded,
+                bitmap,
+                range,
+                &Ticks::new(clock),
+            ))
         };
-        deleted.with_union_bitmap(&build_excluded_bitmap(
-            seg,
-            excluded,
-            bitmap,
-            range,
-            &Ticks::new(clock),
-        ))
-    };
-    Some(if has_work_for_threads(segments) {
-        segments.par_iter().zip(tombstones).map(|x| clock.thread(|| one(x))).collect()
-    } else {
-        segments.iter().zip(tombstones).map(one).collect()
-    })
+        Some(if has_work_for_threads(segments) {
+            segments.par_iter().zip(tombstones).map(|x| clock.thread(|| one(x))).collect()
+        } else {
+            segments.iter().zip(tombstones).map(one).collect()
+        })
+    }
 }
 
 /// The search for a word in any field, of documents that a place in the search with these `scopes` allows.
@@ -415,15 +430,24 @@ pub(super) fn near_words(parts: &[Part<'_>], word: &str, edits: u8) -> Vec<Strin
             && damerau_levenshtein_bounded(word, w, edits).is_some()
     };
     let mut out: Vec<String> = parts.iter().flat_map(|p| p.l0.words(p.clock, is_near)).collect();
-    let segments = parts.iter().flat_map(|p| p.segments.iter().map(|s| (s, p.clock)));
-    for (infix, clock) in segments.map(|(s, clock)| (s.infix(), clock)) {
-        let blocks = infix.blocks_with_prefix(&[letter]);
-        infix.for_each_near(blocks, word.as_bytes(), edits, &Ticks::new(clock), &mut |near, _| {
-            let near = std::str::from_utf8(near).ok();
-            out.extend(near.filter(|w| w.as_bytes()[0] == letter).map(str::to_owned));
-        });
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let segments = parts.iter().flat_map(|p| p.segments.iter().map(|s| (s, p.clock)));
+        for (infix, clock) in segments.map(|(s, clock)| (s.infix(), clock)) {
+            let blocks = infix.blocks_with_prefix(&[letter]);
+            infix.for_each_near(
+                blocks,
+                word.as_bytes(),
+                edits,
+                &Ticks::new(clock),
+                &mut |near, _| {
+                    let near = std::str::from_utf8(near).ok();
+                    out.extend(near.filter(|w| w.as_bytes()[0] == letter).map(str::to_owned));
+                },
+            );
+        }
     }
-    out.sort_unstable();
+    crate::sort::unstable(&mut out);
     out.dedup();
     out
 }

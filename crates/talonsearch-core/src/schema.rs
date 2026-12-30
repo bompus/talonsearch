@@ -38,6 +38,21 @@ pub enum StemmerMode {
     Ukrainian,
 }
 
+impl StemmerMode {
+    /// Whether this build includes stemming support for `self`.
+    pub const fn is_supported(self) -> bool {
+        #[cfg(feature = "all-stemmers")]
+        {
+            let _ = self;
+            true
+        }
+        #[cfg(not(feature = "all-stemmers"))]
+        {
+            matches!(self, Self::English | Self::None)
+        }
+    }
+}
+
 /// The settings of an index.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(try_from = "Settings")]
@@ -87,6 +102,12 @@ impl TryFrom<Settings> for IndexSchema {
                 _ => "the settings are fields, language, synonyms and typed_words_first",
             };
             return Err(format!("unknown setting `{other}`: {now}"));
+        }
+        if !given.language.is_supported() {
+            return Err(format!(
+                "language `{:?}` is not included in the English-only build; use the full build",
+                given.language
+            ));
         }
         Ok(Self {
             fields: given.fields.unwrap_or_default(),

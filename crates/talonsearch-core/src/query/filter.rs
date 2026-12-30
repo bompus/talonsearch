@@ -126,8 +126,8 @@ fn build_built_in_bitmap<'a>(
     }
 
     let mut acc = if !borrowed.is_empty() || !owned_conjuncts.is_empty() {
-        borrowed.sort_unstable_by_key(|bm| bm.len());
-        owned_conjuncts.sort_unstable_by_key(RoaringBitmap::len);
+        crate::sort::unstable_by(&mut borrowed, |a, b| a.len().cmp(&b.len()));
+        crate::sort::unstable_by(&mut owned_conjuncts, |a, b| a.len().cmp(&b.len()));
         let mut a = if borrowed.is_empty() {
             owned_conjuncts.remove(0)
         } else if owned_conjuncts.is_empty() || borrowed[0].len() <= owned_conjuncts[0].len() {
@@ -567,7 +567,7 @@ pub(super) fn top_k_by_ext_id<I: Iterator<Item = u32>>(
             }
         }
         let mut v = heap.into_vec();
-        v.sort_unstable_by_key(|&(ext, _)| ext);
+        crate::sort::unstable_by(&mut v, |a, b| a.0.cmp(&b.0));
         v
     } else {
         // Min-heap holding the `limit` largest `(ext_id, internal_doc)` pairs.
@@ -588,7 +588,7 @@ pub(super) fn top_k_by_ext_id<I: Iterator<Item = u32>>(
             }
         }
         let mut v: Vec<(u64, u32)> = heap.into_iter().map(|r| r.0).collect();
-        v.sort_unstable_by_key(|&(ext, _)| std::cmp::Reverse(ext));
+        crate::sort::unstable_by(&mut v, |a, b| b.0.cmp(&a.0));
         v
     }
 }
@@ -692,7 +692,7 @@ pub(super) fn merge_into_opt_facets(
 fn merge_facet_vec<K: Ord>(dst: &mut Vec<(K, u64)>, src: &mut Vec<(K, u64)>, ticks: &Ticks<'_>) {
     dst.append(src);
     // This sort finds the two sorted parts and merges them.
-    dst.sort_by(|a, b| {
+    crate::sort::stable_by(dst, |a, b| {
         ticks.tick(1);
         a.0.cmp(&b.0)
     });

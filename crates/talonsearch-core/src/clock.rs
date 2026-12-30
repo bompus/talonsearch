@@ -107,6 +107,7 @@ impl Clock {
     }
 
     /// `order` with looks at the clock, for a sort on several threads.
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn counted<T, F: Fn(&T, &T) -> Ordering + Sync>(
         &self,
         order: F,
@@ -121,12 +122,29 @@ impl Clock {
         }
     }
 
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn counted<T, F: Fn(&T, &T) -> Ordering + Sync>(
+        &self,
+        order: F,
+    ) -> impl Fn(&T, &T) -> Ordering + Sync + use<'_, T, F> {
+        let _ = self;
+        order
+    }
+
     fn is_running(&self) -> bool {
-        #[cfg(test)]
-        if self.whole.looks.is_some() {
-            return true;
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = self;
+            false
         }
-        self.whole.until.is_some() || matches!(self.until.get(), Some(Some(_)))
+        #[cfg(not(target_family = "wasm"))]
+        {
+            #[cfg(test)]
+            if self.whole.looks.is_some() {
+                return true;
+            }
+            self.whole.until.is_some() || matches!(self.until.get(), Some(Some(_)))
+        }
     }
 
     fn end(&self, stopped: Stopped) -> ! {
@@ -186,6 +204,7 @@ impl Clock {
 
     /// Ends the search when its time is up. The time starts with the first look, which comes so soon that it
     /// makes no difference, and a search too small for a look needs no clock.
+    #[cfg(not(target_family = "wasm"))]
     #[cold]
     #[inline(never)]
     fn look(&self) {
@@ -198,6 +217,12 @@ impl Clock {
                 self.end(Stopped::Time(ms));
             }
         }
+    }
+
+    #[cfg(target_family = "wasm")]
+    #[inline(always)]
+    fn look(&self) {
+        let _ = self;
     }
 }
 
@@ -224,6 +249,7 @@ impl<'a> Ticks<'a> {
     }
 
     /// Goes on by `steps`, and ends the search when its time is up.
+    #[cfg(not(target_family = "wasm"))]
     #[inline]
     pub(crate) fn tick(&self, steps: u32) {
         #[cfg(test)]
@@ -239,7 +265,15 @@ impl<'a> Ticks<'a> {
         }
     }
 
+    /// WebAssembly has no search clock, so tick checks compile away completely.
+    #[cfg(target_family = "wasm")]
+    #[inline(always)]
+    pub(crate) fn tick(&self, _steps: u32) {
+        let _ = self;
+    }
+
     /// Apart from `tick`, which is in the hottest loops.
+    #[cfg(not(target_family = "wasm"))]
     #[cold]
     #[inline(never)]
     fn start_again(&self) {
@@ -250,25 +284,40 @@ impl<'a> Ticks<'a> {
     /// The same in turn `n` of a loop that does very little in each.
     #[inline]
     pub(crate) fn turn(&self, n: usize) {
+        #[cfg(not(target_family = "wasm"))]
         if n % TURNS == TURNS - 1 {
             self.look();
         }
+        #[cfg(target_family = "wasm")]
+        let _ = (self, n);
     }
 
     /// The same with a look at the clock in any case, for work that is long in itself.
+    #[inline]
     pub(crate) fn look(&self) {
+        #[cfg(not(target_family = "wasm"))]
         self.tick(STEPS);
+        #[cfg(target_family = "wasm")]
+        let _ = self;
     }
 
     /// Sorts a list with looks at the clock when it is a long one.
     pub(crate) fn sort<T>(&self, list: &mut [T], order: impl Fn(&T, &T) -> Ordering) {
-        let long = list.len() > LONG;
-        list.sort_unstable_by(|a, b| {
-            if long {
-                self.tick(1);
-            }
-            order(a, b)
-        });
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = self;
+            crate::sort::unstable_by(list, order);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let long = list.len() > LONG;
+            crate::sort::unstable_by(list, |a, b| {
+                if long {
+                    self.tick(1);
+                }
+                order(a, b)
+            });
+        }
     }
 
     /// Puts those before the others that are the first `count` in order, with looks at the clock when the list
@@ -279,13 +328,21 @@ impl<'a> Ticks<'a> {
         count: usize,
         order: impl Fn(&T, &T) -> Ordering,
     ) {
-        let long = list.len() > LONG;
-        list.select_nth_unstable_by(count, |a, b| {
-            if long {
-                self.tick(1);
-            }
-            order(a, b)
-        });
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = self;
+            crate::sort::select_nth_unstable_by(list, count, order);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let long = list.len() > LONG;
+            crate::sort::select_nth_unstable_by(list, count, |a, b| {
+                if long {
+                    self.tick(1);
+                }
+                order(a, b)
+            });
+        }
     }
 
     /// The first `limit` of a list in order, with looks at the clock when it is a long one.

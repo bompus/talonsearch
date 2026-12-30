@@ -75,34 +75,63 @@ fn snowball_algorithm(mode: StemmerMode) -> Option<Algorithm> {
     match mode {
         StemmerMode::English => Some(Algorithm::English),
         StemmerMode::None => None,
+        #[cfg(feature = "all-stemmers")]
         StemmerMode::Arabic => Some(Algorithm::Arabic),
+        #[cfg(feature = "all-stemmers")]
         StemmerMode::Catalan => Some(Algorithm::Catalan),
+        #[cfg(feature = "all-stemmers")]
         StemmerMode::Czech => Some(Algorithm::Czech),
+        #[cfg(feature = "all-stemmers")]
         StemmerMode::Danish => Some(Algorithm::Danish),
         // The other one, `Dutch`, keeps `goed` and `goede` apart, and joins `gezondheid` and `zon`.
+        #[cfg(feature = "all-stemmers")]
         StemmerMode::Dutch => Some(Algorithm::DutchPorter),
+        #[cfg(feature = "all-stemmers")]
         StemmerMode::Estonian => Some(Algorithm::Estonian),
+        #[cfg(feature = "all-stemmers")]
         StemmerMode::Finnish => Some(Algorithm::Finnish),
+        #[cfg(feature = "all-stemmers")]
         StemmerMode::French => Some(Algorithm::French),
+        #[cfg(feature = "all-stemmers")]
         StemmerMode::German => Some(Algorithm::German),
+        #[cfg(feature = "all-stemmers")]
         StemmerMode::Greek => Some(Algorithm::Greek),
+        #[cfg(feature = "all-stemmers")]
         StemmerMode::Hindi => Some(Algorithm::Hindi),
+        #[cfg(feature = "all-stemmers")]
         StemmerMode::Hungarian => Some(Algorithm::Hungarian),
+        #[cfg(feature = "all-stemmers")]
         StemmerMode::Indonesian => Some(Algorithm::Indonesian),
+        #[cfg(feature = "all-stemmers")]
         StemmerMode::Italian => Some(Algorithm::Italian),
+        #[cfg(feature = "all-stemmers")]
         StemmerMode::Lithuanian => Some(Algorithm::Lithuanian),
+        #[cfg(feature = "all-stemmers")]
         StemmerMode::Norwegian => Some(Algorithm::Norwegian),
+        #[cfg(feature = "all-stemmers")]
         StemmerMode::Persian => Some(Algorithm::Persian),
+        #[cfg(feature = "all-stemmers")]
         StemmerMode::Polish => Some(Algorithm::Polish),
+        #[cfg(feature = "all-stemmers")]
         StemmerMode::Portuguese => Some(Algorithm::Portuguese),
+        #[cfg(feature = "all-stemmers")]
         StemmerMode::Romanian => Some(Algorithm::Romanian),
+        #[cfg(feature = "all-stemmers")]
         StemmerMode::Russian => Some(Algorithm::Russian),
+        #[cfg(feature = "all-stemmers")]
         StemmerMode::Serbian => Some(Algorithm::Serbian),
+        #[cfg(feature = "all-stemmers")]
         StemmerMode::Spanish => Some(Algorithm::Spanish),
+        #[cfg(feature = "all-stemmers")]
         StemmerMode::Swedish => Some(Algorithm::Swedish),
+        #[cfg(feature = "all-stemmers")]
         StemmerMode::Tamil => Some(Algorithm::Tamil),
+        #[cfg(feature = "all-stemmers")]
         StemmerMode::Turkish => Some(Algorithm::Turkish),
+        #[cfg(feature = "all-stemmers")]
         StemmerMode::Ukrainian => Some(Algorithm::Ukrainian),
+        #[cfg(not(feature = "all-stemmers"))]
+        _ => None,
     }
 }
 

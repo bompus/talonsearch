@@ -91,10 +91,12 @@ enum Command {
     /// Returns once every write that finished before the call survives a power loss.
     Persist {},
     FlushL0 {
+        #[cfg_attr(target_family = "wasm", expect(dead_code, reason = "unused on wasm"))]
         #[serde(default = "default_threads")]
         threads: usize,
     },
     Compact {
+        #[cfg_attr(target_family = "wasm", expect(dead_code, reason = "unused on wasm"))]
         #[serde(default = "default_threads")]
         threads: usize,
     },
@@ -168,6 +170,7 @@ impl Answer {
     fn ok_docs(docs: Mapped<Vec<Option<DocInput>>>) -> Self {
         Self { docs: Some(docs), ..Self::empty_ok() }
     }
+    #[cfg(not(target_family = "wasm"))]
     fn ok_meta(meta: SegmentMeta) -> Self {
         Self { meta: Some(meta), ..Self::empty_ok() }
     }
@@ -389,14 +392,21 @@ fn execute(engine: &TalonEngine, mapper: &DocMapper, cmd: Command) -> Answer {
         Command::GetDocs { ids } => {
             found(engine.get_refs(&ids), |docs| Answer::ok_docs(mapped(engine, docs)))
         }
+        #[cfg(target_family = "wasm")]
+        Command::Persist {} | Command::FlushL0 { .. } | Command::Compact { .. } => {
+            Answer::err("this command is not available in the browser")
+        }
+        #[cfg(not(target_family = "wasm"))]
         Command::Persist {} => match engine.sync_wal() {
             Ok(()) => Answer::empty_ok(),
             Err(e) => Answer::failed(&e),
         },
+        #[cfg(not(target_family = "wasm"))]
         Command::FlushL0 { threads } => match engine.flush_l0(threads.max(1)) {
             Ok(_) => Answer::ok_meta(engine.meta()),
             Err(e) => Answer::failed(&e),
         },
+        #[cfg(not(target_family = "wasm"))]
         Command::Compact { threads } => match engine.compact(threads.max(1)) {
             Ok(meta) => Answer::ok_meta(meta),
             Err(e) => Answer::failed(&e),

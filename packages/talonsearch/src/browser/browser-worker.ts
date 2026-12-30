@@ -51,8 +51,23 @@ function checked(answer: string): Answer {
   return parsed;
 }
 
-async function loadEngine(): Promise<WebAssembly.Module> {
-  const url = new URL("../talonsearch.wasm", import.meta.url);
+function needsAllStemmers(schema: string | undefined): boolean {
+  if (!schema) {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(schema) as { language?: unknown };
+    return (
+      typeof parsed.language === "string" &&
+      parsed.language !== "english" &&
+      parsed.language !== "none"
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function compileWasm(url: URL): Promise<WebAssembly.Module> {
   try {
     return await WebAssembly.compileStreaming(fetch(url));
   } catch {
@@ -65,8 +80,24 @@ async function loadEngine(): Promise<WebAssembly.Module> {
   }
 }
 
+async function loadEngine(allStemmers: boolean): Promise<WebAssembly.Module> {
+  // Keep both `new URL(..., import.meta.url)` literals so bundlers emit both `.wasm` assets.
+  const fullUrl = new URL("../talonsearch.wasm", import.meta.url);
+  if (allStemmers) {
+    return compileWasm(fullUrl);
+  }
+  const enUrl = new URL("../talonsearch-en.wasm", import.meta.url);
+  try {
+    return await compileWasm(enUrl);
+  } catch {
+    // Fall back to the full bundle if the host only serves `talonsearch.wasm`.
+    return compileWasm(fullUrl);
+  }
+}
+
 class Index {
-  readonly #module: WebAssembly.Module;
+  #module: WebAssembly.Module;
+  #allStemmers: boolean;
   readonly #name: string | undefined;
   #schema: string;
   #docs: KeptDocs | undefined;
@@ -83,23 +114,39 @@ class Index {
   #few = FEW;
   readonly #syncs = new Map<number, string[]>();
 
-  constructor(module: WebAssembly.Module, name: string | undefined, schema: string) {
+  constructor(
+    module: WebAssembly.Module,
+    allStemmers: boolean,
+    name: string | undefined,
+    schema: string,
+  ) {
     this.#module = module;
+    this.#allStemmers = allStemmers;
     this.#name = name;
     this.#schema = schema;
   }
 
   static async open(name: string | undefined, schema: string | undefined): Promise<Index> {
-    const module = await loadEngine().catch((e: unknown) => {
+    const allStemmers = needsAllStemmers(schema);
+    const module = await loadEngine(allStemmers).catch((e: unknown) => {
       throw failure("engine_stopped", `the search engine did not start: ${String(e)}`, e);
     });
-    const index = new Index(module, name, schema ?? "");
+    const index = new Index(module, allStemmers, name, schema ?? "");
     // Before anything is kept, as it checks the schema.
     index.#engine = new WasmEngine(module, index.#schema);
     if (name !== undefined) {
       await index.#openKept(name, schema);
     }
     return index;
+  }
+
+  async #ensureModuleForSchema(schema: string): Promise<void> {
+    if (!this.#allStemmers && needsAllStemmers(schema)) {
+      this.#module = await loadEngine(true).catch((e: unknown) => {
+        throw failure("engine_stopped", `the search engine did not start: ${String(e)}`, e);
+      });
+      this.#allStemmers = true;
+    }
   }
 
   async #openKept(name: string, schema: string | undefined): Promise<void> {
@@ -113,6 +160,7 @@ class Index {
     });
     this.#docs = docs;
     this.#schema = schema ?? about.schema;
+    await this.#ensureModuleForSchema(this.#schema);
     this.#others = new BroadcastChannel(`talonsearch:${name}`);
     this.#others.onmessage = () => this.#follow();
     await this.#inTurn(async () => {
@@ -396,7 +444,10 @@ class Index {
           `another tab has opened \`${this.#name}\` with other settings; load this page again`,
         );
       }
-      engine ??= new WasmEngine(this.#module, this.#schema);
+      if (!engine) {
+        await this.#ensureModuleForSchema(this.#schema);
+        engine = new WasmEngine(this.#module, this.#schema);
+      }
       for (const command of commands) {
         const answer = engine.run(command);
         try {

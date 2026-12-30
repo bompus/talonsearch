@@ -106,7 +106,10 @@ pub fn open_or_create(path: &Path) -> io::Result<File> {
                 return Err(io::Error::new(ErrorKind::InvalidData, why));
             }
             Ok(_) => {
+                #[cfg(unix)]
                 let mut options = options.clone();
+                #[cfg(not(unix))]
+                let options = options.clone();
                 // Nor through one that has taken its place since.
                 #[cfg(unix)]
                 std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);

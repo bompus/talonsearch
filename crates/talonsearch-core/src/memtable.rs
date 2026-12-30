@@ -1458,8 +1458,14 @@ impl L0Memtable {
                 push_wal_doc(&mut frames, &doc, if left > 0 { WAL_MORE } else { 0 })?;
                 group.add(doc)?;
             }
-            Ok((frames, group.finish()))
+            Ok::<_, std::io::Error>((frames, group.finish()))
         };
+        #[cfg(target_family = "wasm")]
+        let (mut frames, mut groups) = {
+            let (frames, group) = prepare(docs, 0)?;
+            (frames, vec![group])
+        };
+        #[cfg(not(target_family = "wasm"))]
         let (mut frames, mut groups) = if docs.len() >= 64 {
             // The threads of a pool that ends, as `FillThreads` do, keep nothing.
             if rayon::current_thread_index().is_none() {
@@ -1714,7 +1720,7 @@ impl L0Memtable {
                     found.extend(list.iter().filter_map(scored));
                 }
                 // Keeps the order of the words, because the last bits of a sum depend on it.
-                found.sort_by_key(|&(place, _)| place);
+                crate::sort::stable_by(&mut found, |a, b| a.0.cmp(&b.0));
                 for of_doc in found.chunk_by(|a, b| a.0 == b.0) {
                     hit(of_doc[0].0, of_doc.iter().map(|f| f.1).sum(), of_doc.len());
                 }
@@ -2243,7 +2249,7 @@ impl Page {
     fn cut(&mut self) {
         if self.hits.len() > self.limit {
             let mut hits = std::mem::take(&mut self.hits);
-            hits.select_nth_unstable_by(self.limit, |a, b| self.order(a, b));
+            crate::sort::select_nth_unstable_by(&mut hits, self.limit, |a, b| self.order(a, b));
             hits.truncate(self.limit);
             self.hits = hits;
         }
@@ -2252,7 +2258,7 @@ impl Page {
     pub(crate) fn finish(mut self) -> Vec<L0Hit> {
         self.cut();
         let mut hits = std::mem::take(&mut self.hits);
-        hits.sort_by(|a, b| self.order(a, b));
+        crate::sort::stable_by(&mut hits, |a, b| self.order(a, b));
         hits.into_iter().map(|(hit, _)| hit).collect()
     }
 }

@@ -395,6 +395,7 @@ enum Lists<'a, L> {
         best: bool,
         near: Option<Near<L>>,
     },
+    #[cfg(not(target_family = "wasm"))]
     Stretches(Stretches<'a>),
     Cut(CutPhrase<'a, L>),
     /// Every word must be there. `order` has the rarest first, and a word of a phrase that is there twice
@@ -450,7 +451,7 @@ fn open_plan<'a, L>(
         let mut out: Vec<Opened<'a, L>> = list.iter().map(|p| open_plan(p, can, open)).collect();
         let nothing = out.iter().any(|n| matches!(n.0, Node::Nothing));
         out.retain(|n| !matches!(n.0, Node::Nothing));
-        out.sort_by_key(|n| n.1);
+        crate::sort::stable_by(&mut out, |a, b| a.1.cmp(&b.1));
         let cost = out.iter().fold(0u64, |sum, n| sum.saturating_add(n.1));
         let least = out.first().map_or(0, |n| n.1);
         (out.into_iter().map(|n| n.0).collect::<Vec<_>>(), nothing, least, cost)
@@ -607,6 +608,7 @@ impl<'a> Reader<'a> {
                 Lists::Open { lists, .. } => {
                     lists.iter_mut().map(|l| l.seek(from)).min().unwrap_or(u32::MAX)
                 }
+                #[cfg(not(target_family = "wasm"))]
                 Lists::Stretches(s) => s.next_doc(from),
                 Lists::Cut(phrase) => phrase.next_doc(from),
                 Lists::Every { lists, order, .. } => {
@@ -645,6 +647,7 @@ impl<'a> Reader<'a> {
                     let (sum, bonus) = most_together(lists, base, last);
                     sum + near.as_ref().map_or(0.0, |n| f64::from(n.unit) * bonus)
                 }
+                #[cfg(not(target_family = "wasm"))]
                 Lists::Stretches(s) => s.top,
                 Lists::Cut(phrase) => phrase.top(),
                 Lists::Every { cut_top: Some(top), .. } => *top,
@@ -701,6 +704,7 @@ impl<'a> Reader<'a> {
                     out.give(slot, whole_score(score));
                 });
             }
+            #[cfg(not(target_family = "wasm"))]
             Node::Part { lists: Lists::Stretches(all), weigh } => {
                 all.read(base, *weigh, &mut self.places, self.ticks);
                 let first = (base - all.start) as usize;
@@ -1105,7 +1109,7 @@ fn open_cut_phrase<'a, L: List, W: Eq + Hash>(
     }
     let slots = opened;
     let mut order: Vec<usize> = (0..slots.len()).filter(|&i| same[i] == i).collect();
-    order.sort_by_key(|&i| docs[i]);
+    crate::sort::stable_by(&mut order, |&a, &b| docs[a].cmp(&docs[b]));
     // It reads every list of a stretch at once.
     let cost = order.iter().map(|&i| docs[i]).sum();
     // When each end stands for just one word, intersect the lists directly. This avoids
@@ -1135,6 +1139,7 @@ fn first_of_same(stems: &[String]) -> Vec<usize> {
 }
 
 /// Opens the lists of a part in one segment.
+#[cfg(not(target_family = "wasm"))]
 fn open_on_disk<'a>(
     seg: &'a MmapSegment,
     at: usize,
@@ -1253,7 +1258,7 @@ fn open_in_memory<'a>(table: &'a L0Part<'a>, part: &'a Part) -> Opened<'a, InMem
     }
     let same = first_of_same(&part.stems);
     let mut order: Vec<usize> = (0..lists.len()).filter(|&i| same[i] == i).collect();
-    order.sort_by_key(|&i| lists[i].rest.len());
+    crate::sort::stable_by(&mut order, |&a, &b| lists[a].rest.len().cmp(&lists[b].rest.len()));
     let slop = if let Look::Phrase { slop } = part.look { Some(slop) } else { None };
     let places = vec![Vec::new(); if slop.is_some() { lists.len() } else { 0 }];
     (
@@ -1281,6 +1286,7 @@ fn window_of(docs: impl Iterator<Item = u32>, base: u32) -> SlotSet {
 
 /// The best matches of one segment, and how many there are.
 #[expect(clippy::too_many_arguments, reason = "as every scorer of a segment")]
+#[cfg(not(target_family = "wasm"))]
 pub(super) fn search_segment(
     seg: &MmapSegment,
     at: usize,
@@ -1424,32 +1430,36 @@ pub(super) fn left_out(
         similar: None,
     };
     let plan = planner.plan(search, &mut Vec::new());
-    let of_segment = |(at, seg): (usize, &Arc<MmapSegment>)| {
-        if seg.meta.doc_count == 0 {
-            return RoaringBitmap::new();
-        }
-        let ticks = &Ticks::new(clock);
-        let (start, mut left) = (Cutoff { at_start: 0.0, live: None, ticks }, None);
-        let all = SegmentTombstones::default();
-        search_segment(
-            seg,
-            at,
-            &plan,
-            SortBy::IdAsc,
-            None,
-            None,
-            &all,
-            1,
-            start,
-            true,
-            Some(&mut left),
-        );
-        let mut out = RoaringBitmap::new();
-        out.insert_range(0..seg.meta.doc_count);
-        out - left.unwrap_or_default()
+    #[cfg(target_family = "wasm")]
+    let in_segments = Vec::new();
+    #[cfg(not(target_family = "wasm"))]
+    let in_segments = {
+        let of_segment = |(at, seg): (usize, &Arc<MmapSegment>)| {
+            if seg.meta.doc_count == 0 {
+                return RoaringBitmap::new();
+            }
+            let ticks = &Ticks::new(clock);
+            let (start, mut left) = (Cutoff { at_start: 0.0, live: None, ticks }, None);
+            let all = SegmentTombstones::default();
+            search_segment(
+                seg,
+                at,
+                &plan,
+                SortBy::IdAsc,
+                None,
+                None,
+                &all,
+                1,
+                start,
+                true,
+                Some(&mut left),
+            );
+            let mut out = RoaringBitmap::new();
+            out.insert_range(0..seg.meta.doc_count);
+            out - left.unwrap_or_default()
+        };
+        segments.par_iter().enumerate().map(|x| clock.thread(|| of_segment(x))).collect()
     };
-    let in_segments =
-        segments.par_iter().enumerate().map(|x| clock.thread(|| of_segment(x))).collect();
     let of_table = |t: &L0Part<'_>| t.base..t.base + t.docs.len() as u32;
     let mut in_memory: FxHashSet<u32> = l0.read().iter().flat_map(of_table).collect();
     let (filter, nothing) = (FilterSpec::default(), L0Exclude::Stems(&[]));
@@ -1522,13 +1532,18 @@ pub(super) fn score_parts(
     let mut reader = Reader::new(&ticks, Vec::new());
     let tables = l0.read();
     for hits in order.chunk_by(|&a, &b| page[a].seg_idx == page[b].seg_idx) {
-        let at = page[hits[0]].seg_idx;
-        if let Some(seg) = segments.get(at) {
-            let nodes = parts.iter().map(|p| open_on_disk(seg, at, p, &Shared::default()).0);
-            let hits = hits.iter().map(|&i| (page[i].internal_doc, i));
-            reader.score_each(nodes.collect(), hits.collect(), &mut scores);
-            continue;
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let at = page[hits[0]].seg_idx;
+            if let Some(seg) = segments.get(at) {
+                let nodes = parts.iter().map(|p| open_on_disk(seg, at, p, &Shared::default()).0);
+                let hits = hits.iter().map(|&i| (page[i].internal_doc, i));
+                reader.score_each(nodes.collect(), hits.collect(), &mut scores);
+                continue;
+            }
         }
+        #[cfg(target_family = "wasm")]
+        let _ = segments;
         for table in tables.iter() {
             let places = table.base..table.base + table.docs.len() as u32;
             let nodes = parts.iter().map(|p| open_in_memory(table, p).0);

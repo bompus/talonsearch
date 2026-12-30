@@ -24,7 +24,7 @@ const root = join(here, "../..");
 await Bun.$`bash scripts/build-wasm.sh`.cwd(root);
 
 mkdirSync(out, { recursive: true });
-const wasm = await Bun.file(join(root, "packages/talonsearch/dist/talonsearch.wasm")).bytes();
+const wasm = await Bun.file(join(root, "packages/talonsearch/dist/talonsearch-en.wasm")).bytes();
 const engine = new Engine(new WebAssembly.Module(wasm));
 engine.open(products.schema, products.docs);
 const answer = ask(

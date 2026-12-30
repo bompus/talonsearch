@@ -16,6 +16,12 @@
 //! assert_eq!(res.hits[0].id, 1);
 //! # Ok::<(), std::io::Error>(())
 //! ```
+// On wasm32, TalonEngine runs strictly in memory (no disk segments, WAL, SHM, or Rayon),
+// so disk/segment helpers and parallel branches are intentionally gated out for LTO stripping.
+#![cfg_attr(
+    target_family = "wasm",
+    allow(dead_code, unused_imports, unused_variables, unused_assignments, unused_mut)
+)]
 
 /// Writes a line to stderr, like `eprintln!`, but goes on when that fails. `eprintln!` ends the thread
 /// then, as on a full disk or when the program that read the lines is gone. A server would take no more
@@ -70,6 +76,7 @@ pub mod segment;
 mod several;
 pub mod shm;
 mod snippet;
+mod sort;
 mod source;
 mod synonyms;
 #[cfg(test)]
@@ -122,6 +129,7 @@ pub const BUILD_INFO_JSON_Z: &str = concat!(
 );
 
 pub use crate::answer::write_answer;
+#[cfg(not(target_family = "wasm"))]
 pub use crate::block_zstd::frames::{unpack_frames, FramePacker};
 pub use crate::body::{CompleteBody, SearchBody};
 pub use crate::checked::is_damaged;
@@ -1181,9 +1189,33 @@ impl TalonEngine {
 }
 
 impl EngineSnapshot {
+    #[inline]
+    pub(crate) fn segments(&self) -> &[Arc<MmapSegment>] {
+        #[cfg(target_family = "wasm")]
+        {
+            &[]
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            &self.segments
+        }
+    }
+
+    #[inline]
+    pub(crate) fn tombstones(&self) -> &[SegmentTombstones] {
+        #[cfg(target_family = "wasm")]
+        {
+            &[]
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            &self.tombstones
+        }
+    }
+
     /// Checks the IDs of all documents on disk. Comes before every write, which must not stop halfway.
     fn check_ids(&self) -> std::io::Result<()> {
-        self.segments.iter().try_for_each(|seg| seg.check_ids())
+        self.segments().iter().try_for_each(|seg| seg.check_ids())
     }
 }
 
@@ -1415,6 +1447,9 @@ impl EngineCore {
     /// Returns once every write that finished before the call survives a power loss. Writes and
     /// searches go on meanwhile.
     pub fn sync_wal(&self) -> std::io::Result<()> {
+        if cfg!(target_family = "wasm") {
+            return Ok(());
+        }
         self.ensure_writable()?;
         #[cfg(test)]
         if maintenance::tests::fail_this_sync() {
@@ -1512,7 +1547,7 @@ impl EngineCore {
         IndexSizes {
             documents: s.meta.doc_count as usize + memory_documents,
             memory_documents,
-            segments: s.segments.len(),
+            segments: s.segments().len(),
         }
     }
 
@@ -1578,7 +1613,7 @@ impl EngineCore {
             // In the order of the stored blocks, so that each is unpacked once.
             stored.sort_unstable();
             for (segment, internal, place) in stored {
-                if !take(place, Some(s.segments[segment].get_doc_by_internal_id(internal)?)) {
+                if !take(place, Some(s.segments()[segment].get_doc_by_internal_id(internal)?)) {
                     return Ok(());
                 }
             }
@@ -1591,12 +1626,12 @@ impl EngineCore {
             return Ok(Some(doc));
         }
         let found = Self::find_in_segments(s, id);
-        found.map(|(seg, internal)| s.segments[seg].get_doc_by_internal_id(internal)).transpose()
+        found.map(|(seg, internal)| s.segments()[seg].get_doc_by_internal_id(internal)).transpose()
     }
 
     /// The newest segment that holds a live document with this ID, and its place there.
     fn find_in_segments(s: &EngineSnapshot, id: u64) -> Option<(usize, u32)> {
-        s.segments.iter().zip(&s.tombstones).enumerate().rev().find_map(|(i, (seg, dead))| {
+        s.segments().iter().zip(s.tombstones()).enumerate().rev().find_map(|(i, (seg, dead))| {
             let internal = seg.find_internal_id_by_ext_id(id)?;
             (!dead.contains(internal)).then_some((i, internal))
         })
@@ -1608,6 +1643,9 @@ impl EngineCore {
 
     /// Fast ~1 ns check for `read_only_live` readers against `state.shm`.
     fn maybe_refresh_reader(&self) -> std::io::Result<()> {
+        if cfg!(target_family = "wasm") {
+            return Ok(());
+        }
         let Some(ref shm) = self.shm_reader else {
             return Ok(());
         };
@@ -1667,6 +1705,18 @@ impl EngineCore {
     }
 
     fn store_wal_snapshot(&self, cur: &EngineSnapshot, new_off: u64, tombstone_ids: &[u64]) {
+        if cfg!(target_family = "wasm") {
+            self.snap.store(Arc::new(EngineSnapshot {
+                generation: cur.generation,
+                wal_offset: new_off,
+                manifest_segments: Vec::new(),
+                segments: Vec::new(),
+                tombstones: Vec::new(),
+                l0: Arc::new(cur.l0.newest()),
+                meta: cur.meta.clone(),
+            }));
+            return;
+        }
         let mut next_ts: Vec<SegmentTombstones> = Vec::with_capacity(cur.tombstones.len());
         let mut any_changed = false;
         for (seg, existing) in cur.segments.iter().zip(&cur.tombstones) {
@@ -1700,6 +1750,9 @@ impl EngineCore {
     }
 
     fn ensure_writable(&self) -> std::io::Result<()> {
+        if cfg!(target_family = "wasm") {
+            return Ok(());
+        }
         if self.shm_reader.is_some() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -1722,6 +1775,7 @@ impl EngineCore {
 
     fn publish_wal_mutation(&self, cur: &EngineSnapshot, new_off: u64, tombstone_ids: &[u64]) {
         self.store_wal_snapshot(cur, new_off, tombstone_ids);
+        #[cfg(not(target_family = "wasm"))]
         if let Some(ref shm) = self.shm_writer {
             shm.publish_wal_offset(new_off);
         }
@@ -2170,8 +2224,14 @@ impl EngineCore {
             self.maybe_refresh_reader()?;
             let s = self.snap.load();
             let keys = self.mapper.has_string_ids();
-            let mut resp =
-                execute_search_multi(&s.segments, &s.tombstones, &s.l0, &self.schema, req, keys)?;
+            let mut resp = execute_search_multi(
+                s.segments(),
+                s.tombstones(),
+                &s.l0,
+                &self.schema,
+                req,
+                keys,
+            )?;
             resp.include_private = req.include_private;
             Ok(resp)
         })
@@ -2363,7 +2423,7 @@ impl EngineCore {
             let (schema, limit) = (&target.schema, req.limit.clamp(1, doc::MAX_COMPLETIONS));
             Ok(Completions {
                 completions: query::complete(
-                    &[query::Part::new(None, &s.segments, &s.tombstones, &s.l0, &req.clock())],
+                    &[query::Part::new(None, s.segments(), s.tombstones(), &s.l0, &req.clock())],
                     schema,
                     &req.q,
                     &req.filter,

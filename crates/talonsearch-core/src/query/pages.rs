@@ -109,7 +109,7 @@ impl fmt::Debug for HitPages {
 }
 
 pub(super) fn all_of<'a>(snap: &'a EngineSnapshot, clock: &'a Clock) -> Part<'a> {
-    Part::new(None, &snap.segments, &snap.tombstones, &snap.l0, clock)
+    Part::new(None, snap.segments(), snap.tombstones(), &snap.l0, clock)
 }
 
 /// The search that finds what `req` does, and the words near those of it.
@@ -272,7 +272,7 @@ impl HitPages {
             }
         }
         let ticks = Ticks::new(&clock);
-        keyed.sort_by(|(a, _), (b, _)| {
+        crate::sort::stable_by(&mut keyed, |(a, _), (b, _)| {
             ticks.tick(1);
             if descending {
                 b.cmp(a)
@@ -454,7 +454,7 @@ impl ById {
             });
             in_memory.extend(wanted.map(|(id, place)| (id, part.base + place)));
         }
-        in_memory.sort_unstable();
+        crate::sort::unstable(&mut in_memory);
         if descending {
             in_memory.reverse();
         }

@@ -2873,7 +2873,10 @@ where
             samples.push(raw_buf.clone());
         }
     }
-    Ok(zstd::dict::from_samples(&samples, 32 * 1024).unwrap_or_default())
+    #[cfg(not(target_family = "wasm"))]
+    return Ok(zstd::dict::from_samples(&samples, 32 * 1024).unwrap_or_default());
+    #[cfg(target_family = "wasm")]
+    return Ok(Vec::new());
 }
 
 /// Trains a 32 KiB docstore Zstd dictionary using up to 96 blocks strided evenly across the file. Also gives the
@@ -2941,7 +2944,10 @@ fn train_docstore_dict_from_jsonl(
         next_anchor = (next_anchor + stride).max(pos);
     }
     let is_enough = samples.len() >= 8;
+    #[cfg(not(target_family = "wasm"))]
     let dict = is_enough.then(|| zstd::dict::from_samples(&samples, 32 * 1024).ok()).flatten();
+    #[cfg(target_family = "wasm")]
+    let dict: Option<Vec<u8>> = None;
     (dict.unwrap_or_default(), names)
 }
 
@@ -2951,15 +2957,23 @@ fn compress_raw_block_into(
     comp_scratch: &mut Vec<u8>,
     out: &mut Vec<u8>,
 ) {
-    let bound = zstd::zstd_safe::compress_bound(raw.len());
-    comp_scratch.clear();
-    comp_scratch.reserve(bound);
-    if packer.pack(raw, comp_scratch) {
-        out.extend_from_slice(comp_scratch);
-        return;
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (packer, raw, comp_scratch, out);
+        unreachable!("zstd is unavailable in wasm")
     }
-    let fallback = zstd::encode_all(raw, 3).unwrap();
-    out.extend_from_slice(&fallback);
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let bound = zstd::zstd_safe::compress_bound(raw.len());
+        comp_scratch.clear();
+        comp_scratch.reserve(bound);
+        if packer.pack(raw, comp_scratch) {
+            out.extend_from_slice(comp_scratch);
+            return;
+        }
+        let fallback = zstd::encode_all(raw, 3).unwrap();
+        out.extend_from_slice(&fallback);
+    }
 }
 
 fn text_bytes(doc: &DocInputBorrowed<'_>) -> usize {
@@ -3199,16 +3213,24 @@ fn write_roaring_binary(
     categories: &mut KeyedMap<String, RoaringBitmap>,
     years: &mut KeyedMap<u32, RoaringBitmap>,
 ) -> io::Result<()> {
-    let mut raw = Vec::with_capacity(64 * 1024);
-    write_roaring_map(&mut raw, tenants)?;
-    write_roaring_map(&mut raw, statuses)?;
-    write_roaring_map(&mut raw, categories)?;
-    write_roaring_map(&mut raw, years)?;
-    let comp = zstd::bulk::compress(&raw, 3)?;
-    let mut out = Vec::with_capacity(4 + comp.len());
-    out.extend_from_slice(&ROARING_ZSTD_MAGIC.to_le_bytes());
-    out.extend_from_slice(&comp);
-    fs::write(path, &out)
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (path, tenants, statuses, categories, years);
+        Err(io::Error::new(io::ErrorKind::Unsupported, "zstd is unavailable in wasm"))
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let mut raw = Vec::with_capacity(64 * 1024);
+        write_roaring_map(&mut raw, tenants)?;
+        write_roaring_map(&mut raw, statuses)?;
+        write_roaring_map(&mut raw, categories)?;
+        write_roaring_map(&mut raw, years)?;
+        let comp = zstd::bulk::compress(&raw, 3)?;
+        let mut out = Vec::with_capacity(4 + comp.len());
+        out.extend_from_slice(&ROARING_ZSTD_MAGIC.to_le_bytes());
+        out.extend_from_slice(&comp);
+        fs::write(path, &out)
+    }
 }
 
 /// Lazily loaded Roaring filter/facet bitmap maps decoded from `roaring.bin` on first use.
@@ -4221,7 +4243,13 @@ impl StoredSegment {
     /// bytes they take then. One that does not say how many is taken for a large one.
     pub(crate) fn unpacked_sizes(&self, block_idx: usize) -> Vec<(Range<usize>, usize)> {
         let size = |packed: &[u8]| {
+            #[cfg(not(target_family = "wasm"))]
             let size = zstd::zstd_safe::get_frame_content_size(packed).ok().flatten();
+            #[cfg(target_family = "wasm")]
+            let size: Option<u64> = {
+                let _ = packed;
+                None
+            };
             size.and_then(|size| usize::try_from(size).ok()).unwrap_or(LARGE_BLOCK)
         };
         let (slots, block) = (self.slots(block_idx), self.packed_block(block_idx).unwrap_or(&[]));

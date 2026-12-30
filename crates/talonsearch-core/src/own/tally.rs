@@ -156,6 +156,12 @@ const MANY: usize = 1 << 20;
 
 /// Sorts on several threads. Never while a table in memory is held: others in the pool may wait for it.
 fn sort_shared(found: &mut [f64], clock: &Clock) {
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = clock;
+        crate::sort::unstable_by(found, f64::total_cmp);
+    }
+    #[cfg(not(target_family = "wasm"))]
     if found.len() > MANY {
         found.par_sort_unstable_by(clock.counted(f64::total_cmp));
     } else if found.len() > 50_000 {
@@ -563,14 +569,13 @@ fn merge_numbers(tallies: &[Tally<'_>], ticks: &Ticks<'_>) -> Keys {
     let mut all: Keys = tallies.iter().flat_map(|tally| &tally.keys).copied().collect();
     // Finds the parts that are in order, and merges them.
     let order = |a: &(f64, u64), b: &(f64, u64)| a.0.total_cmp(&b.0);
-    if all.len() > LONG {
-        all.sort_by(|a, b| {
+    let long = all.len() > LONG;
+    crate::sort::stable_by(&mut all, |a, b| {
+        if long {
             ticks.tick(1);
-            order(a, b)
-        });
-    } else {
-        all.sort_by(order);
-    }
+        }
+        order(a, b)
+    });
     all.dedup_by(|next, kept| {
         let same = next.0.to_bits() == kept.0.to_bits();
         kept.1 += if same { next.1 } else { 0 };
@@ -591,6 +596,11 @@ fn merge_texts<'t>(tallies: &'t [Tally<'_>], clock: &Clock) -> Vec<(&'t [u8], u6
         }
     }
     let order = |a: &(&[u8], u64), b: &(&[u8], u64)| a.0.cmp(b.0);
+    #[cfg(target_family = "wasm")]
+    {
+        crate::sort::stable_by(&mut all, order);
+    }
+    #[cfg(not(target_family = "wasm"))]
     if all.len() > LONG {
         all.par_sort_by(clock.counted(order));
     } else {

@@ -252,7 +252,9 @@ fn new_index(schema: IndexSchema) -> std::io::Result<TalonEngine> {
 /// Only a web page has one in memory.
 #[cfg(not(target_family = "wasm"))]
 fn new_index(schema: IndexSchema) -> std::io::Result<TalonEngine> {
-    let dir = std::env::temp_dir().join(format!("talon_live_example_{}", std::process::id()));
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("talon_live_example_{}_{n}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     TalonEngine::create_empty(&dir, schema)
 }
@@ -330,7 +332,21 @@ mod tests {
             }
         }
         INDEX.set(None);
-        let dir = std::env::temp_dir().join(format!("talon_live_example_{}", std::process::id()));
-        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn non_english_language_respects_all_stemmers_feature() {
+        let answer = ask(open, r#"{"language":"german"}"#);
+        if cfg!(feature = "all-stemmers") {
+            assert_eq!(answer, json!({ "ok": true }));
+            INDEX.set(None);
+        } else {
+            assert_eq!(answer["ok"], json!(false));
+            assert_eq!(answer["code"], json!("invalid_request"));
+            assert!(
+                answer["error"].as_str().unwrap_or("").contains("English-only build"),
+                "{answer}"
+            );
+        }
     }
 }

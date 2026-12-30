@@ -50,11 +50,11 @@ pub(super) struct ScoredMeta {
 impl ScoredMeta {
     /// Keep the original order of equally common terms when adding scores.
     pub(super) fn rarest_first(order: &mut [usize], metas: &[Self]) {
-        order.sort_by_key(|&i| metas[i].meta.df);
+        crate::sort::stable_by(order, |&a, &b| metas[a].meta.df.cmp(&metas[b].meta.df));
     }
 
     pub(super) fn phrase_order(order: &mut [usize], metas: &[Self]) {
-        order.sort_unstable_by_key(|&i| metas[i].meta.df);
+        crate::sort::unstable_by(order, |&a, &b| metas[a].meta.df.cmp(&metas[b].meta.df));
     }
 
     #[inline]
@@ -111,7 +111,9 @@ pub(super) struct ScoredDoc {
 
 impl ScoredDoc {
     pub(super) fn by_score(docs: &mut [Self]) {
-        docs.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.doc_id.cmp(&b.doc_id)));
+        crate::sort::stable_by(docs, |a, b| {
+            b.score.total_cmp(&a.score).then_with(|| a.doc_id.cmp(&b.doc_id))
+        });
     }
 
     #[inline]
@@ -140,7 +142,9 @@ pub(super) struct InternalHit {
 impl InternalHit {
     /// Read the hits of each segment in document order.
     pub(super) fn by_segment(order: &mut [usize], page: &[Self]) {
-        order.sort_unstable_by_key(|&i| (page[i].seg_idx, page[i].internal_doc));
+        crate::sort::unstable_by(order, |&a, &b| {
+            (page[a].seg_idx, page[a].internal_doc).cmp(&(page[b].seg_idx, page[b].internal_doc))
+        });
     }
 
     pub(super) const fn in_memory(h: L0Hit) -> Self {

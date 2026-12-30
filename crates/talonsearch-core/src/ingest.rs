@@ -167,6 +167,9 @@ fn compare_sync_doc(
 /// The IDs of `docs` in ascending order, each with its place in `docs`.
 pub(crate) fn sorted_ids(docs: &[DocInput]) -> Vec<(u64, u32)> {
     let mut ids: Vec<(u64, u32)> = docs.iter().zip(0..).map(|(d, place)| (d.id, place)).collect();
+    #[cfg(target_family = "wasm")]
+    ids.sort_unstable();
+    #[cfg(not(target_family = "wasm"))]
     ids.par_sort_unstable();
     ids
 }
@@ -257,10 +260,14 @@ impl EngineCore {
             return Ok(None);
         }
         if !snap.l0.is_empty() {
+            #[cfg(target_family = "wasm")]
+            docs.iter().try_for_each(|d| same(snap.l0.get_doc(d.id).map(|cur| cur.key), d))?;
+            #[cfg(not(target_family = "wasm"))]
             docs.par_iter().try_for_each(|d| same(snap.l0.get_doc(d.id).map(|cur| cur.key), d))?;
         }
         let ids = sorted_ids(docs);
-        snap.segments.par_iter().zip(&snap.tombstones).try_for_each(|(seg, dead)| {
+        #[cfg(not(target_family = "wasm"))]
+        snap.segments().par_iter().zip(snap.tombstones()).try_for_each(|(seg, dead)| {
             let mut held = Vec::new();
             seg.find_sorted(&ids, |place, internal| {
                 if !dead.contains(internal) {
@@ -497,6 +504,18 @@ impl EngineCore {
             }
         };
         // `None` when unchanged. A document outside the scope belongs to someone else.
+        #[cfg(target_family = "wasm")]
+        let mut changed: Vec<DocInput> = last
+            .into_iter()
+            .filter_map(|d| {
+                let outcome =
+                    prefetched.as_mut().and_then(|m| m.remove(&d.id)).unwrap_or_else(|| {
+                        compare_sync_doc(&d, Self::get_doc_in_snap(&snap, d.id), &scope)
+                    });
+                apply(d, outcome)
+            })
+            .collect::<io::Result<_>>()?;
+        #[cfg(not(target_family = "wasm"))]
         let mut changed: Vec<DocInput> = if total >= 256 {
             last.into_par_iter()
                 .filter_map(|d| {
@@ -647,6 +666,9 @@ impl EngineCore {
 
     /// The caller holds `write_lock`.
     fn record_complete(&self, source: Option<&str>) -> io::Result<()> {
+        if cfg!(target_family = "wasm") {
+            return Ok(());
+        }
         let complete = source.map(str::to_owned);
         let manifest =
             EngineManifest { complete: complete.clone(), ..Self::read_manifest(&self.root_dir)? };
@@ -835,7 +857,7 @@ impl EngineCore {
         let s: &EngineSnapshot = &snap;
         let mut out: Vec<u64> = s.l0.live_ids(scope);
         whole(|| {
-            for (seg, dead) in s.segments.iter().zip(&s.tombstones) {
+            for (seg, dead) in s.segments().iter().zip(s.tombstones()) {
                 seg.check_filter(scope)?;
                 add_live_ids(seg, dead, scope, &mut out);
             }

@@ -202,7 +202,7 @@ fn spelled_from(seg: &MmapSegment, typed: &str, ticks: &Ticks<'_>) -> Vec<(u32, 
             break;
         }
     }
-    terms.sort_unstable();
+    crate::sort::unstable(&mut terms);
     terms.dedup();
     terms.into_iter().map(|tid| (seg.dict().term_meta(tid).df, tid)).collect()
 }
@@ -222,7 +222,7 @@ impl<'a> Words<'a> {
         let mut all = Vec::new();
         if let Some(typed) = spelled.filter(|_| !allowed.is_empty()) {
             all = spelled_from(seg, typed, &Ticks::new(clock));
-            all.sort_unstable_by(|a, b| b.cmp(a));
+            crate::sort::unstable_by(&mut all, |a, b| b.cmp(a));
         } else if !allowed.is_empty() {
             let short = short.iter().filter_map(|stem| seg.dict().lookup_term(stem));
             all.extend(short.map(|(tid, m)| (m.df, tid)));
@@ -232,7 +232,7 @@ impl<'a> Words<'a> {
                 let end = end.min(first.saturating_add(MAX_WORDS));
                 all.extend((first..end).map(|tid| (seg.dict().term_meta(tid).df, tid)));
             }
-            all.sort_unstable_by(|a, b| b.cmp(a));
+            crate::sort::unstable_by(&mut all, |a, b| b.cmp(a));
         }
         Self { at, seg, allowed, all, next: 0, counted: Vec::new(), named: 0, clock }
     }
@@ -272,9 +272,9 @@ impl<'a> Words<'a> {
         let rest = &mut self.counted[self.named..];
         let more = rest.len().min(want.saturating_sub(self.named));
         if more < rest.len() {
-            rest.select_nth_unstable_by(more, |a, b| b.0.total_cmp(&a.0));
+            crate::sort::select_nth_unstable_by(rest, more, |a, b| b.0.total_cmp(&a.0));
         }
-        rest[..more].sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+        crate::sort::unstable_by(&mut rest[..more], |a, b| b.0.total_cmp(&a.0));
         let new = self.named..self.named + more;
         self.named = new.end;
         let mut cache = TermStringCache::default();
@@ -493,6 +493,7 @@ pub(crate) fn complete<'a>(
     filter: &FilterSpec,
     limit: usize,
 ) -> io::Result<Vec<String>> {
+    #[cfg(not(target_family = "wasm"))]
     parts.iter().flat_map(|p| p.segments).try_for_each(|s| s.check_filter(filter))?;
     let Some(clock) = parts.first().map(|p| p.clock) else { return Ok(Vec::new()) };
     if q.len() > MAX_QUERY_BYTES {
@@ -549,37 +550,45 @@ pub(crate) fn complete<'a>(
             .flat_map(|part| part.l0.words(part.clock, |word| word.starts_with(&typed)));
         short = words.map(|word| analyzer.stem_owned(&word)).collect();
     }
-    short.sort_unstable();
+    crate::sort::unstable(&mut short);
     short.dedup();
 
-    let segments: Vec<_> = parts
-        .iter()
-        .enumerate()
-        .flat_map(|(p, part)| {
-            let segments = part.segments.iter().zip(part.tombstones).enumerate();
-            segments.map(move |(s, (seg, deleted))| ((p, s), seg, deleted))
-        })
-        .collect();
+    #[cfg_attr(target_family = "wasm", expect(unused_mut, reason = "no segments on wasm"))]
     let mut want = limit * 2;
-    let start =
-        |&(at, seg, deleted): &((usize, usize), &'a Arc<MmapSegment>, &SegmentTombstones)| {
-            let mut words = Words::new(
-                at,
-                seg,
-                allowed(seg, filter, deleted, &Ticks::new(clock)),
-                &starts,
-                &short,
-                spelled,
-                clock,
-            );
-            let named = words.name(want);
-            (words, named)
+    #[cfg(target_family = "wasm")]
+    let (mut segments, mut named, many): (Vec<Words<'_>>, Vec<Vec<Found>>, bool) =
+        (Vec::new(), Vec::new(), false);
+    #[cfg(not(target_family = "wasm"))]
+    let (mut segments, mut named, many): (Vec<Words<'_>>, Vec<Vec<Found>>, bool) = {
+        let segments: Vec<_> = parts
+            .iter()
+            .enumerate()
+            .flat_map(|(p, part)| {
+                let segments = part.segments.iter().zip(part.tombstones).enumerate();
+                segments.map(move |(s, (seg, deleted))| ((p, s), seg, deleted))
+            })
+            .collect();
+        let start =
+            |&(at, seg, deleted): &((usize, usize), &'a Arc<MmapSegment>, &SegmentTombstones)| {
+                let mut words = Words::new(
+                    at,
+                    seg,
+                    allowed(seg, filter, deleted, &Ticks::new(clock)),
+                    &starts,
+                    &short,
+                    spelled,
+                    clock,
+                );
+                let named = words.name(want);
+                (words, named)
+            };
+        let many = has_work_for_threads(segments.iter().map(|(_, seg, _)| *seg));
+        let (segments, named) = if many {
+            segments.par_iter().map(|x| clock.thread(|| start(x))).unzip()
+        } else {
+            segments.iter().map(start).unzip()
         };
-    let many = has_work_for_threads(segments.iter().map(|(_, seg, _)| *seg));
-    let (mut segments, mut named): (Vec<Words<'_>>, Vec<Vec<Found>>) = if many {
-        segments.par_iter().map(|x| clock.thread(|| start(x))).unzip()
-    } else {
-        segments.iter().map(start).unzip()
+        (segments, named, many)
     };
     let ticks = &Ticks::new(clock);
     let mut all: KeyedMap<String, Known> = KeyedMap::default();
@@ -637,7 +646,7 @@ pub(crate) fn complete<'a>(
             most_left = open[budget..].iter().fold(most_left, |most, word| most.max(word.0));
             open.truncate(budget);
         }
-        open.sort_unstable_by(first);
+        crate::sort::unstable_by(&mut open, first);
         let mut ask = Vec::new();
         for (most, stem, known) in open {
             let is_open = |i: &usize| unnamed[*i] > 0.0 && !known.segments.contains(i);
@@ -656,19 +665,22 @@ pub(crate) fn complete<'a>(
             }
         }
         debug_assert!(counts <= MOST_COUNTS);
-        let count = |(stem, known, left): &mut (&String, &mut Known, Vec<usize>)| {
-            let ticks = Ticks::new(clock);
-            for i in left.drain(..) {
-                ticks.tick(COUNT_STEPS);
-                let (n, places) = segments[i].count(stem);
-                known.segments.push(i);
-                known.add(n, places);
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let count = |(stem, known, left): &mut (&String, &mut Known, Vec<usize>)| {
+                let ticks = Ticks::new(clock);
+                for i in left.drain(..) {
+                    ticks.tick(COUNT_STEPS);
+                    let (n, places) = segments[i].count(stem);
+                    known.segments.push(i);
+                    known.add(n, places);
+                }
+            };
+            if ask.iter().map(|(_, _, left)| left.len()).sum::<usize>() >= PARALLEL_COUNTS {
+                ask.par_iter_mut().for_each(|x| clock.thread(|| count(x)));
+            } else {
+                ask.iter_mut().for_each(count);
             }
-        };
-        if ask.iter().map(|(_, _, left)| left.len()).sum::<usize>() >= PARALLEL_COUNTS {
-            ask.par_iter_mut().for_each(|x| clock.thread(|| count(x)));
-        } else {
-            ask.iter_mut().for_each(count);
         }
 
         let last = most_left == 0.0 || want == MOST_NAMED || counts == MOST_COUNTS;
@@ -683,11 +695,11 @@ pub(crate) fn complete<'a>(
             ticks.select(&mut sure, MOST_NAMED, first);
             sure.truncate(MOST_NAMED);
         }
-        sure.sort_unstable_by(first);
+        crate::sort::unstable_by(&mut sure, first);
         let mut out = Vec::new();
         for (stem, known) in sure {
             let mut places: Vec<_> = known.places.iter().collect();
-            places.sort_by_key(|(nth, _)| *nth);
+            crate::sort::stable_by(&mut places, |a, b| a.0.cmp(&b.0));
             for &&(_, (index, segment, doc)) in places.iter().take(PLACES) {
                 let fits =
                     |known: &KeyedMap<String, u32>| known.keys().any(|w| accents.fit(w) == 0);
@@ -696,6 +708,12 @@ pub(crate) fn complete<'a>(
                 }
                 let ticks = Ticks::new(clock);
                 ticks.look();
+                #[cfg(target_family = "wasm")]
+                let doc = {
+                    let _ = segment;
+                    parts[index].l0.doc_at(doc)
+                };
+                #[cfg(not(target_family = "wasm"))]
                 let doc = match parts[index].segments.get(segment) {
                     Some(segment) => Some(segment.get_doc_by_internal_id(doc)?),
                     None => parts[index].l0.doc_at(doc),
@@ -720,13 +738,21 @@ pub(crate) fn complete<'a>(
         if last || out.len() == limit {
             return Ok(out);
         }
-        want = (want * 4).min(MOST_NAMED);
-        let name = |words: &mut Words<'_>| words.name(want);
-        named = if many {
-            segments.par_iter_mut().map(|x| clock.thread(|| name(x))).collect()
-        } else {
-            segments.iter_mut().map(name).collect()
-        };
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = (want, many, &mut segments);
+            return Ok(out);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            want = (want * 4).min(MOST_NAMED);
+            let name = |words: &mut Words<'_>| words.name(want);
+            named = if many {
+                segments.par_iter_mut().map(|x| clock.thread(|| name(x))).collect()
+            } else {
+                segments.iter_mut().map(name).collect()
+            };
+        }
     }
 }
 

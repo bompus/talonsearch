@@ -2,10 +2,10 @@
 //! (build.rs), else C.
 //! Each reads what the other wrote.
 
-#[cfg(any(test, not(bun_zstd)))]
+#[cfg(all(not(target_family = "wasm"), any(test, not(bun_zstd))))]
 mod c;
 
-#[cfg(bun_zstd)]
+#[cfg(all(not(target_family = "wasm"), bun_zstd))]
 mod bun;
 
 // The targets that `.cargo/config.toml` names, with pointers of 64 bits.
@@ -18,12 +18,55 @@ mod bun;
 #[expect(unsafe_code, reason = "malloc, calloc and free for the C zstd")]
 mod memory;
 
+#[cfg(not(target_family = "wasm"))]
 pub(crate) mod frames;
 
-#[cfg(bun_zstd)]
+#[cfg(all(not(target_family = "wasm"), bun_zstd))]
 pub(crate) use bun::{fill_with as fill, make_room, unpack, Buffer, PackDict, Packer, UnpackDict};
-#[cfg(not(bun_zstd))]
+#[cfg(all(not(target_family = "wasm"), not(bun_zstd)))]
 pub(crate) use c::{fill, make_room, unpack, Buffer, PackDict, Packer, UnpackDict};
+
+#[cfg(target_family = "wasm")]
+mod wasm_stub {
+    use std::marker::PhantomData;
+
+    pub(crate) struct PackDict;
+    impl PackDict {
+        pub(crate) fn new(_bytes: &[u8]) -> Self {
+            unreachable!("zstd is unavailable in wasm")
+        }
+    }
+
+    pub(crate) struct Packer<'a>(PhantomData<&'a PackDict>);
+    impl<'a> Packer<'a> {
+        pub(crate) fn new(_dict: Option<&'a PackDict>) -> Self {
+            unreachable!("zstd is unavailable in wasm")
+        }
+        pub(crate) fn pack(&mut self, _raw: &[u8], _out: &mut Vec<u8>) -> bool {
+            unreachable!("zstd is unavailable in wasm")
+        }
+    }
+
+    pub(crate) struct UnpackDict;
+    impl UnpackDict {
+        pub(crate) fn new(_bytes: &[u8]) -> Self {
+            unreachable!("zstd is unavailable in wasm")
+        }
+    }
+
+    pub(crate) type Buffer = Vec<u8>;
+    pub(crate) fn fill(_out: &mut Buffer, _raw: &[u8]) -> bool {
+        unreachable!("zstd is unavailable in wasm")
+    }
+    pub(crate) fn make_room(_out: &mut Buffer, _room: usize) -> bool {
+        unreachable!("zstd is unavailable in wasm")
+    }
+    pub(crate) fn unpack(_packed: &[u8], _dict: Option<&UnpackDict>, _out: &mut Buffer) -> bool {
+        unreachable!("zstd is unavailable in wasm")
+    }
+}
+#[cfg(target_family = "wasm")]
+pub(crate) use wasm_stub::{fill, make_room, unpack, Buffer, PackDict, Packer, UnpackDict};
 
 /// A `Buffer` with more room is freed after its use, so that no thread keeps the room of a rare large block.
 pub(crate) const KEPT_ROOM: usize = 4 << 20;

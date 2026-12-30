@@ -104,7 +104,7 @@ How long a page needs at the next visit until all kept documents can be found, a
 |    50,000 |         0.46 |        0.58 |       0.47 |            198 |           230 |          230 |
 |   100,000 |         0.86 |        1.07 |       0.94 |            331 |           361 |          382 |
 
-- **Download:** the benchmark build with its JavaScript was 0.76 MB with Brotli and 3.0 MB unpacked. It started in 0.02 to 0.04 s.
+- **Download:** English and `none` indexes automatically load `talonsearch-en.wasm` (`437 KiB` Brotli-11 / `563 KiB` gzip / `1.43 MiB` raw); other stemming languages load `talonsearch.wasm` (`517 KiB` Brotli-11 / `673 KiB` gzip / `1.90 MiB` raw), which also serves as an automatic fallback if only `talonsearch.wasm` is hosted. Compiles in under 10 ms.
 - **Searches** take under 1 ms each at all these sizes, with the way to the worker and back.
 - **The first visit** takes about as long as the next ones, and the download of your documents on top.
 - **More documents:** 500,000 worked in one run, but the next visit took about 5 s and 1 GB of memory. So we suggest 100,000 at most.

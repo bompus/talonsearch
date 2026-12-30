@@ -1,10 +1,17 @@
 #!/usr/bin/env bash
-# Builds the engine for browsers into the TypeScript package, as dist/talonsearch.wasm.
-# It needs clang and `rustup target add wasm32-unknown-unknown`.
+# Builds the browser WebAssembly engines into the TypeScript package:
+# - dist/talonsearch.wasm    (all 28 Snowball stemmer languages)
+# - dist/talonsearch-en.wasm (English and `none` only; smaller download for English sites)
+# Needs `rustup target add wasm32-unknown-unknown`.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 target=wasm32-unknown-unknown
-TALONSEARCH_BUN_ZSTD="" "${CARGO:-cargo}" build --locked --package talonsearch-wasm --target "$target" --profile wasm
+out="${CARGO_TARGET_DIR:-target}/$target/wasm/talonsearch_wasm.wasm"
 mkdir -p packages/talonsearch/dist
-cp "${CARGO_TARGET_DIR:-target}/$target/wasm/talonsearch_wasm.wasm" packages/talonsearch/dist/talonsearch.wasm
+
+TALONSEARCH_BUN_ZSTD="" "${CARGO:-cargo}" build --locked --package talonsearch-wasm --target "$target" --profile wasm
+cp "$out" packages/talonsearch/dist/talonsearch.wasm
+
+TALONSEARCH_BUN_ZSTD="" "${CARGO:-cargo}" build --locked --package talonsearch-wasm --no-default-features --target "$target" --profile wasm
+cp "$out" packages/talonsearch/dist/talonsearch-en.wasm
