@@ -185,10 +185,20 @@ class IndexWorker implements IndexBackend {
   #closed: Error | undefined;
 
   constructor(workerUrl?: string | URL) {
-    this.#worker =
-      workerUrl !== undefined
-        ? new Worker(workerUrl, { type: "module" })
-        : new Worker(new URL("./browser/browser-worker.js", import.meta.url), { type: "module" });
+    try {
+      this.#worker =
+        workerUrl !== undefined
+          ? new Worker(workerUrl, { type: "module" })
+          : new Worker(new URL("./browser/browser-worker.js", import.meta.url), {
+              type: "module",
+            });
+    } catch (e) {
+      const why = e instanceof Error ? e.message : String(e);
+      throw withCode(
+        new Error(`the search worker did not start: ${why}`, { cause: e }),
+        "engine_stopped",
+      );
+    }
     this.#worker.onmessage = ({ data }: MessageEvent<Told>) => {
       const waiting = this.#waiting.get(data.id);
       if (!waiting) {

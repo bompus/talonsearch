@@ -704,6 +704,15 @@ describe.each(wanted)("%s", (name) => {
     expect(await opened(await tab("wasm404"))).toMatch(/^engine_stopped: .*wasm answered with 404/);
     expect(await opened(await tab("fullonly"))).toBe("opened");
     expect(await opened(await tab("untyped"))).toBe("opened");
+    const badWorker = await (
+      await tab()
+    ).evaluate(() =>
+      window.T.createEmpty({ workerUrl: "https://[" }).then(
+        () => "opened",
+        (e: unknown) => `${(e as Failure).code}: ${(e as Failure).message}`,
+      ),
+    );
+    expect(badWorker).toContain("engine_stopped: the search worker did not start:");
     errors.length = 0;
   });
 

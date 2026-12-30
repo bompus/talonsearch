@@ -269,6 +269,36 @@ describe("worker loader options (wasmUrl, workerUrl, wasmModule)", () => {
     c.close();
   });
 
+  test("wraps synchronous new Worker() throws as engine_stopped with cause", async () => {
+    const syntaxErr = new DOMException("Failed to construct 'Worker': invalid URL", "SyntaxError");
+    globalThis.Worker = function ThrowingWorker(url: string | URL) {
+      if (String(url) === "https://[") {
+        throw syntaxErr;
+      }
+      throw new Error("unexpected url");
+    } as unknown as typeof Worker;
+
+    let caught: unknown;
+    try {
+      await TalonBrowserIndex.createEmpty({ workerUrl: "https://[" });
+    } catch (e) {
+      caught = e;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect(caught).toMatchObject({
+      code: "engine_stopped",
+      cause: syntaxErr,
+    });
+    expect((caught as Error).message).toContain("the search worker did not start:");
+
+    await expect(
+      TalonBrowserIndex.openOrCreate("docs", { workerUrl: "https://[" }),
+    ).rejects.toMatchObject({
+      code: "engine_stopped",
+      cause: syntaxErr,
+    });
+  });
+
   test("resolves relative wasmUrl against document.baseURI before location.href in worker and direct modes", async () => {
     installFakeWorker();
     const g = globalThis as Record<string, unknown>;
