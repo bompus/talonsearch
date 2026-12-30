@@ -664,12 +664,19 @@ export function createTalonNodeHandler(
     }
 
     const webRes = await webHandler(webReq);
+    let outBytes: Uint8Array;
+    try {
+      outBytes = new Uint8Array(await webRes.arrayBuffer());
+    } catch (err) {
+      console.error("talonsearch/handler: failed reading response body", err);
+      sendJson(500, INTERNAL_ERROR);
+      return;
+    }
     try {
       res.statusCode = webRes.status;
       webRes.headers.forEach((value, key) => {
         res.setHeader(key, value);
       });
-      const outBytes = new Uint8Array(await webRes.arrayBuffer());
       res.end(outBytes);
     } catch {
       // The client closed the socket before the response finished writing.

@@ -656,6 +656,43 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
       });
       expect(capturedStatus).toBe(400);
       expect(JSON.parse(capturedBody)).toMatchObject({ code: "bad_request" });
+
+      // An authorize Response whose body stream errors must complete with 500 instead of hanging.
+      const erroredAuthHandler = createTalonNodeHandler(index, {
+        authorize: () =>
+          new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.error(new Error("upstream disconnect"));
+              },
+            }),
+            { status: 401 },
+          ),
+      });
+      let authStatus = 0;
+      let authBody = "";
+      let authEnded = false;
+      await erroredAuthHandler(
+        {
+          method: "GET",
+          url: "/search?q=paid",
+          headers: { host: "127.0.0.1" },
+          async *[Symbol.asyncIterator]() {},
+        },
+        {
+          set statusCode(s: number) {
+            authStatus = s;
+          },
+          setHeader() {},
+          end(data?: string | Uint8Array) {
+            authEnded = true;
+            authBody = typeof data === "string" ? data : new TextDecoder().decode(data);
+          },
+        },
+      );
+      expect(authEnded).toBe(true);
+      expect(authStatus).toBe(500);
+      expect(JSON.parse(authBody)).toMatchObject({ code: "internal_error" });
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
