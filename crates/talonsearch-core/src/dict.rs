@@ -428,9 +428,10 @@ impl FrontCodedStrings {
         let max_bytes = max_bytes.min(u32::MAX as usize);
         let start = self.block_offsets[blk] as usize;
         // Fast path: when every term in the block is < 255 bytes, total decoded size is at most
-        // FC_BLOCK * 254 (~8 KiB), so no pre-scan is needed.
-        let needs_scan = self.block_max_len.get(blk).copied().unwrap_or(255) == 255
-            || FC_BLOCK * 254 > max_bytes;
+        // blk_cnt * block_max_len[blk] (<= ~8 KiB), so reserve once up front with no pre-scan.
+        let max_len = self.block_max_len.get(blk).copied().unwrap_or(255);
+        let max_bound = blk_cnt * usize::from(max_len);
+        let needs_scan = max_len == 255 || max_bound > max_bytes;
         if needs_scan {
             let mut scan = start;
             let len0 = read_varint(&self.data, &mut scan) as usize;
@@ -457,12 +458,11 @@ impl FrontCodedStrings {
             if out_bytes.try_reserve(total).is_err() {
                 return false;
             }
+        } else if out_bytes.try_reserve(max_bound).is_err() {
+            return false;
         }
         let mut c = start;
         let len0 = read_varint(&self.data, &mut c) as usize;
-        if !needs_scan && out_bytes.try_reserve(len0).is_err() {
-            return false;
-        }
         out_offsets.push(0);
         out_bytes.extend_from_slice(&self.data[c..c + len0]);
         c += len0;
@@ -472,9 +472,6 @@ impl FrontCodedStrings {
             let shared = read_varint(&self.data, &mut c) as usize;
             let slen = read_varint(&self.data, &mut c) as usize;
             let prev_start = out_offsets[slot - 1] as usize;
-            if !needs_scan && out_bytes.try_reserve(shared + slen).is_err() {
-                return false;
-            }
             out_bytes.extend_from_within(prev_start..prev_start + shared);
             out_bytes.extend_from_slice(&self.data[c..c + slen]);
             c += slen;
