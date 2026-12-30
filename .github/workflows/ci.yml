@@ -60,6 +60,8 @@ jobs:
                 ;;
             esac
             case "$file" in
+              packages/*/README.md)
+                ;;
               crates/*|packages/talonsearch/*|Cargo.toml|Cargo.lock|package.json|bun.lock|scripts/build-wasm.sh|scripts/ensure-native.mjs|.github/workflows/ci.yml)
                 browsers=true
                 ;;
@@ -197,7 +199,7 @@ jobs:
   clients-and-db:
     name: Clients, SQLite, Node-API & Postgres (Linux)
     needs: changes
-    if: ${{ (!github.event.repository.private || github.event_name == 'workflow_dispatch') && needs.changes.outputs.code == 'true' }}
+    if: ${{ (!github.event.repository.private || github.event_name == 'workflow_dispatch') && (needs.changes.outputs.code == 'true' || needs.changes.outputs.browsers == 'true') }}
     # Ubuntu 24.04 (glibc 2.39) matches the mcr.microsoft.com/playwright:*-noble container used by `browsers`.
     runs-on: ubuntu-24.04
     timeout-minutes: 20
