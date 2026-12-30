@@ -213,7 +213,7 @@
   <rect x="570" y="707" width="84.0" height="13" rx="3" fill="#6e7681"/>
   <text x="660.0" y="717.5" font-size="11.5" font-weight="500" fill="#e6edf3">1,091 ms</text>
   <text x="768" y="717.5" text-anchor="end" font-size="11.5" fill="#9198a1">46,227×</text>
-  <text x="16" y="762" font-size="11" fill="#9198a1">Medians of 2 isolated runs (3 for PGroonga), measured 2026-12-29.</text>
+  <text x="16" y="762" font-size="11" fill="#9198a1">Medians of 2 isolated runs (3 for PGroonga), measured 2026-12-22 to 2026-12-29.</text>
   <text x="16" y="776" font-size="11" fill="#9198a1">TalonSearch runs as a server over a Unix socket; SQLite FTS5 runs in process.</text>
   </g>
 </svg>

@@ -213,7 +213,7 @@
   <rect x="570" y="707" width="84.0" height="13" rx="3" fill="#6e7681"/>
   <text x="660.0" y="717.5" font-size="11.5" font-weight="500" fill="#1f2328">94.11 ms</text>
   <text x="768" y="717.5" text-anchor="end" font-size="11.5" fill="#59636e">8,556×</text>
-  <text x="16" y="762" font-size="11" fill="#59636e">Medians of 3 isolated runs, measured 2026-12-29.</text>
+  <text x="16" y="762" font-size="11" fill="#59636e">Medians of 3 isolated runs, measured 2026-12-22 to 2026-12-29.</text>
   <text x="16" y="776" font-size="11" fill="#59636e">TalonSearch runs as a server over a Unix socket; SQLite FTS5 runs in process.</text>
   </g>
 </svg>
