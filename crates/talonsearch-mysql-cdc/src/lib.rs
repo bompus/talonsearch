@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod binlog;
 mod ddl;
 mod values;

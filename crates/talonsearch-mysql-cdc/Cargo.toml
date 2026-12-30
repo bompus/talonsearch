@@ -20,3 +20,4 @@ serde.workspace = true
 serde_json.workspace = true
 talonsearch-cdc-common = { path = "../talonsearch-cdc-common" }
 talonsearch-core = { path = "../talonsearch-core" }
+zeroize.workspace = true

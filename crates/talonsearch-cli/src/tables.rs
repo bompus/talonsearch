@@ -450,7 +450,8 @@ impl Database {
     }
 
     /// Fails when a plain `table` source cannot be followed live, reporting all missing server
-    /// settings, publication/slot issues, and replication rights up front during `talonsearch check`.
+    /// settings, publication/slot issues, replica identity gaps on the document ID column, and
+    /// replication rights up front during `talonsearch check`.
     pub(crate) fn check_live_table(
         &self,
         src: &Source,
@@ -469,6 +470,9 @@ impl Database {
                 column: mapper.id_name().to_owned(),
             })
             .collect();
+        for table in &tables {
+            problems.extend(self.without_identity(table)?);
+        }
         problems.extend(self.missing_rights(src, &tables, published)?);
         if problems.is_empty() {
             Ok(())
@@ -899,5 +903,137 @@ mod tests {
         ]);
         assert_eq!(misses_others_from(&standalone_mariadb, Some(Err(())), || false), None);
         assert!(misses_others_from(&standalone_mariadb, Some(Err(())), || true).is_some());
+    }
+
+    #[test]
+    fn check_live_table_validates_pg_replica_identity_on_mapped_id_column() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+
+        fn encode_data_row(cols: &[&str]) -> Vec<u8> {
+            let mut body = Vec::new();
+            body.extend_from_slice(&(cols.len() as u16).to_be_bytes());
+            for col in cols {
+                body.extend_from_slice(&(col.len() as i32).to_be_bytes());
+                body.extend_from_slice(col.as_bytes());
+            }
+            let mut frame = Vec::with_capacity(5 + body.len());
+            frame.push(b'D');
+            frame.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+            frame.extend_from_slice(&body);
+            frame
+        }
+
+        fn run_check(
+            missing_identity_rows: Vec<(&'static str, &'static str)>,
+        ) -> (io::Result<()>, Vec<String>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let seen_queries = Arc::new(Mutex::new(Vec::new()));
+            let log = Arc::clone(&seen_queries);
+            // `check_live_table` runs 6 queries on PG: wal_level, wrong_slot, is_view, without_identity,
+            // pg_roles, and publication_change (which queries pg_publication + pg_publication_tables).
+            let server = std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    let mut len_buf = [0u8; 4];
+                    if stream.read_exact(&mut len_buf).is_err() {
+                        break;
+                    }
+                    let startup_len = u32::from_be_bytes(len_buf) as usize;
+                    let mut startup = vec![0u8; startup_len.saturating_sub(4)];
+                    stream.read_exact(&mut startup).unwrap();
+                    stream.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").unwrap();
+                    let mut hdr = [0u8; 5];
+                    let mut parsed_sql = String::new();
+                    while stream.read_exact(&mut hdr).is_ok() {
+                        let tag = hdr[0];
+                        let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                        let mut body = vec![0u8; len.saturating_sub(4)];
+                        if !body.is_empty() {
+                            stream.read_exact(&mut body).unwrap();
+                        }
+                        match tag {
+                            b'X' => break,
+                            b'Q' => {
+                                // Used by `SET default_transaction_read_only = on`.
+                                stream.write_all(b"Z\0\0\0\x05I").unwrap();
+                            }
+                            b'P' => {
+                                // Parse: "\0<sql>\0<param_count:u16>"
+                                let after_stmt = body.strip_prefix(&[0]).unwrap_or(&body);
+                                let end = after_stmt
+                                    .iter()
+                                    .position(|&b| b == 0)
+                                    .unwrap_or(after_stmt.len());
+                                parsed_sql =
+                                    String::from_utf8_lossy(&after_stmt[..end]).into_owned();
+                            }
+                            b'S' => {
+                                let sql = std::mem::take(&mut parsed_sql);
+                                if sql == "SELECT '__done__'" {
+                                    stream.write_all(b"Z\0\0\0\x05I").unwrap();
+                                    return;
+                                }
+                                log.lock().unwrap().push(sql.clone());
+                                if sql.contains("pg_settings") {
+                                    stream
+                                        .write_all(&encode_data_row(&["wal_level", "logical"]))
+                                        .unwrap();
+                                } else if sql.contains("relreplident") {
+                                    for &(schema, table) in &missing_identity_rows {
+                                        stream
+                                            .write_all(&encode_data_row(&[schema, table]))
+                                            .unwrap();
+                                    }
+                                } else if sql.contains("pg_roles") {
+                                    stream.write_all(&encode_data_row(&["t"])).unwrap();
+                                } else if sql.contains("pg_publication_tables") {
+                                    stream
+                                        .write_all(&encode_data_row(&["public", "items"]))
+                                        .unwrap();
+                                } else if sql.contains("pg_publication") {
+                                    stream.write_all(&encode_data_row(&["1"])).unwrap();
+                                }
+                                stream.write_all(b"Z\0\0\0\x05I").unwrap();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            });
+
+            let url = format!("postgres://repl@127.0.0.1:{port}/app?sslmode=disable");
+            let db = Database::connect_info(&url).unwrap();
+            let src: Source = serde_json::from_value(json!({
+                "url": url,
+                "table": "items"
+            }))
+            .unwrap();
+            let schema: talonsearch_core::IndexSchema =
+                serde_json::from_value(json!({ "fields": { "slug": "id" } })).unwrap();
+            let mapper = DocMapper::new(&schema);
+            let published = Publishes::default();
+
+            let res = db.check_live_table(&src, &mapper, &published);
+            let _ = db.rows("SELECT '__done__'");
+            server.join().unwrap();
+            let queries = seen_queries.lock().unwrap().clone();
+            (res, queries)
+        }
+
+        let (err, queries) = run_check(vec![("public", "items")]);
+        let msg = err.unwrap_err().to_string();
+        assert!(
+            msg.contains(r#"ALTER TABLE "public"."items" REPLICA IDENTITY FULL"#),
+            "expected replica identity error, got: {msg}"
+        );
+        assert!(
+            queries.iter().any(|q| q.contains("relreplident") && q.contains("a.attname = 'slug'")),
+            "expected replica identity query checking mapped id column 'slug': {queries:?}"
+        );
+
+        let (ok, _) = run_check(Vec::new());
+        assert!(ok.is_ok(), "expected ok when replica identity covers id column: {ok:?}");
     }
 }

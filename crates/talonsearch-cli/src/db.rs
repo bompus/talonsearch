@@ -78,33 +78,33 @@ pub(crate) fn quote_literal(s: &str) -> String {
 impl Database {
     pub(crate) fn connect_info(url: &str) -> io::Result<Self> {
         if url.starts_with("postgres://") || url.starts_with("postgresql://") {
-            let u = pg::parse_pg_url(url)?;
-            let user = u.user.unwrap_or_else(|| "postgres".to_owned());
+            let mut u = pg::parse_pg_url(url)?;
+            let user = u.user.take().unwrap_or_else(|| "postgres".to_owned());
             return Ok(Self::Pg(PgReplConfig {
-                host: u.host.unwrap_or_else(|| "127.0.0.1".to_owned()),
+                host: u.host.take().unwrap_or_else(|| "127.0.0.1".to_owned()),
                 port: u.port.unwrap_or(5432),
-                database: u.database.unwrap_or_else(|| user.clone()),
+                database: u.database.take().unwrap_or_else(|| user.clone()),
                 user,
-                password: u.password,
+                password: u.password.take(),
                 slot: String::new(),
                 publication: String::new(),
                 ssl_mode: u.ssl_mode.unwrap_or(SslMode::Prefer),
-                ssl_root_cert: u.ssl_root_cert,
+                ssl_root_cert: u.ssl_root_cert.take(),
                 expect_server: None,
                 kept: None,
             }));
         }
         if url.starts_with("mysql://") || url.starts_with("mariadb://") {
-            let u = mysql::parse_mysql_url(url)?;
+            let mut u = mysql::parse_mysql_url(url)?;
             return Ok(Self::Mysql(MysqlReplConfig {
-                host: u.host.unwrap_or_else(|| "127.0.0.1".to_owned()),
+                host: u.host.take().unwrap_or_else(|| "127.0.0.1".to_owned()),
                 port: u.port.unwrap_or(3306),
-                user: u.user.unwrap_or_else(|| "root".to_owned()),
-                password: u.password,
-                database: u.database,
+                user: u.user.take().unwrap_or_else(|| "root".to_owned()),
+                password: u.password.take(),
+                database: u.database.take(),
                 server_id: 0,
                 ssl_mode: u.ssl_mode.unwrap_or(SslMode::Prefer),
-                ssl_root_cert: u.ssl_root_cert,
+                ssl_root_cert: u.ssl_root_cert.take(),
                 expect_server: None,
             }));
         }
@@ -137,7 +137,11 @@ impl Database {
     /// one for each, which costs little.
     fn with_kept_session(&self) -> Self {
         match self {
-            Self::Pg(cfg) => Self::Pg(PgReplConfig { kept: Some(Arc::default()), ..cfg.clone() }),
+            Self::Pg(cfg) => {
+                let mut next = cfg.clone();
+                next.kept = Some(Arc::default());
+                Self::Pg(next)
+            }
             Self::Mysql(cfg) => Self::Mysql(cfg.clone()),
         }
     }
@@ -903,15 +907,19 @@ fn follow(
             // takes over, following goes on with the slot that it was followed with.
             let own = standby_slot(&cfg.slot);
             if server.is_standby
-                || pg::slot_position(cfg)?.is_none()
-                    && pg::slot_position(&PgReplConfig { slot: own.clone(), ..cfg.clone() })?
-                        .is_some()
+                || (pg::slot_position(cfg)?.is_none() && {
+                    let mut own_cfg = cfg.clone();
+                    own_cfg.slot.clone_from(&own);
+                    pg::slot_position(&own_cfg)?.is_some()
+                })
             {
                 cfg.slot.clone_from(&own);
             }
             let asked = Database::Pg(cfg.clone());
             let ask = &*cfg;
-            let cfg = &PgReplConfig { kept: None, ..ask.clone() };
+            let mut plain = ask.clone();
+            plain.kept = None;
+            let cfg = &plain;
             let db = Database::Pg(cfg.clone());
             if let Some(why) = asked.wrong_slot(&first.source)? {
                 return Err(fail(why));

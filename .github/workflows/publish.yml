@@ -16,7 +16,9 @@ permissions:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    # Ubuntu 24.04 (glibc 2.39) matches mcr.microsoft.com/playwright:*-noble so target/release/libtalonsearch_ffi.so
+    # built on the runner loads cleanly inside the Playwright container with zero apt installs.
+    runs-on: ubuntu-24.04
     timeout-minutes: 35
     outputs:
       sha256s: ${{ steps.sha256s.outputs.sha256s }}
@@ -90,9 +92,22 @@ jobs:
       - run: rustup target add wasm32-unknown-unknown
       - run: cargo build --release --locked --workspace
       - run: bun run check
-      - run: bun node_modules/playwright-core/cli.js install --with-deps chromium firefox webkit
-      - run: bun run test:browsers
       - run: bun run build:pkg
+      - run: bun run build:wasm
+      - name: Run browser tests across Chromium, Firefox, and WebKit
+        run: |
+          set -euo pipefail
+          bun_bin="$(realpath "$(command -v bun)")"
+          docker run --rm --init --ipc=host \
+            --user "$(id -u):$(id -g)" \
+            --security-opt seccomp=unconfined \
+            -e HOME=/tmp \
+            -e TALONSEARCH_LIB_PATH=/work/target/release/libtalonsearch_ffi.so \
+            -v "$PWD:/work" \
+            -v "$bun_bin:/usr/local/bin/bun:ro" \
+            -w /work \
+            mcr.microsoft.com/playwright:v1.66.1-noble@sha256:6e51ecafc37cbc4a35e851b5610767561f89e7f0de7d2e91032b74a24f854199 \
+            /usr/local/bin/bun test --timeout 60000 packages/talonsearch/browser-test/
       - name: Say what is uploaded
         id: sha256s
         run: |

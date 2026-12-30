@@ -1,5 +1,7 @@
 //! What following PostgreSQL and MySQL has in common: addresses, TLS, saved files, rows and writes.
 
+#![forbid(unsafe_code)]
+
 pub mod followed;
 pub mod net;
 pub mod ops;
@@ -17,6 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use talonsearch_core::own_file::create_anew;
 use talonsearch_core::{default_threads, TalonEngine};
+use zeroize::{Zeroize as _, ZeroizeOnDrop};
 
 /// Tables, each with the index it goes to.
 pub type TableEngines = Vec<(TableMapping, Arc<TalonEngine>)>;
@@ -56,7 +59,7 @@ impl SslMode {
 
 /// Connection options from a `postgres://`, `postgresql://`, `mysql://`, or `mariadb://` URL.
 /// `None` where it does not name one.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Default, PartialEq, Eq)]
 pub struct ParsedDbUrl {
     pub host: Option<String>,
     pub port: Option<u16>,
@@ -66,6 +69,33 @@ pub struct ParsedDbUrl {
     pub ssl_mode: Option<SslMode>,
     pub ssl_root_cert: Option<PathBuf>,
 }
+
+/// Redacts an optional password for `fmt::Debug` output.
+pub fn redact_password(password: &Option<String>) -> Option<&'static str> {
+    password.as_ref().map(|_| "[REDACTED]")
+}
+
+impl std::fmt::Debug for ParsedDbUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParsedDbUrl")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("password", &redact_password(&self.password))
+            .field("database", &self.database)
+            .field("ssl_mode", &self.ssl_mode)
+            .field("ssl_root_cert", &self.ssl_root_cert)
+            .finish()
+    }
+}
+
+impl Drop for ParsedDbUrl {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for ParsedDbUrl {}
 
 /// Decodes `%XX` percent-encoded sequences in a URL component.
 pub fn percent_decode(s: &str) -> String {
@@ -465,5 +495,28 @@ mod tests {
             assert_eq!(fs::read(dir.join("theirs")).unwrap(), b"3");
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn parsed_db_url_redacts_password_in_debug_and_zeroizes_on_drop() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<ParsedDbUrl>();
+
+        let secret = "s3cr3t-db-p@ssw0rd";
+        let parsed = parse_db_url(
+            &format!("postgres://alice:{secret}@db.example.com:5432/app"),
+            &["postgres://"],
+            &["sslmode"],
+            &["sslrootcert"],
+        )
+        .unwrap();
+        let debug = format!("{parsed:?}");
+        assert!(!debug.contains(secret), "debug output leaked password: {debug}");
+        assert!(debug.contains("[REDACTED]"), "debug output missing redaction marker: {debug}");
+
+        let no_pw = ParsedDbUrl::default();
+        let no_pw_debug = format!("{no_pw:?}");
+        assert!(no_pw_debug.contains("password: None"), "{no_pw_debug}");
+        assert!(!no_pw_debug.contains("[REDACTED]"), "{no_pw_debug}");
     }
 }

@@ -2,6 +2,8 @@
 //!
 //! Results go to stdout as JSON. Progress and errors go to stderr.
 
+#![forbid(unsafe_code)]
+
 mod backup;
 mod config;
 mod csv;

@@ -17,6 +17,7 @@ use talonsearch_cdc_common::{
     connect_tcp, default_cdc_threads, is_connection_error, parse_db_url, Column, ColumnKind,
 };
 pub use talonsearch_cdc_common::{ParsedDbUrl as ParsedMysqlUrl, SslMode};
+use zeroize::{Zeroize as _, ZeroizeOnDrop};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// The binlog stores `TIMESTAMP` in UTC, so copied rows must show it in UTC too.
@@ -50,7 +51,7 @@ pub fn parse_mysql_url(url: &str) -> io::Result<ParsedMysqlUrl> {
 }
 
 /// Connection parameters for a MySQL / MariaDB binlog CDC stream.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MysqlReplConfig {
     pub host: String,
     pub port: u16,
@@ -64,6 +65,30 @@ pub struct MysqlReplConfig {
     /// a dropped connection does.
     pub expect_server: Option<String>,
 }
+
+impl std::fmt::Debug for MysqlReplConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MysqlReplConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("password", &talonsearch_cdc_common::redact_password(&self.password))
+            .field("database", &self.database)
+            .field("server_id", &self.server_id)
+            .field("ssl_mode", &self.ssl_mode)
+            .field("ssl_root_cert", &self.ssl_root_cert)
+            .field("expect_server", &self.expect_server)
+            .finish()
+    }
+}
+
+impl Drop for MysqlReplConfig {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for MysqlReplConfig {}
 
 /// Computes SHA-1 digest via `ring` for `mysql_native_password` challenge-response auth.
 pub fn sha1_digest(data: &[u8]) -> [u8; 20] {
@@ -1385,5 +1410,32 @@ mod tests {
 
         drop((proc, eng));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn mysql_repl_config_redacts_password_in_debug_and_zeroizes_on_drop() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<MysqlReplConfig>();
+
+        let secret = "mysql-s3cr3t-p@ss";
+        let mut cfg = MysqlReplConfig {
+            host: "127.0.0.1".into(),
+            port: 3306,
+            user: "repl".into(),
+            password: Some(secret.into()),
+            database: Some("app".into()),
+            server_id: 1,
+            ssl_mode: SslMode::Prefer,
+            ssl_root_cert: None,
+            expect_server: None,
+        };
+        let debug = format!("{cfg:?}");
+        assert!(!debug.contains(secret), "debug output leaked password: {debug}");
+        assert!(debug.contains("[REDACTED]"), "debug output missing redaction marker: {debug}");
+
+        cfg.password = None;
+        let no_pw_debug = format!("{cfg:?}");
+        assert!(no_pw_debug.contains("password: None"), "{no_pw_debug}");
+        assert!(!no_pw_debug.contains("[REDACTED]"), "{no_pw_debug}");
     }
 }

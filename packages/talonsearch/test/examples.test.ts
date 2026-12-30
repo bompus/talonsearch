@@ -13,11 +13,13 @@ import { addressOf } from "./address.ts";
 const ROOT = path.resolve(import.meta.dir, "../../..");
 const RELEASE = path.join(ROOT, "target/release");
 const CLI = path.join(RELEASE, process.platform === "win32" ? "talonsearch.exe" : "talonsearch");
-const ENV = {
+const ENV: NodeJS.ProcessEnv = {
   ...process.env,
+  NO_COLOR: "1",
   TALONSEARCH_LIB_PATH: path.join(RELEASE, nativeLibFilename()),
   PYTHONPATH: path.join(ROOT, "packages/python/src"),
 };
+delete ENV.FORCE_COLOR;
 const ADDRESS = "127.0.0.1:7700";
 const HAS_PYTHON = spawnSync("python3", ["--version"]).status === 0;
 

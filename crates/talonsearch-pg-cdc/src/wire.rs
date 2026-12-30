@@ -22,6 +22,7 @@ use talonsearch_cdc_common::{
 };
 pub use talonsearch_cdc_common::{ParsedDbUrl as ParsedPgUrl, SslMode};
 use talonsearch_core::doc::DocInput;
+use zeroize::{Zeroize as _, ZeroizeOnDrop};
 
 const PG_EPOCH_UNIX_SECS: i64 = 946_684_800;
 const PG_SSL_REQUEST: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
@@ -31,7 +32,7 @@ pub fn parse_pg_url(url: &str) -> io::Result<ParsedPgUrl> {
 }
 
 /// Connection parameters for a PostgreSQL logical-replication stream.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PgReplConfig {
     pub host: String,
     pub port: u16,
@@ -48,6 +49,32 @@ pub struct PgReplConfig {
     /// For questions that follow each other at once. `None` opens a session for each.
     pub kept: Option<Arc<KeptSession>>,
 }
+
+impl std::fmt::Debug for PgReplConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgReplConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("password", &talonsearch_cdc_common::redact_password(&self.password))
+            .field("database", &self.database)
+            .field("slot", &self.slot)
+            .field("publication", &self.publication)
+            .field("ssl_mode", &self.ssl_mode)
+            .field("ssl_root_cert", &self.ssl_root_cert)
+            .field("expect_server", &self.expect_server)
+            .field("kept", &self.kept)
+            .finish()
+    }
+}
+
+impl Drop for PgReplConfig {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for PgReplConfig {}
 
 /// A read-only session that is open for the next question. A session is with one server all the time, which
 /// was checked when it was opened.
@@ -1560,7 +1587,11 @@ mod tests {
         });
         let host = on.to_string();
         let password = Some("secret".to_owned());
-        let cfg = PgReplConfig { host, port, password, ssl_mode, ..silent_after(0) };
+        let mut cfg = silent_after(0);
+        cfg.host = host;
+        cfg.port = port;
+        cfg.password = password;
+        cfg.ssl_mode = ssl_mode;
         (connect_pg(&cfg, false).unwrap_err(), server.join().unwrap())
     }
 
@@ -1688,5 +1719,34 @@ mod tests {
         assert_eq!(u.database.as_deref(), Some("prod"));
         assert_eq!(u.ssl_mode, Some(SslMode::Require));
         assert_eq!(u.ssl_root_cert.as_deref(), Some(Path::new("/etc/ca.pem")));
+    }
+
+    #[test]
+    fn pg_repl_config_redacts_password_in_debug_and_zeroizes_on_drop() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<PgReplConfig>();
+
+        let secret = "pg-s3cr3t-p@ss";
+        let mut cfg = PgReplConfig {
+            host: "127.0.0.1".into(),
+            port: 5432,
+            user: "repl".into(),
+            password: Some(secret.into()),
+            database: "app".into(),
+            slot: "s".into(),
+            publication: "p".into(),
+            ssl_mode: SslMode::Prefer,
+            ssl_root_cert: None,
+            expect_server: None,
+            kept: None,
+        };
+        let debug = format!("{cfg:?}");
+        assert!(!debug.contains(secret), "debug output leaked password: {debug}");
+        assert!(debug.contains("[REDACTED]"), "debug output missing redaction marker: {debug}");
+
+        cfg.password = None;
+        let no_pw_debug = format!("{cfg:?}");
+        assert!(no_pw_debug.contains("password: None"), "{no_pw_debug}");
+        assert!(!no_pw_debug.contains("[REDACTED]"), "{no_pw_debug}");
     }
 }
