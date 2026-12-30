@@ -338,9 +338,9 @@ jobs:
           path: ${{ runner.temp }}/built
       - name: Make the package folders
         env:
-          SHA256S: >-
-            ${{ needs.verify.outputs.sha256s }} ${{ needs.build-wasm.outputs.sha256s }}
-            ${{ toJSON(needs.build-native.outputs) }}
+          SHA256S_VERIFY: ${{ needs.verify.outputs.sha256s }}
+          SHA256S_WASM: ${{ needs.build-wasm.outputs.sha256s }}
+          SHA256S_NATIVE: ${{ toJSON(needs.build-native.outputs) }}
         run: node scripts/take-built.ts npm "$RUNNER_TEMP/built" staged
       # The native packages come first, because `talonsearch` depends on them. A rerun after a partial
       # failure skips what is already published.
@@ -494,7 +494,9 @@ jobs:
           path: ${{ runner.temp }}/built
       - name: Take the release files
         env:
-          SHA256S: ${{ toJSON(needs.build-native.outputs) }} ${{ needs.build-android.outputs.sha256s }} ${{ needs.build-wheels.outputs.sha256s }}
+          SHA256S_NATIVE: ${{ toJSON(needs.build-native.outputs) }}
+          SHA256S_ANDROID: ${{ needs.build-android.outputs.sha256s }}
+          SHA256S_WHEELS: ${{ needs.build-wheels.outputs.sha256s }}
         run: node scripts/take-built.ts release "$RUNNER_TEMP/built" staged
       - name: Create GitHub Release with SHA256SUMS
         env:

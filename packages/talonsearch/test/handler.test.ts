@@ -613,6 +613,49 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
       expect(r2.status).toBe(200);
       const d2 = (await r2.json()) as SearchResponse;
       expect(d2.hits.map((h) => h.id)).toEqual([1]);
+
+      // Fetch-forbidden methods like TRACE must return 405 without rejecting.
+      const traceRes = await new Promise<{ status: number; body: string }>((resolve, reject) => {
+        const req = http.request(
+          { host: "127.0.0.1", port, method: "TRACE", path: "/search?q=paid" },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (c: Buffer) => chunks.push(c));
+            res.on("end", () =>
+              resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString() }),
+            );
+          },
+        );
+        req.on("error", reject);
+        req.end();
+      });
+      expect(traceRes.status).toBe(405);
+      expect(JSON.parse(traceRes.body)).toMatchObject({ code: "method_not_allowed" });
+
+      // Stream errors while reading a POST body must not reject the handler promise.
+      const failingReq = {
+        method: "POST",
+        url: "/search",
+        headers: { host: "127.0.0.1" },
+        [Symbol.asyncIterator]() {
+          return {
+            next: () => Promise.reject(new Error("aborted")),
+          };
+        },
+      };
+      let capturedStatus = 0;
+      let capturedBody = "";
+      await nodeHandler(failingReq, {
+        set statusCode(s: number) {
+          capturedStatus = s;
+        },
+        setHeader() {},
+        end(data?: string | Uint8Array) {
+          capturedBody = typeof data === "string" ? data : new TextDecoder().decode(data);
+        },
+      });
+      expect(capturedStatus).toBe(400);
+      expect(JSON.parse(capturedBody)).toMatchObject({ code: "bad_request" });
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

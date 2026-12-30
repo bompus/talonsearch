@@ -702,13 +702,16 @@ final class TalonNativeIndex
             $candidates[] = $releaseSibling;
         }
         $home = getenv('HOME');
-        $workspaceRelease = dirname(__DIR__, 3) . '/target/release/' . $fileName;
-        $workspaceDebug = dirname(__DIR__, 3) . '/target/debug/' . $fileName;
-        if (is_file($workspaceRelease)) {
-            $candidates[] = $workspaceRelease;
-        }
-        if (is_file($workspaceDebug)) {
-            $candidates[] = $workspaceDebug;
+        $workspaceRoot = dirname(__DIR__, 3);
+        if (is_file($workspaceRoot . '/Cargo.toml') && is_file($workspaceRoot . '/crates/talonsearch-ffi/Cargo.toml')) {
+            $workspaceRelease = $workspaceRoot . '/target/release/' . $fileName;
+            $workspaceDebug = $workspaceRoot . '/target/debug/' . $fileName;
+            if (is_file($workspaceRelease)) {
+                $candidates[] = $workspaceRelease;
+            }
+            if (is_file($workspaceDebug)) {
+                $candidates[] = $workspaceDebug;
+            }
         }
         if (is_string($home) && $home !== '') {
             $candidates[] = rtrim($home, '/') . '/.local/share/talonsearch/current/lib/' . $fileName;

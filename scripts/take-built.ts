@@ -58,13 +58,56 @@ if (!what || !KINDS.includes(what) || !built || !out) {
 }
 
 const digests = new Map<string, string>();
-for (const [, digest = "", file = ""] of (process.env["SHA256S"] ?? "").matchAll(
-  /([0-9a-f]{64})\s+([\w./+-]+)/g,
-)) {
-  if ((digests.get(file) ?? digest) !== digest) {
-    throw new Error(`SHA256S has two digests for ${file}`);
+function addDigestLines(sourceName: string, raw: string): void {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return;
   }
-  digests.set(file, digest);
+  const tokens = trimmed.split(/\s+/);
+  if (tokens.length % 2 !== 0) {
+    throw new Error(`${sourceName} has an unpaired token`);
+  }
+  for (let i = 0; i < tokens.length; i += 2) {
+    const digest = tokens[i] ?? "";
+    const file = tokens[i + 1] ?? "";
+    if (!/^[0-9a-f]{64}$/.test(digest)) {
+      throw new Error(`${sourceName} has invalid digest: ${digest}`);
+    }
+    if (!/^[\w./+=-]+$/.test(file) || !file.includes("/")) {
+      throw new Error(`${sourceName} has invalid file name: ${file}`);
+    }
+    if ((digests.get(file) ?? digest) !== digest) {
+      throw new Error(`SHA256S has two digests for ${file}`);
+    }
+    digests.set(file, digest);
+  }
+}
+
+function addDigestSource(sourceName: string, raw: string): void {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return;
+  }
+  if (trimmed.startsWith("{")) {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error(`${sourceName} JSON must be an object of digest strings`);
+    }
+    for (const [key, value] of Object.entries(parsed)) {
+      if (typeof value !== "string") {
+        throw new Error(`${sourceName}.${key} must be a string`);
+      }
+      addDigestLines(`${sourceName}.${key}`, value);
+    }
+    return;
+  }
+  addDigestLines(sourceName, trimmed);
+}
+
+for (const [envName, envValue] of Object.entries(process.env)) {
+  if ((envName === "SHA256S" || envName.startsWith("SHA256S_")) && envValue) {
+    addDigestSource(envName, envValue);
+  }
 }
 
 function folder(name: string): string {

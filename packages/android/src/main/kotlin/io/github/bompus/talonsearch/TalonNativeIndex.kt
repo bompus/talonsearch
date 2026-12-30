@@ -247,12 +247,13 @@ public class TalonNativeIndex private constructor(private var engine: Long) : Au
                 listOfNotNull(searchTimeoutMs?.let { "search_timeout_ms" to it })
 
         private fun execSeveral(indexes: Map<String, TalonNativeIndex>, request: Map<String, Any?>): Map<String, Any?> {
-            val command = json(request + ("indexes" to indexes.keys))
+            val entries = indexes.entries.map { it.key to it.value }
+            val command = json(request + ("indexes" to entries.map { it.first }))
             // Always in the same order, so that two searches and a close never wait for each other.
-            val locks = indexes.values.sortedBy { it.number }.map { it.lock.readLock() }
+            val locks = entries.map { it.second }.sortedBy { it.number }.distinctBy { it.number }.map { it.lock.readLock() }
             locks.forEach(Lock::lock)
             try {
-                val engines = indexes.map { (name, index) -> index.engine.also { check(it != 0L) { "$name is closed" } } }
+                val engines = entries.map { (name, index) -> index.engine.also { check(it != 0L) { "$name is closed" } } }
                 return Native.read(Native.execSeveral(engines.toLongArray(), command))
             } finally {
                 locks.forEach(Lock::unlock)

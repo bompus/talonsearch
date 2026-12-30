@@ -575,7 +575,35 @@ export function createTalonNodeHandler(
   const corsOrigin = options.corsOrigin;
 
   return async (req: NodeIncomingMessageLike, res: NodeServerResponseLike): Promise<void> => {
+    const sendJson = (status: number, payload: unknown, extra?: Record<string, string>): void => {
+      try {
+        res.statusCode = status;
+        makeHeaders(corsOrigin, {
+          "content-type": "application/json; charset=utf-8",
+          ...extra,
+        }).forEach((value, key) => {
+          res.setHeader(key, value);
+        });
+        res.end(JSON.stringify(payload));
+      } catch {
+        // The client closed the socket before the response could be written.
+      }
+    };
+
     const method = (req.method ?? "GET").toUpperCase();
+    if (method !== "GET" && method !== "POST" && method !== "OPTIONS") {
+      sendJson(
+        405,
+        {
+          ok: false,
+          code: "method_not_allowed",
+          error: `method ${method} not allowed; use GET ?q=... or POST JSON`,
+        },
+        { allow: "GET, POST, OPTIONS" },
+      );
+      return;
+    }
+
     const host =
       (Array.isArray(req.headers["host"]) ? req.headers["host"][0] : req.headers["host"]) ??
       "localhost";
@@ -584,68 +612,67 @@ export function createTalonNodeHandler(
     try {
       url = new URL(rawUrl).toString();
     } catch {
-      res.statusCode = 400;
-      makeHeaders(corsOrigin, { "content-type": "application/json; charset=utf-8" }).forEach(
-        (value, key) => {
-          res.setHeader(key, value);
-        },
-      );
-      res.end(
-        JSON.stringify({ ok: false, code: "invalid_url", error: "invalid Host or request URL" }),
-      );
+      sendJson(400, { ok: false, code: "invalid_url", error: "invalid Host or request URL" });
       return;
     }
 
-    const headers = new Headers();
-    for (const [k, v] of Object.entries(req.headers)) {
-      if (typeof v === "string") {
-        headers.set(k, v);
-      } else if (Array.isArray(v)) {
-        headers.set(k, v.join(", "));
+    let webReq: Request;
+    try {
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(req.headers)) {
+        if (typeof v === "string") {
+          headers.set(k, v);
+        } else if (Array.isArray(v)) {
+          headers.set(k, v.join(", "));
+        }
       }
-    }
 
-    let body: Uint8Array<ArrayBuffer> | undefined;
-    if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
-      const chunks: Uint8Array[] = [];
-      let total = 0;
-      const encoder = new TextEncoder();
-      for await (const chunk of req) {
-        const bytes = typeof chunk === "string" ? encoder.encode(chunk) : chunk;
-        total += bytes.byteLength;
-        if (total > maxBodyBytes) {
-          res.statusCode = 413;
-          makeHeaders(corsOrigin, { "content-type": "application/json; charset=utf-8" }).forEach(
-            (value, key) => {
-              res.setHeader(key, value);
-            },
-          );
-          res.end(
-            JSON.stringify({
+      let body: Uint8Array<ArrayBuffer> | undefined;
+      if (method === "POST") {
+        const chunks: Uint8Array[] = [];
+        let total = 0;
+        const encoder = new TextEncoder();
+        for await (const chunk of req) {
+          const bytes = typeof chunk === "string" ? encoder.encode(chunk) : chunk;
+          total += bytes.byteLength;
+          if (total > maxBodyBytes) {
+            sendJson(413, {
               ok: false,
               code: "payload_too_large",
               error: `request body exceeds maxBodyBytes (${maxBodyBytes})`,
-            }),
-          );
-          return;
+            });
+            return;
+          }
+          chunks.push(bytes);
         }
-        chunks.push(bytes);
+        body = new Uint8Array(total);
+        let off = 0;
+        for (const c of chunks) {
+          body.set(c, off);
+          off += c.byteLength;
+        }
       }
-      body = new Uint8Array(total);
-      let off = 0;
-      for (const c of chunks) {
-        body.set(c, off);
-        off += c.byteLength;
-      }
+
+      webReq = new Request(url, { method, headers, body });
+    } catch {
+      sendJson(400, {
+        ok: false,
+        code: "bad_request",
+        error: "invalid request headers or interrupted request body",
+      });
+      return;
     }
 
-    const webReq = new Request(url, { method, headers, body });
     const webRes = await webHandler(webReq);
-    res.statusCode = webRes.status;
-    webRes.headers.forEach((value, key) => {
-      res.setHeader(key, value);
-    });
-    const outBytes = new Uint8Array(await webRes.arrayBuffer());
-    res.end(outBytes);
+    try {
+      res.statusCode = webRes.status;
+      webRes.headers.forEach((value, key) => {
+        res.setHeader(key, value);
+      });
+      const outBytes = new Uint8Array(await webRes.arrayBuffer());
+      res.end(outBytes);
+    } catch {
+      // The client closed the socket before the response finished writing.
+    }
   };
 }

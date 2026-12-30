@@ -70,12 +70,22 @@ function setup() {
     dir,
     add,
     digests,
-    run: (what: string, sha256s = digests()) => {
+    run: (what: string, sha256s: string | Record<string, string> = digests()) => {
       // The release has no Bun in the jobs that run this.
+      const env: Record<string, string | undefined> = { ...process.env };
+      delete env["SHA256S"];
+      for (const k of Object.keys(env)) {
+        if (k.startsWith("SHA256S_")) delete env[k];
+      }
+      if (typeof sha256s === "string") {
+        env["SHA256S"] = sha256s;
+      } else {
+        Object.assign(env, sha256s);
+      }
       const r = spawnSync("node", [SCRIPT, what, "built", "out"], {
         cwd: dir,
         encoding: "utf8",
-        env: { ...process.env, SHA256S: sha256s },
+        env,
       });
       const out = path.join(dir, "out");
       const files = fs.existsSync(out)
@@ -240,9 +250,15 @@ test("refuses a file that is not the one its job made", () => {
     expect(run(what, made.replace(file, "other/name"))).toMatchObject(refused);
     fs.rmSync(path.join(dir, "out"), { recursive: true });
     // An output of another job that names the file too.
-    expect(run(what, `${made} ${digests()}`)).toMatchObject({
+    expect(run(what, { SHA256S_A: made, SHA256S_B: digests() })).toMatchObject({
       code: 1,
       err: expect.stringContaining("two digests"),
+    });
+    fs.rmSync(path.join(dir, "out"), { recursive: true, force: true });
+    // A dangling 64-hex token in one source must fail rather than shifting into the next source.
+    expect(run(what, { SHA256S_A: `${"a".repeat(64)}`, SHA256S_B: made })).toMatchObject({
+      code: 1,
+      err: expect.stringContaining("unpaired token"),
     });
   }
 });
