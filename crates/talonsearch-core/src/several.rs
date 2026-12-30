@@ -76,17 +76,23 @@ impl<'a> SeveralIndexes<'a> {
         self.engines[0].schema()
     }
 
-    fn view(&self, include_private: bool) -> Vec<&crate::EngineCore> {
-        self.engines.iter().map(|e| e.view(include_private)).collect()
-    }
-
-    /// What each index has now.
-    fn now(&self, include_private: bool) -> io::Result<Vec<Arc<EngineSnapshot>>> {
-        let now = |engine: &crate::EngineCore| {
-            engine.maybe_refresh_reader()?;
-            Ok(engine.snap.load_full())
-        };
-        self.view(include_private).into_iter().map(now).collect()
+    /// What each index has now, plus the companion full-view schema when `include_private` is active.
+    fn now(
+        &self,
+        include_private: bool,
+    ) -> io::Result<(Vec<Arc<EngineSnapshot>>, Option<IndexSchema>)> {
+        let mut snaps = Vec::with_capacity(self.engines.len());
+        let mut priv_schema = None;
+        for &engine in &self.engines {
+            let priv_eng = if include_private { engine.private_engine()? } else { None };
+            let target: &crate::EngineCore = priv_eng.as_deref().map_or(engine, |p| p);
+            target.maybe_refresh_reader()?;
+            if include_private && priv_schema.is_none() {
+                priv_schema = Some(target.schema().clone());
+            }
+            snaps.push(target.snap.load_full());
+        }
+        Ok((snaps, priv_schema))
     }
 
     /// Like [`crate::EngineCore::search`]. Each hit names its index. Equal scores come in the order of a single
@@ -101,18 +107,19 @@ impl<'a> SeveralIndexes<'a> {
         whole(|| {
             let use_private = req.include_private && self.schema().fields.has_private();
             // Snapshot companion views before primary so upserted docs are always present in primary.
-            let now = self.now(use_private)?;
+            let (now, priv_schema) = self.now(use_private)?;
             let primary_now =
-                if use_private && req.include_docs { Some(self.now(false)?) } else { None };
+                if use_private && req.include_docs { Some(self.now(false)?.0) } else { None };
             let keys = self.mapper().has_string_ids();
             let req = &*self.with_number(req);
             let want_docs = use_private && req.include_docs;
+            let allow_first = want_docs && req.clock().used_bytes() == 0;
             let effective = if want_docs {
                 Cow::Owned(SearchRequest { include_docs: false, ..req.clone() })
             } else {
                 Cow::Borrowed(req)
             };
-            let schema = if use_private { self.view(true)[0].schema() } else { self.schema() };
+            let schema = priv_schema.as_ref().unwrap_or_else(|| self.schema());
             let mut found = execute_spelled(
                 &self.parts(&now, &effective.clock()),
                 schema,
@@ -123,18 +130,26 @@ impl<'a> SeveralIndexes<'a> {
             if let Some(primaries) = primary_now {
                 let clock = req.clock();
                 let ticks = crate::clock::Ticks::new(&clock);
+                let mut hydrated = 0usize;
                 for hit in &mut found.hits {
                     if req.only_doc.is_some_and(|only| hit.id != only) {
                         continue;
                     }
-                    clock.check_room();
+                    let is_first = allow_first && hydrated == 0;
+                    if !is_first {
+                        clock.check_room();
+                    }
                     ticks.look();
                     if let Some(pos) =
                         hit.index.as_deref().and_then(|n| self.names.iter().position(|&k| k == n))
                     {
                         hit.doc = crate::EngineCore::get_doc_in_snap(&primaries[pos], hit.id)?;
                     }
-                    clock.takes(|| hit.text_bytes());
+                    clock.takes_doc(
+                        || hit.doc.as_ref().map_or(0, crate::doc::doc_text_bytes),
+                        is_first,
+                    );
+                    hydrated += 1;
                 }
             }
             found.include_private = req.include_private;
@@ -159,11 +174,11 @@ impl<'a> SeveralIndexes<'a> {
     pub fn complete(&self, req: &CompleteRequest) -> io::Result<Completions> {
         whole(|| {
             let use_private = req.include_private && self.schema().fields.has_private();
-            let now = self.now(use_private)?;
+            let (now, priv_schema) = self.now(use_private)?;
             let limit = req.limit.clamp(1, MAX_COMPLETIONS);
             let clock = req.clock();
             let parts = self.parts(&now, &clock);
-            let schema = if use_private { self.view(true)[0].schema() } else { self.schema() };
+            let schema = priv_schema.as_ref().unwrap_or_else(|| self.schema());
             let completions = complete(&parts, schema, &req.q, &req.filter, limit)?;
             Ok(Completions { completions })
         })

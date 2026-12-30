@@ -477,14 +477,17 @@ pub struct SearchRequest {
     pub refused: Option<String>,
 }
 
+/// About how many bytes one stored document's texts take in an answer.
+pub(crate) fn doc_text_bytes(d: &DocInput) -> usize {
+    let texts = [&d.category, &d.status, &d.title, &d.code, &d.body, &d.key, &d.extra];
+    128 + texts.into_iter().map(String::len).sum::<usize>()
+}
+
 impl SearchHit {
     /// About how many bytes the texts of this hit take in an answer.
     pub(crate) fn text_bytes(&self) -> usize {
         let len = |text: &Option<String>| text.as_ref().map_or(0, String::len);
-        let doc = self.doc.as_ref().map_or(0, |d| {
-            let texts = [&d.category, &d.status, &d.title, &d.code, &d.body, &d.key, &d.extra];
-            128 + texts.into_iter().map(String::len).sum::<usize>()
-        });
+        let doc = self.doc.as_ref().map_or(0, doc_text_bytes);
         let explanation = self.explanation.as_ref().map_or(0, |e| {
             let terms = e.terms.iter().map(|t| 100 + t.term.len()).sum::<usize>();
             128 + terms + e.parts.iter().map(|p| 48 + p.part.len()).sum::<usize>()

@@ -157,6 +157,7 @@ impl HitPages {
         let mut hits = if req.offset > 0 && req.offset >= documents(&snap.segments, &snap.l0) {
             Vec::new()
         } else if let Some(ref primary) = hydrate {
+            let allow_first = clock.used_bytes() == 0;
             let inner = if req.include_docs {
                 SearchRequest { include_docs: false, ..req.clone() }
             } else {
@@ -171,7 +172,7 @@ impl HitPages {
             )?
             .hits;
             if req.include_docs {
-                EngineCore::hydrate_private_hits_in(primary, &mut found, &req)?;
+                EngineCore::hydrate_private_hits_in(primary, &mut found, &req, allow_first)?;
             }
             found
         } else {
@@ -248,6 +249,7 @@ impl HitPages {
                 let (part, none) =
                     (all_of(&pages.snap, &clock).with_near(&pages.near), SearchedWords::none());
                 let hits = if let Some(ref primary) = pages.hydrate {
+                    let allow_first = clock.used_bytes() == 0;
                     let inner = if pages.req.include_docs {
                         SearchRequest { include_docs: false, ..pages.req.clone() }
                     } else {
@@ -255,7 +257,12 @@ impl HitPages {
                     };
                     let mut h = read_hits(part, &key_schema, &inner, false, page, &none)?;
                     if pages.req.include_docs {
-                        EngineCore::hydrate_private_hits_in(primary, &mut h, &pages.req)?;
+                        EngineCore::hydrate_private_hits_in(
+                            primary,
+                            &mut h,
+                            &pages.req,
+                            allow_first,
+                        )?;
                     }
                     h
                 } else {
@@ -317,6 +324,7 @@ impl HitPages {
             };
             let part = all_of(&self.snap, &clock).with_near(&self.near);
             let hits = if let Some(ref primary) = self.hydrate {
+                let allow_first = clock.used_bytes() == 0;
                 let inner = if self.req.include_docs {
                     SearchRequest { include_docs: false, ..self.req.clone() }
                 } else {
@@ -324,7 +332,7 @@ impl HitPages {
                 };
                 let mut h = read_hits(part, &eff_schema, &inner, false, &page, words)?;
                 if self.req.include_docs {
-                    EngineCore::hydrate_private_hits_in(primary, &mut h, &self.req)?;
+                    EngineCore::hydrate_private_hits_in(primary, &mut h, &self.req, allow_first)?;
                 }
                 h
             } else {

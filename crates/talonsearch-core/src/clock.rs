@@ -146,6 +146,24 @@ impl Clock {
         self.charge(bytes, false);
     }
 
+    /// Bytes already charged to this request's room (0 when no byte limit is set).
+    pub(crate) fn used_bytes(&self) -> usize {
+        self.whole.room.as_deref().map_or(0, |r| r.used.load(Relaxed))
+    }
+
+    /// Charges additional bytes belonging to a hit already accounted for (such as hydrated stored
+    /// document text), allowing the very first hit of an answer (`allow_exceed`) to exceed `most`
+    /// just as single-pass `read_hits` does.
+    pub(crate) fn takes_doc(&self, bytes: impl FnOnce() -> usize, allow_exceed: bool) {
+        if let Some(Room { most, used }) = self.whole.room.as_deref() {
+            let bytes = bytes();
+            let before = used.fetch_add(bytes, Relaxed);
+            if !allow_exceed && bytes > 0 && before.saturating_add(bytes) > *most {
+                self.end(Stopped::Large(*most));
+            }
+        }
+    }
+
     /// Ends before reading the next document when the request has already reached its byte limit.
     pub(crate) fn check_room(&self) {
         if let Some(Room { most, used }) = self.whole.room.as_deref() {

@@ -159,29 +159,41 @@ fn try_freeze(root: &Path, to: &Path) -> io::Result<Option<Frozen>> {
     // It is read twice more, and can be large.
     drop(log);
     let priv_src = root.join("private");
+    let has_private = EngineCore::read_schema(to)?.fields.has_private();
     let mut priv_docs = None;
     if fs::symlink_metadata(&priv_src).is_ok_and(|m| m.is_dir())
         && priv_src.join("manifest.json").exists()
     {
+        let expected_sync = (manifest.generation, whole as u64);
+        if crate::read_private_sync(&priv_src) != Some(expected_sync) {
+            return Ok(None);
+        }
+        let priv_before = published(&priv_src);
         let priv_frozen = freeze(&priv_src, &to.join("private"))?;
         priv_docs = Some(priv_frozen.documents);
         for f in priv_frozen.files {
             files.push(Path::new("private").join(f));
         }
-        let sync_src = priv_src.join(crate::PRIVATE_SYNC_FILE);
-        crate::own_file::check_regular_if_present(&sync_src)?;
-        if sync_src.exists() {
-            let sync_bytes = crate::own_file::read_regular(&sync_src)?;
-            fs::write(to.join("private").join(crate::PRIVATE_SYNC_FILE), sync_bytes)?;
-            files.push(Path::new("private").join(crate::PRIVATE_SYNC_FILE));
-        }
+        let mut sync_bytes = [0u8; 16];
+        sync_bytes[..8].copy_from_slice(&expected_sync.0.to_le_bytes());
+        sync_bytes[8..].copy_from_slice(&expected_sync.1.to_le_bytes());
+        fs::write(to.join("private").join(crate::PRIVATE_SYNC_FILE), sync_bytes)?;
+        files.push(Path::new("private").join(crate::PRIVATE_SYNC_FILE));
         files.sort_unstable();
-        // Re-check primary after freezing `private/` so both snapshots come from one quiet moment.
-        if read_manifest(root)? != read || published(root) != before {
+        // Re-check primary, `private/` SHM, and `primary.sync` after freezing `private/` so both
+        // snapshots come from one quiet moment (including same-count in-place updates).
+        if read_manifest(root)? != read
+            || published(root) != before
+            || published(&priv_src) != priv_before
+            || crate::read_private_sync(&priv_src) != Some(expected_sync)
+        {
             return Ok(None);
         }
+    } else if has_private && has_writer(root) {
+        // Writer is mid-rebuild of `private/`; retry once it finishes.
+        return Ok(None);
     }
-    let documents = inspect(to)?.documents;
+    let documents = inspect_inner(to, false)?.documents;
     if priv_docs.is_some_and(|n| n != documents) {
         return Ok(None);
     }
@@ -199,6 +211,10 @@ pub struct Contents {
 /// Opens every segment and reads the log, all of which must be whole. Leaves a `state.shm`, which
 /// readers need.
 pub fn inspect(frozen: &Path) -> io::Result<Contents> {
+    inspect_inner(frozen, true)
+}
+
+fn inspect_inner(frozen: &Path, check_private_count: bool) -> io::Result<Contents> {
     let schema_check = EngineCore::read_schema(frozen)?;
     let priv_docs = if schema_check.fields.has_private() {
         let priv_dir = frozen.join("private");
@@ -210,7 +226,7 @@ pub fn inspect(frozen: &Path) -> io::Result<Contents> {
                 "private companion index is missing from frozen copy",
             ));
         }
-        Some(inspect(&priv_dir)?.documents)
+        Some(inspect_inner(&priv_dir, true)?.documents)
     } else {
         None
     };
@@ -228,7 +244,7 @@ pub fn inspect(frozen: &Path) -> io::Result<Contents> {
     let segments = &opened.snap.load().segments;
     segments.iter().try_for_each(|segment| segment.check_own())?;
     let (documents, schema) = (opened.sizes().documents, opened.schema().clone());
-    if priv_docs.is_some_and(|n| n != documents) {
+    if check_private_count && priv_docs.is_some_and(|n| n != documents) {
         return Err(io::Error::new(
             ErrorKind::InvalidData,
             "private companion index document count does not match primary",
@@ -377,6 +393,86 @@ mod tests {
             freeze(&dir.join("none"), &dir.join("x")).unwrap_err().kind(),
             ErrorKind::NotFound
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Freezing an index with `private` fields under concurrent writes (both count-changing and
+    /// same-count in-place updates) retries cleanly instead of aborting with `InvalidData` or
+    /// capturing split-moment primary/`private/` pairs.
+    #[test]
+    fn private_freeze_retries_under_live_writes_and_in_place_updates() {
+        let dir = std::env::temp_dir().join(format!("talon_freeze_priv_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("index");
+        let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+            "fields": { "title": "title", "notes": "private" }
+        }))
+        .unwrap();
+        let eng = TalonEngine::create_empty(&root, schema).unwrap();
+        let make_batch = |round: u64| {
+            let lines: Vec<String> = (1..=40)
+                .map(|id| {
+                    format!(r#"{{"id":{id},"title":"round{round}","notes":"secret{round}"}}"#)
+                })
+                .collect();
+            eng.mapper().parse_docs(format!("[{}]", lines.join(",")).as_bytes()).unwrap()
+        };
+        eng.upsert_batch_live(make_batch(0)).unwrap();
+        let (stop, rounds) = (AtomicBool::new(false), AtomicU64::new(0));
+        std::thread::scope(|s| {
+            struct Stop<'a>(&'a AtomicBool);
+            impl Drop for Stop<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Relaxed);
+                }
+            }
+            let _stop = Stop(&stop);
+            s.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    let n = rounds.fetch_add(1, Ordering::Relaxed) + 1;
+                    // Same-count in-place update of all 40 docs.
+                    eng.upsert_batch_live(make_batch(n)).unwrap();
+                    // Count-changing add + delete.
+                    let extra = eng
+                        .mapper()
+                        .parse_docs(
+                            format!(r#"[{{"id":99,"title":"extra{n}","notes":"extrasec{n}"}}]"#)
+                                .as_bytes(),
+                        )
+                        .unwrap();
+                    eng.upsert_batch_live(extra).unwrap();
+                    eng.delete_live(99).unwrap();
+                    if n % 4 == 0 {
+                        eng.flush_l0(1).unwrap();
+                    }
+                }
+            });
+            for i in 0..25 {
+                let last = rounds.load(Ordering::Relaxed);
+                while rounds.load(Ordering::Relaxed) == last {
+                    std::thread::yield_now();
+                }
+                let to = dir.join(format!("copy{i}"));
+                let frozen = freeze(&root, &to).unwrap();
+                assert!(frozen.documents == 40 || frozen.documents == 41, "copy {i}");
+                let copy = TalonEngine::open_read_only_live(&to).unwrap();
+                let doc1 = copy.get_doc(1).unwrap().unwrap();
+                let round_num = doc1.title.strip_prefix("round").unwrap();
+                let mut priv_req = parse_query(&format!("secret{round_num}"), 50);
+                priv_req.include_private = true;
+                priv_req.need_exact_total = true;
+                assert_eq!(
+                    copy.search(&priv_req).unwrap().total_hits,
+                    40,
+                    "copy {i} primary title={} did not match private/ secret{round_num}",
+                    doc1.title
+                );
+                drop(copy);
+                fs::remove_dir_all(&to).unwrap();
+            }
+        });
+        drop(eng);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

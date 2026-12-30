@@ -416,7 +416,7 @@ impl EngineCore {
     pub fn flush_l0(&self, num_threads: usize) -> io::Result<Option<SegmentMeta>> {
         let meta = self.flush(num_threads).map(|(_, meta)| meta)?;
         if let Some(priv_eng) = &self.private {
-            let _ = priv_eng.flush_l0(num_threads)?;
+            let _ = priv_eng.load().flush_l0(num_threads)?;
         }
         Ok(meta)
     }
@@ -637,7 +637,10 @@ impl EngineCore {
         }
         self.commit_generation_locked(cur, next, &mut built, Some(tail))?;
         let after = self.snap.load();
-        self.record_private_sync(after.generation, after.wal_offset);
+        self.advance_private_sync(
+            (cur.generation, cur.wal_offset),
+            (after.generation, after.wal_offset),
+        );
         Ok(first)
     }
 
@@ -756,7 +759,10 @@ impl EngineCore {
         }
         self.commit_generation_locked(&cur, next, &mut built, None)?;
         let after = self.snap.load();
-        self.record_private_sync(after.generation, after.wal_offset);
+        self.advance_private_sync(
+            (cur.generation, cur.wal_offset),
+            (after.generation, after.wal_offset),
+        );
         Ok(())
     }
 
@@ -772,7 +778,7 @@ impl EngineCore {
             self.merge(cur, &picked, num_threads)?;
         }
         if let Some(priv_eng) = &self.private {
-            let _ = priv_eng.compact_tiered(num_threads)?;
+            let _ = priv_eng.load().compact_tiered(num_threads)?;
         }
         if picked.is_empty() {
             return Ok(flushed);
@@ -799,7 +805,7 @@ impl EngineCore {
             self.merge(cur, &all, num_threads)?;
         }
         if let Some(priv_eng) = &self.private {
-            let _ = priv_eng.compact(num_threads)?;
+            let _ = priv_eng.load().compact(num_threads)?;
         }
         Ok(self.snap.load().meta.clone())
     }
@@ -969,7 +975,7 @@ impl EngineCore {
     /// more. Searches keep working. Call it before deleting the directory.
     pub fn close(&self) {
         if let Some(priv_eng) = &self.private {
-            priv_eng.close();
+            priv_eng.load().close();
         }
         self.stop_maintenance();
         // Whoever held one of these has finished. Whoever takes one later is refused.
@@ -984,7 +990,7 @@ impl EngineCore {
     /// has the documents.
     pub(crate) fn stop_maintenance(&self) {
         if let Some(priv_eng) = &self.private {
-            priv_eng.stop_maintenance();
+            priv_eng.load().stop_maintenance();
         }
         self.maintenance.closing.store(true, Ordering::Release);
         for job in [Job::Flush, Job::Merge] {
