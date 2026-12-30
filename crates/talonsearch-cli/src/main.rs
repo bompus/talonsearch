@@ -9,6 +9,7 @@ mod config;
 mod csv;
 mod db;
 mod init;
+mod site;
 mod tables;
 
 use crate::config::{fail, Config, IndexConfig, Mode, Source};
@@ -49,6 +50,8 @@ COMMANDS:
   import <index> <file>      Add documents from .jsonl, .json or .csv, plain or packed
                              with zstd (.jsonl.zst). '-' reads JSONL from stdin.
                              CSV has no types, so values to keep come back as text
+  index-site <dir>           Index static HTML and Markdown files in a directory into a
+                             TalonSearch index (--out) or JSON / NDJSON
   export <index> [file]      Write every document as a line of JSON to stdout or a new file, packed with
                              zstd if its name ends with .zst. `import` makes the same index from it.
                              Takes the folder of an index too, also one that an earlier version made
@@ -70,6 +73,15 @@ OPTIONS:
   --force                    init: replace an existing config file
                              restore: replace an existing index
                              export: replace an existing file, by one that only you can read
+                             index-site: replace an existing index in --out or file in --ndjson
+  --out <dir>                index-site: directory to write the built search index into
+  --base-url <url>           index-site: URL prefix for every page (such as /docs)
+  --exclude <path>           index-site: skip a path prefix or glob (repeatable)
+  --language <lang>          index-site: stemming language (default: english)
+  --sections                 index-site: split pages on h2/h3 headings into sections (default)
+  --no-sections              index-site: emit one document per page without section splitting
+  --ndjson <file>            index-site: write extracted documents as NDJSON ('-' for stdout)
+  --json                     index-site: print extracted documents as a JSON array to stdout
   --keep <n>                 backup: of each index, delete those older than the newest n
   --at <time>                restore: the newest backup up to this time in UTC, such as 2026-12-22
                              or 2026-12-22T17:00
@@ -91,6 +103,7 @@ const EXAMPLES: &[(&str, &str)] = &[
     ("init", "talonsearch init"),
     ("check", "talonsearch check products"),
     ("import", "talonsearch import products products.jsonl"),
+    ("index-site", "talonsearch index-site ./public --out ./site-index --base-url /docs"),
     ("export", "talonsearch export products products.jsonl.zst"),
     ("sync", "talonsearch sync products"),
     ("serve", "talonsearch serve"),
@@ -108,7 +121,15 @@ const EXAMPLES: &[(&str, &str)] = &[
 /// The commands that use each option. The others refuse it.
 const USED_BY: &[(&str, &[&str])] = &[
     ("--url", &["init"]),
-    ("--force", &["init", "restore", "export"]),
+    ("--force", &["init", "restore", "export", "index-site"]),
+    ("--out", &["index-site"]),
+    ("--base-url", &["index-site"]),
+    ("--exclude", &["index-site"]),
+    ("--language", &["index-site"]),
+    ("--sections", &["index-site"]),
+    ("--no-sections", &["index-site"]),
+    ("--ndjson", &["index-site"]),
+    ("--json", &["index-site"]),
     ("--keep", &["backup"]),
     ("--at", &["restore"]),
     ("--replace", &["import"]),
@@ -162,6 +183,11 @@ struct Args {
     words: Vec<String>,
     config: Option<PathBuf>,
     url: Option<String>,
+    out: Option<PathBuf>,
+    base_url: Option<String>,
+    exclude: Vec<String>,
+    language: Option<String>,
+    ndjson: Option<String>,
     limit: Option<usize>,
     request: Option<String>,
     keep: Option<usize>,
@@ -170,6 +196,9 @@ struct Args {
     replace: bool,
     rebuild: bool,
     allow_empty: bool,
+    sections: bool,
+    no_sections: bool,
+    json: bool,
 }
 
 fn parse_args() -> io::Result<Args> {
@@ -199,6 +228,11 @@ fn parse_args() -> io::Result<Args> {
         match flag.as_str() {
             "--config" => out.config = Some(PathBuf::from(value()?)),
             "--url" => out.url = Some(value()?),
+            "--out" => out.out = Some(PathBuf::from(value()?)),
+            "--base-url" => out.base_url = Some(value()?),
+            "--exclude" => out.exclude.push(value()?),
+            "--language" => out.language = Some(value()?),
+            "--ndjson" => out.ndjson = Some(value()?),
             "--limit" => {
                 let raw = value()?;
                 out.limit = Some(raw.parse().map_err(|_| {
@@ -214,13 +248,19 @@ fn parse_args() -> io::Result<Args> {
             }
             "--at" => out.at = Some(value()?),
             // Or `--force=false` would mean `--force`.
-            "--force" | "--replace" | "--rebuild" | "--allow-empty" if inline.is_some() => {
+            "--force" | "--replace" | "--rebuild" | "--allow-empty" | "--sections"
+            | "--no-sections" | "--json"
+                if inline.is_some() =>
+            {
                 return Err(fail(format!("{flag} takes no value; leave it out to turn it off")));
             }
             "--force" => out.force = true,
             "--replace" => out.replace = true,
             "--rebuild" => out.rebuild = true,
             "--allow-empty" => out.allow_empty = true,
+            "--sections" => out.sections = true,
+            "--no-sections" => out.no_sections = true,
+            "--json" => out.json = true,
             "--version" | "-V" => out.words.insert(0, "version".to_owned()),
             "--help" | "-h" => out.words.insert(0, "help".to_owned()),
             other => return Err(fail(format!("unknown option {other}; see `talonsearch --help`"))),
@@ -250,6 +290,9 @@ fn parse_args() -> io::Result<Args> {
     }
     if command == "import" && out.allow_empty && !out.replace {
         return Err(fail("`talonsearch import` takes --allow-empty only together with --replace"));
+    }
+    if command == "index-site" && out.sections && out.no_sections {
+        return Err(fail("`talonsearch index-site` takes --sections or --no-sections, not both"));
     }
     if command == "serve" && out.words.len() > 1 {
         return Err(fail(
@@ -295,6 +338,7 @@ fn main() -> ExitCode {
             Some("init") => cmd_init(&args, &path, rest),
             Some("check") => cmd_check(&Config::load(&path)?, rest),
             Some("import") => cmd_import(&args, &Config::load(&path)?, rest),
+            Some("index-site") => cmd_index_site(&args, rest),
             Some("export") => cmd_export(&args, &path, rest),
             Some("sync") => cmd_sync(&args, &Config::load(&path)?, rest),
             Some("serve") => cmd_serve(&Config::load(&path)?),
@@ -583,6 +627,43 @@ fn read_file(
     }
     if !batch.is_empty() {
         on_batch(batch)?;
+    }
+    Ok(())
+}
+
+fn cmd_index_site(args: &Args, words: &[String]) -> io::Result<()> {
+    let [site_dir] = words else {
+        return Err(fail(
+            "usage: talonsearch index-site <site-dir> --out <index-dir> [--base-url <url>] [--exclude <path>...] [--language <lang>] [--sections | --no-sections] [--ndjson <file> | --json]",
+        ));
+    };
+    if args.out.is_none() && args.ndjson.is_none() && !args.json {
+        return Err(fail(
+            "`talonsearch index-site` needs --out <index-dir>, --ndjson <file>, or --json",
+        ));
+    }
+    if args.json && (args.out.is_some() || args.ndjson.is_some()) {
+        return Err(fail(
+            "`talonsearch index-site` does not combine --json with --out or --ndjson",
+        ));
+    }
+    let language = match args.language.as_deref() {
+        Some(raw) => site::parse_language(raw)?,
+        None => talonsearch_core::StemmerMode::English,
+    };
+    let opts = site::SiteOptions {
+        site_dir: PathBuf::from(site_dir),
+        out_dir: args.out.clone(),
+        base_url: args.base_url.clone(),
+        exclude: args.exclude.clone(),
+        language,
+        sections: !args.no_sections,
+        force: args.force,
+        ndjson: args.ndjson.clone(),
+        json: args.json,
+    };
+    if let Some(summary) = site::run(&opts)? {
+        print_json(&summary);
     }
     Ok(())
 }
@@ -1794,5 +1875,24 @@ mod tests {
         assert_eq!(answer["scores"].as_array().unwrap().len(), 40);
         drop(eng);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn index_site_validates_required_and_conflicting_options() {
+        let dir = "site".to_owned();
+        let err = cmd_index_site(&Args::default(), std::slice::from_ref(&dir)).unwrap_err();
+        assert!(err.to_string().contains("--out"));
+
+        let both = Args { out: Some(PathBuf::from("out")), json: true, ..Args::default() };
+        let err = cmd_index_site(&both, std::slice::from_ref(&dir)).unwrap_err();
+        assert!(err.to_string().contains("--json"));
+
+        let bad_lang = Args {
+            out: Some(PathBuf::from("out")),
+            language: Some("klingon".to_owned()),
+            ..Args::default()
+        };
+        let err = cmd_index_site(&bad_lang, &[dir]).unwrap_err();
+        assert!(err.to_string().contains("--language"));
     }
 }

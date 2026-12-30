@@ -20,6 +20,7 @@ What changed for users between releases of TalonSearch.
 - **Possessive `'s` / `’s` stripping:** trailing possessive `'s` and `’s` are stripped across tokenization, phrase matching, and highlighting so `children's shoes` and `children shoes` match each other without emitting a stray `s` token. Existing indexes upgrade cleanly via `talonsearch upgrade` or automatic startup upgrade.
 - **Browser loader ergonomics and query `AbortSignal`:** `TalonBrowserIndex.openOrCreate` and `createEmpty` accept `wasmUrl`, `workerUrl`, `wasmModule` (pre-compiled `WebAssembly.Module`), and `worker: false` (main-thread mode for `createEmpty`; refused on `openOrCreate` because IndexedDB persistence runs in a web worker), and browser queries (`search`, `searchStructured`, `msearch`, `searchIds`, `complete`) accept `signal?: AbortSignal` to reject aborted calls immediately without stopping the worker.
 - **OpenAPI 3.1.0 specification (`docs/openapi.yaml`):** machine-readable schema for every `talonsearchd` HTTP route, query parameter, request/response payload (including packed binary `/ids`), and error response.
+- **`talonsearch index-site` CLI subcommand:** index static HTML and Markdown directories into a new TalonSearch index (`--out`), NDJSON (`--ndjson`), or JSON (`--json`) in one command, with `--base-url`, repeatable `--exclude`, `--language`, `--sections` / `--no-sections` heading splitting, code-block extraction, and symlink/ignore-attribute safety.
 
 ### Changed
 

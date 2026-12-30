@@ -34,6 +34,7 @@ One file describes every index, and each client can open it too.
 | `talonsearch init [table...]`               | Drafts the file, from the database in `--url` or `$DATABASE_URL` when there is one     |
 | `talonsearch check [index...]`              | Shows three rows from each source as they would be indexed. Writes nothing             |
 | `talonsearch import <index> <file>`         | Loads `.jsonl`, `.json` or `.csv`. `--replace` also deletes documents the file lacks   |
+| `talonsearch index-site <dir>`              | Indexes static HTML and Markdown pages into `--out`, `--ndjson` or `--json`            |
 | `talonsearch export <index> [file]`         | Writes every document as JSONL, also of an index that an earlier version made          |
 | `talonsearch upgrade [index...]`            | Builds indexes that an earlier version made again, as `serve` does when it starts      |
 | `talonsearch sync [index...]`               | Makes indexes match their sources once. `--rebuild` applies changed settings           |
