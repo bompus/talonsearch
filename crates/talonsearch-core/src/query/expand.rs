@@ -660,10 +660,11 @@ fn resolve_prefix_tids(
     if prefix.is_empty() {
         return;
     }
+    let need = required_mark(field_mask);
     for block in infix.blocks_with_prefix(prefix.as_bytes()) {
         out.next_block();
         infix.for_each_in_block(block, prefix.len()..usize::MAX, |word, spelling| {
-            if word.starts_with(prefix.as_bytes()) && is_in(field_mask, spelling) {
+            if word.starts_with(prefix.as_bytes()) && (spelling.marks() & need) == need {
                 out.tids.push(spelling.term());
             }
         });
@@ -849,11 +850,11 @@ fn resolve_end_tids(seg: &MmapSegment, end: &[u8], field_mask: FieldMask, out: &
     if end.is_empty() {
         return;
     }
-    let (infix, ticks) = (seg.infix(), out.ticks);
+    let (infix, ticks, need) = (seg.infix(), out.ticks, required_mark(field_mask));
     let mut find_in = |block: usize| {
         out.next_block();
         infix.for_each_in_block(block, end.len()..usize::MAX, |word, spelling| {
-            if word.ends_with(end) && is_in(field_mask, spelling) {
+            if word.ends_with(end) && (spelling.marks() & need) == need {
                 out.tids.push(spelling.term());
             }
         });
@@ -869,11 +870,12 @@ fn resolve_end_tids(seg: &MmapSegment, end: &[u8], field_mask: FieldMask, out: &
     }
 }
 
-fn is_in(field_mask: FieldMask, spelling: Spelling) -> bool {
+#[inline]
+const fn required_mark(field_mask: FieldMask) -> u8 {
     match field_mask {
-        FieldMask::Heading => spelling.in_heading(),
-        _ if field_mask.is_title_or_code() => spelling.in_title_code(),
-        _ => true,
+        FieldMask::Heading => crate::infix::IN_HEADING,
+        FieldMask::TitleAndCode | FieldMask::Title | FieldMask::Code => crate::infix::IN_TITLE_CODE,
+        FieldMask::All | FieldMask::Body => 0,
     }
 }
 
@@ -910,20 +912,21 @@ fn resolve_infix_tids(
         return;
     }
 
-    let (infix, needle, ticks) = (seg.infix(), needle.as_bytes(), out.ticks);
+    let (infix, needle, ticks, need) =
+        (seg.infix(), needle.as_bytes(), out.ticks, required_mark(field_mask));
     for block in infix.blocks_with(needle, field_mask.is_title_or_code(), ticks) {
         out.next_block();
         let (block, lengths) = (block as usize, needle.len()..usize::MAX);
         if infix.has_length(block, LONG_WORD, usize::MAX) {
             infix.for_each_in_block(block, lengths, |word, spelling| {
-                if is_in(field_mask, spelling) && long_contains(word, needle, ticks) {
+                if (spelling.marks() & need) == need && long_contains(word, needle, ticks) {
                     out.tids.push(spelling.term());
                 }
             });
             continue;
         }
         infix.for_each_in_block(block, lengths, |word, spelling| {
-            if is_in(field_mask, spelling) && contains(word, needle) {
+            if (spelling.marks() & need) == need && contains(word, needle) {
                 out.tids.push(spelling.term());
             }
         });
@@ -954,9 +957,10 @@ fn resolve_fuzzy_tids(
     if first > 0 {
         swapped.swap(first - 1, first);
     }
+    let need = required_mark(field_mask);
     let mut seen = false;
     let mut find = |word: &[u8], spelling: Spelling| {
-        if is_in(field_mask, spelling) {
+        if (spelling.marks() & need) == need {
             seen |= word == swapped;
             out.tids.push(spelling.term());
             out.count_some();
@@ -983,7 +987,7 @@ fn resolve_fuzzy_tids(
         }
         // It can be in a block of the others.
         if !seen {
-            let swapped = infix.lookup(&swapped).filter(|&s| is_in(field_mask, s));
+            let swapped = infix.lookup(&swapped).filter(|&s| (s.marks() & need) == need);
             out.tids.extend(swapped.map(Spelling::term));
         }
     } else {

@@ -762,14 +762,17 @@ impl DictChunk {
             r.read_exact(&mut mbuf)?;
             term_metas.push(TermMeta::read_from(&mbuf));
         }
-        let mut p0 = vec![0u8; cnt];
-        let mut p1 = vec![0u8; cnt];
-        let mut p2 = vec![0u8; cnt];
-        let mut p3 = vec![0u8; cnt];
-        r.read_exact(&mut p0)?;
-        r.read_exact(&mut p1)?;
-        r.read_exact(&mut p2)?;
-        r.read_exact(&mut p3)?;
+        let planes = cnt.checked_mul(4).ok_or_else(|| too_many("words"))?;
+        if r.len() < planes {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "dict.zst chunk truncated in field TF planes",
+            ));
+        }
+        let (p0, rest) = r.split_at(cnt);
+        let (p1, rest) = rest.split_at(cnt);
+        let (p2, rest) = rest.split_at(cnt);
+        let (p3, _) = rest.split_at(cnt);
         let term_max_field_tfs = (0..cnt).map(|i| [p0[i], p1[i], p2[i], p3[i]]).collect();
         Ok(Self { terms, term_metas, term_max_field_tfs })
     }

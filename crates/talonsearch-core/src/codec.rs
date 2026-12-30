@@ -262,6 +262,41 @@ pub fn quantize_pseudo_tf(pseudo: f32) -> u32 {
     }
 }
 
+/// Heading-free fast path for `pack_bm25f_tf`: identical output when `tf_heading == 0` with no
+/// heading arguments or branches in hot indexing/merge loops.
+#[inline]
+#[expect(clippy::too_many_arguments, reason = "hot-path BM25F scorer takes per-field stats inline")]
+pub(crate) fn pack_bm25f_tf_3(
+    schema: &IndexSchema,
+    tf_title: u32,
+    tf_code: u32,
+    tf_body: u32,
+    dl_title: f32,
+    dl_code: f32,
+    dl_body: f32,
+    avgdl_title: f32,
+    avgdl_code: f32,
+    avgdl_body: f32,
+) -> u32 {
+    let mut pseudo = 0.0f32;
+    if tf_title > 0 {
+        let norm = 1.0 - B_TITLE + B_TITLE * (dl_title / avgdl_title.max(1.0));
+        pseudo += schema.fields.weights.title * (tf_title as f32) / norm.max(0.1);
+    }
+    if tf_code > 0 {
+        let norm = 1.0 - B_CODE + B_CODE * (dl_code / avgdl_code.max(1.0));
+        pseudo += schema.fields.weights.code * (tf_code as f32) / norm.max(0.1);
+    }
+    if tf_body > 0 {
+        let norm = 1.0 - B_BODY + B_BODY * (dl_body / avgdl_body.max(1.0));
+        pseudo += schema.fields.weights.body * (tf_body as f32) / norm.max(0.1);
+    }
+    let q = quantize_pseudo_tf(pseudo);
+    let in_title = u32::from(tf_title > 0);
+    let in_title_code = u32::from(tf_title > 0 || tf_code > 0);
+    (q << 3) | (in_title << 1) | in_title_code
+}
+
 /// Packs BM25F quantized TF + exact field flags:
 /// `(quant6 << 3) | (in_heading << 2) | (in_title << 1) | in_title_code`.
 #[inline]
@@ -316,8 +351,8 @@ pub struct BlockHeader {
     pub count_m1: u8,
     pub doc_bits: u8,
     pub tf_meta: u8,
-    pub max_qtf: u8,
-    pub has_heading: bool,
+    /// Low 6 bits: `max_qtf` (`0..=63`); bit 6 (`MAX_QTF_FLAG_HAS_HEADING`): block has a heading match.
+    pub(crate) max_qtf_raw: u8,
     pub hdr_len: u8,
 }
 
@@ -333,6 +368,7 @@ impl BlockHeader {
         }
         let has_heading = (packed_tf & 4) != 0;
         let q6 = packed_tf >> 3;
+        let q6_u8 = if q6 > 63 { 63 } else { q6 as u8 };
         Self {
             first_doc: doc,
             last_doc: doc,
@@ -340,10 +376,14 @@ impl BlockHeader {
             count_m1: 0,
             doc_bits: 0,
             tf_meta: flags,
-            max_qtf: if q6 > 63 { 63 } else { q6 as u8 },
-            has_heading,
+            max_qtf_raw: q6_u8 | (if has_heading { MAX_QTF_FLAG_HAS_HEADING } else { 0 }),
             hdr_len: 0,
         }
+    }
+
+    #[inline]
+    pub const fn max_qtf(&self) -> u8 {
+        self.max_qtf_raw & MAX_QTF_MASK
     }
 
     #[inline]
@@ -373,12 +413,12 @@ impl BlockHeader {
 
     #[inline]
     pub const fn has_heading(&self) -> bool {
-        self.has_heading
+        (self.max_qtf_raw & MAX_QTF_FLAG_HAS_HEADING) != 0
     }
 
     #[inline]
     pub const fn has_non_body(&self) -> bool {
-        self.has_title_code() || self.has_heading
+        self.has_title_code() || self.has_heading()
     }
 
     #[inline]
@@ -413,7 +453,7 @@ impl BlockHeader {
 
     #[inline]
     pub fn block_max_score(&self, term_idf: f32, lift: u8) -> f32 {
-        term_idf * TF_SAT_LUT[usize::from(self.max_qtf | lift)]
+        term_idf * TF_SAT_LUT[usize::from(self.max_qtf() | lift)]
     }
 
     #[inline]
@@ -426,9 +466,7 @@ impl BlockHeader {
         write_varint((plen << 2) | tag2, out);
         out.push(self.doc_bits);
         out.push(self.tf_meta);
-        out.push(
-            (self.max_qtf & MAX_QTF_MASK) | (u8::from(self.has_heading) * MAX_QTF_FLAG_HAS_HEADING),
-        );
+        out.push(self.max_qtf_raw);
         if self.doc_bits == VARINT_MODE {
             out.push(self.count_m1);
         }
@@ -451,9 +489,7 @@ impl BlockHeader {
         let pos_byte_len = ((pos_tagged & 3) << POS_TAG_SHIFT) | (pos_tagged >> 2);
         let doc_bits = buf[c];
         let tf_meta = buf[c + 1];
-        let max_qtf_byte = buf[c + 2];
-        let max_qtf = max_qtf_byte & MAX_QTF_MASK;
-        let has_heading = (max_qtf_byte & MAX_QTF_FLAG_HAS_HEADING) != 0;
+        let max_qtf_raw = buf[c + 2];
         c += 3;
         let count_m1 = if doc_bits == VARINT_MODE {
             let v = buf[c];
@@ -469,8 +505,7 @@ impl BlockHeader {
             count_m1,
             doc_bits,
             tf_meta,
-            max_qtf,
-            has_heading,
+            max_qtf_raw,
             hdr_len: c as u8,
         }
     }
@@ -486,14 +521,10 @@ impl BlockHeader {
         } else {
             let doc_bytes = self.doc_payload_bytes(payload);
             let tf_payload = &payload[doc_bytes..];
-            let min_tf_bytes = if self.has_heading { 2 } else { 1 };
             let tf_bytes = if self.has_tf_pfor() {
-                min_tf_bytes
-                    + 2
-                    + usize::from(self.tf_bits()) * 16
-                    + tf_payload[min_tf_bytes] as usize
+                3 + usize::from(self.tf_bits()) * 16 + tf_payload[1] as usize
             } else {
-                min_tf_bytes + usize::from(self.tf_bits()) * 16
+                1 + usize::from(self.tf_bits()) * 16
             };
             hlen + doc_bytes + tf_bytes
         }
@@ -951,21 +982,14 @@ impl ListEncoder {
             scratch.stride_max_qtfs.push(0);
         }
         let mut max_q6 = 1u32;
-        let mut has_title_code = false;
-        let mut has_title = false;
-        let mut has_heading = false;
+        let mut flags_or = 0u32;
         for &tf in tfs_slice {
             max_q6 = max_q6.max(tf >> 3);
-            if (tf & 1) != 0 {
-                has_title_code = true;
-            }
-            if (tf & 2) != 0 {
-                has_title = true;
-            }
-            if (tf & 4) != 0 {
-                has_heading = true;
-            }
+            flags_or |= tf;
         }
+        let has_title_code = (flags_or & 1) != 0;
+        let has_title = (flags_or & 2) != 0;
+        let has_heading = (flags_or & 4) != 0;
         let has_non_body = has_title_code || has_heading;
         if let Some(smq) = scratch.stride_max_qtfs.last_mut() {
             let cur_q = *smq & STRIDE_MAX_QTF_MASK;
@@ -1001,15 +1025,27 @@ impl ListEncoder {
 
             // For mixed blocks, flip `(q6 << 3) | flags` -> `q6 | (flags << 6)` so the ~95%
             // body-only docs keep tiny values (2-4 bits) and rare title/code/heading docs become PFOR exceptions.
+            // Cap `min_tf` at 255 so the frame header keeps a fixed 1-byte `min_tf` for all blocks.
             let mut min_tf = u32::MAX;
-            for i in 0..BLOCK_LEN {
-                let tf = tfs_slice[i];
-                let v = if has_non_body { (tf >> 3) | ((tf & 7) << 6) } else { tf >> 3 };
-                scratch.compact_tfs[i] = v;
-                if v < min_tf {
-                    min_tf = v;
+            if has_non_body {
+                for i in 0..BLOCK_LEN {
+                    let tf = tfs_slice[i];
+                    let v = (tf >> 3) | ((tf & 7) << 6);
+                    scratch.compact_tfs[i] = v;
+                    if v < min_tf {
+                        min_tf = v;
+                    }
+                }
+            } else {
+                for i in 0..BLOCK_LEN {
+                    let v = tfs_slice[i] >> 3;
+                    scratch.compact_tfs[i] = v;
+                    if v < min_tf {
+                        min_tf = v;
+                    }
                 }
             }
+            min_tf = min_tf.min(255);
             for slot in &mut scratch.compact_tfs {
                 *slot -= min_tf;
             }
@@ -1031,11 +1067,7 @@ impl ListEncoder {
                 &mut scratch.doc_comp_buf,
                 postings_out,
             );
-            if has_heading {
-                postings_out.extend_from_slice(&(min_tf as u16).to_le_bytes());
-            } else {
-                postings_out.push(min_tf as u8);
-            }
+            postings_out.push(min_tf as u8);
             let (tf_bits, tf_pfor) = encode_adaptive_bp128_into(
                 bp,
                 &scratch.compact_tfs,
@@ -1058,9 +1090,19 @@ impl ListEncoder {
                 write_varint(delta, &mut scratch.scratch_varint);
                 prev = d;
             }
-            for &tf in tfs_slice {
-                let v = if has_non_body { tf } else { tf >> 3 };
-                write_varint(v, &mut scratch.scratch_tf_varint);
+            if has_heading {
+                for &tf in tfs_slice {
+                    write_varint(tf, &mut scratch.scratch_tf_varint);
+                }
+            } else if has_title_code {
+                // Omit the zero heading bit so heading-free title/code tails keep 1-byte varints for q6 <= 31.
+                for &tf in tfs_slice {
+                    write_varint(((tf >> 1) & !3) | (tf & 3), &mut scratch.scratch_tf_varint);
+                }
+            } else {
+                for &tf in tfs_slice {
+                    write_varint(tf >> 3, &mut scratch.scratch_tf_varint);
+                }
             }
             let hdr = BlockHeader {
                 first_doc,
@@ -1069,8 +1111,7 @@ impl ListEncoder {
                 count_m1: (cnt - 1) as u8,
                 doc_bits: VARINT_MODE,
                 tf_meta: flags | TF_VARINT_NIBBLE,
-                max_qtf: q6_u8,
-                has_heading,
+                max_qtf_raw: q6_u8 | (u8::from(has_heading) * MAX_QTF_FLAG_HAS_HEADING),
                 hdr_len: 0,
             };
             hdr.write_to(prev_last_doc, block_count == 0, postings_out);
@@ -1190,27 +1231,31 @@ pub fn decode_block_tfs(
     block_payload: &[u8],
     out_tfs: &mut [u32; BLOCK_LEN],
 ) {
-    let has_non_body = hdr.has_non_body();
     if hdr.doc_bits == VARINT_MODE {
         let doc_len = u16::from_le_bytes(block_payload[0..2].try_into().unwrap()) as usize;
         let tf_len = u16::from_le_bytes(block_payload[2..4].try_into().unwrap()) as usize;
         let tf_bytes = &block_payload[4 + doc_len..4 + doc_len + tf_len];
         let mut c = 0usize;
-        for slot in out_tfs.iter_mut().take(hdr.count()) {
-            let v = read_varint(tf_bytes, &mut c);
-            *slot = if has_non_body { v } else { v << 3 };
+        let out = &mut out_tfs[..hdr.count()];
+        if hdr.has_heading() {
+            for slot in out {
+                *slot = read_varint(tf_bytes, &mut c);
+            }
+        } else if hdr.has_title_code() {
+            for slot in out {
+                let v = read_varint(tf_bytes, &mut c);
+                *slot = ((v & !3) << 1) | (v & 3);
+            }
+        } else {
+            for slot in out {
+                *slot = read_varint(tf_bytes, &mut c) << 3;
+            }
         }
         return;
     }
+    let has_non_body = hdr.has_non_body();
     let doc_bytes_len = hdr.doc_payload_bytes(block_payload);
-    let min_tf_bytes = if hdr.has_heading() { 2 } else { 1 };
-    let min_tf = if hdr.has_heading() {
-        u32::from(u16::from_le_bytes(
-            block_payload[doc_bytes_len..doc_bytes_len + 2].try_into().unwrap(),
-        ))
-    } else {
-        u32::from(block_payload[doc_bytes_len])
-    };
+    let min_tf = u32::from(block_payload[doc_bytes_len]);
     let tf_bits = hdr.tf_bits();
     if !hdr.has_tf_pfor() && tf_bits == 0 {
         let v = if has_non_body { ((min_tf & 63) << 3) | (min_tf >> 6) } else { min_tf << 3 };
@@ -1218,16 +1263,10 @@ pub fn decode_block_tfs(
         return;
     }
     if hdr.has_tf_pfor() {
-        let n_exc = block_payload[doc_bytes_len + min_tf_bytes + 1] as usize;
-        decode_pfor_chunk_into(
-            bp,
-            &block_payload[doc_bytes_len + min_tf_bytes + 2..],
-            tf_bits,
-            n_exc,
-            out_tfs,
-        );
+        let n_exc = block_payload[doc_bytes_len + 2] as usize;
+        decode_pfor_chunk_into(bp, &block_payload[doc_bytes_len + 3..], tf_bits, n_exc, out_tfs);
     } else {
-        bp.decompress(&block_payload[doc_bytes_len + min_tf_bytes..], out_tfs, tf_bits);
+        bp.decompress(&block_payload[doc_bytes_len + 1..], out_tfs, tf_bits);
     }
     if has_non_body {
         for slot in out_tfs.iter_mut() {
@@ -1525,7 +1564,7 @@ mod tests {
 
         // Block 0 (128 docs): consecutive doc IDs, body-only (`has_non_body == false`), multi-pos + outliers
         // Block 1 (128 docs): gapped doc IDs, mixed title/code/body (`has_title == true`, `has_heading == false`)
-        // Block 2 (128 docs): all-heading docs (`min_tf >= 256`, exercises 2-byte `min_tf`)
+        // Block 2 (128 docs): all-heading docs (`min_tf >= 256`, exercises 1-byte `min_tf` cap at 255)
         // Block 3 (19 docs): tail varint block with heading
         let total_docs = 3 * BLOCK_LEN + 19;
         let mut doc_ids = Vec::with_capacity(total_docs);

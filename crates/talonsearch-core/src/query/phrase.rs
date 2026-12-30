@@ -191,6 +191,12 @@ pub(super) fn search_l1_phrase_scored(
         let mut had_title_nonmatch = false;
         // A doc from the title pass can hold the place of an equal one that comes before it.
         let cut = |t: f32| if skip_all_title { just_below(t) } else { t };
+        let req_bit: u32 = match field_mask {
+            FieldMask::All | FieldMask::Body => 0,
+            FieldMask::Title => 2,
+            FieldMask::TitleAndCode | FieldMask::Code => 1,
+            FieldMask::Heading => 4,
+        };
 
         let mut turns = 32u32;
         'outer: loop {
@@ -313,7 +319,7 @@ pub(super) fn search_l1_phrase_scored(
                 }
                 if title_only {
                     let mq = if i < 16 { min_q_terms[i] } else { 0 };
-                    if cursors[i].hdr.max_qtf <= mq {
+                    if cursors[i].hdr.max_qtf() <= mq {
                         if !cursors[i].advance_to_title_block(mq) {
                             break 'outer;
                         }
@@ -349,25 +355,32 @@ pub(super) fn search_l1_phrase_scored(
                 let mut score = 0.0f32;
                 let mut all_in_title = true;
                 let mut mask_ok = true;
-                for c in cursors.iter_mut() {
-                    let qtf = c.current_packed_tf(bp);
-                    if (qtf & 2) == 0 {
-                        all_in_title = false;
-                        if title_only {
+                if req_bit == 0 {
+                    for c in cursors.iter_mut() {
+                        let qtf = c.current_packed_tf(bp);
+                        if (qtf & 2) == 0 {
+                            all_in_title = false;
+                            if title_only {
+                                break;
+                            }
+                        }
+                        score += bm25f_score_from_qtf(c.term_idf, qtf);
+                    }
+                } else {
+                    for c in cursors.iter_mut() {
+                        let qtf = c.current_packed_tf(bp);
+                        if (qtf & 2) == 0 {
+                            all_in_title = false;
+                            if title_only {
+                                break;
+                            }
+                        }
+                        if (qtf & req_bit) == 0 {
+                            mask_ok = false;
                             break;
                         }
+                        score += bm25f_score_from_qtf(c.term_idf, qtf);
                     }
-                    let field_ok = match field_mask {
-                        FieldMask::All | FieldMask::Body => true,
-                        FieldMask::Title => (qtf & 2) != 0,
-                        FieldMask::TitleAndCode | FieldMask::Code => (qtf & 1) != 0,
-                        FieldMask::Heading => (qtf & 4) != 0,
-                    };
-                    if !field_ok {
-                        mask_ok = false;
-                        break;
-                    }
-                    score += bm25f_score_from_qtf(c.term_idf, qtf);
                 }
                 let eligible = mask_ok
                     && if title_only { all_in_title } else { !(skip_all_title && all_in_title) };

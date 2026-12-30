@@ -1174,17 +1174,11 @@ fn search_and_boosted(
 
 /// Highest proximity field weight possible given shared packed-TF flags
 /// (`bit 0 = title/code, bit 1 = title, bit 2 = heading`).
+const MAX_PROX_LUT: [f32; 8] = [1.0, 2.0, 3.0, 3.0, 2.5, 2.5, 3.0, 3.0];
+
 #[inline]
 pub(super) const fn max_prox_weight(flags: u8) -> f32 {
-    if flags & 2 != 0 {
-        3.0
-    } else if flags & 4 != 0 {
-        2.5
-    } else if flags & 1 != 0 {
-        2.0
-    } else {
-        1.0
-    }
+    MAX_PROX_LUT[(flags & 7) as usize]
 }
 
 /// Maps shared packed-TF flags (`bit 0 = title/code, bit 1 = title, bit 2 = heading`) to the
@@ -2020,7 +2014,7 @@ pub(super) fn search_single_term(
         if field_mask == FieldMask::TitleAndCode && !hdr.has_title_code() {
             continue;
         }
-        let non_competitive = has_cutoff && hdr.max_qtf <= threshold_q6;
+        let non_competitive = has_cutoff && hdr.max_qtf() <= threshold_q6;
         if can_skip_by_score && non_competitive {
             continue;
         }
@@ -2028,7 +2022,7 @@ pub(super) fn search_single_term(
             // Only documents with the word as typed could still win, and none has it.
             if has_cutoff
                 && lift != 0
-                && hdr.max_qtf <= threshold_max_noncompetitive_q6(term_idf, 0, threshold)
+                && hdr.max_qtf() <= threshold_max_noncompetitive_q6(term_idf, 0, threshold)
                 && typed.is_none_in(blk_i - 1)
             {
                 continue;
@@ -2479,9 +2473,14 @@ pub(super) fn run_title_pair_pass1(
     }
     let has_tombstones = !tombstones.is_empty();
     let max_pair = c0.term_max_score + c1.term_max_score + max_prox_3;
-    let mft0 = seg.dict().max_field_tfs(m0.tid);
-    let mft1 = seg.dict().max_field_tfs(m1.tid);
-    let non_title_wf = if mft0[3] > 0 && mft1[3] > 0 { 2.5 } else { 2.0 };
+    let non_title_wf = if seg.meta.avgdl_heading > 0.0
+        && seg.dict().max_field_tfs(m0.tid)[3] > 0
+        && seg.dict().max_field_tfs(m1.tid)[3] > 0
+    {
+        2.5
+    } else {
+        2.0
+    };
     // Bound any non-title or sub-non-title-wf title match using FULL segment max scores.
     let non_title_max = m0.max_score + m1.max_score + prox_unit * non_title_wf;
     // The word counts that cannot beat `applied`.
@@ -2538,7 +2537,7 @@ pub(super) fn run_title_pair_pass1(
         if d1 == u32::MAX || d1 > hi_bound {
             break;
         }
-        if c1.hdr.max_qtf <= min_q1 {
+        if c1.hdr.max_qtf() <= min_q1 {
             if !c1.advance_to_title_block(min_q1) {
                 break;
             }
@@ -2668,12 +2667,17 @@ pub(super) fn search_or_bmw_2(
         };
         // A doc from the title pass can hold the place of an equal one that comes before it.
         let cut = |t: f32| if skip_both_title { just_below(t) } else { t };
-        let non_title_wf =
-            if seg.dict().max_field_tfs(m0.tid)[3] > 0 && seg.dict().max_field_tfs(m1.tid)[3] > 0 {
-                2.5
-            } else {
-                2.0
-            };
+        let has_heading_seg = seg.meta.avgdl_heading > 0.0;
+        let non_title_wf = if has_heading_seg
+            && seg.dict().max_field_tfs(m0.tid)[3] > 0
+            && seg.dict().max_field_tfs(m1.tid)[3] > 0
+        {
+            2.5
+        } else {
+            2.0
+        };
+        let prox_2 = prox_unit * 2.0;
+        let prox_25 = prox_unit * 2.5;
         let pass2_max_prox = if !inline_proximity {
             0.0
         } else if skip_both_title {
@@ -2686,10 +2690,10 @@ pub(super) fn search_or_bmw_2(
                 0.0
             } else if !skip_both_title && ha.has_title() && hb.has_title() {
                 max_prox_3
-            } else if ha.has_heading() && hb.has_heading() {
-                prox_unit * 2.5
+            } else if has_heading_seg && ha.has_heading() && hb.has_heading() {
+                prox_25
             } else if ha.has_title_code() && hb.has_title_code() {
-                prox_unit * 2.0
+                prox_2
             } else {
                 prox_unit
             }
@@ -2737,14 +2741,13 @@ pub(super) fn search_or_bmw_2(
                         eval_count += 1;
                         if inline_proximity {
                             let both_title = !skip_both_title && (fflags & 2) != 0;
-                            let both_heading = (fflags & 4) != 0;
                             let both_tc = (fflags & 1) != 0;
                             let doc_max_prox = if both_title {
                                 max_prox_3
-                            } else if both_heading {
-                                prox_unit * 2.5
+                            } else if has_heading_seg && (fflags & 4) != 0 {
+                                prox_25
                             } else if both_tc {
-                                prox_unit * 2.0
+                                prox_2
                             } else {
                                 prox_unit
                             };
@@ -2752,7 +2755,7 @@ pub(super) fn search_or_bmw_2(
                                 let allowed_fields = u8::from(both_title)
                                     | (u8::from(both_tc) << 1)
                                     | 0b0100
-                                    | (u8::from(both_heading) << 3);
+                                    | if has_heading_seg { (fflags & 4) << 1 } else { 0 };
                                 a.current_positions(bp, &seg.positions, pa, sa, start.ticks);
                                 b.current_positions(bp, &seg.positions, pb, sb, start.ticks);
                                 let sc = if let Some(wf) = best_weighted_proximity_masked(
@@ -3442,12 +3445,17 @@ pub(super) fn search_and_2(
         }
         // A doc from the title pass can hold the place of an equal one that comes before it.
         let cut = |t: f32| if skip_both_title { just_below(t) } else { t };
-        let non_title_wf =
-            if seg.dict().max_field_tfs(m0.tid)[3] > 0 && seg.dict().max_field_tfs(m1.tid)[3] > 0 {
-                2.5
-            } else {
-                2.0
-            };
+        let has_heading_seg = seg.meta.avgdl_heading > 0.0;
+        let non_title_wf = if has_heading_seg
+            && seg.dict().max_field_tfs(m0.tid)[3] > 0
+            && seg.dict().max_field_tfs(m1.tid)[3] > 0
+        {
+            2.5
+        } else {
+            2.0
+        };
+        let prox_2 = prox_unit * 2.0;
+        let prox_25 = prox_unit * 2.5;
         let pass2_max_prox = if !inline_proximity {
             0.0
         } else if skip_both_title {
@@ -3460,10 +3468,10 @@ pub(super) fn search_and_2(
                 0.0
             } else if !skip_both_title && ha.has_title() && hb.has_title() {
                 max_prox_3
-            } else if ha.has_heading() && hb.has_heading() {
-                prox_unit * 2.5
+            } else if has_heading_seg && ha.has_heading() && hb.has_heading() {
+                prox_25
             } else if ha.has_title_code() && hb.has_title_code() {
-                prox_unit * 2.0
+                prox_2
             } else {
                 prox_unit
             }
@@ -3521,14 +3529,13 @@ pub(super) fn search_and_2(
                     total_hits += 1;
                     if inline_proximity {
                         let both_title = !skip_both_title && (fflags & 2) != 0;
-                        let both_heading = (fflags & 4) != 0;
                         let both_tc = (fflags & 1) != 0;
                         let doc_max_prox = if both_title {
                             max_prox_3
-                        } else if both_heading {
-                            prox_unit * 2.5
+                        } else if has_heading_seg && (fflags & 4) != 0 {
+                            prox_25
                         } else if both_tc {
-                            prox_unit * 2.0
+                            prox_2
                         } else {
                             prox_unit
                         };
@@ -3536,7 +3543,7 @@ pub(super) fn search_and_2(
                             let allowed_fields = u8::from(both_title)
                                 | (u8::from(both_tc) << 1)
                                 | 0b0100
-                                | (u8::from(both_heading) << 3);
+                                | if has_heading_seg { (fflags & 4) << 1 } else { 0 };
                             c0.current_positions(bp, &seg.positions, p0, s0, start.ticks);
                             c1.current_positions(bp, &seg.positions, p1, s1, start.ticks);
                             let sc = if let Some(wf) = best_weighted_proximity_masked(

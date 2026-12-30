@@ -2330,7 +2330,7 @@ fn build_hit_explanation(
             Some(s).filter(|s| has(s)).map(|s| explain_in(s, fields)).filter(|t| t.score > 0.0)
         };
         let (terms, base_score, found) = combined.contributions(parts, explain);
-        let names = ["title", "code", "body", "heading"].into_iter().zip(found);
+        let names = ["title", "code", "text", "heading"].into_iter().zip(found);
         return ScoreExplain {
             total_score,
             base_score,

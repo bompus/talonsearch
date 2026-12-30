@@ -493,9 +493,9 @@ fn wal_replay_flush_compact_export_and_upgrade_preserve_heading() {
     assert_eq!(d301.heading, "secondsegheading");
     drop(reopened);
 
-    // 4. Upgrade an existing earlier-format index (tests/formats/6) cleanly to the new format.
-    let old_fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/formats/6/index");
-    let upgraded_dir = dir.0.join("upgraded_from_6");
+    // 4. Upgrade an existing earlier-format index (tests/formats/7) cleanly to the new format.
+    let old_fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/formats/7/index");
+    let upgraded_dir = dir.0.join("upgraded_from_7");
     copy_dir(&old_fixture, &upgraded_dir);
     TalonEngine::upgrade(&upgraded_dir).unwrap();
     let upgraded = TalonEngine::open_read_only_live(&upgraded_dir).unwrap();

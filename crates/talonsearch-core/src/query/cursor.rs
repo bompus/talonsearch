@@ -536,7 +536,7 @@ impl<'a> PostingCursor<'a> {
     #[inline]
     pub(super) fn advance_to_title_block(&mut self, min_q6: u8) -> bool {
         while !self.exhausted {
-            if self.hdr.has_title() && self.hdr.max_qtf > min_q6 {
+            if self.hdr.has_title() && self.hdr.max_qtf() > min_q6 {
                 return true;
             }
             if self.pulsed {

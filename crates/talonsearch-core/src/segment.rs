@@ -2,7 +2,9 @@ use crate::analyzer::{has_accents, Analyzer, WORD_RULES};
 use crate::block_zstd::{Buffer, PackDict, Packer, UnpackDict, KEPT_ROOM};
 use crate::checked::{is_damaged, whole, write_sums, Checked, Damaged, SegmentSums};
 use crate::clock::Ticks;
-use crate::codec::{pack_bm25f_tf, unpack_part, zstd_decompress_into, ListEncoder};
+use crate::codec::{
+    pack_bm25f_tf, pack_bm25f_tf_3, unpack_part, zstd_decompress_into, ListEncoder,
+};
 use crate::dict::{build_dicts, SortedSpelling, TermDict, TermMeta};
 use crate::doc::{deserialize_null_default, DocInput, FilterSpec};
 use crate::forms::{NewForms, WordForms, MOST_NUMBERS};
@@ -2403,7 +2405,6 @@ fn encode_final_sharded<'a>(
 
     let shards =
         WordShards::new(tables, num_shards, |table| table.term_spans.len(), WordTable::term_bytes);
-
     // Each worker takes the next shard, so they are ready about in the order they are written in, and
     // few wait in memory.
     let next_shard = AtomicUsize::new(0);
@@ -2444,25 +2445,39 @@ fn encode_final_sharded<'a>(
                     max_tf_t = max_tf_t.max(tf.title.min(255) as u8);
                     max_tf_c = max_tf_c.max(tf.code.min(255) as u8);
                     max_tf_b = max_tf_b.max(tf.body.min(255) as u8);
-                    max_tf_h = max_tf_h.max(tf.heading.min(255) as u8);
-                    let [dl_title, dl_code, dl_body, dl_heading] =
-                        lens[doc as usize].map(f32::from);
-                    let qtf = pack_bm25f_tf(
-                        schema,
-                        // As for documents in memory, and as the lengths of the fields.
-                        tf.title.min(u32::from(u16::MAX)),
-                        tf.code.min(u32::from(u16::MAX)),
-                        tf.body.min(u32::from(u16::MAX)),
-                        tf.heading.min(u32::from(u16::MAX)),
-                        dl_title,
-                        dl_code,
-                        dl_body,
-                        dl_heading,
-                        avgdl_title,
-                        avgdl_code,
-                        avgdl_body,
-                        avgdl_heading,
-                    );
+                    let l = &lens[doc as usize];
+                    let qtf = if tf.heading == 0 {
+                        pack_bm25f_tf_3(
+                            schema,
+                            // As for documents in memory, and as the lengths of the fields.
+                            tf.title.min(u32::from(u16::MAX)),
+                            tf.code.min(u32::from(u16::MAX)),
+                            tf.body.min(u32::from(u16::MAX)),
+                            f32::from(l[0]),
+                            f32::from(l[1]),
+                            f32::from(l[2]),
+                            avgdl_title,
+                            avgdl_code,
+                            avgdl_body,
+                        )
+                    } else {
+                        max_tf_h = max_tf_h.max(tf.heading.min(255) as u8);
+                        pack_bm25f_tf(
+                            schema,
+                            tf.title.min(u32::from(u16::MAX)),
+                            tf.code.min(u32::from(u16::MAX)),
+                            tf.body.min(u32::from(u16::MAX)),
+                            tf.heading.min(u32::from(u16::MAX)),
+                            f32::from(l[0]),
+                            f32::from(l[1]),
+                            f32::from(l[2]),
+                            f32::from(l[3]),
+                            avgdl_title,
+                            avgdl_code,
+                            avgdl_body,
+                            avgdl_heading,
+                        )
+                    };
                     lists.push(doc, qtf, positions.iter().copied());
                     if tf.title != 0 {
                         let in_title =
@@ -2816,6 +2831,9 @@ fn process_chunk_docs(
         .into_iter()
         .enumerate()
         {
+            if text.is_empty() {
+                continue;
+            }
             Analyzer::tokenize_raw_lower(text, |surf, p, written| {
                 field_lens[field_idx] = field_lens[field_idx].saturating_add(1);
                 let list = if let Some(entry) = surface_cache.get_mut(surf) {

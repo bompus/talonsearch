@@ -106,6 +106,10 @@ pub(super) fn build(
             }
             let mut field = 0;
             lens.push(fields.map(|text| {
+                if text.is_empty() {
+                    field += 1;
+                    return 0;
+                }
                 let len = if text.is_ascii() {
                     let count = count_ascii_tokens(text);
                     for at in 0..count {
@@ -500,9 +504,10 @@ impl SegmentLists<'_> {
                     room.sum = room.sum.wrapping_add(checksum(place, position));
                 }
                 let [title, code, body, heading] = count_fields(&room.positions);
-                reader.found |= IS_THERE
-                    | if title | code != 0 { IN_TITLE } else { 0 }
-                    | if heading != 0 { IN_HEADING_FOUND } else { 0 };
+                reader.found |= if title | code != 0 { IS_THERE | IN_TITLE } else { IS_THERE };
+                if heading != 0 {
+                    reader.found |= IN_HEADING_FOUND;
+                }
                 if let Some((words, lists)) = &mut forms {
                     let from = reader.from;
                     let (of_list, first_is_usual) = &mut forms_of[from];
@@ -609,6 +614,9 @@ impl Spellings {
             IS_THERE,
             IS_THERE | IN_HEADING_FOUND,
         ]) {
+            if field.is_empty() {
+                continue;
+            }
             Analyzer::tokenize_raw_lower(field, |word, _, _| {
                 let Some(id) = self.words.get_idx(word) else {
                     return;

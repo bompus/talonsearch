@@ -1,8 +1,8 @@
 use crate::analyzer::{damerau_levenshtein_bounded, has_accents, Analyzer};
 use crate::clock::{Clock, Ticks, LONG, TURNS};
 use crate::codec::{
-    bm25f_score_from_qtf, from_whole_score, idf, pack_bm25f_tf, typed_gain, whole_score, TYPED,
-    TYPED_GAIN,
+    bm25f_score_from_qtf, from_whole_score, idf, pack_bm25f_tf, pack_bm25f_tf_3, typed_gain,
+    whole_score, TYPED, TYPED_GAIN,
 };
 use crate::doc::{DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, SortBy};
 use crate::fields::FieldList;
@@ -84,15 +84,39 @@ fn decode_wal_doc(tag: u8, payload: &[u8]) -> Option<DocInput> {
     Some(DocInput { key: ext.key, extra: ext.extra, ..ext.doc })
 }
 
+/// Maximum number of document slots a single L0 table can hold (`2^23 = 8,388,608`), matching the
+/// 23 bits available for `place` above the 9-bit `packed_tf` in `L0Posting::place_and_tf`.
+pub(crate) const MAX_L0_SLOTS: usize = 1 << 23;
+
+/// Rejects writes that would exceed `MAX_L0_SLOTS` before touching the WAL or mutating the memtable.
+fn check_slot_capacity(current_slots: usize, added_docs: usize) -> std::io::Result<()> {
+    if current_slots.saturating_add(added_docs) > MAX_L0_SLOTS {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "memtable slot limit ({MAX_L0_SLOTS}) would be exceeded ({current_slots} + {added_docs}); flush or compact before writing more documents"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// A document that has a word. There are about 60 for each document, so it takes only 8 bytes.
 #[derive(Debug, Clone, Copy)]
 pub struct L0Posting {
     /// `pack_bm25f_tf` in the low 9 bits, and above them the place of the document in its table. No table
-    /// gets 2^23 places: `make_room` empties a full one, and `HUGE_BATCH_DOCS` limits a batch.
+    /// gets `MAX_L0_SLOTS` (2^23) places: `insert_batch` enforces capacity before WAL append, `make_room`
+    /// empties a full one on native targets, and `HUGE_BATCH_DOCS` limits a batch.
     place_and_tf: u32,
     /// The position if there is one, as for most. Else `MANY` and where `L0Inner::positions` has their
     /// number, which they follow.
     at: u32,
+}
+
+#[cold]
+#[inline(never)]
+fn slot_overflow(place: u32) -> ! {
+    panic!("memtable slot {place} exceeds MAX_L0_SLOTS ({MAX_L0_SLOTS})");
 }
 
 impl L0Posting {
@@ -109,7 +133,9 @@ impl L0Posting {
 
     /// The posting of a document at `place`, whose own positions begin at `base` in the table.
     fn moved(self, place: u32, base: u32) -> Self {
-        debug_assert!(place < 1 << 23);
+        if (place as usize) >= MAX_L0_SLOTS {
+            slot_overflow(place);
+        }
         let at = if self.at & Self::MANY == 0 { self.at } else { self.at + base };
         Self { place_and_tf: place << 9 | self.packed_tf(), at }
     }
@@ -287,7 +313,9 @@ impl Surfaces {
         match number {
             Ok(n) => {
                 self.words[n].titled = self.words[n].titled.min(titled);
-                self.words[n].headed = self.words[n].headed.min(headed);
+                if headed != LIVE {
+                    self.words[n].headed = self.words[n].headed.min(headed);
+                }
             }
             Err(key) => {
                 self.numbers.insert(key, self.words.len());
@@ -1507,6 +1535,8 @@ impl L0Memtable {
         schema: &IndexSchema,
         before_write: impl FnOnce() -> std::io::Result<()>,
     ) -> std::io::Result<u64> {
+        let added_docs = docs.len();
+        check_slot_capacity(self.fresh.inner.read().docs.len(), added_docs)?;
         let avgdl = self.avgdl();
         // `after` is how many documents of the batch follow these.
         let prepare = |docs: Vec<DocInput>, after: usize| {
@@ -1551,6 +1581,7 @@ impl L0Memtable {
         }
         before_write()?;
         let mut wal = self.wal.wal.lock();
+        check_slot_capacity(self.fresh.inner.read().docs.len(), added_docs)?;
         let new_offset = self.wal.append(&mut wal, &frames)?;
         self.apply_changes(groups, |_| {});
         Ok(new_offset)
@@ -1759,7 +1790,9 @@ impl L0Memtable {
                             positions.push(part.places_of(&list[i], &ticks));
                         }
                     }
-                    if let Some(factor) = best_weighted_proximity_masked(&positions, 0b1111, &ticks)
+                    let allowed = if part.lengths[3] > 0 { 0b1111 } else { 0b0111 };
+                    if let Some(factor) =
+                        best_weighted_proximity_masked(&positions, allowed, &ticks)
                     {
                         score += near * factor;
                     }
@@ -2672,15 +2705,17 @@ impl<'a> Group<'a> {
         let Words { text, surfaces, stems, postings, positions } = &mut self.words;
         found.clear();
         let mut field_lens = [0u16; 4];
-        for (field_idx, (field, of_field)) in [
-            (&doc.title, IN_TITLE_CODE),
-            (&doc.code, IN_TITLE_CODE),
-            (&doc.body, 0u8),
-            (&doc.heading, IN_HEADING),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        let fields: &[(&str, u8)] = if doc.heading.is_empty() {
+            &[(&doc.title, IN_TITLE_CODE), (&doc.code, IN_TITLE_CODE), (&doc.body, 0)]
+        } else {
+            &[
+                (&doc.title, IN_TITLE_CODE),
+                (&doc.code, IN_TITLE_CODE),
+                (&doc.body, 0),
+                (&doc.heading, IN_HEADING),
+            ]
+        };
+        for (field_idx, &(field, of_field)) in fields.iter().enumerate() {
             let mut add = |word: &str, p: u32, marks: u8| {
                 field_lens[field_idx] = field_lens[field_idx].saturating_add(1);
                 let known =
@@ -2724,22 +2759,37 @@ impl<'a> Group<'a> {
             for f in found {
                 tfs[(f & 3) as usize] += 1;
             }
-            let [title, code, body, heading] = tfs.map(|n| n.min(u32::from(u16::MAX)));
-            let packed_tf = pack_bm25f_tf(
-                self.schema,
-                title,
-                code,
-                body,
-                heading,
-                f32::from(field_lens[0]),
-                f32::from(field_lens[1]),
-                f32::from(field_lens[2]),
-                f32::from(field_lens[3]),
-                self.avgdl[0],
-                self.avgdl[1],
-                self.avgdl[2],
-                self.avgdl[3],
-            );
+            let packed_tf = if tfs[3] == 0 {
+                pack_bm25f_tf_3(
+                    self.schema,
+                    tfs[0].min(u32::from(u16::MAX)),
+                    tfs[1].min(u32::from(u16::MAX)),
+                    tfs[2].min(u32::from(u16::MAX)),
+                    f32::from(field_lens[0]),
+                    f32::from(field_lens[1]),
+                    f32::from(field_lens[2]),
+                    self.avgdl[0],
+                    self.avgdl[1],
+                    self.avgdl[2],
+                )
+            } else {
+                let [title, code, body, heading] = tfs.map(|n| n.min(u32::from(u16::MAX)));
+                pack_bm25f_tf(
+                    self.schema,
+                    title,
+                    code,
+                    body,
+                    heading,
+                    f32::from(field_lens[0]),
+                    f32::from(field_lens[1]),
+                    f32::from(field_lens[2]),
+                    f32::from(field_lens[3]),
+                    self.avgdl[0],
+                    self.avgdl[1],
+                    self.avgdl[2],
+                    self.avgdl[3],
+                )
+            };
             let at = match found {
                 [only] if *only as u32 & L0Posting::MANY == 0 => *only as u32,
                 _ => {
@@ -2765,6 +2815,9 @@ impl<'a> Group<'a> {
 /// Puts a document into the table, all but its words. Returns its place.
 fn add_doc(table: &mut L0Inner, doc: Arc<DocInput>, lengths: [u16; 4]) -> u32 {
     let local_idx = table.docs.len() as u32;
+    if (local_idx as usize) >= MAX_L0_SLOTS {
+        slot_overflow(local_idx);
+    }
     let before = table.id_to_local.insert(doc.id, local_idx).unwrap_or(NONE);
     if before != NONE {
         table.retire(before);
@@ -3158,25 +3211,24 @@ pub(crate) fn has_pair_at_delta(pos_a: &[u32], pos_b: &[u32], delta: i32) -> boo
 #[expect(clippy::inline_always, reason = "with two callers it is a call in the hot one")]
 #[inline(always)]
 fn best_weighted_proximity_2(a: &[u32], b: &[u32], allowed_fields: u8) -> Option<f32> {
-    let field_weights = [(0u32, 3.0f32), (3, 2.5), (1, 2.0), (2, 1.0)];
-    let mut best_factor = 0.0f32;
-    for (field, fw) in field_weights {
-        if (allowed_fields & (1u8 << field)) == 0 || fw <= best_factor {
-            continue;
+    #[inline(always)]
+    fn scan_field(a: &[u32], b: &[u32], field: u32, fw: f32, best_factor: &mut f32) {
+        if fw <= *best_factor {
+            return;
         }
         let mut ia = 0usize;
         while ia < a.len() && (a[ia] & 3) != field {
             ia += 1;
         }
         if ia >= a.len() {
-            continue;
+            return;
         }
         let mut ib = 0usize;
         while ib < b.len() && (b[ib] & 3) != field {
             ib += 1;
         }
         if ib >= b.len() {
-            continue;
+            return;
         }
         let mut min_span = u32::MAX;
         loop {
@@ -3210,13 +3262,27 @@ fn best_weighted_proximity_2(a: &[u32], b: &[u32], allowed_fields: u8) -> Option
         if min_span < u32::MAX {
             let slop = min_span.saturating_sub(2);
             let factor = fw / (1.0 + slop as f32);
-            if factor > best_factor {
-                best_factor = factor;
-                if best_factor >= 3.0 {
-                    break;
-                }
+            if factor > *best_factor {
+                *best_factor = factor;
             }
         }
+    }
+
+    let mut best_factor = 0.0f32;
+    if (allowed_fields & 0b0001) != 0 {
+        scan_field(a, b, 0, 3.0, &mut best_factor);
+        if best_factor >= 3.0 {
+            return Some(best_factor);
+        }
+    }
+    if (allowed_fields & 0b1000) != 0 {
+        scan_field(a, b, 3, 2.5, &mut best_factor);
+    }
+    if (allowed_fields & 0b0010) != 0 {
+        scan_field(a, b, 1, 2.0, &mut best_factor);
+    }
+    if (allowed_fields & 0b0100) != 0 {
+        scan_field(a, b, 2, 1.0, &mut best_factor);
     }
     (best_factor > 0.0).then_some(best_factor)
 }
@@ -3521,5 +3587,93 @@ mod tests {
         assert_eq!(stems(FieldMask::All), ["le", "in", "in", "si"]);
         // The others are only in a body.
         assert_eq!(stems(FieldMask::Title), ["le", "in"]);
+    }
+
+    #[test]
+    fn l0_posting_slot_boundary_8388607_and_8388608() {
+        let max_valid = (MAX_L0_SLOTS - 1) as u32;
+        assert_eq!(max_valid, 8_388_607);
+        let overflow = MAX_L0_SLOTS as u32;
+        assert_eq!(overflow, 8_388_608);
+
+        // Slot 8,388,607 round-trips without losing any of the 9 packed_tf bits.
+        let p = L0Posting { place_and_tf: 0x1FF, at: 42 }.moved(max_valid, 0);
+        assert_eq!(p.local_idx(), 8_388_607);
+        assert_eq!(p.packed_tf(), 0x1FF);
+
+        // Slot 8,388,608 must panic even in release builds rather than wrapping to slot 0.
+        let res = std::panic::catch_unwind(|| {
+            let _ = L0Posting { place_and_tf: 0x1FF, at: 42 }.moved(overflow, 0);
+        });
+        assert!(res.is_err(), "expected slot 8_388_608 to panic instead of wrapping");
+
+        // End-to-end insert_batch enforces capacity before touching WAL or mutating memtable.
+        let path = std::env::temp_dir().join(format!("talon_slot_cap_{}.wal", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let schema = IndexSchema::default();
+        let (mem, ..) =
+            L0Memtable::open_with_mode(Some(&path), true, u64::MAX, &schema, [1.0; 4]).unwrap();
+
+        // Pre-fill fresh.docs to 8,388,607 dummy slots (shared Arc -> ~128 MiB, fast).
+        let dummy = Arc::new(DocInput::default());
+        {
+            let mut inner = mem.fresh.inner.write();
+            inner.docs.reserve_exact(MAX_L0_SLOTS);
+            inner.docs.resize_with(MAX_L0_SLOTS - 1, || L0Doc {
+                doc: Arc::clone(&dummy),
+                gone: LIVE,
+                before: NONE,
+            });
+            inner.customer_of.resize(MAX_L0_SLOTS - 1, 0);
+        }
+
+        // Adding 2 docs would require 8,388,609 slots -> rejected atomically with WAL untouched.
+        let err = mem
+            .insert_batch(
+                vec![
+                    DocInput { id: 1, title: "alpha".into(), ..DocInput::default() },
+                    DocInput { id: 2, title: "beta".into(), ..DocInput::default() },
+                ],
+                &[],
+                &schema,
+                || Ok(()),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        assert_eq!(mem.fresh.inner.read().docs.len(), MAX_L0_SLOTS - 1);
+
+        // Adding 1 doc lands cleanly at slot 8,388,607 (total 8,388,608 slots).
+        mem.insert_batch(
+            vec![DocInput { id: 10, title: "boundaryword".into(), ..DocInput::default() }],
+            &[],
+            &schema,
+            || Ok(()),
+        )
+        .unwrap();
+        let wal_len_at_full = std::fs::metadata(&path).unwrap().len();
+        assert!(wal_len_at_full > 0);
+        assert_eq!(mem.fresh.inner.read().docs.len(), MAX_L0_SLOTS);
+        {
+            let inner = mem.fresh.inner.read();
+            let posting = inner.postings.get("boundaryword").unwrap()[0];
+            assert_eq!(posting.local_idx(), 8_388_607);
+        }
+
+        // One more doc (slot 8,388,608) is rejected cleanly with WAL and memtable unchanged.
+        let err2 = mem
+            .insert_batch(
+                vec![DocInput { id: 11, title: "overflowword".into(), ..DocInput::default() }],
+                &[],
+                &schema,
+                || Ok(()),
+            )
+            .unwrap_err();
+        assert_eq!(err2.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), wal_len_at_full);
+        assert_eq!(mem.fresh.inner.read().docs.len(), MAX_L0_SLOTS);
+        assert!(!mem.fresh.inner.read().postings.contains_key("overflowword"));
+
+        let _ = std::fs::remove_file(&path);
     }
 }

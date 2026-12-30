@@ -102,9 +102,14 @@ impl PackedLists {
         out.clear();
         write_varint(doc_delta << 2 | u32::from(has_non_body) << 1 | u32::from(single), out);
         if has_non_body {
-            write_varint(tf_title, out);
+            // Bit 0 of the first field-count varint marks whether a 3rd `tf_heading` varint follows,
+            // keeping heading-free title/code postings to the exact 2 varints of the 3-field path.
+            let has_heading = tf_heading != 0;
+            write_varint((tf_title << 1) | u32::from(has_heading), out);
             write_varint(tf_code, out);
-            write_varint(tf_heading, out);
+            if has_heading {
+                write_varint(tf_heading, out);
+            }
         }
         if !single {
             write_varint(entries.len() as u32, out);
@@ -221,9 +226,12 @@ fn unpack(bytes: &[u8], cur: &mut usize, before: u32, positions: &mut Vec<u32>) 
 fn unpack_rest(bytes: &[u8], cur: &mut usize, head: u32, positions: &mut Vec<u32>) -> ChunkPosting {
     let (mut tf_title, mut tf_code, mut tf_heading) = (0, 0, 0);
     if head & 2 != 0 {
-        tf_title = read_varint(bytes, cur);
+        let packed_t = read_varint(bytes, cur);
+        tf_title = packed_t >> 1;
         tf_code = read_varint(bytes, cur);
-        tf_heading = read_varint(bytes, cur);
+        if packed_t & 1 != 0 {
+            tf_heading = read_varint(bytes, cur);
+        }
     }
     let pos_len = if head & 1 != 0 { 1 } else { read_varint(bytes, cur) };
     let mut pos = 0u32;

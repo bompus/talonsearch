@@ -1288,6 +1288,9 @@ impl<'m, 'a> Reading<'m, 'a> {
             return Err(format!("missing required field `{}`", self.mapper.id_name()));
         }
         for (group, mut texts) in Group::ALL.into_iter().zip(std::mem::take(&mut self.texts)) {
+            if texts.is_empty() {
+                continue;
+            }
             crate::sort::unstable_by(&mut texts, |a, b| a.0.cmp(&b.0));
             let mut texts = texts.into_iter().map(|(_, text)| text);
             if let Some(first) = texts.next() {

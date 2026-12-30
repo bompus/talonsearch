@@ -1,9 +1,11 @@
 # One index of each earlier format
 
-`StoredDocs` and `talonsearch export` get the documents out of indexes of formats `3`, `4`, `5` and `6`, and `TalonEngine::upgrade` builds them again. Each folder has the number of its format:
+`StoredDocs` and `talonsearch export` get the documents out of indexes of formats `3`, `4`, `5`, `6` and `7`, and `TalonEngine::upgrade` builds them again. Each folder has the number of its format:
 
 - `index` is the index as the program of that time left it, with its log.
 - `documents.jsonl` has the documents that the same program read from it, as the engine keeps them, with the text ID as `key` and the values as they were sent as `extra`.
+
+`7` was made by running `talonsearch upgrade` from commit `dde3c638` on a copy of `6`. It has the same documents, with possessive `'s`/`’s` stripping and 3-field (pre-`heading`) postings/dictionary/infix formats.
 
 `6` was made by running `talonsearch upgrade` from `v0.1.1` on a copy of `5`. It has the same documents, stemmed with Snowball 3 before possessive `'s`/`’s` stripping.
 
