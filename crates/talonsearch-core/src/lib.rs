@@ -848,6 +848,7 @@ impl TalonEngine {
 
     #[cfg(any(target_family = "wasm", test))]
     fn in_memory_with_key(schema: IndexSchema, id_key: Option<IdKey>) -> std::io::Result<Self> {
+        schema.validate().map_err(invalid_input)?;
         let meta = aggregate_meta(&[], &[]);
         let (l0, _, wal_offset) = L0Memtable::open_with_mode(None, true, 0, &schema, meta.avgdl())?;
         let snapshot = EngineSnapshot {
@@ -923,6 +924,7 @@ impl TalonEngine {
         schema: IndexSchema,
         id_key: Option<IdKey>,
     ) -> std::io::Result<Self> {
+        schema.validate().map_err(invalid_input)?;
         let writer_flock = Self::claim_new(root_dir)?;
         build_empty_segment(&root_dir.join("seg_1"), &schema)?;
         Self::bootstrap_and_open(root_dir, schema, id_key, vec!["seg_1".to_owned()], writer_flock)
@@ -931,11 +933,18 @@ impl TalonEngine {
     /// Open an existing index in read-write mode, or create a new empty one if absent. Fails when
     /// `schema` has other `fields` than the existing index; without `fields` it takes those of the index.
     pub fn open_or_create(root_dir: &Path, schema: IndexSchema) -> std::io::Result<Self> {
+        schema.validate().map_err(invalid_input)?;
         if root_dir.join("manifest.json").exists() {
             let eng = Self::open(root_dir)?;
             if schema.fields.is_given() && schema.fields != eng.schema.fields {
                 return Err(invalid_input(format!(
                     "index '{}' was created with other `fields`; rebuild it to change them",
+                    root_dir.display()
+                )));
+            }
+            if schema.require_customer_filter && !eng.schema.require_customer_filter {
+                return Err(invalid_input(format!(
+                    "index '{}' was created without `require_customer_filter`; rebuild it to change it",
                     root_dir.display()
                 )));
             }
@@ -964,6 +973,7 @@ impl TalonEngine {
         mapper: &DocMapper,
         num_threads: usize,
     ) -> std::io::Result<(Self, SegmentMeta)> {
+        schema.validate().map_err(invalid_input)?;
         let writer_flock = Self::claim_new(root_dir)?;
         let id_key = mapper.id_key();
         let built =
@@ -1046,6 +1056,7 @@ impl TalonEngine {
         schema: IndexSchema,
         num_threads: usize,
     ) -> std::io::Result<(Self, SegmentMeta)> {
+        schema.validate().map_err(invalid_input)?;
         if schema.fields.has_text_ids() && docs.iter().any(|doc| doc.key.is_empty()) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -2234,6 +2245,7 @@ impl EngineCore {
     /// An error when it needs a stored document that cannot be read: for a snippet, `include_docs` or a
     /// text ID. Other searches are not affected.
     pub fn search(&self, req: &SearchRequest) -> std::io::Result<SearchResponse> {
+        self.schema.check_customer_filter(&req.filter)?;
         whole(|| {
             if req.include_private {
                 if let Some(priv_eng) = self.private_engine()? {
@@ -2289,6 +2301,7 @@ impl EngineCore {
         let s = self.snap.load_full();
         let keys = self.mapper.has_string_ids();
         Ok(move |req: &SearchRequest| {
+            self.schema.check_customer_filter(&req.filter)?;
             whole(|| {
                 if req.include_private {
                     let priv_opt = priv_snap.as_ref().map_err(|&msg| std::io::Error::other(msg))?;
@@ -2336,6 +2349,7 @@ impl EngineCore {
 
     /// Search without clamping `limit`/`offset` to HTTP/API DoS caps.
     pub fn search_unclamped(&self, req: &SearchRequest) -> std::io::Result<SearchResponse> {
+        self.schema.check_customer_filter(&req.filter)?;
         whole(|| {
             if req.include_private {
                 if let Some(priv_eng) = self.private_engine()? {
@@ -2390,6 +2404,7 @@ impl EngineCore {
         req: SearchRequest,
         limit: Option<usize>,
     ) -> std::io::Result<(Vec<SearchHit>, Option<HitPages>)> {
+        self.schema.check_customer_filter(&req.filter)?;
         whole(|| HitPages::first(state, &self.schema, req, limit))
     }
 
@@ -2402,6 +2417,7 @@ impl EngineCore {
         key: &dyn Fn(&SearchHit) -> String,
         descending: bool,
     ) -> std::io::Result<(Vec<SearchHit>, Option<HitPages>)> {
+        self.schema.check_customer_filter(&req.filter)?;
         whole(|| HitPages::by_key(state, &self.schema, req, key, descending))
     }
 
@@ -2438,6 +2454,7 @@ impl EngineCore {
         req: &SearchRequest,
         limit: Option<u64>,
     ) -> std::io::Result<MatchingIds> {
+        self.schema.check_customer_filter(&req.filter)?;
         let priv_eng = if req.include_private { self.private_engine()? } else { None };
         let target: &Self = priv_eng.as_deref().map_or(self, |p| p);
         whole(|| {
@@ -2460,6 +2477,7 @@ impl EngineCore {
     /// first. The words before stay as typed and decide nothing. Nothing for fewer than two
     /// letters, after a space, and for a search that starts with `@field`.
     pub fn complete(&self, req: &CompleteRequest) -> std::io::Result<Completions> {
+        self.schema.check_customer_filter(&req.filter)?;
         let priv_eng = if req.include_private { self.private_engine()? } else { None };
         let target: &Self = priv_eng.as_deref().map_or(self, |p| p);
         whole(|| {

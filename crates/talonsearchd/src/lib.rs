@@ -2855,7 +2855,10 @@ fn dispatch_http(
             let deadline = Some(reg.deadline());
             let mut reqs = Vec::with_capacity(raw_reqs.len());
             for (idx, item) in raw_reqs.into_iter().enumerate() {
-                match item.into_search_request(mapper) {
+                match item.into_search_request(mapper).and_then(|r| {
+                    eng.schema().check_customer_filter(&r.filter).map_err(|e| e.to_string())?;
+                    Ok(r)
+                }) {
                     Ok(r) => reqs.push(SearchRequest { deadline: deadline.clone(), ..r }),
                     Err(msg) => {
                         write_json_err(
@@ -4986,6 +4989,201 @@ mod tests {
         let (st, _, err) = ask("POST", "/msearch", "", &too_many_full);
         assert_eq!(st, "400 Bad Request");
         assert_eq!(err["code"], "batch_too_large");
+
+        drop(reg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn require_customer_filter_enforced_across_http_routes() {
+        let dir = std::env::temp_dir().join(format!("talon_req_cust_http_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let reg = IndexRegistry::open(
+            dir.clone(),
+            false,
+            false,
+            Vec::new(),
+            None,
+            SlowLog::new(None, false),
+        )
+        .unwrap();
+        let plain = (false, ids::Accepted::default());
+        let call = |method: &str, path: &str, query: &str, body: &[u8]| -> (&'static str, Value) {
+            let mut out = Vec::new();
+            let reply = dispatch_http(method, path, query, body, plain, &reg, &mut out, &mut None);
+            (reply.0, serde_json::from_slice(&out).unwrap())
+        };
+
+        // 1. Reject creating an index with require_customer_filter: true and no customer field.
+        let bad_schema =
+            br#"{"schema":{"fields":{"title":"title"},"require_customer_filter":true}}"#;
+        let (status, body) = call("POST", "/indexes/bad", "", bad_schema);
+        assert!(status.starts_with("400"), "{status}: {body}");
+        assert!(
+            body["error"].as_str().unwrap_or("").contains("requires a `customer` field"),
+            "{body}"
+        );
+
+        // 2. Create two indexes with require_customer_filter: true, and one without it.
+        let strict_schema = br#"{"schema":{"fields":{"title":"title","brand":"filter","shop":"customer"},"require_customer_filter":true}}"#;
+        let open_schema =
+            br#"{"schema":{"fields":{"title":"title","brand":"filter","shop":"customer"}}}"#;
+        for (name, schema) in [
+            ("shops_a", &strict_schema[..]),
+            ("shops_b", &strict_schema[..]),
+            ("shops_open", &open_schema[..]),
+        ] {
+            let (status, body) = call("POST", &format!("/indexes/{name}"), "", schema);
+            assert!(status.starts_with("201"), "{name} {status}: {body}");
+        }
+
+        // Seed documents across two customers in shops_a and shops_b.
+        let docs_a = br#"[{"id":1,"title":"enamel mug","brand":"Acme","shop":7},{"id":2,"title":"ceramic mug","brand":"Acme","shop":8}]"#;
+        let docs_b = br#"[{"id":10,"title":"travel mug","brand":"Bolt","shop":7},{"id":11,"title":"glass mug","brand":"Bolt","shop":9}]"#;
+        assert!(call("POST", "/indexes/shops_a/documents", "", docs_a).0.starts_with("200"));
+        assert!(call("POST", "/indexes/shops_b/documents", "", docs_b).0.starts_with("200"));
+
+        let check_refused = |label: &str, status: &str, body: &Value| {
+            assert!(status.starts_with("400"), "{label}: {status} {body}");
+            assert_eq!(body["code"], "invalid_query", "{label}: {body}");
+            let msg = body["error"].as_str().unwrap_or("");
+            assert!(
+                msg.contains("`shop`") && msg.contains("require_customer_filter"),
+                "{label}: {msg}"
+            );
+        };
+
+        // 3. GET & POST /search refuse omitted / empty / non-customer-only / null customer filters.
+        let (st, b) = call("GET", "/indexes/shops_a/search", "q=mug", b"");
+        check_refused("GET search omitted", st, &b);
+        let (st, b) = call("GET", "/indexes/shops_a/search", "q=mug&brand=Acme", b"");
+        check_refused("GET search brand-only", st, &b);
+        let (st, b) = call("GET", "/indexes/shops_a/search", "q=mug&shop=", b"");
+        check_refused("GET search empty shop", st, &b);
+
+        for (label, req) in [
+            ("POST search omitted", &br#"{"q":"mug"}"#[..]),
+            ("POST search empty filter", &br#"{"q":"mug","filter":{}}"#[..]),
+            ("POST search brand-only", &br#"{"q":"mug","filter":{"brand":"Acme"}}"#[..]),
+            ("POST search null shop", &br#"{"q":"mug","filter":{"shop":null}}"#[..]),
+            ("POST search unset shop", &br#"{"q":"mug","filter":{},"unset_filters":["shop"]}"#[..]),
+        ] {
+            let (st, b) = call("POST", "/indexes/shops_a/search", "", req);
+            check_refused(label, st, &b);
+        }
+
+        // Valid single customer and customer array succeed on GET & POST /search.
+        let (st, b) = call("GET", "/indexes/shops_a/search", "q=mug&shop=7", b"");
+        assert!(st.starts_with("200"), "{st}: {b}");
+        assert_eq!(b["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(b["hits"][0]["id"], 1);
+
+        let (st, b) =
+            call("POST", "/indexes/shops_a/search", "", br#"{"q":"mug","filter":{"shop":[7,8]}}"#);
+        assert!(st.starts_with("200"), "{st}: {b}");
+        assert_eq!(b["hits"].as_array().unwrap().len(), 2);
+
+        // 4. POST /msearch refuses a batch if any item omits the customer filter.
+        let (st, b) = call(
+            "POST",
+            "/indexes/shops_a/msearch",
+            "",
+            br#"{"requests":[{"q":"mug","filter":{"shop":7}},{"q":"mug"}]}"#,
+        );
+        check_refused("POST msearch missing on item 1", st, &b);
+        assert!(b["error"].as_str().unwrap().contains("msearch requests[1]"), "{b}");
+
+        let (st, b) = call(
+            "POST",
+            "/indexes/shops_a/msearch",
+            "",
+            br#"{"requests":[{"q":"mug","filter":{"shop":7}},{"q":"mug","filter":{"shop":[7,8]}}]}"#,
+        );
+        assert!(st.starts_with("200"), "{st}: {b}");
+        assert_eq!(b["results"][0]["hits"].as_array().unwrap().len(), 1);
+        assert_eq!(b["results"][1]["hits"].as_array().unwrap().len(), 2);
+
+        // 5. GET & POST /ids enforce customer filter.
+        let (st, b) = call("GET", "/indexes/shops_a/ids", "q=mug", b"");
+        check_refused("GET ids omitted", st, &b);
+        let (st, b) = call("POST", "/indexes/shops_a/ids", "", br#"{"q":"mug"}"#);
+        check_refused("POST ids omitted", st, &b);
+
+        let (st, b) = call("GET", "/indexes/shops_a/ids", "q=mug&shop=7", b"");
+        assert!(st.starts_with("200"), "{st}: {b}");
+        assert_eq!(b["ids"], serde_json::json!([1]));
+        let (st, b) =
+            call("POST", "/indexes/shops_a/ids", "", br#"{"q":"mug","filter":{"shop":[7,8]}}"#);
+        assert!(st.starts_with("200"), "{st}: {b}");
+        assert_eq!(b["ids"], serde_json::json!([1, 2]));
+
+        // 6. GET & POST /complete enforce customer filter.
+        let (st, b) = call("GET", "/indexes/shops_a/complete", "q=enam", b"");
+        check_refused("GET complete omitted", st, &b);
+        let (st, b) = call("POST", "/indexes/shops_a/complete", "", br#"{"q":"enam"}"#);
+        check_refused("POST complete omitted", st, &b);
+
+        let (st, b) = call("GET", "/indexes/shops_a/complete", "q=enam&shop=7", b"");
+        assert!(st.starts_with("200"), "{st}: {b}");
+        assert_eq!(b["completions"], serde_json::json!(["enamel"]));
+        let (st, b) = call(
+            "POST",
+            "/indexes/shops_a/complete",
+            "",
+            br#"{"q":"ceram","filter":{"shop":[7,8]}}"#,
+        );
+        assert!(st.starts_with("200"), "{st}: {b}");
+        assert_eq!(b["completions"], serde_json::json!(["ceramic"]));
+
+        // 7. POST /search and POST /complete across several indexes.
+        let (st, b) = call(
+            "POST",
+            "/search",
+            "",
+            br#"{"indexes":["shops_a","shops_open"],"q":"mug","filter":{"shop":7}}"#,
+        );
+        assert!(st.starts_with("400"), "mixed schemas must fail: {st} {b}");
+        assert!(b["error"].as_str().unwrap_or("").contains("require_customer_filter"), "{b}");
+
+        let (st, b) =
+            call("POST", "/search", "", br#"{"indexes":["shops_a","shops_b"],"q":"mug"}"#);
+        check_refused("POST /search omitted", st, &b);
+        let (st, b) =
+            call("POST", "/complete", "", br#"{"indexes":["shops_a","shops_b"],"q":"trav"}"#);
+        check_refused("POST /complete omitted", st, &b);
+
+        let (st, b) = call(
+            "POST",
+            "/search",
+            "",
+            br#"{"indexes":["shops_a","shops_b"],"q":"mug","filter":{"shop":7}}"#,
+        );
+        assert!(st.starts_with("200"), "{st}: {b}");
+        assert_eq!(b["hits"].as_array().unwrap().len(), 2);
+
+        let (st, b) = call(
+            "POST",
+            "/complete",
+            "",
+            br#"{"indexes":["shops_a","shops_b"],"q":"trav","filter":{"shop":7}}"#,
+        );
+        assert!(st.starts_with("200"), "{st}: {b}");
+        assert_eq!(b["completions"], serde_json::json!(["travel"]));
+
+        // 8. Full-index sync (empty filter) STILL works on require_customer_filter indexes.
+        let (st, b) = call("POST", "/indexes/shops_a/sync", "", b"{}");
+        assert!(st.starts_with("201"), "sync begin with empty filter must succeed: {st} {b}");
+        let sync_id = b["sync_id"].as_str().unwrap().to_owned();
+        let (st, b) = call("DELETE", &format!("/indexes/shops_a/sync/{sync_id}"), "", b"");
+        assert!(st.starts_with("200"), "sync abort failed: {st} {b}");
+
+        // 9. GET /stats reports require_customer_filter: true, and omits it when false.
+        let (st, b) = call("GET", "/indexes/shops_a/stats", "", b"");
+        assert!(st.starts_with("200"), "{st}: {b}");
+        assert_eq!(b["schema"]["require_customer_filter"], true);
+        let (st, b) = call("GET", "/indexes/shops_open/stats", "", b"");
+        assert!(st.starts_with("200"), "{st}: {b}");
+        assert!(b["schema"].get("require_customer_filter").is_none(), "{b}");
 
         drop(reg);
         let _ = fs::remove_dir_all(&dir);

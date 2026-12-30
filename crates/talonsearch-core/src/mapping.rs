@@ -86,6 +86,8 @@ pub struct DocMapper {
     alone: [Option<usize>; 4],
     /// The caller's numbers come from JavaScript.
     js_numbers: bool,
+    /// Whether reads on this index require a customer filter.
+    require_customer_filter: bool,
     /// With text IDs.
     id_key: Option<IdKey>,
     /// Made once, as every search of such a program needs it.
@@ -318,7 +320,19 @@ impl DocMapper {
         let mut ranks = vec![0; names.len()];
         by_name.iter().zip(0..).for_each(|(&at, rank)| ranks[at] = rank);
         let (js_numbers, for_javascript) = (false, OnceLock::new());
-        Self { plain, fields, names, by_name, ranks, alone, js_numbers, id_key, for_javascript }
+        let require_customer_filter = schema.require_customer_filter;
+        Self {
+            plain,
+            fields,
+            names,
+            by_name,
+            ranks,
+            alone,
+            js_numbers,
+            require_customer_filter,
+            id_key,
+            for_javascript,
+        }
     }
 
     pub(crate) const fn fields(&self) -> &FieldList {
@@ -1001,7 +1015,7 @@ impl DocMapper {
                     let is_missing =
                         v.is_null() || v.as_str().is_some_and(|text| text.trim().is_empty());
                     if is_missing {
-                        Err(missing_tenant(name))
+                        Err(self.missing_customer(name))
                     } else {
                         u32_of(name, v)
                     }
@@ -1030,10 +1044,20 @@ impl DocMapper {
         names.iter().try_for_each(|name| {
             self.check_filterable(name)?;
             if self.fields.customer() == Some(name) {
-                return Err(missing_tenant(name));
+                return Err(self.missing_customer(name));
             }
             Ok(())
         })
+    }
+
+    fn missing_customer(&self, name: &str) -> String {
+        if self.require_customer_filter {
+            format!(
+                "filter `{name}` has no value and is required by this index's `require_customer_filter` setting"
+            )
+        } else {
+            missing_tenant(name)
+        }
     }
 
     /// An error when a search cannot filter by `name`.

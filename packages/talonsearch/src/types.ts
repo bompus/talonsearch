@@ -160,6 +160,8 @@ export interface IndexSchema<L extends FieldList = FieldList> {
   synonyms?: string[][];
   /** Ranks documents with a word just as it was typed above those with another form of it. Off if not set. */
   typed_words_first?: boolean;
+  /** Requires every search, `searchIds`, and `complete` on this index to filter by its `customer` field. Off if not set. */
+  require_customer_filter?: boolean;
 }
 
 /** A value to filter by. A date is text such as `"2026-03-01"`, or a `Date`. */

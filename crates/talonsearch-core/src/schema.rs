@@ -66,6 +66,9 @@ pub struct IndexSchema {
     /// Whether documents that have a word just as it was typed come before those with another form of it.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub typed_words_first: bool,
+    /// Whether every search, `searchIds`, and `complete` on this index must filter by its `customer` field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_customer_filter: bool,
 }
 
 /// As they are written. What was a setting once is refused with what says the same now.
@@ -79,6 +82,8 @@ struct Settings {
     synonyms: Synonyms,
     #[serde(default)]
     typed_words_first: bool,
+    #[serde(default)]
+    require_customer_filter: bool,
     #[serde(flatten)]
     others: serde_json::Map<String, serde_json::Value>,
 }
@@ -99,22 +104,19 @@ impl TryFrom<Settings> for IndexSchema {
                 "unknown_fields" => "a field that is not in `fields` is refused",
                 "docstore_block_size" | "disk_order" => "it is no setting any more; leave it out",
                 "id_type" => "write it in `fields`: \"id\": \"text_id\" for texts, \"id\": \"id\" for whole numbers",
-                _ => "the settings are fields, language, synonyms and typed_words_first",
+                _ => "the settings are fields, language, synonyms, typed_words_first and require_customer_filter",
             };
             return Err(format!("unknown setting `{other}`: {now}"));
         }
-        if !given.language.is_supported() {
-            return Err(format!(
-                "language `{:?}` is not included in the English-only build; use the full build",
-                given.language
-            ));
-        }
-        Ok(Self {
+        let schema = Self {
             fields: given.fields.unwrap_or_default(),
             language: given.language,
             synonyms: given.synonyms,
             typed_words_first: given.typed_words_first,
-        })
+            require_customer_filter: given.require_customer_filter,
+        };
+        schema.validate()?;
+        Ok(schema)
     }
 }
 
@@ -135,14 +137,45 @@ impl IndexSchema {
         Self { fields: self.fields.with_private_searchable(), ..self.clone() }
     }
 
+    /// Checks that the settings are valid together.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.language.is_supported() {
+            return Err(format!(
+                "language `{:?}` is not included in the English-only build; use the full build",
+                self.language
+            ));
+        }
+        if self.require_customer_filter && self.fields.customer().is_none() {
+            return Err(
+                "`require_customer_filter` requires a `customer` field in `fields`".to_owned()
+            );
+        }
+        Ok(())
+    }
+
+    /// Refuses a read filter that omits the `customer` field when `require_customer_filter` is on.
+    pub fn check_customer_filter(&self, filter: &crate::doc::FilterSpec) -> std::io::Result<()> {
+        if !self.require_customer_filter {
+            return Ok(());
+        }
+        if filter.tenant_id.is_some() || filter.tenant_ids.is_some() {
+            return Ok(());
+        }
+        let customer = self.fields.customer().unwrap_or("customer");
+        Err(crate::invalid_input(format!(
+            "filter `{customer}` is required by this index's `require_customer_filter` setting"
+        )))
+    }
+
     /// The first setting that differs in `other`, of those that a search or its answer depends on.
     pub fn differs_in(&self, other: &Self) -> Option<&'static str> {
         // Without `..`, so that a new setting is decided on here.
-        let Self { fields, language, synonyms, typed_words_first } = self;
+        let Self { fields, language, synonyms, typed_words_first, require_customer_filter } = self;
         let same = [
             ("fields", *fields == other.fields),
             ("language", *language == other.language),
             ("synonyms", *synonyms == other.synonyms),
+            ("require_customer_filter", *require_customer_filter == other.require_customer_filter),
             ("typed_words_first", *typed_words_first == other.typed_words_first),
         ];
         same.into_iter().find_map(|(name, same)| (!same).then_some(name))

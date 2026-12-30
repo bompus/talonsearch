@@ -98,6 +98,7 @@ impl<'a> SeveralIndexes<'a> {
     /// Like [`crate::EngineCore::search`]. Each hit names its index. Equal scores come in the order of a single
     /// index, and what is still equal in the order of the indexes.
     pub fn search(&self, req: &SearchRequest) -> io::Result<SearchResponse> {
+        self.schema().check_customer_filter(&req.filter)?;
         if let Some(i) = self.differs.filter(|_| req.typed_words_first != Some(false)) {
             return Err(invalid_input(format!(
                 "invalid search: indexes '{}' and '{}' differ in their setting `typed_words_first`, so their scores do not compare; send `\"typed_words_first\": false` with the search, or make both with the same setting",
@@ -174,6 +175,7 @@ impl<'a> SeveralIndexes<'a> {
 
     /// Like [`crate::EngineCore::complete`].
     pub fn complete(&self, req: &CompleteRequest) -> io::Result<Completions> {
+        self.schema().check_customer_filter(&req.filter)?;
         whole(|| {
             let use_private = req.include_private && self.schema().fields.has_private();
             let (now, priv_schema) = self.now(use_private)?;

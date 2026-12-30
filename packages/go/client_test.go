@@ -644,3 +644,30 @@ func TestSearchReplyMatchesIndividualHits(t *testing.T) {
 		}
 	}
 }
+
+func TestSchemaRequireCustomerFilterJSON(t *testing.T) {
+	raw, err := json.Marshal(Schema{
+		Fields:                Fields{{Name: "title", Is: "title"}, {Name: "shop", Is: "customer"}},
+		RequireCustomerFilter: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"require_customer_filter":true`) {
+		t.Fatalf("expected require_customer_filter in %s", raw)
+	}
+	var decoded Schema
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if !decoded.RequireCustomerFilter {
+		t.Fatalf("expected RequireCustomerFilter=true, got %+v", decoded)
+	}
+	plain, err := json.Marshal(Schema{Fields: Fields{{Name: "title", Is: "title"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(plain), "require_customer_filter") {
+		t.Fatalf("unexpected require_customer_filter when false: %s", plain)
+	}
+}

@@ -22,6 +22,7 @@ const SCHEMA = namesOf<IndexSchema>({
   language: true,
   synonyms: true,
   typed_words_first: true,
+  require_customer_filter: true,
 });
 const SYNC = namesOf<SyncOptions>({ filter: true, allowEmpty: true });
 const HANDLER = namesOf<TalonHandlerOptions>({

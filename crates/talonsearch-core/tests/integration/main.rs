@@ -17,4 +17,5 @@ mod large;
 mod layouts;
 mod list_waves;
 mod maintenance;
+mod require_customer_filter;
 mod snippets;

@@ -49,6 +49,8 @@ type Schema struct {
 	Synonyms [][]string `json:"synonyms,omitempty"`
 	// TypedWordsFirst ranks documents with a word just as it was typed above those with another form of it.
 	TypedWordsFirst bool `json:"typed_words_first,omitempty"`
+	// RequireCustomerFilter requires every search, searchIds, and complete on this index to filter by its customer field.
+	RequireCustomerFilter bool `json:"require_customer_filter,omitempty"`
 }
 
 // Fields lists the fields of your documents. Similar documents lie next to each other on disk, by the first

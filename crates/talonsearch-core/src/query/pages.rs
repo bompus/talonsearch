@@ -149,6 +149,7 @@ impl HitPages {
         req: SearchRequest,
         limit: Option<usize>,
     ) -> io::Result<(Vec<SearchHit>, Option<Self>)> {
+        schema.check_customer_filter(&req.filter)?;
         let (snap, hydrate, priv_schema) = match state.private {
             PrivateState::Ready(ps, pschema) if req.include_private => {
                 (ps, Some(state.primary), Some(pschema))
@@ -238,6 +239,7 @@ impl HitPages {
         key: &dyn Fn(&SearchHit) -> String,
         descending: bool,
     ) -> io::Result<(Vec<SearchHit>, Option<Self>)> {
+        schema.check_customer_filter(&req.filter)?;
         let (snap, hydrate, priv_schema) = match state.private {
             PrivateState::Ready(ps, pschema) if req.include_private => {
                 (ps, Some(state.primary), Some(pschema))
