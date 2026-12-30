@@ -278,8 +278,8 @@ fn cached_bun_zstd_dir(manifest_dir: &Path) -> Option<PathBuf> {
     let mut commit = String::new();
     for rel in INPUTS {
         let path = bun_zstd.join(rel);
-        println!("cargo:rerun-if-changed={}", path.display());
         let bytes = std::fs::read(&path).ok()?;
+        println!("cargo:rerun-if-changed={}", path.display());
         if rel == "BUN_COMMIT" {
             std::str::from_utf8(&bytes).ok()?.trim().clone_into(&mut commit);
         }
@@ -294,14 +294,19 @@ fn cached_bun_zstd_dir(manifest_dir: &Path) -> Option<PathBuf> {
         _ => PathBuf::from(std::env::var("HOME").ok()?).join(".cache"),
     };
     let digest = hasher.finish_hex();
-    let dir = cache_root.join("talonsearch/bun-zstd").join(format!(
-        "{}-{TARGET}-{}",
-        &commit[..9],
-        &digest[..12]
-    ));
+    let cache_dir = cache_root.join("talonsearch/bun-zstd");
+    let dir = cache_dir.join(format!("{}-{TARGET}-{}", &commit[..9], &digest[..12]));
     let archive = dir.join("libtalonsearch_bunzstd.a");
-    println!("cargo:rerun-if-changed={}", archive.display());
-    archive.is_file().then_some(dir)
+    if archive.is_file() {
+        Some(dir)
+    } else {
+        // Watch only an existing cache folder so adding a new archive later invalidates the build
+        // without emitting a missing-path `rerun-if-changed` that forces unconditional rebuilds.
+        if cache_dir.is_dir() {
+            println!("cargo:rerun-if-changed={}", cache_dir.display());
+        }
+        None
+    }
 }
 
 /// `TALONSEARCH_BUN_ZSTD` names the folder with the library that `native/bun-zstd/build.ts` makes.
