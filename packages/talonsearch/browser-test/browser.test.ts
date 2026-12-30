@@ -373,7 +373,7 @@ describe.each(wanted)("%s", (name) => {
       const ended = page.evaluate(
         ([wait]) => {
           const docs = Array.from({ length: 4000 }, (_, i) => ({
-            id: wait * 10_000 + i,
+            id: (wait + 1) * 10_000 + i,
             name: `Mug ${wait}`,
             text: "Light and hard to break ".repeat(20),
           }));
