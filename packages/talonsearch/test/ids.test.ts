@@ -281,10 +281,30 @@ test("scored searchIds returns Float64Array with descending scores and safe-inte
   expect(narrowed.total_hits).toBe(2);
   expect(Array.from(narrowed.ids).sort((a, b) => a - b)).toEqual([0, 100_003]);
 
+  // Empty numeric scored response over HTTP still returns Float64Array(0) with empty scores.
+  const emptyScored = await http.searchIds("a", "definitelynotpresentxyz", {
+    include_scores: true,
+  });
+  expect(emptyScored.ids).toBeInstanceOf(Float64Array);
+  expect(emptyScored.ids.length).toBe(0);
+  expect(emptyScored.scores).toEqual([]);
+
+  // Text-ID scored response returns string[] and preserves stringified large numbers.
+  const textScored = readIdsJson<string>({
+    total_hits: 2,
+    ids: ["9007199254740993", "doc-b"],
+    scores: [3.5, 1.2],
+  });
+  expect(Array.isArray(textScored.ids)).toBe(true);
+  expect(textScored.ids).toEqual(["9007199254740993", "doc-b"]);
+
   // JSON fallback rejects > Number.MAX_SAFE_INTEGER and normalizes safe numeric IDs to Float64Array.
-  const ok = readIdsJson<number>({ total_hits: 2, ids: [9, 1], scores: [2.5, 1.0] });
+  const ok = readIdsJson<number>({ total_hits: 2, ids: [9007199254740991, 1], scores: [2.5, 1.0] });
   expect(ok.ids).toBeInstanceOf(Float64Array);
-  expect(Array.from(ok.ids)).toEqual([9, 1]);
+  expect(Array.from(ok.ids)).toEqual([9007199254740991, 1]);
+  const emptyNumeric = readIdsJson<number>({ total_hits: 0, ids: [], scores: [] }, true);
+  expect(emptyNumeric.ids).toBeInstanceOf(Float64Array);
+  expect(emptyNumeric.ids.length).toBe(0);
   expect(() =>
     readIdsJson<number>(JSON.parse('{"total_hits":1,"ids":[9007199254740992]}')),
   ).toThrow(RangeError);

@@ -23,3 +23,22 @@ func TestReadIDs(t *testing.T) {
 		}
 	}
 }
+
+func TestReadIDsJSON(t *testing.T) {
+	emptyNum, err := readIDsJSON([]byte(`{"total_hits":0,"ids":[],"scores":[]}`), true)
+	if err != nil || emptyNum.IDs == nil || len(emptyNum.IDs) != 0 || emptyNum.Keys != nil {
+		t.Fatalf("empty numeric JSON: %+v %v", emptyNum, err)
+	}
+	emptyTxt, err := readIDsJSON([]byte(`{"total_hits":0,"ids":[],"scores":[]}`), false)
+	if err != nil || emptyTxt.Keys == nil || len(emptyTxt.Keys) != 0 || emptyTxt.IDs != nil {
+		t.Fatalf("empty text JSON: %+v %v", emptyTxt, err)
+	}
+	large, err := readIDsJSON([]byte(`{"total_hits":2,"ids":[18446744073709551615,9],"scores":[2.5,1.0]}`), true)
+	if err != nil || fmt.Sprint(large.IDs) != "[18446744073709551615 9]" || len(large.Scores) != 2 {
+		t.Fatalf("large numeric JSON: %+v %v", large, err)
+	}
+	txt, err := readIDsJSON([]byte(`{"total_hits":1,"ids":["9007199254740993"],"scores":[1.0]}`), false)
+	if err != nil || fmt.Sprint(txt.Keys) != "[9007199254740993]" || txt.IDs != nil {
+		t.Fatalf("text JSON: %+v %v", txt, err)
+	}
+}

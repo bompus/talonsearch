@@ -22,6 +22,8 @@ const TIME_TO_READ: Duration = Duration::from_secs(300);
 /// With what a cache must know: one address has both forms.
 const PACKED_TYPE: &str = "Content-Type: application/octet-stream\r\nVary: Accept";
 const JSON_TYPE: &str = "Content-Type: application/json\r\nVary: Accept";
+const JSON_NUMERIC_TYPE: &str =
+    "Content-Type: application/json\r\nVary: Accept\r\nX-TalonSearch-Id-Type: number";
 
 /// An answer over `PIECE`, of which the first piece is made and others follow.
 pub(crate) struct Answer {
@@ -135,7 +137,9 @@ pub(crate) fn dispatch(
     req.limit = found.left() as usize;
     reg.slow.add(name, mapper, &req, took, Ok(found.total()));
 
-    let is_packed = accepted.is_packed() && !found.are_texts();
+    // Scored IDs always stream as JSON so large score arrays stay within the `PIECE` budget.
+    let is_packed = accepted.is_packed() && !found.are_texts() && !found.has_scores();
+    let is_numeric = !found.are_texts();
     let mut length = 0;
     if is_packed {
         let head = found.packed_head();
@@ -167,7 +171,16 @@ pub(crate) fn dispatch(
             _place: place,
         });
     }
-    ("200 OK", Some(if is_packed { PACKED_TYPE } else { JSON_TYPE }))
+    (
+        "200 OK",
+        Some(if is_packed {
+            PACKED_TYPE
+        } else if is_numeric {
+            JSON_NUMERIC_TYPE
+        } else {
+            JSON_TYPE
+        }),
+    )
 }
 
 impl Answer {
@@ -192,7 +205,8 @@ impl Answer {
         if self.is_packed {
             write!(head, "{PACKED_TYPE}\r\nContent-Length: {}\r\n", self.length)?;
         } else {
-            write!(head, "{JSON_TYPE}\r\n")?;
+            let content = if self.found.are_texts() { JSON_TYPE } else { JSON_NUMERIC_TYPE };
+            write!(head, "{content}\r\n")?;
             if in_chunks {
                 head.extend(b"Transfer-Encoding: chunked\r\n");
             }
@@ -599,30 +613,68 @@ mod tests {
         assert_eq!(scores.len(), 2);
         assert!(scores[0].as_f64().unwrap() > scores[1].as_f64().unwrap());
 
-        // Clients requesting packed format get JSON head with `scores` + binary `u64` IDs.
+        // Clients requesting packed format still receive streamed JSON for scored queries so
+        // large score arrays stay within the `PIECE` streaming budget.
         let (head, body) =
             server.get("q=mug&include_scores=true", "Accept: application/octet-stream\r\n");
         assert!(head.contains("200 OK"), "{head}");
-        assert!(head.contains(PACKED_TYPE), "{head}");
-        let json_len = u64::from_le_bytes(body[..8].try_into().unwrap()) as usize;
-        let head_json: serde_json::Value = serde_json::from_slice(&body[8..8 + json_len]).unwrap();
-        assert_eq!(head_json["total_hits"], 2);
-        assert!(head_json.get("ids").is_none());
-        let pscores = head_json["scores"].as_array().unwrap();
+        assert!(head.contains(JSON_NUMERIC_TYPE), "{head}");
+        let packed_req_answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(packed_req_answer["total_hits"], 2);
+        assert_eq!(packed_req_answer["ids"], serde_json::json!([9, 1]));
+        let pscores = packed_req_answer["scores"].as_array().unwrap();
         assert_eq!(pscores.len(), 2);
         assert!(pscores[0].as_f64().unwrap() > pscores[1].as_f64().unwrap());
-        let packed_ids: Vec<u64> = body[8 + json_len..]
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|&w| u64::from_le_bytes(w))
-            .collect();
-        assert_eq!(packed_ids, vec![9, 1]);
+
+        // Empty numeric scored response still advertises numeric IDs via header.
+        let (head, body) =
+            server.get("q=nomatch&include_scores=true", "Accept: application/octet-stream\r\n");
+        assert!(head.contains("200 OK"), "{head}");
+        assert!(head.contains(JSON_NUMERIC_TYPE), "{head}");
+        let empty: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(empty["ids"], serde_json::json!([]));
+        assert_eq!(empty["scores"], serde_json::json!([]));
 
         // Primary `id` filter works via query string on `/ids` too.
         let (head, body) = server.get("q=mug&id=1&include_scores=true", "");
         assert!(head.contains("200 OK"), "{head}");
         let filtered: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(filtered["ids"], serde_json::json!([1]));
+    }
+
+    #[test]
+    fn large_scored_answer_stays_within_piece_budget() {
+        let dir =
+            std::env::temp_dir().join(format!("talon_ids_large_scored_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let eng = TalonEngine::open_or_create(&dir, IndexSchema::default()).unwrap();
+        let docs: Vec<DocInput> = (1..=12_000u64)
+            .map(|id| DocInput { id, title: format!("mug {id}"), ..Default::default() })
+            .collect();
+        eng.upsert_batch_live(docs).unwrap();
+        let asked =
+            serde_json::to_vec(&serde_json::json!({ "q": "mug", "include_scores": true })).unwrap();
+        let (req, limit, include_scores) =
+            parse_http_ids_body_with_scores(&asked, eng.mapper()).unwrap();
+        assert!(include_scores);
+        let mut found = eng.search_ids_scored(&req, limit).unwrap();
+        let mut full = Vec::new();
+        let mut pieces = 0usize;
+        loop {
+            let mut piece = Vec::new();
+            let more = next_piece(&mut found, false, &mut piece).unwrap();
+            assert!(piece.len() <= PIECE, "piece exceeded PIECE: {}", piece.len());
+            full.extend_from_slice(&piece);
+            pieces += 1;
+            if !more {
+                break;
+            }
+        }
+        assert!(pieces > 1, "expected multi-piece streaming");
+        let parsed: serde_json::Value = serde_json::from_slice(&full).unwrap();
+        assert_eq!(parsed["ids"].as_array().unwrap().len(), 12_000);
+        assert_eq!(parsed["scores"].as_array().unwrap().len(), 12_000);
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

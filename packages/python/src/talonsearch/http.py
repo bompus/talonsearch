@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from array import array
 import http.client
 import json
 import re
@@ -305,10 +306,19 @@ class TalonHttpClient:
             typed_words_first=typed_words_first,
         )
         route = self._index_route(index, "ids")
-        content_type, payload = self._send("POST", route, request, "application/octet-stream")
-        # Text IDs always come as JSON.
-        is_packed = content_type == "application/octet-stream"
-        return read_ids(payload) if is_packed else json.loads(payload)
+        content_type, id_type, payload = self._send_response(
+            "POST", route, request, "application/octet-stream"
+        )
+        # Text IDs and scored IDs come as JSON; unscored numeric IDs come packed.
+        if content_type == "application/octet-stream":
+            return read_ids(payload)
+        found = json.loads(payload)
+        raw_ids = found.get("ids")
+        if isinstance(raw_ids, list) and (
+            id_type == "number" or (raw_ids and isinstance(raw_ids[0], int))
+        ):
+            found["ids"] = array("Q", raw_ids)
+        return found
 
     def _index_route(self, index: str, rest: str) -> str:
         return f"/indexes/{urllib.parse.quote(index, safe='')}/{rest}"
@@ -461,6 +471,13 @@ class TalonHttpClient:
 
     def _send(self, method: str, route: str, body: str | None, accept: str) -> tuple[str | None, bytes]:
         """Send a request and return the type and the bytes of a good answer."""
+        content_type, _, payload = self._send_response(method, route, body, accept)
+        return content_type, payload
+
+    def _send_response(
+        self, method: str, route: str, body: str | None, accept: str
+    ) -> tuple[str | None, str | None, bytes]:
+        """Send a request and return Content-Type, X-TalonSearch-Id-Type, and response bytes."""
         headers = {"Accept": accept, **self._headers}
         if accept != "application/json":
             # What reads the answer needs this form, so an `Accept` of the caller's own has no say.
@@ -502,7 +519,7 @@ class TalonHttpClient:
                 raise RuntimeError("unreachable") from last_exc
 
         if 200 <= status < 300:
-            return resp.getheader("Content-Type"), payload
+            return resp.getheader("Content-Type"), resp.getheader("X-TalonSearch-Id-Type"), payload
         text = payload.decode("utf-8", errors="replace")
         try:
             parsed = json.loads(payload)
