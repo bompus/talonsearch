@@ -855,7 +855,7 @@ mod tests {
             std::env::temp_dir().join(format!("talon_ffi_hostile_open_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let dir_c = CString::new(dir.to_str().unwrap()).unwrap();
-        let bad_utf8: [c_char; 3] = [-1, -2, 0]; // 0xFF, 0xFE, NUL
+        let bad_utf8: [c_char; 3] = [0xFF_u8 as c_char, 0xFE_u8 as c_char, 0]; // 0xFF, 0xFE, NUL
         let deep_schema =
             CString::new(format!("{}1{}", "{\"a\":".repeat(260), "}".repeat(260))).unwrap();
         let malformed_schema = CString::new("{not valid json").unwrap();
@@ -926,7 +926,7 @@ mod tests {
             std::env::temp_dir().join(format!("talon_ffi_hostile_ops_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let dir_c = CString::new(dir.to_str().unwrap()).unwrap();
-        let bad_utf8: [c_char; 3] = [-1, -2, 0];
+        let bad_utf8: [c_char; 3] = [0xFF_u8 as c_char, 0xFE_u8 as c_char, 0];
         let deep_json = CString::new(format!(
             "{{\"op\":\"search\",\"q\":\"mug\",\"filter\":{}1{}}}",
             "{\"a\":".repeat(260),

@@ -1497,36 +1497,31 @@ mod tests {
         eng.upsert(vec![DocInput { id: 1, title: "old".into(), ..DocInput::default() }]).unwrap();
         drop(eng);
 
-        // A staging-creation failure must preserve the live index's valid `.fill` marker and never
-        // invoke `fill`.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let valid_marker = "0123456789abcdef fedcba9876543210";
-            fs::write(&fill_marker, valid_marker).unwrap();
-            let orig_mode = fs::metadata(&cfg.data_dir).unwrap().permissions().mode();
-            fs::set_permissions(&cfg.data_dir, fs::Permissions::from_mode(0o555)).unwrap();
-            let probe = cfg.data_dir.join(".perm_probe");
-            let enforces_ro = fs::create_dir(&probe).is_err();
-            let _ = fs::remove_dir(&probe);
-            if enforces_ro {
-                let mut fill_called = false;
-                let res = rebuild(&cfg, idx, false, |_| {
-                    fill_called = true;
-                    Ok(SyncReport { written: 1, ..SyncReport::default() })
-                });
-                fs::set_permissions(&cfg.data_dir, fs::Permissions::from_mode(orig_mode)).unwrap();
-                assert!(res.is_err(), "expected staging creation to fail on read-only data_dir");
-                assert!(!fill_called, "fill must not run when staging creation fails");
-                assert_eq!(
-                    fs::read_to_string(&fill_marker).unwrap(),
-                    valid_marker,
-                    "staging failure must preserve the live index's .fill marker"
-                );
-            } else {
-                fs::set_permissions(&cfg.data_dir, fs::Permissions::from_mode(orig_mode)).unwrap();
-            }
-        }
+        // A staging-creation failure (with `data_dir` still writable so `forget_position` WOULD
+        // succeed if called too early) must preserve the live index's valid `.fill` marker and
+        // never invoke `fill`.
+        let valid_marker = "0123456789abcdef fedcba9876543210";
+        fs::write(&fill_marker, valid_marker).unwrap();
+        let next = cfg.data_dir.join(format!(".{}.rebuild", idx.name));
+        let blocker = talonsearch_core::previous_dir(&next).unwrap();
+        fs::create_dir_all(&blocker).unwrap();
+        fs::write(blocker.join("manifest.json"), "{}").unwrap();
+        let mut fill_called = false;
+        let err = rebuild(&cfg, idx, false, |_| {
+            fill_called = true;
+            Ok(SyncReport { written: 1, ..SyncReport::default() })
+        })
+        .expect_err("expected create_successor to fail via refuse_set_aside");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+        assert!(err.to_string().contains("stopped halfway"), "{err}");
+        assert!(!fill_called, "fill must not run when staging creation fails");
+        assert_eq!(
+            fs::read_to_string(&fill_marker).unwrap(),
+            valid_marker,
+            "staging failure must preserve the live index's .fill marker"
+        );
+        fs::remove_dir_all(&blocker).unwrap();
+        let _ = fs::remove_dir_all(&next);
 
         // Stale markers written by `serve` (position, position + OID, and unfinished) must be
         // removed AFTER staging succeeds and BEFORE the rebuild fill callback runs.
