@@ -3,7 +3,8 @@ use crate::block_zstd::{Buffer, PackDict, Packer, UnpackDict, KEPT_ROOM};
 use crate::checked::{is_damaged, whole, write_sums, Checked, Damaged, SegmentSums};
 use crate::clock::Ticks;
 use crate::codec::{
-    pack_bm25f_tf, pack_bm25f_tf_3, unpack_part, zstd_decompress_into, ListEncoder,
+    pack_bm25f_tf, pack_bm25f_tf_3_norms, unpack_part, zstd_decompress_into, ListEncoder, B_BODY,
+    B_CODE, B_TITLE,
 };
 use crate::dict::{build_dicts, SortedSpelling, TermDict, TermMeta};
 use crate::doc::{deserialize_null_default, DocInput, FilterSpec};
@@ -2405,6 +2406,20 @@ fn encode_final_sharded<'a>(
 
     let shards =
         WordShards::new(tables, num_shards, |table| table.term_spans.len(), WordTable::term_bytes);
+    // Precompute per-document BM25F length denominators once per doc instead of per posting.
+    let avg_t = avgdl_title.max(1.0);
+    let avg_c = avgdl_code.max(1.0);
+    let avg_b = avgdl_body.max(1.0);
+    let doc_norms: Vec<[f32; 3]> = lens
+        .iter()
+        .map(|l| {
+            [
+                (1.0 - B_TITLE + B_TITLE * (f32::from(l[0]) / avg_t)).max(0.1),
+                (1.0 - B_CODE + B_CODE * (f32::from(l[1]) / avg_c)).max(0.1),
+                (1.0 - B_BODY + B_BODY * (f32::from(l[2]) / avg_b)).max(0.1),
+            ]
+        })
+        .collect();
     // Each worker takes the next shard, so they are ready about in the order they are written in, and
     // few wait in memory.
     let next_shard = AtomicUsize::new(0);
@@ -2445,22 +2460,20 @@ fn encode_final_sharded<'a>(
                     max_tf_t = max_tf_t.max(tf.title.min(255) as u8);
                     max_tf_c = max_tf_c.max(tf.code.min(255) as u8);
                     max_tf_b = max_tf_b.max(tf.body.min(255) as u8);
-                    let l = &lens[doc as usize];
                     let qtf = if tf.heading == 0 {
-                        pack_bm25f_tf_3(
+                        let n = &doc_norms[doc as usize];
+                        pack_bm25f_tf_3_norms(
                             schema,
                             // As for documents in memory, and as the lengths of the fields.
                             tf.title.min(u32::from(u16::MAX)),
                             tf.code.min(u32::from(u16::MAX)),
                             tf.body.min(u32::from(u16::MAX)),
-                            f32::from(l[0]),
-                            f32::from(l[1]),
-                            f32::from(l[2]),
-                            avgdl_title,
-                            avgdl_code,
-                            avgdl_body,
+                            n[0],
+                            n[1],
+                            n[2],
                         )
                     } else {
+                        let l = &lens[doc as usize];
                         max_tf_h = max_tf_h.max(tf.heading.min(255) as u8);
                         pack_bm25f_tf(
                             schema,
@@ -2822,20 +2835,27 @@ fn process_chunk_docs(
         doc_term_entries.clear();
         let mut field_lens = [0u16; 4];
 
-        for (field_idx, (text, of_field)) in [
-            (doc.title.as_ref(), IN_TITLE_CODE),
-            (doc.code.as_ref(), IN_TITLE_CODE),
-            (doc.body.as_ref(), 0u8),
-            (doc.heading.as_ref(), IN_HEADING),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        let fields: &[(&str, u8)] = if doc.heading.is_empty() {
+            &[
+                (doc.title.as_ref(), IN_TITLE_CODE),
+                (doc.code.as_ref(), IN_TITLE_CODE),
+                (doc.body.as_ref(), 0u8),
+            ]
+        } else {
+            &[
+                (doc.title.as_ref(), IN_TITLE_CODE),
+                (doc.code.as_ref(), IN_TITLE_CODE),
+                (doc.body.as_ref(), 0u8),
+                (doc.heading.as_ref(), IN_HEADING),
+            ]
+        };
+        for (field_idx, &(text, of_field)) in fields.iter().enumerate() {
             if text.is_empty() {
                 continue;
             }
+            let mut field_len = 0u16;
             Analyzer::tokenize_raw_lower(text, |surf, p, written| {
-                field_lens[field_idx] = field_lens[field_idx].saturating_add(1);
+                field_len = field_len.saturating_add(1);
                 let list = if let Some(entry) = surface_cache.get_mut(surf) {
                     if of_field != 0 {
                         entry.1 |= of_field;
@@ -2869,6 +2889,7 @@ fn process_chunk_docs(
                 let ep = (p << 2) | (field_idx as u32);
                 doc_term_entries.push((u64::from(list) << 32) | u64::from(ep));
             });
+            field_lens[field_idx] = field_len;
         }
 
         lens.push(field_lens);

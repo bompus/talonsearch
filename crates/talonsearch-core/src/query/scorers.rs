@@ -2121,15 +2121,16 @@ pub(super) fn search_single_term(
                 && facet_acc.is_none()
                 && field_mask == FieldMask::All
             {
-                // Broad filter + top-K only: check `qtf > threshold_q6` BEFORE decoding docs or
+                // Broad filter + top-K only: check `qtf >= min_qtf` BEFORE decoding docs or
                 // probing `fbm.contains(d)`, avoiding O(N) `fbm.range` scans on sparse blocks.
                 count_doc_block();
                 decode_block_tfs(bp, &hdr, payload, &mut tfs_buf);
                 let mut docs_ready = false;
                 let is_consec = hdr.is_consecutive();
                 let mut cutoff = has_cutoff;
-                for (i, &qtf) in tfs_buf.iter().enumerate().take(cnt) {
-                    if cutoff && (qtf >> 3) <= u32::from(threshold_q6) {
+                let mut min_qtf = if cutoff { (u32::from(threshold_q6) + 1) << 3 } else { 0 };
+                for (i, &qtf) in tfs_buf[..cnt].iter().enumerate() {
+                    if qtf < min_qtf {
                         continue;
                     }
                     let d = if is_consec {
@@ -2158,8 +2159,12 @@ pub(super) fn search_single_term(
                     if !cutoff && heap.len() == limit {
                         cutoff = true;
                         threshold_q6 = threshold_max_noncompetitive_q6(term_idf, lift, threshold);
+                        min_qtf = (u32::from(threshold_q6) + 1) << 3;
                     } else if threshold.to_bits() != prev_thr.to_bits() {
                         threshold_q6 = threshold_max_noncompetitive_q6(term_idf, lift, threshold);
+                        if cutoff {
+                            min_qtf = (u32::from(threshold_q6) + 1) << 3;
+                        }
                     }
                 }
             } else {
@@ -2264,15 +2269,16 @@ pub(super) fn search_single_term(
                     break;
                 }
             }
-            // Fast tombstone / exclusion-only path for top-K: filter by `qtf > threshold_q6`
+            // Fast tombstone / exclusion-only path for top-K: filter by `qtf >= min_qtf`
             // BEFORE decoding docs or probing `tombstones.contains(d)`.
             count_doc_block();
             decode_block_tfs(bp, &hdr, payload, &mut tfs_buf);
             let mut docs_ready = false;
             let is_consec = hdr.is_consecutive();
             let mut cutoff = has_cutoff;
-            for (i, &qtf) in tfs_buf.iter().enumerate().take(cnt) {
-                if cutoff && (qtf >> 3) <= u32::from(threshold_q6) {
+            let mut min_qtf = if cutoff { (u32::from(threshold_q6) + 1) << 3 } else { 0 };
+            for (i, &qtf) in tfs_buf[..cnt].iter().enumerate() {
+                if qtf < min_qtf {
                     continue;
                 }
                 let d = if is_consec {
@@ -2312,8 +2318,12 @@ pub(super) fn search_single_term(
                 if !cutoff && heap.len() == limit {
                     cutoff = true;
                     threshold_q6 = threshold_max_noncompetitive_q6(term_idf, lift, threshold);
+                    min_qtf = (u32::from(threshold_q6) + 1) << 3;
                 } else if threshold.to_bits() != prev_thr.to_bits() {
                     threshold_q6 = threshold_max_noncompetitive_q6(term_idf, lift, threshold);
+                    if cutoff {
+                        min_qtf = (u32::from(threshold_q6) + 1) << 3;
+                    }
                 }
             }
             continue;

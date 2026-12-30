@@ -85,39 +85,53 @@ impl PackedLists {
     /// Adds a document to a list, later than the ones before it. `entries` hold a position in their
     /// low half, in ascending order.
     pub(super) fn push(&mut self, list: usize, local_doc: u32, entries: &[u64]) -> io::Result<()> {
-        let (mut tf_title, mut tf_code, mut tf_heading) = (0u32, 0u32, 0u32);
-        for &e in entries {
-            match e & 3 {
-                0 => tf_title += 1,
-                1 => tf_code += 1,
-                3 => tf_heading += 1,
-                _ => {}
-            }
-        }
-        let has_non_body = tf_title | tf_code | tf_heading != 0;
-        let single = entries.len() == 1;
         let doc_delta = local_doc - self.lists[list].last_doc;
         self.lists[list].last_doc = local_doc;
         let out = &mut self.posting;
         out.clear();
-        write_varint(doc_delta << 2 | u32::from(has_non_body) << 1 | u32::from(single), out);
-        if has_non_body {
-            // Bit 0 of the first field-count varint marks whether a 3rd `tf_heading` varint follows,
-            // keeping heading-free title/code postings to the exact 2 varints of the 3-field path.
-            let has_heading = tf_heading != 0;
-            write_varint((tf_title << 1) | u32::from(has_heading), out);
-            write_varint(tf_code, out);
-            if has_heading {
-                write_varint(tf_heading, out);
+        if let &[only] = entries {
+            let pos = only as u32;
+            let field = pos & 3;
+            if field == 2 {
+                // Common case (~65% of postings): single body-only occurrence.
+                write_varint((doc_delta << 2) | 1, out);
+            } else {
+                write_varint((doc_delta << 2) | 3, out);
+                match field {
+                    0 => out.extend_from_slice(&[2, 0]),
+                    1 => out.extend_from_slice(&[0, 1]),
+                    _ => out.extend_from_slice(&[1, 0, 1]),
+                }
             }
-        }
-        if !single {
+            write_varint(pos, out);
+        } else {
+            let (mut tf_title, mut tf_code, mut tf_heading) = (0u32, 0u32, 0u32);
+            for &e in entries {
+                match e & 3 {
+                    0 => tf_title += 1,
+                    1 => tf_code += 1,
+                    3 => tf_heading += 1,
+                    _ => {}
+                }
+            }
+            let has_non_body = tf_title | tf_code | tf_heading != 0;
+            write_varint(doc_delta << 2 | u32::from(has_non_body) << 1, out);
+            if has_non_body {
+                // Bit 0 of the first field-count varint marks whether a 3rd `tf_heading` varint follows,
+                // keeping heading-free title/code postings to the exact 2 varints of the 3-field path.
+                let has_heading = tf_heading != 0;
+                write_varint((tf_title << 1) | u32::from(has_heading), out);
+                write_varint(tf_code, out);
+                if has_heading {
+                    write_varint(tf_heading, out);
+                }
+            }
             write_varint(entries.len() as u32, out);
-        }
-        let mut prev = 0u32;
-        for &e in entries {
-            write_varint(e as u32 - prev, out);
-            prev = e as u32;
+            let mut prev = 0u32;
+            for &e in entries {
+                write_varint(e as u32 - prev, out);
+                prev = e as u32;
+            }
         }
         let posting = std::mem::take(&mut self.posting);
         let res = self.append(list, &posting);

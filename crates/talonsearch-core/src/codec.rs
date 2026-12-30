@@ -262,34 +262,28 @@ pub fn quantize_pseudo_tf(pseudo: f32) -> u32 {
     }
 }
 
-/// Heading-free fast path for `pack_bm25f_tf`: identical output when `tf_heading == 0` with no
-/// heading arguments or branches in hot indexing/merge loops.
+/// Heading-free fast path for `pack_bm25f_tf` using per-document precomputed BM25F length
+/// denominators `norm_f = (1.0 - B_f + B_f * (dl_f / avgdl_f.max(1.0))).max(0.1)`.
+/// Produces bit-for-bit identical output to `pack_bm25f_tf` when `tf_heading == 0`.
 #[inline]
-#[expect(clippy::too_many_arguments, reason = "hot-path BM25F scorer takes per-field stats inline")]
-pub(crate) fn pack_bm25f_tf_3(
+pub(crate) fn pack_bm25f_tf_3_norms(
     schema: &IndexSchema,
     tf_title: u32,
     tf_code: u32,
     tf_body: u32,
-    dl_title: f32,
-    dl_code: f32,
-    dl_body: f32,
-    avgdl_title: f32,
-    avgdl_code: f32,
-    avgdl_body: f32,
+    norm_title: f32,
+    norm_code: f32,
+    norm_body: f32,
 ) -> u32 {
     let mut pseudo = 0.0f32;
     if tf_title > 0 {
-        let norm = 1.0 - B_TITLE + B_TITLE * (dl_title / avgdl_title.max(1.0));
-        pseudo += schema.fields.weights.title * (tf_title as f32) / norm.max(0.1);
+        pseudo += schema.fields.weights.title * (tf_title as f32) / norm_title;
     }
     if tf_code > 0 {
-        let norm = 1.0 - B_CODE + B_CODE * (dl_code / avgdl_code.max(1.0));
-        pseudo += schema.fields.weights.code * (tf_code as f32) / norm.max(0.1);
+        pseudo += schema.fields.weights.code * (tf_code as f32) / norm_code;
     }
     if tf_body > 0 {
-        let norm = 1.0 - B_BODY + B_BODY * (dl_body / avgdl_body.max(1.0));
-        pseudo += schema.fields.weights.body * (tf_body as f32) / norm.max(0.1);
+        pseudo += schema.fields.weights.body * (tf_body as f32) / norm_body;
     }
     let q = quantize_pseudo_tf(pseudo);
     let in_title = u32::from(tf_title > 0);
@@ -418,7 +412,8 @@ impl BlockHeader {
 
     #[inline]
     pub const fn has_non_body(&self) -> bool {
-        self.has_title_code() || self.has_heading()
+        ((self.tf_meta & TF_FLAG_HAS_TITLE_CODE) | (self.max_qtf_raw & MAX_QTF_FLAG_HAS_HEADING))
+            != 0
     }
 
     #[inline]
@@ -1224,6 +1219,30 @@ pub(crate) fn for_each_run(
     true
 }
 
+#[cold]
+#[inline(never)]
+fn decode_varint_tfs(hdr: &BlockHeader, block_payload: &[u8], out_tfs: &mut [u32; BLOCK_LEN]) {
+    let doc_len = u16::from_le_bytes(block_payload[0..2].try_into().unwrap()) as usize;
+    let tf_len = u16::from_le_bytes(block_payload[2..4].try_into().unwrap()) as usize;
+    let tf_bytes = &block_payload[4 + doc_len..4 + doc_len + tf_len];
+    let mut c = 0usize;
+    let out = &mut out_tfs[..hdr.count()];
+    if hdr.has_heading() {
+        for slot in out {
+            *slot = read_varint(tf_bytes, &mut c);
+        }
+    } else if hdr.has_title_code() {
+        for slot in out {
+            let v = read_varint(tf_bytes, &mut c);
+            *slot = ((v & !3) << 1) | (v & 3);
+        }
+    } else {
+        for slot in out {
+            *slot = read_varint(tf_bytes, &mut c) << 3;
+        }
+    }
+}
+
 #[inline]
 pub fn decode_block_tfs(
     bp: BitPacker4x,
@@ -1232,25 +1251,7 @@ pub fn decode_block_tfs(
     out_tfs: &mut [u32; BLOCK_LEN],
 ) {
     if hdr.doc_bits == VARINT_MODE {
-        let doc_len = u16::from_le_bytes(block_payload[0..2].try_into().unwrap()) as usize;
-        let tf_len = u16::from_le_bytes(block_payload[2..4].try_into().unwrap()) as usize;
-        let tf_bytes = &block_payload[4 + doc_len..4 + doc_len + tf_len];
-        let mut c = 0usize;
-        let out = &mut out_tfs[..hdr.count()];
-        if hdr.has_heading() {
-            for slot in out {
-                *slot = read_varint(tf_bytes, &mut c);
-            }
-        } else if hdr.has_title_code() {
-            for slot in out {
-                let v = read_varint(tf_bytes, &mut c);
-                *slot = ((v & !3) << 1) | (v & 3);
-            }
-        } else {
-            for slot in out {
-                *slot = read_varint(tf_bytes, &mut c) << 3;
-            }
-        }
+        decode_varint_tfs(hdr, block_payload, out_tfs);
         return;
     }
     let has_non_body = hdr.has_non_body();

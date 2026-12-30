@@ -1,8 +1,9 @@
 use crate::analyzer::{damerau_levenshtein_bounded, has_accents, Analyzer};
 use crate::clock::{Clock, Ticks, LONG, TURNS};
 use crate::codec::{
-    bm25f_score_from_qtf, from_whole_score, idf, pack_bm25f_tf, pack_bm25f_tf_3, typed_gain,
-    whole_score, TYPED, TYPED_GAIN,
+    bm25f_score_from_qtf, from_whole_score, idf, pack_bm25f_tf, pack_bm25f_tf_3_norms,
+    quantize_pseudo_tf, typed_gain, whole_score, B_BODY, B_CODE, B_HEADING, B_TITLE, TYPED,
+    TYPED_GAIN,
 };
 use crate::doc::{DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, SortBy};
 use crate::fields::FieldList;
@@ -63,16 +64,55 @@ fn wal_frame_size(doc: &DocInput) -> usize {
     text + text / 16 + 192
 }
 
+/// Writes `doc` in the exact JSON layout `serde_json::to_writer` produces for `DocInput`, using
+/// SIMD-accelerated `answer::write_text` for the text fields.
+fn write_wal_doc_json(out: &mut Vec<u8>, doc: &DocInput) {
+    // Exhaustive destructure so any new field on `DocInput` fails to compile until added here.
+    let DocInput {
+        id,
+        tenant_id,
+        category,
+        status,
+        year,
+        code,
+        title,
+        heading,
+        body,
+        key: _,
+        extra: _,
+    } = doc;
+    out.extend_from_slice(b"{\"id\":");
+    crate::query::push_number(out, *id);
+    out.extend_from_slice(b",\"tenant_id\":");
+    crate::query::push_number(out, u64::from(*tenant_id));
+    crate::answer::write_text(out, ",\"category\":", category);
+    crate::answer::write_text(out, ",\"status\":", status);
+    out.extend_from_slice(b",\"year\":");
+    crate::query::push_number(out, u64::from(*year));
+    crate::answer::write_text(out, ",\"code\":", code);
+    crate::answer::write_text(out, ",\"title\":", title);
+    if !heading.is_empty() {
+        crate::answer::write_text(out, ",\"heading\":", heading);
+    }
+    crate::answer::write_text(out, ",\"body\":", body);
+    out.push(b'}');
+}
+
 /// `more` is `WAL_MORE`, or 0 for the last document of a write.
 fn push_wal_doc(out: &mut Vec<u8>, doc: &DocInput, more: u8) -> std::io::Result<()> {
     if doc.key.is_empty() && doc.extra.is_empty() {
         return push_wal_frame(out, WAL_TAG_UPSERT | more, |out| {
-            serde_json::to_writer(out, doc).map_err(std::io::Error::other)
+            write_wal_doc_json(out, doc);
+            Ok(())
         });
     }
-    let ext = WalExtDoc { doc, key: &doc.key, extra: &doc.extra };
     push_wal_frame(out, WAL_TAG_UPSERT_EXT | more, |out| {
-        serde_json::to_writer(out, &ext).map_err(std::io::Error::other)
+        out.extend_from_slice(b"{\"doc\":");
+        write_wal_doc_json(out, doc);
+        crate::answer::write_text(out, ",\"key\":", &doc.key);
+        crate::answer::write_text(out, ",\"extra\":", &doc.extra);
+        out.push(b'}');
+        Ok(())
     })
 }
 
@@ -132,10 +172,18 @@ impl L0Posting {
     }
 
     /// The posting of a document at `place`, whose own positions begin at `base` in the table.
+    #[cfg(test)]
     fn moved(self, place: u32, base: u32) -> Self {
         if (place as usize) >= MAX_L0_SLOTS {
             slot_overflow(place);
         }
+        self.moved_in_range(place, base)
+    }
+
+    /// Same as `moved`, for callers that already verified `place < MAX_L0_SLOTS`.
+    #[inline]
+    fn moved_in_range(self, place: u32, base: u32) -> Self {
+        debug_assert!((place as usize) < MAX_L0_SLOTS);
         let at = if self.at & Self::MANY == 0 { self.at } else { self.at + base };
         Self { place_and_tf: place << 9 | self.packed_tf(), at }
     }
@@ -2610,6 +2658,8 @@ struct Words {
     postings: Vec<(u32, u32, L0Posting)>,
     /// As in `L0Inner`.
     positions: Vec<u32>,
+    /// Whether any document in this group had non-empty heading text.
+    has_heading: bool,
 }
 
 /// How many documents each thread prepares at a time.
@@ -2681,6 +2731,7 @@ impl<'a> Group<'a> {
                 stems: Vec::with_capacity(words),
                 postings: Vec::with_capacity(words),
                 positions: Vec::with_capacity(words),
+                has_heading: false,
             },
         }
     }
@@ -2708,22 +2759,29 @@ impl<'a> Group<'a> {
     #[inline(never)]
     fn add_text(&mut self, doc: DocInput) {
         let Self { analyzer, word_numbers, stem_numbers, hash, found, .. } = self;
-        let Words { text, surfaces, stems, postings, positions } = &mut self.words;
+        let Words { text, surfaces, stems, postings, positions, has_heading: group_has_heading } =
+            &mut self.words;
         found.clear();
         let mut field_lens = [0u16; 4];
-        let fields: &[(&str, u8)] = if doc.heading.is_empty() {
-            &[(&doc.title, IN_TITLE_CODE), (&doc.code, IN_TITLE_CODE), (&doc.body, 0)]
-        } else {
+        let has_heading = !doc.heading.is_empty();
+        *group_has_heading |= has_heading;
+        let fields: &[(&str, u8)] = if has_heading {
             &[
                 (&doc.title, IN_TITLE_CODE),
                 (&doc.code, IN_TITLE_CODE),
                 (&doc.body, 0),
                 (&doc.heading, IN_HEADING),
             ]
+        } else {
+            &[(&doc.title, IN_TITLE_CODE), (&doc.code, IN_TITLE_CODE), (&doc.body, 0)]
         };
         for (field_idx, &(field, of_field)) in fields.iter().enumerate() {
+            if field.is_empty() {
+                continue;
+            }
+            let mut field_len = 0u16;
             let mut add = |word: &str, p: u32, marks: u8| {
-                field_lens[field_idx] = field_lens[field_idx].saturating_add(1);
+                field_len = field_len.saturating_add(1);
                 let known =
                     number_of(word_numbers, hash, word, |n| &text[surfaces[n].word.clone()]);
                 let number = known.unwrap_or_else(|key| {
@@ -2757,53 +2815,83 @@ impl<'a> Group<'a> {
                 let accented = written.is_some_and(|text| has_accents(text, word));
                 add(word, p, of_field | if accented { HAS_ACCENTS } else { 0 });
             });
+            field_lens[field_idx] = field_len;
         }
 
         found.sort_unstable();
-        for found in found.chunk_by(|a, b| a >> 32 == b >> 32) {
-            let mut tfs = [0u32; 4];
-            for f in found {
-                tfs[(f & 3) as usize] += 1;
-            }
-            let packed_tf = if tfs[3] == 0 {
-                pack_bm25f_tf_3(
-                    self.schema,
-                    tfs[0].min(u32::from(u16::MAX)),
-                    tfs[1].min(u32::from(u16::MAX)),
-                    tfs[2].min(u32::from(u16::MAX)),
-                    f32::from(field_lens[0]),
-                    f32::from(field_lens[1]),
-                    f32::from(field_lens[2]),
-                    self.avgdl[0],
-                    self.avgdl[1],
-                    self.avgdl[2],
-                )
+        let norm_t = (1.0 - B_TITLE
+            + B_TITLE * (f32::from(field_lens[0]) / self.avgdl[0].max(1.0)))
+        .max(0.1);
+        let norm_c =
+            (1.0 - B_CODE + B_CODE * (f32::from(field_lens[1]) / self.avgdl[1].max(1.0))).max(0.1);
+        let norm_b =
+            (1.0 - B_BODY + B_BODY * (f32::from(field_lens[2]) / self.avgdl[2].max(1.0))).max(0.1);
+        // Precompute exact single-occurrence packed_tf per field once per document so the ~75% of
+        // (doc, stem) postings with tf == 1 skip per-term float division and `quantize_pseudo_tf`.
+        let w = self.schema.fields.weights;
+        let qtf_single = [
+            if field_lens[0] > 0 { (quantize_pseudo_tf(w.title / norm_t) << 3) | 3 } else { 0 },
+            if field_lens[1] > 0 { (quantize_pseudo_tf(w.code / norm_c) << 3) | 1 } else { 0 },
+            if field_lens[2] > 0 { quantize_pseudo_tf(w.body / norm_b) << 3 } else { 0 },
+            if field_lens[3] > 0 {
+                let norm_h = (1.0 - B_HEADING
+                    + B_HEADING * (f32::from(field_lens[3]) / self.avgdl[3].max(1.0)))
+                .max(0.1);
+                (quantize_pseudo_tf(w.heading / norm_h) << 3) | 4
             } else {
-                let [title, code, body, heading] = tfs.map(|n| n.min(u32::from(u16::MAX)));
-                pack_bm25f_tf(
-                    self.schema,
-                    title,
-                    code,
-                    body,
-                    heading,
-                    f32::from(field_lens[0]),
-                    f32::from(field_lens[1]),
-                    f32::from(field_lens[2]),
-                    f32::from(field_lens[3]),
-                    self.avgdl[0],
-                    self.avgdl[1],
-                    self.avgdl[2],
-                    self.avgdl[3],
-                )
-            };
-            let at = match found {
-                [only] if *only as u32 & L0Posting::MANY == 0 => *only as u32,
-                _ => {
+                0
+            },
+        ];
+        for found in found.chunk_by(|a, b| a >> 32 == b >> 32) {
+            let (packed_tf, at) = if let &[only] = found {
+                let pos = only as u32;
+                let packed_tf = qtf_single[(pos & 3) as usize];
+                let at = if pos & L0Posting::MANY == 0 {
+                    pos
+                } else {
                     let at = positions.len() as u32;
-                    positions.push(found.len() as u32);
-                    positions.extend(found.iter().map(|&f| f as u32));
+                    positions.push(1);
+                    positions.push(pos);
                     at | L0Posting::MANY
+                };
+                (packed_tf, at)
+            } else {
+                let mut tfs = [0u32; 4];
+                for f in found {
+                    tfs[(f & 3) as usize] += 1;
                 }
+                let packed_tf = if tfs[3] == 0 {
+                    pack_bm25f_tf_3_norms(
+                        self.schema,
+                        tfs[0].min(u32::from(u16::MAX)),
+                        tfs[1].min(u32::from(u16::MAX)),
+                        tfs[2].min(u32::from(u16::MAX)),
+                        norm_t,
+                        norm_c,
+                        norm_b,
+                    )
+                } else {
+                    let [title, code, body, heading] = tfs.map(|n| n.min(u32::from(u16::MAX)));
+                    pack_bm25f_tf(
+                        self.schema,
+                        title,
+                        code,
+                        body,
+                        heading,
+                        f32::from(field_lens[0]),
+                        f32::from(field_lens[1]),
+                        f32::from(field_lens[2]),
+                        f32::from(field_lens[3]),
+                        self.avgdl[0],
+                        self.avgdl[1],
+                        self.avgdl[2],
+                        self.avgdl[3],
+                    )
+                };
+                let at = positions.len() as u32;
+                positions.push(found.len() as u32);
+                positions.extend(found.iter().map(|&f| f as u32));
+                (packed_tf, at | L0Posting::MANY)
             };
             let posting = L0Posting { place_and_tf: packed_tf, at };
             postings.push(((found[0] >> 32) as u32, self.docs, posting));
@@ -2813,7 +2901,32 @@ impl<'a> Group<'a> {
     }
 
     fn finish(mut self) -> Prepared {
-        self.words.postings.sort_unstable_by_key(|&(stem, doc, _)| (stem, doc));
+        // Each document appends postings with strictly increasing `doc` (`0, 1, ...`), so a
+        // stable O(N) counting sort by dense `stem` (`0..stems.len()`) preserves `(stem, doc)`
+        // order without O(N log N) comparison sorting.
+        let n_stems = self.words.stems.len();
+        let n_postings = self.words.postings.len();
+        if n_postings >= 64 && n_stems <= n_postings * 2 {
+            let mut offsets = vec![0usize; n_stems];
+            for &(stem, _, _) in &self.words.postings {
+                offsets[stem as usize] += 1;
+            }
+            let mut sum = 0usize;
+            for count in &mut offsets {
+                let c = *count;
+                *count = sum;
+                sum += c;
+            }
+            let mut sorted = vec![(0u32, 0u32, L0Posting { place_and_tf: 0, at: 0 }); n_postings];
+            for entry in self.words.postings {
+                let dst = &mut offsets[entry.0 as usize];
+                sorted[*dst] = entry;
+                *dst += 1;
+            }
+            self.words.postings = sorted;
+        } else {
+            self.words.postings.sort_unstable_by_key(|&(stem, doc, _)| (stem, doc));
+        }
         Prepared { changes: self.changes, words: self.words, own: self.own }
     }
 }
@@ -2864,17 +2977,30 @@ fn add_words(table: &mut L0Inner, new: &[(Vec<u32>, Words)]) {
 }
 
 fn add_surfaces(surfaces: &mut Surfaces, new: &[(Vec<u32>, Words)], change: u32) {
-    for (_, Words { text, surfaces: words, stems, .. }) in new {
-        for PreparedWord { word, stem, marks } in words {
-            let titled = if marks & IN_TITLE_CODE != 0 { change } else { LIVE };
-            let headed = if marks & IN_HEADING != 0 { change } else { LIVE };
-            surfaces.add(
-                &text[word.clone()],
-                &text[stems[*stem].clone()],
-                titled,
-                headed,
-                marks & HAS_ACCENTS != 0,
-            );
+    for (_, Words { text, surfaces: words, stems, has_heading, .. }) in new {
+        if *has_heading {
+            for PreparedWord { word, stem, marks } in words {
+                let titled = if marks & IN_TITLE_CODE != 0 { change } else { LIVE };
+                let headed = if marks & IN_HEADING != 0 { change } else { LIVE };
+                surfaces.add(
+                    &text[word.clone()],
+                    &text[stems[*stem].clone()],
+                    titled,
+                    headed,
+                    marks & HAS_ACCENTS != 0,
+                );
+            }
+        } else {
+            for PreparedWord { word, stem, marks } in words {
+                let titled = if marks & IN_TITLE_CODE != 0 { change } else { LIVE };
+                surfaces.add(
+                    &text[word.clone()],
+                    &text[stems[*stem].clone()],
+                    titled,
+                    LIVE,
+                    marks & HAS_ACCENTS != 0,
+                );
+            }
         }
     }
 }
@@ -2888,10 +3014,13 @@ fn add_postings(
     new: &[(Vec<u32>, Words)],
 ) {
     for (places, words) in new {
+        if let Some(&bad) = places.iter().find(|&&p| (p as usize) >= MAX_L0_SLOTS) {
+            slot_overflow(bad);
+        }
         let base = positions.len() as u32;
         positions.extend_from_slice(&words.positions);
         for new in words.postings.chunk_by(|a, b| a.0 == b.0) {
-            let moved = new.iter().map(|(_, doc, p)| p.moved(places[*doc as usize], base));
+            let moved = new.iter().map(|(_, doc, p)| p.moved_in_range(places[*doc as usize], base));
             let stem = &words.text[words.stems[new[0].0 as usize].clone()];
             if let Some(list) = lists.get_mut(stem) {
                 let len = list.len() + new.len();
@@ -3593,6 +3722,40 @@ mod tests {
         assert_eq!(stems(FieldMask::All), ["le", "in", "in", "si"]);
         // The others are only in a body.
         assert_eq!(stems(FieldMask::Title), ["le", "in"]);
+    }
+
+    #[test]
+    fn wal_doc_json_matches_serde_json_byte_for_byte() {
+        for heading in ["", "Section \"1\" \\ \n\t\x01 Heading"] {
+            let doc = DocInput {
+                id: 42,
+                tenant_id: 7,
+                category: "policy".into(),
+                status: "active".into(),
+                year: 2026,
+                code: "POL-2026-000042".into(),
+                title: "Title with \"quotes\" and \\slash".into(),
+                heading: heading.into(),
+                body: "Body line 1\nBody line 2\r\t\x08\x0c".into(),
+                key: "k-42".into(),
+                extra: r#"{"category":"policy","year":2026}"#.into(),
+            };
+            let mut fast = Vec::new();
+            write_wal_doc_json(&mut fast, &doc);
+            let expected = serde_json::to_vec(&doc).unwrap();
+            assert_eq!(fast, expected);
+
+            let mut fast_ext = Vec::new();
+            fast_ext.extend_from_slice(b"{\"doc\":");
+            write_wal_doc_json(&mut fast_ext, &doc);
+            crate::answer::write_text(&mut fast_ext, ",\"key\":", &doc.key);
+            crate::answer::write_text(&mut fast_ext, ",\"extra\":", &doc.extra);
+            fast_ext.push(b'}');
+            let expected_ext =
+                serde_json::to_vec(&WalExtDoc { doc: &doc, key: &doc.key, extra: &doc.extra })
+                    .unwrap();
+            assert_eq!(fast_ext, expected_ext);
+        }
     }
 
     #[test]

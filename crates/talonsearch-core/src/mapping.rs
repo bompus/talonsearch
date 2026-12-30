@@ -1185,6 +1185,7 @@ struct Reading<'m, 'a> {
     has_id: bool,
     /// The texts of each group, with the place of their field in the list.
     texts: [Vec<(usize, String)>; 4],
+    has_texts: bool,
     /// What `Written` would not give back as it was sent, with the places of the fields in the list.
     lost: Vec<(usize, Given<'a>)>,
 }
@@ -1207,7 +1208,7 @@ impl From<Given<'_>> for Value {
 impl<'m, 'a> Reading<'m, 'a> {
     fn new(mapper: &'m DocMapper, checks: bool) -> Self {
         let (doc, texts) = (DocInputBorrowed::default(), Default::default());
-        Self { mapper, checks, doc, has_id: false, texts, lost: Vec::new() }
+        Self { mapper, checks, doc, has_id: false, texts, has_texts: false, lost: Vec::new() }
     }
 
     const fn text_mut(&mut self, group: Group) -> &mut Cow<'a, str> {
@@ -1267,6 +1268,7 @@ impl<'m, 'a> Reading<'m, 'a> {
             };
             if !text.is_empty() {
                 self.texts[group as usize].push((at, text));
+                self.has_texts = true;
             }
         } else if role.is_private {
             text_of(name, &value, role.is_html)?;
@@ -1287,27 +1289,36 @@ impl<'m, 'a> Reading<'m, 'a> {
         if !self.has_id {
             return Err(format!("missing required field `{}`", self.mapper.id_name()));
         }
-        for (group, mut texts) in Group::ALL.into_iter().zip(std::mem::take(&mut self.texts)) {
-            if texts.is_empty() {
-                continue;
-            }
-            crate::sort::unstable_by(&mut texts, |a, b| a.0.cmp(&b.0));
-            let mut texts = texts.into_iter().map(|(_, text)| text);
-            if let Some(first) = texts.next() {
-                let joined = texts.fold(first, |all, text| all + "\n" + &text);
-                *self.text_mut(group) = joined.into();
+        if self.has_texts {
+            for (group, mut texts) in Group::ALL.into_iter().zip(std::mem::take(&mut self.texts)) {
+                if texts.is_empty() {
+                    continue;
+                }
+                crate::sort::unstable_by(&mut texts, |a, b| a.0.cmp(&b.0));
+                let mut texts = texts.into_iter().map(|(_, text)| text);
+                if let Some(first) = texts.next() {
+                    let joined = texts.fold(first, |all, text| all + "\n" + &text);
+                    *self.text_mut(group) = joined.into();
+                }
             }
         }
         if !self.lost.is_empty() {
             // In the order that `Map` has.
-            crate::sort::unstable_by(&mut self.lost, |a, b| {
-                self.mapper.ranks[a.0].cmp(&self.mapper.ranks[b.0])
-            });
+            if self.lost.len() > 1 && !self.lost.is_sorted_by_key(|(at, _)| self.mapper.ranks[*at])
+            {
+                crate::sort::unstable_by(&mut self.lost, |a, b| {
+                    self.mapper.ranks[a.0].cmp(&self.mapper.ranks[b.0])
+                });
+            }
             let mut extra = Vec::with_capacity(128);
             for (at, given) in &self.lost {
                 let name = &self.mapper.names[*at];
                 match given {
                     Given::Text(text) => write_text(&mut extra, name, text),
+                    Given::Other(Value::Number(n)) if n.as_u64().is_some() => {
+                        extra.extend_from_slice(name.as_bytes());
+                        crate::query::push_number(&mut extra, n.as_u64().unwrap());
+                    }
                     Given::Other(value) => {
                         extra.extend_from_slice(name.as_bytes());
                         serde_json::to_writer(&mut extra, value).map_err(|e| e.to_string())?;

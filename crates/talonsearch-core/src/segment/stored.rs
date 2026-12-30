@@ -537,13 +537,33 @@ impl<'a> Columns<'a> {
 pub(super) fn document(raw: &[u8], names: &[u8], slot: usize, id: u64) -> Option<DocInput> {
     let mut columns = Columns::open_at(raw, slot)?;
     let (tenant_id, year) = (columns.number_at(CUSTOMER, slot)?, columns.number_at(YEAR, slot)?);
-    let mut text = |column| columns.text_at(column, slot).map(|text| text_of(text).into_owned());
+    let mut text = |column| {
+        if !columns.has(column) {
+            return Some(String::new());
+        }
+        columns.text_at(column, slot).map(|bytes| {
+            if bytes.is_empty() {
+                String::new()
+            } else {
+                text_of(bytes).into_owned()
+            }
+        })
+    };
     let (category, status) = (text(CATEGORY)?, text(STATUS)?);
     let (title, code, heading, key) = (text(TITLE)?, text(CODE)?, text(HEADING)?, text(KEY)?);
     let names = columns.names(names)?;
-    let extra = columns.text_at(EXTRA, slot)?;
-    let extra = if names.is_empty() { text_of(extra).into_owned() } else { json_of(names, extra)? };
-    let body = text_of(columns.bytes.nth_text(slot)?).into_owned();
+    let extra = if columns.has(EXTRA) { columns.bytes.nth_text(slot)? } else { &[] };
+    let extra = if names.is_empty() {
+        if extra.is_empty() {
+            String::new()
+        } else {
+            text_of(extra).into_owned()
+        }
+    } else {
+        json_of(names, extra)?
+    };
+    let bodies = u32::from_le_bytes(*raw.get(1..)?.first_chunk()?) as usize;
+    let body = text_of(Bytes { raw, at: bodies }.nth_text(slot)?).into_owned();
     Some(DocInput { id, tenant_id, category, status, year, code, title, heading, body, key, extra })
 }
 
