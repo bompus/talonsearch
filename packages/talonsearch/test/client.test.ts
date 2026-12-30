@@ -5,8 +5,12 @@ import os from "node:os";
 import path from "node:path";
 import { createTalonHandler } from "../src/handler.ts";
 import { TalonHttpClient } from "../src/http.ts";
-import { TalonNativeIndex as BunNativeIndex } from "../src/native-bun.ts";
-import { TalonNativeIndex } from "../src/native.ts";
+import {
+  TalonNativeIndex as BunNativeIndex,
+  type WriterHealth as BunWriterHealth,
+  type WriterHealthState as BunWriterHealthState,
+} from "../src/native-bun.ts";
+import { TalonNativeIndex, type WriterHealth, type WriterHealthState } from "../src/native.ts";
 import type { AnyDoc, FieldList } from "../src/types.ts";
 import { addressOf } from "./address.ts";
 
@@ -736,6 +740,37 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
         const bunRes = bunReader.search("family", { limit: 5, need_exact_total: true });
         expect(bunRes.total_hits).toBe(1);
         expect(bunRes.hits[0]?.id).toBe(1);
+
+        // Writer health is omitted when unset and exposed losslessly (>2^53 source_lsn) when published to state.shm
+        expect(liveReader.stats().writer_health).toBeUndefined();
+        expect(bunReader.stats().writer_health).toBeUndefined();
+        expect((await http.stats("articles")).writer_health).toBeUndefined();
+
+        const shmPath = path.join(tmpDir, "data", "articles", "state.shm");
+        const shmBuf = Buffer.alloc(40);
+        shmBuf.writeBigUInt64LE(1n, 0); // ready
+        shmBuf.writeBigUInt64LE(1_700_000_005_000n, 8); // heartbeat_ms
+        shmBuf.writeBigUInt64LE(1_700_000_004_000n, 16); // last_sync_ms
+        shmBuf.writeBigUInt64LE(9_007_199_254_741_523n, 24); // source_lsn (> Number.MAX_SAFE_INTEGER)
+        shmBuf.writeBigUInt64LE(2n, 32); // even health_seq
+        const fd = fs.openSync(shmPath, "r+");
+        try {
+          fs.writeSync(fd, shmBuf, 0, 40, 24);
+        } finally {
+          fs.closeSync(fd);
+        }
+        const readyState: WriterHealthState = "ready";
+        const bunReadyState: BunWriterHealthState = readyState;
+        const expectedHealth: WriterHealth = {
+          state: bunReadyState,
+          heartbeat_ms: 1_700_000_005_000,
+          last_sync_ms: 1_700_000_004_000,
+          source_lsn: "9007199254741523",
+        };
+        const expectedBunHealth: BunWriterHealth = expectedHealth;
+        expect(liveReader.stats().writer_health).toEqual(expectedHealth);
+        expect(bunReader.stats().writer_health).toEqual(expectedBunHealth);
+        expect((await http.stats("articles")).writer_health).toEqual(expectedHealth);
       } finally {
         bunReader.close();
       }

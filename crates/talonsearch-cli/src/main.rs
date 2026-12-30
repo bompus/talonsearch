@@ -20,14 +20,16 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use talonsearch_core::own_file::create_anew;
+use talonsearch_core::shm::ShmReader;
 use talonsearch_core::{
     default_threads, now_unix_ms, DocInput, DocMapper, DocRef, FramePacker, IdsRequest, Mapped,
-    ParsedSearchRequest, StoredDocs, SyncReport, TalonEngine, Upgrade, WriterHealthState,
+    ParsedSearchRequest, StoredDocs, SyncReport, TalonEngine, Upgrade, WriterHealth,
+    WriterHealthState,
 };
 use talonsearchd::{ManagedIndex, ServerOptions};
 
@@ -1148,21 +1150,25 @@ impl ToUpgrade {
             io::Error::new(e.kind(), why)
         })?;
         engine.write_from(&self.rows_id);
-        publish_initial_health(&engine, &self.rows_id);
+        publish_initial_health(&engine, &self.rows_id, None);
         let _ = self.engine.set(Arc::new(engine));
         Ok(())
     }
 }
 
-fn publish_initial_health(engine: &TalonEngine, rows_id: &str) {
+/// Publishes initial health metadata for a source-backed index on `serve` startup.
+/// Restores `restored` (`last_sync_ms`, `source_lsn`) only when the caller verified it belongs
+/// to the configured CDC source and replication group; timer sources always pass `None` (`source_lsn = 0`).
+fn publish_initial_health(engine: &TalonEngine, rows_id: &str, restored: Option<WriterHealth>) {
     let now = now_unix_ms();
-    let prev = engine.writer_health().unwrap_or_default();
-    let state = if engine.is_complete(rows_id) {
-        WriterHealthState::Stale
+    let is_complete = engine.is_complete(rows_id);
+    let state = if is_complete { WriterHealthState::Stale } else { WriterHealthState::Filling };
+    let (last_sync_ms, source_lsn) = if is_complete {
+        restored.map_or((0, 0), |h| (h.last_sync_ms, h.source_lsn))
     } else {
-        WriterHealthState::Filling
+        (0, 0)
     };
-    engine.set_writer_health(state, now, prev.last_sync_ms, prev.source_lsn);
+    engine.set_writer_health(state, now, last_sync_ms, source_lsn);
 }
 
 fn cmd_serve(cfg: &Config) -> io::Result<()> {
@@ -1186,6 +1192,11 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
         }
         let lock = cfg.lock(idx).map_err(|e| at(idx, &e))?;
         let is_outdated = cfg.is_outdated(idx, &lock).map_err(|e| at(idx, &e))?;
+        let prior_health = idx
+            .source
+            .as_ref()
+            .and_then(|_| ShmReader::open(&cfg.dir_of(idx).join("state.shm")).ok())
+            .and_then(|shm| shm.writer_health());
         let engine = Arc::new(OnceLock::new());
         let eng = if is_outdated { None } else { Some(cfg.open_locked(idx, &lock)?) };
         let Some(src) = &idx.source else {
@@ -1199,37 +1210,43 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
         let group = db::group_key(src).map_err(|e| at(idx, &e))?;
         // Either an index of a group, or one that is read again on a timer.
         let turn = group.clone().unwrap_or_else(|| format!("polled {}", idx.name));
+        let rows_id = db.rows_id(src);
+        let stale = Arc::new(AtomicBool::new(true));
+        let item = LiveIndex {
+            name: idx.name.clone(),
+            source: src.clone(),
+            engine: Arc::clone(&engine),
+            rows_id: rows_id.clone(),
+            publication: db.publication(src).to_owned(),
+            stale: Arc::clone(&stale),
+            stream_stale: Arc::new(AtomicBool::new(true)),
+            comparison_stale: Arc::new(AtomicBool::new(false)),
+        };
         if let Some(eng) = eng {
-            let rows_id = db.rows_id(src);
             eng.write_from(&rows_id);
-            publish_initial_health(&eng, &rows_id);
+            let restored = group
+                .as_deref()
+                .filter(|g| db::is_up_to_date(&cfg.data_dir, g, &item, None))
+                .and(prior_health);
+            publish_initial_health(&eng, &rows_id, restored);
             let _ = engine.set(Arc::new(eng));
             locks.push(Arc::new(lock));
         } else {
             to_upgrade.entry(turn).or_default().push(ToUpgrade {
                 name: idx.name.clone(),
                 dir: cfg.dir_of(idx),
-                rows_id: db.rows_id(src),
+                rows_id: rows_id.clone(),
                 engine: Arc::clone(&engine),
                 _lock: lock,
             });
         }
-        let stale = Arc::new(AtomicBool::new(true));
         managed.push(ManagedIndex {
             name: idx.name.clone(),
-            engine: Arc::clone(&engine),
-            source: db.rows_id(src),
-            stale: Arc::clone(&stale),
+            engine,
+            source: rows_id,
+            stale,
             allow_writes: src.allow_writes,
         });
-        let item = LiveIndex {
-            name: idx.name.clone(),
-            source: src.clone(),
-            engine,
-            rows_id: db.rows_id(src),
-            publication: db.publication(src).to_owned(),
-            stale,
-        };
         match (group, src.mode()?) {
             (Some(key), _) => {
                 if src.follow.is_some() {
@@ -1383,14 +1400,13 @@ fn read_on_a_timer(item: LiveIndex, db: Database, every: Duration, tell: Tell) {
     let mut is_filled = false;
     thread::spawn(move || loop {
         if !db::has_copy(&item) {
-            item.publish_health(WriterHealthState::Filling, false, None);
+            item.publish_timer_health(WriterHealthState::Filling, false);
         }
         // One that has held its whole source also follows it to empty.
         let read = |engine| db::sync_index(&db, &item.source, engine, db::has_copy(&item));
         let res = item.engine().and_then(|engine| read(engine));
-        item.stale.store(res.is_err(), Ordering::Relaxed);
         let state = if res.is_ok() {
-            item.publish_health(WriterHealthState::Ready, true, None);
+            item.publish_timer_health(WriterHealthState::Ready, true);
             if !std::mem::replace(&mut is_filled, true) {
                 let _ = tell.filled.send(());
             }
@@ -1401,7 +1417,7 @@ fn read_on_a_timer(item: LiveIndex, db: Database, every: Duration, tell: Tell) {
             } else {
                 WriterHealthState::Filling
             };
-            item.publish_health(state, false, None);
+            item.publish_timer_health(state, false);
             state
         };
         // Nothing can be found before the first round, so that one is tried again sooner.
@@ -1434,7 +1450,7 @@ fn read_on_a_timer(item: LiveIndex, db: Database, every: Duration, tell: Tell) {
             thread::sleep(step);
             remaining = remaining.saturating_sub(step);
             if !remaining.is_zero() {
-                item.publish_health(state, false, None);
+                item.publish_timer_health(state, false);
             }
         }
     });
@@ -1607,5 +1623,60 @@ mod tests {
         assert_eq!(fs::read_to_string(&fill_marker).unwrap(), "someone else's note");
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn switching_from_cdc_to_timer_clears_source_lsn_and_ordinary_reopen_omits_health() {
+        let dir =
+            std::env::temp_dir().join(format!("talon_cli_mode_switch_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let eng =
+            TalonEngine::create_empty(&dir, talonsearch_core::IndexSchema::default()).unwrap();
+        eng.mark_complete("rows_a").unwrap();
+        eng.set_writer_health(
+            WriterHealthState::Ready,
+            1_700_000_000_000,
+            1_700_000_000_000,
+            0xABCD,
+        );
+        drop(eng);
+
+        // Ordinary reopen clears previous CDC health completely.
+        let ordinary = TalonEngine::open(&dir).unwrap();
+        assert_eq!(ordinary.writer_health(), None);
+        drop(ordinary);
+
+        // Reopening as a timer source does not restore CDC cursor and publishes Ready with source_lsn == 0.
+        let eng = Arc::new(TalonEngine::open(&dir).unwrap());
+        publish_initial_health(&eng, "rows_a", None);
+        let init = eng.writer_health().unwrap();
+        assert_eq!(init.state, WriterHealthState::Stale);
+        assert_eq!(init.source_lsn, 0);
+        assert_eq!(init.last_sync_ms, 0);
+
+        let src: Source = serde_json::from_value(
+            json!({"url": "postgres://u@127.0.0.1:1/d", "table": "t", "every": "1m"}),
+        )
+        .unwrap();
+        let item = LiveIndex {
+            name: "p".into(),
+            source: src,
+            engine: Arc::new(OnceLock::from(Arc::clone(&eng))),
+            rows_id: "rows_a".into(),
+            publication: String::new(),
+            stale: Arc::new(AtomicBool::new(true)),
+            stream_stale: Arc::new(AtomicBool::new(true)),
+            comparison_stale: Arc::new(AtomicBool::new(false)),
+        };
+        // Even if a prior CDC cursor were present in memory, timer publish resets source_lsn to 0.
+        eng.set_writer_health(WriterHealthState::Ready, 100, 100, 0xDEAD_BEEF);
+        item.publish_timer_health(WriterHealthState::Ready, true);
+        let timer_h = eng.writer_health().unwrap();
+        assert_eq!(timer_h.state, WriterHealthState::Ready);
+        assert_eq!(timer_h.source_lsn, 0);
+        assert!(timer_h.last_sync_ms > 0);
+
+        drop((item, eng));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

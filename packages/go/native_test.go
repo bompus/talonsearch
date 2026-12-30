@@ -3,6 +3,7 @@
 package talonsearch
 
 import (
+	"encoding/binary"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -589,5 +590,61 @@ func TestUpgradeOfAnEarlierVersion(t *testing.T) {
 	found, err := index.Search("creme jose", &SearchOptions{NeedExactTotal: true})
 	if err != nil || found.TotalHits != 70 {
 		t.Fatalf("got %+v, %v", found, err)
+	}
+}
+
+func TestNativeStatsWriterHealth(t *testing.T) {
+	idxDir := filepath.Join(t.TempDir(), "health")
+	writer, err := OpenOrCreateNative(idxDir, nil)
+	if err != nil {
+		t.Fatalf("OpenOrCreateNative failed: %v", err)
+	}
+	defer writer.Close()
+
+	reader, err := OpenReadOnlyLive(idxDir, nil)
+	if err != nil {
+		t.Fatalf("OpenReadOnlyLive failed: %v", err)
+	}
+	defer reader.Close()
+
+	before, err := reader.Stats()
+	if err != nil {
+		t.Fatalf("Stats before failed: %v", err)
+	}
+	if before.WriterHealth != nil {
+		t.Fatalf("expected nil WriterHealth when unset, got %+v", before.WriterHealth)
+	}
+
+	shmPath := filepath.Join(idxDir, "state.shm")
+	f, err := os.OpenFile(shmPath, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("open state.shm: %v", err)
+	}
+	buf := make([]byte, 40)
+	binary.LittleEndian.PutUint64(buf[0:8], 1)                  // ready
+	binary.LittleEndian.PutUint64(buf[8:16], 1700000005000)     // heartbeat_ms
+	binary.LittleEndian.PutUint64(buf[16:24], 1700000004000)    // last_sync_ms
+	binary.LittleEndian.PutUint64(buf[24:32], 9007199254741523) // source_lsn (> 2^53 - 1)
+	binary.LittleEndian.PutUint64(buf[32:40], 2)                // even health_seq
+	if _, err := f.WriteAt(buf, 24); err != nil {
+		f.Close()
+		t.Fatalf("write state.shm: %v", err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatalf("close state.shm: %v", err)
+	}
+
+	after, err := reader.Stats()
+	if err != nil {
+		t.Fatalf("Stats after failed: %v", err)
+	}
+	want := &WriterHealth{
+		State:       "ready",
+		HeartbeatMs: 1700000005000,
+		LastSyncMs:  1700000004000,
+		SourceLSN:   9007199254741523,
+	}
+	if !reflect.DeepEqual(after.WriterHealth, want) {
+		t.Fatalf("got WriterHealth %+v, want %+v", after.WriterHealth, want)
 	}
 }

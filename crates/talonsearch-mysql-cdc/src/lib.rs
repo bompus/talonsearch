@@ -14,7 +14,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use talonsearch_cdc_common::followed::{FollowedColumn, FollowedQuery, ReadRows};
 use talonsearch_cdc_common::ops::{DocOp, Targets, SAVE_EVERY};
 pub use talonsearch_cdc_common::TableMapping;
@@ -23,6 +23,9 @@ use talonsearch_cdc_common::{Column, ColumnKind, RowLayout, RowReader};
 use talonsearch_core::doc::DocInput;
 use talonsearch_core::mapping::DocRef;
 use talonsearch_core::{now_unix_ms, WriterHealthState};
+
+/// How often to refresh `heartbeat_ms` during idle or long-transaction periods without advancing `last_sync_ms`.
+const HEARTBEAT_EVERY: Duration = Duration::from_secs(5);
 
 /// Encodes a MySQL/MariaDB binlog position into a monotonic `u64` cursor for `state.shm`:
 /// `(file_seq << 32) | pos` when `file` ends in `.<digits>` and `pos <= u32::MAX`, else `pos`.
@@ -172,6 +175,7 @@ pub struct MysqlCdcProcessor {
     /// When the server made it, once this session was told.
     file_time: Option<u32>,
     current_gtid: Option<String>,
+    pub(crate) heartbeat_every: Duration,
     pub stats: CdcStats,
 }
 
@@ -214,8 +218,14 @@ impl MysqlCdcProcessor {
             current_file,
             file_time: None,
             current_gtid,
+            heartbeat_every: HEARTBEAT_EVERY,
             stats: CdcStats::default(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_heartbeat_every(&mut self, every: Duration) {
+        self.heartbeat_every = every;
     }
 
     /// Keeps an index equal to a query over the tables that it names.
@@ -231,33 +241,28 @@ impl MysqlCdcProcessor {
 
     /// Reads what has changed for the queries, and then saves the position that had to wait for it.
     pub(crate) fn read_followed(&mut self, db: &mut dyn ReadRows) -> io::Result<()> {
+        let had_unread = self.targets.is_unread();
         self.targets.read_followed(db)?;
-        if self.targets.is_unread() {
+        if self.targets.is_unread() || !had_unread {
             return Ok(());
         }
         if let Some(at) = self.after_reading.take() {
             self.arrived(at)?;
+        } else {
+            self.publish_health(true);
         }
-        self.publish_health(true, false);
         Ok(())
     }
 
-    /// Publishes live writer health/staleness metadata into every managed engine's `state.shm`.
-    /// When `force_ready` is false, an engine already marked `Stale` (for example by a failed
-    /// followed-query comparison) stays `Stale` while still refreshing its heartbeat and cursor.
-    pub(crate) fn publish_health(&self, sync_completed: bool, force_ready: bool) {
+    /// Publishes live writer health/staleness metadata into every managed engine's `state.shm`
+    /// under each writer's health mutex. Sticky comparison failures remain `Stale` across commits
+    /// and stream reconnects until reconciliation succeeds.
+    pub(crate) fn publish_health(&self, sync_completed: bool) {
         let now = now_unix_ms();
         let cursor = checkpoint_cursor(&self.checkpoint);
+        let lsn = (cursor > 0).then_some(cursor);
         for engine in self.targets.engines() {
-            let prev = engine.writer_health().unwrap_or_default();
-            let state = if !force_ready && prev.state == WriterHealthState::Stale {
-                WriterHealthState::Stale
-            } else {
-                WriterHealthState::Ready
-            };
-            let last_sync_ms = if sync_completed { now } else { prev.last_sync_ms };
-            let source_lsn = if cursor > 0 { cursor } else { prev.source_lsn };
-            engine.set_writer_health(state, now, last_sync_ms, source_lsn);
+            engine.record_stream_health(true, WriterHealthState::Ready, now, sync_completed, lsn);
         }
     }
 
@@ -385,7 +390,7 @@ impl MysqlCdcProcessor {
                             self.after_reading = Some(ckpt);
                         } else {
                             self.record_checkpoint(ckpt)?;
-                            self.publish_health(false, false);
+                            self.publish_health(false);
                         }
                     }
                 }
@@ -561,11 +566,13 @@ impl MysqlCdcProcessor {
     }
 
     fn arrived(&mut self, at: BinlogCheckpoint) -> io::Result<()> {
+        let prev_cursor = checkpoint_cursor(&self.checkpoint);
+        let next_cursor = checkpoint_cursor(&at);
         self.note_checkpoint(at);
         if self.last_save.is_none_or(|at| at.elapsed() >= SAVE_EVERY) {
             self.save_checkpoint()?;
         }
-        self.publish_health(true, false);
+        self.publish_health(next_cursor != prev_cursor);
         Ok(())
     }
 
@@ -1102,6 +1109,19 @@ mod tests {
 
     #[test]
     fn commit_publishes_monotonic_binlog_cursor_and_health_to_live_reader() {
+        struct NoRows;
+        impl ReadRows for NoRows {
+            fn wait_until_visible(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn rows(
+                &mut self,
+                _: &str,
+                _: &mut talonsearch_cdc_common::followed::OnRow<'_>,
+            ) -> io::Result<()> {
+                Ok(())
+            }
+        }
         let c1 = checkpoint_cursor(&BinlogCheckpoint {
             file: "mysql-bin.000001".into(),
             pos: 531,
@@ -1136,6 +1156,69 @@ mod tests {
         assert!(h.heartbeat_ms > 0);
         assert!(h.last_sync_ms > 0);
         assert_eq!(h.source_lsn, c1);
+
+        // Unchanged-position heartbeat (or stream acceptance) must preserve last_sync_ms.
+        engine.set_writer_health(WriterHealthState::Ready, 100, 9_876_543, c1);
+        proc.arrived(BinlogCheckpoint {
+            file: "mysql-bin.000001".into(),
+            pos: 531,
+            ..BinlogCheckpoint::default()
+        })
+        .unwrap();
+        let h_hb = reader.writer_health().unwrap();
+        assert_eq!(h_hb.last_sync_ms, 9_876_543);
+        assert!(h_hb.heartbeat_ms > 100);
+        assert_eq!(h_hb.source_lsn, c1);
+
+        // Sticky comparison failure survives commit and stream reconnect until comparison succeeds.
+        engine.record_comparison_health(false, h_hb.heartbeat_ms + 1);
+        proc.apply_raw_event(&xid_frame(2, 831)).unwrap();
+        let h_stale = reader.writer_health().unwrap();
+        assert_eq!(h_stale.state, WriterHealthState::Stale);
+        assert_eq!(h_stale.source_lsn, c2);
+        proc.publish_health(false);
+        assert_eq!(reader.writer_health().unwrap().state, WriterHealthState::Stale);
+        engine.record_comparison_health(true, h_stale.last_sync_ms + 10);
+        assert_eq!(reader.writer_health().unwrap().state, WriterHealthState::Ready);
+
+        // Polling an in-progress periodic comparison must NOT advance last_sync_ms.
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release_rx = std::sync::Mutex::new(release_rx);
+        let q_dir =
+            std::env::temp_dir().join(format!("talon_mysql_poll_cmp_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&q_dir);
+        let q_eng = Arc::new(TalonEngine::create_empty(&q_dir, IndexSchema::default()).unwrap());
+        q_eng.set_writer_health(WriterHealthState::Ready, 100, 7_777_777, c1);
+        let mut q_proc = MysqlCdcProcessor::new_multi(Vec::new(), None).unwrap();
+        q_proc.follow_query(FollowedQuery {
+            engine: Arc::clone(&q_eng),
+            query: "SELECT id FROM app.t".into(),
+            dialect: talonsearch_cdc_common::followed::Dialect::MySql,
+            tables: vec![talonsearch_cdc_common::followed::FollowedTable {
+                schema: "app".into(),
+                table: "t".into(),
+                column: "id".into(),
+            }],
+            compare: Arc::new(move |_| {
+                let _ = started_tx.send(());
+                let _ = release_rx.lock().unwrap().recv();
+                Ok(true)
+            }),
+            compare_every: Duration::from_secs(3600),
+            compare_in: Duration::ZERO,
+        });
+        q_proc.read_followed(&mut NoRows).unwrap();
+        started_rx.recv().unwrap();
+        q_proc.read_followed(&mut NoRows).unwrap();
+        assert_eq!(
+            q_eng.writer_health().unwrap().last_sync_ms,
+            7_777_777,
+            "polling an unfinished comparison must not advance last_sync_ms"
+        );
+        let _ = release_tx.send(());
+        drop((q_proc, q_eng));
+        let _ = fs::remove_dir_all(&q_dir);
 
         drop((proc, reader, engine));
         let _ = fs::remove_dir_all(&dir);

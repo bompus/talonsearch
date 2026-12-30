@@ -7,14 +7,13 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 use talonsearch_cdc_common::followed::{
     names, rows_with_ids, Compare, Dialect, FollowedQuery, FollowedTable,
 };
 use talonsearch_cdc_common::is_connection_error;
-use talonsearch_core::{DocMapper, DocRef, WriterHealthState};
+use talonsearch_core::{DocMapper, DocRef};
 use talonsearch_pg_cdc::wire as pg;
 
 /// From here on, a search server feels slow to follow, and the database has work with each change.
@@ -695,13 +694,7 @@ fn compare(
         });
         // Until it succeeds, the index may lack what only a comparison finds.
         gate.pass(|| {
-            let is_err = res.is_err();
-            l.stale.store(is_err, Ordering::Relaxed);
-            if is_err {
-                l.publish_health(WriterHealthState::Stale, false, None);
-            } else {
-                l.publish_health(WriterHealthState::Ready, true, None);
-            }
+            l.publish_comparison_health(res.is_ok());
             Ok(())
         })?;
         match res {
@@ -788,7 +781,7 @@ fn misses_others_from<E>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{mpsc, Mutex};
     use talonsearch_cdc_common::followed::{Gate, OnRow, ReadRows};
     use talonsearch_cdc_common::ops::Targets;
@@ -830,6 +823,8 @@ mod tests {
                 rows_id: "rows".into(),
                 publication: String::new(),
                 stale: Arc::new(AtomicBool::new(false)),
+                stream_stale: Arc::new(AtomicBool::new(false)),
+                comparison_stale: Arc::new(AtomicBool::new(false)),
             };
             let fill = db::fill_file(&dir, "p");
             std::fs::write(&fill, "of the next session").unwrap();

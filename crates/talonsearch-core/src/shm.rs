@@ -1,9 +1,10 @@
 use crate::own_file;
 use memmap2::{Mmap, MmapMut, MmapOptions};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 
 const SHM_MAGIC: u64 = 0x544C_5348_4D31_0001;
 const SHM_SIZE: usize = 64;
@@ -14,6 +15,41 @@ const OFF_WRITER_STATE: usize = 24;
 const OFF_HEARTBEAT_MS: usize = 32;
 const OFF_LAST_SYNC_MS: usize = 40;
 const OFF_SOURCE_LSN: usize = 48;
+const OFF_HEALTH_SEQ: usize = 56;
+
+/// Maximum seqlock read attempts before yielding `None` (prevents hanging if a writer crashed mid-write).
+const SEQLOCK_MAX_RETRIES: usize = 64;
+
+mod decimal_u64 {
+    use serde::{de, Deserializer, Serializer};
+
+    #[expect(clippy::trivially_copy_pass_by_ref, reason = "serde with requires &T signature")]
+    pub(super) fn serialize<S: Serializer>(val: &u64, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&val.to_string())
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+        struct Visitor;
+
+        impl de::Visitor<'_> for Visitor {
+            type Value = u64;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a decimal string or unsigned 64-bit integer")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<u64, E> {
+                v.parse::<u64>().map_err(E::custom)
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<u64, E> {
+                Ok(v)
+            }
+        }
+
+        d.deserialize_any(Visitor)
+    }
+}
 
 /// Lifecycle state published by a single writer into `state.shm` (`[24..32]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -48,12 +84,14 @@ impl WriterHealthState {
     }
 }
 
-/// Writer health/staleness snapshot read from `state.shm` (`[24..56]`) in ~1 ns without IPC.
+/// Writer health/staleness snapshot read from `state.shm` (`[24..64]`) via a seqlock without IPC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct WriterHealth {
     pub state: WriterHealthState,
     pub heartbeat_ms: u64,
     pub last_sync_ms: u64,
+    /// Monotonic source LSN or replication cursor; serialized as a lossless decimal string in JSON.
+    #[serde(with = "decimal_u64")]
     pub source_lsn: u64,
 }
 
@@ -83,6 +121,12 @@ pub fn now_unix_ms() -> u64 {
     }
 }
 
+#[derive(Debug, Default)]
+struct WriterHealthFlags {
+    stream_stale: bool,
+    comparison_stale: bool,
+}
+
 /// 64-byte memory-mapped coordination header (`state.shm`) for hybrid single-writer / multi-reader live sync.
 ///
 /// Layout:
@@ -93,10 +137,11 @@ pub fn now_unix_ms() -> u64 {
 /// - `[32..40]`: `heartbeat_ms: AtomicU64` (Unix epoch ms when writer last updated state/heartbeat)
 /// - `[40..48]`: `last_sync_ms: AtomicU64` (Unix epoch ms when last CDC/timer sync or write completed)
 /// - `[48..56]`: `source_lsn: AtomicU64` (optional monotonic source LSN / sync cursor; `0` when unset)
-/// - `[56..64]`: reserved (`0`)
+/// - `[56..64]`: `health_seq: AtomicU64` (seqlock counter: even = stable, odd = writer updating `[24..56]`)
 #[derive(Debug)]
 pub struct ShmWriter {
     mmap: MmapMut,
+    health_flags: Mutex<WriterHealthFlags>,
 }
 
 impl ShmWriter {
@@ -108,8 +153,11 @@ impl ShmWriter {
         #[expect(unsafe_code, reason = "mmap state.shm fixed 64-byte atomic coordination header")]
         let mut mmap = unsafe { MmapOptions::new().len(SHM_SIZE).map_mut(&file)? };
         mmap[0..8].copy_from_slice(&SHM_MAGIC.to_le_bytes());
-        let writer = Self { mmap };
+        let writer = Self { mmap, health_flags: Mutex::new(WriterHealthFlags::default()) };
         writer.publish(generation, wal_offset);
+        // Clear any prior writer's health metadata atomically via the seqlock so an ordinary writer
+        // never inherits stale CDC health (and any odd sequence left by a crashed writer recovers).
+        writer.clear_health();
         Ok(writer)
     }
 
@@ -137,10 +185,37 @@ impl ShmWriter {
         self.atomic_at(OFF_WAL_OFFSET).store(wal_offset, Ordering::Release);
     }
 
-    /// Publishes writer health metadata into bytes `[24..56]` of `state.shm`.
-    /// Stores fields before `writer_state` with Release ordering so readers observing a state
-    /// transition (e.g. `Filling -> Ready`) see the accompanying timestamps and LSN.
-    #[inline]
+    fn read_health_locked(&self) -> WriterHealth {
+        WriterHealth {
+            state: WriterHealthState::from_u64(
+                self.atomic_at(OFF_WRITER_STATE).load(Ordering::Relaxed),
+            ),
+            heartbeat_ms: self.atomic_at(OFF_HEARTBEAT_MS).load(Ordering::Relaxed),
+            last_sync_ms: self.atomic_at(OFF_LAST_SYNC_MS).load(Ordering::Relaxed),
+            source_lsn: self.atomic_at(OFF_SOURCE_LSN).load(Ordering::Relaxed),
+        }
+    }
+
+    fn write_health_locked(&self, health: WriterHealth) {
+        let seq = self.atomic_at(OFF_HEALTH_SEQ).load(Ordering::Relaxed);
+        let writing = seq.wrapping_add(1) | 1;
+        self.atomic_at(OFF_HEALTH_SEQ).store(writing, Ordering::Relaxed);
+        fence(Ordering::Release);
+        self.atomic_at(OFF_WRITER_STATE).store(health.state.as_u64(), Ordering::Relaxed);
+        self.atomic_at(OFF_HEARTBEAT_MS).store(health.heartbeat_ms, Ordering::Relaxed);
+        self.atomic_at(OFF_LAST_SYNC_MS).store(health.last_sync_ms, Ordering::Relaxed);
+        self.atomic_at(OFF_SOURCE_LSN).store(health.source_lsn, Ordering::Relaxed);
+        self.atomic_at(OFF_HEALTH_SEQ).store(writing.wrapping_add(1), Ordering::Release);
+    }
+
+    /// Clears health slots back to unset (`Unknown` / all zero) via the seqlock.
+    pub fn clear_health(&self) {
+        let mut flags = self.health_flags.lock();
+        *flags = WriterHealthFlags::default();
+        self.write_health_locked(WriterHealth::default());
+    }
+
+    /// Publishes writer health metadata into bytes `[24..56]` of `state.shm` under the seqlock.
     pub fn publish_health(
         &self,
         state: WriterHealthState,
@@ -148,20 +223,77 @@ impl ShmWriter {
         last_sync_ms: u64,
         source_lsn: u64,
     ) {
-        self.atomic_at(OFF_SOURCE_LSN).store(source_lsn, Ordering::Release);
-        self.atomic_at(OFF_LAST_SYNC_MS).store(last_sync_ms, Ordering::Release);
-        self.atomic_at(OFF_HEARTBEAT_MS).store(heartbeat_ms, Ordering::Release);
-        self.atomic_at(OFF_WRITER_STATE).store(state.as_u64(), Ordering::Release);
+        let _flags = self.health_flags.lock();
+        self.write_health_locked(WriterHealth { state, heartbeat_ms, last_sync_ms, source_lsn });
     }
 
-    #[inline]
-    pub fn writer_health(&self) -> WriterHealth {
-        let state =
-            WriterHealthState::from_u64(self.atomic_at(OFF_WRITER_STATE).load(Ordering::Acquire));
-        let heartbeat_ms = self.atomic_at(OFF_HEARTBEAT_MS).load(Ordering::Acquire);
-        let last_sync_ms = self.atomic_at(OFF_LAST_SYNC_MS).load(Ordering::Acquire);
-        let source_lsn = self.atomic_at(OFF_SOURCE_LSN).load(Ordering::Acquire);
-        WriterHealth { state, heartbeat_ms, last_sync_ms, source_lsn }
+    /// Atomically reads, transforms, and publishes writer health under the writer's health mutex.
+    pub fn update_health(&self, f: impl FnOnce(WriterHealth) -> WriterHealth) -> WriterHealth {
+        let _flags = self.health_flags.lock();
+        let current = self.read_health_locked();
+        let next = f(current);
+        self.write_health_locked(next);
+        next
+    }
+
+    /// Atomically records CDC stream health/progress under the writer's health mutex.
+    /// Keeps `Stale` when an independent followed-query comparison failure is still active.
+    pub fn record_stream_health(
+        &self,
+        stream_ok: bool,
+        fallback_state: WriterHealthState,
+        heartbeat_ms: u64,
+        sync_completed: bool,
+        source_lsn: Option<u64>,
+    ) -> WriterHealth {
+        let mut flags = self.health_flags.lock();
+        flags.stream_stale = !stream_ok;
+        let prev = self.read_health_locked();
+        let state = if stream_ok {
+            if flags.comparison_stale {
+                WriterHealthState::Stale
+            } else {
+                WriterHealthState::Ready
+            }
+        } else {
+            fallback_state
+        };
+        let last_sync_ms = if sync_completed { heartbeat_ms } else { prev.last_sync_ms };
+        let lsn = source_lsn.filter(|&v| v > 0).unwrap_or(prev.source_lsn);
+        let next = WriterHealth { state, heartbeat_ms, last_sync_ms, source_lsn: lsn };
+        self.write_health_locked(next);
+        next
+    }
+
+    /// Atomically records a followed-query comparison outcome under the writer's health mutex.
+    /// Comparison failures stay sticky across stream reconnects until a comparison or full fill succeeds.
+    pub fn record_comparison_health(&self, ok: bool, heartbeat_ms: u64) -> WriterHealth {
+        let mut flags = self.health_flags.lock();
+        flags.comparison_stale = !ok;
+        let prev = self.read_health_locked();
+        let state = if !ok || flags.stream_stale {
+            WriterHealthState::Stale
+        } else if prev.state == WriterHealthState::Filling {
+            WriterHealthState::Filling
+        } else {
+            WriterHealthState::Ready
+        };
+        let last_sync_ms = if ok { heartbeat_ms } else { prev.last_sync_ms };
+        let next = WriterHealth { state, heartbeat_ms, last_sync_ms, source_lsn: prev.source_lsn };
+        self.write_health_locked(next);
+        next
+    }
+
+    /// Clears a sticky comparison failure flag (e.g. after a full table/query refill completes).
+    pub fn clear_comparison_stale(&self) {
+        let mut flags = self.health_flags.lock();
+        flags.comparison_stale = false;
+    }
+
+    pub fn writer_health(&self) -> Option<WriterHealth> {
+        let _flags = self.health_flags.lock();
+        let health = self.read_health_locked();
+        (!health.is_unset()).then_some(health)
     }
 }
 
@@ -243,15 +375,36 @@ impl ShmReader {
         (generation, wal_offset)
     }
 
-    /// Reads the writer's live health/staleness metadata from bytes `[24..56]` of `state.shm`.
+    /// Reads a consistent writer health snapshot from bytes `[24..64]` of `state.shm` via the
+    /// seqlock (`health_seq`). Returns `None` when unset or if the sequence stays odd (e.g. writer
+    /// crashed mid-update).
     #[inline]
-    pub fn writer_health(&self) -> WriterHealth {
-        let state =
-            WriterHealthState::from_u64(self.atomic_at(OFF_WRITER_STATE).load(Ordering::Acquire));
-        let heartbeat_ms = self.atomic_at(OFF_HEARTBEAT_MS).load(Ordering::Acquire);
-        let last_sync_ms = self.atomic_at(OFF_LAST_SYNC_MS).load(Ordering::Acquire);
-        let source_lsn = self.atomic_at(OFF_SOURCE_LSN).load(Ordering::Acquire);
-        WriterHealth { state, heartbeat_ms, last_sync_ms, source_lsn }
+    pub fn writer_health(&self) -> Option<WriterHealth> {
+        for attempt in 0..SEQLOCK_MAX_RETRIES {
+            let seq1 = self.atomic_at(OFF_HEALTH_SEQ).load(Ordering::Acquire);
+            if seq1 & 1 != 0 {
+                if attempt < 8 {
+                    std::hint::spin_loop();
+                } else {
+                    std::thread::yield_now();
+                }
+                continue;
+            }
+            let state = WriterHealthState::from_u64(
+                self.atomic_at(OFF_WRITER_STATE).load(Ordering::Relaxed),
+            );
+            let heartbeat_ms = self.atomic_at(OFF_HEARTBEAT_MS).load(Ordering::Relaxed);
+            let last_sync_ms = self.atomic_at(OFF_LAST_SYNC_MS).load(Ordering::Relaxed);
+            let source_lsn = self.atomic_at(OFF_SOURCE_LSN).load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            let seq2 = self.atomic_at(OFF_HEALTH_SEQ).load(Ordering::Relaxed);
+            if seq1 == seq2 {
+                let health = WriterHealth { state, heartbeat_ms, last_sync_ms, source_lsn };
+                return (!health.is_unset()).then_some(health);
+            }
+            std::hint::spin_loop();
+        }
+        None
     }
 }
 
@@ -259,6 +412,7 @@ impl ShmReader {
 mod tests {
     use super::*;
     use crate::test_dir::TempDir;
+    use std::sync::Arc;
 
     #[test]
     fn writer_health_defaults_to_unset_and_keeps_64_byte_file() {
@@ -269,76 +423,164 @@ mod tests {
 
         assert_eq!(std::fs::metadata(&path).unwrap().len(), SHM_SIZE as u64);
         assert_eq!(reader.snapshot_versions(), (3, 128));
-        assert!(reader.writer_health().is_unset());
-        assert!(writer.writer_health().is_unset());
-        assert_eq!(
-            reader.writer_health(),
-            WriterHealth {
-                state: WriterHealthState::Unknown,
-                heartbeat_ms: 0,
-                last_sync_ms: 0,
-                source_lsn: 0,
-            }
-        );
+        assert_eq!(reader.writer_health(), None);
+        assert_eq!(writer.writer_health(), None);
     }
 
     #[test]
-    fn writer_health_transitions_are_immediately_visible_to_reader() {
+    fn writer_health_transitions_and_reopen_clear_are_immediately_visible() {
         let dir = TempDir::of("shm", "health_live", true);
         let path = dir.0.join("state.shm");
         let writer = ShmWriter::open_or_create(&path, 1, 0).unwrap();
         let reader = ShmReader::open(&path).unwrap();
 
         writer.publish_health(WriterHealthState::Filling, 1_700_000_000_100, 0, 0);
-        let h = reader.writer_health();
-        assert!(!h.is_unset());
         assert_eq!(
-            h,
-            WriterHealth {
+            reader.writer_health(),
+            Some(WriterHealth {
                 state: WriterHealthState::Filling,
                 heartbeat_ms: 1_700_000_000_100,
                 last_sync_ms: 0,
                 source_lsn: 0,
-            }
+            })
         );
 
+        let large_lsn: u64 = 9_007_199_254_741_523; // > 2^53 - 1
         writer.publish_health(
             WriterHealthState::Ready,
             1_700_000_001_000,
             1_700_000_001_000,
-            0x0000_0001_016B_3748,
+            large_lsn,
         );
-        assert_eq!(
-            reader.writer_health(),
-            WriterHealth {
-                state: WriterHealthState::Ready,
-                heartbeat_ms: 1_700_000_001_000,
-                last_sync_ms: 1_700_000_001_000,
-                source_lsn: 0x0000_0001_016B_3748,
-            }
-        );
+        let ready = reader.writer_health().unwrap();
+        assert_eq!(ready.state, WriterHealthState::Ready);
+        assert_eq!(ready.source_lsn, large_lsn);
+
+        // JSON serializes source_lsn as a lossless decimal string and accepts string or integer on deserialize.
+        let json = serde_json::to_value(ready).unwrap();
+        assert_eq!(json["source_lsn"], "9007199254741523");
+        let roundtrip: WriterHealth = serde_json::from_value(json).unwrap();
+        assert_eq!(roundtrip, ready);
+        let from_int: WriterHealth = serde_json::from_str(
+            r#"{"state":"ready","heartbeat_ms":1,"last_sync_ms":2,"source_lsn":42}"#,
+        )
+        .unwrap();
+        assert_eq!(from_int.source_lsn, 42);
 
         // Generation/WAL publishes do not clobber health slots, and health publishes do not clobber versions.
         writer.publish(2, 4096);
         assert_eq!(reader.snapshot_versions(), (2, 4096));
-        assert_eq!(reader.writer_health().state, WriterHealthState::Ready);
-        assert_eq!(reader.writer_health().source_lsn, 0x0000_0001_016B_3748);
+        assert_eq!(reader.writer_health(), Some(ready));
 
-        writer.publish_health(
-            WriterHealthState::Stale,
-            1_700_000_009_000,
-            1_700_000_001_000,
-            0x0000_0001_016B_3748,
-        );
-        assert_eq!(reader.writer_health().state, WriterHealthState::Stale);
-        assert_eq!(reader.writer_health().heartbeat_ms, 1_700_000_009_000);
-        assert_eq!(reader.writer_health().last_sync_ms, 1_700_000_001_000);
+        // Reopening with a fresh writer clears prior health so ordinary writers do not inherit stale CDC health.
+        drop(writer);
+        let reopened = ShmWriter::open_or_create(&path, 2, 4096).unwrap();
+        assert_eq!(reopened.writer_health(), None);
+        assert_eq!(reader.writer_health(), None);
         assert_eq!(reader.snapshot_versions(), (2, 4096));
+    }
 
-        // Reserved bytes [56..64] remain zeroed.
-        let bytes = std::fs::read(&path).unwrap();
-        assert_eq!(bytes.len(), SHM_SIZE);
-        assert_eq!(&bytes[56..64], &[0u8; 8]);
+    #[test]
+    fn seqlock_prevents_torn_reads_under_concurrent_updates_and_handles_crashed_writer() {
+        let dir = TempDir::of("shm", "health_seqlock", true);
+        let path = dir.0.join("state.shm");
+        let writer = Arc::new(ShmWriter::open_or_create(&path, 1, 0).unwrap());
+        let a = WriterHealth {
+            state: WriterHealthState::Ready,
+            heartbeat_ms: 1_111_111_111_111,
+            last_sync_ms: 1_111_111_111_000,
+            source_lsn: 0x1111_2222_3333_4444,
+        };
+        let b = WriterHealth {
+            state: WriterHealthState::Stale,
+            heartbeat_ms: 2_222_222_222_222,
+            last_sync_ms: 2_222_222_222_000,
+            source_lsn: 0xAAAA_BBBB_CCCC_DDDD,
+        };
+        writer.publish_health(a.state, a.heartbeat_ms, a.last_sync_ms, a.source_lsn);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let p = path.clone();
+            let d = Arc::clone(&done);
+            readers.push(std::thread::spawn(move || {
+                let reader = ShmReader::open(&p).unwrap();
+                let mut seen = 0usize;
+                while !d.load(Ordering::Relaxed) || seen < 2_000 {
+                    if let Some(h) = reader.writer_health() {
+                        assert!(h == a || h == b, "observed torn WriterHealth snapshot: {h:?}");
+                        seen += 1;
+                    }
+                }
+            }));
+        }
+        for i in 0..20_000usize {
+            let next = if i % 2 == 0 { b } else { a };
+            writer.publish_health(
+                next.state,
+                next.heartbeat_ms,
+                next.last_sync_ms,
+                next.source_lsn,
+            );
+        }
+        done.store(true, Ordering::Relaxed);
+        for r in readers {
+            r.join().unwrap();
+        }
+
+        // Simulated crashed writer leaving health_seq odd: reader returns None promptly without hanging.
+        let reader = ShmReader::open(&path).unwrap();
+        writer.atomic_at(OFF_HEALTH_SEQ).store(7, Ordering::Release);
+        assert_eq!(reader.writer_health(), None);
+
+        // Reopening recovers from the odd sequence cleanly.
+        drop(writer);
+        let recovered = ShmWriter::open_or_create(&path, 1, 0).unwrap();
+        recovered.publish_health(a.state, a.heartbeat_ms, a.last_sync_ms, a.source_lsn);
+        assert_eq!(reader.writer_health(), Some(a));
+    }
+
+    #[test]
+    fn comparison_failure_and_concurrent_commit_compose_in_both_orders_and_survive_reconnect() {
+        let dir = TempDir::of("shm", "health_compose", true);
+        let path = dir.0.join("state.shm");
+
+        // Order 1: comparison fails, then commit arrives, then stream reconnects.
+        {
+            let writer = ShmWriter::open_or_create(&path, 1, 0).unwrap();
+            writer.record_stream_health(true, WriterHealthState::Ready, 100, true, Some(10));
+            writer.record_comparison_health(false, 200);
+            writer.record_stream_health(true, WriterHealthState::Ready, 300, true, Some(50));
+            let h = writer.writer_health().unwrap();
+            assert_eq!(h.state, WriterHealthState::Stale);
+            assert_eq!(h.source_lsn, 50);
+
+            // Stream drop + reconnect does not clear comparison_stale.
+            writer.record_stream_health(false, WriterHealthState::Stale, 350, false, None);
+            writer.record_stream_health(true, WriterHealthState::Ready, 400, false, Some(50));
+            let h = writer.writer_health().unwrap();
+            assert_eq!(h.state, WriterHealthState::Stale);
+            assert_eq!(h.last_sync_ms, 300);
+
+            // Successful comparison clears comparison_stale and restores Ready.
+            writer.record_comparison_health(true, 500);
+            let h = writer.writer_health().unwrap();
+            assert_eq!(h.state, WriterHealthState::Ready);
+            assert_eq!(h.last_sync_ms, 500);
+            assert_eq!(h.source_lsn, 50);
+        }
+
+        // Order 2: commit arrives, then comparison fails.
+        {
+            let writer = ShmWriter::open_or_create(&path, 1, 0).unwrap();
+            writer.record_stream_health(true, WriterHealthState::Ready, 100, true, Some(50));
+            writer.record_comparison_health(false, 200);
+            let h = writer.writer_health().unwrap();
+            assert_eq!(h.state, WriterHealthState::Stale);
+            assert_eq!(h.source_lsn, 50);
+            assert_eq!(h.last_sync_ms, 100);
+        }
     }
 
     #[test]

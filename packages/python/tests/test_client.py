@@ -920,6 +920,36 @@ class TalonPythonClientTest(unittest.TestCase):
                                     call()
                         http.delete_index("tenants")
 
+                        # state.shm writer_health: omitted when unset, lossless >2^53 source_lsn when set
+                        with TalonNativeIndex.open_read_only_live(
+                            os.path.join(data_dir, "articles")
+                        ) as live_health:
+                            self.assertNotIn("writer_health", live_health.stats())
+                            self.assertNotIn("writer_health", http.stats("articles"))
+                            import struct
+
+                            shm_path = os.path.join(data_dir, "articles", "state.shm")
+                            with open(shm_path, "r+b") as fh:
+                                fh.seek(24)
+                                fh.write(
+                                    struct.pack(
+                                        "<QQQQQ",
+                                        1,
+                                        1_700_000_005_000,
+                                        1_700_000_004_000,
+                                        9_007_199_254_741_523,
+                                        2,
+                                    )
+                                )
+                            expected_health = {
+                                "state": "ready",
+                                "heartbeat_ms": 1_700_000_005_000,
+                                "last_sync_ms": 1_700_000_004_000,
+                                "source_lsn": "9007199254741523",
+                            }
+                            self.assertEqual(live_health.stats().get("writer_health"), expected_health)
+                            self.assertEqual(http.stats("articles").get("writer_health"), expected_health)
+
                     http.delete_index("articles")
                     self.assertEqual(http.list_indexes(), [])
             finally:

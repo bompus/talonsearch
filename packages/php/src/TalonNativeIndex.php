@@ -650,13 +650,17 @@ final class TalonNativeIndex
     public function stats(): array
     {
         $res = $this->execJson(['op' => 'stats']);
-        return [
+        $out = [
             'schema' => $res['schema'] ?? null,
             'meta' => $res['meta'] ?? null,
             'documents' => (int) ($res['documents'] ?? 0),
             'l0_docs' => (int) ($res['l0_docs'] ?? 0),
             'segment_count' => (int) ($res['segment_count'] ?? 0),
         ];
+        if (isset($res['writer_health'])) {
+            $out['writer_health'] = $res['writer_health'];
+        }
+        return $out;
     }
 
     /**

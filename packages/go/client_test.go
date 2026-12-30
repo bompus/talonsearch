@@ -614,7 +614,9 @@ func TestBatchBodiesSurviveEarlyResponseAndRedirect(t *testing.T) {
 type fixedReply string
 
 func (s fixedReply) RoundTrip(r *http.Request) (*http.Response, error) {
-	r.Body.Close()
+	if r.Body != nil {
+		r.Body.Close()
+	}
 	return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(s))), Request: r}, nil
 }
 
@@ -691,5 +693,33 @@ func TestParseReadOnlyCustomerConfigStrictBooleans(t *testing.T) {
 		if err != nil || req || field != "" {
 			t.Fatalf("%s: got req=%v field=%q err=%v", raw, req, field, err)
 		}
+	}
+}
+
+func TestStatsDecodesWriterHealthLosslessly(t *testing.T) {
+	raw := `{"ok":true,"name":"articles","schema":{},"documents":1,"meta":{"doc_count":1},"l0_docs":0,"segment_count":1,"writer_health":{"state":"ready","heartbeat_ms":1700000005000,"last_sync_ms":1700000004000,"source_lsn":"9007199254741523"}}`
+	c := NewTalonHttpClient("http://example.invalid", WithHTTPClient(&http.Client{Transport: fixedReply(raw)}))
+	stats, err := c.Stats(context.Background(), "articles")
+	if err != nil {
+		t.Fatalf("Stats failed: %v", err)
+	}
+	want := &WriterHealth{
+		State:       "ready",
+		HeartbeatMs: 1700000005000,
+		LastSyncMs:  1700000004000,
+		SourceLSN:   9007199254741523,
+	}
+	if !reflect.DeepEqual(stats.WriterHealth, want) {
+		t.Fatalf("got %+v, want %+v", stats.WriterHealth, want)
+	}
+
+	unset := `{"ok":true,"name":"articles","schema":{},"documents":1,"meta":{"doc_count":1},"l0_docs":0,"segment_count":1}`
+	c = NewTalonHttpClient("http://example.invalid", WithHTTPClient(&http.Client{Transport: fixedReply(unset)}))
+	stats, err = c.Stats(context.Background(), "articles")
+	if err != nil {
+		t.Fatalf("Stats unset failed: %v", err)
+	}
+	if stats.WriterHealth != nil {
+		t.Fatalf("expected nil WriterHealth, got %+v", stats.WriterHealth)
 	}
 }

@@ -784,6 +784,23 @@ try {
 
             $emb->close();
             $emb->close(); // idempotent double-close
+
+            // state.shm writer_health: omitted when unset, lossless >2^53 source_lsn when set
+            assertTrue(!array_key_exists('writer_health', $live->stats()), 'writer_health omitted when unset');
+            assertTrue(!array_key_exists('writer_health', $http->stats('articles')), 'http writer_health omitted when unset');
+            $shmFh = fopen("{$dataDir}/articles/state.shm", 'r+b');
+            assertTrue($shmFh !== false, 'open state.shm');
+            fseek($shmFh, 24);
+            fwrite($shmFh, pack('PPPPP', 1, 1700000005000, 1700000004000, 9007199254741523, 2));
+            fclose($shmFh);
+            $expectedHealth = [
+                'state' => 'ready',
+                'heartbeat_ms' => 1700000005000,
+                'last_sync_ms' => 1700000004000,
+                'source_lsn' => '9007199254741523',
+            ];
+            assertTrue(($live->stats()['writer_health'] ?? null) === $expectedHealth, 'native writer_health');
+            assertTrue(($http->stats('articles')['writer_health'] ?? null) === $expectedHealth, 'http writer_health');
         } finally {
             $live->close();
         }

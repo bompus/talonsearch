@@ -1693,18 +1693,84 @@ impl EngineCore {
         }
     }
 
-    /// Reads live writer health/staleness metadata from `state.shm` in ~1 ns without IPC.
+    /// Atomically transforms and publishes writer health metadata in `state.shm` under the
+    /// writer's health mutex so concurrent threads never clobber each other's updates.
+    pub fn update_writer_health(
+        &self,
+        f: impl FnOnce(WriterHealth) -> WriterHealth,
+    ) -> Option<WriterHealth> {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.shm_writer.as_ref().map(|shm| shm.update_health(f))
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = f;
+            None
+        }
+    }
+
+    /// Atomically records CDC stream health/progress under the writer's health mutex,
+    /// preserving `Stale` while an independent followed-query comparison failure is active.
+    pub fn record_stream_health(
+        &self,
+        stream_ok: bool,
+        fallback_state: WriterHealthState,
+        heartbeat_ms: u64,
+        sync_completed: bool,
+        source_lsn: Option<u64>,
+    ) -> Option<WriterHealth> {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.shm_writer.as_ref().map(|shm| {
+                shm.record_stream_health(
+                    stream_ok,
+                    fallback_state,
+                    heartbeat_ms,
+                    sync_completed,
+                    source_lsn,
+                )
+            })
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = (stream_ok, fallback_state, heartbeat_ms, sync_completed, source_lsn);
+            None
+        }
+    }
+
+    /// Atomically records a followed-query comparison outcome under the writer's health mutex.
+    pub fn record_comparison_health(&self, ok: bool, heartbeat_ms: u64) -> Option<WriterHealth> {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            self.shm_writer.as_ref().map(|shm| shm.record_comparison_health(ok, heartbeat_ms))
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = (ok, heartbeat_ms);
+            None
+        }
+    }
+
+    /// Clears a sticky comparison failure flag after a full refill completes.
+    pub fn clear_comparison_stale(&self) {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(ref shm) = self.shm_writer {
+            shm.clear_comparison_stale();
+        }
+    }
+
+    /// Reads live writer health/staleness metadata from `state.shm` via its seqlock without IPC.
     /// Returns `None` when no writer has published health metadata (all slots zero) or on
     /// in-memory handles without `state.shm`.
     pub fn writer_health(&self) -> Option<WriterHealth> {
         #[cfg(not(target_family = "wasm"))]
         {
-            let health = if let Some(ref shm) = self.shm_reader {
+            if let Some(ref shm) = self.shm_reader {
                 shm.writer_health()
             } else {
                 self.shm_writer.as_ref()?.writer_health()
-            };
-            (!health.is_unset()).then_some(health)
+            }
         }
         #[cfg(target_family = "wasm")]
         {

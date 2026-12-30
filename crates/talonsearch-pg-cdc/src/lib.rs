@@ -114,6 +114,7 @@ pub struct CdcProcessor {
     xid: u32,
     /// The OIDs of the tables whose rows the indexes have, by `schema.table`.
     oids: FxHashMap<String, u32>,
+    pub(crate) heartbeat_every: Duration,
     pub stats: CdcStats,
 }
 
@@ -146,6 +147,9 @@ pub type Look = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
 
 /// How often to look. What is left out in between and put back is not noticed.
 const LOOK_EVERY: Duration = Duration::from_secs(60);
+
+/// How often to refresh `heartbeat_ms` during long transactions without advancing `last_sync_ms`.
+const HEARTBEAT_EVERY: Duration = Duration::from_secs(5);
 
 fn look_every() -> Duration {
     std::env::var("TALONSEARCH_PG_LOOK_MS")
@@ -194,8 +198,14 @@ impl CdcProcessor {
             looked_at: Instant::now(),
             xid: 0,
             oids: FxHashMap::default(),
+            heartbeat_every: HEARTBEAT_EVERY,
             stats: CdcStats { last_lsn, ..CdcStats::default() },
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_heartbeat_every(&mut self, every: Duration) {
+        self.heartbeat_every = every;
     }
 
     /// Sets how to read a row when a change leaves out a large value this index does not hold.
@@ -286,22 +296,21 @@ impl CdcProcessor {
         self.applied.max(self.stats.last_lsn)
     }
 
-    /// Publishes live writer health/staleness metadata into every managed engine's `state.shm`.
-    /// When `force_ready` is false, an engine already marked `Stale` (for example by a failed
-    /// followed-query comparison) stays `Stale` while still refreshing its heartbeat and LSN.
-    pub(crate) fn publish_health(&self, sync_completed: bool, force_ready: bool) {
+    /// Publishes live writer health/staleness metadata into every managed engine's `state.shm`
+    /// under each writer's health mutex. Sticky comparison failures remain `Stale` across commits
+    /// and stream reconnects until reconciliation succeeds.
+    pub(crate) fn publish_health(&self, sync_completed: bool) {
         let now = now_unix_ms();
         let lsn = self.current_lsn();
+        let cursor = (lsn > 0).then_some(lsn);
         for engine in self.targets.engines() {
-            let prev = engine.writer_health().unwrap_or_default();
-            let state = if !force_ready && prev.state == WriterHealthState::Stale {
-                WriterHealthState::Stale
-            } else {
-                WriterHealthState::Ready
-            };
-            let last_sync_ms = if sync_completed { now } else { prev.last_sync_ms };
-            let source_lsn = if lsn > 0 { lsn } else { prev.source_lsn };
-            engine.set_writer_health(state, now, last_sync_ms, source_lsn);
+            engine.record_stream_health(
+                true,
+                WriterHealthState::Ready,
+                now,
+                sync_completed,
+                cursor,
+            );
         }
     }
 
@@ -390,15 +399,16 @@ impl CdcProcessor {
 
     /// Reads what has changed for the queries, and then notes the position that had to wait for it.
     pub(crate) fn read_followed(&mut self, source: &wire::RowSource) -> io::Result<()> {
+        let had_unread = self.targets.is_unread();
         let seen = &self.unread_xids;
         self.targets.read_followed(&mut wire::Rows { source, seen, limit: self.limit.as_mut() })?;
-        if self.targets.is_unread() {
+        if self.targets.is_unread() || !had_unread {
             return Ok(());
         }
         self.unread_xids.clear();
         let at = std::mem::take(&mut self.after_reading);
         self.arrived(at)?;
-        self.publish_health(true, false);
+        self.publish_health(true);
         Ok(())
     }
 
@@ -573,11 +583,12 @@ impl CdcProcessor {
                 }
                 self.targets.commit()?;
                 self.stats.commits += 1;
-                if self.targets.is_unread() {
+                let deferred = self.targets.is_unread();
+                if deferred {
                     self.unread_xids.push(self.xid);
                 }
                 self.arrived(end_lsn)?;
-                self.publish_health(true, false);
+                self.publish_health(!deferred);
             }
             PgOutputMsg::Truncate { rel_ids } => {
                 self.stats.truncates += 1;
@@ -1289,6 +1300,15 @@ mod tests {
         let map =
             TableMapping { schema: "public".into(), table: "t".into(), ..TableMapping::default() };
         let mut proc = CdcProcessor::new_multi(vec![(map, Arc::clone(&engine))], None).unwrap();
+
+        // Stream acceptance preserves a seeded last_sync_ms while updating heartbeat_ms.
+        engine.set_writer_health(WriterHealthState::Stale, 100, 1_234_567, 0x1000);
+        proc.publish_health(false);
+        let accepted = reader.writer_health().unwrap();
+        assert_eq!(accepted.state, WriterHealthState::Ready);
+        assert_eq!(accepted.last_sync_ms, 1_234_567);
+        assert!(accepted.heartbeat_ms >= 100);
+
         proc.apply_message(PgOutputMsg::Begin { final_lsn: 0x2000, commit_ts_us: 0, xid: 1 })
             .unwrap();
         proc.apply_message(PgOutputMsg::Commit {
@@ -1302,17 +1322,11 @@ mod tests {
         let h = reader.writer_health().expect("commit must publish writer health");
         assert_eq!(h.state, WriterHealthState::Ready);
         assert!(h.heartbeat_ms > 0);
-        assert!(h.last_sync_ms > 0);
+        assert!(h.last_sync_ms > 1_234_567);
         assert_eq!(h.source_lsn, 0x2040);
 
-        // Non-forced ticks keep an engine marked Stale (e.g. failed followed-query compare) Stale
-        // while refreshing heartbeat_ms and advancing source_lsn.
-        engine.set_writer_health(
-            WriterHealthState::Stale,
-            h.heartbeat_ms,
-            h.last_sync_ms,
-            h.source_lsn,
-        );
+        // Sticky comparison failure survives both commits and stream reconnects until comparison succeeds.
+        engine.record_comparison_health(false, h.heartbeat_ms + 1);
         proc.apply_message(PgOutputMsg::Commit {
             flags: 0,
             commit_lsn: 0x3000,
@@ -1324,11 +1338,88 @@ mod tests {
         assert_eq!(h2.state, WriterHealthState::Stale);
         assert_eq!(h2.source_lsn, 0x3080);
 
-        // Forced ready (stream start/recovery) restores Ready.
-        proc.publish_health(true, true);
-        assert_eq!(reader.writer_health().unwrap().state, WriterHealthState::Ready);
+        // Reconnect heartbeat must NOT clear comparison_stale and must preserve last_sync_ms.
+        engine.record_stream_health(
+            false,
+            WriterHealthState::Stale,
+            h2.heartbeat_ms + 1,
+            false,
+            None,
+        );
+        proc.publish_health(false);
+        let h3 = reader.writer_health().unwrap();
+        assert_eq!(h3.state, WriterHealthState::Stale);
+        assert_eq!(h3.last_sync_ms, h2.last_sync_ms);
+
+        // Successful comparison restores Ready and advances last_sync_ms.
+        engine.record_comparison_health(true, h3.last_sync_ms + 50);
+        let h4 = reader.writer_health().unwrap();
+        assert_eq!(h4.state, WriterHealthState::Ready);
+        assert_eq!(h4.last_sync_ms, h3.last_sync_ms + 50);
 
         drop((proc, reader, engine));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deferred_commit_for_unread_followed_query_preserves_last_sync_ms_and_lsn() {
+        use talonsearch_cdc_common::followed::{Dialect, FollowedTable};
+        let dir =
+            std::env::temp_dir().join(format!("talon_pg_deferred_health_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let engine = Arc::new(TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap());
+        let mut proc = CdcProcessor::new_multi(Vec::new(), None).unwrap();
+        let hour = Duration::from_secs(3600);
+        proc.follow_query(FollowedQuery {
+            engine: Arc::clone(&engine),
+            query: "SELECT id, title FROM u".into(),
+            dialect: Dialect::Postgres,
+            tables: vec![FollowedTable {
+                schema: "public".into(),
+                table: "u".into(),
+                column: "id".into(),
+            }],
+            compare: Arc::new(|_| Ok(true)),
+            compare_every: hour,
+            compare_in: hour,
+        });
+        let column = |name: &str| pgoutput::ColumnDef {
+            flags: u8::from(name == "id"),
+            name: name.into(),
+            type_oid: if name == "id" { 20 } else { 25 },
+            type_mod: -1,
+        };
+        proc.apply_message(PgOutputMsg::Relation {
+            rel_id: 1,
+            namespace: "public".into(),
+            name: "u".into(),
+            replica_identity: b'd',
+            columns: vec![column("id"), column("title")],
+        })
+        .unwrap();
+
+        engine.set_writer_health(WriterHealthState::Ready, 100, 5_000, 0x500);
+        proc.apply_message(PgOutputMsg::Begin { final_lsn: 0x900, commit_ts_us: 0, xid: 1 })
+            .unwrap();
+        proc.apply_message(PgOutputMsg::Insert {
+            rel_id: 1,
+            tuple: ["1", "title"].map(|text| TupleValue::Text(text.into())).into(),
+        })
+        .unwrap();
+        proc.apply_message(PgOutputMsg::Commit {
+            flags: 0,
+            commit_lsn: 0x900,
+            end_lsn: 0x999,
+            commit_ts_us: 0,
+        })
+        .unwrap();
+
+        let h = engine.writer_health().unwrap();
+        assert_eq!(h.last_sync_ms, 5_000, "deferred commit must not advance last_sync_ms");
+        assert_eq!(h.source_lsn, 0x500, "deferred commit must not advance source_lsn");
+        assert!(h.heartbeat_ms > 100);
+
+        drop((proc, engine));
         let _ = fs::remove_dir_all(&dir);
     }
 }

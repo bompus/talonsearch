@@ -556,6 +556,15 @@ type HealthResponse struct {
 	Outdated []string `json:"outdated,omitempty"`
 }
 
+// WriterHealth is live writer health/staleness metadata published into state.shm.
+type WriterHealth struct {
+	State       string `json:"state"`
+	HeartbeatMs uint64 `json:"heartbeat_ms"`
+	LastSyncMs  uint64 `json:"last_sync_ms"`
+	// SourceLSN is encoded as a decimal string in JSON so >2^53 cursors stay lossless across clients.
+	SourceLSN uint64 `json:"source_lsn,string"`
+}
+
 // StatsResponse is returned by GET /indexes/:name/stats.
 type StatsResponse struct {
 	OK     bool        `json:"ok"`
@@ -563,9 +572,10 @@ type StatsResponse struct {
 	Schema Schema      `json:"schema"`
 	Meta   SegmentMeta `json:"meta"`
 	// Documents counts all that a search can find, on disk and in memory.
-	Documents    int `json:"documents"`
-	L0Docs       int `json:"l0_docs"`
-	SegmentCount int `json:"segment_count"`
+	Documents    int           `json:"documents"`
+	L0Docs       int           `json:"l0_docs"`
+	SegmentCount int           `json:"segment_count"`
+	WriterHealth *WriterHealth `json:"writer_health,omitempty"`
 }
 
 // CreateIndexOptions configures POST /indexes/:name.

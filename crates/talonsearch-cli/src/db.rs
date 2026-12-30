@@ -20,7 +20,7 @@ use talonsearch_core::keyed::KeyedSet;
 use talonsearch_core::mapping::xxh64;
 use talonsearch_core::{
     now_unix_ms, sync_dir, DocInput, DocMapper, FillThreads, FilterSpec, SyncReport, TalonEngine,
-    WriterHealthState,
+    WriterHealth, WriterHealthState,
 };
 use talonsearch_mysql_cdc::wire::{self as mysql, MysqlReplConfig, SslMode};
 use talonsearch_mysql_cdc::{MysqlCdcProcessor, BINLOG_BEGAN_AGAIN, READ_AGAIN, SCHEMA_DRIFT};
@@ -476,8 +476,12 @@ pub(crate) struct LiveIndex {
     pub rows_id: String,
     /// `Database::publication` of the source.
     pub publication: String,
-    /// Set while the index may lag its database.
+    /// Set while the index may lag its database (stream unavailable OR comparison failed).
     pub stale: Arc<AtomicBool>,
+    /// Set while the replication stream or timer sync is unavailable.
+    pub stream_stale: Arc<AtomicBool>,
+    /// Set while a followed-query comparison has failed and not yet recovered.
+    pub comparison_stale: Arc<AtomicBool>,
 }
 
 impl LiveIndex {
@@ -486,20 +490,76 @@ impl LiveIndex {
         self.engine.get().ok_or_else(missing)
     }
 
-    /// Publishes live writer health into `state.shm`, preserving `last_sync_ms` and `source_lsn`
-    /// unless updated.
-    pub(crate) fn publish_health(
-        &self,
-        state: WriterHealthState,
-        sync_completed: bool,
-        source_lsn: Option<u64>,
-    ) {
+    fn sync_stale_flag(&self) {
+        let is_stale = self.stream_stale.load(Ordering::Relaxed)
+            || self.comparison_stale.load(Ordering::Relaxed);
+        self.stale.store(is_stale, Ordering::Relaxed);
+    }
+
+    /// Publishes `Filling` into `state.shm` under the writer mutex, preserving `last_sync_ms` and `source_lsn`.
+    pub(crate) fn publish_filling(&self) {
         let Ok(eng) = self.engine() else { return };
         let now = now_unix_ms();
-        let prev = eng.writer_health().unwrap_or_default();
-        let last_sync_ms = if sync_completed { now } else { prev.last_sync_ms };
-        let lsn = source_lsn.filter(|&v| v > 0).unwrap_or(prev.source_lsn);
-        eng.set_writer_health(state, now, last_sync_ms, lsn);
+        eng.update_writer_health(|prev| WriterHealth {
+            state: WriterHealthState::Filling,
+            heartbeat_ms: now,
+            last_sync_ms: prev.last_sync_ms,
+            source_lsn: prev.source_lsn,
+        });
+    }
+
+    /// Records a completed full fill, clearing any sticky comparison failure and advancing `last_sync_ms`.
+    pub(crate) fn finish_fill(&self) {
+        self.comparison_stale.store(false, Ordering::Relaxed);
+        self.sync_stale_flag();
+        let Ok(eng) = self.engine() else { return };
+        eng.clear_comparison_stale();
+        let now = now_unix_ms();
+        eng.update_writer_health(|prev| WriterHealth {
+            state: prev.state,
+            heartbeat_ms: now,
+            last_sync_ms: now,
+            source_lsn: prev.source_lsn,
+        });
+    }
+
+    /// Records CDC stream loss without overwriting `last_sync_ms` or `source_lsn`.
+    pub(crate) fn publish_stream_stale(&self) {
+        self.stream_stale.store(true, Ordering::Relaxed);
+        self.sync_stale_flag();
+        let Ok(eng) = self.engine() else { return };
+        let fallback =
+            if has_copy(self) { WriterHealthState::Stale } else { WriterHealthState::Filling };
+        eng.record_stream_health(false, fallback, now_unix_ms(), false, None);
+    }
+
+    /// Marks the CDC stream available while keeping `stale` set if a comparison failure is still active.
+    pub(crate) fn mark_stream_ready(&self) {
+        self.stream_stale.store(false, Ordering::Relaxed);
+        self.sync_stale_flag();
+    }
+
+    /// Records a followed-query comparison outcome atomically under the writer mutex.
+    pub(crate) fn publish_comparison_health(&self, ok: bool) {
+        self.comparison_stale.store(!ok, Ordering::Relaxed);
+        self.sync_stale_flag();
+        let Ok(eng) = self.engine() else { return };
+        eng.record_comparison_health(ok, now_unix_ms());
+    }
+
+    /// Publishes timer-polled source health under the writer mutex, always setting `source_lsn = 0`.
+    pub(crate) fn publish_timer_health(&self, state: WriterHealthState, sync_completed: bool) {
+        let is_stale = state != WriterHealthState::Ready;
+        self.stream_stale.store(is_stale, Ordering::Relaxed);
+        self.sync_stale_flag();
+        let Ok(eng) = self.engine() else { return };
+        let now = now_unix_ms();
+        eng.update_writer_health(|prev| WriterHealth {
+            state,
+            heartbeat_ms: now,
+            last_sync_ms: if sync_completed { now } else { prev.last_sync_ms },
+            source_lsn: 0,
+        });
     }
 }
 
@@ -615,7 +675,7 @@ fn needs_fill(data_dir: &Path, group: &str, l: &LiveIndex, oid: Option<u32>) -> 
 }
 
 /// Whether an index is up to the saved position of its group, by its file.
-fn is_up_to_date(data_dir: &Path, group: &str, l: &LiveIndex, oid: Option<u32>) -> bool {
+pub(crate) fn is_up_to_date(data_dir: &Path, group: &str, l: &LiveIndex, oid: Option<u32>) -> bool {
     fs::read(fill_file(data_dir, &l.name)).is_ok_and(|p| {
         p.starts_with(position(group, l).as_bytes())
             // One without it is from before this was saved.
@@ -679,7 +739,7 @@ fn fill(
         )));
     }
     write_atomic_file(&state, UNFINISHED)?;
-    l.publish_health(WriterHealthState::Filling, false, None);
+    l.publish_filling();
     // An index that has held its whole table also follows it to empty.
     let r = sync_index(db, &l.source, l.engine()?, has_copy(l))
         .map_err(|e| io::Error::new(e.kind(), format!("index `{}`: {e}", l.name)))?;
@@ -691,7 +751,9 @@ fn fill(
         r.unchanged,
         r.deleted
     );
-    save_position(data_dir, group, l, oid)
+    save_position(data_dir, group, l, oid)?;
+    l.finish_fill();
+    Ok(())
 }
 
 fn is_empty(e: &TalonEngine) -> bool {
@@ -763,11 +825,10 @@ pub(crate) fn keep_following(
 ) -> io::Error {
     let mark = |stale: bool| {
         for l in live {
-            l.stale.store(stale, Ordering::Relaxed);
             if stale {
-                let state =
-                    if has_copy(l) { WriterHealthState::Stale } else { WriterHealthState::Filling };
-                l.publish_health(state, false, None);
+                l.publish_stream_stale();
+            } else {
+                l.mark_stream_ready();
             }
         }
     };

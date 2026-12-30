@@ -5234,17 +5234,27 @@ mod tests {
         assert_eq!(before["ok"], true);
         assert!(before.get("writer_health").is_none(), "{before}");
 
+        let large_lsn: u64 = 9_007_199_254_741_523;
         writer.set_writer_health(
             talonsearch_core::WriterHealthState::Ready,
             1_700_000_005_000,
             1_700_000_004_000,
-            0x42_0001,
+            large_lsn,
         );
         let after = ask_stats();
         assert_eq!(after["writer_health"]["state"], "ready");
         assert_eq!(after["writer_health"]["heartbeat_ms"], 1_700_000_005_000u64);
         assert_eq!(after["writer_health"]["last_sync_ms"], 1_700_000_004_000u64);
-        assert_eq!(after["writer_health"]["source_lsn"], 0x42_0001u64);
+        assert_eq!(after["writer_health"]["source_lsn"], "9007199254741523");
+
+        // Safe integer cursor also serializes losslessly as a decimal string.
+        writer.set_writer_health(
+            talonsearch_core::WriterHealthState::Ready,
+            1_700_000_006_000,
+            1_700_000_004_000,
+            42,
+        );
+        assert_eq!(ask_stats()["writer_health"]["source_lsn"], "42");
 
         drop((reader, writer));
         let _ = fs::remove_dir_all(&dir);

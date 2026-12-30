@@ -53,27 +53,28 @@ fn writer_health_is_omitted_until_set_and_immediately_visible_to_live_readers() 
     assert_eq!(filling_json["writer_health"]["state"], "filling");
     assert_eq!(filling_json["writer_health"]["heartbeat_ms"], 1_700_000_000_100u64);
     assert_eq!(filling_json["writer_health"]["last_sync_ms"], 0);
-    assert_eq!(filling_json["writer_health"]["source_lsn"], 0);
+    assert_eq!(filling_json["writer_health"]["source_lsn"], "0");
 
-    // Transition 2: ready with sync timestamp and monotonic LSN
+    // Transition 2: ready with sync timestamp and monotonic LSN > Number.MAX_SAFE_INTEGER (2^53 - 1)
+    let large_lsn: u64 = 9_007_199_254_741_523;
     writer.set_writer_health(
         WriterHealthState::Ready,
         1_700_000_002_000,
         1_700_000_002_000,
-        0x0000_0001_00AB_CDEF,
+        large_lsn,
     );
     let expected_ready = WriterHealth {
         state: WriterHealthState::Ready,
         heartbeat_ms: 1_700_000_002_000,
         last_sync_ms: 1_700_000_002_000,
-        source_lsn: 0x0000_0001_00AB_CDEF,
+        source_lsn: large_lsn,
     };
     assert_eq!(reader.writer_health(), Some(expected_ready));
     let ready_json = stats_json(&reader);
     assert_eq!(ready_json["writer_health"]["state"], "ready");
     assert_eq!(ready_json["writer_health"]["heartbeat_ms"], 1_700_000_002_000u64);
     assert_eq!(ready_json["writer_health"]["last_sync_ms"], 1_700_000_002_000u64);
-    assert_eq!(ready_json["writer_health"]["source_lsn"], 0x0000_0001_00AB_CDEFu64);
+    assert_eq!(ready_json["writer_health"]["source_lsn"], "9007199254741523");
 
     // Subsequent writes, flushes, and compactions preserve writer health and keep live sync intact.
     writer
@@ -97,11 +98,19 @@ fn writer_health_is_omitted_until_set_and_immediately_visible_to_live_readers() 
         WriterHealthState::Stale,
         1_700_000_015_000,
         1_700_000_002_000,
-        0x0000_0001_00AB_CDEF,
+        large_lsn,
     );
     let stale_json = stats_json(&reader);
     assert_eq!(stale_json["writer_health"]["state"], "stale");
     assert_eq!(stale_json["writer_health"]["heartbeat_ms"], 1_700_000_015_000u64);
     assert_eq!(stale_json["writer_health"]["last_sync_ms"], 1_700_000_002_000u64);
-    assert_eq!(stale_json["writer_health"]["source_lsn"], 0x0000_0001_00AB_CDEFu64);
+    assert_eq!(stale_json["writer_health"]["source_lsn"], "9007199254741523");
+
+    // Reopening with an ordinary writer clears stale health so stats JSON omits writer_health again.
+    drop(writer);
+    let ordinary = TalonEngine::open(&dir.0).unwrap();
+    assert_eq!(ordinary.writer_health(), None);
+    assert_eq!(reader.writer_health(), None);
+    assert!(stats_json(&reader).get("writer_health").is_none());
+    assert!(stats_json(&ordinary).get("writer_health").is_none());
 }

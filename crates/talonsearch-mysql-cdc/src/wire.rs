@@ -1070,16 +1070,30 @@ fn run_replication_session(
             if wait.is_zero() {
                 rows.seen = processor.after_reading().cloned();
                 processor.read_followed(&mut rows)?;
+                if last_heartbeat.elapsed() >= processor.heartbeat_every {
+                    processor.publish_health(false);
+                    last_heartbeat = Instant::now();
+                }
+                continue;
+            }
+            let hb_wait = processor.heartbeat_every.saturating_sub(last_heartbeat.elapsed());
+            let step = wait.min(hb_wait).min(READ_TIMEOUT);
+            if step.is_zero() {
+                processor.publish_health(false);
                 last_heartbeat = Instant::now();
                 continue;
             }
-            if !conn.stream.is_ready_within(wait.min(READ_TIMEOUT), READ_TIMEOUT)? {
+            if !conn.stream.is_ready_within(step, READ_TIMEOUT)? {
+                if last_heartbeat.elapsed() >= processor.heartbeat_every {
+                    processor.publish_health(false);
+                    last_heartbeat = Instant::now();
+                }
                 continue;
             }
         }
         let Some((pkt, _)) = conn.read_packet_opt(true)? else {
             if accepted {
-                processor.publish_health(false, false);
+                processor.publish_health(false);
                 last_heartbeat = Instant::now();
             }
             continue;
@@ -1094,13 +1108,13 @@ fn run_replication_session(
                 let commits = processor.stats.commits;
                 if !accepted && processor.knows_file() {
                     accepted = true;
-                    processor.publish_health(true, true);
+                    processor.publish_health(false);
                     last_heartbeat = Instant::now();
                     on_stream();
                 } else if accepted && commits > before {
                     last_heartbeat = Instant::now();
-                } else if accepted && last_heartbeat.elapsed() >= Duration::from_secs(1) {
-                    processor.publish_health(false, false);
+                } else if accepted && last_heartbeat.elapsed() >= processor.heartbeat_every {
+                    processor.publish_health(false);
                     last_heartbeat = Instant::now();
                 }
                 if commits > before && commits.is_multiple_of(COMPACT_EVERY) {
@@ -1577,5 +1591,187 @@ mod tests {
         .unwrap();
         assert_eq!(got, vec![vec![Some("matched".to_owned())]]);
         assert!(saw_user_sql.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn idle_followed_query_stream_refreshes_heartbeat_without_advancing_last_sync_ms() {
+        use std::sync::mpsc;
+        use talonsearch_cdc_common::followed::{Dialect, FollowedQuery, FollowedTable};
+        use talonsearch_core::WriterHealthState;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (allow_eof, wait_eof) = mpsc::channel();
+
+        let srv = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut hs = Vec::new();
+            hs.push(10);
+            hs.extend_from_slice(b"11.4.0-MariaDB\0");
+            hs.extend_from_slice(&1u32.to_le_bytes());
+            hs.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+            hs.push(0);
+            hs.extend_from_slice(&0xF7FFu16.to_le_bytes());
+            hs.push(45);
+            hs.extend_from_slice(&2u16.to_le_bytes());
+            hs.extend_from_slice(&0x8000u16.to_le_bytes());
+            hs.push(21);
+            hs.extend_from_slice(&[0u8; 10]);
+            hs.extend_from_slice(&[9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 0]);
+            hs.extend_from_slice(b"mysql_native_password\0");
+            write_pkt(&mut sock, 0, &hs);
+            let _ = read_pkt(&mut sock);
+            write_pkt(&mut sock, 2, &[0x00, 0, 0, 2, 0, 0, 0]);
+
+            loop {
+                let (pkt, _) = read_pkt(&mut sock);
+                match pkt[0] {
+                    COM_QUERY => {
+                        let sql = std::str::from_utf8(&pkt[1..]).unwrap_or("");
+                        if sql.contains("binlog_format") {
+                            write_pkt(&mut sock, 1, &[2]);
+                            write_pkt(
+                                &mut sock,
+                                2,
+                                b"\x03def\0\0\0\x01a\0\x0c\x21\0\x10\0\0\0\xfd\0\0\0\0\0",
+                            );
+                            write_pkt(
+                                &mut sock,
+                                3,
+                                b"\x03def\0\0\0\x01b\0\x0c\x21\0\x10\0\0\0\xfd\0\0\0\0\0",
+                            );
+                            write_pkt(&mut sock, 4, b"\x03ROW\x04FULL");
+                            write_pkt(&mut sock, 5, &[0xFE, 0, 0, 2, 0, 0, 0]);
+                        } else if sql.contains("INFORMATION_SCHEMA.COLUMNS") {
+                            write_pkt(&mut sock, 1, &[3]);
+                            write_pkt(
+                                &mut sock,
+                                2,
+                                b"\x03def\0\0\0\x01a\0\x0c\x21\0\x10\0\0\0\xfd\0\0\0\0\0",
+                            );
+                            write_pkt(
+                                &mut sock,
+                                3,
+                                b"\x03def\0\0\0\x01b\0\x0c\x21\0\x10\0\0\0\xfd\0\0\0\0\0",
+                            );
+                            write_pkt(
+                                &mut sock,
+                                4,
+                                b"\x03def\0\0\0\x01c\0\x0c\x21\0\x10\0\0\0\xfd\0\0\0\0\0",
+                            );
+                            let row = |a: &str, b: &str, c: &str| {
+                                let mut r = Vec::new();
+                                for s in [a, b, c] {
+                                    r.push(s.len() as u8);
+                                    r.extend_from_slice(s.as_bytes());
+                                }
+                                r
+                            };
+                            write_pkt(&mut sock, 5, &row("id", "int unsigned", "utf8mb4"));
+                            write_pkt(&mut sock, 6, &[0xFE, 0, 0, 2, 0, 0, 0]);
+                        } else {
+                            write_pkt(&mut sock, 1, &[0x00, 0, 0, 2, 0, 0, 0]);
+                        }
+                    }
+                    COM_REGISTER_SLAVE => {
+                        write_pkt(&mut sock, 1, &[0x00, 0, 0, 2, 0, 0, 0]);
+                    }
+                    COM_BINLOG_DUMP => {
+                        let mut rot = Vec::new();
+                        rot.extend_from_slice(&4u64.to_le_bytes());
+                        rot.extend_from_slice(b"mariadb-bin.000007");
+                        write_pkt(&mut sock, 1, &binlog_frame(EVENT_ROTATE, 0, 0, &rot));
+
+                        let mut fde = Vec::new();
+                        fde.extend_from_slice(&4u16.to_le_bytes());
+                        fde.extend_from_slice(&[0u8; 50]);
+                        fde.extend_from_slice(&1u32.to_le_bytes());
+                        fde.push(19);
+                        write_pkt(&mut sock, 2, &binlog_frame(EVENT_FORMAT_DESC, 1, 100, &fde));
+
+                        let _ = wait_eof.recv_timeout(Duration::from_secs(5));
+                        write_pkt(&mut sock, 3, &[0xFE, 0, 0, 2, 0]);
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        let root = std::env::temp_dir().join(format!("talon_mysql_idle_hb_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let eng = Arc::new(TalonEngine::create_empty(&root, IndexSchema::default()).unwrap());
+        let reader = TalonEngine::open_read_only_live(&root).unwrap();
+        let seeded_sync = 1_700_000_000_000u64;
+        let seeded_cursor = (7u64 << 32) | 4;
+        eng.set_writer_health(WriterHealthState::Stale, 100, seeded_sync, seeded_cursor);
+
+        let mut proc = MysqlCdcProcessor::new_multi(Vec::new(), None).unwrap();
+        proc.set_heartbeat_every(Duration::from_millis(20));
+        proc.record_checkpoint(BinlogCheckpoint {
+            file: "mariadb-bin.000007".into(),
+            pos: 4,
+            ..BinlogCheckpoint::default()
+        })
+        .unwrap();
+        let hour = Duration::from_secs(3600);
+        proc.follow_query(FollowedQuery {
+            engine: Arc::clone(&eng),
+            query: "SELECT id FROM app.docs".into(),
+            dialect: Dialect::MySql,
+            tables: vec![FollowedTable {
+                schema: "app".into(),
+                table: "docs".into(),
+                column: "id".into(),
+            }],
+            compare: Arc::new(|_| Ok(true)),
+            compare_every: hour,
+            compare_in: hour,
+        });
+
+        let cfg = MysqlReplConfig {
+            host: "127.0.0.1".into(),
+            port,
+            user: "repl".into(),
+            password: Some("pw123".into()),
+            database: Some("app".into()),
+            server_id: 947_202,
+            ssl_mode: SslMode::Disable,
+            ssl_root_cert: None,
+            expect_server: None,
+        };
+
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let obs_root = root.clone();
+        let obs = std::thread::spawn(move || {
+            let obs_reader = TalonEngine::open_read_only_live(&obs_root).unwrap();
+            let accepted_hb = accepted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut now_h = obs_reader.writer_health().unwrap();
+            while now_h.heartbeat_ms <= accepted_hb && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+                now_h = obs_reader.writer_health().unwrap();
+            }
+            assert!(now_h.heartbeat_ms > accepted_hb, "idle followed-query stream must heartbeat");
+            assert_eq!(
+                now_h.last_sync_ms, seeded_sync,
+                "idle heartbeat must preserve last_sync_ms"
+            );
+            assert_eq!(now_h.source_lsn, seeded_cursor, "idle heartbeat must preserve source_lsn");
+            let _ = allow_eof.send(());
+        });
+
+        let mut on_stream = || {
+            let h = reader.writer_health().unwrap();
+            assert_eq!(h.state, WriterHealthState::Ready);
+            assert_eq!(h.last_sync_ms, seeded_sync, "stream acceptance must preserve last_sync_ms");
+            let _ = accepted_tx.send(h.heartbeat_ms);
+        };
+        run_replication_stream(&cfg, &mut proc, &mut on_stream).unwrap();
+        obs.join().unwrap();
+        srv.join().unwrap();
+
+        drop((proc, reader, eng));
+        let _ = fs::remove_dir_all(&root);
     }
 }

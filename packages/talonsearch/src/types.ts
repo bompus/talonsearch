@@ -590,8 +590,8 @@ export interface WriterHealth {
   heartbeat_ms: number;
   /** Unix epoch milliseconds when the last CDC commit, timer sync, or write completed (`0` if none yet). */
   last_sync_ms: number;
-  /** Monotonic source LSN or replication cursor (`0` when unset). */
-  source_lsn: number;
+  /** Monotonic source LSN or replication cursor as a decimal string (`"0"` when unset) to avoid JS `> 2^53` rounding. */
+  source_lsn: string;
 }
 
 /** Response from `GET /indexes/:name/stats`. */

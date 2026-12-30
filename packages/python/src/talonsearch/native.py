@@ -743,13 +743,16 @@ class TalonNativeIndex:
 
     def stats(self) -> dict[str, Any]:
         res = self._exec_json({"op": "stats"})
-        return {
+        out: dict[str, Any] = {
             "schema": res.get("schema"),
             "meta": res.get("meta"),
             "documents": int(res.get("documents", 0)),
             "l0_docs": int(res.get("l0_docs", 0)),
             "segment_count": int(res.get("segment_count", 0)),
         }
+        if res.get("writer_health") is not None:
+            out["writer_health"] = res["writer_health"]
+        return out
 
     def _exec_json(self, cmd: dict[str, Any]) -> dict[str, Any]:
         return self._exec_raw(_to_json(cmd))
