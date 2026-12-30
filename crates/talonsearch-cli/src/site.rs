@@ -2,20 +2,61 @@
 //! (or JSON / NDJSON) without external dependencies.
 
 use crate::backup::{names_in, private};
-use crate::config::{fail, in_use, refuse_foreign};
-use serde::Serialize;
+use crate::config::{fail, in_use, lock, refuse_foreign};
+use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::ops::Deref;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
+use talonsearch_core::own_file::{open_or_create, read_regular};
 use talonsearch_core::{FieldList, IndexSchema, StemmerMode, TalonEngine};
 
 /// Maximum bytes read from any single HTML or Markdown file (16 MiB).
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
-/// Number of documents written per `upsert_batch_live` call.
-const INDEX_BATCH_SIZE: usize = 5_000;
+/// Maximum byte length kept for a page title or section heading.
+const MAX_TITLE_BYTES: usize = 4 * 1024;
+/// Number of documents buffered before flushing a batch to the engine.
+const INDEX_BATCH_DOCS: usize = 5_000;
+/// Approximate text bytes buffered before flushing a batch to the engine (16 MiB).
+const INDEX_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// Cheaply cloneable string shared across sections of the same page (such as `title` and `page_url`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SharedStr(Arc<str>);
+
+impl SharedStr {
+    fn new(s: &str) -> Self {
+        Self(Arc::from(s))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Deref for SharedStr {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl PartialEq<&str> for SharedStr {
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl Serialize for SharedStr {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
 
 /// Options for `talonsearch index-site`.
 #[derive(Debug, Clone)]
@@ -35,15 +76,36 @@ pub(crate) struct SiteOptions {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct SiteDoc {
     pub id: String,
-    pub title: String,
+    pub title: SharedStr,
     pub section: String,
     pub code: String,
     pub body: String,
     pub url: String,
-    pub page_url: String,
+    pub page_url: SharedStr,
 }
 
-/// Result of walking and extracting a site directory.
+impl SiteDoc {
+    fn text_bytes(&self) -> usize {
+        self.id.len()
+            + self.title.len()
+            + self.section.len()
+            + self.code.len()
+            + self.body.len()
+            + self.url.len()
+            + self.page_url.len()
+    }
+}
+
+/// Counters produced while walking and extracting a site directory.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct WalkStats {
+    pub pages: usize,
+    pub documents: usize,
+    pub skipped_large: usize,
+}
+
+/// Result of collecting all site documents into memory (primarily for tests).
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub(crate) struct ExtractedSite {
     pub pages: usize,
@@ -103,39 +165,108 @@ pub(crate) fn parse_language(raw: &str) -> io::Result<StemmerMode> {
     Ok(mode)
 }
 
-/// Runs `talonsearch index-site`, writing the index and/or JSON/NDJSON outputs.
+/// Runs `talonsearch index-site`, validating all destinations before writing and streaming
+/// extracted documents directly into the output index and/or JSON/NDJSON stream.
 pub(crate) fn run(opts: &SiteOptions) -> io::Result<Option<SiteSummary>> {
     let began = Instant::now();
-    let extracted = collect_site_docs(
-        &opts.site_dir,
-        opts.base_url.as_deref(),
-        &opts.exclude,
-        opts.sections,
-        MAX_FILE_BYTES,
-    )?;
+    let site_root = validate_site_dir(&opts.site_dir)?;
+
+    // Validate both `--out` and `--ndjson` destinations before writing either.
+    validate_output_destinations(opts.out_dir.as_deref(), opts.ndjson.as_deref(), opts.force)?;
 
     if opts.json {
-        let mut out = io::stdout().lock();
-        serde_json::to_writer_pretty(&mut out, &extracted.docs).map_err(io::Error::other)?;
-        writeln!(out)?;
+        let mut out = io::BufWriter::new(io::stdout().lock());
+        writeln!(out, "[")?;
+        let mut first = true;
+        let stats = stream_site_docs(
+            &site_root,
+            opts.base_url.as_deref(),
+            &opts.exclude,
+            opts.sections,
+            MAX_FILE_BYTES,
+            |doc| {
+                if !first {
+                    writeln!(out, ",")?;
+                }
+                first = false;
+                serde_json::to_writer_pretty(&mut out, &doc).map_err(io::Error::other)?;
+                Ok(())
+            },
+        )?;
+        if !first {
+            writeln!(out)?;
+        }
+        writeln!(out, "]")?;
         out.flush()?;
         let ms = began.elapsed().as_millis();
         let unit = if opts.sections { "sections" } else { "documents" };
         talonsearch_core::log!(
             "talonsearch: extracted {} pages ({} {unit}) in {ms}ms",
-            extracted.pages,
-            extracted.docs.len()
+            stats.pages,
+            stats.documents
         );
         return Ok(None);
     }
 
     let ndjson_to_stdout = opts.ndjson.as_deref() == Some("-");
-    if let Some(ndjson_path) = &opts.ndjson {
-        write_ndjson(ndjson_path, &extracted.docs, opts.force)?;
-    }
+    let mut index_writer = match &opts.out_dir {
+        Some(out_dir) => Some(StagedIndex::prepare(out_dir, opts.language, opts.force)?),
+        None => None,
+    };
+    let mut ndjson_writer = match &opts.ndjson {
+        Some(target) => match StagedNdjson::prepare(target, opts.force) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                if let Some(idx) = index_writer {
+                    idx.abort();
+                }
+                return Err(e);
+            }
+        },
+        None => None,
+    };
 
-    if let Some(out_dir) = &opts.out_dir {
-        write_index(out_dir, &extracted.docs, opts.language, opts.force)?;
+    let stream_res = stream_site_docs(
+        &site_root,
+        opts.base_url.as_deref(),
+        &opts.exclude,
+        opts.sections,
+        MAX_FILE_BYTES,
+        |doc| {
+            if let Some(writer) = ndjson_writer.as_mut() {
+                writer.write_doc(&doc)?;
+            }
+            if let Some(index) = index_writer.as_mut() {
+                index.push_doc(&doc)?;
+            }
+            Ok(())
+        },
+    );
+
+    let stats = match stream_res {
+        Ok(stats) => stats,
+        Err(e) => {
+            if let Some(w) = ndjson_writer {
+                w.abort();
+            }
+            if let Some(idx) = index_writer {
+                idx.abort();
+            }
+            return Err(e);
+        }
+    };
+
+    // Finalize the index first so a compaction or swap failure never publishes a partial NDJSON file.
+    if let Some(idx) = index_writer {
+        if let Err(e) = idx.commit() {
+            if let Some(w) = ndjson_writer {
+                w.abort();
+            }
+            return Err(e);
+        }
+    }
+    if let Some(w) = ndjson_writer {
+        w.commit()?;
     }
 
     let elapsed_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -143,15 +274,15 @@ pub(crate) fn run(opts: &SiteOptions) -> io::Result<Option<SiteSummary>> {
     if let Some(out_dir) = &opts.out_dir {
         talonsearch_core::log!(
             "talonsearch: indexed {} pages ({} {unit}) into {} in {elapsed_ms}ms",
-            extracted.pages,
-            extracted.docs.len(),
+            stats.pages,
+            stats.documents,
             out_dir.display()
         );
     } else if let Some(ndjson_path) = &opts.ndjson {
         talonsearch_core::log!(
             "talonsearch: wrote {} pages ({} {unit}) to {ndjson_path} in {elapsed_ms}ms",
-            extracted.pages,
-            extracted.docs.len()
+            stats.pages,
+            stats.documents
         );
     }
 
@@ -162,16 +293,61 @@ pub(crate) fn run(opts: &SiteOptions) -> io::Result<Option<SiteSummary>> {
     Ok(Some(SiteSummary {
         out: opts.out_dir.as_ref().map(|p| p.display().to_string()),
         ndjson: opts.ndjson.clone(),
-        pages: extracted.pages,
-        documents: extracted.docs.len(),
-        skipped_large: extracted.skipped_large,
+        pages: stats.pages,
+        documents: stats.documents,
+        skipped_large: stats.skipped_large,
         language: opts.language,
         sections: opts.sections,
         elapsed_ms,
     }))
 }
 
-/// Walks `site_dir` deterministically and extracts all supported HTML and Markdown documents.
+/// Validates `<site-dir>` without following a symlink at the root itself (even with a trailing `/`).
+fn validate_site_dir(site_dir: &Path) -> io::Result<PathBuf> {
+    let trimmed = strip_trailing_separators(site_dir);
+    let meta = fs::symlink_metadata(&trimmed)
+        .map_err(|e| fail(format!("cannot read site directory {}: {e}", site_dir.display())))?;
+    if meta.file_type().is_symlink() {
+        return Err(fail(format!(
+            "{} is a symbolic link; pass a real directory",
+            site_dir.display()
+        )));
+    }
+    if !meta.is_dir() {
+        return Err(fail(format!("{} is not a directory", site_dir.display())));
+    }
+    Ok(trimmed)
+}
+
+/// Strips trailing path separators while keeping filesystem roots (`/`, `C:\`) intact so
+/// `fs::symlink_metadata` inspects a symlink itself instead of following it.
+fn strip_trailing_separators(path: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let mut bytes = path.as_os_str().as_bytes();
+        while bytes.len() > 1 && bytes.ends_with(b"/") {
+            bytes = &bytes[..bytes.len() - 1];
+        }
+        PathBuf::from(OsStr::from_bytes(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        let raw = path.to_string_lossy();
+        let trimmed = raw.trim_end_matches(['/', '\\']);
+        if trimmed.is_empty() {
+            path.to_path_buf()
+        } else if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+            PathBuf::from(format!("{trimmed}\\"))
+        } else {
+            PathBuf::from(trimmed)
+        }
+    }
+}
+
+/// Collects all extracted documents into a `Vec` (convenience helper for tests).
+#[cfg(test)]
 pub(crate) fn collect_site_docs(
     site_dir: &Path,
     base_url: Option<&str>,
@@ -179,34 +355,44 @@ pub(crate) fn collect_site_docs(
     sections: bool,
     max_file_bytes: u64,
 ) -> io::Result<ExtractedSite> {
-    let meta = fs::metadata(site_dir)
-        .map_err(|e| fail(format!("cannot read site directory {}: {e}", site_dir.display())))?;
-    if !meta.is_dir() {
-        return Err(fail(format!("{} is not a directory", site_dir.display())));
-    }
+    let root = validate_site_dir(site_dir)?;
+    let mut docs = Vec::new();
+    let stats = stream_site_docs(&root, base_url, excludes, sections, max_file_bytes, |doc| {
+        docs.push(doc);
+        Ok(())
+    })?;
+    Ok(ExtractedSite { pages: stats.pages, skipped_large: stats.skipped_large, docs })
+}
 
+/// Walks `site_dir` deterministically and streams every extracted document to `on_doc`.
+fn stream_site_docs(
+    site_dir: &Path,
+    base_url: Option<&str>,
+    excludes: &[String],
+    sections: bool,
+    max_file_bytes: u64,
+    mut on_doc: impl FnMut(SiteDoc) -> io::Result<()>,
+) -> io::Result<WalkStats> {
     let rules: Vec<ExcludeRule> = excludes.iter().filter_map(|p| ExcludeRule::parse(p)).collect();
     let mut files: Vec<(String, PathBuf, FileKind)> = Vec::new();
     walk_dir(site_dir, "", &rules, &mut files)?;
 
-    let mut pages = 0usize;
-    let mut skipped_large = 0usize;
-    let mut docs = Vec::new();
+    let mut stats = WalkStats::default();
     let mut seen_ids: HashMap<String, usize> = HashMap::new();
 
     for (rel_path, abs_path, kind) in files {
         let Some(text) = read_file_capped(&abs_path, &rel_path, max_file_bytes)? else {
-            skipped_large += 1;
+            stats.skipped_large += 1;
             continue;
         };
-        pages += 1;
+        stats.pages += 1;
         let page_url = build_page_url(&rel_path, kind, base_url);
         let stem = fallback_title_from_rel(&rel_path);
-        let mut extracted = match kind {
+        let extracted = match kind {
             FileKind::Html => extract_html(&text, &page_url, &stem, sections),
             FileKind::Markdown => extract_markdown(&text, &page_url, &stem, sections),
         };
-        for doc in &mut extracted {
+        for mut doc in extracted {
             if let Some(prev_count) = seen_ids.get(&doc.id).copied() {
                 let base_id = doc.id.clone();
                 let mut suffix = prev_count;
@@ -221,11 +407,12 @@ pub(crate) fn collect_site_docs(
             } else {
                 seen_ids.insert(doc.id.clone(), 1);
             }
+            stats.documents += 1;
+            on_doc(doc)?;
         }
-        docs.extend(extracted);
     }
 
-    Ok(ExtractedSite { pages, skipped_large, docs })
+    Ok(stats)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -289,46 +476,71 @@ impl ExcludeRule {
                         .strip_prefix(prefix.as_str())
                         .is_some_and(|rest| rest.starts_with('/'))
             }
-            Self::PathGlob(pattern) => glob_match(pattern, rel_with_slash),
-            Self::NameGlob(pattern) => glob_match(pattern, file_name),
+            Self::PathGlob(pattern) => path_glob_match(pattern, rel_with_slash),
+            Self::NameGlob(pattern) => segment_glob_match(pattern, file_name),
         }
     }
 }
 
-/// Linear-time glob matcher supporting `**` (crosses `/`), `*` (within a segment), and `?`
-/// (single non-`/` character).
-fn glob_match(pattern: &str, text: &str) -> bool {
+/// Segment-aware path glob matcher supporting `**` (zero or more whole path segments, retaining
+/// full backtracking across nested paths), `*` (within one segment), and `?` (one non-`/` char).
+fn path_glob_match(pattern: &str, path: &str) -> bool {
+    let p_segs: Vec<&str> =
+        pattern.trim_start_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+    let t_segs: Vec<&str> =
+        path.trim_start_matches('/').split('/').filter(|s| !s.is_empty()).collect();
+
+    // If any pattern segment mixes `**` with other characters (e.g. `foo**bar`), use char-level DP.
+    if p_segs.iter().any(|seg| *seg != "**" && seg.contains("**")) {
+        return char_glob_match(pattern, path);
+    }
+
+    let n = p_segs.len();
+    let m = t_segs.len();
+    let mut dp = vec![false; m + 1];
+    dp[0] = true;
+
+    for p_seg in &p_segs {
+        let mut next = vec![false; m + 1];
+        if *p_seg == "**" {
+            // `**` matches 0 or more whole path segments.
+            let mut seen = false;
+            for ti in 0..=m {
+                seen |= dp[ti];
+                next[ti] = seen;
+            }
+        } else {
+            for ti in 0..m {
+                if dp[ti] && segment_glob_match(p_seg, t_segs[ti]) {
+                    next[ti + 1] = true;
+                }
+            }
+        }
+        dp = next;
+    }
+    let _ = n;
+    dp[m]
+}
+
+/// Linear-time single-segment wildcard matcher (`*` and `?`, no `/` semantics).
+fn segment_glob_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
-    let mut pi = 0usize;
-    let mut ti = 0usize;
+    let (mut pi, mut ti) = (0usize, 0usize);
     let mut star_pi: Option<usize> = None;
     let mut star_ti = 0usize;
-    let mut star_crosses_slash = false;
 
     while ti < t.len() {
         if pi < p.len() && p[pi] == '*' {
-            let mut crosses = false;
             while pi < p.len() && p[pi] == '*' {
-                if pi + 1 < p.len() && p[pi + 1] == '*' {
-                    crosses = true;
-                }
-                pi += 1;
-            }
-            // Collapse `/**/` so it can also match zero intermediate segments.
-            if crosses && pi < p.len() && p[pi] == '/' && ti > 0 && t[ti - 1] == '/' {
                 pi += 1;
             }
             star_pi = Some(pi);
             star_ti = ti;
-            star_crosses_slash = crosses;
-        } else if pi < p.len() && (p[pi] == t[ti] || (p[pi] == '?' && t[ti] != '/')) {
+        } else if pi < p.len() && (p[pi] == t[ti] || p[pi] == '?') {
             pi += 1;
             ti += 1;
         } else if let Some(sp) = star_pi {
-            if !star_crosses_slash && t[star_ti] == '/' {
-                return false;
-            }
             star_ti += 1;
             ti = star_ti;
             pi = sp;
@@ -336,11 +548,84 @@ fn glob_match(pattern: &str, text: &str) -> bool {
             return false;
         }
     }
-
     while pi < p.len() && p[pi] == '*' {
         pi += 1;
     }
     pi == p.len()
+}
+
+/// Character-level DP fallback for patterns with `**` inside a path segment (e.g. `/a**.md`).
+fn char_glob_match(pattern: &str, text: &str) -> bool {
+    #[derive(Clone, Copy)]
+    enum Tok {
+        DoubleStar,
+        Star,
+        Any,
+        Lit(char),
+    }
+    let raw: Vec<char> = pattern.chars().collect();
+    let mut toks = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == '*' {
+            let mut stars = 0;
+            while i < raw.len() && raw[i] == '*' {
+                stars += 1;
+                i += 1;
+            }
+            toks.push(if stars >= 2 { Tok::DoubleStar } else { Tok::Star });
+        } else if raw[i] == '?' {
+            toks.push(Tok::Any);
+            i += 1;
+        } else {
+            toks.push(Tok::Lit(raw[i]));
+            i += 1;
+        }
+    }
+
+    let t: Vec<char> = text.chars().collect();
+    let m = t.len();
+    let mut dp = vec![false; m + 1];
+    dp[0] = true;
+
+    for tok in toks {
+        let mut next = vec![false; m + 1];
+        match tok {
+            Tok::DoubleStar => {
+                let mut seen = false;
+                for ti in 0..=m {
+                    seen |= dp[ti];
+                    next[ti] = seen;
+                }
+            }
+            Tok::Star => {
+                let mut seen = false;
+                for ti in 0..=m {
+                    if ti > 0 && t[ti - 1] == '/' {
+                        seen = false;
+                    }
+                    seen |= dp[ti];
+                    next[ti] = seen;
+                }
+            }
+            Tok::Any => {
+                for ti in 0..m {
+                    if dp[ti] && t[ti] != '/' {
+                        next[ti + 1] = true;
+                    }
+                }
+            }
+            Tok::Lit(c) => {
+                for ti in 0..m {
+                    if dp[ti] && t[ti] == c {
+                        next[ti + 1] = true;
+                    }
+                }
+            }
+        }
+        dp = next;
+    }
+    dp[m]
 }
 
 fn walk_dir(
@@ -389,7 +674,7 @@ fn walk_dir(
 }
 
 fn read_file_capped(path: &Path, rel_path: &str, max_bytes: u64) -> io::Result<Option<String>> {
-    let file = fs::File::open(path)?;
+    let file = File::open(path)?;
     if file.metadata()?.len() > max_bytes {
         talonsearch_core::log!(
             "talonsearch: skipping /{rel_path} (exceeds {max_bytes} byte limit)"
@@ -409,6 +694,28 @@ fn read_file_capped(path: &Path, rel_path: &str, max_bytes: u64) -> io::Result<O
     Ok(Some(text))
 }
 
+/// Percent-encodes one URL path segment or fragment identifier per RFC 3986 (leaving unreserved
+/// ASCII `A-Za-z0-9-._~` verbatim and encoding `#`, `%`, `?`, spaces, and non-ASCII bytes).
+fn percent_encode_component(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for &b in raw.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[(b >> 4) as usize]));
+            out.push(char::from(HEX[(b & 0x0f) as usize]));
+        }
+    }
+    out
+}
+
+/// Percent-encodes each `/`-separated segment of a relative path while preserving `/` separators.
+fn encode_rel_segments(rel: &str) -> String {
+    rel.split('/').map(percent_encode_component).collect::<Vec<_>>().join("/")
+}
+
 fn build_page_url(rel_path: &str, kind: FileKind, base_url: Option<&str>) -> String {
     let rel_url = match kind {
         FileKind::Html => {
@@ -419,9 +726,9 @@ fn build_page_url(rel_path: &str, kind: FileKind, base_url: Option<&str>) -> Str
             } else if let Some(dir) = strip_suffix_ascii_case(rel_path, "/index.html")
                 .or_else(|| strip_suffix_ascii_case(rel_path, "/index.htm"))
             {
-                format!("/{dir}/")
+                format!("/{}/", encode_rel_segments(dir))
             } else {
-                format!("/{rel_path}")
+                format!("/{}", encode_rel_segments(rel_path))
             }
         }
         FileKind::Markdown => {
@@ -432,13 +739,13 @@ fn build_page_url(rel_path: &str, kind: FileKind, base_url: Option<&str>) -> Str
             } else if let Some(dir) = strip_suffix_ascii_case(rel_path, "/index.md")
                 .or_else(|| strip_suffix_ascii_case(rel_path, "/index.markdown"))
             {
-                format!("/{dir}/")
+                format!("/{}/", encode_rel_segments(dir))
             } else if let Some(stem) = strip_suffix_ascii_case(rel_path, ".md")
                 .or_else(|| strip_suffix_ascii_case(rel_path, ".markdown"))
             {
-                format!("/{stem}")
+                format!("/{}", encode_rel_segments(stem))
             } else {
-                format!("/{rel_path}")
+                format!("/{}", encode_rel_segments(rel_path))
             }
         }
     };
@@ -457,9 +764,13 @@ fn build_page_url(rel_path: &str, kind: FileKind, base_url: Option<&str>) -> Str
     }
 }
 
+/// UTF-8 safe case-insensitive ASCII suffix stripper.
 fn strip_suffix_ascii_case<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
-    if s.len() >= suffix.len() && s[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix) {
-        Some(&s[..s.len() - suffix.len()])
+    let prefix_len = s.len().checked_sub(suffix.len())?;
+    if s.is_char_boundary(prefix_len)
+        && s.as_bytes()[prefix_len..].eq_ignore_ascii_case(suffix.as_bytes())
+    {
+        Some(&s[..prefix_len])
     } else {
         None
     }
@@ -478,6 +789,17 @@ fn fallback_title_from_rel(rel_path: &str) -> String {
         }
     }
     stem.to_owned()
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].trim_end()
 }
 
 // ---------------------------------------------------------------------------
@@ -879,7 +1201,8 @@ fn track_region(
     None
 }
 
-/// Extracts `<title>` and `<meta name="description" content="...">` from an HTML document.
+/// Extracts `<title>` and `<meta name="description" content="...">` from an HTML document,
+/// applying the same skipped-element and `data-*-ignore` subtree rules as content extraction.
 fn extract_html_meta(html: &str) -> (String, String) {
     let mut cursor = HtmlCursor::new(html);
     let mut title = String::new();
@@ -902,7 +1225,7 @@ fn extract_html_meta(html: &str) -> (String, String) {
                     cursor.skip_raw_text(&tag.name);
                     continue;
                 }
-                if !tag.is_end && matches!(tag.name.as_str(), "noscript" | "template" | "svg") {
+                if !tag.is_end && (is_always_skipped_tag(&tag.name) || has_ignore_attr(tag.attrs)) {
                     skip.enter(&tag);
                     continue;
                 }
@@ -1838,6 +2161,9 @@ fn finalize_sections(
         }
     }
 
+    let shared_title = SharedStr::new(truncate_utf8(page_title, MAX_TITLE_BYTES));
+    let shared_page_url = SharedStr::new(page_url);
+
     let has_named_sections = split_sections && drafts.iter().skip(1).any(|d| d.anchor.is_some());
     let mut seen_anchors: HashMap<String, usize> = HashMap::new();
     let mut docs = Vec::with_capacity(drafts.len());
@@ -1845,7 +2171,8 @@ fn finalize_sections(
     for (idx, draft) in drafts.into_iter().enumerate() {
         let body = collapse_ws(&draft.body);
         let code = clean_code(&draft.code);
-        let section = collapse_ws(&draft.section);
+        let section_raw = collapse_ws(&draft.section);
+        let section = truncate_utf8(&section_raw, MAX_TITLE_BYTES).to_owned();
 
         // Skip an empty root intro when the page starts straight with a split heading.
         if idx == 0 && has_named_sections && body.is_empty() && code.is_empty() {
@@ -1858,7 +2185,8 @@ fn finalize_sections(
 
         let url = match draft.anchor {
             Some(anchor) => {
-                let unique = unique_slug(&anchor, &mut seen_anchors);
+                let encoded = percent_encode_component(&anchor);
+                let unique = unique_slug(&encoded, &mut seen_anchors);
                 format!("{page_url}#{unique}")
             }
             None => page_url.to_owned(),
@@ -1866,25 +2194,25 @@ fn finalize_sections(
 
         docs.push(SiteDoc {
             id: url.clone(),
-            title: page_title.to_owned(),
+            title: shared_title.clone(),
             section,
             code,
             body,
             url,
-            page_url: page_url.to_owned(),
+            page_url: shared_page_url.clone(),
         });
     }
 
     // Ensure every page yields at least one document when it has a title.
-    if docs.is_empty() && !page_title.is_empty() {
+    if docs.is_empty() && !shared_title.is_empty() {
         docs.push(SiteDoc {
             id: page_url.to_owned(),
-            title: page_title.to_owned(),
+            title: shared_title,
             section: String::new(),
             code: String::new(),
             body: meta_description.to_owned(),
             url: page_url.to_owned(),
-            page_url: page_url.to_owned(),
+            page_url: shared_page_url,
         });
     }
 
@@ -1892,219 +2220,563 @@ fn finalize_sections(
 }
 
 // ---------------------------------------------------------------------------
-// Output: TalonSearch index and NDJSON
+// Output validation, recovery, atomic replacement, and streaming writers
 // ---------------------------------------------------------------------------
 
-fn write_index(
-    out_dir: &Path,
-    docs: &[SiteDoc],
-    language: StemmerMode,
+/// Resolves a path's own location (canonicalizing its deepest existing parent without following
+/// a final symlink) so overlap checks catch both symlinks inside `--out` and normal paths.
+fn resolve_path_location(path: &Path) -> io::Result<PathBuf> {
+    let abs = std::path::absolute(path)?;
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let Some(leaf) = normalized.file_name().map(std::ffi::OsStr::to_os_string) else {
+        return Ok(fs::canonicalize(&normalized).unwrap_or(normalized));
+    };
+    tail.push(leaf);
+    let mut cur = normalized.parent();
+    while let Some(dir) = cur {
+        if let Ok(canon) = fs::canonicalize(dir) {
+            let mut out = canon;
+            for part in tail.into_iter().rev() {
+                out.push(part);
+            }
+            return Ok(out);
+        }
+        let Some(name) = dir.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        cur = dir.parent();
+    }
+    Ok(normalized)
+}
+
+fn paths_overlap(out_path: &Path, ndjson_path: &Path) -> bool {
+    ndjson_path == out_path
+        || ndjson_path.starts_with(out_path)
+        || out_path.starts_with(ndjson_path)
+}
+
+/// Validates `--out` and `--ndjson` destinations before anything is written or created.
+fn validate_output_destinations(
+    out_dir: Option<&Path>,
+    ndjson: Option<&str>,
     force: bool,
 ) -> io::Result<()> {
-    let out: PathBuf = out_dir.components().collect();
-    match fs::symlink_metadata(&out) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            return Err(fail(format!(
-                "{} is a symbolic link; pass a real directory",
-                out.display()
-            )));
-        }
-        Ok(meta) if !meta.is_dir() => {
-            return Err(fail(format!("{} already exists and is not a directory", out.display())));
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-
-    let existing_non_empty = out.exists() && !names_in(&out)?.is_empty();
-    if existing_non_empty && !force {
-        return Err(fail(format!(
-            "{} already exists and is not empty; use --force to replace it",
-            out.display()
-        )));
-    }
-    if existing_non_empty {
-        refuse_foreign(&out)?;
-    }
-
-    let schema = site_schema(language);
-
-    // If `out` has no parent/file_name (e.g. `.`), write directly into it when empty.
-    let Some(name) = out.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-        if existing_non_empty {
-            return Err(fail(format!(
-                "cannot atomically replace {}; pass a named output directory",
-                out.display()
-            )));
-        }
-        return build_index_at(&out, docs, schema);
-    };
-
-    let parent = out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
-
-    let staging = create_temp_dir_beside(parent, &format!(".{name}.site-staging"))?;
-    let built = build_index_at(&staging, docs, schema);
-    if let Err(e) = built {
-        let _ = fs::remove_dir_all(&staging);
-        return Err(e);
-    }
-
-    if existing_non_empty {
-        let writer_lock =
-            talonsearch_core::freeze::lock_out_writers(&out).map_err(|e| in_use(&out, e))?;
-        // Windows does not rename a directory while a file inside it is open.
-        let writer_lock = cfg!(unix).then_some(writer_lock);
-        let prev = reserve_sibling_path(parent, &format!(".{name}.site-prev"));
-        if let Err(e) = fs::rename(&out, &prev) {
-            let _ = fs::remove_dir_all(&staging);
-            return Err(e);
-        }
-        if let Err(e) = fs::rename(&staging, &out) {
-            let _ = fs::rename(&prev, &out);
-            let _ = fs::remove_dir_all(&staging);
-            return Err(e);
-        }
-        let _ = talonsearch_core::sync_dir(parent);
-        drop(writer_lock);
-        if let Err(e) = talonsearch_core::delete_index(&prev) {
-            talonsearch_core::log!(
-                "talonsearch: could not delete replaced index in {}: {e}",
-                prev.display()
-            );
-        }
-    } else {
-        if out.exists() {
-            // Remove empty target directory so `rename` succeeds on all platforms.
-            fs::remove_dir(&out).inspect_err(|_| {
-                let _ = fs::remove_dir_all(&staging);
-            })?;
-        }
-        fs::rename(&staging, &out).inspect_err(|_| {
-            let _ = fs::remove_dir_all(&staging);
-        })?;
-        let _ = talonsearch_core::sync_dir(parent);
-    }
-
-    Ok(())
-}
-
-fn build_index_at(dir: &Path, docs: &[SiteDoc], schema: IndexSchema) -> io::Result<()> {
-    let eng = TalonEngine::create_empty(dir, schema)?;
-    for chunk in docs.chunks(INDEX_BATCH_SIZE) {
-        let mut batch = Vec::with_capacity(chunk.len());
-        for doc in chunk {
-            let mut map = Map::with_capacity(7);
-            map.insert("id".to_owned(), Value::String(doc.id.clone()));
-            map.insert("title".to_owned(), Value::String(doc.title.clone()));
-            map.insert("section".to_owned(), Value::String(doc.section.clone()));
-            map.insert("code".to_owned(), Value::String(doc.code.clone()));
-            map.insert("body".to_owned(), Value::String(doc.body.clone()));
-            map.insert("url".to_owned(), Value::String(doc.url.clone()));
-            map.insert("page_url".to_owned(), Value::String(doc.page_url.clone()));
-            let mapped = eng
-                .mapper()
-                .read_doc(&map)
-                .map_err(|e| fail(format!("document {}: {e}", doc.id)))?;
-            batch.push(mapped);
-        }
-        eng.upsert_batch_live(batch)?;
-    }
-    eng.compact(1)?;
-    Ok(())
-}
-
-fn create_temp_dir_beside(parent: &Path, prefix: &str) -> io::Result<PathBuf> {
-    let pid = std::process::id();
-    let mut n = 0usize;
-    loop {
-        let candidate = parent.join(format!("{prefix}.{pid}-{n}"));
-        match fs::create_dir(&candidate) {
-            Ok(()) => return Ok(candidate),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
+    if let Some(out) = out_dir {
+        let trimmed = strip_trailing_separators(out);
+        match fs::symlink_metadata(&trimmed) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(fail(format!(
+                    "{} is a symbolic link; pass a real directory",
+                    out.display()
+                )));
+            }
+            Ok(meta) if !meta.is_dir() => {
+                return Err(fail(format!(
+                    "{} already exists and is not a directory",
+                    out.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
     }
-}
 
-fn reserve_sibling_path(parent: &Path, prefix: &str) -> PathBuf {
-    let pid = std::process::id();
-    let mut n = 0usize;
-    loop {
-        let candidate = parent.join(format!("{prefix}.{pid}-{n}"));
-        if !candidate.exists() {
-            return candidate;
-        }
-        n += 1;
-    }
-}
-
-fn write_ndjson(target: &str, docs: &[SiteDoc], force: bool) -> io::Result<()> {
-    if target == "-" {
-        let mut out = io::BufWriter::new(io::stdout().lock());
-        for doc in docs {
-            serde_json::to_writer(&mut out, doc).map_err(io::Error::other)?;
-            writeln!(out)?;
-        }
-        out.flush()?;
-        return Ok(());
-    }
-
-    let path = Path::new(target);
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            if !force {
+    if let Some(target) = ndjson.filter(|t| *t != "-") {
+        let path = Path::new(target);
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if !force {
+                    return Err(fail(format!(
+                        "{target} already exists; use --force to replace it"
+                    )));
+                }
+            }
+            Ok(meta) if !meta.is_file() => {
+                return Err(fail(format!("{target} is not a file")));
+            }
+            Ok(_) if !force => {
                 return Err(fail(format!("{target} already exists; use --force to replace it")));
             }
-        }
-        Ok(meta) if !meta.is_file() => {
-            return Err(fail(format!("{target} is not a file")));
-        }
-        Ok(_) if !force => {
-            return Err(fail(format!("{target} already exists; use --force to replace it")));
-        }
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-
-    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
-    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
-    let pid = std::process::id();
-    let mut n = 0usize;
-    let (part, file) = loop {
-        let candidate = parent.join(format!(".{file_name}.{pid}-{n}.part"));
-        match private().create_new(true).open(&candidate) {
-            Ok(f) => break (candidate, f),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-    };
 
-    let write_res = (|| -> io::Result<()> {
-        let mut writer = io::BufWriter::new(file);
-        for doc in docs {
-            serde_json::to_writer(&mut writer, doc).map_err(io::Error::other)?;
-            writeln!(writer)?;
+        if let Some(out) = out_dir {
+            let resolved_out = resolve_path_location(out)?;
+            let mut ndjson_candidates = vec![resolve_path_location(path)?];
+            if let Ok(canon) = fs::canonicalize(path) {
+                if canon != ndjson_candidates[0] {
+                    ndjson_candidates.push(canon);
+                }
+            }
+            for resolved_ndjson in &ndjson_candidates {
+                if paths_overlap(&resolved_out, resolved_ndjson) {
+                    return Err(fail(format!(
+                        "--ndjson {} cannot be the same as or inside --out {}",
+                        path.display(),
+                        out.display()
+                    )));
+                }
+                if let (Some(parent), Some(name)) =
+                    (resolved_out.parent(), resolved_out.file_name())
+                {
+                    let name = name.to_string_lossy();
+                    for suffix in ["lock", "previous", "next", "rebuild"] {
+                        let sibling = parent.join(format!(".{name}.{suffix}"));
+                        if paths_overlap(&sibling, resolved_ndjson) {
+                            return Err(fail(format!(
+                                "--ndjson {} conflicts with staging path {} for --out {}",
+                                path.display(),
+                                sibling.display(),
+                                out.display()
+                            )));
+                        }
+                    }
+                }
+            }
         }
-        writer.flush()?;
-        writer.into_inner().map_err(io::IntoInnerError::into_error)?.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&part);
-        return Err(e);
     }
 
-    if let Err(e) = fs::rename(&part, path) {
-        let _ = fs::remove_file(&part);
-        return Err(e);
-    }
-    let _ = talonsearch_core::sync_dir(parent);
     Ok(())
+}
+
+/// Positively verifies that a non-empty directory is a genuine TalonSearch index (not, for
+/// example, a web app directory that happens to contain its own `manifest.json`).
+fn verify_existing_talon_index(dir: &Path) -> io::Result<()> {
+    const MANIFEST_KEYS: &[&str] =
+        &["generation", "segments", "next_seg_id", "wal_avgdl", "complete", "id_key"];
+    refuse_foreign(dir)?;
+    let manifest_path = dir.join("manifest.json");
+    let raw = read_regular(&manifest_path).map_err(|_| {
+        fail(format!(
+            "{} does not look like a TalonSearch index (missing readable manifest.json); refusing to replace it",
+            dir.display()
+        ))
+    })?;
+    let parsed: Value = serde_json::from_slice(&raw).map_err(|_| {
+        fail(format!(
+            "{} is not a TalonSearch index manifest; refusing to replace {}",
+            manifest_path.display(),
+            dir.display()
+        ))
+    })?;
+    let Some(obj) = parsed.as_object() else {
+        return Err(fail(format!(
+            "{} is not a TalonSearch index manifest; refusing to replace {}",
+            manifest_path.display(),
+            dir.display()
+        )));
+    };
+    let valid_shape = obj.keys().all(|k| MANIFEST_KEYS.contains(&k.as_str()))
+        && obj.get("generation").and_then(Value::as_u64).is_some()
+        && obj.get("next_seg_id").and_then(Value::as_u64).is_some()
+        && obj.get("segments").and_then(Value::as_array).is_some();
+    if !valid_shape {
+        return Err(fail(format!(
+            "{} is not a TalonSearch index manifest; refusing to replace {}",
+            manifest_path.display(),
+            dir.display()
+        )));
+    }
+    TalonEngine::is_outdated(dir).map_err(|e| {
+        fail(format!(
+            "{} does not hold a valid TalonSearch index ({e}); refusing to replace it",
+            dir.display()
+        ))
+    })?;
+    TalonEngine::settings_of(dir).map_err(|e| {
+        fail(format!(
+            "{} does not hold valid TalonSearch settings ({e}); refusing to replace it",
+            dir.display()
+        ))
+    })?;
+    Ok(())
+}
+
+/// Stable sibling paths used for locking, interrupted-rebuild recovery, and atomic swap of `--out`
+/// (matching the CLI's `config.rs` rebuild protocol).
+struct SwapPaths {
+    out: PathBuf,
+    parent: PathBuf,
+    lock: PathBuf,
+    prev: PathBuf,
+    next: PathBuf,
+    rebuild: PathBuf,
+}
+
+impl SwapPaths {
+    fn for_out(out: &Path) -> Option<Self> {
+        let name = out.file_name()?.to_string_lossy().into_owned();
+        let parent =
+            out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_owned();
+        Some(Self {
+            out: out.to_owned(),
+            lock: parent.join(format!(".{name}.lock")),
+            prev: parent.join(format!(".{name}.previous")),
+            next: parent.join(format!(".{name}.next")),
+            rebuild: parent.join(format!(".{name}.rebuild")),
+            parent,
+        })
+    }
+
+    fn acquire_lock(&self) -> io::Result<File> {
+        fs::create_dir_all(&self.parent)?;
+        let file = open_or_create(&self.lock).map_err(|e| {
+            io::Error::new(e.kind(), format!("cannot open {}: {e}", self.lock.display()))
+        })?;
+        lock(&file, false, "it is being rebuilt, restored or opened by another process")?;
+        Ok(file)
+    }
+
+    /// Finishes or restores an interrupted swap, refusing conflicting directories without deleting
+    /// either copy.
+    fn recover(&self) -> io::Result<()> {
+        if self.prev.exists() && !names_in(&self.out)?.is_empty() && self.next.exists() {
+            return Err(fail(format!(
+                "another program wrote to {} while an earlier rebuild left the previous index in {}; move or delete one of them and try again",
+                self.out.display(),
+                self.prev.display()
+            )));
+        }
+
+        if self.out.join("manifest.json").exists() {
+            if self.prev.exists() {
+                verify_existing_talon_index(&self.prev)?;
+                talonsearch_core::sync_dir(&self.parent)?;
+                if let Err(e) = talonsearch_core::delete_index(&self.prev) {
+                    talonsearch_core::log!(
+                        "talonsearch: could not delete previous index in {}: {e}",
+                        self.prev.display()
+                    );
+                }
+            }
+        } else if self.prev.join("manifest.json").exists() {
+            verify_existing_talon_index(&self.prev)?;
+            refuse_foreign(&self.out)?;
+            if !names_in(&self.out)?.is_empty() {
+                return Err(fail(format!(
+                    "{} is not empty while an interrupted rebuild left the previous index in {}; move or delete one of them and try again",
+                    self.out.display(),
+                    self.prev.display()
+                )));
+            }
+            if self.out.exists() {
+                fs::remove_dir(&self.out)?;
+            }
+            fs::rename(&self.prev, &self.out)?;
+            let _ = talonsearch_core::sync_dir(&self.parent);
+            talonsearch_core::log!(
+                "talonsearch: restored {} after an interrupted rebuild",
+                self.out.display()
+            );
+        }
+
+        for leftover in [&self.next, &self.rebuild] {
+            if leftover.exists() {
+                refuse_foreign(leftover)?;
+                fs::remove_dir_all(leftover)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Streaming, permission-preserving, atomic index builder for `--out`.
+struct StagedIndex {
+    out: PathBuf,
+    swap: Option<SwapPaths>,
+    _sibling_lock: Option<File>,
+    writer_lock: Option<File>,
+    replacing: bool,
+    engine: Option<TalonEngine>,
+    batch: Vec<talonsearch_core::DocInput>,
+    batch_bytes: usize,
+}
+
+impl StagedIndex {
+    fn prepare(out_dir: &Path, language: StemmerMode, force: bool) -> io::Result<Self> {
+        let out = strip_trailing_separators(out_dir);
+        let out: PathBuf = out.components().collect();
+        let schema = site_schema(language);
+
+        let Some(swap) = SwapPaths::for_out(&out) else {
+            let existing_non_empty = out.exists() && !names_in(&out)?.is_empty();
+            if existing_non_empty {
+                return Err(fail(format!(
+                    "cannot atomically replace {}; pass a named output directory",
+                    out.display()
+                )));
+            }
+            let engine = TalonEngine::create_empty(&out, schema)?;
+            return Ok(Self {
+                out,
+                swap: None,
+                _sibling_lock: None,
+                writer_lock: None,
+                replacing: false,
+                engine: Some(engine),
+                batch: Vec::new(),
+                batch_bytes: 0,
+            });
+        };
+
+        let sibling_lock = swap.acquire_lock()?;
+        swap.recover()?;
+
+        let existing_non_empty = out.exists() && !names_in(&out)?.is_empty();
+        if existing_non_empty && !force {
+            return Err(fail(format!(
+                "{} already exists and is not empty; use --force to replace it",
+                out.display()
+            )));
+        }
+
+        let writer_lock = if existing_non_empty {
+            verify_existing_talon_index(&out)?;
+            Some(talonsearch_core::freeze::lock_out_writers(&out).map_err(|e| in_use(&out, e))?)
+        } else {
+            None
+        };
+
+        // Preserve directory permissions (e.g. mode 0700) on both staging and final publication.
+        talonsearch_core::rights::create_dir_for(&swap.rebuild, &out)?;
+        let created = if existing_non_empty {
+            TalonEngine::create_successor(&swap.rebuild, schema, &out)
+        } else {
+            TalonEngine::create_empty(&swap.rebuild, schema)
+        };
+        let engine = match created {
+            Ok(eng) => eng,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&swap.rebuild);
+                return Err(e);
+            }
+        };
+
+        Ok(Self {
+            out,
+            swap: Some(swap),
+            _sibling_lock: Some(sibling_lock),
+            writer_lock,
+            replacing: existing_non_empty,
+            engine: Some(engine),
+            batch: Vec::new(),
+            batch_bytes: 0,
+        })
+    }
+
+    fn push_doc(&mut self, doc: &SiteDoc) -> io::Result<()> {
+        let eng = self.engine.as_ref().expect("engine open until commit/abort");
+        let mut map = Map::with_capacity(7);
+        map.insert("id".to_owned(), Value::String(doc.id.clone()));
+        map.insert("title".to_owned(), Value::String(doc.title.as_str().to_owned()));
+        map.insert("section".to_owned(), Value::String(doc.section.clone()));
+        map.insert("code".to_owned(), Value::String(doc.code.clone()));
+        map.insert("body".to_owned(), Value::String(doc.body.clone()));
+        map.insert("url".to_owned(), Value::String(doc.url.clone()));
+        map.insert("page_url".to_owned(), Value::String(doc.page_url.as_str().to_owned()));
+        let mapped =
+            eng.mapper().read_doc(&map).map_err(|e| fail(format!("document {}: {e}", doc.id)))?;
+        self.batch.push(mapped);
+        self.batch_bytes += doc.text_bytes();
+        if self.batch.len() >= INDEX_BATCH_DOCS || self.batch_bytes >= INDEX_BATCH_BYTES {
+            self.flush_batch()?;
+        }
+        Ok(())
+    }
+
+    fn flush_batch(&mut self) -> io::Result<()> {
+        if self.batch.is_empty() {
+            return Ok(());
+        }
+        let eng = self.engine.as_ref().expect("engine open until commit/abort");
+        let batch = std::mem::take(&mut self.batch);
+        self.batch_bytes = 0;
+        eng.upsert_batch_live(batch)?;
+        Ok(())
+    }
+
+    fn commit(mut self) -> io::Result<()> {
+        self.flush_batch()?;
+        let eng = self.engine.take().expect("engine open until commit");
+        let compacted = eng.compact(1);
+        drop(eng);
+        if let Err(e) = compacted {
+            if let Some(swap) = &self.swap {
+                let _ = fs::remove_dir_all(&swap.rebuild);
+            }
+            return Err(e);
+        }
+
+        let Some(swap) = self.swap.take() else {
+            return Ok(());
+        };
+
+        if let Err(e) = talonsearch_core::rights::take_rights(&swap.rebuild, &self.out) {
+            let _ = fs::remove_dir_all(&swap.rebuild);
+            return Err(e);
+        }
+
+        // Windows cannot rename a directory while a handle inside it is open.
+        let writer_lock = if cfg!(unix) { self.writer_lock.take() } else { None };
+        drop(self.writer_lock.take());
+
+        fs::rename(&swap.rebuild, &swap.next).inspect_err(|_| {
+            let _ = fs::remove_dir_all(&swap.rebuild);
+        })?;
+
+        if self.replacing {
+            if let Err(e) = fs::rename(&self.out, &swap.prev) {
+                let _ = fs::rename(&swap.next, &swap.rebuild);
+                let _ = fs::remove_dir_all(&swap.rebuild);
+                return Err(e);
+            }
+        } else if self.out.exists() {
+            if let Err(e) = fs::remove_dir(&self.out) {
+                let _ = fs::rename(&swap.next, &swap.rebuild);
+                let _ = fs::remove_dir_all(&swap.rebuild);
+                return Err(e);
+            }
+        }
+
+        if let Err(e) = fs::rename(&swap.next, &self.out) {
+            if self.replacing {
+                let _ = fs::rename(&swap.prev, &self.out);
+            }
+            let _ = fs::remove_dir_all(&swap.next);
+            return Err(e);
+        }
+
+        let _ = talonsearch_core::sync_dir(&swap.parent);
+        drop(writer_lock);
+        if swap.prev.exists() {
+            if let Err(e) = talonsearch_core::delete_index(&swap.prev) {
+                talonsearch_core::log!(
+                    "talonsearch: could not delete replaced index in {}: {e}",
+                    swap.prev.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn abort(mut self) {
+        drop(self.engine.take());
+        drop(self.writer_lock.take());
+        if let Some(swap) = self.swap.take() {
+            let _ = fs::remove_dir_all(&swap.rebuild);
+        }
+    }
+}
+
+/// Streaming atomic NDJSON writer (to stdout when `-`, or to a temp `.part` file renamed on commit).
+enum StagedNdjson {
+    Stdout(io::BufWriter<io::Stdout>),
+    File { target: PathBuf, parent: PathBuf, part: PathBuf, writer: io::BufWriter<File> },
+}
+
+impl StagedNdjson {
+    fn prepare(target: &str, force: bool) -> io::Result<Self> {
+        if target == "-" {
+            return Ok(Self::Stdout(io::BufWriter::new(io::stdout())));
+        }
+        let path = PathBuf::from(target);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                if !force {
+                    return Err(fail(format!(
+                        "{target} already exists; use --force to replace it"
+                    )));
+                }
+            }
+            Ok(meta) if !meta.is_file() => {
+                return Err(fail(format!("{target} is not a file")));
+            }
+            Ok(_) if !force => {
+                return Err(fail(format!("{target} already exists; use --force to replace it")));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .to_owned();
+        fs::create_dir_all(&parent)?;
+        let file_name = path.file_name().unwrap_or_default().to_string_lossy();
+        let pid = std::process::id();
+        let mut n = 0usize;
+        let (part, file) = loop {
+            let candidate = parent.join(format!(".{file_name}.{pid}-{n}.part"));
+            match private().create_new(true).open(&candidate) {
+                Ok(f) => break (candidate, f),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
+                Err(e) => return Err(e),
+            }
+        };
+
+        Ok(Self::File { target: path, parent, part, writer: io::BufWriter::new(file) })
+    }
+
+    fn write_doc(&mut self, doc: &SiteDoc) -> io::Result<()> {
+        match self {
+            Self::Stdout(w) => {
+                serde_json::to_writer(&mut *w, doc).map_err(io::Error::other)?;
+                writeln!(w)
+            }
+            Self::File { writer, .. } => {
+                serde_json::to_writer(&mut *writer, doc).map_err(io::Error::other)?;
+                writeln!(writer)
+            }
+        }
+    }
+
+    fn commit(self) -> io::Result<()> {
+        match self {
+            Self::Stdout(mut w) => w.flush(),
+            Self::File { target, parent, part, mut writer } => {
+                let sync_res = (|| -> io::Result<()> {
+                    writer.flush()?;
+                    writer.into_inner().map_err(io::IntoInnerError::into_error)?.sync_all()?;
+                    Ok(())
+                })();
+                if let Err(e) = sync_res {
+                    let _ = fs::remove_file(&part);
+                    return Err(e);
+                }
+                if let Err(e) = fs::rename(&part, &target) {
+                    let _ = fs::remove_file(&part);
+                    return Err(e);
+                }
+                let _ = talonsearch_core::sync_dir(&parent);
+                Ok(())
+            }
+        }
+    }
+
+    fn abort(self) {
+        if let Self::File { part, writer, .. } = self {
+            drop(writer);
+            let _ = fs::remove_file(&part);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2124,7 +2796,7 @@ mod tests {
     }
 
     #[test]
-    fn computes_clean_urls_with_and_without_base_url() {
+    fn computes_clean_urls_and_percent_encodes_segments_and_fragments() {
         assert_eq!(build_page_url("index.html", FileKind::Html, None), "/");
         assert_eq!(
             build_page_url("guide/install/index.html", FileKind::Html, None),
@@ -2135,20 +2807,45 @@ mod tests {
         assert_eq!(build_page_url("guide/index.md", FileKind::Markdown, None), "/guide/");
         assert_eq!(build_page_url("guide/intro.md", FileKind::Markdown, None), "/guide/intro");
 
-        assert_eq!(build_page_url("index.html", FileKind::Html, Some("/docs")), "/docs/");
-        assert_eq!(build_page_url("index.html", FileKind::Html, Some("/docs/")), "/docs/");
+        // Special characters in filenames and base-url preservation.
+        assert_eq!(build_page_url("C#-guide.html", FileKind::Html, None), "/C%23-guide.html");
         assert_eq!(
-            build_page_url("guide/install/index.html", FileKind::Html, Some("/docs")),
-            "/docs/guide/install/"
+            build_page_url("100%-fast.md", FileKind::Markdown, Some("/docs")),
+            "/docs/100%25-fast"
         );
         assert_eq!(
-            build_page_url("guide/foo.html", FileKind::Html, Some("docs")),
-            "/docs/guide/foo.html"
+            build_page_url(
+                "my dir/C#/index.html",
+                FileKind::Html,
+                Some("https://example.com/docs/")
+            ),
+            "https://example.com/docs/my%20dir/C%23/"
+        );
+
+        // Multibyte UTF-8 filenames straddling candidate ASCII suffix offsets must not panic.
+        assert_eq!(
+            build_page_url("日本語.html", FileKind::Html, None),
+            "/%E6%97%A5%E6%9C%AC%E8%AA%9E.html"
         );
         assert_eq!(
-            build_page_url("guide/foo.html", FileKind::Html, Some("https://example.com/docs/")),
-            "https://example.com/docs/guide/foo.html"
+            build_page_url("日本語.md", FileKind::Markdown, None),
+            "/%E6%97%A5%E6%9C%AC%E8%AA%9E"
         );
+        assert_eq!(build_page_url("café.htm", FileKind::Html, None), "/caf%C3%A9.htm");
+        assert_eq!(
+            build_page_url("a日本/index.html", FileKind::Html, None),
+            "/a%E6%97%A5%E6%9C%AC/"
+        );
+
+        // Percent-encoded HTML fragment IDs (`#` and `%`).
+        let html = r#"<main>
+            <h2 id="50%-off">Half Off</h2><p>Discount</p>
+            <h2 id="c#-tips">C# Tips</h2><p>Pointers</p>
+        </main>"#;
+        let docs = extract_html(html, "/C%23-guide.html", "C#-guide", true);
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0].url, "/C%23-guide.html#50%25-off");
+        assert_eq!(docs[1].url, "/C%23-guide.html#c%23-tips");
     }
 
     #[test]
@@ -2246,6 +2943,47 @@ mod tests {
     }
 
     #[test]
+    fn html_meta_and_h1_respect_ignore_attributes_and_ignored_ancestors() {
+        let html = r#"<!doctype html>
+<html>
+<head>
+  <title data-talonsearch-ignore>Ignored Title</title>
+  <meta name="description" content="Ignored direct meta" data-talonsearch-ignore>
+  <meta name="description" content="Pagefind ignored meta" data-pagefind-ignore="all">
+  <div data-talonsearch-ignore>
+    <title>Ignored Ancestor Title</title>
+    <meta name="description" content="Ignored ancestor meta">
+  </div>
+  <meta name="description" content="Visible Description">
+</head>
+<body>
+  <main>
+    <h1 data-talonsearch-ignore>Ignored H1</h1>
+    <div data-pagefind-ignore><h1>Ignored Ancestor H1</h1></div>
+    <h1>Visible H1</h1>
+    <p>Real body.</p>
+  </main>
+</body>
+</html>"#;
+
+        let docs = extract_html(html, "/page.html", "fallback", true);
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].title, "Visible H1");
+        assert!(docs[0].body.contains("Visible Description"));
+        for secret in [
+            "Ignored Title",
+            "Ignored direct meta",
+            "Pagefind ignored meta",
+            "Ignored Ancestor Title",
+            "Ignored ancestor meta",
+            "Ignored H1",
+            "Ignored Ancestor H1",
+        ] {
+            assert!(!docs[0].title.contains(secret) && !docs[0].body.contains(secret));
+        }
+    }
+
+    #[test]
     fn extracts_markdown_frontmatter_sections_and_fenced_code() {
         let md = r#"---
 title: "Static Site Guide"
@@ -2310,47 +3048,78 @@ Second section with duplicate heading gets a unique slug.
     }
 
     #[test]
-    fn excludes_prefixes_and_globs_without_false_prefix_matches() {
+    fn long_title_across_many_sections_is_capped_and_shared() {
+        use std::fmt::Write as _;
+        let huge_title = "T".repeat(128 * 1024);
+        let mut html = format!("<html><head><title>{huge_title}</title></head><body><main>");
+        for i in 0..2_000 {
+            let _ = write!(html, "<h2 id=\"s{i}\">Sec {i}</h2><p>Body {i}</p>");
+        }
+        html.push_str("</main></body></html>");
+
+        let docs = extract_html(&html, "/big/", "big", true);
+        assert_eq!(docs.len(), 2_000);
+        assert_eq!(docs[0].title.len(), MAX_TITLE_BYTES);
+        assert!(Arc::ptr_eq(&docs[0].title.0, &docs[1_999].title.0));
+        assert!(Arc::ptr_eq(&docs[0].page_url.0, &docs[1_999].page_url.0));
+    }
+
+    #[test]
+    fn excludes_prefixes_and_recursive_globs_accurately() {
         let site = temp_dir("excludes");
         fs::create_dir_all(site.join("assets")).unwrap();
         fs::create_dir_all(site.join("assets-guide")).unwrap();
         fs::create_dir_all(site.join("node_modules/pkg")).unwrap();
         fs::create_dir_all(site.join(".git")).unwrap();
-        fs::create_dir_all(site.join("drafts")).unwrap();
+        fs::create_dir_all(site.join("guide/sub")).unwrap();
 
         fs::write(site.join("index.html"), "<title>Home</title><p>Hello</p>").unwrap();
         fs::write(site.join("404.html"), "<title>Not Found</title><p>Missing</p>").unwrap();
+        fs::write(site.join("root.draft.md"), "# Root Draft").unwrap();
         fs::write(site.join("assets/widget.html"), "<title>Asset</title>").unwrap();
         fs::write(site.join("assets-guide/index.html"), "<title>Assets Guide</title><p>Keep</p>")
             .unwrap();
         fs::write(site.join("node_modules/pkg/index.html"), "<title>Dep</title>").unwrap();
         fs::write(site.join(".git/info.html"), "<title>Git</title>").unwrap();
         fs::write(site.join(".hidden.html"), "<title>Hidden</title>").unwrap();
-        fs::write(site.join("drafts/post.draft.md"), "# Draft Post").unwrap();
+        fs::write(site.join("guide/post.draft.md"), "# Nested Draft").unwrap();
+        fs::write(site.join("guide/sub/deep.draft.md"), "# Deep Draft").unwrap();
+        fs::write(site.join("guide/published.md"), "# Published Guide").unwrap();
         fs::write(site.join("notes.txt"), "plain text ignored").unwrap();
 
-        let excludes = vec!["/assets".to_owned(), "/404.html".to_owned(), "*.draft.md".to_owned()];
+        let excludes =
+            vec!["/assets".to_owned(), "/404.html".to_owned(), "**/*.draft.md".to_owned()];
         let extracted = collect_site_docs(&site, None, &excludes, true, MAX_FILE_BYTES).unwrap();
         let urls: Vec<&str> = extracted.docs.iter().map(|d| d.url.as_str()).collect();
-        assert_eq!(urls, vec!["/assets-guide/", "/"]);
+        assert_eq!(urls, vec!["/assets-guide/", "/guide/published", "/"]);
 
         let _ = fs::remove_dir_all(&site);
     }
 
     #[cfg(unix)]
     #[test]
-    fn skips_symlinks_including_cycles_and_outside_targets() {
+    fn skips_symlinks_inside_site_and_refuses_symlink_root() {
         use std::os::unix::fs::symlink;
 
         let site = temp_dir("symlinks");
         let outside = temp_dir("outside");
+        let link_root = temp_dir("link_root_parent").join("site-link");
         fs::write(outside.join("secret.html"), "<title>Secret</title><p>Outside</p>").unwrap();
         fs::write(site.join("index.html"), "<title>Root</title><p>Inside</p>").unwrap();
 
         symlink(&site, site.join("loop")).unwrap();
         symlink(&outside, site.join("escape")).unwrap();
         symlink(outside.join("secret.html"), site.join("linked.html")).unwrap();
+        symlink(&site, &link_root).unwrap();
 
+        // Root itself is a symlink (both without and with trailing slash) -> refused.
+        let err1 = collect_site_docs(&link_root, None, &[], true, MAX_FILE_BYTES).unwrap_err();
+        assert!(err1.to_string().contains("symbolic link"), "{err1}");
+        let with_slash = PathBuf::from(format!("{}/", link_root.display()));
+        let err2 = collect_site_docs(&with_slash, None, &[], true, MAX_FILE_BYTES).unwrap_err();
+        assert!(err2.to_string().contains("symbolic link"), "{err2}");
+
+        // Real root skips internal symlinks cleanly.
         let extracted = collect_site_docs(&site, None, &[], true, MAX_FILE_BYTES).unwrap();
         assert_eq!(extracted.pages, 1);
         assert_eq!(extracted.docs.len(), 1);
@@ -2358,6 +3127,7 @@ Second section with duplicate heading gets a unique slug.
 
         let _ = fs::remove_dir_all(&site);
         let _ = fs::remove_dir_all(&outside);
+        let _ = fs::remove_dir_all(link_root.parent().unwrap());
     }
 
     #[test]
@@ -2379,6 +3149,203 @@ Second section with duplicate heading gets a unique slug.
         assert!(!extracted.docs[0].body.contains("Header"));
 
         let _ = fs::remove_dir_all(&site);
+    }
+
+    #[test]
+    fn refuses_replacing_webapp_manifest_dir_even_with_force() {
+        let root = temp_dir("webapp_manifest");
+        let site = root.join("site");
+        let webapp = root.join("webapp");
+        fs::create_dir_all(&site).unwrap();
+        fs::create_dir_all(&webapp).unwrap();
+        fs::write(site.join("index.html"), "<title>Site</title><p>Hello</p>").unwrap();
+
+        let pwa_manifest = r#"{"name":"My Web App","short_name":"App","start_url":"/"}"#;
+        fs::write(webapp.join("manifest.json"), pwa_manifest).unwrap();
+
+        let opts = SiteOptions {
+            site_dir: site.clone(),
+            out_dir: Some(webapp.clone()),
+            base_url: None,
+            exclude: vec![],
+            language: StemmerMode::English,
+            sections: true,
+            force: true,
+            ndjson: None,
+            json: false,
+        };
+        let err = run(&opts).unwrap_err();
+        assert!(err.to_string().contains("TalonSearch index"), "{err}");
+        assert_eq!(fs::read_to_string(webapp.join("manifest.json")).unwrap(), pwa_manifest);
+
+        // Even a foreign manifest with a `generation` key is rejected because it has unknown keys.
+        let fake_gen = r#"{"name":"App","generation":1,"segments":[],"next_seg_id":1}"#;
+        fs::write(webapp.join("manifest.json"), fake_gen).unwrap();
+        assert!(run(&opts).is_err());
+        assert_eq!(fs::read_to_string(webapp.join("manifest.json")).unwrap(), fake_gen);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_ndjson_inside_out_without_touching_existing_or_creating_dirs() {
+        let root = temp_dir("overlap");
+        let site = root.join("site");
+        let fresh_out = root.join("fresh-idx");
+        let existing_out = root.join("existing-idx");
+        fs::create_dir_all(&site).unwrap();
+        fs::write(site.join("index.html"), "<title>Home</title><p>Hello</p>").unwrap();
+
+        // Build a real existing index first.
+        let base_opts = SiteOptions {
+            site_dir: site.clone(),
+            out_dir: Some(existing_out.clone()),
+            base_url: None,
+            exclude: vec![],
+            language: StemmerMode::English,
+            sections: true,
+            force: false,
+            ndjson: None,
+            json: false,
+        };
+        run(&base_opts).unwrap();
+        let before_manifest = fs::read(existing_out.join("manifest.json")).unwrap();
+
+        // Case 1: `--ndjson` targeting `manifest.json` inside existing `--out` with `--force`.
+        let bad_existing = SiteOptions {
+            force: true,
+            ndjson: Some(existing_out.join("manifest.json").display().to_string()),
+            ..base_opts.clone()
+        };
+        let err = run(&bad_existing).unwrap_err();
+        assert!(err.to_string().contains("--ndjson"), "{err}");
+        assert_eq!(fs::read(existing_out.join("manifest.json")).unwrap(), before_manifest);
+
+        // Case 2: `--ndjson` inside non-existent `--out` (with `..` indirection).
+        let indirect = fresh_out.join("sub").join("..").join("docs.ndjson");
+        let bad_fresh = SiteOptions {
+            out_dir: Some(fresh_out.clone()),
+            ndjson: Some(indirect.display().to_string()),
+            ..base_opts.clone()
+        };
+        let err = run(&bad_fresh).unwrap_err();
+        assert!(err.to_string().contains("--ndjson"), "{err}");
+        assert!(!fresh_out.exists(), "fresh --out directory must not be created");
+
+        // Case 3: Failing `--out` validation (existing without `--force`) must not write `--ndjson`.
+        let outside_ndjson = root.join("outside.ndjson");
+        let bad_unforced = SiteOptions {
+            force: false,
+            ndjson: Some(outside_ndjson.display().to_string()),
+            ..base_opts
+        };
+        assert!(run(&bad_unforced).is_err());
+        assert!(!outside_ndjson.exists(), "--ndjson must not be written when --out fails");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_mode_0700_on_empty_and_existing_output_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = temp_dir("mode0700");
+        let site = root.join("site");
+        let out = root.join("private-index");
+        fs::create_dir_all(&site).unwrap();
+        fs::create_dir_all(&out).unwrap();
+        fs::set_permissions(&out, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(site.join("index.html"), "<title>Private Docs</title><p>Secret</p>").unwrap();
+
+        let opts = SiteOptions {
+            site_dir: site.clone(),
+            out_dir: Some(out.clone()),
+            base_url: None,
+            exclude: vec![],
+            language: StemmerMode::English,
+            sections: true,
+            force: false,
+            ndjson: None,
+            json: false,
+        };
+        // First build into restricted empty mode-0700 dir; verify staging is also mode 0700.
+        let staged = StagedIndex::prepare(&out, StemmerMode::English, false).unwrap();
+        let rebuild_dir = staged.swap.as_ref().unwrap().rebuild.clone();
+        assert_eq!(fs::metadata(&rebuild_dir).unwrap().permissions().mode() & 0o777, 0o700);
+        staged.abort();
+
+        run(&opts).unwrap();
+        assert_eq!(fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o700);
+
+        // Forced rebuild into existing mode-0700 index keeps mode 0700 on both staging and final.
+        let staged2 = StagedIndex::prepare(&out, StemmerMode::English, true).unwrap();
+        let rebuild_dir2 = staged2.swap.as_ref().unwrap().rebuild.clone();
+        assert_eq!(fs::metadata(&rebuild_dir2).unwrap().permissions().mode() & 0o777, 0o700);
+        staged2.abort();
+
+        let forced = SiteOptions { force: true, ..opts };
+        run(&forced).unwrap();
+        assert_eq!(fs::metadata(&out).unwrap().permissions().mode() & 0o777, 0o700);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recovers_interrupted_rebuild_without_hiding_previous_index() {
+        let root = temp_dir("recovery");
+        let site = root.join("site");
+        let out = root.join("site-index");
+        fs::create_dir_all(&site).unwrap();
+        fs::write(site.join("index.html"), "<title>Original Page</title><p>First build</p>")
+            .unwrap();
+
+        let opts = SiteOptions {
+            site_dir: site.clone(),
+            out_dir: Some(out.clone()),
+            base_url: None,
+            exclude: vec![],
+            language: StemmerMode::English,
+            sections: true,
+            force: false,
+            ndjson: None,
+            json: false,
+        };
+        run(&opts).unwrap();
+
+        // Simulate a crash right after moving `out` -> `.site-index.previous`.
+        let swap = SwapPaths::for_out(&out).unwrap();
+        fs::rename(&out, &swap.prev).unwrap();
+        fs::create_dir_all(&swap.next).unwrap();
+
+        // Unforced run must restore the previous index and refuse to overwrite it.
+        fs::write(site.join("index.html"), "<title>Second Page</title><p>Second build</p>")
+            .unwrap();
+        let err = run(&opts).unwrap_err();
+        assert!(err.to_string().contains("--force"), "{err}");
+        assert!(out.join("manifest.json").exists());
+        assert!(!swap.prev.exists());
+        assert!(!swap.next.exists());
+
+        // Original document is still intact in the restored index.
+        let eng = TalonEngine::open(&out).unwrap();
+        let req = ParsedSearchRequest { query: "Original".to_owned(), ..Default::default() }
+            .into_search_request(eng.mapper())
+            .unwrap();
+        assert_eq!(eng.search(&req).unwrap().hits.len(), 1);
+        drop(eng);
+
+        // Forced run replaces cleanly.
+        let forced = SiteOptions { force: true, ..opts };
+        run(&forced).unwrap();
+        let eng2 = TalonEngine::open(&out).unwrap();
+        let req2 = ParsedSearchRequest { query: "Second".to_owned(), ..Default::default() }
+            .into_search_request(eng2.mapper())
+            .unwrap();
+        assert_eq!(eng2.search(&req2).unwrap().hits.len(), 1);
+        drop(eng2);
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
