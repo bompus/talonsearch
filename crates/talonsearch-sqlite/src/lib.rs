@@ -158,9 +158,8 @@ const TAG_OWN_NOT_NULL: u8 = b'V';
 const TAG_OWN_ORDER: u8 = b'S';
 const TAG_OWN_ORDER_DESC: u8 = b'D';
 const TAG_LIMIT: u8 = b'k';
-/// The rows to leave out here, and those that SQLite leaves out itself.
+/// The rows to leave out here.
 const TAG_OFFSET: u8 = b'p';
-const TAG_OFFSET_OF_SQLITE: u8 = b'P';
 
 /// What the arguments of `xFilter` are, from `xBestIndex`: a tag for each, and the place of its column.
 fn plan_text(args: &[(u8, usize)]) -> String {
@@ -174,9 +173,10 @@ fn read_plan(text: &[u8]) -> Vec<(u8, usize)> {
     text.as_chunks().0.iter().map(one).collect()
 }
 
-/// The parts of a `UNION ALL` share one OFFSET. Before this version, SQLite also gives it to a table that
-/// is only one of them.
-const SQLITE_KEEPS_SHARED_OFFSETS: c_int = 3_046_000;
+/// Before SQLite 3.46.0, `sqlite3WhereAddLimit` also gives LIMIT/OFFSET to a virtual table when a
+/// same-table comparison (such as `price >= in_stock`) is omitted from `aConstraint`, and gives a
+/// `UNION ALL`'s shared OFFSET to a leg that is only one part of it.
+const SQLITE_TRUSTS_LIMIT: c_int = 3_046_000;
 
 #[inline]
 unsafe fn api() -> Option<&'static sqlite3_api_routines> {
@@ -890,10 +890,12 @@ unsafe extern "C" fn x_best_index(vtab: *mut sqlite3_vtab, info: *mut sqlite3_in
             }
         }
 
-        // Only push LIMIT/OFFSET down when every WHERE constraint is enforced by us,
-        // ORDER BY is absent or natively satisfied, and we are not scanning for a single rowid
-        // inside a MATCH query. The order of an own column can take two searches.
-        let can_push_limit = all_where_omitted
+        // Only push LIMIT/OFFSET down when SQLite guarantees every WHERE term is in `aConstraint`
+        // (3.46.0+), every WHERE constraint is enforced by us, ORDER BY is absent or natively
+        // satisfied, and we are not scanning for a single rowid inside a MATCH query. The order of
+        // an own column can take two searches.
+        let can_push_limit = (a.libversion_number)() >= SQLITE_TRUSTS_LIMIT
+            && all_where_omitted
             && plan.len() == argc as usize
             && !has_rowid
             && (info.nOrderBy == 0 || info.orderByConsumed != 0);
@@ -909,9 +911,8 @@ unsafe extern "C" fn x_best_index(vtab: *mut sqlite3_vtab, info: *mut sqlite3_in
                 let usage = &mut *info.aConstraintUsage.offset(oi as isize);
                 argc += 1;
                 usage.argvIndex = argc;
-                let ours = (a.libversion_number)() >= SQLITE_KEEPS_SHARED_OFFSETS;
-                usage.omit = u8::from(ours);
-                plan.push((if ours { TAG_OFFSET } else { TAG_OFFSET_OF_SQLITE }, 0));
+                usage.omit = 1;
+                plan.push((TAG_OFFSET, 0));
             }
         }
 
@@ -1002,7 +1003,6 @@ unsafe extern "C" fn x_filter(
         let mut typed_words_first = None;
         let mut pushed_limit: Option<usize> = None;
         let mut pushed_offset: usize = 0;
-        let mut rows_sqlite_skips: usize = 0;
 
         // First pass: parse & intersect JSON `filter` predicates so explicit column predicates
         // always AND-intersect cleanly regardless of SQLite's constraint ordering.
@@ -1114,14 +1114,9 @@ unsafe extern "C" fn x_filter(
                         v => pushed_limit = usize::try_from(v).ok(),
                     }
                 }
-                TAG_OFFSET | TAG_OFFSET_OF_SQLITE => {
+                TAG_OFFSET => {
                     // A negative offset means none.
-                    let v = usize::try_from((a.value_int64)(val).max(0)).unwrap_or(usize::MAX);
-                    if tag == TAG_OFFSET {
-                        pushed_offset = v;
-                    } else {
-                        rows_sqlite_skips = v;
-                    }
+                    pushed_offset = usize::try_from((a.value_int64)(val).max(0)).unwrap_or(usize::MAX);
                 }
                 _ => {}
             }
@@ -1205,9 +1200,8 @@ unsafe extern "C" fn x_filter(
         // A lookup by row ID passes other hits on the way, and needs none of their documents.
         request.only_doc = rowid_lookup;
         request.need_scores = (idx_num & IDX_NEED_SCORES) != 0;
-        let limit = pushed_limit.map(|l| l.saturating_add(rows_sqlite_skips));
         request.offset = pushed_offset;
-        if let Err(e) = cur.search(vt, request, limit, own, order) {
+        if let Err(e) = cur.search(vt, request, pushed_limit, own, order) {
             set_vtab_err(a, cur.base.pVtab, &e.to_string());
             return SQLITE_ERROR;
         }

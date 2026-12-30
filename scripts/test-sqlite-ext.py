@@ -133,6 +133,19 @@ def check_own_fields(con: sqlite3.Connection, tmp: str) -> None:
             ]
         )()
 
+    # SQLite < 3.46 passes LIMIT to xBestIndex even when a same-table comparison is omitted from aConstraint.
+    same_table_sql = (
+        "SELECT {id}, title, price, brand, made_at, in_stock FROM {table} "
+        "WHERE {word} AND price >= in_stock ORDER BY {id} DESC LIMIT 7"
+    )
+    want_same = con.execute(
+        same_table_sql.format(id="id", table="plain", word="title LIKE '%mug%'")
+    ).fetchall()
+    got_same = con.execute(
+        same_table_sql.format(id="rowid", table="goods", word="goods MATCH 'mug'")
+    ).fetchall()
+    assert want_same and got_same == want_same, (got_same, want_same)
+
     found = 0
     for _ in range(3000):
         parts = [condition() for _ in range(rng.randrange(1, 4))]
@@ -609,7 +622,7 @@ def check_customers_of_others(con: sqlite3.Connection, tmp: str) -> None:
     con.execute(f"CREATE VIRTUAL TABLE ours USING talonsearch(path='{path}')")
     con.execute("CREATE TABLE theirs(id INTEGER PRIMARY KEY, shop INTEGER)")
     con.executemany("INSERT INTO theirs VALUES (?, ?)", enumerate([*sent, None]))
-    if sqlite3.sqlite_version_info >= (3, 38):
+    if sqlite3.sqlite_version_info >= (3, 46):
         for value in ("7", "'7'", "7.0"):
             plan = con.execute(f"EXPLAIN QUERY PLAN SELECT rowid FROM ours WHERE ours MATCH 'mug' AND shop = {value} LIMIT 2 OFFSET 1").fetchall()
             assert "k000" in str(plan), plan  # The index gets the limit.
