@@ -785,18 +785,35 @@ impl<'de> Deserialize<'de> for MultiIndexSearchItem {
     }
 }
 
-/// Parses the outer wrapper of an `msearch` body (`{"requests":[...]}` or `[...]`) into raw JSON
-/// item slices without buffering into `serde_json::Value`, preserving duplicate keys and exact
-/// numeric literals for per-item validation.
-fn raw_msearch_items(body: &[u8]) -> Result<Vec<&serde_json::value::RawValue>, serde_json::Error> {
+enum RawMsearchItems<'a> {
+    Items(Vec<&'a serde_json::value::RawValue>),
+    TooMany,
+}
+
+/// Parses the outer wrapper of an `msearch` body (`{"requests":[...]}` or `[...]`) into at most
+/// `MAX_MSEARCH_BATCH` raw JSON item slices without buffering into `serde_json::Value`. Stops
+/// immediately on item `MAX_MSEARCH_BATCH + 1` with `RawMsearchItems::TooMany` without reading the
+/// remainder of the array.
+fn raw_msearch_items(body: &[u8]) -> Result<RawMsearchItems<'_>, serde_json::Error> {
     use serde::Deserializer;
 
-    struct Items;
-    impl<'de> serde::de::Visitor<'de> for Items {
+    struct BoundedSeq<'a> {
+        too_many: &'a std::cell::Cell<bool>,
+    }
+
+    impl<'de> serde::de::DeserializeSeed<'de> for BoundedSeq<'_> {
+        type Value = Vec<&'de serde_json::value::RawValue>;
+
+        fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+            d.deserialize_seq(self)
+        }
+    }
+
+    impl<'de> serde::de::Visitor<'de> for BoundedSeq<'_> {
         type Value = Vec<&'de serde_json::value::RawValue>;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a JSON array or an object with `requests`")
+            f.write_str("a JSON array of search requests")
         }
 
         fn visit_seq<A: serde::de::SeqAccess<'de>>(
@@ -804,10 +821,36 @@ fn raw_msearch_items(body: &[u8]) -> Result<Vec<&serde_json::value::RawValue>, s
             mut seq: A,
         ) -> Result<Self::Value, A::Error> {
             let mut items = Vec::new();
-            while let Some(raw) = seq.next_element::<&'de serde_json::value::RawValue>()? {
+            loop {
+                if items.len() == MAX_MSEARCH_BATCH {
+                    if seq.next_element::<serde::de::IgnoredAny>()?.is_some() {
+                        self.too_many.set(true);
+                        return Err(serde::de::Error::custom("too many requests"));
+                    }
+                    break;
+                }
+                let Some(raw) = seq.next_element::<&'de serde_json::value::RawValue>()? else {
+                    break;
+                };
                 items.push(raw);
             }
             Ok(items)
+        }
+    }
+
+    struct Envelope<'a> {
+        too_many: &'a std::cell::Cell<bool>,
+    }
+
+    impl<'de> serde::de::Visitor<'de> for Envelope<'_> {
+        type Value = Vec<&'de serde_json::value::RawValue>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a JSON array or an object with `requests`")
+        }
+
+        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            BoundedSeq { too_many: self.too_many }.visit_seq(seq)
         }
 
         fn visit_map<A: serde::de::MapAccess<'de>>(
@@ -820,7 +863,7 @@ fn raw_msearch_items(body: &[u8]) -> Result<Vec<&serde_json::value::RawValue>, s
                     if requests.is_some() {
                         return Err(serde::de::Error::duplicate_field("requests"));
                     }
-                    requests = Some(map.next_value::<Vec<&'de serde_json::value::RawValue>>()?);
+                    requests = Some(map.next_value_seed(BoundedSeq { too_many: self.too_many })?);
                 } else {
                     return Err(serde::de::Error::unknown_field(&key, &["requests"]));
                 }
@@ -828,10 +871,17 @@ fn raw_msearch_items(body: &[u8]) -> Result<Vec<&serde_json::value::RawValue>, s
             requests.ok_or_else(|| serde::de::Error::missing_field("requests"))
         }
     }
+
+    let too_many = std::cell::Cell::new(false);
     let mut de = serde_json::Deserializer::from_slice(body);
-    let items = de.deserialize_any(Items)?;
-    de.end()?;
-    Ok(items)
+    match de.deserialize_any(Envelope { too_many: &too_many }) {
+        Ok(items) => {
+            de.end()?;
+            Ok(RawMsearchItems::Items(items))
+        }
+        Err(_) if too_many.get() => Ok(RawMsearchItems::TooMany),
+        Err(e) => Err(e),
+    }
 }
 
 fn msearch_items(v: &mut Value) -> impl Iterator<Item = (usize, &mut Value)> {
@@ -905,7 +955,12 @@ fn dispatch_heterogeneous_msearch(
         return refuse(reg);
     }
     let raw_items = match raw_msearch_items(body) {
-        Ok(items) => items,
+        Ok(RawMsearchItems::Items(items)) => items,
+        Ok(RawMsearchItems::TooMany) => {
+            let long = TooLong::Batch;
+            write_json_err(json_buf, long.code(), &long.to_string());
+            return refuse(reg);
+        }
         Err(e) => {
             let why = format!(
                 "invalid msearch JSON: {e}. Expected {{\"requests\":[...]}} or a JSON array"
@@ -914,11 +969,6 @@ fn dispatch_heterogeneous_msearch(
             return refuse(reg);
         }
     };
-    if raw_items.len() > MAX_MSEARCH_BATCH {
-        let long = TooLong::Batch;
-        write_json_err(json_buf, long.code(), &long.to_string());
-        return refuse(reg);
-    }
     let mut raw_reqs = Vec::with_capacity(raw_items.len());
     for (idx, raw) in raw_items.into_iter().enumerate() {
         match read_asked::<MultiIndexSearchItem>(raw.get().as_bytes()) {
@@ -994,22 +1044,19 @@ fn dispatch_heterogeneous_msearch(
         Ok(searches) => searches,
         Err(e) => return write_failed(json_buf, INDEX_DAMAGED, &e),
     };
-    let run = |(slot, req): &(usize, SearchRequest)| {
+    let run = |(idx, (slot, req)): (usize, &(usize, SearchRequest))| {
         let (name, eng, _) = &resolved[*slot];
-        reg.search_with(&searches[*slot], name, eng, req)
+        reg.search_with(&searches[*slot], name, eng, req).map_err(|e| (idx, e))
     };
-    let outcomes: Vec<std::io::Result<SearchResponse>> = if reqs.len() >= 4 {
-        reqs.par_iter().map(run).collect()
+    let results: Result<Vec<SearchResponse>, (usize, std::io::Error)> = if reqs.len() >= 4 {
+        reqs.par_iter().enumerate().map(run).collect()
     } else {
-        reqs.iter().map(run).collect()
+        reqs.iter().enumerate().map(run).collect()
     };
-    let mut results = Vec::with_capacity(outcomes.len());
-    for (idx, outcome) in outcomes.into_iter().enumerate() {
-        match outcome {
-            Ok(found) => results.push(found),
-            Err(e) => return write_msearch_unanswered(reg, json_buf, idx, &e),
-        }
-    }
+    let results = match results {
+        Ok(results) => results,
+        Err((idx, e)) => return write_msearch_unanswered(reg, json_buf, idx, &e),
+    };
     json_buf.extend_from_slice(b"{\"results\":[");
     for (i, (found, (slot, _))) in results.into_iter().zip(&reqs).enumerate() {
         if i > 0 {
@@ -4860,6 +4907,54 @@ mod tests {
             let msg = err["error"].as_str().unwrap();
             assert!(msg.starts_with("msearch requests[1]:"), "{err}");
             assert!(msg.contains("typed_words_first"), "{err}");
+        }
+
+        // Sequential batch short-circuits when item 0 fails: returns `msearch requests[0]` and
+        // leaves the second index's search count unchanged.
+        let product_search_counts = || -> Vec<String> {
+            metrics::prometheus(&reg)
+                .lines()
+                .filter(|l| l.starts_with(r#"talonsearch_search_seconds_count{index="products","#))
+                .map(str::to_owned)
+                .collect()
+        };
+        let counts_before = product_search_counts();
+        let fail_first = serde_json::to_vec(&serde_json::json!({
+            "requests": [
+                { "index": "articles", "q": "run", "typed_words_first": true },
+                { "index": "products", "q": "haus" }
+            ]
+        }))
+        .unwrap();
+        let (st, _, err) = ask("POST", "/msearch", "", &fail_first);
+        assert_eq!(st, "400 Bad Request", "{err}");
+        assert_eq!(err["code"], "invalid_query");
+        assert!(err["error"].as_str().unwrap().starts_with("msearch requests[0]:"), "{err}");
+        assert_eq!(product_search_counts(), counts_before);
+
+        // Exactly MAX_MSEARCH_BATCH (128) items succeed in both bare and wrapped forms.
+        let max_items = vec![serde_json::json!({ "index": "articles", "q": "run" }); 128];
+        for body in [
+            serde_json::to_vec(&max_items).unwrap(),
+            serde_json::to_vec(&serde_json::json!({ "requests": max_items })).unwrap(),
+        ] {
+            let (st, _, res) = ask("POST", "/msearch", "", &body);
+            assert_eq!(st, "200 OK", "{res}");
+            assert_eq!(res["results"].as_array().unwrap().len(), 128);
+        }
+
+        // Item 129 stops immediately with `batch_too_large` without reading a malformed tail,
+        // including when an out-of-range numeric literal makes `lists::look` stop early.
+        let rest_128 = vec![r#"{"index":"articles","q":"run"}"#; 128].join(",");
+        for truncated in [
+            format!(r#"[{{"index":"articles","q":"run","limit":1e500}},{rest_128}, !malformed"#),
+            format!(
+                r#"{{"requests":[{{"index":"articles","q":"run","limit":1e500}},{rest_128}, !malformed"#
+            ),
+        ] {
+            let (st, _, err) = ask("POST", "/msearch", "", truncated.as_bytes());
+            assert_eq!(st, "400 Bad Request", "{err}");
+            assert_eq!(err["code"], "batch_too_large", "{err}");
         }
 
         // Schema-invalid filter for target index returns 400 invalid_query naming msearch requests[i]
