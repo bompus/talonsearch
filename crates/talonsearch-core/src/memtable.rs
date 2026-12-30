@@ -482,6 +482,39 @@ impl<'a> L0Parts<'a> {
     fn live_df(&self, stem: &str) -> u32 {
         self.iter().map(|p| p.postings.get(stem).map_or(0, |list| p.live_df(list))).sum()
     }
+
+    /// Whether any live document has `stem` in `field_mask`.
+    fn has_live_in_field(&self, stem: &str, field_mask: FieldMask, ticks: &Ticks<'_>) -> bool {
+        for part in self.iter() {
+            let Some(plist) = part.postings.get(stem) else { continue };
+            let all_live = part.len() == part.docs.len();
+            let live = (!all_live).then(|| part.live());
+            for (i, p) in plist.iter().enumerate() {
+                ticks.turn(i);
+                if let Some(ref live) = live {
+                    if !live.has(p.local_idx()) {
+                        continue;
+                    }
+                }
+                let tf = p.packed_tf();
+                let matched = match field_mask {
+                    FieldMask::All => true,
+                    FieldMask::TitleAndCode => tf & 1 != 0,
+                    FieldMask::Title => tf & 2 != 0,
+                    FieldMask::Code => {
+                        tf & 1 != 0 && part.positions_of(p).iter().any(|&pos| field_mask.has(pos))
+                    }
+                    FieldMask::Body => {
+                        tf & 1 == 0 || part.positions_of(p).iter().any(|&pos| field_mask.has(pos))
+                    }
+                };
+                if matched {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 /// Which documents in memory a search leaves out.
@@ -2031,6 +2064,16 @@ impl L0Memtable {
         }
     }
 
+    /// Whether any live document in memory has `stem` in `field_mask`.
+    pub(crate) fn has_live_term(
+        &self,
+        stem: &str,
+        field_mask: FieldMask,
+        ticks: &Ticks<'_>,
+    ) -> bool {
+        !self.is_empty() && self.read().has_live_in_field(stem, field_mask, ticks)
+    }
+
     /// Whether any live document in memory has a word starting with `prefix` in `field_mask`.
     pub(crate) fn has_prefix(
         &self,
@@ -2047,7 +2090,7 @@ impl L0Memtable {
             for n in ticks.each(part.surfaces.with(&start, part.seen_words)) {
                 let in_field = !field_mask.is_title_or_code()
                     || part.surfaces.words[n].titled <= part.last_gone;
-                if in_field && tables.live_df(part.surfaces.stem(n)) > 0 {
+                if in_field && tables.has_live_in_field(part.surfaces.stem(n), field_mask, ticks) {
                     return true;
                 }
             }

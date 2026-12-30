@@ -1,17 +1,18 @@
-use super::cursor::ScoredMeta;
+use super::cursor::{PostingCursor, ScoredMeta};
 use super::has_work_for_threads;
 use super::many::{StemList, Weights};
 use super::CustomerRange;
 use crate::analyzer::{byte_edits_bounded, Analyzer};
 use crate::checked::stop;
 use crate::clock::{Clock, Stopped, Ticks, MOST_WORDS};
-use crate::codec::idf;
-use crate::dict::TermStringCache;
+use crate::codec::{idf, DecodedPosBlock};
+use crate::dict::{TermMeta, TermStringCache};
 use crate::doc::FieldMask;
 use crate::infix::Spelling;
 use crate::keyed::{KeyedMap, KeyedSet};
 use crate::memtable::L0Memtable;
-use crate::segment::MmapSegment;
+use crate::segment::{MmapSegment, SegmentTombstones};
+use bitpacking::{BitPacker, BitPacker4x};
 use memchr::memmem;
 use rayon::prelude::*;
 use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
@@ -668,7 +669,72 @@ fn resolve_prefix_tids(
     }
 }
 
-/// Whether `prefix` matches at least one exact/synonym stem or dictionary prefix in `parts`.
+/// Whether `tid` in `seg` has at least one non-tombstoned posting matching `field_mask`.
+fn has_live_term_in_seg(
+    seg: &MmapSegment,
+    ts: &SegmentTombstones,
+    tid: u32,
+    meta: TermMeta,
+    field_mask: FieldMask,
+    ticks: &Ticks<'_>,
+) -> bool {
+    if !in_fields(seg, tid, field_mask) {
+        return false;
+    }
+    if meta.is_pulsed() {
+        return !ts.contains(meta.pulsed_doc()) && field_mask.has(meta.pulsed_pos());
+    }
+    if ts.is_empty() {
+        return true;
+    }
+    let bp = BitPacker4x::new();
+    let mut cursor = PostingCursor::new(&seg.postings, ScoredMeta::with_global_idf(tid, meta, 1.0));
+    let mut pos_block = DecodedPosBlock::default();
+    let mut positions = Vec::new();
+    while !cursor.exhausted {
+        ticks.tick(1);
+        let doc = cursor.current_doc();
+        if !ts.contains(doc) {
+            let matched = match field_mask {
+                FieldMask::All => true,
+                FieldMask::TitleAndCode => cursor.current_packed_tf(bp) & 1 != 0,
+                FieldMask::Title => cursor.current_packed_tf(bp) & 2 != 0,
+                FieldMask::Code => {
+                    cursor.current_packed_tf(bp) & 1 != 0 && {
+                        cursor.current_positions(
+                            bp,
+                            &seg.positions,
+                            &mut pos_block,
+                            &mut positions,
+                            ticks,
+                        );
+                        positions.iter().any(|&p| field_mask.has(p))
+                    }
+                }
+                FieldMask::Body => {
+                    cursor.current_packed_tf(bp) & 1 == 0 || {
+                        cursor.current_positions(
+                            bp,
+                            &seg.positions,
+                            &mut pos_block,
+                            &mut positions,
+                            ticks,
+                        );
+                        positions.iter().any(|&p| field_mask.has(p))
+                    }
+                }
+            };
+            if matched {
+                return true;
+            }
+        }
+        cursor.next_doc(bp);
+    }
+    false
+}
+
+/// Whether `prefix` matches at least one live exact/synonym stem or dictionary prefix in `parts`
+/// within `field_mask`.
 pub(super) fn has_prefix_match(
     parts: &[super::Part<'_>],
     schema: &crate::schema::IndexSchema,
@@ -683,10 +749,13 @@ pub(super) fn has_prefix_match(
     let exact_stems = schema.synonyms.stems(&lower, analyzer);
     for stem in &exact_stems {
         if parts.iter().any(|p| {
-            p.l0.term_df(stem) > 0
+            let ticks = Ticks::new(p.clock);
+            p.l0.has_live_term(stem, field_mask, &ticks)
                 || p.segments.iter().zip(p.tombstones).any(|(seg, ts)| {
                     u64::from(seg.meta.doc_count) > ts.len()
-                        && seg.dict().lookup_term(stem).is_some()
+                        && seg.dict().lookup_term(stem).is_some_and(|(tid, meta)| {
+                            has_live_term_in_seg(seg, ts, tid, meta, field_mask, &ticks)
+                        })
                 })
         }) {
             return true;
@@ -702,12 +771,25 @@ pub(super) fn has_prefix_match(
                 continue;
             }
             let infix = seg.infix();
+            let mut seen_tids = KeyedSet::default();
             for block in infix.blocks_with_prefix(lower.as_bytes()) {
                 ticks.tick(4);
                 let mut found = false;
                 infix.for_each_in_block(block, lower.len()..usize::MAX, |word, spelling| {
                     if !found && word.starts_with(lower.as_bytes()) && is_in(field_mask, spelling) {
-                        found = true;
+                        let tid = spelling.term();
+                        if seen_tids.insert(tid)
+                            && has_live_term_in_seg(
+                                seg,
+                                ts,
+                                tid,
+                                seg.dict().term_meta(tid),
+                                field_mask,
+                                &ticks,
+                            )
+                        {
+                            found = true;
+                        }
                     }
                 });
                 if found {

@@ -1521,7 +1521,8 @@ fn prefix_last_term_falls_back_to_typos_when_prefix_matches_nothing() {
         assert_eq!(explicit_wild.did_you_mean, None, "flush={flush}");
         assert!(explicit_wild.similar_words.is_empty(), "flush={flush}");
 
-        // 5. `search_ids` with `prefix_last_term: true` + `allow_typos: true` also falls back.
+        // 5. `search_ids` and `first_hits` (`HitPages`) with `prefix_last_term: true` + `allow_typos: true`
+        //    also fall back identically to `search` / `search_unclamped`.
         let (ids_req, ids_limit) = serde_json::from_value::<IdsRequest>(serde_json::json!({
             "q": "Compund Mikroscope",
             "default_operator": "and",
@@ -1537,6 +1538,14 @@ fn prefix_last_term_falls_back_to_typos_when_prefix_matches_nothing() {
             ids.read_numbers(&mut got);
         }
         assert_eq!(got, vec![1], "flush={flush}");
+        let (paged_hits, _) = engine.first_hits(ids_req.clone(), None).unwrap();
+        let unclamped_hits = engine.search_unclamped(&ids_req).unwrap().hits;
+        assert_eq!(paged_hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![1], "flush={flush}");
+        assert_eq!(
+            paged_hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+            unclamped_hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+            "flush={flush}"
+        );
     }
 
     // 6. Multi-index `SeveralIndexes`: if another index HAS a prefix match for the tail, keep it as a
@@ -1563,6 +1572,120 @@ fn prefix_last_term_falls_back_to_typos_when_prefix_matches_nothing() {
     let res_b = both.search(&req_b_matches).unwrap();
     assert_eq!(res_b.hits.iter().map(|h| h.id).collect::<Vec<_>>(), vec![100]);
     assert_eq!(res_b.did_you_mean, None);
+
+    // 7. Field-scoped masks (`@title`, `@text`) respect `field_mask` on both exact stems and prefixes
+    //    across L0 and flushed segments.
+    let field_dir = temp_dir("prefix_last_term_field_mask");
+    let field_schema: IndexSchema = serde_json::from_value(serde_json::json!({
+        "fields": {
+            "id": "id",
+            "title": "title",
+            "code": "code",
+            "body": "text",
+        }
+    }))
+    .unwrap();
+    let field_eng = TalonEngine::open_or_create(&field_dir.0, field_schema).unwrap();
+    let mut field_docs: Vec<serde_json::Value> = (1..=35)
+        .map(|i| {
+            serde_json::json!({
+                "id": i,
+                "title": "Compound Microscope",
+                "code": "LAB-100",
+                "body": "Precision optical microscope",
+            })
+        })
+        .collect();
+    field_docs.push(serde_json::json!({
+        "id": 36,
+        "title": "Lab Notes",
+        "code": "mikroscopist",
+        "body": "mikroscope",
+    }));
+    field_docs.push(serde_json::json!({
+        "id": 37,
+        "title": "mikroscopes guide",
+        "code": "LAB-200",
+        "body": "general notes",
+    }));
+    let parsed_field: Vec<DocInput> = field_docs
+        .into_iter()
+        .map(|v| field_eng.mapper().read_doc(v.as_object().unwrap()).unwrap())
+        .collect();
+    field_eng.upsert_batch_live(parsed_field).unwrap();
+    for flush in [false, true] {
+        if flush {
+            field_eng.flush_l0(1).unwrap();
+        }
+        // `@title mikroscope`: doc 36 only has `mikroscope`/`mikroscopist` in body/code; doc 37 has
+        // `mikroscopist` in title so `@title mikroscope` must still match doc 37 as a live prefix.
+        let req_title_live = ParsedSearchRequest {
+            query: "@title mikroscope".into(),
+            prefix_last_term: true,
+            allow_typos: true,
+            suggest_spelling: true,
+            ..ParsedSearchRequest::default()
+        }
+        .into_search_request(field_eng.mapper())
+        .unwrap();
+        let res_title_live = field_eng.search(&req_title_live).unwrap();
+        assert_eq!(
+            res_title_live.hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+            vec![37],
+            "flush={flush}"
+        );
+    }
+    // Delete doc 37 without compacting: now neither L0 nor the flushed segment has a live `title` match
+    // for `mikroscope*` (doc 36 only has it in `code`/`body`), so `@title mikroscope` must demote!
+    field_eng.delete_live(37).unwrap();
+    let req_title_demoted = ParsedSearchRequest {
+        query: "@title mikroscope".into(),
+        prefix_last_term: true,
+        allow_typos: true,
+        suggest_spelling: true,
+        ..ParsedSearchRequest::default()
+    }
+    .into_search_request(field_eng.mapper())
+    .unwrap();
+    let res_title_demoted = field_eng.search(&req_title_demoted).unwrap();
+    assert_eq!(
+        res_title_demoted.total_hits, 35,
+        "deleted title prefix + body/code-only must demote"
+    );
+    assert!(res_title_demoted.similar_words.iter().any(|s| s.word == "mikroscope"));
+
+    // Now delete doc 36 too (without compacting) and verify `@title mikroscope`, `@text mikroscope`,
+    // and plain `mikroscope` all demote to typo/spelling fallback when the only flushed-segment doc
+    // is tombstoned.
+    field_eng.delete_live(36).unwrap();
+    for q in ["@title mikroscope", "@text mikroscope", "mikroscope"] {
+        let req = ParsedSearchRequest {
+            query: q.into(),
+            prefix_last_term: true,
+            allow_typos: true,
+            suggest_spelling: true,
+            need_exact_total: true,
+            ..ParsedSearchRequest::default()
+        }
+        .into_search_request(field_eng.mapper())
+        .unwrap();
+        let baseline_req = ParsedSearchRequest {
+            query: q.into(),
+            prefix_last_term: false,
+            allow_typos: true,
+            suggest_spelling: true,
+            need_exact_total: true,
+            ..ParsedSearchRequest::default()
+        }
+        .into_search_request(field_eng.mapper())
+        .unwrap();
+        let res = field_eng.search(&req).unwrap();
+        let baseline = field_eng.search(&baseline_req).unwrap();
+        assert_eq!(res.total_hits, 35, "q={q}: {res:?}");
+        assert_eq!(res.total_hits, baseline.total_hits, "q={q}");
+        assert_eq!(res.did_you_mean, baseline.did_you_mean, "q={q}");
+        assert!(res.similar_words.iter().any(|s| s.word == "mikroscope"), "q={q}");
+    }
     assert!(res_b.similar_words.is_empty(), "{:?}", res_b.similar_words);
 
     let req_neither = ParsedSearchRequest {

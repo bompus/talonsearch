@@ -120,11 +120,17 @@ fn with_near(
     clock: &Clock,
 ) -> io::Result<(SearchRequest, Found)> {
     typed::check(schema, &req)?;
+    let part = [all_of(snap, clock)];
+    let req = if req.allow_typos {
+        super::demote_dead_prefer_exact_prefixes(&part, schema, &req).unwrap_or(req)
+    } else {
+        req
+    };
     let req = simplified_with(&req, typed::is_on(schema, &req)).unwrap_or(req);
     if !req.allow_typos {
         return Ok((req, Found::default()));
     }
-    let mut near = near::find(&[all_of(snap, clock)], schema, &req)?;
+    let mut near = near::find(&part, schema, &req)?;
     Ok((near.apart.take().unwrap_or(req), near))
 }
 
