@@ -100,7 +100,10 @@ impl<'a> SeveralIndexes<'a> {
         }
         whole(|| {
             let use_private = req.include_private && self.schema().fields.has_private();
+            // Snapshot companion views before primary so upserted docs are always present in primary.
             let now = self.now(use_private)?;
+            let primary_now =
+                if use_private && req.include_docs { Some(self.now(false)?) } else { None };
             let keys = self.mapper().has_string_ids();
             let req = &*self.with_number(req);
             let want_docs = use_private && req.include_docs;
@@ -117,13 +120,21 @@ impl<'a> SeveralIndexes<'a> {
                 keys,
                 false,
             )?;
-            if want_docs {
+            if let Some(primaries) = primary_now {
+                let clock = req.clock();
+                let ticks = crate::clock::Ticks::new(&clock);
                 for hit in &mut found.hits {
+                    if req.only_doc.is_some_and(|only| hit.id != only) {
+                        continue;
+                    }
+                    clock.check_room();
+                    ticks.look();
                     if let Some(pos) =
                         hit.index.as_deref().and_then(|n| self.names.iter().position(|&k| k == n))
                     {
-                        hit.doc = self.engines[pos].get_doc(hit.id)?;
+                        hit.doc = crate::EngineCore::get_doc_in_snap(&primaries[pos], hit.id)?;
                     }
+                    clock.takes(|| hit.text_bytes());
                 }
             }
             found.include_private = req.include_private;

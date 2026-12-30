@@ -1255,6 +1255,8 @@ impl<'m, 'a> Reading<'m, 'a> {
             if !text.is_empty() {
                 self.texts[group as usize].push((at, text));
             }
+        } else if role.is_private {
+            text_of(name, &value, role.is_html)?;
         }
         let is_lost = if role.is_customer {
             // Without a customer it is 0 too.
@@ -1847,6 +1849,40 @@ mod tests {
         let written = serde_json::to_string(&Written(&mapper, &doc, true)).unwrap();
         assert!(written.starts_with(r#"{"id":3,"f0":2,"f1":1,"f2":1,"#));
         assert_eq!(mapper.value_of(&doc, "f63"), 1);
+    }
+
+    #[test]
+    fn private_fields_enforce_text_validation_on_ingest() {
+        let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+            "fields": {
+                "title": "title",
+                "internal_notes": "private",
+                "internal_html": "private html"
+            }
+        }))
+        .unwrap();
+        let mapper = DocMapper::new(&schema);
+        for field in ["internal_notes", "internal_html"] {
+            for bad in [
+                serde_json::json!({"id": 1, "title": "ok", field: {"vendor": "secret"}}),
+                serde_json::json!({"id": 1, "title": "ok", field: ["secret", {"a": 1}]}),
+            ] {
+                let err = mapper.read_doc(bad.as_object().unwrap()).unwrap_err();
+                assert!(err.contains("must be text, not an object"), "{field} {bad}: {err}");
+                let raw = serde_json::to_vec(&serde_json::json!([bad])).unwrap();
+                let err = mapper.parse_docs(&raw).unwrap_err();
+                assert!(err.contains("must be text, not an object"), "parse_docs {field}: {err}");
+            }
+        }
+        let ok_val = serde_json::json!({
+            "id": 1,
+            "title": "ok",
+            "internal_notes": ["note a", "note b"],
+            "internal_html": "<p>secret</p>"
+        });
+        let ok = mapper.read_doc(ok_val.as_object().unwrap()).unwrap();
+        let full = mapper.doc_with_private(&ok);
+        assert!(full.body.contains("note a") && full.body.contains("secret"));
     }
 
     /// Random lists with every word, and random documents.

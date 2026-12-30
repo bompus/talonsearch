@@ -636,6 +636,8 @@ impl EngineCore {
             next.push(name.clone(), None, Arc::clone(seg), ts);
         }
         self.commit_generation_locked(cur, next, &mut built, Some(tail))?;
+        let after = self.snap.load();
+        self.record_private_sync(after.generation, after.wal_offset);
         Ok(first)
     }
 
@@ -753,6 +755,8 @@ impl EngineCore {
             }
         }
         self.commit_generation_locked(&cur, next, &mut built, None)?;
+        let after = self.snap.load();
+        self.record_private_sync(after.generation, after.wal_offset);
         Ok(())
     }
 

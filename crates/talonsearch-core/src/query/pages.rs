@@ -37,6 +37,10 @@ const MOST_KEPT: usize = if cfg!(test) { 3_000 } else { 1 << 20 };
 /// The hits of a search after the pages that were read.
 pub struct HitPages {
     snap: Arc<EngineSnapshot>,
+    /// Primary snapshot for hydrating `hit.doc` when `req.include_private` runs on the companion view.
+    hydrate: Option<Arc<EngineSnapshot>>,
+    /// Companion full-view schema when searching `private` fields, otherwise `None` (use caller's schema).
+    priv_schema: Option<IndexSchema>,
     req: SearchRequest,
     /// The words near those of the search, which every page takes too.
     near: Found,
@@ -52,7 +56,10 @@ pub struct HitPages {
 /// One state of an index, for searches that belong together. As [`HitPages`], it keeps this state in memory and
 /// on disk.
 #[derive(Clone)]
-pub struct IndexState(pub(crate) Arc<EngineSnapshot>);
+pub struct IndexState {
+    pub(crate) primary: Arc<EngineSnapshot>,
+    pub(crate) private: Option<(Arc<EngineSnapshot>, IndexSchema)>,
+}
 
 impl fmt::Debug for IndexState {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -63,7 +70,7 @@ impl fmt::Debug for IndexState {
 impl IndexState {
     /// A document as it was then.
     pub fn get_doc(&self, id: u64) -> io::Result<Option<DocInput>> {
-        crate::whole(|| EngineCore::get_doc_in_snap(&self.0, id))
+        crate::whole(|| EngineCore::get_doc_in_snap(&self.primary, id))
     }
 
     /// Whether a document has more than one value in a field in `filters`, without a look at them. It can be one
@@ -72,7 +79,7 @@ impl IndexState {
         let in_segment = |seg: &Arc<MmapSegment>| {
             seg.meta.doc_count > 0 && seg.own().is_none_or(|own| own.has_several((name, kind)))
         };
-        self.0.segments.iter().any(in_segment) || self.0.l0.has_several((name, kind))
+        self.primary.segments.iter().any(in_segment) || self.primary.l0.has_several((name, kind))
     }
 }
 
@@ -123,7 +130,7 @@ fn with_near(
 
 impl HitPages {
     pub(crate) fn first(
-        IndexState(snap): IndexState,
+        state: IndexState,
         schema: &IndexSchema,
         req: SearchRequest,
         limit: Option<usize>,
@@ -131,22 +138,46 @@ impl HitPages {
         if limit == Some(0) {
             return Ok((Vec::new(), None));
         }
+        let (snap, hydrate, priv_schema) = match state.private {
+            Some((ps, pschema)) if req.include_private => (ps, Some(state.primary), Some(pschema)),
+            _ => (state.primary, None, None),
+        };
+        let eff_schema = priv_schema.as_ref().unwrap_or(schema);
         let clock = req.clock();
-        let (mut req, near) = with_near(&snap, schema, req, &clock)?;
+        let (mut req, near) = with_near(&snap, eff_schema, req, &clock)?;
         let largest = if req.include_docs && req.only_doc.is_none() { PAGE } else { LARGE_PAGE };
         req.limit = limit.map_or(FIRST_PAGE, |l| l.clamp(1, largest));
         let by_relevance = req.sort.is_empty() && req.sort_by == SortBy::Relevance;
         if req.need_scores && !by_relevance && has_score(&req.query) {
             let rest = Rest::none_yet();
             let (passed, size) = (req.offset, req.limit);
-            return Self { snap, req, near, passed, left: limit, size, rest }.next(schema);
+            return Self { snap, hydrate, priv_schema, req, near, passed, left: limit, size, rest }
+                .next(schema);
         }
         let mut hits = if req.offset > 0 && req.offset >= documents(&snap.segments, &snap.l0) {
             Vec::new()
+        } else if let Some(ref primary) = hydrate {
+            let inner = if req.include_docs {
+                SearchRequest { include_docs: false, ..req.clone() }
+            } else {
+                req.clone()
+            };
+            let mut found = execute_search_multi_inner(
+                all_of(&snap, &clock).with_near(&near),
+                eff_schema,
+                &inner,
+                false,
+                true,
+            )?
+            .hits;
+            if req.include_docs {
+                EngineCore::hydrate_private_hits_in(primary, &mut found, &req)?;
+            }
+            found
         } else {
             execute_search_multi_inner(
                 all_of(&snap, &clock).with_near(&near),
-                schema,
+                eff_schema,
                 &req,
                 false,
                 true,
@@ -172,7 +203,7 @@ impl HitPages {
         let rest = if by_id { Rest::After(after) } else { Rest::none_yet() };
         let passed = req.offset.saturating_add(read);
         let size = (read * 2).min(PAGE);
-        let pages = Self { snap, req, near, passed, left, size, rest };
+        let pages = Self { snap, hydrate, priv_schema, req, near, passed, left, size, rest };
         if hits.is_empty() {
             return pages.next(schema);
         }
@@ -181,16 +212,23 @@ impl HitPages {
 
     /// All hits in the order of what `key` reads from each and its document. Of the others only that is kept.
     pub(crate) fn by_key(
-        IndexState(snap): IndexState,
+        state: IndexState,
         schema: &IndexSchema,
         req: SearchRequest,
         key: &dyn Fn(&SearchHit) -> String,
         descending: bool,
     ) -> io::Result<(Vec<SearchHit>, Option<Self>)> {
+        let (snap, hydrate, priv_schema) = match state.private {
+            Some((ps, pschema)) if req.include_private => (ps, Some(state.primary), Some(pschema)),
+            _ => (state.primary, None, None),
+        };
+        let eff_schema = priv_schema.as_ref().unwrap_or(schema);
         let clock = req.clock();
-        let (req, near) = with_near(&snap, schema, req, &clock)?;
+        let (req, near) = with_near(&snap, eff_schema, req, &clock)?;
         let mut pages = Self {
             snap,
+            hydrate,
+            priv_schema,
             req,
             near,
             passed: 0,
@@ -199,8 +237,9 @@ impl HitPages {
             rest: Rest::none_yet(),
         };
         let mut keyed = Vec::new();
+        let key_schema = pages.priv_schema.clone().unwrap_or_else(|| schema.clone());
         loop {
-            let found = pages.take(MOST_KEPT, schema, &clock);
+            let found = pages.take(MOST_KEPT, &key_schema, &clock);
             if found.is_empty() {
                 break;
             }
@@ -208,7 +247,20 @@ impl HitPages {
             for page in found.chunks(PAGE) {
                 let (part, none) =
                     (all_of(&pages.snap, &clock).with_near(&pages.near), SearchedWords::none());
-                let hits = read_hits(part, schema, &pages.req, false, page, &none)?;
+                let hits = if let Some(ref primary) = pages.hydrate {
+                    let inner = if pages.req.include_docs {
+                        SearchRequest { include_docs: false, ..pages.req.clone() }
+                    } else {
+                        pages.req.clone()
+                    };
+                    let mut h = read_hits(part, &key_schema, &inner, false, page, &none)?;
+                    if pages.req.include_docs {
+                        EngineCore::hydrate_private_hits_in(primary, &mut h, &pages.req)?;
+                    }
+                    h
+                } else {
+                    read_hits(part, &key_schema, &pages.req, false, page, &none)?
+                };
                 keyed.extend(hits.iter().map(key).zip(page.iter().copied()));
             }
         }
@@ -234,9 +286,10 @@ impl HitPages {
         // Each page is a search of its own.
         let clock = self.req.clock();
         loop {
+            let eff_schema = self.priv_schema.as_ref().unwrap_or(schema).clone();
             let want = self.left.unwrap_or(self.size).min(self.size);
             self.size = (self.size * 2).min(PAGE);
-            let mut page = self.take(want, schema, &clock);
+            let mut page = self.take(want, &eff_schema, &clock);
             self.passed += page.len();
             if let Some(left) = &mut self.left {
                 *left -= page.len();
@@ -254,7 +307,7 @@ impl HitPages {
                     (all_of(&self.snap, &clock).with_near(&self.near), scored(&self.req));
                 let mut hits: Vec<_> = page.iter_mut().map(|hit| (0, hit)).collect();
                 read_scores(&[part], &mut hits, &|only, count| {
-                    rank_only(part, schema, &relevance, only, count)
+                    rank_only(part, &eff_schema, &relevance, only, count)
                 });
             }
             let none = SearchedWords::none();
@@ -263,7 +316,20 @@ impl HitPages {
                 _ => &none,
             };
             let part = all_of(&self.snap, &clock).with_near(&self.near);
-            let hits = read_hits(part, schema, &self.req, false, &page, words)?;
+            let hits = if let Some(ref primary) = self.hydrate {
+                let inner = if self.req.include_docs {
+                    SearchRequest { include_docs: false, ..self.req.clone() }
+                } else {
+                    self.req.clone()
+                };
+                let mut h = read_hits(part, &eff_schema, &inner, false, &page, words)?;
+                if self.req.include_docs {
+                    EngineCore::hydrate_private_hits_in(primary, &mut h, &self.req)?;
+                }
+                h
+            } else {
+                read_hits(part, &eff_schema, &self.req, false, &page, words)?
+            };
             let ended = ended || self.req.only_doc.is_some();
             return Ok((hits, (!ended).then_some(self)));
         }

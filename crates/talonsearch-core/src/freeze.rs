@@ -159,16 +159,32 @@ fn try_freeze(root: &Path, to: &Path) -> io::Result<Option<Frozen>> {
     // It is read twice more, and can be large.
     drop(log);
     let priv_src = root.join("private");
+    let mut priv_docs = None;
     if fs::symlink_metadata(&priv_src).is_ok_and(|m| m.is_dir())
         && priv_src.join("manifest.json").exists()
     {
         let priv_frozen = freeze(&priv_src, &to.join("private"))?;
+        priv_docs = Some(priv_frozen.documents);
         for f in priv_frozen.files {
             files.push(Path::new("private").join(f));
         }
+        let sync_src = priv_src.join(crate::PRIVATE_SYNC_FILE);
+        crate::own_file::check_regular_if_present(&sync_src)?;
+        if sync_src.exists() {
+            let sync_bytes = crate::own_file::read_regular(&sync_src)?;
+            fs::write(to.join("private").join(crate::PRIVATE_SYNC_FILE), sync_bytes)?;
+            files.push(Path::new("private").join(crate::PRIVATE_SYNC_FILE));
+        }
         files.sort_unstable();
+        // Re-check primary after freezing `private/` so both snapshots come from one quiet moment.
+        if read_manifest(root)? != read || published(root) != before {
+            return Ok(None);
+        }
     }
     let documents = inspect(to)?.documents;
+    if priv_docs.is_some_and(|n| n != documents) {
+        return Ok(None);
+    }
     Ok(Some(Frozen { generation: manifest.generation, documents, files }))
 }
 
@@ -183,12 +199,21 @@ pub struct Contents {
 /// Opens every segment and reads the log, all of which must be whole. Leaves a `state.shm`, which
 /// readers need.
 pub fn inspect(frozen: &Path) -> io::Result<Contents> {
-    let priv_dir = frozen.join("private");
-    if fs::symlink_metadata(&priv_dir).is_ok_and(|m| m.is_dir())
-        && priv_dir.join("manifest.json").exists()
-    {
-        let _ = inspect(&priv_dir)?;
-    }
+    let schema_check = EngineCore::read_schema(frozen)?;
+    let priv_docs = if schema_check.fields.has_private() {
+        let priv_dir = frozen.join("private");
+        if !fs::symlink_metadata(&priv_dir).is_ok_and(|m| m.is_dir())
+            || !priv_dir.join("manifest.json").exists()
+        {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "private companion index is missing from frozen copy",
+            ));
+        }
+        Some(inspect(&priv_dir)?.documents)
+    } else {
+        None
+    };
     let generation = EngineCore::read_manifest(frozen)?.generation;
     let log = crate::own_file::read_regular(&frozen.join("l0.wal"))?;
     let length = log.len() as u64;
@@ -203,6 +228,12 @@ pub fn inspect(frozen: &Path) -> io::Result<Contents> {
     let segments = &opened.snap.load().segments;
     segments.iter().try_for_each(|segment| segment.check_own())?;
     let (documents, schema) = (opened.sizes().documents, opened.schema().clone());
+    if priv_docs.is_some_and(|n| n != documents) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "private companion index document count does not match primary",
+        ));
+    }
     Ok(Contents { generation, documents, schema })
 }
 

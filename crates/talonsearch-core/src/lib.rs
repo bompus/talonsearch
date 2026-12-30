@@ -391,10 +391,33 @@ pub fn is_index_file(name: &str) -> bool {
         || is_tombstone_name(whole)
 }
 
+/// File inside `private/` recording the primary `(generation, wal_offset)` that the companion index
+/// has been synced up to. Any mismatch on reopen triggers a clean rebuild of `private/` from primary.
+pub(crate) const PRIVATE_SYNC_FILE: &str = "primary.sync";
+
+fn read_private_sync(priv_dir: &Path) -> Option<(u64, u64)> {
+    let bytes = own_file::read_regular(&priv_dir.join(PRIVATE_SYNC_FILE)).ok()?;
+    let arr: [u8; 16] = bytes.try_into().ok()?;
+    Some((
+        u64::from_le_bytes(arr[..8].try_into().ok()?),
+        u64::from_le_bytes(arr[8..].try_into().ok()?),
+    ))
+}
+
+fn write_private_sync(priv_dir: &Path, generation: u64, wal_offset: u64) -> std::io::Result<()> {
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&generation.to_le_bytes());
+    bytes[8..].copy_from_slice(&wal_offset.to_le_bytes());
+    fs::write(priv_dir.join(PRIVATE_SYNC_FILE), bytes)
+}
+
 /// `true` when `name`, with `/` between its parts, is a file of an index: one at the top of its
 /// directory, or one in a segment.
 pub fn is_file_of_index(name: &str) -> bool {
     if let Some(rest) = name.strip_prefix("private/") {
+        if rest == PRIVATE_SYNC_FILE || rest == "primary.sync.tmp" {
+            return true;
+        }
         return !rest.starts_with("private/") && is_file_of_index(rest);
     }
     match name.split_once('/') {
@@ -422,6 +445,12 @@ fn foreign_file_inner(
             if let Some(found) = foreign_file_inner(&e.path(), partial, false)? {
                 return Ok(Some(found));
             }
+            continue;
+        }
+        if !allow_private
+            && matches!(name, PRIVATE_SYNC_FILE | "primary.sync.tmp")
+            && !e.file_type()?.is_dir()
+        {
             continue;
         }
         let segment = is_segment_name(name);
@@ -767,8 +796,14 @@ impl TalonEngine {
 
     /// An empty index that lives in memory only, for WebAssembly, which has no files. Its documents stay in
     /// the table for new ones, and score as they do there.
-    #[cfg(target_family = "wasm")]
+    #[cfg(any(target_family = "wasm", test))]
     pub fn in_memory(schema: IndexSchema) -> std::io::Result<Self> {
+        let id_key = DocMapper::new(&schema).id_key();
+        Self::in_memory_with_key(schema, id_key)
+    }
+
+    #[cfg(any(target_family = "wasm", test))]
+    fn in_memory_with_key(schema: IndexSchema, id_key: Option<IdKey>) -> std::io::Result<Self> {
         let meta = aggregate_meta(&[], &[]);
         let (l0, _, wal_offset) = L0Memtable::open_with_mode(None, true, 0, &schema, meta.avgdl())?;
         let snapshot = EngineSnapshot {
@@ -781,13 +816,13 @@ impl TalonEngine {
             meta,
         };
         let private = if schema.fields.has_private() {
-            Some(Box::new(Self::in_memory(schema.full_view())?))
+            Some(Box::new(Self::in_memory_with_key(schema.full_view(), id_key)?))
         } else {
             None
         };
         let core = Arc::new_cyclic(|me| EngineCore {
             root_dir: PathBuf::new(),
-            mapper: Arc::new(DocMapper::new(&schema)),
+            mapper: Arc::new(DocMapper::with_key(&schema, id_key)),
             sync: Mutex::new(None),
             schema,
             snap: ArcSwap::from_pointee(snapshot),
@@ -1031,12 +1066,14 @@ impl TalonEngine {
         let next_seg_id = manifest.effective_next_seg_id();
         let private = if schema.fields.has_private() {
             let primary_docs = EngineCore::sizes_of(&snapshot).documents;
+            let primary_version = (snapshot.generation, snapshot.wal_offset);
             Some(Box::new(Self::open_or_build_private(
                 root_dir,
                 &schema,
                 &mapper,
                 manifest.id_key,
                 primary_docs,
+                primary_version,
                 writable,
             )?))
         } else {
@@ -1074,6 +1111,7 @@ impl TalonEngine {
         mapper: &DocMapper,
         id_key: Option<IdKey>,
         primary_docs: usize,
+        primary_version: (u64, u64),
         writable: bool,
     ) -> std::io::Result<Self> {
         let priv_dir = root_dir.join("private");
@@ -1085,29 +1123,30 @@ impl TalonEngine {
             if let Ok(existing) = Self::open(&priv_dir) {
                 if existing.schema().differs_in(&full_schema).is_none()
                     && existing.sizes().documents == primary_docs
+                    && read_private_sync(&priv_dir) == Some(primary_version)
                 {
                     return Ok(existing);
                 }
             }
             let _ = delete_index(&priv_dir);
         }
-        if primary_docs == 0 {
-            return Self::create_with_key(&priv_dir, full_schema, id_key);
-        }
         let eng = Self::create_with_key(&priv_dir, full_schema, id_key)?;
-        let stored = StoredDocs::open(root_dir)?;
-        let mut batch = Vec::with_capacity(4096);
-        stored.each(|doc| {
-            let doc = doc?;
-            batch.push(mapper.doc_with_private(&doc));
-            if batch.len() >= 4096 {
-                eng.upsert_batch_live(std::mem::take(&mut batch))?;
+        if primary_docs > 0 {
+            let stored = StoredDocs::open(root_dir)?;
+            let mut batch = Vec::with_capacity(4096);
+            stored.each(|doc| {
+                let doc = doc?;
+                batch.push(mapper.doc_with_private(&doc));
+                if batch.len() >= 4096 {
+                    eng.upsert_batch_live(std::mem::take(&mut batch))?;
+                }
+                Ok(())
+            })?;
+            if !batch.is_empty() {
+                eng.upsert_batch_live(batch)?;
             }
-            Ok(())
-        })?;
-        if !batch.is_empty() {
-            eng.upsert_batch_live(batch)?;
         }
+        write_private_sync(&priv_dir, primary_version.0, primary_version.1)?;
         Ok(eng)
     }
 
@@ -1366,8 +1405,21 @@ impl EngineCore {
         self.snap.load_full().l0.sync_wal()?;
         if let Some(priv_eng) = &self.private {
             priv_eng.sync_wal()?;
+            if !self.root_dir.as_os_str().is_empty() {
+                let s = self.snap.load();
+                let mut bytes = [0u8; 16];
+                bytes[..8].copy_from_slice(&s.generation.to_le_bytes());
+                bytes[8..].copy_from_slice(&s.wal_offset.to_le_bytes());
+                write_atomic_durable(&self.root_dir.join("private"), PRIVATE_SYNC_FILE, &bytes)?;
+            }
         }
         Ok(())
+    }
+
+    pub(crate) fn record_private_sync(&self, generation: u64, wal_offset: u64) {
+        if self.private.is_some() && !self.root_dir.as_os_str().is_empty() {
+            let _ = write_private_sync(&self.root_dir.join("private"), generation, wal_offset);
+        }
     }
 
     /// Translator between the caller's field names and the engine's.
@@ -1663,17 +1715,18 @@ impl EngineCore {
             .private
             .as_ref()
             .map(|_| docs.iter().map(|d| self.mapper.doc_with_private(d)).collect());
-        // Once all documents are known to be right. It also looks again whether the index has failed or
-        // closed while the caller waited for the lock.
-        let new_off = cur.l0.insert_batch(docs, gone, &self.schema, || {
-            self.before_write()?;
-            if let (Some(priv_eng), Some(priv_docs)) = (&self.private, priv_docs) {
-                priv_eng.write_batch_live(priv_docs, gone)?;
-            }
-            Ok(())
-        })?;
+        // Write primary first so upserted documents are always present in primary before `private/`
+        // can return them, and a failed primary write never commits into `private/`.
+        let new_off = cur.l0.insert_batch(docs, gone, &self.schema, || self.before_write())?;
         ids.extend(gone);
         self.publish_wal_mutation(&cur, new_off, &ids);
+        if let (Some(priv_eng), Some(priv_docs)) = (&self.private, priv_docs) {
+            if let Err(e) = priv_eng.write_batch_live(priv_docs, gone) {
+                self.half_published.store(true, Ordering::Release);
+                return Err(e);
+            }
+            self.record_private_sync(cur.generation, new_off);
+        }
         self.flush_soon_if_full();
         self.sync_note_written(&ids[..count]);
         Ok(count)
@@ -1699,11 +1752,22 @@ impl EngineCore {
     fn delete_batch_locked(&self, doc_ids: &[u64]) -> std::io::Result<usize> {
         self.before_write()?;
         let cur = self.snap.load();
+        // Delete from `private/` before primary so a concurrent `include_private` search cannot
+        // match an already-deleted ID and hydrate `None` from primary.
         if let Some(priv_eng) = &self.private {
             priv_eng.delete_batch_live(doc_ids)?;
         }
-        let new_off = cur.l0.delete_batch(doc_ids)?;
+        let new_off = match cur.l0.delete_batch(doc_ids) {
+            Ok(off) => off,
+            Err(e) => {
+                if self.private.is_some() {
+                    self.half_published.store(true, Ordering::Release);
+                }
+                return Err(e);
+            }
+        };
         self.publish_wal_mutation(&cur, new_off, doc_ids);
+        self.record_private_sync(cur.generation, new_off);
         self.flush_soon_if_full();
         Ok(doc_ids.len())
     }
@@ -1923,12 +1987,17 @@ impl EngineCore {
 
         next.push(seg_name, None, new_seg, SegmentTombstones::empty());
         self.before_write()?;
+        self.commit_generation_locked(&cur, next, &mut built, None)?;
         if let Some(priv_eng) = &self.private {
             let priv_docs: Vec<DocInput> =
                 docs.iter().map(|d| self.mapper.doc_with_private(d)).collect();
-            priv_eng.ingest_segment_from_docs(&priv_docs, num_threads)?;
+            if let Err(e) = priv_eng.ingest_segment_from_docs(&priv_docs, num_threads) {
+                self.half_published.store(true, Ordering::Release);
+                return Err(e);
+            }
+            let after = self.snap.load();
+            self.record_private_sync(after.generation, after.wal_offset);
         }
-        self.commit_generation_locked(&cur, next, &mut built, None)?;
         self.sync_note_written(docs.iter().map(|d| &d.id));
         Ok(meta)
     }
@@ -1944,16 +2013,40 @@ impl EngineCore {
         self
     }
 
-    /// Hydrates `hit.doc` from the primary index so private fields and original public text fields
-    /// stay exact (not concatenated from the companion index's `body`).
-    fn hydrate_private_hits(&self, hits: &mut [SearchHit]) -> std::io::Result<()> {
-        if hits.is_empty() {
+    /// Hydrates `hit.doc` from `snap` while enforcing `req`'s byte budget (`Deadline::most_bytes`),
+    /// timeout, and `req.only_doc` filter — matching `query::read_hits`.
+    pub(crate) fn hydrate_private_hits_in(
+        snap: &EngineSnapshot,
+        hits: &mut [SearchHit],
+        req: &SearchRequest,
+    ) -> std::io::Result<()> {
+        if hits.is_empty() || !req.include_docs {
             return Ok(());
         }
-        let ids: Vec<u64> = hits.iter().map(|h| h.id).collect();
-        let docs = self.get_docs(&ids)?;
-        for (hit, doc) in hits.iter_mut().zip(docs) {
-            hit.doc = doc;
+        let clock = req.clock();
+        let ticks = crate::clock::Ticks::new(&clock);
+        let mut order: Vec<(Option<(usize, u32)>, usize)> = Vec::with_capacity(hits.len());
+        for (i, hit) in hits.iter().enumerate() {
+            if req.only_doc.is_some_and(|only| hit.id != only) {
+                continue;
+            }
+            let place = if snap.l0.get_doc(hit.id).is_some() {
+                None
+            } else {
+                Self::find_in_segments(snap, hit.id)
+            };
+            order.push((place, i));
+        }
+        // Sort segment reads by (seg_idx, internal_id) so each zstd block is unpacked once.
+        order.sort_unstable_by_key(|&(place, _)| place);
+        for (place, i) in order {
+            clock.check_room();
+            ticks.look();
+            hits[i].doc = match place {
+                None => snap.l0.get_doc(hits[i].id),
+                Some((seg, internal)) => Some(snap.segments[seg].get_doc_by_internal_id(internal)?),
+            };
+            clock.takes(|| hits[i].text_bytes());
         }
         Ok(())
     }
@@ -1967,7 +2060,9 @@ impl EngineCore {
                     let mut resp = if req.include_docs {
                         let inner = SearchRequest { include_docs: false, ..req.clone() };
                         let mut found = priv_eng.search(&inner)?;
-                        self.hydrate_private_hits(&mut found.hits)?;
+                        self.maybe_refresh_reader()?;
+                        let s = self.snap.load();
+                        Self::hydrate_private_hits_in(&s, &mut found.hits, req)?;
                         found
                     } else {
                         priv_eng.search(req)?
@@ -1992,15 +2087,16 @@ impl EngineCore {
         &self,
     ) -> std::io::Result<impl Fn(&SearchRequest) -> std::io::Result<SearchResponse> + Sync + '_>
     {
+        // Snapshot `private/` before primary so upserted docs are always present in primary.
         whole(|| {
-            self.maybe_refresh_reader()?;
             if let Some(priv_eng) = &self.private {
                 priv_eng.maybe_refresh_reader()?;
             }
+            self.maybe_refresh_reader()?;
             Ok(())
         })?;
-        let s = self.snap.load_full();
         let priv_snap = self.private.as_ref().map(|p| (p.snap.load_full(), &p.schema));
+        let s = self.snap.load_full();
         let keys = self.mapper.has_string_ids();
         Ok(move |req: &SearchRequest| {
             whole(|| {
@@ -2016,9 +2112,7 @@ impl EngineCore {
                                 &inner,
                                 keys,
                             )?;
-                            for hit in &mut found.hits {
-                                hit.doc = Self::get_doc_in_snap(&s, hit.id)?;
-                            }
+                            Self::hydrate_private_hits_in(&s, &mut found.hits, req)?;
                             found
                         } else {
                             execute_search_multi(
@@ -2056,7 +2150,9 @@ impl EngineCore {
                     let mut resp = if req.include_docs {
                         let inner = SearchRequest { include_docs: false, ..req.clone() };
                         let mut found = priv_eng.search_unclamped(&inner)?;
-                        self.hydrate_private_hits(&mut found.hits)?;
+                        self.maybe_refresh_reader()?;
+                        let s = self.snap.load();
+                        Self::hydrate_private_hits_in(&s, &mut found.hits, req)?;
                         found
                     } else {
                         priv_eng.search_unclamped(req)?
@@ -2118,8 +2214,15 @@ impl EngineCore {
 
     /// The index as it is now.
     pub fn state(&self) -> std::io::Result<IndexState> {
+        // Snapshot `private/` before primary so upserted docs are always present in primary.
+        let private = if let Some(priv_eng) = &self.private {
+            whole(|| priv_eng.maybe_refresh_reader())?;
+            Some((priv_eng.snap.load_full(), priv_eng.schema.clone()))
+        } else {
+            None
+        };
         whole(|| self.maybe_refresh_reader())?;
-        Ok(IndexState(self.snap.load_full()))
+        Ok(IndexState { primary: self.snap.load_full(), private })
     }
 
     /// Finds the IDs of all documents that `req` matches, `limit` of them at most when there is one. They
@@ -4411,5 +4514,81 @@ mod tests {
             assert!(load(&wrong).is_err(), "byte {at}");
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn in_memory_private_fields_share_id_key_for_text_ids() {
+        let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+            "fields": { "slug": "text_id", "title": "title", "notes": "private" }
+        }))
+        .unwrap();
+        let eng = TalonEngine::in_memory(schema).unwrap();
+        let docs = eng
+            .mapper()
+            .parse_docs(br#"[{"slug":"item-1","title":"Widget","notes":"secretneedle"}]"#)
+            .unwrap();
+        eng.upsert_batch_live(docs).unwrap();
+        let pub_req = SearchRequest {
+            query: QueryKind::Terms {
+                terms: vec!["secretneedle".into()],
+                require_all: true,
+                field_mask: FieldMask::All,
+                highlight: false,
+            },
+            include_docs: true,
+            ..Default::default()
+        };
+        assert!(eng.search(&pub_req).unwrap().hits.is_empty());
+        let priv_req = SearchRequest { include_private: true, ..pub_req };
+        let resp = eng.search(&priv_req).unwrap();
+        assert_eq!(resp.hits.len(), 1);
+        assert_eq!(resp.hits[0].key.as_deref(), Some("item-1"));
+        assert_eq!(resp.hits[0].doc.as_ref().unwrap().title, "Widget");
+    }
+
+    #[test]
+    fn private_companion_rebuilds_on_reopen_after_primary_sync_mismatch() {
+        let dir = std::env::temp_dir().join(format!("talon_priv_sync_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+            "fields": { "title": "title", "notes": "private" }
+        }))
+        .unwrap();
+        let eng = TalonEngine::create_empty(&dir, schema).unwrap();
+        let d1 =
+            eng.mapper().parse_docs(br#"[{"id":1,"title":"Item","notes":"oldsecret"}]"#).unwrap();
+        eng.upsert_batch_live(d1).unwrap();
+        let old_ver = eng.version();
+        let d1_new =
+            eng.mapper().parse_docs(br#"[{"id":1,"title":"Item","notes":"newsecret"}]"#).unwrap();
+        eng.upsert_batch_live(d1_new).unwrap();
+        // Simulate a stale `private/` from before the in-place update (same doc count = 1,
+        // different content and older primary.sync stamp).
+        let stale_doc = eng.mapper().doc_with_private(
+            &eng.mapper().parse_docs(br#"[{"id":1,"title":"Item","notes":"oldsecret"}]"#).unwrap()
+                [0],
+        );
+        eng.private.as_ref().unwrap().upsert_live(stale_doc).unwrap();
+        write_private_sync(&dir.join("private"), old_ver.0, old_ver.1).unwrap();
+        drop(eng);
+
+        let reopened = TalonEngine::open(&dir).unwrap();
+        let find = |word: &str| {
+            let req = SearchRequest {
+                query: QueryKind::Terms {
+                    terms: vec![word.into()],
+                    require_all: true,
+                    field_mask: FieldMask::All,
+                    highlight: false,
+                },
+                include_private: true,
+                ..Default::default()
+            };
+            reopened.search(&req).unwrap().hits.len()
+        };
+        assert_eq!(find("newsecret"), 1, "reopen must rebuild private/ on primary.sync mismatch");
+        assert_eq!(find("oldsecret"), 0, "stale private content must not survive reopen");
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

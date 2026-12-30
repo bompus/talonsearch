@@ -1612,7 +1612,7 @@ fn private_text_fields_stay_isolated_unless_opted_in() {
 
     // 8. SeveralIndexes respects include_private on search and complete.
     let dir2 = temp_dir("private_text_fields_b");
-    let eng2 = TalonEngine::create_empty(&dir2.0, schema).unwrap();
+    let eng2 = TalonEngine::create_empty(&dir2.0, schema.clone()).unwrap();
     let many = SeveralIndexes::new(vec![("a", &engine), ("b", &eng2)]).unwrap();
     let req_pub: SearchBody =
         serde_json::from_value(serde_json::json!({ "q": "secretalpha" })).unwrap();
@@ -1650,4 +1650,141 @@ fn private_text_fields_stay_isolated_unless_opted_in() {
         .unwrap()
         .hits
         .is_empty());
+
+    // 11. `first_hits` / `next_hits` honor `include_private: true` and hydrate primary+private docs.
+    let page_dir = temp_dir("private_text_fields_pages");
+    let page_eng = TalonEngine::create_empty(&page_dir.0, schema.clone()).unwrap();
+    let page_docs = page_eng
+        .mapper()
+        .parse_docs(
+            serde_json::to_vec(&serde_json::json!([
+                {"id": 1, "name": "One", "notes": "pub one", "internal_notes": "privtoken alpha"},
+                {"id": 2, "name": "Two", "notes": "pub two", "internal_notes": "privtoken beta"},
+                {"id": 3, "name": "Three", "notes": "pub three", "internal_notes": "privtoken gamma"}
+            ]))
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap();
+    page_eng.upsert_batch_live(page_docs).unwrap();
+    let priv_page_req = SearchRequest {
+        query: QueryKind::Terms {
+            terms: vec!["privtoken".into()],
+            require_all: true,
+            field_mask: FieldMask::All,
+            highlight: false,
+        },
+        include_docs: true,
+        include_private: true,
+        ..Default::default()
+    };
+    let (mut all_paged, mut next) = page_eng.first_hits(priv_page_req.clone(), Some(2)).unwrap();
+    while let Some(pages) = next {
+        let (more, rest) = page_eng.next_hits(pages).unwrap();
+        all_paged.extend(more);
+        next = rest;
+    }
+    assert_eq!(all_paged.len(), 2);
+    for h in &all_paged {
+        let d = h.doc.as_ref().expect("hydrated doc");
+        assert!(d.body.starts_with("pub "), "primary body must stay intact: {}", d.body);
+        assert!(d.extra.contains("privtoken"), "private field must be present: {}", d.extra);
+    }
+    let (all_three, _) = page_eng.first_hits(priv_page_req, None).unwrap();
+    assert_eq!(all_three.len(), 3);
+
+    // 12. `Deadline::with_most_bytes` is enforced during private `include_docs` hydration across
+    //     `search`, `search_now`, `search_unclamped`, and `SeveralIndexes::search`.
+    let big_dir = temp_dir("private_text_fields_budget");
+    let big_eng = TalonEngine::create_empty(&big_dir.0, schema.clone()).unwrap();
+    let pad = "x".repeat(4_096);
+    let big_docs = big_eng
+        .mapper()
+        .parse_docs(
+            serde_json::to_vec(&serde_json::json!([
+                {"id": 1, "name": "Big 1", "notes": pad, "internal_notes": "budgetneedle"},
+                {"id": 2, "name": "Big 2", "notes": pad, "internal_notes": "budgetneedle"},
+                {"id": 3, "name": "Big 3", "notes": pad, "internal_notes": "budgetneedle"}
+            ]))
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap();
+    big_eng.upsert_batch_live(big_docs).unwrap();
+    let budgeted_req = || SearchRequest {
+        query: QueryKind::Terms {
+            terms: vec!["budgetneedle".into()],
+            require_all: true,
+            field_mask: FieldMask::All,
+            highlight: false,
+        },
+        include_docs: true,
+        include_private: true,
+        deadline: Some(talonsearch_core::Deadline::after(2_000).with_most_bytes(4_096)),
+        ..Default::default()
+    };
+    let err = big_eng.search(&budgeted_req()).unwrap_err();
+    assert!(talonsearch_core::is_answer_too_large(&err), "search: {err}");
+    let err = big_eng.search_unclamped(&budgeted_req()).unwrap_err();
+    assert!(talonsearch_core::is_answer_too_large(&err), "search_unclamped: {err}");
+    let now_fn = big_eng.search_now().unwrap();
+    let err = now_fn(&budgeted_req()).unwrap_err();
+    assert!(talonsearch_core::is_answer_too_large(&err), "search_now: {err}");
+    let many_big = SeveralIndexes::new(vec![("big", &big_eng)]).unwrap();
+    let err = many_big.search(&budgeted_req()).unwrap_err();
+    assert!(talonsearch_core::is_answer_too_large(&err), "SeveralIndexes::search: {err}");
+
+    // 13. Concurrent `freeze()` under live in-place updates captures one consistent moment across
+    //     primary and `private/` views.
+    let live_dir = temp_dir("private_text_fields_live_freeze");
+    let live_eng = std::sync::Arc::new(TalonEngine::create_empty(&live_dir.0, schema).unwrap());
+    let writer = std::sync::Arc::clone(&live_eng);
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop_w = std::sync::Arc::clone(&stop);
+    let t = std::thread::spawn(move || {
+        for round in 1u64..=60 {
+            if stop_w.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            let docs = writer
+                .mapper()
+                .parse_docs(
+                    serde_json::to_vec(&serde_json::json!([
+                        {"id": 1, "name": format!("roundpub{round}"), "notes": "ok", "internal_notes": format!("roundpriv{round}")},
+                        {"id": round + 1, "name": format!("extra{round}"), "notes": "ok", "internal_notes": format!("privextra{round}")}
+                    ]))
+                    .unwrap()
+                    .as_slice(),
+                )
+                .unwrap();
+            writer.upsert_batch_live(docs).unwrap();
+        }
+    });
+    for i in 0..4 {
+        let snap_dir = temp_dir(&format!("private_text_fields_live_snap_{i}"));
+        let frozen = freeze::freeze(&live_dir.0, &snap_dir.0).unwrap();
+        let ro = TalonEngine::open_read_only_live(&snap_dir.0).unwrap();
+        assert_eq!(ro.sizes().documents, frozen.documents);
+        let priv_ro = TalonEngine::open_read_only_live(&snap_dir.0.join("private")).unwrap();
+        assert_eq!(priv_ro.sizes().documents, frozen.documents);
+        if let Some(d1) = ro.get_doc(1).unwrap() {
+            let round = d1.title.strip_prefix("roundpub").expect("roundpubN");
+            let req = SearchRequest {
+                query: QueryKind::Terms {
+                    terms: vec![format!("roundpriv{round}")],
+                    require_all: true,
+                    field_mask: FieldMask::All,
+                    highlight: false,
+                },
+                include_private: true,
+                include_docs: true,
+                ..Default::default()
+            };
+            let found = ro.search(&req).unwrap();
+            assert_eq!(found.hits.len(), 1, "frozen private view must match primary round {round}");
+            assert_eq!(found.hits[0].doc.as_ref().unwrap().title, d1.title);
+        }
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    t.join().unwrap();
 }
