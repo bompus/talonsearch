@@ -2809,6 +2809,58 @@ fn primary_id_filter_works_for_numeric_text_and_several_indexes() {
     .unwrap();
     let comp = both.complete(&comp_body.into_complete_request(both.mapper()).unwrap()).unwrap();
     assert_eq!(comp.completions, vec!["emerald"]);
+
+    // `suggest_spelling` across `SeveralIndexes` also re-hashes `text_id` filters in either order.
+    let both_rev = SeveralIndexes::new(vec![("b", &eng_b), ("a", &eng_a)]).unwrap();
+    for multi in [&both, &both_rev] {
+        let sug_body: SearchBody = serde_json::from_value(serde_json::json!({
+            "q": "emrald",
+            "suggest_spelling": true,
+            "filter": { "sku": ["b-2"] }
+        }))
+        .unwrap();
+        let sug = multi.search(&sug_body.into_search_request(multi.mapper()).unwrap()).unwrap();
+        assert_eq!(sug.did_you_mean.as_deref(), Some("emerald"));
+    }
+
+    // Chunked HTTP filter reading (`> 4096` IDs) keeps chunk 2+ entries and preserves them in `sync`.
+    let big_num: Vec<u64> = (1..=4_100).collect();
+    let raw_in = serde_json::to_vec(&serde_json::json!({ "filter": { "id": big_num } })).unwrap();
+    let parsed_in = engine.mapper().read_sync_body(&raw_in).unwrap();
+    let idf_in = parsed_in.id_filter.as_deref().unwrap();
+    assert_eq!(idf_in.ids.as_ref().unwrap().len(), 4_100);
+    assert!(idf_in.ids.as_ref().unwrap().contains(&4_100));
+
+    let raw_ex =
+        serde_json::to_vec(&serde_json::json!({ "filter": { "id": { "not": big_num } } })).unwrap();
+    let parsed_ex = engine.mapper().read_sync_body(&raw_ex).unwrap();
+    let idf_ex = parsed_ex.id_filter.as_deref().unwrap();
+    assert_eq!(idf_ex.exclude_ids.as_ref().unwrap().len(), 4_100);
+    assert!(idf_ex.exclude_ids.as_ref().unwrap().contains(&4_100));
+
+    let big_keys: Vec<String> = (1..=4_100).map(|i| format!("k-{i}")).collect();
+    let raw_t = serde_json::to_vec(&serde_json::json!({ "filter": { "sku": big_keys } })).unwrap();
+    let parsed_t = eng_a.mapper().read_sync_body(&raw_t).unwrap();
+    let idf_t = parsed_t.id_filter.as_deref().unwrap();
+    assert_eq!(idf_t.ids.as_ref().unwrap().len(), 4_100);
+    assert_eq!(idf_t.id_keys.as_ref().unwrap().len(), 4_100);
+    assert!(idf_t.id_keys.as_ref().unwrap().iter().any(|k| k == "k-4100"));
+
+    // Verify a scoped sync whose primary-ID exclusion list spans >4,096 entries preserves doc 4100.
+    let sdir = temp_dir("primary_id_sync_chunks");
+    let seng = TalonEngine::open_or_create(&sdir.0, IndexSchema::default()).unwrap();
+    seng.upsert_batch_live(vec![
+        DocInput { id: 1, title: "one".into(), ..Default::default() },
+        DocInput { id: 4_100, title: "kept".into(), ..Default::default() },
+        DocInput { id: 5_000, title: "stale".into(), ..Default::default() },
+    ])
+    .unwrap();
+    let scope = seng.mapper().read_sync_body(&raw_ex).unwrap();
+    let sync_id = seng.sync_begin(scope).unwrap();
+    seng.sync_commit(&sync_id, true).unwrap();
+    assert!(seng.get_doc(1).unwrap().is_some(), "chunk-0 excluded doc must survive sync");
+    assert!(seng.get_doc(4_100).unwrap().is_some(), "chunk-1 excluded doc must survive sync");
+    assert!(seng.get_doc(5_000).unwrap().is_none(), "in-scope stale doc must be removed");
 }
 
 #[test]
@@ -2898,13 +2950,17 @@ fn search_ids_include_scores_ranks_by_relevance_and_streams_json() {
         assert_eq!(v0["ids"], serde_json::json!([]));
         assert_eq!(v0["scores"], serde_json::json!([]));
 
-        // `command::search_ids` packed JSON round-trip (used by FFI/N-API/WASM) carries `ids` + `scores`.
+        // `command::search_ids` packed round-trip (used by FFI/N-API/WASM) puts `scores` in the JSON
+        // head and streams the ranked `u64` IDs in the binary tail.
         let packed = command::search_ids(&engine, engine.mapper(), &asked.to_string());
         let json_len = packed[0] as usize;
         let bytes: Vec<u8> = packed[1..].iter().flat_map(|w| w.to_ne_bytes()).collect();
         let parsed: serde_json::Value = serde_json::from_slice(&bytes[..json_len]).unwrap();
-        assert_eq!(parsed["ids"], serde_json::json!([5, 1]));
+        assert!(parsed.get("ids").is_none());
         assert_eq!(parsed["scores"].as_array().unwrap().len(), 2);
+        let tail_ids: Vec<u64> =
+            bytes[json_len..].as_chunks::<8>().0.iter().map(|&w| u64::from_le_bytes(w)).collect();
+        assert_eq!(tail_ids, vec![5, 1]);
 
         // `include_private: true` with `include_scores: true`.
         let (req_p, lim_p, _) = serde_json::from_value::<IdsRequest>(serde_json::json!({
@@ -2920,6 +2976,15 @@ fn search_ids_include_scores_ranks_by_relevance_and_streams_json() {
         assert_eq!(vp["ids"], serde_json::json!([10]));
         assert_eq!(vp["scores"].as_array().unwrap().len(), 1);
     }
+
+    // Legacy `into_search` rejects `include_scores: true` cleanly instead of dropping it.
+    let legacy_err = serde_json::from_value::<IdsRequest>(serde_json::json!({
+        "q": "mug", "include_scores": true
+    }))
+    .unwrap()
+    .into_search(engine.mapper())
+    .unwrap_err();
+    assert!(legacy_err.contains("include_scores"), "{legacy_err}");
 
     // `typed_words_first` without `include_scores: true` is refused.
     let err = serde_json::from_value::<IdsRequest>(serde_json::json!({
@@ -2946,12 +3011,14 @@ fn search_ids_include_scores_ranks_by_relevance_and_streams_json() {
     .collect();
     teng.upsert_batch_live(tdocs).unwrap();
     teng.flush_l0(1).unwrap();
-    let (treq, tlim, _) = serde_json::from_value::<IdsRequest>(serde_json::json!({
+    let (mut treq, tlim, _) = serde_json::from_value::<IdsRequest>(serde_json::json!({
         "q": "kettle", "include_scores": true
     }))
     .unwrap()
     .into_search_with_scores(teng.mapper())
     .unwrap();
+    // Scored text-ID responses must not inherit the ordinary search-hit byte budget.
+    treq.deadline = Some(talonsearch_core::Deadline::after(5_000).with_most_bytes(1));
     let mut tf = teng.search_ids_scored(&treq, tlim).unwrap();
     let mut tb = Vec::new();
     while tf.write_json(&mut tb, usize::MAX).unwrap() {}
@@ -2959,4 +3026,18 @@ fn search_ids_include_scores_ranks_by_relevance_and_streams_json() {
     assert_eq!(tv["ids"], serde_json::json!(["high", "low"]));
     let ts = tv["scores"].as_array().unwrap();
     assert!(ts[0].as_f64().unwrap() > ts[1].as_f64().unwrap());
+
+    // A piece size smaller than the next scored ID item fails cleanly instead of looping forever.
+    let mut tiny = teng.search_ids_scored(&treq, tlim).unwrap();
+    let mut piece = Vec::new();
+    assert!(tiny.write_json(&mut piece, 64).is_ok());
+    piece.clear();
+    let mut too_small = teng.search_ids_scored(&treq, tlim).unwrap();
+    let _ = too_small.write_json(&mut piece, 100).unwrap();
+    let mut small = teng.search_ids_scored(&treq, tlim).unwrap();
+    let mut p = Vec::new();
+    // First call emits the header; second call on empty buffer with budget 4 cannot fit `"high"`.
+    let _ = small.write_json(&mut p, 4);
+    p.clear();
+    assert_eq!(small.write_json(&mut p, 4).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
 }

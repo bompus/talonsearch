@@ -1055,16 +1055,18 @@ impl DocMapper {
                 match given {
                     Wish::One(v) => {
                         let (ids, keys) = parse_id_list(v)?;
-                        spec.ids = Some(ids);
-                        spec.id_keys = keys;
+                        let dst = spec.id_filter_mut();
+                        dst.ids = Some(ids);
+                        dst.id_keys = keys;
                     }
                     Wish::All(mut pairs) => {
                         if pairs.len() == 1 && pairs[0].0 == crate::json::Key::Not {
                             let (_, v) = pairs.remove(0);
                             let (ids, keys) = parse_id_list(v)?;
                             if !ids.is_empty() {
-                                spec.exclude_ids = Some(ids);
-                                spec.exclude_id_keys = keys;
+                                let dst = spec.id_filter_mut();
+                                dst.exclude_ids = Some(ids);
+                                dst.exclude_id_keys = keys;
                             }
                         } else {
                             return Err(format!(

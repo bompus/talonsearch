@@ -299,33 +299,64 @@ fn read_filter_json(mapper: &DocMapper, raw: &str) -> Result<FilterSpec, String>
     filter.map_err(|e| format!("invalid filter JSON: {e}"))
 }
 
+/// Intersects a sorted, deduplicated list `src` into `dst` in O(|dst| + |src|) time.
+fn intersect_sorted<T: Ord>(dst: &mut Option<Vec<T>>, mut src: Vec<T>) -> bool {
+    src.sort_unstable();
+    src.dedup();
+    let Some(existing) = dst.as_mut() else {
+        let ok = !src.is_empty();
+        *dst = Some(src);
+        return ok;
+    };
+    existing.sort_unstable();
+    existing.dedup();
+    let mut merged = Vec::with_capacity(existing.len().min(src.len()));
+    let mut a = std::mem::take(existing).into_iter().peekable();
+    let mut b = src.into_iter().peekable();
+    while let (Some(x), Some(y)) = (a.peek(), b.peek()) {
+        match x.cmp(y) {
+            std::cmp::Ordering::Less => {
+                a.next();
+            }
+            std::cmp::Ordering::Greater => {
+                b.next();
+            }
+            std::cmp::Ordering::Equal => {
+                merged.push(a.next().unwrap());
+                b.next();
+            }
+        }
+    }
+    *existing = merged;
+    !existing.is_empty()
+}
+
 /// `false` when no document passes both.
 fn merge_filter_spec(dst: &mut FilterSpec, src: FilterSpec) -> bool {
     dst.own.extend(src.own);
-    if let Some(ex) = src.exclude_ids {
-        let dst_ex = dst.exclude_ids.get_or_insert_with(Vec::new);
-        dst_ex.extend(ex);
-        dst_ex.sort_unstable();
-        dst_ex.dedup();
-    }
-    if let Some(ex_keys) = src.exclude_id_keys {
-        let dst_ex = dst.exclude_id_keys.get_or_insert_with(Vec::new);
-        dst_ex.extend(ex_keys);
-        dst_ex.sort_unstable();
-        dst_ex.dedup();
-    }
-    if let Some(ids) = src.ids {
-        let allowed = dst.ids.get_or_insert_with(|| ids.clone());
-        allowed.retain(|id| ids.contains(id));
-        if allowed.is_empty() {
-            return false;
+    if let Some(src_ids) = src.id_filter {
+        let dst_ids = dst.id_filter_mut();
+        if let Some(ex) = src_ids.exclude_ids {
+            let dst_ex = dst_ids.exclude_ids.get_or_insert_with(Vec::new);
+            dst_ex.extend(ex);
+            dst_ex.sort_unstable();
+            dst_ex.dedup();
         }
-    }
-    if let Some(keys) = src.id_keys {
-        let allowed = dst.id_keys.get_or_insert_with(|| keys.clone());
-        allowed.retain(|k| keys.contains(k));
-        if allowed.is_empty() {
-            return false;
+        if let Some(ex_keys) = src_ids.exclude_id_keys {
+            let dst_ex = dst_ids.exclude_id_keys.get_or_insert_with(Vec::new);
+            dst_ex.extend(ex_keys);
+            dst_ex.sort_unstable();
+            dst_ex.dedup();
+        }
+        if let Some(ids) = src_ids.ids {
+            if !intersect_sorted(&mut dst_ids.ids, ids) {
+                return false;
+            }
+        }
+        if let Some(keys) = src_ids.id_keys {
+            if !intersect_sorted(&mut dst_ids.id_keys, keys) {
+                return false;
+            }
         }
     }
     let customer = src.tenant_id.map(|customer| vec![customer]);
@@ -1799,6 +1830,26 @@ mod tests {
         assert_eq!(filter.tenant_ids, Some(vec![2, 3]));
         assert!(!narrow_customers(&mut filter, vec![1]));
         assert_eq!(filter.tenant_ids, Some(vec![]));
+    }
+
+    #[test]
+    fn primary_id_filters_intersect_and_union_exclusions() {
+        let mapper = mapper(r#"{"fields": {"id": "id", "title": "title"}}"#);
+        let a = read_filter_json(&mapper, r#"{"id": [1, 2, 3, 5]}"#).unwrap();
+        let b = read_filter_json(&mapper, r#"{"id": [2, 5, 9]}"#).unwrap();
+        let ex = read_filter_json(&mapper, r#"{"id": {"not": [2]}}"#).unwrap();
+        let mut dst = FilterSpec::default();
+        assert!(merge_filter_spec(&mut dst, a));
+        assert_eq!(
+            dst.id_filter.as_deref().and_then(|f| f.ids.as_deref()),
+            Some(&[1, 2, 3, 5][..])
+        );
+        assert!(merge_filter_spec(&mut dst, b));
+        assert_eq!(dst.id_filter.as_deref().and_then(|f| f.ids.as_deref()), Some(&[2, 5][..]));
+        assert!(merge_filter_spec(&mut dst, ex));
+        assert_eq!(dst.id_filter.as_deref().and_then(|f| f.exclude_ids.as_deref()), Some(&[2][..]));
+        let disjoint = read_filter_json(&mapper, r#"{"id": [99]}"#).unwrap();
+        assert!(!merge_filter_spec(&mut dst, disjoint));
     }
 
     #[test]

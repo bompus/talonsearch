@@ -135,7 +135,7 @@ pub(crate) fn dispatch(
     req.limit = found.left() as usize;
     reg.slow.add(name, mapper, &req, took, Ok(found.total()));
 
-    let is_packed = accepted.is_packed() && !found.are_texts() && !found.has_scores();
+    let is_packed = accepted.is_packed() && !found.are_texts();
     let mut length = 0;
     if is_packed {
         let head = found.packed_head();
@@ -573,7 +573,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn scored_ids_return_ranked_json_even_when_client_accepts_packed() {
+    fn scored_ids_return_ranked_packed_or_json() {
         let docs = vec![
             DocInput {
                 id: 1,
@@ -589,8 +589,7 @@ mod tests {
             },
         ];
         let server = Server::new("scored_ids", IndexSchema::default(), docs);
-        let (head, body) =
-            server.get("q=mug&include_scores=true", "Accept: application/octet-stream\r\n");
+        let (head, body) = server.get("q=mug&include_scores=true", "");
         assert!(head.contains("200 OK"), "{head}");
         assert!(head.contains(JSON_TYPE), "{head}");
         let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -599,6 +598,26 @@ mod tests {
         let scores = answer["scores"].as_array().unwrap();
         assert_eq!(scores.len(), 2);
         assert!(scores[0].as_f64().unwrap() > scores[1].as_f64().unwrap());
+
+        // Clients requesting packed format get JSON head with `scores` + binary `u64` IDs.
+        let (head, body) =
+            server.get("q=mug&include_scores=true", "Accept: application/octet-stream\r\n");
+        assert!(head.contains("200 OK"), "{head}");
+        assert!(head.contains(PACKED_TYPE), "{head}");
+        let json_len = u64::from_le_bytes(body[..8].try_into().unwrap()) as usize;
+        let head_json: serde_json::Value = serde_json::from_slice(&body[8..8 + json_len]).unwrap();
+        assert_eq!(head_json["total_hits"], 2);
+        assert!(head_json.get("ids").is_none());
+        let pscores = head_json["scores"].as_array().unwrap();
+        assert_eq!(pscores.len(), 2);
+        assert!(pscores[0].as_f64().unwrap() > pscores[1].as_f64().unwrap());
+        let packed_ids: Vec<u64> = body[8 + json_len..]
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|&w| u64::from_le_bytes(w))
+            .collect();
+        assert_eq!(packed_ids, vec![9, 1]);
 
         // Primary `id` filter works via query string on `/ids` too.
         let (head, body) = server.get("q=mug&id=1&include_scores=true", "");

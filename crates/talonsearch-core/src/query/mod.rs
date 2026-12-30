@@ -842,6 +842,38 @@ pub fn execute_search_multi_unclamped(
     whole(|| execute_spelled(&part, schema, req, keys, true))
 }
 
+/// Ranks matching documents for scored `search_ids` without allocating `SearchHit`s or running
+/// snippet/document hydration. Returns compact `(hits, total_hits, similar_words)`.
+fn rank_scored_ids(
+    segments: &[Arc<MmapSegment>],
+    tombstones: &[SegmentTombstones],
+    l0: &L0Memtable,
+    schema: &IndexSchema,
+    req: &SearchRequest,
+    eff_limit: usize,
+) -> io::Result<(Vec<InternalHit>, u64, Vec<SimilarWords>)> {
+    let clock = req.clock();
+    let part = Part::new(None, segments, tombstones, l0, &clock);
+    whole(|| {
+        typed::check(schema, req)?;
+        part.check_filter(req)?;
+        let simpler = simplified_with(req, typed::is_on(schema, req));
+        let req = simpler.as_ref().unwrap_or(req);
+        let near = if req.allow_typos {
+            near::find(&[part], schema, req)?
+        } else {
+            near::Found::default()
+        };
+        let also = near.apart.as_ref().unwrap_or(req);
+        let part = if near.near.is_empty() { part } else { part.with_near(&near) };
+        if segments.is_empty() && l0.is_empty() {
+            return Ok((Vec::new(), 0, near.similar));
+        }
+        let ranked = rank(part, schema, also, None, (0, eff_limit), None, None);
+        Ok((ranked.hits, ranked.total_hits, near.similar))
+    })
+}
+
 fn execute_search_multi_inner(
     part: Part<'_>,
     schema: &IndexSchema,

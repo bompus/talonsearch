@@ -46,8 +46,9 @@ public class TalonNativeIndex private constructor(private var engine: Long) : Au
         val found = Native.read(packed, 8, length)
         words.position(1 + length / 8)
         val ids = LongArray(words.remaining()).also(words::get)
-        // The numbers rise, so one that is too large is the last.
-        check(ids.isEmpty() || ids.last() >= 0) { "the ID ${ids.last().toULong()} is larger than a Long" }
+        // Unranked IDs rise (so an oversized ID is last); scored IDs are ranked by relevance.
+        val oversized = if (found.containsKey("scores")) ids.firstOrNull { it < 0 } else ids.lastOrNull()?.takeIf { it < 0 }
+        check(oversized == null) { "the ID ${oversized!!.toULong()} is larger than a Long" }
         return MatchingIds(found, ids)
     }
 

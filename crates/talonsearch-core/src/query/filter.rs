@@ -34,6 +34,48 @@ fn build_filter_bitmap<'a>(
     Some(Cow::Owned(own::segment::narrow(seg, &filter.own, built_in.map(Cow::into_owned), ticks)))
 }
 
+#[inline(never)]
+fn id_inclusion_bitmap(seg: &MmapSegment, ids: &[u64], ticks: &Ticks<'_>) -> RoaringBitmap {
+    let mut u = RoaringBitmap::new();
+    for &ext_id in ids {
+        ticks.tick(1);
+        if let Some(doc) = seg.find_internal_id_by_ext_id(ext_id) {
+            u.insert(doc);
+        }
+    }
+    u
+}
+
+#[inline(never)]
+fn remove_excluded_ids(
+    seg: &MmapSegment,
+    ex_ids: &[u64],
+    acc: &mut RoaringBitmap,
+    ticks: &Ticks<'_>,
+) {
+    for &ext_id in ex_ids {
+        ticks.tick(1);
+        if let Some(doc) = seg.find_internal_id_by_ext_id(ext_id) {
+            acc.remove(doc);
+        }
+    }
+}
+
+#[inline(never)]
+fn insert_excluded_ids(
+    seg: &MmapSegment,
+    ex_ids: &[u64],
+    excl: &mut RoaringBitmap,
+    ticks: &Ticks<'_>,
+) {
+    for &ext_id in ex_ids {
+        ticks.tick(1);
+        if let Some(doc) = seg.find_internal_id_by_ext_id(ext_id) {
+            excl.insert(doc);
+        }
+    }
+}
+
 /// Smallest-bitmap-first intersection of all conditions but those on own fields.
 fn build_built_in_bitmap<'a>(
     seg: &'a MmapSegment,
@@ -45,14 +87,8 @@ fn build_built_in_bitmap<'a>(
     }
     let mut borrowed: Vec<&'a RoaringBitmap> = Vec::with_capacity(4);
     let mut owned_conjuncts: Vec<RoaringBitmap> = Vec::new();
-    if let Some(ref ids) = filter.ids {
-        let mut u = RoaringBitmap::new();
-        for &ext_id in ids {
-            ticks.tick(1);
-            if let Some(doc) = seg.find_internal_id_by_ext_id(ext_id) {
-                u.insert(doc);
-            }
-        }
+    if let Some(ids) = filter.id_filter.as_deref().and_then(|idf| idf.ids.as_ref()) {
+        let u = id_inclusion_bitmap(seg, ids, ticks);
         if u.is_empty() {
             return Some(Cow::Owned(u));
         }
@@ -121,7 +157,11 @@ fn build_built_in_bitmap<'a>(
 
     let has_exclusions = filter.exclude_statuses.as_ref().is_some_and(|v| !v.is_empty())
         || filter.exclude_categories.as_ref().is_some_and(|v| !v.is_empty())
-        || filter.exclude_ids.as_ref().is_some_and(|v| !v.is_empty());
+        || filter
+            .id_filter
+            .as_deref()
+            .and_then(|idf| idf.exclude_ids.as_ref())
+            .is_some_and(|v| !v.is_empty());
 
     let mut has_year = filter.year_min.is_some() || filter.year_max.is_some();
     let ymin = filter.year_min.unwrap_or(0);
@@ -234,13 +274,8 @@ fn build_built_in_bitmap<'a>(
             }
         }
     }
-    if let Some(ref ex_ids) = filter.exclude_ids {
-        for &ext_id in ex_ids {
-            ticks.tick(1);
-            if let Some(doc) = seg.find_internal_id_by_ext_id(ext_id) {
-                acc.remove(doc);
-            }
-        }
+    if let Some(ex_ids) = filter.id_filter.as_deref().and_then(|idf| idf.exclude_ids.as_ref()) {
+        remove_excluded_ids(seg, ex_ids, &mut acc, ticks);
     }
     Some(Cow::Owned(acc))
 }
@@ -437,14 +472,18 @@ fn build_pure_exclusion_bitmap(
         || filter.categories.is_some()
         || filter.year_min.is_some()
         || filter.year_max.is_some()
-        || filter.ids.is_some()
+        || filter.id_filter.as_deref().is_some_and(|idf| idf.ids.is_some())
         || !filter.own.iter().all(OwnFilter::is_exclusion);
     if has_positive {
         return None;
     }
     let has_exclusions = filter.exclude_statuses.as_ref().is_some_and(|v| !v.is_empty())
         || filter.exclude_categories.as_ref().is_some_and(|v| !v.is_empty())
-        || filter.exclude_ids.as_ref().is_some_and(|v| !v.is_empty())
+        || filter
+            .id_filter
+            .as_deref()
+            .and_then(|idf| idf.exclude_ids.as_ref())
+            .is_some_and(|v| !v.is_empty())
         || !filter.own.is_empty();
     if !has_exclusions {
         return None;
@@ -472,13 +511,8 @@ fn build_pure_exclusion_bitmap(
             }
         }
     }
-    if let Some(ref ex_ids) = filter.exclude_ids {
-        for &ext_id in ex_ids {
-            ticks.tick(1);
-            if let Some(doc) = seg.find_internal_id_by_ext_id(ext_id) {
-                excl.insert(doc);
-            }
-        }
+    if let Some(ex_ids) = filter.id_filter.as_deref().and_then(|idf| idf.exclude_ids.as_ref()) {
+        insert_excluded_ids(seg, ex_ids, &mut excl, ticks);
     }
     Some(excl)
 }

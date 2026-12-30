@@ -14,6 +14,33 @@ interface Head {
 }
 
 /**
+ * Validates and normalizes a JSON `/ids` payload: numeric IDs are checked against
+ * `Number.isSafeInteger` (rejecting unsafe >2^53 integers) and returned as a `Float64Array`,
+ * while text IDs stay `string[]`.
+ */
+export function readIdsJson<Id extends DocId>(raw: unknown): MatchingIds<Id> {
+  const { ok, code, error, ...head } = raw as Head;
+  if (ok === false) {
+    throw Object.assign(new Error(error), { code });
+  }
+  const list = head.ids;
+  if (Array.isArray(list) && list.length > 0 && typeof list[0] === "number") {
+    const out = new Float64Array(list.length);
+    for (let i = 0; i < list.length; i++) {
+      const id = list[i]!;
+      if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 0) {
+        throw new RangeError(
+          `document id ${String(id)} exceeds Number.MAX_SAFE_INTEGER (${Number.MAX_SAFE_INTEGER})`,
+        );
+      }
+      out[i] = id;
+    }
+    return { ...head, ids: out } as unknown as MatchingIds<Id>;
+  }
+  return head as unknown as MatchingIds<Id>;
+}
+
+/**
  * Reads what the engine packs: how many bytes of JSON follow, the JSON, then 8 bytes for each ID, low
  * byte first. Text IDs are in the JSON. The numbers are changed in place, so `packed` belongs to the
  * result.
@@ -36,7 +63,7 @@ export function readIds<Id extends DocId>(packed: ArrayBuffer): MatchingIds<Id> 
     throw Object.assign(new Error(error), { code });
   }
   if (head.ids) {
-    return head as unknown as MatchingIds<Id>;
+    return readIdsJson<Id>(head);
   }
   const ids = new Float64Array(packed, 8 + jsonBytes);
   const halves = new Uint32Array(packed, 8 + jsonBytes);

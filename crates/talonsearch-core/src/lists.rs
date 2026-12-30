@@ -304,6 +304,13 @@ impl FilterSpec {
             }
         }
         join(&mut self.tenant_ids, more.tenant_ids);
+        if let Some(more_ids) = more.id_filter {
+            let dst = self.id_filter_mut();
+            join(&mut dst.ids, more_ids.ids);
+            join(&mut dst.exclude_ids, more_ids.exclude_ids);
+            join(&mut dst.id_keys, more_ids.id_keys);
+            join(&mut dst.exclude_id_keys, more_ids.exclude_id_keys);
+        }
         merge_filters(&mut self.own, more.own);
     }
 }
@@ -313,6 +320,12 @@ impl FilterSpec {
     /// it needs. A filter can be kept for as long as a sync takes.
     fn settle(&mut self) -> Result<(), String> {
         self.tenant_ids.iter_mut().for_each(settle);
+        if let Some(ref mut idf) = self.id_filter {
+            idf.ids.iter_mut().for_each(settle);
+            idf.exclude_ids.iter_mut().for_each(settle);
+            idf.id_keys.iter_mut().for_each(settle);
+            idf.exclude_id_keys.iter_mut().for_each(settle);
+        }
         settle_filters(&mut self.own)
     }
 }
