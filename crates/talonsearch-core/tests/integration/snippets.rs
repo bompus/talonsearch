@@ -2420,12 +2420,12 @@ fn infix_terms_mixed_length_tokens_fallback_to_exact_stem() {
         assert!(resp.hits.is_empty());
         let why = resp.no_hits.expect("no_hits explanation");
         assert_eq!(why.words.len(), 2);
-        assert_eq!(why.words[0].word, "*a*");
+        assert_eq!(why.words[0].word, "=a");
         assert_eq!(why.words[0].documents, 2);
         assert_eq!(why.words[1].word, "*zzzz*");
         assert_eq!(why.words[1].documents, 0);
         assert!(why.reason.contains("`*zzzz*`"), "unexpected reason: {}", why.reason);
-        assert!(!why.reason.contains("`*a*`"), "unexpected blame for `*a*`: {}", why.reason);
+        assert!(!why.reason.contains("`=a`"), "unexpected blame for `=a`: {}", why.reason);
     });
 
     // 11. Multi-segment + live L0 split parity (seg 0 + seg 1 + L0).
@@ -2579,13 +2579,66 @@ fn infix_terms_no_hits_combined_synonym_clause_order() {
             };
             assert_eq!(count_of("v"), 1, "plain Terms `v` must expand synonym `volt`: {why:?}");
             assert_eq!(
-                count_of("*v*"),
+                count_of("=v"),
                 0,
                 "1-byte InfixTerms `v` must not expand synonyms: {why:?}"
             );
             assert_eq!(count_of("*cell*"), 1, "{why:?}");
-            assert!(why.reason.contains("`*v*`"), "must blame missing `*v*`: {}", why.reason);
+            assert!(why.reason.contains("`=v`"), "must blame missing `=v`: {}", why.reason);
             assert!(!why.reason.contains("`v`"), "must not blame plain `v`: {}", why.reason);
+        }
+    }
+}
+
+#[test]
+fn infix_terms_no_hits_combined_single_infix_clause_order() {
+    let dir = temp_dir("infix_mixed_no_hits_single_infix");
+    let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+    engine.upsert_batch_live(vec![doc(1, "v cell", "", "v cell")]).unwrap();
+
+    let infix_v_cell = QueryKind::InfixTerms {
+        needles: vec!["v".into(), "cell".into()],
+        require_all: true,
+        field_mask: FieldMask::All,
+        highlight: false,
+    };
+    let single_infix_v =
+        QueryKind::Infix { needle: "v".into(), field_mask: FieldMask::All, highlight: false };
+
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        for all in [
+            vec![infix_v_cell.clone(), single_infix_v.clone()],
+            vec![single_infix_v.clone(), infix_v_cell.clone()],
+        ] {
+            let req = SearchRequest {
+                query: QueryKind::Combined {
+                    all,
+                    any: vec![],
+                    none: vec![],
+                    prefer: vec![],
+                    highlight: false,
+                },
+                explain: true,
+                ..Default::default()
+            };
+            let resp = engine.search(&req).unwrap();
+            assert_eq!(resp.hits.len(), 0);
+            let why = resp.no_hits.expect("no_hits explanation");
+            let count_of = |label: &str| {
+                why.words
+                    .iter()
+                    .find(|w| w.word == label)
+                    .unwrap_or_else(|| panic!("missing `{label}` in {:?}", why.words))
+                    .documents
+            };
+            assert_eq!(count_of("=v"), 1, "1-byte InfixTerms `=v` must match `v`: {why:?}");
+            assert_eq!(count_of("*cell*"), 1, "{why:?}");
+            assert_eq!(count_of("*v*"), 0, "single-needle Infix `*v*` must report 0: {why:?}");
+            assert!(why.reason.contains("`*v*`"), "must blame missing `*v*`: {}", why.reason);
+            assert!(!why.reason.contains("`=v`"), "must not blame exact `=v`: {}", why.reason);
         }
     }
 }

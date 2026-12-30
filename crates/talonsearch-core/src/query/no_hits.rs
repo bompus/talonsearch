@@ -209,23 +209,24 @@ fn one_by_one(query: &QueryKind) -> (FieldMask, Vec<(String, QueryKind)>) {
         QueryKind::InfixTerms { needles, field_mask, .. } => {
             let part = |needle: &String| {
                 let lower = lowercase(needle);
-                let one = if !lower.is_empty() && lower.len() < 2 {
-                    QueryKind::InfixTerms {
+                if !lower.is_empty() && lower.len() < 2 {
+                    let one = QueryKind::InfixTerms {
                         needles: vec![needle.clone()],
                         require_all: true,
                         field_mask: *field_mask,
                         highlight: false,
-                    }
+                    };
+                    // Keep `=needle` distinct from both plain `Terms` (`needle`, which expands
+                    // synonyms) and single-needle `Infix` (`*needle*`, which rejects 1-byte needles).
+                    (format!("={needle}"), one)
                 } else {
-                    QueryKind::Infix {
+                    let one = QueryKind::Infix {
                         needle: needle.clone(),
                         field_mask: *field_mask,
                         highlight: false,
-                    }
-                };
-                // Keep `*needle*` distinct from plain `Terms` (`needle`), because `Terms` expands
-                // synonyms while 1-byte `InfixTerms` matches only the exact stem.
-                (format!("*{needle}*"), one)
+                    };
+                    (format!("*{needle}*"), one)
+                }
             };
             (*field_mask, needles.iter().map(part).collect())
         }
