@@ -1438,4 +1438,131 @@ mod tests {
         assert!(no_pw_debug.contains("password: None"), "{no_pw_debug}");
         assert!(!no_pw_debug.contains("[REDACTED]"), "{no_pw_debug}");
     }
+
+    #[test]
+    fn expect_server_is_enforced_on_sql_helper_connections() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let saw_user_sql = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&saw_user_sql);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let scramble = *b"0123456789abcdefghij";
+
+        std::thread::spawn(move || {
+            let col_def = |name: &str| {
+                let mut c = Vec::new();
+                for s in ["def", "", "", "", name] {
+                    c.push(s.len() as u8);
+                    c.extend_from_slice(s.as_bytes());
+                }
+                c.push(0);
+                c
+            };
+            let send_one_cell = |sock: &mut TcpStream, col: &str, val: &str| {
+                write_pkt(sock, 1, &[1]);
+                write_pkt(sock, 2, &col_def(col));
+                let mut row = Vec::with_capacity(1 + val.len());
+                row.push(val.len() as u8);
+                row.extend_from_slice(val.as_bytes());
+                write_pkt(sock, 3, &row);
+                write_pkt(sock, 4, &[0xFE, 0, 0, 2, 0, 0, 0]);
+            };
+
+            for incoming in listener.incoming() {
+                let Ok(mut sock) = incoming else { break };
+                let mut hs = Vec::new();
+                hs.push(10);
+                hs.extend_from_slice(b"8.4.0-mock\0");
+                hs.extend_from_slice(&1u32.to_le_bytes());
+                hs.extend_from_slice(&scramble[..8]);
+                hs.push(0);
+                let caps = CLIENT_LONG_PASSWORD
+                    | CLIENT_PROTOCOL_41
+                    | CLIENT_SECURE_CONNECTION
+                    | CLIENT_PLUGIN_AUTH
+                    | CLIENT_DEPRECATE_EOF;
+                hs.extend_from_slice(&(caps as u16).to_le_bytes());
+                hs.push(45);
+                hs.extend_from_slice(&2u16.to_le_bytes());
+                hs.extend_from_slice(&((caps >> 16) as u16).to_le_bytes());
+                hs.push(21);
+                hs.extend_from_slice(&[0u8; 10]);
+                hs.extend_from_slice(&scramble[8..]);
+                hs.push(0);
+                hs.extend_from_slice(b"mysql_native_password\0");
+                write_pkt(&mut sock, 0, &hs);
+
+                let mut hdr = [0u8; 4];
+                if sock.read_exact(&mut hdr).is_err() {
+                    continue;
+                }
+                let len =
+                    usize::from(hdr[0]) | (usize::from(hdr[1]) << 8) | (usize::from(hdr[2]) << 16);
+                let mut auth_body = vec![0u8; len];
+                if sock.read_exact(&mut auth_body).is_err() {
+                    continue;
+                }
+                write_pkt(&mut sock, hdr[3].wrapping_add(1), &[0x00, 0, 0, 2, 0, 0, 0]);
+
+                while sock.read_exact(&mut hdr).is_ok() {
+                    let plen = usize::from(hdr[0])
+                        | (usize::from(hdr[1]) << 8)
+                        | (usize::from(hdr[2]) << 16);
+                    let mut cmd = vec![0u8; plen];
+                    if sock.read_exact(&mut cmd).is_err() {
+                        break;
+                    }
+                    if cmd.first() != Some(&COM_QUERY) {
+                        break;
+                    }
+                    let sql = std::str::from_utf8(&cmd[1..]).unwrap_or("");
+                    if sql.contains("@@server_uuid") {
+                        send_one_cell(&mut sock, "@@server_uuid", "server-a-uuid");
+                    } else if sql.starts_with("SET ") {
+                        write_pkt(&mut sock, 1, &[0x00, 0, 0, 2, 0, 0, 0]);
+                    } else if sql.contains("USER_MARKER") {
+                        flag.store(true, Ordering::SeqCst);
+                        send_one_cell(&mut sock, "val", "matched");
+                    } else {
+                        write_pkt(&mut sock, 1, &[0x00, 0, 0, 2, 0, 0, 0]);
+                    }
+                }
+            }
+        });
+
+        let cfg = |expect: &str| MysqlReplConfig {
+            host: "127.0.0.1".into(),
+            port,
+            user: "repl".into(),
+            password: None,
+            database: Some("app".into()),
+            server_id: 1,
+            ssl_mode: SslMode::Disable,
+            ssl_root_cert: None,
+            expect_server: Some(expect.to_owned()),
+        };
+
+        // Mismatched server identity fails with ConnectionAborted before sending user SQL.
+        let wrong = cfg("server-b-uuid");
+        let err = query_rows(&wrong, "SELECT 'USER_MARKER'", |_, _| Ok(())).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted, "{err}");
+        let err = visible_position(&wrong).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted, "{err}");
+        assert!(
+            !saw_user_sql.load(Ordering::SeqCst),
+            "user SQL must never reach a mismatched server"
+        );
+
+        // Matching server identity succeeds.
+        let ok = cfg("server-a-uuid");
+        let mut got = Vec::new();
+        query_rows(&ok, "SELECT 'USER_MARKER'", |_, row| {
+            got.push(row);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(got, vec![vec![Some("matched".to_owned())]]);
+        assert!(saw_user_sql.load(Ordering::SeqCst));
+    }
 }

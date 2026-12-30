@@ -18,9 +18,17 @@ interface Head {
  * result.
  */
 export function readIds<Id extends DocId>(packed: ArrayBuffer): MatchingIds<Id> {
-  const words = new Uint32Array(packed);
+  if (packed.byteLength < 8 || packed.byteLength % 8 !== 0) {
+    throw new RangeError(`packed IDs response has invalid length (${packed.byteLength} bytes)`);
+  }
+  const words = new Uint32Array(packed, 0, 2);
   // JSON of 4 GiB would not fit in a string, so its length has no high half.
   const jsonBytes = words[0] ?? 0;
+  if ((words[1] ?? 0) !== 0 || jsonBytes % 8 !== 0 || jsonBytes > packed.byteLength - 8) {
+    throw new RangeError(
+      `packed IDs JSON header length ${jsonBytes} is invalid for buffer of ${packed.byteLength} bytes`,
+    );
+  }
   const json = decoder.decode(new Uint8Array(packed, 8, jsonBytes));
   const { ok, code, error, ...head } = JSON.parse(json) as Head;
   if (ok === false) {

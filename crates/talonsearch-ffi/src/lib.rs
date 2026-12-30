@@ -479,11 +479,13 @@ pub unsafe extern "C" fn talon_search_ids(
     request_json: *const c_char,
     out_len: *mut u64,
 ) -> *mut u64 {
+    if !out_len.is_null() {
+        *out_len = 0;
+    }
     if handle.is_null() || request_json.is_null() || out_len.is_null() {
         set_last_error("null pointer passed to talon_search_ids");
         return std::ptr::null_mut();
     }
-    *out_len = 0;
     let found = catch_unwind(AssertUnwindSafe(|| match cstr_strict(request_json) {
         Ok(raw) => search_ids_packed(&*handle, raw.unwrap_or("")),
         Err(e) => pack_json(command::failed(e)),
@@ -807,5 +809,398 @@ mod tests {
         assert!(engine.get_doc(2).unwrap().is_some());
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[expect(unsafe_code, reason = "tests C-ABI FFI guards with hostile inputs")]
+    fn last_error_text() -> Option<String> {
+        let p = talon_last_error();
+        if p.is_null() {
+            return None;
+        }
+        // SAFETY: `talon_last_error` returns a valid NUL-terminated UTF-8 string on this thread.
+        Some(unsafe { CStr::from_ptr(p) }.to_str().unwrap().to_owned())
+    }
+
+    #[expect(unsafe_code, reason = "tests C-ABI FFI guards with hostile inputs")]
+    fn take_json_str(ptr: *mut c_char) -> Value {
+        assert!(!ptr.is_null(), "expected JSON error string, got null: {:?}", last_error_text());
+        // SAFETY: `ptr` was returned by `talon_exec_json*` and is freed once via `talon_free_str`.
+        let parsed = unsafe {
+            let text = CStr::from_ptr(ptr).to_str().unwrap().to_owned();
+            talon_free_str(ptr);
+            serde_json::from_str::<Value>(&text).unwrap()
+        };
+        parsed
+    }
+
+    #[expect(unsafe_code, reason = "tests C-ABI FFI guards with hostile inputs")]
+    fn unpack_ids_error(ptr: *mut u64, len: u64) -> Value {
+        assert!(!ptr.is_null() && len >= 1, "expected packed error, got null/empty");
+        // SAFETY: `ptr` was returned by `talon_search_ids` with `len` u64 words.
+        let bytes: Vec<u8> = unsafe {
+            let slice = std::slice::from_raw_parts(ptr, len as usize);
+            let out: Vec<u8> = slice.iter().flat_map(|w| w.to_le_bytes()).collect();
+            talon_free_ids(ptr, len);
+            out
+        };
+        let json_len = u64::from_le_bytes(bytes[..8].try_into().unwrap()) as usize;
+        assert!(8 + json_len <= bytes.len(), "json_len={json_len} exceeds {}", bytes.len());
+        serde_json::from_slice(&bytes[8..8 + json_len]).unwrap()
+    }
+
+    #[test]
+    #[expect(unsafe_code, reason = "tests C-ABI FFI open/create/build guards with hostile inputs")]
+    fn hostile_ffi_open_and_build_reject_null_empty_invalid_utf8_and_bad_schema() {
+        let dir =
+            std::env::temp_dir().join(format!("talon_ffi_hostile_open_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir_c = CString::new(dir.to_str().unwrap()).unwrap();
+        let bad_utf8: [c_char; 3] = [-1, -2, 0]; // 0xFF, 0xFE, NUL
+        let deep_schema =
+            CString::new(format!("{}1{}", "{\"a\":".repeat(260), "}".repeat(260))).unwrap();
+        let malformed_schema = CString::new("{not valid json").unwrap();
+        let truncated_schema = CString::new(r#"{"fields":{"title":"#).unwrap();
+
+        unsafe {
+            // Static version/build_info entry points must always return valid UTF-8.
+            let version = CStr::from_ptr(talon_version()).to_str().unwrap();
+            assert_ne!(version, "");
+            let info: Value =
+                serde_json::from_str(CStr::from_ptr(talon_build_info()).to_str().unwrap()).unwrap();
+            assert!(info["version"].is_string());
+
+            // Null, empty, and invalid UTF-8 paths across all open/create/upgrade entry points.
+            for bad_path in [std::ptr::null(), c"".as_ptr(), bad_utf8.as_ptr()] {
+                assert!(talon_create_empty(bad_path, std::ptr::null()).is_null());
+                assert!(last_error_text().is_some());
+                assert!(talon_open_or_create(bad_path, std::ptr::null()).is_null());
+                assert!(last_error_text().is_some());
+                assert!(talon_open(bad_path).is_null());
+                assert!(last_error_text().is_some());
+                assert!(talon_upgrade(bad_path).is_null());
+                assert!(last_error_text().is_some());
+                assert!(talon_open_read_only_live(bad_path).is_null());
+                assert!(last_error_text().is_some());
+                assert!(
+                    talon_build_and_open(bad_path, dir_c.as_ptr(), std::ptr::null(), 0).is_null()
+                );
+                assert!(last_error_text().is_some());
+                assert!(talon_build_and_open(dir_c.as_ptr(), bad_path, std::ptr::null(), u32::MAX)
+                    .is_null());
+                assert!(last_error_text().is_some());
+            }
+
+            // Invalid UTF-8, malformed, truncated, and deeply nested schema JSON.
+            for bad_schema in [
+                bad_utf8.as_ptr(),
+                malformed_schema.as_ptr(),
+                truncated_schema.as_ptr(),
+                deep_schema.as_ptr(),
+            ] {
+                assert!(talon_create_empty(dir_c.as_ptr(), bad_schema).is_null());
+                assert!(last_error_text().is_some());
+                assert!(talon_open_or_create(dir_c.as_ptr(), bad_schema).is_null());
+                assert!(last_error_text().is_some());
+                assert!(
+                    talon_build_and_open(dir_c.as_ptr(), dir_c.as_ptr(), bad_schema, 1).is_null()
+                );
+                assert!(last_error_text().is_some());
+            }
+            assert!(!dir.exists());
+
+            // Free/close entry points accept null pointers idempotently without panicking.
+            for _ in 0..3 {
+                talon_free_str(std::ptr::null_mut());
+                talon_free_ids(std::ptr::null_mut(), 0);
+                talon_free_ids(std::ptr::null_mut(), u64::MAX);
+                talon_close(std::ptr::null_mut());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[expect(unsafe_code, reason = "tests C-ABI FFI exec/search/ids guards with hostile inputs")]
+    fn hostile_ffi_exec_search_and_ids_return_clean_errors_without_panicking() {
+        let dir =
+            std::env::temp_dir().join(format!("talon_ffi_hostile_ops_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dir_c = CString::new(dir.to_str().unwrap()).unwrap();
+        let bad_utf8: [c_char; 3] = [-1, -2, 0];
+        let deep_json = CString::new(format!(
+            "{{\"op\":\"search\",\"q\":\"mug\",\"filter\":{}1{}}}",
+            "{\"a\":".repeat(260),
+            "}".repeat(260)
+        ))
+        .unwrap();
+        let deep_filter =
+            CString::new(format!("{}1{}", "{\"a\":".repeat(260), "}".repeat(260))).unwrap();
+
+        unsafe {
+            let handle = talon_create_empty(dir_c.as_ptr(), std::ptr::null());
+            assert!(!handle.is_null(), "{:?}", last_error_text());
+
+            // 1. talon_exec_json null pointers.
+            assert!(talon_exec_json(std::ptr::null_mut(), c"{}".as_ptr()).is_null());
+            assert!(last_error_text().unwrap().contains("null pointer"));
+            assert!(talon_exec_json(handle, std::ptr::null()).is_null());
+            assert!(last_error_text().unwrap().contains("null pointer"));
+            assert!(talon_exec_json(std::ptr::null_mut(), std::ptr::null()).is_null());
+
+            // 2. talon_exec_json invalid UTF-8, empty, malformed, truncated, deeply nested, bad IDs.
+            let bad_cmds: Vec<*const c_char> = vec![
+                bad_utf8.as_ptr(),
+                c"".as_ptr(),
+                c"{not json".as_ptr(),
+                c"{\"op\":\"search\",\"q\":".as_ptr(),
+                c"[]".as_ptr(),
+                c"123".as_ptr(),
+                c"null".as_ptr(),
+                c"\"string\"".as_ptr(),
+                deep_json.as_ptr(),
+                c"{\"op\":\"unknown_op\"}".as_ptr(),
+                c"{\"op\":\"upsert\",\"doc\":{\"id\":-1,\"title\":\"bad\"}}".as_ptr(),
+                c"{\"op\":\"upsert\",\"doc\":{\"id\":18446744073709551616}}".as_ptr(),
+                c"{\"op\":\"get_doc\",\"id\":-5}".as_ptr(),
+                c"{\"op\":\"delete\",\"ids\":[\"not_a_number\"]}".as_ptr(),
+            ];
+            for cmd in bad_cmds {
+                let res = take_json_str(talon_exec_json(handle, cmd));
+                assert_eq!(res["ok"], false, "{res}");
+                assert!(res["error"].is_string(), "{res}");
+            }
+
+            // 3. talon_exec_json_several null pointers, zero/oversized counts, null element, bad JSON.
+            assert!(talon_exec_json_several(std::ptr::null(), 1, c"{}".as_ptr()).is_null());
+            assert!(last_error_text().unwrap().contains("null pointer"));
+            let one = [handle];
+            assert!(talon_exec_json_several(one.as_ptr(), 1, std::ptr::null()).is_null());
+            assert!(last_error_text().unwrap().contains("null pointer"));
+
+            let zero_res = take_json_str(talon_exec_json_several(
+                one.as_ptr(),
+                0,
+                c"{\"op\":\"search\",\"indexes\":[],\"q\":\"mug\"}".as_ptr(),
+            ));
+            assert_eq!(zero_res["ok"], false, "{zero_res}");
+
+            // Oversized count must fail check_count BEFORE reading `handles` past index 0.
+            let huge_res = take_json_str(talon_exec_json_several(
+                one.as_ptr(),
+                u32::MAX,
+                c"{\"op\":\"search\",\"indexes\":[\"a\"],\"q\":\"mug\"}".as_ptr(),
+            ));
+            assert_eq!(huge_res["ok"], false, "{huge_res}");
+
+            let with_null = [handle, std::ptr::null_mut()];
+            let null_elem = take_json_str(talon_exec_json_several(
+                with_null.as_ptr(),
+                2,
+                c"{\"op\":\"search\",\"indexes\":[\"a\",\"b\"],\"q\":\"mug\"}".as_ptr(),
+            ));
+            assert_eq!(null_elem["ok"], false, "{null_elem}");
+            assert!(null_elem["error"].as_str().unwrap().contains("null"), "{null_elem}");
+
+            for bad_cmd in [
+                bad_utf8.as_ptr(),
+                c"".as_ptr(),
+                c"{bad".as_ptr(),
+                deep_json.as_ptr(),
+                c"{\"op\":\"delete\",\"indexes\":[\"a\"],\"ids\":[1]}".as_ptr(),
+                c"{\"op\":\"search\",\"indexes\":[\"a\",\"b\"],\"q\":\"mug\"}".as_ptr(),
+            ] {
+                let res = take_json_str(talon_exec_json_several(one.as_ptr(), 1, bad_cmd));
+                assert_eq!(res["ok"], false, "{res}");
+            }
+
+            // 4. talon_search_filtered null pointers, zero limit, clamped huge limit, invalid UTF-8/filter.
+            let mut ids = [0u64; FAST_MAX_LIMIT];
+            let mut scores = [0f32; FAST_MAX_LIMIT];
+            let mut total = 99u64;
+
+            assert_eq!(
+                talon_search_filtered(
+                    std::ptr::null_mut(),
+                    c"mug".as_ptr(),
+                    10,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    ids.as_mut_ptr(),
+                    scores.as_mut_ptr(),
+                    &raw mut total,
+                ),
+                0
+            );
+            assert_eq!(total, 0);
+            let err: Value = serde_json::from_str(&last_error_text().unwrap()).unwrap();
+            assert_eq!(err["ok"], false);
+
+            assert_eq!(
+                talon_search_filtered(
+                    handle,
+                    std::ptr::null(),
+                    10,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    ids.as_mut_ptr(),
+                    scores.as_mut_ptr(),
+                    &raw mut total,
+                ),
+                0
+            );
+            assert_eq!(
+                talon_search_filtered(
+                    handle,
+                    c"mug".as_ptr(),
+                    10,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    scores.as_mut_ptr(),
+                    &raw mut total,
+                ),
+                0
+            );
+            assert_eq!(
+                talon_search_filtered(
+                    handle,
+                    c"mug".as_ptr(),
+                    10,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    ids.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                    &raw mut total,
+                ),
+                0
+            );
+            assert_eq!(
+                talon_search_filtered(
+                    handle,
+                    c"mug".as_ptr(),
+                    10,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    ids.as_mut_ptr(),
+                    scores.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                ),
+                0
+            );
+
+            // Zero limit succeeds cleanly with 0 hits and clears last_error.
+            total = 77;
+            assert_eq!(
+                talon_search_filtered(
+                    handle,
+                    c"mug".as_ptr(),
+                    0,
+                    0,
+                    0,
+                    std::ptr::null(),
+                    ids.as_mut_ptr(),
+                    scores.as_mut_ptr(),
+                    &raw mut total,
+                ),
+                0
+            );
+            assert_eq!(total, 0);
+            assert!(last_error_text().is_none());
+
+            // Invalid UTF-8 query and hostile filters produce JSON errors in last_error.
+            for (q, flt, flags) in [
+                (bad_utf8.as_ptr(), std::ptr::null(), 0u32),
+                (c"mug".as_ptr(), bad_utf8.as_ptr(), 0),
+                (c"mug".as_ptr(), c"{bad".as_ptr(), 0),
+                (c"mug".as_ptr(), c"{\"truncated\":".as_ptr(), 0),
+                (c"mug".as_ptr(), deep_filter.as_ptr(), 0),
+                (c"mug".as_ptr(), std::ptr::null(), u32::MAX),
+            ] {
+                assert_eq!(
+                    talon_search_filtered(
+                        handle,
+                        q,
+                        10,
+                        flags,
+                        1,
+                        flt,
+                        ids.as_mut_ptr(),
+                        scores.as_mut_ptr(),
+                        &raw mut total,
+                    ),
+                    0
+                );
+                let err: Value = serde_json::from_str(&last_error_text().unwrap()).unwrap();
+                assert_eq!(err["ok"], false, "{err}");
+            }
+
+            // Oversized limit (u32::MAX) clamps to FAST_MAX_LIMIT and writes within buffers.
+            let up = take_json_str(talon_exec_json(
+                handle,
+                c"{\"op\":\"upsert\",\"doc\":{\"id\":42,\"title\":\"mug\"}}".as_ptr(),
+            ));
+            assert_eq!(up["ok"], true);
+            assert_eq!(
+                talon_search_filtered(
+                    handle,
+                    c"mug".as_ptr(),
+                    u32::MAX,
+                    1,
+                    0,
+                    std::ptr::null(),
+                    ids.as_mut_ptr(),
+                    scores.as_mut_ptr(),
+                    &raw mut total,
+                ),
+                1
+            );
+            assert_eq!(ids[0], 42);
+            assert_eq!(total, 1);
+
+            // 5. talon_search_ids null pointers, invalid UTF-8, malformed/deeply nested JSON.
+            let mut out_len = 123u64;
+            assert!(talon_search_ids(
+                std::ptr::null_mut(),
+                c"{\"q\":\"mug\"}".as_ptr(),
+                &raw mut out_len
+            )
+            .is_null());
+            assert_eq!(out_len, 0);
+            assert!(last_error_text().unwrap().contains("null pointer"));
+
+            out_len = 123;
+            assert!(talon_search_ids(handle, std::ptr::null(), &raw mut out_len).is_null());
+            assert_eq!(out_len, 0);
+            assert!(talon_search_ids(handle, c"{\"q\":\"mug\"}".as_ptr(), std::ptr::null_mut())
+                .is_null());
+
+            for bad_req in [
+                bad_utf8.as_ptr(),
+                c"".as_ptr(),
+                c"{bad".as_ptr(),
+                c"{\"q\":".as_ptr(),
+                deep_filter.as_ptr(),
+                c"{\"q\":\"mug\",\"limit\":-1}".as_ptr(),
+            ] {
+                out_len = 0;
+                let ptr = talon_search_ids(handle, bad_req, &raw mut out_len);
+                let err = unpack_ids_error(ptr, out_len);
+                assert_eq!(err["ok"], false, "{err}");
+            }
+
+            // Engine remains completely healthy after all hostile calls.
+            out_len = 0;
+            let ptr = talon_search_ids(handle, c"{\"q\":\"mug\"}".as_ptr(), &raw mut out_len);
+            assert!(!ptr.is_null() && out_len >= 2);
+            talon_free_ids(ptr, out_len);
+
+            talon_close(handle);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

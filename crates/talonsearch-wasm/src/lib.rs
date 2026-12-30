@@ -19,7 +19,7 @@ use serde_json::json;
 use std::cell::{Cell, RefCell};
 #[cfg(target_family = "wasm")]
 use std::sync::Arc;
-use talonsearch_core::{command, spelling_hint, IndexSchema, TalonEngine};
+use talonsearch_core::{command, pack_json, spelling_hint, IndexSchema, TalonEngine};
 #[cfg(target_family = "wasm")]
 use talonsearch_core::{DocInput, Mapped};
 
@@ -108,11 +108,15 @@ pub extern "C" fn run() -> *const u8 {
 #[cfg_attr(target_family = "wasm", no_mangle)]
 #[cfg_attr(target_family = "wasm", expect(unsafe_code, reason = "a function for the page"))]
 pub extern "C" fn search_ids() -> *const u8 {
-    answer(|question| {
-        let ids = with_index(|index| {
-            command::search_ids(index, index.mapper().for_javascript(), question)
-        });
-        ids.unwrap_or_default().into_iter().flat_map(u64::to_le_bytes).collect()
+    answer_raw(|question| {
+        let ids = match std::str::from_utf8(question) {
+            Ok(question) => with_index(|index| {
+                command::search_ids(index, index.mapper().for_javascript(), question)
+            })
+            .unwrap_or_else(|| pack_json(command::failed("there is no index yet"))),
+            Err(e) => pack_json(command::failed(e)),
+        };
+        ids.into_iter().flat_map(u64::to_le_bytes).collect()
     })
 }
 
@@ -226,14 +230,11 @@ fn with_index<T>(read: impl FnOnce(&TalonEngine) -> T) -> Option<T> {
     INDEX.with_borrow(|index| index.as_ref().map(read))
 }
 
-fn answer(work: impl FnOnce(&str) -> Vec<u8>) -> *const u8 {
+fn answer_raw(work: impl FnOnce(&[u8]) -> Vec<u8>) -> *const u8 {
     // The answer before this one is not needed any more, and can be large.
     ANSWER.set(Vec::new());
     let answer = QUESTION.with_borrow_mut(|question| {
-        let answer = match std::str::from_utf8(question) {
-            Ok(question) => work(question),
-            Err(e) => command::failed(e),
-        };
+        let answer = work(question);
         if question.capacity() > KEPT_BYTES {
             *question = Vec::new();
         }
@@ -242,6 +243,13 @@ fn answer(work: impl FnOnce(&str) -> Vec<u8>) -> *const u8 {
     let place = answer.as_ptr();
     ANSWER.set(answer);
     place
+}
+
+fn answer(work: impl FnOnce(&str) -> Vec<u8>) -> *const u8 {
+    answer_raw(|question| match std::str::from_utf8(question) {
+        Ok(question) => work(question),
+        Err(e) => command::failed(e),
+    })
 }
 
 #[cfg(target_family = "wasm")]
@@ -348,5 +356,93 @@ mod tests {
                 "{answer}"
             );
         }
+    }
+
+    #[expect(unsafe_code, reason = "as the page does, with arbitrary raw bytes")]
+    fn ask_bytes(asked: extern "C" fn() -> *const u8, bytes: &[u8]) -> Vec<u8> {
+        let place = room(bytes.len());
+        // SAFETY: `room` allocated `bytes.len()` bytes and `answer_bytes()` matches the answer.
+        unsafe {
+            if !bytes.is_empty() {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), place, bytes.len());
+            }
+            let answer = asked();
+            std::slice::from_raw_parts(answer, answer_bytes()).to_vec()
+        }
+    }
+
+    fn unpack_ids_json(packed: &[u8]) -> Value {
+        assert!(packed.len() >= 8, "packed answer truncated: {} bytes", packed.len());
+        let json_len = u64::from_le_bytes(packed[..8].try_into().unwrap()) as usize;
+        assert!(8 + json_len <= packed.len(), "json_len={json_len} exceeds {}", packed.len());
+        serde_json::from_slice(&packed[8..8 + json_len]).unwrap()
+    }
+
+    #[test]
+    fn hostile_wasm_inputs_return_clean_errors_and_packed_ids_errors() {
+        INDEX.set(None);
+        assert_eq!(documents(), 0);
+
+        // Before an index is opened, `run` returns JSON error and `search_ids` returns packed JSON error.
+        let no_idx_run: Value =
+            serde_json::from_slice(&ask_bytes(run, br#"{"op":"stats"}"#)).unwrap();
+        assert_eq!(no_idx_run["ok"], false);
+        assert!(no_idx_run["error"].as_str().unwrap().contains("no index"));
+
+        let no_idx_ids = unpack_ids_json(&ask_bytes(search_ids, br#"{"q":"mug"}"#));
+        assert_eq!(no_idx_ids["ok"], false);
+        assert!(no_idx_ids["error"].as_str().unwrap().contains("no index"));
+
+        // Invalid UTF-8, malformed, truncated, and deeply nested schema JSON on `open`.
+        let deep = format!("{}1{}", "{\"a\":".repeat(260), "}".repeat(260));
+        for bad in [&b"\xff\xfe"[..], b"{bad", br#"{"fields":{"a":"#, deep.as_bytes()] {
+            let res: Value = serde_json::from_slice(&ask_bytes(open, bad)).unwrap();
+            assert_eq!(res["ok"], false, "{res}");
+        }
+
+        // Open a valid default index using zero-length room(0).
+        let opened: Value = serde_json::from_slice(&ask_bytes(open, b"")).unwrap();
+        assert_eq!(opened, json!({ "ok": true }));
+
+        // Invalid UTF-8, empty, malformed, truncated, deeply nested, and unsafe JS IDs on `run`.
+        let deep_cmd = format!(
+            "{{\"op\":\"search\",\"q\":\"mug\",\"filter\":{}1{}}}",
+            "{\"a\":".repeat(260),
+            "}".repeat(260)
+        );
+        for bad in [
+            &b"\xff\xfe\xfd"[..],
+            b"",
+            b"{bad",
+            br#"{"op":"search","q":"#,
+            deep_cmd.as_bytes(),
+            br#"{"op":"upsert","doc":{"id":9007199254740992,"title":"too big for js"}}"#,
+            br#"{"op":"upsert","doc":{"id":-1,"title":"negative"}}"#,
+            br#"{"op":"delete","ids":["bad"]}"#,
+        ] {
+            let res: Value = serde_json::from_slice(&ask_bytes(run, bad)).unwrap();
+            assert_eq!(res["ok"], false, "{res}");
+        }
+
+        // `search_ids` with invalid UTF-8, empty, malformed, truncated, deeply nested JSON returns packed JSON error.
+        for bad in [&b"\xff\xfe"[..], b"", b"{bad", br#"{"q":"#, deep.as_bytes()] {
+            let err = unpack_ids_json(&ask_bytes(search_ids, bad));
+            assert_eq!(err["ok"], false, "{err}");
+        }
+
+        // Oversized buffer > KEPT_BYTES is released cleanly after handling.
+        let huge = vec![b' '; KEPT_BYTES + 64];
+        let res: Value = serde_json::from_slice(&ask_bytes(run, &huge)).unwrap();
+        assert_eq!(res["ok"], false);
+
+        // Index still works cleanly after all hostile inputs.
+        assert_eq!(
+            ask(run, r#"{"op":"upsert","doc":{"id":7,"title":"enamel mug"}}"#),
+            json!({ "ok": true, "count": 1 })
+        );
+        assert_eq!(documents(), 1);
+        let ok_ids = unpack_ids_json(&ask_bytes(search_ids, br#"{"q":"mug"}"#));
+        assert_eq!(ok_ids["total_hits"], 1);
+        INDEX.set(None);
     }
 }

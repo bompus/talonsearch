@@ -1749,4 +1749,156 @@ mod tests {
         assert!(no_pw_debug.contains("password: None"), "{no_pw_debug}");
         assert!(!no_pw_debug.contains("[REDACTED]"), "{no_pw_debug}");
     }
+
+    fn pg_data_row(cols: &[&str]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&(cols.len() as u16).to_be_bytes());
+        for col in cols {
+            body.extend_from_slice(&(col.len() as i32).to_be_bytes());
+            body.extend_from_slice(col.as_bytes());
+        }
+        let mut frame = Vec::with_capacity(5 + body.len());
+        frame.push(b'D');
+        frame.extend_from_slice(&((4 + body.len()) as u32).to_be_bytes());
+        frame.extend_from_slice(&body);
+        frame
+    }
+
+    fn pg_row_desc(col_name: &str) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&1u16.to_be_bytes());
+        body.extend_from_slice(col_name.as_bytes());
+        body.push(0);
+        body.extend_from_slice(&0u32.to_be_bytes()); // table oid
+        body.extend_from_slice(&1u16.to_be_bytes()); // col num
+        body.extend_from_slice(&25u32.to_be_bytes()); // text oid
+        body.extend_from_slice(&(-1i16).to_be_bytes()); // size
+        body.extend_from_slice(&(-1i32).to_be_bytes()); // modifier
+        body.extend_from_slice(&0u16.to_be_bytes()); // format
+        let mut frame = Vec::with_capacity(5 + body.len());
+        frame.push(b'T');
+        frame.extend_from_slice(&((4 + body.len()) as u32).to_be_bytes());
+        frame.extend_from_slice(&body);
+        frame
+    }
+
+    #[test]
+    fn expect_server_is_enforced_on_sql_helper_connections() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let saw_user_sql = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&saw_user_sql);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for client in listener.incoming() {
+                let Ok(mut client) = client else { break };
+                let mut len = [0u8; 4];
+                if client.read_exact(&mut len).is_err() {
+                    continue;
+                }
+                let mut startup = vec![0u8; u32::from_be_bytes(len) as usize - 4];
+                if client.read_exact(&mut startup).is_err() {
+                    continue;
+                }
+                let ready = b"Z\0\0\0\x05I";
+                let _ = client.write_all(b"R\0\0\0\x08\0\0\0\0");
+                let _ = client.write_all(ready);
+                let mut head = [0u8; 5];
+                while client.read_exact(&mut head).is_ok() {
+                    let tag = head[0];
+                    let msg_len = u32::from_be_bytes(head[1..].try_into().unwrap()) as usize;
+                    let mut body = vec![0u8; msg_len - 4];
+                    if client.read_exact(&mut body).is_err() {
+                        break;
+                    }
+                    match tag {
+                        b'Q' => {
+                            let sql = String::from_utf8_lossy(&body);
+                            if sql.contains("pg_postmaster_start_time") {
+                                let _ =
+                                    client.write_all(&pg_data_row(&["1700000000.123", "false"]));
+                            } else if sql.contains("pg_current_wal_insert_lsn") {
+                                let _ = client.write_all(&pg_data_row(&["0/2A"]));
+                            } else if sql.contains("USER_MARKER") {
+                                flag.store(true, Ordering::SeqCst);
+                                let _ = client.write_all(&pg_row_desc("val"));
+                                let _ = client.write_all(&pg_data_row(&["matched"]));
+                            }
+                            let _ = client.write_all(ready);
+                        }
+                        b'P' => {
+                            let sql = String::from_utf8_lossy(&body);
+                            if sql.contains("USER_MARKER") {
+                                flag.store(true, Ordering::SeqCst);
+                            }
+                        }
+                        b'S' => {
+                            let _ = client.write_all(&pg_row_desc("val"));
+                            let _ = client.write_all(&pg_data_row(&["matched"]));
+                            let _ = client.write_all(ready);
+                        }
+                        b'X' => break,
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let matching = ServerIdentity {
+            system: "sys-1".into(),
+            timeline: 1,
+            instance: "1700000000.123".into(),
+            is_standby: false,
+        };
+        let wrong_instance =
+            ServerIdentity { instance: "1700009999.000".into(), ..matching.clone() };
+        let promoted = ServerIdentity { is_standby: true, ..matching.clone() };
+
+        let base_cfg = |expect: ServerIdentity| PgReplConfig {
+            host: "127.0.0.1".into(),
+            port,
+            user: "u".into(),
+            password: None,
+            database: "d".into(),
+            slot: "s".into(),
+            publication: "p".into(),
+            ssl_mode: SslMode::Disable,
+            ssl_root_cert: None,
+            expect_server: Some(expect),
+            kept: None,
+        };
+
+        // Mismatched instance or standby-role flip must reject SQL helpers before sending user SQL.
+        for bad in [wrong_instance, promoted] {
+            let cfg = base_cfg(bad);
+            for writable in [false, true] {
+                let err =
+                    query_rows(&cfg, "SELECT 'USER_MARKER'", writable, |_, _| Ok(())).unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted, "{err}");
+            }
+            let err = slot_position(&cfg).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted, "{err}");
+            let err = log_end(&cfg).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::ConnectionAborted, "{err}");
+        }
+        assert!(
+            !saw_user_sql.load(Ordering::SeqCst),
+            "user SQL must never reach a mismatched server"
+        );
+
+        // Matching server identity succeeds across read-only query, writable query, and log_end.
+        let ok_cfg = base_cfg(matching);
+        for writable in [false, true] {
+            let mut got = Vec::new();
+            query_rows(&ok_cfg, "SELECT 'USER_MARKER'", writable, |_, row| {
+                got.push(row);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(got, vec![vec![Some("matched".to_owned())]]);
+        }
+        assert_eq!(log_end(&ok_cfg).unwrap(), 0x2A);
+        assert!(saw_user_sql.load(Ordering::SeqCst));
+    }
 }

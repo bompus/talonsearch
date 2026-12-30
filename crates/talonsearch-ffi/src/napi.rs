@@ -595,6 +595,7 @@ unsafe fn read_command<'a>(env: NapiEnv, val: NapiValue, name: &str) -> Result<&
     ) != NAPI_OK
         || ty != NAPI_UINT8_ARRAY
         || len == 0
+        || data.is_null()
     {
         let what = format!("{name}: command must be a Uint8Array with a zero at the end");
         return Err(throw_type_msg(env, &what));
@@ -629,6 +630,9 @@ unsafe extern "C" fn cb_exec_json_several(env: NapiEnv, info: NapiCallbackInfo) 
         let Some((argv, argc)) = get_args::<{ MAX_INDEXES + 1 }>(env, info) else {
             return throw_msg(env, &format!("{name}: invalid arguments"));
         };
+        if argc == 0 {
+            return throw_msg(env, &format!("{name}: expected command and handles"));
+        }
         let raw = match read_command(env, argv[0], name) {
             Ok(raw) => raw,
             Err(thrown) => return thrown,

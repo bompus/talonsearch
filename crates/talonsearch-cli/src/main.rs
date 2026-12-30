@@ -821,6 +821,9 @@ fn rebuild(
     for d in [&dir, &next, &prev] {
         config::refuse_foreign(d)?;
     }
+    // Clear any stale `.fill` marker left by a prior `serve` run before rebuilding so a later
+    // `serve` startup/failover never assumes the old saved position still matches the rebuilt index.
+    db::forget_position(&cfg.data_dir, &idx.name)?;
     if next.exists() {
         fs::remove_dir_all(&next)?;
     }
@@ -1473,5 +1476,53 @@ mod tests {
         cmd_init(&args, &path, &[]).unwrap();
         assert!(!gone.exists() && !path.is_symlink() && path.exists());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn rebuild_clears_stale_fill_marker_before_building_and_preserves_foreign_file() {
+        let root = std::env::temp_dir().join(format!("talon_rebuild_fill_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let cfg_path = root.join("talonsearch.json");
+        fs::write(&cfg_path, r#"{"data_dir":"data","indexes":{"products":{}}}"#).unwrap();
+        let cfg = Config::load(&cfg_path).unwrap();
+        let idx = cfg.index("products").unwrap();
+        let fill_marker = db::fill_file(&cfg.data_dir, &idx.name);
+
+        // Seed an initial index so rebuild replaces an existing index directory.
+        let eng = cfg.open(idx).unwrap();
+        eng.upsert(vec![DocInput { id: 1, title: "old".into(), ..DocInput::default() }]).unwrap();
+        drop(eng);
+
+        // Stale markers written by `serve` (position, position + OID, and unfinished) must be
+        // removed BEFORE the rebuild fill callback runs.
+        for stale in [
+            "0123456789abcdef fedcba9876543210",
+            "0123456789abcdef fedcba9876543210 16384",
+            "unfinished",
+        ] {
+            fs::write(&fill_marker, stale).unwrap();
+            assert!(fill_marker.exists());
+            let mut existed_during_fill = true;
+            rebuild(&cfg, idx, false, |eng| {
+                existed_during_fill = fill_marker.exists();
+                eng.upsert(vec![DocInput { id: 2, title: "rebuilt".into(), ..DocInput::default() }])
+                    .map(|_| SyncReport { written: 1, ..SyncReport::default() })
+            })
+            .unwrap();
+            assert!(!existed_during_fill, "stale marker `{stale}` was still present during fill");
+            assert!(!fill_marker.exists(), "stale marker `{stale}` survived rebuild");
+        }
+
+        // An unrelated foreign file sharing the `.fill` name is not removed.
+        fs::write(&fill_marker, "someone else's note").unwrap();
+        rebuild(&cfg, idx, false, |eng| {
+            eng.upsert(vec![DocInput { id: 3, title: "again".into(), ..DocInput::default() }])
+                .map(|_| SyncReport { written: 1, ..SyncReport::default() })
+        })
+        .unwrap();
+        assert_eq!(fs::read_to_string(&fill_marker).unwrap(), "someone else's note");
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

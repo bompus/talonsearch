@@ -46,7 +46,10 @@ impl Env {
         }
         let length: unsafe extern "system" fn(Env, Object) -> i32 = self.function(GET_ARRAY_LENGTH);
         let length = length(self, array);
-        let mut out = vec![T::default(); usize::try_from(length).unwrap_or(0)];
+        if length <= 0 {
+            return Some(Vec::new());
+        }
+        let mut out = vec![T::default(); length as usize];
         self.function::<Region<*mut T>>(region)(self, array, 0, length, out.as_mut_ptr());
         Some(out)
     }
@@ -105,6 +108,9 @@ unsafe extern "system" fn Java_io_github_bompus_talonsearch_Native_open(
 ) -> *mut TalonEngine {
     let open = || -> Result<TalonEngine, String> {
         let dir = env.text(dir)?;
+        if dir.is_empty() {
+            return Err("index_dir must be a non-empty UTF-8 string".to_owned());
+        }
         let dir = Path::new(&dir);
         let schema = || {
             let given = if schema.is_null() { None } else { Some(env.text(schema)?) };
@@ -145,10 +151,13 @@ unsafe extern "system" fn Java_io_github_bompus_talonsearch_Native_open(
 unsafe extern "system" fn Java_io_github_bompus_talonsearch_Native_exec(
     env: Env,
     _class: Object,
-    engine: &TalonEngine,
+    engine: *const TalonEngine,
     command: Object,
 ) -> Object {
-    env.answer(|| Ok(exec_json(engine, &env.text(command)?)))
+    env.answer(|| {
+        let engine = engine.as_ref().ok_or_else(|| "index handle is null".to_owned())?;
+        Ok(exec_json(engine, &env.text(command)?))
+    })
 }
 
 /// Runs a command of JSON on several indexes.
@@ -183,10 +192,11 @@ unsafe extern "system" fn Java_io_github_bompus_talonsearch_Native_execSeveral(
 unsafe extern "system" fn Java_io_github_bompus_talonsearch_Native_searchIds(
     env: Env,
     _class: Object,
-    engine: &TalonEngine,
+    engine: *const TalonEngine,
     request: Object,
 ) -> Object {
     env.answer(|| {
+        let engine = engine.as_ref().ok_or_else(|| "index handle is null".to_owned())?;
         let packed = search_ids_packed(engine, &env.text(request)?);
         Ok(packed.iter().flat_map(|word| word.to_le_bytes()).collect())
     })
@@ -195,7 +205,7 @@ unsafe extern "system" fn Java_io_github_bompus_talonsearch_Native_searchIds(
 /// Closes an index.
 ///
 /// # Safety
-/// `engine` must be from `open` and not closed, and no call may use it.
+/// `engine` must be null or from `open` and not closed, and no call may use it.
 #[expect(unsafe_code, reason = "JNI entry point for Native.kt")]
 #[no_mangle]
 unsafe extern "system" fn Java_io_github_bompus_talonsearch_Native_close(
@@ -203,7 +213,9 @@ unsafe extern "system" fn Java_io_github_bompus_talonsearch_Native_close(
     _class: Object,
     engine: *mut TalonEngine,
 ) {
-    let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(engine))));
+    if !engine.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(engine))));
+    }
 }
 
 /// Why the last call on this thread failed.
@@ -244,5 +256,30 @@ mod tests {
         let answer = unsafe { env.answer(|| panic!("a fault")) };
         assert!(answer.is_null());
         assert!(take_last_error_string().unwrap().contains("panic"));
+    }
+
+    #[test]
+    fn null_engine_handles_are_rejected_without_dereferencing() {
+        let env = Env(std::ptr::null());
+        #[expect(unsafe_code, reason = "null engine guards return before touching JNI table")]
+        unsafe {
+            Java_io_github_bompus_talonsearch_Native_close(env, null_mut(), null_mut());
+            assert!(Java_io_github_bompus_talonsearch_Native_exec(
+                env,
+                null_mut(),
+                null_mut(),
+                null_mut()
+            )
+            .is_null());
+            assert!(take_last_error_string().unwrap().contains("null"));
+            assert!(Java_io_github_bompus_talonsearch_Native_searchIds(
+                env,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+            .is_null());
+            assert!(take_last_error_string().unwrap().contains("null"));
+        }
     }
 }
