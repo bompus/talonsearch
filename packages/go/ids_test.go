@@ -41,4 +41,25 @@ func TestReadIDsJSON(t *testing.T) {
 	if err != nil || fmt.Sprint(txt.Keys) != "[9007199254740993]" || txt.IDs != nil {
 		t.Fatalf("text JSON: %+v %v", txt, err)
 	}
+
+	// Verify direct []string decoding does not allocate an intermediate []json.RawMessage copy per ID.
+	const n = 500
+	buf := make([]byte, 0, n*24)
+	buf = append(buf, `{"total_hits":500,"ids":[`...)
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			buf = append(buf, ',')
+		}
+		buf = append(buf, fmt.Sprintf(`"item-%06d"`, i)...)
+	}
+	buf = append(buf, `]}`...)
+	allocs := testing.AllocsPerRun(5, func() {
+		got, err := readIDsJSON(buf, false)
+		if err != nil || len(got.Keys) != n {
+			t.Fatalf("bulk text JSON: %v %d", err, len(got.Keys))
+		}
+	})
+	if allocs > float64(n+50) {
+		t.Fatalf("expected direct []string decode without per-ID RawMessage copy, got %.0f allocs for %d IDs", allocs, n)
+	}
 }
