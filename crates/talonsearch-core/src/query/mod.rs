@@ -849,9 +849,9 @@ fn rank_scored_ids(
     schema: &IndexSchema,
     req: &SearchRequest,
     eff_limit: usize,
+    clock: &Clock,
 ) -> io::Result<(Vec<InternalHit>, u64, Vec<SimilarWords>)> {
-    let clock = req.clock();
-    let part = Part::new(None, segments, tombstones, l0, &clock);
+    let part = Part::new(None, segments, tombstones, l0, clock);
     whole(|| {
         typed::check(schema, req)?;
         part.check_filter(req)?;

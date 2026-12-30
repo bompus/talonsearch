@@ -20,12 +20,13 @@ use crate::doc::{FieldMask, FieldWeights, QueryKind, SearchRequest, SimilarWords
 use crate::memtable::{count_field_tfs, L0Exclude, L0Hit, L0Memtable};
 use crate::schema::IndexSchema;
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
-use crate::EngineCore;
+use crate::{EngineCore, EngineSnapshot};
 use bitpacking::{BitPacker, BitPacker4x};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use serde::Serialize;
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::fmt;
 use std::io;
 use std::sync::Arc;
@@ -34,6 +35,8 @@ use std::sync::Arc;
 const BLOCK: usize = 4_096;
 /// Documents whose text IDs one thread reads at once. Each can have 512 bytes.
 const TEXTS: usize = 64;
+/// Ranked string IDs hydrated per batch when streaming scored text-ID results.
+const SCORED_TEXT_BATCH: usize = 256;
 /// With fewer matches than one in this many documents, sorting them is faster than going through all
 /// documents in the order of their IDs.
 const FEW: u64 = 64;
@@ -72,10 +75,15 @@ enum Ids {
         in_scores: bool,
     },
     ScoredTexts {
-        ids: Vec<String>,
+        snap: Arc<EngineSnapshot>,
+        /// Compact `(seg_idx, internal_doc)` locations in descending score order.
+        locs: Vec<(usize, u32)>,
         scores: Vec<f32>,
-        id_at: usize,
+        loc_at: usize,
+        kept_scores: usize,
         score_at: usize,
+        batch: VecDeque<String>,
+        clock: Clock,
         in_scores: bool,
     },
 }
@@ -210,44 +218,35 @@ impl MatchingIds {
             suggest_spelling: false,
             ..req.clone()
         };
+        let clock = scored_req.clock();
         let (mut ranked_hits, total, similar) =
-            super::rank_scored_ids(segments, dead, l0, schema, &scored_req, eff_limit)?;
+            super::rank_scored_ids(segments, dead, l0, schema, &scored_req, eff_limit, &clock)?;
         if limit == Some(0) {
             ranked_hits.clear();
         }
         let clean_score = |s: f32| if s.is_finite() { s } else { 0.0 };
         let (ids, left) = if texts {
-            let clock = scored_req.clock();
-            let ticks = Ticks::new(&clock);
-            let mut order: Vec<usize> = (0..ranked_hits.len()).collect();
-            super::InternalHit::by_segment(&mut order, &ranked_hits);
-            let mut keys: Vec<Option<String>> = vec![None; ranked_hits.len()];
-            crate::checked::whole(|| -> io::Result<()> {
-                for i in order {
-                    ticks.look();
-                    let h = &ranked_hits[i];
-                    #[cfg(target_family = "wasm")]
-                    let key = l0.key_at(h.internal_doc);
-                    #[cfg(not(target_family = "wasm"))]
-                    let key = if h.seg_idx == usize::MAX {
-                        l0.key_at(h.internal_doc)
-                    } else {
-                        Some(segments[h.seg_idx].key_by_internal_id(h.internal_doc)?)
-                    };
-                    keys[i] = key;
-                }
-                Ok(())
-            })?;
-            let mut ids = Vec::with_capacity(ranked_hits.len());
+            let mut locs = Vec::with_capacity(ranked_hits.len());
             let mut scores = Vec::with_capacity(ranked_hits.len());
-            for (h, key) in ranked_hits.into_iter().zip(keys) {
-                if let Some(key) = key {
-                    ids.push(key);
-                    scores.push(clean_score(h.score));
-                }
+            for h in ranked_hits {
+                locs.push((h.seg_idx, h.internal_doc));
+                scores.push(clean_score(h.score));
             }
-            let left = ids.len() as u64;
-            (Ids::ScoredTexts { ids, scores, id_at: 0, score_at: 0, in_scores: false }, left)
+            let left = locs.len() as u64;
+            (
+                Ids::ScoredTexts {
+                    snap,
+                    locs,
+                    scores,
+                    loc_at: 0,
+                    kept_scores: 0,
+                    score_at: 0,
+                    batch: VecDeque::new(),
+                    clock,
+                    in_scores: false,
+                },
+                left,
+            )
         } else {
             let mut ids = Vec::with_capacity(ranked_hits.len());
             let mut scores = Vec::with_capacity(ranked_hits.len());
@@ -292,6 +291,10 @@ impl MatchingIds {
 
     /// Adds the next IDs to `out` (in rising order when unranked, or descending score order when scored).
     pub fn read_numbers(&mut self, out: &mut Vec<u64>) {
+        if self.ready.len() > 0 {
+            out.extend(self.ready.by_ref());
+            return;
+        }
         if let Ids::ScoredNumbers { ids, id_at, .. } = &mut self.ids {
             if *id_at < ids.len() {
                 let end = (*id_at + BLOCK).min(ids.len());
@@ -302,8 +305,7 @@ impl MatchingIds {
             return;
         }
         let Ids::Numbers(sources) = &mut self.ids else { return };
-        if self.ready.len() > 0 || self.left == 0 {
-            out.extend(self.ready.by_ref());
+        if self.left == 0 {
             return;
         }
         let start = out.len();
@@ -314,14 +316,67 @@ impl MatchingIds {
         self.left -= (out.len() - start) as u64;
     }
 
+    /// Hydrates the next bounded batch of ranked text IDs in segment/block order while
+    /// preserving descending rank order and compacting parallel `scores` if any L0 key is absent.
+    fn fill_scored_text_batch(&mut self) -> io::Result<()> {
+        let Ids::ScoredTexts { snap, locs, scores, loc_at, kept_scores, batch, clock, .. } =
+            &mut self.ids
+        else {
+            return Ok(());
+        };
+        while batch.is_empty() && *loc_at < locs.len() {
+            let start = *loc_at;
+            let end = (start + SCORED_TEXT_BATCH).min(locs.len());
+            let chunk = &locs[start..end];
+            let mut order: Vec<usize> = (0..chunk.len()).collect();
+            order.sort_unstable_by_key(|&i| chunk[i]);
+            let mut keys: Vec<Option<String>> = vec![None; chunk.len()];
+            let (segments, l0) = (snap.segments(), &snap.l0);
+            crate::checked::whole(|| -> io::Result<()> {
+                let ticks = Ticks::new(clock);
+                for i in order {
+                    ticks.look();
+                    let (seg_idx, internal_doc) = chunk[i];
+                    #[cfg(target_family = "wasm")]
+                    let key = {
+                        let _ = (segments, seg_idx);
+                        l0.key_at(internal_doc)
+                    };
+                    #[cfg(not(target_family = "wasm"))]
+                    let key = if seg_idx == usize::MAX {
+                        l0.key_at(internal_doc)
+                    } else {
+                        Some(segments[seg_idx].key_by_internal_id(internal_doc)?)
+                    };
+                    keys[i] = key;
+                }
+                Ok(())
+            })?;
+            for (i, key) in keys.into_iter().enumerate() {
+                if let Some(key) = key {
+                    batch.push_back(key);
+                    scores[*kept_scores] = scores[start + i];
+                    *kept_scores += 1;
+                } else {
+                    self.left -= 1;
+                }
+            }
+            *loc_at = end;
+            if *loc_at == locs.len() {
+                scores.truncate(*kept_scores);
+            }
+        }
+        Ok(())
+    }
+
     /// Adds the next IDs to `out`. None when all were read.
     pub fn read_texts(&mut self, out: &mut Vec<String>) -> io::Result<()> {
-        if let Ids::ScoredTexts { ids, id_at, .. } = &mut self.ids {
-            if *id_at < ids.len() {
-                let end = (*id_at + BLOCK).min(ids.len());
-                out.extend(ids[*id_at..end].iter().cloned());
-                self.left -= (end - *id_at) as u64;
-                *id_at = end;
+        if matches!(self.ids, Ids::ScoredTexts { .. }) {
+            self.fill_scored_text_batch()?;
+            if let Ids::ScoredTexts { batch, .. } = &mut self.ids {
+                let n = batch.len();
+                out.extend(batch.drain(..));
+                self.left -= n as u64;
             }
             return Ok(());
         }
@@ -415,92 +470,107 @@ impl MatchingIds {
 
     /// Streams `ids` followed by `],"scores":[...` and closing `]}` within `most` bytes per piece.
     fn write_scored(&mut self, out: &mut Vec<u8>, most: usize) -> io::Result<bool> {
+        if matches!(self.ids, Ids::ScoredTexts { .. }) {
+            return self.write_scored_texts(out, most);
+        }
         let end_room = most.saturating_sub(2);
         let sep = b"],\"scores\":[";
         let too_small = || {
             io::Error::new(io::ErrorKind::InvalidInput, "piece size too small for next scored ID")
         };
-        match &mut self.ids {
-            Ids::ScoredNumbers { ids, scores, id_at, score_at, in_scores } => {
-                if !*in_scores {
-                    while *id_at < ids.len() {
-                        let before = out.len();
-                        if self.follows {
-                            out.push(b',');
-                        }
-                        push_number(out, ids[*id_at]);
-                        if out.len() > most {
-                            out.truncate(before);
-                            return if before == 0 { Err(too_small()) } else { Ok(true) };
-                        }
-                        self.follows = true;
-                        *id_at += 1;
-                        self.left -= 1;
-                    }
-                    if out.len() + sep.len() > end_room {
-                        return if out.is_empty() { Err(too_small()) } else { Ok(true) };
-                    }
-                    out.extend_from_slice(sep);
-                    *in_scores = true;
-                    self.follows = false;
-                }
-                while *score_at < scores.len() {
+        if let Ids::ScoredNumbers { ids, scores, id_at, score_at, in_scores } = &mut self.ids {
+            if !*in_scores {
+                while *id_at < ids.len() {
                     let before = out.len();
                     if self.follows {
                         out.push(b',');
                     }
-                    let _ = serde_json::to_writer(&mut *out, &scores[*score_at]);
-                    if out.len() > end_room {
+                    push_number(out, ids[*id_at]);
+                    if out.len() > most {
                         out.truncate(before);
                         return if before == 0 { Err(too_small()) } else { Ok(true) };
                     }
                     self.follows = true;
-                    *score_at += 1;
+                    *id_at += 1;
+                    self.left -= 1;
                 }
-                out.extend_from_slice(b"]}");
-                Ok(false)
+                if out.len() + sep.len() > end_room {
+                    return if out.is_empty() { Err(too_small()) } else { Ok(true) };
+                }
+                out.extend_from_slice(sep);
+                *in_scores = true;
+                self.follows = false;
             }
-            Ids::ScoredTexts { ids, scores, id_at, score_at, in_scores } => {
-                if !*in_scores {
-                    while *id_at < ids.len() {
-                        let before = out.len();
-                        if self.follows {
-                            out.push(b',');
-                        }
-                        let _ = serde_json::to_writer(&mut *out, &ids[*id_at]);
-                        if out.len() > most {
-                            out.truncate(before);
-                            return if before == 0 { Err(too_small()) } else { Ok(true) };
-                        }
-                        self.follows = true;
-                        *id_at += 1;
-                        self.left -= 1;
-                    }
-                    if out.len() + sep.len() > end_room {
-                        return if out.is_empty() { Err(too_small()) } else { Ok(true) };
-                    }
-                    out.extend_from_slice(sep);
-                    *in_scores = true;
-                    self.follows = false;
+            while *score_at < scores.len() {
+                let before = out.len();
+                if self.follows {
+                    out.push(b',');
                 }
-                while *score_at < scores.len() {
-                    let before = out.len();
-                    if self.follows {
-                        out.push(b',');
-                    }
-                    let _ = serde_json::to_writer(&mut *out, &scores[*score_at]);
-                    if out.len() > end_room {
-                        out.truncate(before);
-                        return if before == 0 { Err(too_small()) } else { Ok(true) };
-                    }
-                    self.follows = true;
-                    *score_at += 1;
+                let _ = serde_json::to_writer(&mut *out, &scores[*score_at]);
+                if out.len() > end_room {
+                    out.truncate(before);
+                    return if before == 0 { Err(too_small()) } else { Ok(true) };
                 }
-                out.extend_from_slice(b"]}");
-                Ok(false)
+                self.follows = true;
+                *score_at += 1;
             }
-            _ => Ok(false),
+            out.extend_from_slice(b"]}");
         }
+        Ok(false)
+    }
+
+    /// Streams scored string IDs hydrated lazily in bounded batches, then `],"scores":[...]}`.
+    fn write_scored_texts(&mut self, out: &mut Vec<u8>, most: usize) -> io::Result<bool> {
+        let end_room = most.saturating_sub(2);
+        let sep = b"],\"scores\":[";
+        let too_small = || {
+            io::Error::new(io::ErrorKind::InvalidInput, "piece size too small for next scored ID")
+        };
+        if !matches!(self.ids, Ids::ScoredTexts { in_scores: true, .. }) {
+            loop {
+                self.fill_scored_text_batch()?;
+                let Ids::ScoredTexts { batch, .. } = &mut self.ids else { unreachable!() };
+                let Some(front) = batch.front() else {
+                    break;
+                };
+                let before = out.len();
+                if self.follows {
+                    out.push(b',');
+                }
+                let _ = serde_json::to_writer(&mut *out, front);
+                if out.len() > most {
+                    out.truncate(before);
+                    return if before == 0 { Err(too_small()) } else { Ok(true) };
+                }
+                batch.pop_front();
+                self.follows = true;
+                self.left -= 1;
+            }
+            if out.len() + sep.len() > end_room {
+                return if out.is_empty() { Err(too_small()) } else { Ok(true) };
+            }
+            out.extend_from_slice(sep);
+            if let Ids::ScoredTexts { in_scores, .. } = &mut self.ids {
+                *in_scores = true;
+            }
+            self.follows = false;
+        }
+        let Ids::ScoredTexts { scores, score_at, .. } = &mut self.ids else { unreachable!() };
+        while *score_at < scores.len() {
+            let before = out.len();
+            if self.follows {
+                out.push(b',');
+            }
+            let _ = serde_json::to_writer(&mut *out, &scores[*score_at]);
+            if out.len() > end_room {
+                out.truncate(before);
+                return if before == 0 { Err(too_small()) } else { Ok(true) };
+            }
+            self.follows = true;
+            *score_at += 1;
+        }
+        out.extend_from_slice(b"]}");
+        Ok(false)
     }
 
     /// Adds an ID as JSON if it fits.
@@ -584,7 +654,10 @@ impl MatchingIds {
     /// 8 bytes each. All low byte first.
     pub fn packed_head(&self) -> Vec<u64> {
         let scores = match &self.ids {
-            Ids::ScoredNumbers { scores, .. } => Some(scores.as_slice()),
+            Ids::ScoredNumbers { scores, id_at, .. } => {
+                let emitted = id_at.saturating_sub(self.ready.len());
+                Some(&scores[emitted..])
+            }
             _ => None,
         };
         let head = Head { total_hits: self.total, scores, similar_words: &self.similar };
@@ -1530,5 +1603,122 @@ mod tests {
         }
         drop(eng);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scored_numbers_that_did_not_fit_are_still_to_be_read() {
+        let (dir, eng) = engine("scored_did_not_fit", IndexSchema::default());
+        let find =
+            || eng.search_ids_scored(&crate::parser::parse_query(WORDS[0], 20), Some(2)).unwrap();
+        let want = numbers(find());
+        assert_eq!(want.len(), 2);
+        for how in 0..3 {
+            let (mut found, mut out) = (find(), Vec::new());
+            assert!(found.write_packed(&mut out, 8));
+            assert_eq!((found.left(), &*out), (1, &want[0].to_le_bytes()[..]));
+            let rest = match how {
+                0 => numbers(found),
+                1 => {
+                    let packed = found.into_packed().unwrap();
+                    let head_len = usize::try_from(packed[0].to_le()).unwrap();
+                    let head_words = 1 + head_len / 8;
+                    let head_bytes: Vec<u8> =
+                        packed[1..head_words].iter().flat_map(|w| w.to_ne_bytes()).collect();
+                    let head: serde_json::Value =
+                        serde_json::from_slice(&head_bytes[..head_len]).unwrap();
+                    assert_eq!(
+                        head["scores"].as_array().unwrap().len(),
+                        1,
+                        "packed_head must align scores with remaining unread IDs"
+                    );
+                    packed[head_words..].to_vec()
+                }
+                _ => {
+                    assert!(!found.write_packed(&mut out, 16));
+                    assert_eq!(found.left(), 0);
+                    vec![u64::from_le_bytes(out[8..].try_into().unwrap())]
+                }
+            };
+            assert_eq!(rest, want[1..], "{how}");
+        }
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scored_text_ids_hydrate_lazily_and_share_clock() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let schema = text_ids();
+        let (dir, eng) = engine("scored_lazy_clock", schema.clone());
+        let req = crate::parser::parse_query(WORDS[0], 20);
+        // 1. Lazy batching across > SCORED_TEXT_BATCH matches on a multi-segment + L0 index.
+        let found = eng.search_ids_scored(&req, None).unwrap();
+        assert!(found.left() as usize > SCORED_TEXT_BATCH);
+        if let Ids::ScoredTexts { ref batch, loc_at, .. } = found.ids {
+            assert!(batch.is_empty() && loc_at == 0, "find_scored must not eagerly hydrate keys");
+        } else {
+            panic!("expected ScoredTexts");
+        }
+        drop(found);
+
+        // Streaming across small JSON pieces emits every key and matching score in rank order.
+        let mut stream = eng.search_ids_scored(&req, None).unwrap();
+        let mut full = Vec::new();
+        loop {
+            let mut piece = Vec::new();
+            let more = stream.write_json(&mut piece, 64).unwrap();
+            full.extend_from_slice(&piece);
+            if !more {
+                break;
+            }
+        }
+        let parsed: serde_json::Value = serde_json::from_slice(&full).unwrap();
+        let ids = parsed["ids"].as_array().unwrap();
+        let scores = parsed["scores"].as_array().unwrap();
+        assert_eq!(ids.len(), scores.len());
+        assert_eq!(ids.len() as u64, stream.total());
+        assert_eq!(stream.left(), 0);
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 2. Deterministic single-segment check that ranking and batch hydration share one Clock.
+        let dir_one =
+            std::env::temp_dir().join(format!("talon_ids_scored_clock_one_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_one);
+        let eng_one = TalonEngine::open_or_create(&dir_one, schema).unwrap();
+        let id_key = eng_one.mapper().id_key().unwrap();
+        let docs: Vec<DocInput> = (0..100u64)
+            .map(|i| {
+                let key = format!("doc-{i}");
+                DocInput {
+                    id: id_key.number_of(&key),
+                    key,
+                    title: format!("{} item {i}", WORDS[0]),
+                    body: format!("{} body {i}", WORDS[0]),
+                    ..DocInput::default()
+                }
+            })
+            .collect();
+        eng_one.upsert_batch_live(docs).unwrap();
+        eng_one.flush_l0(1).unwrap();
+
+        let (probe_deadline, probe_looks) = crate::clock::Deadline::at_look(u64::MAX);
+        let mut probe_req = req.clone();
+        probe_req.deadline = Some(probe_deadline);
+        let found_one = eng_one.search_ids_scored(&probe_req, None).unwrap();
+        let rank_looks = probe_looks.count.load(Relaxed);
+        assert!(rank_looks > 0 && found_one.left() == 100);
+        drop(found_one);
+
+        // With budget equal to rank_looks, ranking finishes and the very first batch hydration
+        // look trips the shared deadline (never resetting a fresh clock).
+        let (tight_deadline, _) = crate::clock::Deadline::at_look(rank_looks);
+        let mut tight_req = req;
+        tight_req.deadline = Some(tight_deadline);
+        let mut timed = eng_one.search_ids_scored(&tight_req, None).unwrap();
+        let err = timed.read_texts(&mut Vec::new()).unwrap_err();
+        assert!(crate::is_search_timeout(&err), "expected timeout, got {err}");
+        drop(eng_one);
+        let _ = std::fs::remove_dir_all(&dir_one);
     }
 }
