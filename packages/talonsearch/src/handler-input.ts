@@ -101,7 +101,8 @@ export const SWITCHES = {
   need_exact_total: false,
   enable_proximity_boost: true,
   highlight: false,
-  highlight_escape_html: false,
+  // Omit when off so ordinary searches keep the native binary fast path and stay compatible with older servers.
+  highlight_escape_html: undefined,
   explain: false,
   allow_typos: false,
   // As the index has it.

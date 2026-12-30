@@ -201,11 +201,7 @@ pub(crate) fn opening(text: &str, opts: SnippetOpts<'_>) -> Option<String> {
     Some(render(text, from, to, &Marked::new(opts), opts))
 }
 
-fn push_text(out: &mut String, s: &str, escape_html: bool) {
-    if !escape_html {
-        out.push_str(s);
-        return;
-    }
+fn push_escaped(out: &mut String, s: &str) {
     let mut from = 0;
     for (i, &b) in s.as_bytes().iter().enumerate() {
         let entity = match b {
@@ -223,7 +219,14 @@ fn push_text(out: &mut String, s: &str, escape_html: bool) {
     out.push_str(&s[from..]);
 }
 
-fn render(text: &str, from: usize, to: usize, marked: &Marked, opts: SnippetOpts<'_>) -> String {
+#[inline(never)]
+fn render_escaped(
+    text: &str,
+    from: usize,
+    to: usize,
+    marked: &Marked,
+    opts: SnippetOpts<'_>,
+) -> String {
     let marks = marked.places.len() * (opts.pre.len() + opts.post.len());
     let mut out = String::with_capacity(to - from + marks + 6);
     if !text[..from].trim_start().is_empty() {
@@ -232,13 +235,38 @@ fn render(text: &str, from: usize, to: usize, marked: &Marked, opts: SnippetOpts
     let mut at = from;
     for &(start, end) in &marked.places {
         let end = end.min(to);
-        push_text(&mut out, &text[at..start], opts.escape_html);
+        push_escaped(&mut out, &text[at..start]);
         out.push_str(opts.pre);
-        push_text(&mut out, &text[start..end], opts.escape_html);
+        push_escaped(&mut out, &text[start..end]);
         out.push_str(opts.post);
         at = end;
     }
-    push_text(&mut out, &text[at..to], opts.escape_html);
+    push_escaped(&mut out, &text[at..to]);
+    if !text[to..].trim_end().is_empty() {
+        out.push_str("...");
+    }
+    out
+}
+
+fn render(text: &str, from: usize, to: usize, marked: &Marked, opts: SnippetOpts<'_>) -> String {
+    if opts.escape_html {
+        return render_escaped(text, from, to, marked, opts);
+    }
+    let marks = marked.places.len() * (opts.pre.len() + opts.post.len());
+    let mut out = String::with_capacity(to - from + marks + 6);
+    if !text[..from].trim_start().is_empty() {
+        out.push_str("...");
+    }
+    let mut at = from;
+    for &(start, end) in &marked.places {
+        let end = end.min(to);
+        out.push_str(&text[at..start]);
+        out.push_str(opts.pre);
+        out.push_str(&text[start..end]);
+        out.push_str(opts.post);
+        at = end;
+    }
+    out.push_str(&text[at..to]);
     if !text[to..].trim_end().is_empty() {
         out.push_str("...");
     }

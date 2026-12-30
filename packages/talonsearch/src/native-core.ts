@@ -78,6 +78,7 @@ const FAST_OPTIONS = new Set(["limit", "filter", "need_exact_total", "enable_pro
 /** Options that change nothing when they are false. */
 const OFF_WHEN_FALSE = new Set([
   "highlight",
+  "highlight_escape_html",
   "include_docs",
   "explain",
   "profile",

@@ -953,4 +953,51 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
+
+  test("omits highlight_escape_html when off and forwards true over GET and POST", async () => {
+    const seen: Record<string, unknown>[] = [];
+    const handler = createTalonHandler({
+      search(_q, opts) {
+        seen.push({ ...opts });
+        return { hits: [], total_hits: 0, total_hits_exact: true, took_ms: 0 };
+      },
+    });
+    expect((await handler(new Request("http://localhost/search?q=mug"))).status).toBe(200);
+    expect(
+      (await handler(new Request("http://localhost/search?q=mug&highlight_escape_html=false")))
+        .status,
+    ).toBe(200);
+    expect(
+      (
+        await handler(
+          new Request("http://localhost/search", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ q: "mug" }),
+          }),
+        )
+      ).status,
+    ).toBe(200);
+    expect(
+      (await handler(new Request("http://localhost/search?q=mug&highlight_escape_html=true")))
+        .status,
+    ).toBe(200);
+    expect(
+      (
+        await handler(
+          new Request("http://localhost/search", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ q: "mug", highlight: true, highlight_escape_html: true }),
+          }),
+        )
+      ).status,
+    ).toBe(200);
+
+    expect("highlight_escape_html" in seen[0]!).toBe(false);
+    expect("highlight_escape_html" in seen[1]!).toBe(false);
+    expect("highlight_escape_html" in seen[2]!).toBe(false);
+    expect(seen[3]!["highlight_escape_html"]).toBe(true);
+    expect(seen[4]!["highlight_escape_html"]).toBe(true);
+  });
 });

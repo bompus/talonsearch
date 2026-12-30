@@ -562,6 +562,9 @@ export function createTalonHandler(
         });
         return jsonResponse(200, { completions }, corsOrigin);
       }
+      if (!shared.highlight_escape_html) {
+        delete shared.highlight_escape_html;
+      }
       const opts = {
         ...shared,
         include_docs: includeDocs,

@@ -71,6 +71,9 @@ public class SearchOptions internal constructor() : MatchOptions() {
     /** Adds [SearchHit.snippet] and [SearchHit.highlightedTitle]. */
     public var highlight: Boolean = false
 
+    /** HTML-escapes document text in [SearchHit.snippet] and [SearchHit.highlightedTitle]. */
+    public var highlightEscapeHtml: Boolean = false
+
     /** Adds [SearchHit.doc]. */
     public var includeDocs: Boolean = false
     public var highlightPre: String = "<mark>"
@@ -112,5 +115,6 @@ public class SearchOptions internal constructor() : MatchOptions() {
             listOfNotNull(
                 after?.let { "after" to it },
                 typedWordsFirst?.let { "typed_words_first" to it },
+                if (highlightEscapeHtml) "highlight_escape_html" to true else null,
             )
 }
