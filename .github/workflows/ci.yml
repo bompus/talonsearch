@@ -226,6 +226,18 @@ jobs:
         with:
           shared-key: linux-clients
           cache-on-failure: true
+      - name: Resolve Go build cache metadata
+        id: go-cache-meta
+        run: |
+          set -euo pipefail
+          echo "dir=$(go env GOCACHE)" >> "$GITHUB_OUTPUT"
+          echo "version=$(go version | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go-cache-meta.outputs.dir }}
+          key: go-build-${{ runner.os }}-${{ runner.arch }}-${{ steps.go-cache-meta.outputs.version }}-${{ hashFiles('packages/go/**') }}
+          restore-keys: |
+            go-build-${{ runner.os }}-${{ runner.arch }}-${{ steps.go-cache-meta.outputs.version }}-
       - run: bun install --frozen-lockfile
       - name: Build quick native binaries (release fat-LTO runs in publish and speed workflows)
         run: bun run build:native:quick
@@ -249,6 +261,7 @@ jobs:
     timeout-minutes: 15
     env:
       CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-fuse-ld=mold
+      PLAYWRIGHT_IMAGE: mcr.microsoft.com/playwright:v1.66.1-noble@sha256:6e51ecafc37cbc4a35e851b5610767561f89e7f0de7d2e91032b74a24f854199
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -265,16 +278,32 @@ jobs:
           shared-key: linux-browsers-2404
           cache-on-failure: true
       - run: bun install --frozen-lockfile
-      - name: Build browser package, WASM bundle, and native FFI oracle
+      - name: Build browser package, WASM bundle, native FFI oracle, and pull Playwright image
         env:
           # Browser tests only use libtalonsearch_ffi as a small in-process reference oracle; C zstd avoids
           # building Bun's zstd archive in this job while keeping the glibc 2.39 ABI matching -noble.
           TALONSEARCH_BUN_ZSTD: ""
         run: |
           set -euo pipefail
-          bun run build:pkg
-          bun run build:wasm
-          bun scripts/ensure-native.mjs --quick --ffi
+          pull_log="$RUNNER_TEMP/playwright-pull.log"
+          docker pull "$PLAYWRIGHT_IMAGE" >"$pull_log" 2>&1 &
+          pull_pid=$!
+          build_status=0
+          {
+            bun run build:pkg \
+              && bun run build:wasm \
+              && bun scripts/ensure-native.mjs --quick --ffi
+          } || build_status=$?
+          pull_status=0
+          wait "$pull_pid" || pull_status=$?
+          cat "$pull_log"
+          if [ "$build_status" -ne 0 ]; then
+            exit "$build_status"
+          fi
+          if [ "$pull_status" -ne 0 ]; then
+            echo "::error::Failed to pull $PLAYWRIGHT_IMAGE (exit $pull_status)"
+            exit "$pull_status"
+          fi
       - name: Run browser tests across Chromium, Firefox, and WebKit
         run: |
           set -euo pipefail
@@ -287,7 +316,7 @@ jobs:
             -v "$PWD:/work" \
             -v "$bun_bin:/usr/local/bin/bun:ro" \
             -w /work \
-            mcr.microsoft.com/playwright:v1.66.1-noble@sha256:6e51ecafc37cbc4a35e851b5610767561f89e7f0de7d2e91032b74a24f854199 \
+            "$PLAYWRIGHT_IMAGE" \
             /usr/local/bin/bun test --timeout 60000 packages/talonsearch/browser-test/
 
   cross-platform:

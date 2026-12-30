@@ -155,5 +155,29 @@ describe("bench/count-accepted.json and parseAcceptedLimits", () => {
     const missingLimit = run("bench/count-ci.ts", ["--limit"]);
     expect(missingLimit.status).not.toBe(0);
     expect(missingLimit.stderr).toContain("--limit requires a value");
+
+    const seedNoPath = spawnSync(
+      process.execPath,
+      [path.join(root, "bench/count-ci.ts"), "--seed-base"],
+      {
+        cwd: root,
+        encoding: "utf8",
+        env: { ...process.env, TALONSEARCH_COUNT_BASE_LIB: "" },
+      },
+    );
+    expect(seedNoPath.status).not.toBe(0);
+    expect(seedNoPath.stderr).toContain(
+      "--seed-base requires --base-lib or TALONSEARCH_COUNT_BASE_LIB",
+    );
+
+    const seedWithLimit = run("bench/count-ci.ts", [
+      "--seed-base",
+      "--base-lib",
+      "/tmp/base.so",
+      "--limit",
+      "1",
+    ]);
+    expect(seedWithLimit.status).not.toBe(0);
+    expect(seedWithLimit.stderr).toContain("--seed-base cannot be combined with --limit");
   });
 });

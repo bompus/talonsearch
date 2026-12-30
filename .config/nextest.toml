@@ -4,3 +4,30 @@ max-threads = 1
 [[profile.default.overrides]]
 filter = 'package(talonsearchd) & test(/^slow::/)'
 test-group = 'talonsearchd-slow'
+
+# Start the longest CPU-bound tests first so they do not sit in the tail after shorter tests finish.
+[[profile.default.overrides]]
+filter = 'package(talonsearch-core) & binary(integration) & test(=snippets::a_word_of_any_length_is_marked_in_every_place_of_a_search)'
+priority = 100
+
+[[profile.default.overrides]]
+filter = '''
+  package(talonsearch-core) & (
+    test(=maintenance::tests::a_crash_at_any_step_loses_no_document)
+    | (binary(integration) & test(=layouts::few_words))
+    | test(=query::stop_tests::a_search_stopped_while_it_checks_files_says_nothing_about_them)
+  )
+'''
+priority = 90
+
+[[profile.default.overrides]]
+filter = '''
+  package(talonsearch-core) & (
+    test(=own::tests::filters_find_what_a_look_at_every_document_finds)
+    | (binary(export_memory) & test(=texts_that_pack_well_are_not_all_unpacked_at_once))
+    | test(=own::tests::the_pages_of_every_order_are_together_the_whole_list)
+    | test(/^query::combined_tests::a_cut_phrase_finds_what_like_finds_/)
+    | (binary(integration) & test(=large::documents_of_many_mib_come_back_from_everywhere))
+  )
+'''
+priority = 80

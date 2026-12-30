@@ -5,6 +5,8 @@ name: Speed
 # release). Runs on ARM because GitHub's x64 runners do not expose hardware instruction counters.
 # While the repository is private, jobs run only via workflow_dispatch to avoid paid Actions minutes.
 on:
+  push:
+    branches: [main]
   pull_request:
     paths:
       - crates/**
@@ -26,13 +28,49 @@ env:
   CARGO_INCREMENTAL: "0"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  seed-base:
+    name: Seed base library cache
+    if: ${{ !github.event.repository.private && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Resolve base commit for cache key
+        id: base
+        run: |
+          set -euo pipefail
+          ref=$(git describe --tags --abbrev=0 --match='v*' 2>/dev/null || jq -er .base bench/count-accepted.json)
+          sha=$(git rev-parse --verify "${ref}^{commit}")
+          rustc_hash=$(rustc --version | sha256sum | cut -c1-12)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "rustc=$rustc_hash" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: base-cache
+        with:
+          path: ${{ runner.temp }}/talonsearch-count-base
+          key: count-base-${{ runner.os }}-${{ runner.arch }}-${{ steps.base.outputs.sha }}-${{ steps.base.outputs.rustc }}
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        if: steps.base-cache.outputs.cache-hit != 'true'
+        with:
+          bun-version: 1.5.0
+      - run: bun install --frozen-lockfile --ignore-scripts
+        if: steps.base-cache.outputs.cache-hit != 'true'
+      - name: Build and verify base library for cache
+        if: steps.base-cache.outputs.cache-hit != 'true'
+        env:
+          TALONSEARCH_COUNT_BASE_LIB: ${{ runner.temp }}/talonsearch-count-base/libtalonsearch_ffi.so
+        run: bun bench/count-ci.ts --seed-base
+
   count:
     name: Instructions and memory against base
-    if: ${{ !github.event.repository.private || github.event_name == 'workflow_dispatch' }}
+    if: ${{ (!github.event.repository.private || github.event_name == 'workflow_dispatch') && github.event_name != 'push' }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 25
     steps:
@@ -51,7 +89,7 @@ jobs:
         id: base
         run: |
           set -euo pipefail
-          ref=$(git describe --tags --abbrev=0 --match='v*' 2>/dev/null || bun -e 'console.log(JSON.parse(await Bun.file("bench/count-accepted.json").text()).base)')
+          ref=$(git describe --tags --abbrev=0 --match='v*' 2>/dev/null || jq -er .base bench/count-accepted.json)
           sha=$(git rev-parse --verify "${ref}^{commit}")
           rustc_hash=$(rustc --version | sha256sum | cut -c1-12)
           echo "sha=$sha" >> "$GITHUB_OUTPUT"

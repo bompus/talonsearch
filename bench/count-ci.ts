@@ -1,7 +1,7 @@
 // Builds the native FFI library at the last release tag (or the fixed base commit recorded in
 // bench/count-accepted.json before the first release) and at the current working tree, then runs
 // bench/count.ts to fail on instruction or peak-memory regressions.
-// Usage: bun bench/count-ci.ts [base-ref] [--limit <percent>] [--base-lib <path>]
+// Usage: bun bench/count-ci.ts [base-ref] [--limit <percent>] [--base-lib <path>] [--seed-base]
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -139,6 +139,7 @@ if (import.meta.main) {
   }
   let baseOverride: string | undefined;
   let limit: string | undefined;
+  let seedBase = false;
   let baseLibPath = process.env["TALONSEARCH_COUNT_BASE_LIB"];
   const requireValue = (flag: string, next: string | undefined): string => {
     if (!next || next.startsWith("-")) {
@@ -152,13 +153,21 @@ if (import.meta.main) {
       limit = requireValue(arg, args[++i]);
     } else if (arg === "--base-lib") {
       baseLibPath = requireValue(arg, args[++i]);
+    } else if (arg === "--seed-base") {
+      seedBase = true;
     } else if (!arg.startsWith("-") && !baseOverride) {
       baseOverride = arg;
     } else {
       throw new Error(
-        `unexpected argument: ${arg}\nusage: bun bench/count-ci.ts [base-ref] [--limit <percent>] [--base-lib <path>]`,
+        `unexpected argument: ${arg}\nusage: bun bench/count-ci.ts [base-ref] [--limit <percent>] [--base-lib <path>] [--seed-base]`,
       );
     }
+  }
+  if (seedBase && !baseLibPath) {
+    throw new Error("--seed-base requires --base-lib or TALONSEARCH_COUNT_BASE_LIB");
+  }
+  if (seedBase && limit !== undefined) {
+    throw new Error("--seed-base cannot be combined with --limit");
   }
 
   const { ref, sha } = resolveBaseRef(root, acceptedFile, baseOverride);
@@ -200,31 +209,40 @@ if (import.meta.main) {
       }
     }
 
-    const headSha = run("git", ["rev-parse", "HEAD"], root, withoutGitVariables(process.env));
-    console.log(`Building current talonsearch-ffi (${headSha.slice(0, 12)})...`);
-    const headLib = buildFfi(root, targetDir, headSha, bunZstd);
+    if (seedBase) {
+      if (!resolvedBaseLib || !cachedBaseMatches(resolvedBaseLib, sha, expectedZstd)) {
+        throw new Error(`Seeded base library failed verification: ${resolvedBaseLib ?? "(unset)"}`);
+      }
+      console.log(
+        `Seeded base library for ${ref} (${sha.slice(0, 12)}, zstd=${expectedZstd}): ${resolvedBaseLib}`,
+      );
+    } else {
+      const headSha = run("git", ["rev-parse", "HEAD"], root, withoutGitVariables(process.env));
+      console.log(`Building current talonsearch-ffi (${headSha.slice(0, 12)})...`);
+      const headLib = buildFfi(root, targetDir, headSha, bunZstd);
 
-    const countArgs = [
-      path.join(import.meta.dir, "count.ts"),
-      olderLib,
-      "--lib",
-      headLib,
-      "--no-build",
-      "--accepted",
-      acceptedFile,
-      "--base-ref",
-      ref,
-    ];
-    if (limit !== undefined) {
-      countArgs.push("--limit", limit);
+      const countArgs = [
+        path.join(import.meta.dir, "count.ts"),
+        olderLib,
+        "--lib",
+        headLib,
+        "--no-build",
+        "--accepted",
+        acceptedFile,
+        "--base-ref",
+        ref,
+      ];
+      if (limit !== undefined) {
+        countArgs.push("--limit", limit);
+      }
+      const started = Date.now();
+      const status = runInherited(process.execPath, countArgs, root);
+      const secs = ((Date.now() - started) / 1000).toFixed(1);
+      console.log(
+        `Instruction and memory check against ${ref} (${sha.slice(0, 12)}) finished in ${secs}s`,
+      );
+      process.exitCode = status;
     }
-    const started = Date.now();
-    const status = runInherited(process.execPath, countArgs, root);
-    const secs = ((Date.now() - started) / 1000).toFixed(1);
-    console.log(
-      `Instruction and memory check against ${ref} (${sha.slice(0, 12)}) finished in ${secs}s`,
-    );
-    process.exitCode = status;
   } finally {
     fs.rmSync(work, { recursive: true, force: true });
   }
