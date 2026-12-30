@@ -1,24 +1,41 @@
 {
-  "date": "2026-12-23",
+  "date": "2026-12-30",
   "docs": 200000,
   "rawMB": 121.28,
   "threads": 12,
-  "buildSec": 0.242,
-  "diskMB": 33.83,
+  "buildSec": 0.193,
+  "diskMB": 35.09,
   "nativeQueries": {
-    "keyword_common_ms": 0.0013,
-    "stemming_ms": 0.0022,
-    "boolean_or_ms": 0.0122,
-    "phrase_ms": 0.0159,
-    "infix_admin_ms": 0.0031,
+    "keyword_common_ms": 0.0012,
+    "stemming_ms": 0.0019,
+    "boolean_or_ms": 0.0112,
+    "phrase_ms": 0.0152,
+    "infix_admin_ms": 0.0032,
     "rare_term_ms": 0.0009,
-    "filtered_acl_ms": 0.0035,
-    "fuzzy_typo_ms": 0.0037,
-    "snippet_ms": 0.0252
+    "filtered_acl_ms": 0.0034,
+    "filtered_acl_slowest_ms": 0.0046,
+    "fuzzy_typo_ms": 0.0023,
+    "snippet_ms": 0.0365
+  },
+  "withoutCustomer": {
+    "buildSec": 0.189,
+    "diskMB": 34.92,
+    "status": {
+      "mean_ms": 0.0036,
+      "slowest_ms": 0.0052
+    },
+    "status_and_year": {
+      "mean_ms": 0.0033,
+      "slowest_ms": 0.0052
+    },
+    "year": {
+      "mean_ms": 0.0078,
+      "slowest_ms": 0.0083
+    }
   },
   "transportP50Ms": {
-    "native_embedded_ms": 0.0013,
+    "native_embedded_ms": 0.0012,
     "hybrid_live_reader_ms": 0.0011,
-    "http_unix_ms": 0.0091
+    "http_unix_ms": 0.0094
   }
 }

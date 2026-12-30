@@ -60,15 +60,15 @@ console.log(found.hits[0]?.doc?.name); // Enamel mug
 ## Benchmarks
 
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/scorecard-dark.svg?v=9">
-  <img alt="Four bar charts comparing 12 search engines on the same 1,000,000 documents: index size on disk, server memory, build time and common-word search time. TalonSearch is first in all four, with a 169 MiB index, 27 MiB of memory, a 1.21 second build and a 0.032 ms search." src="docs/scorecard-light.svg?v=9" width="100%">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/scorecard-dark.svg?v=10">
+  <img alt="Four bar charts comparing 12 search engines on the same 1,000,000 documents: index size on disk, server memory, build time and common-word search time. TalonSearch is first in all four, with a 175 MiB index, 17 MiB of memory, a 0.87 second build and a 0.011 ms search." src="docs/scorecard-light.svg?v=10" width="100%">
 </picture>
 
-At **1,000,000 documents** (607 MiB of JSON), TalonSearch is the fastest of 12 engines on 9 of the 10 kinds of search. On a common word the server is 8.7 times as fast as the next engine. Part of a word is the one it loses: SQLite FTS5 returns any 20 matches in 0.003 ms. TalonSearch ranks all of them first and takes 0.039 ms; SQLite needs 1.16 ms to rank and count them.
+At **1,000,000 documents** (607 MiB of JSON), TalonSearch is the fastest of 12 engines on 9 of the 10 kinds of search. On a common word the server is 25 times as fast as the next engine. Part of a word is the one it loses: SQLite FTS5 returns any 20 matches in 0.003 ms. TalonSearch ranks all of them first and takes 0.020 ms; SQLite needs 1.16 ms to rank and count them.
 
-At **10,000,000 documents** (5.9 GiB of JSON) it is still first on 9 of 10, and first in build time, index size and memory. The server builds in **12.3 s**, takes **1.66 GiB** on disk and **204 MiB** of memory, and answers a common word in 0.066 ms. Meilisearch, next in memory, uses 5.2 times as much.
+At **10,000,000 documents** (5.9 GiB of JSON) it is still first on 9 of 10, and first in build time, index size and memory. The server builds in **8.4 s**, takes **1.72 GiB** on disk and **89 MiB** of memory, and answers a common word in 0.024 ms. Meilisearch, next in memory, uses 11.9 times as much.
 
-The chart shows TalonSearch as a server, measured on 2026-12-22 and 2026-12-23. [The benchmarks page](docs/benchmarks.md) has every query for every engine, [what each engine can do](docs/benchmarks.md#what-each-engine-can-do), the versions and settings used, and how to repeat TalonSearch's own runs.
+The chart shows TalonSearch as a server, measured on 2026-12-29. [The benchmarks page](docs/benchmarks.md) has every query for every engine, [what each engine can do](docs/benchmarks.md#what-each-engine-can-do), the versions and settings used, and how to repeat TalonSearch's own runs.
 
 ## Quick start
 

@@ -48,31 +48,31 @@ TalonSearch builds first, takes the least disk space and memory, and is the fast
 
 At 1 million documents, with TalonSearch as a server:
 
-- **Common word:** 0.032 ms. The next engine, TigerData, takes 8.7 times as long.
-- **The nine kinds it wins:** the next engine takes from 1.9 times as long (a rare word, TigerData) to 37 times (a typo, Manticore).
-- **Part of a word is the one it loses.** SQLite returns any 20 matches in 0.003 ms. TalonSearch ranks all 2,545 first and takes 0.039 ms, or 0.031 ms in process. SQLite needs 1.16 ms to rank and count them.
-- **Build:** 1.21 s. ParadeDB is next and takes 3.3 times as long.
-- **Index size:** 169 MiB, with the stored text. ParadeDB is next, 23% larger, and keeps the documents in a table that is not counted.
-- **Memory:** 27 MiB as a server, 48 MiB for a process with the library in it. Manticore is next with 230 MiB, 8.5 times as much as the server.
+- **Common word:** 0.011 ms. The next engine, TigerData, takes 25 times as long.
+- **The nine kinds it wins:** the next engine takes from 2.6 times as long (a new document, SQLite) to 95 times (a typo, Manticore).
+- **Part of a word is the one it loses.** SQLite returns any 20 matches in 0.003 ms. TalonSearch ranks all 2,545 first and takes 0.020 ms, or 0.012 ms in process. SQLite needs 1.16 ms to rank and count them.
+- **Build:** 0.87 s. ParadeDB is next and takes 4.6 times as long.
+- **Index size:** 175 MiB, with the stored text. ParadeDB is next, 19% larger, and keeps the documents in a table that is not counted.
+- **Memory:** 17 MiB as a server, 61 MiB for a process with the library in it. Manticore is next with 230 MiB, 13.4 times as much as the server.
 
 At 10 million documents, as a server:
 
-- **Common word:** 0.066 ms. The next engine, Solr, takes 17 times as long.
-- **The nine kinds it wins:** the next engine takes from 2.2 times as long (a new document, SQLite) to 29 times (either of two words, Elasticsearch).
-- **Part of a word is the one it loses.** SQLite returns any 20 matches in 0.004 ms. TalonSearch ranks all 24,942 first and takes 0.15 ms. [Why SQLite can be that fast](#how-this-was-measured)
-- **Build:** 12.3 s. Elasticsearch is next and takes 3.0 times as long.
-- **Index size:** 1.66 GiB, with the stored text. ParadeDB is next, 20% larger, and keeps the documents in a table that is not counted.
-- **Memory:** 204 MiB as a server, 223 MiB for a process with the library in it. Meilisearch is next with 1,058 MiB, 5.2 times as much as the server.
-- **Growth:** from 200,000 to 10 million documents, 50 times as many, a common word takes the server 7.9 times as long. In process, without the cost of the connection, it goes from 0.001 to 0.050 ms, 50 times as long. Elasticsearch and Solr hardly slow down (1.2 and 1.4 times) but start at 0.8 ms or more. PostgreSQL's own search takes 57 times as long.
+- **Common word:** 0.024 ms. The next engine, Solr, takes 47 times as long.
+- **The nine kinds it wins:** the next engine takes from 1.7 times as long (a new document, SQLite) to 50 times (either of two words, Elasticsearch).
+- **Part of a word is the one it loses.** SQLite returns any 20 matches in 0.004 ms. TalonSearch ranks all 24,942 first and takes 0.099 ms, or 0.074 ms in process. [Why SQLite can be that fast](#how-this-was-measured)
+- **Build:** 8.4 s. Elasticsearch is next and takes 4.4 times as long.
+- **Index size:** 1.72 GiB, with the stored text. ParadeDB is next, 16% larger, and keeps the documents in a table that is not counted.
+- **Memory:** 89 MiB as a server, 120 MiB for a process with the library in it. Meilisearch is next with 1,058 MiB, 11.9 times as much as the server.
+- **Growth:** from 200,000 to 10 million documents, 50 times as many, a common word takes the server 2.6 times as long (0.009 to 0.024 ms). In process, without the cost of the connection, it goes from 0.001 to 0.014 ms, 15 times as long. Elasticsearch and Solr hardly slow down (1.2 and 1.4 times) but start at 0.8 ms or more. PostgreSQL's own search takes 57 times as long.
 
 ## How this was measured
 
 All charts, and the tables on this page, are generated from `bench/results/compare-10m.json` and `bench/results/scaling-10m.json` with `bun run bench:charts`. `bun bench/render-charts.ts --check` fails when one no longer matches its file. The figures in the text come from the same files.
 
-Sizes are in MiB (1,048,576 bytes) and GiB (1,024 MiB). The documents come from [bench/corpus.ts](../bench/corpus.ts), seed `20261220`, about 666 bytes each: 607 MiB of JSON at 1 million, 5.9 GiB at 10 million.
+Sizes are in MiB (1,048,576 bytes) and GiB (1,024 MiB). The documents come from [bench/corpus.ts](../bench/corpus.ts), seed `20261220`, about 638 bytes each: 607 MiB of JSON at 1 million, 5.9 GiB at 10 million.
 
 - **Settings.** Every engine is set up for one server with 32 GB of memory of its own, by its own documentation where that gives a figure. PostgreSQL and its extensions: `shared_buffers` 8 GB, `maintenance_work_mem` 2 GB, 8 index workers. `work_mem` 256 MB, because PGroonga missed matches at 10 million documents with 32 MB. Elasticsearch: 16 GB heap. Solr: 8 GB heap and no result cache. Elasticsearch's searches have `track_total_hits` off and Solr's have `minExactCount` 20, so that neither has to count matches beyond the 20 results. Meilisearch: 21 GiB for indexing. TalonSearch builds with 12 threads and has nothing else to set.
-- **Steps.** Build the index, stop, take its files out of the system's cache, start again, run nine kinds of search, read memory, then write and find new documents. Each engine runs alone. The figures are medians of 3 runs, or 2 at 10 million documents (3 for PGroonga), measured on 2026-12-22 and 2026-12-23. At that size a few times are up to 2.2 times as long in one run as in another. Runs during which other work kept the processors busy were set aside and repeated.
+- **Steps.** Build the index, stop, take its files out of the system's cache, start again, run nine kinds of search, read memory, then write and find new documents. Each engine runs alone. The figures are medians of 3 runs, or 2 at 10 million documents (3 for PGroonga): TalonSearch measured on 2026-12-29 (5600 MT/s memory, 0 ms thermal throttling), and the other 11 engines on 2026-12-22 and 2026-12-23 on the same machine. At that size a few times are up to 2.2 times as long in one run as in another. Runs during which other work kept the processors busy were set aside and repeated.
 - **Loading.** TalonSearch, Sphinx and PostgreSQL with its extensions build from a file. SQLite takes rows in its own process. Elasticsearch, Solr and Manticore get the documents from 8 clients at once, Meilisearch and Typesense in large batches from one. The time ends when every document can be found; merges that Elasticsearch does after that are not counted.
 - **Connections.** TalonSearch as a server, PostgreSQL with its extensions, Manticore and Sphinx answer over a Unix socket. Elasticsearch, Solr, Meilisearch and Typesense answer over HTTP on 127.0.0.1; we found no such socket for them. SQLite and TalonSearch in process need no connection.
 - **A new document** is written and then found. No engine is asked to wait until the write is on disk, so a power loss can undo the last ones: PostgreSQL runs with `synchronous_commit` off, SQLite with `synchronous` at `NORMAL`, and Elasticsearch with `index.translog.durability` at `async`. Manticore and Sphinx write to disk once a second by default, and TalonSearch when asked to with `persist()`. For Meilisearch and Typesense we found no such setting. Sphinx puts new documents in a second index and searches both.
@@ -92,7 +92,7 @@ TalonSearch first, then alphabetical. The last column is at 1 million documents.
 
 | Engine                  | Version                   | License       | Query types | Gaps                                                                           | Runs in the browser | Finds a new document in |
 | ----------------------- | ------------------------- | ------------- | :---------: | ------------------------------------------------------------------------------ | ------------------- | ----------------------: |
-| **TalonSearch**         | **0.1.0**                 | **MIT**       |  **10/10**  | **None**                                                                       | **Yes**             |            **0.020 ms** |
+| **TalonSearch**         | **0.1.0**                 | **MIT**       |  **10/10**  | **None**                                                                       | **Yes**             |            **0.019 ms** |
 | Apache Solr             | 9.11.0                    | Apache-2.0    |    10/10    | None                                                                           | No                  |                 8.61 ms |
 | Elasticsearch           | 9.6.0                     | ELv2/AGPL     |    10/10    | None                                                                           | No                  |                 9.55 ms |
 | Manticore Search RT     | 32.1.3                    | GPLv3         |    10/10    | Typo matching needs its Buddy helper program                                   | No                  |                 0.36 ms |
@@ -116,7 +116,7 @@ TalonSearch first, then alphabetical. The last column is at 1 million documents.
 
 ## Multi-million-document scaling (200K → 10M docs)
 
-Measured with `bun bench/scaling.ts`, which times each search with [Tinybench](https://github.com/tinylibs/tinybench), on the exact same Protocol v2 corpus generator (`~666 B/doc`, seed `20261220`, 12 build threads, `256 MiB` bounded-RAM waves, [bench/results/scaling-10m.json](../bench/results/scaling-10m.json)). Each size is built 3 times and searched in 5 fresh processes and 5 fresh servers, and the table has the medians. It is a separate run from the 12-engine one above, so the times differ a little.
+Measured with `bun bench/scaling.ts`, which times each search with [Tinybench](https://github.com/tinylibs/tinybench), on the exact same Protocol v2 corpus generator (`~638 B/doc`, seed `20261220`, 12 build threads, `256 MiB` bounded-RAM waves, [bench/results/scaling-10m.json](../bench/results/scaling-10m.json)). Each size is built 3 times and searched in 5 fresh processes and 5 fresh servers, and the table has the medians. It is a separate run from the 12-engine one above, so the times differ a little.
 
 Server memory is read with the index files out of the system's cache at the start, so it counts the server's own memory and the parts of the index the searches read. With the files already cached, the system can count more of them, and take them back whenever it needs the memory.
 
@@ -124,17 +124,17 @@ Server memory is read with the index files out of the system's cache at the star
 
 | Documents | Raw JSON (MiB) | Build (s) | Documents per second | Index on disk (MiB) | Server memory (MiB) | Common word (ms) | Boolean OR (ms) | Phrase (ms) | Substring (ms) | Filtered (ms) | Write, then find (ms) |
 | --------: | -------------: | --------: | -------------------: | ------------------: | ------------------: | ---------------: | --------------: | ----------: | -------------: | ------------: | --------------------: |
-| 200K docs |         121.28 |      0.23 |              858,369 |               33.83 |                 9.0 |            0.002 |           0.017 |       0.021 |          0.004 |         0.005 |                 0.006 |
-|   1M docs |         606.82 |      1.15 |              871,080 |              169.18 |                12.5 |            0.025 |           0.047 |       0.060 |          0.032 |         0.027 |                 0.006 |
-| 2.5M docs |       1,520.08 |      2.84 |              879,972 |              423.41 |                25.2 |            0.031 |           0.046 |       0.068 |          0.078 |         0.055 |                 0.006 |
-|   5M docs |       3,042.17 |      5.70 |              876,732 |              847.36 |                41.4 |            0.044 |           0.066 |       0.095 |          0.098 |         0.070 |                 0.007 |
-|  10M docs |       6,086.34 |     12.26 |              815,528 |            1,695.27 |                71.6 |            0.070 |            0.10 |        0.13 |           0.14 |         0.083 |                 0.009 |
+| 200K docs |         121.28 |      0.19 |            1,047,120 |               35.09 |                12.1 |            0.002 |           0.015 |       0.020 |          0.004 |         0.005 |                 0.007 |
+|   1M docs |         606.82 |      0.86 |            1,157,407 |              175.26 |                16.5 |            0.004 |           0.023 |       0.032 |          0.012 |         0.012 |                 0.007 |
+| 2.5M docs |       1,520.08 |      2.11 |            1,183,152 |              439.11 |                26.7 |            0.006 |           0.040 |       0.045 |          0.029 |         0.032 |                 0.008 |
+|   5M docs |       3,042.17 |      4.26 |            1,174,536 |              878.74 |                40.1 |            0.008 |           0.058 |       0.065 |          0.049 |         0.040 |                 0.014 |
+|  10M docs |       6,086.34 |      8.91 |            1,122,712 |            1,758.06 |                65.9 |            0.019 |           0.077 |       0.087 |          0.052 |         0.058 |                 0.017 |
 
 <!-- scaling:end -->
 
-The searches above ran in process. At 10,000,000 documents, the server answers a common word in 0.077 ms, a Boolean OR in 0.12 ms, a phrase in 0.14 ms, a filtered search in 0.11 ms, and 20 highlighted snippets in 0.14 ms. Fetching one document takes 0.002 ms or less in process at every size, and writing one and finding it 0.006 to 0.009 ms.
+The searches above ran in process; the Filtered column is the mean across all 20 customers (slowest customer 0.067 ms at 10,000,000 documents). Without a customer field at 10,000,000 documents (in process, mean / slowest across filter values): `status` takes 0.089 / 0.11 ms, `status` + `year` 0.038 / 0.082 ms, and `year` alone 0.053 / 0.056 ms. At 10,000,000 documents, the server answers a common word in 0.055 ms, a Boolean OR in 0.077 ms, a phrase in 0.095 ms, a filtered search in 0.079 ms, and 20 highlighted snippets in 0.11 ms. Fetching one document takes 0.003 ms or less in process at every size, and writing one and finding it 0.007 to 0.017 ms.
 
-The server's memory is lower here than in the 12-engine run: 12.5 MiB against 27 at 1 million documents, and 72 against 206 at 10 million. Here it is read after five kinds of search, there after nine. The first search for part of a word or with a typo unpacks each segment's word lists into memory, and the server keeps them.
+The server's memory is lower here than in the 12-engine run: 16.5 MiB against 17 at 1 million documents, and 66 against 89 at 10 million. Here it is read after five kinds of search, there after nine. The first search for part of a word or with a typo unpacks each segment's word lists into memory, and the server keeps them.
 
 ## Every number
 
@@ -145,8 +145,8 @@ The server's memory is lower here than in the 12-engine run: 12.5 MiB against 27
 
 | Engine                       | Build (s) | Index (MiB) | Memory (MiB) | Common (ms) | Word forms (ms) | Either (ms) | Phrase (ms) | Part of a word (ms) | Rare (ms) | Filtered (ms) | Typo (ms) | Snippets (ms) | New document (ms) |
 | ---------------------------- | --------: | ----------: | -----------: | ----------: | --------------: | ----------: | ----------: | ------------------: | --------: | ------------: | --------: | ------------: | ----------------: |
-| **TalonSearch (in process)** |      12.5 |       1,695 |          223 |   **0.050** |       **0.063** |    **0.11** |    **0.13** |                0.15 | **0.056** |     **0.082** |  **0.10** |      **0.13** |         **0.009** |
-| **TalonSearch (server)**     |      12.3 |       1,695 |          204 |       0.066 |           0.095 |        0.12 |        0.14 |                0.15 |     0.084 |          0.10 |      0.14 |          0.14 |             0.023 |
+| **TalonSearch (in process)** |       8.4 |       1,758 |          120 |   **0.014** |       **0.025** |       0.077 |   **0.086** |               0.074 | **0.014** |     **0.049** | **0.038** |      **0.11** |         **0.013** |
+| **TalonSearch (server)**     |       8.4 |       1,758 |           89 |       0.024 |           0.038 |   **0.072** |       0.088 |               0.099 |     0.024 |         0.074 |     0.070 |          0.11 |             0.030 |
 | Apache Solr                  |     165.5 |       3,467 |        8,946 |        1.11 |            0.82 |        5.25 |        1.73 |                0.87 |      0.64 |          0.98 |      5.07 |          2.29 |              9.46 |
 | Elasticsearch                |      36.7 |       5,178 |       18,205 |        3.01 |            2.48 |        3.57 |        2.70 |                1.98 |      1.80 |          2.42 |      1.83 |          3.07 |              8.99 |
 | Manticore Search RT          |      77.7 |       7,438 |        1,270 |        4.09 |            6.16 |        8.82 |       46.61 |                0.37 |      0.28 |          6.36 |      5.70 |         24.84 |              0.44 |
@@ -170,8 +170,8 @@ The server's memory is lower here than in the 12-engine run: 12.5 MiB against 27
 
 | Engine                       | Build (s) | Index (MiB) | Memory (MiB) | Common (ms) | Word forms (ms) | Either (ms) | Phrase (ms) | Part of a word (ms) | Rare (ms) | Filtered (ms) | Typo (ms) | Snippets (ms) | New document (ms) |
 | ---------------------------- | --------: | ----------: | -----------: | ----------: | --------------: | ----------: | ----------: | ------------------: | --------: | ------------: | --------: | ------------: | ----------------: |
-| **TalonSearch (in process)** |       1.2 |         169 |           48 |   **0.017** |       **0.019** |   **0.033** |   **0.058** |               0.031 | **0.020** |     **0.024** | **0.026** |     **0.051** |         **0.006** |
-| **TalonSearch (server)**     |       1.2 |         169 |           27 |       0.032 |           0.036 |       0.041 |       0.067 |               0.039 |     0.035 |         0.043 |     0.035 |         0.060 |             0.020 |
+| **TalonSearch (in process)** |       0.9 |         175 |           61 |   **0.002** |       **0.004** |   **0.016** |   **0.031** |               0.012 | **0.002** |     **0.007** | **0.007** |     **0.046** |         **0.007** |
+| **TalonSearch (server)**     |       0.9 |         175 |           17 |       0.011 |           0.013 |       0.024 |       0.039 |               0.019 |     0.009 |         0.015 |     0.013 |         0.052 |             0.019 |
 | Apache Solr                  |      13.5 |         349 |        8,844 |        0.84 |            0.57 |        1.14 |        0.72 |                0.36 |      0.39 |          0.72 |      2.22 |          1.66 |              8.61 |
 | Elasticsearch                |       5.6 |         366 |       17,412 |        2.31 |            1.99 |        2.25 |        1.67 |                1.39 |      0.92 |          1.44 |      1.56 |          2.48 |              9.55 |
 | Manticore Search RT          |       8.3 |         743 |          230 |        0.60 |            0.86 |        1.21 |        7.05 |                0.18 |      0.17 |          0.97 |      1.27 |          4.73 |              0.36 |
@@ -195,8 +195,8 @@ The server's memory is lower here than in the 12-engine run: 12.5 MiB against 27
 
 | Engine                       | Build (s) | Index (MiB) | Memory (MiB) | Common (ms) | Word forms (ms) | Either (ms) | Phrase (ms) | Part of a word (ms) | Rare (ms) | Filtered (ms) | Typo (ms) | Snippets (ms) | New document (ms) |
 | ---------------------------- | --------: | ----------: | -----------: | ----------: | --------------: | ----------: | ----------: | ------------------: | --------: | ------------: | --------: | ------------: | ----------------: |
-| **TalonSearch (in process)** |       0.2 |          34 |           63 |   **0.001** |       **0.002** |   **0.012** |   **0.015** |           **0.003** | **0.001** |     **0.003** | **0.004** |     **0.023** |         **0.006** |
-| **TalonSearch (server)**     |       0.3 |          34 |           15 |       0.008 |           0.010 |       0.023 |       0.028 |               0.011 |     0.008 |         0.011 |     0.011 |         0.032 |             0.018 |
+| **TalonSearch (in process)** |       0.2 |          35 |           69 |   **0.001** |       **0.002** |   **0.011** |   **0.015** |           **0.003** | **0.001** |     **0.003** | **0.002** |     **0.034** |         **0.007** |
+| **TalonSearch (server)**     |       0.2 |          35 |           11 |       0.009 |           0.010 |       0.019 |       0.022 |               0.010 |     0.009 |         0.011 |     0.009 |         0.041 |             0.019 |
 | Apache Solr                  |       3.5 |          52 |        8,840 |        0.80 |            0.54 |        0.63 |        0.59 |                0.29 |      0.27 |          0.61 |      1.12 |          1.49 |              8.19 |
 | Elasticsearch                |       1.7 |          74 |       17,357 |        2.54 |            1.97 |        2.32 |        1.83 |                1.76 |      1.12 |          1.46 |      1.52 |          2.54 |              9.43 |
 | Manticore Search RT          |       1.6 |         149 |          142 |        0.25 |            0.29 |        0.47 |        1.97 |                0.17 |      0.17 |          0.28 |      1.09 |          2.04 |              0.35 |
@@ -215,7 +215,7 @@ The server's memory is lower here than in the 12-engine run: 12.5 MiB against 27
 
 ## Self-contained repository benchmark
 
-Run on your own machine in a few seconds (`bench/results/latest.json`, **0.24 s** build, **33.83 MiB** disk on the same 200,000-doc Protocol v2 corpus):
+Run on your own machine in a few seconds (`bench/results/latest.json`, **0.19 s** build, **35.09 MiB** disk on the same 200,000-doc Protocol v2 corpus):
 
 ```sh
 cargo build --release -p talonsearch-ffi -p talonsearchd
@@ -223,7 +223,7 @@ bun run bench:full    # 200k Protocol v2 corpus (121.28 MiB / 127.17 MB JSONL)
 bun run bench:charts  # regenerate all dual-theme SVGs
 ```
 
-In this run, a common word takes 0.001 ms in process, a Boolean OR 0.012 ms, a phrase 0.016 ms and 20 highlighted snippets 0.025 ms. A common word over a Unix socket takes 0.009 ms.
+In this run, a common word takes 0.001 ms in process, a Boolean OR 0.011 ms, a phrase 0.015 ms and 20 highlighted snippets 0.037 ms. A common word over a Unix socket takes 0.009 ms.
 
 ## Notes & limits
 

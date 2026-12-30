@@ -32,27 +32,27 @@
   <text x="900" y="105" text-anchor="middle" font-size="10.5" font-weight="700" fill="#e6edf3">New document</text>
   <text x="900" y="119" text-anchor="middle" font-size="8" fill="#9198a1">write, then find</text>
   <text x="168" y="145.5" text-anchor="end" font-size="12" font-weight="700" fill="#2dd4bf">TalonSearch, in process</text>
-  <rect x="179.5" y="129.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="216" y="145.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.017</text>
-  <rect x="255.5" y="129.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="292" y="145.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.019</text>
-  <rect x="331.5" y="129.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="368" y="145.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.033</text>
-  <rect x="407.5" y="129.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="444" y="145.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.058</text>
-  <rect x="483.5" y="129.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="520" y="145.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.031</text>
-  <rect x="559.5" y="129.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="596" y="145.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.020</text>
-  <rect x="635.5" y="129.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="672" y="145.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.024</text>
-  <rect x="711.5" y="129.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="748" y="145.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.026</text>
-  <rect x="787.5" y="129.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="824" y="145.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.051</text>
-  <rect x="863.5" y="129.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="900" y="145.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.006</text>
+  <rect x="179.5" y="129.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="216" y="145.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.002</text>
+  <rect x="255.5" y="129.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="292" y="145.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.004</text>
+  <rect x="331.5" y="129.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="368" y="145.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.016</text>
+  <rect x="407.5" y="129.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="444" y="145.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.031</text>
+  <rect x="483.5" y="129.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="520" y="145.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.012</text>
+  <rect x="559.5" y="129.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="596" y="145.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.002</text>
+  <rect x="635.5" y="129.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="672" y="145.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.007</text>
+  <rect x="711.5" y="129.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="748" y="145.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.007</text>
+  <rect x="787.5" y="129.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="824" y="145.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.046</text>
+  <rect x="863.5" y="129.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="900" y="145.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.007</text>
   <text x="168" y="172.5" text-anchor="end" font-size="12" font-weight="700" fill="#2dd4bf">TalonSearch, server</text>
-  <rect x="179.5" y="156.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="216" y="172.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.032</text>
-  <rect x="255.5" y="156.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="292" y="172.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.036</text>
-  <rect x="331.5" y="156.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="368" y="172.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.041</text>
-  <rect x="407.5" y="156.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="444" y="172.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.067</text>
-  <rect x="483.5" y="156.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="520" y="172.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.039</text>
-  <rect x="559.5" y="156.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="596" y="172.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.035</text>
-  <rect x="635.5" y="156.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="672" y="172.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.043</text>
-  <rect x="711.5" y="156.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="748" y="172.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.035</text>
-  <rect x="787.5" y="156.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="824" y="172.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.060</text>
-  <rect x="863.5" y="156.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="900" y="172.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.020</text>
+  <rect x="179.5" y="156.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="216" y="172.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.011</text>
+  <rect x="255.5" y="156.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="292" y="172.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.013</text>
+  <rect x="331.5" y="156.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="368" y="172.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.024</text>
+  <rect x="407.5" y="156.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="444" y="172.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.039</text>
+  <rect x="483.5" y="156.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="520" y="172.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.019</text>
+  <rect x="559.5" y="156.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="596" y="172.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.009</text>
+  <rect x="635.5" y="156.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="672" y="172.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.015</text>
+  <rect x="711.5" y="156.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="748" y="172.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.013</text>
+  <rect x="787.5" y="156.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="824" y="172.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.052</text>
+  <rect x="863.5" y="156.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.5"/><text x="900" y="172.5" text-anchor="middle" font-size="11.5" font-weight="700" fill="#e6edf3">0.019</text>
   <text x="168" y="199.5" text-anchor="end" font-size="12" font-weight="400" fill="#e6edf3">Apache Solr</text>
   <rect x="179.5" y="183.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.18"/><text x="216" y="199.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#e6edf3">0.84</text>
   <rect x="255.5" y="183.5" width="73" height="24" rx="4" fill="#2dd4bf" fill-opacity="0.18"/><text x="292" y="199.5" text-anchor="middle" font-size="11.5" font-weight="400" fill="#e6edf3">0.57</text>

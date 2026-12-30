@@ -304,7 +304,7 @@ async function main(): Promise<void> {
     date: new Date().toISOString().slice(0, 10),
     threads,
     environment:
-      "Linux x86_64, 24 vCPUs, NVMe, deterministic Protocol v2 corpus (~666 B/doc, seed 20261220), bounded 256 MiB waves",
+      "Linux x86_64, 24 vCPUs, NVMe, deterministic Protocol v2 corpus (~638 B/doc, seed 20261220), bounded 256 MiB waves",
     tiers,
   };
   if (writeOut) {
