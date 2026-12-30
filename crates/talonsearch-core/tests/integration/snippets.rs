@@ -2263,8 +2263,8 @@ fn infix_terms_mixed_length_tokens_fallback_to_exact_stem() {
     let docs = [
         doc(1, "a.queen", "I-9", "Contact a queen or mcqueen about form I-9."),
         doc(2, "lamp queen", "ID-90", "A lamp beside queen without standalone digit nine."),
-        doc(3, "a solo", "I-8", "Just a standalone letter and roman i."),
-        doc(4, "queen only", "Q-9", "Only queen and digit 9 appear here."),
+        doc(3, "a solo", "I-8", "Just a standalone letter, e, and roman i."),
+        doc(4, "queen only", "Q-9", "Only queen, café, and digit 9 appear here."),
         doc(5, "中国 queen", "C-1", "Multibyte single char 中 inside 中国 with queen."),
     ];
 
@@ -2370,12 +2370,25 @@ fn infix_terms_mixed_length_tokens_fallback_to_exact_stem() {
         };
         assert_eq!(collect_ids(engine, &req_single_infix), [] as [u64; 0]);
 
-        // 8. Multibyte 1-char UTF-8 needle ("中", 3 bytes >= 2) still uses bigram infix expansion.
+        // 8. Byte-length threshold applies after case and accent folding: multibyte `"中"` stays
+        //    3 bytes (bigram infix), while `"é"` folds to 1-byte `"e"` (exact-stem: matches
+        //    standalone `e` in doc 3, excludes `café` in doc 4).
         let req_cjk = SearchRequest {
             query: infix_terms(&["中", "ueen"], true, FieldMask::Title, true),
             ..Default::default()
         };
         assert_eq!(collect_ids(engine, &req_cjk), [5]);
+        let req_accent = SearchRequest {
+            query: infix_terms(&["é"], true, FieldMask::Body, true),
+            ..Default::default()
+        };
+        assert_eq!(collect_ids(engine, &req_accent), [3]);
+        let hit_accent = &engine.search(&req_accent).unwrap().hits[0];
+        assert!(
+            hit_accent.snippet.as_deref().unwrap().contains("<mark>e</mark>"),
+            "accent-folded 1-byte needle `é` should highlight standalone `e`: {:?}",
+            hit_accent.snippet
+        );
 
         // 9. Combined query containing mixed-length `InfixTerms` (all, none, highlight).
         let req_combined = SearchRequest {
@@ -2407,12 +2420,12 @@ fn infix_terms_mixed_length_tokens_fallback_to_exact_stem() {
         assert!(resp.hits.is_empty());
         let why = resp.no_hits.expect("no_hits explanation");
         assert_eq!(why.words.len(), 2);
-        assert_eq!(why.words[0].word, "a");
+        assert_eq!(why.words[0].word, "*a*");
         assert_eq!(why.words[0].documents, 2);
         assert_eq!(why.words[1].word, "*zzzz*");
         assert_eq!(why.words[1].documents, 0);
         assert!(why.reason.contains("`*zzzz*`"), "unexpected reason: {}", why.reason);
-        assert!(!why.reason.contains("`a`"), "unexpected blame for `a`: {}", why.reason);
+        assert!(!why.reason.contains("`*a*`"), "unexpected blame for `*a*`: {}", why.reason);
     });
 
     // 11. Multi-segment + live L0 split parity (seg 0 + seg 1 + L0).
@@ -2508,6 +2521,71 @@ fn infix_terms_mixed_length_tokens_fallback_to_exact_stem() {
                 }
                 _ => unreachable!(),
             }
+        }
+    }
+}
+
+#[test]
+fn infix_terms_no_hits_combined_synonym_clause_order() {
+    let dir = temp_dir("infix_mixed_no_hits_syn");
+    let schema = IndexSchema {
+        synonyms: vec![vec!["v".into(), "volt".into()]].into(),
+        ..IndexSchema::default()
+    };
+    let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();
+    engine.upsert_batch_live(vec![doc(1, "volt cell", "", "volt cell")]).unwrap();
+
+    let plain_v = QueryKind::Terms {
+        terms: vec!["v".into()],
+        require_all: true,
+        field_mask: FieldMask::All,
+        highlight: false,
+    };
+    let infix_v_cell = QueryKind::InfixTerms {
+        needles: vec!["v".into(), "cell".into()],
+        require_all: true,
+        field_mask: FieldMask::All,
+        highlight: false,
+    };
+
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        for all in [
+            vec![plain_v.clone(), infix_v_cell.clone()],
+            vec![infix_v_cell.clone(), plain_v.clone()],
+        ] {
+            let req = SearchRequest {
+                query: QueryKind::Combined {
+                    all,
+                    any: vec![],
+                    none: vec![],
+                    prefer: vec![],
+                    highlight: false,
+                },
+                explain: true,
+                ..Default::default()
+            };
+            let resp = engine.search(&req).unwrap();
+            assert_eq!(resp.hits.len(), 0);
+            let why = resp.no_hits.expect("no_hits explanation");
+            let count_of = |label: &str| {
+                why.words
+                    .iter()
+                    .find(|w| w.word == label)
+                    .unwrap_or_else(|| panic!("missing `{label}` in {:?}", why.words))
+                    .documents
+            };
+            assert_eq!(count_of("v"), 1, "plain Terms `v` must expand synonym `volt`: {why:?}");
+            assert_eq!(
+                count_of("*v*"),
+                0,
+                "1-byte InfixTerms `v` must not expand synonyms: {why:?}"
+            );
+            assert_eq!(count_of("*cell*"), 1, "{why:?}");
+            assert!(why.reason.contains("`*v*`"), "must blame missing `*v*`: {}", why.reason);
+            assert!(!why.reason.contains("`v`"), "must not blame plain `v`: {}", why.reason);
         }
     }
 }
