@@ -307,7 +307,13 @@ export function parseStrictFilterObject(
     throw new BadRequestError("invalid_filter", "`filter` must be a JSON object");
   }
   for (const [name, wanted] of Object.entries(raw)) {
-    if ((name === "any" || name === "all") && !filterFields.has(name)) {
+    const isCombinatorName = name === "any" || name === "all";
+    // Ordinary field arrays hold scalars; any array containing object elements under `any`/`all`
+    // is always validated as combinator branches even if `any`/`all` is listed in `filterFields`.
+    const hasObjectElements =
+      Array.isArray(wanted) &&
+      wanted.some((item) => typeof item === "object" && item !== null && !Array.isArray(item));
+    if (isCombinatorName && (!filterFields.has(name) || hasObjectElements)) {
       if (depth >= MAX_FILTER_DEPTH) {
         throw new BadRequestError(
           "invalid_filter",

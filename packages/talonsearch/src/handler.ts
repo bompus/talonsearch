@@ -192,13 +192,12 @@ function isBranchArray(value: unknown): value is AnyDoc[] {
  */
 function validateAuthorizeCombinators(
   obj: AnyDoc,
-  filterFields: ReadonlySet<string>,
   depth = 0,
   budget: { remaining: number } = { remaining: MAX_FILTER_BRANCHES },
 ): void {
   for (const key of Object.keys(obj)) {
     const value = obj[key];
-    if ((key === "any" || key === "all") && !filterFields.has(key) && Array.isArray(value)) {
+    if ((key === "any" || key === "all") && Array.isArray(value)) {
       if (!value.some(isPlainObject)) {
         continue;
       }
@@ -217,7 +216,7 @@ function validateAuthorizeCombinators(
         if (!isPlainObject(branch) || Object.keys(branch).length === 0) {
           throw new AuthorizeError(badValue(key));
         }
-        validateAuthorizeCombinators(branch, filterFields, depth + 1, budget);
+        validateAuthorizeCombinators(branch, depth + 1, budget);
       }
     }
   }
@@ -241,16 +240,12 @@ function combinatorStats(branches: AnyDoc[]): { depth: number; count: number } {
   return { depth: 1 + maxChild, count };
 }
 
-function collectFilterKeys(
-  obj: AnyDoc,
-  out: Set<string>,
-  filterFields?: ReadonlySet<string>,
-): void {
+function collectFilterKeys(obj: AnyDoc, out: Set<string>): void {
   for (const key of Object.keys(obj)) {
     out.add(key);
-    if ((key === "any" || key === "all") && !filterFields?.has(key) && isBranchArray(obj[key])) {
+    if ((key === "any" || key === "all") && isBranchArray(obj[key])) {
       for (const branch of obj[key]) {
-        collectFilterKeys(branch, out, filterFields);
+        collectFilterKeys(branch, out);
       }
     }
   }
@@ -260,16 +255,15 @@ function collectFilterKeys(
 function collectSurvivingCallerKeys(
   asked: Filter,
   overwrittenTop: ReadonlySet<string>,
-  filterFields: ReadonlySet<string>,
 ): Set<string> {
   const surviving = new Set<string>();
   for (const key of Object.keys(asked)) {
     const val = (asked as AnyDoc)[key];
-    if ((key === "any" || key === "all") && !filterFields.has(key) && isBranchArray(val)) {
+    if ((key === "any" || key === "all") && isBranchArray(val)) {
       if (!overwrittenTop.has(key)) {
         surviving.add(key);
         for (const branch of val) {
-          collectFilterKeys(branch, surviving, filterFields);
+          collectFilterKeys(branch, surviving);
         }
       }
     } else if (!overwrittenTop.has(key)) {
@@ -296,7 +290,6 @@ function mergeFilter(
     const value = override[key];
     if (
       key === "any" &&
-      !filterFields.has("any") &&
       merged.has("any") &&
       isBranchArray(merged.get("any")) &&
       isBranchArray(value)
@@ -321,7 +314,6 @@ function mergeFilter(
       }
     } else if (
       key === "all" &&
-      !filterFields.has("all") &&
       merged.has("all") &&
       isBranchArray(merged.get("all")) &&
       isBranchArray(value)
@@ -342,7 +334,7 @@ function mergeFilter(
 }
 
 function isFilterOverrideWrapper(value: AnyDoc): boolean {
-  const keys = Object.keys(value);
+  const keys = Object.getOwnPropertyNames(value);
   const wrapperKeys = keys.filter(
     (k) => k === "filter" || k === "limit" || k === "include_private",
   ).length;
@@ -380,10 +372,7 @@ async function decide(
     if (decision instanceof Response) {
       return decision;
     }
-    if (
-      !isPlainObject(decision) ||
-      Object.getOwnPropertyNames(decision).length !== Object.keys(decision).length
-    ) {
+    if (!isPlainObject(decision)) {
       throw new AuthorizeError("must return a Response or a plain object");
     }
     const wrapped = isFilterOverrideWrapper(decision);
@@ -401,11 +390,11 @@ async function decide(
       (key) => new AuthorizeError(noValue(key)),
       (key) => new AuthorizeError(badValue(key)),
     );
-    validateAuthorizeCombinators(override, filterFields);
+    validateAuthorizeCombinators(override);
     const { filter, overwrittenTop } = mergeFilter(asked, override, filterFields);
     const decidedSet = new Set<string>();
-    collectFilterKeys(override, decidedSet, filterFields);
-    const survivingCallerKeys = collectSurvivingCallerKeys(asked, overwrittenTop, filterFields);
+    collectFilterKeys(override, decidedSet);
+    const survivingCallerKeys = collectSurvivingCallerKeys(asked, overwrittenTop);
     const decided = [...decidedSet];
     const authOnlyKeys: string[] = [];
     const sharedAuthKeys: string[] = [];

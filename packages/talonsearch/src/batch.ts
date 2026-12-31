@@ -200,6 +200,8 @@ function captureSearchValue(
   depth: number,
   call: string,
   allowToJson: boolean,
+  isBranchObject: boolean,
+  allowUndefinedOmit: boolean,
 ): CapturedValue {
   if (depth > MAX_CAPTURE_DEPTH) {
     throw new TypeError(`${call}: \`filter\` is too deeply nested`);
@@ -208,7 +210,7 @@ function captureSearchValue(
     throw new TypeError(noFilterValue(fieldName));
   }
   if (val === undefined) {
-    if (depth === 0) {
+    if (allowUndefinedOmit) {
       return { kind: "unset" };
     }
     throw new TypeError(noFilterValue(fieldName));
@@ -222,17 +224,6 @@ function captureSearchValue(
   ) {
     return { kind: "value", value: val };
   }
-  if (Array.isArray(val)) {
-    const arr: unknown[] = new Array(val.length);
-    for (let i = 0; i < val.length; i++) {
-      const captured = captureSearchValue(val[i], String(i), fieldName, depth + 1, call, true);
-      if (captured.kind === "unset") {
-        throw new TypeError(noFilterValue(fieldName));
-      }
-      arr[i] = captured.value;
-    }
-    return { kind: "value", value: arr };
-  }
   if (typeof val === "object") {
     if (isRawJson(val)) {
       const one = JSON.stringify({ [key]: val });
@@ -241,31 +232,90 @@ function captureSearchValue(
       }
       return { kind: "value", value: (JSON.parse(one) as Record<string, unknown>)[key] };
     }
-    if (allowToJson && typeof (val as { toJSON?: unknown }).toJSON === "function") {
-      const plain = isPlainObject(val);
-      if (plain) {
-        checkPlain(call, val, "`filter`");
-        if (Object.keys(val).length !== 1) {
+    if (allowToJson) {
+      // Read `toJSON` once into a local BEFORE checking Array/Date so array/Date serializers are
+      // honored and getter-backed serializers are never invoked twice.
+      const toJson: unknown = (val as { toJSON?: unknown }).toJSON;
+      if (typeof toJson === "function") {
+        const plain = isPlainObject(val);
+        if (plain) {
+          checkPlain(call, val, "`filter`");
+          if (Object.keys(val).length !== 1) {
+            throw new TypeError(noFilterValue(fieldName));
+          }
+        }
+        const serialized: unknown = (toJson as (k: string) => unknown).call(val, key);
+        if (!plain && typeof serialized === "object" && serialized !== null) {
+          if (!(Array.isArray(val) && Array.isArray(serialized))) {
+            checkPlain(call, val, "`filter`");
+          }
+        }
+        return captureSearchValue(
+          serialized,
+          key,
+          fieldName,
+          depth,
+          call,
+          false,
+          isBranchObject,
+          allowUndefinedOmit,
+        );
+      }
+    }
+    if (Array.isArray(val)) {
+      const arr: unknown[] = new Array(val.length);
+      for (let i = 0; i < val.length; i++) {
+        // Object elements inside an array are combinator branches (`any`/`all`), so undefined
+        // keys inside them must never be silently omitted.
+        const captured = captureSearchValue(
+          val[i],
+          String(i),
+          fieldName,
+          depth + 1,
+          call,
+          true,
+          true,
+          false,
+        );
+        if (captured.kind === "unset") {
           throw new TypeError(noFilterValue(fieldName));
         }
+        arr[i] = captured.value;
       }
-      const serialized = (val as { toJSON(k: string): unknown }).toJSON(key);
-      if (!plain && typeof serialized === "object" && serialized !== null) {
-        checkPlain(call, val, "`filter`");
-      }
-      return captureSearchValue(serialized, key, fieldName, depth, call, false);
+      return { kind: "value", value: arr };
     }
     if (isBoxedPrimitive(val)) {
-      return captureSearchValue(val.valueOf(), key, fieldName, depth, call, false);
+      return captureSearchValue(
+        val.valueOf(),
+        key,
+        fieldName,
+        depth,
+        call,
+        false,
+        false,
+        allowUndefinedOmit,
+      );
     }
     checkPlain(call, val, "`filter`");
     const keys = Object.keys(val);
     const copy = Object.create(null) as Record<string, unknown>;
     for (const childKey of keys) {
       const childVal = (val as Record<string, unknown>)[childKey];
-      const captured = captureSearchValue(childVal, childKey, fieldName, depth + 1, call, true);
+      const captured = captureSearchValue(
+        childVal,
+        childKey,
+        isBranchObject ? childKey : fieldName,
+        depth + 1,
+        call,
+        true,
+        false,
+        !isBranchObject,
+      );
       if (captured.kind === "unset") {
-        throw new TypeError(noFilterValue(childKey));
+        if (isBranchObject) {
+          throw new TypeError(noFilterValue(childKey));
+        }
+        continue;
       }
       copy[childKey] = captured.value;
     }
@@ -287,7 +337,7 @@ export function captureSearchFilter(
   const unset: string[] = [];
   for (const name of Object.keys(filter as Record<string, unknown>)) {
     const raw = (filter as Record<string, unknown>)[name];
-    const captured = captureSearchValue(raw, name, name, 0, call, true);
+    const captured = captureSearchValue(raw, name, name, 0, call, true, false, true);
     if (captured.kind === "unset") {
       unset.push(name);
     } else {
@@ -304,6 +354,7 @@ function captureStrictValue(
   depth: number,
   onNoValue: (k: string) => Error,
   onBadObject: (k: string, plainWithHidden: boolean) => Error,
+  allowToJson = true,
 ): unknown {
   if (depth > MAX_CAPTURE_DEPTH) {
     throw onBadObject(topKey, false);
@@ -323,20 +374,44 @@ function captureStrictValue(
   if (val === undefined || val === null || typeof val === "function" || typeof val === "symbol") {
     throw onNoValue(topKey);
   }
-  if (Array.isArray(val)) {
-    const arr: unknown[] = new Array(val.length);
-    for (let i = 0; i < val.length; i++) {
-      arr[i] = captureStrictValue(val[i], String(i), topKey, depth + 1, onNoValue, onBadObject);
-    }
-    return arr;
-  }
-  if (val instanceof Date) {
-    if (Number.isNaN(val.getTime())) {
-      throw onNoValue(topKey);
-    }
-    return val.toISOString();
-  }
   if (typeof val === "object") {
+    if (allowToJson) {
+      // Honor `toJSON` (including on arrays and Dates) via a single property read before copying.
+      const toJson: unknown = (val as { toJSON?: unknown }).toJSON;
+      if (typeof toJson === "function") {
+        const plain = isPlainObject(val);
+        if (plain) {
+          if (Object.getOwnPropertyNames(val).length !== Object.keys(val).length) {
+            throw onBadObject(topKey, true);
+          }
+          if (Object.keys(val).length !== 1) {
+            throw onBadObject(topKey, false);
+          }
+        }
+        const serialized: unknown = (toJson as (k: string) => unknown).call(val, key);
+        if (!plain && typeof serialized === "object" && serialized !== null) {
+          if (!(Array.isArray(val) && Array.isArray(serialized))) {
+            throw onBadObject(topKey, false);
+          }
+        }
+        return captureStrictValue(serialized, key, topKey, depth, onNoValue, onBadObject, false);
+      }
+    }
+    if (Array.isArray(val)) {
+      const arr: unknown[] = new Array(val.length);
+      for (let i = 0; i < val.length; i++) {
+        arr[i] = captureStrictValue(
+          val[i],
+          String(i),
+          topKey,
+          depth + 1,
+          onNoValue,
+          onBadObject,
+          true,
+        );
+      }
+      return arr;
+    }
     if (!isPlainObject(val)) {
       throw onBadObject(topKey, false);
     }
@@ -357,6 +432,7 @@ function captureStrictValue(
         depth + 1,
         onNoValue,
         onBadObject,
+        true,
       );
     }
     return copy;
@@ -374,13 +450,11 @@ export function captureAuthorizeFilter(
   onBadValue: (key: string) => Error,
 ): AnyDoc {
   const out = Object.create(null) as AnyDoc;
-  // Also properties a loop would skip: a hidden filter member must fail closed.
+  // Also top-level non-enumerable properties: capture them into enumerable entries so an
+  // authorize() filter never silently drops a restriction; nested branches still fail closed.
   for (const key of Object.getOwnPropertyNames(override)) {
-    if (!Object.prototype.propertyIsEnumerable.call(override, key)) {
-      throw onBadValue(key);
-    }
     const raw = override[key];
-    const captured = captureStrictValue(raw, key, key, 0, onNoValue, (k) => onBadValue(k));
+    const captured = captureStrictValue(raw, key, key, 0, onNoValue, (k) => onBadValue(k), true);
     try {
       JSON.stringify(captured);
     } catch {
@@ -445,6 +519,8 @@ export function preparedCommand(
     if (prepared.captured.unset.length > 0) {
       body["unset_filters"] = prepared.captured.unset;
     }
+  } else if (!omitNulls && prepared.snap["filter"] === null) {
+    body["filter"] = null;
   }
   return body;
 }

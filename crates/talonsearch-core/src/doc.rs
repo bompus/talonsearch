@@ -200,6 +200,16 @@ impl FilterSpec {
         }
     }
 
+    /// Whether every document matching this filter is constrained to an explicit customer
+    /// (`tenant_id` or `tenant_ids`), either at root or via a non-empty conjunct group in `any`
+    /// whose every branch recursively constrains a customer.
+    #[inline]
+    pub(crate) fn has_customer_filter(&self) -> bool {
+        self.tenant_id.is_some()
+            || self.tenant_ids.is_some()
+            || (self.any.is_some() && any_has_customer_filter(self.any_groups()))
+    }
+
     /// The customer, when the filter allows only one.
     pub(crate) fn one_customer(&self) -> Option<u32> {
         let top = self.tenant_id.or_else(|| {
@@ -372,6 +382,13 @@ impl FilterSpec {
         }
         true
     }
+}
+
+#[inline(never)]
+fn any_has_customer_filter(groups: &[Vec<FilterSpec>]) -> bool {
+    groups
+        .iter()
+        .any(|group| !group.is_empty() && group.iter().all(FilterSpec::has_customer_filter))
 }
 
 #[inline(never)]
