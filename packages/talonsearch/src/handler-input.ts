@@ -1,4 +1,5 @@
 /** Reads and checks what a caller sends to a search route: query parameters and JSON bodies. */
+import { lacksValue, noFilterValue } from "./batch.ts";
 import { closest } from "./options.ts";
 import type { AnyDoc, DefaultOperator, Facet, Filter, QueryKind } from "./types.ts";
 
@@ -287,8 +288,8 @@ export function parseStrictBoolField<Default extends boolean | undefined>(
   return raw;
 }
 
-const MAX_FILTER_DEPTH = 4;
-const MAX_FILTER_BRANCHES = 64;
+export const MAX_FILTER_DEPTH = 4;
+export const MAX_FILTER_BRANCHES = 64;
 
 export function parseStrictFilterObject(
   raw: unknown,
@@ -346,6 +347,14 @@ export function parseStrictFilterObject(
     }
     if (!filterFields.has(name)) {
       refuseField("filter by", name, "filterFields", filterFields);
+    }
+    // Nested missing/null values cannot be carried via top-level `unset_filters` and must fail as
+    // 400 before touching direct or HTTP backends.
+    if (depth > 0 && (wanted === null || wanted === undefined)) {
+      throw new BadRequestError("invalid_filter", noFilterValue(name));
+    }
+    if (typeof wanted === "object" && wanted !== null && lacksValue(wanted)) {
+      throw new BadRequestError("invalid_filter", noFilterValue(name));
     }
     // The backend refuses a customer that is undefined, and says so.
     out[name] = (wanted ?? undefined) as Filter[string];

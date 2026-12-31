@@ -147,7 +147,7 @@ function check(
  * A misspelled getter of a class would go unnoticed, and JSON leaves out also the right ones. Nor does a loop,
  * a spread or JSON see a member that is not enumerable: a customer lost that way widens a search or a sync.
  */
-function checkPlain(call: string, given: unknown, what = "the options"): void {
+export function checkPlain(call: string, given: unknown, what = "the options"): void {
   if (
     !isPlainObject(given) ||
     Object.getOwnPropertyNames(given).length !== Object.keys(given).length
@@ -155,33 +155,6 @@ function checkPlain(call: string, given: unknown, what = "the options"): void {
     throw new TypeError(
       `${call}: ${what} must be a plain object, such as { ... }, with enumerable members`,
     );
-  }
-}
-
-/**
- * Recursively verifies that a filter and every nested object inside it (operator objects or
- * `any`/`all` branches) is a plain object with only enumerable own members so `JSON.stringify`
- * cannot silently drop a customer constraint.
- */
-export function checkFilterPlain(call: string, given: unknown, what = "`filter`"): void {
-  checkPlain(call, given, what);
-  for (const val of Object.values(given as Record<string, unknown>)) {
-    if (Array.isArray(val)) {
-      for (const item of val) {
-        if (typeof item === "object" && item !== null && !(item instanceof Date)) {
-          checkFilterPlain(call, item, what);
-        }
-      }
-    } else if (typeof val === "object" && val !== null && !(val instanceof Date)) {
-      checkFilterPlain(call, val, what);
-    }
-  }
-}
-
-function checkFilter(call: string, given: object | undefined): void {
-  const filter: unknown = given && "filter" in given ? given.filter : undefined;
-  if (filter !== undefined && filter !== null) {
-    checkFilterPlain(call, filter, "`filter`");
   }
 }
 
@@ -223,7 +196,6 @@ export function checkIndexOptions(call: string, given: object | undefined, names
 
 export function checkSyncOptions(given: object): void {
   check("sync", given, SYNC);
-  checkFilter("sync", given);
 }
 
 /** Anything else, such as `false`, a Map or another library's `Response`, can have parts that no loop
@@ -257,13 +229,11 @@ export function checkClientOptions(given: object): void {
 
 export function checkSearchOptions(given: object | undefined): void {
   check("search", given, SEARCH);
-  checkFilter("search", given);
   checkSignal("search", given);
 }
 
 export function checkCompleteOptions(given: object | undefined): void {
   check("complete", given, COMPLETE);
-  checkFilter("complete", given);
   checkSignal("complete", given);
 }
 
@@ -276,14 +246,12 @@ export function checkIdsOptions(given: { limit?: number } | undefined): void {
       `searchIds: \`limit\` must be a whole number, not ${String(limit)}; leave it out for all IDs`,
     );
   }
-  checkFilter("searchIds", given);
   checkSignal("searchIds", given);
 }
 
 /** A whole search request, which takes every option beside either kind of query. */
 export function checkRequest(given: object): void {
   check("search", given, REQUEST);
-  checkFilter("search", given);
   checkSignal("search", given);
 }
 
@@ -300,7 +268,6 @@ export function checkIndexRequest(given: object): void {
   if (typeof index !== "string" || index.length === 0) {
     throw new TypeError("msearchIndexes: each request requires a non-empty string `index`");
   }
-  checkFilter("msearchIndexes", given);
 }
 
 /** Longer names get no hint, as anyone who can reach a search route may send one. */

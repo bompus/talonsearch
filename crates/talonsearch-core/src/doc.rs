@@ -350,9 +350,10 @@ impl FilterSpec {
     }
 
     /// Whether any own-field predicate in this filter tree matches `pred`.
+    #[inline]
     pub(crate) fn has_own_matching(&self, pred: &impl Fn(&OwnFilter) -> bool) -> bool {
         self.own.iter().any(pred)
-            || self.any_groups().iter().any(|g| g.iter().any(|b| b.has_own_matching(pred)))
+            || (self.any.is_some() && any_has_own_matching(self.any_groups(), pred))
     }
 
     /// Returns a copy of this filter with all own-field predicates matching `drop_pred` removed.
@@ -373,7 +374,9 @@ impl FilterSpec {
                     }
                     next_group.push(stripped);
                 }
-                if !tautology && !next_group.is_empty() {
+                // Preserve an empty disjunction (unsatisfiable) when no branch became a tautology,
+                // so facet widening never turns a zero-branch Rust group into match-all.
+                if !tautology {
                     kept.push(next_group);
                 }
             }
@@ -499,6 +502,11 @@ fn any_needs_roaring(groups: &[Vec<FilterSpec>]) -> bool {
 #[inline(never)]
 fn steps_in_any(groups: &[Vec<FilterSpec>]) -> u32 {
     groups.iter().flat_map(|g| g.iter()).map(FilterSpec::steps).sum()
+}
+
+#[inline(never)]
+fn any_has_own_matching(groups: &[Vec<FilterSpec>], pred: &impl Fn(&OwnFilter) -> bool) -> bool {
+    groups.iter().any(|g| g.iter().any(|b| b.has_own_matching(pred)))
 }
 
 #[inline(never)]

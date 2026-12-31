@@ -3353,7 +3353,8 @@ fn disjunctive_any_and_all_filters_work_across_l0_segments_and_validation() {
         facet_counts(serde_json::json!({ "shop": 1, "all": [{ "kind": "public" }] }));
     assert_eq!(flat_facets, nested_facets);
     // Must only count shop=1 docs (6 total across public/draft/archived), never shop=2 (doc 4).
-    let kind_sum: u64 = nested_facets["kind"].values.as_deref().unwrap().iter().map(|v| v.count).sum();
+    let kind_sum: u64 =
+        nested_facets["kind"].values.as_deref().unwrap().iter().map(|v| v.count).sum();
     assert_eq!(kind_sum, 6);
 
     // 8. HTTP sync body reader (`read_sync_body`) accepts `any`/`all` and preserves out-of-scope docs.
@@ -3378,4 +3379,121 @@ fn disjunctive_any_and_all_filters_work_across_l0_segments_and_validation() {
     assert!(shadow_eng.sync_begin_held(bad_scope).is_err());
     // Prior active sync token on `shadow_eng` remains usable after rejected open.
     shadow_eng.sync_abort(&active_tok).unwrap();
+}
+
+#[test]
+fn second_facet_excludes_l0_and_segment_docs_failing_nested_filter() {
+    let dir = temp_dir("second_facet_l0_nested_filter");
+    let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+        "fields": { "title": "title", "kind": "filter", "brand": "filter" }
+    }))
+    .unwrap();
+    let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();
+    let parse = |val: serde_json::Value| {
+        engine.mapper().parse_docs(serde_json::to_vec(&val).unwrap().as_slice()).unwrap()
+    };
+    let brand_counts = |eng: &TalonEngine| -> Vec<(String, u64)> {
+        let body: talonsearch_core::SearchBody = serde_json::from_value(serde_json::json!({
+            "q": "handbook",
+            "filter": { "all": [{ "kind": "draft" }] },
+            "facets": ["kind", "brand"]
+        }))
+        .unwrap();
+        let req = body.into_search_request(eng.mapper()).unwrap();
+        let counts = eng.search(&req).unwrap().counts.unwrap();
+        counts["brand"]
+            .values
+            .as_deref()
+            .unwrap()
+            .iter()
+            .map(|v| (v.value.as_str().unwrap().to_owned(), v.count))
+            .collect()
+    };
+
+    // 1. All documents in L0 (before flush): public brands must not leak into `brand` facet.
+    engine
+        .upsert_batch_live(parse(serde_json::json!([
+            { "id": 1, "title": "handbook one", "kind": "public", "brand": "PublicOnly" },
+            { "id": 2, "title": "handbook two", "kind": "draft", "brand": "DraftAlpha" }
+        ])))
+        .unwrap();
+    assert_eq!(brand_counts(&engine), vec![("DraftAlpha".to_owned(), 1)]);
+
+    // 2. Split across segment + L0: flush batch 1, add batch 2 into L0.
+    engine.flush_l0(1).unwrap();
+    engine
+        .upsert_batch_live(parse(serde_json::json!([
+            { "id": 3, "title": "handbook three", "kind": "public", "brand": "PublicL0" },
+            { "id": 4, "title": "handbook four", "kind": "draft", "brand": "DraftBeta" }
+        ])))
+        .unwrap();
+    let mut split = brand_counts(&engine);
+    split.sort();
+    assert_eq!(split, vec![("DraftAlpha".to_owned(), 1), ("DraftBeta".to_owned(), 1)]);
+
+    // 3. All documents in segments (after flush).
+    engine.flush_l0(1).unwrap();
+    let mut flushed = brand_counts(&engine);
+    flushed.sort();
+    assert_eq!(flushed, vec![("DraftAlpha".to_owned(), 1), ("DraftBeta".to_owned(), 1)]);
+}
+
+#[test]
+fn empty_rust_any_group_stays_unsatisfiable_during_facet_widening() {
+    let dir = temp_dir("empty_rust_any_group_facets");
+    let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+        "fields": { "shop": "customer", "title": "title", "brand": "filter" }
+    }))
+    .unwrap();
+    let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();
+    let docs = engine
+        .mapper()
+        .parse_docs(
+            serde_json::to_vec(&serde_json::json!([
+                { "id": 1, "shop": 1, "title": "handbook one", "brand": "Acme" },
+                { "id": 2, "shop": 2, "title": "handbook two", "brand": "Beta" }
+            ]))
+            .unwrap()
+            .as_slice(),
+        )
+        .unwrap();
+    engine.upsert_batch_live(docs).unwrap();
+
+    let run = |eng: &TalonEngine| {
+        let mut filter = eng.mapper().read_filter(serde_json::json!({ "brand": "Acme" })).unwrap();
+        // Public Rust API: empty OR group (e.g. zero allowed shops) must match nothing.
+        filter.push_any_group(Vec::new());
+        let facets = eng.mapper().read_facets(&serde_json::json!(["brand"])).unwrap();
+        let req = talonsearch_core::SearchRequest {
+            query: talonsearch_core::QueryKind::Terms {
+                terms: vec!["handbook".to_owned()],
+                require_all: false,
+                field_mask: talonsearch_core::FieldMask::default(),
+                highlight: false,
+            },
+            filter,
+            facets: facets.into(),
+            ..Default::default()
+        };
+        eng.search(&req).unwrap()
+    };
+
+    // Before flush (L0).
+    let l0_res = run(&engine);
+    assert!(l0_res.hits.is_empty());
+    assert!(
+        l0_res.counts.as_ref().unwrap()["brand"].values.as_deref().unwrap_or(&[]).is_empty(),
+        "empty Rust OR group must not widen to leak brands from L0: {:?}",
+        l0_res.counts
+    );
+
+    // After flush (segments).
+    engine.flush_l0(1).unwrap();
+    let seg_res = run(&engine);
+    assert!(seg_res.hits.is_empty());
+    assert!(
+        seg_res.counts.as_ref().unwrap()["brand"].values.as_deref().unwrap_or(&[]).is_empty(),
+        "empty Rust OR group must not widen to leak brands from segments: {:?}",
+        seg_res.counts
+    );
 }

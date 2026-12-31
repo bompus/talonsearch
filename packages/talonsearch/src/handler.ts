@@ -1,4 +1,4 @@
-import { lacksValue, noFilterValue } from "./batch.ts";
+import { captureAuthorizeFilter, noFilterValue } from "./batch.ts";
 import {
   ALLOWED_GET_PARAMS,
   ALLOWED_POST_KEYS,
@@ -11,6 +11,8 @@ import {
   facetField,
   filterFromParams,
   listParam,
+  MAX_FILTER_BRANCHES,
+  MAX_FILTER_DEPTH,
   parseBoolParam,
   parseDefaultOperator,
   parseFacets,
@@ -184,24 +186,39 @@ function isBranchArray(value: unknown): value is AnyDoc[] {
   return Array.isArray(value) && value.length > 0 && value.every(isPlainObject);
 }
 
-function checkOverrideBranches(key: string, value: unknown): void {
-  if (Array.isArray(value)) {
-    for (const item of value) {
-      if (typeof item === "object" && item !== null && !(item instanceof Date)) {
-        checkOverrideBranches(key, item);
+/**
+ * Validates an authorization policy's own combinator tree (depth, shared branch budget, and
+ * non-empty branch objects) before merging, while preserving ordinary schema-field arrays.
+ */
+function validateAuthorizeCombinators(
+  obj: AnyDoc,
+  filterFields: ReadonlySet<string>,
+  depth = 0,
+  budget: { remaining: number } = { remaining: MAX_FILTER_BRANCHES },
+): void {
+  for (const key of Object.keys(obj)) {
+    const value = obj[key];
+    if ((key === "any" || key === "all") && !filterFields.has(key) && Array.isArray(value)) {
+      if (!value.some(isPlainObject)) {
+        continue;
       }
-    }
-    return;
-  }
-  if (typeof value === "object" && value !== null && !(value instanceof Date)) {
-    if (
-      !isPlainObject(value) ||
-      Object.getOwnPropertyNames(value).length !== Object.keys(value).length
-    ) {
-      throw new AuthorizeError(badValue(key));
-    }
-    for (const k of Object.keys(value)) {
-      checkOverrideBranches(key, value[k]);
+      if (depth >= MAX_FILTER_DEPTH) {
+        throw new AuthorizeError(
+          `filter \`${key}\` nesting exceeds the limit of ${MAX_FILTER_DEPTH} levels`,
+        );
+      }
+      if (value.length > budget.remaining) {
+        throw new AuthorizeError(
+          `filter has more than ${MAX_FILTER_BRANCHES} branches across \`any\`/\`all\``,
+        );
+      }
+      budget.remaining -= value.length;
+      for (const branch of value) {
+        if (!isPlainObject(branch) || Object.keys(branch).length === 0) {
+          throw new AuthorizeError(badValue(key));
+        }
+        validateAuthorizeCombinators(branch, filterFields, depth + 1, budget);
+      }
     }
   }
 }
@@ -229,7 +246,7 @@ function collectFilterKeys(
   out: Set<string>,
   filterFields?: ReadonlySet<string>,
 ): void {
-  for (const key of Object.getOwnPropertyNames(obj)) {
+  for (const key of Object.keys(obj)) {
     out.add(key);
     if ((key === "any" || key === "all") && !filterFields?.has(key) && isBranchArray(obj[key])) {
       for (const branch of obj[key]) {
@@ -237,6 +254,29 @@ function collectFilterKeys(
       }
     }
   }
+}
+
+/** Collects every caller filter key that survives merging with `override`, including nested branches. */
+function collectSurvivingCallerKeys(
+  asked: Filter,
+  overwrittenTop: ReadonlySet<string>,
+  filterFields: ReadonlySet<string>,
+): Set<string> {
+  const surviving = new Set<string>();
+  for (const key of Object.keys(asked)) {
+    const val = (asked as AnyDoc)[key];
+    if ((key === "any" || key === "all") && !filterFields.has(key) && isBranchArray(val)) {
+      if (!overwrittenTop.has(key)) {
+        surviving.add(key);
+        for (const branch of val) {
+          collectFilterKeys(branch, surviving, filterFields);
+        }
+      }
+    } else if (!overwrittenTop.has(key)) {
+      surviving.add(key);
+    }
+  }
+  return surviving;
 }
 
 function mergeFilter(
@@ -252,18 +292,8 @@ function mergeFilter(
     (merged.has("all") && !isBranchArray(merged.get("all"))) ||
     (Object.hasOwn(override, "all") && !isBranchArray(override["all"]));
 
-  // Also the properties that a loop would skip: a filter that goes unnoticed widens the search.
-  for (const key of Object.getOwnPropertyNames(override)) {
+  for (const key of Object.keys(override)) {
     const value = override[key];
-    checkOverrideBranches(key, value);
-    if (lacksValue(value)) {
-      throw new AuthorizeError(noValue(key));
-    }
-    try {
-      JSON.stringify(value);
-    } catch {
-      throw new AuthorizeError(badValue(key));
-    }
     if (
       key === "any" &&
       !filterFields.has("any") &&
@@ -350,28 +380,37 @@ async function decide(
     if (decision instanceof Response) {
       return decision;
     }
-    if (!isPlainObject(decision)) {
+    if (
+      !isPlainObject(decision) ||
+      Object.getOwnPropertyNames(decision).length !== Object.keys(decision).length
+    ) {
       throw new AuthorizeError("must return a Response or a plain object");
     }
     const wrapped = isFilterOverrideWrapper(decision);
-    const override = !wrapped
+    const rawOverride = !wrapped
       ? decision
       : Object.hasOwn(decision, "filter")
         ? decision["filter"]
         : {};
-    if (!isPlainObject(override)) {
+    if (!isPlainObject(rawOverride)) {
       throw new AuthorizeError("must return a plain object as the filter");
     }
+    // Capture once so getters and hidden properties cannot drift between validation and dispatch.
+    const override = captureAuthorizeFilter(
+      rawOverride,
+      (key) => new AuthorizeError(noValue(key)),
+      (key) => new AuthorizeError(badValue(key)),
+    );
+    validateAuthorizeCombinators(override, filterFields);
     const { filter, overwrittenTop } = mergeFilter(asked, override, filterFields);
     const decidedSet = new Set<string>();
     collectFilterKeys(override, decidedSet, filterFields);
-    const askedSet = new Set<string>();
-    collectFilterKeys(asked, askedSet, filterFields);
+    const survivingCallerKeys = collectSurvivingCallerKeys(asked, overwrittenTop, filterFields);
     const decided = [...decidedSet];
     const authOnlyKeys: string[] = [];
     const sharedAuthKeys: string[] = [];
     for (const key of decided) {
-      if (overwrittenTop.has(key) || !askedSet.has(key)) {
+      if (!survivingCallerKeys.has(key)) {
         authOnlyKeys.push(key);
       } else {
         sharedAuthKeys.push(key);

@@ -2,7 +2,14 @@
  * Search in the browser itself, without a server. By default the index runs in a web worker, and its
  * documents can be kept in the browser's storage for the next visit.
  */
-import { assertDocId, fieldWith, searchBody, sendBatches, syncFilter } from "./batch.ts";
+import {
+  assertDocId,
+  fieldWith,
+  searchBody,
+  sendBatches,
+  snapshotOptions,
+  syncFilter,
+} from "./batch.ts";
 import type { Asked, Question, Told } from "./browser/browser-worker.ts";
 import { databaseName, done } from "./browser/kept-docs.ts";
 import {
@@ -675,8 +682,8 @@ export class TalonBrowserIndex<
     return (await this.#run<{ docs: (D | null)[] }>("read", { op: "get_docs", ids })).docs;
   }
 
-  async #search(
-    request: object,
+  async #searchPrepared(
+    body: object,
     signals: readonly (AbortSignal | null | undefined)[] = [],
   ): Promise<SearchResponse<D, Id>> {
     for (const s of signals) {
@@ -684,40 +691,51 @@ export class TalonBrowserIndex<
         throw abortReason(s);
       }
     }
-    const command = { op: "search", ...searchBody(request) };
+    const command = { op: "search", ...body };
     return (await this.#run<{ search: SearchResponse<D, Id> }>("read", command, signals)).search;
   }
 
   async search(query: string, opts: SimpleSearchOptions<L> = {}): Promise<SearchResponse<D, Id>> {
     checkSearchOptions(opts);
+    const snap = snapshotOptions(opts);
+    const signal = snap["signal"] as AbortSignal | null | undefined;
     // `null` is the same as none.
-    const given = Object.entries(opts).filter(([, value]) => value !== null);
-    return this.#search({ q: query, ...Object.fromEntries(given) }, [opts.signal]);
+    const given = Object.entries(snap).filter(([, value]) => value !== null);
+    return this.#searchPrepared(searchBody({ q: query, ...Object.fromEntries(given) }, "search"), [
+      signal,
+    ]);
   }
 
   async searchStructured(request: SearchRequest<L>): Promise<SearchResponse<D, Id>> {
     checkRequest(request);
-    return this.#search(request, [request.signal]);
+    const snap = snapshotOptions(request);
+    const signal = snap["signal"] as AbortSignal | null | undefined;
+    return this.#searchPrepared(searchBody(snap, "search"), [signal]);
   }
 
   async msearch(
     requests: MultiSearchItem<L>[],
     opts?: { signal?: AbortSignal },
   ): Promise<{ results: SearchResponse<D, Id>[] }> {
-    requests.forEach(checkRequest);
+    const prepared = requests.map((request) => {
+      checkRequest(request);
+      const snap = snapshotOptions(request);
+      const signal = snap["signal"] as AbortSignal | null | undefined;
+      return { body: searchBody(snap, "search"), signal };
+    });
     checkMsearchOptions(opts);
     const shared = opts?.signal;
     if (shared?.aborted) {
       throw abortReason(shared);
     }
-    for (const request of requests) {
-      if (request.signal?.aborted) {
-        throw abortReason(request.signal);
+    for (const item of prepared) {
+      if (item.signal?.aborted) {
+        throw abortReason(item.signal);
       }
     }
     return {
       results: await Promise.all(
-        requests.map((request) => this.#search(request, [shared, request.signal])),
+        prepared.map((item) => this.#searchPrepared(item.body, [shared, item.signal])),
       ),
     };
   }
@@ -728,12 +746,14 @@ export class TalonBrowserIndex<
    */
   async searchIds(query: string | IdsQuery, opts: IdsOptions<L> = {}): Promise<MatchingIds<Id>> {
     checkIdsOptions(opts);
-    if (opts.signal?.aborted) {
-      throw abortReason(opts.signal);
+    const snap = snapshotOptions(opts);
+    const signal = snap["signal"] as AbortSignal | null | undefined;
+    if (signal?.aborted) {
+      throw abortReason(signal);
     }
     const search = typeof query === "string" ? { q: query } : { query };
-    const request = JSON.stringify({ ...search, ...searchBody(opts) });
-    return readIds<Id>(await this.#worker.ask<ArrayBuffer>({ op: "ids", request }, [opts.signal]));
+    const request = JSON.stringify({ ...search, ...searchBody(snap, "searchIds") });
+    return readIds<Id>(await this.#worker.ask<ArrayBuffer>({ op: "ids", request }, [signal]));
   }
 
   /**
@@ -742,11 +762,13 @@ export class TalonBrowserIndex<
    */
   async complete(query: string, opts: CompleteOptions<L> = {}): Promise<string[]> {
     checkCompleteOptions(opts);
-    if (opts.signal?.aborted) {
-      throw abortReason(opts.signal);
+    const snap = snapshotOptions(opts);
+    const signal = snap["signal"] as AbortSignal | null | undefined;
+    if (signal?.aborted) {
+      throw abortReason(signal);
     }
-    const command = { op: "complete", q: query, ...searchBody(opts) };
-    return (await this.#run<{ completions: string[] }>("read", command, [opts.signal])).completions;
+    const command = { op: "complete", q: query, ...searchBody(snap, "complete") };
+    return (await this.#run<{ completions: string[] }>("read", command, [signal])).completions;
   }
 
   stats(): Promise<BrowserStatsResponse> {

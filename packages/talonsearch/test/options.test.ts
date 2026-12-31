@@ -384,3 +384,116 @@ test("signal option is validated and stripped before serializing to native and H
   expect(() => index.searchIds("mug", bad)).toThrow("searchIds: `signal` must be an AbortSignal");
   expect(() => index.complete("mu", bad)).toThrow("complete: `signal` must be an AbortSignal");
 });
+
+test("nested changing customer getters and hidden members cannot drop customer in search or sync", async () => {
+  const makeChanging = () => {
+    let reads = 0;
+    const branch = {
+      category: "outdoor",
+      get tenant_id() {
+        return ++reads === 1 ? 7 : undefined;
+      },
+    };
+    return {
+      filter: { any: [branch] } as Filter,
+      get reads() {
+        return reads;
+      },
+    };
+  };
+
+  // Native search (fast path limit=20 and JSON path limit=257), searchStructured, msearch, searchIds, complete.
+  for (const limit of [20, 257]) {
+    const c = makeChanging();
+    const res = index.search("backpack", { filter: c.filter, limit });
+    expect(res.hits.map((h) => h.id)).toEqual([1]);
+    expect(c.reads).toBe(1);
+  }
+  {
+    const c = makeChanging();
+    expect(
+      index
+        .searchStructured({ query: { kind: "match_all" }, filter: c.filter })
+        .hits.map((h) => h.id),
+    ).toEqual([1]);
+    expect(c.reads).toBe(1);
+  }
+  {
+    const c = makeChanging();
+    expect(
+      index.msearch([{ q: "backpack", filter: c.filter }]).results[0]?.hits.map((h) => h.id),
+    ).toEqual([1]);
+    expect(c.reads).toBe(1);
+  }
+  {
+    const c = makeChanging();
+    expect([...index.searchIds("backpack", { filter: c.filter }).ids]).toEqual([1]);
+    expect(c.reads).toBe(1);
+  }
+
+  // Native scoped sync: changing getter is read once and keeps tenant_id=7 so tenant 8's doc is untouched.
+  const syncIdx = TalonNativeIndex.openOrCreate(path.join(dir, "sync-getter"), {
+    schema: {
+      fields: { title: "title", category: "filter", tenant_id: "customer" },
+    },
+  });
+  try {
+    syncIdx.upsert([
+      { id: 1, title: "Alpha", category: "outdoor", tenant_id: 7 },
+      { id: 2, title: "Beta", category: "outdoor", tenant_id: 8 },
+    ]);
+    const c = makeChanging();
+    const report = syncIdx.sync([], { filter: c.filter, allowEmpty: true });
+    expect(c.reads).toBe(1);
+    expect(report.deleted).toBe(1);
+    expect(syncIdx.getDoc(1)).toBeNull();
+    expect(syncIdx.getDoc(2)?.title).toBe("Beta");
+
+    // Non-enumerable customer inside nested `any` / `all` is rejected before search or sync dispatch.
+    const hiddenBranch = Object.defineProperty({ category: "outdoor" }, "tenant_id", {
+      value: 7,
+      enumerable: false,
+    });
+    for (const badFilter of [{ any: [hiddenBranch] }, { all: [hiddenBranch] }] as Filter[]) {
+      expect(() => syncIdx.search("Beta", { filter: badFilter })).toThrow("must be a plain object");
+      expect(() => syncIdx.sync([], { filter: badFilter, allowEmpty: true })).toThrow(
+        "must be a plain object",
+      );
+    }
+    expect(syncIdx.getDoc(2)?.title).toBe("Beta");
+  } finally {
+    syncIdx.close();
+  }
+
+  // HTTP client: changing getter in search and sync is read once and serialized with tenant_id=7.
+  const sent: unknown[] = [];
+  const client = new TalonHttpClient({
+    fetch: ((_url: string, init: RequestInit) => {
+      sent.push(JSON.parse(init.body as string));
+      return Promise.resolve(
+        Response.json({
+          hits: [],
+          total_hits: 0,
+          sync_id: "s1",
+          written: 0,
+          unchanged: 0,
+          deleted: 0,
+        }),
+      );
+    }) as unknown as typeof fetch,
+  });
+  const hcSearch = makeChanging();
+  await client.search("docs", "backpack", { filter: hcSearch.filter });
+  expect(hcSearch.reads).toBe(1);
+  expect(sent[0]).toEqual({
+    q: "backpack",
+    filter: { any: [{ category: "outdoor", tenant_id: 7 }] },
+  });
+
+  const hcSync = makeChanging();
+  await client.sync("docs", [], { filter: hcSync.filter, allowEmpty: true });
+  expect(hcSync.reads).toBe(1);
+  expect(sent[1]).toEqual({
+    filter: { any: [{ category: "outdoor", tenant_id: 7 }] },
+  });
+});

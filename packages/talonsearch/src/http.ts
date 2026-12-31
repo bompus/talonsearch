@@ -700,7 +700,7 @@ export class TalonHttpClient {
     checkSearchOptions(opts);
     return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/search`, {
       q: query,
-      ...searchBody(opts ?? {}),
+      ...searchBody(opts ?? {}, "search"),
     });
   }
 
@@ -712,7 +712,7 @@ export class TalonHttpClient {
     return this.requestJson(
       "POST",
       `/indexes/${encodeURIComponent(index)}/search`,
-      searchBody(req),
+      searchBody(req, "search"),
     );
   }
 
@@ -720,9 +720,12 @@ export class TalonHttpClient {
     index: string,
     requests: MultiSearchItem<L>[],
   ): Promise<{ results: SearchResponse<D, Id>[] }> {
-    requests.forEach(checkRequest);
+    const bodies = requests.map((r) => {
+      checkRequest(r);
+      return searchBody(r, "search");
+    });
     return this.requestJson("POST", `/indexes/${encodeURIComponent(index)}/msearch`, {
-      requests: requests.map(searchBody),
+      requests: bodies,
     });
   }
 
@@ -734,9 +737,12 @@ export class TalonHttpClient {
   async msearchIndexes<D = AnyDoc, Id extends DocId = DocId>(
     requests: MultiIndexSearchItem[],
   ): Promise<{ results: SearchResponse<D, Id>[] }> {
-    requests.forEach(checkIndexRequest);
+    const bodies = requests.map((r) => {
+      checkIndexRequest(r);
+      return searchBody(r, "msearchIndexes");
+    });
     return this.requestJson("POST", "/msearch", {
-      requests: requests.map(searchBody),
+      requests: bodies,
     });
   }
 
@@ -755,7 +761,7 @@ export class TalonHttpClient {
       "POST",
       `/indexes/${encodeURIComponent(index)}/ids`,
       { ...this.jsonHeaders, accept: "application/octet-stream" },
-      JSON.stringify({ ...search, ...searchBody(opts ?? {}) }),
+      JSON.stringify({ ...search, ...searchBody(opts ?? {}, "searchIds") }),
     );
     // Text IDs and scored IDs come as JSON; unscored numeric IDs come packed.
     const isPacked = resp.headers.get("content-type") === "application/octet-stream";
@@ -776,7 +782,7 @@ export class TalonHttpClient {
   ): Promise<string[]> {
     checkCompleteOptions(opts);
     const route = `/indexes/${encodeURIComponent(index)}/complete`;
-    const body = { q: query, ...searchBody(opts ?? {}) };
+    const body = { q: query, ...searchBody(opts ?? {}, "complete") };
     return (await this.requestJson<{ completions: string[] }>("POST", route, body)).completions;
   }
 
@@ -791,7 +797,11 @@ export class TalonHttpClient {
   ): Promise<IndexesSearchResponse<D, Id>> {
     checkSearchOptions(opts);
     const search = typeof query === "string" ? { q: query } : { query };
-    return this.requestJson("POST", "/search", { indexes, ...search, ...searchBody(opts ?? {}) });
+    return this.requestJson("POST", "/search", {
+      indexes,
+      ...search,
+      ...searchBody(opts ?? {}, "search"),
+    });
   }
 
   /** Completes the last word of a search from several indexes. See `complete`. */
@@ -801,7 +811,7 @@ export class TalonHttpClient {
     opts?: CompleteOptions,
   ): Promise<string[]> {
     checkCompleteOptions(opts);
-    const body = { indexes, q: query, ...searchBody(opts ?? {}) };
+    const body = { indexes, q: query, ...searchBody(opts ?? {}, "complete") };
     return (await this.requestJson<{ completions: string[] }>("POST", "/complete", body))
       .completions;
   }
