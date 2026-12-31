@@ -173,6 +173,13 @@ pub(crate) fn parse_language(raw: &str) -> io::Result<StemmerMode> {
 /// Runs `talonsearch index-site`, validating all destinations before writing and streaming
 /// extracted documents directly into the new output index and/or JSON/NDJSON stream.
 pub(crate) fn run(opts: &SiteOptions) -> io::Result<Option<SiteSummary>> {
+    run_with_ndjson_stdout(opts, Box::new(io::stdout()))
+}
+
+fn run_with_ndjson_stdout(
+    opts: &SiteOptions,
+    ndjson_stdout: Box<dyn Write>,
+) -> io::Result<Option<SiteSummary>> {
     let began = Instant::now();
     let site_root = validate_site_dir(&opts.site_dir)?;
 
@@ -231,7 +238,7 @@ pub(crate) fn run(opts: &SiteOptions) -> io::Result<Option<SiteSummary>> {
         None => None,
     };
     let mut ndjson_writer = match &norm_ndjson {
-        Some(target) => match StagedNdjson::prepare(target) {
+        Some(target) => match StagedNdjson::prepare_with_stdout(target, ndjson_stdout) {
             Ok(w) => Some(w),
             Err(e) => {
                 if let Some(idx) = index_writer {
@@ -273,17 +280,52 @@ pub(crate) fn run(opts: &SiteOptions) -> io::Result<Option<SiteSummary>> {
         }
     };
 
-    // Finalize the index first so a compaction failure never publishes a partial NDJSON file.
-    if let Some(idx) = index_writer {
-        if let Err(e) = idx.commit() {
-            if let Some(w) = ndjson_writer {
+    // Flush and sync staged NDJSON BEFORE publishing the index so a failing NDJSON flush (such
+    // as `--ndjson - > /dev/full`) leaves `--out` absent and allows clean retry; compact the
+    // staged index BEFORE publishing a file NDJSON target so a compaction failure publishes
+    // neither output.
+    if let Some(w) = ndjson_writer.as_mut() {
+        if let Err(e) = w.flush_and_sync() {
+            if let Some(w) = ndjson_writer.take() {
                 w.abort();
+            }
+            if let Some(idx) = index_writer.take() {
+                idx.abort();
             }
             return Err(e);
         }
     }
-    if let Some(w) = ndjson_writer {
-        w.commit()?;
+    if let Some(idx) = index_writer.as_mut() {
+        if let Err(e) = idx.finish_compaction() {
+            if let Some(w) = ndjson_writer.take() {
+                w.abort();
+            }
+            if let Some(idx) = index_writer.take() {
+                idx.abort();
+            }
+            return Err(e);
+        }
+    }
+    let published_ndjson = if let Some(w) = ndjson_writer {
+        match w.commit_flushed() {
+            Ok(path) => path,
+            Err(e) => {
+                if let Some(idx) = index_writer {
+                    idx.abort();
+                }
+                return Err(e);
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(idx) = index_writer {
+        if let Err(e) = idx.publish() {
+            if let Some(path) = published_ndjson {
+                let _ = fs::remove_file(path);
+            }
+            return Err(e);
+        }
     }
 
     let elapsed_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -2145,7 +2187,7 @@ const fn is_known_html_tag(name: &str) -> bool {
     )
 }
 
-fn is_md_html_tag(name: &str, is_end: bool, attrs: &str) -> bool {
+fn is_md_html_tag_meta(name: &str, is_end: bool, has_attrs: bool) -> bool {
     if !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
         return false;
     }
@@ -2155,53 +2197,228 @@ fn is_md_html_tag(name: &str, is_end: bool, attrs: &str) -> bool {
     // Custom elements (`<my-callout data-pagefind-ignore>...</my-callout>`): require either a
     // closing tag or attributes on the opening tag so CLI placeholders like `<site-dir>` stay
     // literal text.
-    name.contains('-') && !name.ends_with('-') && (is_end || !attrs.is_empty())
+    name.contains('-') && !name.ends_with('-') && (is_end || has_attrs)
 }
 
-/// Maximum byte length buffered for a single multiline HTML opening tag in Markdown prose.
+/// Maximum fallback literal bytes buffered for an unclosed multiline HTML opening tag in
+/// Markdown prose. Complete tags of arbitrary size (including > 16 KiB inline `style` attributes)
+/// still stream-classify their tag name and ignore attributes in O(1) memory without dumping raw
+/// attribute text or exposing ignored subtrees.
 const MAX_PENDING_MD_TAG_BYTES: usize = 16 * 1024;
 
-struct PendingMdTag {
-    raw: String,
-    in_quote: Option<u8>,
-    before: u8,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttrScanState {
+    Space,
+    Name,
+    AfterName,
+    AfterEq,
+    UnquotedVal,
+    QuotedVal(u8),
 }
 
-enum TagScanStep {
-    /// Found closing `>` at `index` within the scanned slice (so `index + 1` bytes belong to the tag).
+enum PendingStep {
     Closed(usize),
-    /// Reached end of the scanned slice cleanly without `<` outside quotes.
-    Incomplete { in_quote: Option<u8>, before: u8 },
-    /// Encountered `<` outside quotes before `>`, so this is not an HTML tag.
+    Incomplete,
     Invalid,
 }
 
-/// Scans `slice` incrementally for the closing `>` of an HTML tag, preserving quote state across
-/// line breaks in O(N) total time.
-fn scan_tag_continuation(slice: &[u8], mut in_quote: Option<u8>, mut before: u8) -> TagScanStep {
-    for (idx, &b) in slice.iter().enumerate() {
-        if let Some(q) = in_quote {
-            if b == q {
-                in_quote = None;
-                before = b;
-            }
-            continue;
-        }
-        match b {
-            b'>' => return TagScanStep::Closed(idx),
-            b'<' => return TagScanStep::Invalid,
-            b'"' | b'\'' if before == b'=' => {
-                in_quote = Some(b);
-                before = b;
-            }
-            _ => {
-                if !b.is_ascii_whitespace() {
-                    before = b;
-                }
-            }
+/// Streaming O(1)-memory HTML tag scanner used for both single-line and multiline HTML tags in
+/// Markdown prose. Tracks tag name, presence of attributes, ignore/hidden markers, and trailing
+/// self-closing `/` outside attribute values without buffering unbounded attribute payloads.
+struct PendingMdTag {
+    name: String,
+    is_end: bool,
+    has_attrs: bool,
+    has_ignore: bool,
+    trailing_slash: bool,
+    state: AttrScanState,
+    attr_name: [u8; 32],
+    attr_name_len: usize,
+    attr_name_overflow: bool,
+    attr_val: [u8; 32],
+    attr_val_len: usize,
+    attr_val_overflow: bool,
+    raw_prefix: String,
+    overflowed: bool,
+}
+
+impl PendingMdTag {
+    fn new(name: String, is_end: bool) -> Self {
+        Self {
+            name,
+            is_end,
+            has_attrs: false,
+            has_ignore: false,
+            trailing_slash: false,
+            state: AttrScanState::Space,
+            attr_name: [0; 32],
+            attr_name_len: 0,
+            attr_name_overflow: false,
+            attr_val: [0; 32],
+            attr_val_len: 0,
+            attr_val_overflow: false,
+            raw_prefix: String::new(),
+            overflowed: false,
         }
     }
-    TagScanStep::Incomplete { in_quote, before }
+
+    fn push_raw_prefix(&mut self, chunk: &str, prepend_newline: bool) {
+        if self.overflowed {
+            return;
+        }
+        let added = chunk.len() + usize::from(prepend_newline);
+        if self.raw_prefix.len().saturating_add(added) > MAX_PENDING_MD_TAG_BYTES {
+            self.raw_prefix.clear();
+            self.overflowed = true;
+            return;
+        }
+        if prepend_newline {
+            self.raw_prefix.push('\n');
+        }
+        self.raw_prefix.push_str(chunk);
+    }
+
+    fn push_attr_name(&mut self, b: u8) {
+        if self.attr_name_len < self.attr_name.len() {
+            self.attr_name[self.attr_name_len] = b.to_ascii_lowercase();
+            self.attr_name_len += 1;
+        } else {
+            self.attr_name_overflow = true;
+        }
+    }
+
+    fn push_attr_val(&mut self, b: u8) {
+        if self.attr_val_len == 0 && b.is_ascii_whitespace() {
+            return;
+        }
+        if self.attr_val_len < self.attr_val.len() {
+            self.attr_val[self.attr_val_len] = b;
+            self.attr_val_len += 1;
+        } else {
+            self.attr_val_overflow = true;
+        }
+    }
+
+    fn finish_attr(&mut self, has_val: bool) {
+        if !self.attr_name_overflow && self.attr_name_len > 0 {
+            let aname = &self.attr_name[..self.attr_name_len];
+            let trimmed_val = if has_val && !self.attr_val_overflow {
+                Some(self.attr_val[..self.attr_val_len].trim_ascii_end())
+            } else {
+                None
+            };
+            let ignore_marker = (aname == b"data-pagefind-ignore"
+                || aname == b"data-talonsearch-ignore")
+                && !trimmed_val.is_some_and(|v| v.eq_ignore_ascii_case(b"false"));
+            let hidden_marker = aname == b"hidden"
+                && !trimmed_val.is_some_and(|v| v.eq_ignore_ascii_case(b"until-found"));
+            if ignore_marker || hidden_marker {
+                self.has_ignore = true;
+            }
+        }
+        self.attr_name_len = 0;
+        self.attr_name_overflow = false;
+        self.attr_val_len = 0;
+        self.attr_val_overflow = false;
+    }
+
+    fn feed_newline(&mut self) {
+        match self.state {
+            AttrScanState::Name => self.state = AttrScanState::AfterName,
+            AttrScanState::UnquotedVal => {
+                self.finish_attr(true);
+                self.state = AttrScanState::Space;
+            }
+            AttrScanState::QuotedVal(_) => self.push_attr_val(b'\n'),
+            AttrScanState::Space | AttrScanState::AfterName | AttrScanState::AfterEq => {}
+        }
+    }
+
+    fn feed(&mut self, slice: &[u8]) -> PendingStep {
+        for (idx, &b) in slice.iter().enumerate() {
+            if let AttrScanState::QuotedVal(q) = self.state {
+                if b == q {
+                    self.finish_attr(true);
+                    self.state = AttrScanState::Space;
+                } else {
+                    self.push_attr_val(b);
+                }
+                continue;
+            }
+            if b == b'<' {
+                return PendingStep::Invalid;
+            }
+            if b == b'>' {
+                match self.state {
+                    AttrScanState::Name | AttrScanState::AfterName => self.finish_attr(false),
+                    AttrScanState::AfterEq | AttrScanState::UnquotedVal => self.finish_attr(true),
+                    AttrScanState::Space | AttrScanState::QuotedVal(_) => {}
+                }
+                return PendingStep::Closed(idx);
+            }
+            match self.state {
+                AttrScanState::Space => {
+                    if b.is_ascii_whitespace() {
+                    } else if b == b'/' {
+                        self.trailing_slash = true;
+                    } else {
+                        self.has_attrs = true;
+                        self.trailing_slash = false;
+                        self.push_attr_name(b);
+                        self.state = AttrScanState::Name;
+                    }
+                }
+                AttrScanState::Name => {
+                    if b.is_ascii_whitespace() {
+                        self.state = AttrScanState::AfterName;
+                    } else if b == b'=' {
+                        self.state = AttrScanState::AfterEq;
+                    } else if b == b'/' {
+                        self.finish_attr(false);
+                        self.trailing_slash = true;
+                        self.state = AttrScanState::Space;
+                    } else {
+                        self.push_attr_name(b);
+                    }
+                }
+                AttrScanState::AfterName => {
+                    if b.is_ascii_whitespace() {
+                    } else if b == b'=' {
+                        self.state = AttrScanState::AfterEq;
+                    } else if b == b'/' {
+                        self.finish_attr(false);
+                        self.trailing_slash = true;
+                        self.state = AttrScanState::Space;
+                    } else {
+                        self.finish_attr(false);
+                        self.has_attrs = true;
+                        self.trailing_slash = false;
+                        self.push_attr_name(b);
+                        self.state = AttrScanState::Name;
+                    }
+                }
+                AttrScanState::AfterEq => {
+                    if b.is_ascii_whitespace() {
+                    } else if b == b'"' || b == b'\'' {
+                        self.state = AttrScanState::QuotedVal(b);
+                    } else {
+                        self.push_attr_val(b);
+                        self.state = AttrScanState::UnquotedVal;
+                    }
+                }
+                AttrScanState::UnquotedVal => {
+                    if b.is_ascii_whitespace() {
+                        self.finish_attr(true);
+                        self.state = AttrScanState::Space;
+                    } else {
+                        self.push_attr_val(b);
+                    }
+                }
+                AttrScanState::QuotedVal(_) => unreachable!(),
+            }
+        }
+        PendingStep::Incomplete
+    }
 }
 
 fn is_valid_md_tag_name(name: &str) -> bool {
@@ -2319,17 +2536,53 @@ fn parse_inline_link_tail(bytes: &[u8], open_paren: usize) -> Option<usize> {
     (bytes.get(i) == Some(&b')')).then_some(i + 1)
 }
 
-/// Precomputes valid inline Markdown link tails `](...)` outside backtick code spans and escapes,
-/// mapping the byte index of `(` right after `]` to the byte index after `)` in linear time.
-fn precompute_inline_link_tails(
-    bytes: &[u8],
+/// Checks whether `raw` (a byte slice inside `[...]`) is a valid bounded CommonMark reference
+/// label (`<= MAX_LINK_LABEL_CHARS` chars, no unescaped `[`/`]`) defined in `link_defs`.
+fn matches_defined_ref_label_str(raw: &str, link_defs: &HashSet<String>) -> bool {
+    if link_defs.is_empty() || raw.is_empty() {
+        return false;
+    }
+    let mut count = 0usize;
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        count += 1;
+        if count > MAX_LINK_LABEL_CHARS {
+            return false;
+        }
+        if ch == '\\' {
+            if chars.next().is_some() {
+                count += 1;
+                if count > MAX_LINK_LABEL_CHARS {
+                    return false;
+                }
+            }
+            continue;
+        }
+        if ch == '[' || ch == ']' {
+            return false;
+        }
+    }
+    let label = normalize_link_label(raw);
+    !label.is_empty() && link_defs.contains(&label)
+}
+
+/// Precomputes valid inline Markdown link tails `](...)` AND defined full reference link labels
+/// `][ref]` outside backtick code spans and escapes, mapping the opening `(` or `[` byte index
+/// to the byte index immediately after its closing `)` or `]` in strictly O(N) time.
+fn precompute_protected_link_tails(
+    line: &str,
     backtick_spans: &HashMap<usize, (usize, usize)>,
+    link_defs: &HashSet<String>,
 ) -> HashMap<usize, usize> {
+    let bytes = line.as_bytes();
     let mut tails = HashMap::new();
-    let Some(last_rparen) = bytes.iter().rposition(|&b| b == b')') else {
+    let last_rparen = bytes.iter().rposition(|&b| b == b')');
+    let need_refs = !link_defs.is_empty() && bytes.contains(&b']');
+    if last_rparen.is_none() && !need_refs {
         return tails;
-    };
-    let mut bracket_stack: Vec<usize> = Vec::new();
+    }
+    let mut bracket_stack: Vec<BracketFrame> = Vec::new();
+    let mut close_bracket: HashMap<usize, (usize, bool)> = HashMap::new();
     let mut i = 0usize;
     while i < bytes.len() {
         match bytes[i] {
@@ -2346,21 +2599,43 @@ fn precompute_inline_link_tails(
                 }
             }
             b'[' => {
-                bracket_stack.push(i);
+                if let Some(parent) = bracket_stack.last_mut() {
+                    parent.has_inner_bracket = true;
+                }
+                bracket_stack.push(BracketFrame { open: i, has_inner_bracket: false });
                 i += 1;
             }
             b']' => {
-                let matched_open = bracket_stack.pop().is_some();
-                if matched_open && i + 1 < last_rparen && bytes.get(i + 1) == Some(&b'(') {
-                    if let Some(tail_end) = parse_inline_link_tail(bytes, i + 1) {
-                        tails.insert(i + 1, tail_end);
-                        i = tail_end;
-                        continue;
+                if let Some(frame) = bracket_stack.pop() {
+                    if need_refs {
+                        close_bracket.insert(frame.open, (i, frame.has_inner_bracket));
+                    }
+                    if last_rparen.is_some_and(|rp| i + 1 < rp) && bytes.get(i + 1) == Some(&b'(') {
+                        if let Some(tail_end) = parse_inline_link_tail(bytes, i + 1) {
+                            tails.insert(i + 1, tail_end);
+                            i = tail_end;
+                            continue;
+                        }
                     }
                 }
                 i += 1;
             }
             _ => i += 1,
+        }
+    }
+    if need_refs {
+        for &(close, _) in close_bracket.values() {
+            let next = close + 1;
+            if next < bytes.len() && bytes[next] == b'[' && !tails.contains_key(&next) {
+                if let Some(&(ref_close, ref_has_inner)) = close_bracket.get(&next) {
+                    if !ref_has_inner
+                        && ref_close > next + 1
+                        && matches_defined_ref_label_str(&line[next + 1..ref_close], link_defs)
+                    {
+                        tails.insert(next, ref_close + 1);
+                    }
+                }
+            }
         }
     }
     tails
@@ -2377,12 +2652,13 @@ struct MdHtmlOutput {
 
 /// Stateful linear-time filter for embedded HTML inside Markdown prose lines (outside fenced code
 /// blocks and inline backtick code spans). Strips comments (`<!-- ... -->`), raw-text/RCDATA
-/// blocks (`<script>`, `<style>`, `<title>`, `<textarea>`), multiline HTML opening tags,
-/// skipped/ignored subtrees (`<nav>`, `<footer>`, `data-pagefind-ignore`,
-/// `data-talonsearch-ignore`, `hidden`), and HTML tags while routing `<pre>` / block `<code>`
-/// content to `code`, preserving visible inner text, backslash escapes (`\<`, `` \` ``, `\\`),
-/// inline backtick code spans, and non-HTML angle brackets (`Vec<String>`, `<site-dir>`,
-/// `<https://...>`).
+/// blocks (`<script>`, `<style>`, `<title>`, `<textarea>`), multiline HTML opening tags (of any
+/// size via streaming attribute classification), skipped/ignored subtrees (`<nav>`, `<footer>`,
+/// `data-pagefind-ignore`, `data-talonsearch-ignore`, `hidden`), and HTML tags while routing
+/// `<pre>` (preserving interior blank lines) and block `<code>` content to `code`, and protecting
+/// backslash escapes (`\<`, `` \` ``, `\\`), inline backtick code spans, inline link tails
+/// `](...)`, defined reference-link labels `][ref]`, and non-HTML angle brackets (`Vec<String>`,
+/// `<site-dir>`, `<https://...>`).
 #[derive(Default)]
 struct MdHtmlFilter {
     in_comment: bool,
@@ -2390,6 +2666,7 @@ struct MdHtmlFilter {
     pending_tag: Option<PendingMdTag>,
     skip: SkipTag,
     pre_depth: usize,
+    pre_code: String,
     code_depth: usize,
 }
 
@@ -2405,48 +2682,52 @@ impl MdHtmlFilter {
         self.is_skipping() || self.pre_depth > 0
     }
 
-    /// Flushes any unclosed pending tag at EOF as literal text when not inside a skipped subtree.
-    fn finish(&mut self) -> String {
+    /// Aborts any unfinished multiline opening tag at a blank line, flushing its bounded literal
+    /// prefix only when not inside a skipped subtree and not overflowed.
+    fn abort_pending_tag(&mut self, blocks: &mut Vec<MdBlock>) {
         if let Some(pending) = self.pending_tag.take() {
-            if !self.skip.skips_text(&pending.raw) {
-                return pending.raw;
+            if !pending.overflowed && !pending.raw_prefix.is_empty() {
+                let mut out = MdHtmlOutput::default();
+                self.push_visible(&pending.raw_prefix, true, &mut out);
+                emit_md_html_output(out, blocks);
             }
         }
-        String::new()
     }
 
-    /// Parses and applies a complete `<...>` tag string. Returns `true` if it was recognized and
-    /// consumed as an HTML tag, or `false` if it should remain literal text.
-    fn apply_tag_str(&mut self, tag_str: &str, block_html: bool, out: &mut MdHtmlOutput) -> bool {
-        let bytes = tag_str.as_bytes();
-        if bytes.len() < 3 || bytes[0] != b'<' || bytes[bytes.len() - 1] != b'>' {
+    /// Flushes any unclosed pending tag or unclosed `<pre>` buffer at EOF.
+    fn finish(&mut self, blocks: &mut Vec<MdBlock>) {
+        self.abort_pending_tag(blocks);
+        if !self.pre_code.is_empty() {
+            blocks.push(MdBlock::Code(std::mem::take(&mut self.pre_code)));
+        }
+    }
+
+    /// Applies a classified HTML tag (`PendingMdTag` metadata). Returns `true` if recognized as
+    /// an HTML tag, or `false` if it should remain literal text.
+    fn apply_tag_meta(
+        &mut self,
+        pending: &PendingMdTag,
+        block_html: bool,
+        out: &mut MdHtmlOutput,
+    ) -> bool {
+        if !is_md_html_tag_meta(&pending.name, pending.is_end, pending.has_attrs) {
             return false;
         }
-        let is_end = bytes[1] == b'/';
-        let name_start = 1 + usize::from(is_end);
-        if !bytes.get(name_start).is_some_and(u8::is_ascii_alphabetic) {
-            return false;
-        }
-        let mut name_end = name_start;
-        while name_end < bytes.len() - 1 && !b" \t\n\r\x0c/>".contains(&bytes[name_end]) {
-            name_end += 1;
-        }
-        let name = tag_str[name_start..name_end].to_ascii_lowercase();
-        let attrs = tag_str[name_end..bytes.len() - 1].trim_ascii();
-        if !is_md_html_tag(&name, is_end, attrs) {
-            return false;
-        }
-        let self_closing = !is_end
-            && (is_void_tag(&name)
-                || (is_foreign_self_closing_tag(&name) && scan_attrs(attrs, |_, _| ())));
-        let tag = ParsedTag { name, is_end, self_closing, attrs };
+        let self_closing = !pending.is_end
+            && (is_void_tag(&pending.name)
+                || (is_foreign_self_closing_tag(&pending.name) && pending.trailing_slash));
+        let tag = ParsedTag {
+            name: pending.name.clone(),
+            is_end: pending.is_end,
+            self_closing,
+            attrs: "",
+        };
 
         if !tag.is_end
             && !tag.self_closing
             && (is_raw_text_tag(&tag.name) || is_rcdata_tag(&tag.name))
         {
-            let emit_text =
-                tag.name == "textarea" && !self.skip.is_active() && !has_ignore_attr(tag.attrs);
+            let emit_text = tag.name == "textarea" && !self.skip.is_active() && !pending.has_ignore;
             self.raw_tag = Some((tag.name, emit_text));
             return true;
         }
@@ -2454,9 +2735,7 @@ impl MdHtmlFilter {
             return true;
         }
         if !tag.is_end
-            && (is_always_skipped_tag(&tag.name)
-                || tag.name == "head"
-                || has_ignore_attr(tag.attrs))
+            && (is_always_skipped_tag(&tag.name) || tag.name == "head" || pending.has_ignore)
         {
             if self.pre_depth == 0 && !is_inline_tag(&tag.name) {
                 push_word_sep(&mut out.prose);
@@ -2468,12 +2747,15 @@ impl MdHtmlFilter {
             if !tag.is_end && !tag.self_closing {
                 if self.pre_depth == 0 {
                     push_word_sep(&mut out.prose);
-                    push_code_sep(&mut out.code);
                 }
                 self.pre_depth += 1;
             } else if tag.is_end && self.pre_depth > 0 {
                 self.pre_depth -= 1;
                 if self.pre_depth == 0 {
+                    if !self.pre_code.is_empty() {
+                        push_code_sep(&mut out.code);
+                        out.code.push_str(&std::mem::take(&mut self.pre_code));
+                    }
                     push_word_sep(&mut out.prose);
                 }
             }
@@ -2481,7 +2763,7 @@ impl MdHtmlFilter {
         }
         if tag.name == "code" {
             if !tag.is_end && !tag.self_closing {
-                if (self.pre_depth > 0 || block_html) && self.code_depth == 0 {
+                if self.pre_depth == 0 && block_html && self.code_depth == 0 {
                     push_word_sep(&mut out.prose);
                     push_code_sep(&mut out.code);
                 }
@@ -2494,7 +2776,13 @@ impl MdHtmlFilter {
             }
             return true;
         }
-        if self.pre_depth > 0 || (block_html && self.code_depth > 0) {
+        if self.pre_depth > 0 {
+            if tag.name == "br" {
+                self.pre_code.push('\n');
+            }
+            return true;
+        }
+        if block_html && self.code_depth > 0 {
             if tag.name == "br" {
                 out.code.push('\n');
             }
@@ -2510,14 +2798,21 @@ impl MdHtmlFilter {
         if self.skip.skips_text(chunk) {
             return;
         }
-        if self.pre_depth > 0 || (block_html && self.code_depth > 0) {
+        if self.pre_depth > 0 {
+            self.pre_code.push_str(&decode_html_entities(chunk));
+        } else if block_html && self.code_depth > 0 {
             out.code.push_str(&decode_html_entities(chunk));
         } else {
             out.prose.push_str(chunk);
         }
     }
 
-    fn process_line_parts(&mut self, line: &str, block_html: bool) -> MdHtmlOutput {
+    fn process_line_parts(
+        &mut self,
+        line: &str,
+        block_html: bool,
+        link_defs: &HashSet<String>,
+    ) -> MdHtmlOutput {
         if !self.is_active() && !line.contains('<') {
             return MdHtmlOutput { prose: line.to_owned(), code: String::new() };
         }
@@ -2527,8 +2822,8 @@ impl MdHtmlFilter {
         } else {
             HashMap::new()
         };
-        let link_tails = if self.pre_depth == 0 && bytes.contains(&b']') && bytes.contains(&b'(') {
-            precompute_inline_link_tails(bytes, &spans)
+        let link_tails = if self.pre_depth == 0 {
+            precompute_protected_link_tails(line, &spans, link_defs)
         } else {
             HashMap::new()
         };
@@ -2537,50 +2832,34 @@ impl MdHtmlFilter {
         let mut i = 0usize;
 
         // Continue an unfinished multiline HTML tag carried from an earlier line.
-        // Locate `>` first so text following `>` on the closing line is never charged against
-        // `MAX_PENDING_MD_TAG_BYTES`.
         if let Some(mut pending) = self.pending_tag.take() {
             if line.trim().is_empty() {
-                self.push_visible(&pending.raw, block_html, &mut out);
+                if !pending.overflowed && !pending.raw_prefix.is_empty() {
+                    self.push_visible(&pending.raw_prefix, block_html, &mut out);
+                }
             } else {
-                match scan_tag_continuation(bytes, pending.in_quote, pending.before) {
-                    TagScanStep::Closed(close_idx) => {
-                        if pending.raw.len().saturating_add(close_idx + 2)
-                            <= MAX_PENDING_MD_TAG_BYTES
+                match pending.feed(bytes) {
+                    PendingStep::Closed(close_idx) => {
+                        pending.push_raw_prefix(&line[..=close_idx], true);
+                        if !self.apply_tag_meta(&pending, block_html, &mut out)
+                            && !pending.overflowed
                         {
-                            pending.raw.push('\n');
-                            pending.raw.push_str(&line[..=close_idx]);
-                            if !self.apply_tag_str(&pending.raw, block_html, &mut out) {
-                                self.push_visible(&pending.raw, block_html, &mut out);
-                            }
-                            i = close_idx + 1;
-                        } else {
-                            self.push_visible(&pending.raw, block_html, &mut out);
+                            self.push_visible(&pending.raw_prefix, block_html, &mut out);
+                        }
+                        i = close_idx + 1;
+                    }
+                    PendingStep::Incomplete => {
+                        pending.push_raw_prefix(line, true);
+                        pending.feed_newline();
+                        self.pending_tag = Some(pending);
+                        return out;
+                    }
+                    PendingStep::Invalid => {
+                        if !pending.overflowed && !pending.raw_prefix.is_empty() {
+                            self.push_visible(&pending.raw_prefix, block_html, &mut out);
                             if self.pre_depth == 0 {
                                 push_word_sep(&mut out.prose);
                             }
-                        }
-                    }
-                    TagScanStep::Incomplete { in_quote, before } => {
-                        if pending.raw.len().saturating_add(line.len() + 1)
-                            <= MAX_PENDING_MD_TAG_BYTES
-                        {
-                            pending.raw.push('\n');
-                            pending.raw.push_str(line);
-                            pending.in_quote = in_quote;
-                            pending.before = before;
-                            self.pending_tag = Some(pending);
-                            return out;
-                        }
-                        self.push_visible(&pending.raw, block_html, &mut out);
-                        if self.pre_depth == 0 {
-                            push_word_sep(&mut out.prose);
-                        }
-                    }
-                    TagScanStep::Invalid => {
-                        self.push_visible(&pending.raw, block_html, &mut out);
-                        if self.pre_depth == 0 {
-                            push_word_sep(&mut out.prose);
                         }
                     }
                 }
@@ -2603,7 +2882,7 @@ impl MdHtmlFilter {
                 {
                     if *emit_text && !self.skip.is_active() {
                         if self.pre_depth > 0 {
-                            out.code.push_str(&decode_html_entities(&line[i..tag_start]));
+                            self.pre_code.push_str(&decode_html_entities(&line[i..tag_start]));
                         } else {
                             push_word_sep(&mut out.prose);
                             out.prose.push_str(&line[i..tag_start]);
@@ -2615,7 +2894,7 @@ impl MdHtmlFilter {
                 } else {
                     if *emit_text && !self.skip.is_active() {
                         if self.pre_depth > 0 {
-                            out.code.push_str(&decode_html_entities(&line[i..]));
+                            self.pre_code.push_str(&decode_html_entities(&line[i..]));
                         } else {
                             push_word_sep(&mut out.prose);
                             out.prose.push_str(&line[i..]);
@@ -2629,7 +2908,7 @@ impl MdHtmlFilter {
             // Markdown backslash escapes (`\<`, `` \` ``, `\\`, etc.) in visible prose prevent
             // escaped `<tag>` or backticks from opening HTML tags or code spans; the escape pair
             // is kept so `strip_inline_markdown` unescapes it once. Inside HTML `<pre>`/`<code>`,
-            // backslashes, backticks, and parentheses are literal code characters.
+            // backslashes, backticks, and link delimiters are literal code characters.
             if !self.skip.is_active() && !in_code && bytes[i] == b'\\' {
                 if i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() {
                     out.prose.push_str(&line[i..i + 2]);
@@ -2654,13 +2933,13 @@ impl MdHtmlFilter {
                 i = end;
                 continue;
             }
-            if !self.skip.is_active() && !in_code && bytes[i] == b'(' {
+            if !self.skip.is_active() && !in_code && matches!(bytes[i], b'(' | b'[') {
                 if let Some(&tail_end) = link_tails.get(&i) {
                     out.prose.push_str(&line[i..tail_end]);
                     i = tail_end;
                     continue;
                 }
-                out.prose.push('(');
+                out.prose.push(bytes[i] as char);
                 i += 1;
                 continue;
             }
@@ -2671,9 +2950,9 @@ impl MdHtmlFilter {
                 } else if link_tails.is_empty() {
                     bytes[start..].iter().position(|&b| b == b'<' || b == b'`' || b == b'\\')
                 } else {
-                    bytes[start..]
-                        .iter()
-                        .position(|&b| b == b'<' || b == b'`' || b == b'\\' || b == b'(')
+                    bytes[start..].iter().position(|&b| {
+                        b == b'<' || b == b'`' || b == b'\\' || b == b'(' || b == b'['
+                    })
                 };
                 i = next.map_or(bytes.len(), |off| start + off);
                 self.push_visible(&line[start..i], block_html, &mut out);
@@ -2718,28 +2997,22 @@ impl MdHtmlFilter {
                 let name = line[name_start..name_end].to_ascii_lowercase();
                 let sep_ok = name_end == bytes.len() || b" \t\n\r\x0c/>".contains(&bytes[name_end]);
                 if sep_ok && is_valid_md_tag_name(&name) {
-                    // Use the quote-preserving tag scanner from the first line so a quoted `>`
-                    // (e.g. `<div title="a >\nb" data-pagefind-ignore>`) carries across lines
-                    // instead of closing prematurely.
-                    match scan_tag_continuation(&bytes[name_end..], None, bytes[name_end - 1]) {
-                        TagScanStep::Closed(off) => {
+                    let mut pending = PendingMdTag::new(name, is_end);
+                    match pending.feed(&bytes[name_end..]) {
+                        PendingStep::Closed(off) => {
                             let tag_end = name_end + off + 1;
-                            if self.apply_tag_str(&line[i..tag_end], block_html, &mut out) {
+                            if self.apply_tag_meta(&pending, block_html, &mut out) {
                                 i = tag_end;
                                 continue;
                             }
                         }
-                        TagScanStep::Incomplete { in_quote, before } => {
-                            if bytes.len() - i <= MAX_PENDING_MD_TAG_BYTES {
-                                self.pending_tag = Some(PendingMdTag {
-                                    raw: line[i..].to_owned(),
-                                    in_quote,
-                                    before,
-                                });
-                                break;
-                            }
+                        PendingStep::Incomplete => {
+                            pending.push_raw_prefix(&line[i..], false);
+                            pending.feed_newline();
+                            self.pending_tag = Some(pending);
+                            break;
                         }
-                        TagScanStep::Invalid => {}
+                        PendingStep::Invalid => {}
                     }
                 }
             }
@@ -2747,12 +3020,18 @@ impl MdHtmlFilter {
             self.push_visible("<", block_html, &mut out);
             i += 1;
         }
+
+        // Preserve line breaks (including interior blank lines) inside open `<pre>` blocks so
+        // Markdown `<pre>` exports byte-for-byte identical code to HTML `<pre>`.
+        if self.pre_depth > 0 && !self.skip.is_active() {
+            self.pre_code.push('\n');
+        }
         out
     }
 
     #[cfg(test)]
     fn process_line<'a>(&mut self, line: &'a str) -> Cow<'a, str> {
-        Cow::Owned(self.process_line_parts(line, false).prose)
+        Cow::Owned(self.process_line_parts(line, false, &HashSet::new()).prose)
     }
 }
 
@@ -2958,14 +3237,51 @@ enum MdContainer {
     ListItem { content_indent: usize, marker: u8 },
 }
 
-/// Active CommonMark leaf block inside Phase 1.
-enum MdLeaf {
-    Fence { ch: u8, len: usize, container_depth: usize, code: String },
-    IndentedCode { container_depth: usize, code: String, pending_blanks: usize },
-    Paragraph { container_depth: usize, lines: String, open_ticks: Option<usize> },
+/// CommonMark § 4.6 HTML block kinds with their exact start and termination rules.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HtmlBlockKind {
+    /// Type 1: `<pre>`, `<script>`, `<style>`, `<textarea>`; continues across blank lines until
+    /// a line containing the matching closing tag.
+    Type1(&'static [u8]),
+    /// Type 2: `<!--`; continues across blank lines until `-->`.
+    Type2,
+    /// Type 3: `<?`; continues across blank lines until `?>`.
+    Type3,
+    /// Type 4: `<!` + ASCII letter; continues across blank lines until `>`.
+    Type4,
+    /// Type 5: `<![CDATA[`; continues across blank lines until `]]>`.
+    Type5,
+    /// Type 6: standard block HTML tag; interrupts paragraphs and terminates on a blank line.
+    Type6,
+    /// Type 7: single complete open/close tag alone on a line; cannot interrupt a paragraph and
+    /// terminates on a blank line.
+    Type7,
 }
 
-/// Flat Phase 1 block representation emitted in a single pass over the Markdown body.
+impl HtmlBlockKind {
+    const fn ends_on_blank_line(self) -> bool {
+        matches!(self, Self::Type6 | Self::Type7)
+    }
+}
+
+/// Active CommonMark leaf block inside Phase 1.
+enum MdLeaf {
+    Fence { ch: u8, len: usize, indent: usize, container_depth: usize, code: String },
+    IndentedCode { container_depth: usize, code: String, pending_blanks: usize },
+    HtmlBlock { kind: HtmlBlockKind, container_depth: usize, lines: Vec<String> },
+    Paragraph { container_depth: usize, lines: String },
+}
+
+/// Raw Phase 1 block emitted before Phase 2 HTML filtering (so all `link_defs` across the entire
+/// document are collected before inline HTML filtering protects defined `[text][ref]` labels).
+enum RawMdBlock {
+    Heading { level: u8, text: String },
+    Code(String),
+    HtmlBlock { lines: Vec<String>, blank_terminated: bool },
+    Paragraph(String),
+}
+
+/// Final Phase 2 block emitted after HTML filtering and ready for title discovery & streaming.
 enum MdBlock {
     Heading { level: u8, text: String },
     Code(String),
@@ -3000,37 +3316,6 @@ fn match_containers(cur: &mut LineCursor<'_>, containers: &[MdContainer]) -> usi
         }
     }
     matched
-}
-
-/// Incrementally tracks whether a Markdown paragraph currently has an open backtick code span
-/// (and its exact delimiter run length), ignoring backslash-escaped opening backticks.
-fn update_open_backtick(line: &str, open: &mut Option<usize>) {
-    let bytes = line.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if open.is_none()
-            && bytes[i] == b'\\'
-            && i + 1 < bytes.len()
-            && bytes[i + 1].is_ascii_punctuation()
-        {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'`' {
-            let start = i;
-            while i < bytes.len() && bytes[i] == b'`' {
-                i += 1;
-            }
-            let len = i - start;
-            match *open {
-                None => *open = Some(len),
-                Some(needed) if needed == len => *open = None,
-                Some(_) => {}
-            }
-        } else {
-            i += 1;
-        }
-    }
 }
 
 /// Parses a Setext heading underline (`===` -> H1, `---` -> H2) preceded by at most 3 spaces.
@@ -3276,42 +3561,158 @@ fn try_consume_link_ref_def(
     Some((label, consumed))
 }
 
-/// Returns `true` if `trimmed` begins a block-level HTML construct (comment, declaration, CDATA,
-/// or a non-inline HTML tag) that should bypass the paragraph buffer and run directly through
-/// [`MdHtmlFilter`]. Inline HTML tags (`<em>`, `<a>`, `<span>`, `<code>`, etc.) stay in the
-/// paragraph buffer so multiline backtick code spans pair across lines before HTML filtering.
-fn starts_block_html_line(trimmed: &str) -> bool {
+/// CommonMark 0.31.2 § 4.6 Type 6 block HTML tag names.
+const fn is_commonmark_type6_tag(name: &str) -> bool {
+    matches!(
+        name.as_bytes(),
+        b"address"
+            | b"article"
+            | b"aside"
+            | b"base"
+            | b"basefont"
+            | b"blockquote"
+            | b"body"
+            | b"caption"
+            | b"center"
+            | b"col"
+            | b"colgroup"
+            | b"dd"
+            | b"details"
+            | b"dialog"
+            | b"dir"
+            | b"div"
+            | b"dl"
+            | b"dt"
+            | b"fieldset"
+            | b"figcaption"
+            | b"figure"
+            | b"footer"
+            | b"form"
+            | b"frame"
+            | b"frameset"
+            | b"h1"
+            | b"h2"
+            | b"h3"
+            | b"h4"
+            | b"h5"
+            | b"h6"
+            | b"head"
+            | b"header"
+            | b"hr"
+            | b"html"
+            | b"iframe"
+            | b"legend"
+            | b"li"
+            | b"link"
+            | b"main"
+            | b"menu"
+            | b"menuitem"
+            | b"nav"
+            | b"noframes"
+            | b"ol"
+            | b"optgroup"
+            | b"option"
+            | b"p"
+            | b"param"
+            | b"search"
+            | b"section"
+            | b"summary"
+            | b"table"
+            | b"tbody"
+            | b"td"
+            | b"tfoot"
+            | b"th"
+            | b"thead"
+            | b"title"
+            | b"tr"
+            | b"track"
+            | b"ul"
+    )
+}
+
+fn contains_ascii_icase(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && haystack.len() >= needle.len()
+        && haystack.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Classifies whether `rest` (after container prefixes and up to 3 leading spaces) begins a
+/// CommonMark § 4.6 HTML block (Types 1–7). Type 7 only matches when `allow_type7` is `true`
+/// (i.e. not interrupting an active paragraph).
+fn parse_html_block_start(rest: &str, allow_type7: bool) -> Option<HtmlBlockKind> {
+    let trimmed = strip_up_to_3_spaces(rest);
     let bytes = trimmed.as_bytes();
     if !bytes.starts_with(b"<") {
-        return false;
+        return None;
     }
-    if bytes.starts_with(b"<!--")
-        || bytes.starts_with(b"<![CDATA[")
-        || matches!(bytes.get(1), Some(b'!' | b'?'))
-    {
-        return true;
+    if bytes.starts_with(b"<!--") {
+        return Some(HtmlBlockKind::Type2);
     }
+    if bytes.starts_with(b"<?") {
+        return Some(HtmlBlockKind::Type3);
+    }
+    if bytes.starts_with(b"<![CDATA[") {
+        return Some(HtmlBlockKind::Type5);
+    }
+    if bytes.get(1) == Some(&b'!') && bytes.get(2).is_some_and(u8::is_ascii_alphabetic) {
+        return Some(HtmlBlockKind::Type4);
+    }
+
     let is_end = bytes.get(1) == Some(&b'/');
     let name_start = 1 + usize::from(is_end);
     if !bytes.get(name_start).is_some_and(u8::is_ascii_alphabetic) {
-        return false;
+        return None;
     }
     let mut name_end = name_start;
     while name_end < bytes.len() && !b" \t\n\r\x0c/>".contains(&bytes[name_end]) {
         name_end += 1;
     }
-    let sep_ok = name_end == bytes.len() || b" \t\n\r\x0c/>".contains(&bytes[name_end]);
-    if !sep_ok {
-        return false;
-    }
     let name = trimmed[name_start..name_end].to_ascii_lowercase();
-    if is_inline_tag(&name) || !is_valid_md_tag_name(&name) {
-        return false;
+    let after = &bytes[name_end..];
+
+    // Type 1: `<pre>`, `<script>`, `<style>`, `<textarea>` opening tags followed by ws, `>`, or EOL.
+    if !is_end && (after.is_empty() || matches!(after[0], b' ' | b'\t' | b'>')) {
+        match name.as_str() {
+            "pre" => return Some(HtmlBlockKind::Type1(b"</pre>")),
+            "script" => return Some(HtmlBlockKind::Type1(b"</script>")),
+            "style" => return Some(HtmlBlockKind::Type1(b"</style>")),
+            "textarea" => return Some(HtmlBlockKind::Type1(b"</textarea>")),
+            _ => {}
+        }
     }
-    if is_known_html_tag(&name) {
-        return true;
+
+    // Type 6: standard block HTML tag followed by ws, EOL, `>`, or `/>` (open tag only).
+    let type6_sep = after.is_empty()
+        || matches!(after[0], b' ' | b'\t' | b'>')
+        || (!is_end && after.starts_with(b"/>"));
+    if type6_sep && is_commonmark_type6_tag(&name) {
+        return Some(HtmlBlockKind::Type6);
     }
-    is_end || name_end == bytes.len() || !trimmed[name_end..].trim_start().starts_with('>')
+
+    // Type 7: single complete open/close HTML tag alone on the line (cannot interrupt paragraph).
+    if allow_type7 && is_valid_md_tag_name(&name) {
+        let mut probe = PendingMdTag::new(name, is_end);
+        if let PendingStep::Closed(off) = probe.feed(after) {
+            if is_md_html_tag_meta(&probe.name, probe.is_end, probe.has_attrs)
+                && trimmed[name_end + off + 1..].trim().is_empty()
+            {
+                return Some(HtmlBlockKind::Type7);
+            }
+        }
+    }
+    None
+}
+
+fn html_block_ends_on_line(kind: HtmlBlockKind, line: &str) -> bool {
+    let bytes = line.as_bytes();
+    match kind {
+        HtmlBlockKind::Type1(close) => contains_ascii_icase(bytes, close),
+        HtmlBlockKind::Type2 => find_bytes(bytes, b"-->").is_some(),
+        HtmlBlockKind::Type3 => find_bytes(bytes, b"?>").is_some(),
+        HtmlBlockKind::Type4 => bytes.contains(&b'>'),
+        HtmlBlockKind::Type5 => find_bytes(bytes, b"]]>").is_some(),
+        HtmlBlockKind::Type6 | HtmlBlockKind::Type7 => false,
+    }
 }
 
 fn emit_md_html_output(out: MdHtmlOutput, blocks: &mut Vec<MdBlock>) {
@@ -3323,36 +3724,44 @@ fn emit_md_html_output(out: MdHtmlOutput, blocks: &mut Vec<MdBlock>) {
     }
 }
 
-fn flush_leaf(leaf: &mut Option<MdLeaf>, md_html: &mut MdHtmlFilter, blocks: &mut Vec<MdBlock>) {
+fn flush_raw_leaf(leaf: &mut Option<MdLeaf>, raw_blocks: &mut Vec<RawMdBlock>, blank: bool) {
     let Some(active) = leaf.take() else {
         return;
     };
     match active {
         MdLeaf::Fence { code, .. } | MdLeaf::IndentedCode { code, .. } => {
             if !code.is_empty() {
-                blocks.push(MdBlock::Code(code));
+                raw_blocks.push(RawMdBlock::Code(code));
+            }
+        }
+        MdLeaf::HtmlBlock { kind, lines, .. } => {
+            if !lines.is_empty() {
+                raw_blocks.push(RawMdBlock::HtmlBlock {
+                    lines,
+                    blank_terminated: blank && kind.ends_on_blank_line(),
+                });
             }
         }
         MdLeaf::Paragraph { lines, .. } => {
             if !lines.is_empty() {
-                let out = md_html.process_line_parts(&lines, false);
-                emit_md_html_output(out, blocks);
+                raw_blocks.push(RawMdBlock::Paragraph(lines));
             }
         }
     }
 }
 
-/// Phase 1: single-pass CommonMark container-stack block scanner (`pulldown-cmark`-inspired).
+/// Phase 1 + Phase 2a: single-pass CommonMark container-stack block scanner (`pulldown-cmark`-
+/// inspired) followed by stateful HTML filtering with the complete page-level `link_defs`.
 /// Maintains an explicit `Vec<MdContainer>` stack (`BlockQuote`, `ListItem { content_indent, marker }`),
-/// resolves single- and multiline link reference definitions before HTML filtering, and emits a
-/// flat `Vec<MdBlock>` used for both title discovery and streaming section emission.
+/// tracks CommonMark § 4.6 HTML blocks Types 1–7, resolves single- and multiline link reference
+/// definitions across the whole document before inline HTML filtering, and emits a flat
+/// `Vec<MdBlock>` used for both title discovery and streaming section emission.
 fn parse_markdown_blocks(body_md: &str) -> ParsedMarkdown {
     let lines: Vec<&str> = body_md.lines().map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
     let mut link_defs: HashSet<String> = HashSet::new();
-    let mut blocks: Vec<MdBlock> = Vec::new();
+    let mut raw_blocks: Vec<RawMdBlock> = Vec::new();
     let mut containers: Vec<MdContainer> = Vec::new();
     let mut active_leaf: Option<MdLeaf> = None;
-    let mut md_html = MdHtmlFilter::default();
 
     let mut line_idx = 0usize;
     while line_idx < lines.len() {
@@ -3361,24 +3770,29 @@ fn parse_markdown_blocks(body_md: &str) -> ParsedMarkdown {
         let matched = match_containers(&mut cur, &containers);
 
         // 1. Continue or exit an active fenced code block strictly according to container match.
-        if let Some(MdLeaf::Fence { ch, len, container_depth, .. }) = active_leaf {
+        if let Some(MdLeaf::Fence { ch, len, indent, container_depth, .. }) = active_leaf {
             if matched == container_depth {
                 let rest = cur.materialize_rest();
                 if !cur.is_blank() && is_closing_fence(&rest, ch, len) {
-                    flush_leaf(&mut active_leaf, &mut md_html, &mut blocks);
-                } else if let Some(MdLeaf::Fence { ref mut code, .. }) = active_leaf {
-                    if !cur.is_blank() {
-                        code.push_str(&rest);
+                    flush_raw_leaf(&mut active_leaf, &mut raw_blocks, false);
+                } else {
+                    // CommonMark § 4.5: strip up to the opener's indent columns from each line.
+                    let strip = cur.leading_cols().min(indent);
+                    let _ = cur.consume_cols(strip);
+                    let content = cur.materialize_rest();
+                    if let Some(MdLeaf::Fence { ref mut code, .. }) = active_leaf {
+                        if !cur.is_blank() {
+                            code.push_str(&content);
+                        }
+                        code.push('\n');
                     }
-                    code.push('\n');
                 }
                 line_idx += 1;
                 continue;
             }
             // Dedented out of the fence's enclosing blockquote or list item: close the fence and
-            // its unmatched containers, then reprocess the current line from the enclosing context
-            // (so a bare `~~~` starts a new outer fence rather than closing the ended one).
-            flush_leaf(&mut active_leaf, &mut md_html, &mut blocks);
+            // its unmatched containers, then reprocess the current line from the enclosing context.
+            flush_raw_leaf(&mut active_leaf, &mut raw_blocks, false);
             containers.truncate(matched);
         }
 
@@ -3409,24 +3823,52 @@ fn parse_markdown_blocks(body_md: &str) -> ParsedMarkdown {
                     continue;
                 }
             }
-            flush_leaf(&mut active_leaf, &mut md_html, &mut blocks);
+            flush_raw_leaf(&mut active_leaf, &mut raw_blocks, false);
             containers.truncate(matched);
         }
 
-        // 3. Blank lines terminate paragraphs and unquoted blockquotes, keeping list items and
-        //    CommonMark Type 1 `<pre>` blocks open.
-        if cur.is_blank() {
-            flush_leaf(&mut active_leaf, &mut md_html, &mut blocks);
-            if md_html.is_skipping() {
-                let out = md_html.process_line_parts("", true);
-                emit_md_html_output(out, &mut blocks);
+        // 3. Continue or exit an active CommonMark § 4.6 HTML block (Types 1–7).
+        if let Some(MdLeaf::HtmlBlock { kind, container_depth, .. }) = active_leaf {
+            if matched == container_depth {
+                if cur.is_blank() {
+                    if kind.ends_on_blank_line() {
+                        flush_raw_leaf(&mut active_leaf, &mut raw_blocks, true);
+                        line_idx += 1;
+                        continue;
+                    }
+                    // Types 1–5 continue across interior blank lines (e.g. `<pre>`, `<!--`).
+                    if let Some(MdLeaf::HtmlBlock { ref mut lines, .. }) = active_leaf {
+                        lines.push(String::new());
+                    }
+                    line_idx += 1;
+                    continue;
+                }
+                // Consume ONLY existing container prefixes (already matched above) so a standalone
+                // `>` closing a multiline HTML tag is never consumed as a new blockquote.
+                let rest = cur.materialize_rest();
+                let ends_now = html_block_ends_on_line(kind, &rest);
+                if let Some(MdLeaf::HtmlBlock { ref mut lines, .. }) = active_leaf {
+                    lines.push(rest.into_owned());
+                }
+                if ends_now {
+                    flush_raw_leaf(&mut active_leaf, &mut raw_blocks, false);
+                }
+                line_idx += 1;
+                continue;
             }
+            flush_raw_leaf(&mut active_leaf, &mut raw_blocks, false);
+            containers.truncate(matched);
+        }
+
+        // 4. Blank lines terminate paragraphs and unquoted blockquotes, keeping list items open.
+        if cur.is_blank() {
+            flush_raw_leaf(&mut active_leaf, &mut raw_blocks, true);
             containers.truncate(matched);
             line_idx += 1;
             continue;
         }
 
-        // 4. Close unmatched containers before opening new blocks, remembering if we just closed
+        // 5. Close unmatched containers before opening new blocks, remembering if we just closed
         //    a `ListItem` at `matched` so a sibling item (e.g. `2.` after `1.`) is distinguished
         //    from a new list interrupting an outside paragraph.
         let closed_list_marker = match containers.get(matched) {
@@ -3435,18 +3877,6 @@ fn parse_markdown_blocks(body_md: &str) -> ParsedMarkdown {
         };
         if matched < containers.len() {
             containers.truncate(matched);
-        }
-
-        // 5. While completing a pending HTML tag, comment, raw-text tag, ignored subtree, or
-        //    open `<pre>` block, consume ONLY prefixes belonging to existing containers (already
-        //    done by `match_containers` above) and pass remaining bytes (including a standalone
-        //    `>` closing a multiline HTML tag) straight to `MdHtmlFilter`.
-        if md_html.is_active() {
-            let rest = cur.materialize_rest();
-            let out = md_html.process_line_parts(&rest, true);
-            emit_md_html_output(out, &mut blocks);
-            line_idx += 1;
-            continue;
         }
 
         // 6. Open any new container blocks (blockquotes and list items) relative to remaining
@@ -3458,33 +3888,21 @@ fn parse_markdown_blocks(body_md: &str) -> ParsedMarkdown {
                 break;
             }
             if cur.consume_blockquote() {
-                flush_leaf(&mut active_leaf, &mut md_html, &mut blocks);
+                flush_raw_leaf(&mut active_leaf, &mut raw_blocks, false);
                 containers.push(MdContainer::BlockQuote);
-                if md_html.is_active() {
-                    let rest = cur.materialize_rest();
-                    let out = md_html.process_line_parts(&rest, true);
-                    emit_md_html_output(out, &mut blocks);
-                    line_consumed = true;
-                    break;
-                }
                 continue;
             }
 
             let peek_rest = cur.materialize_rest();
-            // Setext heading underline (`===` / `---`) directly under a paragraph in the same
-            // container takes precedence over thematic breaks and list markers.
-            if let Some(MdLeaf::Paragraph { container_depth, open_ticks: None, .. }) = active_leaf {
+            // CommonMark § 4.3: Setext heading underline (`===` / `---`) directly under a
+            // paragraph in the same container is purely block-level (independent of inline
+            // backticks) and takes precedence over thematic breaks and list markers.
+            if let Some(MdLeaf::Paragraph { container_depth, .. }) = active_leaf {
                 if containers.len() == container_depth {
                     if let Some(level) = parse_setext_underline(&peek_rest) {
                         if let Some(MdLeaf::Paragraph { lines: para_text, .. }) = active_leaf.take()
                         {
-                            let out = md_html.process_line_parts(&para_text, false);
-                            if !out.code.is_empty() {
-                                blocks.push(MdBlock::Code(out.code));
-                            }
-                            if !out.prose.trim().is_empty() {
-                                blocks.push(MdBlock::Heading { level, text: out.prose });
-                            }
+                            raw_blocks.push(RawMdBlock::Heading { level, text: para_text });
                         }
                         line_consumed = true;
                         break;
@@ -3494,7 +3912,7 @@ fn parse_markdown_blocks(body_md: &str) -> ParsedMarkdown {
 
             // Thematic breaks (`---`, `***`, `- - -`) take precedence over list markers.
             if is_horizontal_rule(peek_rest.trim()) {
-                flush_leaf(&mut active_leaf, &mut md_html, &mut blocks);
+                flush_raw_leaf(&mut active_leaf, &mut raw_blocks, false);
                 line_consumed = true;
                 break;
             }
@@ -3504,15 +3922,8 @@ fn parse_markdown_blocks(body_md: &str) -> ParsedMarkdown {
             if let Some((content_indent, marker)) =
                 cur.consume_list_item(interrupting_para, sibling_marker)
             {
-                flush_leaf(&mut active_leaf, &mut md_html, &mut blocks);
+                flush_raw_leaf(&mut active_leaf, &mut raw_blocks, false);
                 containers.push(MdContainer::ListItem { content_indent, marker });
-                if md_html.is_active() {
-                    let rest = cur.materialize_rest();
-                    let out = md_html.process_line_parts(&rest, true);
-                    emit_md_html_output(out, &mut blocks);
-                    line_consumed = true;
-                    break;
-                }
                 continue;
             }
             break;
@@ -3545,44 +3956,28 @@ fn parse_markdown_blocks(body_md: &str) -> ParsedMarkdown {
 
         let rest = cur.materialize_rest();
 
-        if let Some((ch, len)) = parse_opening_fence(&rest) {
-            flush_leaf(&mut active_leaf, &mut md_html, &mut blocks);
-            if md_html.is_active() {
-                let out = md_html.process_line_parts(&rest, true);
-                emit_md_html_output(out, &mut blocks);
-            } else {
-                active_leaf = Some(MdLeaf::Fence {
-                    ch,
-                    len,
-                    container_depth: containers.len(),
-                    code: String::new(),
-                });
-            }
+        if let Some((ch, len, indent)) = parse_opening_fence(&rest) {
+            flush_raw_leaf(&mut active_leaf, &mut raw_blocks, false);
+            active_leaf = Some(MdLeaf::Fence {
+                ch,
+                len,
+                indent,
+                container_depth: containers.len(),
+                code: String::new(),
+            });
             line_idx += 1;
             continue;
         }
 
-        if parse_atx_heading(&rest).is_some() {
-            flush_leaf(&mut active_leaf, &mut md_html, &mut blocks);
-            if md_html.is_active() {
-                let out = md_html.process_line_parts(&rest, true);
-                emit_md_html_output(out, &mut blocks);
-            } else {
-                let out = md_html.process_line_parts(&rest, false);
-                if !out.code.is_empty() {
-                    blocks.push(MdBlock::Code(out.code));
-                }
-                if let Some((level, heading_raw)) = parse_atx_heading(&out.prose) {
-                    blocks.push(MdBlock::Heading { level, text: heading_raw.to_owned() });
-                }
-            }
+        if let Some((level, heading_raw)) = parse_atx_heading(&rest) {
+            flush_raw_leaf(&mut active_leaf, &mut raw_blocks, false);
+            raw_blocks.push(RawMdBlock::Heading { level, text: heading_raw.to_owned() });
             line_idx += 1;
             continue;
         }
 
         // Multiline CommonMark § 4.7 link reference definitions (cannot interrupt a paragraph) are
-        // consumed before HTML filtering so quoted titles like `"The <script> element"` never
-        // enter `MdHtmlFilter` or body text.
+        // collected across the whole document before Phase 2 HTML filtering.
         if active_leaf.is_none() {
             if let Some((label, consumed)) =
                 try_consume_link_ref_def(&lines[line_idx..], &containers, &rest)
@@ -3593,40 +3988,82 @@ fn parse_markdown_blocks(body_md: &str) -> ParsedMarkdown {
             }
         }
 
-        let para_has_open_ticks =
-            matches!(active_leaf, Some(MdLeaf::Paragraph { open_ticks: Some(_), .. }));
-        if !para_has_open_ticks && starts_block_html_line(rest.trim()) {
-            flush_leaf(&mut active_leaf, &mut md_html, &mut blocks);
-            let out = md_html.process_line_parts(&rest, true);
-            emit_md_html_output(out, &mut blocks);
+        // CommonMark § 4.6 HTML blocks (Types 1–6 interrupt paragraphs; Type 7 only starts when
+        // no paragraph is active).
+        if let Some(kind) = parse_html_block_start(&rest, active_leaf.is_none()) {
+            flush_raw_leaf(&mut active_leaf, &mut raw_blocks, false);
+            let ends_now = html_block_ends_on_line(kind, &rest);
+            active_leaf = Some(MdLeaf::HtmlBlock {
+                kind,
+                container_depth: containers.len(),
+                lines: vec![rest.into_owned()],
+            });
+            if ends_now {
+                flush_raw_leaf(&mut active_leaf, &mut raw_blocks, false);
+            }
             line_idx += 1;
             continue;
         }
 
         let piece = rest.trim_start();
-        if let Some(MdLeaf::Paragraph { ref mut lines, ref mut open_ticks, .. }) = active_leaf {
+        if let Some(MdLeaf::Paragraph { ref mut lines, .. }) = active_leaf {
             if !lines.is_empty() {
                 lines.push(' ');
             }
             lines.push_str(piece);
-            update_open_backtick(piece, open_ticks);
         } else {
-            let mut open_ticks = None;
-            update_open_backtick(piece, &mut open_ticks);
             active_leaf = Some(MdLeaf::Paragraph {
                 container_depth: containers.len(),
                 lines: piece.to_owned(),
-                open_ticks,
             });
         }
         line_idx += 1;
     }
 
-    flush_leaf(&mut active_leaf, &mut md_html, &mut blocks);
-    let trailing = md_html.finish();
-    if !trailing.trim().is_empty() {
-        blocks.push(MdBlock::Paragraph(trailing.trim().to_owned()));
+    flush_raw_leaf(&mut active_leaf, &mut raw_blocks, false);
+
+    // Phase 2a: filter embedded HTML across all raw blocks with the complete `link_defs` table
+    // so forward-referenced `[text][<script>]` labels stay opaque to HTML filtering while
+    // block-level ignore subtrees still span blank lines cleanly.
+    let mut blocks: Vec<MdBlock> = Vec::with_capacity(raw_blocks.len());
+    let mut md_html = MdHtmlFilter::default();
+    for raw in raw_blocks {
+        match raw {
+            RawMdBlock::Code(code) => {
+                if !md_html.is_skipping() {
+                    blocks.push(MdBlock::Code(code));
+                }
+            }
+            RawMdBlock::HtmlBlock { lines: html_lines, blank_terminated } => {
+                for hline in html_lines {
+                    let out = md_html.process_line_parts(&hline, true, &link_defs);
+                    emit_md_html_output(out, &mut blocks);
+                }
+                if blank_terminated {
+                    md_html.abort_pending_tag(&mut blocks);
+                }
+            }
+            RawMdBlock::Heading { level, text } => {
+                if md_html.is_active() {
+                    let out = md_html.process_line_parts(&text, true, &link_defs);
+                    emit_md_html_output(out, &mut blocks);
+                } else {
+                    let out = md_html.process_line_parts(&text, false, &link_defs);
+                    if !out.code.is_empty() {
+                        blocks.push(MdBlock::Code(out.code));
+                    }
+                    if !out.prose.trim().is_empty() {
+                        blocks.push(MdBlock::Heading { level, text: out.prose });
+                    }
+                }
+            }
+            RawMdBlock::Paragraph(text) => {
+                let out = md_html.process_line_parts(&text, false, &link_defs);
+                emit_md_html_output(out, &mut blocks);
+            }
+        }
     }
+    md_html.finish(&mut blocks);
 
     ParsedMarkdown { link_defs, blocks }
 }
@@ -4009,8 +4446,9 @@ fn unquote_yaml_scalar(raw: &str) -> String {
     v.to_owned()
 }
 
-fn parse_opening_fence(line: &str) -> Option<(u8, usize)> {
-    let trimmed = strip_up_to_3_spaces(line);
+fn parse_opening_fence(line: &str) -> Option<(u8, usize, usize)> {
+    let indent = line.bytes().take(3).take_while(|&b| b == b' ').count();
+    let trimmed = &line[indent..];
     let first = *trimmed.as_bytes().first()?;
     if first != b'`' && first != b'~' {
         return None;
@@ -4023,7 +4461,7 @@ fn parse_opening_fence(line: &str) -> Option<(u8, usize)> {
     if first == b'`' && trimmed[len..].contains('`') {
         return None;
     }
-    Some((first, len))
+    Some((first, len, indent))
 }
 
 fn is_closing_fence(line: &str, fch: u8, min_len: usize) -> bool {
@@ -4736,9 +5174,46 @@ fn refuse_set_aside_index(out: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Walks up missing ancestors of `path` (including `path` itself, stopping at the first existing
+/// directory) and checks every missing path that `create_dir_all` or publication would create
+/// against interrupted-rebuild set-aside directories and persisted daemon aliases.
+fn refuse_missing_ancestor_collisions(path: &Path) -> io::Result<()> {
+    let abs = std::path::absolute(path)?;
+    let mut cur = abs.as_path();
+    loop {
+        match fs::symlink_metadata(cur) {
+            Ok(_) => break,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                refuse_set_aside_index(cur)?;
+                talonsearch_core::refuse_alias_collision(cur)?;
+            }
+            Err(e) => return Err(e),
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        if parent == cur || parent.as_os_str().is_empty() {
+            break;
+        }
+        cur = parent;
+    }
+    Ok(())
+}
+
+/// Acquires the short-lived alias coordination lock in `parent` when daemon alias metadata
+/// (`aliases.lock` or `aliases.json`) is present, matching `Config::swap_in` and `claim_new`.
+fn maybe_lock_alias_coord(parent: &Path) -> io::Result<Option<File>> {
+    if parent.join("aliases.lock").exists() || parent.join("aliases.json").exists() {
+        Ok(Some(talonsearch_core::lock_alias_coord(parent)?))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Validates normalized `--out` and `--ndjson` destinations before anything is created or written.
-/// Both targets must be new (non-existent), free of symlink path components and interrupted-rebuild
-/// set-aside directories, and non-overlapping.
+/// Both targets must be new (non-existent), free of symlink path components, persisted alias
+/// collisions, and interrupted-rebuild set-aside directories (on both the leaf and any missing
+/// ancestor), and non-overlapping.
 fn validate_output_destinations(out_dir: Option<&Path>, ndjson: Option<&Path>) -> io::Result<()> {
     if let Some(out) = out_dir {
         refuse_symlink_components(out, out)?;
@@ -4752,7 +5227,7 @@ fn validate_output_destinations(out_dir: Option<&Path>, ndjson: Option<&Path>) -
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        refuse_set_aside_index(out)?;
+        refuse_missing_ancestor_collisions(out)?;
     }
 
     if let Some(path) = ndjson.filter(|p| *p != Path::new("-")) {
@@ -4764,7 +5239,7 @@ fn validate_output_destinations(out_dir: Option<&Path>, ndjson: Option<&Path>) -
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        refuse_set_aside_index(path)?;
+        refuse_missing_ancestor_collisions(path)?;
 
         if let Some(out) = out_dir {
             let resolved_out = resolve_path_location(out)?;
@@ -4815,7 +5290,7 @@ impl FreshIndex {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        refuse_set_aside_index(&out)?;
+        refuse_missing_ancestor_collisions(&out)?;
 
         let parent =
             out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_owned();
@@ -4883,14 +5358,24 @@ impl FreshIndex {
         Ok(())
     }
 
-    fn commit(mut self) -> io::Result<()> {
+    fn finish_compaction(&mut self) -> io::Result<()> {
+        if self.engine.is_none() {
+            return Ok(());
+        }
         self.flush_batch()?;
-        let eng = self.engine.take().expect("engine open until commit");
+        let eng = self.engine.take().expect("engine open until compaction");
         eng.compact(1)?;
         drop(eng);
+        Ok(())
+    }
 
-        // Refuse to clobber a competing destination or hide an interrupted-rebuild set-aside index
-        // created while we were building.
+    fn publish(mut self) -> io::Result<()> {
+        self.finish_compaction()?;
+
+        // Serialize final publication against concurrent daemon alias updates, and refuse to
+        // clobber a competing destination, collide with a persisted alias, or hide an
+        // interrupted-rebuild set-aside index created while we were building.
+        let _alias_coord = maybe_lock_alias_coord(&self.parent)?;
         match fs::symlink_metadata(&self.out) {
             Ok(_) => {
                 return Err(fail(format!(
@@ -4901,6 +5386,7 @@ impl FreshIndex {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
+        talonsearch_core::refuse_alias_collision(&self.out)?;
         refuse_set_aside_index(&self.out)?;
 
         fs::rename(&self.staging, &self.out).map_err(|e| match e.kind() {
@@ -4913,6 +5399,11 @@ impl FreshIndex {
         self.published = true;
         talonsearch_core::sync_dir(&self.parent)?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn commit(self) -> io::Result<()> {
+        self.publish()
     }
 
     fn abort(mut self) {
@@ -4936,14 +5427,19 @@ impl Drop for FreshIndex {
 /// Streaming NDJSON writer that claims absent file targets exclusively at publication via
 /// `create_new(true)`, matching `talonsearch export` without overwriting existing files.
 enum StagedNdjson {
-    Stdout(io::BufWriter<io::Stdout>),
-    File { target: PathBuf, parent: PathBuf, part: PathBuf, writer: io::BufWriter<File> },
+    Stdout(io::BufWriter<Box<dyn Write>>),
+    File { target: PathBuf, parent: PathBuf, part: PathBuf, writer: Option<io::BufWriter<File>> },
 }
 
 impl StagedNdjson {
+    #[cfg(test)]
     fn prepare(target: &Path) -> io::Result<Self> {
+        Self::prepare_with_stdout(target, Box::new(io::stdout()))
+    }
+
+    fn prepare_with_stdout(target: &Path, stdout: Box<dyn Write>) -> io::Result<Self> {
         if target == Path::new("-") {
-            return Ok(Self::Stdout(io::BufWriter::new(io::stdout())));
+            return Ok(Self::Stdout(io::BufWriter::new(stdout)));
         }
         let target = normalize_output_path(target)?;
         match fs::symlink_metadata(&target) {
@@ -4951,7 +5447,7 @@ impl StagedNdjson {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        refuse_set_aside_index(&target)?;
+        refuse_missing_ancestor_collisions(&target)?;
 
         let parent = target
             .parent()
@@ -4971,7 +5467,7 @@ impl StagedNdjson {
             }
         };
 
-        Ok(Self::File { target, parent, part, writer: io::BufWriter::new(file) })
+        Ok(Self::File { target, parent, part, writer: Some(io::BufWriter::new(file)) })
     }
 
     fn write_doc(&mut self, doc: &SiteDoc) -> io::Result<()> {
@@ -4981,26 +5477,44 @@ impl StagedNdjson {
                 writeln!(w)
             }
             Self::File { writer, .. } => {
-                serde_json::to_writer(&mut *writer, doc).map_err(io::Error::other)?;
-                writeln!(writer)
+                let w = writer.as_mut().expect("ndjson file open until flush_and_sync");
+                serde_json::to_writer(&mut *w, doc).map_err(io::Error::other)?;
+                writeln!(w)
             }
         }
     }
 
-    fn commit(self) -> io::Result<()> {
+    fn flush_and_sync(&mut self) -> io::Result<()> {
         match self {
-            Self::Stdout(mut w) => w.flush(),
-            Self::File { target, parent, part, mut writer } => {
-                let sync_res = (|| -> io::Result<()> {
-                    writer.flush()?;
-                    writer.into_inner().map_err(io::IntoInnerError::into_error)?.sync_all()?;
-                    Ok(())
-                })();
-                if let Err(e) = sync_res {
-                    let _ = fs::remove_file(&part);
-                    return Err(e);
+            Self::Stdout(w) => w.flush(),
+            Self::File { writer, .. } => {
+                if let Some(mut w) = writer.take() {
+                    w.flush()?;
+                    w.into_inner().map_err(io::IntoInnerError::into_error)?.sync_all()?;
                 }
-                if let Err(e) = refuse_set_aside_index(&target) {
+                Ok(())
+            }
+        }
+    }
+
+    fn commit_flushed(mut self) -> io::Result<Option<PathBuf>> {
+        if let Err(e) = self.flush_and_sync() {
+            self.abort();
+            return Err(e);
+        }
+        match self {
+            Self::Stdout(_) => Ok(None),
+            Self::File { target, parent, part, .. } => {
+                let _alias_coord = match maybe_lock_alias_coord(&parent) {
+                    Ok(lock) => lock,
+                    Err(e) => {
+                        let _ = fs::remove_file(&part);
+                        return Err(e);
+                    }
+                };
+                if let Err(e) = talonsearch_core::refuse_alias_collision(&target)
+                    .and_then(|()| refuse_set_aside_index(&target))
+                {
                     let _ = fs::remove_file(&part);
                     return Err(e);
                 }
@@ -5020,9 +5534,15 @@ impl StagedNdjson {
                     return Err(e);
                 }
                 talonsearch_core::sync_dir(&parent)?;
-                Ok(())
+                Ok(Some(target))
             }
         }
+    }
+
+    #[cfg(test)]
+    fn commit(self) -> io::Result<()> {
+        let _ = self.commit_flushed()?;
+        Ok(())
     }
 
     fn abort(self) {
@@ -7211,5 +7731,259 @@ Visible
             assert!(!docs_md[0].body.contains("Draft"), "container={container}");
             assert!(!docs_md[0].body.contains("More"), "container={container}");
         }
+    }
+
+    #[test]
+    fn refuses_out_colliding_with_persisted_daemon_alias_early_and_at_publish() {
+        let root = temp_dir("alias_collision");
+        let site = root.join("site");
+        let data = root.join("data");
+        fs::create_dir_all(&site).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::write(site.join("index.html"), "<title>Docs</title><p>Hello</p>").unwrap();
+
+        let aliases_path = data.join("aliases.json");
+        let persisted = r#"{"docs":"docs_v2"}"#;
+        fs::write(&aliases_path, persisted).unwrap();
+
+        // 1. Preflight validation rejects `--out data/docs` and case-variant `--out data/DOCS_V2`.
+        for target in [data.join("docs"), data.join("DOCS_V2")] {
+            let err = run(&SiteOptions {
+                site_dir: site.clone(),
+                out_dir: Some(target.clone()),
+                base_url: None,
+                exclude: vec![],
+                language: StemmerMode::English,
+                sections: true,
+                ndjson: None,
+                json: false,
+            })
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+            assert!(!target.exists());
+            assert_eq!(fs::read_to_string(&aliases_path).unwrap(), persisted);
+        }
+
+        // 2. Concurrent alias persisted before `FreshIndex::publish` is also refused under lock.
+        let _ = fs::remove_file(&aliases_path);
+        let docs_out = data.join("docs");
+        let staged = FreshIndex::create(&docs_out, StemmerMode::English).unwrap();
+        fs::write(&aliases_path, persisted).unwrap();
+        let err = staged.publish().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+        assert!(!docs_out.exists());
+        assert_eq!(fs::read_to_string(&aliases_path).unwrap(), persisted);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn refuses_missing_ancestor_destinations_when_ancestor_has_set_aside_index() {
+        let root = temp_dir("ancestor_set_aside");
+        let site = root.join("site");
+        fs::create_dir_all(&site).unwrap();
+        fs::write(site.join("index.html"), "<title>New</title><p>Replacement</p>").unwrap();
+
+        let idx = root.join("idx");
+        let orig = TalonEngine::create_empty(&idx, site_schema(StemmerMode::English)).unwrap();
+        drop(orig);
+        let prev = talonsearch_core::previous_dir(&idx).unwrap();
+        fs::rename(&idx, &prev).unwrap();
+        assert!(!idx.exists());
+
+        // Both `--ndjson idx/pages.ndjson` and `--out idx/site` must fail without creating `idx`.
+        let err_ndjson = run(&SiteOptions {
+            site_dir: site.clone(),
+            out_dir: None,
+            base_url: None,
+            exclude: vec![],
+            language: StemmerMode::English,
+            sections: true,
+            ndjson: Some(idx.join("pages.ndjson").display().to_string()),
+            json: false,
+        })
+        .unwrap_err();
+        assert_eq!(err_ndjson.kind(), io::ErrorKind::AlreadyExists, "{err_ndjson}");
+        assert!(!idx.exists());
+
+        let err_out = run(&SiteOptions {
+            site_dir: site,
+            out_dir: Some(idx.join("site")),
+            base_url: None,
+            exclude: vec![],
+            language: StemmerMode::English,
+            sections: true,
+            ndjson: None,
+            json: false,
+        })
+        .unwrap_err();
+        assert_eq!(err_out.kind(), io::ErrorKind::AlreadyExists, "{err_out}");
+        assert!(!idx.exists());
+
+        // Recovery still succeeds because `idx` remained absent.
+        fs::rename(&prev, &idx).unwrap();
+        let recovered = TalonEngine::open(&idx).unwrap();
+        drop(recovered);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn oversized_complete_multiline_ignored_html_tags_never_leak_attrs_or_draft_text() {
+        for pad_len in [MAX_PENDING_MD_TAG_BYTES - 128, MAX_PENDING_MD_TAG_BYTES, 20_000] {
+            let style = "a".repeat(pad_len);
+            // Ignore attribute before the oversized attribute.
+            let md_before = format!(
+                "<div data-pagefind-ignore\n  style=\"{style}\">Draft secret</div>\n\nVisible copy.\n"
+            );
+            let docs_before = extract_markdown(&md_before, "/big1", "big1", true);
+            assert_eq!(docs_before.len(), 1, "pad_len={pad_len}");
+            assert_eq!(docs_before[0].body, "Visible copy.", "pad_len={pad_len}");
+            assert!(!docs_before[0].body.contains("Draft"), "pad_len={pad_len}");
+            assert!(!docs_before[0].body.contains("style="), "pad_len={pad_len}");
+
+            // Ignore attribute after the oversized attribute.
+            let md_after = format!(
+                "<div\n  style=\"{style}\"\n  data-pagefind-ignore>Draft secret</div>\n\nVisible copy.\n"
+            );
+            let docs_after = extract_markdown(&md_after, "/big2", "big2", true);
+            assert_eq!(docs_after.len(), 1, "pad_len={pad_len}");
+            assert_eq!(docs_after[0].body, "Visible copy.", "pad_len={pad_len}");
+            assert!(!docs_after[0].body.contains("Draft"), "pad_len={pad_len}");
+            assert!(!docs_after[0].body.contains("style="), "pad_len={pad_len}");
+        }
+    }
+
+    #[test]
+    fn commonmark_html_blocks_keep_inner_headings_and_fences_as_html_not_markdown() {
+        let md = "<div>\n## Literal\n</div>\n\n## Real\nBody.\n";
+        let docs = extract_markdown(md, "/html-blk", "blk", true);
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0].url, "/html-blk");
+        assert!(docs[0].body.contains("Literal"));
+        assert_eq!(docs[1].section, "Real");
+        assert_eq!(docs[1].url, "/html-blk#real");
+        assert_eq!(docs[1].body, "Body.");
+
+        // A fence-looking line inside `<div>` must not consume subsequent Markdown as code.
+        let fence_md = "<div>\n```sh\nnot a fence\n</div>\n\n## Real\nBody.\n";
+        let docs2 = extract_markdown(fence_md, "/html-blk-fence", "blk", true);
+        assert_eq!(docs2.len(), 2);
+        assert_eq!(docs2[0].code, "");
+        assert_eq!(docs2[1].section, "Real");
+        assert_eq!(docs2[1].url, "/html-blk-fence#real");
+        assert_eq!(docs2[1].body, "Body.");
+    }
+
+    #[test]
+    fn markdown_full_ref_link_with_html_like_label_is_protected_before_and_after_definition() {
+        let def_after =
+            "Read [script element][<script>].\n\n## Install\nRun setup.\n\n[<script>]: /api\n";
+        let def_before =
+            "[<script>]: /api\n\nRead [script element][<script>].\n\n## Install\nRun setup.\n";
+
+        let docs_after = extract_markdown(def_after, "/ref-html", "ref", true);
+        let docs_before = extract_markdown(def_before, "/ref-html", "ref", true);
+        assert_eq!(docs_after, docs_before);
+        assert_eq!(docs_after.len(), 2);
+        assert_eq!(docs_after[0].body, "Read script element.");
+        assert_eq!(docs_after[1].section, "Install");
+        assert_eq!(docs_after[1].url, "/ref-html#install");
+        assert_eq!(docs_after[1].body, "Run setup.");
+    }
+
+    #[test]
+    fn failing_ndjson_stdout_flush_leaves_out_absent_and_allows_clean_retry() {
+        struct FailOnFlush;
+        impl Write for FailOnFlush {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::new(io::ErrorKind::WriteZero, "simulated /dev/full"))
+            }
+        }
+
+        struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let root = temp_dir("ndjson_flush_fail");
+        let site = root.join("site");
+        let out = root.join("idx");
+        fs::create_dir_all(&site).unwrap();
+        fs::write(site.join("index.html"), "<title>Home</title><p>Hello world</p>").unwrap();
+
+        let opts = SiteOptions {
+            site_dir: site,
+            out_dir: Some(out.clone()),
+            base_url: None,
+            exclude: vec![],
+            language: StemmerMode::English,
+            sections: true,
+            ndjson: Some("-".to_owned()),
+            json: false,
+        };
+
+        let err = run_with_ndjson_stdout(&opts, Box::new(FailOnFlush)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WriteZero);
+        assert!(!out.exists(), "failed NDJSON flush must not publish --out index");
+
+        // Retrying with a working sink publishes both outputs cleanly.
+        let captured = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let res = run_with_ndjson_stdout(&opts, Box::new(SharedBuf(Arc::clone(&captured))));
+        assert!(res.is_ok(), "retry failed: {res:?}");
+        assert!(out.join("manifest.json").exists());
+        let eng = TalonEngine::open(&out).unwrap();
+        assert_eq!(eng.sizes().documents, 1);
+        drop(eng);
+        let ndjson_text = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+        assert!(ndjson_text.contains("Hello world"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn indented_fenced_code_blocks_strip_up_to_opener_indent_top_level_and_in_list() {
+        let top_level = "  ```python\n  if ok:\n      run()\n  ```\n";
+        let docs_top = extract_markdown(top_level, "/py-top", "py", true);
+        assert_eq!(docs_top.len(), 1);
+        assert_eq!(docs_top[0].code, "if ok:\n    run()");
+
+        let in_list = "- item\n\n    ```python\n    if ok:\n        run()\n    ```\n";
+        let docs_list = extract_markdown(in_list, "/py-list", "py", true);
+        assert_eq!(docs_list.len(), 1);
+        assert_eq!(docs_list[0].code, "if ok:\n    run()");
+    }
+
+    #[test]
+    fn markdown_pre_preserves_interior_blank_lines_identically_to_html_pre() {
+        let pre = "<pre><code>A\n\nB\n\n\nC</code></pre>";
+        let html = format!("<main>{pre}</main>");
+        let md = format!("{pre}\n");
+
+        let docs_html = extract_html(&html, "/pre", "pre", true);
+        let docs_md = extract_markdown(&md, "/pre", "pre", true);
+        assert_eq!(docs_html.len(), 1);
+        assert_eq!(docs_md.len(), 1);
+        assert_eq!(docs_md[0].code, docs_html[0].code);
+        assert_eq!(docs_md[0].code, "A\n\nB\n\n\nC");
+    }
+
+    #[test]
+    fn setext_headings_recognize_paragraphs_with_unmatched_backticks() {
+        let md = "Use a literal ` here\n===\n\nUse a literal ` here\n---\nBody text.\n";
+        let docs = extract_markdown(md, "/setext", "fallback", true);
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].title, "Use a literal ` here");
+        assert_eq!(docs[0].section, "Use a literal ` here");
+        assert_eq!(docs[0].body, "Body text.");
+        assert_eq!(docs[0].url, "/setext#use-a-literal--here-1");
     }
 }
