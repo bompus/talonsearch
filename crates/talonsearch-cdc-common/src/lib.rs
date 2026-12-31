@@ -7,7 +7,10 @@ pub mod net;
 pub mod ops;
 pub mod rows;
 
-pub use crate::rows::{Column, ColumnKind, RowLayout, RowReader, TableMapping};
+pub use crate::rows::{
+    Column, ColumnKind, ColumnPredicate, DecimalLiteral, PredicateValue, RowLayout, RowPredicate,
+    RowReader, TableMapping,
+};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};

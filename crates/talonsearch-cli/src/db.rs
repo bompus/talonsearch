@@ -14,8 +14,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
-use talonsearch_cdc_common::followed::{inner_query, Gate};
-use talonsearch_cdc_common::{write_atomic_file, Column, RowLayout, RowReader, TableMapping};
+use talonsearch_cdc_common::followed::{inner_query, Dialect, Gate};
+use talonsearch_cdc_common::{
+    write_atomic_file, Column, RowLayout, RowPredicate, RowReader, TableMapping,
+};
 use talonsearch_core::keyed::KeyedSet;
 use talonsearch_core::mapping::xxh64;
 use talonsearch_core::{
@@ -172,7 +174,12 @@ impl Database {
             Self::Pg(c) => &c.user,
             Self::Mysql(c) => &c.user,
         };
-        let rows = json!([self.identity(), user, src.table, src.query, src.soft_delete]);
+        let rows = match &src.where_ {
+            Some(pred) => {
+                json!([self.identity(), user, src.table, src.query, src.soft_delete, pred])
+            }
+            None => json!([self.identity(), user, src.table, src.query, src.soft_delete]),
+        };
         format!("{:016x}", xxh64(rows.to_string().as_bytes()))
     }
 
@@ -293,9 +300,10 @@ impl Database {
         src: &Source,
         mapper: &Arc<DocMapper>,
         mut limit: Option<usize>,
-        mut on_doc: impl FnMut(DocInput) -> io::Result<()>,
+        on_doc: impl FnMut(DocInput) -> io::Result<()>,
     ) -> io::Result<()> {
-        let reader = RowReader::for_index(mapper, src.soft_delete.clone());
+        let reader =
+            RowReader::for_index_with_where(mapper, src.soft_delete.clone(), src.where_.clone());
         let ignore_case = matches!(self, Self::Mysql(_));
         let label = src.describe();
         let has_unique_ids = match (&src.query, &src.table) {
@@ -308,6 +316,11 @@ impl Database {
         if !has_unique_ids {
             limit = None;
         }
+        if limit == Some(0) {
+            return Ok(());
+        }
+        let needs_post_filter = src.soft_delete.is_some()
+            || src.where_.as_ref().is_some_and(RowPredicate::has_value_check);
         let sql = match (&src.query, &src.table) {
             (Some(q), _) => inner_query(q, self.dialect()).to_owned(),
             (None, Some(t)) => {
@@ -320,6 +333,13 @@ impl Database {
                     Ok(())
                 })?;
                 if have.is_empty() {
+                    // An empty table returns zero rows from `SELECT * ... LIMIT 1`, so read
+                    // catalog column metadata to still validate mapped fields, ID type, and
+                    // `source.where` column names and JSON restrictions.
+                    let catalog_cols = self.table_columns(&schema, &table)?;
+                    if !catalog_cols.is_empty() {
+                        validate_empty_table_columns(&reader, &label, &catalog_cols, ignore_case)?;
+                    }
                     return Ok(());
                 }
                 let cols: Vec<String> = reader
@@ -327,44 +347,20 @@ impl Database {
                     .iter()
                     .map(|c| self.quote(&c.name))
                     .collect();
-                let tail = limit.map_or_else(String::new, |n| format!(" LIMIT {n}"));
-                format!("SELECT {} FROM {from}{tail}", cols.join(", "))
+                let sql_limit = limit.filter(|_| !needs_post_filter);
+                build_table_select_sql(&cols, &from, src.where_.as_ref(), self.dialect(), sql_limit)
             }
             (None, None) => return Err(fail("source needs `table` or `query`")),
         };
-        let mut layout: Option<RowLayout> = None;
-        let mut ids: KeyedSet<u64> = KeyedSet::default();
-        let mut seen = 0usize;
-        let mut enough = false;
-        let res = self.query(&sql, |cols, row| {
-            if limit.is_some_and(|n| seen >= n) {
-                enough = true;
-                return Err(io::Error::other("enough rows"));
-            }
-            seen += 1;
-            let layout = match &layout {
-                Some(l) => l,
-                None => layout.insert(reader.layout(&label, cols, ignore_case)?),
-            };
-            let cell = |i: usize| row.get(i).and_then(|v| v.as_deref()).map(Cow::Borrowed);
-            if reader.is_deleted(layout, cell) {
-                return Ok(());
-            }
-            let doc = reader.read_doc(layout, cell)?;
-            if !has_unique_ids && !ids.insert(doc.id) {
-                let id = talonsearch_core::DocRef::for_log(doc.id, &doc.key);
-                return Err(fail(format!(
-                    "{label} returns {id} more than once, and an index keeps one row for each; put the rows of an ID together, as with GROUP BY and {}",
-                    if ignore_case { "GROUP_CONCAT" } else { "string_agg" }
-                )));
-            }
-            on_doc(doc)
-        });
-        if enough {
-            Ok(())
-        } else {
-            res
-        }
+        collect_matching_docs(
+            &reader,
+            &label,
+            ignore_case,
+            has_unique_ids,
+            limit,
+            |on_row| self.query(&sql, on_row),
+            on_doc,
+        )
     }
 
     /// Lists tables with their columns, as `(schema, table) -> columns`.
@@ -577,9 +573,86 @@ impl LiveIndex {
     }
 }
 
+fn collect_matching_docs(
+    reader: &RowReader,
+    label: &str,
+    ignore_case: bool,
+    has_unique_ids: bool,
+    limit: Option<usize>,
+    run_query: impl FnOnce(&mut dyn FnMut(&[Column], Row) -> io::Result<()>) -> io::Result<()>,
+    mut on_doc: impl FnMut(DocInput) -> io::Result<()>,
+) -> io::Result<()> {
+    if limit == Some(0) {
+        return Ok(());
+    }
+    let mut layout: Option<RowLayout> = None;
+    let mut ids: KeyedSet<u64> = KeyedSet::default();
+    let mut included = 0usize;
+    let mut enough = false;
+    let mut on_row = |cols: &[Column], row: Row| -> io::Result<()> {
+        let layout = match &layout {
+            Some(l) => l,
+            None => layout.insert(reader.layout(label, cols, ignore_case)?),
+        };
+        let cell = |i: usize| row.get(i).and_then(|v| v.as_deref()).map(Cow::Borrowed);
+        if reader.is_excluded(layout, cell) {
+            return Ok(());
+        }
+        let doc = reader.read_doc(layout, cell)?;
+        if !has_unique_ids && !ids.insert(doc.id) {
+            let id = talonsearch_core::DocRef::for_log(doc.id, &doc.key);
+            return Err(fail(format!(
+                "{label} returns {id} more than once, and an index keeps one row for each; put the rows of an ID together, as with GROUP BY and {}",
+                if ignore_case { "GROUP_CONCAT" } else { "string_agg" }
+            )));
+        }
+        on_doc(doc)?;
+        included += 1;
+        if limit.is_some_and(|n| included >= n) {
+            enough = true;
+            return Err(io::Error::other("enough rows"));
+        }
+        Ok(())
+    };
+    let res = run_query(&mut on_row);
+    if enough {
+        Ok(())
+    } else {
+        res
+    }
+}
+
+fn validate_empty_table_columns(
+    reader: &RowReader,
+    label: &str,
+    have: &[Column],
+    ignore_case: bool,
+) -> io::Result<()> {
+    reader.layout(label, have, ignore_case).map(|_| ())
+}
+
+fn build_table_select_sql(
+    quoted_cols: &[String],
+    from: &str,
+    predicate: Option<&RowPredicate>,
+    dialect: Dialect,
+    limit: Option<usize>,
+) -> String {
+    let where_clause = predicate
+        .and_then(|p| p.to_sql_where(dialect))
+        .map_or_default(|expr| format!(" WHERE {expr}"));
+    let tail = limit.map_or_else(String::new, |n| format!(" LIMIT {n}"));
+    format!("SELECT {} FROM {from}{where_clause}{tail}", quoted_cols.join(", "))
+}
+
 fn table_entry(db: &Database, l: &LiveIndex) -> io::Result<(TableMapping, Arc<TalonEngine>)> {
     let (schema, table) = db.table_parts(l.source.table.as_deref().unwrap_or_default())?;
-    let m = TableMapping { schema, table, soft_delete_col: l.source.soft_delete.clone() };
+    let m = TableMapping {
+        schema,
+        table,
+        soft_delete_col: l.source.soft_delete.clone(),
+        row_predicate: l.source.where_.clone(),
+    };
     Ok((m, Arc::clone(l.engine()?)))
 }
 
@@ -714,7 +787,7 @@ pub(crate) fn forget_old_positions(
         let name = file.to_str().and_then(|f| f.strip_prefix('.')?.strip_suffix(".fill"));
         let Some(name) = name.filter(|n| talonsearchd::is_valid_index_name(n)) else { continue };
         let meta = e.metadata()?;
-        if !meta.is_file() || !(POSITION_LEN..=POSITION_LEN + 11).contains(&meta.len()) {
+        if !meta.is_file() || !(POSITION_LEN..=POSITION_LEN + 28).contains(&meta.len()) {
             continue;
         }
         let had = fs::read(e.path())
@@ -734,41 +807,129 @@ fn position(group: &str, l: &LiveIndex) -> String {
     format!("{} {:016x}", l.rows_id, xxh64(way.as_bytes()))
 }
 
-/// Without the OID, which follows after a space.
+/// Hashes PostgreSQL `pg_attribute` identities `(attname, attnum, atttypid, atttypmod)` for a
+/// table's `source.where` columns so dropping/re-adding a predicate column or rewriting its type
+/// or typmod (such as `numeric(6,2)` -> `numeric(6,1)`) under the same table OID is detected on
+/// both live catalog polls and follower restarts.
+pub(crate) fn pg_where_col_sig(cols: &[(String, i16, u32, i32)]) -> String {
+    let mut sorted = cols.to_vec();
+    sorted
+        .sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)).then(a.3.cmp(&b.3)));
+    let mut buf = String::new();
+    for (name, attnum, atttypid, atttypmod) in &sorted {
+        let _ = std::fmt::Write::write_fmt(
+            &mut buf,
+            format_args!("{name}:{attnum}:{atttypid}:{atttypmod}\n"),
+        );
+    }
+    format!("{:016x}", xxh64(buf.as_bytes()))
+}
+
+/// Verifies that every requested `where` column exists in `found` before computing its signature.
+pub(crate) fn pg_where_col_sig_checked(
+    table_label: &str,
+    requested: &[String],
+    found: &[(String, i16, u32, i32)],
+) -> io::Result<String> {
+    for col in requested {
+        if !found.iter().any(|(name, ..)| name == col) {
+            return Err(fail(format!("{table_label} has no `where` column `{col}`")));
+        }
+    }
+    Ok(pg_where_col_sig(found))
+}
+
+/// Without the OID (and optional 16-hex `where` column signature), which follow after spaces.
 const POSITION_LEN: u64 = 33;
 /// In place of a position while a table is read.
 const UNFINISHED: &[u8] = b"unfinished";
 
 /// Whether a file holds what `position` returns. Someone else's file may have such a name too.
 fn is_position(file: &[u8]) -> bool {
-    let Some((position, oid)) = file.split_at_checked(POSITION_LEN as usize) else {
+    let Some((position, rest)) = file.split_at_checked(POSITION_LEN as usize) else {
         return false;
     };
     let is_position = position.iter().enumerate().all(|(i, b)| match i {
         16 => *b == b' ',
         _ => b.is_ascii_hexdigit(),
     });
-    is_position && (oid.is_empty() || saved_oid(file).is_some())
+    is_position && (rest.is_empty() || saved_pg_meta(file).is_some())
 }
 
-/// The OID in the contents of a `fill_file`.
-fn saved_oid(file: &[u8]) -> Option<u32> {
-    std::str::from_utf8(file.get(POSITION_LEN as usize..)?).ok()?.strip_prefix(' ')?.parse().ok()
+/// The OID and optional 16-hex `where` column signature in the contents of a `fill_file`.
+fn saved_pg_meta(file: &[u8]) -> Option<(u32, Option<&str>)> {
+    let tail = std::str::from_utf8(file.get(POSITION_LEN as usize..)?).ok()?.strip_prefix(' ')?;
+    if let Some((oid_str, sig)) = tail.split_once(' ') {
+        if sig.len() == 16 && sig.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some((oid_str.parse().ok()?, Some(sig)));
+        }
+        return None;
+    }
+    Some((tail.parse().ok()?, None))
 }
 
-fn needs_fill(data_dir: &Path, group: &str, l: &LiveIndex, oid: Option<u32>) -> bool {
+fn needs_fill(
+    data_dir: &Path,
+    group: &str,
+    l: &LiveIndex,
+    oid: Option<u32>,
+    where_sig: Option<&str>,
+) -> bool {
     // An empty one costs nothing to read again, and may be a copy from before the saved position.
     l.engine().is_ok_and(|engine| is_empty(engine))
         || !has_copy(l)
-        || !is_up_to_date(data_dir, group, l, oid)
+        || !is_up_to_date(data_dir, group, l, oid, where_sig)
+}
+
+/// Whether an index has a saved fill marker for the same group and table OID (ignoring any
+/// `where` column signature, used to detect a table that left a publication).
+fn has_saved_oid(data_dir: &Path, group: &str, l: &LiveIndex, oid: Option<u32>) -> bool {
+    fs::read(fill_file(data_dir, &l.name)).is_ok_and(|p| {
+        p.starts_with(position(group, l).as_bytes())
+            && saved_pg_meta(&p).is_none_or(|(saved_oid, _)| Some(saved_oid) == oid)
+    })
+}
+
+/// `true` when `l` has a saved fill marker for the same table OID whose `where` column signature
+/// no longer matches `where_sig` (for example, a `where` column was dropped/re-added or had its
+/// type or typmod altered while the follower was stopped). Resuming the old checkpoint could
+/// replay pre-DDL WAL rows under the previous column definition, so the group must restart from a
+/// fresh replication boundary.
+fn has_stale_where_sig(
+    data_dir: &Path,
+    group: &str,
+    l: &LiveIndex,
+    oid: Option<u32>,
+    where_sig: Option<&str>,
+) -> bool {
+    let (Some(oid), Some(current_sig)) = (oid, where_sig) else {
+        return false;
+    };
+    fs::read(fill_file(data_dir, &l.name)).is_ok_and(|p| {
+        p.starts_with(position(group, l).as_bytes())
+            && matches!(
+                saved_pg_meta(&p),
+                Some((saved_oid, saved_sig))
+                    if saved_oid == oid && saved_sig != Some(current_sig)
+            )
+    })
 }
 
 /// Whether an index is up to the saved position of its group, by its file.
-fn is_up_to_date(data_dir: &Path, group: &str, l: &LiveIndex, oid: Option<u32>) -> bool {
+fn is_up_to_date(
+    data_dir: &Path,
+    group: &str,
+    l: &LiveIndex,
+    oid: Option<u32>,
+    where_sig: Option<&str>,
+) -> bool {
     fs::read(fill_file(data_dir, &l.name)).is_ok_and(|p| {
         p.starts_with(position(group, l).as_bytes())
-            // One without it is from before this was saved.
-            && saved_oid(&p).is_none_or(|saved| Some(saved) == oid)
+            && match saved_pg_meta(&p) {
+                // A file without an OID is from before OIDs were saved (or MySQL).
+                None => where_sig.is_none(),
+                Some((saved_oid, saved_sig)) => Some(saved_oid) == oid && saved_sig == where_sig,
+            }
     })
 }
 
@@ -802,22 +963,29 @@ pub(crate) fn save_position(
     group: &str,
     l: &LiveIndex,
     oid: Option<u32>,
+    where_sig: Option<&str>,
 ) -> io::Result<()> {
-    let oid = oid.map_or(String::new(), |oid| format!(" {oid}"));
-    let (file, text) = (fill_file(data_dir, &l.name), position(group, l) + &oid);
+    let suffix = match (oid, where_sig) {
+        (Some(oid), Some(sig)) => format!(" {oid} {sig}"),
+        (Some(oid), None) => format!(" {oid}"),
+        (None, _) => String::new(),
+    };
+    let (file, text) = (fill_file(data_dir, &l.name), position(group, l) + &suffix);
     if l.source.follow.is_none() && fs::read(&file).is_ok_and(|had| had == text.as_bytes()) {
         return Ok(());
     }
     write_atomic_file(&file, text.as_bytes())
 }
 
-/// `oid` is from before the rows are read, so that a table that is replaced meanwhile is read again.
+/// `oid` (and optional `where_sig`) are from before the rows are read, so that a table that is
+/// replaced or has a `where` column altered meanwhile is read again.
 fn fill(
     db: &Database,
     group: &str,
     l: &LiveIndex,
     data_dir: &Path,
     oid: Option<u32>,
+    where_sig: Option<&str>,
 ) -> io::Result<()> {
     let state = fill_file(data_dir, &l.name);
     if matches!(look_at_fill_file(data_dir, &l.name)?, FillFile::Foreign) {
@@ -840,7 +1008,7 @@ fn fill(
         r.unchanged,
         r.deleted
     );
-    save_position(data_dir, group, l, oid)?;
+    save_position(data_dir, group, l, oid, where_sig)?;
     let _ = clear_comparison_stale_file(data_dir, &l.name);
     l.finish_fill();
     Ok(())
@@ -1030,7 +1198,7 @@ fn follow(
     // A table that left the publication and is still the same had changes that were not sent. One that was
     // made again, or is new here, is read alone.
     let has_left = |i: usize, oids: &[Option<u32>]| {
-        users[i].iter().any(|l| is_up_to_date(data_dir, group, l, oid_of(l, oids)))
+        users[i].iter().any(|l| has_saved_oid(data_dir, group, l, oid_of(l, oids)))
     };
     // Without a position, all is read again and followed with a new slot. So nothing is left of the time in
     // which a change may have been missed, also when this is killed.
@@ -1048,6 +1216,12 @@ fn follow(
     for l in &queries {
         db.require_for(&l.source)
             .map_err(|e| io::Error::new(e.kind(), format!("index `{}`: {e}", l.name)))?;
+    }
+    for l in &mapped {
+        let problems = db.unsupported_mysql_where_columns(&l.source)?;
+        if !problems.is_empty() {
+            return Err(fail(format!("index `{}`: {}", l.name, problems.join("; "))));
+        }
     }
     published.require_right()?;
     let slot = db.slot(&first.source);
@@ -1117,6 +1291,27 @@ fn follow(
             published.require_right()?;
             let oids = published.oids(&tables);
             let oid_of = |l: &LiveIndex| oid_of(l, &oids);
+            // Capture each filtered table's `pg_attribute` column identity `(attname, attnum,
+            // atttypid, atttypmod)` before filling so DROP+ADD or type/typmod rewrites of a
+            // `where` column under the same table OID establish a fresh replication boundary on
+            // both live catalog polls and restarts.
+            let mut where_specs: Vec<(usize, String, Vec<String>, String)> = Vec::new();
+            let mut where_sigs: Vec<Option<String>> = Vec::with_capacity(live.len());
+            for l in live {
+                let sig = match (oid_of(l), l.source.where_.as_ref()) {
+                    (Some(oid), Some(pred)) => {
+                        let cols: Vec<String> = pred.columns().map(str::to_owned).collect();
+                        let label = l.source.describe();
+                        let sig = asked.pg_where_signature(&label, oid, &cols)?;
+                        if let Some(ti) = oids.iter().position(|o| *o == Some(oid)) {
+                            where_specs.push((ti, label, cols, sig.clone()));
+                        }
+                        Some(sig)
+                    }
+                    _ => None,
+                };
+                where_sigs.push(sig);
+            }
             let mut saved = fs::read_to_string(&ckpt).ok().and_then(|t| parse_lsn(&t).ok());
             // Why the saved position cannot be used, if there is one.
             let mut lost = None;
@@ -1152,6 +1347,14 @@ fn follow(
             if server.is_standby && saved.is_some() && pg::slot_position(ask)?.is_none() {
                 wait_for_primary(cfg, &server)?;
             }
+            if saved.is_some()
+                && lost.is_none()
+                && live.iter().zip(&where_sigs).any(|(l, sig)| {
+                    has_stale_where_sig(data_dir, group, l, oid_of(l), sig.as_deref())
+                })
+            {
+                lost = Some("a `where` column was altered or replaced");
+            }
             let resume = saved.is_some() && lost.is_none();
             if let (Some(why), Some(_)) = (lost, saved) {
                 talonsearch_core::log!("talonsearch: reading the tables again, because {why}");
@@ -1177,11 +1380,12 @@ fn follow(
             }
             let (to_fill, others): (Vec<_>, Vec<_>) = live
                 .iter()
-                .map(|l| (l, oid_of(l)))
-                .partition(|(l, oid)| !resume || needs_fill(data_dir, group, l, *oid));
+                .zip(&where_sigs)
+                .map(|(l, sig)| (l, oid_of(l), sig.as_deref()))
+                .partition(|(l, oid, sig)| !resume || needs_fill(data_dir, group, l, *oid, *sig));
             // The time of the file of a query tells when it was last compared.
-            for (l, oid) in others.into_iter().filter(|(l, _)| l.source.follow.is_none()) {
-                save_position(data_dir, group, l, oid)?;
+            for (l, oid, sig) in others.into_iter().filter(|(l, _, _)| l.source.follow.is_none()) {
+                save_position(data_dir, group, l, oid, sig)?;
             }
             if !resume {
                 read_to = 0;
@@ -1198,8 +1402,8 @@ fn follow(
                 }
                 // Changes before the position of the slot are not sent again.
                 pg::wait_for_commits(cfg)?;
-                for (l, oid) in to_fill {
-                    fill(&db, group, l, data_dir, oid)?;
+                for (l, oid, sig) in to_fill {
+                    fill(&db, group, l, data_dir, oid, sig)?;
                 }
                 read_to = read_to.max(pg::log_end(cfg)?);
             }
@@ -1237,6 +1441,21 @@ fn follow(
                 }
                 if oids != filled {
                     return Err(fail(format!("{PG_READ_AGAIN} it was dropped or replaced")));
+                }
+                for (ti, label, cols, expected_sig) in &where_specs {
+                    let Some(oid) = oids[*ti] else {
+                        return Err(fail(format!(
+                            "{START_OVER} {label}: a `where` column was altered or replaced"
+                        )));
+                    };
+                    match now.pg_where_signature(label, oid, cols) {
+                        Ok(sig) if sig == *expected_sig => {}
+                        _ => {
+                            return Err(fail(format!(
+                                "{START_OVER} {label}: a `where` column was altered or replaced"
+                            )));
+                        }
+                    }
                 }
                 Ok(())
             }));
@@ -1280,7 +1499,7 @@ fn follow(
             }
             // Read the position before the rows, so changes made meanwhile are replayed.
             let start = if resume { None } else { Some(mysql::visible_position(&cfg)?) };
-            let is_to_fill = |l: &&LiveIndex| !resume || needs_fill(data_dir, group, l, None);
+            let is_to_fill = |l: &&LiveIndex| !resume || needs_fill(data_dir, group, l, None, None);
             let to_fill: Vec<_> = live.iter().filter(is_to_fill).collect();
             if resume && !to_fill.is_empty() {
                 // Changes before the saved position are not sent again.
@@ -1289,7 +1508,7 @@ fn follow(
                 }
             }
             for l in to_fill {
-                fill(&db, group, l, data_dir, None)?;
+                fill(&db, group, l, data_dir, None, None)?;
             }
             if !fs::read(&server_file).is_ok_and(|had| had == server.as_bytes()) {
                 write_atomic_file(&server_file, server.as_bytes())?;
@@ -1598,5 +1817,317 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rows_id_includes_where_and_preserves_legacy_hash_when_absent() {
+        let db = Database::connect_info("postgres://u@127.0.0.1:5432/shop").unwrap();
+        let make =
+            |raw: serde_json::Value| serde_json::from_str::<Source>(&raw.to_string()).unwrap();
+        let plain = make(json!({"url": "postgres://u@127.0.0.1:5432/shop", "table": "products"}));
+        let legacy = json!(["pg://127.0.0.1:5432/shop", "u", "products", null, null]);
+        assert_eq!(db.rows_id(&plain), format!("{:016x}", xxh64(legacy.to_string().as_bytes())));
+
+        let with_a = make(json!({
+            "url": "postgres://u@127.0.0.1:5432/shop",
+            "table": "products",
+            "where": {"published": true, "status": "active"}
+        }));
+        let with_a_reordered = make(json!({
+            "url": "postgres://u@127.0.0.1:5432/shop",
+            "table": "products",
+            "where": {"status": "active", "published": true}
+        }));
+        let with_b = make(json!({
+            "url": "postgres://u@127.0.0.1:5432/shop",
+            "table": "products",
+            "where": {"published": true, "status": "pending"}
+        }));
+        assert_ne!(db.rows_id(&plain), db.rows_id(&with_a));
+        assert_eq!(db.rows_id(&with_a), db.rows_id(&with_a_reordered));
+        assert_ne!(db.rows_id(&with_a), db.rows_id(&with_b));
+    }
+
+    #[test]
+    fn build_table_select_sql_pushes_down_only_null_checks() {
+        let pred =
+            RowPredicate::from_json(&json!({"published": true, "status": ["active", "pending"]}))
+                .unwrap();
+        let pg_cols =
+            vec!["\"id\"".into(), "\"title\"".into(), "\"published\"".into(), "\"status\"".into()];
+        assert_eq!(
+            build_table_select_sql(
+                &pg_cols,
+                "\"public\".\"products\"",
+                Some(&pred),
+                Dialect::Postgres,
+                None,
+            ),
+            "SELECT \"id\", \"title\", \"published\", \"status\" FROM \"public\".\"products\" WHERE \"published\" IS NOT NULL AND \"status\" IS NOT NULL"
+        );
+        let my_cols = vec!["`id`".into(), "`title`".into()];
+        let exists_only =
+            RowPredicate::from_json(&json!({"archived_at": {"exists": false}})).unwrap();
+        assert_eq!(
+            build_table_select_sql(
+                &my_cols,
+                "`shop`.`products`",
+                Some(&exists_only),
+                Dialect::MySql,
+                Some(3),
+            ),
+            "SELECT `id`, `title` FROM `shop`.`products` WHERE `archived_at` IS NULL LIMIT 3"
+        );
+        let neg_str = RowPredicate::from_json(&json!({"status": {"not": "blocked"}})).unwrap();
+        assert_eq!(
+            build_table_select_sql(
+                &my_cols,
+                "`shop`.`products`",
+                Some(&neg_str),
+                Dialect::MySql,
+                None,
+            ),
+            "SELECT `id`, `title` FROM `shop`.`products`"
+        );
+    }
+
+    #[test]
+    fn check_sample_limit_counts_included_docs_past_excluded_rows() {
+        use talonsearch_cdc_common::ColumnKind;
+        use talonsearch_core::IndexSchema;
+
+        let schema: IndexSchema =
+            serde_json::from_value(json!({"fields": {"title": "title", "price": "number"}}))
+                .unwrap();
+        let mapper = Arc::new(DocMapper::new(&schema));
+        let pred = RowPredicate::from_json(&json!({"status": [7, "active"]})).unwrap();
+        let reader = RowReader::for_index_with_where(&mapper, None, Some(pred));
+        let cols = [
+            Column { name: "id".into(), kind: ColumnKind::Number },
+            Column { name: "title".into(), kind: ColumnKind::Text },
+            Column { name: "price".into(), kind: ColumnKind::Number },
+            Column { name: "status".into(), kind: ColumnKind::Text },
+        ];
+        let row = |id: &str, title: &str, price: &str, status: &str| {
+            vec![Some(id.into()), Some(title.into()), Some(price.into()), Some(status.into())]
+        };
+
+        // 3 excluded drafts followed by 2 matching rows (only 1 requested) + extra row after limit.
+        let sample_rows = [
+            row("1", "Draft 1", "10", "draft"),
+            row("2", "Draft 2", "10", "draft"),
+            row("3", "Draft 3", "10", "draft"),
+            row("4", "Live 4", "19.5", "active"),
+            row("5", "Live 5", "20", "7"),
+            row("6", "Unreached 6", "bad-number", "active"),
+        ];
+        let mut docs = Vec::new();
+        collect_matching_docs(
+            &reader,
+            "table products",
+            false,
+            true,
+            Some(2),
+            |on_row| {
+                for r in &sample_rows {
+                    on_row(&cols, r.clone())?;
+                }
+                Ok(())
+            },
+            |d| {
+                docs.push(d.id);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(docs, [4, 5]);
+
+        // 3 excluded drafts followed by a matching row with an invalid field must report the error.
+        let bad_rows = [
+            row("1", "Draft 1", "10", "draft"),
+            row("2", "Draft 2", "10", "draft"),
+            row("3", "Draft 3", "10", "draft"),
+            row("4", "Broken Live", "not-a-number", "active"),
+        ];
+        let err = collect_matching_docs(
+            &reader,
+            "table products",
+            false,
+            true,
+            Some(3),
+            |on_row| {
+                for r in &bad_rows {
+                    on_row(&cols, r.clone())?;
+                }
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("column `price` must be a number"), "{err}");
+    }
+
+    #[test]
+    fn pg_where_column_attnum_change_triggers_refill_across_restart() {
+        let dir = std::env::temp_dir().join(format!("talon_pg_where_sig_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let src: Source = serde_json::from_str(
+            r#"{
+                "url": "postgres://u@127.0.0.1:5432/shop",
+                "table": "items",
+                "where": { "published": true, "price": 1.25 }
+            }"#,
+        )
+        .unwrap();
+        let db = Database::connect_info(&src.url).unwrap();
+        let rows_id = db.rows_id(&src);
+        let engine = Arc::new(
+            TalonEngine::create_empty(&dir.join("items"), talonsearch_core::IndexSchema::default())
+                .unwrap(),
+        );
+        engine
+            .upsert(vec![DocInput { id: 1, title: "Live".into(), ..DocInput::default() }])
+            .unwrap();
+        engine.mark_complete(&rows_id).unwrap();
+
+        let live = LiveIndex {
+            name: "items".into(),
+            source: src,
+            engine: Arc::new(std::sync::OnceLock::from(engine)),
+            publication: "talonsearch".into(),
+            rows_id,
+            stale: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stream_stale: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            comparison_stale: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        };
+
+        let group = "pg:127.0.0.1:5432/shop";
+        let table_oid = 16_384;
+        let typmod_6_2 = (6 << 16) + 2 + 4;
+        let typmod_6_1 = (6 << 16) + 1 + 4;
+        let req = vec!["published".to_owned(), "price".to_owned()];
+        let sig_before = pg_where_col_sig_checked(
+            "table items",
+            &req,
+            &[("published".into(), 3, 16, -1), ("price".into(), 4, 1700, typmod_6_2)],
+        )
+        .unwrap();
+        let sig_after_drop_add = pg_where_col_sig_checked(
+            "table items",
+            &req,
+            &[("published".into(), 5, 16, -1), ("price".into(), 4, 1700, typmod_6_2)],
+        )
+        .unwrap();
+        let sig_after_type_change = pg_where_col_sig_checked(
+            "table items",
+            &req,
+            &[("published".into(), 3, 25, -1), ("price".into(), 4, 1700, typmod_6_2)],
+        )
+        .unwrap();
+        let sig_after_typmod_change = pg_where_col_sig_checked(
+            "table items",
+            &req,
+            &[("published".into(), 3, 16, -1), ("price".into(), 4, 1700, typmod_6_1)],
+        )
+        .unwrap();
+        assert_ne!(sig_before, sig_after_drop_add);
+        assert_ne!(sig_before, sig_after_type_change);
+        assert_ne!(sig_before, sig_after_typmod_change);
+
+        // Missing requested column fails `pg_where_col_sig_checked` rather than hashing a subset.
+        let missing_err =
+            pg_where_col_sig_checked("table items", &req, &[("published".into(), 3, 16, -1)])
+                .unwrap_err()
+                .to_string();
+        assert!(missing_err.contains("has no `where` column `price`"), "{missing_err}");
+
+        // Save pre-stop fill marker and checkpoint, then simulate stop -> insert excluded row 99
+        // under old `attnum` -> DROP+ADD `published` -> restart.
+        save_position(&dir, group, &live, Some(table_oid), Some(&sig_before)).unwrap();
+        let ckpt = position_file(&dir, group);
+        write_atomic_file(&ckpt, b"0/1000").unwrap();
+        let saved = fs::read(fill_file(&dir, "items")).unwrap();
+        assert!(is_position(&saved));
+        assert_eq!(saved_pg_meta(&saved), Some((table_oid, Some(sig_before.as_str()))));
+
+        // Unchanged signature resumes cleanly without invalidating the replication slot.
+        assert!(!needs_fill(&dir, group, &live, Some(table_oid), Some(&sig_before)));
+        assert!(!has_stale_where_sig(&dir, group, &live, Some(table_oid), Some(&sig_before)));
+        assert!(has_saved_oid(&dir, group, &live, Some(table_oid)));
+
+        // New `attnum`, new `atttypid`, or new `atttypmod` all mark the saved signature stale so
+        // `follow()` drops `resume`, creates a fresh slot boundary (draining pre-DDL WAL so row 99
+        // inserted before DROP+ADD is never replayed), and refills cleanly.
+        for changed in [&sig_after_drop_add, &sig_after_type_change, &sig_after_typmod_change] {
+            assert!(needs_fill(&dir, group, &live, Some(table_oid), Some(changed)));
+            assert!(has_stale_where_sig(&dir, group, &live, Some(table_oid), Some(changed)));
+            assert!(has_saved_oid(&dir, group, &live, Some(table_oid)));
+        }
+
+        // Verify the restart path clears the old checkpoint, refills without row 99 (now excluded),
+        // records the fresh post-DDL slot LSN (0/3000), and leaves row 99 absent.
+        assert!(has_stale_where_sig(
+            &dir,
+            group,
+            &live,
+            Some(table_oid),
+            Some(&sig_after_drop_add)
+        ));
+        fs::remove_file(&ckpt).unwrap();
+        live.engine().unwrap().delete_live(99).unwrap();
+        save_position(&dir, group, &live, Some(table_oid), Some(&sig_after_drop_add)).unwrap();
+        write_atomic_file(&ckpt, b"0/3000").unwrap();
+        assert!(live.engine().unwrap().get_doc(99).unwrap().is_none());
+        assert!(!has_stale_where_sig(
+            &dir,
+            group,
+            &live,
+            Some(table_oid),
+            Some(&sig_after_drop_add)
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn empty_table_validates_predicate_columns_and_json_restrictions() {
+        use talonsearch_cdc_common::ColumnKind;
+        use talonsearch_core::IndexSchema;
+
+        let schema: IndexSchema =
+            serde_json::from_value(json!({"fields": {"title": "title"}})).unwrap();
+        let mapper = Arc::new(DocMapper::new(&schema));
+        let cols = [
+            Column { name: "id".into(), kind: ColumnKind::Number },
+            Column { name: "title".into(), kind: ColumnKind::Text },
+            Column { name: "published".into(), kind: ColumnKind::Bool },
+            Column { name: "meta".into(), kind: ColumnKind::Json },
+        ];
+
+        // Valid predicate on an empty table passes validation.
+        let valid_pred =
+            RowPredicate::from_json(&json!({"published": true, "meta": {"exists": true}})).unwrap();
+        let valid_reader = RowReader::for_index_with_where(&mapper, None, Some(valid_pred));
+        validate_empty_table_columns(&valid_reader, "table items", &cols, false).unwrap();
+
+        // Missing predicate column fails even when the table has zero rows.
+        let missing_pred = RowPredicate::from_json(&json!({"typo": true})).unwrap();
+        let missing_reader = RowReader::for_index_with_where(&mapper, None, Some(missing_pred));
+        let missing_err =
+            validate_empty_table_columns(&missing_reader, "table items", &cols, false)
+                .unwrap_err()
+                .to_string();
+        assert!(missing_err.contains("has no column `typo`"), "{missing_err}");
+
+        // JSON value predicate fails even when the table has zero rows.
+        let json_pred = RowPredicate::from_json(&json!({"meta": "foo"})).unwrap();
+        let json_reader = RowReader::for_index_with_where(&mapper, None, Some(json_pred));
+        let json_err = validate_empty_table_columns(&json_reader, "table items", &cols, false)
+            .unwrap_err()
+            .to_string();
+        assert!(json_err.contains("only supports `exists` on JSON columns"), "{json_err}");
     }
 }

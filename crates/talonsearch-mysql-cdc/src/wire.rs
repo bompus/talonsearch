@@ -4,7 +4,11 @@
 //! `COM_REGISTER_SLAVE` + `COM_BINLOG_DUMP` row-based CDC streaming.
 
 use crate::binlog::{MAX_COLUMNS, MYSQL_TYPE_BIT};
-use crate::{mysql_kind, mysql_kind_by_name, BinlogCheckpoint, MysqlCdcProcessor};
+use crate::{
+    is_supported_where_charset, mysql_kind, mysql_kind_by_name, unsupported_where_charset_error,
+    unsupported_where_column_type, unsupported_where_column_type_error, BinlogCheckpoint,
+    MysqlCdcProcessor,
+};
 use ring::digest;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
@@ -1018,6 +1022,22 @@ fn introspect_table_columns(
                     if let Some(reader) = id {
                         reader.check_id(&label, mysql_kind_by_name(raw_type))?;
                     }
+                    if let Some(pred) = reader.as_ref().and_then(|r| r.row_predicate()) {
+                        if pred.value_columns().any(|c| c.eq_ignore_ascii_case(&cname)) {
+                            if let Some(reason) = unsupported_where_column_type(raw_type) {
+                                return Err(unsupported_where_column_type_error(
+                                    &label, &cname, raw_type, reason,
+                                ));
+                            }
+                            if let Some(charset) = r.get(2).and_then(|o| o.as_deref()) {
+                                if !is_supported_where_charset(charset) {
+                                    return Err(unsupported_where_charset_error(
+                                        &label, &cname, charset,
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     if let Some(charset) = r.get(2).cloned().flatten() {
                         charsets.push((cname.to_lowercase(), charset));
                     }
@@ -1448,8 +1468,12 @@ mod tests {
         let root = std::env::temp_dir().join(format!("talon_mysql_wire_{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let eng = Arc::new(TalonEngine::create_empty(&root, IndexSchema::default()).unwrap());
-        let map =
-            TableMapping { schema: "app".into(), table: "docs".into(), soft_delete_col: None };
+        let map = TableMapping {
+            schema: "app".into(),
+            table: "docs".into(),
+            soft_delete_col: None,
+            row_predicate: None,
+        };
         let mut proc = MysqlCdcProcessor::new_multi(
             vec![(map, Arc::clone(&eng))],
             Some(root.join("binlog.checkpoint")),

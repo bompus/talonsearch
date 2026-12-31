@@ -12,7 +12,7 @@ use std::time::{Duration, Instant, SystemTime};
 use talonsearch_cdc_common::followed::{
     names, rows_with_ids, Compare, Dialect, FollowedQuery, FollowedTable,
 };
-use talonsearch_cdc_common::is_connection_error;
+use talonsearch_cdc_common::{is_connection_error, Column};
 use talonsearch_core::{DocMapper, DocRef};
 use talonsearch_pg_cdc::wire as pg;
 
@@ -488,6 +488,136 @@ impl Database {
         Ok(missing)
     }
 
+    /// Queries `(attname, attnum, atttypid, atttypmod)` from `pg_attribute` for the `where`
+    /// columns of `table_oid`, verifying every requested column exists, and returns their
+    /// deterministic 16-hex signature.
+    pub(crate) fn pg_where_signature(
+        &self,
+        table_label: &str,
+        table_oid: u32,
+        where_cols: &[String],
+    ) -> io::Result<String> {
+        let list: Vec<String> = where_cols.iter().map(|c| db::quote_literal(c)).collect();
+        let sql = format!(
+            "SELECT attname, attnum::text, atttypid::text, atttypmod::text FROM pg_attribute \
+             WHERE attrelid = {table_oid} AND attnum > 0 AND NOT attisdropped \
+             AND attname IN ({}) ORDER BY attname",
+            list.join(", ")
+        );
+        let mut cols = Vec::with_capacity(where_cols.len());
+        for row in self.rows(&sql)? {
+            let (Some(name), Some(attnum), Some(typid), Some(typmod)) = (
+                row.first().and_then(|v| v.as_deref()),
+                row.get(1).and_then(|v| v.as_deref()).and_then(|s| s.parse::<i16>().ok()),
+                row.get(2).and_then(|v| v.as_deref()).and_then(|s| s.parse::<u32>().ok()),
+                row.get(3).and_then(|v| v.as_deref()).and_then(|s| s.parse::<i32>().ok()),
+            ) else {
+                continue;
+            };
+            cols.push((name.to_owned(), attnum, typid, typmod));
+        }
+        db::pg_where_col_sig_checked(table_label, where_cols, &cols)
+    }
+
+    /// Reads column names and kinds for a table or view from catalog metadata, so empty tables
+    /// still validate required fields, ID types, and `source.where` predicates.
+    pub(crate) fn table_columns(&self, schema: &str, table: &str) -> io::Result<Vec<Column>> {
+        match self {
+            Self::Pg(_) => {
+                let sql = format!(
+                    "SELECT a.attname, a.atttypid::text \
+                     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped \
+                     WHERE n.nspname = {} AND c.relname = {} ORDER BY a.attnum",
+                    db::quote_literal(schema),
+                    db::quote_literal(table)
+                );
+                let mut out = Vec::new();
+                for row in self.rows(&sql)? {
+                    let (Some(name), Some(oid)) = (
+                        row.first().and_then(|v| v.as_deref()),
+                        row.get(1).and_then(|v| v.as_deref()).and_then(|s| s.parse::<u32>().ok()),
+                    ) else {
+                        continue;
+                    };
+                    out.push(Column {
+                        name: name.to_owned(),
+                        kind: talonsearch_pg_cdc::pg_kind(oid),
+                    });
+                }
+                Ok(out)
+            }
+            Self::Mysql(_) => {
+                let sql = format!(
+                    "SELECT COLUMN_NAME, COLUMN_TYPE FROM INFORMATION_SCHEMA.COLUMNS \
+                     WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} ORDER BY ORDINAL_POSITION",
+                    db::quote_literal(schema),
+                    db::quote_literal(table)
+                );
+                let mut out = Vec::new();
+                for row in self.rows(&sql)? {
+                    let (Some(name), Some(col_type)) = (
+                        row.first().and_then(|v| v.as_deref()),
+                        row.get(1).and_then(|v| v.as_deref()),
+                    ) else {
+                        continue;
+                    };
+                    out.push(Column {
+                        name: name.to_owned(),
+                        kind: talonsearch_mysql_cdc::mysql_kind_by_name(col_type),
+                    });
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    /// On MySQL/MariaDB, `source.where` value predicates on live tables require UTF-8 or ASCII
+    /// character sets (`utf8mb4`, `utf8mb3`, `utf8`, or `ascii`) and cannot target
+    /// `BINARY`/`VARBINARY`/`BLOB` or `ZEROFILL` columns whose SQL text formatting differs from
+    /// binlog decoding.
+    pub(crate) fn unsupported_mysql_where_columns(&self, src: &Source) -> io::Result<Vec<String>> {
+        let Self::Mysql(_) = self else { return Ok(Vec::new()) };
+        let (Some(table_name), Some(pred)) = (&src.table, &src.where_) else {
+            return Ok(Vec::new());
+        };
+        let value_cols: Vec<&str> = pred.value_columns().collect();
+        if value_cols.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (schema, table) = self.table_parts(table_name)?;
+        let sql = format!(
+            "SELECT COLUMN_NAME, COLUMN_TYPE, CHARACTER_SET_NAME FROM INFORMATION_SCHEMA.COLUMNS \
+             WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {}",
+            db::quote_literal(&schema),
+            db::quote_literal(&table)
+        );
+        let mut problems = Vec::new();
+        for row in self.rows(&sql)? {
+            let Some(col) = row.first().and_then(|v| v.as_deref()) else { continue };
+            if !value_cols.iter().any(|c| c.eq_ignore_ascii_case(col)) {
+                continue;
+            }
+            if let Some(col_type) = row.get(1).and_then(|v| v.as_deref()) {
+                if let Some(reason) = talonsearch_mysql_cdc::unsupported_where_column_type(col_type)
+                {
+                    problems.push(format!(
+                        "{schema}.{table}: `where.{col}` has unsupported MySQL {reason} `{col_type}`; `where` value predicates on live MySQL tables cannot use BINARY/VARBINARY/BLOB, ZEROFILL, FLOAT/DOUBLE/REAL, or YEAR columns (use `exists` only, or set `every` to poll instead)"
+                    ));
+                    continue;
+                }
+            }
+            if let Some(cs) = row.get(2).and_then(|v| v.as_deref()) {
+                if !talonsearch_mysql_cdc::is_supported_where_charset(cs) {
+                    problems.push(format!(
+                        "{schema}.{table}: `where.{col}` uses MySQL character set `{cs}`; `where` value predicates on live MySQL tables require UTF-8 or ASCII columns (utf8mb4, utf8mb3, utf8, or ascii), or set `every` to poll instead"
+                    ));
+                }
+            }
+        }
+        Ok(problems)
+    }
+
     /// Fails when a plain `table` source cannot be followed live, reporting all missing server
     /// settings, publication/slot issues, replica identity gaps on the document ID column, and
     /// replication rights up front during `talonsearch check`.
@@ -500,6 +630,7 @@ impl Database {
         let mut problems = self.missing_server_settings(false)?;
         problems.extend(published.problems.iter().cloned());
         problems.extend(self.wrong_slot(src)?);
+        problems.extend(self.unsupported_mysql_where_columns(src)?);
         let tables: Vec<FollowedTable> = self
             .needs(src)?
             .into_iter()
@@ -694,7 +825,7 @@ fn compare(
     Arc::new(move |gate| {
         let run = |engine| db::sync_rows(engine, &l.rows_id, true, gate, &read);
         let res = l.engine().and_then(|engine| run(engine)).and_then(|report| {
-            gate.pass(|| db::save_position(&data_dir, &group, &l, oid))?;
+            gate.pass(|| db::save_position(&data_dir, &group, &l, oid, None))?;
             Ok(report)
         });
         // Until it succeeds, the index may lack what only a comparison finds.
