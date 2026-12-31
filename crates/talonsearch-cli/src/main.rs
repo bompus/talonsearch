@@ -73,14 +73,13 @@ OPTIONS:
   --force                    init: replace an existing config file
                              restore: replace an existing index
                              export: replace an existing file, by one that only you can read
-                             index-site: replace an existing index in --out or file in --ndjson
-  --out <dir>                index-site: directory to write the built search index into
+  --out <dir>                index-site: new directory to write the built search index into
   --base-url <url>           index-site: URL prefix for every page (such as /docs)
   --exclude <path>           index-site: skip a path prefix or glob (repeatable)
   --language <lang>          index-site: stemming language (default: english)
   --sections                 index-site: split pages on h2/h3 headings into sections (default)
   --no-sections              index-site: emit one document per page without section splitting
-  --ndjson <file>            index-site: write extracted documents as NDJSON ('-' for stdout)
+  --ndjson <file>            index-site: write extracted documents as NDJSON to a new file ('-' for stdout)
   --json                     index-site: print extracted documents as a JSON array to stdout
   --keep <n>                 backup: of each index, delete those older than the newest n
   --at <time>                restore: the newest backup up to this time in UTC, such as 2026-12-22
@@ -121,7 +120,7 @@ const EXAMPLES: &[(&str, &str)] = &[
 /// The commands that use each option. The others refuse it.
 const USED_BY: &[(&str, &[&str])] = &[
     ("--url", &["init"]),
-    ("--force", &["init", "restore", "export", "index-site"]),
+    ("--force", &["init", "restore", "export"]),
     ("--out", &["index-site"]),
     ("--base-url", &["index-site"]),
     ("--exclude", &["index-site"]),
@@ -658,7 +657,6 @@ fn cmd_index_site(args: &Args, words: &[String]) -> io::Result<()> {
         exclude: args.exclude.clone(),
         language,
         sections: !args.no_sections,
-        force: args.force,
         ndjson: args.ndjson.clone(),
         json: args.json,
     };
