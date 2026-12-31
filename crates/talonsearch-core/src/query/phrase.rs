@@ -434,6 +434,9 @@ fn run_phrase_pass<const TITLE_ONLY: bool, const SKIP_ALL_TITLE: bool>(
                         };
                         if let Some((in_title, first_body_pos)) = matched {
                             *total_hits += 1;
+                            if *total_hits > start.max_matches {
+                                break;
+                            }
                             if let Some(ref mut acc) = facet_acc {
                                 acc.insert(target);
                             }

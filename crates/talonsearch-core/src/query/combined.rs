@@ -1336,6 +1336,9 @@ pub(super) fn search_segment(
                 return;
             }
             total += 1;
+            if total > start.max_matches {
+                return;
+            }
             if let Some(matched) = &mut matched {
                 matched.insert(doc);
             }
@@ -1348,6 +1351,9 @@ pub(super) fn search_segment(
             }
         },
     );
+    if total > start.max_matches {
+        return (Vec::new(), total);
+    }
     let matched = matched.map(DocCollector::into_bitmap);
     let docs = match &matched {
         Some(matched) if !by_score => {
@@ -1371,6 +1377,7 @@ pub(super) fn search_memory(
     exclude: L0Exclude<'_>,
     sort_by: SortBy,
     limit: usize,
+    max_matches: u64,
     facets_out: Option<&mut L0Counts>,
 ) -> (Vec<L0Hit>, u64) {
     let tables = l0.read();
@@ -1378,6 +1385,9 @@ pub(super) fn search_memory(
     let (mut page, mut total) = (Page::new(sort_by, limit, &ticks), 0);
     let mut facets = facets_out.as_deref().map(FacetCounter::new);
     for table in tables.iter() {
+        if total > max_matches {
+            break;
+        }
         let Some(hi) = (table.docs.len() as u32).checked_sub(1) else { continue };
         let wanted = Wanted::new(table, &ticks, filter, exclude, FieldMask::All, None);
         let (mut root, _) = open_plan(plan, &|_| true, &mut |part| open_in_memory(table, part));
@@ -1388,10 +1398,13 @@ pub(super) fn search_memory(
             |from, last| SlotSet::range(from & WINDOW_LAST, last & WINDOW_LAST),
             || 0.0,
             |place, sum| {
-                if !wanted.allows(place) {
+                if total > max_matches || !wanted.allows(place) {
                     return;
                 }
                 total += 1;
+                if total > max_matches {
+                    return;
+                }
                 let doc = &table.docs[place as usize].doc;
                 if let Some(facets) = &mut facets {
                     facets.add(doc, table.base + place);
@@ -1399,6 +1412,9 @@ pub(super) fn search_memory(
                 page.offer(table, place, from_whole_score(sum), None);
             },
         );
+    }
+    if total > max_matches {
+        return (Vec::new(), total);
     }
     if let (Some(out), Some(facets)) = (facets_out, facets) {
         facets.finish(out, &ticks);
@@ -1436,7 +1452,8 @@ pub(super) fn left_out(
                 return RoaringBitmap::new();
             }
             let ticks = &Ticks::new(clock);
-            let (start, mut left) = (Cutoff { at_start: 0.0, live: None, ticks }, None);
+            let (start, mut left) =
+                (Cutoff { at_start: 0.0, live: None, ticks, max_matches: u64::MAX }, None);
             let all = SegmentTombstones::default();
             search_segment(
                 seg,
@@ -1468,7 +1485,8 @@ pub(super) fn left_out(
     let mut in_memory: FxHashSet<u32> = l0.read().iter().flat_map(of_table).collect();
     let (filter, nothing) = (FilterSpec::default(), L0Exclude::Stems(&[]));
     let most = in_memory.len().max(1);
-    let (left, _) = search_memory(l0, clock, &plan, &filter, nothing, SortBy::IdAsc, most, None);
+    let (left, _) =
+        search_memory(l0, clock, &plan, &filter, nothing, SortBy::IdAsc, most, u64::MAX, None);
     for hit in left {
         in_memory.remove(&hit.slot);
     }

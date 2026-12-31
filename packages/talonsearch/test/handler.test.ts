@@ -1721,5 +1721,48 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     const emptyGetBody = (await emptyGet.json()) as SearchResponse;
     expect(emptyGetBody.total_hits).toBe(2);
     expect(emptyGetBody.hits[0]?.group_total).toBeUndefined();
+
+    // When `group_by` is a configured filter field name, `group_limit` is still validated unless
+    // `group_limit` is also a filter field.
+    const seenFilters: Record<string, unknown>[] = [];
+    const shadowedHandler = createTalonHandler(
+      {
+        search(_q, opts) {
+          seenFilters.push({ ...(opts?.filter as Record<string, unknown>) });
+          return { hits: [], total_hits: 0, total_hits_exact: true, took_ms: 0 };
+        },
+      },
+      { filterFields: ["group_by"] },
+    );
+    expect(
+      (await shadowedHandler(new Request("http://localhost/search?q=paid&group_by=law"))).status,
+    ).toBe(200);
+    expect(seenFilters[0]).toEqual({ group_by: "law" });
+
+    for (const url of [
+      "http://localhost/search?q=paid&group_by=law&group_limit=2",
+      "http://localhost/search?q=paid&group_limit=11",
+    ]) {
+      const bad = await shadowedHandler(new Request(url));
+      expect(bad.status).toBe(400);
+      expect(await bad.json()).toMatchObject({ code: "invalid_param" });
+    }
+
+    // When both `group_by` and `group_limit` are filter fields, both pass through as filters.
+    const bothFilters: Record<string, unknown>[] = [];
+    const bothShadowed = createTalonHandler(
+      {
+        search(_q, opts) {
+          bothFilters.push({ ...(opts?.filter as Record<string, unknown>) });
+          return { hits: [], total_hits: 0, total_hits_exact: true, took_ms: 0 };
+        },
+      },
+      { filterFields: ["group_by", "group_limit"] },
+    );
+    expect(
+      (await bothShadowed(new Request("http://localhost/search?q=paid&group_by=law&group_limit=2")))
+        .status,
+    ).toBe(200);
+    expect(bothFilters[0]).toEqual({ group_by: "law", group_limit: "2" });
   });
 });

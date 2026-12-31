@@ -1144,18 +1144,26 @@ pub(super) struct Cutoff<'a> {
     pub live: Option<&'a SharedBest>,
     /// Every loop of a scorer asks for the score to beat, or ticks itself.
     pub ticks: &'a Ticks<'a>,
+    /// Maximum matches a grouped search may collect in this segment before stopping (`u64::MAX`
+    /// when ungrouped).
+    pub max_matches: u64,
 }
 
 impl Cutoff<'_> {
     /// With no score to beat.
     pub(super) const fn open(self) -> Self {
-        Self { at_start: 0.0, live: None, ticks: self.ticks }
+        Self { at_start: 0.0, live: None, ticks: self.ticks, max_matches: self.max_matches }
     }
 
     /// The same cutoff for a segment with at most this many docs to look at.
     pub(super) fn for_docs(self, docs: u64) -> Self {
         if docs < FEW_DOCS {
-            Self { at_start: self.score(), live: None, ticks: self.ticks }
+            Self {
+                at_start: self.score(),
+                live: None,
+                ticks: self.ticks,
+                max_matches: self.max_matches,
+            }
         } else {
             self
         }

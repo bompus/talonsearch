@@ -1822,6 +1822,7 @@ impl L0Memtable {
         total_corpus_docs: u32,
         sort_by: SortBy,
         limit: usize,
+        max_matches: u64,
         facets_out: Option<&mut L0Counts>,
         typed: Option<&TypedWords>,
     ) -> (Vec<L0Hit>, u64) {
@@ -1834,6 +1835,9 @@ impl L0Memtable {
         let (mut page, mut total) = (Page::new(sort_by, limit, &ticks), 0u64);
         let mut facets = facets_out.as_deref().map(FacetCounter::new);
         for part in parts.iter() {
+            if total > max_matches {
+                break;
+            }
             let wanted = Wanted::new(part, &ticks, filter, exclude, field_mask, field_weights);
             let list = |(i, stem): (usize, &String)| {
                 let list = part.postings.get(stem)?;
@@ -1858,11 +1862,14 @@ impl L0Memtable {
             let near = 0.85 * lists.iter().map(|(_, idf)| idf).sum::<f32>();
             let can_prox = do_prox && lists.len() == stems.len();
             let mut positions: Vec<&[u32]> = Vec::new();
-            let mut hit = |place: u32, mut score: f32, matched: usize| {
+            let mut hit = |place: u32, mut score: f32, matched: usize| -> bool {
                 if require_all && matched < stems.len() {
-                    return;
+                    return true;
                 }
                 total += 1;
+                if total > max_matches {
+                    return false;
+                }
                 let doc = &part.docs[place as usize].doc;
                 if let Some(facets) = &mut facets {
                     facets.add(doc, part.base + place);
@@ -1890,11 +1897,14 @@ impl L0Memtable {
                     }
                 }
                 page.offer(part, place, score, None);
+                true
             };
             if let [(list, idf)] = lists[..] {
                 for &p in list {
                     if let Some(score) = wanted.score(p, idf) {
-                        hit(p.local_idx(), score, 1);
+                        if !hit(p.local_idx(), score, 1) {
+                            return (Vec::new(), total);
+                        }
                     }
                 }
                 continue;
@@ -1908,7 +1918,9 @@ impl L0Memtable {
                 // Keeps the order of the words, because the last bits of a sum depend on it.
                 crate::sort::stable_by(&mut found, |a, b| a.0.cmp(&b.0));
                 for of_doc in found.chunk_by(|a, b| a.0 == b.0) {
-                    hit(of_doc[0].0, of_doc.iter().map(|f| f.1).sum(), of_doc.len());
+                    if !hit(of_doc[0].0, of_doc.iter().map(|f| f.1).sum(), of_doc.len()) {
+                        return (Vec::new(), total);
+                    }
                 }
                 continue;
             }
@@ -1924,8 +1936,19 @@ impl L0Memtable {
                         }
                     }
                 }
-                window.drain(|slot, score, matched, _| hit(base + slot, score, matched as usize));
+                let mut exceeded = false;
+                window.drain(|slot, score, matched, _| {
+                    if !exceeded && !hit(base + slot, score, matched as usize) {
+                        exceeded = true;
+                    }
+                });
+                if exceeded {
+                    return (Vec::new(), total);
+                }
             }
+        }
+        if total > max_matches {
+            return (Vec::new(), total);
         }
         if let (Some(out), Some(facets)) = (facets_out, facets) {
             facets.finish(out, &ticks);
@@ -1952,6 +1975,7 @@ impl L0Memtable {
         total_corpus_docs: u32,
         sort_by: SortBy,
         limit: usize,
+        max_matches: u64,
         facets_out: Option<&mut L0Counts>,
         typed: Option<&TypedWords>,
     ) -> (Vec<L0Hit>, u64) {
@@ -2015,6 +2039,9 @@ impl L0Memtable {
                     let (matched, score) = std::mem::take(sum);
                     if matched == groups.len() {
                         total += 1;
+                        if total > max_matches {
+                            return (Vec::new(), total);
+                        }
                         let doc = &part.docs[place as usize].doc;
                         if let Some(facets) = &mut facets {
                             facets.add(doc, part.base + place);
@@ -2062,6 +2089,7 @@ impl L0Memtable {
         total_corpus_docs: u32,
         sort_by: SortBy,
         limit: usize,
+        max_matches: u64,
         facets_out: Option<&mut L0Counts>,
     ) -> (Vec<L0Hit>, u64) {
         if self.is_empty() || stems.is_empty() {
@@ -2148,6 +2176,9 @@ impl L0Memtable {
                     };
                     if let Some((in_title, first_body_pos)) = found {
                         total += 1;
+                        if total > max_matches {
+                            return (Vec::new(), total);
+                        }
                         let doc = &guard.docs[target as usize].doc;
                         if let Some(facets) = &mut facets {
                             facets.add(doc, guard.base + target);
@@ -2164,6 +2195,7 @@ impl L0Memtable {
         (page.finish(), total)
     }
 
+    #[expect(clippy::too_many_arguments, reason = "L0 match-all scorer with cap and facets")]
     pub(crate) fn search_match_all(
         &self,
         clock: &Clock,
@@ -2171,6 +2203,7 @@ impl L0Memtable {
         exclude: L0Exclude<'_>,
         sort_by: SortBy,
         limit: usize,
+        max_matches: u64,
         facets_out: Option<&mut L0Counts>,
     ) -> (Vec<L0Hit>, u64) {
         if self.is_empty() {
@@ -2187,6 +2220,9 @@ impl L0Memtable {
                 ticks.turn(place as usize);
                 if wanted.allows(place) {
                     total += 1;
+                    if total > max_matches {
+                        return (Vec::new(), total);
+                    }
                     if let Some(facets) = &mut facets {
                         facets.add(&entry.doc, part.base + place);
                     }
@@ -2471,6 +2507,8 @@ impl<'t, 'a> Page<'t, 'a> {
             self.hits.reserve(16);
         }
         self.hits.push(hit);
+        #[cfg(test)]
+        L0_PAGE_HIGH_WATER.set(L0_PAGE_HIGH_WATER.get().max(self.hits.len()));
         if self.hits.len() >= self.limit.saturating_mul(2).max(64) {
             self.cut();
             self.last = if self.hits.len() > crate::clock::LONG {
@@ -2522,6 +2560,23 @@ pub struct L0Counts {
     pub slots: Option<Vec<u32>>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static L0_SLOTS_HIGH_WATER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static L0_PAGE_HIGH_WATER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_l0_high_water() {
+    L0_SLOTS_HIGH_WATER.set(0);
+    L0_PAGE_HIGH_WATER.set(0);
+}
+
+#[cfg(test)]
+pub(crate) fn l0_high_water() -> (usize, usize) {
+    (L0_SLOTS_HIGH_WATER.get(), L0_PAGE_HIGH_WATER.get())
+}
+
 /// Counts the documents of each value that a search can be narrowed to.
 #[derive(Default)]
 pub(crate) struct FacetCounter<'a> {
@@ -2542,6 +2597,8 @@ impl<'a> FacetCounter<'a> {
     pub(crate) fn add(&mut self, doc: &'a DocInput, slot: u32) {
         if let Some(slots) = &mut self.slots {
             slots.push(slot);
+            #[cfg(test)]
+            L0_SLOTS_HIGH_WATER.set(L0_SLOTS_HIGH_WATER.get().max(slots.len()));
         }
         if self.built_in {
             *self.tenants.entry(doc.tenant_id).or_default() += 1;
