@@ -1882,6 +1882,33 @@ components:
           type: integer
           minimum: 0
           description: Number of immutable segments on disk.
+        writer_health:
+          $ref: "#/components/schemas/WriterHealth"
+
+    WriterHealth:
+      type: object
+      additionalProperties: false
+      required: [state, heartbeat_ms, last_sync_ms, source_lsn]
+      description: |
+        Live process-session writer health and staleness metadata published to `state.shm`
+        (omitted when no writer has published health metadata).
+      properties:
+        state:
+          type: string
+          enum: [unknown, ready, filling, stale]
+          description: Current lifecycle state reported by the single writer.
+        heartbeat_ms:
+          type: integer
+          minimum: 0
+          description: Unix epoch milliseconds when the writer last updated health or sent a heartbeat.
+        last_sync_ms:
+          type: integer
+          minimum: 0
+          description: Unix epoch milliseconds when the current writer session last completed a fill, comparison, timer sync, or applied CDC write (`0` before the first sync in this session).
+        source_lsn:
+          type: string
+          pattern: "^[0-9]+$"
+          description: Monotonic source LSN or replication cursor encoded as a decimal string (`"0"` when unset, on timer sources, or during a refill) to preserve exact 64-bit precision in JSON.
 
     DefaultOperator:
       type: string

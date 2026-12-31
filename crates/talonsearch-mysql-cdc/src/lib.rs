@@ -13,6 +13,7 @@ use std::borrow::Cow;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use talonsearch_cdc_common::followed::{FollowedColumn, FollowedQuery, ReadRows};
@@ -176,6 +177,7 @@ pub struct MysqlCdcProcessor {
     file_time: Option<u32>,
     current_gtid: Option<String>,
     pub(crate) heartbeat_every: Duration,
+    health_pubs: AtomicU64,
     pub stats: CdcStats,
 }
 
@@ -219,8 +221,13 @@ impl MysqlCdcProcessor {
             file_time: None,
             current_gtid,
             heartbeat_every: HEARTBEAT_EVERY,
+            health_pubs: AtomicU64::new(0),
             stats: CdcStats::default(),
         })
+    }
+
+    pub(crate) fn health_publications(&self) -> u64 {
+        self.health_pubs.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -264,6 +271,7 @@ impl MysqlCdcProcessor {
         for engine in self.targets.engines() {
             engine.record_stream_health(true, WriterHealthState::Ready, now, sync_completed, lsn);
         }
+        self.health_pubs.fetch_add(1, Ordering::Relaxed);
     }
 
     fn note_rows<'a>(&mut self, table_id: u64, rows: impl Iterator<Item = &'a Vec<RowValue>>) {

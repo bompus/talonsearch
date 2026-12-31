@@ -25,11 +25,9 @@ use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use talonsearch_core::own_file::create_anew;
-use talonsearch_core::shm::ShmReader;
 use talonsearch_core::{
     default_threads, now_unix_ms, DocInput, DocMapper, DocRef, FramePacker, IdsRequest, Mapped,
-    ParsedSearchRequest, StoredDocs, SyncReport, TalonEngine, Upgrade, WriterHealth,
-    WriterHealthState,
+    ParsedSearchRequest, StoredDocs, SyncReport, TalonEngine, Upgrade, WriterHealthState,
 };
 use talonsearchd::{ManagedIndex, ServerOptions};
 
@@ -1133,6 +1131,7 @@ struct ToUpgrade {
     name: String,
     dir: PathBuf,
     rows_id: String,
+    comparison_stale: bool,
     engine: Arc<OnceLock<Arc<TalonEngine>>>,
     /// Of the index, so that no command changes it meanwhile.
     _lock: fs::File,
@@ -1150,25 +1149,29 @@ impl ToUpgrade {
             io::Error::new(e.kind(), why)
         })?;
         engine.write_from(&self.rows_id);
-        publish_initial_health(&engine, &self.rows_id, None);
+        publish_initial_health(&engine, &self.rows_id, self.comparison_stale);
         let _ = self.engine.set(Arc::new(engine));
         Ok(())
     }
 }
 
-/// Publishes initial health metadata for a source-backed index on `serve` startup.
-/// Restores `restored` (`last_sync_ms`, `source_lsn`) only when the caller verified it belongs
-/// to the configured CDC source and replication group; timer sources always pass `None` (`source_lsn = 0`).
-fn publish_initial_health(engine: &TalonEngine, rows_id: &str, restored: Option<WriterHealth>) {
+/// Publishes initial live-session health metadata for a source-backed index on `serve` startup.
+/// `state.shm` writer health is live process-session metadata: `last_sync_ms` and `source_lsn`
+/// start at `0` on restart until the writer establishes its stream or completes a sync/fill.
+/// If a followed-query comparison failed before restart (`comparison_stale`), the writer marks
+/// comparison staleness sticky so stream acceptance keeps reporting `stale` until reconciliation
+/// succeeds.
+fn publish_initial_health(engine: &TalonEngine, rows_id: &str, comparison_stale: bool) {
     let now = now_unix_ms();
-    let is_complete = engine.is_complete(rows_id);
-    let state = if is_complete { WriterHealthState::Stale } else { WriterHealthState::Filling };
-    let (last_sync_ms, source_lsn) = if is_complete {
-        restored.map_or((0, 0), |h| (h.last_sync_ms, h.source_lsn))
+    let state = if engine.is_complete(rows_id) {
+        WriterHealthState::Stale
     } else {
-        (0, 0)
+        WriterHealthState::Filling
     };
-    engine.set_writer_health(state, now, last_sync_ms, source_lsn);
+    engine.record_stream_health(false, state, now, false, None);
+    if comparison_stale {
+        engine.record_comparison_health(false, now);
+    }
 }
 
 fn cmd_serve(cfg: &Config) -> io::Result<()> {
@@ -1192,11 +1195,6 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
         }
         let lock = cfg.lock(idx).map_err(|e| at(idx, &e))?;
         let is_outdated = cfg.is_outdated(idx, &lock).map_err(|e| at(idx, &e))?;
-        let prior_health = idx
-            .source
-            .as_ref()
-            .and_then(|_| ShmReader::open(&cfg.dir_of(idx).join("state.shm")).ok())
-            .and_then(|shm| shm.writer_health());
         let engine = Arc::new(OnceLock::new());
         let eng = if is_outdated { None } else { Some(cfg.open_locked(idx, &lock)?) };
         let Some(src) = &idx.source else {
@@ -1211,6 +1209,8 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
         // Either an index of a group, or one that is read again on a timer.
         let turn = group.clone().unwrap_or_else(|| format!("polled {}", idx.name));
         let rows_id = db.rows_id(src);
+        let comparison_stale =
+            src.follow.is_some() && db::has_comparison_stale(&cfg.data_dir, &idx.name, &rows_id);
         let stale = Arc::new(AtomicBool::new(true));
         let item = LiveIndex {
             name: idx.name.clone(),
@@ -1220,15 +1220,11 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
             publication: db.publication(src).to_owned(),
             stale: Arc::clone(&stale),
             stream_stale: Arc::new(AtomicBool::new(true)),
-            comparison_stale: Arc::new(AtomicBool::new(false)),
+            comparison_stale: Arc::new(AtomicBool::new(comparison_stale)),
         };
         if let Some(eng) = eng {
             eng.write_from(&rows_id);
-            let restored = group
-                .as_deref()
-                .filter(|g| db::is_up_to_date(&cfg.data_dir, g, &item, None))
-                .and(prior_health);
-            publish_initial_health(&eng, &rows_id, restored);
+            publish_initial_health(&eng, &rows_id, comparison_stale);
             let _ = engine.set(Arc::new(eng));
             locks.push(Arc::new(lock));
         } else {
@@ -1236,6 +1232,7 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
                 name: idx.name.clone(),
                 dir: cfg.dir_of(idx),
                 rows_id: rows_id.clone(),
+                comparison_stale,
                 engine: Arc::clone(&engine),
                 _lock: lock,
             });
@@ -1646,9 +1643,9 @@ mod tests {
         assert_eq!(ordinary.writer_health(), None);
         drop(ordinary);
 
-        // Reopening as a timer source does not restore CDC cursor and publishes Ready with source_lsn == 0.
+        // Restarting serve never restores stale session progress: starts at (0, 0) until stream/sync confirms.
         let eng = Arc::new(TalonEngine::open(&dir).unwrap());
-        publish_initial_health(&eng, "rows_a", None);
+        publish_initial_health(&eng, "rows_a", false);
         let init = eng.writer_health().unwrap();
         assert_eq!(init.state, WriterHealthState::Stale);
         assert_eq!(init.source_lsn, 0);
@@ -1678,5 +1675,64 @@ mod tests {
 
         drop((item, eng));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn restarting_after_failed_comparison_stays_stale_through_stream_acceptance_until_reconciled() {
+        use std::sync::atomic::Ordering;
+
+        let root =
+            std::env::temp_dir().join(format!("talon_cli_cmp_restart_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let idx_dir = root.join("q");
+        let eng =
+            TalonEngine::create_empty(&idx_dir, talonsearch_core::IndexSchema::default()).unwrap();
+        eng.mark_complete("rows_q").unwrap();
+        db::mark_comparison_stale_file(&root, "q", "rows_q").unwrap();
+        drop(eng);
+
+        // Simulate a fresh serve restart reading the persisted comparison-stale marker.
+        let eng = Arc::new(TalonEngine::open(&idx_dir).unwrap());
+        let comparison_stale = db::has_comparison_stale(&root, "q", "rows_q");
+        assert!(comparison_stale);
+        let stale = Arc::new(AtomicBool::new(true));
+        let src: Source = serde_json::from_value(
+            json!({"url": "postgres://u@127.0.0.1:1/d", "query": "SELECT 1", "follow": {"t": "id"}}),
+        )
+        .unwrap();
+        let item = LiveIndex {
+            name: "q".into(),
+            source: src,
+            engine: Arc::new(OnceLock::from(Arc::clone(&eng))),
+            rows_id: "rows_q".into(),
+            publication: String::new(),
+            stale: Arc::clone(&stale),
+            stream_stale: Arc::new(AtomicBool::new(true)),
+            comparison_stale: Arc::new(AtomicBool::new(comparison_stale)),
+        };
+        publish_initial_health(&eng, "rows_q", comparison_stale);
+
+        // Stream acceptance clears stream_stale, but BOTH state.shm and HTTP stale remain stale.
+        eng.record_stream_health(true, WriterHealthState::Ready, now_unix_ms(), false, Some(0x400));
+        item.mark_stream_ready();
+        let after_accept = eng.writer_health().unwrap();
+        assert_eq!(after_accept.state, WriterHealthState::Stale);
+        assert_eq!(after_accept.source_lsn, 0x400);
+        assert!(
+            stale.load(Ordering::Relaxed),
+            "HTTP health must stay stale until comparison succeeds"
+        );
+
+        // Once reconciliation succeeds, the marker is removed and both shared-memory and HTTP health turn ready.
+        db::clear_comparison_stale_file(&root, "q").unwrap();
+        item.publish_comparison_health(true);
+        assert!(!db::has_comparison_stale(&root, "q", "rows_q"));
+        let after_cmp = eng.writer_health().unwrap();
+        assert_eq!(after_cmp.state, WriterHealthState::Ready);
+        assert!(after_cmp.last_sync_ms > 0);
+        assert!(!stale.load(Ordering::Relaxed));
+
+        drop((item, eng));
+        fs::remove_dir_all(&root).unwrap();
     }
 }

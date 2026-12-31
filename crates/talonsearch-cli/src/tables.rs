@@ -667,6 +667,11 @@ pub(crate) fn followed_query(
     let age = compared.ok().and_then(|at| SystemTime::now().duration_since(at).ok());
     let (of, source, mapper) = (db.clone(), l.source.clone(), Arc::clone(l.engine()?.mapper()));
     let read = move |on_doc: &mut db::OnDoc<'_>| of.read_docs(&source, &mapper, None, on_doc);
+    let compare_in = if db::has_comparison_stale(data_dir, &l.name, &l.rows_id) {
+        Duration::ZERO
+    } else {
+        every.saturating_sub(age.unwrap_or_default())
+    };
     Ok(FollowedQuery {
         engine: Arc::clone(l.engine()?),
         query: db.query_of(&l.source)?,
@@ -674,7 +679,7 @@ pub(crate) fn followed_query(
         tables: db.followed(&l.source)?,
         compare: compare(db.clone(), l.clone(), data_dir.to_owned(), group.to_owned(), oid, read),
         compare_every: every,
-        compare_in: every.saturating_sub(age.unwrap_or_default()),
+        compare_in,
     })
 }
 
@@ -694,7 +699,13 @@ fn compare(
         });
         // Until it succeeds, the index may lack what only a comparison finds.
         gate.pass(|| {
-            l.publish_comparison_health(res.is_ok());
+            if res.is_ok() {
+                let _ = db::clear_comparison_stale_file(&data_dir, &l.name);
+                l.publish_comparison_health(true);
+            } else {
+                let _ = db::mark_comparison_stale_file(&data_dir, &l.name, &l.rows_id);
+                l.publish_comparison_health(false);
+            }
             Ok(())
         })?;
         match res {

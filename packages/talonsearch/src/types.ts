@@ -583,14 +583,14 @@ export interface SegmentMeta {
 /** Lifecycle state published by a single writer into `state.shm`. */
 export type WriterHealthState = "unknown" | "ready" | "filling" | "stale";
 
-/** Live writer health/staleness metadata read from `state.shm` without HTTP or sockets. */
+/** Live process-session writer health/staleness metadata read from `state.shm` without HTTP or sockets. */
 export interface WriterHealth {
   state: WriterHealthState;
   /** Unix epoch milliseconds when the writer last updated health or sent a heartbeat. */
   heartbeat_ms: number;
-  /** Unix epoch milliseconds when the last CDC commit, timer sync, or write completed (`0` if none yet). */
+  /** Unix epoch milliseconds when the current writer session last completed a fill, comparison, timer sync, or applied CDC write (`0` before the first sync in this session). */
   last_sync_ms: number;
-  /** Monotonic source LSN or replication cursor as a decimal string (`"0"` when unset) to avoid JS `> 2^53` rounding. */
+  /** Monotonic source LSN or replication cursor as a decimal string (`"0"` when unset, on timer sources, or during a refill) to avoid JS `> 2^53` rounding. */
   source_lsn: string;
 }
 

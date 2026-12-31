@@ -1937,6 +1937,27 @@ mod tests {
             body.extend_from_slice(pgoutput_msg);
             pg_frame(b'd', &body)
         }
+        fn accept_within(
+            listener: &std::net::TcpListener,
+            timeout: Duration,
+        ) -> Option<std::net::TcpStream> {
+            let _ = listener.set_nonblocking(true);
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(timeout));
+                        return Some(stream);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return None,
+                }
+            }
+            None
+        }
         let read_startup = |client: &mut std::net::TcpStream| -> io::Result<()> {
             let mut len = [0; 4];
             client.read_exact(&mut len)?;
@@ -1959,9 +1980,7 @@ mod tests {
         let (send_commit, wait_commit) = mpsc::channel();
 
         let srv = std::thread::spawn(move || {
-            let _ = listener.set_nonblocking(false);
-            let Ok((mut repl, _)) = listener.accept() else { return };
-            let _ = repl.set_read_timeout(Some(Duration::from_secs(5)));
+            let Some(mut repl) = accept_within(&listener, Duration::from_secs(5)) else { return };
             if read_startup(&mut repl).is_err() {
                 return;
             }
@@ -1983,8 +2002,7 @@ mod tests {
                 return;
             }
 
-            let Ok((mut check, _)) = listener.accept() else { return };
-            let _ = check.set_read_timeout(Some(Duration::from_secs(5)));
+            let Some(mut check) = accept_within(&listener, Duration::from_secs(5)) else { return };
             let check_srv = std::thread::spawn(move || {
                 if read_startup(&mut check).is_err() {
                     return;

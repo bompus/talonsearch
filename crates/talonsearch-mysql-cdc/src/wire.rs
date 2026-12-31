@@ -1104,6 +1104,7 @@ fn run_replication_session(
         match pkt[0] {
             0x00 => {
                 let before = processor.stats.commits;
+                let before_pub = processor.health_publications();
                 processor.apply_raw_event(&pkt[1..])?;
                 let commits = processor.stats.commits;
                 if !accepted && processor.knows_file() {
@@ -1111,7 +1112,7 @@ fn run_replication_session(
                     processor.publish_health(false);
                     last_heartbeat = Instant::now();
                     on_stream();
-                } else if accepted && commits > before {
+                } else if accepted && processor.health_publications() > before_pub {
                     last_heartbeat = Instant::now();
                 } else if accepted && last_heartbeat.elapsed() >= processor.heartbeat_every {
                     processor.publish_health(false);
@@ -1765,6 +1766,323 @@ mod tests {
             let h = reader.writer_health().unwrap();
             assert_eq!(h.state, WriterHealthState::Ready);
             assert_eq!(h.last_sync_ms, seeded_sync, "stream acceptance must preserve last_sync_ms");
+            let _ = accepted_tx.send(h.heartbeat_ms);
+        };
+        run_replication_stream(&cfg, &mut proc, &mut on_stream).unwrap();
+        obs.join().unwrap();
+        srv.join().unwrap();
+
+        drop((proc, reader, eng));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deferred_commits_during_owed_comparison_still_advance_heartbeat() {
+        use std::sync::{mpsc, Mutex};
+        use talonsearch_cdc_common::followed::{Dialect, FollowedQuery, FollowedTable};
+        use talonsearch_core::WriterHealthState;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (cmp_started_tx, cmp_started_rx) = mpsc::channel();
+        let (allow_cmp_done_tx, allow_cmp_done_rx) = mpsc::channel();
+        let allow_cmp_done_rx = Mutex::new(allow_cmp_done_rx);
+        let (allow_eof_tx, allow_eof_rx) = mpsc::channel();
+
+        let srv = std::thread::spawn(move || {
+            let send_handshake = |sock: &mut TcpStream| -> bool {
+                let mut hs = Vec::new();
+                hs.push(10);
+                hs.extend_from_slice(b"11.4.0-MariaDB\0");
+                hs.extend_from_slice(&1u32.to_le_bytes());
+                hs.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+                hs.push(0);
+                hs.extend_from_slice(&0xF7FFu16.to_le_bytes());
+                hs.push(45);
+                hs.extend_from_slice(&2u16.to_le_bytes());
+                hs.extend_from_slice(&0x8100u16.to_le_bytes());
+                hs.push(21);
+                hs.extend_from_slice(&[0u8; 10]);
+                hs.extend_from_slice(&[9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 0]);
+                hs.extend_from_slice(b"mysql_native_password\0");
+                write_pkt(sock, 0, &hs);
+                let _ = read_pkt(sock);
+                write_pkt(sock, 2, &[0x00, 0, 0, 2, 0, 0, 0]);
+                true
+            };
+            let (mut sock, _) = listener.accept().unwrap();
+            send_handshake(&mut sock);
+
+            // Handle any helper Rows connection (e.g. wait_until_visible) concurrently.
+            let helper = std::thread::spawn(move || {
+                let _ = listener.set_nonblocking(true);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    match listener.accept() {
+                        Ok((mut hs_sock, _)) => {
+                            let _ = hs_sock.set_nonblocking(false);
+                            let _ = hs_sock.set_read_timeout(Some(Duration::from_secs(2)));
+                            send_handshake(&mut hs_sock);
+                            loop {
+                                let mut hdr = [0u8; 4];
+                                if hs_sock.read_exact(&mut hdr).is_err() {
+                                    break;
+                                }
+                                let len = u32::from(hdr[0])
+                                    | (u32::from(hdr[1]) << 8)
+                                    | (u32::from(hdr[2]) << 16);
+                                let mut payload = vec![0u8; len as usize];
+                                if hs_sock.read_exact(&mut payload).is_err() {
+                                    break;
+                                }
+                                if payload.first() == Some(&COM_QUERY) {
+                                    let sql = std::str::from_utf8(&payload[1..]).unwrap_or("");
+                                    if sql.contains("binlog_snapshot_") {
+                                        write_pkt(&mut hs_sock, 1, &[2]);
+                                        write_pkt(
+                                            &mut hs_sock,
+                                            2,
+                                            b"\x03def\0\0\0\x0dVariable_name\0\x0c\x21\0\x10\0\0\0\xfd\0\0\0\0\0",
+                                        );
+                                        write_pkt(
+                                            &mut hs_sock,
+                                            3,
+                                            b"\x03def\0\0\0\x05Value\0\x0c\x21\0\x10\0\0\0\xfd\0\0\0\0\0",
+                                        );
+                                        let row = |k: &str, v: &str| {
+                                            let mut r = Vec::new();
+                                            r.push(k.len() as u8);
+                                            r.extend_from_slice(k.as_bytes());
+                                            r.push(v.len() as u8);
+                                            r.extend_from_slice(v.as_bytes());
+                                            r
+                                        };
+                                        write_pkt(
+                                            &mut hs_sock,
+                                            4,
+                                            &row("binlog_snapshot_file", "mariadb-bin.000007"),
+                                        );
+                                        write_pkt(
+                                            &mut hs_sock,
+                                            5,
+                                            &row("binlog_snapshot_position", "999999"),
+                                        );
+                                        write_pkt(&mut hs_sock, 6, &[0xFE, 0, 0, 2, 0, 0, 0]);
+                                    } else if sql.contains("MASTER STATUS")
+                                        || sql.contains("BINARY LOG STATUS")
+                                    {
+                                        write_pkt(&mut hs_sock, 1, &[2]);
+                                        write_pkt(
+                                            &mut hs_sock,
+                                            2,
+                                            b"\x03def\0\0\0\x04File\0\x0c\x21\0\x10\0\0\0\xfd\0\0\0\0\0",
+                                        );
+                                        write_pkt(
+                                            &mut hs_sock,
+                                            3,
+                                            b"\x03def\0\0\0\x08Position\0\x0c\x21\0\x10\0\0\0\xfd\0\0\0\0\0",
+                                        );
+                                        let mut row = Vec::new();
+                                        let f = b"mariadb-bin.000007";
+                                        row.push(f.len() as u8);
+                                        row.extend_from_slice(f);
+                                        let p = b"999999";
+                                        row.push(p.len() as u8);
+                                        row.extend_from_slice(p);
+                                        write_pkt(&mut hs_sock, 4, &row);
+                                        write_pkt(&mut hs_sock, 5, &[0xFE, 0, 0, 2, 0, 0, 0]);
+                                    } else {
+                                        write_pkt(&mut hs_sock, 1, &[0x00, 0, 0, 2, 0, 0, 0]);
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            loop {
+                let (pkt, _) = read_pkt(&mut sock);
+                match pkt[0] {
+                    COM_QUERY => {
+                        let sql = std::str::from_utf8(&pkt[1..]).unwrap_or("");
+                        if sql.contains("binlog_format") {
+                            write_pkt(&mut sock, 1, &[2]);
+                            write_pkt(
+                                &mut sock,
+                                2,
+                                b"\x03def\0\0\0\x01a\0\x0c\x21\0\x10\0\0\0\xfd\0\0\0\0\0",
+                            );
+                            write_pkt(
+                                &mut sock,
+                                3,
+                                b"\x03def\0\0\0\x01b\0\x0c\x21\0\x10\0\0\0\xfd\0\0\0\0\0",
+                            );
+                            write_pkt(&mut sock, 4, b"\x03ROW\x04FULL");
+                            write_pkt(&mut sock, 5, &[0xFE, 0, 0, 2, 0, 0, 0]);
+                        } else if sql.contains("INFORMATION_SCHEMA.COLUMNS") {
+                            write_pkt(&mut sock, 1, &[3]);
+                            write_pkt(
+                                &mut sock,
+                                2,
+                                b"\x03def\0\0\0\x01a\0\x0c\x21\0\x10\0\0\0\xfd\0\0\0\0\0",
+                            );
+                            write_pkt(
+                                &mut sock,
+                                3,
+                                b"\x03def\0\0\0\x01b\0\x0c\x21\0\x10\0\0\0\xfd\0\0\0\0\0",
+                            );
+                            write_pkt(
+                                &mut sock,
+                                4,
+                                b"\x03def\0\0\0\x01c\0\x0c\x21\0\x10\0\0\0\xfd\0\0\0\0\0",
+                            );
+                            let row = |a: &str, b: &str, c: &str| {
+                                let mut r = Vec::new();
+                                for s in [a, b, c] {
+                                    r.push(s.len() as u8);
+                                    r.extend_from_slice(s.as_bytes());
+                                }
+                                r
+                            };
+                            write_pkt(&mut sock, 5, &row("id", "int unsigned", "utf8mb4"));
+                            write_pkt(&mut sock, 6, &[0xFE, 0, 0, 2, 0, 0, 0]);
+                        } else {
+                            write_pkt(&mut sock, 1, &[0x00, 0, 0, 2, 0, 0, 0]);
+                        }
+                    }
+                    COM_REGISTER_SLAVE => {
+                        write_pkt(&mut sock, 1, &[0x00, 0, 0, 2, 0, 0, 0]);
+                    }
+                    COM_BINLOG_DUMP => {
+                        let mut seq = 1u8;
+                        let mut rot = Vec::new();
+                        rot.extend_from_slice(&4u64.to_le_bytes());
+                        rot.extend_from_slice(b"mariadb-bin.000007");
+                        write_pkt(&mut sock, seq, &binlog_frame(EVENT_ROTATE, 0, 0, &rot));
+                        seq = seq.wrapping_add(1);
+
+                        let mut fde = Vec::new();
+                        fde.extend_from_slice(&4u16.to_le_bytes());
+                        fde.extend_from_slice(&[0u8; 50]);
+                        fde.extend_from_slice(&1u32.to_le_bytes());
+                        fde.push(19);
+                        write_pkt(&mut sock, seq, &binlog_frame(EVENT_FORMAT_DESC, 1, 100, &fde));
+                        seq = seq.wrapping_add(1);
+
+                        // Trigger an owed comparison on followed table app.docs via TRUNCATE.
+                        let mut q = vec![0u8; 13];
+                        q[8] = 3;
+                        q.extend_from_slice(b"app\0TRUNCATE TABLE docs");
+                        write_pkt(&mut sock, seq, &binlog_frame(EVENT_QUERY, 1, 150, &q));
+                        seq = seq.wrapping_add(1);
+
+                        // Stream frequent XID commits every 8ms (< heartbeat_every = 25ms) until
+                        // the observer confirms heartbeat_ms advanced while last_sync_ms/source_lsn stayed fixed.
+                        for i in 1..=200u32 {
+                            if allow_eof_rx.try_recv().is_ok() {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(8));
+                            let pos = 150 + i * 20;
+                            write_pkt(
+                                &mut sock,
+                                seq,
+                                &binlog_frame(EVENT_XID, 1, pos, &u64::from(i).to_le_bytes()),
+                            );
+                            seq = seq.wrapping_add(1);
+                        }
+                        let _ = allow_eof_rx.recv_timeout(Duration::from_secs(2));
+                        write_pkt(&mut sock, seq, &[0xFE, 0, 0, 2, 0]);
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            let _ = helper.join();
+        });
+
+        let root =
+            std::env::temp_dir().join(format!("talon_mysql_deferred_hb_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let eng = Arc::new(TalonEngine::create_empty(&root, IndexSchema::default()).unwrap());
+        let reader = TalonEngine::open_read_only_live(&root).unwrap();
+        let seeded_sync = 1_700_000_000_000u64;
+        let seeded_cursor = (7u64 << 32) | 4;
+        eng.set_writer_health(WriterHealthState::Stale, 100, seeded_sync, seeded_cursor);
+
+        let mut proc = MysqlCdcProcessor::new_multi(Vec::new(), None).unwrap();
+        proc.set_heartbeat_every(Duration::from_millis(25));
+        proc.record_checkpoint(BinlogCheckpoint {
+            file: "mariadb-bin.000007".into(),
+            pos: 4,
+            ..BinlogCheckpoint::default()
+        })
+        .unwrap();
+        proc.follow_query(FollowedQuery {
+            engine: Arc::clone(&eng),
+            query: "SELECT id FROM app.docs".into(),
+            dialect: Dialect::MySql,
+            tables: vec![FollowedTable {
+                schema: "app".into(),
+                table: "docs".into(),
+                column: "id".into(),
+            }],
+            compare: Arc::new(move |_| {
+                let _ = cmp_started_tx.send(());
+                let _ = allow_cmp_done_rx.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                Ok(true)
+            }),
+            compare_every: Duration::from_secs(3600),
+            compare_in: Duration::from_secs(3600),
+        });
+
+        let cfg = MysqlReplConfig {
+            host: "127.0.0.1".into(),
+            port,
+            user: "repl".into(),
+            password: Some("pw123".into()),
+            database: Some("app".into()),
+            server_id: 947_203,
+            ssl_mode: SslMode::Disable,
+            ssl_root_cert: None,
+            expect_server: None,
+        };
+
+        let (accepted_tx, accepted_rx) = mpsc::channel();
+        let obs_root = root.clone();
+        let obs = std::thread::spawn(move || {
+            let obs_reader = TalonEngine::open_read_only_live(&obs_root).unwrap();
+            let _accepted_hb = accepted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            cmp_started_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("owed comparison must start before asserting deferred-commit heartbeats");
+            let hb_at_cmp_start = obs_reader.writer_health().unwrap().heartbeat_ms;
+            // Even while frequent deferred commits arrive before the owed comparison completes,
+            // heartbeat_ms must advance while last_sync_ms and source_lsn stay at the applied boundary.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut h = obs_reader.writer_health().unwrap();
+            while h.heartbeat_ms <= hb_at_cmp_start && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+                h = obs_reader.writer_health().unwrap();
+            }
+            assert!(
+                h.heartbeat_ms > hb_at_cmp_start,
+                "frequent deferred commits must not suppress periodic heartbeats during owed comparison"
+            );
+            assert_eq!(h.last_sync_ms, seeded_sync, "deferred commits must preserve last_sync_ms");
+            assert_eq!(h.source_lsn, seeded_cursor, "deferred commits must preserve source_lsn");
+            let _ = allow_cmp_done_tx.send(());
+            let _ = allow_eof_tx.send(());
+        });
+
+        let mut on_stream = || {
+            let h = reader.writer_health().unwrap();
             let _ = accepted_tx.send(h.heartbeat_ms);
         };
         run_replication_stream(&cfg, &mut proc, &mut on_stream).unwrap();

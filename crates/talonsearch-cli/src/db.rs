@@ -496,7 +496,20 @@ impl LiveIndex {
         self.stale.store(is_stale, Ordering::Relaxed);
     }
 
-    /// Publishes `Filling` into `state.shm` under the writer mutex, preserving `last_sync_ms` and `source_lsn`.
+    /// Clears a rejected replication cursor (`source_lsn = 0`) when replication history is invalidated.
+    pub(crate) fn invalidate_cursor(&self) {
+        let Ok(eng) = self.engine() else { return };
+        let now = now_unix_ms();
+        eng.update_writer_health(|prev| WriterHealth {
+            state: prev.state,
+            heartbeat_ms: now,
+            last_sync_ms: prev.last_sync_ms,
+            source_lsn: 0,
+        });
+    }
+
+    /// Publishes `Filling` into `state.shm` under the writer mutex, clearing any rejected
+    /// replication cursor (`source_lsn = 0`) while preserving `last_sync_ms`.
     pub(crate) fn publish_filling(&self) {
         let Ok(eng) = self.engine() else { return };
         let now = now_unix_ms();
@@ -504,11 +517,12 @@ impl LiveIndex {
             state: WriterHealthState::Filling,
             heartbeat_ms: now,
             last_sync_ms: prev.last_sync_ms,
-            source_lsn: prev.source_lsn,
+            source_lsn: 0,
         });
     }
 
-    /// Records a completed full fill, clearing any sticky comparison failure and advancing `last_sync_ms`.
+    /// Records a completed full fill, clearing any sticky comparison failure and advancing
+    /// `last_sync_ms` while keeping `source_lsn = 0` until the new stream establishes its cursor.
     pub(crate) fn finish_fill(&self) {
         self.comparison_stale.store(false, Ordering::Relaxed);
         self.sync_stale_flag();
@@ -519,7 +533,7 @@ impl LiveIndex {
             state: prev.state,
             heartbeat_ms: now,
             last_sync_ms: now,
-            source_lsn: prev.source_lsn,
+            source_lsn: 0,
         });
     }
 
@@ -576,6 +590,34 @@ pub(crate) fn fill_file(data_dir: &Path, name: &str) -> PathBuf {
     data_dir.join(format!(".{name}.fill"))
 }
 
+/// Persists an unresolved followed-query comparison failure across `serve` restarts for the same source.
+pub(crate) fn compare_stale_file(data_dir: &Path, name: &str) -> PathBuf {
+    data_dir.join(format!(".{name}.compare-stale"))
+}
+
+/// Returns whether a prior followed-query comparison failed for `rows_id` and has not yet succeeded.
+pub(crate) fn has_comparison_stale(data_dir: &Path, name: &str, rows_id: &str) -> bool {
+    fs::read_to_string(compare_stale_file(data_dir, name))
+        .is_ok_and(|saved| saved.trim() == rows_id)
+}
+
+/// Records an unresolved followed-query comparison failure for `rows_id`.
+pub(crate) fn mark_comparison_stale_file(
+    data_dir: &Path,
+    name: &str,
+    rows_id: &str,
+) -> io::Result<()> {
+    write_atomic_file(&compare_stale_file(data_dir, name), rows_id.as_bytes())
+}
+
+/// Clears any persisted followed-query comparison failure marker for `name`.
+pub(crate) fn clear_comparison_stale_file(data_dir: &Path, name: &str) -> io::Result<()> {
+    match fs::remove_file(compare_stale_file(data_dir, name)) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        res => res.and_then(|()| sync_dir(data_dir)),
+    }
+}
+
 /// Whether an index has a file with the name of `fill_file`, and whether that is one.
 enum FillFile {
     None,
@@ -598,6 +640,7 @@ fn look_at_fill_file(data_dir: &Path, name: &str) -> io::Result<FillFile> {
 /// Before the index misses changes: when an older copy is put in place, or when others of its group are
 /// followed without it.
 pub(crate) fn forget_position(data_dir: &Path, name: &str) -> io::Result<()> {
+    let _ = clear_comparison_stale_file(data_dir, name);
     match look_at_fill_file(data_dir, name)? {
         FillFile::Ours => {
             fs::remove_file(fill_file(data_dir, name))?;
@@ -675,7 +718,7 @@ fn needs_fill(data_dir: &Path, group: &str, l: &LiveIndex, oid: Option<u32>) -> 
 }
 
 /// Whether an index is up to the saved position of its group, by its file.
-pub(crate) fn is_up_to_date(data_dir: &Path, group: &str, l: &LiveIndex, oid: Option<u32>) -> bool {
+fn is_up_to_date(data_dir: &Path, group: &str, l: &LiveIndex, oid: Option<u32>) -> bool {
     fs::read(fill_file(data_dir, &l.name)).is_ok_and(|p| {
         p.starts_with(position(group, l).as_bytes())
             // One without it is from before this was saved.
@@ -752,6 +795,7 @@ fn fill(
         r.deleted
     );
     save_position(data_dir, group, l, oid)?;
+    let _ = clear_comparison_stale_file(data_dir, &l.name);
     l.finish_fill();
     Ok(())
 }
@@ -1067,6 +1111,9 @@ fn follow(
                 talonsearch_core::log!("talonsearch: reading the tables again, because {why}");
             }
             if !resume {
+                for l in live {
+                    l.invalidate_cursor();
+                }
                 create_slot(&db, &cfg.slot, server.is_standby, cfg.slot == own)?;
             }
             // Taken before the rows are read, so changes made meanwhile are replayed.
@@ -1180,6 +1227,11 @@ fn follow(
             let db = Database::Mysql(cfg.clone());
             db.require_all_changes()?;
             let resume = ckpt.exists();
+            if !resume {
+                for l in live {
+                    l.invalidate_cursor();
+                }
+            }
             // Read the position before the rows, so changes made meanwhile are replayed.
             let start = if resume { None } else { Some(mysql::visible_position(&cfg)?) };
             let is_to_fill = |l: &&LiveIndex| !resume || needs_fill(data_dir, group, l, None);
@@ -1399,5 +1451,54 @@ mod tests {
         {
             pg::validate_pg_ident(slot, "slot").unwrap();
         }
+    }
+
+    #[test]
+    fn refill_clears_rejected_cursor_during_copy_and_after_stream_failure() {
+        let dir = std::env::temp_dir().join(format!("talon_db_refill_lsn_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let eng = Arc::new(
+            TalonEngine::create_empty(&dir.join("p"), talonsearch_core::IndexSchema::default())
+                .unwrap(),
+        );
+        eng.mark_complete("rows_a").unwrap();
+        let src: Source =
+            serde_json::from_value(json!({"url": "mysql://u@127.0.0.1:1/d", "table": "t"}))
+                .unwrap();
+        let l = LiveIndex {
+            name: "p".into(),
+            source: src,
+            engine: Arc::new(OnceLock::from(Arc::clone(&eng))),
+            rows_id: "rows_a".into(),
+            publication: String::new(),
+            stale: Arc::new(AtomicBool::new(false)),
+            stream_stale: Arc::new(AtomicBool::new(false)),
+            comparison_stale: Arc::new(AtomicBool::new(false)),
+        };
+
+        // Simulate cursor from an old primary (binlog file 80) before failover invalidates it.
+        eng.set_writer_health(WriterHealthState::Ready, 1_000, 1_000, (80u64 << 32) | 0x01f4);
+        l.invalidate_cursor();
+        assert_eq!(eng.writer_health().unwrap().source_lsn, 0);
+
+        // During refill and after finish_fill + failed stream start, the old cursor never returns.
+        eng.set_writer_health(WriterHealthState::Ready, 1_000, 1_000, (80u64 << 32) | 0x01f4);
+        l.publish_filling();
+        let filling = eng.writer_health().unwrap();
+        assert_eq!(filling.state, WriterHealthState::Filling);
+        assert_eq!(filling.source_lsn, 0);
+
+        l.finish_fill();
+        let filled = eng.writer_health().unwrap();
+        assert_eq!(filled.source_lsn, 0);
+        assert!(filled.last_sync_ms > 1_000);
+
+        l.publish_stream_stale();
+        let stale = eng.writer_health().unwrap();
+        assert_eq!(stale.state, WriterHealthState::Stale);
+        assert_eq!(stale.source_lsn, 0);
+
+        drop((l, eng));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
