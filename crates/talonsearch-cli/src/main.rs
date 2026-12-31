@@ -2978,10 +2978,16 @@ mod tests {
         drop(eng);
 
         // Simulate both a case-variant bare directory (`Notes`) and a same-directory symlink
-        // (`notes_alias -> notes`) alongside `notes` in CWD.
+        // (`notes_alias -> notes`) alongside `notes` in CWD. On a case-insensitive filesystem
+        // `Notes` already resolves to the `notes` directory itself, so no case-variant alias
+        // can exist there (creating one fails with AlreadyExists); the bare-name assertions
+        // below still apply, because `index_dir_with_config_in` binds by canonical path and
+        // `Notes` canonicalizes to the configured dir with or without the alias symlink.
         #[cfg(unix)]
         {
-            std::os::unix::fs::symlink(root.join("notes"), root.join("Notes")).unwrap();
+            if !root.join("NOTES").exists() {
+                std::os::unix::fs::symlink(root.join("notes"), root.join("Notes")).unwrap();
+            }
             std::os::unix::fs::symlink(root.join("notes"), root.join("notes_alias")).unwrap();
         }
         #[cfg(not(unix))]
