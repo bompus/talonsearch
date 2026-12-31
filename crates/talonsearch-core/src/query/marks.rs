@@ -2,7 +2,7 @@
 
 use super::expand::Searched;
 use super::HighlightMode;
-use crate::analyzer::{for_each_token_span, lowercase_up_to, with_lower, Analyzer};
+use crate::analyzer::{for_each_token_span, is_cjk, lowercase_up_to, with_lower, Analyzer};
 use crate::clock::Ticks;
 use crate::doc::{FieldMask, FieldWeights, QueryKind, SearchRequest};
 use crate::keyed::KeyedMap;
@@ -33,6 +33,7 @@ pub(super) struct Marks<'a> {
     parts_of_stems: &'a [usize],
     mode: HighlightMode,
     slop: u32,
+    cjk_cont: &'a [bool],
     /// Only fields that were searched have marks.
     fields: FieldMask,
     /// No match in a field of weight 0 counts, so it has none either.
@@ -149,12 +150,15 @@ impl<'a> Marks<'a> {
         pattern_stems: &'a [Searched],
         parts_of_stems: &'a [usize],
         mode: HighlightMode,
-        req: &SearchRequest,
+        req: &'a SearchRequest,
         stemmer: StemmerMode,
         opts: SnippetOpts<'a>,
         ticks: &'a Ticks<'a>,
     ) -> Self {
-        let slop = if let QueryKind::Phrase { slop, .. } = req.query { slop } else { 0 };
+        let (slop, cjk_cont) = match &req.query {
+            QueryKind::Phrase { slop, cjk_cont, .. } => (*slop, cjk_cont.as_slice()),
+            _ => (0, &[][..]),
+        };
         // Only the English stemmer and none are known to keep the first letter of a word.
         let kept = matches!(stemmer, StemmerMode::English | StemmerMode::None);
         let first_letters = if kept {
@@ -177,6 +181,7 @@ impl<'a> Marks<'a> {
             known: RefCell::default(),
             recent: RecentWords::default(),
             slop: slop.min(MAX_SLOP),
+            cjk_cont,
             fields: req.query.field_mask(),
             weights: req.field_weights.map(FieldWeights::sanitized),
             analyzer: Analyzer::new(stemmer),
@@ -342,15 +347,18 @@ impl<'a> Marks<'a> {
     fn exact_phrases(&self, text: &str, from: usize, out: &mut impl FnMut(Found)) {
         // A word whose first letter does not fit needs no stem.
         let by_letter = self.first_letters != u64::MAX;
-        let mut phrase = PhraseFinder::new(self.words);
+        let mut phrase = PhraseFinder::new(self.words, self.cjk_cont);
         for_each_token_span(text, self.ticks, |at, start, end| {
-            if at < from {
+            let (pos, cont) = (at >> 1, (at & 1) != 0);
+            if pos < from {
                 return true;
             }
             let word = &text[start..end];
             phrase.word_at(start);
             let letter = word.as_bytes()[0].to_ascii_lowercase();
-            let fits = |want: &str| want.as_bytes()[0] == letter;
+            let fits = |want: &str, want_cont: Option<bool>| {
+                want.as_bytes()[0] == letter && want_cont.is_none_or(|c| c == cont)
+            };
             if by_letter && letter.is_ascii() && !phrase.keep_while_next(fits) {
                 return true;
             }
@@ -360,13 +368,13 @@ impl<'a> Marks<'a> {
                 let find =
                     || self.with_stem(word, |stem| self.words.iter().position(|w| w == stem));
                 if let Some(i) = self.recent.kind(text, start, end, find) {
-                    phrase.push(&self.words[i])
+                    phrase.push(&self.words[i], cont)
                 } else {
                     phrase.matched = 0;
                     None
                 }
             } else {
-                self.with_stem(word, |stem| phrase.push(stem))
+                self.with_stem(word, |stem| phrase.push(stem, cont))
             };
             if let Some(from) = from {
                 out((from, end, 0));
@@ -400,13 +408,14 @@ impl<'a> Marks<'a> {
             }
         };
         for_each_token_span(text, self.ticks, |at, start, end| {
-            if at >= from && self.first_letters & letter_bit(text.as_bytes()[start]) != 0 {
+            let pos = at >> 1;
+            if pos >= from && self.first_letters & letter_bit(text.as_bytes()[start]) != 0 {
                 let known = self.with_stem(&text[start..end], number);
                 if let Some(kind) = known {
-                    while words.front().is_some_and(|first| first.0 + most < at) {
+                    while words.front().is_some_and(|first| first.0 + most < pos) {
                         check_first(&mut words);
                     }
-                    words.push_back((at, start, end, kind));
+                    words.push_back((pos, start, end, kind));
                 }
             }
             true
@@ -438,12 +447,13 @@ pub(super) fn with_stem<R>(
 pub(super) fn is_marked_whole(word: &str, max: usize) -> bool {
     // Only as much is read of a huge word as it takes.
     (word.len() <= max || word.chars().nth(max).is_none())
-        && (word.is_ascii() || !word.chars().any(is_word_alone))
+        && (word.is_ascii() || !word.chars().any(|c| is_word_alone(c) || is_cjk(c)))
 }
 
 /// Finds a phrase in a text that is read one word at a time.
 struct PhraseFinder<'a> {
     phrase: &'a [String],
+    cjk_cont: &'a [bool],
     /// After a word that does not fit, the end of what matched can still be the start of the
     /// phrase. `restart[i]` is how many words of it, once `i + 1` had matched.
     restart: Vec<usize>,
@@ -454,16 +464,25 @@ struct PhraseFinder<'a> {
 }
 
 impl<'a> PhraseFinder<'a> {
-    fn new(phrase: &'a [String]) -> Self {
+    fn new(phrase: &'a [String], cjk_cont: &'a [bool]) -> Self {
+        let want_cont = |idx: usize| cjk_cont.get(idx).copied().unwrap_or(false);
         let mut restart = vec![0; phrase.len()];
         for i in 1..phrase.len() {
             let mut n = restart[i - 1];
-            while n > 0 && phrase[i] != phrase[n] {
+            while n > 0 && (phrase[i] != phrase[n] || want_cont(i) != want_cont(n)) {
                 n = restart[n - 1];
             }
-            restart[i] = n + usize::from(phrase[i] == phrase[n]);
+            if phrase[i] == phrase[n] && (n == 0 || want_cont(i) == want_cont(n)) {
+                n += 1;
+            }
+            restart[i] = n;
         }
-        Self { phrase, restart, starts: vec![0; phrase.len()], words: 0, matched: 0 }
+        Self { phrase, cjk_cont, restart, starts: vec![0; phrase.len()], words: 0, matched: 0 }
+    }
+
+    #[inline]
+    fn want_cont(&self, idx: usize) -> Option<bool> {
+        (idx > 0).then(|| self.cjk_cont.get(idx).copied().unwrap_or(false))
     }
 
     /// Call this for every word, before the others.
@@ -474,8 +493,8 @@ impl<'a> PhraseFinder<'a> {
 
     /// Falls back to the longest match whose next word passes `fits`, or returns `false`.
     #[inline]
-    fn keep_while_next(&mut self, fits: impl Fn(&str) -> bool) -> bool {
-        while !fits(&self.phrase[self.matched]) {
+    fn keep_while_next(&mut self, fits: impl Fn(&str, Option<bool>) -> bool) -> bool {
+        while !fits(&self.phrase[self.matched], self.want_cont(self.matched)) {
             if self.matched == 0 {
                 return false;
             }
@@ -484,11 +503,13 @@ impl<'a> PhraseFinder<'a> {
         true
     }
 
-    /// Takes the word's stem, and returns where the phrase starts once it is complete. The next one
-    /// starts behind it.
+    /// Takes the word's stem and CJK continuation flag, and returns where the phrase starts once
+    /// it is complete. The next one starts behind it.
     #[inline]
-    fn push(&mut self, stem: &str) -> Option<usize> {
-        if !self.keep_while_next(|want| want == stem) {
+    fn push(&mut self, stem: &str, cont: bool) -> Option<usize> {
+        if !self
+            .keep_while_next(|want, want_cont| want == stem && want_cont.is_none_or(|c| c == cont))
+        {
             return None;
         }
         self.matched += 1;

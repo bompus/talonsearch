@@ -3298,6 +3298,7 @@ mod tests {
                     query: QueryKind::Phrase {
                         terms: vec!["registered".into(), "nurse".into()],
                         slop: 0,
+                        cjk_cont: Vec::new(),
                         open_start: false,
                         open_end: false,
                         field_mask: FieldMask::All,
@@ -3423,6 +3424,7 @@ mod tests {
                 query: QueryKind::Phrase {
                     terms: vec!["pull".into(), "request".into()],
                     slop: 0,
+                    cjk_cont: Vec::new(),
                     open_start: false,
                     open_end: false,
                     field_mask: FieldMask::All,
@@ -3830,6 +3832,7 @@ mod tests {
                     req.query = QueryKind::Phrase {
                         terms: vec!["paid".into(), "family".into(), "leave".into()],
                         slop,
+                        cjk_cont: Vec::new(),
                         open_start: false,
                         open_end: false,
                         field_mask: FieldMask::All,

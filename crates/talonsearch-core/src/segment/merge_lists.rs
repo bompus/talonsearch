@@ -113,12 +113,12 @@ pub(super) fn build(
                 let len = if text.is_ascii() {
                     let count = count_ascii_tokens(text);
                     for at in 0..count {
-                        sum = sum.wrapping_add(checksum(place, at << 2 | field));
+                        sum = sum.wrapping_add(checksum(place, at << 3 | field));
                     }
                     count.min(u32::from(u16::MAX)) as u16
                 } else {
                     let mut len = 0u16;
-                    Analyzer::tokenize_raw_lower(text, |word, at, written| {
+                    Analyzer::tokenize_raw_lower_packed(text, |word, at, written| {
                         if let Some(written) = written.filter(|_| spellings.looks_for_accents) {
                             if !with_accents.contains(word) && has_accents(written, word) {
                                 with_accents.insert(word.to_owned());

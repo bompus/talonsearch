@@ -15,7 +15,7 @@ use super::{documents, has_work_for_threads, near, Cutoff};
 use crate::analyzer::{lowercase, Analyzer};
 use crate::clock::{ActiveBudget, Clock, Ticks};
 use crate::codec::DecodedPosBlock;
-use crate::combined::simplified_with;
+use crate::combined::prepare_request;
 use crate::doc::{FieldMask, FieldWeights, QueryKind, SearchRequest, SimilarWords, SortBy};
 use crate::memtable::{count_field_tfs, L0Exclude, L0Hit, L0Memtable};
 use crate::schema::IndexSchema;
@@ -123,7 +123,7 @@ impl MatchingIds {
             .then(|| super::demote_dead_prefer_exact_prefixes(&part, schema, req))
             .flatten();
         let req_ref = demoted.as_ref().unwrap_or(req);
-        let req = simplified_with(req_ref, super::typed::is_on(schema, req_ref))
+        let req = prepare_request(req_ref, schema, super::typed::is_on(schema, req_ref))
             .map_or(Cow::Borrowed(req_ref), Cow::Owned);
         let near::Found { near, similar, apart } =
             if req.allow_typos { near::find(&part, schema, &req)? } else { near::Found::default() };
@@ -732,7 +732,7 @@ enum Wanted {
     Words(Vec<Vec<String>>),
     /// The same, with the words that patterns stand for. They are looked up in each segment already.
     Found(Expanded),
-    Phrase(Vec<String>, u32),
+    Phrase(Vec<String>, u32, Vec<bool>),
     /// The parts of a combined search, or a phrase with cut ends.
     Planned(Plan),
 }
@@ -778,9 +778,11 @@ impl Wanted {
                 Self::Planned(planner.plan(&req.query, &mut Vec::new()))
             }
             QueryKind::Phrase { terms, .. } if terms.is_empty() => Self::Nothing,
-            QueryKind::Phrase { terms, slop, .. } => {
-                Self::Phrase(terms.iter().map(|t| analyzer.stem_owned(t)).collect(), *slop)
-            }
+            QueryKind::Phrase { terms, slop, cjk_cont, .. } => Self::Phrase(
+                terms.iter().map(|t| analyzer.stem_owned(t)).collect(),
+                *slop,
+                cjk_cont.clone(),
+            ),
             QueryKind::Terms { terms, .. } if terms.is_empty() => Self::Nothing,
             QueryKind::Terms { terms, require_all, .. } => {
                 let stems = |term: &String| {
@@ -879,12 +881,13 @@ fn in_memory(
             search_memory(l0, clock, plan, filter, excluded, order, all, None).0
         }
         Wanted::Everything => l0.search_match_all(clock, filter, excluded, order, all, None).0,
-        Wanted::Phrase(stems, slop) => {
+        Wanted::Phrase(stems, slop, cjk_cont) => {
             let idfs = vec![1.0; stems.len()];
             l0.search_phrase(
                 clock,
                 stems,
                 *slop,
+                cjk_cont,
                 mask,
                 weights,
                 Some(&idfs),
@@ -998,7 +1001,7 @@ fn matching_docs(
             with_words(&groups)
         }
         Wanted::Found(found) => with_words(&found.segments[seg_idx]),
-        Wanted::Phrase(stems, slop) => {
+        Wanted::Phrase(stems, slop, cjk_cont) => {
             let mut docs = None;
             search_l1_phrase_scored(
                 seg,
@@ -1006,6 +1009,7 @@ fn matching_docs(
                 stems,
                 None,
                 *slop,
+                cjk_cont,
                 fields.mask,
                 fields.weights,
                 SortBy::Relevance,
@@ -1319,6 +1323,7 @@ mod tests {
                 0 => QueryKind::MatchAll,
                 1 => QueryKind::Phrase {
                     terms: self.words(2),
+                    cjk_cont: Vec::new(),
                     open_start: self.one_in(3),
                     open_end: self.one_in(3),
                     slop: self.below(3) as u32,

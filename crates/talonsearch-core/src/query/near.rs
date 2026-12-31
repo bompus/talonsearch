@@ -304,6 +304,7 @@ fn apart(
             query: QueryKind::Phrase {
                 terms: two.to_vec(),
                 slop: 0,
+                cjk_cont: Vec::new(),
                 open_start: false,
                 open_end: false,
                 field_mask: FieldMask::All,

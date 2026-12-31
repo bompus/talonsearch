@@ -1,9 +1,11 @@
 # One index of each earlier format
 
-`StoredDocs` and `talonsearch export` get the documents out of indexes of formats `3`, `4`, `5`, `6` and `7`, and `TalonEngine::upgrade` builds them again. Each folder has the number of its format:
+`StoredDocs` and `talonsearch export` get the documents out of indexes of formats `3`, `4`, `5`, `6`, `7` and `8`, and `TalonEngine::upgrade` builds them again. Each folder has the number of its format:
 
 - `index` is the index as the program of that time left it, with its log.
 - `documents.jsonl` has the documents that the same program read from it, as the engine keeps them, with the text ID as `key` and the values as they were sent as `extra`.
+
+`8` was made by running `talonsearch upgrade` from commit `0a9d9e7a` on a copy of `7`. It has the same documents, with the 4-field (`heading` tier) format before CJK character bigram tokenization.
 
 `7` was made by running `talonsearch upgrade` from commit `dde3c638` on a copy of `6`. It has the same documents, with possessive `'s`/`’s` stripping and 3-field (pre-`heading`) postings/dictionary/infix formats.
 

@@ -385,9 +385,11 @@ fn goes_on(c: char) -> bool {
         return false;
     }
     match c {
-        // Skin tones and Korean vowels, then Thai, Lao, Burmese and Khmer.
+        // Skin tones, Korean vowels, halfwidth Katakana voicing marks, then Thai, Lao, Burmese and Khmer.
         '\u{1f3fb}'..='\u{1f3ff}'
         | '\u{1160}'..='\u{11ff}'
+        | '\u{ff9e}'
+        | '\u{ff9f}'
         | 'ะ'
         | 'า'
         | 'ำ'

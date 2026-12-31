@@ -1,7 +1,7 @@
 //! Combined searches against a plain evaluation: which documents match is read from their texts, one
 //! by one, and a score is the sum of those that each part has as a search of its own.
 
-use crate::analyzer::{damerau_levenshtein_bounded, lowercase, words, Analyzer};
+use crate::analyzer::{damerau_levenshtein_bounded, lowercase, Analyzer};
 use crate::codec::{from_whole_score, whole_score};
 use crate::combined::simpler_phrase;
 use crate::doc::{
@@ -115,7 +115,15 @@ impl Random {
                 if open_end {
                     terms[last] = self.one(&["mu", "h", "nurs", "ü", "le", "car"]).to_owned();
                 }
-                QueryKind::Phrase { terms, slop, open_start, open_end, field_mask, highlight }
+                QueryKind::Phrase {
+                    terms,
+                    slop,
+                    cjk_cont: Vec::new(),
+                    open_start,
+                    open_end,
+                    field_mask,
+                    highlight,
+                }
             }
             6 => {
                 let prefix =
@@ -215,6 +223,7 @@ fn phrase_of(terms: Vec<String>) -> QueryKind {
     QueryKind::Phrase {
         terms,
         slop: 0,
+        cjk_cont: Vec::new(),
         open_start: false,
         open_end: false,
         field_mask: FieldMask::All,
@@ -713,6 +722,7 @@ fn phrase(words: &[&str], slop: u32) -> QueryKind {
     QueryKind::Phrase {
         terms,
         slop,
+        cjk_cont: Vec::new(),
         open_start: false,
         open_end: false,
         field_mask: FieldMask::All,
@@ -1061,9 +1071,18 @@ fn any_typed_text_can_be_searched() {
     }
 }
 
-/// `text` as `LIKE` sees it when signs are spaces and capitals are small.
+/// `text` as `LIKE` sees it when signs are spaces and capitals are small. Overlapping CJK bigrams
+/// inside one contiguous run are joined with `\x1f` rather than space so space-separated phrases do
+/// not conflate contiguous CJK runs with separated words.
 fn plain(text: &str) -> String {
-    words(text).map(lowercase).collect::<Vec<_>>().join(" ")
+    let mut out = String::new();
+    for (i, (word, cont)) in crate::analyzer::words_with_cont(text).enumerate() {
+        if i > 0 {
+            out.push(if cont { '\x1f' } else { ' ' });
+        }
+        out.push_str(&lowercase(word));
+    }
+    out
 }
 
 const LATIN: [&str; 8] = ["a", "b", "ab", "é", "ß", "7", "A", "É"];
@@ -1133,7 +1152,8 @@ fn check_cut_phrase(stemmer: StemmerMode, seed: u64, letters: [&str; 8]) {
     let texts: Vec<[String; 2]> =
         docs.iter().map(|d| [&d.title, &d.body].map(|t| format!(" {} ", plain(t)))).collect();
     let analyzer = Analyzer::new(stemmer);
-    let known: FxHashSet<&str> = texts.iter().flatten().flat_map(|t| t.split(' ')).collect();
+    let known: FxHashSet<&str> =
+        texts.iter().flatten().flat_map(|t| t.split([' ', '\x1f'])).collect();
     let (mut more, mut found_any) = (0, 0);
     for n in 0..1_500 {
         // A piece of a text, cut anywhere.
@@ -1146,7 +1166,11 @@ fn check_cut_phrase(stemmer: StemmerMode, seed: u64, letters: [&str; 8]) {
             [(true, true), (true, true), (true, false), (false, true)][n % 4];
         // No whole word starts with a mark, so there it is a sign between words.
         let is_no_word = !open_start && !piece.starts_with(char::is_alphanumeric);
-        if piece.is_empty() || (piece.len() < 2 && open_start && open_end) || is_no_word {
+        if piece.is_empty()
+            || piece.contains('\x1f')
+            || (piece.len() < 2 && open_start && open_end)
+            || is_no_word
+        {
             continue;
         }
         let typed = format!(
@@ -1164,13 +1188,19 @@ fn check_cut_phrase(stemmer: StemmerMode, seed: u64, letters: [&str; 8]) {
         let mut found: Vec<u64> =
             engine.search_unclamped(&req).unwrap().hits.iter().map(|h| h.id).collect();
         found.sort_unstable();
-        let like = format!(
-            "{}{piece}{}",
-            if open_start { "" } else { " " },
-            if open_end { "" } else { " " }
-        );
+        let is_sep = |b: u8| b == b' ' || b == 0x1f;
         let fields = if title { 0..1 } else { 0..2 };
-        let has = |t: &[String; 2]| t[fields.clone()].iter().any(|t| t.contains(&like));
+        let has = |t: &[String; 2]| {
+            t[fields.clone()].iter().any(|t| {
+                t.char_indices().any(|(at, _)| {
+                    t[at..].starts_with(piece)
+                        && (open_start || at == 0 || is_sep(t.as_bytes()[at - 1]))
+                        && (open_end
+                            || at + piece.len() == t.len()
+                            || is_sep(t.as_bytes()[at + piece.len()]))
+                })
+            })
+        };
         let wanted: Vec<u64> =
             (1..).zip(&texts).filter(|(_, t)| has(t)).map(|(id, _)| id).collect();
         if stemmer == StemmerMode::None {
@@ -1198,9 +1228,28 @@ fn check_cut_phrase(stemmer: StemmerMode, seed: u64, letters: [&str; 8]) {
                 })
                 .collect();
             let forms = |t: &String| {
-                let stems: Vec<String> =
-                    t.split_whitespace().map(|w| analyzer.stem_owned(w)).collect();
-                has_phrase(&stems, &slots, 0)
+                // Split preserving whether each token was a CJK continuation (`\x1f`) or separated (` `).
+                let mut tokens: Vec<(String, bool)> = Vec::new();
+                let mut cont = false;
+                let mut start = 0;
+                for (i, b) in t.bytes().enumerate() {
+                    if b == b' ' || b == 0x1f {
+                        if i > start {
+                            tokens.push((analyzer.stem_owned(&t[start..i]), cont));
+                        }
+                        cont = b == 0x1f;
+                        start = i + 1;
+                    }
+                }
+                if start < t.len() {
+                    tokens.push((analyzer.stem_owned(&t[start..]), cont));
+                }
+                (0..tokens.len()).any(|at| {
+                    at + slots.len() <= tokens.len()
+                        && slots.iter().enumerate().all(|(k, slot)| {
+                            slot.contains(&tokens[at + k].0) && (k == 0 || !tokens[at + k].1)
+                        })
+                })
             };
             let with_forms: Vec<u64> = (1..)
                 .zip(&texts)
@@ -1653,6 +1702,7 @@ fn a_limit_is_the_same_for_a_search_as_text_and_as_json() {
             let all = (0..count).map(|i| QueryKind::Phrase {
                 terms: vec![word.replace('?', &letter(i))],
                 slop: 0,
+                cjk_cont: Vec::new(),
                 open_start,
                 open_end,
                 field_mask: [FieldMask::Title, FieldMask::Body][i % 2],
