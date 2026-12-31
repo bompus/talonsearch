@@ -32,11 +32,17 @@ const INDEX_BATCH_DOCS: usize = 32_768;
 const INDEX_BATCH_BYTES: usize = 64 * 1024 * 1024;
 /// Minimum file count before engaging parallel Rayon extraction waves.
 const PARALLEL_MIN_FILES: usize = 16;
-/// Number of files processed per bounded parallel extraction wave.
+/// Maximum number of files processed per bounded parallel extraction wave.
 const PARALLEL_WAVE_FILES: usize = 256;
+/// Maximum cumulative raw file bytes grouped into one parallel extraction wave (4 MiB).
+const PARALLEL_WAVE_BYTES: u64 = 4 * 1024 * 1024;
 /// Files above this byte size stream sequentially in O(1) memory instead of buffering a page's
 /// `Vec<SiteDoc>` inside a parallel wave.
 const PARALLEL_INLINE_FILE_BYTES: u64 = 512 * 1024;
+/// Maximum extracted `SiteDoc` bytes buffered for any single page inside a parallel wave (2 MiB);
+/// section-dense files that exceed this cap abort buffering immediately and stream sequentially
+/// in O(1) memory.
+const PARALLEL_MAX_FILE_DOCS_BYTES: usize = 2 * 1024 * 1024;
 
 /// Cheaply cloneable string shared across sections of the same page (such as `title` and `page_url`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -509,10 +515,28 @@ enum ParallelPageOutcome {
     StreamSequentially,
 }
 
+/// Computes the exclusive end index of the next bounded parallel wave starting at `start`,
+/// capping each wave by both `max_files` and `max_bytes` while always taking at least one file.
+fn next_wave_end(file_sizes: &[u64], start: usize, max_files: usize, max_bytes: u64) -> usize {
+    let limit = file_sizes.len().min(start.saturating_add(max_files.max(1)));
+    let mut end = start;
+    let mut wave_bytes = 0u64;
+    while end < limit {
+        let next_size = file_sizes[end];
+        if end > start && wave_bytes.saturating_add(next_size) > max_bytes {
+            break;
+        }
+        wave_bytes = wave_bytes.saturating_add(next_size);
+        end += 1;
+    }
+    end
+}
+
 fn read_and_extract_page_for_wave(
     file_plan: &PlannedFile,
     sections: bool,
     max_file_bytes: u64,
+    max_doc_bytes: usize,
     scratch: &mut MdInlineScratch,
 ) -> io::Result<ParallelPageOutcome> {
     let file = File::open(&file_plan.abs_path)?;
@@ -532,25 +556,35 @@ fn read_and_extract_page_for_wave(
         .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
     let stem = fallback_title_from_rel(&file_plan.rel_path);
     let mut docs = Vec::new();
+    let mut docs_bytes = 0usize;
+    let mut overflowed = false;
     let mut collect = |doc: SiteDoc| -> io::Result<()> {
+        let added = doc.text_bytes().saturating_add(std::mem::size_of::<SiteDoc>());
+        docs_bytes = docs_bytes.saturating_add(added);
+        if docs_bytes > max_doc_bytes {
+            overflowed = true;
+            return Err(io::Error::other("parallel wave doc budget exceeded"));
+        }
         docs.push(doc);
         Ok(())
     };
-    match file_plan.kind {
+    let res = match file_plan.kind {
         FileKind::Html => {
-            stream_html_docs(&text, &file_plan.page_url, &stem, sections, &mut collect)?;
+            stream_html_docs(&text, &file_plan.page_url, &stem, sections, &mut collect)
         }
-        FileKind::Markdown => {
-            stream_markdown_docs_with_scratch(
-                &text,
-                &file_plan.page_url,
-                &stem,
-                sections,
-                scratch,
-                &mut collect,
-            )?;
-        }
+        FileKind::Markdown => stream_markdown_docs_with_scratch(
+            &text,
+            &file_plan.page_url,
+            &stem,
+            sections,
+            scratch,
+            &mut collect,
+        ),
+    };
+    if overflowed {
+        return Ok(ParallelPageOutcome::StreamSequentially);
     }
+    res?;
     Ok(ParallelPageOutcome::Docs(docs))
 }
 
@@ -670,11 +704,28 @@ fn stream_site_docs_inner(
         return Ok(stats);
     }
 
-    for wave in planned.chunks(PARALLEL_WAVE_FILES) {
+    let file_sizes: Vec<u64> = planned
+        .par_iter()
+        .map(|p| fs::symlink_metadata(&p.abs_path).map_or(0, |m| m.len()))
+        .collect();
+
+    let mut wave_start = 0usize;
+    while wave_start < planned.len() {
+        let wave_end =
+            next_wave_end(&file_sizes, wave_start, PARALLEL_WAVE_FILES, PARALLEL_WAVE_BYTES);
+        let wave = &planned[wave_start..wave_end];
+        wave_start = wave_end;
+
         let extracted: Vec<io::Result<ParallelPageOutcome>> = wave
             .par_iter()
             .map_init(MdInlineScratch::default, |worker_scratch, file_plan| {
-                read_and_extract_page_for_wave(file_plan, sections, max_file_bytes, worker_scratch)
+                read_and_extract_page_for_wave(
+                    file_plan,
+                    sections,
+                    max_file_bytes,
+                    PARALLEL_MAX_FILE_DOCS_BYTES,
+                    worker_scratch,
+                )
             })
             .collect();
 
@@ -3004,15 +3055,18 @@ fn parse_inline_link_tail(
     (bytes.get(i) == Some(&b')')).then_some(i + 1)
 }
 
-/// Normalizes `raw` (whitespace-collapsed + lowercased) into `buf` for zero-alloc lookup.
+/// Normalizes `raw` (whitespace-collapsed + lowercased) into `buf`, matching
+/// `normalize_link_label` (`collapse_ws(raw).to_lowercase()`) identically for both ASCII (zero
+/// extra allocations) and context-sensitive Unicode casing such as Greek word-final sigma (`Σ` ->
+/// `ς`).
 fn normalize_link_label_into(raw: &str, buf: &mut String) {
     buf.clear();
     let mut pending_ws = false;
-    let bytes = raw.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b < 0x80 {
+    if raw.is_ascii() {
+        let bytes = raw.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
             if is_ascii_char_ws(b) {
                 if !buf.is_empty() {
                     pending_ws = true;
@@ -3029,26 +3083,10 @@ fn normalize_link_label_into(raw: &str, buf: &mut String) {
             }
             buf.push(char::from(b.to_ascii_lowercase()));
             i += 1;
-        } else {
-            let Some(ch) = raw[i..].chars().next() else {
-                break;
-            };
-            let ch_len = ch.len_utf8();
-            if ch.is_whitespace() {
-                if !buf.is_empty() {
-                    pending_ws = true;
-                }
-            } else {
-                if pending_ws {
-                    buf.push(' ');
-                    pending_ws = false;
-                }
-                for lower in ch.to_lowercase() {
-                    buf.push(lower);
-                }
-            }
-            i += ch_len;
         }
+    } else {
+        append_collapsed_ws(buf, &mut pending_ws, raw);
+        *buf = buf.to_lowercase();
     }
 }
 
@@ -10129,5 +10167,88 @@ Visible
         let mut actual = Vec::new();
         write_site_doc_ndjson_line(&mut actual, &doc);
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn reference_label_lookup_matches_greek_final_sigma_definition_normalization() {
+        // `str::to_lowercase()` maps word-final capital sigma `Σ` in `"ΑΣ"` to final sigma `ς`
+        // (`"ας"`), whereas per-char `char::to_lowercase()` yields `"ασ"`. Both definition
+        // normalization and lookup normalization must agree.
+        let mut buf = String::new();
+        normalize_link_label_into("  ΑΣ  ", &mut buf);
+        assert_eq!(buf, normalize_link_label("  ΑΣ  "));
+        assert_eq!(buf, "ας");
+
+        let md = "See [text][ΑΣ], [ΑΣ][], and [ΑΣ].\n\n[ΑΣ]: /greek-sigma\n";
+        let docs = extract_markdown(md, "/sigma", "sigma", true);
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].body, "See text, ΑΣ, and ΑΣ.");
+
+        // Also confirm `MdHtmlFilter`'s protected reference-link tail check matches `[ΑΣ]`.
+        let md_html_ref = "Keep [label][<script>ΑΣ] literal.\n\n[<script>ΑΣ]: /url\n";
+        let docs_html = extract_markdown(md_html_ref, "/sigma-html", "sigma", true);
+        assert_eq!(docs_html.len(), 1);
+        assert_eq!(docs_html[0].body, "Keep label literal.");
+    }
+
+    #[test]
+    fn parallel_waves_respect_byte_cap_and_stream_section_dense_files_identically() {
+        use std::fmt::Write as _;
+
+        // Greedy wave planner caps by both file count and cumulative raw bytes, while always
+        // advancing by at least one file even when an individual file exceeds `max_bytes`.
+        let sizes = [100, 100, 100, 250, 500, 50, 50];
+        let mut waves = Vec::new();
+        let mut start = 0usize;
+        while start < sizes.len() {
+            let end = next_wave_end(&sizes, start, 4, 250);
+            assert!(end > start);
+            waves.push(start..end);
+            start = end;
+        }
+        assert_eq!(waves, vec![0..2, 2..3, 3..4, 4..5, 5..7]);
+
+        // Verify dense-heading pages that trip the per-file extracted-doc budget (`> 2 MiB`)
+        // fall back cleanly to sequential streaming and match sequential extraction bit-for-bit.
+        let dir = temp_dir("parallel_dense_cap");
+        let long_base = format!("/{}", "segment/".repeat(250));
+        assert!(long_base.len() > 2_000);
+
+        let mut dense_md = String::from("# Dense\n\n");
+        for s in 0..1_200usize {
+            let _ = write!(dense_md, "## S{s}\n\nB{s}\n\n");
+        }
+        assert!(dense_md.len() < PARALLEL_INLINE_FILE_BYTES as usize);
+        // 1,200 sections * >2,000-byte `url` exceeds `PARALLEL_MAX_FILE_DOCS_BYTES` (2 MiB).
+        for i in 0..18usize {
+            if i % 6 == 0 {
+                fs::write(dir.join(format!("p{i:02}.md")), &dense_md).unwrap();
+            } else {
+                fs::write(dir.join(format!("p{i:02}.md")), format!("# Page {i}\n\nHello {i}.\n"))
+                    .unwrap();
+            }
+        }
+
+        let mut seq_docs = Vec::new();
+        let seq_stats =
+            stream_site_docs_inner(&dir, Some(&long_base), &[], true, MAX_FILE_BYTES, false, |d| {
+                seq_docs.push(d);
+                Ok(())
+            })
+            .unwrap();
+
+        let mut par_docs = Vec::new();
+        let par_stats =
+            stream_site_docs_inner(&dir, Some(&long_base), &[], true, MAX_FILE_BYTES, true, |d| {
+                par_docs.push(d);
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(par_stats.pages, seq_stats.pages);
+        assert_eq!(par_stats.documents, seq_stats.documents);
+        assert_eq!(par_stats.skipped_large, seq_stats.skipped_large);
+        assert_eq!(par_docs, seq_docs);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
