@@ -50,7 +50,7 @@ use self::scorers::{
 };
 use self::sorted::{Only, SortedHit};
 use self::typed::TypedWords;
-use crate::analyzer::{for_each_token_span, lowercase, Analyzer};
+use crate::analyzer::{for_each_token_span, is_cjk_compound, lowercase, Analyzer};
 use crate::checked::whole;
 use crate::clock::{Clock, Ticks, LONG};
 use crate::codec::{
@@ -825,7 +825,7 @@ pub(crate) fn execute_spelled(
         search(also)?
     } else {
         let parts: Vec<_> = parts.iter().map(|part| part.with_near(&near)).collect();
-        search_parts(&parts, schema, also, keys, unclamped)?
+        search_parts(&parts, exec_schema, also, keys, unclamped)?
     };
     let mut found = explained(req, found)?;
     if let Some(profile) = &mut found.profile {
@@ -871,9 +871,12 @@ fn rank_scored_ids(
             .allow_typos
             .then(|| demote_dead_prefer_exact_prefixes(&parts, schema, req))
             .flatten();
-        let req = demoted.as_ref().unwrap_or(req);
-        let simpler = simplified_with(req, typed::is_on(schema, req));
-        let req = simpler.as_ref().unwrap_or(req);
+        let req_ref = demoted.as_ref().unwrap_or(req);
+        let prepared = prepare_request(req_ref, schema, typed::is_on(schema, req_ref))?;
+        let (req, exec_schema) = match prepared.as_deref() {
+            Some(p) => (&p.req, p.schema_without_synonyms.as_ref().unwrap_or(schema)),
+            None => (req_ref, schema),
+        };
         let near =
             if req.allow_typos { near::find(&parts, schema, req)? } else { near::Found::default() };
         let also = near.apart.as_ref().unwrap_or(req);
@@ -881,7 +884,7 @@ fn rank_scored_ids(
         if segments.is_empty() && l0.is_empty() {
             return Ok((Vec::new(), 0, near.similar));
         }
-        let ranked = rank(part, schema, also, None, (0, eff_limit), None, None);
+        let ranked = rank(part, exec_schema, also, None, (0, eff_limit), None, None);
         Ok((ranked.hits, ranked.total_hits, near.similar))
     })
 }
@@ -1604,10 +1607,42 @@ fn rank(
             (flat_stems, HighlightMode::Terms, *highlight)
         }
 
+        QueryKind::Fuzzy { term, max_dist, field_mask, highlight } if !is_cjk_compound(term) => {
+            let lower = lowercase(term);
+            execute_expanded_multi(
+                segments,
+                tombstones,
+                clock,
+                l0,
+                weights,
+                bp,
+                *field_mask,
+                &req.filter,
+                &exclude_stems,
+                l0_exclude,
+                req.field_weights,
+                req.sort_by,
+                fetch_limit,
+                total_corpus_docs,
+                req.need_exact_total,
+                need_facets,
+                Pattern::Typo { word: &lower, max_dist: *max_dist, analyzer },
+                &mut all_hits,
+                &mut total_hits,
+                &mut merged_facets,
+                recorder,
+                (req.explain || *highlight).then_some(&mut pattern_stems),
+            );
+            let stems = pattern_stems.iter().map(|s| s.stem.clone()).collect();
+            (stems, HighlightMode::Typo(*field_mask), *highlight)
+        }
+
         QueryKind::Combined { highlight, .. }
         | QueryKind::Phrase { open_start: true, highlight, .. }
         | QueryKind::Phrase { open_end: true, highlight, .. }
-        | QueryKind::Prefix { prefer_exact: true, highlight, .. } => {
+        | QueryKind::Prefix { prefer_exact: true, highlight, .. }
+        | QueryKind::Fuzzy { highlight, .. } => {
+            let highlight = *highlight;
             let planner = plan::Planner {
                 segments,
                 l0,
@@ -1619,7 +1654,7 @@ fn rank(
                 weights: req.field_weights,
                 near: req.enable_proximity_boost,
                 counted: weights,
-                keep: req.explain || *highlight,
+                keep: req.explain || highlight,
                 similar: part.similar,
             };
             let mut shown = Vec::new();
@@ -1680,7 +1715,7 @@ fn rank(
             if planner.keep {
                 combined_parts = Some(Box::new(parts::Combined { plan, shown }));
             }
-            (Vec::new(), HighlightMode::Terms, *highlight)
+            (Vec::new(), HighlightMode::Terms, highlight)
         }
 
         QueryKind::Phrase { terms, slop, cjk_cont, field_mask, highlight, .. } => {
@@ -1889,36 +1924,6 @@ fn rank(
                 }
             }
             (lowered, HighlightMode::Infix, *highlight)
-        }
-
-        QueryKind::Fuzzy { term, max_dist, field_mask, highlight } => {
-            let lower = lowercase(term);
-            execute_expanded_multi(
-                segments,
-                tombstones,
-                clock,
-                l0,
-                weights,
-                bp,
-                *field_mask,
-                &req.filter,
-                &exclude_stems,
-                l0_exclude,
-                req.field_weights,
-                req.sort_by,
-                fetch_limit,
-                total_corpus_docs,
-                req.need_exact_total,
-                need_facets,
-                Pattern::Typo { word: &lower, max_dist: *max_dist, analyzer },
-                &mut all_hits,
-                &mut total_hits,
-                &mut merged_facets,
-                recorder,
-                (req.explain || *highlight).then_some(&mut pattern_stems),
-            );
-            let stems = pattern_stems.iter().map(|s| s.stem.clone()).collect();
-            (stems, HighlightMode::Typo(*field_mask), *highlight)
         }
 
         QueryKind::MatchAll => {
