@@ -1014,6 +1014,33 @@ impl RowSource {
         })
     }
 
+    /// Current non-dropped SQL column names of `schema.table`, used when a WAL `Relation` omits
+    /// optional default mapped columns (for example, a newly added stored generated `title`).
+    fn table_columns(&self, schema: &str, table: &str, xid: u32) -> io::Result<Vec<String>> {
+        let sql = format!(
+            "SELECT a.attname FROM pg_class c \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped \
+             WHERE n.nspname = '{}' AND c.relname = '{}' ORDER BY a.attnum",
+            schema.replace('\'', "''"),
+            table.replace('\'', "''")
+        );
+        let run = |stream: &mut PgStream| {
+            write_single_statement(stream, &sql, None)?;
+            let mut names = Vec::new();
+            read_rows(stream, |_, row| {
+                names.extend(row.into_iter().flatten());
+                Ok(())
+            })?;
+            Ok(names)
+        };
+        if xid != 0 {
+            self.read(xid, run)
+        } else {
+            self.ask(run)
+        }
+    }
+
     /// Reads once the changes of the transaction `xid` are visible.
     fn read<T>(&self, xid: u32, ask: impl Fn(&mut PgStream) -> io::Result<T>) -> io::Result<T> {
         self.ask(|stream| {
@@ -1125,6 +1152,10 @@ pub fn run_replication_stream(
     processor.set_fetch_oid(Arc::new(move |m, xid| source.oid(m, xid)));
     let source = Arc::clone(&rows);
     processor.set_fetch_tree(Arc::new(move |rel_id| source.tree(rel_id)));
+    let source = Arc::clone(&rows);
+    processor.set_fetch_cols(Arc::new(move |schema, table, xid| {
+        source.table_columns(schema, table, xid)
+    }));
 
     let ended = run_replication_session(cfg, processor, &rows, on_stream);
     rows.close();

@@ -5,10 +5,10 @@
 
 use crate::binlog::{MAX_COLUMNS, MYSQL_TYPE_BIT};
 use crate::{
-    is_supported_where_charset, is_virtual_generated_extra, mysql_kind, mysql_kind_by_name,
-    unsupported_where_charset_error, unsupported_where_column_type,
-    unsupported_where_column_type_error, unsupported_where_virtual_generated_error,
-    BinlogCheckpoint, MysqlCdcProcessor,
+    is_mutating_fk_rule, is_supported_where_charset, is_virtual_generated_extra, mysql_kind,
+    mysql_kind_by_name, unsupported_where_charset_error, unsupported_where_column_type,
+    unsupported_where_column_type_error, unsupported_where_fk_action_error,
+    unsupported_where_virtual_generated_error, BinlogCheckpoint, MysqlCdcProcessor,
 };
 use ring::digest;
 use std::collections::{HashMap, HashSet};
@@ -1059,6 +1059,44 @@ fn introspect_table_columns(
                 processor.set_table_metadata(&schema, &table, cols, types, unsigned, labels);
                 processor.set_charsets(&label, charsets);
                 processor.set_virtual_columns(&label, virtual_cols);
+                if let Some(pred) = reader.as_ref().and_then(|r| r.row_predicate()) {
+                    let fk_sql = format!(
+                        "SELECT kcu.COLUMN_NAME, rc.CONSTRAINT_NAME, rc.DELETE_RULE, rc.UPDATE_RULE \
+                         FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu \
+                         JOIN INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS rc \
+                           ON rc.CONSTRAINT_SCHEMA = kcu.CONSTRAINT_SCHEMA \
+                          AND rc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME \
+                          AND rc.TABLE_NAME = kcu.TABLE_NAME \
+                         WHERE kcu.TABLE_SCHEMA = '{schema}' AND kcu.TABLE_NAME = '{table}' \
+                           AND kcu.REFERENCED_TABLE_NAME IS NOT NULL"
+                    );
+                    let (_, fk_rows) = conn.query_text(&fk_sql)?;
+                    for r in fk_rows {
+                        let col = r.first().and_then(|o| o.as_deref()).unwrap_or("");
+                        if !pred.columns().any(|c| c.eq_ignore_ascii_case(col)) {
+                            continue;
+                        }
+                        let constraint =
+                            r.get(1).and_then(|o| o.as_deref()).unwrap_or("foreign key");
+                        let del_rule = r.get(2).and_then(|o| o.as_deref()).unwrap_or("");
+                        let upd_rule = r.get(3).and_then(|o| o.as_deref()).unwrap_or("");
+                        let mut actions = Vec::new();
+                        if is_mutating_fk_rule(del_rule) {
+                            actions.push(format!("ON DELETE {del_rule}"));
+                        }
+                        if is_mutating_fk_rule(upd_rule) {
+                            actions.push(format!("ON UPDATE {upd_rule}"));
+                        }
+                        if !actions.is_empty() {
+                            return Err(unsupported_where_fk_action_error(
+                                &label,
+                                col,
+                                constraint,
+                                &actions.join(" / "),
+                            ));
+                        }
+                    }
+                }
             }
         }
     }

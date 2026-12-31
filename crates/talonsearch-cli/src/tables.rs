@@ -43,6 +43,7 @@ pub(crate) fn pg_where_id_uniqueness_sql(schema: &str, table: &str, id_col: &str
          JOIN pg_index i ON i.indrelid = c.oid \
          JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = i.indkey[0] AND NOT a.attisdropped \
          WHERE n.nspname = {} AND c.relname = {} \
+           AND NOT (c.relkind = 'r' AND EXISTS (SELECT 1 FROM pg_inherits ih WHERE ih.inhparent = c.oid)) \
            AND i.indisunique AND i.indisvalid AND i.indisready AND i.indimmediate \
            AND i.indpred IS NULL AND i.indnkeyatts = 1 \
            AND a.attname = {} LIMIT 1",
@@ -50,6 +51,42 @@ pub(crate) fn pg_where_id_uniqueness_sql(schema: &str, table: &str, id_col: &str
         db::quote_literal(table),
         db::quote_literal(id_col),
     )
+}
+
+pub(crate) fn mysql_where_fk_problems_from_rows(
+    label: &str,
+    where_cols: &[&str],
+    rows: &[db::Row],
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    for row in rows {
+        let Some(col) = row.first().and_then(|v| v.as_deref()) else { continue };
+        if !where_cols.iter().any(|c| c.eq_ignore_ascii_case(col)) {
+            continue;
+        }
+        let constraint = row.get(1).and_then(|v| v.as_deref()).unwrap_or("foreign key");
+        let del_rule = row.get(2).and_then(|v| v.as_deref()).unwrap_or("");
+        let upd_rule = row.get(3).and_then(|v| v.as_deref()).unwrap_or("");
+        let mut actions = Vec::new();
+        if talonsearch_mysql_cdc::is_mutating_fk_rule(del_rule) {
+            actions.push(format!("ON DELETE {del_rule}"));
+        }
+        if talonsearch_mysql_cdc::is_mutating_fk_rule(upd_rule) {
+            actions.push(format!("ON UPDATE {upd_rule}"));
+        }
+        if !actions.is_empty() {
+            problems.push(
+                talonsearch_mysql_cdc::unsupported_where_fk_action_error(
+                    label,
+                    col,
+                    constraint,
+                    &actions.join(" / "),
+                )
+                .to_string(),
+            );
+        }
+    }
+    problems
 }
 
 pub(crate) fn where_id_uniqueness_problem(
@@ -531,13 +568,15 @@ impl Database {
     }
 
     /// Queries `(attname, attnum, atttypid, atttypmod, enum_labels)` from `pg_attribute` /
-    /// `pg_enum` plus recursive `pg_class.relfilenode` values (target table and all physical
-    /// partitions via `pg_inherits`) for the `where` columns of `table_oid`, verifying every
-    /// requested column exists, and returns their deterministic 16-hex signature.
+    /// `pg_enum`, recursive `pg_class.relfilenode` values (target table and all physical
+    /// partitions via `pg_inherits`), and the OID(s) of qualifying immediate single-column unique
+    /// ownership indexes on `id_col` for `table_oid`, verifying every requested column exists, and
+    /// returns their deterministic 16-hex signature.
     pub(crate) fn pg_where_signature(
         &self,
         table_label: &str,
         table_oid: u32,
+        id_col: &str,
         where_cols: &[String],
     ) -> io::Result<String> {
         let list: Vec<String> = where_cols.iter().map(|c| db::quote_literal(c)).collect();
@@ -550,18 +589,32 @@ impl Database {
              files AS (\
                 SELECT COALESCE(string_agg(c.oid::text || '=' || c.relfilenode::text, ',' ORDER BY c.oid), '') AS nodes \
                 FROM pg_class c JOIN tree t ON t.oid = c.oid\
+             ), \
+             owner_idx AS (\
+                SELECT COALESCE(string_agg(i.indexrelid::text, ',' ORDER BY i.indexrelid), '') AS oids \
+                FROM pg_class c \
+                JOIN pg_index i ON i.indrelid = c.oid \
+                JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = i.indkey[0] AND NOT a.attisdropped \
+                WHERE c.oid = {table_oid}::oid \
+                  AND NOT (c.relkind = 'r' AND EXISTS (SELECT 1 FROM pg_inherits ih WHERE ih.inhparent = c.oid)) \
+                  AND i.indisunique AND i.indisvalid AND i.indisready AND i.indimmediate \
+                  AND i.indpred IS NULL AND i.indnkeyatts = 1 \
+                  AND a.attname = {} \
              ) \
              SELECT a.attname, a.attnum::text, a.atttypid::text, a.atttypmod::text, \
              COALESCE((SELECT string_agg(e.oid::text || '=' || e.enumlabel, ',' ORDER BY e.enumsortorder) \
                        FROM pg_enum e WHERE e.enumtypid IN (a.atttypid, t.typbasetype, t.typelem)), ''), \
-             files.nodes \
-             FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid CROSS JOIN files \
+             files.nodes, \
+             owner_idx.oids \
+             FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid CROSS JOIN files CROSS JOIN owner_idx \
              WHERE a.attrelid = {table_oid} AND a.attnum > 0 AND NOT a.attisdropped \
              AND a.attname IN ({}) ORDER BY a.attname",
+            db::quote_literal(id_col),
             list.join(", ")
         );
         let mut cols = Vec::with_capacity(where_cols.len());
         let mut relfilenodes = String::new();
+        let mut owner_index_oids = String::new();
         for row in self.rows(&sql)? {
             let (Some(name), Some(attnum), Some(typid), Some(typmod)) = (
                 row.first().and_then(|v| v.as_deref()),
@@ -578,9 +631,62 @@ impl Database {
                     .unwrap_or_default()
                     .clone_into(&mut relfilenodes);
             }
+            if owner_index_oids.is_empty() {
+                row.get(6)
+                    .and_then(|v| v.as_deref())
+                    .unwrap_or_default()
+                    .clone_into(&mut owner_index_oids);
+            }
             cols.push((name.to_owned(), attnum, typid, typmod, enum_labels));
         }
-        db::pg_where_col_sig_checked(table_label, where_cols, &cols, &relfilenodes)
+        db::pg_where_col_sig_checked(
+            table_label,
+            where_cols,
+            &cols,
+            &relfilenodes,
+            &owner_index_oids,
+        )
+    }
+
+    /// Reads non-dropped column names for all PostgreSQL `tables` in a single query on the
+    /// caller's session (avoiding per-table connection overhead during startup).
+    pub(crate) fn pg_tables_columns(
+        &self,
+        tables: &[(String, String)],
+    ) -> io::Result<BTreeMap<(String, String), Vec<String>>> {
+        let mut out: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+        let Self::Pg(_) = self else { return Ok(out) };
+        if tables.is_empty() {
+            return Ok(out);
+        }
+        let list: Vec<String> = tables
+            .iter()
+            .map(|(s, t)| format!("({}, {})", db::quote_literal(s), db::quote_literal(t)))
+            .collect();
+        let sql = format!(
+            "SELECT n.nspname, c.relname, a.attname \
+             FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+             JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped \
+             WHERE (n.nspname, c.relname) IN ({}) ORDER BY 1, 2, a.attnum",
+            list.join(", ")
+        );
+        for row in self.rows(&sql)? {
+            let [Some(schema), Some(table), Some(col)] = &row[..] else { continue };
+            out.entry((schema.clone(), table.clone())).or_default().push(col.clone());
+        }
+        Ok(out)
+    }
+
+    /// Returns `true` when `schema.table` exists in MySQL/MariaDB `INFORMATION_SCHEMA.TABLES`.
+    pub(crate) fn mysql_table_exists(&self, schema: &str, table: &str) -> io::Result<bool> {
+        let Self::Mysql(_) = self else { return Ok(true) };
+        let sql = format!(
+            "SELECT 1 FROM INFORMATION_SCHEMA.TABLES \
+             WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} LIMIT 1",
+            db::quote_literal(schema),
+            db::quote_literal(table),
+        );
+        Ok(!self.rows(&sql)?.is_empty())
     }
 
     /// Checks that a table with `source.where` has an immediate single-column `PRIMARY KEY` or
@@ -606,19 +712,11 @@ impl Database {
         };
         let (schema, table) = self.table_parts(table_name)?;
         let label = format!("{schema}.{table}");
-        if allow_absent_mysql_table && matches!(self, Self::Mysql(_)) {
-            let exists_sql = format!(
-                "SELECT 1 FROM INFORMATION_SCHEMA.TABLES \
-                 WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} LIMIT 1",
-                db::quote_literal(&schema),
-                db::quote_literal(&table),
-            );
-            let table_exists = !self.rows(&exists_sql)?.is_empty();
-            if !table_exists {
-                return Ok(where_id_uniqueness_problem_for_table(
-                    &label, id_col, false, false, true,
-                ));
-            }
+        if allow_absent_mysql_table
+            && matches!(self, Self::Mysql(_))
+            && !self.mysql_table_exists(&schema, &table)?
+        {
+            return Ok(where_id_uniqueness_problem_for_table(&label, id_col, false, false, true));
         }
         let sql = match self {
             Self::Pg(_) => pg_where_id_uniqueness_sql(&schema, &table, id_col),
@@ -745,6 +843,22 @@ impl Database {
                 }
             }
         }
+        let fk_sql = format!(
+            "SELECT kcu.COLUMN_NAME, rc.CONSTRAINT_NAME, rc.DELETE_RULE, rc.UPDATE_RULE \
+             FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu \
+             JOIN INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS rc \
+               ON rc.CONSTRAINT_SCHEMA = kcu.CONSTRAINT_SCHEMA \
+              AND rc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME \
+              AND rc.TABLE_NAME = kcu.TABLE_NAME \
+             WHERE kcu.TABLE_SCHEMA = {} AND kcu.TABLE_NAME = {} \
+               AND kcu.REFERENCED_TABLE_NAME IS NOT NULL \
+               AND (UPPER(rc.DELETE_RULE) IN ('SET NULL', 'CASCADE', 'SET DEFAULT') \
+                 OR UPPER(rc.UPDATE_RULE) IN ('SET NULL', 'CASCADE', 'SET DEFAULT'))",
+            db::quote_literal(&schema),
+            db::quote_literal(&table)
+        );
+        let label = format!("{schema}.{table}");
+        problems.extend(mysql_where_fk_problems_from_rows(&label, &all_cols, &self.rows(&fk_sql)?));
         Ok(problems)
     }
 
@@ -1368,6 +1482,54 @@ mod tests {
         let pg_uniq_sql = pg_where_id_uniqueness_sql("public", "items", "id");
         assert!(pg_uniq_sql.contains("AND i.indimmediate"), "{pg_uniq_sql}");
         assert!(pg_uniq_sql.contains("AND i.indnkeyatts = 1"), "{pg_uniq_sql}");
+        assert!(
+            pg_uniq_sql.contains(
+                "AND NOT (c.relkind = 'r' AND EXISTS (SELECT 1 FROM pg_inherits ih WHERE ih.inhparent = c.oid))"
+            ),
+            "must reject ordinary INHERITS parents while keeping partitioned tables (relkind = 'p') accepted: {pg_uniq_sql}"
+        );
+        assert!(
+            !pg_uniq_sql.contains("c.relkind = 'p'"),
+            "declaratively partitioned tables must stay accepted: {pg_uniq_sql}"
+        );
+
+        // Live MySQL/MariaDB FK action validation rejects SET NULL / CASCADE / SET DEFAULT on
+        // `source.where` columns (including `exists`), while allowing RESTRICT / NO ACTION and
+        // unrelated columns. Polled `every` sources do not invoke `unsupported_mysql_where_columns`.
+        let fk_problems = mysql_where_fk_problems_from_rows(
+            "app.items",
+            &["parent_id", "tenant_id"],
+            &[
+                vec![
+                    Some("parent_id".into()),
+                    Some("fk_parent".into()),
+                    Some("SET NULL".into()),
+                    Some("NO ACTION".into()),
+                ],
+                vec![
+                    Some("tenant_id".into()),
+                    Some("fk_tenant".into()),
+                    Some("RESTRICT".into()),
+                    Some("CASCADE".into()),
+                ],
+                vec![
+                    Some("tenant_id".into()),
+                    Some("fk_safe".into()),
+                    Some("RESTRICT".into()),
+                    Some("NO ACTION".into()),
+                ],
+                vec![
+                    Some("other_col".into()),
+                    Some("fk_other".into()),
+                    Some("CASCADE".into()),
+                    Some("CASCADE".into()),
+                ],
+            ],
+        );
+        assert_eq!(fk_problems.len(), 2, "{fk_problems:?}");
+        assert!(fk_problems[0].contains("ON DELETE SET NULL"), "{}", fk_problems[0]);
+        assert!(fk_problems[0].contains("every"), "{}", fk_problems[0]);
+        assert!(fk_problems[1].contains("ON UPDATE CASCADE"), "{}", fk_problems[1]);
         assert!(
             where_id_uniqueness_problem_for_table("app.items", "id", false, false, true).is_none(),
             "absent renamed-away MySQL table with resumable checkpoint must proceed so apply_ddl clears it"
