@@ -1012,69 +1012,71 @@ impl<'a> HtmlCursor<'a> {
 
     fn next_token(&mut self) -> Option<HtmlToken<'a>> {
         let bytes = self.html.as_bytes();
-        if self.pos >= bytes.len() {
-            return None;
-        }
-        if bytes[self.pos] != b'<' {
+        loop {
+            if self.pos >= bytes.len() {
+                return None;
+            }
+            if bytes[self.pos] != b'<' {
+                let start = self.pos;
+                let next_lt = bytes[start..].iter().position(|&b| b == b'<');
+                self.pos = next_lt.map_or(bytes.len(), |off| start + off);
+                return Some(HtmlToken::Text(&self.html[start..self.pos]));
+            }
+
             let start = self.pos;
-            let next_lt = bytes[start..].iter().position(|&b| b == b'<');
-            self.pos = next_lt.map_or(bytes.len(), |off| start + off);
-            return Some(HtmlToken::Text(&self.html[start..self.pos]));
-        }
+            let rest = &bytes[start..];
 
-        let start = self.pos;
-        let rest = &bytes[start..];
-
-        // Comment: `<!-- ... -->`
-        if rest.starts_with(b"<!--") {
-            self.pos = self.skip_comment(start);
-            return self.next_token();
-        }
-        // CDATA: `<![CDATA[ ... ]]>`
-        if rest.starts_with(b"<![CDATA[") {
-            let inside = start + 9;
-            if let Some(end) = find_bytes(&bytes[inside..], b"]]>") {
-                self.pos = inside + end + 3;
-                return Some(HtmlToken::Text(&self.html[inside..inside + end]));
+            // Comment: `<!-- ... -->`
+            if rest.starts_with(b"<!--") {
+                self.pos = self.skip_comment(start);
+                continue;
             }
-            self.pos = inside;
-            return self.next_token();
-        }
-        // Processing instruction or declaration (`<!DOCTYPE ...>`, `<?xml ...?>`).
-        if matches!(rest.get(1), Some(b'!' | b'?')) {
-            if let Some(end) = self.find_tag_end(start + 2) {
-                self.pos = end;
-                return self.next_token();
+            // CDATA: `<![CDATA[ ... ]]>`
+            if rest.starts_with(b"<![CDATA[") {
+                let inside = start + 9;
+                if let Some(end) = find_bytes(&bytes[inside..], b"]]>") {
+                    self.pos = inside + end + 3;
+                    return Some(HtmlToken::Text(&self.html[inside..inside + end]));
+                }
+                self.pos = inside;
+                continue;
             }
-            self.pos = start + 1;
-            return Some(HtmlToken::Text("<"));
-        }
+            // Processing instruction or declaration (`<!DOCTYPE ...>`, `<?xml ...?>`).
+            if matches!(rest.get(1), Some(b'!' | b'?')) {
+                if let Some(end) = self.find_tag_end(start + 2) {
+                    self.pos = end;
+                    continue;
+                }
+                self.pos = start + 1;
+                return Some(HtmlToken::Text("<"));
+            }
 
-        let is_end = rest.get(1) == Some(&b'/');
-        let name_start = start + 1 + usize::from(is_end);
-        if !bytes.get(name_start).is_some_and(u8::is_ascii_alphabetic) {
-            self.pos = start + 1;
-            return Some(HtmlToken::Text("<"));
-        }
+            let is_end = rest.get(1) == Some(&b'/');
+            let name_start = start + 1 + usize::from(is_end);
+            if !bytes.get(name_start).is_some_and(u8::is_ascii_alphabetic) {
+                self.pos = start + 1;
+                return Some(HtmlToken::Text("<"));
+            }
 
-        let Some(tag_end) = self.find_tag_end(name_start) else {
-            self.pos = start + 1;
-            return Some(HtmlToken::Text("<"));
-        };
+            let Some(tag_end) = self.find_tag_end(name_start) else {
+                self.pos = start + 1;
+                return Some(HtmlToken::Text("<"));
+            };
 
-        let mut name_end = name_start;
-        while name_end < tag_end - 1 && !b" \t\n\r\x0c/>".contains(&bytes[name_end]) {
-            name_end += 1;
+            let mut name_end = name_start;
+            while name_end < tag_end - 1 && !b" \t\n\r\x0c/>".contains(&bytes[name_end]) {
+                name_end += 1;
+            }
+            let name = self.html[name_start..name_end].to_ascii_lowercase();
+            let attrs = self.html[name_end..tag_end - 1].trim_ascii();
+            // Only treat a standalone `/` outside any attribute value as self-closing, and per HTML5
+            // never self-close ordinary non-void HTML elements (such as `div` or `h2`).
+            let self_closing = !is_end
+                && (is_void_tag(&name)
+                    || (is_foreign_self_closing_tag(&name) && scan_attrs(attrs, |_, _| ())));
+            self.pos = tag_end;
+            return Some(HtmlToken::Tag(ParsedTag { name, is_end, self_closing, attrs }, start));
         }
-        let name = self.html[name_start..name_end].to_ascii_lowercase();
-        let attrs = self.html[name_end..tag_end - 1].trim_ascii();
-        // Only treat a standalone `/` outside any attribute value as self-closing, and per HTML5
-        // never self-close ordinary non-void HTML elements (such as `div` or `h2`).
-        let self_closing = !is_end
-            && (is_void_tag(&name)
-                || (is_foreign_self_closing_tag(&name) && scan_attrs(attrs, |_, _| ())));
-        self.pos = tag_end;
-        Some(HtmlToken::Tag(ParsedTag { name, is_end, self_closing, attrs }, start))
     }
 
     fn skip_comment(&mut self, start: usize) -> usize {
@@ -1292,6 +1294,23 @@ impl SkipTag {
         self.0.is_some()
     }
 
+    /// Returns `true` if `text` should be skipped. Per HTML5 tree construction ("in head"),
+    /// non-whitespace text implicitly closes an unclosed `<head>` so body text is not lost.
+    fn skips_text(&mut self, text: &str) -> bool {
+        if let Some(ref state) = self.0 {
+            if state.tag == "head"
+                && state.depth == 1
+                && state.container_depths.is_empty()
+                && !text.trim().is_empty()
+            {
+                self.0 = None;
+                return false;
+            }
+            return true;
+        }
+        false
+    }
+
     /// Consumes a tag while inside an ignored subtree. Returns `true` if the tag was swallowed by
     /// the ignored subtree, or `false` if an HTML5 optional-end-tag rule implicitly closed the
     /// ignored element so the caller must process `tag` normally.
@@ -1371,6 +1390,21 @@ fn nested_container_tag(skipped: &str, tag: &str) -> Option<&'static str> {
 
 fn is_implied_close(skipped: &str, tag: &str, is_end: bool) -> bool {
     match (skipped, is_end) {
+        ("head", false) => !matches!(
+            tag,
+            "base"
+                | "basefont"
+                | "bgsound"
+                | "head"
+                | "link"
+                | "meta"
+                | "noscript"
+                | "script"
+                | "style"
+                | "template"
+                | "title"
+        ),
+        ("head", true) => tag == "html",
         ("li", false) => tag == "li",
         ("li", true) => matches!(tag, "ul" | "ol" | "menu"),
         ("dt" | "dd", false) => matches!(tag, "dt" | "dd"),
@@ -1596,7 +1630,7 @@ fn find_first_html_h1(regions: &[&str]) -> String {
         while let Some(tok) = cursor.next_token() {
             match tok {
                 HtmlToken::Text(raw) => {
-                    if in_h1 && !skip.is_active() {
+                    if !skip.skips_text(raw) && in_h1 {
                         text.push_str(&decode_html_entities(raw));
                     }
                 }
@@ -1719,7 +1753,7 @@ fn parse_html_region<F: FnMut(SiteDoc) -> io::Result<()>>(
     while let Some(tok) = cursor.next_token() {
         match tok {
             HtmlToken::Text(raw_text) => {
-                if skip.is_active() {
+                if skip.skips_text(raw_text) {
                     continue;
                 }
                 let decoded = decode_html_entities(raw_text);
@@ -2036,22 +2070,144 @@ fn is_md_html_tag(name: &str, is_end: bool, attrs: &str) -> bool {
     name.contains('-') && !name.ends_with('-') && (is_end || !attrs.is_empty())
 }
 
+/// Maximum byte length buffered for a single multiline HTML opening tag in Markdown prose.
+const MAX_PENDING_MD_TAG_BYTES: usize = 16 * 1024;
+
+struct PendingMdTag {
+    raw: String,
+    in_quote: Option<u8>,
+    before: u8,
+}
+
+enum TagScanStep {
+    /// Found closing `>` at `index` within the scanned slice (so `index + 1` bytes belong to the tag).
+    Closed(usize),
+    /// Reached end of the scanned slice cleanly without `<` outside quotes.
+    Incomplete { in_quote: Option<u8>, before: u8 },
+    /// Encountered `<` outside quotes before `>`, so this is not an HTML tag.
+    Invalid,
+}
+
+/// Scans `slice` incrementally for the closing `>` of an HTML tag, preserving quote state across
+/// line breaks in O(N) total time.
+fn scan_tag_continuation(slice: &[u8], mut in_quote: Option<u8>, mut before: u8) -> TagScanStep {
+    for (idx, &b) in slice.iter().enumerate() {
+        if let Some(q) = in_quote {
+            if b == q {
+                in_quote = None;
+                before = b;
+            }
+            continue;
+        }
+        match b {
+            b'>' => return TagScanStep::Closed(idx),
+            b'<' => return TagScanStep::Invalid,
+            b'"' | b'\'' if before == b'=' => {
+                in_quote = Some(b);
+                before = b;
+            }
+            _ => {
+                if !b.is_ascii_whitespace() {
+                    before = b;
+                }
+            }
+        }
+    }
+    TagScanStep::Incomplete { in_quote, before }
+}
+
+fn is_valid_md_tag_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && (is_known_html_tag(name) || (name.contains('-') && !name.ends_with('-')))
+}
+
 /// Stateful linear-time filter for embedded HTML inside Markdown prose lines (outside fenced code
 /// blocks and inline backtick code spans). Strips comments (`<!-- ... -->`), raw-text/RCDATA
-/// blocks (`<script>`, `<style>`, `<title>`, `<textarea>`), skipped/ignored subtrees (`<nav>`,
-/// `<footer>`, `data-pagefind-ignore`, `data-talonsearch-ignore`), and HTML tags while preserving
-/// visible inner text, inline backtick code spans, and non-HTML angle brackets (`Vec<String>`,
-/// `<site-dir>`, `<https://...>`).
+/// blocks (`<script>`, `<style>`, `<title>`, `<textarea>`), multiline HTML opening tags,
+/// skipped/ignored subtrees (`<nav>`, `<footer>`, `data-pagefind-ignore`,
+/// `data-talonsearch-ignore`), and HTML tags while preserving visible inner text, backslash
+/// escapes (`\<`, `` \` ``, `\\`), inline backtick code spans, and non-HTML angle brackets
+/// (`Vec<String>`, `<site-dir>`, `<https://...>`).
 #[derive(Default)]
 struct MdHtmlFilter {
     in_comment: bool,
     raw_tag: Option<(String, bool)>,
+    pending_tag: Option<PendingMdTag>,
     skip: SkipTag,
 }
 
 impl MdHtmlFilter {
     const fn is_skipping(&self) -> bool {
-        self.in_comment || self.raw_tag.is_some() || self.skip.is_active()
+        self.in_comment
+            || self.raw_tag.is_some()
+            || self.pending_tag.is_some()
+            || self.skip.is_active()
+    }
+
+    /// Flushes any unclosed pending tag at EOF as literal text when not inside a skipped subtree.
+    fn finish(&mut self) -> String {
+        if let Some(pending) = self.pending_tag.take() {
+            if !self.skip.skips_text(&pending.raw) {
+                return pending.raw;
+            }
+        }
+        String::new()
+    }
+
+    /// Parses and applies a complete `<...>` tag string. Returns `true` if it was recognized and
+    /// consumed as an HTML tag, or `false` if it should remain literal text.
+    fn apply_tag_str(&mut self, tag_str: &str, out: &mut String) -> bool {
+        let bytes = tag_str.as_bytes();
+        if bytes.len() < 3 || bytes[0] != b'<' || bytes[bytes.len() - 1] != b'>' {
+            return false;
+        }
+        let is_end = bytes[1] == b'/';
+        let name_start = 1 + usize::from(is_end);
+        if !bytes.get(name_start).is_some_and(u8::is_ascii_alphabetic) {
+            return false;
+        }
+        let mut name_end = name_start;
+        while name_end < bytes.len() - 1 && !b" \t\n\r\x0c/>".contains(&bytes[name_end]) {
+            name_end += 1;
+        }
+        let name = tag_str[name_start..name_end].to_ascii_lowercase();
+        let attrs = tag_str[name_end..bytes.len() - 1].trim_ascii();
+        if !is_md_html_tag(&name, is_end, attrs) {
+            return false;
+        }
+        let self_closing = !is_end
+            && (is_void_tag(&name)
+                || (is_foreign_self_closing_tag(&name) && scan_attrs(attrs, |_, _| ())));
+        let tag = ParsedTag { name, is_end, self_closing, attrs };
+
+        if !tag.is_end
+            && !tag.self_closing
+            && (is_raw_text_tag(&tag.name) || is_rcdata_tag(&tag.name))
+        {
+            let emit_text =
+                tag.name == "textarea" && !self.skip.is_active() && !has_ignore_attr(tag.attrs);
+            self.raw_tag = Some((tag.name, emit_text));
+            return true;
+        }
+        if self.skip.consume(&tag) {
+            return true;
+        }
+        if !tag.is_end
+            && (is_always_skipped_tag(&tag.name)
+                || tag.name == "head"
+                || has_ignore_attr(tag.attrs))
+        {
+            if !is_inline_tag(&tag.name) {
+                push_word_sep(out);
+            }
+            self.skip.enter(&tag);
+            return true;
+        }
+        if !is_inline_tag(&tag.name) {
+            push_word_sep(out);
+        }
+        true
     }
 
     fn process_line<'a>(&mut self, line: &'a str) -> Cow<'a, str> {
@@ -2067,6 +2223,49 @@ impl MdHtmlFilter {
         let mut trust_quotes = true;
         let mut out = String::with_capacity(line.len());
         let mut i = 0usize;
+
+        // Continue an unfinished multiline HTML tag carried from an earlier line.
+        if let Some(mut pending) = self.pending_tag.take() {
+            if line.trim().is_empty()
+                || pending.raw.len().saturating_add(line.len() + 1) > MAX_PENDING_MD_TAG_BYTES
+            {
+                // Blank line or size limit terminates a pending inline tag; flush literal text
+                // if outside a skipped subtree, then process the current line normally.
+                if !self.skip.skips_text(&pending.raw) {
+                    out.push_str(&pending.raw);
+                    if !line.trim().is_empty() {
+                        push_word_sep(&mut out);
+                    }
+                }
+            } else {
+                match scan_tag_continuation(bytes, pending.in_quote, pending.before) {
+                    TagScanStep::Closed(close_idx) => {
+                        pending.raw.push('\n');
+                        pending.raw.push_str(&line[..=close_idx]);
+                        if !self.apply_tag_str(&pending.raw, &mut out)
+                            && !self.skip.skips_text(&pending.raw)
+                        {
+                            out.push_str(&pending.raw);
+                        }
+                        i = close_idx + 1;
+                    }
+                    TagScanStep::Incomplete { in_quote, before } => {
+                        pending.raw.push('\n');
+                        pending.raw.push_str(line);
+                        pending.in_quote = in_quote;
+                        pending.before = before;
+                        self.pending_tag = Some(pending);
+                        return Cow::Owned(out);
+                    }
+                    TagScanStep::Invalid => {
+                        if !self.skip.skips_text(&pending.raw) {
+                            out.push_str(&pending.raw);
+                            push_word_sep(&mut out);
+                        }
+                    }
+                }
+            }
+        }
 
         while i < bytes.len() {
             if self.in_comment {
@@ -2098,6 +2297,18 @@ impl MdHtmlFilter {
                 }
                 continue;
             }
+            // Markdown backslash escapes (`\<`, `` \` ``, `\\`, etc.) in visible prose prevent
+            // escaped `<tag>` or backticks from opening HTML tags or code spans; the escape pair
+            // is kept so `strip_inline_markdown` unescapes it once.
+            if !self.skip.is_active()
+                && bytes[i] == b'\\'
+                && i + 1 < bytes.len()
+                && bytes[i + 1].is_ascii_punctuation()
+            {
+                out.push_str(&line[i..i + 2]);
+                i += 2;
+                continue;
+            }
             if !self.skip.is_active() && bytes[i] == b'`' {
                 let start = i;
                 let end = if let Some(&(_, after)) = spans.get(&start) {
@@ -2117,11 +2328,12 @@ impl MdHtmlFilter {
                 let next = if self.skip.is_active() {
                     bytes[start..].iter().position(|&b| b == b'<')
                 } else {
-                    bytes[start..].iter().position(|&b| b == b'<' || b == b'`')
+                    bytes[start..].iter().position(|&b| b == b'<' || b == b'`' || b == b'\\')
                 };
                 i = next.map_or(bytes.len(), |off| start + off);
-                if !self.skip.is_active() {
-                    out.push_str(&line[start..i]);
+                let chunk = &line[start..i];
+                if !self.skip.skips_text(chunk) {
+                    out.push_str(chunk);
                 }
                 continue;
             }
@@ -2142,8 +2354,9 @@ impl MdHtmlFilter {
             if rest.starts_with(b"<![CDATA[") {
                 let inside = i + 9;
                 if let Some(end) = find_bytes(&bytes[inside..], b"]]>") {
-                    if !self.skip.is_active() {
-                        out.push_str(&line[inside..inside + end]);
+                    let chunk = &line[inside..inside + end];
+                    if !self.skip.skips_text(chunk) {
+                        out.push_str(chunk);
                     }
                     i = inside + end + 3;
                     continue;
@@ -2160,53 +2373,37 @@ impl MdHtmlFilter {
             let name_start = i + 1 + usize::from(is_end);
             if bytes.get(name_start).is_some_and(u8::is_ascii_alphabetic) {
                 if let Some(tag_end) = find_tag_end_in(bytes, name_start, &mut trust_quotes) {
+                    if self.apply_tag_str(&line[i..tag_end], &mut out) {
+                        i = tag_end;
+                        continue;
+                    }
+                } else {
+                    // Check whether this starts a multiline HTML opening tag (such as
+                    // `<div\n  data-pagefind-ignore>`), carrying state to the next line.
                     let mut name_end = name_start;
-                    while name_end < tag_end - 1 && !b" \t\n\r\x0c/>".contains(&bytes[name_end]) {
+                    while name_end < bytes.len() && !b" \t\n\r\x0c/>".contains(&bytes[name_end]) {
                         name_end += 1;
                     }
                     let name = line[name_start..name_end].to_ascii_lowercase();
-                    let attrs = line[name_end..tag_end - 1].trim_ascii();
-                    if is_md_html_tag(&name, is_end, attrs) {
-                        let self_closing = !is_end
-                            && (is_void_tag(&name)
-                                || (is_foreign_self_closing_tag(&name)
-                                    && scan_attrs(attrs, |_, _| ())));
-                        let tag = ParsedTag { name, is_end, self_closing, attrs };
-                        i = tag_end;
-
-                        if !tag.is_end
-                            && !tag.self_closing
-                            && (is_raw_text_tag(&tag.name) || is_rcdata_tag(&tag.name))
+                    let sep_ok = name_end == bytes.len()
+                        || bytes[name_end].is_ascii_whitespace()
+                        || bytes[name_end] == b'/';
+                    if sep_ok
+                        && is_valid_md_tag_name(&name)
+                        && bytes.len() - i <= MAX_PENDING_MD_TAG_BYTES
+                    {
+                        if let TagScanStep::Incomplete { in_quote, before } =
+                            scan_tag_continuation(&bytes[name_end..], None, bytes[name_end - 1])
                         {
-                            let emit_text = tag.name == "textarea"
-                                && !self.skip.is_active()
-                                && !has_ignore_attr(tag.attrs);
-                            self.raw_tag = Some((tag.name, emit_text));
-                            continue;
+                            self.pending_tag =
+                                Some(PendingMdTag { raw: line[i..].to_owned(), in_quote, before });
+                            break;
                         }
-                        if self.skip.consume(&tag) {
-                            continue;
-                        }
-                        if !tag.is_end
-                            && (is_always_skipped_tag(&tag.name)
-                                || tag.name == "head"
-                                || has_ignore_attr(tag.attrs))
-                        {
-                            if !is_inline_tag(&tag.name) {
-                                push_word_sep(&mut out);
-                            }
-                            self.skip.enter(&tag);
-                            continue;
-                        }
-                        if !is_inline_tag(&tag.name) {
-                            push_word_sep(&mut out);
-                        }
-                        continue;
                     }
                 }
             }
 
-            if !self.skip.is_active() {
+            if !self.skip.skips_text("<") {
                 out.push('<');
             }
             i += 1;
@@ -2336,6 +2533,15 @@ fn stream_markdown_docs(
 
         let prose = strip_block_prefix(&clean_line);
         let prose = collapse_ws(&strip_inline_markdown(prose));
+        if !prose.is_empty() {
+            push_word_sep(&mut current.body);
+            current.body.push_str(&prose);
+        }
+    }
+
+    let trailing = md_html.finish();
+    if !trailing.is_empty() {
+        let prose = collapse_ws(&strip_inline_markdown(strip_block_prefix(&trailing)));
         if !prose.is_empty() {
             push_word_sep(&mut current.body);
             current.body.push_str(&prose);
@@ -4686,5 +4892,102 @@ Use `<div data-pagefind-ignore>literal span</div>` in prose.
         assert_eq!(docs[0].url, format!("/i18n#{}", percent_encode_component("cafe\u{0301}")));
         assert_eq!(docs[0].url, "/i18n#cafe%CC%81");
         assert_eq!(docs[1].url, format!("/i18n#{}", percent_encode_component("हिन्दी-गाइड")));
+    }
+
+    #[test]
+    fn html_cursor_handles_100k_adjacent_comments_without_stack_overflow() {
+        let mut html = String::with_capacity(100_000 * 7 + 64);
+        html.push_str("<main>");
+        for _ in 0..100_000 {
+            html.push_str("<!---->");
+        }
+        html.push_str("<p>Visible after comments</p></main>");
+
+        let docs = extract_html(&html, "/comments.html", "comments", true);
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].body, "Visible after comments");
+    }
+
+    #[test]
+    fn markdown_carries_multiline_html_opening_tags_across_lines() {
+        let single_line = r"<div data-pagefind-ignore>
+## Draft pricing
+Hidden copy.
+</div>
+
+## Public
+Visible
+";
+        let multi_line = r"<div
+  data-pagefind-ignore>
+## Draft pricing
+Hidden copy.
+</div>
+
+## Public
+Visible
+";
+        let expected = extract_markdown(single_line, "/pricing", "pricing", true);
+        let actual = extract_markdown(multi_line, "/pricing", "pricing", true);
+        assert_eq!(actual, expected);
+        assert_eq!(actual.len(), 1);
+        assert_eq!(actual[0].section, "Public");
+        assert_eq!(actual[0].body, "Visible");
+        assert_eq!(actual[0].url, "/pricing#public");
+
+        // Multiline quoted attribute containing `>` also resolves across lines.
+        let quoted = "<div\n  title=\"a >\n  b\"\n  data-pagefind-ignore>\nSecret\n</div>\n\n## Kept\nBody\n";
+        let docs = extract_markdown(quoted, "/quoted", "quoted", true);
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].section, "Kept");
+        assert_eq!(docs[0].body, "Body");
+    }
+
+    #[test]
+    fn markdown_backslash_escapes_prevent_html_openers_and_backticks() {
+        let md = "Write \\<script> to start a script.\n\n<script>bad secret()</script>\n\n## Install\nRun it.\n";
+        let docs = extract_markdown(md, "/scripts", "scripts", true);
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0].body, "Write <script> to start a script.");
+        assert!(!docs[0].body.contains("bad secret"));
+        assert_eq!(docs[1].section, "Install");
+        assert_eq!(docs[1].body, "Run it.");
+
+        // Escaped backslash before a real `<script>` still skips the script, and escaped backtick
+        // does not swallow a real `<script>` after it.
+        let md2 = "Keep \\\\<script>hidden1</script> and \\`<script>hidden2</script> tail.";
+        let docs2 = extract_markdown(md2, "/esc", "esc", true);
+        assert_eq!(docs2.len(), 1);
+        assert!(docs2[0].body.contains("Keep \\ and ` tail."));
+        assert!(!docs2[0].body.contains("hidden1"));
+        assert!(!docs2[0].body.contains("hidden2"));
+    }
+
+    #[test]
+    fn html_implicitly_closes_head_when_body_content_begins() {
+        let omitted =
+            "<!doctype html><html><head><title>Guide</title><h1>Installation</h1><p>Run the installer.</p></html>";
+        let explicit =
+            "<!doctype html><html><head><title>Guide</title></head><body><h1>Installation</h1><p>Run the installer.</p></body></html>";
+
+        let docs_omitted = extract_html(omitted, "/install.html", "install", true);
+        let docs_explicit = extract_html(explicit, "/install.html", "install", true);
+        assert_eq!(docs_omitted, docs_explicit);
+        assert_eq!(docs_omitted.len(), 1);
+        assert_eq!(docs_omitted[0].title, "Guide");
+        assert_eq!(docs_omitted[0].body, "Installation Run the installer.");
+
+        // H1 discovery without `<title>` and loose body text without a wrapper tag also close `<head>`.
+        let h1_only = "<!doctype html><html><head><meta charset=\"utf-8\"><h1>Title From H1</h1><p>Body text.</p></html>";
+        let docs_h1 = extract_html(h1_only, "/h1.html", "fallback", true);
+        assert_eq!(docs_h1.len(), 1);
+        assert_eq!(docs_h1[0].title, "Title From H1");
+        assert_eq!(docs_h1[0].body, "Title From H1 Body text.");
+
+        let loose_text = "<!doctype html><html><head><title>Loose</title>Direct body text</html>";
+        let docs_loose = extract_html(loose_text, "/loose.html", "loose", true);
+        assert_eq!(docs_loose.len(), 1);
+        assert_eq!(docs_loose[0].title, "Loose");
+        assert_eq!(docs_loose[0].body, "Direct body text");
     }
 }
