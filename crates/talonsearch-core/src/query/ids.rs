@@ -10,10 +10,10 @@ use super::pages::all_of;
 use super::phrase::search_l1_phrase_scored;
 use super::plan::{Plan, Planner};
 use super::{documents, has_work_for_threads, near, Cutoff};
-use crate::analyzer::{is_cjk_compound, lowercase, Analyzer};
+use crate::analyzer::{lowercase, Analyzer};
 use crate::clock::{ActiveBudget, Clock, Ticks};
 use crate::codec::DecodedPosBlock;
-use crate::combined::prepare_request;
+use crate::combined::{needs_cjk_fuzzy_plan, prepare_request};
 use crate::doc::{FieldMask, FieldWeights, QueryKind, SearchRequest, SimilarWords, SortBy};
 use crate::memtable::{count_field_tfs, L0Exclude, L0Hit, L0Memtable};
 use crate::schema::IndexSchema;
@@ -771,7 +771,7 @@ impl Wanted {
                 };
                 Self::Planned(planner.plan(&req.query, &mut Vec::new()))
             }
-            QueryKind::Fuzzy { term, .. } if is_cjk_compound(term) => {
+            QueryKind::Fuzzy { term, max_dist, .. } if needs_cjk_fuzzy_plan(term, *max_dist) => {
                 let planner = Planner {
                     segments,
                     l0,

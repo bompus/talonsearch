@@ -22,9 +22,10 @@ use super::{
     effective_sort, rank, read_hits, CustomerRange, HighlightMode, InternalHit, Part, Ranked,
     SearchedWords,
 };
-use crate::analyzer::{is_cjk_compound, lowercase, Analyzer};
+use crate::analyzer::{lowercase, Analyzer};
 use crate::clock::{Clock, Ticks};
 use crate::codec::idf;
+use crate::combined::needs_cjk_fuzzy_plan;
 use crate::doc::{
     FacetCounts, QueryKind, SearchHit, SearchProfile, SearchRequest, SearchResponse, SortBy,
 };
@@ -274,7 +275,7 @@ fn is_planned(query: &QueryKind) -> bool {
         QueryKind::Combined { .. }
         | QueryKind::Phrase { .. }
         | QueryKind::Prefix { prefer_exact: true, .. } => true,
-        QueryKind::Fuzzy { term, .. } => is_cjk_compound(term),
+        QueryKind::Fuzzy { term, max_dist, .. } => needs_cjk_fuzzy_plan(term, *max_dist),
         _ => false,
     }
 }

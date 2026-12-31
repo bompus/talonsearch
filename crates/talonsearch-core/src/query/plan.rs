@@ -13,12 +13,12 @@ use super::{
     customer_idfs, customer_idfs_and_present, lookup_terms_across_segments, Part as SearchPart,
 };
 use crate::analyzer::{
-    byte_edits_bounded, cjk_cluster_len, is_cjk_compound, is_cjk_start, lowercase, words,
-    words_grouped_cjk, words_with_cont, Analyzer,
+    byte_edits_bounded, cjk_cluster_len, is_cjk_start, lowercase, words, words_grouped_cjk,
+    words_with_cont, Analyzer,
 };
 use crate::checked::stop;
 use crate::clock::{Clock, Stopped, Ticks};
-use crate::combined::{in_fields, is_cjk_bigram, text_of};
+use crate::combined::{in_fields, is_cjk_bigram, needs_cjk_fuzzy_plan, text_of};
 use crate::doc::{FieldMask, FieldWeights, QueryKind};
 use crate::keyed::{KeyedMap, KeyedSet};
 use crate::memtable::L0Memtable;
@@ -144,7 +144,7 @@ fn patterns_in(query: &QueryKind, out: &mut Vec<(Asked, FieldMask)>) {
         QueryKind::Fuzzy { term, max_dist, .. } => {
             let lower = lowercase(term);
             let d = (*max_dist).min(2);
-            if is_cjk_compound(&lower) && d > 0 && (d == 1 || lower.len() <= 63) {
+            if needs_cjk_fuzzy_plan(&lower, d) && d > 0 && (d == 1 || lower.len() <= 63) {
                 for (tok, _) in words_with_cont(&lower) {
                     out.push((Asked::Typo(tok.to_owned(), d), fields));
                 }
@@ -176,7 +176,9 @@ pub(super) fn collect_fuzzy_compounds(
 ) -> Vec<FuzzyCompoundSlots> {
     fn gather(query: &QueryKind, out: &mut Vec<(String, u8, FieldMask)>) {
         match query {
-            QueryKind::Fuzzy { term, max_dist, field_mask, .. } if is_cjk_compound(term) => {
+            QueryKind::Fuzzy { term, max_dist, field_mask, .. }
+                if needs_cjk_fuzzy_plan(term, *max_dist) =>
+            {
                 out.push((term.clone(), *max_dist, *field_mask));
             }
             QueryKind::Combined { all, any, none, prefer, .. } => {
@@ -235,10 +237,10 @@ fn compute_fuzzy_compound_slots(
     query_text: &str,
 ) -> Vec<Vec<Vec<String>>> {
     const MAX_CJK_DFS_STEPS: usize = 65_536;
-    const MAX_CJK_CHAINS: usize = 256;
+    const MAX_CJK_CHAINS: usize = 512;
 
-    type SurfaceCand<'a> = (&'a str, &'a str, u8);
-    type FirstMap<'a> = KeyedMap<&'a str, Vec<SurfaceCand<'a>>>;
+    type InternalEdge<'a> = (&'a str, &'a str, u8);
+    type InternalMap<'a> = KeyedMap<&'a str, Vec<InternalEdge<'a>>>;
     type NearCache = KeyedMap<(String, u8), Vec<(String, String, u8)>>;
 
     #[derive(Clone, PartialEq, Eq, Hash)]
@@ -251,7 +253,7 @@ fn compute_fuzzy_compound_slots(
     #[derive(Clone)]
     enum RunOption {
         One(Vec<String>),
-        Chain(Vec<String>),
+        Slots(Vec<Vec<String>>),
     }
 
     fn merge_runs(runs: Vec<Run>) -> Vec<Run> {
@@ -266,69 +268,84 @@ fn compute_fuzzy_compound_slots(
         out
     }
 
-    #[expect(clippy::too_many_arguments, reason = "bounded DFS over overlapping CJK bigrams")]
-    fn cjk_chain_dfs<'a>(
+    #[expect(clippy::too_many_arguments, reason = "bounded DFS over internal CJK overlap clusters")]
+    fn cjk_spine_dfs<'a>(
         depth: usize,
-        first_cands: &[SurfaceCand<'a>],
-        by_first: &[FirstMap<'a>],
-        target: &[u8],
-        max_b: u8,
+        curr_mid: &'a str,
+        spine_cost: u8,
+        rem_d: u8,
+        left_buckets: &[Vec<String>; 3],
+        internal: &[InternalMap<'a>],
+        right_by_mid: &KeyedMap<&'a str, [Vec<String>; 3]>,
         query_text: &str,
         ticks: &Ticks<'_>,
         steps: &mut usize,
-        path: &mut Vec<&'a str>,
-        cand: &mut String,
-        out_chains: &mut Vec<(u8, Vec<String>)>,
+        mid_stems: &mut Vec<String>,
+        emitted: &mut usize,
+        by_cost: &mut [Vec<RunOption>],
     ) {
-        if depth == by_first.len() + 1 {
-            if let Some(dist) = byte_edits_bounded(target, cand.as_bytes(), max_b) {
-                if out_chains.len() >= MAX_CJK_CHAINS {
-                    stop(Stopped::Words(query_text.to_owned()).into());
+        if depth == internal.len() {
+            let Some(right_buckets) = right_by_mid.get(curr_mid) else {
+                return;
+            };
+            let left_budget = rem_d - spine_cost;
+            for d0 in 0..=left_budget {
+                let left_stems = &left_buckets[usize::from(d0)];
+                if left_stems.is_empty() {
+                    continue;
                 }
-                out_chains.push((dist, path.iter().map(|s| (*s).to_owned()).collect()));
+                for dm in 0..=(left_budget - d0) {
+                    let right_stems = &right_buckets[usize::from(dm)];
+                    if right_stems.is_empty() {
+                        continue;
+                    }
+                    if *emitted >= MAX_CJK_CHAINS {
+                        stop(Stopped::Words(query_text.to_owned()).into());
+                    }
+                    *emitted += 1;
+                    let mut slots = Vec::with_capacity(mid_stems.len() + 2);
+                    slots.push(left_stems.clone());
+                    for stem in mid_stems.iter() {
+                        slots.push(vec![stem.clone()]);
+                    }
+                    slots.push(right_stems.clone());
+                    let total_cost = usize::from(spine_cost + d0 + dm);
+                    if total_cost < by_cost.len() {
+                        by_cost[total_cost].push(RunOption::Slots(slots));
+                    }
+                }
             }
             return;
         }
-        let choices: &[SurfaceCand<'a>] = if depth == 0 {
-            first_cands
-        } else {
-            let prev = path[depth - 1];
-            let c1 = cjk_cluster_len(prev);
-            let prev_c2 = &prev[c1..];
-            by_first[depth - 1].get(prev_c2).map_or(&[], Vec::as_slice)
+        let Some(edges) = internal[depth].get(curr_mid) else {
+            return;
         };
-        for &(surf, stem, _) in choices {
+        for &(next_mid, stem, edge_cost) in edges {
             *steps += 1;
             ticks.tick(1);
             if *steps > MAX_CJK_DFS_STEPS {
                 stop(Stopped::Words(query_text.to_owned()).into());
             }
-            let prev_len = cand.len();
-            let piece = if depth == 0 {
-                surf
-            } else {
-                let c1 = cjk_cluster_len(surf);
-                &surf[c1..]
-            };
-            if prev_len + piece.len() <= target.len() + usize::from(max_b) {
-                cand.push_str(piece);
-                path.push(stem);
-                cjk_chain_dfs(
-                    depth + 1,
-                    first_cands,
-                    by_first,
-                    target,
-                    max_b,
-                    query_text,
-                    ticks,
-                    steps,
-                    path,
-                    cand,
-                    out_chains,
-                );
-                path.pop();
-                cand.truncate(prev_len);
+            if spine_cost + edge_cost > rem_d {
+                continue;
             }
+            mid_stems.push(stem.to_owned());
+            cjk_spine_dfs(
+                depth + 1,
+                next_mid,
+                spine_cost + edge_cost,
+                rem_d,
+                left_buckets,
+                internal,
+                right_by_mid,
+                query_text,
+                ticks,
+                steps,
+                mid_stems,
+                emitted,
+                by_cost,
+            );
+            mid_stems.pop();
         }
     }
 
@@ -557,46 +574,148 @@ fn compute_fuzzy_compound_slots(
                             raw_slots.push(cands);
                         }
                         if ok_all {
-                            let first_cands: Vec<SurfaceCand<'_>> = raw_slots[0]
-                                .iter()
-                                .map(|(sf, st, dist)| (sf.as_str(), st.as_str(), *dist))
-                                .collect();
-                            let mut by_first: Vec<FirstMap<'_>> = Vec::with_capacity(bgs.len() - 1);
-                            for slot in &raw_slots[1..] {
-                                let mut map: FirstMap<'_> = KeyedMap::default();
-                                for (sf, st, dist) in slot {
-                                    let c1 = cjk_cluster_len(sf);
-                                    map.entry(&sf[..c1]).or_default().push((
-                                        sf.as_str(),
-                                        st.as_str(),
-                                        *dist,
-                                    ));
-                                }
-                                by_first.push(map);
+                            let mut q_clusters: Vec<&str> = Vec::with_capacity(bgs.len() + 1);
+                            let mut q_pos = 0;
+                            while q_pos < s.len() {
+                                let clen = cjk_cluster_len(&s[q_pos..]);
+                                q_clusters.push(&s[q_pos..q_pos + clen]);
+                                q_pos += clen;
                             }
-                            let mut steps = 0usize;
-                            let mut path: Vec<&str> = Vec::with_capacity(bgs.len());
-                            let mut cand = String::with_capacity(s.len() + usize::from(rem_d));
-                            let mut chains: Vec<(u8, Vec<String>)> = Vec::new();
-                            cjk_chain_dfs(
-                                0,
-                                &first_cands,
-                                &by_first,
-                                s.as_bytes(),
-                                rem_d,
-                                query_text,
-                                &ticks,
-                                &mut steps,
-                                &mut path,
-                                &mut cand,
-                                &mut chains,
-                            );
-                            chains
-                                .sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-                            chains.dedup_by(|a, b| a.1 == b.1);
-                            for (cost, chain) in chains {
-                                if usize::from(cost) < by_cost.len() {
-                                    by_cost[usize::from(cost)].push(RunOption::Chain(chain));
+                            if q_clusters.len() == bgs.len() + 1 {
+                                let m = bgs.len();
+                                // Group outermost bigram slots by their connecting overlap cluster
+                                // and outer cluster edit cost so `N x M` left/right variants form
+                                // compact multi-stem `CutPhrase` slots instead of a Cartesian
+                                // product.
+                                let mut left_by_mid: KeyedMap<&str, (u8, [Vec<String>; 3])> =
+                                    KeyedMap::default();
+                                for (sf, st, _) in &raw_slots[0] {
+                                    let c1 = cjk_cluster_len(sf);
+                                    let x0 = &sf[..c1];
+                                    let m1 = &sf[c1..];
+                                    let Some(d0) = byte_edits_bounded(
+                                        q_clusters[0].as_bytes(),
+                                        x0.as_bytes(),
+                                        rem_d,
+                                    ) else {
+                                        continue;
+                                    };
+                                    let Some(d1) = byte_edits_bounded(
+                                        q_clusters[1].as_bytes(),
+                                        m1.as_bytes(),
+                                        rem_d,
+                                    ) else {
+                                        continue;
+                                    };
+                                    if d0 + d1 <= rem_d {
+                                        let entry = left_by_mid.entry(m1).or_insert_with(|| {
+                                            (d1, [Vec::new(), Vec::new(), Vec::new()])
+                                        });
+                                        entry.1[usize::from(d0)].push(st.clone());
+                                    }
+                                }
+                                for (_, buckets) in left_by_mid.values_mut() {
+                                    for b in buckets.iter_mut() {
+                                        b.sort_unstable();
+                                        b.dedup();
+                                    }
+                                }
+
+                                let mut right_by_mid: KeyedMap<&str, [Vec<String>; 3]> =
+                                    KeyedMap::default();
+                                for (sf, st, _) in &raw_slots[m - 1] {
+                                    let c1 = cjk_cluster_len(sf);
+                                    let m_last = &sf[..c1];
+                                    let xm = &sf[c1..];
+                                    let Some(d_last) = byte_edits_bounded(
+                                        q_clusters[m - 1].as_bytes(),
+                                        m_last.as_bytes(),
+                                        rem_d,
+                                    ) else {
+                                        continue;
+                                    };
+                                    let Some(dm) = byte_edits_bounded(
+                                        q_clusters[m].as_bytes(),
+                                        xm.as_bytes(),
+                                        rem_d,
+                                    ) else {
+                                        continue;
+                                    };
+                                    if d_last + dm <= rem_d {
+                                        let entry =
+                                            right_by_mid.entry(m_last).or_insert_with(|| {
+                                                [Vec::new(), Vec::new(), Vec::new()]
+                                            });
+                                        entry[usize::from(dm)].push(st.clone());
+                                    }
+                                }
+                                for buckets in right_by_mid.values_mut() {
+                                    for b in buckets.iter_mut() {
+                                        b.sort_unstable();
+                                        b.dedup();
+                                    }
+                                }
+
+                                let mut internal: Vec<InternalMap<'_>> =
+                                    Vec::with_capacity(m.saturating_sub(2));
+                                for (idx, slot) in raw_slots[1..m - 1].iter().enumerate() {
+                                    let target_next = q_clusters[idx + 2].as_bytes();
+                                    let mut map: InternalMap<'_> = KeyedMap::default();
+                                    for (sf, st, _) in slot {
+                                        let c1 = cjk_cluster_len(sf);
+                                        let m_i = &sf[..c1];
+                                        let m_next = &sf[c1..];
+                                        if let Some(d_next) = byte_edits_bounded(
+                                            target_next,
+                                            m_next.as_bytes(),
+                                            rem_d,
+                                        ) {
+                                            map.entry(m_i).or_default().push((
+                                                m_next,
+                                                st.as_str(),
+                                                d_next,
+                                            ));
+                                        }
+                                    }
+                                    for edges in map.values_mut() {
+                                        edges.sort_unstable_by(|a, b| {
+                                            a.2.cmp(&b.2)
+                                                .then_with(|| a.0.cmp(b.0))
+                                                .then_with(|| a.1.cmp(b.1))
+                                        });
+                                        edges.dedup();
+                                    }
+                                    internal.push(map);
+                                }
+
+                                let mut m1_keys: Vec<(&str, u8)> =
+                                    left_by_mid.iter().map(|(&m1, &(d1, _))| (m1, d1)).collect();
+                                m1_keys.sort_unstable_by(|a, b| {
+                                    a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0))
+                                });
+
+                                let mut steps = 0usize;
+                                let mut emitted = 0usize;
+                                let mut mid_stems: Vec<String> =
+                                    Vec::with_capacity(m.saturating_sub(2));
+                                for (m1, d1) in m1_keys {
+                                    ticks.tick(1);
+                                    let left_buckets = &left_by_mid[m1].1;
+                                    cjk_spine_dfs(
+                                        0,
+                                        m1,
+                                        d1,
+                                        rem_d,
+                                        left_buckets,
+                                        &internal,
+                                        &right_by_mid,
+                                        query_text,
+                                        &ticks,
+                                        &mut steps,
+                                        &mut mid_stems,
+                                        &mut emitted,
+                                        &mut by_cost,
+                                    );
                                 }
                             }
                         }
@@ -624,9 +743,9 @@ fn compute_fuzzy_compound_slots(
                         s.dedup();
                         slot_keys.push(s);
                     }
-                    RunOption::Chain(chain) => {
-                        for stem in chain {
-                            slot_keys.push(vec![stem.clone()]);
+                    RunOption::Slots(slots) => {
+                        for stems in slots {
+                            slot_keys.push(stems.clone());
                         }
                     }
                 }
@@ -1396,7 +1515,9 @@ impl Planner<'_> {
                     group(Vec::new(), parts, Vec::new(), Vec::new())
                 }
             }
-            QueryKind::Fuzzy { term, max_dist, field_mask, .. } if is_cjk_compound(term) => {
+            QueryKind::Fuzzy { term, max_dist, field_mask, .. }
+                if needs_cjk_fuzzy_plan(term, *max_dist) =>
+            {
                 self.fuzzy_cjk_compound(term, *max_dist, *field_mask, query, scored, out)
             }
             QueryKind::Fuzzy { term, max_dist, .. } => {

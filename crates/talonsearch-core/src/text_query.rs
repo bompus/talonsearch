@@ -582,7 +582,11 @@ fn parts_of(items: Vec<Item>, all: bool) -> Vec<QueryKind> {
     let mut words_at: Vec<(FieldMask, usize)> = Vec::new();
     for item in items {
         let kind = match item {
-            Item::Words { fields, words, group } if !(all && group && words.len() > 1) => {
+            Item::Words { fields, words, group }
+                if !(all
+                    && group
+                    && (words.len() > 1 || words.iter().any(|w| is_cjk_compound(w)))) =>
+            {
                 if let Some(&(_, at)) = words_at.iter().find(|(f, _)| *f == fields) {
                     if let QueryKind::Terms { terms, .. } = &mut out[at] {
                         terms.extend(words);

@@ -56,7 +56,7 @@ use crate::clock::{Clock, Ticks, LONG};
 use crate::codec::{
     bm25f_score_from_qtf, from_whole_score, idf, pack_bm25f_tf, typed_gain, whole_score, TYPED,
 };
-use crate::combined::prepare_request;
+use crate::combined::{needs_cjk_fuzzy_plan, prepare_request};
 use crate::dict::TermMeta;
 use crate::doc::{
     DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, QueryKind, ScoreExplain, SearchHit,
@@ -1585,7 +1585,9 @@ fn rank(
             (flat_stems, HighlightMode::Terms, *highlight)
         }
 
-        QueryKind::Fuzzy { term, max_dist, field_mask, highlight } if !is_cjk_compound(term) => {
+        QueryKind::Fuzzy { term, max_dist, field_mask, highlight }
+            if !needs_cjk_fuzzy_plan(term, *max_dist) =>
+        {
             let lower = lowercase(term);
             execute_expanded_multi(
                 segments,
