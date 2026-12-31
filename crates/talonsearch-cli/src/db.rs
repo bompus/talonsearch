@@ -319,6 +319,11 @@ impl Database {
             if let Some(problem) = self.non_unique_where_id(src, mapper.id_name(), false)? {
                 return Err(fail(problem));
             }
+            // On MySQL/MariaDB, reject binary/blob/BIT/non-UTF-8 document IDs before sampling or
+            // publishing a copy so lossy UTF-8 decoding cannot collide distinct raw keys.
+            if let Some(problem) = self.unsupported_mysql_where_copy_id(src, mapper.id_name())? {
+                return Err(fail(problem));
+            }
         }
         if !has_unique_ids {
             limit = None;
@@ -428,14 +433,28 @@ impl Database {
 }
 
 /// Makes an index match its source and returns what changed.
+///
+/// When `src.where_` is set, persists `.{index_name}.where-filtered` BEFORE committing the copy so
+/// transitioning back to an unfiltered live source after a manual `sync` or timed `every` copy
+/// always establishes a fresh replication/binlog boundary (even if the process crashes right after
+/// commit).
 pub(crate) fn sync_index(
     db: &Database,
     src: &Source,
     eng: &TalonEngine,
     allow_empty: bool,
+    data_dir: &Path,
+    index_name: &str,
 ) -> io::Result<SyncReport> {
+    let rows_id = db.rows_id(src);
     let read = |on_doc: &mut OnDoc<'_>| db.read_docs(src, eng.mapper(), None, on_doc);
-    sync_rows(eng, &db.rows_id(src), allow_empty, &Gate::default(), read)
+    let before_commit = || {
+        if src.where_.is_some() {
+            mark_where_filtered_file(data_dir, index_name, &rows_id)?;
+        }
+        Ok(())
+    };
+    sync_rows_with_hook(eng, &rows_id, allow_empty, &Gate::default(), before_commit, read)
 }
 
 pub(crate) type OnDoc<'a> = dyn FnMut(DocInput) -> io::Result<()> + 'a;
@@ -446,6 +465,17 @@ pub(crate) fn sync_rows(
     rows: &str,
     allow_empty: bool,
     gate: &Gate,
+    read: impl FnOnce(&mut OnDoc<'_>) -> io::Result<()>,
+) -> io::Result<SyncReport> {
+    sync_rows_with_hook(eng, rows, allow_empty, gate, || Ok(()), read)
+}
+
+fn sync_rows_with_hook(
+    eng: &TalonEngine,
+    rows: &str,
+    allow_empty: bool,
+    gate: &Gate,
+    before_commit: impl FnOnce() -> io::Result<()> + Send,
     read: impl FnOnce(&mut OnDoc<'_>) -> io::Result<()>,
 ) -> io::Result<SyncReport> {
     let id = gate.pass(|| {
@@ -474,6 +504,7 @@ pub(crate) fn sync_rows(
         gate.pass(|| {
             threads.run(|| {
                 eng.sync_put(&id, batch)?;
+                before_commit()?;
                 let report = eng.sync_commit(&id, allow_empty)?;
                 eng.mark_complete(rows)?;
                 Ok(report)
@@ -1266,7 +1297,7 @@ fn fill(
     write_atomic_file(&state, UNFINISHED)?;
     l.publish_filling();
     // An index that has held its whole table also follows it to empty.
-    let r = sync_index(db, &l.source, l.engine()?, has_copy(l))
+    let r = sync_index(db, &l.source, l.engine()?, has_copy(l), data_dir, &l.name)
         .map_err(|e| io::Error::new(e.kind(), format!("index `{}`: {e}", l.name)))?;
     talonsearch_core::log!(
         "talonsearch: `{}` filled from {}: {} written, {} unchanged, {} deleted",
@@ -1383,6 +1414,35 @@ pub(crate) fn keep_following(
     }
 }
 
+/// Rejects two mapped indexes in the same replication group that target the same table, comparing
+/// `(schema, table)` ASCII-case-insensitively when MySQL/MariaDB reports
+/// `@@global.lower_case_table_names != 0`.
+fn check_duplicate_table_mappings(
+    mapped: &[&LiveIndex],
+    entries: &[(TableMapping, Arc<TalonEngine>)],
+    case_insensitive_tables: bool,
+) -> io::Result<()> {
+    let same = |a: &str, b: &str| {
+        if case_insensitive_tables {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    for (i, (m, _)) in entries.iter().enumerate() {
+        if let Some(j) = entries[..i]
+            .iter()
+            .position(|(o, _)| same(&o.schema, &m.schema) && same(&o.table, &m.table))
+        {
+            return Err(fail(format!(
+                "indexes `{}` and `{}` both follow table {}; give one of them its own `slot`, or set `every` on it",
+                mapped[j].name, mapped[i].name, m.table
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Fills indexes that need it, then follows the database until the connection ends. `ready` runs
 /// once the changes are streaming. Each call checks from the start that the saved position still means
 /// something, because another server may have taken over. `drift` says that the call before this one
@@ -1416,21 +1476,21 @@ fn follow(
             first.name, l.name
         )));
     }
-    for (i, (m, _)) in entries.iter().enumerate() {
-        if let Some(j) =
-            entries[..i].iter().position(|(o, _)| o.schema == m.schema && o.table == m.table)
-        {
-            return Err(fail(format!(
-                "indexes `{}` and `{}` both follow table {}; give one of them its own `slot`, or set `every` on it",
-                mapped[j].name, mapped[i].name, m.table
-            )));
-        }
-    }
+    // One session answers all that is asked until something long begins.
+    db = db.with_kept_session();
+    let case_insensitive_tables = db.mysql_case_insensitive_tables()?;
+    check_duplicate_table_mappings(&mapped, &entries, case_insensitive_tables)?;
     // Each table once, with the indexes that need it.
     let mut tables: Vec<(String, String)> = Vec::new();
     let mut users: Vec<Vec<&LiveIndex>> = Vec::new();
     let mut add = |schema: &str, table: &str, l| {
-        let is_it = |(s, t): &(String, String)| s == schema && t == table;
+        let is_it = |(s, t): &(String, String)| {
+            if case_insensitive_tables {
+                s.eq_ignore_ascii_case(schema) && t.eq_ignore_ascii_case(table)
+            } else {
+                s == schema && t == table
+            }
+        };
         let at = tables.iter().position(is_it).unwrap_or_else(|| {
             tables.push((schema.to_owned(), table.to_owned()));
             users.push(Vec::new());
@@ -1441,8 +1501,6 @@ fn follow(
     for (l, (m, _)) in mapped.iter().zip(&entries) {
         add(&m.schema, &m.table, *l);
     }
-    // One session answers all that is asked until something long begins.
-    db = db.with_kept_session();
     for l in &queries {
         for t in db.followed(&l.source)? {
             add(&t.schema, &t.table, *l);
@@ -1847,6 +1905,7 @@ fn follow(
             }
             let read_again_at = if drift.take() { fs::read(&ckpt).ok() } else { None };
             let mut p = MysqlCdcProcessor::new_multi(entries, Some(ckpt.clone()))?;
+            p.set_case_insensitive_tables(case_insensitive_tables);
             for &idx in &still_absent {
                 if let Some(table_name) = &live[idx].source.table {
                     let (schema, table) = db.table_parts(table_name)?;
@@ -2932,10 +2991,88 @@ mod tests {
         unfiltered_orders.engine().unwrap().mark_complete(&unfiltered_orders.rows_id).unwrap();
         save_position(&dir, group, &unfiltered_orders, None, None).unwrap();
         assert!(!has_where_filtered_marker(&dir, "orders"));
-        let after_unfiltered_fill =
-            plan_mysql_start(ckpt.exists(), true, &dir, group, &[unfiltered_orders], |_| Ok(true))
-                .unwrap();
+        let after_unfiltered_fill = plan_mysql_start(
+            ckpt.exists(),
+            true,
+            &dir,
+            group,
+            &[unfiltered_orders.clone()],
+            |_| Ok(true),
+        )
+        .unwrap();
         assert!(after_unfiltered_fill.resume);
+
+        // Case 4: Unfiltered live -> filtered timed (`every`) or manual (`sync`) copy via
+        // `sync_rows_with_hook` (persisting `.orders.where-filtered` BEFORE commit) -> back to
+        // unfiltered live MUST trigger `needs_fresh_where_boundary == true` on BOTH MySQL and
+        // PostgreSQL so the old checkpoint is never replayed.
+        assert!(!has_where_filtered_marker(&dir, "orders"));
+        let filtered_poll_src: Source = serde_json::from_value(json!({
+            "url": "mysql://u@127.0.0.1:3306/app",
+            "table": "orders",
+            "every": "5m",
+            "where": {"active": true},
+        }))
+        .unwrap();
+        let poll_rows_id = db.rows_id(&filtered_poll_src);
+        let eng = unfiltered_orders.engine().unwrap();
+        sync_rows_with_hook(
+            eng,
+            &poll_rows_id,
+            true,
+            &Gate::default(),
+            || mark_where_filtered_file(&dir, "orders", &poll_rows_id),
+            |on_doc| {
+                on_doc(DocInput { id: 10, title: "Filtered Poll".into(), ..DocInput::default() })
+            },
+        )
+        .unwrap();
+        assert!(has_where_filtered_marker(&dir, "orders"));
+        // Back to unfiltered live on MySQL:
+        assert!(needs_fresh_where_boundary(&dir, group, &unfiltered_orders, None, None));
+        let back_to_unfiltered_mysql = plan_mysql_start(
+            ckpt.exists(),
+            true,
+            &dir,
+            group,
+            &[unfiltered_orders.clone()],
+            |_| Ok(true),
+        )
+        .unwrap();
+        assert!(!back_to_unfiltered_mysql.resume);
+        // Back to unfiltered live on PostgreSQL:
+        let pg_group = "pg:127.0.0.1:5432/app";
+        assert!(needs_fresh_where_boundary(&dir, pg_group, &unfiltered_orders, Some(16_384), None));
+
+        // Case 5: Duplicate table mappings differing only in case (`app.items` vs `app.Items`)
+        // are rejected when `case_insensitive_tables == true` (`lower_case_table_names != 0`) and
+        // allowed when `false`.
+        let entries_ci = vec![
+            (
+                TableMapping {
+                    schema: "app".into(),
+                    table: "items".into(),
+                    soft_delete_col: None,
+                    row_predicate: None,
+                },
+                Arc::clone(populated.engine().unwrap()),
+            ),
+            (
+                TableMapping {
+                    schema: "app".into(),
+                    table: "Items".into(),
+                    soft_delete_col: None,
+                    row_predicate: None,
+                },
+                Arc::clone(sibling.engine().unwrap()),
+            ),
+        ];
+        let mapped_refs = [&populated, &sibling];
+        check_duplicate_table_mappings(&mapped_refs, &entries_ci, false).unwrap();
+        let dup_err = check_duplicate_table_mappings(&mapped_refs, &entries_ci, true)
+            .unwrap_err()
+            .to_string();
+        assert!(dup_err.contains("both follow table Items"), "{dup_err}");
 
         let _ = fs::remove_dir_all(&dir);
     }

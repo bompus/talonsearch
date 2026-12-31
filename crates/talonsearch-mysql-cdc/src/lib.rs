@@ -123,11 +123,12 @@ pub fn is_mysql_no_such_table_error(err: &io::Error) -> bool {
     msg.contains("MySQL error 1146 ") || msg.contains("MySQL error 1146:")
 }
 
-/// Returns a reason string when a MySQL/MariaDB document-ID column cannot safely guarantee
-/// one-to-one document ownership on a filtered table (`BINARY`/`VARBINARY`/`*BLOB`, `binary`
-/// charset, or non-UTF-8/non-ASCII text charsets where lossy UTF-8 decoding in the binlog could
-/// collapse distinct raw byte keys such as `X'FE'` and `X'FF'` into the same document ID).
-pub fn unsupported_where_id_column(
+/// Returns a reason string when a MySQL/MariaDB document-ID column can lose distinctness under
+/// UTF-8 decoding (`BINARY`/`VARBINARY`/`*BLOB`, `BIT`, `binary` charset, or non-UTF-8/non-ASCII
+/// text charsets where `from_utf8_lossy` could collapse distinct raw byte keys such as `X'FE'` and
+/// `X'FF'` into the same document ID). Enforced for BOTH live CDC and polled `every` / manual
+/// `sync` copies of filtered tables.
+pub fn unsupported_mysql_lossless_id_column(
     column_type: &str,
     charset: Option<&str>,
 ) -> Option<&'static str> {
@@ -136,12 +137,42 @@ pub fn unsupported_where_id_column(
     if matches!(base, "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob") {
         return Some("binary/blob column type");
     }
+    if base == "bit" {
+        return Some("BIT column type");
+    }
     if let Some(cs) = charset.filter(|cs| !cs.is_empty()) {
         if !is_supported_where_charset(cs) {
             return Some("non-UTF-8/binary character set");
         }
     } else if matches!(base, "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext") {
         return Some("binary/unspecified character set");
+    }
+    None
+}
+
+/// Returns a reason string when a MySQL/MariaDB document-ID column cannot safely guarantee
+/// one-to-one document ownership on a live filtered table: includes all lossy binary/non-UTF-8
+/// types from [`unsupported_mysql_lossless_id_column`] PLUS types whose SQL text-protocol
+/// formatting can differ from binlog decoding (`ZEROFILL`, `FLOAT`/`DOUBLE`/`REAL`, `YEAR`).
+pub fn unsupported_where_id_column(
+    column_type: &str,
+    charset: Option<&str>,
+) -> Option<&'static str> {
+    if let Some(reason) = unsupported_mysql_lossless_id_column(column_type, charset) {
+        return Some(reason);
+    }
+    let low = column_type.to_ascii_lowercase();
+    let base = low.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default();
+    if matches!(base, "float" | "double" | "real") {
+        return Some("floating-point column type");
+    }
+    if base == "year" {
+        return Some("YEAR column type");
+    }
+    if !matches!(base, "enum" | "set")
+        && low.split(|c: char| !c.is_ascii_alphabetic()).any(|word| word == "zerofill")
+    {
+        return Some("ZEROFILL numeric column type");
     }
     None
 }
@@ -155,7 +186,7 @@ pub fn unsupported_where_id_column_error(
     io::Error::new(
         io::ErrorKind::InvalidInput,
         format!(
-            "{label}: document ID column `{col}` has unsupported MySQL {reason} `{column_type}`; filtered tables require an integer or UTF-8/ASCII text document ID column so distinct raw keys cannot collide under UTF-8 decoding"
+            "{label}: document ID column `{col}` has unsupported MySQL {reason} `{column_type}`; filtered tables require an integer (non-ZEROFILL) or UTF-8/ASCII text document ID column so distinct keys cannot collide or format differently between copy and binlog"
         ),
     )
 }
@@ -2754,20 +2785,44 @@ mod tests {
             );
         }
 
-        // Filtered MySQL tables reject binary/blob and non-UTF-8/binary-charset document IDs
-        // while accepting integers and UTF-8/ASCII text IDs.
+        // Filtered MySQL tables reject binary/blob/BIT and non-UTF-8/binary-charset document IDs
+        // (for both live and copy/poll), PLUS ZEROFILL / FLOAT / DOUBLE / REAL / YEAR for live CDC,
+        // while accepting plain integers and UTF-8/ASCII text IDs.
         for (ty, cs) in [
             ("varbinary(16)", None),
             ("binary(16)", None),
             ("blob", None),
             ("tinyblob", None),
+            ("bit(8)", None),
             ("varchar(32)", Some("binary")),
             ("varchar(32)", Some("latin1")),
             ("char(16)", None),
         ] {
             assert!(
+                unsupported_mysql_lossless_id_column(ty, cs).is_some(),
+                "expected lossless ID rejection for {ty} ({cs:?})"
+            );
+            assert!(
                 unsupported_where_id_column(ty, cs).is_some(),
-                "expected binary/non-UTF-8 ID rejection for {ty} ({cs:?})"
+                "expected live ID rejection for {ty} ({cs:?})"
+            );
+        }
+        for (ty, cs) in [
+            ("int(5) unsigned zerofill", None),
+            ("bigint(20) zerofill", None),
+            ("float", None),
+            ("double", None),
+            ("real", None),
+            ("year(4)", None),
+        ] {
+            assert_eq!(
+                unsupported_mysql_lossless_id_column(ty, cs),
+                None,
+                "live-only formatting mismatch should remain allowed for copy/poll: {ty}"
+            );
+            assert!(
+                unsupported_where_id_column(ty, cs).is_some(),
+                "expected live ID rejection for {ty} ({cs:?})"
             );
         }
         for (ty, cs) in [
@@ -2955,7 +3010,9 @@ mod tests {
 
     #[test]
     fn binary_and_varbinary_doc_id_rejected_on_filtered_table() {
-        for (i, id_type) in ["varbinary(16)", "binary(16)"].into_iter().enumerate() {
+        for (i, id_type) in
+            ["varbinary(16)", "binary(16)", "int(5) unsigned zerofill"].into_iter().enumerate()
+        {
             let dir =
                 std::env::temp_dir().join(format!("talon_mysql_bin_id_{}_{i}", std::process::id()));
             let _ = fs::remove_dir_all(&dir);

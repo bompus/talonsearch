@@ -738,6 +738,59 @@ impl Database {
         Ok(out)
     }
 
+    /// Returns `true` when MySQL/MariaDB reports `@@global.lower_case_table_names != 0` (reusing
+    /// any active kept session on `self`), and `false` on `0` or PostgreSQL.
+    pub(crate) fn mysql_case_insensitive_tables(&self) -> io::Result<bool> {
+        let Self::Mysql(_) = self else { return Ok(false) };
+        let val = self
+            .rows("SELECT @@global.lower_case_table_names")?
+            .into_iter()
+            .flatten()
+            .flatten()
+            .next()
+            .unwrap_or_default();
+        Ok(val.trim().parse::<u32>().is_ok_and(|v| v != 0))
+    }
+
+    /// Rejects binary/blob/`BIT`/non-UTF-8 MySQL/MariaDB document-ID columns on filtered tables
+    /// in the shared copy/check path (`every` polling, `check`, and manual `sync`) so lossy UTF-8
+    /// decoding (`from_utf8_lossy`) cannot collide distinct raw byte keys.
+    pub(crate) fn unsupported_mysql_where_copy_id(
+        &self,
+        src: &Source,
+        id_col: &str,
+    ) -> io::Result<Option<String>> {
+        let Self::Mysql(_) = self else { return Ok(None) };
+        if src.where_.is_none() {
+            return Ok(None);
+        }
+        let Some(table_name) = &src.table else {
+            return Ok(None);
+        };
+        let (schema, table) = self.table_parts(table_name)?;
+        let sql = format!(
+            "SELECT COLUMN_NAME, COLUMN_TYPE, CHARACTER_SET_NAME FROM INFORMATION_SCHEMA.COLUMNS \
+             WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} AND LOWER(COLUMN_NAME) = LOWER({}) LIMIT 1",
+            db::quote_literal(&schema),
+            db::quote_literal(&table),
+            db::quote_literal(id_col),
+        );
+        let rows = self.rows(&sql)?;
+        let Some(row) = rows.first() else { return Ok(None) };
+        let col = row.first().and_then(|v| v.as_deref()).unwrap_or(id_col);
+        let Some(col_type) = row.get(1).and_then(|v| v.as_deref()) else { return Ok(None) };
+        let cs = row.get(2).and_then(|v| v.as_deref());
+        let label = format!("{schema}.{table}");
+        Ok(talonsearch_mysql_cdc::unsupported_mysql_lossless_id_column(col_type, cs).map(
+            |reason| {
+                talonsearch_mysql_cdc::unsupported_where_id_column_error(
+                    &label, col, col_type, reason,
+                )
+                .to_string()
+            },
+        ))
+    }
+
     /// Probes `{schema}.{table}` directly with `SELECT 1 FROM ... LIMIT 0` so revoking `SELECT`
     /// privilege (which hides rows from `INFORMATION_SCHEMA.TABLES`) propagates an access-denied
     /// error instead of falsely reporting the table absent and wiping a populated index. Only a
@@ -1599,9 +1652,9 @@ mod tests {
         assert!(vgen_problems[0].contains("STORED GENERATED"), "{}", vgen_problems[0]);
         assert!(vgen_problems[0].contains("every"), "{}", vgen_problems[0]);
 
-        // Filtered MySQL tables reject BINARY/VARBINARY/BLOB document IDs (whose lossy UTF-8
-        // decoding could collide distinct byte keys) while accepting UTF-8 VARCHAR and integer IDs.
-        for bad_id in ["varbinary(16)", "binary(16)", "blob"] {
+        // Filtered MySQL tables reject BINARY/VARBINARY/BLOB and ZEROFILL document IDs in live
+        // preflight while accepting UTF-8 VARCHAR and plain integer IDs.
+        for bad_id in ["varbinary(16)", "binary(16)", "blob", "int(5) unsigned zerofill"] {
             let bin_id_problems = mysql_where_column_problems_from_rows(
                 "app.items",
                 "id",
@@ -1790,6 +1843,163 @@ mod tests {
                 queries.iter().any(|q| q.contains("AND i.indimmediate")),
                 "polled read_docs must run immediate single-column uniqueness check: {queries:?}"
             );
+        }
+
+        // Polled (`every`) `check` (`read_docs`) and manual `sync` (`sync_index`) reject a
+        // filtered MySQL table whose document ID is `VARBINARY` or `BINARY` BEFORE publishing any
+        // copy (verified against a mock MySQL text-protocol server).
+        for (idx_i, bad_id_type) in ["varbinary(16)", "binary(16)"].into_iter().enumerate() {
+            fn write_mysql_pkt(s: &mut std::net::TcpStream, seq: u8, payload: &[u8]) {
+                let len = payload.len();
+                let hdr = [len as u8, (len >> 8) as u8, (len >> 16) as u8, seq];
+                s.write_all(&hdr).unwrap();
+                s.write_all(payload).unwrap();
+            }
+            fn lenenc(v: &str) -> Vec<u8> {
+                let mut b = vec![v.len() as u8];
+                b.extend_from_slice(v.as_bytes());
+                b
+            }
+            fn col_def(name: &str) -> Vec<u8> {
+                let mut p = Vec::new();
+                for part in ["def", "", "", "", name, name] {
+                    p.extend_from_slice(&lenenc(part));
+                }
+                p.push(0x0c);
+                p.extend_from_slice(&[33, 0]); // utf8mb4
+                p.extend_from_slice(&255u32.to_le_bytes());
+                p.push(0xfd); // VAR_STRING
+                p.extend_from_slice(&[0, 0, 0, 0, 0]);
+                p
+            }
+            fn send_text_result(
+                s: &mut std::net::TcpStream,
+                cols: &[&str],
+                rows: &[Vec<Option<&str>>],
+            ) {
+                let mut seq = 1u8;
+                write_mysql_pkt(s, seq, &[cols.len() as u8]);
+                seq += 1;
+                for &c in cols {
+                    write_mysql_pkt(s, seq, &col_def(c));
+                    seq += 1;
+                }
+                write_mysql_pkt(s, seq, &[0xfe, 0, 0, 2, 0]); // EOF
+                seq += 1;
+                for row in rows {
+                    let mut p = Vec::new();
+                    for cell in row {
+                        match cell {
+                            Some(v) => p.extend_from_slice(&lenenc(v)),
+                            None => p.push(0xfb),
+                        }
+                    }
+                    write_mysql_pkt(s, seq, &p);
+                    seq += 1;
+                }
+                write_mysql_pkt(s, seq, &[0xfe, 0, 0, 2, 0]); // EOF
+            }
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let bad_type = bad_id_type.to_owned();
+            let server = std::thread::spawn(move || {
+                for mut s in listener.incoming().map(Result::unwrap) {
+                    // Minimal HandshakeV10
+                    let mut hs = vec![10u8];
+                    hs.extend_from_slice(b"8.0.36\0");
+                    hs.extend_from_slice(&1u32.to_le_bytes()); // conn_id
+                    hs.extend_from_slice(b"12345678\0"); // auth1
+                    hs.extend_from_slice(&0xffffu16.to_le_bytes()); // cap_low
+                    hs.push(33); // charset
+                    hs.extend_from_slice(&2u16.to_le_bytes()); // status
+                    hs.extend_from_slice(&0x0008u16.to_le_bytes()); // cap_high (PLUGIN_AUTH)
+                    hs.push(21); // auth len
+                    hs.extend_from_slice(&[0u8; 10]);
+                    hs.extend_from_slice(b"123456789012\0");
+                    hs.extend_from_slice(b"mysql_native_password\0");
+                    write_mysql_pkt(&mut s, 0, &hs);
+                    // Read HandshakeResponse41
+                    let mut hdr = [0u8; 4];
+                    if s.read_exact(&mut hdr).is_err() {
+                        break;
+                    }
+                    let len =
+                        (hdr[0] as usize) | ((hdr[1] as usize) << 8) | ((hdr[2] as usize) << 16);
+                    let mut body = vec![0u8; len];
+                    s.read_exact(&mut body).unwrap();
+                    write_mysql_pkt(&mut s, hdr[3].wrapping_add(1), &[0x00, 0, 0, 2, 0, 0, 0]); // OK
+                                                                                                // Command loop
+                    while s.read_exact(&mut hdr).is_ok() {
+                        let len = (hdr[0] as usize)
+                            | ((hdr[1] as usize) << 8)
+                            | ((hdr[2] as usize) << 16);
+                        let mut cmd = vec![0u8; len];
+                        s.read_exact(&mut cmd).unwrap();
+                        if cmd.first() == Some(&0x01) {
+                            break; // COM_QUIT
+                        }
+                        if cmd.first() == Some(&0x03) {
+                            let sql = String::from_utf8_lossy(&cmd[1..]).into_owned();
+                            if sql == "SELECT '__done__'" {
+                                send_text_result(&mut s, &["x"], &[]);
+                                return;
+                            } else if sql.contains("SET SESSION") {
+                                write_mysql_pkt(&mut s, 1, &[0x00, 0, 0, 2, 0, 0, 0]);
+                            } else if sql.contains("INFORMATION_SCHEMA.TABLES") {
+                                // Base table (not a view)
+                                send_text_result(
+                                    &mut s,
+                                    &["TABLE_TYPE"],
+                                    &[vec![Some("BASE TABLE")]],
+                                );
+                            } else if sql.contains("INFORMATION_SCHEMA.STATISTICS") {
+                                // Single-column unique PK on `id`
+                                send_text_result(&mut s, &["INDEX_NAME"], &[vec![Some("PRIMARY")]]);
+                            } else if sql.contains("INFORMATION_SCHEMA.COLUMNS") {
+                                send_text_result(
+                                    &mut s,
+                                    &["COLUMN_NAME", "COLUMN_TYPE", "CHARACTER_SET_NAME"],
+                                    &[vec![Some("id"), Some(bad_type.as_str()), None]],
+                                );
+                            } else {
+                                send_text_result(&mut s, &["ok"], &[]);
+                            }
+                        }
+                    }
+                }
+            });
+            let url = format!("mysql://u@127.0.0.1:{port}/app?sslmode=disable");
+            let db = Database::connect_info(&url).unwrap();
+            let src: Source = serde_json::from_str(&format!(
+                r#"{{"url": "{url}", "table": "items", "every": "5m", "where": {{"published": true}}}}"#
+            ))
+            .unwrap();
+            let schema: talonsearch_core::IndexSchema =
+                serde_json::from_value(json!({ "fields": { "id": "text_id", "title": "title" } }))
+                    .unwrap();
+            let mapper = Arc::new(DocMapper::new(&schema));
+
+            // Polled `check` (`read_docs`) rejects VARBINARY / BINARY doc ID.
+            let check_err =
+                db.read_docs(&src, &mapper, Some(3), |_| Ok(())).unwrap_err().to_string();
+            assert!(check_err.contains("document ID column `id`"), "{bad_id_type}: {check_err}");
+            assert!(check_err.contains(bad_id_type), "{bad_id_type}: {check_err}");
+
+            // Manual `sync` (`sync_index`) also rejects BEFORE publishing any copy or `.where-filtered`.
+            let sync_dir = std::env::temp_dir()
+                .join(format!("talon_mysql_sync_binid_{}_{idx_i}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&sync_dir);
+            let eng = TalonEngine::create_empty(&sync_dir.join("items"), schema).unwrap();
+            let sync_err =
+                db::sync_index(&db, &src, &eng, true, &sync_dir, "items").unwrap_err().to_string();
+            assert!(sync_err.contains("document ID column `id`"), "{bad_id_type}: {sync_err}");
+            assert!(!eng.is_complete(&db.rows_id(&src)));
+            assert!(!db::where_filtered_file(&sync_dir, "items").exists());
+
+            let _ = db.rows("SELECT '__done__'");
+            server.join().unwrap();
+            drop(eng);
+            let _ = std::fs::remove_dir_all(&sync_dir);
         }
     }
 }

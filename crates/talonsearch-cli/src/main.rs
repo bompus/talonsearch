@@ -907,7 +907,7 @@ fn cmd_sync(args: &Args, cfg: &Config, names: &[String]) -> io::Result<()> {
             if let Some(group) = db::group_key(src)? {
                 db::forget_group(&cfg.data_dir, &group)?;
             }
-            db::sync_index(&db, src, eng, args.allow_empty)
+            db::sync_index(&db, src, eng, args.allow_empty, &cfg.data_dir, &idx.name)
         };
         let r = if args.rebuild {
             rebuild(cfg, idx, args.allow_empty, |eng| sync(eng, false))
@@ -1481,9 +1481,10 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
     }
     for (item, db, every) in polled {
         let tell = tell.clone();
+        let data_dir = cfg.data_dir.clone();
         let to_upgrade = to_upgrade.remove(&format!("polled {}", item.name)).unwrap_or_default();
         thread::spawn(move || match to_upgrade.into_iter().try_for_each(ToUpgrade::open) {
-            Ok(()) => read_on_a_timer(item, db, every, tell),
+            Ok(()) => read_on_a_timer(item, db, every, data_dir, tell),
             Err(e) => drop(tell.stop.send(e)),
         });
     }
@@ -1550,7 +1551,7 @@ fn keep_in_step(
             // Should the name become that of a table again.
             db::forget_position(dir, &l.name)?;
             let db = Database::connect_info(&l.source.resolved_url()?)?;
-            read_on_a_timer(l, db, every, tell.clone());
+            read_on_a_timer(l, db, every, dir.to_path_buf(), tell.clone());
         } else {
             tables.push(l);
         }
@@ -1567,7 +1568,7 @@ fn keep_in_step(
 }
 
 /// Makes an index equal to its source every so often, in a thread of its own.
-fn read_on_a_timer(item: LiveIndex, db: Database, every: Duration, tell: Tell) {
+fn read_on_a_timer(item: LiveIndex, db: Database, every: Duration, data_dir: PathBuf, tell: Tell) {
     const HEARTBEAT_EVERY: Duration = Duration::from_secs(5);
     talonsearch_core::log!(
         "talonsearch: `{}` is read from {} every {}s",
@@ -1581,7 +1582,9 @@ fn read_on_a_timer(item: LiveIndex, db: Database, every: Duration, tell: Tell) {
             item.publish_timer_health(WriterHealthState::Filling, false);
         }
         // One that has held its whole source also follows it to empty.
-        let read = |engine| db::sync_index(&db, &item.source, engine, db::has_copy(&item));
+        let read = |engine| {
+            db::sync_index(&db, &item.source, engine, db::has_copy(&item), &data_dir, &item.name)
+        };
         let res = item.engine().and_then(|engine| read(engine));
         let state = if res.is_ok() {
             item.publish_timer_health(WriterHealthState::Ready, true);
