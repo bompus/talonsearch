@@ -10,7 +10,7 @@ use super::pages::all_of;
 use super::phrase::search_l1_phrase_scored;
 use super::plan::{Plan, Planner};
 use super::{documents, has_work_for_threads, near, Cutoff};
-use crate::analyzer::{lowercase, Analyzer};
+use crate::analyzer::{is_cjk_compound, lowercase, Analyzer};
 use crate::clock::{ActiveBudget, Clock, Ticks};
 use crate::codec::DecodedPosBlock;
 use crate::combined::prepare_request;
@@ -755,6 +755,23 @@ impl Wanted {
             | QueryKind::Phrase { open_start: true, .. }
             | QueryKind::Phrase { open_end: true, .. }
             | QueryKind::Prefix { prefer_exact: true, .. } => {
+                let planner = Planner {
+                    segments,
+                    l0,
+                    clock,
+                    schema,
+                    analyzer,
+                    documents: documents(segments, l0).max(1) as u32,
+                    customer: None,
+                    weights: req.field_weights,
+                    near: false,
+                    counted: None,
+                    keep: false,
+                    similar: Some(near),
+                };
+                Self::Planned(planner.plan(&req.query, &mut Vec::new()))
+            }
+            QueryKind::Fuzzy { term, .. } if is_cjk_compound(term) => {
                 let planner = Planner {
                     segments,
                     l0,

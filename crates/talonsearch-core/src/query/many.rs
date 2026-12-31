@@ -22,7 +22,7 @@ use super::{
     effective_sort, rank, rank_budgeted, read_hits, CustomerRange, HighlightMode, InternalHit,
     Part, Ranked, SearchedWords,
 };
-use crate::analyzer::{lowercase, Analyzer};
+use crate::analyzer::{is_cjk_compound, lowercase, Analyzer};
 use crate::clock::{group_cap_error, Clock, GroupBudget, Ticks, MOST_GROUP_CANDIDATES};
 use crate::codec::idf;
 use crate::doc::{
@@ -257,13 +257,14 @@ fn stems_of_words(
 }
 
 /// Whether `Planner` looks up the words of a search. It has whole words and patterns together.
-const fn is_planned(query: &QueryKind) -> bool {
-    matches!(
-        query,
+fn is_planned(query: &QueryKind) -> bool {
+    match query {
         QueryKind::Combined { .. }
-            | QueryKind::Phrase { .. }
-            | QueryKind::Prefix { prefer_exact: true, .. }
-    )
+        | QueryKind::Phrase { .. }
+        | QueryKind::Prefix { prefer_exact: true, .. } => true,
+        QueryKind::Fuzzy { term, .. } => is_cjk_compound(term),
+        _ => false,
+    }
 }
 
 /// The stems of its whole words, and those that each of its patterns stands for in any index.

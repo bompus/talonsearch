@@ -7,9 +7,11 @@ use super::many::Weights;
 use super::parts::{Mark, Shown};
 use super::scorers::{MAX_BOOSTED_TERMS, PROXIMITY_SHARE};
 use super::{customer_idfs, customer_idfs_and_present, lookup_terms_across_segments};
-use crate::analyzer::{lowercase, Analyzer};
-use crate::clock::Clock;
-use crate::combined::{in_fields, text_of};
+use crate::analyzer::{
+    byte_edits_bounded, cjk_cluster_len, is_cjk_compound, lowercase, words_with_cont, Analyzer,
+};
+use crate::clock::{Clock, Ticks};
+use crate::combined::{in_fields, is_cjk_bigram, text_of};
 use crate::doc::{FieldMask, FieldWeights, QueryKind};
 use crate::keyed::{KeyedMap, KeyedSet};
 use crate::memtable::L0Memtable;
@@ -133,7 +135,15 @@ fn patterns_in(query: &QueryKind, out: &mut Vec<(Asked, FieldMask)>) {
             );
         }
         QueryKind::Fuzzy { term, max_dist, .. } => {
-            out.push((Asked::Typo(lowercase(term), *max_dist), fields));
+            let lower = lowercase(term);
+            let d = (*max_dist).min(2);
+            if is_cjk_compound(&lower) && d > 0 && (d == 1 || lower.len() <= 63) {
+                for (tok, _) in words_with_cont(&lower) {
+                    out.push((Asked::Typo(tok.to_owned(), d), fields));
+                }
+            } else {
+                out.push((Asked::Typo(lower, *max_dist), fields));
+            }
         }
         QueryKind::Combined { all, any, none, prefer, .. } => {
             for part in all.iter().chain(any).chain(none).chain(prefer) {
@@ -146,6 +156,17 @@ fn patterns_in(query: &QueryKind, out: &mut Vec<(Asked, FieldMask)>) {
             out.extend(last.filter(|_| *open_end).map(|t| (Asked::Start(t), fields)));
         }
         QueryKind::Terms { .. } | QueryKind::MatchAll => {}
+    }
+}
+
+/// Whether `query` contains a fuzzy CJK compound that needs candidate stem strings during planning.
+fn has_fuzzy_cjk_compound(query: &QueryKind) -> bool {
+    match query {
+        QueryKind::Fuzzy { term, max_dist, .. } => *max_dist > 0 && is_cjk_compound(term),
+        QueryKind::Combined { all, any, none, prefer, .. } => {
+            all.iter().chain(any).chain(none).chain(prefer).any(has_fuzzy_cjk_compound)
+        }
+        _ => false,
     }
 }
 
@@ -210,6 +231,7 @@ impl Planner<'_> {
 
     /// Finds the words of all patterns together: a word is looked up once, however many of them it fits.
     fn look_up_patterns(&self, query: &QueryKind) -> Patterns {
+        let keep_words = self.keep || has_fuzzy_cjk_compound(query);
         let mut asked: Vec<_> = different_patterns(query).into_iter().enumerate().collect();
         let mut out = Patterns::default();
         let look = Lookup::new(self.clock);
@@ -243,7 +265,7 @@ impl Planner<'_> {
                         fields,
                         self.documents,
                         self.customer,
-                        self.keep,
+                        keep_words,
                     )
                 };
                 for (i, (number, key)) in same.iter().enumerate() {
@@ -254,7 +276,7 @@ impl Planner<'_> {
                     let (stems, idfs): (Vec<_>, Vec<_>) = in_memory
                         .map(|&n| (found.memory_stems[n].clone(), found.memory_idfs[n]))
                         .unzip();
-                    let words = if let Some(counted) = self.counted.filter(|_| self.keep) {
+                    let words = if let Some(counted) = self.counted.filter(|_| keep_words) {
                         counted.words_of(*number)
                     } else {
                         let words = found.stems.iter().filter(|s| s.patterns >> i & 1 == 1);
@@ -592,6 +614,231 @@ impl Planner<'_> {
         })
     }
 
+    /// Plans a fuzzy query on a CJK or mixed-script compound (`max_dist` in UTF-8 bytes) by
+    /// assembling overlapping candidate token chains from each slot's fuzzy matches and checking
+    /// the reconstructed spelling with `byte_edits_bounded`.
+    #[cold]
+    #[inline(never)]
+    #[expect(clippy::too_many_arguments, reason = "internal fuzzy compound planner")]
+    fn fuzzy_cjk_compound(
+        &self,
+        term: &str,
+        max_dist: u8,
+        field_mask: FieldMask,
+        query: &QueryKind,
+        scored: bool,
+        patterns: &Patterns,
+        out: &mut Vec<Shown>,
+    ) -> Plan {
+        const MAX_DFS_STEPS: usize = 8_192;
+        const MAX_PHRASES: usize = 64;
+
+        enum Slot<'a> {
+            All(Vec<&'a str>),
+            ByFirst(KeyedMap<&'a str, Vec<&'a str>>),
+        }
+
+        #[expect(clippy::too_many_arguments, reason = "bounded recursive DFS over compound slots")]
+        fn dfs<'a>(
+            depth: usize,
+            slots: &[Slot<'a>],
+            is_overlap: &[bool],
+            target_a: &[u8],
+            target_b: &[u8],
+            d: u8,
+            max_cand_len: usize,
+            ticks: &Ticks<'_>,
+            steps: &mut usize,
+            path: &mut Vec<&'a str>,
+            cand: &mut String,
+            matched: &mut Vec<(u8, Vec<String>)>,
+        ) {
+            if *steps >= MAX_DFS_STEPS || matched.len() >= MAX_PHRASES * 4 {
+                return;
+            }
+            if depth == slots.len() {
+                let dist_a = byte_edits_bounded(target_a, cand.as_bytes(), d);
+                let dist_b = if target_b == target_a {
+                    None
+                } else {
+                    byte_edits_bounded(target_b, cand.as_bytes(), d)
+                };
+                let best = match (dist_a, dist_b) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                if let Some(dist) = best {
+                    matched.push((dist, path.iter().map(|s| (*s).to_owned()).collect()));
+                }
+                return;
+            }
+            let choices: &[&str] = match &slots[depth] {
+                Slot::All(list) => list.as_slice(),
+                Slot::ByFirst(map) => {
+                    let prev = path[depth - 1];
+                    let prev_c1 = cjk_cluster_len(prev);
+                    let prev_c2 = &prev[prev_c1..];
+                    map.get(prev_c2).map_or(&[], Vec::as_slice)
+                }
+            };
+            for &stem in choices {
+                *steps += 1;
+                ticks.tick(1);
+                if *steps > MAX_DFS_STEPS {
+                    return;
+                }
+                let prev_len = cand.len();
+                let piece = if is_overlap[depth] {
+                    let c1 = cjk_cluster_len(stem);
+                    &stem[c1..]
+                } else {
+                    stem
+                };
+                if prev_len + piece.len() <= max_cand_len {
+                    cand.push_str(piece);
+                    path.push(stem);
+                    dfs(
+                        depth + 1,
+                        slots,
+                        is_overlap,
+                        target_a,
+                        target_b,
+                        d,
+                        max_cand_len,
+                        ticks,
+                        steps,
+                        path,
+                        cand,
+                        matched,
+                    );
+                    path.pop();
+                    cand.truncate(prev_len);
+                }
+            }
+        }
+
+        let lower = lowercase(term);
+        let toks: Vec<(&str, bool)> = words_with_cont(&lower).collect();
+        if toks.is_empty() {
+            return Plan::Nothing;
+        }
+        let cjk_cont: Vec<bool> = toks.iter().map(|&(_, c)| c).collect();
+        let cjk_cont_vec = if cjk_cont.iter().any(|&c| c) { cjk_cont.clone() } else { Vec::new() };
+        let d = max_dist.min(2);
+        if d == 0 || (d == 2 && lower.len() > 63) {
+            let stems =
+                toks.iter().map(|&(t, _)| self.analyzer.stem_lower(t).into_owned()).collect();
+            let part = Part {
+                cjk_cont: cjk_cont_vec,
+                ..self.part(Look::Phrase { slop: 0 }, field_mask, scored)
+            };
+            return self.words(part, stems, text_of(query), out);
+        }
+
+        let n = toks.len();
+        let mut is_overlap = vec![false; n];
+        for i in 1..n {
+            is_overlap[i] = cjk_cont[i] && is_cjk_bigram(toks[i - 1].0) && is_cjk_bigram(toks[i].0);
+        }
+
+        let mut stemmed_target = String::with_capacity(lower.len());
+        for (i, &(tok, _)) in toks.iter().enumerate() {
+            let stem = self.analyzer.stem_lower(tok);
+            if is_overlap[i] && is_cjk_bigram(&stem) {
+                let c1 = cjk_cluster_len(&stem);
+                stemmed_target.push_str(&stem[c1..]);
+            } else {
+                stemmed_target.push_str(&stem);
+            }
+        }
+
+        let mut slots: Vec<Slot<'_>> = Vec::with_capacity(n);
+        for (i, &(tok, _)) in toks.iter().enumerate() {
+            let key = (Asked::Typo(tok.to_owned(), d), field_mask);
+            let Some(meant) = patterns.get(&key) else {
+                return Plan::Nothing;
+            };
+            let need_bigram = is_overlap[i] || (i + 1 < n && is_overlap[i + 1]);
+            let mut cands: Vec<&str> = Vec::new();
+            let mut seen: KeyedSet<&str> = KeyedSet::default();
+            for w in meant.words.iter() {
+                let s = w.stem.as_str();
+                if (!need_bigram || is_cjk_bigram(s)) && seen.insert(s) {
+                    cands.push(s);
+                }
+            }
+            for s in meant.stems.iter() {
+                let s = s.as_str();
+                if (!need_bigram || is_cjk_bigram(s)) && seen.insert(s) {
+                    cands.push(s);
+                }
+            }
+            if cands.is_empty() {
+                return Plan::Nothing;
+            }
+            if is_overlap[i] {
+                let mut by_first: KeyedMap<&str, Vec<&str>> = KeyedMap::default();
+                for s in cands {
+                    let c1 = cjk_cluster_len(s);
+                    by_first.entry(&s[..c1]).or_default().push(s);
+                }
+                slots.push(Slot::ByFirst(by_first));
+            } else {
+                slots.push(Slot::All(cands));
+            }
+        }
+
+        let target_a = lower.as_bytes();
+        let target_b = stemmed_target.as_bytes();
+        let max_cand_len = target_a.len().max(target_b.len()) + usize::from(d);
+        let ticks = Ticks::new(self.clock);
+        let mut steps = 0usize;
+        let mut path: Vec<&str> = Vec::with_capacity(n);
+        let mut cand = String::with_capacity(max_cand_len + 8);
+        let mut matched: Vec<(u8, Vec<String>)> = Vec::new();
+
+        dfs(
+            0,
+            &slots,
+            &is_overlap,
+            target_a,
+            target_b,
+            d,
+            max_cand_len,
+            &ticks,
+            &mut steps,
+            &mut path,
+            &mut cand,
+            &mut matched,
+        );
+
+        if matched.is_empty() {
+            return Plan::Nothing;
+        }
+        matched.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        matched.dedup_by(|a, b| a.1 == b.1);
+        matched.truncate(MAX_PHRASES);
+
+        let mut parts = Vec::with_capacity(matched.len());
+        for (_, stems) in matched {
+            let part = Part {
+                cjk_cont: cjk_cont_vec.clone(),
+                ..self.part(Look::Phrase { slop: 0 }, field_mask, scored)
+            };
+            let built = self.words(part, stems, text_of(query), out);
+            if !matches!(built, Plan::Nothing) {
+                parts.push(built);
+            }
+        }
+        if parts.len() == 1 {
+            parts.pop().unwrap()
+        } else {
+            group(Vec::new(), parts, Vec::new(), Vec::new())
+        }
+    }
+
     fn plan_one(
         &self,
         query: &QueryKind,
@@ -715,6 +962,9 @@ impl Planner<'_> {
                 } else {
                     group(Vec::new(), parts, Vec::new(), Vec::new())
                 }
+            }
+            QueryKind::Fuzzy { term, max_dist, field_mask, .. } if is_cjk_compound(term) => {
+                self.fuzzy_cjk_compound(term, *max_dist, *field_mask, query, scored, patterns, out)
             }
             QueryKind::Fuzzy { term, max_dist, .. } => {
                 self.pattern(Asked::Typo(lowercase(term), *max_dist), query, scored, patterns, out)
