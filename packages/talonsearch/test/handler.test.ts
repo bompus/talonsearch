@@ -1478,6 +1478,88 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
       );
       expect(protectedFacetRes.status).toBe(400);
       expect(allowlistedCombinatorCalls).toBe(0);
+
+      // Scalar array on `any`/`all` returned by authorize() on a real index without `any`/`all`
+      // schema fields triggers `each item in filter ...` and must return 500 with an authorize log.
+      for (const badAuth of [{ any: ["public"] }, { all: [1] }]) {
+        logSpy.mockClear();
+        const badCombinatorHandler = createTalonHandler(index, {
+          authorize: () => badAuth,
+        });
+        const res = await badCombinatorHandler(
+          new Request("http://localhost/search", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ q: "leave" }),
+          }),
+        );
+        expect(res.status).toBe(500);
+        expect(await res.json()).toEqual({
+          ok: false,
+          code: "internal_error",
+          error: "search backend request failed",
+        });
+        expect(logSpy).toHaveBeenCalledTimes(1);
+        expect(String(logSpy.mock.calls[0]?.[0])).toContain("authorize()");
+      }
+
+      // On a require_customer_filter index where `shop` comes from the caller (not authorize()),
+      // probing `authOverride` alone fails on missing `shop`, which must NOT misclassify a bad
+      // caller value on a shared field as an authorize() 500; an invalid authorize() value still 500s.
+      const strictIdx = TalonNativeIndex.openOrCreate(path.join(tmpDir, "strict_or_probe"), {
+        schema: {
+          fields: {
+            shop: "customer",
+            kind: "filter",
+            owner: "number",
+            title: "title",
+          },
+          require_customer_filter: true,
+        },
+      });
+      try {
+        strictIdx.upsert([
+          { id: 1, shop: 1, kind: "public", owner: 10, title: "handbook" },
+          { id: 2, shop: 1, kind: "draft", owner: 42, title: "handbook" },
+        ]);
+
+        logSpy.mockClear();
+        const validStrictHandler = createTalonHandler(strictIdx, {
+          filterFields: ["shop", "owner"],
+          authorize: () => ({
+            any: [{ kind: "public" }, { kind: "draft", owner: 42 }],
+          }),
+        });
+        const badCallerStrictRes = await validStrictHandler(
+          new Request("http://localhost/search", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ q: "handbook", filter: { shop: 1, owner: "bad" } }),
+          }),
+        );
+        expect(badCallerStrictRes.status).toBe(400);
+        expect(logSpy).not.toHaveBeenCalled();
+
+        logSpy.mockClear();
+        const badAuthStrictHandler = createTalonHandler(strictIdx, {
+          filterFields: ["shop", "owner"],
+          authorize: () => ({
+            any: [{ kind: "public" }, { kind: "draft", owner: "bad" }],
+          }),
+        });
+        const badAuthStrictRes = await badAuthStrictHandler(
+          new Request("http://localhost/search", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ q: "handbook", filter: { shop: 1, owner: 42 } }),
+          }),
+        );
+        expect(badAuthStrictRes.status).toBe(500);
+        expect(logSpy).toHaveBeenCalledTimes(1);
+        expect(String(logSpy.mock.calls[0]?.[0])).toContain("authorize()");
+      } finally {
+        strictIdx.close();
+      }
     } finally {
       logSpy.mockRestore();
     }

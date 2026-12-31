@@ -457,7 +457,11 @@ function refusedField(err: unknown, decided: string[]): string | undefined {
     ) {
       return `returned the filter field ${name}, on which this index cannot filter`;
     }
-    if (said.startsWith(`filter ${name} `) || said.startsWith(`${name} must be `)) {
+    if (
+      said.startsWith(`filter ${name} `) ||
+      said.startsWith(`each item in filter ${name} `) ||
+      said.startsWith(`${name} must be `)
+    ) {
       return badValue(key);
     }
   }
@@ -776,7 +780,7 @@ export function createTalonHandler(
         try {
           await resolved.search("", { filter: authOverride, limit: 1 });
         } catch (probeErr) {
-          unusable = refusedField(probeErr, decided) ?? "returned an unusable filter";
+          unusable = refusedField(probeErr, decided);
         }
       }
       if (unusable !== undefined) {
