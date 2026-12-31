@@ -1060,8 +1060,9 @@ fn execute_grouped_single(
             group::collapse(&[part], ordered, group_by, offset, limit)?
         } else {
             let scored = sorted::scored(req);
-            let by_relevance =
-                |only: &[Only], count: usize| rank_only(part, schema, &scored, only, count);
+            let by_relevance = |only: &[Only], count: usize| {
+                rank_only_budgeted(part, schema, &scored, only, count)
+            };
             let mut collapsed = sorted::collapse_in_order(
                 &[part],
                 &matched,
@@ -1181,6 +1182,23 @@ fn rank_only(
 ) -> Vec<(usize, InternalHit)> {
     let part = Part { only: Some(&only[0]), ..part };
     let ranked = rank(part, schema, scored, None, (0, count), None, None);
+    ranked.hits.into_iter().map(|hit| (0, hit)).collect()
+}
+
+/// Like [`rank_only`], carrying a fresh `GroupBudget` sized to the known `only` subset so grouped
+/// tie-breaking and explanation rescoring keep bounded wide-list readers and never allocate
+/// whole-segment score arrays.
+fn rank_only_budgeted(
+    part: Part<'_>,
+    schema: &IndexSchema,
+    scored: &SearchRequest,
+    only: &[Only],
+    count: usize,
+) -> Vec<(usize, InternalHit)> {
+    let tie_budget = GroupBudget::new(only[0].len());
+    let part = Part { only: Some(&only[0]), ..part };
+    let ranked =
+        rank_budgeted(part, schema, scored, None, (0, count), None, None, Some(&tie_budget));
     ranked.hits.into_iter().map(|hit| (0, hit)).collect()
 }
 
@@ -1378,7 +1396,7 @@ fn rank_budgeted(
     let single_clean = segments.len() == 1 && l0_empty && weights.is_none();
     let need_sort_year = matches!(req.sort_by, SortBy::YearDesc | SortBy::YearAsc);
     let custom_sort = req.sort_by != SortBy::Relevance;
-    let need_exact = req.need_exact_total || req.group_by.is_some();
+    let need_exact = req.need_exact_total || req.group_by.is_some() || group_budget.is_some();
 
     let total_corpus_docs = part.live_docs().max(1);
 

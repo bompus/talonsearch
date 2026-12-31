@@ -588,9 +588,23 @@ pub(super) fn search(
                 let only = parts.iter().zip(only);
                 let parts: Vec<_> =
                     only.map(|(&part, only)| Part { only: Some(only), ..part }).collect();
-                let ranked = in_each(&parts, parallel, |part| {
+                let ranked = in_each(&parts, false, |part| {
                     let scored_p = part.request_for(&scored);
-                    (rank(part, schema, &scored_p, Some(&weights), (0, count), None, None), None)
+                    let cap = part.only.map_or(count, super::sorted::Only::len);
+                    let tie_budget = GroupBudget::new(cap);
+                    (
+                        rank_budgeted(
+                            part,
+                            schema,
+                            &scored_p,
+                            Some(&weights),
+                            (0, count),
+                            None,
+                            None,
+                            Some(&tie_budget),
+                        ),
+                        None,
+                    )
                 });
                 best(&parts, &ranked, SortBy::Relevance, 0, count)
             };
