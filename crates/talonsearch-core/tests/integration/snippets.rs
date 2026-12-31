@@ -388,7 +388,7 @@ fn a_part_of_a_long_word_is_marked_with_all_its_accents() {
     let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();
     // Longer than the snippet, or in a script without spaces.
     let long = "straßenbahnha\u{308}ltestellenüberdachungsträger";
-    let bodies = [long, "น้ำดื่มสะอาด", "東京か\u{3099}くせい館", "ÉÉcafé公園", "하\u{11ab}국公"];
+    let bodies = [long, "น้ำดื่มสะอาด", "東京か\u{3099}くせい館", "ÉÉcaféน้ำ", "하\u{11ab}국公"];
     for (id, body) in (1..).zip(bodies) {
         engine.upsert_live(doc(id, "", "", body)).unwrap();
     }
@@ -406,7 +406,7 @@ fn a_part_of_a_long_word_is_marked_with_all_its_accents() {
             ("*ื่ม*", "น้ำ<mark>ดื่ม</mark>สะอาด"),
             ("*がく*", "東京<mark>か\u{3099}く</mark>せい館"),
             ("*か\u{3099}く*", "東京<mark>か\u{3099}く</mark>せい館"),
-            ("*cafe*", "ÉÉ<mark>café</mark>公園"),
+            ("*cafe*", "ÉÉ<mark>café</mark>น้ำ"),
             ("*한*", "<mark>하\u{11ab}</mark>국公"),
         ] {
             let asked =
@@ -889,7 +889,7 @@ fn a_word_of_any_length_is_marked_in_every_place_of_a_search() {
     let mask = FieldMask::All;
     let highlight = false;
     let checked = std::cell::Cell::new(0);
-    for letters in ["ab", "é", "東京"] {
+    for letters in ["ab", "é", "กข"] {
         for bytes in [4_095, 4_096, 4_097, 200_000] {
             let huge = word_of(bytes, letters);
             let ends = |from_end: bool| -> String {
@@ -947,6 +947,7 @@ fn a_word_of_any_length_is_marked_in_every_place_of_a_search() {
                         QueryKind::Phrase {
                             terms,
                             slop,
+                            cjk_cont: Vec::new(),
                             open_start,
                             open_end,
                             field_mask: mask,
@@ -3709,4 +3710,397 @@ fn empty_rust_any_group_stays_unsatisfiable_during_facet_widening() {
         "empty Rust OR group must not widen to leak brands from segments: {:?}",
         seg_res.counts
     );
+}
+
+#[test]
+fn cjk_bigrams_search_phrases_and_highlights_in_l0_and_segments() {
+    use talonsearch_core::DefaultOperator;
+
+    let docs = [
+        doc(
+            1,
+            "東京タワー観光ガイド",
+            "JP-01",
+            "これは東京タワーの展望台について説明する記事です。",
+        ),
+        doc(
+            2,
+            "Rust検索エンジンv2の設計",
+            "JP-02",
+            "高速な全文検索エンジンをRustで実装し、日本語と中国語に対応します。",
+        ),
+        doc(
+            3,
+            "서울특별시 관광 안내",
+            "KR-01",
+            "서울특별시에서 열리는 축제와 검색엔진 개발 이야기.",
+        ),
+        doc(4, "搜索引擎优化指南", "ZH-01", "中华人民共和国的中文搜索引擎技术与单字 茶 匹配。"),
+        doc(5, "東京 タワー 分離", "JP-03", "東京駅とソウルタワーは別の場所にあります。"),
+        doc(6, "東京都庁", "JP-04", "大東京都と東京 京都を区別します。"),
+        doc(7, "東京 京都", "JP-05", "東京 京都の旅行計画。"),
+        doc(8, "ﾊﾟﾝ屋", "JP-06", "焼きたてのﾊﾟﾝとﾎﾟﾝ酢。"),
+        doc(9, "ﾎﾟﾝ酢", "JP-07", "さっぱりﾎﾟﾝ酢の鍋。"),
+    ];
+
+    in_memory_and_saved("cjk_bigrams", &docs, |engine| {
+        let ids = |query: &str, op: DefaultOperator| -> Vec<u64> {
+            let req = ParsedSearchRequest {
+                default_operator: op,
+                limit: 20,
+                ..ParsedSearchRequest::default()
+            };
+            let mut found: Vec<u64> =
+                search_with(engine, query, req).into_iter().map(|h| h.id).collect();
+            found.sort_unstable();
+            found
+        };
+
+        // Sub-term queries match inside contiguous Chinese, Japanese, and Korean runs.
+        assert_eq!(ids("東京", DefaultOperator::Or), [1, 5, 6, 7]);
+        assert_eq!(ids("検索", DefaultOperator::Or), [2]);
+        assert_eq!(ids("エンジン", DefaultOperator::And), [2]);
+        assert_eq!(ids("서울", DefaultOperator::Or), [3]);
+        assert_eq!(ids("특별시", DefaultOperator::And), [3]);
+        assert_eq!(ids("검색", DefaultOperator::Or), [3]);
+        assert_eq!(ids("엔진", DefaultOperator::Or), [3]);
+        assert_eq!(ids("搜索", DefaultOperator::Or), [4]);
+        assert_eq!(ids("引擎", DefaultOperator::Or), [4]);
+        assert_eq!(ids("中国語", DefaultOperator::And), [2]);
+        assert_eq!(ids("中华人民", DefaultOperator::And), [4]);
+        // Single CJK character run emits a unigram and matches.
+        assert_eq!(ids("茶", DefaultOperator::And), [4]);
+
+        // Mixed Latin + CJK + digits split cleanly at script boundaries.
+        assert_eq!(ids("rust 検索 v2", DefaultOperator::And), [2]);
+
+        // `default_operator: "and"` requires all bigrams of a compound run, excluding partial hits.
+        assert_eq!(ids("東京タワー", DefaultOperator::And), [1]);
+        assert_eq!(ids("検索エンジン", DefaultOperator::And), [2]);
+        assert_eq!(ids("서울특별시", DefaultOperator::And), [3]);
+        assert_eq!(ids("搜索引擎", DefaultOperator::And), [4]);
+
+        // Exact phrases distinguish contiguous overlapping CJK bigrams (`東京都`) from
+        // space-separated CJK runs (`東京 京都`) in both search and highlighting.
+        assert_eq!(ids("\"東京都\"", DefaultOperator::Or), [6]);
+        assert_eq!(ids("\"東京 京都\"", DefaultOperator::Or), [6, 7]);
+        assert_eq!(ids("\"東京タワー\"", DefaultOperator::Or), [1]);
+        assert_eq!(ids("\"東京 タワー\"", DefaultOperator::Or), [5]);
+        assert_eq!(ids("\"Rust検索エンジンv2\"", DefaultOperator::Or), [2]);
+        assert_eq!(ids("\"서울특별시\"", DefaultOperator::Or), [3]);
+        assert_eq!(ids("\"搜索引擎优化\"", DefaultOperator::Or), [4]);
+
+        // Halfwidth Katakana voicing marks attach to their base Kana (`ﾊﾟﾝ` does not match `ﾎﾟﾝ`).
+        assert_eq!(ids("ﾊﾟﾝ", DefaultOperator::Or), [8]);
+        assert_eq!(ids("ﾎﾟﾝ", DefaultOperator::Or), [8, 9]);
+
+        // Highlighting merges overlapping CJK bigrams into clean UTF-8 spans in titles & snippets.
+        let hit_for = |query: &str, id: u64, op: DefaultOperator, snippet_chars: Option<usize>| {
+            let req = ParsedSearchRequest {
+                default_operator: op,
+                snippet_chars,
+                ..ParsedSearchRequest::default()
+            };
+            search_with(engine, query, req)
+                .into_iter()
+                .find(|h| h.id == id)
+                .unwrap_or_else(|| panic!("missing doc {id} for {query}"))
+        };
+
+        let h1 = hit_for("\"東京タワー\"", 1, DefaultOperator::Or, None);
+        assert_eq!(h1.highlighted_title.as_deref(), Some("<mark>東京タワー</mark>観光ガイド"));
+        assert_eq!(
+            h1.snippet.as_deref(),
+            Some("これは<mark>東京タワー</mark>の展望台について説明する記事です。")
+        );
+
+        let h1_sub = hit_for("東京", 1, DefaultOperator::Or, None);
+        assert_eq!(h1_sub.highlighted_title.as_deref(), Some("<mark>東京</mark>タワー観光ガイド"));
+        assert_eq!(
+            h1_sub.snippet.as_deref(),
+            Some("これは<mark>東京</mark>タワーの展望台について説明する記事です。")
+        );
+
+        let h2 = hit_for("検索エンジン", 2, DefaultOperator::And, None);
+        assert_eq!(h2.highlighted_title.as_deref(), Some("Rust<mark>検索エンジン</mark>v2の設計"));
+        assert_eq!(
+            h2.snippet.as_deref(),
+            Some("高速な全文<mark>検索エンジン</mark>をRustで実装し、日本語と中国語に対応します。")
+        );
+
+        let h3 = hit_for("서울특별시", 3, DefaultOperator::And, Some(24));
+        assert_eq!(h3.highlighted_title.as_deref(), Some("<mark>서울특별시</mark> 관광 안내"));
+        let snip3 = h3.snippet.as_deref().unwrap();
+        assert!(snip3.contains("<mark>서울특별시</mark>"), "{snip3}");
+        assert!(unmarked(snip3).strip_suffix("...").unwrap().chars().count() <= 24, "{snip3}");
+
+        let h4 = hit_for("\"搜索引擎优化\"", 4, DefaultOperator::Or, Some(24));
+        assert_eq!(h4.highlighted_title.as_deref(), Some("<mark>搜索引擎优化</mark>指南"));
+        // Body doesn't have "优化" so snippet shows valid UTF-8 opening of body.
+        let snip4 = h4.snippet.as_deref().unwrap();
+        assert_ne!(snip4, "");
+        assert!(unmarked(snip4).strip_suffix("...").unwrap().chars().count() <= 24, "{snip4}");
+
+        // Exact-phrase highlighting distinguishes contiguous `東京都` from space-separated `東京 京都`
+        // even when both occur in the same body (doc 6).
+        let h6_contig = hit_for("\"東京都\"", 6, DefaultOperator::Or, None);
+        assert_eq!(h6_contig.highlighted_title.as_deref(), Some("<mark>東京都</mark>庁"));
+        assert_eq!(
+            h6_contig.snippet.as_deref(),
+            Some("大<mark>東京都</mark>と東京 京都を区別します。")
+        );
+
+        let h6_sep = hit_for("\"東京 京都\"", 6, DefaultOperator::Or, None);
+        assert_eq!(h6_sep.highlighted_title.as_deref(), Some("東京都庁"));
+        assert_eq!(
+            h6_sep.snippet.as_deref(),
+            Some("大東京都と<mark>東京 京都</mark>を区別します。")
+        );
+
+        let h7_sep = hit_for("\"東京 京都\"", 7, DefaultOperator::Or, None);
+        assert_eq!(h7_sep.highlighted_title.as_deref(), Some("<mark>東京 京都</mark>"));
+        assert_eq!(h7_sep.snippet.as_deref(), Some("<mark>東京 京都</mark>の旅行計画。"));
+
+        // Prefix highlight on halfwidth Katakana includes the attached voicing mark `ﾟ`.
+        let h8_hw = hit_for("ﾊ*", 8, DefaultOperator::Or, None);
+        assert_eq!(h8_hw.highlighted_title.as_deref(), Some("<mark>ﾊﾟ</mark>ﾝ屋"));
+        assert_eq!(h8_hw.snippet.as_deref(), Some("焼きたての<mark>ﾊﾟ</mark>ﾝとﾎﾟﾝ酢。"));
+
+        // JSON round-trip preserves `cjk_cont` for contiguous phrases while keeping separated
+        // phrases compact (omitting empty `cjk_cont`) and preserving distinct hit sets.
+        let contig_q = typed("\"東京都\"");
+        let sep_q = typed("\"東京 京都\"");
+        let contig_json = serde_json::to_string(&contig_q).unwrap();
+        let sep_json = serde_json::to_string(&sep_q).unwrap();
+        assert!(contig_json.contains("cjk_cont"), "{contig_json}");
+        assert!(!sep_json.contains("cjk_cont"), "{sep_json}");
+        let contig_rt: QueryKind = serde_json::from_str(&contig_json).unwrap();
+        let sep_rt: QueryKind = serde_json::from_str(&sep_json).unwrap();
+        let mut contig_ids: Vec<u64> = engine
+            .search(&SearchRequest { query: contig_rt, limit: 20, ..SearchRequest::default() })
+            .unwrap()
+            .hits
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+        contig_ids.sort_unstable();
+        let mut sep_ids: Vec<u64> = engine
+            .search(&SearchRequest { query: sep_rt, limit: 20, ..SearchRequest::default() })
+            .unwrap()
+            .hits
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+        sep_ids.sort_unstable();
+        assert_eq!(contig_ids, [6]);
+        assert_eq!(sep_ids, [6, 7]);
+    });
+}
+
+#[test]
+fn cjk_phrase_matches_across_other_field_interleaving_linear_and_binary_search() {
+    // `東京` at logical pos 1 in `title` (`cont=1`, enc=12) while `body` has `東京` at pos 1
+    // (`cont=0`, enc=10), which lies strictly between `t0=8` and `t1=12`.
+    let many_body = "x 東京 ".repeat(12);
+    let docs = [
+        doc(1, "大東京都", "", &many_body),
+        doc(2, "大東京都", "", "x 東京"),
+        doc(3, "大東京 京都", "", &many_body),
+    ];
+    in_memory_and_saved("cjk_any_cont_interleave", &docs, |engine| {
+        let req =
+            SearchRequest { query: typed("\"東京都\""), limit: 10, ..SearchRequest::default() };
+        let mut ids: Vec<u64> =
+            engine.search(&req).unwrap().hits.into_iter().map(|h| h.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 2]);
+        let mut matched_ids = Vec::new();
+        let mut reader = engine.search_ids(&req, None).unwrap();
+        while reader.left() > 0 {
+            reader.read_numbers(&mut matched_ids);
+        }
+        matched_ids.sort_unstable();
+        assert_eq!(matched_ids, [1, 2]);
+    });
+}
+
+#[test]
+fn cjk_structured_queries_exclude_terms_and_synonyms_work_in_l0_and_segments() {
+    let dir = temp_dir("cjk_structured_and_synonyms");
+    let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+        "synonyms": [["korea", "한국어"]],
+        "fields": { "title": "title", "body": "text" }
+    }))
+    .unwrap();
+    let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();
+    let docs = serde_json::json!([
+        { "id": 1, "title": "Visit Korea", "body": "Travel guide for Korea." },
+        { "id": 2, "title": "한국어 공부", "body": "매일 한국어 연습." },
+        { "id": 3, "title": "한국 국어", "body": "한국 국어 분리 문서." },
+        { "id": 4, "title": "東京都庁", "body": "rust 東京都 案内" },
+        { "id": 5, "title": "東京 京都", "body": "rust 東京 京都 旅行" },
+    ]);
+    let parsed = engine.mapper().parse_docs(&serde_json::to_vec(&docs).unwrap()).unwrap();
+    engine.upsert_batch_live(parsed).unwrap();
+
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        let search_ids_both = |req: &SearchRequest| -> Vec<u64> {
+            let mut from_search: Vec<u64> =
+                engine.search(req).unwrap().hits.into_iter().map(|h| h.id).collect();
+            from_search.sort_unstable();
+            let mut from_ids = Vec::new();
+            let mut reader = engine.search_ids(req, None).unwrap();
+            while reader.left() > 0 {
+                reader.read_numbers(&mut from_ids);
+            }
+            from_ids.sort_unstable();
+            assert_eq!(from_search, from_ids, "search vs search_ids mismatch flush={flush}");
+            from_search
+        };
+
+        // Structured `Terms` and `Phrase` with a CJK compound match contiguous `東京都` only.
+        let struct_terms = SearchRequest {
+            query: QueryKind::Terms {
+                terms: vec!["東京都".into()],
+                require_all: true,
+                field_mask: FieldMask::All,
+                highlight: true,
+            },
+            ..SearchRequest::default()
+        };
+        assert_eq!(search_ids_both(&struct_terms), [4], "structured Terms flush={flush}");
+
+        let struct_phrase = SearchRequest {
+            query: QueryKind::Phrase {
+                terms: vec!["東京都".into()],
+                slop: 0,
+                cjk_cont: Vec::new(),
+                open_start: false,
+                open_end: false,
+                field_mask: FieldMask::All,
+                highlight: true,
+            },
+            ..SearchRequest::default()
+        };
+        assert_eq!(search_ids_both(&struct_phrase), [4], "structured Phrase flush={flush}");
+
+        // Explicit `exclude_terms` and `-東京都` exclude contiguous `東京都` without excluding
+        // space-separated `東京 京都`.
+        let excl_req = SearchRequest {
+            query: QueryKind::Terms {
+                terms: vec!["rust".into()],
+                require_all: true,
+                field_mask: FieldMask::All,
+                highlight: false,
+            },
+            exclude_terms: vec!["東京都".into()],
+            ..SearchRequest::default()
+        };
+        assert_eq!(search_ids_both(&excl_req), [5], "exclude_terms flush={flush}");
+
+        let parsed_excl = ParsedSearchRequest {
+            query: "rust".into(),
+            exclude_terms: vec!["東京都".into()],
+            ..ParsedSearchRequest::default()
+        }
+        .into_search_request(engine.mapper())
+        .unwrap();
+        assert_eq!(search_ids_both(&parsed_excl), [5], "parsed exclude_terms flush={flush}");
+
+        let text_excl = ParsedSearchRequest {
+            query: "rust -東京都".into(),
+            ..ParsedSearchRequest::default()
+        }
+        .into_search_request(engine.mapper())
+        .unwrap();
+        assert_eq!(search_ids_both(&text_excl), [5], "text -東京都 flush={flush}");
+
+        // Bidirectional CJK compound synonyms (`korea` <-> `한국어`): both text and structured
+        // queries match doc 1 (`Korea`) and doc 2 (`한국어`), excluding doc 3 (`한국 국어`).
+        for q in ["korea", "한국어"] {
+            let req = ParsedSearchRequest {
+                query: q.into(),
+                highlight: true,
+                ..ParsedSearchRequest::default()
+            }
+            .into_search_request(engine.mapper())
+            .unwrap();
+            assert_eq!(search_ids_both(&req), [1, 2], "synonym text `{q}` flush={flush}");
+            let hits = engine.search(&req).unwrap().hits;
+            let h1 = hits.iter().find(|h| h.id == 1).unwrap();
+            let h2 = hits.iter().find(|h| h.id == 2).unwrap();
+            assert_eq!(h1.highlighted_title.as_deref(), Some("Visit <mark>Korea</mark>"));
+            assert_eq!(h2.highlighted_title.as_deref(), Some("<mark>한국어</mark> 공부"));
+
+            let struct_syn = SearchRequest {
+                query: QueryKind::Terms {
+                    terms: vec![q.into()],
+                    require_all: true,
+                    field_mask: FieldMask::All,
+                    highlight: true,
+                },
+                ..SearchRequest::default()
+            };
+            assert_eq!(search_ids_both(&struct_syn), [1, 2], "synonym struct `{q}` flush={flush}");
+        }
+    }
+
+    // Mismatched `cjk_cont` length is rejected by `check_size`.
+    let bad = SearchRequest {
+        query: QueryKind::Phrase {
+            terms: vec!["東京".into(), "京都".into()],
+            slop: 0,
+            cjk_cont: vec![false, true, true],
+            open_start: false,
+            open_end: false,
+            field_mask: FieldMask::All,
+            highlight: false,
+        },
+        ..SearchRequest::default()
+    };
+    assert!(bad.check_size().is_err());
+}
+
+#[test]
+fn cjk_complete_recovers_full_compounds_and_respects_filters_in_l0_and_segments() {
+    use talonsearch_core::CompleteRequest;
+
+    let dir = temp_dir("cjk_complete_filtered");
+    let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+        "fields": { "shop": "customer", "title": "title", "body": "text" }
+    }))
+    .unwrap();
+    let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();
+    let docs = serde_json::json!([
+        { "id": 1, "shop": 1, "title": "한국어 교재", "body": "서울특별시 여행" },
+        { "id": 2, "shop": 1, "title": "東京タワー", "body": "東京タワー観光" },
+        { "id": 3, "shop": 2, "title": "한국사 정리", "body": "東京駅ガイド" },
+    ]);
+    let parsed = engine.mapper().parse_docs(&serde_json::to_vec(&docs).unwrap()).unwrap();
+    engine.upsert_batch_live(parsed).unwrap();
+
+    let filter1 = engine.mapper().read_filter(serde_json::json!({ "shop": 1 })).unwrap();
+    let filter2 = engine.mapper().read_filter(serde_json::json!({ "shop": 2 })).unwrap();
+
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        let ask = |q: &str, filter: &talonsearch_core::FilterSpec| {
+            let mut req = CompleteRequest::new(q);
+            req.filter = filter.clone();
+            req.limit = 5;
+            engine.complete(&req).unwrap().completions
+        };
+        assert_eq!(ask("한국", &filter1), ["한국어"], "flush={flush}");
+        assert_eq!(ask("hello 한국", &filter1), ["hello 한국어"], "flush={flush}");
+        assert_eq!(ask("한국", &filter2), ["한국사"], "flush={flush}");
+        assert_eq!(ask("東京タ", &filter1), ["東京タワー", "東京タワー観光"], "flush={flush}");
+        assert_eq!(ask("東京", &filter2), ["東京駅ガイド"], "flush={flush}");
+        assert_eq!(ask("서울", &filter1), ["서울특별시"], "flush={flush}");
+        assert_eq!(ask("서울", &filter2), Vec::<String>::new(), "flush={flush}");
+    }
 }

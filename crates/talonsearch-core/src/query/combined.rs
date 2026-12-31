@@ -424,6 +424,7 @@ enum Lists<'a, L> {
         order: Vec<usize>,
         same: Vec<usize>,
         slop: Option<u32>,
+        cjk_cont: &'a [bool],
         // Keep the original window bound and count every match for a cut phrase.
         cut_top: Option<f64>,
         near: Option<f32>,
@@ -740,7 +741,7 @@ impl<'a> Reader<'a> {
                 });
             }
             Node::Part {
-                lists: Lists::Every { lists, order, same, slop, near, places, cut_top },
+                lists: Lists::Every { lists, order, same, slop, cjk_cont, near, places, cut_top },
                 weigh,
             } => {
                 let cut = if cut_top.is_some() { f64::MIN } else { cut };
@@ -749,9 +750,16 @@ impl<'a> Reader<'a> {
                     ticks.tick(steps);
                     let score = match slop {
                         None => self.words(lists, *weigh, *near, places, cut),
-                        Some(slop) => {
-                            phrase(lists, (order, same), *slop, places, *weigh, cut, ticks)
-                        }
+                        Some(slop) => phrase(
+                            lists,
+                            (order, same),
+                            *slop,
+                            cjk_cont,
+                            places,
+                            *weigh,
+                            cut,
+                            ticks,
+                        ),
                     };
                     if let Some(score) = score {
                         out.give(slot, whole_score(score));
@@ -1046,10 +1054,12 @@ fn each_with_all<L: List>(
 }
 
 /// The score of a document that has every word of a phrase, if they stand together there.
+#[expect(clippy::too_many_arguments, reason = "internal combined phrase scorer")]
 fn phrase<L: List>(
     lists: &mut [L],
     (order, same): (&[usize], &[usize]),
     slop: u32,
+    cjk_cont: &[bool],
     places: &mut [Vec<u32>],
     weigh: Weigh,
     cut: f64,
@@ -1094,7 +1104,8 @@ fn phrase<L: List>(
         }
         if n == 1 && slop == 0 && same.len() > 2 {
             let (a, b) = (order[0], order[1]);
-            if !has_pair_at_delta(&places[a], &places[b], b as i32 - a as i32) {
+            let cont_b = (b > 0).then(|| cjk_cont.get(b).copied().unwrap_or(false));
+            if !has_pair_at_delta(&places[a], &places[b], b as i32 - a as i32, cont_b) {
                 return None;
             }
         }
@@ -1108,7 +1119,7 @@ fn phrase<L: List>(
         many = same.iter().map(|&i| places[i].as_slice()).collect();
         &many
     };
-    let (in_title, _) = find_phrase(found, slop, ticks)?;
+    let (in_title, _) = find_phrase(found, slop, cjk_cont, ticks)?;
     Some(if in_title { score * 2.5 } else { score })
 }
 
@@ -1117,7 +1128,7 @@ fn phrase<L: List>(
 fn open_cut_phrase<'a, L: List, W: Eq + Hash>(
     slots: Vec<(Slot<'a, L>, u64, Option<W>)>,
     slop: u32,
-    part: &Part,
+    part: &'a Part,
 ) -> Opened<'a, L> {
     if slots.iter().any(|(slot, ..)| slot.words == 0) {
         return (Node::Nothing, 0);
@@ -1149,12 +1160,19 @@ fn open_cut_phrase<'a, L: List, W: Eq + Hash>(
             same,
             places,
             slop: Some(slop),
+            cjk_cont: &part.cjk_cont,
             cut_top: Some(top),
             near: None,
         };
         return (Node::Part { lists, weigh }, cost);
     }
-    (Node::Part { lists: Lists::Cut(CutPhrase::new(slots, order, same, slop)), weigh }, cost)
+    (
+        Node::Part {
+            lists: Lists::Cut(CutPhrase::new(slots, order, same, slop, &part.cjk_cont)),
+            weigh,
+        },
+        cost,
+    )
 }
 
 /// For each stem the place of the first that is the same.
@@ -1204,7 +1222,16 @@ fn open_on_disk<'a>(
             let places = vec![Vec::new(); if slop.is_some() { metas.len() } else { 0 }];
             let lists = metas.iter().map(open).collect();
             (
-                Lists::Every { lists, order, same, slop, cut_top: None, near: part.near, places },
+                Lists::Every {
+                    lists,
+                    order,
+                    same,
+                    slop,
+                    cjk_cont: &part.cjk_cont,
+                    cut_top: None,
+                    near: part.near,
+                    places,
+                },
                 least,
             )
         }
@@ -1292,6 +1319,7 @@ fn open_in_memory<'a>(table: &'a L0Part<'a>, part: &'a Part) -> Opened<'a, InMem
                 order,
                 same,
                 slop,
+                cjk_cont: &part.cjk_cont,
                 cut_top: None,
                 near: part.near,
                 places,

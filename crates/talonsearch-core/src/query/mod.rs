@@ -60,7 +60,7 @@ use crate::clock::{group_cap_error, Clock, GroupBudget, Ticks, LONG, MOST_GROUP_
 use crate::codec::{
     bm25f_score_from_qtf, from_whole_score, idf, pack_bm25f_tf, typed_gain, whole_score, TYPED,
 };
-use crate::combined::simplified_with;
+use crate::combined::prepare_request;
 use crate::dict::TermMeta;
 use crate::doc::{
     DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, GroupBy, QueryKind, ScoreExplain,
@@ -886,7 +886,7 @@ pub(crate) fn execute_spelled(
         .then(|| demote_dead_prefer_exact_prefixes(parts, schema, req))
         .flatten();
     let req = demoted.as_ref().unwrap_or(req);
-    let simpler = simplified_with(req, typed::is_on(schema, req));
+    let simpler = prepare_request(req, schema, typed::is_on(schema, req));
     let req = simpler.as_ref().unwrap_or(req);
     let search = |req: &SearchRequest| search_parts(parts, schema, req, keys, unclamped);
     let explained = |req: &SearchRequest, found: SearchResponse| {
@@ -1958,7 +1958,7 @@ fn rank_budgeted(
             (Vec::new(), HighlightMode::Terms, *highlight)
         }
 
-        QueryKind::Phrase { terms, slop, field_mask, highlight, .. } => {
+        QueryKind::Phrase { terms, slop, cjk_cont, field_mask, highlight, .. } => {
             let stems: Vec<String> = terms.iter().map(|t| analyzer.stem_owned(t)).collect();
             let single_clean = single_clean && req.filter.one_customer().is_none();
             let (global_idfs, cached_seg_metas) = if single_clean || stems.is_empty() {
@@ -2001,6 +2001,7 @@ fn rank_budgeted(
                             &stems,
                             cm,
                             *slop,
+                            cjk_cont,
                             *field_mask,
                             req.field_weights,
                             req.sort_by,
@@ -2024,6 +2025,7 @@ fn rank_budgeted(
                         clock,
                         &stems,
                         *slop,
+                        cjk_cont,
                         *field_mask,
                         req.field_weights,
                         global_idfs.as_deref(),

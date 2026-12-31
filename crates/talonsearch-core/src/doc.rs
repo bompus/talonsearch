@@ -611,6 +611,11 @@ pub enum QueryKind {
         terms: Vec<String>,
         #[serde(default)]
         slop: u32,
+        /// Per-term flag (for index `i > 0`) indicating that `terms[i]` continues the same
+        /// contiguous CJK run as `terms[i - 1]` (an overlapping bigram). Empty when no term
+        /// continues a CJK run (word-separated and structured JSON phrases).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        cjk_cont: Vec<bool>,
         /// The first word may be the end of a longer one, as in `"*foo bar"`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         open_start: bool,
@@ -933,7 +938,14 @@ impl SearchRequest {
         };
         let (words, most, what) = match &self.query {
             QueryKind::Terms { terms, .. } => (terms.len(), MAX_QUERY_WORDS, "words"),
-            QueryKind::Phrase { terms, .. } => {
+            QueryKind::Phrase { terms, cjk_cont, .. } => {
+                if !cjk_cont.is_empty() && cjk_cont.len() != terms.len() {
+                    return Err(format!(
+                        "invalid search: `cjk_cont` has {} flags for {} phrase words",
+                        cjk_cont.len(),
+                        terms.len()
+                    ));
+                }
                 (terms.len(), MAX_PHRASE_WORDS, "words in one phrase")
             }
             QueryKind::InfixTerms { needles, require_all: true, .. } => {

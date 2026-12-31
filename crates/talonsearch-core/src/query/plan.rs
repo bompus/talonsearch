@@ -47,6 +47,8 @@ pub(super) struct Part {
     pub(super) near: Option<f32>,
     /// For a phrase that is cut, the words of each of its places.
     pub(super) slots: Vec<Meant>,
+    /// Per-term CJK continuation flags for exact phrases.
+    pub(super) cjk_cont: Vec<bool>,
     /// For each segment the words that it has. Empty when the part matches nothing there.
     pub(super) segments: Arc<Vec<Vec<ScoredMeta>>>,
     /// The words and how much each counts, to look them up in memory.
@@ -276,6 +278,7 @@ impl Planner<'_> {
             scored,
             near: None,
             slots: Vec::new(),
+            cjk_cont: Vec::new(),
             segments: Arc::default(),
             stems: Arc::default(),
             idfs: Arc::default(),
@@ -300,7 +303,7 @@ impl Planner<'_> {
             let words = words.map(|(stem, idf)| Searched { stem, idf, patterns: 0 });
             let (mark, words) = if let Look::Phrase { slop } = part.look {
                 let words = words.map(|word| Arc::new(vec![word])).collect();
-                (Mark::Phrase { words, slop }, Arc::default())
+                (Mark::Phrase { words, slop, cjk_cont: part.cjk_cont.clone() }, Arc::default())
             } else {
                 (Mark::Stems, Arc::new(words.collect()))
             };
@@ -544,7 +547,9 @@ impl Planner<'_> {
         patterns: &Patterns,
         out: &mut Vec<Shown>,
     ) -> Plan {
-        let QueryKind::Phrase { terms, slop, open_start, open_end, field_mask, .. } = query else {
+        let QueryKind::Phrase { terms, slop, cjk_cont, open_start, open_end, field_mask, .. } =
+            query
+        else {
             return Plan::Nothing;
         };
         let last = terms.len().saturating_sub(1);
@@ -575,12 +580,16 @@ impl Planner<'_> {
         }
         if self.keep && scored {
             let words = slots.iter().map(|s| Arc::clone(&s.words)).collect();
-            let mark = Mark::Phrase { words, slop: *slop };
+            let mark = Mark::Phrase { words, slop: *slop, cjk_cont: cjk_cont.clone() };
             let (text, words) = (text_of(query), Arc::default());
             out.push(Shown { text, fields: *field_mask, mark, words, best: true });
         }
         let look = Look::CutPhrase { slop: *slop };
-        Plan::Part(Part { slots, ..self.part(look, *field_mask, scored) })
+        Plan::Part(Part {
+            slots,
+            cjk_cont: cjk_cont.clone(),
+            ..self.part(look, *field_mask, scored)
+        })
     }
 
     fn plan_one(
@@ -665,9 +674,12 @@ impl Planner<'_> {
             QueryKind::Phrase { open_start, open_end, .. } if *open_start || *open_end => {
                 self.cut_phrase(query, scored, patterns, out)
             }
-            QueryKind::Phrase { terms, slop, field_mask, .. } => {
+            QueryKind::Phrase { terms, slop, cjk_cont, field_mask, .. } => {
                 let stems = terms.iter().map(|t| self.analyzer.stem_owned(t)).collect();
-                let part = self.part(Look::Phrase { slop: *slop }, *field_mask, scored);
+                let part = Part {
+                    cjk_cont: cjk_cont.clone(),
+                    ..self.part(Look::Phrase { slop: *slop }, *field_mask, scored)
+                };
                 self.words(part, stems, text_of(query), out)
             }
             QueryKind::Prefix { prefix, prefer_exact: true, .. } => {

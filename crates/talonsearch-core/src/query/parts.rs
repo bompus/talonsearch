@@ -32,6 +32,7 @@ pub(super) enum Mark {
         /// For each place of the phrase the words that fit there.
         words: Vec<Arc<Vec<Searched>>>,
         slop: u32,
+        cjk_cont: Vec<bool>,
     },
 }
 
@@ -241,8 +242,8 @@ impl<'a> Marker<'a> {
             return;
         }
         let mut marks: Vec<Found> = Vec::new();
-        // For each stem of a phrase its places in the text.
-        let mut places: Vec<Vec<(usize, usize, usize)>> = vec![Vec::new(); self.places];
+        // For each stem of a phrase its places in the text: `(logical_pos, cjk_cont, start, end)`.
+        let mut places: Vec<Vec<(usize, bool, usize, usize)>> = vec![Vec::new(); self.places];
         let has_patterns = (0..self.shown.len()).any(|n| self.letters_of(n, field).is_some());
         // The patterns that a word fits as it is written.
         let mut fits: Vec<usize> = Vec::new();
@@ -251,10 +252,11 @@ impl<'a> Marker<'a> {
         // The word that the last piece ended with, and where it starts.
         let mut before = (0, 0);
         for_each_token_span(text, self.ticks, |at, start, end| {
-            if at == before.0 + PIECE {
+            let (pos, cont) = (at >> 1, (at & 1) != 0);
+            if pos >= before.0 + PIECE {
                 self.phrases(&mut places, before.0, field, &mut free, &mut marks);
                 self.give(text, field, &mut marks, before.1, out);
-                before = (at, start);
+                before = (pos, start);
             }
             fits.clear();
             let word = &text[start..end];
@@ -290,7 +292,7 @@ impl<'a> Marker<'a> {
                 });
                 marks.extend(here.map(|(number, _)| (start, end, *number)));
                 for &number in self.in_phrases.get(stem).into_iter().flatten() {
-                    places[number].push((at, start, end));
+                    places[number].push((pos, cont, start, end));
                 }
             });
             true
@@ -302,27 +304,35 @@ impl<'a> Marker<'a> {
     /// Finds the phrases that start before the word `upto`, and forgets the places before it.
     fn phrases(
         &self,
-        places: &mut [Vec<(usize, usize, usize)>],
+        places: &mut [Vec<(usize, bool, usize, usize)>],
         upto: usize,
         field: u32,
         free: &mut [usize],
         marks: &mut Vec<Found>,
     ) {
         for (part, s) in self.shown.iter().enumerate() {
-            let (Mark::Phrase { slop, .. }, true) = (&s.mark, s.fields.has(field)) else {
+            let (Mark::Phrase { slop, cjk_cont, .. }, true) = (&s.mark, s.fields.has(field)) else {
                 continue;
             };
             let lists: Vec<_> = self.numbers[part].iter().map(|&n| &places[n]).collect();
             let Some((first, others)) = lists.split_first() else { continue };
-            for &(at, start, end) in first.iter().take_while(|p| p.0 < upto) {
+            for &(at, _, start, end) in first.iter().take_while(|p| p.0 < upto) {
                 if start < free[part] {
                     continue;
                 }
                 let most = at + others.len() + (*slop).min(MAX_SLOP) as usize;
-                let last = others.iter().try_fold((at, start, end), |before, list| {
-                    let next = list.partition_point(|p| p.0 <= before.0);
-                    list.get(next).copied().filter(|p| p.0 <= most)
-                });
+                let last =
+                    others.iter().enumerate().try_fold((at, start, end), |before, (i, list)| {
+                        let next = list.partition_point(|p| p.0 <= before.0);
+                        let cand = list.get(next).copied()?;
+                        if *slop == 0 {
+                            let want_cont = cjk_cont.get(i + 1).copied().unwrap_or(false);
+                            (cand.0 == before.0 + 1 && cand.1 == want_cont)
+                                .then_some((cand.0, cand.2, cand.3))
+                        } else {
+                            (cand.0 <= most).then_some((cand.0, cand.2, cand.3))
+                        }
+                    });
                 if let Some((_, _, end)) = last {
                     marks.push((start, end, part));
                     free[part] = end;

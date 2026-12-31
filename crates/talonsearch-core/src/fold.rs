@@ -41,11 +41,29 @@ pub(crate) fn word_len(text: &str) -> usize {
     word_len_with(text, |_| {})
 }
 
+/// How many bytes the non-CJK word takes that `text` starts with, stopping before any CJK base
+/// character in a single linear forward pass.
+pub(crate) fn word_len_non_cjk(text: &str) -> usize {
+    word_len_non_cjk_with(text, |_| {})
+}
+
 /// Checks progress even when a long text is a single word.
-pub(crate) fn word_len_with(text: &str, mut check: impl FnMut(usize)) -> usize {
+pub(crate) fn word_len_with(text: &str, check: impl FnMut(usize)) -> usize {
+    word_len_inner::<false>(text, check)
+}
+
+/// Single-pass non-CJK word length that stops before any CJK base character without rescanning.
+pub(crate) fn word_len_non_cjk_with(text: &str, check: impl FnMut(usize)) -> usize {
+    word_len_inner::<true>(text, check)
+}
+
+fn word_len_inner<const STOP_AT_CJK: bool>(text: &str, mut check: impl FnMut(usize)) -> usize {
     let (mut rest, mut before) = (text, None);
     while let Some(c) = rest.chars().next() {
         check(text.len() - rest.len());
+        if STOP_AT_CJK && crate::analyzer::is_cjk_start(c) {
+            break;
+        }
         let mut after = &rest[c.len_utf8()..];
         if c == HALF_SPACE {
             // A run counts as one, and is read only once.
@@ -54,7 +72,7 @@ pub(crate) fn word_len_with(text: &str, mut check: impl FnMut(usize)) -> usize {
                 after = more;
             }
         }
-        if !in_word(c) && !before.is_some_and(|before| joins(before, c, after)) {
+        if !in_word(c) && !before.is_some_and(|before| joins::<STOP_AT_CJK>(before, c, after)) {
             break;
         }
         (rest, before) = (after, Some(c));
@@ -64,20 +82,23 @@ pub(crate) fn word_len_with(text: &str, mut check: impl FnMut(usize)) -> usize {
 
 /// Whether `c`, which is no letter, is inside a word that goes on with `after`.
 #[cold]
-fn joins(before: char, c: char, after: &str) -> bool {
+fn joins<const STOP_AT_CJK: bool>(before: char, c: char, after: &str) -> bool {
     match c {
         // Persian has it between the words of a compound too, where many write a space.
         HALF_SPACE if matches!(before, '\u{600}'..='\u{6ff}') => {
             let end = after.find(|c| !in_word(c)).unwrap_or(after.len());
             PLURALS.contains(&&after[..end])
         }
-        HALF_SPACE => after.starts_with(in_word),
+        HALF_SPACE => after
+            .starts_with(|ch| in_word(ch) && !(STOP_AT_CJK && crate::analyzer::is_cjk_start(ch))),
         // As in `col·lecció`, but not in `mmol·l` or `约翰·史密斯`.
         _ if is_middle_dot(c) => {
             let mut after = after.chars();
             matches!(before, 'l' | 'L')
                 && matches!(after.next(), Some('l' | 'L'))
-                && after.next().is_some_and(char::is_alphabetic)
+                && after.next().is_some_and(|ch| {
+                    ch.is_alphabetic() && !(STOP_AT_CJK && crate::analyzer::is_cjk_start(ch))
+                })
         }
         // As in `об'єкт`. Not before other letters, where it is a quote or stands behind `Д`.
         _ if is_apostrophe(c) => {

@@ -1,5 +1,5 @@
 use crate::clock::{Ticks, LONG};
-use crate::fold::{self, word_len};
+use crate::fold;
 use crate::schema::StemmerMode;
 use rust_stemmers::{Algorithm, Stemmer};
 use rustc_hash::FxHasher;
@@ -20,7 +20,104 @@ thread_local! {
 /// that has them. So a change of `docstore.*`, `docids.bin`, `tomb_*.roar` or `l0.wal` raises the number
 /// too, and the reader for the files from before it stays. `tests/formats` has an index of each number;
 /// add one of the old number with the change.
-pub(crate) const WORD_RULES: u32 = 8;
+pub(crate) const WORD_RULES: u32 = 9;
+
+/// Whether `c` is a CJK base character (Han/Kanji, Hiragana, Katakana, Halfwidth Katakana, or
+/// Hangul) tokenized into overlapping character bigrams when contiguous.
+///
+/// Excludes punctuation and combining marks inside those Unicode blocks (such as `U+3099`/`U+309A`
+/// combining voiced marks, `U+30A0` double hyphen, and `U+30FB` katakana middle dot `・`) so marks
+/// stay attached to their base character and middle dots split words.
+#[inline]
+pub const fn is_cjk(c: char) -> bool {
+    matches!(
+        c,
+        '\u{1100}'..='\u{115F}' // Hangul Choseong Jamo (starts an NFD Hangul syllable)
+            | '\u{3005}'..='\u{3007}' // 々, 〆, 〇
+            | '\u{3041}'..='\u{3096}' // Hiragana letters
+            | '\u{309D}'..='\u{309F}' // Hiragana iteration marks & digraph
+            | '\u{30A1}'..='\u{30FA}' // Katakana letters
+            | '\u{30FC}'..='\u{30FF}' // Katakana prolonged sound mark ー & iteration marks
+            | '\u{31F0}'..='\u{31FF}' // Katakana Phonetic Extensions
+            | '\u{3400}'..='\u{4DBF}' // CJK Unified Ideographs Extension A
+            | '\u{4E00}'..='\u{9FFF}' // CJK Unified Ideographs
+            | '\u{AC00}'..='\u{D7AF}' // Hangul Syllables
+            | '\u{F900}'..='\u{FAFF}' // CJK Compatibility Ideographs
+            | '\u{FF66}'..='\u{FF9D}' // Halfwidth Katakana letters & prolonged sound mark (excludes ﾞ/ﾟ)
+            | '\u{20000}'..='\u{3FFFF}' // CJK Unified Ideographs Extensions B–I
+    )
+}
+
+#[inline]
+pub(crate) fn is_cjk_start(c: char) -> bool {
+    c.is_alphanumeric() && is_cjk(c)
+}
+
+/// Byte length of one CJK character cluster starting at `text[0]` (the base character plus any
+/// trailing combining marks, Hangul Jungseong/Jongseong Jamo, or halfwidth Katakana voicing marks
+/// `ﾞ`/`ﾟ`).
+#[inline]
+fn cjk_cluster_len_with(text: &str, mut check: impl FnMut(usize)) -> usize {
+    let mut chars = text.char_indices();
+    let Some((_, base)) = chars.next() else {
+        return 0;
+    };
+    let hangul = matches!(base, '\u{1100}'..='\u{115F}' | '\u{AC00}'..='\u{D7AF}');
+    let halfwidth_kana = matches!(base, '\u{FF66}'..='\u{FF9D}');
+    for (at, c) in chars {
+        check(at);
+        let cont = fold::is_mark(c)
+            || (hangul && matches!(c, '\u{1160}'..='\u{11FF}'))
+            || (halfwidth_kana && matches!(c, '\u{FF9E}' | '\u{FF9F}'));
+        if !cont {
+            return at;
+        }
+    }
+    text.len()
+}
+
+#[inline]
+pub(crate) fn cjk_cluster_len(text: &str) -> usize {
+    cjk_cluster_len_with(text, |_| {})
+}
+
+/// Walks one contiguous CJK run starting at `base_offset` in `text`, emitting either the single
+/// unigram (if the run has 1 cluster) or overlapping character bigrams (if `>= 2` clusters).
+/// `emit(start, end, continues)` receives `continues == true` for every bigram after the first in
+/// the same contiguous run. Returns `(bytes_consumed, keep_going)`.
+#[inline]
+fn for_each_cjk_run_span(
+    text: &str,
+    base_offset: usize,
+    mut check: impl FnMut(usize),
+    mut emit: impl FnMut(usize, usize, bool) -> bool,
+) -> (usize, bool) {
+    let first_len = cjk_cluster_len_with(&text[base_offset..], |at| check(base_offset + at));
+    let mut prev_start = base_offset;
+    let mut prev_end = base_offset + first_len;
+    let mut emitted_bigram = false;
+
+    while let Some(c) = text[prev_end..].chars().next() {
+        check(prev_end);
+        if !is_cjk_start(c) {
+            break;
+        }
+        let next_len = cjk_cluster_len_with(&text[prev_end..], |at| check(prev_end + at));
+        let next_end = prev_end + next_len;
+        let continues = emitted_bigram;
+        emitted_bigram = true;
+        if !emit(prev_start, next_end, continues) {
+            return (next_end - base_offset, false);
+        }
+        prev_start = prev_end;
+        prev_end = next_end;
+    }
+
+    if !emitted_bigram && !emit(base_offset, prev_end, false) {
+        return (prev_end - base_offset, false);
+    }
+    (prev_end - base_offset, true)
+}
 
 /// Longest word that `RecentStems` keeps, in bytes.
 const STEM_CACHE_WORD: usize = 23;
@@ -207,12 +304,6 @@ fn non_word_len(text: &str) -> usize {
     text.chars().next().filter(|c| !c.is_alphanumeric()).map_or(0, char::len_utf8)
 }
 
-/// The word that `text` starts with.
-#[cold]
-fn first_word(text: &str) -> &str {
-    &text[..word_len(text)]
-}
-
 /// Cold path for `possessive_tail_len`, called only when the next byte is `'` or `0xE2`.
 #[cold]
 #[inline(never)]
@@ -265,32 +356,127 @@ fn is_ascii_possessive_at(bytes: &[u8], at: usize) -> bool {
         && bytes.get(at + 2).is_none_or(|b| !b.is_ascii_alphanumeric())
 }
 
+/// The words of `text` as written, paired with whether each token continues the same contiguous
+/// CJK run as the preceding token (an overlapping CJK bigram).
+pub(crate) fn words_with_cont(text: &str) -> impl Iterator<Item = (&str, bool)> {
+    let mut rest = text;
+    let mut in_cjk = false;
+    std::iter::from_fn(move || {
+        if in_cjk {
+            let len1 = cjk_cluster_len(rest);
+            let len2 = cjk_cluster_len(&rest[len1..]);
+            let bigram = &rest[..len1 + len2];
+            if rest[len1 + len2..].chars().next().is_some_and(is_cjk_start) {
+                rest = &rest[len1..];
+            } else {
+                let end = len1 + len2;
+                let tail = possessive_tail_len(&rest[end..]);
+                rest = &rest[end + tail..];
+                in_cjk = false;
+            }
+            return Some((bigram, true));
+        }
+        let bytes = rest.as_bytes();
+        let start = bytes.iter().position(|b| b.is_ascii_alphanumeric() || !b.is_ascii())?;
+        let len = bytes[start..].iter().position(|b| !b.is_ascii_alphanumeric());
+        let end = len.map_or(bytes.len(), |len| start + len);
+        if bytes.get(end).is_none_or(u8::is_ascii) {
+            let word = &rest[start..end];
+            let tail = if word.is_empty() { 0 } else { possessive_tail_len(&rest[end..]) };
+            rest = &rest[end + tail..];
+            return (!word.is_empty()).then_some((word, false));
+        }
+        // Non-ASCII byte reached: skip leading non-alphanumeric chars (no word starts with a mark).
+        let s = rest[start..].trim_start_matches(|c: char| !c.is_alphanumeric());
+        let Some(first) = s.chars().next() else {
+            rest = "";
+            return None;
+        };
+        if is_cjk(first) {
+            let len1 = cjk_cluster_len(s);
+            if s[len1..].chars().next().is_some_and(is_cjk_start) {
+                let len2 = cjk_cluster_len(&s[len1..]);
+                let bigram = &s[..len1 + len2];
+                if s[len1 + len2..].chars().next().is_some_and(is_cjk_start) {
+                    rest = &s[len1..];
+                    in_cjk = true;
+                } else {
+                    let after = len1 + len2;
+                    let tail = possessive_tail_len(&s[after..]);
+                    rest = &s[after + tail..];
+                }
+                return Some((bigram, false));
+            }
+            let word = &s[..len1];
+            let tail = possessive_tail_len(&s[len1..]);
+            rest = &s[len1 + tail..];
+            return Some((word, false));
+        }
+        let word_end = fold::word_len_non_cjk(s);
+        let word = &s[..word_end];
+        let tail = if word.is_empty() { 0 } else { possessive_tail_len(&s[word_end..]) };
+        rest = &s[word_end + tail..];
+        (!word.is_empty()).then_some((word, false))
+    })
+}
+
 /// The words of `text` as written.
 pub fn words(text: &str) -> impl Iterator<Item = &str> {
+    words_with_cont(text).map(|(word, _)| word)
+}
+
+/// The words of `text` as written, keeping each contiguous CJK run together as a single word
+/// (splitting at whitespace, punctuation, and CJK/non-CJK boundaries).
+pub(crate) fn words_grouped_cjk(text: &str) -> impl Iterator<Item = &str> {
     let mut rest = text;
     std::iter::from_fn(move || {
         let bytes = rest.as_bytes();
         let start = bytes.iter().position(|b| b.is_ascii_alphanumeric() || !b.is_ascii())?;
         let len = bytes[start..].iter().position(|b| !b.is_ascii_alphanumeric());
         let end = len.map_or(bytes.len(), |len| start + len);
-        let word = if bytes.get(end).is_none_or(u8::is_ascii) {
-            &rest[start..end]
-        } else {
-            // No word starts with a mark.
-            first_word(rest[start..].trim_start_matches(|c: char| !c.is_alphanumeric()))
+        if bytes.get(end).is_none_or(u8::is_ascii) {
+            let word = &rest[start..end];
+            let tail = if word.is_empty() { 0 } else { possessive_tail_len(&rest[end..]) };
+            rest = &rest[end + tail..];
+            return (!word.is_empty()).then_some(word);
+        }
+        // Non-ASCII byte reached: skip leading non-alphanumeric chars (no word starts with a mark).
+        let s = rest[start..].trim_start_matches(|c: char| !c.is_alphanumeric());
+        let Some(first) = s.chars().next() else {
+            rest = "";
+            return None;
         };
-        let after = word.as_ptr().addr() - rest.as_ptr().addr() + word.len();
-        let tail = if word.is_empty() { 0 } else { possessive_tail_len(&rest[after..]) };
-        rest = &rest[after + tail..];
+        if is_cjk(first) {
+            let mut run_end = cjk_cluster_len(s);
+            while s[run_end..].chars().next().is_some_and(is_cjk_start) {
+                run_end += cjk_cluster_len(&s[run_end..]);
+            }
+            let word = &s[..run_end];
+            let tail = possessive_tail_len(&s[run_end..]);
+            rest = &s[run_end + tail..];
+            return Some(word);
+        }
+        let word_end = fold::word_len_non_cjk(s);
+        let word = &s[..word_end];
+        let tail = if word.is_empty() { 0 } else { possessive_tail_len(&s[word_end..]) };
+        rest = &s[word_end + tail..];
         (!word.is_empty()).then_some(word)
     })
 }
 
+/// Whether `text` contains a CJK character and tokenizes into 2 or more indexed tokens (e.g. a
+/// 3+ character CJK run like `"東京都"` or `"한국어"`).
+#[inline]
+pub(crate) fn is_cjk_compound(text: &str) -> bool {
+    !text.is_ascii() && text.chars().any(is_cjk) && words_with_cont(text).nth(1).is_some()
+}
+
 /// The words to search for when `text` is typed outside a phrase. A Persian verb with a half-space, as in
 /// `می‌روم`, comes without its prefix, by which it would find every other verb. Texts keep the prefix as
-/// a word, because as many people write a space there.
+/// a word, because as many people write a space there. Contiguous CJK runs stay grouped so synonyms
+/// and contiguous compound matching preserve run boundaries until query normalization.
 pub(crate) fn typed_words(text: &str) -> impl Iterator<Item = &str> {
-    words(text).filter(|word| {
+    words_grouped_cjk(text).filter(|word| {
         let after = &text[word.as_ptr().addr() - text.as_ptr().addr() + word.len()..];
         !(matches!(*word, "می" | "نمی" | "مي" | "نمي") && fold::starts_with_joined_word(after))
     })
@@ -395,11 +581,69 @@ impl Analyzer {
         self.stem_lower(&lowercase(raw)).into_owned()
     }
 
+    /// Cold non-ASCII token path hoisted out of the hot ASCII tokenizer loops so English/ASCII
+    /// indexing pays zero extra instructions or register pressure. `pos` is always even
+    /// (`logical_pos << 1`); returns `Some((next_i, next_pos))` when tokens were emitted.
+    #[cold]
+    #[inline(never)]
+    fn tokenize_non_ascii<const POSSESSIVE: bool, F>(
+        text: &str,
+        start: usize,
+        i: usize,
+        mut pos: u32,
+        cb: &mut F,
+    ) -> Option<(usize, u32)>
+    where
+        F: FnMut(&str, u32, Option<&str>),
+    {
+        if text[i..].chars().next().is_some_and(is_cjk_start) {
+            if i > start {
+                return None;
+            }
+            let (consumed, _) = for_each_cjk_run_span(
+                text,
+                start,
+                |_| {},
+                |from, to, continues| {
+                    let tok = &text[from..to];
+                    cb(&lowercase(tok), pos | u32::from(continues), Some(tok));
+                    pos += 2;
+                    true
+                },
+            );
+            let end = start + consumed;
+            let next_i = if POSSESSIVE { end + possessive_tail_len(&text[end..]) } else { end };
+            return Some((next_i, pos));
+        }
+        let word_len = fold::word_len_non_cjk(&text[start..]);
+        if start + word_len > i {
+            let word = &text[start..start + word_len];
+            cb(&lowercase(word), pos, Some(word));
+            pos += 2;
+            let end = start + word_len;
+            let next_i = if POSSESSIVE { end + possessive_tail_len(&text[end..]) } else { end };
+            return Some((next_i, pos));
+        }
+        None
+    }
+
     /// Zero-allocation single-pass ASCII fast-path tokenizer yielding lowercased surface tokens
-    /// and positions without invoking the stemmer (only words with bytes >= 0x80 take longer, and come with
-    /// how they are written).
+    /// and logical 0-based positions (`0, 1, 2, ...`) without invoking the stemmer
+    /// (only words with bytes >= 0x80 take longer, and come with how they are written).
     #[inline]
     pub fn tokenize_raw_lower<F>(text: &str, mut cb: F)
+    where
+        F: FnMut(&str, u32, Option<&str>),
+    {
+        Self::tokenize_raw_lower_packed(text, |lower, packed, written| {
+            cb(lower, packed >> 1, written);
+        });
+    }
+
+    /// Internal indexing fast-path tokenizer yielding lowercased surface tokens and packed
+    /// positions `(logical_pos << 1) | cjk_continuation_bit` without invoking the stemmer.
+    #[inline]
+    pub(crate) fn tokenize_raw_lower_packed<F>(text: &str, mut cb: F)
     where
         F: FnMut(&str, u32, Option<&str>),
     {
@@ -433,13 +677,14 @@ impl Analyzer {
             while i < len {
                 let c = bytes[i];
                 if c >= 0x80 {
-                    let word = first_word(&text[start..]);
-                    if start + word.len() > i {
-                        cb(&lowercase(word), pos, Some(word));
-                        pos += 1;
-                        i = start + word.len();
+                    if let Some((next_i, next_pos)) =
+                        Self::tokenize_non_ascii::<false, _>(text, start, i, pos, &mut cb)
+                    {
+                        i = next_i;
+                        pos = next_pos;
                         continue 'words;
                     }
+                    break;
                 }
                 if !c.is_ascii_alphanumeric() {
                     break;
@@ -464,7 +709,7 @@ impl Analyzer {
                 }
                 cb(&long_buf, pos, None);
             }
-            pos += 1;
+            pos += 2;
         }
     }
 
@@ -500,14 +745,14 @@ impl Analyzer {
             while i < len {
                 let c = bytes[i];
                 if c >= 0x80 {
-                    let word = first_word(&text[start..]);
-                    if start + word.len() > i {
-                        cb(&lowercase(word), pos, Some(word));
-                        pos += 1;
-                        let end = start + word.len();
-                        i = end + possessive_tail_len(&text[end..]);
+                    if let Some((next_i, next_pos)) =
+                        Self::tokenize_non_ascii::<true, _>(text, start, i, pos, &mut cb)
+                    {
+                        i = next_i;
+                        pos = next_pos;
                         continue 'words;
                     }
+                    break;
                 }
                 if !c.is_ascii_alphanumeric() {
                     break;
@@ -535,7 +780,7 @@ impl Analyzer {
             if i < len && matches!(bytes[i], b'\'' | 0xE2) {
                 i += possessive_tail_cold(&text[i..]);
             }
-            pos += 1;
+            pos += 2;
         }
     }
 
@@ -833,7 +1078,7 @@ fn for_each_ascii_span<const CHECK_POSSESSIVE: bool>(
                     if !cb(tok_idx, start, at) {
                         return;
                     }
-                    tok_idx += 1;
+                    tok_idx += 2;
                     if CHECK_POSSESSIVE
                         && bytes.get(at) == Some(&b'\'')
                         && is_ascii_possessive_at(bytes, at)
@@ -884,8 +1129,22 @@ pub(crate) fn for_each_token_span(
                 rest = &rest[c.len_utf8()..];
                 continue;
             }
-            let len = fold::word_len_with(rest, |at| check(start + at));
-            if !cb(tok_idx, start, start + len) {
+            if is_cjk(c) {
+                let (consumed, keep_going) =
+                    for_each_cjk_run_span(text, start, &mut check, |from, to, continues| {
+                        let go = cb((tok_idx << 1) | usize::from(continues), from, to);
+                        tok_idx += 1;
+                        go
+                    });
+                if !keep_going {
+                    return;
+                }
+                let tail = possessive_tail_len(&rest[consumed..]);
+                rest = &rest[consumed + tail..];
+                continue;
+            }
+            let len = fold::word_len_non_cjk_with(rest, |at| check(start + at));
+            if !cb(tok_idx << 1, start, start + len) {
                 return;
             }
             tok_idx += 1;
@@ -925,7 +1184,7 @@ mod tests {
         let mut hasher = crc32fast::Hasher::new();
         for mode in [StemmerMode::English, StemmerMode::None, StemmerMode::Spanish] {
             let analyzer = Analyzer::new(mode);
-            Analyzer::tokenize_raw_lower(text, |word, at, _| {
+            Analyzer::tokenize_raw_lower_packed(text, |word, at, _| {
                 hasher.update(word.as_bytes());
                 hasher.update(&at.to_le_bytes());
                 analyzer.with_stem_lower(word, |stem| hasher.update(stem.as_bytes()));
@@ -969,7 +1228,7 @@ mod tests {
             words(text).for_each(|word| hasher.update(analyzer.stem_owned(word).as_bytes()));
         }
         // When this fails, raise `WORD_RULES` and put the new pair here.
-        assert_eq!((WORD_RULES, hasher.finalize()), (8, 51_622_297));
+        assert_eq!((WORD_RULES, hasher.finalize()), (9, 3_909_361_424));
     }
 
     #[test]
@@ -977,25 +1236,233 @@ mod tests {
         let long = "Ab9".repeat(30);
         let scripts = "|,|-|Plain|7|É|é|İstanbul|ıI|ΟΔΟΣ|Σ|ς|e\u{301}|\u{301}|naïve|x²|٣|漢字|かな|。|🙂|👩‍⚕️|’|—|\u{a0}|ß|\u{fb01}";
         let pieces: Vec<&str> = scripts.split('|').chain([" ", &long]).collect();
+        let clock = Clock::new(Some(0), None);
+        let reference = |text: &str| -> Vec<String> {
+            let mut out = Vec::new();
+            for chunk in text
+                .split(|c: char| !in_word(c))
+                .map(|w| w.trim_start_matches(|c: char| !c.is_alphanumeric()))
+                .filter(|w| !w.is_empty())
+            {
+                let mut rest = chunk;
+                while let Some(c) = rest.chars().next() {
+                    if is_cjk_start(c) {
+                        let (consumed, _) = for_each_cjk_run_span(
+                            rest,
+                            0,
+                            |_| {},
+                            |from, to, _| {
+                                out.push(lowercase(&rest[from..to]));
+                                true
+                            },
+                        );
+                        rest = &rest[consumed..];
+                    } else {
+                        let end = rest
+                            .char_indices()
+                            .find_map(|(i, ch)| is_cjk_start(ch).then_some(i))
+                            .unwrap_or(rest.len());
+                        out.push(lowercase(&rest[..end]));
+                        rest = &rest[end..];
+                    }
+                }
+            }
+            out
+        };
         for a in &pieces {
             for b in &pieces {
                 for c in &pieces {
                     let text = format!("{a}{b}{c}");
-                    let want: Vec<String> = text
-                        .split(|c: char| !in_word(c))
-                        .map(|w| w.trim_start_matches(|c: char| !c.is_alphanumeric()))
-                        .filter(|w| !w.is_empty())
-                        .map(lowercase)
-                        .collect();
+                    let want = reference(&text);
+                    let from_words: Vec<(String, bool)> =
+                        words_with_cont(&text).map(|(w, cont)| (lowercase(w), cont)).collect();
+                    assert_eq!(
+                        from_words.iter().map(|(w, _)| w.as_str()).collect::<Vec<_>>(),
+                        want,
+                        "words({text:?})"
+                    );
                     let mut got = Vec::new();
-                    Analyzer::tokenize_raw_lower(&text, |word, pos, _| {
-                        assert_eq!(pos as usize, got.len(), "{text:?}");
+                    Analyzer::tokenize_raw_lower_packed(&text, |word, pos, _| {
+                        let idx = (pos >> 1) as usize;
+                        assert_eq!(idx, got.len(), "{text:?}");
+                        assert_eq!((pos & 1) != 0, from_words[idx].1, "cont({text:?})");
                         got.push(word.to_owned());
                     });
-                    assert_eq!(got, want, "{text:?}");
+                    assert_eq!(got, want, "tokenize_raw_lower_packed({text:?})");
+                    let mut got_pub = Vec::new();
+                    Analyzer::tokenize_raw_lower(&text, |word, pos, _| {
+                        assert_eq!(pos as usize, got_pub.len(), "pub pos({text:?})");
+                        got_pub.push(word.to_owned());
+                    });
+                    assert_eq!(got_pub, want, "tokenize_raw_lower({text:?})");
+                    let mut spans = Vec::new();
+                    for_each_token_span(&text, &Ticks::new(&clock), |at, start, end| {
+                        let idx = at >> 1;
+                        assert_eq!(idx, spans.len(), "{text:?}");
+                        assert_eq!((at & 1) != 0, from_words[idx].1, "span cont({text:?})");
+                        spans.push(lowercase(&text[start..end]));
+                        true
+                    });
+                    assert_eq!(spans, want, "for_each_token_span({text:?})");
                 }
             }
         }
+    }
+
+    #[test]
+    fn cjk_bigrams_and_mixed_boundaries_are_consistent_across_tokenizers() {
+        // Basic script classification checks.
+        for c in ['東', '京', '㐀', '\u{f900}', 'あ', 'ん', 'ア', 'ー', '々', 'ｶ', '서', '울', '한']
+        {
+            assert!(is_cjk(c), "expected is_cjk({c:?}) == true");
+        }
+        for c in [
+            'a', 'Z', '0', 'é', 'Д', 'α', 'ع', 'क', 'ก', '・', '。', '\u{3099}', '\u{309a}',
+            '\u{ff9e}', '\u{ff9f}',
+        ] {
+            assert!(!is_cjk(c), "expected is_cjk({c:?}) == false");
+        }
+
+        let cases: &[(&str, &[&str])] = &[
+            // Single CJK character emits a unigram.
+            ("茶", &["茶"]),
+            ("東", &["東"]),
+            ("あ", &["あ"]),
+            ("ア", &["ア"]),
+            ("한", &["한"]),
+            ("か\u{3099}", &["が"]),
+            // 2-character runs emit a single bigram.
+            ("東京", &["東京"]),
+            ("検索", &["検索"]),
+            ("한국", &["한국"]),
+            ("人々", &["人々"]),
+            // Multi-character CJK runs emit overlapping bigrams.
+            ("検索結果", &["検索", "索結", "結果"]),
+            ("東京タワー", &["東京", "京タ", "タワ", "ワー"]),
+            ("検索エンジン", &["検索", "索エ", "エン", "ンジ", "ジン"]),
+            ("서울특별시", &["서울", "울특", "특별", "별시"]),
+            ("ひらがなカタカナ", &["ひら", "らが", "がな", "なカ", "カタ", "タカ", "カナ"]),
+            ("ｶﾀｶﾅ", &["ｶﾀ", "ﾀｶ", "ｶﾅ"]),
+            // Halfwidth Katakana voicing marks (ﾞ/ﾟ) stay attached to their preceding Kana.
+            ("ﾊﾟﾝ", &["ﾊﾟﾝ"]),
+            ("ﾎﾟﾝ", &["ﾎﾟﾝ"]),
+            ("ﾊﾟﾝﾀﾞ", &["ﾊﾟﾝ", "ﾝﾀﾞ"]),
+            // Katakana middle dot splits runs.
+            ("サーチ・エンジン", &["サー", "ーチ", "エン", "ンジ", "ジン"]),
+            // Mixed Latin, CJK, and digits split cleanly at script boundaries.
+            ("Rust検索エンジンv2", &["rust", "検索", "索エ", "エン", "ンジ", "ジン", "v2"]),
+            ("café東京123", &["cafe", "東京", "123"]),
+            ("v1茶v2", &["v1", "茶", "v2"]),
+            ("Größe 茶", &["grosse", "茶"]),
+            // Combining marks on Kana and NFD Hangul Jamo stay attached to their base cluster.
+            ("東京か\u{3099}く", &["東京", "京が", "がく"]),
+            ("\u{1112}\u{1161}\u{11ab}국어", &["한국", "국어"]),
+            ("하\u{11ab}국", &["한국"]),
+            // Possessive 's / ’s after CJK runs is stripped consistently.
+            ("東京's tower", &["東京", "tower"]),
+            ("東京’s tower", &["東京", "tower"]),
+        ];
+
+        let clock = Clock::new(Some(0), None);
+        for &(text, want) in cases {
+            let from_words_cont: Vec<(&str, bool)> = words_with_cont(text).collect();
+            let from_words: Vec<&str> = from_words_cont.iter().map(|&(w, _)| w).collect();
+            let from_words_lower: Vec<String> = from_words.iter().map(|w| lowercase(w)).collect();
+            assert_eq!(from_words_lower, want, "words({text:?})");
+
+            let mut from_raw = Vec::new();
+            Analyzer::tokenize_raw_lower_packed(text, |w, pos, written| {
+                let idx = (pos >> 1) as usize;
+                assert_eq!(idx, from_raw.len(), "{text:?}");
+                assert_eq!((pos & 1) != 0, from_words_cont[idx].1, "raw cont({text:?})");
+                if let Some(raw) = written {
+                    assert_eq!(raw, from_words[idx], "written({text:?})");
+                }
+                from_raw.push(w.to_owned());
+            });
+            assert_eq!(from_raw, want, "tokenize_raw_lower_packed({text:?})");
+
+            let mut from_pub = Vec::new();
+            Analyzer::tokenize_raw_lower(text, |w, pos, _| {
+                assert_eq!(pos as usize, from_pub.len(), "pub pos({text:?})");
+                from_pub.push(w.to_owned());
+            });
+            assert_eq!(from_pub, want, "tokenize_raw_lower({text:?})");
+
+            let mut from_spans = Vec::new();
+            let mut raw_spans = Vec::new();
+            for_each_token_span(text, &Ticks::new(&clock), |at, start, end| {
+                let idx = at >> 1;
+                assert_eq!(idx, from_spans.len(), "{text:?}");
+                assert_eq!((at & 1) != 0, from_words_cont[idx].1, "span cont({text:?})");
+                assert!(text.is_char_boundary(start) && text.is_char_boundary(end), "{text:?}");
+                let slice = &text[start..end];
+                assert_eq!(slice, from_words[idx], "span slice({text:?})");
+                raw_spans.push((start, end));
+                from_spans.push(lowercase(slice));
+                true
+            });
+            assert_eq!(from_spans, want, "for_each_token_span({text:?})");
+
+            // Early termination inside a CJK run stops immediately.
+            for stop in 1..=want.len() {
+                let mut partial = Vec::new();
+                for_each_token_span(text, &Ticks::new(&clock), |at, start, end| {
+                    assert_eq!(at >> 1, partial.len());
+                    partial.push((start, end));
+                    partial.len() < stop
+                });
+                assert_eq!(partial, raw_spans[..stop], "early stop {stop} on {text:?}");
+            }
+        }
+
+        // Verify exact overlapping byte spans and continuation bits on contiguous vs separated CJK.
+        let sample = "東京タワー";
+        let mut spans = Vec::new();
+        for_each_token_span(sample, &Ticks::new(&clock), |at, start, end| {
+            spans.push((at >> 1, (at & 1) != 0, start, end, &sample[start..end]));
+            true
+        });
+        assert_eq!(
+            spans,
+            vec![
+                (0, false, 0, 6, "東京"),
+                (1, true, 3, 9, "京タ"),
+                (2, true, 6, 12, "タワ"),
+                (3, true, 9, 15, "ワー"),
+            ]
+        );
+
+        let separated = "東京 京都";
+        let mut sep_spans = Vec::new();
+        for_each_token_span(separated, &Ticks::new(&clock), |at, start, end| {
+            sep_spans.push((at >> 1, (at & 1) != 0, start, end, &separated[start..end]));
+            true
+        });
+        assert_eq!(sep_spans, vec![(0, false, 0, 6, "東京"), (1, false, 7, 13, "京都")]);
+    }
+
+    #[test]
+    fn non_cjk_word_len_is_linear_on_repeated_joiners() {
+        let count_inspections = |repeats: usize| -> usize {
+            let text = "é·".repeat(repeats);
+            let mut inspections = 0usize;
+            let mut rest = text.as_str();
+            while let Some(c) = rest.chars().next() {
+                if !c.is_alphanumeric() {
+                    rest = &rest[c.len_utf8()..];
+                    continue;
+                }
+                let len = fold::word_len_non_cjk_with(rest, |_| inspections += 1);
+                rest = &rest[len..];
+            }
+            inspections
+        };
+        let n1 = count_inspections(1_000);
+        let n2 = count_inspections(2_000);
+        let n4 = count_inspections(4_000);
+        assert_eq!(n2, n1 * 2, "expected linear scaling: n1={n1}, n2={n2}");
+        assert_eq!(n4, n1 * 4, "expected linear scaling: n1={n1}, n4={n4}");
     }
 
     /// Through the cache, for more words than it has slots, in languages that take turns.
@@ -1063,7 +1530,8 @@ mod tests {
         for stop in 1..=want.len() + 1 {
             let mut found = Vec::new();
             for_each_token_span(text, &Ticks::new(&clock), |n, from, to| {
-                found.push((n, from, to));
+                assert_eq!(n & 1, 0, "ASCII tokens never set continuation bit");
+                found.push((n >> 1, from, to));
                 found.len() < stop
             });
             assert_eq!(found, want[..stop.min(want.len())], "{text:?} {stop}");
@@ -1126,7 +1594,8 @@ mod tests {
             });
             let mut from_spans = Vec::new();
             for_each_token_span(text, &Ticks::new(&clock), |idx, start, end| {
-                assert_eq!(idx, from_spans.len(), "{text:?}");
+                assert_eq!(idx & 1, 0, "{text:?}");
+                assert_eq!(idx >> 1, from_spans.len(), "{text:?}");
                 from_spans.push(lowercase(&text[start..end]));
                 true
             });
@@ -1141,5 +1610,36 @@ mod tests {
         let english = Analyzer::new(StemmerMode::English);
         let stems: Vec<String> = words("children's").map(|w| english.stem_owned(w)).collect();
         assert_eq!(stems, vec!["child"]);
+    }
+
+    #[test]
+    fn public_tokenizers_emit_logical_positions_without_continuation_bits() {
+        let analyzer = Analyzer::new(StemmerMode::English);
+        for (text, want) in [
+            ("one two three", vec![("one", 0), ("two", 1), ("three", 2)]),
+            ("東京タワー", vec![("東京", 0), ("京タ", 1), ("タワ", 2), ("ワー", 3)]),
+            (
+                "Rust検索エンジンv2",
+                vec![
+                    ("rust", 0),
+                    ("検索", 1),
+                    ("索エ", 2),
+                    ("エン", 3),
+                    ("ンジ", 4),
+                    ("ジン", 5),
+                    ("v2", 6),
+                ],
+            ),
+        ] {
+            let mut raw = Vec::new();
+            Analyzer::tokenize_raw_lower(text, |w, pos, _| raw.push((w.to_owned(), pos)));
+            let expected: Vec<(String, u32)> =
+                want.iter().map(|&(w, p)| (w.to_owned(), p)).collect();
+            assert_eq!(raw, expected, "tokenize_raw_lower({text:?})");
+
+            let mut stems = Vec::new();
+            analyzer.tokenize_for_each(text, |w, _, pos| stems.push((w.to_owned(), pos)));
+            assert_eq!(stems, expected, "tokenize_for_each({text:?})");
+        }
     }
 }
