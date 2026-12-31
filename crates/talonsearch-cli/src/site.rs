@@ -1407,12 +1407,16 @@ fn nested_container_tag(skipped: &str, tag: &str) -> Option<&'static str> {
             _ => None,
         },
         "dt" | "dd" if tag == "dl" => Some("dl"),
-        "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" if tag == "table" => Some("table"),
+        "colgroup" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" if tag == "table" => {
+            Some("table")
+        }
         "option" => match tag {
             "select" => Some("select"),
             "datalist" => Some("datalist"),
             _ => None,
         },
+        "optgroup" if tag == "select" => Some("select"),
+        "rt" | "rp" if tag == "ruby" => Some("ruby"),
         _ => None,
     }
 }
@@ -1438,14 +1442,19 @@ fn is_implied_close(skipped: &str, tag: &str, is_end: bool) -> bool {
         ("li", true) => matches!(tag, "ul" | "ol" | "menu"),
         ("dt" | "dd", false) => matches!(tag, "dt" | "dd"),
         ("dt" | "dd", true) => tag == "dl",
-        ("option", false) => matches!(tag, "option" | "optgroup"),
+        ("option", false) => matches!(tag, "option" | "optgroup" | "hr"),
         ("option", true) => matches!(tag, "select" | "optgroup" | "datalist"),
+        ("optgroup", false) => matches!(tag, "optgroup" | "hr"),
+        ("optgroup", true) => tag == "select",
+        ("colgroup", false) => !matches!(tag, "col" | "template"),
         ("thead" | "tbody" | "tfoot", false) => matches!(tag, "thead" | "tbody" | "tfoot"),
-        ("thead" | "tbody" | "tfoot", true) => tag == "table",
+        ("colgroup" | "thead" | "tbody" | "tfoot", true) => tag == "table",
         ("tr", false) => tag == "tr",
         ("tr", true) => matches!(tag, "table" | "tbody" | "thead" | "tfoot"),
         ("td" | "th", false) => matches!(tag, "td" | "th" | "tr"),
         ("td" | "th", true) => matches!(tag, "tr" | "table" | "tbody" | "thead" | "tfoot"),
+        ("rt" | "rp", false) => matches!(tag, "rt" | "rp"),
+        ("rt" | "rp", true) => tag == "ruby",
         ("p", false) => matches!(
             tag,
             "address"
@@ -2784,11 +2793,11 @@ fn strip_list_item_prefix(line: &str) -> Option<(&str, usize)> {
     Some((&after_marker[consumed..], lead + marker_len + indent_spaces))
 }
 
-/// Strips up to `max_cols` columns of leading indentation (spaces or tabs) from a line inside a
-/// list-item fenced code block.
-fn strip_up_to_indent(line: &str, max_cols: usize) -> &str {
+/// Strips up to `max_cols` columns of leading indentation (spaces or tabs) from `line`, returning
+/// `(remaining_slice, columns_stripped)`.
+fn strip_indent_cols(line: &str, max_cols: usize) -> (&str, usize) {
     if max_cols == 0 {
-        return line;
+        return (line, 0);
     }
     let bytes = line.as_bytes();
     let mut col = 0usize;
@@ -2800,17 +2809,58 @@ fn strip_up_to_indent(line: &str, max_cols: usize) -> &str {
                 idx += 1;
             }
             b'\t' => {
-                let next_tab = (col / 4 + 1) * 4;
-                if next_tab > max_cols {
-                    break;
-                }
-                col = next_tab;
+                col = (col / 4 + 1) * 4;
                 idx += 1;
             }
             _ => break,
         }
     }
-    &line[idx..]
+    (&line[idx..], col)
+}
+
+enum FenceLine<'a> {
+    /// Line was consumed by the active fence (`Some(code)` for a code line, `None` for its
+    /// closing fence).
+    Consumed(Option<&'a str>),
+    /// Line exited the fence's enclosing blockquote or list item; the fence is now closed and the
+    /// caller must reprocess `line` outside the fence.
+    Exited,
+}
+
+/// Advances an active fenced code block by one raw line, closing and exiting whenever a line
+/// dedents out of the opener's blockquote container or list-item indentation.
+fn step_active_fence<'a>(fence: &mut Option<ActiveFence>, line: &'a str) -> FenceLine<'a> {
+    let Some(active) = *fence else {
+        return FenceLine::Exited;
+    };
+    let (after_bq, matched_bq) = strip_exact_blockquotes(line, active.blockquote_depth);
+    if matched_bq < active.blockquote_depth {
+        *fence = None;
+        return FenceLine::Exited;
+    }
+    if active.list_indent > 0 {
+        if after_bq.trim().is_empty() {
+            return FenceLine::Consumed(Some(""));
+        }
+        let (inner, cols) = strip_indent_cols(after_bq, active.list_indent);
+        if cols < active.list_indent {
+            *fence = None;
+            if is_closing_fence(after_bq, active.ch, active.len) {
+                return FenceLine::Consumed(None);
+            }
+            return FenceLine::Exited;
+        }
+        if is_closing_fence(inner, active.ch, active.len) {
+            *fence = None;
+            return FenceLine::Consumed(None);
+        }
+        return FenceLine::Consumed(Some(inner));
+    }
+    if is_closing_fence(after_bq, active.ch, active.len) {
+        *fence = None;
+        return FenceLine::Consumed(None);
+    }
+    FenceLine::Consumed(Some(after_bq))
 }
 
 /// Parses a fenced code block opener either directly on `line` or immediately following a list
@@ -2913,17 +2963,8 @@ fn collect_markdown_link_defs(body_md: &str) -> HashSet<String> {
     for raw_line in body_md.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
 
-        if let Some(active) = fence {
-            let (after_bq, matched_bq) = strip_exact_blockquotes(line, active.blockquote_depth);
-            if matched_bq < active.blockquote_depth {
-                fence = None;
-            } else {
-                let inner = strip_up_to_indent(after_bq, active.list_indent);
-                if is_closing_fence(inner, active.ch, active.len) {
-                    fence = None;
-                }
-                continue;
-            }
+        if matches!(step_active_fence(&mut fence, line), FenceLine::Consumed(_)) {
+            continue;
         }
 
         let (content_line, bq_depth) = strip_blockquote_prefix(line);
@@ -3015,17 +3056,8 @@ fn find_first_markdown_h1(body_md: &str, link_defs: &HashSet<String>) -> String 
     for raw_line in body_md.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
 
-        if let Some(active) = fence {
-            let (after_bq, matched_bq) = strip_exact_blockquotes(line, active.blockquote_depth);
-            if matched_bq < active.blockquote_depth {
-                fence = None;
-            } else {
-                let inner = strip_up_to_indent(after_bq, active.list_indent);
-                if is_closing_fence(inner, active.ch, active.len) {
-                    fence = None;
-                }
-                continue;
-            }
+        if matches!(step_active_fence(&mut fence, line), FenceLine::Consumed(_)) {
+            continue;
         }
 
         let (content_line, bq_depth) = strip_blockquote_prefix(line);
@@ -3185,23 +3217,15 @@ fn stream_markdown_docs(
     for raw_line in body_md.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
 
-        if let Some(active) = fence {
-            let (after_bq, matched_bq) = strip_exact_blockquotes(line, active.blockquote_depth);
-            if matched_bq < active.blockquote_depth {
-                fence = None;
-            } else {
-                let inner = strip_up_to_indent(after_bq, active.list_indent);
-                if is_closing_fence(inner, active.ch, active.len) {
-                    fence = None;
-                } else {
-                    if !current.code.is_empty() && !current.code.ends_with('\n') {
-                        current.code.push('\n');
-                    }
-                    current.code.push_str(inner);
+        if let FenceLine::Consumed(maybe_code) = step_active_fence(&mut fence, line) {
+            if let Some(code_line) = maybe_code {
+                if !current.code.is_empty() && !current.code.ends_with('\n') {
                     current.code.push('\n');
                 }
-                continue;
+                current.code.push_str(code_line);
+                current.code.push('\n');
             }
+            continue;
         }
 
         let (content_line, bq_depth) = strip_blockquote_prefix(line);
@@ -6684,5 +6708,36 @@ Visible
         assert_eq!(docs[1].section, "Installation");
         assert_eq!(docs[1].url, "/list-headings#installation-1");
         assert_eq!(docs[1].body, "Second steps.");
+    }
+
+    #[test]
+    fn unclosed_list_item_code_fence_closes_when_dedenting_out_of_list_item() {
+        let md = "- ```sh\n  echo hello\n\n# Real Title\n\n## Deployment\nRun it.\n";
+        let docs = extract_markdown(md, "/list-dedent", "fallback", true);
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0].title, "Real Title");
+        assert_eq!(docs[0].code, "echo hello");
+        assert_eq!(docs[1].section, "Deployment");
+        assert_eq!(docs[1].url, "/list-dedent#deployment");
+        assert_eq!(docs[1].body, "Run it.");
+    }
+
+    #[test]
+    fn html_implied_close_handles_ignored_optgroup_at_sibling_optgroup_and_select_end() {
+        let html = r#"<main><select><optgroup label="Old" data-pagefind-ignore><option>Legacy<optgroup label="Current"><option>Stable</select><h2 id="install">Install</h2>Run setup.</main>"#;
+        let docs = extract_html(html, "/select.html", "select", true);
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0].body, "Stable");
+        assert!(!docs[0].body.contains("Legacy"));
+        assert_eq!(docs[1].section, "Install");
+        assert_eq!(docs[1].url, "/select.html#install");
+        assert_eq!(docs[1].body, "Run setup.");
+
+        // Ignored `<optgroup>` directly before `</select>` also closes cleanly.
+        let html2 = r#"<main><select><optgroup label="Old" data-pagefind-ignore><option>Legacy</select><p>After select.</p></main>"#;
+        let docs2 = extract_html(html2, "/select2.html", "select2", true);
+        assert_eq!(docs2.len(), 1);
+        assert_eq!(docs2[0].body, "After select.");
+        assert!(!docs2[0].body.contains("Legacy"));
     }
 }
