@@ -46,7 +46,10 @@ bun run bench:growth           # check search time as one segment grows, after b
 bun run test:browsers          # talonsearch/browser in Chromium, Firefox and WebKit
 bun run bench:full             # repeatable 200,000-document benchmark
 bun run bench:count <library>  # instructions and memory of usual work, against an older library (Linux)
+bash scripts/check-flaky-stress.sh  # stress the CI-flaky tests (bun-malloc scavenger, completion looks)
 ```
+
+Run `scripts/check-flaky-stress.sh` before pushing changes that touch the bun-malloc scavenger or completion looks counting. It repeats CI's scavenger suite at `--retries 0` and the looks-count test (10 rounds by default), pinned to 4 CPUs when `taskset` is available, and fails on the first failure. It is deliberately not part of `bun run check`.
 
 `bun run test:browsers` needs clang, `rustup target add wasm32-unknown-unknown`, and once `bun node_modules/playwright-core/cli.js install chromium firefox webkit`. `BROWSERS=firefox` in the environment runs one of them. `bun bench/browser/run.ts` times the package against other engines for the browser.
 
