@@ -782,6 +782,101 @@ fn decode_pfor_chunk_into(
     c
 }
 
+#[inline]
+fn varint_cost(v: u32) -> usize {
+    let mut n = 1usize;
+    let mut v = v >> 7;
+    while v > 0 {
+        n += 1;
+        v >>= 7;
+    }
+    n
+}
+
+/// Packs `vals` at exactly `bits` bits each (least significant bit first), with no padding to a
+/// full block. `bits == 0` writes nothing.
+#[inline]
+fn pack_bits_len(vals: &[u32], bits: u8, out: &mut Vec<u8>) {
+    if bits == 0 {
+        return;
+    }
+    let bits = u32::from(bits);
+    let mut acc: u64 = 0;
+    let mut nbits: u32 = 0;
+    for &v in vals {
+        acc |= u64::from(v) << nbits;
+        nbits += bits;
+        while nbits >= 8 {
+            out.push(acc as u8);
+            acc >>= 8;
+            nbits -= 8;
+        }
+    }
+    if nbits > 0 {
+        out.push(acc as u8);
+    }
+}
+
+/// Unpacks the next `out.len()` values of `bits` bits from `data[*c..]`, carrying the bit
+/// buffer (`acc`/`nbits`) across calls so a packed tail can stream a prefix at a time.
+#[inline]
+fn unpack_bits_into(
+    data: &[u8],
+    bits: u8,
+    acc: &mut u64,
+    nbits: &mut u32,
+    c: &mut usize,
+    out: &mut [u32],
+) {
+    if bits == 0 {
+        out.fill(0);
+        return;
+    }
+    let bits = u32::from(bits);
+    let mask = (1u64 << bits) - 1;
+    for slot in out.iter_mut() {
+        while *nbits < bits {
+            *acc |= u64::from(data[*c]) << *nbits;
+            *c += 1;
+            *nbits += 8;
+        }
+        *slot = (*acc & mask) as u32;
+        *acc >>= bits;
+        *nbits -= bits;
+    }
+}
+
+/// Whole-slice inverse of `pack_bits_len` for the width tests.
+#[cfg(test)]
+#[inline]
+fn unpack_bits_len(data: &[u8], bits: u8, out: &mut [u32]) -> usize {
+    if bits == 0 {
+        out.fill(0);
+        return 0;
+    }
+    let bits = u32::from(bits);
+    let mask = (1u64 << bits) - 1;
+    let mut acc: u64 = 0;
+    let mut nbits: u32 = 0;
+    let mut c = 0usize;
+    for slot in out.iter_mut() {
+        while nbits < bits {
+            acc |= u64::from(data[c]) << nbits;
+            c += 1;
+            nbits += 8;
+        }
+        *slot = (acc & mask) as u32;
+        acc >>= bits;
+        nbits -= bits;
+    }
+    c
+}
+
+/// A packed tail must beat varints by this many bytes to be kept: entering the packed
+/// form at decode time costs a header read, an exception scan and a wider unpack loop,
+/// which small savings do not repay on search-heavy rows.
+const TAIL_PACK_MARGIN: usize = 16;
+
 fn encode_pfor_stream(bp: BitPacker4x, deltas: &[u32], out: &mut Vec<u8>) {
     let total = deltas.len();
     let mut i = 0usize;
@@ -790,9 +885,71 @@ fn encode_pfor_stream(bp: BitPacker4x, deltas: &[u32], out: &mut Vec<u8>) {
         encode_pfor_chunk(bp, chunk, out);
         i += BLOCK_LEN;
     }
-    while i < total {
-        write_varint(deltas[i], out);
-        i += 1;
+    let tail = &deltas[i..];
+    if tail.is_empty() {
+        return;
+    }
+    // The tail (< 128 values) is framed by one mode byte: 0 = varints to the block end,
+    // 1 = a true-length packed chunk (`[bits, n_exc]`, `bits`-wide lows for exactly the tail
+    // values, then varint high patches) in the same shape as a full chunk. The encoder keeps
+    // whichever is smaller in exact bytes (packed by a margin, see `TAIL_PACK_MARGIN`);
+    // padding a tail to 128 values loses to varints far more often than it wins, so lengths
+    // are the tail's own.
+    let varint_bytes: usize = tail.iter().map(|&v| varint_cost(v)).sum();
+    // Exact true-length costs: plain at `max_bits`, or PFOR at each lower width whose
+    // exception count fits, payload `ceil(r * bits / 8)` bytes plus the patches.
+    let max_bits = tail.iter().map(|&v| (32 - v.leading_zeros()) as u8).max().unwrap_or(0);
+    let mut packed_bytes = 1 + 2 + (tail.len() * usize::from(max_bits)).div_ceil(8);
+    let mut best_bits = max_bits;
+    let mut use_pfor = false;
+    if max_bits > 0 {
+        for b in (max_bits.saturating_sub(10)..max_bits).rev() {
+            let mask = (1u32 << b) - 1;
+            let mut exc_bytes = 0usize;
+            let mut cnt = 0usize;
+            for &v in tail {
+                if v > mask {
+                    cnt += 1;
+                    exc_bytes += 1 + varint_cost(v >> b);
+                }
+            }
+            if cnt > MAX_PFOR_EXC {
+                break;
+            }
+            if exc_bytes > 255 {
+                continue;
+            }
+            let cost = 1 + 2 + (tail.len() * usize::from(b)).div_ceil(8) + exc_bytes;
+            if cost < packed_bytes {
+                packed_bytes = cost;
+                best_bits = b;
+                use_pfor = true;
+            }
+        }
+    }
+    if packed_bytes + TAIL_PACK_MARGIN >= varint_bytes {
+        out.push(0);
+        for &v in tail {
+            write_varint(v, out);
+        }
+        return;
+    }
+    out.push(1);
+    if use_pfor {
+        let mut padded = [0u32; BLOCK_LEN];
+        padded[..tail.len()].copy_from_slice(tail);
+        let (lows, excs, n_exc) = split_pfor_lows_and_excs(&padded, best_bits);
+        out.push(best_bits);
+        out.push(n_exc as u8);
+        pack_bits_len(&lows[..tail.len()], best_bits, out);
+        for &(idx, hi) in &excs[..n_exc] {
+            out.push(idx);
+            write_varint(hi, out);
+        }
+    } else {
+        out.push(max_bits);
+        out.push(0);
+        pack_bits_len(tail, max_bits, out);
     }
 }
 
@@ -1399,6 +1556,17 @@ pub struct DecodedPosBlock {
     pub stream_cursor: usize,
     pub block_end: usize,
     pub deltas: Vec<u32>,
+    /// Tail framing once the full chunks are consumed: 0 = not read yet, 1 = varints,
+    /// 2 = one true-length packed chunk, decoded in prefixes like the varints.
+    tail_mode: u8,
+    /// Packed-tail reader state: bit width, buffered bits, where the tail starts in
+    /// `deltas`, and its exceptions (slot-relative) in the order they are met.
+    tail_bits: u8,
+    tail_acc: u64,
+    tail_nbits: u32,
+    tail_from: usize,
+    tail_exc: Vec<(u8, u32)>,
+    tail_exc_at: usize,
 }
 
 impl Default for DecodedPosBlock {
@@ -1416,6 +1584,13 @@ impl Default for DecodedPosBlock {
             stream_cursor: 0,
             block_end: 0,
             deltas: Vec::new(),
+            tail_mode: 0,
+            tail_bits: 0,
+            tail_acc: 0,
+            tail_nbits: 0,
+            tail_from: 0,
+            tail_exc: Vec::new(),
+            tail_exc_at: 0,
         }
     }
 }
@@ -1469,6 +1644,9 @@ pub fn prepare_block_positions(
     cache.all_single = tag3 & 2 != 0;
     cache.cont_free = tag3 & 4 != 0;
     cache.deltas.clear();
+    // Only the mode resets here; the packed-tail reader state is set when a tail
+    // is entered, so preparing a block that never reaches its tail stays free.
+    cache.tail_mode = 0;
     cache.block_end = end;
 
     let n = doc_count.min(BLOCK_LEN);
@@ -1572,9 +1750,59 @@ fn ensure_deltas_decoded(
         }
         decoded += BLOCK_LEN;
     }
-    while decoded < target {
-        cache.deltas.push(read_varint(slice, &mut c));
-        decoded += 1;
+    if decoded < target {
+        if cache.tail_mode == 0 {
+            cache.tail_mode = if slice[c] == 1 { 2 } else { 1 };
+            c += 1;
+            if cache.tail_mode == 2 {
+                // Header, then lows; the patches sit after the lows, read now (at most 32)
+                // so the lows can stream in prefixes without revisiting them.
+                cache.tail_bits = slice[c];
+                let n_exc = slice[c + 1] as usize;
+                c += 2;
+                cache.tail_from = decoded;
+                cache.tail_acc = 0;
+                cache.tail_nbits = 0;
+                cache.tail_exc_at = 0;
+                let mut e = c + ((total - decoded) * usize::from(cache.tail_bits)).div_ceil(8);
+                cache.tail_exc.clear();
+                for _ in 0..n_exc {
+                    let idx = slice[e];
+                    e += 1;
+                    let hi = read_varint(slice, &mut e);
+                    cache.tail_exc.push((idx, hi));
+                }
+            }
+        }
+        if cache.tail_mode == 2 {
+            // Decode exactly the prefix this call needs, in one tight pass, then patch
+            // the exceptions that fall inside it.
+            let k = target - decoded;
+            let from = cache.deltas.len();
+            cache.deltas.resize(from + k, 0);
+            unpack_bits_into(
+                slice,
+                cache.tail_bits,
+                &mut cache.tail_acc,
+                &mut cache.tail_nbits,
+                &mut c,
+                &mut cache.deltas[from..],
+            );
+            while cache.tail_exc_at < cache.tail_exc.len() {
+                let (idx, hi) = cache.tail_exc[cache.tail_exc_at];
+                let at = cache.tail_from + usize::from(idx);
+                if at >= target {
+                    break;
+                }
+                cache.deltas[at] |= hi << cache.tail_bits;
+                cache.tail_exc_at += 1;
+            }
+        } else {
+            while decoded < target {
+                cache.deltas.push(read_varint(slice, &mut c));
+                decoded += 1;
+            }
+        }
     }
     cache.stream_cursor = c;
 }
@@ -1854,6 +2082,119 @@ mod tests {
                 extract_doc_positions(bp, &out, &mut cache, slot, &mut got);
                 assert_eq!(got.as_slice(), expected.as_slice());
             }
+        }
+    }
+
+    #[test]
+    fn packed_and_varint_position_tails_roundtrip() {
+        let bp = BitPacker4x::new();
+        // (docs, positions per doc as body entries `(pos << 2) | 2`): the packed case has
+        // 100 docs x 2 places = 200 deltas (one full chunk + a 72-value tail of small
+        // deltas, packed); the varint case has 3 sparse places (varint tail wins).
+        let packed_docs: Vec<Vec<u32>> = (0..100u32)
+            .map(|i| vec![((i % 50) << 2) | 2, (((i % 50) + 1 + (i % 7)) << 2) | 2])
+            .collect();
+        let varint_docs: Vec<Vec<u32>> =
+            vec![vec![(100_000 << 2) | 2], vec![(200_000 << 2) | 2, (900_000 << 2) | 2]];
+        // Small firsts/gaps plus one outlier last gap: the tail packs as PFOR
+        // with a single exception patch.
+        let pfor_docs: Vec<Vec<u32>> = (0..100u32)
+            .map(|i| {
+                let first = i % 5;
+                let second = if i == 99 { first + 100_000 } else { first + 1 + (i % 3) };
+                vec![(first << 2) | 2, (second << 2) | 2]
+            })
+            .collect();
+        for docs in [&packed_docs, &pfor_docs, &varint_docs] {
+            let (mut ranges, mut arena) = (Vec::new(), Vec::new());
+            for entries in docs {
+                ranges.push((arena.len() as u32, entries.len() as u32));
+                arena.extend(entries.iter().copied());
+            }
+            let (mut deltas_scratch, mut multi_lens, mut positions) =
+                (Vec::new(), Vec::new(), Vec::new());
+            let tagged = encode_pfor_pos_block(
+                bp,
+                false,
+                true,
+                &ranges,
+                &arena,
+                &mut deltas_scratch,
+                &mut multi_lens,
+                &mut positions,
+            );
+            let mut cache = DecodedPosBlock::default();
+            prepare_block_positions(&positions, 0, tagged, docs.len(), &mut cache);
+            let mut out = Vec::new();
+            for (slot, entries) in docs.iter().enumerate() {
+                extract_doc_positions(bp, &positions, &mut cache, slot, &mut out);
+                assert_eq!(out.as_slice(), entries.as_slice(), "slot {slot}");
+            }
+        }
+        // The same packed and PFOR-exception tails over cont-free blocks: the entries
+        // in full form `(pos << 4) | 2` with no cont bit set, so the stored deltas are
+        // the plain logical positions and the tag carries the cont-free bit.
+        for docs in [&packed_docs, &pfor_docs] {
+            let docs: Vec<Vec<u32>> = docs
+                .iter()
+                .map(|entries| entries.iter().map(|&ep| ((ep >> 2) << 4) | 2).collect())
+                .collect();
+            let (mut ranges, mut arena) = (Vec::new(), Vec::new());
+            for entries in &docs {
+                ranges.push((arena.len() as u32, entries.len() as u32));
+                arena.extend(entries.iter().copied());
+            }
+            let (mut deltas_scratch, mut multi_lens, mut positions) =
+                (Vec::new(), Vec::new(), Vec::new());
+            let tagged = encode_pfor_pos_block(
+                bp,
+                false,
+                false,
+                &ranges,
+                &arena,
+                &mut deltas_scratch,
+                &mut multi_lens,
+                &mut positions,
+            );
+            assert_eq!(tagged & !POS_LEN_MASK, POS_TAG_BODY_CF_PFOR);
+            let mut cache = DecodedPosBlock::default();
+            prepare_block_positions(&positions, 0, tagged, docs.len(), &mut cache);
+            assert!(cache.cont_free);
+            let mut out = Vec::new();
+            for (slot, entries) in docs.iter().enumerate() {
+                extract_doc_positions(bp, &positions, &mut cache, slot, &mut out);
+                assert_eq!(out.as_slice(), entries.as_slice(), "slot {slot}");
+            }
+        }
+        // The packed case must actually take the packed tail (smaller than varints by
+        // more than the margin): re-encode the packed deltas directly.
+        let mut deltas: Vec<u32> = (0..128).map(|i| i % 5).collect();
+        deltas.extend((0..72u32).map(|i| i % 4));
+        let mut stream = Vec::new();
+        encode_pfor_stream(bp, &deltas, &mut stream);
+        let tail_start = stream.len() - (1 + 2 + (72usize * 2).div_ceil(8));
+        assert_eq!(stream[tail_start], 1, "small-delta tail packs");
+    }
+
+    #[test]
+    fn true_length_bit_packing_roundtrips_at_every_width() {
+        let mut seed = 0x2545_F491u32;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed
+        };
+        for bits in 0..=32u8 {
+            let mask = if bits == 32 { u32::MAX } else { (1u32 << bits) - 1 };
+            let values: Vec<u32> = (0..37).map(|_| next() & mask).collect();
+            let mut packed = Vec::new();
+            pack_bits_len(&values, bits, &mut packed);
+            let expect = (values.len() * usize::from(bits)).div_ceil(8);
+            assert_eq!(packed.len(), expect, "bits {bits}");
+            let mut out = [u32::MAX; 37];
+            assert_eq!(unpack_bits_len(&packed, bits, &mut out), expect, "bits {bits}");
+            assert_eq!(&out, values.as_slice(), "bits {bits}");
         }
     }
 

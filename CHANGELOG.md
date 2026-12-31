@@ -30,7 +30,7 @@ What changed for users between releases of TalonSearch.
 
 ### Changed
 
-- **Smaller indexes (segment v2.3):** position blocks whose positions set no CJK continuation bit now store plain logical positions instead of the widened form, and document IDs bitpack at the ID range's width instead of 4 bytes each, shrinking a 100,000-document index by about 2.3 MB (back below the v0.1.0 size). Existing indexes upgrade cleanly via `talonsearch upgrade` or automatic startup upgrade.
+- **Smaller indexes (segment v2.3):** position blocks whose positions set no CJK continuation bit now store plain logical positions instead of the widened form, position streams pack their sub-128 tail at its true length when that is fewer bytes than varints (chosen per block at flush and merge), and document IDs bitpack at the ID range's width instead of 4 bytes each, shrinking a 100,000-document index by about 2.3 MB (back below the v0.1.0 size). Existing indexes upgrade cleanly via `talonsearch upgrade` or automatic startup upgrade.
 - **Smaller browser WebAssembly downloads:** `talonsearch/browser` now ships an English/`none` build (`talonsearch-en.wasm`, 655 KiB Brotli-11 / 873 KiB gzip / 2.31 MiB raw) alongside the full 28-language build (`talonsearch.wasm`, 735 KiB Brotli-11 / 984 KiB gzip / 2.78 MiB raw), automatically choosing the smaller build for English and `none` indexes and falling back to `talonsearch.wasm` if only that file is hosted. Local WASM builds no longer require `clang`.
 
 ### Fixed
