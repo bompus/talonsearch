@@ -632,23 +632,35 @@ fn cmd_import(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
 }
 
 /// The folder of the index that `name` stands for: one in the config, or else a folder itself.
-fn index_dir(args: &Args, config: &Path, name: &str) -> io::Result<PathBuf> {
+/// When resolved from config, also returns the loaded `Config` so callers can check the built
+/// index against the current configured schema.
+fn index_dir_with_config(
+    args: &Args,
+    config: &Path,
+    name: &str,
+) -> io::Result<(PathBuf, Option<Config>)> {
     let folder = PathBuf::from(name);
     let is_folder = folder.join("manifest.json").exists();
     if is_folder && args.config.is_none() && !config.exists() {
-        return Ok(folder);
+        return Ok((folder, None));
     }
     let cfg = match Config::load(config) {
-        Err(_) if is_folder && args.config.is_none() => return Ok(folder),
+        Err(_) if is_folder && args.config.is_none() => return Ok((folder, None)),
         cfg => cfg?,
     };
     let idx = match cfg.index(name) {
-        Err(_) if is_folder => return Ok(folder),
+        Err(_) if is_folder => return Ok((folder, None)),
         idx => idx?,
     };
-    cfg.built(idx)
-        .map_err(|e| at(idx, &e))?
-        .ok_or_else(|| fail(format!("index `{name}` has not been built, so it has no documents")))
+    let dir = cfg.built(idx).map_err(|e| at(idx, &e))?.ok_or_else(|| {
+        fail(format!("index `{name}` has not been built, so it has no documents"))
+    })?;
+    Ok((dir, Some(cfg)))
+}
+
+/// The folder of the index that `name` stands for: one in the config, or else a folder itself.
+fn index_dir(args: &Args, config: &Path, name: &str) -> io::Result<PathBuf> {
+    index_dir_with_config(args, config, name).map(|(dir, _)| dir)
 }
 
 fn cmd_export(args: &Args, config: &Path, words: &[String]) -> io::Result<()> {
@@ -744,7 +756,20 @@ fn cmd_bundle(args: &Args, config: &Path, words: &[String]) -> io::Result<()> {
             "`talonsearch bundle` writes a binary file and needs an output file path",
         ));
     }
-    let dir = index_dir(args, config, name)?;
+    let (dir, cfg) = index_dir_with_config(args, config, name)?;
+    if let Some(cfg) = cfg {
+        let idx = cfg.index(name)?;
+        if idx.schema.fields.has_private() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "cannot create a browser bundle from index `{name}` because its config declares `private` fields"
+                ),
+            ));
+        }
+        let built = TalonEngine::settings_of(&dir).map_err(|e| at(idx, &e))?;
+        cfg.refuse_changed_settings(idx, &built)?;
+    }
     let stats = talonsearch_core::bundle::write_bundle_file_from_dir(&dir, Path::new(file))?;
     print_json(&Bundled { documents: stats.documents, bytes: stats.bytes, file });
     Ok(())
@@ -1922,5 +1947,99 @@ mod tests {
         assert_eq!(hits[0].id, 1);
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cmd_bundle_refuses_named_index_when_config_marks_field_private_or_changes_settings() {
+        let root =
+            std::env::temp_dir().join(format!("talon_cli_bundle_cfg_priv_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("data")).unwrap();
+
+        let cfg_path = root.join("talonsearch.json");
+        fs::write(
+            &cfg_path,
+            br#"{
+                "data_dir": "data",
+                "indexes": {
+                    "notes": {
+                        "fields": { "title": "title", "secret": "text" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // Build the named index while `secret` is still `text`.
+        let cfg = Config::load(&cfg_path).unwrap();
+        let idx = cfg.index("notes").unwrap();
+        let eng = cfg.open(idx).unwrap();
+        let docs = eng
+            .mapper()
+            .parse_docs(br#"[{"id":1,"title":"Public note","secret":"classified_note_token"}]"#)
+            .unwrap();
+        eng.upsert_batch_live(docs).unwrap();
+        eng.compact(1).unwrap();
+        drop(eng);
+
+        // Named bundle export succeeds while config matches the built public schema.
+        let args = Args { config: Some(cfg_path.clone()), ..Args::default() };
+        let initial_bundle = root.join("initial.tsb");
+        cmd_bundle(
+            &args,
+            &cfg_path,
+            &["notes".to_owned(), initial_bundle.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        assert!(initial_bundle.is_file());
+
+        // Change `secret` from `text` to `private` in config WITHOUT rebuilding the index.
+        fs::write(
+            &cfg_path,
+            br#"{
+                "data_dir": "data",
+                "indexes": {
+                    "notes": {
+                        "fields": { "title": "title", "secret": "private" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let private_bundle = root.join("must_not_publish_private.tsb");
+        let err = cmd_bundle(
+            &args,
+            &cfg_path,
+            &["notes".to_owned(), private_bundle.to_string_lossy().into_owned()],
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+        assert!(err.to_string().contains("private"), "{err}");
+        assert!(!private_bundle.exists());
+
+        // Removing `secret` from config without rebuilding also refuses bundling the stale snapshot.
+        fs::write(
+            &cfg_path,
+            br#"{
+                "data_dir": "data",
+                "indexes": {
+                    "notes": {
+                        "fields": { "title": "title" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let drift_bundle = root.join("must_not_publish_drift.tsb");
+        let err = cmd_bundle(
+            &args,
+            &cfg_path,
+            &["notes".to_owned(), drift_bundle.to_string_lossy().into_owned()],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("fields"), "{err}");
+        assert!(!drift_bundle.exists());
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }
