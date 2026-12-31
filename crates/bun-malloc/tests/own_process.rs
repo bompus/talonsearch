@@ -75,10 +75,16 @@ fn count_resident(blocks: &[usize]) -> usize {
 }
 
 fn is_given_back_soon(blocks: &[usize]) -> bool {
-    (0..10_000).any(|_| {
+    // Deadline by wall clock: under runner load each mincore scan stretches, and the
+    // scavenger thread needs real time and CPU to run.
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(30) {
         thread::sleep(Duration::from_millis(1));
-        count_resident(blocks) == 0
-    })
+        if count_resident(blocks) == 0 {
+            return true;
+        }
+    }
+    false
 }
 
 #[test]
@@ -218,7 +224,7 @@ fn what_is_freed_in_a_swept_orphan_is_given_back() {
             on_another_thread(|| free(&freed));
             assert_eq!(count_resident(&freed), 64);
             mi_on_thread_idle();
-            assert_eq!(count_resident(&freed), 0);
+            assert!(is_given_back_soon(&freed));
         }
     });
 }

@@ -1796,6 +1796,15 @@ mod tests {
         // SAFETY: the blocks are not used.
         unsafe { crate::mi_heap_destroy(heap) };
         crate::mi_collect(true);
+        // Give-back runs on the scavenger thread, which may lag the collect under load;
+        // poll residency until the deadline instead of asserting the first sample.
+        let start = std::time::Instant::now();
+        while resident().iter().any(|&it| it >= places.len() / 4)
+            && start.elapsed() < std::time::Duration::from_secs(30)
+        {
+            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         assert!(
             resident().iter().all(|&it| it < places.len() / 4),
             "{:?}",

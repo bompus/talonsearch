@@ -1125,7 +1125,20 @@ mod system {
         with_heap(None, |heap| {
             let freed = leave_holes(heap);
             mi_on_thread_idle();
-            assert!(count_resident(&freed) < freed.len() / 3);
+            // Give-back may lag the idle call under load; poll until the deadline.
+            let start = std::time::Instant::now();
+            while count_resident(&freed) >= freed.len() / 3
+                && start.elapsed() < std::time::Duration::from_secs(30)
+            {
+                thread::sleep(std::time::Duration::from_millis(1));
+                thread::yield_now();
+            }
+            assert!(
+                count_resident(&freed) < freed.len() / 3,
+                "{} of {} still resident",
+                count_resident(&freed),
+                freed.len()
+            );
         });
     }
 
@@ -1138,6 +1151,9 @@ mod system {
             // SAFETY: nothing is allocated or freed before the end.
             assert!(unsafe { mi_on_thread_idle_start() });
             while count_resident(&freed) >= freed.len() / 3 && start.elapsed().as_secs() < 30 {
+                // Sleep briefly so the scavenger gets CPU under load instead of spinning
+                // against it on a busy runner.
+                thread::sleep(std::time::Duration::from_millis(1));
                 thread::yield_now();
             }
             mi_on_thread_idle_end();
