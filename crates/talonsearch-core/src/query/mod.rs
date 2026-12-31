@@ -2092,7 +2092,6 @@ fn order_equal(part: Part<'_>, hits: &mut [InternalHit], need: usize) {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 #[cold]
 #[inline(never)]
 fn extend_hits_long(
