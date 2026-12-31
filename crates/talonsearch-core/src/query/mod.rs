@@ -53,7 +53,7 @@ use self::sorted::{Only, SortedHit};
 use self::typed::TypedWords;
 use crate::analyzer::{for_each_token_span, lowercase, Analyzer};
 use crate::checked::whole;
-use crate::clock::{Clock, Ticks, LONG, MOST_GROUP_CANDIDATES};
+use crate::clock::{group_cap_error, Clock, GroupBudget, Ticks, LONG, MOST_GROUP_CANDIDATES};
 use crate::codec::{
     bm25f_score_from_qtf, from_whole_score, idf, pack_bm25f_tf, typed_gain, whole_score, TYPED,
 };
@@ -179,6 +179,7 @@ type ScoreOne<'a> = dyn Fn(
         Option<&RoaringBitmap>,
         Option<(u32, u32)>,
         Cutoff<'_>,
+        usize,
         Option<&mut Option<RoaringBitmap>>,
     ) -> (Vec<ScoredDoc>, u64)
     + Sync
@@ -216,6 +217,7 @@ fn run_segments_scored(
                       seg: &MmapSegment,
                       ts: &SegmentTombstones,
                       start: Cutoff<'_>,
+                      seg_limit: usize,
                       hits: &mut Vec<InternalHit>|
      -> (u64, Option<Box<FoundIn>>) {
         if seg.meta.doc_count == 0 {
@@ -265,6 +267,7 @@ fn run_segments_scored(
             filter_bm,
             filter_range,
             start,
+            seg_limit,
             need_facets.then_some(&mut facet_bm),
         );
         let before = hits.len();
@@ -296,10 +299,14 @@ fn run_segments_scored(
         (seg_total, seg_facets)
     };
 
-    let parallel =
-        !cfg!(target_family = "wasm") && prefer_parallel && has_work_for_threads(segments);
+    let group_budget = merged_facets.group_budget;
+    let parallel = !cfg!(target_family = "wasm")
+        && group_budget.is_none()
+        && prefer_parallel
+        && has_work_for_threads(segments);
     #[cfg(test)]
-    let parallel = FORCE_THREADS.get().unwrap_or(parallel);
+    let parallel =
+        if group_budget.is_some() { false } else { FORCE_THREADS.get().unwrap_or(parallel) };
     if let Some(r) = recorder {
         r.segments_start(parallel);
     }
@@ -308,8 +315,9 @@ fn run_segments_scored(
                    seg: &MmapSegment,
                    ts: &SegmentTombstones,
                    start: Cutoff<'_>,
+                   seg_limit: usize,
                    hits: &mut Vec<InternalHit>| {
-        let mut search = || search_one(seg_idx, seg, ts, start, hits);
+        let mut search = || search_one(seg_idx, seg, ts, start, seg_limit, hits);
         match segment_recorder {
             None => search(),
             Some(r) => r.time(seg_idx, seg.meta.doc_count, || {
@@ -320,11 +328,9 @@ fn run_segments_scored(
         }
     };
 
-    let max_total = merged_facets.max_candidates;
     #[cfg(not(target_family = "wasm"))]
     if parallel {
         let best = SharedBest::new(fetch_limit);
-        let seen = std::sync::atomic::AtomicU64::new(0);
         let per_seg: Vec<(Vec<InternalHit>, u64, Option<Box<FoundIn>>)> = segments
             .par_iter()
             .zip(tombstones.par_iter())
@@ -335,15 +341,7 @@ fn run_segments_scored(
                 let start = Cutoff { at_start: 0.0, live, ticks: &ticks };
                 let mut seg_hits = Vec::new();
                 let (seg_total, seg_facets) =
-                    clock.thread(|| run_one(seg_idx, seg, ts, start, &mut seg_hits));
-                if max_total != u64::MAX
-                    && seen
-                        .fetch_add(seg_total, std::sync::atomic::Ordering::Relaxed)
-                        .saturating_add(seg_total)
-                        > max_total
-                {
-                    clock.stop_groups(max_total as usize);
-                }
+                    clock.thread(|| run_one(seg_idx, seg, ts, start, fetch_limit, &mut seg_hits));
                 if can_share_threshold && fetch_limit > 0 && seg_hits.len() >= fetch_limit {
                     best.raise(seg_hits[fetch_limit - 1].score);
                 }
@@ -363,18 +361,52 @@ fn run_segments_scored(
         return;
     }
 
+    if let Some(budget) = merged_facets.group_budget {
+        let ticks = Ticks::new(clock);
+        for (seg_idx, (seg, ts)) in segments.iter().zip(tombstones).enumerate() {
+            if budget.exceeded() {
+                break;
+            }
+            let seg_limit = fetch_limit.min(budget.remaining_cap());
+            let before = all_hits.len();
+            let (seg_total, seg_facets) = run_one(
+                seg_idx,
+                seg,
+                ts,
+                Cutoff { at_start: 0.0, live: None, ticks: &ticks },
+                seg_limit,
+                all_hits,
+            );
+            *total_hits += seg_total;
+            if budget.add(seg_total) {
+                all_hits.truncate(before);
+                break;
+            }
+            if let Some(found) = seg_facets {
+                merged_facets.add_segment(seg_idx, *found, clock);
+            }
+        }
+        if let Some(r) = recorder {
+            r.segments_end();
+        }
+        return;
+    }
+
     let ticks = Ticks::new(clock);
     let mut running_thr = RunningThreshold::new(if can_share_threshold { fetch_limit } else { 0 });
     for (seg_idx, (seg, ts)) in segments.iter().zip(tombstones).enumerate() {
         // Just under the last kept score: a doc that equals it can still rank first in its place.
         let at_start = if can_share_threshold { running_thr.lower_bound() } else { 0.0 };
         let before = all_hits.len();
-        let (seg_total, seg_facets) =
-            run_one(seg_idx, seg, ts, Cutoff { at_start, live: None, ticks: &ticks }, all_hits);
+        let (seg_total, seg_facets) = run_one(
+            seg_idx,
+            seg,
+            ts,
+            Cutoff { at_start, live: None, ticks: &ticks },
+            fetch_limit,
+            all_hits,
+        );
         *total_hits += seg_total;
-        if *total_hits > max_total {
-            clock.stop_groups(max_total as usize);
-        }
         // After the last segment, nobody asks for it.
         if can_share_threshold && seg_idx + 1 < segments.len() {
             running_thr.push_hits(&all_hits[before..]);
@@ -989,25 +1021,29 @@ fn execute_grouped_single(
     wants_own: bool,
     recorder: Option<Recorder>,
 ) -> io::Result<SearchResponse> {
+    let budget = GroupBudget::new(MOST_GROUP_CANDIDATES);
     let grouped_cap = MOST_GROUP_CANDIDATES + 1;
     let (ranked, counts, mut collapsed) = if wants_own {
         let (mut ranked, to_count) = rank_and_match(
             req,
             |req| {
                 let page = if req.sort.is_empty() { (0, grouped_cap) } else { (0, 0) };
-                rank(part, schema, req, None, page, None, recorder.as_ref())
+                rank_budgeted(part, schema, req, None, page, None, recorder.as_ref(), Some(&budget))
             },
             |req| rank(part, schema, req, None, (0, 0), None, None),
             part.clock,
         );
+        if ranked.group_overflow || budget.exceeded() {
+            return Err(group_cap_error(MOST_GROUP_CANDIDATES));
+        }
         let matched = [*ranked.matched.take().unwrap_or_default()];
         let counts = count(&[part], to_count.as_ref().map_or(&matched, std::slice::from_ref), req);
         let collapsed = if req.sort.is_empty() {
             if ranked.total_hits > MOST_GROUP_CANDIDATES as u64 {
-                part.clock.stop_groups(MOST_GROUP_CANDIDATES);
+                return Err(group_cap_error(MOST_GROUP_CANDIDATES));
             }
             let ordered = std::mem::take(&mut ranked.hits).into_iter().map(|hit| (0, hit));
-            group::collapse(&[part], ordered, group_by, offset, limit)
+            group::collapse(&[part], ordered, group_by, offset, limit)?
         } else {
             let scored = sorted::scored(req);
             let by_relevance =
@@ -1020,7 +1056,7 @@ fn execute_grouped_single(
                 offset,
                 limit,
                 &by_relevance,
-            );
+            )?;
             if req.explain && plan::has_score(&req.query) {
                 let mut refs: Vec<(usize, &mut InternalHit)> = Vec::new();
                 for g in &mut collapsed.hits {
@@ -1035,12 +1071,24 @@ fn execute_grouped_single(
         };
         (ranked, counts, collapsed)
     } else {
-        let mut ranked = rank(part, schema, req, None, (0, grouped_cap), None, recorder.as_ref());
-        if ranked.total_hits > MOST_GROUP_CANDIDATES as u64 {
-            part.clock.stop_groups(MOST_GROUP_CANDIDATES);
+        let mut ranked = rank_budgeted(
+            part,
+            schema,
+            req,
+            None,
+            (0, grouped_cap),
+            None,
+            recorder.as_ref(),
+            Some(&budget),
+        );
+        if ranked.group_overflow
+            || budget.exceeded()
+            || ranked.total_hits > MOST_GROUP_CANDIDATES as u64
+        {
+            return Err(group_cap_error(MOST_GROUP_CANDIDATES));
         }
         let ordered = std::mem::take(&mut ranked.hits).into_iter().map(|hit| (0, hit));
-        let collapsed = group::collapse(&[part], ordered, group_by, offset, limit);
+        let collapsed = group::collapse(&[part], ordered, group_by, offset, limit)?;
         (ranked, None, collapsed)
     };
     let (hits, groups) =
@@ -1164,8 +1212,8 @@ struct Gathered<'a> {
     only: Option<&'a Only>,
     built_in: Option<FacetCounts>,
     matched: Option<Box<Matched>>,
-    /// Maximum candidate matches allowed for `group_by` searches (`u64::MAX` when ungrouped).
-    max_candidates: u64,
+    /// Shared candidate budget for `group_by` searches (`None` on non-grouped searches).
+    group_budget: Option<&'a GroupBudget>,
 }
 
 impl Gathered<'_> {
@@ -1206,6 +1254,23 @@ struct Ranked {
     /// The documents, for a search that counts own fields or orders by them.
     matched: Option<Box<Matched>>,
     words: SearchedWords,
+    /// Set when a `group_by` search exceeded its candidate budget without unwinding.
+    group_overflow: bool,
+}
+
+impl Ranked {
+    #[cold]
+    #[inline(never)]
+    fn overflow() -> Self {
+        Self {
+            hits: Vec::new(),
+            total_hits: 0,
+            facets: None,
+            matched: None,
+            words: SearchedWords::none(),
+            group_overflow: true,
+        }
+    }
 }
 
 /// What `read_hits` needs to know about the words of a search.
@@ -1251,15 +1316,36 @@ fn rank(
     schema: &IndexSchema,
     req: &SearchRequest,
     weights: Option<&Weights>,
-    (offset, limit): (usize, usize),
+    page: (usize, usize),
     sorted_end: Option<usize>,
     recorder: Option<&Recorder>,
 ) -> Ranked {
+    rank_budgeted(part, schema, req, weights, page, sorted_end, recorder, None)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal search ranking entry with optional group budget"
+)]
+fn rank_budgeted(
+    part: Part<'_>,
+    schema: &IndexSchema,
+    req: &SearchRequest,
+    weights: Option<&Weights>,
+    (offset, limit): (usize, usize),
+    sorted_end: Option<usize>,
+    recorder: Option<&Recorder>,
+    group_budget: Option<&GroupBudget>,
+) -> Ranked {
     let Part { segments, tombstones, l0, l0_excluded, clock, .. } = part;
+    if group_budget.is_some_and(GroupBudget::exceeded) {
+        return Ranked::overflow();
+    }
     // Scorers make room for this many hits, and a caller can ask for any number. More than all documents,
     // because writes go on: a batch can come in, and a replaced document is in two places for a moment.
     let most = documents(segments, l0) + 2 * HUGE_BATCH_DOCS;
     let fetch_limit = limit.saturating_add(offset).min(most);
+    let fetch_limit = group_budget.map_or(fetch_limit, |b| fetch_limit.min(b.remaining_cap()));
     let l0_empty = l0.is_empty();
     let single_clean = segments.len() == 1 && l0_empty && weights.is_none();
     let need_sort_year = matches!(req.sort_by, SortBy::YearDesc | SortBy::YearAsc);
@@ -1282,7 +1368,8 @@ fn rank(
     let room = fetch_limit.min(MAX_SEARCH_LIMIT) * segments.len().min(4);
     let mut all_hits: Vec<InternalHit> = Vec::with_capacity(room);
     let mut total_hits = 0u64;
-    let mut merged_facets = Gathered::new(req, part.only);
+    let mut l0_had_hits = false;
+    let mut merged_facets = Gathered::new(req, part.only, group_budget);
     let need_facets = merged_facets.is_wanted();
 
     let mut pattern_stems: Vec<Searched> = Vec::new();
@@ -1445,7 +1532,14 @@ fn rank(
                     &mut total_hits,
                     &mut merged_facets,
                     recorder,
-                    &|seg_idx, seg, ts, filter_bm, filter_range, start, mut facet_bm_out| {
+                    &|seg_idx,
+                      seg,
+                      ts,
+                      filter_bm,
+                      filter_range,
+                      start,
+                      seg_limit,
+                      mut facet_bm_out| {
                         let typed = |stem: &str| typed_words.as_ref().map(|t| t.numbers(seg, stem));
                         if let Some(groups) = &groups {
                             let local_idfs: Vec<f32>;
@@ -1475,7 +1569,7 @@ fn rank(
                                 filter_bm,
                                 filter_range,
                                 ts,
-                                fetch_limit,
+                                seg_limit,
                                 start.ticks,
                                 facet_bm_out,
                             )
@@ -1603,7 +1697,7 @@ fn rank(
                                     None,
                                     None,
                                     dead,
-                                    fetch_limit,
+                                    seg_limit,
                                     start.for_lists(metas),
                                     false,
                                     &mut None,
@@ -1621,7 +1715,7 @@ fn rank(
                                     filter_bm,
                                     filter_range,
                                     ts,
-                                    fetch_limit,
+                                    seg_limit,
                                     start,
                                     need_exact,
                                     bonus,
@@ -1637,7 +1731,7 @@ fn rank(
                                     filter_bm,
                                     filter_range,
                                     ts,
-                                    fetch_limit,
+                                    seg_limit,
                                     start,
                                     need_exact,
                                     bonus,
@@ -1649,7 +1743,8 @@ fn rank(
                 );
             }
 
-            if !l0_empty && !flat_stems.is_empty() {
+            if !l0_empty && !flat_stems.is_empty() && !merged_facets.group_exceeded() {
+                let l0_limit = merged_facets.cap_limit(fetch_limit);
                 let mut l0_fc = merged_facets.for_memory();
                 let (l0_hits, l0_total) = if let Some(groups) = &groups {
                     l0.search_synonym_and(
@@ -1663,7 +1758,7 @@ fn rank(
                         req.field_weights,
                         total_corpus_docs,
                         req.sort_by,
-                        fetch_limit,
+                        l0_limit,
                         l0_fc.as_mut(),
                         typed_words.as_ref(),
                     )
@@ -1680,16 +1775,22 @@ fn rank(
                         req.enable_proximity_boost && !has_syn,
                         total_corpus_docs,
                         req.sort_by,
-                        fetch_limit,
+                        l0_limit,
                         l0_fc.as_mut(),
                         typed_words.as_ref(),
                     )
                 };
                 total_hits += l0_total;
-                all_hits
-                    .extend(l0_hits.into_iter().map(|h| in_memory_like_segments(h, custom_sort)));
-                if let Some(fc) = l0_fc {
-                    merged_facets.add_memory(fc, clock);
+                if merged_facets.record_candidates(l0_total) {
+                    all_hits.clear();
+                } else {
+                    l0_had_hits |= !l0_hits.is_empty();
+                    all_hits.extend(
+                        l0_hits.into_iter().map(|h| in_memory_like_segments(h, custom_sort)),
+                    );
+                    if let Some(fc) = l0_fc {
+                        merged_facets.add_memory(fc, clock);
+                    }
                 }
             }
             if req.explain && !global_idfs.is_empty() {
@@ -1736,7 +1837,7 @@ fn rank(
                 &mut total_hits,
                 &mut merged_facets,
                 recorder,
-                &|seg_idx, seg, ts, filter_bm, filter_range, start, facet_bm_out| {
+                &|seg_idx, seg, ts, filter_bm, filter_range, start, seg_limit, facet_bm_out| {
                     combined::search_segment(
                         seg,
                         seg_idx,
@@ -1745,14 +1846,15 @@ fn rank(
                         filter_bm,
                         filter_range,
                         ts,
-                        fetch_limit,
+                        seg_limit,
                         start,
                         count_all,
                         facet_bm_out,
                     )
                 },
             );
-            if !l0_empty {
+            if !l0_empty && !merged_facets.group_exceeded() {
+                let l0_limit = merged_facets.cap_limit(fetch_limit);
                 let mut l0_fc = merged_facets.for_memory();
                 let (l0_hits, l0_total) = combined::search_memory(
                     l0,
@@ -1761,13 +1863,19 @@ fn rank(
                     &req.filter,
                     l0_exclude,
                     sort_by,
-                    fetch_limit,
+                    l0_limit,
                     l0_fc.as_mut(),
                 );
                 total_hits += l0_total;
-                all_hits.extend(l0_hits.into_iter().map(|h| in_memory_like_segments(h, !by_score)));
-                if let Some(fc) = l0_fc {
-                    merged_facets.add_memory(fc, clock);
+                if merged_facets.record_candidates(l0_total) {
+                    all_hits.clear();
+                } else {
+                    l0_had_hits |= !l0_hits.is_empty();
+                    all_hits
+                        .extend(l0_hits.into_iter().map(|h| in_memory_like_segments(h, !by_score)));
+                    if let Some(fc) = l0_fc {
+                        merged_facets.add_memory(fc, clock);
+                    }
                 }
             }
             if planner.keep {
@@ -1811,7 +1919,7 @@ fn rank(
                     &mut total_hits,
                     &mut merged_facets,
                     recorder,
-                    &|seg_idx, seg, ts, filter_bm, filter_range, start, facet_bm_out| {
+                    &|seg_idx, seg, ts, filter_bm, filter_range, start, seg_limit, facet_bm_out| {
                         let cm = (!single_clean).then(|| cached_seg_metas[seg_idx].as_slice());
                         search_l1_phrase_scored(
                             seg,
@@ -1826,7 +1934,7 @@ fn rank(
                             filter_bm,
                             filter_range,
                             ts,
-                            fetch_limit,
+                            seg_limit,
                             start,
                             need_exact,
                             facet_bm_out,
@@ -1834,7 +1942,8 @@ fn rank(
                     },
                 );
 
-                if !l0_empty {
+                if !l0_empty && !merged_facets.group_exceeded() {
+                    let l0_limit = merged_facets.cap_limit(fetch_limit);
                     let mut l0_fc = merged_facets.for_memory();
                     let (l0_hits, l0_total) = l0.search_phrase(
                         clock,
@@ -1847,13 +1956,18 @@ fn rank(
                         l0_exclude,
                         total_corpus_docs,
                         req.sort_by,
-                        fetch_limit,
+                        l0_limit,
                         l0_fc.as_mut(),
                     );
                     total_hits += l0_total;
-                    all_hits.extend(l0_hits.into_iter().map(InternalHit::in_memory));
-                    if let Some(fc) = l0_fc {
-                        merged_facets.add_memory(fc, clock);
+                    if merged_facets.record_candidates(l0_total) {
+                        all_hits.clear();
+                    } else {
+                        l0_had_hits |= !l0_hits.is_empty();
+                        all_hits.extend(l0_hits.into_iter().map(InternalHit::in_memory));
+                        if let Some(fc) = l0_fc {
+                            merged_facets.add_memory(fc, clock);
+                        }
                     }
                 }
             }
@@ -2025,33 +2139,39 @@ fn rank(
                 &mut total_hits,
                 &mut merged_facets,
                 recorder,
-                &|_seg_idx, seg, ts, filter_bm, filter_range, start, facet_bm_out| {
+                &|_seg_idx, seg, ts, filter_bm, filter_range, start, seg_limit, facet_bm_out| {
                     search_l1_match_all(
                         seg,
                         req.sort_by,
                         filter_bm,
                         filter_range,
                         ts,
-                        fetch_limit,
+                        seg_limit,
                         facet_bm_out,
                         start.ticks,
                     )
                 },
             );
-            if !l0_empty {
+            if !l0_empty && !merged_facets.group_exceeded() {
+                let l0_limit = merged_facets.cap_limit(fetch_limit);
                 let mut l0_fc = merged_facets.for_memory();
                 let (l0_hits, l0_total) = l0.search_match_all(
                     clock,
                     &req.filter,
                     l0_exclude,
                     req.sort_by,
-                    fetch_limit,
+                    l0_limit,
                     l0_fc.as_mut(),
                 );
                 total_hits += l0_total;
-                all_hits.extend(l0_hits.into_iter().map(InternalHit::in_memory));
-                if let Some(fc) = l0_fc {
-                    merged_facets.add_memory(fc, clock);
+                if merged_facets.record_candidates(l0_total) {
+                    all_hits.clear();
+                } else {
+                    l0_had_hits |= !l0_hits.is_empty();
+                    all_hits.extend(l0_hits.into_iter().map(InternalHit::in_memory));
+                    if let Some(fc) = l0_fc {
+                        merged_facets.add_memory(fc, clock);
+                    }
                 }
             }
             (Vec::new(), HighlightMode::Terms, false)
@@ -2062,8 +2182,8 @@ fn rank(
         r.matching_end();
     }
 
-    if total_hits > merged_facets.max_candidates {
-        clock.stop_groups(merged_facets.max_candidates as usize);
+    if merged_facets.group_exceeded() {
+        return Ranked::overflow();
     }
 
     if !single_clean || custom_sort {
@@ -2114,7 +2234,17 @@ fn rank(
             }
         }
     }
-    if !l0_empty && all_hits.len() > 1 {
+    if !l0_empty
+        && all_hits.len() > 1
+        && (l0_had_hits
+            || matches!(
+                &req.query,
+                QueryKind::Prefix { prefer_exact: false, .. }
+                    | QueryKind::Infix { .. }
+                    | QueryKind::InfixTerms { .. }
+                    | QueryKind::Fuzzy { .. }
+            ))
+    {
         if fetch_limit <= 32 && all_hits.len() <= LONG && total_hits >= all_hits.len() as u64 {
             let mut kept = 0usize;
             for i in 0..all_hits.len() {
@@ -2165,7 +2295,7 @@ fn rank(
         combined: combined_parts,
         total_corpus_docs,
     };
-    Ranked { hits: page, total_hits, facets, matched, words }
+    Ranked { hits: page, total_hits, facets, matched, words, group_overflow: false }
 }
 
 /// Puts the first `need` of hits with equal scores in canonical order. The hits of a segment follow each
@@ -2857,7 +2987,7 @@ fn execute_expanded_multi(
         total_hits,
         merged_facets,
         recorder,
-        &|seg_idx, seg, ts, filter_bm, filter_range, start, facet_bm_out| {
+        &|seg_idx, seg, ts, filter_bm, filter_range, start, seg_limit, facet_bm_out| {
             let local_metas: Vec<ScoredMeta>;
             let metas: &[ScoredMeta] = if let Some(e) = &expanded {
                 e.segments[seg_idx].first().map_or(&[], Vec::as_slice)
@@ -2891,7 +3021,7 @@ fn execute_expanded_multi(
                     filter_bm,
                     filter_range,
                     ts,
-                    fetch_limit,
+                    seg_limit,
                     start,
                     need_exact_total,
                     false,
@@ -2907,7 +3037,7 @@ fn execute_expanded_multi(
                     filter_bm,
                     filter_range,
                     ts,
-                    fetch_limit,
+                    seg_limit,
                     start,
                     need_exact_total,
                     false,
@@ -2918,8 +3048,9 @@ fn execute_expanded_multi(
     );
 
     if let Some(Expanded { memory_stems, memory_idfs, .. }) =
-        expanded.filter(|e| !e.memory_stems.is_empty())
+        expanded.filter(|e| !e.memory_stems.is_empty() && !merged_facets.group_exceeded())
     {
+        let l0_limit = merged_facets.cap_limit(fetch_limit);
         let mut l0_fc = merged_facets.for_memory();
         let (l0_hits, l0_total) = l0.search_terms(
             clock,
@@ -2933,14 +3064,18 @@ fn execute_expanded_multi(
             false,
             total_corpus_docs,
             sort_by,
-            fetch_limit,
+            l0_limit,
             l0_fc.as_mut(),
             None,
         );
         *total_hits += l0_total;
-        all_hits.extend(l0_hits.into_iter().map(|h| in_memory_like_segments(h, custom_sort)));
-        if let Some(fc) = l0_fc {
-            merged_facets.add_memory(fc, clock);
+        if merged_facets.record_candidates(l0_total) {
+            all_hits.clear();
+        } else {
+            all_hits.extend(l0_hits.into_iter().map(|h| in_memory_like_segments(h, custom_sort)));
+            if let Some(fc) = l0_fc {
+                merged_facets.add_memory(fc, clock);
+            }
         }
     }
 }
@@ -3025,7 +3160,7 @@ fn execute_infix_and_multi(
         total_hits,
         merged_facets,
         recorder,
-        &|seg_idx, seg, ts, filter_bm, filter_range, start, facet_bm_out| {
+        &|seg_idx, seg, ts, filter_bm, filter_range, start, seg_limit, facet_bm_out| {
             let local_groups: Vec<Vec<ScoredMeta>>;
             let groups: &[Vec<ScoredMeta>] = if let Some(e) = &expanded {
                 &e.segments[seg_idx]
@@ -3061,7 +3196,7 @@ fn execute_infix_and_multi(
                 filter_bm,
                 filter_range,
                 ts,
-                fetch_limit,
+                seg_limit,
                 start.ticks,
                 facet_bm_out,
             )
@@ -3069,8 +3204,9 @@ fn execute_infix_and_multi(
     );
 
     if let Some(Expanded { in_memory, memory_stems, memory_idfs, .. }) =
-        expanded.filter(|e| !e.memory_stems.is_empty())
+        expanded.filter(|e| !e.memory_stems.is_empty() && !merged_facets.group_exceeded())
     {
+        let l0_limit = merged_facets.cap_limit(fetch_limit);
         let mut l0_fc = merged_facets.for_memory();
         let (l0_hits, l0_total) = l0.search_synonym_and(
             clock,
@@ -3083,14 +3219,18 @@ fn execute_infix_and_multi(
             field_weights,
             total_corpus_docs,
             sort_by,
-            fetch_limit,
+            l0_limit,
             l0_fc.as_mut(),
             None,
         );
         *total_hits += l0_total;
-        all_hits.extend(l0_hits.into_iter().map(|h| in_memory_like_segments(h, custom_sort)));
-        if let Some(fc) = l0_fc {
-            merged_facets.add_memory(fc, clock);
+        if merged_facets.record_candidates(l0_total) {
+            all_hits.clear();
+        } else {
+            all_hits.extend(l0_hits.into_iter().map(|h| in_memory_like_segments(h, custom_sort)));
+            if let Some(fc) = l0_fc {
+                merged_facets.add_memory(fc, clock);
+            }
         }
     }
 }

@@ -12,7 +12,7 @@ use super::cursor::InternalHit;
 use super::group::{Collapsed, Collapser};
 use super::plan::has_score;
 use super::{Matched, Part};
-use crate::clock::{Ticks, MOST_GROUP_CANDIDATES};
+use crate::clock::{group_cap_error, Ticks, MOST_GROUP_CANDIDATES};
 use crate::doc::{GroupBy, SearchRequest, SortBy};
 use crate::mapping::MAX_JS_INTEGER;
 use crate::memtable::{L0Exclude, L0Memtable};
@@ -214,9 +214,9 @@ pub(super) fn page(
     hits
 }
 
-/// Streams all matched hits in `req.sort` order directly into `group_by` collapsing, buffering
-/// only one equal-sort-key tie chunk at a time (and refusing queries exceeding
-/// `MOST_GROUP_CANDIDATES` before allocating sort buffers).
+/// Streams all matched hits in `req.sort` order directly into `group_by` collapsing, batching
+/// equal-sort-key tie chunks so relevance tie-breaking runs in one pass per batch rather than once
+/// per tie, and refusing queries exceeding `MOST_GROUP_CANDIDATES` before allocating sort buffers.
 pub(super) fn collapse_in_order(
     parts: &[Part<'_>],
     found: &[Matched],
@@ -225,19 +225,20 @@ pub(super) fn collapse_in_order(
     offset: usize,
     limit: usize,
     by_relevance: &ByRelevance<'_>,
-) -> Collapsed {
+) -> std::io::Result<Collapsed> {
+    const TIE_BATCH: usize = 65_536;
     let Some(clock) = parts.first().map(|part| part.clock) else {
-        return Collapsed { hits: Vec::new(), total_groups: 0 };
+        return Ok(Collapsed { hits: Vec::new(), total_groups: 0 });
     };
     let total: u64 = found
         .iter()
         .map(|m| m.segments.iter().map(|(_, bm)| bm.len()).sum::<u64>() + m.slots.len() as u64)
         .sum();
     if total == 0 {
-        return Collapsed { hits: Vec::new(), total_groups: 0 };
+        return Ok(Collapsed { hits: Vec::new(), total_groups: 0 });
     }
     if total > MOST_GROUP_CANDIDATES as u64 {
-        clock.stop_groups(MOST_GROUP_CANDIDATES);
+        return Err(group_cap_error(MOST_GROUP_CANDIDATES));
     }
     let order = order_of(req);
     let mut lists = build_lists(parts, found, order, total as usize);
@@ -253,19 +254,26 @@ pub(super) fn collapse_in_order(
                 Some(after) => std::mem::replace(&mut *next, after),
                 None => std::collections::binary_heap::PeekMut::pop(next),
             };
-            collapser.push(index, hit);
+            collapser.push(index, hit)?;
         }
-        return collapser.finish();
+        return Ok(collapser.finish());
     }
-    let mut tie: Vec<(usize, InternalHit)> = Vec::new();
-    let mut tie_values: Vec<SortValue> = Vec::new();
-    let flush_tie = |tie: &mut Vec<(usize, InternalHit)>, collapser: &mut Collapser<'_>| {
-        if tie.len() > 1 {
-            order_tie_chunk(tie, parts, by_relevance, &ticks);
+    let mut pending: Vec<(usize, InternalHit)> = Vec::new();
+    let mut tie_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut cur_start = 0usize;
+    let mut cur_values: Vec<SortValue> = Vec::new();
+    let flush_batch = |pending: &mut Vec<(usize, InternalHit)>,
+                       tie_ranges: &mut Vec<std::ops::Range<usize>>,
+                       collapser: &mut Collapser<'_>|
+     -> std::io::Result<()> {
+        if !tie_ranges.is_empty() {
+            order_tie_batches(pending, tie_ranges, parts, by_relevance, &ticks);
         }
-        for (index, hit) in tie.drain(..) {
-            collapser.push(index, hit);
+        for (index, hit) in pending.drain(..) {
+            collapser.push(index, hit)?;
         }
+        tie_ranges.clear();
+        Ok(())
     };
     while let Some(mut next) = heads.peek_mut() {
         ticks.tick(1);
@@ -274,18 +282,34 @@ pub(super) fn collapse_in_order(
             Some(after) => std::mem::replace(&mut *next, after),
             None => std::collections::binary_heap::PeekMut::pop(next),
         };
-        if !tie.is_empty() && compare(order, &tie_values, &values).is_ne() {
-            flush_tie(&mut tie, &mut collapser);
+        if !pending.is_empty() && compare(order, &cur_values, &values).is_ne() {
+            let run_len = pending.len() - cur_start;
+            if run_len > 1 {
+                tie_ranges.push(cur_start..pending.len());
+            } else if tie_ranges.is_empty() {
+                // Fast path for unique sort keys with no prior ties: stream straight to collapser.
+                for (pi, ph) in pending.drain(..) {
+                    collapser.push(pi, ph)?;
+                }
+            }
+            if pending.len() >= TIE_BATCH {
+                flush_batch(&mut pending, &mut tie_ranges, &mut collapser)?;
+            }
+            cur_start = pending.len();
+            cur_values = values;
+        } else if pending.is_empty() {
+            cur_start = 0;
+            cur_values = values;
         }
-        if tie.is_empty() {
-            tie_values = values;
+        pending.push((index, hit));
+    }
+    if !pending.is_empty() {
+        if pending.len() - cur_start > 1 {
+            tie_ranges.push(cur_start..pending.len());
         }
-        tie.push((index, hit));
+        flush_batch(&mut pending, &mut tie_ranges, &mut collapser)?;
     }
-    if !tie.is_empty() {
-        flush_tie(&mut tie, &mut collapser);
-    }
-    collapser.finish()
+    Ok(collapser.finish())
 }
 
 /// Gives hits of any order their scores, by a search that looks at no other documents.
@@ -492,27 +516,33 @@ fn apply_permutation<T>(slice: &mut [T], order: &mut [(u64, u64)], ticks: &Ticks
     }
 }
 
-/// Orders one equal-sort-key tie chunk by relevance in O(N log N) time with clock ticks.
-fn order_tie_chunk(
-    same: &mut [(usize, InternalHit)],
+/// Orders all equal-sort-key tie ranges inside `pending` by relevance in a single `by_relevance`
+/// pass, then reorders each tied slice in place in O(N log N) time with clock ticks.
+fn order_tie_batches(
+    pending: &mut [(usize, InternalHit)],
+    tie_ranges: &[std::ops::Range<usize>],
     parts: &[Part<'_>],
     by_relevance: &ByRelevance<'_>,
     ticks: &Ticks<'_>,
 ) {
-    let wanted = same.iter().map(|(index, hit)| (*index, hit));
-    let ranked: FxHashMap<(usize, usize, u32), usize> =
-        by_relevance(&only(parts, wanted), same.len())
-            .iter()
-            .enumerate()
-            .map(|(at, (index, hit))| (place(*index, hit), at))
-            .collect();
-    let mut order: Vec<(u64, u64)> = same
+    let count: usize = tie_ranges.iter().map(std::ops::Range::len).sum();
+    let wanted =
+        tie_ranges.iter().flat_map(|r| &pending[r.clone()]).map(|(index, hit)| (*index, hit));
+    let ranked: FxHashMap<(usize, usize, u32), usize> = by_relevance(&only(parts, wanted), count)
         .iter()
-        .map(|(index, hit)| ranked.get(&place(*index, hit)).map_or(0, |&at| at as u64 + 1))
-        .zip(0..)
+        .enumerate()
+        .map(|(at, (index, hit))| (place(*index, hit), at))
         .collect();
-    ticks.sort(&mut order, Ord::cmp);
-    apply_permutation(same, &mut order, ticks);
+    for range in tie_ranges {
+        let same = &mut pending[range.clone()];
+        let mut order: Vec<(u64, u64)> = same
+            .iter()
+            .map(|(index, hit)| ranked.get(&place(*index, hit)).map_or(0, |&at| at as u64 + 1))
+            .zip(0..)
+            .collect();
+        ticks.sort(&mut order, Ord::cmp);
+        apply_permutation(same, &mut order, ticks);
+    }
 }
 
 /// Puts hits with the same values in the order of relevance, as far as the page shows them.

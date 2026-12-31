@@ -147,12 +147,6 @@ impl Clock {
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    pub(crate) fn stop_groups(&self, most: usize) -> ! {
-        self.end(Stopped::Groups(most));
-    }
-
     fn end(&self, stopped: Stopped) -> ! {
         if let Some(why) = self.damaged.get() {
             why.clone().stop();
@@ -594,6 +588,51 @@ pub fn is_search_timeout(e: &io::Error) -> bool {
 /// Whether a search was ended because the answer of its request has more bytes than it may.
 pub fn is_answer_too_large(e: &io::Error) -> bool {
     matches!(stopped(e), Some(Stopped::Large(_)))
+}
+
+/// Error returned when a `group_by` search exceeds the working-memory candidate limit.
+/// Returned as a normal `io::Error` (never unwinding) so native and WebAssembly callers handle it
+/// without trapping or losing in-memory index state.
+#[cold]
+#[inline(never)]
+pub(crate) fn group_cap_error(most: usize) -> io::Error {
+    Stopped::Groups(most).into()
+}
+
+/// Shared candidate budget across segments and multi-index workers for `group_by`.
+pub(crate) struct GroupBudget {
+    most: u64,
+    seen: std::sync::atomic::AtomicU64,
+}
+
+impl GroupBudget {
+    pub(crate) const fn new(most: usize) -> Self {
+        Self { most: most as u64, seen: std::sync::atomic::AtomicU64::new(0) }
+    }
+
+    #[inline]
+    pub(crate) const fn most(&self) -> usize {
+        self.most as usize
+    }
+
+    #[inline]
+    pub(crate) fn exceeded(&self) -> bool {
+        self.seen.load(Relaxed) > self.most
+    }
+
+    /// Remaining candidate slots before overflowing (plus 1 sentinel so callers detect overflow).
+    #[inline]
+    pub(crate) fn remaining_cap(&self) -> usize {
+        let seen = self.seen.load(Relaxed);
+        self.most.saturating_sub(seen).saturating_add(1).min(usize::MAX as u64) as usize
+    }
+
+    /// Records `count` matched candidates and returns `true` once the shared cap is exceeded.
+    #[inline]
+    pub(crate) fn add(&self, count: u64) -> bool {
+        let prev = self.seen.fetch_add(count, Relaxed);
+        prev.saturating_add(count) > self.most
+    }
 }
 
 /// Whether a search was ended because its patterns stand for too many words or `group_by` matched

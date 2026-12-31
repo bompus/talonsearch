@@ -32,6 +32,7 @@ const HANDLER = namesOf<TalonHandlerOptions>({
   filterFields: true,
   facetFields: true,
   sortFields: true,
+  groupFields: true,
   maxBodyBytes: true,
   corsOrigin: true,
   allowIncludeDocs: true,
