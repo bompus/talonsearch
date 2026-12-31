@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import {
   assertMatchingZstd,
+  isOverDisk,
   isOverMemory,
   isOverPercent,
   parseAcceptedLimits,
@@ -36,6 +37,7 @@ describe("bench/count-accepted.json and parseAcceptedLimits", () => {
         "v0.1.0": {
           "instructions:one word": 1.2,
           "memory:import": 7.5,
+          "disk:corpus": 3.5,
         },
         "v0.0.9": {
           "instructions:not a real row": 99,
@@ -45,10 +47,12 @@ describe("bench/count-accepted.json and parseAcceptedLimits", () => {
     expect(parseAcceptedLimits(raw, "v0.1.0", "test.json")).toEqual({
       instructions: { "one word": 1.2 },
       memory: { import: 7.5 },
+      disk: { corpus: 3.5 },
     });
     expect(parseAcceptedLimits(raw, "v0.2.0", "test.json")).toEqual({
       instructions: {},
       memory: {},
+      disk: {},
     });
   });
 
@@ -72,6 +76,13 @@ describe("bench/count-accepted.json and parseAcceptedLimits", () => {
     ).toThrow(/must start with/);
     expect(() =>
       parseAcceptedLimits(
+        { accepted: { "v0.1.0": { "disk:no such row": 6 } } },
+        "v0.1.0",
+        "test.json",
+      ),
+    ).toThrow(/unknown disk row/);
+    expect(() =>
+      parseAcceptedLimits(
         { accepted: { "v0.1.0": { "instructions:one word": -1 } } },
         "v0.1.0",
         "test.json",
@@ -86,12 +97,12 @@ describe("bench/count-accepted.json and parseAcceptedLimits", () => {
     expect(isOverPercent(10_000, 10_121, 1.2)).toBe(true);
 
     // 15% of 100 MiB is 115 MiB: exact 115 meets the ceiling, +1 KiB exceeds it.
-    const fifteen = { instructions: {}, memory: { import: 15 } };
+    const fifteen = { instructions: {}, memory: { import: 15 }, disk: {} };
     expect(isOverMemory(100, 115, "import", fifteen)).toBe(false);
     expect(isOverMemory(100, 115 + 1 / 1024, "import", fifteen)).toBe(true);
 
-    const tight = { instructions: {}, memory: { import: 3 } };
-    const relaxed = { instructions: {}, memory: { import: 7.5 } };
+    const tight = { instructions: {}, memory: { import: 3 }, disk: {} };
+    const relaxed = { instructions: {}, memory: { import: 7.5 }, disk: {} };
     expect(isOverMemory(200, 208, "import", tight)).toBe(true);
     expect(isOverMemory(200, 212, "import", relaxed)).toBe(false);
     expect(isOverMemory(200, 216, "import", relaxed)).toBe(true);
@@ -100,6 +111,13 @@ describe("bench/count-accepted.json and parseAcceptedLimits", () => {
     // Unlisted rows fall back to the default 5% + 4 MiB rule.
     expect(isOverMemory(200, 208, "searches", tight)).toBe(false);
     expect(isOverMemory(200, 211, "searches", tight)).toBe(true);
+
+    // Disk: exact +2% meets the default ceiling; an accepted percent replaces it.
+    expect(isOverDisk(100, 102, "corpus")).toBe(false);
+    expect(isOverDisk(100, 102.01, "corpus")).toBe(true);
+    const diskWaiver = { instructions: {}, memory: {}, disk: { corpus: 12 } };
+    expect(isOverDisk(100, 110, "corpus", diskWaiver)).toBe(false);
+    expect(isOverDisk(100, 113, "corpus", diskWaiver)).toBe(true);
   });
 
   test("cachedBaseMatches rejects unverified or tampered libraries", () => {

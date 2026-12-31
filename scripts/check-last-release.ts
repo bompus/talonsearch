@@ -3,7 +3,7 @@
 // Never runs benchmarks or compiles native code; it only reads the recorded JSON and git metadata.
 // Usage: bun scripts/check-last-release.ts [v<version>]
 // Accepted regressions in bench/results/last-release.json use metric-qualified keys:
-//   "instructions:<row>", "memory:<row>", or "growth:<row>".
+//   "instructions:<row>", "memory:<row>", "growth:<row>", or "disk:<row>".
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -12,6 +12,7 @@ import { withoutGitVariables } from "./git-env.ts";
 
 export const LAST_RELEASE_FILE = "bench/results/last-release.json";
 export const COUNT_LIMIT_PERCENT = 0.5;
+export const DISK_LIMIT_PERCENT = 2;
 export const EXTRA_INPUT_PATHS = [
   ".cargo",
   "Cargo.toml",
@@ -54,6 +55,9 @@ export const MEMORY_ROWS = [
   "searches",
   "merge of all",
 ] as const;
+
+/** Fixed-corpus index size rows (bench/count.ts builds the corpus index measured here). */
+export const DISK_ROWS = ["corpus"] as const;
 
 export const GROWTH_ROWS = [
   "word",
@@ -129,6 +133,7 @@ export interface LastReleaseRecord extends ReleaseInputs {
     limitPercent: number;
     instructions: Record<string, CountRow>;
     memoryMiB: Record<string, CountRow>;
+    diskMB?: Record<string, CountRow>;
   };
   growth?: {
     rows: Record<string, GrowthRow>;
@@ -363,6 +368,12 @@ export function recordLastReleaseSection(
         throw new Error(`recordLastReleaseSection: missing memory row "${row}"`);
       }
     }
+    const diskMB = section.count.diskMB ?? {};
+    for (const row of DISK_ROWS) {
+      if (!(row in diskMB)) {
+        throw new Error(`recordLastReleaseSection: missing disk row "${row}"`);
+      }
+    }
   } else {
     for (const row of GROWTH_ROWS) {
       if (!(row in section.growth.rows)) {
@@ -581,6 +592,31 @@ export function checkLastRelease(
           const pct = (row.after / row.before - 1) * 100;
           problems.push(
             `memory "${name}" grew by +${pct.toFixed(2)}% (${row.before.toFixed(1)} -> ${row.after.toFixed(1)} MiB) without accepted["memory:${name}"]`,
+          );
+        }
+      }
+    }
+
+    const diskObj = isRecord(record.count.diskMB) ? record.count.diskMB : {};
+    for (const required of DISK_ROWS) {
+      if (!(required in diskObj)) {
+        problems.push(`${file} count.diskMB is missing required row "${required}"`);
+      }
+    }
+    for (const [name, row] of Object.entries(diskObj)) {
+      checkedRows++;
+      if (!isRecord(row) || !validPositive(row.before) || !validPositive(row.after)) {
+        problems.push(`count.diskMB["${name}"] has invalid before/after values`);
+        continue;
+      }
+      const pct = (row.after / row.before - 1) * 100;
+      const isOver = row.over === true || row.after > row.before * (1 + DISK_LIMIT_PERCENT / 100);
+      if (isOver) {
+        if (hasReason(accepted, `disk:${name}`)) {
+          acceptedLosses++;
+        } else {
+          problems.push(
+            `disk "${name}" grew by +${pct.toFixed(2)}% (${row.before.toFixed(2)} -> ${row.after.toFixed(2)} MB, limit ${DISK_LIMIT_PERCENT}%) without accepted["disk:${name}"]`,
           );
         }
       }

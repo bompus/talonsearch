@@ -5,7 +5,8 @@
 // `bun run build:native` for each side.
 // Usage: bun bench/count.ts <older libtalonsearch_ffi.so> [--limit <percent, 0.5 unless given>] [--record[=<file>]]
 //        [--lib <this libtalonsearch_ffi.so>] [--no-build] [--allow-zstd-mismatch] [--accepted <file> --base-ref <ref>]
-// Exits 1 when a row of instructions grew by more than the limit, or one of memory by more than its own.
+// Exits 1 when a row of instructions grew by more than the limit, one of memory by more than its own, or the
+// fixed corpus index grew by more than the disk limit.
 import { cc, CString, dlopen, type Pointer } from "bun:ffi";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -18,10 +19,12 @@ import {
   PLAIN_FIELDS,
   type Filter,
 } from "./corpus.ts";
-import { ensureReleaseNative } from "./measure.ts";
+import { dirSizeBytes, ensureReleaseNative } from "./measure.ts";
 import {
   assertCleanReleaseInputs,
   COUNT_LIMIT_PERCENT,
+  DISK_LIMIT_PERCENT,
+  DISK_ROWS,
   INSTRUCTION_ROWS,
   MEMORY_ROWS,
   recordLastReleaseSection,
@@ -180,8 +183,12 @@ function build(
     : { index: as(before), isBeforeList: true };
 }
 
-/** The instructions of every row with one library, in a process of its own on one core, so with one thread. */
-function countAll(library: string, dir: string): Record<string, number> {
+/** The instructions of every row with one library, in a process of its own on one core, so with one thread,
+ * plus the size in MB of the fixed corpus index right after it is built. */
+function countAll(
+  library: string,
+  dir: string,
+): { counts: Record<string, number>; diskMB: number } {
   const source = path.join(dir, "counter.c");
   fs.writeFileSync(source, COUNTER);
   const { symbols: own } = cc({
@@ -206,6 +213,7 @@ function countAll(library: string, dir: string): Record<string, number> {
     return { index, isBeforeList };
   };
   const { index, isBeforeList } = indexOf("corpus", CORPUS_FIELDS);
+  const diskMB = Number((dirSizeBytes(path.join(dir, "index", "corpus")) / 1048576).toFixed(2));
   const { index: plain } = indexOf("plain", PLAIN_FIELDS);
   const count = (command: object, times: number, index: Pointer): number => {
     const answer = new BigUint64Array(1);
@@ -240,7 +248,7 @@ function countAll(library: string, dir: string): Record<string, number> {
   }
   counts["write"] = count({ op: "upsert", docs }, 1, index);
   counts["merge"] = count({ op: "compact" }, 1, index);
-  return counts;
+  return { counts, diskMB };
 }
 
 /** The file of each row that imports one. */
@@ -336,6 +344,16 @@ export function isOverMemory(
   return usesMoreMemory(before, after);
 }
 
+/** Row-aware disk ceiling check: an accepted percent, else the fixed disk limit. */
+export function isOverDisk(
+  before: number,
+  after: number,
+  row: string,
+  accepted?: AcceptedLimits,
+): boolean {
+  return isOverPercent(before, after, accepted?.disk[row] ?? DISK_LIMIT_PERCENT);
+}
+
 /** The most memory of each row with each library. The libraries take turns, so that others disturb both. */
 function memoryOf(
   libraries: readonly string[],
@@ -377,10 +395,12 @@ function memoryOf(
 export interface AcceptedLimits {
   instructions: Record<string, number>;
   memory: Record<string, number>;
+  disk: Record<string, number>;
 }
 
 const KNOWN_INSTRUCTION_ROWS = new Set<string>(INSTRUCTION_ROWS);
 const KNOWN_MEMORY_ROWS = new Set<string>(MEMORY_ROWS);
+const KNOWN_DISK_ROWS = new Set<string>(DISK_ROWS);
 
 /** Reads row-specific regression ceilings for `baseRef` from a count-accepted.json file. */
 export function parseAcceptedLimits(raw: unknown, baseRef: string, source: string): AcceptedLimits {
@@ -389,20 +409,21 @@ export function parseAcceptedLimits(raw: unknown, baseRef: string, source: strin
   }
   const acceptedRoot = (raw as { accepted?: unknown }).accepted;
   if (acceptedRoot === undefined) {
-    return { instructions: {}, memory: {} };
+    return { instructions: {}, memory: {}, disk: {} };
   }
   if (!acceptedRoot || typeof acceptedRoot !== "object" || Array.isArray(acceptedRoot)) {
     throw new Error(`${source}: "accepted" must be an object keyed by base ref`);
   }
   const forRef = (acceptedRoot as Record<string, unknown>)[baseRef];
   if (forRef === undefined) {
-    return { instructions: {}, memory: {} };
+    return { instructions: {}, memory: {}, disk: {} };
   }
   if (!forRef || typeof forRef !== "object" || Array.isArray(forRef)) {
     throw new Error(`${source}: accepted["${baseRef}"] must be an object`);
   }
   const instructions: Record<string, number> = {};
   const memory: Record<string, number> = {};
+  const disk: Record<string, number> = {};
   for (const [key, value] of Object.entries(forRef as Record<string, unknown>)) {
     if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
       throw new Error(`${source}: accepted["${baseRef}"]["${key}"] must be a non-negative number`);
@@ -419,13 +440,19 @@ export function parseAcceptedLimits(raw: unknown, baseRef: string, source: strin
         throw new Error(`${source}: unknown memory row "${row}" in "${key}"`);
       }
       memory[row] = value;
+    } else if (key.startsWith("disk:")) {
+      const row = key.slice("disk:".length);
+      if (!KNOWN_DISK_ROWS.has(row)) {
+        throw new Error(`${source}: unknown disk row "${row}" in "${key}"`);
+      }
+      disk[row] = value;
     } else {
       throw new Error(
-        `${source}: accepted key "${key}" must start with "instructions:" or "memory:"`,
+        `${source}: accepted key "${key}" must start with "instructions:", "memory:", or "disk:"`,
       );
     }
   }
-  return { instructions, memory };
+  return { instructions, memory, disk };
 }
 
 /** Prints a row for each count, and returns whether all are within the limit along with the recorded rows. */
@@ -535,20 +562,28 @@ function compare(older: string, options: CompareOptions): boolean {
   generateProtocolV2Corpus(path.join(tmp, "plain.jsonl"), DOCS, { hasCustomer: false });
   fs.writeFileSync(path.join(tmp, "more.json"), `[${lines.slice(DOCS).join(",")}]`);
   const libraries = [kept, targetLibrary];
-  const instructionsOf = (library: string): Counts => {
+  const instructionsOf = (library: string): { instructions: Counts; diskMB: number } => {
     const best: Counts = {};
+    let diskMB = Infinity;
     for (let round = 0; round < ROUNDS; round++) {
-      const counts = runOne<Counts>(["taskset", "-c", fastCore()], "--one", library, tmp);
-      for (const [name, n] of Object.entries(counts)) {
+      const measured = runOne<{ counts: Counts; diskMB: number }>(
+        ["taskset", "-c", fastCore()],
+        "--one",
+        library,
+        tmp,
+      );
+      diskMB = Math.min(diskMB, measured.diskMB);
+      for (const [name, n] of Object.entries(measured.counts)) {
         best[name] = Math.min(best[name] ?? Infinity, n);
       }
       fs.rmSync(path.join(tmp, "index"), { recursive: true });
     }
-    return best;
+    return { instructions: best, diskMB };
   };
+  const measured = libraries.map(instructionsOf);
   const instructions = show(
     "instructions",
-    libraries.map(instructionsOf),
+    measured.map((m) => m.instructions),
     (then, now, name) => isOverPercent(then, now, accepted?.instructions[name] ?? limit),
     0,
   );
@@ -556,6 +591,12 @@ function compare(older: string, options: CompareOptions): boolean {
   const checkMemory = (then: number, now: number, name: string) =>
     isOverMemory(then, now, name, accepted);
   const memory = show("most memory, MiB", memoryOf(libraries, tmp, checkMemory), checkMemory, 1);
+  const disk = show(
+    "disk, MB",
+    measured.map((m) => Object.fromEntries(DISK_ROWS.map((row) => [row, m.diskMB]))),
+    (then, now, name) => isOverDisk(then, now, name, accepted),
+    2,
+  );
   if (resolvedRecord) {
     const saved = recordLastReleaseSection(
       root,
@@ -564,13 +605,14 @@ function compare(older: string, options: CompareOptions): boolean {
           limitPercent: limit,
           instructions: instructions.rows,
           memoryMiB: memory.rows,
+          diskMB: disk.rows,
         },
       },
       resolvedRecord,
     );
     console.log(`recorded count comparison to ${saved}`);
   }
-  return instructions.isWithin && memory.isWithin;
+  return instructions.isWithin && memory.isWithin && disk.isWithin;
 }
 
 /** Files for two rows of memory: documents of about 100 bytes, and one tiny document over and over. */

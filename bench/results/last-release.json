@@ -1,11 +1,11 @@
 {
   "version": "0.1.1",
   "previousTag": "v0.1.0",
-  "cratesTree": "94ca31022fdc085983e277b7b11ab1a8979d802d",
+  "cratesTree": "f6508a3cb24ddb02e17e8de689a6eece92d73aa8",
   "nativeTree": "ef73e250c8f3c493e3b32c6abb4f2c006022cf06",
-  "packagesTree": "46eb5d688e453b0172a6d54b5d5dd7294b5a1f01",
-  "buildInputsHash": "11f42df5920f4ca72ff53c047f18c780c15b103be3b93c1b49b07856ab732025",
-  "date": "2026-12-30",
+  "packagesTree": "8f9e94493e5de48717e652a4e3a5ed632d262def",
+  "buildInputsHash": "5b176b9ed79bf4d0215d2d26287ab2ba9c94fca7068ec1856b62335b4a0fbbb3",
+  "date": "2026-12-31",
   "count": {
     "limitPercent": 0.5,
     "instructions": {
@@ -167,6 +167,14 @@
         "changePercent": 2.2823552592689866,
         "over": false
       }
+    },
+    "diskMB": {
+      "corpus": {
+        "before": 17.58,
+        "after": 19.49,
+        "changePercent": 10.86461888509671,
+        "over": true
+      }
     }
   },
   "growth": {
@@ -327,5 +335,7 @@
       }
     }
   },
-  "accepted": {}
+  "accepted": {
+    "disk:corpus": "corpus index grew 17.58 -> 19.49 MB (+10.87%) with the v0.1.1 segment and docstore changes; accepted when the disk gate was introduced"
+  }
 }

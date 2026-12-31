@@ -6,6 +6,7 @@ import path from "node:path";
 import {
   checkLastRelease,
   currentReleaseInputs,
+  DISK_ROWS,
   GROWTH_LIMITS,
   GROWTH_ROWS,
   INSTRUCTION_ROWS,
@@ -76,6 +77,7 @@ function makeRepo(version = "0.2.0"): {
 function fullCountRows(): {
   instructions: Record<string, CountRow>;
   memoryMiB: Record<string, CountRow>;
+  diskMB: Record<string, CountRow>;
 } {
   const instructions: Record<string, CountRow> = {};
   for (const name of INSTRUCTION_ROWS) {
@@ -85,7 +87,11 @@ function fullCountRows(): {
   for (const name of MEMORY_ROWS) {
     memoryMiB[name] = { before: 150.0, after: 152.0, changePercent: 1.333333, over: false };
   }
-  return { instructions, memoryMiB };
+  const diskMB: Record<string, CountRow> = {};
+  for (const name of DISK_ROWS) {
+    diskMB[name] = { before: 35.0, after: 35.2, changePercent: 0.571429, over: false };
+  }
+  return { instructions, memoryMiB, diskMB };
 }
 
 function fullGrowthRows(): Record<string, GrowthRow> {
@@ -104,9 +110,9 @@ function fullGrowthRows(): Record<string, GrowthRow> {
 }
 
 function recordClean(dir: string) {
-  const { instructions, memoryMiB } = fullCountRows();
+  const { instructions, memoryMiB, diskMB } = fullCountRows();
   recordLastReleaseSection(dir, {
-    count: { limitPercent: 0.5, instructions, memoryMiB },
+    count: { limitPercent: 0.5, instructions, memoryMiB, diskMB },
   });
   recordLastReleaseSection(dir, {
     growth: { rows: fullGrowthRows() },
@@ -187,7 +193,7 @@ test("requires all rows, clean inputs, and invalidates on Cargo.lock or workload
   recordClean(dir);
   const clean = checkLastRelease(dir, "v0.2.0");
   expect(clean.ok, clean.message).toBe(true);
-  expect(clean.message).toContain("48 rows checked");
+  expect(clean.message).toContain("49 rows checked");
 
   // Amending only generated bench/results/latest.json preserves validity.
   fs.writeFileSync(path.join(dir, "bench/results/latest.json"), '{"updated":true}\n');
@@ -203,12 +209,14 @@ test("requires all rows, clean inputs, and invalidates on Cargo.lock or workload
   expect(fs.readFileSync(file, "utf8")).toBe(beforeDirty);
   git("checkout", "--", "crates/lib.rs");
 
-  const { instructions, memoryMiB } = fullCountRows();
+  const { instructions, memoryMiB, diskMB } = fullCountRows();
   expect(() =>
-    recordLastReleaseSection(dir, { count: { limitPercent: 2, instructions, memoryMiB } }),
+    recordLastReleaseSection(dir, { count: { limitPercent: 2, instructions, memoryMiB, diskMB } }),
   ).toThrow(/limitPercent/);
   expect(() =>
-    recordLastReleaseSection(dir, { count: { limitPercent: Infinity, instructions, memoryMiB } }),
+    recordLastReleaseSection(dir, {
+      count: { limitPercent: Infinity, instructions, memoryMiB, diskMB },
+    }),
   ).toThrow(/limitPercent/);
   expect(fs.readFileSync(file, "utf8")).toBe(beforeDirty);
 
@@ -217,6 +225,7 @@ test("requires all rows, clean inputs, and invalidates on Cargo.lock or workload
   for (const [label, mutate] of [
     ["instructions", (d: typeof original) => delete d.count.instructions["phrase"]],
     ["memory", (d: typeof original) => delete d.count.memoryMiB["import"]],
+    ["disk", (d: typeof original) => delete d.count.diskMB["corpus"]],
     ["growth", (d: typeof original) => delete d.growth.rows["phrase"]],
   ] as const) {
     const copy = structuredClone(original);
@@ -315,7 +324,7 @@ test("requires metric-qualified accepted keys so one waiver cannot cover two reg
   const { dir, git } = makeRepo("0.2.0");
   git("tag", "v0.1.0");
 
-  const { instructions, memoryMiB } = fullCountRows();
+  const { instructions, memoryMiB, diskMB } = fullCountRows();
   // Even if over were hand-edited to false, checkLastRelease recomputes the limit.
   instructions["phrase"] = { before: 100_000, after: 102_000, changePercent: 2.0, over: false };
   memoryMiB["import"] = { before: 100.0, after: 112.0, changePercent: 12.0, over: true };
@@ -323,7 +332,7 @@ test("requires metric-qualified accepted keys so one waiver cannot cover two reg
   growthRows["phrase"] = { before: 0.004, after: 0.012, growth: 3.0, limit: 2, over: true };
 
   recordLastReleaseSection(dir, {
-    count: { limitPercent: 0.5, instructions, memoryMiB },
+    count: { limitPercent: 0.5, instructions, memoryMiB, diskMB },
   });
   recordLastReleaseSection(dir, {
     growth: { rows: growthRows },
@@ -353,4 +362,41 @@ test("requires metric-qualified accepted keys so one waiver cannot cover two reg
   const passed = checkLastRelease(dir, "v0.2.0");
   expect(passed.ok, passed.message).toBe(true);
   expect(passed.message).toContain("3 accepted loss(es)");
+});
+
+test("disk rows fail over the 2% ceiling without a disk:-qualified accepted entry", () => {
+  const { dir, git } = makeRepo("0.2.0");
+  git("tag", "v0.1.0");
+  const { instructions, memoryMiB, diskMB } = fullCountRows();
+
+  // Exactly +2% meets the ceiling.
+  diskMB["corpus"] = { before: 100.0, after: 102.0, changePercent: 2.0, over: false };
+  recordLastReleaseSection(dir, {
+    count: { limitPercent: 0.5, instructions, memoryMiB, diskMB },
+  });
+  recordLastReleaseSection(dir, { growth: { rows: fullGrowthRows() } });
+  expect(checkLastRelease(dir, "v0.2.0").ok).toBe(true);
+
+  // Over the ceiling (even with over hand-edited to false) fails without accepted["disk:corpus"].
+  const file = path.join(dir, LAST_RELEASE_FILE);
+  const parsed = JSON.parse(fs.readFileSync(file, "utf8"));
+  parsed.count.diskMB["corpus"] = { before: 100.0, after: 103.0, changePercent: 3.0, over: false };
+  parsed.accepted = { "instructions:corpus": "wrong metric must not waive a disk regression" };
+  fs.writeFileSync(file, `${JSON.stringify(parsed, null, 2)}\n`);
+  const failed = checkLastRelease(dir, "v0.2.0");
+  expect(failed.ok).toBe(false);
+  expect(failed.problems.some((p) => p.includes('disk "corpus"'))).toBe(true);
+  expect(failed.problems.some((p) => p.includes('accepted["disk:corpus"]'))).toBe(true);
+
+  // The qualified accepted entry waives it as one accepted loss.
+  parsed.accepted["disk:corpus"] = "accepted corpus growth for the new segment layout";
+  fs.writeFileSync(file, `${JSON.stringify(parsed, null, 2)}\n`);
+  const passed = checkLastRelease(dir, "v0.2.0");
+  expect(passed.ok, passed.message).toBe(true);
+  expect(passed.message).toContain("1 accepted loss(es)");
+
+  // Recording a count section without disk rows is refused.
+  expect(() =>
+    recordLastReleaseSection(dir, { count: { limitPercent: 0.5, instructions, memoryMiB } }),
+  ).toThrow(/missing disk row "corpus"/);
 });
