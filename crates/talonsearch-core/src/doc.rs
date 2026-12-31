@@ -192,6 +192,10 @@ pub struct FilterSpec {
     /// Boxed to keep `FilterSpec` compact on the common non-OR filter path. Crate-private
     /// for the same reason as `id_filter`; add groups through `push_any_group` /
     /// `extend_any_groups`.
+    #[expect(
+        clippy::box_collection,
+        reason = "boxed to keep FilterSpec compact on the common non-OR filter path"
+    )]
     pub(crate) any: Option<Box<Vec<Vec<FilterSpec>>>>,
     /// Conservative discriminant: set by `id_filter_mut`, `push_any_group`, and
     /// `extend_any_groups`, so `false` proves there is no ID filter at the root or in any
