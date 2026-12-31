@@ -5,8 +5,9 @@
 
 use crate::binlog::{MAX_COLUMNS, MYSQL_TYPE_BIT};
 use crate::{
-    is_supported_where_charset, is_virtual_generated_extra, mysql_kind, mysql_kind_by_name,
-    mysql_where_fk_problems, read_again, unsupported_where_charset_error,
+    is_supported_where_charset, is_unsupported_binlog_where_type, is_virtual_generated_extra,
+    mysql_kind, mysql_kind_by_name, mysql_where_fk_problems, read_again,
+    unsupported_where_binlog_type_error, unsupported_where_charset_error,
     unsupported_where_column_type, unsupported_where_column_type_error,
     unsupported_where_id_column, unsupported_where_id_column_error,
     unsupported_where_virtual_generated_error, BinlogCheckpoint, MysqlCdcProcessor,
@@ -1062,6 +1063,13 @@ fn introspect_table_columns(
                                         &label, &cname, false,
                                     ));
                                 }
+                            }
+                            if pred.columns().any(|c| c.eq_ignore_ascii_case(&cname))
+                                && is_unsupported_binlog_where_type(raw_type)
+                            {
+                                return Err(unsupported_where_binlog_type_error(
+                                    &label, &cname, raw_type,
+                                ));
                             }
                             if pred.value_columns().any(|c| c.eq_ignore_ascii_case(&cname)) {
                                 if let Some(reason) = unsupported_where_column_type(raw_type) {

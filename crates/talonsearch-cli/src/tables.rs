@@ -113,6 +113,19 @@ pub(crate) fn mysql_where_column_problems_from_rows(
                 continue;
             }
         }
+        if is_where_col {
+            if let Some(col_type) = row.get(1).and_then(|v| v.as_deref()) {
+                if talonsearch_mysql_cdc::is_unsupported_binlog_where_type(col_type) {
+                    problems.push(
+                        talonsearch_mysql_cdc::unsupported_where_binlog_type_error(
+                            label, col, col_type,
+                        )
+                        .to_string(),
+                    );
+                    continue;
+                }
+            }
+        }
         if !value_cols.iter().any(|c| c.eq_ignore_ascii_case(col)) {
             continue;
         }
@@ -1721,6 +1734,23 @@ mod tests {
         );
         assert_eq!(utf8_id_problems, Vec::<String>::new());
 
+        // MySQL `vector(3)` is rejected even for `exists`-only live `source.where` predicates.
+        let vec_exists_pred = talonsearch_cdc_common::RowPredicate::from_json(
+            &serde_json::json!({"embedding": {"exists": true}}),
+        )
+        .unwrap();
+        let vec_problems = mysql_where_column_problems_from_rows(
+            "app.items",
+            "id",
+            &vec_exists_pred,
+            &["id".into(), "title".into()],
+            &[vec![Some("embedding".into()), Some("vector(3)".into()), None, Some(String::new())]],
+        );
+        assert_eq!(vec_problems.len(), 1, "{vec_problems:?}");
+        assert!(vec_problems[0].contains("where.embedding"), "{}", vec_problems[0]);
+        assert!(vec_problems[0].contains("vector(3)"), "{}", vec_problems[0]);
+        assert!(vec_problems[0].contains("every"), "{}", vec_problems[0]);
+
         // Live MySQL/MariaDB FK action validation rejects on MariaDB and MySQL < 9.6:
         // - ON DELETE CASCADE on ANY column of the filtered table (even a non-predicate column
         //   like `category_id`)
@@ -2013,12 +2043,23 @@ mod tests {
                                 return;
                             } else if sql.contains("SET SESSION") {
                                 write_mysql_pkt(&mut s, 1, &[0x00, 0, 0, 2, 0, 0, 0]);
+                            } else if sql.contains("INFORMATION_SCHEMA.VIEWS") {
+                                panic!("MySQL `is_view` must query INFORMATION_SCHEMA.TABLES, not INFORMATION_SCHEMA.VIEWS: {sql}");
                             } else if sql.contains("INFORMATION_SCHEMA.TABLES") {
-                                send_text_result(
-                                    &mut s,
-                                    &["TABLE_TYPE"],
-                                    &[vec![Some(tbl_type.as_str())]],
-                                );
+                                if sql.contains("TABLE_TYPE = 'VIEW'") {
+                                    let rows = if tbl_type == "VIEW" {
+                                        vec![vec![Some("1")]]
+                                    } else {
+                                        vec![]
+                                    };
+                                    send_text_result(&mut s, &["1"], &rows);
+                                } else {
+                                    send_text_result(
+                                        &mut s,
+                                        &["TABLE_TYPE"],
+                                        &[vec![Some(tbl_type.as_str())]],
+                                    );
+                                }
                             } else if sql.contains("INFORMATION_SCHEMA.STATISTICS") {
                                 // Single-column unique PK on `id`
                                 send_text_result(&mut s, &["INDEX_NAME"], &[vec![Some("PRIMARY")]]);
@@ -2062,6 +2103,185 @@ mod tests {
             assert!(sync_err.contains("document ID column `id`"), "{bad_id_type}: {sync_err}");
             assert!(!eng.is_complete(&db.rows_id(&src)));
             assert!(!db::where_filtered_file(&sync_dir, "items").exists());
+
+            let _ = db.rows("SELECT '__done__'");
+            server.join().unwrap();
+            drop(eng);
+            let _ = std::fs::remove_dir_all(&sync_dir);
+        }
+
+        // MySQL `is_view` queries `INFORMATION_SCHEMA.TABLES` (`TABLE_TYPE = 'VIEW'`, visible to
+        // `SELECT`-only logins without `SHOW VIEW`): a filtered view with valid integer IDs passes
+        // `check` (`read_docs`) and manual `sync` (`sync_index`) without a unique index, whereas a
+        // filtered base table without a qualifying unique index is still rejected.
+        for (idx_i, table_type) in ["VIEW", "BASE TABLE"].into_iter().enumerate() {
+            fn write_pkt(s: &mut std::net::TcpStream, seq: u8, payload: &[u8]) {
+                let len = payload.len();
+                let hdr = [len as u8, (len >> 8) as u8, (len >> 16) as u8, seq];
+                s.write_all(&hdr).unwrap();
+                s.write_all(payload).unwrap();
+            }
+            fn lenenc_s(v: &str) -> Vec<u8> {
+                let mut b = vec![v.len() as u8];
+                b.extend_from_slice(v.as_bytes());
+                b
+            }
+            fn col_def_t(name: &str, col_type: u8) -> Vec<u8> {
+                let mut p = Vec::new();
+                for part in ["def", "", "", "", name, name] {
+                    p.extend_from_slice(&lenenc_s(part));
+                }
+                p.push(0x0c);
+                p.extend_from_slice(&[33, 0]);
+                p.extend_from_slice(&255u32.to_le_bytes());
+                p.push(col_type);
+                p.extend_from_slice(&[0, 0, 0, 0, 0]);
+                p
+            }
+            fn send_res(
+                s: &mut std::net::TcpStream,
+                cols: &[(&str, u8)],
+                rows: &[Vec<Option<&str>>],
+            ) {
+                let mut seq = 1u8;
+                write_pkt(s, seq, &[cols.len() as u8]);
+                seq += 1;
+                for &(c, ct) in cols {
+                    write_pkt(s, seq, &col_def_t(c, ct));
+                    seq += 1;
+                }
+                write_pkt(s, seq, &[0xfe, 0, 0, 2, 0]);
+                seq += 1;
+                for row in rows {
+                    let mut p = Vec::new();
+                    for cell in row {
+                        match cell {
+                            Some(v) => p.extend_from_slice(&lenenc_s(v)),
+                            None => p.push(0xfb),
+                        }
+                    }
+                    write_pkt(s, seq, &p);
+                    seq += 1;
+                }
+                write_pkt(s, seq, &[0xfe, 0, 0, 2, 0]);
+            }
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let tbl_type = table_type.to_owned();
+            let server = std::thread::spawn(move || {
+                for mut s in listener.incoming().map(Result::unwrap) {
+                    let mut hs = vec![10u8];
+                    hs.extend_from_slice(b"8.0.36\0");
+                    hs.extend_from_slice(&1u32.to_le_bytes());
+                    hs.extend_from_slice(b"12345678\0");
+                    hs.extend_from_slice(&0xffffu16.to_le_bytes());
+                    hs.push(33);
+                    hs.extend_from_slice(&2u16.to_le_bytes());
+                    hs.extend_from_slice(&0x0008u16.to_le_bytes());
+                    hs.push(21);
+                    hs.extend_from_slice(&[0u8; 10]);
+                    hs.extend_from_slice(b"123456789012\0");
+                    hs.extend_from_slice(b"mysql_native_password\0");
+                    write_pkt(&mut s, 0, &hs);
+                    let mut hdr = [0u8; 4];
+                    if s.read_exact(&mut hdr).is_err() {
+                        break;
+                    }
+                    let len =
+                        (hdr[0] as usize) | ((hdr[1] as usize) << 8) | ((hdr[2] as usize) << 16);
+                    let mut body = vec![0u8; len];
+                    s.read_exact(&mut body).unwrap();
+                    write_pkt(&mut s, hdr[3].wrapping_add(1), &[0x00, 0, 0, 2, 0, 0, 0]);
+                    while s.read_exact(&mut hdr).is_ok() {
+                        let len = (hdr[0] as usize)
+                            | ((hdr[1] as usize) << 8)
+                            | ((hdr[2] as usize) << 16);
+                        let mut cmd = vec![0u8; len];
+                        s.read_exact(&mut cmd).unwrap();
+                        if cmd.first() == Some(&0x01) {
+                            break;
+                        }
+                        if cmd.first() == Some(&0x03) {
+                            let sql = String::from_utf8_lossy(&cmd[1..]).into_owned();
+                            if sql == "SELECT '__done__'" {
+                                send_res(&mut s, &[("x", 0xfd)], &[]);
+                                return;
+                            } else if sql.contains("SET SESSION") {
+                                write_pkt(&mut s, 1, &[0x00, 0, 0, 2, 0, 0, 0]);
+                            } else if sql.contains("INFORMATION_SCHEMA.VIEWS") {
+                                panic!("SELECT-only MySQL login must not query INFORMATION_SCHEMA.VIEWS: {sql}");
+                            } else if sql.contains("INFORMATION_SCHEMA.TABLES")
+                                && sql.contains("TABLE_TYPE = 'VIEW'")
+                            {
+                                let rows =
+                                    if tbl_type == "VIEW" { vec![vec![Some("1")]] } else { vec![] };
+                                send_res(&mut s, &[("1", 0x03)], &rows);
+                            } else if sql.contains("INFORMATION_SCHEMA.STATISTICS") {
+                                // No unique index (views have none; base table lacks one).
+                                send_res(&mut s, &[("INDEX_NAME", 0xfd)], &[]);
+                            } else if sql.contains("INFORMATION_SCHEMA.COLUMNS") {
+                                if sql.contains("CHARACTER_SET_NAME") {
+                                    send_res(
+                                        &mut s,
+                                        &[
+                                            ("COLUMN_NAME", 0xfd),
+                                            ("COLUMN_TYPE", 0xfd),
+                                            ("CHARACTER_SET_NAME", 0xfd),
+                                        ],
+                                        &[vec![Some("id"), Some("int"), None]],
+                                    );
+                                } else {
+                                    send_res(
+                                        &mut s,
+                                        &[("COLUMN_NAME", 0xfd), ("COLUMN_TYPE", 0xfd)],
+                                        &[
+                                            vec![Some("id"), Some("int")],
+                                            vec![Some("title"), Some("varchar(255)")],
+                                            vec![Some("published"), Some("tinyint(1)")],
+                                        ],
+                                    );
+                                }
+                            } else {
+                                // SELECT query returning one matching row.
+                                send_res(
+                                    &mut s,
+                                    &[("id", 0x03), ("title", 0xfd), ("published", 0x01)],
+                                    &[vec![Some("7"), Some("View Doc"), Some("1")]],
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+            let url = format!("mysql://u@127.0.0.1:{port}/app?sslmode=disable");
+            let db = Database::connect_info(&url).unwrap();
+            let src: Source = serde_json::from_str(&format!(
+                r#"{{"url": "{url}", "table": "items_v", "every": "5m", "where": {{"published": true}}}}"#
+            ))
+            .unwrap();
+            let schema: talonsearch_core::IndexSchema =
+                serde_json::from_value(json!({ "fields": { "title": "title" } })).unwrap();
+            let mapper = Arc::new(DocMapper::new(&schema));
+            assert_eq!(db.is_view("app", "items_v").unwrap(), table_type == "VIEW");
+
+            let sync_dir = std::env::temp_dir()
+                .join(format!("talon_mysql_is_view_{}_{idx_i}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&sync_dir);
+            let eng = TalonEngine::create_empty(&sync_dir.join("items_v"), schema).unwrap();
+            if table_type == "VIEW" {
+                let mut seen = Vec::new();
+                db.read_docs(&src, &mapper, Some(3), |d| {
+                    seen.push((d.id, d.title));
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(seen, vec![(7, "View Doc".to_owned())]);
+                db::sync_index(&db, &src, &eng, true, &sync_dir, "items_v").unwrap();
+                assert_eq!(eng.get_doc(7).unwrap().unwrap().title, "View Doc");
+            } else {
+                let err = db.read_docs(&src, &mapper, Some(3), |_| Ok(())).unwrap_err().to_string();
+                assert!(err.contains("single-column PRIMARY KEY or UNIQUE index on `id`"), "{err}");
+            }
 
             let _ = db.rows("SELECT '__done__'");
             server.join().unwrap();

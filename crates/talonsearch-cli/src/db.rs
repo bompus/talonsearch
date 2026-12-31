@@ -262,8 +262,8 @@ impl Database {
                  WHERE n.nspname = {schema} AND c.relname = {table} AND c.relkind IN ('v', 'm')"
             ),
             Self::Mysql(_) => format!(
-                "SELECT 1 FROM INFORMATION_SCHEMA.VIEWS \
-                 WHERE TABLE_SCHEMA = {schema} AND TABLE_NAME = {table}"
+                "SELECT 1 FROM INFORMATION_SCHEMA.TABLES \
+                 WHERE TABLE_SCHEMA = {schema} AND TABLE_NAME = {table} AND TABLE_TYPE = 'VIEW'"
             ),
         };
         Ok(!self.rows(&views)?.is_empty())
