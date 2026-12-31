@@ -55,6 +55,7 @@ pub(crate) fn pg_where_id_uniqueness_sql(schema: &str, table: &str, id_col: &str
 
 pub(crate) fn mysql_where_column_problems_from_rows(
     label: &str,
+    id_col: &str,
     pred: &talonsearch_cdc_common::RowPredicate,
     mapped_cols: &[String],
     rows: &[db::Row],
@@ -64,10 +65,26 @@ pub(crate) fn mysql_where_column_problems_from_rows(
     let mut problems = Vec::new();
     for row in rows {
         let Some(col) = row.first().and_then(|v| v.as_deref()) else { continue };
+        let is_id_col = col.eq_ignore_ascii_case(id_col);
         let is_where_col = all_cols.iter().any(|c| c.eq_ignore_ascii_case(col));
         let is_mapped_col = mapped_cols.iter().any(|c| c.eq_ignore_ascii_case(col));
-        if !is_where_col && !is_mapped_col {
+        if !is_id_col && !is_where_col && !is_mapped_col {
             continue;
+        }
+        if is_id_col {
+            if let Some(col_type) = row.get(1).and_then(|v| v.as_deref()) {
+                let cs = row.get(2).and_then(|v| v.as_deref());
+                if let Some(reason) =
+                    talonsearch_mysql_cdc::unsupported_where_id_column(col_type, cs)
+                {
+                    problems.push(
+                        talonsearch_mysql_cdc::unsupported_where_id_column_error(
+                            label, col, col_type, reason,
+                        )
+                        .to_string(),
+                    );
+                }
+            }
         }
         if let Some(extra) = row.get(3).and_then(|v| v.as_deref()) {
             if talonsearch_mysql_cdc::is_virtual_generated_extra(extra) {
@@ -866,8 +883,13 @@ impl Database {
             db::quote_literal(&schema),
             db::quote_literal(&table)
         );
-        let mut problems =
-            mysql_where_column_problems_from_rows(&label, pred, &mapped_cols, &self.rows(&sql)?);
+        let mut problems = mysql_where_column_problems_from_rows(
+            &label,
+            mapper.id_name(),
+            pred,
+            &mapped_cols,
+            &self.rows(&sql)?,
+        );
         let fk_sql = format!(
             "SELECT kcu.COLUMN_NAME, rc.CONSTRAINT_NAME, rc.DELETE_RULE, rc.UPDATE_RULE \
              FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu \
@@ -1540,9 +1562,11 @@ mod tests {
             talonsearch_cdc_common::RowPredicate::from_json(&json!({"published": true})).unwrap();
         let vgen_problems = mysql_where_column_problems_from_rows(
             "app.items",
+            "id",
             &pred,
             &["id".into(), "title".into(), "body".into()],
             &[
+                vec![Some("id".into()), Some("bigint unsigned".into()), None, Some(String::new())],
                 vec![
                     Some("title".into()),
                     Some("varchar(255)".into()),
@@ -1574,6 +1598,46 @@ mod tests {
         assert!(vgen_problems[0].contains("VIRTUAL GENERATED"), "{}", vgen_problems[0]);
         assert!(vgen_problems[0].contains("STORED GENERATED"), "{}", vgen_problems[0]);
         assert!(vgen_problems[0].contains("every"), "{}", vgen_problems[0]);
+
+        // Filtered MySQL tables reject BINARY/VARBINARY/BLOB document IDs (whose lossy UTF-8
+        // decoding could collide distinct byte keys) while accepting UTF-8 VARCHAR and integer IDs.
+        for bad_id in ["varbinary(16)", "binary(16)", "blob"] {
+            let bin_id_problems = mysql_where_column_problems_from_rows(
+                "app.items",
+                "id",
+                &pred,
+                &["id".into(), "title".into()],
+                &[
+                    vec![Some("id".into()), Some(bad_id.into()), None, Some(String::new())],
+                    vec![
+                        Some("title".into()),
+                        Some("varchar(255)".into()),
+                        Some("utf8mb4".into()),
+                        Some(String::new()),
+                    ],
+                ],
+            );
+            assert_eq!(bin_id_problems.len(), 1, "{bad_id}: {bin_id_problems:?}");
+            assert!(
+                bin_id_problems[0].contains("document ID column `id`"),
+                "{bad_id}: {}",
+                bin_id_problems[0]
+            );
+            assert!(bin_id_problems[0].contains(bad_id), "{bad_id}: {}", bin_id_problems[0]);
+        }
+        let utf8_id_problems = mysql_where_column_problems_from_rows(
+            "app.items",
+            "id",
+            &pred,
+            &["id".into(), "title".into()],
+            &[vec![
+                Some("id".into()),
+                Some("varchar(64)".into()),
+                Some("utf8mb4".into()),
+                Some(String::new()),
+            ]],
+        );
+        assert_eq!(utf8_id_problems, Vec::<String>::new());
 
         // Live MySQL/MariaDB FK action validation rejects on MariaDB and MySQL < 9.6:
         // - ON DELETE CASCADE on ANY column of the filtered table (even a non-predicate column

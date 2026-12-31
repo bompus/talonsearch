@@ -2766,32 +2766,46 @@ mod tests {
             MysqlStartPlan { resume: true, absent_filtered: Vec::new(), reason: None }
         );
 
-        // Access-denied probe error (e.g. SELECT privilege revoked -> MySQL 1142) MUST propagate
-        // as an error and preserve all indexed documents, NEVER treating the table as absent.
+        // Access-denied probe error (MySQL 1142) AND MariaDB storage-engine error 1932 ("doesn't
+        // exist in engine", which also carries SQLSTATE 42S02) MUST propagate as errors and
+        // preserve all indexed documents, NEVER treating the table as absent.
         let all = vec![populated.clone(), empty.clone(), sibling.clone()];
-        let access_err = plan_mysql_start(true, true, &dir, group, &all, |l| {
-            if l.name == "items_pop" {
-                Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "MySQL error 1142 (SQLSTATE 42000): SELECT command denied to user 'u'@'%' for table 'items_pop'",
-                ))
-            } else {
-                Ok(true)
-            }
-        })
-        .unwrap_err();
-        assert_eq!(access_err.kind(), io::ErrorKind::PermissionDenied);
-        assert_eq!(
-            all[0].engine().unwrap().get_doc(1).unwrap().unwrap().title,
-            "Doc 1",
-            "access-denied startup error must preserve populated index documents"
-        );
+        for probe_err in [
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "MySQL error 1142 (SQLSTATE 42000): SELECT command denied to user 'u'@'%' for table 'items_pop'",
+            ),
+            io::Error::other(
+                "MySQL error 1932 (SQLSTATE 42S02): Table 'app.items_pop' doesn't exist in engine",
+            ),
+        ] {
+            let expected_msg = probe_err.to_string();
+            assert!(!talonsearch_mysql_cdc::is_mysql_no_such_table_error(&probe_err));
+            let err = plan_mysql_start(true, true, &dir, group, &all, |l| {
+                if l.name == "items_pop" {
+                    Err(io::Error::new(probe_err.kind(), expected_msg.clone()))
+                } else {
+                    Ok(true)
+                }
+            })
+            .unwrap_err();
+            assert_eq!(err.to_string(), expected_msg);
+            assert_eq!(
+                all[0].engine().unwrap().get_doc(1).unwrap().unwrap().title,
+                "Doc 1",
+                "non-1146 probe error must preserve populated index documents: {expected_msg}"
+            );
+        }
 
         // Stop -> update with minimal metadata -> RENAME TABLE items_pop / items_empty (confirmed
-        // ER_NO_SUCH_TABLE 1146 / 42S02 -> Ok(false)) -> restart:
+        // numeric ER_NO_SUCH_TABLE 1146 -> Ok(false)) -> restart:
         // both populated AND initially-empty absent filtered tables force a fresh binlog boundary
         // and get cleared without trying to SELECT from the missing tables or replay pre-rename
         // minimal-metadata TABLE_MAP events.
+        let err_1146 = io::Error::other(
+            "MySQL error 1146 (SQLSTATE 42S02): Table 'app.items_pop' doesn't exist",
+        );
+        assert!(talonsearch_mysql_cdc::is_mysql_no_such_table_error(&err_1146));
         let offline_rename =
             plan_mysql_start(true, true, &dir, group, &all, |l| Ok(l.name == "orders")).unwrap();
         assert!(!offline_rename.resume);

@@ -8,6 +8,7 @@ use crate::{
     is_supported_where_charset, is_virtual_generated_extra, mysql_kind, mysql_kind_by_name,
     mysql_where_fk_problems, read_again, unsupported_where_charset_error,
     unsupported_where_column_type, unsupported_where_column_type_error,
+    unsupported_where_id_column, unsupported_where_id_column_error,
     unsupported_where_virtual_generated_error, BinlogCheckpoint, MysqlCdcProcessor,
 };
 use ring::digest;
@@ -1028,16 +1029,24 @@ fn introspect_table_columns(
                         virtual_cols.push(cname.clone());
                     }
                     let id = reader.as_ref().filter(|r| r.id_name().eq_ignore_ascii_case(&cname));
-                    if id.is_some() && ctype_low.starts_with("binary") {
-                        // The binlog leaves zero bytes at the end out, and a query does not.
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!(
-                                "{label}: the ID column {cname} is {raw_type}, whose values differ between a copy and a change; use a column of another type, such as varbinary or varchar"
-                            ),
-                        ));
-                    }
                     if let Some(reader) = id {
+                        if reader.row_predicate().is_some() {
+                            let cs = r.get(2).and_then(|o| o.as_deref());
+                            if let Some(reason) = unsupported_where_id_column(raw_type, cs) {
+                                return Err(unsupported_where_id_column_error(
+                                    &label, &cname, raw_type, reason,
+                                ));
+                            }
+                        }
+                        if ctype_low.starts_with("binary") {
+                            // The binlog leaves zero bytes at the end out, and a query does not.
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!(
+                                    "{label}: the ID column {cname} is {raw_type}, whose values differ between a copy and a change; use a column of another type, such as varbinary or varchar"
+                                ),
+                            ));
+                        }
                         reader.check_id(&label, mysql_kind_by_name(raw_type))?;
                     }
                     if let Some(reader) = reader.as_ref() {

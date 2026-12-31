@@ -114,14 +114,50 @@ pub fn is_virtual_generated_extra(extra: &str) -> bool {
     extra.to_ascii_lowercase().contains("virtual generated")
 }
 
-/// Returns `true` ONLY when `err` is a confirmed MySQL/MariaDB missing-table error
-/// (`ER_NO_SUCH_TABLE`, error code `1146` / SQLSTATE `42S02`), never for access-denied errors
-/// (`1142`/`1044`/`1143`) or operational errors.
+/// Returns `true` ONLY when `err` carries MySQL/MariaDB numeric server error code `1146`
+/// (`ER_NO_SUCH_TABLE`). Never matches generic `SQLSTATE 42S02` (which MariaDB also emits for
+/// error `1932` "Table ... doesn't exist in engine"), access-denied errors (`1142`/`1044`/
+/// `1143`), or operational errors.
 pub fn is_mysql_no_such_table_error(err: &io::Error) -> bool {
     let msg = err.to_string();
-    msg.contains("MySQL error 1146 ")
-        || msg.contains("MySQL error 1146:")
-        || msg.contains("SQLSTATE 42S02")
+    msg.contains("MySQL error 1146 ") || msg.contains("MySQL error 1146:")
+}
+
+/// Returns a reason string when a MySQL/MariaDB document-ID column cannot safely guarantee
+/// one-to-one document ownership on a filtered table (`BINARY`/`VARBINARY`/`*BLOB`, `binary`
+/// charset, or non-UTF-8/non-ASCII text charsets where lossy UTF-8 decoding in the binlog could
+/// collapse distinct raw byte keys such as `X'FE'` and `X'FF'` into the same document ID).
+pub fn unsupported_where_id_column(
+    column_type: &str,
+    charset: Option<&str>,
+) -> Option<&'static str> {
+    let low = column_type.to_ascii_lowercase();
+    let base = low.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default();
+    if matches!(base, "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob") {
+        return Some("binary/blob column type");
+    }
+    if let Some(cs) = charset.filter(|cs| !cs.is_empty()) {
+        if !is_supported_where_charset(cs) {
+            return Some("non-UTF-8/binary character set");
+        }
+    } else if matches!(base, "char" | "varchar" | "tinytext" | "text" | "mediumtext" | "longtext") {
+        return Some("binary/unspecified character set");
+    }
+    None
+}
+
+pub fn unsupported_where_id_column_error(
+    label: &str,
+    col: &str,
+    column_type: &str,
+    reason: &str,
+) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "{label}: document ID column `{col}` has unsupported MySQL {reason} `{column_type}`; filtered tables require an integer or UTF-8/ASCII text document ID column so distinct raw keys cannot collide under UTF-8 decoding"
+        ),
+    )
 }
 
 /// Returns `true` when the MySQL/MariaDB server version string (`SELECT VERSION()` / handshake
@@ -1157,6 +1193,21 @@ impl MysqlCdcProcessor {
             if let (Some(col_names), Some(col_types)) =
                 (self.table_columns.get(&key), self.table_types.get(&key))
             {
+                let id_col = reader.id_name();
+                if let Some((_, (raw_type, _))) =
+                    col_names.iter().zip(col_types).find(|(n, _)| n.eq_ignore_ascii_case(id_col))
+                {
+                    let cs = self
+                        .charsets
+                        .get(&key)
+                        .and_then(|m| m.get(&id_col.to_lowercase()))
+                        .map(String::as_str);
+                    if let Some(reason) = unsupported_where_id_column(raw_type, cs) {
+                        return Err(unsupported_where_id_column_error(
+                            &key, id_col, raw_type, reason,
+                        ));
+                    }
+                }
                 for col in pred.value_columns() {
                     if let Some((_, (raw_type, _))) =
                         col_names.iter().zip(col_types).find(|(n, _)| n.eq_ignore_ascii_case(col))
@@ -2681,7 +2732,8 @@ mod tests {
             Vec::<String>::new()
         );
 
-        // Missing-table error classifier accepts ONLY 1146 / 42S02, never access-denied errors.
+        // Missing-table error classifier accepts ONLY numeric 1146, never MariaDB 1932
+        // ("doesn't exist in engine", which also uses SQLSTATE 42S02) or access-denied errors.
         assert!(is_mysql_no_such_table_error(&io::Error::other(
             "MySQL error 1146 (SQLSTATE 42S02): Table 'app.items' doesn't exist"
         )));
@@ -2689,14 +2741,46 @@ mod tests {
             "MySQL error 1146: Table 'app.items' doesn't exist"
         )));
         for non_missing in [
+            "MySQL error 1932 (SQLSTATE 42S02): Table 'app.items' doesn't exist in engine",
             "MySQL error 1142 (SQLSTATE 42000): SELECT command denied to user 'u'@'%' for table 'items'",
             "MySQL error 1044 (SQLSTATE 42000): Access denied for user 'u'@'%' to database 'app'",
             "MySQL error 1143 (SQLSTATE 42000): SELECT command denied for column 'id'",
+            "SQLSTATE 42S02 without numeric code",
             "connection reset by peer",
         ] {
             assert!(
                 !is_mysql_no_such_table_error(&io::Error::other(non_missing)),
                 "must not classify as missing table: {non_missing}"
+            );
+        }
+
+        // Filtered MySQL tables reject binary/blob and non-UTF-8/binary-charset document IDs
+        // while accepting integers and UTF-8/ASCII text IDs.
+        for (ty, cs) in [
+            ("varbinary(16)", None),
+            ("binary(16)", None),
+            ("blob", None),
+            ("tinyblob", None),
+            ("varchar(32)", Some("binary")),
+            ("varchar(32)", Some("latin1")),
+            ("char(16)", None),
+        ] {
+            assert!(
+                unsupported_where_id_column(ty, cs).is_some(),
+                "expected binary/non-UTF-8 ID rejection for {ty} ({cs:?})"
+            );
+        }
+        for (ty, cs) in [
+            ("int", None),
+            ("bigint unsigned", None),
+            ("varchar(64)", Some("utf8mb4")),
+            ("char(36)", Some("ascii")),
+            ("varchar(64)", Some("utf8mb3")),
+        ] {
+            assert_eq!(
+                unsupported_where_id_column(ty, cs),
+                None,
+                "expected valid ID acceptance for {ty} ({cs:?})"
             );
         }
     }
@@ -2867,6 +2951,54 @@ mod tests {
 
         drop((proc, engine));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn binary_and_varbinary_doc_id_rejected_on_filtered_table() {
+        for (i, id_type) in ["varbinary(16)", "binary(16)"].into_iter().enumerate() {
+            let dir =
+                std::env::temp_dir().join(format!("talon_mysql_bin_id_{}_{i}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let schema: IndexSchema =
+                serde_json::from_str(r#"{"fields": {"id": "text_id", "title": "title"}}"#).unwrap();
+            let engine = Arc::new(TalonEngine::create_empty(&dir, schema).unwrap());
+            let map = TableMapping {
+                schema: "app".into(),
+                table: "items".into(),
+                soft_delete_col: None,
+                row_predicate: Some(
+                    RowPredicate::from_json(&serde_json::json!({"published": true})).unwrap(),
+                ),
+            };
+            let mut proc =
+                MysqlCdcProcessor::new_multi(vec![(map, Arc::clone(&engine))], None).unwrap();
+            proc.apply_raw_event(&rotate_frame("mysql-bin.000001", 4, 0)).unwrap();
+            proc.apply_raw_event(&fde_crc32_frame()).unwrap();
+            let cols = ["id", "title", "status", "tenant_id", "published"];
+            proc.set_table_metadata(
+                "app",
+                "items",
+                cols.iter().map(|c| (*c).to_owned()).collect(),
+                vec![
+                    id_type.into(),
+                    "varchar(200)".into(),
+                    "varchar(200)".into(),
+                    "int".into(),
+                    "tinyint(1)".into(),
+                ],
+                vec![false; 5],
+                vec![None; 5],
+            );
+            let err =
+                proc.apply_raw_event(&table_map_frame(97, "app", "items", &cols, 200)).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{id_type}: {err}");
+            let msg = err.to_string();
+            assert!(msg.contains("document ID column `id`"), "{id_type}: {msg}");
+            assert!(msg.contains(id_type), "{id_type}: {msg}");
+
+            drop((proc, engine));
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
