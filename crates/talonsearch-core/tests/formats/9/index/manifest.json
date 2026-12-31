@@ -1,0 +1,10 @@
+{
+  "generation": 1,
+  "segments": [
+    {
+      "name": "seg_1"
+    }
+  ],
+  "next_seg_id": 2,
+  "private_companion": false
+}

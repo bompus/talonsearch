@@ -576,7 +576,11 @@ fn damage_everywhere(
         let engine = match TalonEngine::open(root) {
             Ok(engine) => engine,
             Err(e) => {
-                assert!(talonsearch_core::is_damaged(&e), "{what}: {e}");
+                // A flipped format digit can also refuse the index as a later version.
+                assert!(
+                    talonsearch_core::is_damaged(&e) || e.to_string().contains("later version"),
+                    "{what}: {e}"
+                );
                 noticed += 1;
                 continue;
             }
@@ -596,7 +600,10 @@ fn damage_everywhere(
             // It has the same documents, or says why not.
             match engine.compact(1) {
                 Ok(_) => assert_eq!(errors(merged), 0, "{what}, merged"),
-                Err(e) => assert!(talonsearch_core::is_damaged(&e), "{what}: {e}"),
+                Err(e) => assert!(
+                    talonsearch_core::is_damaged(&e) || e.to_string().contains("later version"),
+                    "{what}: {e}"
+                ),
             }
             drop(engine);
             std::fs::remove_dir_all(root).unwrap();

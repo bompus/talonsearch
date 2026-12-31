@@ -1,6 +1,8 @@
 # One index of each earlier format
 
-`StoredDocs` and `talonsearch export` get the documents out of indexes of formats `3`, `4`, `5`, `6`, `7` and `8`, and `TalonEngine::upgrade` builds them again. Each folder has the number of its format:
+`StoredDocs` and `talonsearch export` get the documents out of indexes of formats `3`, `4`, `5`, `6`, `7`, `8` and `9`, and `TalonEngine::upgrade` builds them again. Each folder has the number of its format:
+
+`9` is the same 70 documents built by the version before segment v2.3 (cont-free position blocks and packed docids land at `10`).
 
 - `index` is the index as the program of that time left it, with its log.
 - `documents.jsonl` has the documents that the same program read from it, as the engine keeps them, with the text ID as `key` and the values as they were sent as `extra`.

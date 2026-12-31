@@ -591,7 +591,7 @@ fn says_when_it_cannot_read_an_index_at_all() {
     for entry in fs::read_dir(&dir.0).unwrap() {
         let meta = entry.unwrap().path().join("meta.json");
         if let Ok(text) = fs::read_to_string(&meta) {
-            fs::write(&meta, text.replace("\"word_rules\": ", "\"word_rules\": 9")).unwrap();
+            fs::write(&meta, text.replace("\"word_rules\": ", "\"word_rules\": 10")).unwrap();
         }
     }
     let error = StoredDocs::open(&dir.0).unwrap_err().to_string();
