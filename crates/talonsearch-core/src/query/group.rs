@@ -1641,4 +1641,456 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn grouped_wide_prefix_and_infix_and_bound_open_readers() {
+        let dir = std::env::temp_dir().join(format!(
+            "talon_group_wide_readers_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let eng = TalonEngine::create_empty(&dir, schema_cap()).unwrap();
+        // Segment has > `MOST_GROUP_CANDIDATES` total docs so `SegmentScores::if_smaller_capped`
+        // declines whole-segment arrays, while 100 matching docs carry 80 distinct `pfx*` terms
+        // and 40+40 distinct `ia*`/`ib*` infix-AND terms (> `GROUPED_READER_BATCH` = 16 and > 64).
+        let filler_docs = (MOST_GROUP_CANDIDATES + 100) as u64;
+        let matching_docs = 100u64;
+        let mut docs = Vec::with_capacity((filler_docs + matching_docs) as usize);
+        for i in 0..matching_docs {
+            let pfx = format!("pfx{:02}", i % 80);
+            let ia = format!("xzia{:02}q", i % 40);
+            let ib = format!("wzib{:02}r", i % 40);
+            docs.push(json!({
+                "id": i + 1,
+                "page_url": format!("/grp/{}", i % 10),
+                "priority": i + 1,
+                "title": format!("{pfx} {ia}"),
+                "body": format!("{pfx} {ia} {ib}")
+            }));
+        }
+        for i in 0..filler_docs {
+            let id = matching_docs + i + 1;
+            docs.push(json!({
+                "id": id,
+                "page_url": format!("/filler/{}", i % 10),
+                "priority": id,
+                "title": "filler",
+                "body": "filler"
+            }));
+        }
+        let raw = serde_json::to_vec(&docs).unwrap();
+        eng.upsert(eng.mapper().parse_docs(&raw).unwrap()).unwrap();
+        eng.flush_l0(1).unwrap();
+        assert!(eng.snap.load().segments()[0].meta.doc_count as usize > MOST_GROUP_CANDIDATES);
+
+        let parse = |body: Value| {
+            serde_json::from_value::<SearchBody>(body)
+                .unwrap()
+                .into_search_request(eng.mapper())
+                .unwrap()
+        };
+        let batch = crate::query::scorers::GROUPED_READER_BATCH;
+
+        // 1. Grouped prefix (`search_or_exact` streaming path): 80 lists > batch.
+        let pfx_req = parse(json!({
+            "query": { "kind": "prefix", "prefix": "pfx", "prefer_exact": false },
+            "group_by": { "field": "page_url", "limit": 2 },
+            "limit": 20
+        }));
+        crate::query::scorers::reset_open_readers_high_water();
+        crate::query::scorers::reset_segment_scores_high_water();
+        let resp = eng.search(&pfx_req).unwrap();
+        assert_eq!(resp.total_hits, 10);
+        assert!(resp.groups.as_deref().unwrap().iter().all(|g| g.group_total == 10));
+        assert_eq!(crate::query::scorers::segment_scores_high_water(), 0);
+        assert!(
+            crate::query::scorers::open_readers_high_water() <= batch,
+            "prefix opened {} readers > batch {}",
+            crate::query::scorers::open_readers_high_water(),
+            batch
+        );
+
+        // 2. Grouped prefix with custom `field_weights` (`search_l1_terms_general` streaming path).
+        let pfx_weighted = parse(json!({
+            "query": { "kind": "prefix", "prefix": "pfx", "prefer_exact": false },
+            "weights": { "title": 3.0, "body": 1.0 },
+            "group_by": { "field": "page_url", "limit": 2 },
+            "limit": 20
+        }));
+        crate::query::scorers::reset_open_readers_high_water();
+        crate::query::scorers::reset_segment_scores_high_water();
+        let resp = eng.search(&pfx_weighted).unwrap();
+        assert_eq!(resp.total_hits, 10);
+        assert!(resp.groups.as_deref().unwrap().iter().all(|g| g.group_total == 10));
+        assert_eq!(crate::query::scorers::segment_scores_high_water(), 0);
+        assert!(
+            crate::query::scorers::open_readers_high_water() <= batch,
+            "weighted prefix opened {} readers > batch {}",
+            crate::query::scorers::open_readers_high_water(),
+            batch
+        );
+
+        // 3. Grouped sorted prefix (`search_l1_terms_general` -> `docs_with_any_capped` streaming).
+        let mut pfx_sorted = pfx_req.clone();
+        pfx_sorted.sort_by = crate::SortBy::IdAsc;
+        crate::query::scorers::reset_open_readers_high_water();
+        let resp = eng.search(&pfx_sorted).unwrap();
+        assert_eq!(resp.total_hits, 10);
+        assert!(resp.groups.as_deref().unwrap().iter().all(|g| g.group_total == 10));
+        assert!(
+            crate::query::scorers::open_readers_high_water() <= batch,
+            "sorted prefix opened {} readers > batch {}",
+            crate::query::scorers::open_readers_high_water(),
+            batch
+        );
+
+        // 4. Grouped infix-AND (`search_l1_groups_and` streaming path): 40 + 40 = 80 lists > batch.
+        let infix_and_req = parse(json!({
+            "query": {
+                "kind": "infix_terms",
+                "needles": ["ia", "ib"],
+                "require_all": true
+            },
+            "group_by": { "field": "page_url", "limit": 2 },
+            "limit": 20
+        }));
+        crate::query::scorers::reset_open_readers_high_water();
+        crate::query::scorers::reset_segment_scores_high_water();
+        let resp = eng.search(&infix_and_req).unwrap();
+        assert_eq!(resp.total_hits, 10);
+        assert!(resp.groups.as_deref().unwrap().iter().all(|g| g.group_total == 10));
+        assert_eq!(crate::query::scorers::segment_scores_high_water(), 0);
+        assert!(
+            crate::query::scorers::open_readers_high_water() <= batch,
+            "infix-AND opened {} readers > batch {}",
+            crate::query::scorers::open_readers_high_water(),
+            batch
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn cold_grouped_tied_ranks_never_decode_roaring() {
+        let dir = std::env::temp_dir().join(format!(
+            "talon_group_cold_ties_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let schema: IndexSchema = serde_json::from_value(json!({
+            "fields": {
+                "id": "id",
+                "title": "title",
+                "body": "text",
+                "customer": "customer"
+            }
+        }))
+        .unwrap();
+
+        // Two indexes, each with 400 identically-scoring docs across 200 distinct customers (> 256
+        // `KEYS_UNPACKED` threshold so unguarded `canonical_key` would call `read_roaring`).
+        for (name, id_base) in [("idx_a", 1u64), ("idx_b", 10_001u64)] {
+            let eng = TalonEngine::create_empty(&dir.join(name), schema.clone()).unwrap();
+            let docs: Vec<Value> = (0..400u64)
+                .map(|i| {
+                    json!({
+                        "id": id_base + i,
+                        "customer": (i % 200) + 1,
+                        "title": "tied",
+                        "body": "tied"
+                    })
+                })
+                .collect();
+            let raw = serde_json::to_vec(&docs).unwrap();
+            eng.upsert(eng.mapper().parse_docs(&raw).unwrap()).unwrap();
+            eng.flush_l0(1).unwrap();
+        }
+
+        // Single index with 2 flushed segments (350 docs each = 700 tied docs across 175 customers)
+        // to exercise single-index `order_equal` > 256 ties too.
+        {
+            let eng = TalonEngine::create_empty(&dir.join("single_2seg"), schema).unwrap();
+            for seg in 0..2u64 {
+                let docs: Vec<Value> = (0..350u64)
+                    .map(|i| {
+                        json!({
+                            "id": seg * 1_000 + i + 1,
+                            "customer": (i % 175) + 1,
+                            "title": "tied",
+                            "body": "tied"
+                        })
+                    })
+                    .collect();
+                let raw = serde_json::to_vec(&docs).unwrap();
+                eng.upsert(eng.mapper().parse_docs(&raw).unwrap()).unwrap();
+                eng.flush_l0(1).unwrap();
+            }
+        }
+
+        let cold_a = TalonEngine::open(&dir.join("idx_a")).unwrap();
+        let cold_b = TalonEngine::open(&dir.join("idx_b")).unwrap();
+        let cold_multi = SeveralIndexes::new(vec![("a", &cold_a), ("b", &cold_b)]).unwrap();
+        let cold_single = TalonEngine::open(&dir.join("single_2seg")).unwrap();
+
+        let req = serde_json::from_value::<SearchBody>(json!({
+            "q": "tied",
+            "group_by": { "field": "customer", "limit": 2 },
+            "limit": 200
+        }))
+        .unwrap()
+        .into_search_request(cold_a.mapper())
+        .unwrap();
+
+        // 1. Cold multi-index grouped search with 800 tied hits (> 256 canonical_key calls).
+        crate::segment::reset_roaring_decodes();
+        let multi_cold_resp = cold_multi.search(&req).unwrap();
+        assert_eq!(
+            crate::segment::roaring_decodes(),
+            0,
+            "cold multi-index grouped tie-break must not decode roaring.bin"
+        );
+        for eng in [&cold_a, &cold_b] {
+            for seg in eng.snap.load().segments() {
+                assert_eq!(seg.roaring_decodes(), 0);
+                assert!(seg.roaring_if_loaded().is_none());
+            }
+        }
+        assert_eq!(multi_cold_resp.total_hits, 200);
+        assert!(multi_cold_resp.groups.as_deref().unwrap().iter().all(|g| g.group_total == 4));
+
+        // 2. Cold single-index 2-segment grouped search with 700 tied hits (> 256 ties).
+        crate::segment::reset_roaring_decodes();
+        let single_cold_resp = cold_single.search(&req).unwrap();
+        assert_eq!(
+            crate::segment::roaring_decodes(),
+            0,
+            "cold single-index multi-segment grouped tie-break must not decode roaring.bin"
+        );
+        for seg in cold_single.snap.load().segments() {
+            assert_eq!(seg.roaring_decodes(), 0);
+            assert!(seg.roaring_if_loaded().is_none());
+        }
+        assert_eq!(single_cold_resp.total_hits, 175);
+        assert!(single_cold_resp.groups.as_deref().unwrap().iter().all(|g| g.group_total == 4));
+
+        // 3. Warm the exact same indexes (`roaring()` loaded) and confirm identical rank order
+        //    and group totals!
+        for eng in [&cold_a, &cold_b, &cold_single] {
+            for seg in eng.snap.load().segments() {
+                let _ = seg.roaring();
+            }
+        }
+        let multi_warm_resp = cold_multi.search(&req).unwrap();
+        let single_warm_resp = cold_single.search(&req).unwrap();
+        let summary = |r: &crate::SearchResponse| {
+            r.hits
+                .iter()
+                .zip(r.groups.as_deref().unwrap())
+                .map(|(h, g)| {
+                    (
+                        h.index.clone(),
+                        h.id,
+                        g.group_total,
+                        g.group_hits.iter().map(|s| (s.index.clone(), s.id)).collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(summary(&multi_cold_resp), summary(&multi_warm_resp));
+        assert_eq!(summary(&single_cold_resp), summary(&single_warm_resp));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn match_all_filtered_and_tombstoned_range_bound_temp_bitmap() {
+        let dir = std::env::temp_dir().join(format!(
+            "talon_group_match_all_bm_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let schema: IndexSchema = serde_json::from_value(json!({
+            "fields": {
+                "id": "id",
+                "title": "title",
+                "body": "text",
+                "customer": "customer",
+                "page_url": "filter"
+            }
+        }))
+        .unwrap();
+        let eng = TalonEngine::create_empty(&dir, schema).unwrap();
+        // 1,200 docs in one flushed segment:
+        // - customer 7 has 600 docs (contiguous range), of which 500 will be deleted (100 live).
+        // - customer 8 has 600 docs (contiguous range), all live.
+        // - `page_url == "/scatter"` alternates across customer 7 (even indices -> 300) and
+        //   customer 8 (odd indices -> 300), so it is a scattered non-contiguous filter bitmap of
+        //   600 docs.
+        let docs: Vec<Value> = (0..1_200u64)
+            .map(|i| {
+                let customer = if i < 600 { 7 } else { 8 };
+                let page_url = if i % 2 == 0 { "/scatter" } else { "/other" };
+                json!({
+                    "id": i + 1,
+                    "customer": customer,
+                    "page_url": page_url,
+                    "title": "doc",
+                    "body": "doc"
+                })
+            })
+            .collect();
+        let raw = serde_json::to_vec(&docs).unwrap();
+        eng.upsert(eng.mapper().parse_docs(&raw).unwrap()).unwrap();
+        eng.flush_l0(1).unwrap();
+
+        let snap = eng.snap.load();
+        let seg = &snap.segments()[0];
+        let clock = crate::clock::Clock::new(None, None);
+        let ticks = crate::clock::Ticks::new(&clock);
+        let empty_ts = crate::segment::SegmentTombstones::default();
+
+        // Build a scattered bitmap of 600 non-contiguous internal doc IDs (all even internal IDs).
+        let scatter_bm: roaring::RoaringBitmap = (0..1_200u32).step_by(2).collect();
+        assert_eq!(scatter_bm.len(), 600);
+
+        // 1. Scattered filter with 0 tombstones (600 live): below (599), at (600), above (601).
+        for (budget, expect_ok, max_temp) in
+            [(599u64, false, 0usize), (600, true, 600), (601, true, 600)]
+        {
+            let mut slot = None;
+            crate::query::filter::reset_collector_high_water();
+            let (hits, total) = crate::query::scorers::search_l1_match_all(
+                seg,
+                crate::SortBy::IdAsc,
+                Some(&scatter_bm),
+                None,
+                &empty_ts,
+                10,
+                budget,
+                Some(&mut slot),
+                &ticks,
+            );
+            assert_eq!(total, 600, "clean scatter budget={budget}");
+            if expect_ok {
+                assert_eq!(hits.len(), 10, "clean scatter budget={budget}");
+                assert_eq!(slot.as_ref().unwrap().len(), 600);
+            } else {
+                assert!(hits.is_empty(), "clean scatter budget={budget}");
+                assert!(slot.is_none());
+            }
+            assert!(
+                crate::query::filter::collector_high_water() <= max_temp,
+                "clean scatter budget={budget}: temp bitmap {} > {max_temp}",
+                crate::query::filter::collector_high_water()
+            );
+        }
+
+        // 2. Heavily tombstoned scattered filter (600 in `bm`, 500 tombstoned -> 100 live):
+        //    budgets 99 (below), 100 (at), 101 (above) must NEVER materialize all 600 IDs.
+        let dead_scatter: Vec<u32> = (0..1_000u32).step_by(2).collect();
+        assert_eq!(dead_scatter.len(), 500);
+        let scatter_ts = empty_ts.with_added(&dead_scatter).unwrap();
+        for (budget, expect_ok, expected_total, max_temp) in
+            [(99u64, false, 100u64, 99usize), (100, true, 100, 100), (101, true, 100, 100)]
+        {
+            let mut slot = None;
+            crate::query::filter::reset_collector_high_water();
+            let (hits, total) = crate::query::scorers::search_l1_match_all(
+                seg,
+                crate::SortBy::IdAsc,
+                Some(&scatter_bm),
+                None,
+                &scatter_ts,
+                10,
+                budget,
+                Some(&mut slot),
+                &ticks,
+            );
+            assert_eq!(total, expected_total, "tombstoned scatter budget={budget}");
+            if expect_ok {
+                assert_eq!(hits.len(), 10, "tombstoned scatter budget={budget}");
+                assert_eq!(slot.as_ref().unwrap().len(), 100);
+            } else {
+                assert!(hits.is_empty(), "tombstoned scatter budget={budget}");
+                assert!(slot.is_none());
+            }
+            assert!(
+                crate::query::filter::collector_high_water() <= max_temp,
+                "tombstoned scatter budget={budget}: temp bitmap {} > {max_temp}",
+                crate::query::filter::collector_high_water()
+            );
+        }
+
+        // 3. Heavily tombstoned contiguous range (0..=599 = 600 docs, 500 tombstoned -> 100 live):
+        //    budgets 99 (below), 100 (at), 101 (above) must NEVER call `doc_range(0..600)`.
+        let dead_range: Vec<u32> = (0..500u32).collect();
+        let range_ts = empty_ts.with_added(&dead_range).unwrap();
+        for (budget, expect_ok, expected_total, max_temp) in
+            [(99u64, false, 100u64, 0usize), (100, true, 100, 100), (101, true, 100, 100)]
+        {
+            let mut slot = None;
+            crate::query::filter::reset_collector_high_water();
+            let (hits, total) = crate::query::scorers::search_l1_match_all(
+                seg,
+                crate::SortBy::IdAsc,
+                None,
+                Some((0, 599)),
+                &range_ts,
+                10,
+                budget,
+                Some(&mut slot),
+                &ticks,
+            );
+            assert_eq!(total, expected_total, "tombstoned range budget={budget}");
+            if expect_ok {
+                assert_eq!(hits.len(), 10, "tombstoned range budget={budget}");
+                assert_eq!(slot.as_ref().unwrap().len(), 100);
+                assert!(slot.as_ref().unwrap().iter().eq(500..600));
+            } else {
+                assert!(hits.is_empty(), "tombstoned range budget={budget}");
+                assert!(slot.is_none());
+            }
+            assert!(
+                crate::query::filter::collector_high_water() <= max_temp,
+                "tombstoned range budget={budget}: temp bitmap {} > {max_temp}",
+                crate::query::filter::collector_high_water()
+            );
+        }
+
+        // 4. End-to-end grouped `match_all` with tombstoned customer range & facets confirms
+        //    exact group counts and bounded temp bitmap (100 live out of 600 range docs).
+        drop(snap);
+        for id in 1..=500u64 {
+            eng.delete_live(id).unwrap();
+        }
+        let req = serde_json::from_value::<SearchBody>(json!({
+            "query": { "kind": "match_all" },
+            "filter": { "customer": 7 },
+            "facets": ["page_url"],
+            "group_by": "page_url",
+            "limit": 10
+        }))
+        .unwrap()
+        .into_search_request(eng.mapper())
+        .unwrap();
+        crate::query::filter::reset_collector_high_water();
+        let resp = eng.search(&req).unwrap();
+        assert_eq!(resp.total_hits, 2);
+        let total_grouped: u64 =
+            resp.groups.as_deref().unwrap().iter().map(|g| g.group_total).sum();
+        assert_eq!(total_grouped, 100);
+        assert!(
+            crate::query::filter::collector_high_water() <= 100,
+            "end-to-end tombstoned range match_all temp bitmap {} > 100",
+            crate::query::filter::collector_high_water()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

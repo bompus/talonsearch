@@ -1,6 +1,6 @@
 use super::cursor::{push_top_k, PostingCursor, ScoredDoc, ScoredMeta, TopK};
 use super::profile::count_doc_block;
-use super::scorers::{ScoreWindow, SlotSet, WINDOW_LAST, WINDOW_STEPS};
+use super::scorers::{ScoreWindow, SlotSet, GROUPED_READER_BATCH, WINDOW_LAST, WINDOW_STEPS};
 use crate::checked::Checked;
 use crate::clock::{in_pieces, Clock, Ticks, PIECE_STEPS};
 use crate::codec::{decode_block_docs, for_each_run, BLOCK_LEN};
@@ -635,7 +635,7 @@ pub(super) fn docs_with_any_capped(
 
     // Multi-term OR: sweep one `WINDOW` (4,096 docs) at a time with a 512-byte stack `SlotSet`,
     // stopping before inserting more than `max_matches` docs into `out`.
-    if metas.len() <= 256 {
+    if metas.len() <= GROUPED_READER_BATCH {
         let mut cursors: Vec<PostingCursor<'_>> = metas
             .iter()
             .filter_map(|&sm| {
@@ -646,6 +646,8 @@ pub(super) fn docs_with_any_capped(
                 (!c.exhausted && c.current_doc() <= hi).then_some(c)
             })
             .collect();
+        #[cfg(test)]
+        super::scorers::note_open_readers(cursors.len());
         while let Some(base) =
             ScoreWindow::next_base(cursors.iter().map(PostingCursor::current_doc), hi)
         {
@@ -680,8 +682,8 @@ pub(super) fn docs_with_any_capped(
         return Ok(out);
     }
 
-    // Very wide OR (> 256 terms): keep only 4 bytes (`next_doc`) per term instead of holding all
-    // `PostingCursor`s open simultaneously.
+    // Wide OR (> `GROUPED_READER_BATCH` terms): keep only 4 bytes (`next_doc`) per term and open
+    // one `PostingCursor` at a time per window instead of holding all cursors open simultaneously.
     let mut next_doc: Vec<u32> = metas
         .iter()
         .map(|sm| {
@@ -714,6 +716,8 @@ pub(super) fn docs_with_any_capped(
                 *next = u32::MAX;
                 continue;
             }
+            #[cfg(test)]
+            super::scorers::note_open_readers(1);
             let mut c = PostingCursor::new(postings, sm);
             let mut d = c.advance_to(bp, *next);
             while !c.exhausted && d <= last {

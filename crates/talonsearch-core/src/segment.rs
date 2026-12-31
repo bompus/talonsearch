@@ -3315,6 +3315,21 @@ pub struct RoaringMaps {
     pub years: KeyedMap<u32, RoaringBitmap>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static ROARING_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_roaring_decodes() {
+    ROARING_DECODES.set(0);
+}
+
+#[cfg(test)]
+pub(crate) fn roaring_decodes() -> usize {
+    ROARING_DECODES.get()
+}
+
 fn read_roaring(file: &Checked, with_categories: bool, doc_count: u32) -> io::Result<RoaringMaps> {
     decode_roaring_slice(file.all()?, with_categories, doc_count)
 }
@@ -3324,6 +3339,8 @@ fn decode_roaring_slice(
     with_categories: bool,
     doc_count: u32,
 ) -> io::Result<RoaringMaps> {
+    #[cfg(test)]
+    ROARING_DECODES.set(ROARING_DECODES.get() + 1);
     if file_bytes.len() < 4
         || u32::from_le_bytes(file_bytes[0..4].try_into().unwrap()) != ROARING_ZSTD_MAGIC
     {
@@ -3611,6 +3628,8 @@ pub struct MmapSegment {
     roaring_lazy: OnceLock<RoaringMaps>,
     /// Why `roaring_lazy` is empty, if the file cannot be read.
     roaring_damage: OnceLock<Damaged>,
+    #[cfg(test)]
+    roaring_decodes: std::sync::atomic::AtomicUsize,
     sort_runs: OnceLock<Option<SortRuns>>,
     /// How many sort keys came from stored documents while `sort_runs` was not made.
     keys_unpacked: AtomicU32,
@@ -3710,6 +3729,8 @@ impl MmapSegment {
             roaring_file,
             roaring_lazy: OnceLock::new(),
             roaring_damage: OnceLock::new(),
+            #[cfg(test)]
+            roaring_decodes: std::sync::atomic::AtomicUsize::new(0),
             sort_runs: OnceLock::new(),
             keys_unpacked: AtomicU32::new(0),
             filter_cache: RwLock::new(FilterMapCache {
@@ -3766,12 +3787,23 @@ impl MmapSegment {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn roaring_decodes(&self) -> usize {
+        self.roaring_decodes.load(Ordering::Relaxed)
+    }
+
+    fn decode_roaring(&self, with_categories: bool) -> io::Result<RoaringMaps> {
+        #[cfg(test)]
+        self.roaring_decodes.fetch_add(1, Ordering::Relaxed);
+        read_roaring(&self.roaring_file, with_categories, self.meta.doc_count)
+    }
+
     /// Lazily decodes `roaring.bin` on first filtered, faceted, or year-sorted query (0 ms / 0 B
     /// overhead on unfiltered cold CLI queries).
     #[inline]
     pub fn roaring(&self) -> &RoaringMaps {
         self.roaring_lazy.get_or_init(|| {
-            read_roaring(&self.roaring_file, true, self.meta.doc_count).unwrap_or_else(|err| {
+            self.decode_roaring(true).unwrap_or_else(|err| {
                 let _ = self.roaring_damage.set(self.roaring_file.told(&err));
                 RoaringMaps::default()
             })
@@ -3839,8 +3871,13 @@ impl MmapSegment {
     }
 
     /// Where a document goes among those with equal scores. The documents from there up to the number that
-    /// comes with it differ only in their ID.
-    pub(crate) fn canonical_key(&self, internal_doc: u32) -> (CanonicalKey, u32) {
+    /// comes with it differ only in their ID. When `allow_cold_roaring` is `false`, cold segments
+    /// use cached runs or stored documents without decoding `roaring.bin`.
+    pub(crate) fn canonical_key_with(
+        &self,
+        internal_doc: u32,
+        allow_cold_roaring: bool,
+    ) -> (CanonicalKey, u32) {
         let docs = self.meta.doc_count;
         let runs = match (self.sort_runs.get(), self.roaring_lazy.get()) {
             (Some(runs), _) => runs.as_ref(),
@@ -3848,13 +3885,14 @@ impl MmapSegment {
                 let new = || SortRuns::new(maps, self.own_order(), docs);
                 self.sort_runs.get_or_init(new).as_ref()
             }
+            (None, None) if !allow_cold_roaring => None,
             (None, None) if self.keys_unpacked.fetch_add(1, Ordering::Relaxed) < KEYS_UNPACKED => {
                 None
             }
             // The runs do not need the bitmaps to stay in memory.
             (None, None) => {
                 let new = || {
-                    let maps = read_roaring(&self.roaring_file, false, docs).ok()?;
+                    let maps = self.decode_roaring(false).ok()?;
                     SortRuns::new(&maps, self.own_order(), docs)
                 };
                 self.sort_runs.get_or_init(new).as_ref()
@@ -5075,7 +5113,7 @@ mod tests {
             for place in 0..5_000 {
                 let doc = &docs[segment.external_id(place) as usize];
                 let wanted = crate::memtable::canonical_key(&engine.schema().fields, doc);
-                assert_eq!(segment.canonical_key(place).0, wanted);
+                assert_eq!(segment.canonical_key_with(place, true).0, wanted);
             }
         }
         let runs = segment.sort_runs.get().unwrap().as_ref().unwrap();

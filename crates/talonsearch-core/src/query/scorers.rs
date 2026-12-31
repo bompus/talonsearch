@@ -23,11 +23,15 @@ use bitpacking::{BitPacker, BitPacker4x};
 use roaring::RoaringBitmap;
 use std::ops::{ControlFlow, Range};
 
+/// Maximum number of posting readers held open simultaneously in bounded grouped wide-list paths.
+pub(super) const GROUPED_READER_BATCH: usize = if cfg!(test) { 16 } else { 64 };
+
 #[cfg(test)]
 thread_local! {
     static PROX_FOUND_HIGH_WATER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SINGLE_SCAN_DOCS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SEGMENT_SCORES_HIGH_WATER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OPEN_READERS_HIGH_WATER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -60,6 +64,22 @@ pub(crate) fn segment_scores_high_water() -> usize {
     SEGMENT_SCORES_HIGH_WATER.get()
 }
 
+#[cfg(test)]
+pub(crate) fn reset_open_readers_high_water() {
+    OPEN_READERS_HIGH_WATER.set(0);
+}
+
+#[cfg(test)]
+pub(crate) fn open_readers_high_water() -> usize {
+    OPEN_READERS_HIGH_WATER.get()
+}
+
+#[cfg(test)]
+#[inline]
+pub(super) fn note_open_readers(count: usize) {
+    OPEN_READERS_HIGH_WATER.set(OPEN_READERS_HIGH_WATER.get().max(count));
+}
+
 #[expect(clippy::too_many_arguments, reason = "internal scorer with ACL pushdown and facets")]
 pub(super) fn search_l1_match_all(
     seg: &MmapSegment,
@@ -81,6 +101,14 @@ pub(super) fn search_l1_match_all(
             if live > max_matches {
                 return (Vec::new(), live);
             }
+            if let Some(slot) = facet_bm_out {
+                *slot = Some(if live == 0 {
+                    RoaringBitmap::new()
+                } else {
+                    live_range_bitmap(docs.clone(), tombstones, ticks)
+                });
+            }
+            return match_range(seg, sort_by, docs, tombstones, limit, ticks);
         }
         if let Some(slot) = facet_bm_out {
             let mut matched = doc_range(docs.clone());
@@ -91,19 +119,97 @@ pub(super) fn search_l1_match_all(
         }
         return match_range(seg, sort_by, docs, tombstones, limit, ticks);
     };
+    if max_matches != u64::MAX {
+        if tombstones.is_empty() {
+            let total = bm.len();
+            if total > max_matches {
+                return (Vec::new(), total);
+            }
+            let out = select_sorted_docs(seg, bm, None, sort_by, limit, ticks);
+            if let Some(slot) = facet_bm_out {
+                #[cfg(test)]
+                super::filter::note_collector_len(total as usize);
+                *slot = Some(bm.clone());
+            }
+            return (out, total);
+        }
+        let min_live = bm.len().saturating_sub(tombstones.len());
+        if min_live > max_matches {
+            return (Vec::new(), min_live);
+        }
+        let mut matched = RoaringBitmap::new();
+        let mut total = 0u64;
+        for (steps, d) in bm.iter().enumerate() {
+            ticks.turn(steps);
+            if !tombstones.contains(d) {
+                total += 1;
+                if total > max_matches {
+                    #[cfg(test)]
+                    super::filter::note_collector_len(matched.len() as usize);
+                    return (Vec::new(), total);
+                }
+                matched.insert(d);
+            }
+        }
+        #[cfg(test)]
+        super::filter::note_collector_len(matched.len() as usize);
+        let out = select_sorted_docs(seg, &matched, None, sort_by, limit, ticks);
+        if let Some(slot) = facet_bm_out {
+            *slot = Some(matched);
+        }
+        return (out, total);
+    }
     let mut matched = bm.clone();
     if !tombstones.is_empty() {
         matched -= tombstones.to_roaring().as_ref();
     }
     let total = matched.len();
-    if total > max_matches {
-        return (Vec::new(), total);
-    }
     let out = select_sorted_docs(seg, &matched, None, sort_by, limit, ticks);
     if let Some(slot) = facet_bm_out {
         *slot = Some(matched);
     }
     (out, total)
+}
+
+/// Builds a bitmap of surviving live doc IDs in `docs` directly from the gaps between sorted
+/// tombstones, without materializing the full range bitmap first.
+fn live_range_bitmap(
+    Range { start: lo, end: hi_excl }: Range<u32>,
+    tombstones: &SegmentTombstones,
+    ticks: &Ticks<'_>,
+) -> RoaringBitmap {
+    let mut matched = RoaringBitmap::new();
+    if lo >= hi_excl {
+        return matched;
+    }
+    if tombstones.is_empty() {
+        matched.insert_range(lo..hi_excl);
+        #[cfg(test)]
+        super::filter::note_collector_len(matched.len() as usize);
+        return matched;
+    }
+    let mut cursor = lo;
+    let mut steps = 0usize;
+    tombstones.for_each_sorted(|td| {
+        steps += 1;
+        ticks.turn(steps);
+        if td >= hi_excl {
+            return false;
+        }
+        if td >= cursor {
+            if td > cursor {
+                matched.insert_range(cursor..td);
+            }
+            cursor = td.saturating_add(1);
+        }
+        true
+    });
+    if cursor < hi_excl {
+        matched.insert_range(cursor..hi_excl);
+    }
+    #[cfg(test)]
+    super::filter::note_collector_len(matched.len() as usize);
+    matched
 }
 
 fn live_in_range(
@@ -824,10 +930,20 @@ pub(super) fn search_l1_terms_general(
         }
 
         let mut wide = SegmentScores::if_smaller_capped(seg, need_cnt, 0, start.max_matches);
-        let mut lists: Vec<_> =
-            if wide.is_some() { Vec::new() } else { metas.iter().filter_map(open).collect() };
+        let stream_wide =
+            wide.is_none() && start.max_matches != u64::MAX && need_cnt > GROUPED_READER_BATCH;
+        let mut lists: Vec<_> = if wide.is_some() || stream_wide {
+            Vec::new()
+        } else {
+            let v: Vec<_> = metas.iter().filter_map(open).collect();
+            #[cfg(test)]
+            note_open_readers(v.len());
+            v
+        };
         if let Some(scores) = &mut wide {
             for mut list in metas.iter().filter_map(open) {
+                #[cfg(test)]
+                note_open_readers(1);
                 start.ticks.tick_list(list.0.documents());
                 scan!(&mut list, hi_bound, false, |d, sc, _| {
                     *scores.slot(d) += sc;
@@ -848,6 +964,91 @@ pub(super) fn search_l1_terms_general(
             });
             if total > start.max_matches {
                 return (Vec::new(), total);
+            }
+        } else if stream_wide {
+            // Keep only compact per-list next-doc positions and reopen one posting reader at a
+            // time per window so grouped wide queries never hold > `GROUPED_READER_BATCH` readers.
+            let lo = bounds.map_or(0, |(lo, _)| lo);
+            let mut next_doc: Vec<u32> = metas
+                .iter()
+                .map(|sm| {
+                    let active_sm = if use_title_index {
+                        let Some(in_titles) = sm.in_titles(seg) else {
+                            return u32::MAX;
+                        };
+                        in_titles
+                    } else {
+                        *sm
+                    };
+                    if active_sm.meta.is_pulsed() {
+                        let d = active_sm.meta.pulsed_doc();
+                        if d >= lo && d <= hi_bound {
+                            d
+                        } else {
+                            u32::MAX
+                        }
+                    } else {
+                        lo
+                    }
+                })
+                .collect();
+            let mut window = ScoreWindow::default();
+            while let Some(base) = ScoreWindow::next_base(next_doc.iter().copied(), hi_bound) {
+                start.ticks.tick(WINDOW_STEPS);
+                let last = hi_bound.min(base + WINDOW_LAST);
+                for (&sm, next) in metas.iter().zip(&mut next_doc) {
+                    if *next > last {
+                        continue;
+                    }
+                    start.ticks.tick(1);
+                    let (postings_ref, positions_ref, active_sm) = if use_title_index {
+                        let Some(in_titles) = sm.in_titles(seg) else {
+                            *next = u32::MAX;
+                            continue;
+                        };
+                        (&seg.title_postings, &seg.title_positions, in_titles)
+                    } else {
+                        (&seg.postings, &seg.positions, sm)
+                    };
+                    #[cfg(test)]
+                    note_open_readers(1);
+                    let mut cursor = PostingCursor::new(postings_ref, active_sm);
+                    cursor.advance_to(bp, *next);
+                    let mut list = (cursor, positions_ref, DecodedPosBlock::default(), f32::MAX);
+                    scan!(&mut list, last, false, |d: u32, sc, qtf| {
+                        window.add((d - base) as usize, sc, qtf);
+                        ControlFlow::Continue(())
+                    });
+                    *next = if list.0.exhausted || list.0.current_doc() > hi_bound {
+                        u32::MAX
+                    } else {
+                        list.0.current_doc()
+                    };
+                }
+                if window
+                    .try_drain(|slot, sc, matched, flags| {
+                        total += 1;
+                        if total > start.max_matches {
+                            return ControlFlow::Break(());
+                        }
+                        let d = base + slot;
+                        if need_bm {
+                            matched_bm.insert(d);
+                        }
+                        let all = matched as usize == need_cnt;
+                        if boosted && all {
+                            found.push((d, sc, u32::from(flags)));
+                            #[cfg(test)]
+                            PROX_FOUND_HIGH_WATER.set(PROX_FOUND_HIGH_WATER.get().max(found.len()));
+                        } else if relevance {
+                            push_top_k(&mut heap, &mut threshold, limit, d, sc, None, all);
+                        }
+                        ControlFlow::Continue(())
+                    })
+                    .is_break()
+                {
+                    return (Vec::new(), total);
+                }
             }
         } else if let [list] = &mut lists[..] {
             let all = need_cnt == 1;
@@ -1054,12 +1255,16 @@ pub(super) fn search_l1_groups_and(
     // segment.
     let list_count = groups.iter().map(Vec::len).sum();
     let wide = SegmentScores::if_smaller_capped(seg, list_count, size_of::<u128>(), max_matches);
+    let stream_wide =
+        wide.is_none() && max_matches != u64::MAX && list_count > GROUPED_READER_BATCH;
     let mut lists: Vec<Vec<(PostingCursor<'_>, DecodedPosBlock)>> = Vec::new();
     if let Some(mut group) = wide {
         let mut sums = vec![0u128; seg.meta.doc_count as usize];
         let mut kept: Vec<u64> = Vec::new();
         for (step, &g) in order.iter().enumerate() {
             for (mut c, mut pos_cache) in groups[g].iter().map(open) {
+                #[cfg(test)]
+                note_open_readers(1);
                 ticks.tick_list(c.documents());
                 let mut d = c.advance_to(bp, from);
                 let mut stop = Ticks::stretch(c.documents(), d, hi_bound);
@@ -1110,8 +1315,120 @@ pub(super) fn search_l1_groups_and(
                 }
             }
         }
+    } else if stream_wide {
+        // Grouped wide group-AND: track only 4 bytes (`next_doc`) per list and reopen one reader at
+        // a time per window so simultaneously open readers stay bounded by 1.
+        let mut next_docs: Vec<Vec<u32>> = order
+            .iter()
+            .map(|&g| {
+                groups[g]
+                    .iter()
+                    .map(|sm| {
+                        if sm.meta.is_pulsed() {
+                            let d = sm.meta.pulsed_doc();
+                            if d >= from && d <= hi_bound {
+                                d
+                            } else {
+                                u32::MAX
+                            }
+                        } else {
+                            from
+                        }
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut window = ScoreWindow::default();
+        let mut sums = vec![0u128; WINDOW];
+        let mut kept = SlotSet::default();
+        'stream_windows: loop {
+            for nexts in &next_docs {
+                let next = nexts.iter().copied().min().unwrap_or(u32::MAX);
+                if next == u32::MAX || next > hi_bound {
+                    break 'stream_windows;
+                }
+                from = from.max(next);
+            }
+            let base = from & !WINDOW_LAST;
+            let last = hi_bound.min(base + WINDOW_LAST);
+            for (step, &g) in order.iter().enumerate() {
+                ticks.tick(WINDOW_STEPS);
+                if step > 0 && kept.is_empty() {
+                    break;
+                }
+                for (&sm, next) in groups[g].iter().zip(&mut next_docs[step]) {
+                    if *next > last {
+                        continue;
+                    }
+                    ticks.tick(1);
+                    #[cfg(test)]
+                    note_open_readers(1);
+                    let mut c = PostingCursor::new(postings, sm);
+                    let mut pos_cache = DecodedPosBlock::default();
+                    let mut d = c.advance_to(bp, (*next).max(from));
+                    while !c.exhausted && d <= last {
+                        let slot = (d - base) as usize;
+                        let candidate = if step == 0 {
+                            doc_passes_filter(
+                                d,
+                                filter_bm,
+                                filter_range,
+                                has_tombstones,
+                                tombstones,
+                            )
+                        } else {
+                            kept.has(slot)
+                        };
+                        if candidate {
+                            if let Some(sc) = group_word_score(
+                                seg,
+                                bp,
+                                &mut c,
+                                (&mut pos_cache, &mut pos_vec),
+                                field_mask,
+                                fw_sanitized,
+                                ticks,
+                            ) {
+                                window.raise(slot, sc);
+                            }
+                            d = c.next_doc(bp);
+                        } else if step == 0 {
+                            d = c.next_doc(bp);
+                        } else {
+                            match kept.first_from(slot + 1) {
+                                Some(next_slot) => d = c.advance_to(bp, base + next_slot as u32),
+                                None => break,
+                            }
+                        }
+                    }
+                    *next = if c.exhausted || d > hi_bound {
+                        u32::MAX
+                    } else {
+                        d.max(last.saturating_add(1))
+                    };
+                }
+                kept = window.seen;
+                window.drain(|slot, score, _, _| {
+                    let sum = &mut sums[slot as usize];
+                    *sum = whole_score(score) + if step == 0 { 0 } else { *sum };
+                });
+            }
+            let mut slot = kept.first_from(0);
+            while let Some(at) = slot {
+                slot = kept.first_from(at + 1);
+                if !hit(base + at as u32, sums[at]) {
+                    return (Vec::new(), total_hits);
+                }
+            }
+            if last == hi_bound {
+                break;
+            }
+            from = last + 1;
+        }
     } else {
         lists = order.iter().map(|&g| groups[g].iter().map(open).collect()).collect();
+        #[cfg(test)]
+        note_open_readers(list_count);
     }
     let mut window = ScoreWindow::default();
     let mut sums = vec![0u128; WINDOW];
@@ -3621,6 +3938,8 @@ pub(super) fn search_or_exact(
 
     if let Some(mut all) = SegmentScores::if_smaller_capped(seg, total_terms, 0, max_matches) {
         for sm in metas {
+            #[cfg(test)]
+            note_open_readers(1);
             ticks.tick_list(sm.meta.df);
             let mut list = open(sm);
             loop {
@@ -3653,8 +3972,94 @@ pub(super) fn search_or_exact(
         return (heap.into_sorted(ticks), total_hits);
     }
 
+    if max_matches != u64::MAX && total_terms > GROUPED_READER_BATCH {
+        // Grouped wide OR (> `GROUPED_READER_BATCH` terms): keep only 4 bytes (`next_doc`) per
+        // term and open one `PostingCursor` at a time per window.
+        let lo = bounds.map_or(0, |(lo, _)| lo);
+        let mut next_doc: Vec<u32> = metas
+            .iter()
+            .map(|sm| {
+                if sm.meta.is_pulsed() {
+                    let d = sm.meta.pulsed_doc();
+                    if d >= lo && d <= hi_bound {
+                        d
+                    } else {
+                        u32::MAX
+                    }
+                } else {
+                    lo
+                }
+            })
+            .collect();
+        let mut window = ScoreWindow::default();
+        while let Some(base) = ScoreWindow::next_base(next_doc.iter().copied(), hi_bound) {
+            let last = hi_bound.min(base + WINDOW_LAST);
+            ticks.tick(WINDOW_STEPS);
+            for (&sm, next) in metas.iter().zip(&mut next_doc) {
+                if *next > last {
+                    continue;
+                }
+                ticks.tick(1);
+                if sm.meta.is_pulsed() {
+                    let d = *next;
+                    if doc_passes_filter(d, filter_bm, filter_range, has_tombstones, tombstones) {
+                        let qtf = sm.meta.pulsed_tf()
+                            | Typed::new(&seg.postings, sm.meta, sm.typed).of(0, 0);
+                        if field_mask == FieldMask::All || (qtf & 1) != 0 {
+                            window.add(
+                                (d - base) as usize,
+                                bm25f_score_from_qtf(sm.term_idf, qtf),
+                                qtf,
+                            );
+                        }
+                    }
+                    *next = u32::MAX;
+                    continue;
+                }
+                #[cfg(test)]
+                note_open_readers(1);
+                let mut c = PostingCursor::new(&seg.postings, sm);
+                c.advance_to(bp, *next);
+                scan!(&mut c, last, |d: u32, score, qtf| {
+                    window.add((d - base) as usize, score, qtf);
+                });
+                *next = if c.exhausted || c.current_doc() > hi_bound {
+                    u32::MAX
+                } else {
+                    c.current_doc()
+                };
+            }
+            if window
+                .try_drain(|slot, score, matched, _| {
+                    total_hits += 1;
+                    if total_hits > max_matches {
+                        return ControlFlow::Break(());
+                    }
+                    if let Some(ref mut acc) = facet_acc {
+                        acc.insert(base + slot);
+                    }
+                    if heap.len() < limit || score > threshold {
+                        let all = matched as usize == total_terms;
+                        let d = base + slot;
+                        push_top_k(&mut heap, &mut threshold, limit, d, score, None, all);
+                    }
+                    ControlFlow::Continue(())
+                })
+                .is_break()
+            {
+                return (Vec::new(), total_hits);
+            }
+        }
+        if let (Some(slot), Some(bm)) = (facet_bm_out.as_deref_mut(), facet_acc) {
+            *slot = Some(bm.into_bitmap());
+        }
+        return (heap.into_sorted(ticks), total_hits);
+    }
+
     let mut cursors: Vec<PostingCursor<'_>> =
         metas.iter().map(open).filter(|c| !c.exhausted && c.current_doc() <= hi_bound).collect();
+    #[cfg(test)]
+    note_open_readers(cursors.len());
     let mut window = ScoreWindow::default();
     while let Some(base) =
         ScoreWindow::next_base(cursors.iter().map(PostingCursor::current_doc), hi_bound)

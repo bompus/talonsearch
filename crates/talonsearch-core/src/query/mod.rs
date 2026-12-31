@@ -595,6 +595,8 @@ pub(crate) struct Part<'a> {
     similar: Option<&'a near::Near>,
     /// The same words in full.
     similar_words: &'a [SimilarWords],
+    /// Avoid decoding cold `roaring.bin` files during tie-breaking canonical-key lookups.
+    avoid_cold_roaring: bool,
 }
 
 impl<'a> Part<'a> {
@@ -616,7 +618,12 @@ impl<'a> Part<'a> {
             clock,
             similar: None,
             similar_words: &[],
+            avoid_cold_roaring: false,
         }
+    }
+
+    pub(crate) const fn without_cold_roaring(self) -> Self {
+        Self { avoid_cold_roaring: true, ..self }
     }
 
     pub(crate) const fn with_id_key(self, id_key: Option<crate::id_key::IdKey>) -> Self {
@@ -699,7 +706,7 @@ impl<'a> Part<'a> {
         if h.seg_idx == usize::MAX {
             (self.keys_in_memory(std::slice::from_ref(h))[0], 0)
         } else {
-            self.segments[h.seg_idx].canonical_key(h.internal_doc)
+            self.segments[h.seg_idx].canonical_key_with(h.internal_doc, !self.avoid_cold_roaring)
         }
     }
 }
@@ -1027,6 +1034,7 @@ fn execute_grouped_single(
     wants_own: bool,
     recorder: Option<Recorder>,
 ) -> io::Result<SearchResponse> {
+    let part = part.without_cold_roaring();
     let budget = GroupBudget::new(MOST_GROUP_CANDIDATES);
     let grouped_cap = MOST_GROUP_CANDIDATES + 1;
     let (ranked, counts, mut collapsed) = if wants_own {

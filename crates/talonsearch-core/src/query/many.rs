@@ -526,6 +526,13 @@ pub(super) fn search(
         || !req.filter.is_empty()
         || matches!(req.query, QueryKind::MatchAll);
     let is_grouped = req.group_by.is_some();
+    let grouped_parts: Vec<Part<'_>>;
+    let parts = if is_grouped {
+        grouped_parts = parts.iter().map(|p| p.without_cold_roaring()).collect();
+        grouped_parts.as_slice()
+    } else {
+        parts
+    };
     let budget = is_grouped.then(|| GroupBudget::new(MOST_GROUP_CANDIDATES));
     let fetch_limit = limit.saturating_add(offset);
     // Run grouped multi-index ranking sequentially against one shared `GroupBudget` so total
