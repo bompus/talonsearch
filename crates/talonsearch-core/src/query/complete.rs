@@ -1175,7 +1175,6 @@ fn complete_cjk(
                 }
             }
         }
-        #[cfg(not(target_family = "wasm"))]
         for (seg, deleted) in part.segments.iter().zip(part.tombstones) {
             let mut metas: Vec<TermMeta> = Vec::with_capacity(bigrams.len());
             let mut all_present = true;

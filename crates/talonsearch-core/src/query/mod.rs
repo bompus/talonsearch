@@ -813,6 +813,51 @@ pub(super) fn demote_dead_prefer_exact_prefixes(
             }
         }
     }
+    #[cold]
+    #[inline(never)]
+    fn cjk_compound_prefix_is_live(
+        parts: &[Part<'_>],
+        schema: &IndexSchema,
+        prefix: &str,
+        field_mask: FieldMask,
+        filter: &FilterSpec,
+    ) -> bool {
+        let probe_matches = |query: QueryKind| -> bool {
+            let probe = SearchRequest {
+                query,
+                filter: filter.clone(),
+                limit: 1,
+                offset: 0,
+                need_exact_total: false,
+                enable_proximity_boost: false,
+                allow_typos: false,
+                suggest_spelling: false,
+                ..SearchRequest::default()
+            };
+            if probe.check_size().is_err() {
+                return true;
+            }
+            search_parts(parts, schema, &probe, false, false)
+                .map_or(true, |resp| !resp.hits.is_empty())
+        };
+        let phrase = crate::combined::cjk_compound_phrase_open(prefix, field_mask, false, true);
+        if probe_matches(phrase) {
+            return true;
+        }
+        // Keep the prefix intact if demoting to `Terms` would match separated bigrams and broaden
+        // a zero-hit compound prefix under `suggest_spelling` / `allow_typos`.
+        let bigrams: Vec<String> =
+            crate::analyzer::words(prefix).map(crate::analyzer::as_typed).collect();
+        if bigrams.is_empty() {
+            return false;
+        }
+        probe_matches(QueryKind::Terms {
+            terms: bigrams,
+            require_all: true,
+            field_mask,
+            highlight: false,
+        })
+    }
     fn rewrite(
         query: &mut QueryKind,
         parts: &[Part<'_>],
@@ -825,11 +870,18 @@ pub(super) fn demote_dead_prefer_exact_prefixes(
                 let live = if compound {
                     let low = lowercase(prefix);
                     schema.synonyms.has_compound_in_group(&low)
-                        || crate::combined::split_mixed_prefix_tail(prefix).is_some_and(
-                            |(_, tail)| {
+                        || match crate::combined::split_mixed_prefix_tail(prefix) {
+                            Some((_, tail)) => {
                                 expand::has_prefix_match(parts, schema, tail, *field_mask, filter)
-                            },
-                        )
+                            }
+                            None => cjk_compound_prefix_is_live(
+                                parts,
+                                schema,
+                                prefix,
+                                *field_mask,
+                                filter,
+                            ),
+                        }
                 } else {
                     expand::has_prefix_match(parts, schema, prefix, *field_mask, filter)
                 };

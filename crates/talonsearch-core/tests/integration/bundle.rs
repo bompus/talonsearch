@@ -1250,3 +1250,80 @@ fn long_lived_reader_refuses_bundle_when_published_wal_becomes_unreadable() {
     assert!(loaded.get_doc(1).unwrap().is_some());
     assert!(loaded.get_doc(2).unwrap().is_none());
 }
+
+#[test]
+fn cjk_complete_and_fuzzy_work_from_read_only_bundle() {
+    use talonsearch_core::{CompleteRequest, ParsedSearchRequest, QueryKind, SearchRequest};
+
+    let dir = TempDir::of("bundle", "cjk_complete_and_fuzzy", true);
+    let src = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+    src.upsert_batch_live(vec![
+        DocInput {
+            id: 1,
+            title: "東京駅".into(),
+            body: "東京駅 ガイド".into(),
+            ..DocInput::default()
+        },
+        DocInput {
+            id: 2,
+            title: "東x京".into(),
+            body: "東x京 ガイド".into(),
+            ..DocInput::default()
+        },
+        DocInput {
+            id: 3,
+            title: "東 x 京".into(),
+            body: "東 x 京 ガイド".into(),
+            ..DocInput::default()
+        },
+        DocInput {
+            id: 4, title: "大阪".into(), body: "大阪 ガイド".into(), ..DocInput::default()
+        },
+    ])
+    .unwrap();
+
+    let mut bytes = Vec::new();
+    src.write_bundle(&mut bytes).unwrap();
+    let bundle = TalonEngine::from_bundle(bytes).unwrap();
+
+    // CJK completion reads compacted segments in the bundle.
+    let completions = bundle.complete(&CompleteRequest::new("東京")).unwrap().completions;
+    assert_eq!(completions, ["東京駅"]);
+
+    // 2-character CJK fuzzy query (`東京~1`) finds both exact `東京駅` and 1-byte insertion `東x京`
+    // while excluding spaced `東 x 京`, across ranked and ID searches.
+    let req_d1 =
+        ParsedSearchRequest {
+            query: "東京~1".into(), limit: 10, ..ParsedSearchRequest::default()
+        }
+        .into_search_request(bundle.mapper())
+        .unwrap();
+    let mut ranked: Vec<u64> =
+        bundle.search(&req_d1).unwrap().hits.into_iter().map(|h| h.id).collect();
+    ranked.sort_unstable();
+    assert_eq!(ranked, [1, 2]);
+
+    let mut ids = Vec::new();
+    let mut reader = bundle.search_ids(&req_d1, None).unwrap();
+    while reader.left() > 0 {
+        reader.read_numbers(&mut ids);
+    }
+    ids.sort_unstable();
+    assert_eq!(ids, [1, 2]);
+
+    // Distance 0 excludes `東x京`.
+    let req_d0 = SearchRequest {
+        query: QueryKind::Fuzzy {
+            term: "東京".into(),
+            max_dist: 0,
+            field_mask: talonsearch_core::FieldMask::All,
+            highlight: false,
+        },
+        limit: 10,
+        ..SearchRequest::default()
+    };
+    let mut ranked0: Vec<u64> =
+        bundle.search(&req_d0).unwrap().hits.into_iter().map(|h| h.id).collect();
+    ranked0.sort_unstable();
+    assert_eq!(ranked0, [1]);
+}

@@ -480,7 +480,7 @@ pub(crate) fn needs_cjk_fuzzy_plan(term: &str, max_dist: u8) -> bool {
     is_cjk_compound(term) || (max_dist > 0 && words(term).next().is_some_and(is_cjk_bigram))
 }
 
-fn cjk_compound_phrase_open(
+pub(crate) fn cjk_compound_phrase_open(
     text: &str,
     field_mask: FieldMask,
     want_open_start: bool,
