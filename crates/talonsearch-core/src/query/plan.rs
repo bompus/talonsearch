@@ -155,16 +155,9 @@ fn patterns_in(query: &QueryKind, out: &mut Vec<(Asked, FieldMask)>) {
                     .map(|n| (Asked::Inside(n), fields)),
             );
         }
+        QueryKind::Fuzzy { term, max_dist, .. } if needs_cjk_fuzzy_plan(term, *max_dist) => {}
         QueryKind::Fuzzy { term, max_dist, .. } => {
-            let lower = lowercase(term);
-            let d = (*max_dist).min(2);
-            if needs_cjk_fuzzy_plan(&lower, d) && d > 0 && (d == 1 || lower.len() <= 63) {
-                for (tok, _) in words_with_cont(&lower) {
-                    out.push((Asked::Typo(tok.to_owned(), d), fields));
-                }
-            } else {
-                out.push((Asked::Typo(lower, *max_dist), fields));
-            }
+            out.push((Asked::Typo(lowercase(term), *max_dist), fields));
         }
         QueryKind::Combined { all, any, none, prefer, .. } => {
             for part in all.iter().chain(any).chain(none).chain(prefer) {
@@ -252,6 +245,10 @@ fn compute_fuzzy_compound_slots(
 ) -> Vec<Vec<Vec<String>>> {
     const MAX_CJK_DFS_STEPS: usize = 65_536;
     const MAX_CJK_CHAINS: usize = 512;
+    const MAX_FUZZY_VARIANTS: usize = 512;
+    const MAX_FUZZY_PARTS: usize = 512;
+    const MAX_FUZZY_TOTAL_SLOTS: usize = 4_096;
+    const MAX_COMBINE_VISITS: usize = 4_096;
 
     type InternalEdge<'a> = (&'a str, &'a str, u8);
     type InternalMap<'a> = KeyedMap<&'a str, Vec<InternalEdge<'a>>>;
@@ -282,6 +279,54 @@ fn compute_fuzzy_compound_slots(
         out
     }
 
+    struct FuzzyBudget<'a> {
+        query_text: &'a str,
+        ticks: &'a Ticks<'a>,
+        dfs_steps: usize,
+        cjk_chains: usize,
+        combine_visits: usize,
+        total_slots: usize,
+    }
+
+    impl FuzzyBudget<'_> {
+        #[cold]
+        fn stop_words(&self) -> ! {
+            stop(Stopped::Words(self.query_text.to_owned()).into())
+        }
+
+        fn take_dfs_step(&mut self) {
+            self.dfs_steps += 1;
+            self.ticks.tick(1);
+            if self.dfs_steps > MAX_CJK_DFS_STEPS {
+                self.stop_words();
+            }
+        }
+
+        fn take_cjk_chain(&mut self) {
+            if self.cjk_chains >= MAX_CJK_CHAINS {
+                self.stop_words();
+            }
+            self.cjk_chains += 1;
+        }
+
+        fn take_combine_visit(&mut self) {
+            self.combine_visits += 1;
+            self.ticks.tick(1);
+            if self.combine_visits > MAX_COMBINE_VISITS {
+                self.stop_words();
+            }
+        }
+
+        fn take_part(&mut self, part_count: usize, slots: usize) {
+            if part_count >= MAX_FUZZY_PARTS
+                || self.total_slots.saturating_add(slots) > MAX_FUZZY_TOTAL_SLOTS
+            {
+                self.stop_words();
+            }
+            self.total_slots += slots;
+        }
+    }
+
     #[expect(clippy::too_many_arguments, reason = "bounded DFS over internal CJK overlap clusters")]
     fn cjk_spine_dfs<'a>(
         depth: usize,
@@ -291,11 +336,8 @@ fn compute_fuzzy_compound_slots(
         left_buckets: &[Vec<String>; 3],
         internal: &[InternalMap<'a>],
         right_by_mid: &KeyedMap<&'a str, [Vec<String>; 3]>,
-        query_text: &str,
-        ticks: &Ticks<'_>,
-        steps: &mut usize,
+        budget: &mut FuzzyBudget<'_>,
         mid_stems: &mut Vec<String>,
-        emitted: &mut usize,
         by_cost: &mut [Vec<RunOption>],
     ) {
         if depth == internal.len() {
@@ -313,10 +355,7 @@ fn compute_fuzzy_compound_slots(
                     if right_stems.is_empty() {
                         continue;
                     }
-                    if *emitted >= MAX_CJK_CHAINS {
-                        stop(Stopped::Words(query_text.to_owned()).into());
-                    }
-                    *emitted += 1;
+                    budget.take_cjk_chain();
                     let mut slots = Vec::with_capacity(mid_stems.len() + 2);
                     slots.push(left_stems.clone());
                     for stem in mid_stems.iter() {
@@ -335,11 +374,7 @@ fn compute_fuzzy_compound_slots(
             return;
         };
         for &(next_mid, stem, edge_cost) in edges {
-            *steps += 1;
-            ticks.tick(1);
-            if *steps > MAX_CJK_DFS_STEPS {
-                stop(Stopped::Words(query_text.to_owned()).into());
-            }
+            budget.take_dfs_step();
             if spine_cost + edge_cost > rem_d {
                 continue;
             }
@@ -352,11 +387,8 @@ fn compute_fuzzy_compound_slots(
                 left_buckets,
                 internal,
                 right_by_mid,
-                query_text,
-                ticks,
-                steps,
+                budget,
                 mid_stems,
-                emitted,
                 by_cost,
             );
             mid_stems.pop();
@@ -365,21 +397,23 @@ fn compute_fuzzy_compound_slots(
 
     fn combine_runs(
         idx: usize,
-        budget: u8,
+        rem_cost: u8,
         per_run: &[Vec<Vec<RunOption>>],
+        budget: &mut FuzzyBudget<'_>,
         chosen: &mut Vec<RunOption>,
-        emit: &mut impl FnMut(&[RunOption]),
+        emit: &mut impl FnMut(&[RunOption], &mut FuzzyBudget<'_>),
     ) {
+        budget.take_combine_visit();
         if idx == per_run.len() {
-            if budget == 0 {
-                emit(chosen);
+            if rem_cost == 0 {
+                emit(chosen, budget);
             }
             return;
         }
-        for cost in 0..=budget {
+        for cost in 0..=rem_cost {
             for opt in &per_run[idx][usize::from(cost)] {
                 chosen.push(opt.clone());
-                combine_runs(idx + 1, budget - cost, per_run, chosen, emit);
+                combine_runs(idx + 1, rem_cost - cost, per_run, budget, chosen, emit);
                 chosen.pop();
             }
         }
@@ -391,7 +425,7 @@ fn compute_fuzzy_compound_slots(
         return Vec::new();
     }
     let d = max_dist.min(2);
-    if d == 0 || (d == 2 && lower.len() > 63) {
+    if d == 0 {
         let exact = toks.iter().map(|&(t, _)| vec![analyzer.stem_lower(t).into_owned()]).collect();
         return vec![exact];
     }
@@ -442,6 +476,7 @@ fn compute_fuzzy_compound_slots(
     queue.push_back((base_runs, d));
 
     while let Some((runs, rem)) = queue.pop_front() {
+        ticks.tick(1);
         if best_rem.get(&runs).copied() != Some(rem) {
             continue;
         }
@@ -450,13 +485,24 @@ fn compute_fuzzy_compound_slots(
             continue;
         }
         let mut enqueue = |next: Vec<Run>, next_rem: u8| {
+            ticks.tick(1);
             let merged = merge_runs(next);
             if merged.is_empty() {
                 return;
             }
-            if best_rem.get(&merged).is_none_or(|&prev| next_rem > prev) {
-                best_rem.insert(merged.clone(), next_rem);
-                queue.push_back((merged, next_rem));
+            match best_rem.get(&merged).copied() {
+                Some(prev) if next_rem <= prev => {}
+                Some(_) => {
+                    best_rem.insert(merged.clone(), next_rem);
+                    queue.push_back((merged, next_rem));
+                }
+                None => {
+                    if best_rem.len() >= MAX_FUZZY_VARIANTS {
+                        stop(Stopped::Words(query_text.to_owned()).into());
+                    }
+                    best_rem.insert(merged.clone(), next_rem);
+                    queue.push_back((merged, next_rem));
+                }
             }
         };
 
@@ -501,6 +547,14 @@ fn compute_fuzzy_compound_slots(
 
     let mut seen_parts: KeyedSet<Vec<Vec<String>>> = KeyedSet::default();
     let mut out_parts: Vec<Vec<Vec<String>>> = Vec::new();
+    let mut budget = FuzzyBudget {
+        query_text,
+        ticks: &ticks,
+        dfs_steps: 0,
+        cjk_chains: 0,
+        combine_visits: 0,
+        total_slots: 0,
+    };
 
     for runs in variant_order {
         let Some(&rem_d) = best_rem.get(&runs) else { continue };
@@ -708,12 +762,10 @@ fn compute_fuzzy_compound_slots(
                                     a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0))
                                 });
 
-                                let mut steps = 0usize;
-                                let mut emitted = 0usize;
                                 let mut mid_stems: Vec<String> =
                                     Vec::with_capacity(m.saturating_sub(2));
                                 for (m1, d1) in m1_keys {
-                                    ticks.tick(1);
+                                    budget.ticks.tick(1);
                                     let left_buckets = &left_by_mid[m1].1;
                                     cjk_spine_dfs(
                                         0,
@@ -723,11 +775,8 @@ fn compute_fuzzy_compound_slots(
                                         left_buckets,
                                         &internal,
                                         &right_by_mid,
-                                        query_text,
-                                        &ticks,
-                                        &mut steps,
+                                        &mut budget,
                                         &mut mid_stems,
-                                        &mut emitted,
                                         &mut by_cost,
                                     );
                                 }
@@ -747,7 +796,7 @@ fn compute_fuzzy_compound_slots(
         }
 
         let mut chosen: Vec<RunOption> = Vec::with_capacity(k);
-        let mut emit = |chosen: &[RunOption]| {
+        let mut emit = |chosen: &[RunOption], budget: &mut FuzzyBudget<'_>| {
             let mut slot_keys: Vec<Vec<String>> = Vec::new();
             for opt in chosen {
                 match opt {
@@ -764,12 +813,14 @@ fn compute_fuzzy_compound_slots(
                     }
                 }
             }
-            if !slot_keys.is_empty() && seen_parts.insert(slot_keys.clone()) {
+            if !slot_keys.is_empty() && !seen_parts.contains(&slot_keys) {
+                budget.take_part(out_parts.len(), slot_keys.len());
+                seen_parts.insert(slot_keys.clone());
                 out_parts.push(slot_keys);
             }
         };
         for total_b in 0..=rem_d {
-            combine_runs(0, total_b, &per_run, &mut chosen, &mut emit);
+            combine_runs(0, total_b, &per_run, &mut budget, &mut chosen, &mut emit);
         }
     }
 

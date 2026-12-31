@@ -6770,3 +6770,62 @@ fn cjk_bigram_ending_prefer_exact_prefix_ranks_complete_compound_ahead_of_extens
         assert_eq!(ids, [2, 1], "multi 東京都 exact-end flush={flush}");
     }
 }
+
+#[test]
+fn cjk_fuzzy_compound_enforces_global_variant_and_slot_budget() {
+    // 257 distinct CJK characters -> 256 bigrams (at the `MAX_PHRASE_WORDS` limit, passes
+    // `check_size`) plus a 1-byte non-CJK token `"a"` that enables internal insertion variants.
+    let long_cjk: String = (0..257u32).map(|i| char::from_u32(0x4E00 + i).unwrap()).collect();
+    let docs = [
+        doc(1, &long_cjk, "", "a"),
+        doc(2, "東x京y駅", "", "notes"),
+        doc(3, "東京駅", "", "notes"),
+    ];
+    in_memory_and_saved("cjk_fuzzy_global_budget", &docs, |engine| {
+        for max_dist in [1u8, 2] {
+            let req = SearchRequest {
+                query: QueryKind::Fuzzy {
+                    term: long_cjk.clone(),
+                    max_dist,
+                    field_mask: FieldMask::All,
+                    highlight: false,
+                },
+                limit: 10,
+                ..SearchRequest::default()
+            };
+            req.check_size().expect("257-cluster (256-bigram) fuzzy term passes check_size");
+
+            let err = engine.search(&req).expect_err(&format!(
+                "257-cluster max_dist={max_dist} search must hit word budget"
+            ));
+            assert!(
+                talonsearch_core::is_search_too_large(&err),
+                "expected is_search_too_large for max_dist={max_dist}, got {err:?}"
+            );
+
+            let Err(id_err) = engine.search_ids(&req, None) else {
+                panic!("257-cluster max_dist={max_dist} search_ids must hit word budget");
+            };
+            assert!(
+                talonsearch_core::is_search_too_large(&id_err),
+                "expected is_search_too_large in search_ids for max_dist={max_dist}, got {id_err:?}"
+            );
+        }
+
+        // Existing short two-insertion case (`東京駅~2` -> `東x京y駅`) stays well within budget.
+        let short_req = SearchRequest {
+            query: QueryKind::Fuzzy {
+                term: "東京駅".into(),
+                max_dist: 2,
+                field_mask: FieldMask::All,
+                highlight: false,
+            },
+            limit: 10,
+            ..SearchRequest::default()
+        };
+        let mut ids: Vec<u64> =
+            engine.search(&short_req).unwrap().hits.into_iter().map(|h| h.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [2, 3], "short 3-cluster distance-2 two-insertion match");
+    });
+}
