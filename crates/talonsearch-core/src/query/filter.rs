@@ -551,7 +551,7 @@ pub(super) fn top_k_by_ext_id<I: Iterator<Item = u32>>(
     }
     if ascending {
         // Max-heap holding the `limit` smallest `(ext_id, internal_doc)` pairs.
-        let mut heap: BinaryHeap<(u64, u32)> = BinaryHeap::with_capacity(limit + 1);
+        let mut heap: BinaryHeap<(u64, u32)> = BinaryHeap::with_capacity(limit.min(4096) + 1);
         for docs in pieces {
             ticks.tick(PIECE_STEPS);
             for d in docs {
@@ -572,7 +572,7 @@ pub(super) fn top_k_by_ext_id<I: Iterator<Item = u32>>(
     } else {
         // Min-heap holding the `limit` largest `(ext_id, internal_doc)` pairs.
         let mut heap: BinaryHeap<std::cmp::Reverse<(u64, u32)>> =
-            BinaryHeap::with_capacity(limit + 1);
+            BinaryHeap::with_capacity(limit.min(4096) + 1);
         for docs in pieces {
             ticks.tick(PIECE_STEPS);
             for d in docs {

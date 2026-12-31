@@ -966,10 +966,11 @@ enum Docs {
 
 impl TopK {
     pub(super) fn new(limit: usize) -> Self {
+        let cap = limit.min(4096);
         let docs = if limit <= 64 {
-            Docs::Few(Vec::with_capacity(limit))
+            Docs::Few(Vec::with_capacity(cap))
         } else {
-            Docs::Many(BinaryHeap::with_capacity(limit))
+            Docs::Many(BinaryHeap::with_capacity(cap))
         };
         Self { docs, len: 0, last: 0 }
     }

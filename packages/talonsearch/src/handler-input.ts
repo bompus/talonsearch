@@ -1,6 +1,6 @@
 /** Reads and checks what a caller sends to a search route: query parameters and JSON bodies. */
 import { closest } from "./options.ts";
-import type { AnyDoc, DefaultOperator, Facet, Filter, QueryKind } from "./types.ts";
+import type { AnyDoc, DefaultOperator, Facet, Filter, GroupBy, QueryKind } from "./types.ts";
 
 export class BadRequestError extends Error {
   readonly code: string;
@@ -111,11 +111,21 @@ export const SWITCHES = {
   prefix_last_term: false,
 } as const;
 const EITHER_WAY = [
-  ...["q", "limit", "offset", "sort", "facets", "include_docs", "complete", "default_operator"],
+  ...[
+    "q",
+    "limit",
+    "offset",
+    "sort",
+    "facets",
+    "group_by",
+    "include_docs",
+    "complete",
+    "default_operator",
+  ],
   ...["highlight_pre", "highlight_post", "snippet_chars"],
   ...Object.keys(SWITCHES),
 ];
-export const ALLOWED_GET_PARAMS = new Set(EITHER_WAY);
+export const ALLOWED_GET_PARAMS = new Set([...EITHER_WAY, "group_limit"]);
 export const ALLOWED_POST_KEYS = new Set([
   ...EITHER_WAY,
   ...["query", "filter", "exclude_terms", "weights", "after"],
@@ -243,6 +253,83 @@ export function parseSort(raw: unknown, allowed: ReadonlySet<string>): string[] 
     }
     return by;
   });
+}
+
+const MAX_GROUP_LIMIT = 10;
+
+function parseGroupLimit(raw: unknown): number {
+  const n =
+    typeof raw === "number"
+      ? raw
+      : typeof raw === "string" && /^\d+$/.test(raw)
+        ? Number(raw)
+        : Number.NaN;
+  if (!Number.isInteger(n) || n < 1 || n > MAX_GROUP_LIMIT) {
+    throw new BadRequestError(
+      "invalid_param",
+      `invalid \`group_by.limit\`: expected integer from 1 to ${MAX_GROUP_LIMIT}`,
+    );
+  }
+  return n;
+}
+
+export function parseGroupBy(
+  raw: unknown,
+  rawLimit: string | null,
+  allowed: ReadonlySet<string>,
+): GroupBy | undefined {
+  if (raw === undefined || raw === null) {
+    if (rawLimit !== null && rawLimit !== "") {
+      throw new BadRequestError("invalid_param", "`group_limit` requires `group_by`");
+    }
+    return undefined;
+  }
+  if (typeof raw === "string") {
+    if (raw === "") {
+      throw new BadRequestError("invalid_param", "`group_by` field name must not be empty");
+    }
+    if (!allowed.has(raw)) {
+      refuseField("group by", raw, "filterFields` or `sortFields", allowed);
+    }
+    if (rawLimit !== null && rawLimit !== "") {
+      return { field: raw, limit: parseGroupLimit(rawLimit) };
+    }
+    return raw;
+  }
+  if (typeof raw === "object" && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    for (const key of Object.keys(obj)) {
+      if (key !== "field" && key !== "limit") {
+        const near = closest(key, ["field", "limit"]);
+        throw new BadRequestError(
+          "invalid_param",
+          `unknown field \`${key}\` in \`group_by\`${near ? `; did you mean \`${near}\`?` : ""}`,
+        );
+      }
+    }
+    const field = obj["field"];
+    if (typeof field !== "string" || field === "") {
+      throw new BadRequestError("invalid_param", "`group_by.field` must be a non-empty string");
+    }
+    if (!allowed.has(field)) {
+      refuseField("group by", field, "filterFields` or `sortFields", allowed);
+    }
+    const limitVal = obj["limit"];
+    if (limitVal === undefined || limitVal === null) {
+      return { field };
+    }
+    if (typeof limitVal !== "number") {
+      throw new BadRequestError(
+        "invalid_param",
+        `invalid \`group_by.limit\`: expected integer from 1 to ${MAX_GROUP_LIMIT}`,
+      );
+    }
+    return { field, limit: parseGroupLimit(limitVal) };
+  }
+  throw new BadRequestError(
+    "invalid_param",
+    "`group_by` must be a field name or `{ field, limit }`",
+  );
 }
 
 /** Refuses names that are not in `known`, and says which one may be meant. */

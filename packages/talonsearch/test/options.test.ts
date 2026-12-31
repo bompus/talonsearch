@@ -384,3 +384,53 @@ test("signal option is validated and stripped before serializing to native and H
   expect(() => index.searchIds("mug", bad)).toThrow("searchIds: `signal` must be an AbortSignal");
   expect(() => index.complete("mu", bad)).toThrow("complete: `signal` must be an AbortSignal");
 });
+
+test("group_by collapses results on native and forwards through HTTP client", async () => {
+  const gdir = fs.mkdtempSync(path.join(os.tmpdir(), "talon_group_by_opts_"));
+  const gidx = TalonNativeIndex.openOrCreate(path.join(gdir, "docs"), {
+    schema: {
+      fields: {
+        title: "title",
+        body: "text",
+        page_url: "filter",
+      },
+    },
+  });
+  try {
+    gidx.upsert([
+      { id: 1, title: "Install Guide", body: "install steps", page_url: "/install" },
+      { id: 2, title: "Install Docker", body: "install container", page_url: "/install" },
+      { id: 3, title: "FAQ", body: "install faq", page_url: "/faq" },
+    ]);
+    const res = gidx.search("install", {
+      group_by: { field: "page_url", limit: 2 },
+      include_docs: true,
+    });
+    expect(res.total_hits).toBe(2);
+    expect(res.hits).toHaveLength(2);
+    const installHit = res.hits.find((h) => h.doc?.page_url === "/install");
+    expect(installHit?.group_total).toBe(2);
+    expect(installHit?.group_hits).toHaveLength(1);
+
+    const shorthand = gidx.search("install", { group_by: "page_url" });
+    expect(shorthand.total_hits).toBe(2);
+    expect(shorthand.hits[0]?.group_hits).toBeUndefined();
+
+    expect(() => gidx.search("install", { groupBy: "page_url" } as object)).toThrow(
+      "did you mean `group_by`?",
+    );
+
+    const sent: unknown[] = [];
+    const client = new TalonHttpClient({
+      fetch: ((_url: string, init: RequestInit) => {
+        sent.push(JSON.parse(init.body as string));
+        return Promise.resolve(Response.json({ hits: [], total_hits: 0 }));
+      }) as unknown as typeof fetch,
+    });
+    await client.search("docs", "install", { group_by: { field: "page_url", limit: 2 } });
+    expect(sent).toEqual([{ q: "install", group_by: { field: "page_url", limit: 2 } }]);
+  } finally {
+    gidx.close();
+    fs.rmSync(gdir, { recursive: true, force: true });
+  }
+});

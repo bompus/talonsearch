@@ -139,9 +139,9 @@ pub use crate::clock::{
 };
 pub use crate::doc::{
     CompleteRequest, Completions, DefaultOperator, DocInput, FacetCounts, FieldMask, FieldWeights,
-    FilterSpec, NoHits, ParsedSearchRequest, PartExplain, QueryKind, ScoreExplain, SearchHit,
-    SearchProfile, SearchRequest, SearchResponse, SegmentProfile, SimilarWords, SortBy,
-    TermExplain, WordCount,
+    FilterSpec, GroupBy, GroupField, HitGroup, NoHits, ParsedSearchRequest, PartExplain, QueryKind,
+    ScoreExplain, SearchHit, SearchProfile, SearchRequest, SearchResponse, SegmentProfile,
+    SimilarWords, SortBy, TermExplain, WordCount, DEFAULT_GROUP_LIMIT, MAX_GROUP_LIMIT,
 };
 pub use crate::export::StoredDocs;
 pub use crate::fields::FieldList;
@@ -2308,41 +2308,68 @@ impl EngineCore {
         req: &SearchRequest,
         allow_first: bool,
     ) -> std::io::Result<()> {
+        Self::hydrate_private_with_groups_in(snap, hits, None, req, allow_first)
+    }
+
+    fn hydrate_private_with_groups_in(
+        snap: &EngineSnapshot,
+        hits: &mut [SearchHit],
+        mut groups: Option<&mut [HitGroup]>,
+        req: &SearchRequest,
+        allow_first: bool,
+    ) -> std::io::Result<()> {
+        struct HydrateSlot {
+            place: Option<(usize, u32)>,
+            hit: usize,
+            sub: Option<usize>,
+        }
         if hits.is_empty() || !req.include_docs {
             return Ok(());
         }
         let clock = req.clock();
         let ticks = crate::clock::Ticks::new(&clock);
-        let mut order: Vec<(Option<(usize, u32)>, usize)> = Vec::with_capacity(hits.len());
-        for (i, hit) in hits.iter().enumerate() {
-            if req.only_doc.is_some_and(|only| hit.id != only) {
-                continue;
-            }
-            let place = if snap.l0.get_doc(hit.id).is_some() {
+        let mut order: Vec<HydrateSlot> = Vec::with_capacity(hits.len());
+        let find_place = |id: u64| {
+            if snap.l0.get_doc(id).is_some() {
                 None
             } else {
-                Self::find_in_segments(snap, hit.id)
-            };
-            order.push((place, i));
+                Self::find_in_segments(snap, id)
+            }
+        };
+        for (i, hit) in hits.iter().enumerate() {
+            if req.only_doc.is_none_or(|only| hit.id == only) {
+                order.push(HydrateSlot { place: find_place(hit.id), hit: i, sub: None });
+            }
+            if let Some(group) = groups.as_deref().and_then(|g| g.get(i)) {
+                for (j, sub) in group.group_hits.iter().enumerate() {
+                    if req.only_doc.is_none_or(|only| sub.id == only) {
+                        order.push(HydrateSlot { place: find_place(sub.id), hit: i, sub: Some(j) });
+                    }
+                }
+            }
         }
         // Sort segment reads by (seg_idx, internal_id) so each zstd block is unpacked once.
-        order.sort_unstable_by_key(|&(place, _)| place);
-        for (pos, (place, i)) in order.into_iter().enumerate() {
+        order.sort_unstable_by_key(|s| s.place);
+        for (pos, slot) in order.into_iter().enumerate() {
             let is_first = allow_first && pos == 0;
             if !is_first {
                 clock.check_room();
             }
             ticks.look();
-            let hydrated = match place {
-                None => snap.l0.get_doc(hits[i].id),
+            let target = match slot.sub {
+                None => &mut hits[slot.hit],
+                Some(j) => &mut groups.as_deref_mut().unwrap()[slot.hit].group_hits[j],
+            };
+            let hydrated = match slot.place {
+                None => snap.l0.get_doc(target.id),
                 Some((seg, internal)) => Some(snap.segments[seg].get_doc_by_internal_id(internal)?),
             };
             // Never expose a primary document that no longer satisfies the caller's filter (e.g.
             // an ID concurrently reassigned to another customer between companion search and
             // primary hydration).
-            hits[i].doc =
+            target.doc =
                 hydrated.filter(|doc| req.filter.is_empty() || req.filter.matches_doc(doc));
-            clock.takes_doc(|| hits[i].doc.as_ref().map_or(0, doc::doc_text_bytes), is_first);
+            clock.takes_doc(|| target.doc.as_ref().map_or(0, doc::doc_text_bytes), is_first);
         }
         Ok(())
     }
@@ -2360,7 +2387,13 @@ impl EngineCore {
                         let mut found = priv_eng.search(&inner)?;
                         self.maybe_refresh_reader()?;
                         let s = self.snap.load();
-                        Self::hydrate_private_hits_in(&s, &mut found.hits, req, allow_first)?;
+                        Self::hydrate_private_with_groups_in(
+                            &s,
+                            &mut found.hits,
+                            found.groups.as_deref_mut().map(Vec::as_mut_slice),
+                            req,
+                            allow_first,
+                        )?;
                         found
                     } else {
                         priv_eng.search(req)?
@@ -2422,7 +2455,13 @@ impl EngineCore {
                                 &inner,
                                 keys,
                             )?;
-                            Self::hydrate_private_hits_in(&s, &mut found.hits, req, allow_first)?;
+                            Self::hydrate_private_with_groups_in(
+                                &s,
+                                &mut found.hits,
+                                found.groups.as_deref_mut().map(Vec::as_mut_slice),
+                                req,
+                                allow_first,
+                            )?;
                             found
                         } else {
                             execute_search_multi(
@@ -2464,7 +2503,13 @@ impl EngineCore {
                         let mut found = priv_eng.search_unclamped(&inner)?;
                         self.maybe_refresh_reader()?;
                         let s = self.snap.load();
-                        Self::hydrate_private_hits_in(&s, &mut found.hits, req, allow_first)?;
+                        Self::hydrate_private_with_groups_in(
+                            &s,
+                            &mut found.hits,
+                            found.groups.as_deref_mut().map(Vec::as_mut_slice),
+                            req,
+                            allow_first,
+                        )?;
                         found
                     } else {
                         priv_eng.search_unclamped(req)?

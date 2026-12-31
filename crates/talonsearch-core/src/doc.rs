@@ -12,6 +12,8 @@ use std::collections::BTreeMap;
 
 pub const MAX_SEARCH_LIMIT: usize = 1000;
 pub const MAX_SEARCH_OFFSET: usize = 10_000;
+pub const DEFAULT_GROUP_LIMIT: usize = 1;
+pub const MAX_GROUP_LIMIT: usize = 10;
 pub const MAX_COMPLETIONS: usize = 20;
 /// Words or substrings in one search, excluded words included.
 pub const MAX_QUERY_WORDS: usize = 1024;
@@ -433,6 +435,31 @@ const fn default_max_dist() -> u8 {
     1
 }
 
+/// Which field `group_by` collapses matching hits on.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum GroupField {
+    /// An own field (`filter`, `number` or `date`).
+    Own(String, crate::own::FieldKind),
+    /// The `customer` field (`tenant_id`).
+    Customer(String),
+}
+
+impl GroupField {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Own(name, _) | Self::Customer(name) => name,
+        }
+    }
+}
+
+/// Collapses matching hits by a field, keeping up to `limit` hits per distinct group.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct GroupBy {
+    pub field: GroupField,
+    /// Hits kept per group (1..=`MAX_GROUP_LIMIT`).
+    pub limit: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct SearchRequest {
     pub query: QueryKind,
@@ -450,6 +477,8 @@ pub struct SearchRequest {
     pub sort: Few<OwnSort>,
     /// Begins after a hit with these values in `sort`, which has to end with the ID.
     pub after: Few<After>,
+    /// Collapses hits by a `filter`, `number`, `date` or `customer` field. [`DocMapper::read_group_by`] makes it.
+    pub group_by: Option<Box<GroupBy>>,
     pub enable_proximity_boost: bool,
     pub include_docs: bool,
     pub highlight_pre: Option<String>,
@@ -548,6 +577,7 @@ impl Default for SearchRequest {
             facets: Few::NONE,
             sort: Few::NONE,
             after: Few::NONE,
+            group_by: None,
             enable_proximity_boost: default_proximity_boost(),
             include_docs: false,
             highlight_pre: None,
@@ -630,8 +660,29 @@ impl SearchRequest {
                 "invalid search: it has {all} words with the excluded ones; the most is {MAX_QUERY_WORDS}"
             ));
         }
+        if let Some(group_by) = self.group_by.as_deref() {
+            check_group_by_size(group_by, !self.after.is_empty())?;
+        }
         Ok(())
     }
+}
+
+#[cold]
+#[inline(never)]
+fn check_group_by_size(group_by: &GroupBy, has_after: bool) -> Result<(), String> {
+    if group_by.limit == 0 || group_by.limit > MAX_GROUP_LIMIT {
+        return Err(format!(
+            "invalid `group_by.limit`: {}; must be from 1 to {MAX_GROUP_LIMIT}",
+            group_by.limit
+        ));
+    }
+    if has_after {
+        return Err(
+            "`group_by` cannot be combined with `after`; use `offset` to paginate grouped results"
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
 /// Asks for the last word of `q` to be completed. See [`crate::EngineCore::complete`].
@@ -693,6 +744,8 @@ pub struct ParsedSearchRequest {
     pub sort: Few<OwnSort>,
     /// Begins after a hit with these values in `sort`, which has to end with the ID.
     pub after: Few<After>,
+    /// Collapses hits by a `filter`, `number`, `date` or `customer` field. [`DocMapper::read_group_by`] makes it.
+    pub group_by: Option<Box<GroupBy>>,
     pub enable_proximity_boost: bool,
     pub highlight: bool,
     pub include_docs: bool,
@@ -742,6 +795,7 @@ impl Default for ParsedSearchRequest {
             facets: Few::NONE,
             sort: Few::NONE,
             after: Few::NONE,
+            group_by: None,
             enable_proximity_boost: default_proximity_boost(),
             highlight: false,
             include_docs: false,
@@ -795,6 +849,7 @@ impl ParsedSearchRequest {
         req.facets = self.facets;
         req.sort = self.sort;
         req.after = self.after;
+        req.group_by = self.group_by;
         req.enable_proximity_boost = self.enable_proximity_boost;
         req.include_docs = self.include_docs;
         req.highlight_pre = self.highlight_pre;
@@ -856,6 +911,16 @@ pub struct PartExplain {
     /// Whether the document has it. It adds nothing to the score when the group around it does not match.
     pub matched: bool,
     pub score: f32,
+}
+
+/// Per-hit group metadata when `group_by` is set (stored parallel to [`SearchResponse::hits`]).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HitGroup {
+    /// Additional matching hits in the same group when `group_by.limit > 1`, ordered by rank.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_hits: Vec<SearchHit>,
+    /// Total number of matching documents in this group.
+    pub group_total: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -933,6 +998,11 @@ pub struct SearchResponse {
     /// Whether the search opted into `private` fields (controls `hit.doc` serialization).
     #[serde(skip)]
     pub include_private: bool,
+    /// Present only when `group_by` is set: parallel to `hits`, holding each group's extra hits
+    /// and total match count. Serialized inline on each hit object in JSON so `SearchHit` pays
+    /// zero size or drop-glue overhead on non-grouped searches.
+    #[serde(skip)]
+    pub groups: Option<Box<Vec<HitGroup>>>,
 }
 
 /// Why a search found nothing. All counts are of documents that its filter allows.

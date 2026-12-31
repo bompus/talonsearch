@@ -147,6 +147,12 @@ impl Clock {
         }
     }
 
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn stop_groups(&self, most: usize) -> ! {
+        self.end(Stopped::Groups(most));
+    }
+
     fn end(&self, stopped: Stopped) -> ! {
         if let Some(why) = self.damaged.get() {
             why.clone().stop();
@@ -405,6 +411,8 @@ pub(crate) enum Stopped {
     Time(u64),
     /// This pattern, with those before it, stands for too many words.
     Words(String),
+    /// A `group_by` search matched more candidate documents than the working-memory limit allows.
+    Groups(usize),
     /// The answer has more than so many bytes.
     Large(usize),
 }
@@ -412,6 +420,8 @@ pub(crate) enum Stopped {
 /// The words that all patterns of a search can stand for together, counted in each segment that has them.
 /// They are kept in memory, which a limit of time does not bound.
 pub(crate) const MOST_WORDS: usize = if cfg!(test) { 20_000 } else { 2_000_000 };
+/// The matched candidate documents a `group_by` search may materialize and collapse in memory.
+pub(crate) const MOST_GROUP_CANDIDATES: usize = if cfg!(test) { 20_000 } else { 250_000 };
 /// Letters of the pattern that an answer names.
 const SHOWN: usize = 60;
 
@@ -435,6 +445,10 @@ impl fmt::Display for Stopped {
                     "invalid search: its patterns stand for more than {MOST_WORDS} words, up to `{cut}{dots}`; write more letters, or fewer patterns"
                 )
             }
+            Self::Groups(most) => write!(
+                f,
+                "invalid search: `group_by` matched more than {most} documents; add a `filter` or narrower query terms"
+            ),
         }
     }
 }
@@ -445,7 +459,7 @@ impl From<Stopped> for io::Error {
     fn from(why: Stopped) -> Self {
         let kind = match why {
             Stopped::Time(_) => ErrorKind::TimedOut,
-            Stopped::Words(_) => ErrorKind::InvalidInput,
+            Stopped::Words(_) | Stopped::Groups(_) => ErrorKind::InvalidInput,
             Stopped::Large(_) => ErrorKind::FileTooLarge,
         };
         Self::new(kind, why)
@@ -466,7 +480,8 @@ pub fn is_answer_too_large(e: &io::Error) -> bool {
     matches!(stopped(e), Some(Stopped::Large(_)))
 }
 
-/// Whether a search was ended because its patterns stand for too many words.
+/// Whether a search was ended because its patterns stand for too many words or `group_by` matched
+/// more candidate documents than the working-memory limit allows.
 pub fn is_search_too_large(e: &io::Error) -> bool {
-    matches!(stopped(e), Some(Stopped::Words(_)))
+    matches!(stopped(e), Some(Stopped::Words(_) | Stopped::Groups(_)))
 }

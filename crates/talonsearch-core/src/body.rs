@@ -62,15 +62,17 @@ pub struct SearchBody {
     #[serde(default)]
     exclude_terms: Vec<String>,
     #[serde(default)]
-    weights: Asked,
+    weights: Option<Box<Asked>>,
     #[serde(default)]
     need_exact_total: bool,
     #[serde(default)]
-    facets: Asked,
+    facets: Option<Box<Asked>>,
     #[serde(default)]
-    sort: Asked,
+    sort: Option<Box<Asked>>,
     #[serde(default)]
-    after: Asked,
+    after: Option<Box<Asked>>,
+    #[serde(default)]
+    group_by: Option<Box<Asked>>,
     #[serde(default = "default_proximity_boost")]
     enable_proximity_boost: bool,
     #[serde(default)]
@@ -118,9 +120,32 @@ impl SearchBody {
         let limit = self.limit.clamp(1, MAX_SEARCH_LIMIT);
         let offset = self.offset.min(MAX_SEARCH_OFFSET);
         let filter = mapper.read_filter(self.filter)?;
-        let facets = self.facets.0.map_or(Ok(Vec::new()), |facets| mapper.read_facets(&facets))?;
-        let (sort, after) = mapper.read_order(&self.sort, &self.after, offset)?;
-        let field_weights = self.weights.0.map(|given| mapper.read_weights(&given)).transpose()?;
+        let facets = match self.facets {
+            Some(facets) => match facets.0 {
+                Some(facets) => mapper.read_facets(&facets)?,
+                None => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+        let (sort, after) = match (self.sort, self.after) {
+            (None, None) => (Vec::new(), Vec::new()),
+            (sort, after) => {
+                let none = Asked(None);
+                mapper.read_order(
+                    sort.as_deref().unwrap_or(&none),
+                    after.as_deref().unwrap_or(&none),
+                    offset,
+                )?
+            }
+        };
+        let group_by = match self.group_by {
+            Some(asked) => parse_group_by(mapper, &asked, !after.is_empty())?,
+            None => None,
+        };
+        let field_weights = match self.weights {
+            Some(weights) => weights.0.map(|given| mapper.read_weights(&given)).transpose()?,
+            None => None,
+        };
         let text_q = match (self.q, self.query) {
             (Some(_), Some(_)) => return Err("a search takes `q` or `query`, not both".to_owned()),
             (Some(q), None) | (None, Some(RawQueryField::Text(q))) => Some(q),
@@ -148,6 +173,7 @@ impl SearchBody {
                     facets: facets.into(),
                     sort: sort.into(),
                     after: after.into(),
+                    group_by,
                     enable_proximity_boost: self.enable_proximity_boost,
                     include_docs: self.include_docs,
                     highlight_pre: self.highlight_pre,
@@ -185,6 +211,7 @@ impl SearchBody {
             facets: facets.into(),
             sort: sort.into(),
             after: after.into(),
+            group_by,
             enable_proximity_boost: self.enable_proximity_boost,
             highlight: self.highlight,
             include_docs: self.include_docs,
@@ -206,6 +233,24 @@ impl SearchBody {
         }
         .into_search_request(mapper)
     }
+}
+
+#[cold]
+#[inline(never)]
+fn parse_group_by(
+    mapper: &DocMapper,
+    asked: &Asked,
+    has_after: bool,
+) -> Result<Option<Box<crate::doc::GroupBy>>, String> {
+    let Some(given) = &asked.0 else { return Ok(None) };
+    let group_by = mapper.read_group_by(given)?;
+    if has_after {
+        return Err(
+            "`group_by` cannot be combined with `after`; use `offset` to paginate grouped results"
+                .to_owned(),
+        );
+    }
+    Ok(Some(Box::new(group_by)))
 }
 
 /// The body of `POST /indexes/:name/complete`, and what the library takes for several indexes.

@@ -9,6 +9,13 @@ use crate::schema::IndexSchema;
 use crate::segment::ArenaStrMap;
 use std::io;
 
+/// The first (lowest) value of an own field for one document in memory.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum OwnFirst<'a> {
+    Text(&'a str),
+    Number(f64),
+}
+
 /// The values of some documents, a list for each field. Nothing when the index has no own fields.
 #[derive(Debug, Default)]
 pub(crate) struct Table {
@@ -70,6 +77,36 @@ impl Table {
 
     pub(crate) fn has_several(&self, field: (&str, FieldKind)) -> bool {
         self.field(field).is_some_and(|field| field.has_several)
+    }
+
+    /// The first (lowest) value of `wanted` for the document at `place`, or `None` when missing.
+    /// For multi-valued text fields, selects the lowest value in ascending text-sort order
+    /// (`lowercase`, tie-breaking by raw text bytes), matching [`super::file::FirstValueReader`].
+    pub(crate) fn first_value(
+        &self,
+        wanted: (&str, FieldKind),
+        place: usize,
+    ) -> Option<OwnFirst<'_>> {
+        let field = self.field(wanted)?;
+        let values = field.of(place);
+        let &first = values.first()?;
+        if field.kind == FieldKind::Text {
+            let mut best = field.texts.text(first as usize);
+            if values.len() > 1 {
+                let mut best_lower = crate::analyzer::lowercase(best);
+                for &v in &values[1..] {
+                    let text = field.texts.text(v as usize);
+                    let lower = crate::analyzer::lowercase(text);
+                    if lower < best_lower || (lower == best_lower && text < best) {
+                        best = text;
+                        best_lower = lower;
+                    }
+                }
+            }
+            Some(OwnFirst::Text(best))
+        } else {
+            Some(OwnFirst::Number(first))
+        }
     }
 
     /// Whether own fields decide where a document goes among equal ones.

@@ -132,27 +132,36 @@ impl<'a> SeveralIndexes<'a> {
                 let clock = req.clock();
                 let ticks = crate::clock::Ticks::new(&clock);
                 let mut hydrated = 0usize;
-                for hit in &mut found.hits {
-                    if req.only_doc.is_some_and(|only| hit.id != only) {
-                        continue;
+                let mut hydrate = |index: Option<&str>,
+                                   id: u64,
+                                   doc: &mut Option<crate::DocInput>|
+                 -> io::Result<()> {
+                    if req.only_doc.is_some_and(|only| id != only) {
+                        return Ok(());
                     }
                     let is_first = allow_first && hydrated == 0;
                     if !is_first {
                         clock.check_room();
                     }
                     ticks.look();
-                    if let Some(pos) =
-                        hit.index.as_deref().and_then(|n| self.names.iter().position(|&k| k == n))
-                    {
-                        let hydrated = crate::EngineCore::get_doc_in_snap(&primaries[pos], hit.id)?;
-                        hit.doc = hydrated
+                    if let Some(pos) = index.and_then(|n| self.names.iter().position(|&k| k == n)) {
+                        let hydrated = crate::EngineCore::get_doc_in_snap(&primaries[pos], id)?;
+                        *doc = hydrated
                             .filter(|doc| req.filter.is_empty() || req.filter.matches_doc(doc));
                     }
-                    clock.takes_doc(
-                        || hit.doc.as_ref().map_or(0, crate::doc::doc_text_bytes),
-                        is_first,
-                    );
+                    }
+                    clock
+                        .takes_doc(|| doc.as_ref().map_or(0, crate::doc::doc_text_bytes), is_first);
                     hydrated += 1;
+                    Ok(())
+                };
+                for (i, hit) in found.hits.iter_mut().enumerate() {
+                    hydrate(hit.index.as_deref(), hit.id, &mut hit.doc)?;
+                    if let Some(group) = found.groups.as_deref_mut().and_then(|g| g.get_mut(i)) {
+                        for sub in &mut group.group_hits {
+                            hydrate(sub.index.as_deref(), sub.id, &mut sub.doc)?;
+                        }
+                    }
                 }
             }
             found.include_private = req.include_private;
