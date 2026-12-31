@@ -701,7 +701,7 @@ export class TalonBrowserIndex<
     const signal = snap["signal"] as AbortSignal | null | undefined;
     // `null` is the same as none.
     const given = Object.entries(snap).filter(([, value]) => value !== null);
-    return this.#searchPrepared(searchBody({ q: query, ...Object.fromEntries(given) }, "search"), [
+    return this.#searchPrepared({ q: query, ...searchBody(Object.fromEntries(given), "search") }, [
       signal,
     ]);
   }

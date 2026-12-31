@@ -407,6 +407,48 @@ export function filterJson(
   return { json: JSON.stringify(filter), unset };
 }
 
+export type PreparedSearch = {
+  snap: Record<string, unknown>;
+  captured: { filter: Record<string, unknown>; unset: string[] } | undefined;
+};
+
+/** Snapshots options and captures `filter` once so getters are never double-read across validation and dispatch. */
+export function prepareSearchCall(opts: object | undefined, call: string): PreparedSearch {
+  const snap = snapshotOptions(opts);
+  const rawFilter = snap["filter"];
+  const captured =
+    rawFilter !== undefined && rawFilter !== null
+      ? captureSearchFilter(call, rawFilter)
+      : undefined;
+  return { snap, captured };
+}
+
+/** Builds a native JSON command from a `PreparedSearch` without re-reading caller options. */
+export function preparedCommand(
+  op: string,
+  prepared: PreparedSearch,
+  extra?: Record<string, unknown>,
+  omitNulls = false,
+): Record<string, unknown> {
+  const body = Object.create(null) as Record<string, unknown>;
+  body["op"] = op;
+  if (extra) {
+    Object.assign(body, extra);
+  }
+  for (const [k, v] of Object.entries(prepared.snap)) {
+    if ((!omitNulls || v !== null) && k !== "signal" && k !== "filter") {
+      body[k] = v;
+    }
+  }
+  if (prepared.captured) {
+    body["filter"] = prepared.captured.filter;
+    if (prepared.captured.unset.length > 0) {
+      body["unset_filters"] = prepared.captured.unset;
+    }
+  }
+  return body;
+}
+
 /**
  * A search as JSON has it. That drops a filter that is undefined, and only the index knows which of your
  * names is the customer. So it gets the names that were dropped, and refuses that one. Client-side

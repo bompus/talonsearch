@@ -1972,7 +1972,37 @@ components:
       description: |
         Map of filterable or `customer` schema field names to a scalar value, an array of values
         (OR semantics), or a `FieldFilterCondition` object (not supported on `customer` fields).
-        All field entries must hold (AND semantics).
+        All field entries must hold (AND semantics). Also supports `any` (non-empty array of nested
+        `FilterObject` branches with OR semantics) and `all` (non-empty array of nested
+        `FilterObject` branches with AND semantics) when no schema field shares that name, up to
+        4 nesting levels and 64 total branches.
+      properties:
+        any:
+          oneOf:
+            - type: array
+              minItems: 1
+              maxItems: 64
+              items:
+                $ref: "#/components/schemas/FilterObject"
+              description: Disjunctive OR across nested filter branches (when no schema field is named `any`).
+            - $ref: "#/components/schemas/FieldFilterScalar"
+            - type: array
+              items:
+                $ref: "#/components/schemas/FieldFilterScalar"
+            - $ref: "#/components/schemas/FieldFilterCondition"
+        all:
+          oneOf:
+            - type: array
+              minItems: 1
+              maxItems: 64
+              items:
+                $ref: "#/components/schemas/FilterObject"
+              description: Conjunctive AND across nested filter branches (when no schema field is named `all`).
+            - $ref: "#/components/schemas/FieldFilterScalar"
+            - type: array
+              items:
+                $ref: "#/components/schemas/FieldFilterScalar"
+            - $ref: "#/components/schemas/FieldFilterCondition"
       additionalProperties:
         oneOf:
           - $ref: "#/components/schemas/FieldFilterScalar"
