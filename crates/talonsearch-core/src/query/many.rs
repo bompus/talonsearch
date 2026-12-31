@@ -431,7 +431,7 @@ fn merge_best(
     let Some(clock) = parts.first().map(|p| p.clock) else { return Ok(()) };
     let ticks = Ticks::new(clock);
     let key = |head: &Head<'_>| {
-        *head.key.get_or_init(|| parts[head.index].canonical_key(&head.rest[0]).0)
+        *head.key.get_or_init(|| parts[head.index].canonical_key(&head.rest[0], &ticks).0)
     };
     let order = |x: &Head<'_>, y: &Head<'_>| -> Ordering {
         let (a, b) = (&x.rest[0], &y.rest[0]);
@@ -528,7 +528,7 @@ pub(super) fn search(
     let is_grouped = req.group_by.is_some();
     let grouped_parts: Vec<Part<'_>>;
     let parts = if is_grouped {
-        grouped_parts = parts.iter().map(|p| p.without_cold_roaring()).collect();
+        grouped_parts = parts.iter().map(|p| p.for_grouped()).collect();
         grouped_parts.as_slice()
     } else {
         parts

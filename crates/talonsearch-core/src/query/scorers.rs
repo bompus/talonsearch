@@ -543,7 +543,7 @@ pub(super) fn search_l1_terms_general(
         && field_weights.is_none()
         && !(require_all && metas.len() >= 2)
     {
-        if start.max_matches != u64::MAX {
+        if start.max_matches != u64::MAX || start.bounded_readers {
             let matched = match docs_with_any_capped(
                 seg,
                 &seg.postings,
@@ -959,9 +959,16 @@ pub(super) fn search_l1_terms_general(
             };
         }
 
-        let mut wide = SegmentScores::if_smaller_capped(seg, need_cnt, 0, start.max_matches);
-        let stream_wide =
-            wide.is_none() && start.max_matches != u64::MAX && need_cnt > GROUPED_READER_BATCH;
+        let mut wide = SegmentScores::if_smaller_capped(
+            seg,
+            need_cnt,
+            0,
+            start.max_matches,
+            start.bounded_readers,
+        );
+        let stream_wide = wide.is_none()
+            && (start.max_matches != u64::MAX || start.bounded_readers)
+            && need_cnt > GROUPED_READER_BATCH;
         let mut lists: Vec<_> = if wide.is_some() || stream_wide {
             Vec::new()
         } else {
@@ -1228,6 +1235,7 @@ pub(super) fn search_l1_groups_and(
     tombstones: &SegmentTombstones,
     limit: usize,
     max_matches: u64,
+    bounded_readers: bool,
     ticks: &Ticks<'_>,
     facet_bm_out: Option<&mut Option<RoaringBitmap>>,
 ) -> (Vec<ScoredDoc>, u64) {
@@ -1285,9 +1293,16 @@ pub(super) fn search_l1_groups_and(
     // Whole numbers add up to the same sum in any order, and which group is rarest differs by
     // segment.
     let list_count = groups.iter().map(Vec::len).sum();
-    let wide = SegmentScores::if_smaller_capped(seg, list_count, size_of::<u128>(), max_matches);
-    let stream_wide =
-        wide.is_none() && max_matches != u64::MAX && list_count > GROUPED_READER_BATCH;
+    let wide = SegmentScores::if_smaller_capped(
+        seg,
+        list_count,
+        size_of::<u128>(),
+        max_matches,
+        bounded_readers,
+    );
+    let stream_wide = wide.is_none()
+        && (max_matches != u64::MAX || bounded_readers)
+        && list_count > GROUPED_READER_BATCH;
     let mut lists: Vec<Vec<(PostingCursor<'_>, DecodedPosBlock)>> = Vec::new();
     if let Some(mut group) = wide {
         let mut sums = vec![0u128; seg.meta.doc_count as usize];
@@ -1558,6 +1573,7 @@ pub(super) fn search_l1_synonym_and(
     tombstones: &SegmentTombstones,
     limit: usize,
     max_matches: u64,
+    bounded_readers: bool,
     ticks: &Ticks<'_>,
     facet_bm_out: Option<&mut Option<RoaringBitmap>>,
 ) -> (Vec<ScoredDoc>, u64) {
@@ -1588,6 +1604,7 @@ pub(super) fn search_l1_synonym_and(
         tombstones,
         limit,
         max_matches,
+        bounded_readers,
         ticks,
         facet_bm_out,
     )
@@ -1875,6 +1892,7 @@ pub(super) fn search_l1_metas_scored(
             || field_mask == FieldMask::TitleAndCode
             || facet_bm_out.is_some()
             || metas.len() > MAX_SKIPPING_TERMS
+            || (base_start.bounded_readers && metas.len() > GROUPED_READER_BATCH)
             || (metas.len() > 2 && postings <= SMALL_OR_POSTINGS)
         {
             search_or_exact(
@@ -1887,6 +1905,7 @@ pub(super) fn search_l1_metas_scored(
                 tombstones,
                 limit,
                 base_start.max_matches,
+                base_start.bounded_readers,
                 start.ticks,
                 &mut facet_bm_out,
             )
@@ -3727,15 +3746,19 @@ impl SegmentScores {
         })
     }
 
-    /// Like [`Self::if_smaller`], but never allocates a whole-segment array when `max_matches` is
-    /// smaller than the segment's document count so grouped queries stay on bounded windows.
+    /// Like [`Self::if_smaller`], but never allocates a whole-segment array when `bounded_readers`
+    /// is set or `max_matches` is smaller than the segment's document count so grouped queries
+    /// (including disjunctive facet sibling passes) stay on bounded windows.
     fn if_smaller_capped(
         seg: &MmapSegment,
         lists: usize,
         other_bytes: usize,
         max_matches: u64,
+        bounded_readers: bool,
     ) -> Option<Self> {
-        if max_matches != u64::MAX && u64::from(seg.meta.doc_count) > max_matches {
+        if bounded_readers
+            || (max_matches != u64::MAX && u64::from(seg.meta.doc_count) > max_matches)
+        {
             return None;
         }
         Self::if_smaller(seg, lists, other_bytes)
@@ -4027,6 +4050,7 @@ pub(super) fn search_or_exact(
     tombstones: &SegmentTombstones,
     limit: usize,
     max_matches: u64,
+    bounded_readers: bool,
     ticks: &Ticks<'_>,
     facet_bm_out: &mut Option<&mut Option<RoaringBitmap>>,
 ) -> (Vec<ScoredDoc>, u64) {
@@ -4087,7 +4111,9 @@ pub(super) fn search_or_exact(
         };
     }
 
-    if let Some(mut all) = SegmentScores::if_smaller_capped(seg, total_terms, 0, max_matches) {
+    if let Some(mut all) =
+        SegmentScores::if_smaller_capped(seg, total_terms, 0, max_matches, bounded_readers)
+    {
         for sm in metas {
             #[cfg(test)]
             note_open_readers(1);
@@ -4123,7 +4149,7 @@ pub(super) fn search_or_exact(
         return (heap.into_sorted(ticks), total_hits);
     }
 
-    if max_matches != u64::MAX && total_terms > GROUPED_READER_BATCH {
+    if (max_matches != u64::MAX || bounded_readers) && total_terms > GROUPED_READER_BATCH {
         // Grouped wide OR (> `GROUPED_READER_BATCH` terms): keep only 4 bytes (`next_doc`) per
         // term and open one `PostingCursor` at a time per window.
         let lo = bounds.map_or(0, |(lo, _)| lo);

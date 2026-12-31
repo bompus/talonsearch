@@ -3318,6 +3318,7 @@ pub struct RoaringMaps {
 #[cfg(test)]
 thread_local! {
     static ROARING_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static STORED_DOC_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -3328,6 +3329,16 @@ pub(crate) fn reset_roaring_decodes() {
 #[cfg(test)]
 pub(crate) fn roaring_decodes() -> usize {
     ROARING_DECODES.get()
+}
+
+#[cfg(test)]
+pub(crate) fn reset_stored_doc_decodes() {
+    STORED_DOC_DECODES.set(0);
+}
+
+#[cfg(test)]
+pub(crate) fn stored_doc_decodes() -> usize {
+    STORED_DOC_DECODES.get()
 }
 
 fn read_roaring(file: &Checked, with_categories: bool, doc_count: u32) -> io::Result<RoaringMaps> {
@@ -4077,6 +4088,7 @@ impl MmapSegment {
         &self,
         internal_doc: u32,
         allow_build_runs: bool,
+        ticks: Option<&Ticks<'_>>,
     ) -> (CanonicalKey, u32) {
         let docs = self.meta.doc_count;
         let runs = match (self.sort_runs.get(), self.roaring_lazy.get()) {
@@ -4111,6 +4123,9 @@ impl MmapSegment {
         let own = self.own_order().and_then(SortKeys::new).map(|keys| keys.of(internal_doc));
         if let (Some((((tenant, _), _), _)), Some(place)) = (run, own) {
             return ((tenant, place, ext_id), 0);
+        }
+        if let Some(ticks) = ticks {
+            ticks.look();
         }
         let year_key = |year: u32| u64::from(u32::MAX - year);
         let (tenant, place) = self.get_doc_by_internal_id(internal_doc).map_or_else(
@@ -4154,6 +4169,7 @@ impl MmapSegment {
         if let Some(Some(runs)) = self.sort_runs.get() {
             return runs.run(internal_doc).0 .0;
         }
+        ticks.look();
         self.get_doc_by_internal_id(internal_doc).map_or_else(
             |_| {
                 let maps = self.roaring();
@@ -4567,6 +4583,8 @@ impl StoredSegment {
 
     /// Fetches a stored document in L1 by internal doc ordinal (decoding only the target slot).
     pub fn get_doc_by_internal_id(&self, internal_doc: u32) -> io::Result<DocInput> {
+        #[cfg(test)]
+        STORED_DOC_DECODES.set(STORED_DOC_DECODES.get() + 1);
         let bs = self.docstore_block_size();
         let doc_idx = internal_doc as usize;
         let block_idx = doc_idx / bs;
@@ -5335,7 +5353,7 @@ mod tests {
             for place in 0..5_000 {
                 let doc = &docs[segment.external_id(place) as usize];
                 let wanted = crate::memtable::canonical_key(&engine.schema().fields, doc);
-                assert_eq!(segment.canonical_key_with(place, true).0, wanted);
+                assert_eq!(segment.canonical_key_with(place, true, None).0, wanted);
             }
         }
         let runs = segment.sort_runs.get().unwrap().as_ref().unwrap();

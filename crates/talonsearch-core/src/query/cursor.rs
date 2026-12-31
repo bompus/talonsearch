@@ -1141,6 +1141,9 @@ const FEW_DOCS: u64 = if cfg!(test) { 1 } else { 16_384 };
 #[derive(Clone, Copy)]
 pub(super) struct Cutoff<'a> {
     pub at_start: f32,
+    /// Keep wide-list readers bounded (`GROUPED_READER_BATCH`) without charging matches against
+    /// a candidate cap (used by grouped searches and their disjunctive facet sibling pass).
+    pub bounded_readers: bool,
     pub live: Option<&'a SharedBest>,
     /// Every loop of a scorer asks for the score to beat, or ticks itself.
     pub ticks: &'a Ticks<'a>,
@@ -1152,7 +1155,13 @@ pub(super) struct Cutoff<'a> {
 impl Cutoff<'_> {
     /// With no score to beat.
     pub(super) const fn open(self) -> Self {
-        Self { at_start: 0.0, live: None, ticks: self.ticks, max_matches: self.max_matches }
+        Self {
+            at_start: 0.0,
+            bounded_readers: self.bounded_readers,
+            live: None,
+            ticks: self.ticks,
+            max_matches: self.max_matches,
+        }
     }
 
     /// The same cutoff for a segment with at most this many docs to look at.
@@ -1160,6 +1169,7 @@ impl Cutoff<'_> {
         if docs < FEW_DOCS {
             Self {
                 at_start: self.score(),
+                bounded_readers: self.bounded_readers,
                 live: None,
                 ticks: self.ticks,
                 max_matches: self.max_matches,

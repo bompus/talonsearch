@@ -1599,6 +1599,7 @@ mod tests {
                     &empty_ts,
                     11,
                     10,
+                    true,
                     &ticks,
                     &mut facet_opt,
                 );
@@ -1629,7 +1630,18 @@ mod tests {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let eng = TalonEngine::create_empty(&dir.join("a"), schema_cap()).unwrap();
+        let wide_schema: IndexSchema = serde_json::from_value(json!({
+            "fields": {
+                "id": "id",
+                "title": "title",
+                "body": "text",
+                "page_url": "filter",
+                "brand": "filter",
+                "priority": "number"
+            }
+        }))
+        .unwrap();
+        let eng = TalonEngine::create_empty(&dir.join("a"), wide_schema.clone()).unwrap();
         // Segment has > `MOST_GROUP_CANDIDATES` total docs so `SegmentScores::if_smaller_capped`
         // declines whole-segment arrays, while 100 matching docs carry 80 distinct `pfx*` terms
         // and 40+40 distinct `ia*`/`ib*` infix-AND terms (> `GROUPED_READER_BATCH` = 16 and > 64).
@@ -1643,9 +1655,11 @@ mod tests {
             let ia = format!("xzia{:02}q", i % 40);
             let ib = format!("wzib{:02}r", i % 40);
             let title = if i >= 90 { format!("{pfx} {pfx} {pfx} {ia}") } else { ia.clone() };
+            let brand = if i % 2 == 0 { "x" } else { "y" };
             docs.push(json!({
                 "id": i + 1,
                 "page_url": format!("/grp/{}", i % 10),
+                "brand": brand,
                 "priority": 1,
                 "title": title,
                 "body": format!("{pfx} {ia} {ib}")
@@ -1656,6 +1670,7 @@ mod tests {
             docs.push(json!({
                 "id": id,
                 "page_url": format!("/filler/{}", i % 10),
+                "brand": "z",
                 "priority": id,
                 "title": "filler",
                 "body": "filler"
@@ -1779,20 +1794,25 @@ mod tests {
         );
 
         // 6. Multi-index tied `sort: ["priority"]` wide prefix (with `explain: true`): second
-        //    index also carries > 64 `pfx*` terms on a large segment and stronger title matches
-        //    for `/grp/0..=9` so multi-index `by_relevance` tie-breaking promotes index `b` leads.
-        let eng_b = TalonEngine::create_empty(&dir.join("b"), schema_cap()).unwrap();
+        //    index also carries > 64 `pfx*` terms and 40+40 `ia*`/`ib*` terms on a large segment
+        //    and stronger title matches for `/grp/0..=9` so multi-index `by_relevance`
+        //    tie-breaking promotes index `b` leads.
+        let eng_b = TalonEngine::create_empty(&dir.join("b"), wide_schema).unwrap();
         let mut docs_b = Vec::with_capacity((filler_docs + 80) as usize);
         for i in 0..80u64 {
             let pfx = format!("pfx{i:02}");
+            let ia = format!("xzia{:02}q", i % 40);
+            let ib = format!("wzib{:02}r", i % 40);
             let title =
                 if i < 10 { format!("{pfx} {pfx} {pfx} {pfx} {pfx} {pfx}") } else { String::new() };
+            let brand = if i % 2 == 0 { "x" } else { "y" };
             docs_b.push(json!({
                 "id": 50_000 + i + 1,
                 "page_url": format!("/grp/{}", i % 10),
+                "brand": brand,
                 "priority": 1,
                 "title": title,
-                "body": pfx
+                "body": format!("{pfx} {ia} {ib}")
             }));
         }
         for i in 0..filler_docs {
@@ -1800,6 +1820,7 @@ mod tests {
             docs_b.push(json!({
                 "id": id,
                 "page_url": format!("/filler_b/{}", i % 10),
+                "brand": "z",
                 "priority": id,
                 "title": "filler",
                 "body": "filler"
@@ -1830,6 +1851,270 @@ mod tests {
             "multi-index tied sorted prefix opened {} readers > batch {}",
             crate::query::scorers::open_readers_high_water(),
             batch
+        );
+
+        // 7. Disjunctive facets (`filter: { brand: "x" }, facets: ["brand"]`) on grouped wide
+        //    prefix, weighted prefix, and infix-AND across BOTH single-index and multi-index:
+        //    the facet-counting sibling pass must keep readers <= batch and `SegmentScores == 0`
+        //    while returning exact disjunctive counts for both `"x"` and `"y"`.
+        let brand_counts =
+            |resp: &crate::SearchResponse| -> std::collections::BTreeMap<String, u64> {
+                let counts = resp.counts.as_ref().expect("expected own facet counts");
+                let field = counts.get("brand").expect("expected brand counts");
+                field
+                    .values
+                    .as_deref()
+                    .expect("expected value counts for brand")
+                    .iter()
+                    .map(|vc| (vc.value.as_str().unwrap().to_owned(), vc.count))
+                    .collect()
+            };
+        let disj_cases = [
+            (
+                "prefix",
+                parse(json!({
+                    "query": { "kind": "prefix", "prefix": "pfx", "prefer_exact": false },
+                    "filter": { "brand": "x" },
+                    "facets": ["brand"],
+                    "group_by": { "field": "page_url", "limit": 2 },
+                    "limit": 20
+                })),
+            ),
+            (
+                "weighted_prefix",
+                parse(json!({
+                    "query": { "kind": "prefix", "prefix": "pfx", "prefer_exact": false },
+                    "weights": { "title": 3.0, "body": 1.0 },
+                    "filter": { "brand": "x" },
+                    "facets": ["brand"],
+                    "group_by": { "field": "page_url", "limit": 2 },
+                    "limit": 20
+                })),
+            ),
+            (
+                "infix_and",
+                parse(json!({
+                    "query": {
+                        "kind": "infix_terms",
+                        "needles": ["ia", "ib"],
+                        "require_all": true
+                    },
+                    "filter": { "brand": "x" },
+                    "facets": ["brand"],
+                    "group_by": { "field": "page_url", "limit": 2 },
+                    "limit": 20
+                })),
+            ),
+        ];
+        for (label, req) in &disj_cases {
+            // Single-index: 50 matching `"x"` docs across 5 even `/grp/{0,2,4,6,8}` groups
+            // (10 docs per group); disjunctive facet counts must see all 50 `"x"` + 50 `"y"`.
+            crate::query::scorers::reset_open_readers_high_water();
+            crate::query::scorers::reset_segment_scores_high_water();
+            let resp = eng.search(req).unwrap();
+            assert_eq!(resp.total_hits, 5, "single {label} groups");
+            assert!(
+                resp.groups.as_deref().unwrap().iter().all(|g| g.group_total == 10),
+                "single {label} group_totals: {:?}",
+                resp.groups.as_deref().unwrap().iter().map(|g| g.group_total).collect::<Vec<_>>()
+            );
+            let bc = brand_counts(&resp);
+            assert_eq!(bc.get("x"), Some(&50), "single {label} brand=x count");
+            assert_eq!(bc.get("y"), Some(&50), "single {label} brand=y count");
+            assert_eq!(
+                crate::query::scorers::segment_scores_high_water(),
+                0,
+                "single {label} disjunctive facet sibling pass allocated SegmentScores"
+            );
+            assert!(
+                crate::query::scorers::open_readers_high_water() <= batch,
+                "single {label} disjunctive facet sibling pass opened {} readers > batch {}",
+                crate::query::scorers::open_readers_high_water(),
+                batch
+            );
+
+            // Multi-index: 50 + 40 = 90 `"x"` docs across 5 even `/grp/{0,2,4,6,8}` groups
+            // (18 docs per group); disjunctive facet counts must see all 90 `"x"` + 90 `"y"`.
+            crate::query::scorers::reset_open_readers_high_water();
+            crate::query::scorers::reset_segment_scores_high_water();
+            let resp = multi.search(req).unwrap();
+            assert_eq!(resp.total_hits, 5, "multi {label} groups");
+            assert!(
+                resp.groups.as_deref().unwrap().iter().all(|g| g.group_total == 18),
+                "multi {label} group_totals: {:?}",
+                resp.groups.as_deref().unwrap().iter().map(|g| g.group_total).collect::<Vec<_>>()
+            );
+            let bc = brand_counts(&resp);
+            assert_eq!(bc.get("x"), Some(&90), "multi {label} brand=x count");
+            assert_eq!(bc.get("y"), Some(&90), "multi {label} brand=y count");
+            assert_eq!(
+                crate::query::scorers::segment_scores_high_water(),
+                0,
+                "multi {label} disjunctive facet sibling pass allocated SegmentScores"
+            );
+            assert!(
+                crate::query::scorers::open_readers_high_water() <= batch,
+                "multi {label} disjunctive facet sibling pass opened {} readers > batch {}",
+                crate::query::scorers::open_readers_high_water(),
+                batch
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn stored_doc_fallbacks_check_deadline_before_decoding() {
+        let dir = std::env::temp_dir().join(format!(
+            "talon_group_stored_doc_deadline_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let schema: IndexSchema = serde_json::from_value(json!({
+            "fields": {
+                "id": "id",
+                "title": "title",
+                "body": "text",
+                "customer": "customer"
+            }
+        }))
+        .unwrap();
+
+        for (name, id_base) in [("a", 1u64), ("b", 10_001u64)] {
+            let eng = TalonEngine::create_empty(&dir.join(name), schema.clone()).unwrap();
+            let docs: Vec<Value> = (0..64u64)
+                .map(|i| {
+                    json!({
+                        "id": id_base + i,
+                        "customer": i + 1,
+                        "title": "tied",
+                        "body": "tied"
+                    })
+                })
+                .collect();
+            let raw = serde_json::to_vec(&docs).unwrap();
+            eng.upsert(eng.mapper().parse_docs(&raw).unwrap()).unwrap();
+            eng.flush_l0(1).unwrap();
+        }
+
+        let eng_a = TalonEngine::open(&dir.join("a")).unwrap();
+
+        // 1. Direct real-clock check: create `Ticks` while a short deadline is still live (so
+        //    `ticks.left` is near `STEPS`), then wait past expiry. Both `customer_of_internal_id`
+        //    and grouped `canonical_key_with(..., false, Some(&ticks))` must stop immediately with
+        //    `TimedOut` BEFORE decoding a single stored doc (not waiting 1,024 ticks).
+        {
+            let snap = eng_a.snap.load();
+            let seg = &snap.segments()[0];
+            assert!(!seg.sort_runs_initialized());
+
+            let deadline = crate::Deadline::after(5);
+            let clock = crate::clock::Clock::new(None, Some(&deadline));
+            let ticks = crate::clock::Ticks::new(&clock);
+            std::thread::sleep(std::time::Duration::from_millis(12));
+
+            crate::segment::reset_stored_doc_decodes();
+            let err =
+                crate::checked::whole(|| Ok(seg.customer_of_internal_id(0, &ticks))).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+            assert!(crate::clock::is_search_timeout(&err), "{err}");
+            assert_eq!(
+                crate::segment::stored_doc_decodes(),
+                0,
+                "customer_of_internal_id decoded a stored doc after deadline expired"
+            );
+
+            crate::segment::reset_stored_doc_decodes();
+            let err = crate::checked::whole(|| Ok(seg.canonical_key_with(0, false, Some(&ticks))))
+                .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+            assert!(crate::clock::is_search_timeout(&err), "{err}");
+            assert_eq!(
+                crate::segment::stored_doc_decodes(),
+                0,
+                "grouped canonical_key_with decoded a stored doc after deadline expired"
+            );
+
+            // Once `sort_runs` is cached, both cached-run fast paths succeed without decoding
+            // stored docs or paying a `ticks.look()` check.
+            let _ = seg.roaring();
+            let (expected_key, _) = seg.canonical_key_with(0, true, None);
+            assert!(seg.sort_runs_initialized());
+            crate::segment::reset_stored_doc_decodes();
+            assert_eq!(seg.customer_of_internal_id(0, &ticks), 1);
+            assert_eq!(seg.canonical_key_with(0, false, Some(&ticks)).0, expected_key);
+            assert_eq!(crate::segment::stored_doc_decodes(), 0);
+        }
+        drop(eng_a);
+
+        // 2. End-to-end deterministic deadline checks on freshly reopened cold segments:
+        //    - Single-index customer grouping (`customer_of_internal_id` fallback)
+        //    - Multi-index tied grouped search (`canonical_key_with` fallback)
+        //    Both must propagate `TimedOut` cleanly instead of returning a partial/zeroed answer.
+        let cold_a = TalonEngine::open(&dir.join("a")).unwrap();
+        let cold_b = TalonEngine::open(&dir.join("b")).unwrap();
+        let cold_multi = SeveralIndexes::new(vec![("a", &cold_a), ("b", &cold_b)]).unwrap();
+
+        let base_req = serde_json::from_value::<SearchBody>(json!({
+            "q": "tied",
+            "group_by": "customer",
+            "limit": 64
+        }))
+        .unwrap()
+        .into_search_request(cold_a.mapper())
+        .unwrap();
+
+        // Measure total looks on a complete run, then stop partway through stored-doc fallbacks.
+        let (count_dl, total_looks) = crate::Deadline::at_look(u64::MAX);
+        let mut measure_req = base_req.clone();
+        measure_req.deadline = Some(count_dl);
+        let full = cold_a.search(&measure_req).unwrap();
+        assert_eq!(full.total_hits, 64);
+        let looks_single = total_looks.count.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            looks_single > 32,
+            "expected per-doc looks during customer grouping, got {looks_single}"
+        );
+
+        let (cut_dl, _) = crate::Deadline::at_look(looks_single - 10);
+        let mut cut_req = base_req.clone();
+        cut_req.deadline = Some(cut_dl);
+        crate::segment::reset_stored_doc_decodes();
+        let err = cold_a.search(&cut_req).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(crate::clock::is_search_timeout(&err), "{err}");
+        assert!(
+            crate::segment::stored_doc_decodes() < 64,
+            "customer grouping decoded all {} docs instead of stopping early",
+            crate::segment::stored_doc_decodes()
+        );
+
+        // Multi-index tied canonical tie-break on cold segments.
+        let (count_dl_m, total_looks_m) = crate::Deadline::at_look(u64::MAX);
+        let mut measure_multi = base_req.clone();
+        measure_multi.deadline = Some(count_dl_m);
+        crate::segment::reset_stored_doc_decodes();
+        let full_m = cold_multi.search(&measure_multi).unwrap();
+        let full_decodes_m = crate::segment::stored_doc_decodes();
+        assert_eq!(full_m.total_hits, 64);
+        assert!(full_decodes_m >= 128, "expected stored-doc decodes, got {full_decodes_m}");
+        let looks_multi = total_looks_m.count.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(looks_multi > 64, "expected per-doc looks during tied merge, got {looks_multi}");
+
+        let (cut_dl_m, _) = crate::Deadline::at_look(looks_multi / 2);
+        let mut cut_multi = base_req;
+        cut_multi.deadline = Some(cut_dl_m);
+        crate::segment::reset_stored_doc_decodes();
+        let err = cold_multi.search(&cut_multi).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(crate::clock::is_search_timeout(&err), "{err}");
+        assert!(
+            crate::segment::stored_doc_decodes() < full_decodes_m,
+            "tied canonical merge decoded {} / {} docs instead of stopping early",
+            crate::segment::stored_doc_decodes(),
+            full_decodes_m
         );
 
         let _ = std::fs::remove_dir_all(&dir);

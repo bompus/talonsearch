@@ -79,10 +79,24 @@ pub(super) fn rank_and_match(
     #[cfg(target_family = "wasm")]
     let (ranked, matched) = {
         let _ = clock;
-        (first(&unsorted(&hits)), *second(&wide).matched.unwrap_or_default())
+        let ranked = first(&unsorted(&hits));
+        let matched = if ranked.group_overflow {
+            Matched::default()
+        } else {
+            *second(&wide).matched.unwrap_or_default()
+        };
+        (ranked, matched)
     };
     #[cfg(not(target_family = "wasm"))]
-    let (ranked, matched) = {
+    let (ranked, matched) = if req.group_by.is_some() {
+        let ranked = first(&unsorted(&hits));
+        let matched = if ranked.group_overflow {
+            Matched::default()
+        } else {
+            *second(&wide).matched.unwrap_or_default()
+        };
+        (ranked, matched)
+    } else {
         let mut matched = Matched::default();
         let ranked = rayon::in_place_scope(|scope| {
             scope.spawn(|_| {
@@ -263,12 +277,14 @@ impl<'a> Gathered<'a> {
         req: &SearchRequest,
         only: Option<&'a Only>,
         group_budget: Option<&'a GroupBudget>,
+        bounded_readers: bool,
     ) -> Self {
         Self {
             only,
             built_in: req.need_facets.then(FacetCounts::default),
             matched: (!req.facets.is_empty() || !req.sort.is_empty()).then(Box::default),
             group_budget,
+            bounded_readers,
         }
     }
 

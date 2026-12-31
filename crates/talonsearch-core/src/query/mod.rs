@@ -299,13 +299,18 @@ fn run_segments_scored(
     };
 
     let group_budget = merged_facets.group_budget;
+    let bounded_readers = merged_facets.bounded_readers;
     let parallel = !cfg!(target_family = "wasm")
         && group_budget.is_none()
+        && !bounded_readers
         && prefer_parallel
         && has_work_for_threads(segments);
     #[cfg(test)]
-    let parallel =
-        if group_budget.is_some() { false } else { FORCE_THREADS.get().unwrap_or(parallel) };
+    let parallel = if group_budget.is_some() || bounded_readers {
+        false
+    } else {
+        FORCE_THREADS.get().unwrap_or(parallel)
+    };
     if let Some(r) = recorder {
         r.segments_start(parallel);
     }
@@ -337,7 +342,13 @@ fn run_segments_scored(
             .map(|(seg_idx, (seg, ts))| {
                 let live = can_share_threshold.then_some(&best);
                 let ticks = Ticks::new(clock);
-                let start = Cutoff { at_start: 0.0, live, ticks: &ticks, max_matches: u64::MAX };
+                let start = Cutoff {
+                    at_start: 0.0,
+                    bounded_readers: false,
+                    live,
+                    ticks: &ticks,
+                    max_matches: u64::MAX,
+                };
                 let mut seg_hits = Vec::new();
                 let (seg_total, seg_facets) =
                     clock.thread(|| run_one(seg_idx, seg, ts, start, fetch_limit, &mut seg_hits));
@@ -374,6 +385,7 @@ fn run_segments_scored(
                 ts,
                 Cutoff {
                     at_start: 0.0,
+                    bounded_readers: true,
                     live: None,
                     ticks: &ticks,
                     max_matches: budget.remaining(),
@@ -406,7 +418,7 @@ fn run_segments_scored(
             seg_idx,
             seg,
             ts,
-            Cutoff { at_start, live: None, ticks: &ticks, max_matches: u64::MAX },
+            Cutoff { at_start, bounded_readers, live: None, ticks: &ticks, max_matches: u64::MAX },
             fetch_limit,
             all_hits,
         );
@@ -591,6 +603,9 @@ pub(crate) struct Part<'a> {
     similar_words: &'a [SimilarWords],
     /// Avoid decoding cold `roaring.bin` files during tie-breaking canonical-key lookups.
     avoid_cold_roaring: bool,
+    /// Keep wide-list posting readers bounded (`GROUPED_READER_BATCH`, serial segments) without
+    /// charging facet-only sibling passes against the grouped candidate allowance.
+    bounded_readers: bool,
 }
 
 impl<'a> Part<'a> {
@@ -613,11 +628,12 @@ impl<'a> Part<'a> {
             similar: None,
             similar_words: &[],
             avoid_cold_roaring: false,
+            bounded_readers: false,
         }
     }
 
-    pub(crate) const fn without_cold_roaring(self) -> Self {
-        Self { avoid_cold_roaring: true, ..self }
+    pub(crate) const fn for_grouped(self) -> Self {
+        Self { avoid_cold_roaring: true, bounded_readers: true, ..self }
     }
 
     pub(crate) const fn with_id_key(self, id_key: Option<crate::id_key::IdKey>) -> Self {
@@ -686,11 +702,15 @@ impl<'a> Part<'a> {
 
     /// Where a hit goes among those with equal scores. The documents of its segment from there up to the
     /// number that comes with it differ only in their ID.
-    fn canonical_key(&self, h: &InternalHit) -> (CanonicalKey, u32) {
+    fn canonical_key(&self, h: &InternalHit, ticks: &Ticks<'_>) -> (CanonicalKey, u32) {
         if h.seg_idx == usize::MAX {
             (self.keys_in_memory(std::slice::from_ref(h))[0], 0)
         } else {
-            self.segments[h.seg_idx].canonical_key_with(h.internal_doc, !self.avoid_cold_roaring)
+            self.segments[h.seg_idx].canonical_key_with(
+                h.internal_doc,
+                !self.avoid_cold_roaring,
+                self.avoid_cold_roaring.then_some(ticks),
+            )
         }
     }
 }
@@ -1017,7 +1037,7 @@ fn execute_grouped_single(
     wants_own: bool,
     recorder: Option<Recorder>,
 ) -> io::Result<SearchResponse> {
-    let part = part.without_cold_roaring();
+    let part = part.for_grouped();
     let budget = GroupBudget::new(MOST_GROUP_CANDIDATES);
     let grouped_cap = MOST_GROUP_CANDIDATES + 1;
     let (ranked, counts, mut collapsed) = if wants_own {
@@ -1229,6 +1249,9 @@ struct Gathered<'a> {
     matched: Option<Box<Matched>>,
     /// Shared candidate budget for `group_by` searches (`None` on non-grouped searches).
     group_budget: Option<&'a GroupBudget>,
+    /// Keep wide-list readers bounded (`GROUPED_READER_BATCH`, serial segments) independent of
+    /// candidate-cap accounting (e.g. grouped disjunctive facet sibling passes).
+    bounded_readers: bool,
 }
 
 impl Gathered<'_> {
@@ -1384,7 +1407,8 @@ fn rank_budgeted(
     let mut all_hits: Vec<InternalHit> = Vec::with_capacity(room);
     let mut total_hits = 0u64;
     let mut l0_had_hits = false;
-    let mut merged_facets = Gathered::new(req, part.only, group_budget);
+    let mut merged_facets =
+        Gathered::new(req, part.only, group_budget, part.bounded_readers || group_budget.is_some());
     let need_facets = merged_facets.is_wanted();
 
     let mut pattern_stems: Vec<Searched> = Vec::new();
@@ -1586,6 +1610,7 @@ fn rank_budgeted(
                                 ts,
                                 seg_limit,
                                 start.max_matches,
+                                start.bounded_readers,
                                 start.ticks,
                                 facet_bm_out,
                             )
@@ -2354,7 +2379,7 @@ fn order_equal(part: Part<'_>, hits: &mut [InternalHit], need: usize) {
         if rest[0].seg_idx == usize::MAX {
             (keys_in_memory[keys_in_memory.len() - rest.len()], 0)
         } else {
-            part.canonical_key(&rest[0])
+            part.canonical_key(&rest[0], &ticks)
         }
     };
     let mut runs: Vec<Run<'_>> = from
@@ -2869,7 +2894,13 @@ fn execute_single_term_fast(
             filter_range,
             active_ts,
             limit,
-            Cutoff { at_start: 0.0, live: None, ticks: &ticks, max_matches: u64::MAX },
+            Cutoff {
+                at_start: 0.0,
+                bounded_readers: false,
+                live: None,
+                ticks: &ticks,
+                max_matches: u64::MAX,
+            },
             req.need_exact_total,
             &mut facet_out,
             &[],
@@ -3230,6 +3261,7 @@ fn execute_infix_and_multi(
                 ts,
                 seg_limit,
                 start.max_matches,
+                start.bounded_readers,
                 start.ticks,
                 facet_bm_out,
             )

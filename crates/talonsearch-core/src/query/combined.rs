@@ -1477,8 +1477,16 @@ pub(super) fn left_out(
                 return RoaringBitmap::new();
             }
             let ticks = &Ticks::new(clock);
-            let (start, mut left) =
-                (Cutoff { at_start: 0.0, live: None, ticks, max_matches: u64::MAX }, None);
+            let (start, mut left) = (
+                Cutoff {
+                    at_start: 0.0,
+                    bounded_readers: false,
+                    live: None,
+                    ticks,
+                    max_matches: u64::MAX,
+                },
+                None,
+            );
             let all = SegmentTombstones::default();
             search_segment(
                 seg,

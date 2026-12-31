@@ -918,7 +918,8 @@ fn matching_docs(
     excluded: &[String],
 ) -> RoaringBitmap {
     let ticks = &Ticks::new(clock);
-    let open = Cutoff { at_start: 0.0, live: None, ticks, max_matches: u64::MAX };
+    let open =
+        Cutoff { at_start: 0.0, bounded_readers: false, live: None, ticks, max_matches: u64::MAX };
     let filter = resolve_filter_cached(seg, &req.filter, ticks);
     let (mut allowed, mut range, mut also_dead) = (None, None, None);
     match &filter {
