@@ -5,6 +5,7 @@ use crate::backup::private;
 use crate::config::fail;
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
@@ -15,7 +16,10 @@ use std::time::Instant;
 use talonsearch_core::freeze::create_private_dir;
 use talonsearch_core::mapping::{xxh64, MAX_KEY_BYTES};
 use talonsearch_core::own::MAX_TEXT_VALUE_BYTES;
-use talonsearch_core::{FieldList, IndexSchema, StemmerMode, TalonEngine};
+use talonsearch_core::{
+    decode_attr_entities, decode_html_entities, is_combining_mark, FieldList, IndexSchema,
+    StemmerMode, TalonEngine,
+};
 
 /// Maximum bytes read from any single HTML or Markdown file (16 MiB).
 const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -1093,34 +1097,7 @@ impl<'a> HtmlCursor<'a> {
     }
 
     fn find_tag_end(&mut self, from: usize) -> Option<usize> {
-        let bytes = self.html.as_bytes();
-        let mut i = from;
-        let mut before = 0u8;
-        let mut saw_unclosed = false;
-        while let Some(&b) = bytes.get(i) {
-            match b {
-                b'>' => return Some(i + 1),
-                b'<' => break,
-                b'"' | b'\'' if before == b'=' && self.trust_quotes => {
-                    if let Some(len) = bytes[i + 1..].iter().position(|&c| c == b) {
-                        i += 1 + len;
-                    } else {
-                        saw_unclosed = true;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-            if !b.is_ascii_whitespace() {
-                before = b;
-            }
-            i += 1;
-        }
-        if saw_unclosed {
-            self.trust_quotes = false;
-            return self.find_tag_end(from);
-        }
-        None
+        find_tag_end_in(self.html.as_bytes(), from, &mut self.trust_quotes)
     }
 
     /// Consumes raw-text (`<script>`, `<style>`) or RCDATA (`<textarea>`, `<title>`) content up
@@ -1128,28 +1105,73 @@ impl<'a> HtmlCursor<'a> {
     fn consume_until_close(&mut self, tag_name: &str) -> &'a str {
         let start = self.pos;
         let bytes = self.html.as_bytes();
-        let name_bytes = tag_name.as_bytes();
-        let mut at = start;
-        while let Some(off) = bytes[at..].iter().position(|&b| b == b'<') {
-            let tag_start = at + off;
-            at = tag_start + 1;
-            let Some(after_slash) = bytes[at..].strip_prefix(b"/") else {
-                continue;
-            };
-            let Some((found, rest)) = after_slash.split_at_checked(name_bytes.len()) else {
-                break;
-            };
-            if found.eq_ignore_ascii_case(name_bytes)
-                && rest.first().is_none_or(|b| b" \t\n\r\x0c/>".contains(b))
-            {
-                let close_start = at + 1 + name_bytes.len();
-                self.pos = self.find_tag_end(close_start).unwrap_or(close_start);
-                return &self.html[start..tag_start];
-            }
+        if let Some((tag_start, after_tag)) =
+            find_close_tag_in(bytes, start, tag_name.as_bytes(), &mut self.trust_quotes)
+        {
+            self.pos = after_tag;
+            return &self.html[start..tag_start];
         }
         self.pos = bytes.len();
         &self.html[start..]
     }
+}
+
+fn find_tag_end_in(bytes: &[u8], from: usize, trust_quotes: &mut bool) -> Option<usize> {
+    let mut i = from;
+    let mut before = 0u8;
+    let mut saw_unclosed = false;
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            b'>' => return Some(i + 1),
+            b'<' => break,
+            b'"' | b'\'' if before == b'=' && *trust_quotes => {
+                if let Some(len) = bytes[i + 1..].iter().position(|&c| c == b) {
+                    i += 1 + len;
+                } else {
+                    saw_unclosed = true;
+                    break;
+                }
+            }
+            _ => {}
+        }
+        if !b.is_ascii_whitespace() {
+            before = b;
+        }
+        i += 1;
+    }
+    if saw_unclosed {
+        *trust_quotes = false;
+        return find_tag_end_in(bytes, from, trust_quotes);
+    }
+    None
+}
+
+fn find_close_tag_in(
+    bytes: &[u8],
+    from: usize,
+    name_bytes: &[u8],
+    trust_quotes: &mut bool,
+) -> Option<(usize, usize)> {
+    let mut at = from;
+    while let Some(off) = bytes[at..].iter().position(|&b| b == b'<') {
+        let tag_start = at + off;
+        at = tag_start + 1;
+        let Some(after_slash) = bytes[at..].strip_prefix(b"/") else {
+            continue;
+        };
+        let Some((found, rest)) = after_slash.split_at_checked(name_bytes.len()) else {
+            break;
+        };
+        if found.eq_ignore_ascii_case(name_bytes)
+            && rest.first().is_none_or(|b| b" \t\n\r\x0c/>".contains(b))
+        {
+            let close_start = at + 1 + name_bytes.len();
+            let after_tag =
+                find_tag_end_in(bytes, close_start, trust_quotes).unwrap_or(close_start);
+            return Some((tag_start, after_tag));
+        }
+    }
+    None
 }
 
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -1234,7 +1256,7 @@ fn get_attr(attrs: &str, wanted: &str) -> Option<String> {
     let mut found = None;
     let _ = scan_attrs(attrs, |name, val| {
         if found.is_none() && name.eq_ignore_ascii_case(wanted) {
-            found = Some(decode_entities(val.unwrap_or("")));
+            found = Some(decode_attr_entities(val.unwrap_or("")).into_owned());
         }
     });
     found
@@ -1256,7 +1278,10 @@ fn has_ignore_attr(attrs: &str) -> bool {
 struct SkipState {
     tag: String,
     depth: usize,
-    container_depth: usize,
+    /// Stack of `(container_tag, saved_depth)` for nested containers opened inside the skipped
+    /// element so closing a nested container unwinds any unclosed inner elements back to the
+    /// exact depth active when that container opened.
+    container_depths: Vec<(&'static str, usize)>,
 }
 
 #[derive(Default)]
@@ -1275,23 +1300,26 @@ impl SkipTag {
             return false;
         };
 
-        // Track nested containers (e.g. `<ul>` inside `<li data-pagefind-ignore>`) so inner items
-        // do not prematurely trigger sibling/parent implied closures of the outer ignored element.
-        if is_nested_container_for(&state.tag, &tag.name) {
+        // Track nested containers (e.g. `<ul>` inside `<li data-pagefind-ignore>`) with their
+        // entry depth so inner unclosed items do not leak extra depth after the nested container
+        // closes or prematurely trigger sibling/parent implied closures of the outer element.
+        if let Some(container) = nested_container_tag(&state.tag, &tag.name) {
             if tag.is_end {
-                if state.container_depth > 0 {
-                    state.container_depth -= 1;
+                if let Some(idx) = state.container_depths.iter().rposition(|&(c, _)| c == container)
+                {
+                    state.depth = state.container_depths[idx].1;
+                    state.container_depths.truncate(idx);
                     return true;
                 }
             } else if !tag.self_closing && !is_void_tag(&tag.name) {
-                state.container_depth += 1;
+                state.container_depths.push((container, state.depth));
                 return true;
             }
         }
 
         // Handle HTML5 implied end tags when at depth 1 and outside any nested container.
         if state.depth == 1
-            && state.container_depth == 0
+            && state.container_depths.is_empty()
             && is_implied_close(&state.tag, &tag.name, tag.is_end)
         {
             self.0 = None;
@@ -1300,9 +1328,12 @@ impl SkipTag {
 
         if tag.name == state.tag {
             if tag.is_end {
-                state.depth -= 1;
-                if state.depth == 0 {
-                    self.0 = None;
+                let min_depth = state.container_depths.last().map_or(0, |&(_, d)| d);
+                if state.depth > min_depth {
+                    state.depth -= 1;
+                    if state.depth == 0 {
+                        self.0 = None;
+                    }
                 }
             } else if !tag.self_closing && !is_void_tag(&tag.name) {
                 state.depth += 1;
@@ -1313,18 +1344,28 @@ impl SkipTag {
 
     fn enter(&mut self, tag: &ParsedTag<'_>) {
         if !tag.self_closing && !is_void_tag(&tag.name) {
-            self.0 = Some(SkipState { tag: tag.name.clone(), depth: 1, container_depth: 0 });
+            self.0 =
+                Some(SkipState { tag: tag.name.clone(), depth: 1, container_depths: Vec::new() });
         }
     }
 }
 
-fn is_nested_container_for(skipped: &str, tag: &str) -> bool {
+fn nested_container_tag(skipped: &str, tag: &str) -> Option<&'static str> {
     match skipped {
-        "li" => matches!(tag, "ul" | "ol" | "menu"),
-        "dt" | "dd" => tag == "dl",
-        "tr" | "td" | "th" => tag == "table",
-        "option" => matches!(tag, "select" | "datalist"),
-        _ => false,
+        "li" => match tag {
+            "ul" => Some("ul"),
+            "ol" => Some("ol"),
+            "menu" => Some("menu"),
+            _ => None,
+        },
+        "dt" | "dd" if tag == "dl" => Some("dl"),
+        "tr" | "td" | "th" if tag == "table" => Some("table"),
+        "option" => match tag {
+            "select" => Some("select"),
+            "datalist" => Some("datalist"),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -1447,7 +1488,7 @@ fn extract_html_meta(html: &str) -> (String, String) {
                 && !skip.is_active()
                 && !has_ignore_attr(tag.attrs)
             {
-                title = collapse_ws(&decode_entities(raw));
+                title = collapse_ws(&decode_html_entities(raw));
             }
             continue;
         }
@@ -1556,7 +1597,7 @@ fn find_first_html_h1(regions: &[&str]) -> String {
             match tok {
                 HtmlToken::Text(raw) => {
                     if in_h1 && !skip.is_active() {
-                        text.push_str(&decode_entities(raw));
+                        text.push_str(&decode_html_entities(raw));
                     }
                 }
                 HtmlToken::Tag(tag, _) => {
@@ -1568,7 +1609,7 @@ fn find_first_html_h1(regions: &[&str]) -> String {
                             && !has_ignore_attr(tag.attrs)
                         {
                             push_word_sep(&mut text);
-                            text.push_str(&decode_entities(raw));
+                            text.push_str(&decode_html_entities(raw));
                             push_word_sep(&mut text);
                         }
                         continue;
@@ -1681,7 +1722,7 @@ fn parse_html_region<F: FnMut(SiteDoc) -> io::Result<()>>(
                 if skip.is_active() {
                     continue;
                 }
-                let decoded = decode_entities(raw_text);
+                let decoded = decode_html_entities(raw_text);
                 if let Some(ref mut h) = heading {
                     h.text.push_str(&decoded);
                 } else if code_depth > 0 {
@@ -1698,7 +1739,7 @@ fn parse_html_region<F: FnMut(SiteDoc) -> io::Result<()>>(
                 if !tag.is_end && is_rcdata_tag(&tag.name) {
                     let raw = cursor.consume_until_close(&tag.name);
                     if tag.name == "textarea" && !skip.is_active() && !has_ignore_attr(tag.attrs) {
-                        let decoded = decode_entities(raw);
+                        let decoded = decode_html_entities(raw);
                         if let Some(ref mut h) = heading {
                             push_word_sep(&mut h.text);
                             h.text.push_str(&decoded);
@@ -1851,123 +1892,334 @@ fn clean_code(s: &str) -> String {
     trimmed.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-/// Decodes common named HTML entities as well as decimal (`&#...;`) and hex (`&#x...;`) numeric
-/// character references.
-fn decode_entities(input: &str) -> String {
-    if !input.contains('&') {
-        return input.to_owned();
-    }
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let Some(off) = bytes[i..].iter().position(|&b| b == b'&') else {
-            out.push_str(&input[i..]);
-            break;
-        };
-        out.push_str(&input[i..i + off]);
-        i += off;
-        if let Some((decoded, consumed)) = decode_entity_at(&input[i + 1..]) {
-            out.push_str(&decoded);
-            i += 1 + consumed;
-        } else {
-            out.push('&');
-            i += 1;
-        }
-    }
-    out
-}
-
-const WINDOWS_1252: [char; 32] = [
-    '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}',
-    '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}', 'ž', 'Ÿ',
-];
-
-fn decode_entity_at(after_amp: &str) -> Option<(String, usize)> {
-    if let Some(rest) = after_amp.strip_prefix('#') {
-        let hex = rest.starts_with(['x', 'X']);
-        let radix = if hex { 16 } else { 10 };
-        let digits = &rest[usize::from(hex)..];
-        let mut value = 0u32;
-        let mut len = 0usize;
-        for d in digits.bytes().map_while(|b| char::from(b).to_digit(radix)) {
-            value = value.saturating_mul(radix).saturating_add(d);
-            len += 1;
-        }
-        if len == 0 {
-            return None;
-        }
-        let semi = usize::from(digits.as_bytes().get(len) == Some(&b';'));
-        let ch = match value {
-            0x80..=0x9f => WINDOWS_1252[value as usize - 0x80],
-            0 => char::REPLACEMENT_CHARACTER,
-            _ => char::from_u32(value).unwrap_or(char::REPLACEMENT_CHARACTER),
-        };
-        let rendered = match ch {
-            '\u{ad}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2060}' | '\u{feff}' => {
-                String::new()
-            }
-            '\u{a0}' => " ".to_owned(),
-            c => c.to_string(),
-        };
-        return Some((rendered, 1 + usize::from(hex) + len + semi));
-    }
-
-    let name_len = after_amp.bytes().take(16).take_while(u8::is_ascii_alphanumeric).count();
-    if name_len == 0 || after_amp.as_bytes().get(name_len) != Some(&b';') {
-        return None;
-    }
-    let name = &after_amp[..name_len];
-    let text = match name {
-        "amp" | "AMP" => "&",
-        "lt" | "LT" => "<",
-        "gt" | "GT" => ">",
-        "quot" | "QUOT" => "\"",
-        "apos" => "'",
-        "nbsp" => " ",
-        "mdash" => "\u{2014}",
-        "ndash" => "\u{2013}",
-        "hellip" => "\u{2026}",
-        "copy" | "COPY" => "\u{00a9}",
-        "reg" | "REG" => "\u{00ae}",
-        "trade" => "\u{2122}",
-        "lsquo" => "\u{2018}",
-        "rsquo" => "\u{2019}",
-        "ldquo" => "\u{201c}",
-        "rdquo" => "\u{201d}",
-        "laquo" => "\u{00ab}",
-        "raquo" => "\u{00bb}",
-        "bull" => "\u{2022}",
-        "middot" => "\u{00b7}",
-        "times" => "\u{00d7}",
-        "divide" => "\u{00f7}",
-        "plusmn" => "\u{00b1}",
-        "deg" => "\u{00b0}",
-        "sect" => "\u{00a7}",
-        "para" => "\u{00b6}",
-        "euro" => "\u{20ac}",
-        "pound" => "\u{00a3}",
-        "yen" => "\u{00a5}",
-        "cent" => "\u{00a2}",
-        "larr" => "\u{2190}",
-        "rarr" => "\u{2192}",
-        "uarr" => "\u{2191}",
-        "darr" => "\u{2193}",
-        "shy" => "",
-        _ => return None,
-    };
-    Some((text.to_owned(), name_len + 1))
-}
-
 // ---------------------------------------------------------------------------
 // Markdown extraction
 // ---------------------------------------------------------------------------
 
-/// Lightweight scan for the first ATX `# ` heading in Markdown (skipping HTML comments and
-/// fenced code blocks) when YAML frontmatter has no `title:`.
+const fn is_known_html_tag(name: &str) -> bool {
+    matches!(
+        name.as_bytes(),
+        b"a" | b"abbr"
+            | b"acronym"
+            | b"address"
+            | b"area"
+            | b"article"
+            | b"aside"
+            | b"audio"
+            | b"b"
+            | b"base"
+            | b"bdi"
+            | b"bdo"
+            | b"big"
+            | b"blockquote"
+            | b"body"
+            | b"br"
+            | b"button"
+            | b"canvas"
+            | b"caption"
+            | b"center"
+            | b"cite"
+            | b"code"
+            | b"col"
+            | b"colgroup"
+            | b"data"
+            | b"datalist"
+            | b"dd"
+            | b"del"
+            | b"details"
+            | b"dfn"
+            | b"dialog"
+            | b"div"
+            | b"dl"
+            | b"dt"
+            | b"em"
+            | b"embed"
+            | b"fieldset"
+            | b"figcaption"
+            | b"figure"
+            | b"font"
+            | b"footer"
+            | b"form"
+            | b"h1"
+            | b"h2"
+            | b"h3"
+            | b"h4"
+            | b"h5"
+            | b"h6"
+            | b"head"
+            | b"header"
+            | b"hgroup"
+            | b"hr"
+            | b"html"
+            | b"i"
+            | b"iframe"
+            | b"img"
+            | b"input"
+            | b"ins"
+            | b"kbd"
+            | b"label"
+            | b"legend"
+            | b"li"
+            | b"link"
+            | b"main"
+            | b"map"
+            | b"mark"
+            | b"math"
+            | b"menu"
+            | b"meta"
+            | b"meter"
+            | b"nav"
+            | b"nobr"
+            | b"noscript"
+            | b"object"
+            | b"ol"
+            | b"optgroup"
+            | b"option"
+            | b"output"
+            | b"p"
+            | b"param"
+            | b"picture"
+            | b"pre"
+            | b"progress"
+            | b"q"
+            | b"rp"
+            | b"rt"
+            | b"ruby"
+            | b"s"
+            | b"samp"
+            | b"script"
+            | b"search"
+            | b"section"
+            | b"select"
+            | b"slot"
+            | b"small"
+            | b"source"
+            | b"span"
+            | b"strike"
+            | b"strong"
+            | b"style"
+            | b"sub"
+            | b"summary"
+            | b"sup"
+            | b"svg"
+            | b"table"
+            | b"tbody"
+            | b"td"
+            | b"template"
+            | b"textarea"
+            | b"tfoot"
+            | b"th"
+            | b"thead"
+            | b"time"
+            | b"title"
+            | b"tr"
+            | b"track"
+            | b"tt"
+            | b"u"
+            | b"ul"
+            | b"var"
+            | b"video"
+            | b"wbr"
+    )
+}
+
+fn is_md_html_tag(name: &str, is_end: bool, attrs: &str) -> bool {
+    if !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+        return false;
+    }
+    if is_known_html_tag(name) {
+        return true;
+    }
+    // Custom elements (`<my-callout data-pagefind-ignore>...</my-callout>`): require either a
+    // closing tag or attributes on the opening tag so CLI placeholders like `<site-dir>` stay
+    // literal text.
+    name.contains('-') && !name.ends_with('-') && (is_end || !attrs.is_empty())
+}
+
+/// Stateful linear-time filter for embedded HTML inside Markdown prose lines (outside fenced code
+/// blocks and inline backtick code spans). Strips comments (`<!-- ... -->`), raw-text/RCDATA
+/// blocks (`<script>`, `<style>`, `<title>`, `<textarea>`), skipped/ignored subtrees (`<nav>`,
+/// `<footer>`, `data-pagefind-ignore`, `data-talonsearch-ignore`), and HTML tags while preserving
+/// visible inner text, inline backtick code spans, and non-HTML angle brackets (`Vec<String>`,
+/// `<site-dir>`, `<https://...>`).
+#[derive(Default)]
+struct MdHtmlFilter {
+    in_comment: bool,
+    raw_tag: Option<(String, bool)>,
+    skip: SkipTag,
+}
+
+impl MdHtmlFilter {
+    const fn is_skipping(&self) -> bool {
+        self.in_comment || self.raw_tag.is_some() || self.skip.is_active()
+    }
+
+    fn process_line<'a>(&mut self, line: &'a str) -> Cow<'a, str> {
+        if !self.is_skipping() && !line.contains('<') {
+            return Cow::Borrowed(line);
+        }
+        let bytes = line.as_bytes();
+        let spans = if bytes.contains(&b'`') {
+            precompute_backtick_spans(bytes, b'`')
+        } else {
+            HashMap::new()
+        };
+        let mut trust_quotes = true;
+        let mut out = String::with_capacity(line.len());
+        let mut i = 0usize;
+
+        while i < bytes.len() {
+            if self.in_comment {
+                if let Some(end) = find_bytes(&bytes[i..], b"-->") {
+                    i += end + 3;
+                    self.in_comment = false;
+                } else {
+                    break;
+                }
+                continue;
+            }
+            if let Some((raw_name, emit_text)) = self.raw_tag.as_ref() {
+                if let Some((tag_start, after_tag)) =
+                    find_close_tag_in(bytes, i, raw_name.as_bytes(), &mut trust_quotes)
+                {
+                    if *emit_text && !self.skip.is_active() {
+                        push_word_sep(&mut out);
+                        out.push_str(&line[i..tag_start]);
+                        push_word_sep(&mut out);
+                    }
+                    self.raw_tag = None;
+                    i = after_tag;
+                } else {
+                    if *emit_text && !self.skip.is_active() {
+                        push_word_sep(&mut out);
+                        out.push_str(&line[i..]);
+                    }
+                    break;
+                }
+                continue;
+            }
+            if !self.skip.is_active() && bytes[i] == b'`' {
+                let start = i;
+                let end = if let Some(&(_, after)) = spans.get(&start) {
+                    after
+                } else {
+                    while i < bytes.len() && bytes[i] == b'`' {
+                        i += 1;
+                    }
+                    i
+                };
+                out.push_str(&line[start..end]);
+                i = end;
+                continue;
+            }
+            if bytes[i] != b'<' {
+                let start = i;
+                let next = if self.skip.is_active() {
+                    bytes[start..].iter().position(|&b| b == b'<')
+                } else {
+                    bytes[start..].iter().position(|&b| b == b'<' || b == b'`')
+                };
+                i = next.map_or(bytes.len(), |off| start + off);
+                if !self.skip.is_active() {
+                    out.push_str(&line[start..i]);
+                }
+                continue;
+            }
+
+            let rest = &bytes[i..];
+            if rest.starts_with(b"<!--") {
+                let inside = i + 4;
+                if bytes[inside..].starts_with(b">") {
+                    i = inside + 1;
+                } else if bytes[inside..].starts_with(b"->") {
+                    i = inside + 2;
+                } else {
+                    self.in_comment = true;
+                    i = inside;
+                }
+                continue;
+            }
+            if rest.starts_with(b"<![CDATA[") {
+                let inside = i + 9;
+                if let Some(end) = find_bytes(&bytes[inside..], b"]]>") {
+                    if !self.skip.is_active() {
+                        out.push_str(&line[inside..inside + end]);
+                    }
+                    i = inside + end + 3;
+                    continue;
+                }
+            }
+            if matches!(rest.get(1), Some(b'!' | b'?')) {
+                if let Some(end) = find_tag_end_in(bytes, i + 2, &mut trust_quotes) {
+                    i = end;
+                    continue;
+                }
+            }
+
+            let is_end = rest.get(1) == Some(&b'/');
+            let name_start = i + 1 + usize::from(is_end);
+            if bytes.get(name_start).is_some_and(u8::is_ascii_alphabetic) {
+                if let Some(tag_end) = find_tag_end_in(bytes, name_start, &mut trust_quotes) {
+                    let mut name_end = name_start;
+                    while name_end < tag_end - 1 && !b" \t\n\r\x0c/>".contains(&bytes[name_end]) {
+                        name_end += 1;
+                    }
+                    let name = line[name_start..name_end].to_ascii_lowercase();
+                    let attrs = line[name_end..tag_end - 1].trim_ascii();
+                    if is_md_html_tag(&name, is_end, attrs) {
+                        let self_closing = !is_end
+                            && (is_void_tag(&name)
+                                || (is_foreign_self_closing_tag(&name)
+                                    && scan_attrs(attrs, |_, _| ())));
+                        let tag = ParsedTag { name, is_end, self_closing, attrs };
+                        i = tag_end;
+
+                        if !tag.is_end
+                            && !tag.self_closing
+                            && (is_raw_text_tag(&tag.name) || is_rcdata_tag(&tag.name))
+                        {
+                            let emit_text = tag.name == "textarea"
+                                && !self.skip.is_active()
+                                && !has_ignore_attr(tag.attrs);
+                            self.raw_tag = Some((tag.name, emit_text));
+                            continue;
+                        }
+                        if self.skip.consume(&tag) {
+                            continue;
+                        }
+                        if !tag.is_end
+                            && (is_always_skipped_tag(&tag.name)
+                                || tag.name == "head"
+                                || has_ignore_attr(tag.attrs))
+                        {
+                            if !is_inline_tag(&tag.name) {
+                                push_word_sep(&mut out);
+                            }
+                            self.skip.enter(&tag);
+                            continue;
+                        }
+                        if !is_inline_tag(&tag.name) {
+                            push_word_sep(&mut out);
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            if !self.skip.is_active() {
+                out.push('<');
+            }
+            i += 1;
+        }
+        Cow::Owned(out)
+    }
+}
+
+/// Lightweight scan for the first ATX `# ` heading in Markdown (skipping HTML comments, ignored
+/// HTML subtrees, and fenced code blocks) when YAML frontmatter has no `title:`.
 fn find_first_markdown_h1(body_md: &str) -> String {
     let mut fence: Option<(u8, usize)> = None;
-    let mut in_html_comment = false;
+    let mut md_html = MdHtmlFilter::default();
     for raw_line in body_md.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if let Some((fch, flen)) = fence {
@@ -1976,7 +2228,7 @@ fn find_first_markdown_h1(body_md: &str) -> String {
             }
             continue;
         }
-        let clean_line = strip_md_html_comments(line, &mut in_html_comment);
+        let clean_line = md_html.process_line(line);
         if let Some(open) = parse_opening_fence(&clean_line) {
             fence = Some(open);
             continue;
@@ -2015,11 +2267,11 @@ fn stream_markdown_docs(
     let mut emitter =
         PageEmitter::new(page_url, &page_title, &fm_description, split_sections, on_doc);
     let mut current = SectionDraft::default();
-    let mut used_slugs: HashSet<String> = HashSet::new();
+    let mut slugs = SlugAllocator::default();
 
     // Active fenced code block state: (fence_char, fence_len).
     let mut fence: Option<(u8, usize)> = None;
-    let mut in_html_comment = false;
+    let mut md_html = MdHtmlFilter::default();
 
     for raw_line in body_md.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
@@ -2037,9 +2289,10 @@ fn stream_markdown_docs(
             continue;
         }
 
-        // Strip HTML comments BEFORE checking fenced code blocks so commented-out Markdown
-        // examples are never indexed.
-        let clean_line = strip_md_html_comments(line, &mut in_html_comment);
+        // Filter embedded HTML (comments, ignored subtrees, scripts/styles, and tags) BEFORE
+        // checking fenced code blocks and headings so commented-out or ignored Markdown examples
+        // are never indexed while inline backtick code spans stay intact.
+        let clean_line = md_html.process_line(line);
 
         if let Some((fch, flen)) = parse_opening_fence(&clean_line) {
             push_code_sep(&mut current.code);
@@ -2058,9 +2311,10 @@ fn stream_markdown_docs(
                 continue;
             }
             // Allocate & reserve every heading's GitHub slug ONCE in rendered order across all
-            // levels (H1..H6) so `# Setup` followed by `## Setup` produces `#setup-1`, and
-            // `## Foo`, `## Foo-1`, `## Foo` produces `#foo`, `#foo-1`, `#foo-2`.
-            let slug = allocate_unique_slug(&github_slug(&heading), &mut used_slugs);
+            // levels (H1..H6) only when section splitting is enabled, so `# Setup` + `## Setup`
+            // produces `#setup-1` and `--no-sections` avoids slug work altogether.
+            let slug =
+                if split_sections { Some(slugs.allocate(&github_slug(&heading))) } else { None };
             if level == 1 {
                 // Keep H1 searchable in body if frontmatter supplied a different title.
                 if !fm_title.is_empty() && fm_title != heading {
@@ -2069,7 +2323,7 @@ fn stream_markdown_docs(
                 }
                 continue;
             }
-            if split_sections && (level == 2 || level == 3) {
+            if let Some(slug) = slug.filter(|_| level == 2 || level == 3) {
                 emitter.emit_draft(std::mem::take(&mut current), true)?;
                 current.anchor = Some(SectionAnchor::PreallocatedSlug(slug));
                 current.section = heading;
@@ -2381,45 +2635,11 @@ fn precompute_backtick_spans<T: Copy + PartialEq>(
 
 /// Strips HTML comments (`<!-- ... -->`, including multi-line comments) from a Markdown line
 /// while leaving inline backtick code spans (such as `` `<!-- example -->` ``) intact, in O(N).
+#[cfg(test)]
 fn strip_md_html_comments(line: &str, in_comment: &mut bool) -> String {
-    if !*in_comment && !line.contains("<!--") {
-        return line.to_owned();
-    }
-    let bytes = line.as_bytes();
-    let spans =
-        if bytes.contains(&b'`') { precompute_backtick_spans(bytes, b'`') } else { HashMap::new() };
-    let mut out = String::with_capacity(line.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if *in_comment {
-            if let Some(end) = find_bytes(&bytes[i..], b"-->") {
-                i += end + 3;
-                *in_comment = false;
-            } else {
-                break;
-            }
-        } else if bytes[i] == b'`' {
-            // Preserve matched inline code spans verbatim in O(1); advance past unmatched runs in O(run).
-            let start = i;
-            let end = if let Some(&(_, after)) = spans.get(&start) {
-                after
-            } else {
-                while i < bytes.len() && bytes[i] == b'`' {
-                    i += 1;
-                }
-                i
-            };
-            out.push_str(&line[start..end]);
-            i = end;
-        } else if bytes[i..].starts_with(b"<!--") {
-            *in_comment = true;
-            i += 4;
-        } else {
-            let ch = line[i..].chars().next().unwrap_or('\0');
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
+    let mut filter = MdHtmlFilter { in_comment: *in_comment, ..MdHtmlFilter::default() };
+    let out = filter.process_line(line).into_owned();
+    *in_comment = filter.in_comment;
     out
 }
 
@@ -2537,14 +2757,23 @@ fn link_tail_at(
     }
 }
 
+fn flush_md_prose(prose: &mut String, out: &mut String) {
+    if !prose.is_empty() {
+        out.push_str(&decode_html_entities(prose));
+        prose.clear();
+    }
+}
+
 /// Linear-time single-pass inline Markdown stripper (`[text](url)`, `![alt](url)`, `` `code` ``,
 /// `**bold**`, `*em*`, `_em_`, `~~strike~~`, and backslash escapes) that preserves snake_case
-/// identifiers and never recurses or backtracks on unmatched brackets.
+/// identifiers, keeps inline code spans literal, and never recurses or backtracks on unmatched
+/// brackets.
 fn strip_inline_markdown(input: &str) -> String {
     let chars: Vec<char> = input.chars().collect();
     let pairs = precompute_inline_pairs(&chars);
     let mut skip_at: HashMap<usize, usize> = HashMap::new();
     let mut out = String::with_capacity(input.len());
+    let mut prose = String::with_capacity(input.len());
     let mut i = 0usize;
 
     while i < chars.len() {
@@ -2554,7 +2783,7 @@ fn strip_inline_markdown(input: &str) -> String {
         }
         match chars[i] {
             '\\' if i + 1 < chars.len() && chars[i + 1].is_ascii_punctuation() => {
-                out.push(chars[i + 1]);
+                prose.push(chars[i + 1]);
                 i += 2;
             }
             '`' => {
@@ -2563,12 +2792,13 @@ fn strip_inline_markdown(input: &str) -> String {
                     ticks += 1;
                 }
                 if let Some(&(end, after)) = pairs.code_spans.get(&i) {
+                    flush_md_prose(&mut prose, &mut out);
                     let inner: String = chars[i + ticks..end].iter().collect();
                     out.push_str(inner.trim());
                     i = after;
                 } else {
                     for _ in 0..ticks {
-                        out.push('`');
+                        prose.push('`');
                     }
                     i += ticks;
                 }
@@ -2578,7 +2808,7 @@ fn strip_inline_markdown(input: &str) -> String {
                     skip_at.insert(close, after);
                     i += 2;
                 } else {
-                    out.push('!');
+                    prose.push('!');
                     i += 1;
                 }
             }
@@ -2587,7 +2817,7 @@ fn strip_inline_markdown(input: &str) -> String {
                     skip_at.insert(close, after);
                     i += 1;
                 } else {
-                    out.push('[');
+                    prose.push('[');
                     i += 1;
                 }
             }
@@ -2602,21 +2832,22 @@ fn strip_inline_markdown(input: &str) -> String {
                 let prev_alnum = i > 0 && chars[i - 1].is_alphanumeric();
                 let next_alnum = i + 1 < chars.len() && chars[i + 1].is_alphanumeric();
                 if prev_alnum && next_alnum {
-                    out.push('_');
+                    prose.push('_');
                 }
                 i += 1;
             }
             c => {
-                out.push(c);
+                prose.push(c);
                 i += 1;
             }
         }
     }
-    decode_entities(&out)
+    flush_md_prose(&mut prose, &mut out);
+    out
 }
 
 /// Computes a GitHub-compatible heading anchor slug: lowercase, strip punctuation while keeping
-/// Unicode letters, numbers, hyphens, and underscores, and map each space to `-`.
+/// Unicode letters, numbers, combining marks, hyphens, and underscores, and map each space to `-`.
 fn github_slug(heading: &str) -> String {
     let mut slug = String::with_capacity(heading.len());
     for ch in heading.trim().chars() {
@@ -2624,7 +2855,7 @@ fn github_slug(heading: &str) -> String {
             for lower in ch.to_lowercase() {
                 slug.push(lower);
             }
-        } else if ch == '-' || ch == '_' {
+        } else if is_combining_mark(ch) || ch == '-' || ch == '_' {
             slug.push(ch);
         } else if ch.is_whitespace() {
             slug.push('-');
@@ -2637,19 +2868,27 @@ fn github_slug(heading: &str) -> String {
     }
 }
 
-/// Allocates a unique slug against `used` (which records every assigned slug in the document),
-/// returning `base` if free, else the lowest `base-1`, `base-2`, ... not already in `used`.
-fn allocate_unique_slug(base: &str, used: &mut HashSet<String>) -> String {
-    if used.insert(base.to_owned()) {
-        return base.to_owned();
-    }
-    let mut n = 1usize;
-    loop {
-        let candidate = format!("{base}-{n}");
-        if used.insert(candidate.clone()) {
-            return candidate;
+/// O(1) amortized unique slug allocator: tracks all assigned slugs alongside the next candidate
+/// numeric suffix per base string so thousands of repeated headings allocate in linear time.
+#[derive(Default)]
+struct SlugAllocator {
+    used: HashSet<String>,
+    next_suffix: HashMap<String, usize>,
+}
+
+impl SlugAllocator {
+    fn allocate(&mut self, base: &str) -> String {
+        if self.used.insert(base.to_owned()) {
+            return base.to_owned();
         }
-        n += 1;
+        let counter = self.next_suffix.entry(base.to_owned()).or_insert(1);
+        loop {
+            let candidate = format!("{base}-{}", *counter);
+            *counter += 1;
+            if self.used.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
     }
 }
 
@@ -2664,7 +2903,7 @@ struct PageEmitter<'a, F> {
     page_title: SharedStr,
     meta_description: &'a str,
     split_sections: bool,
-    used_anchors: HashSet<String>,
+    anchors: SlugAllocator,
     is_root: bool,
     emitted_any: bool,
     on_doc: F,
@@ -2683,7 +2922,7 @@ impl<'a, F: FnMut(SiteDoc) -> io::Result<()>> PageEmitter<'a, F> {
             page_title: SharedStr::new(truncate_utf8(page_title, MAX_TITLE_BYTES)),
             meta_description,
             split_sections,
-            used_anchors: HashSet::new(),
+            anchors: SlugAllocator::default(),
             is_root: true,
             emitted_any: false,
             on_doc,
@@ -2727,7 +2966,7 @@ impl<'a, F: FnMut(SiteDoc) -> io::Result<()>> PageEmitter<'a, F> {
         let full_url = match draft.anchor {
             Some(SectionAnchor::RawHtml(anchor)) => {
                 let encoded = percent_encode_component(&anchor);
-                let unique = allocate_unique_slug(&encoded, &mut self.used_anchors);
+                let unique = self.anchors.allocate(&encoded);
                 format!("{}#{unique}", self.page_url.as_str())
             }
             Some(SectionAnchor::PreallocatedSlug(slug)) => {
@@ -3179,11 +3418,11 @@ mod tests {
     #[test]
     fn decodes_html_entities_and_preserves_unknown_ones() {
         assert_eq!(
-            decode_entities("A &amp; B &lt;tag&gt; &quot;hi&quot; &#39;ok&#39; a&nbsp;b"),
+            decode_html_entities("A &amp; B &lt;tag&gt; &quot;hi&quot; &#39;ok&#39; a&nbsp;b"),
             "A & B <tag> \"hi\" 'ok' a b"
         );
-        assert_eq!(decode_entities("it&#8217;s &#x2014; &#X2605;"), "it\u{2019}s \u{2014} ★");
-        assert_eq!(decode_entities("AT&T &unknown; &"), "AT&T &unknown; &");
+        assert_eq!(decode_html_entities("it&#8217;s &#x2014; &#X2605;"), "it\u{2019}s \u{2014} ★");
+        assert_eq!(decode_html_entities("AT&T &unknown; &"), "AT&T &unknown; &");
     }
 
     #[test]
@@ -4330,5 +4569,122 @@ Body paragraph stays intact.
         assert!(docs[0].body.contains("Body paragraph stays intact."));
         assert!(!docs[0].title.contains(">-"));
         assert!(!docs[0].body.contains('|'));
+    }
+
+    #[test]
+    fn markdown_handles_embedded_html_while_preserving_code_and_non_html_angles() {
+        let md = r#"<div data-pagefind-ignore>
+# Draft Title That Must Be Skipped
+</div>
+
+# Guide
+
+Read the <a href="https://example.com/secret-path">install guide</a> for `Vec<String>` and <site-dir>.
+
+Before <div data-pagefind-ignore>single-line draft</div> after.
+
+<div data-pagefind-ignore>
+## Ignored Section
+Multi-line hidden note.
+```rust
+fn hidden_code() {}
+```
+</div>
+
+Use `<div data-pagefind-ignore>literal span</div>` in prose.
+
+```html
+<div data-pagefind-ignore>kept fenced html</div>
+<a href="https://example.com/in-fence">fenced link</a>
+```
+"#;
+        let docs = extract_markdown(md, "/guide", "guide", true);
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].title, "Guide");
+        assert!(docs[0].body.contains("Read the install guide for Vec<String> and <site-dir>."));
+        assert!(docs[0].body.contains("Before after."));
+        assert!(docs[0]
+            .body
+            .contains("Use <div data-pagefind-ignore>literal span</div> in prose."));
+        assert!(!docs[0].body.contains("secret-path"));
+        assert!(!docs[0].body.contains("href="));
+        assert!(!docs[0].body.contains("Draft Title"));
+        assert!(!docs[0].body.contains("single-line draft"));
+        assert!(!docs[0].body.contains("Ignored Section"));
+        assert!(!docs[0].body.contains("Multi-line hidden note"));
+        assert!(!docs[0].code.contains("hidden_code"));
+        assert!(docs[0].code.contains("<div data-pagefind-ignore>kept fenced html</div>"));
+        assert!(docs[0].code.contains("https://example.com/in-fence"));
+    }
+
+    #[test]
+    fn repeated_heading_slugs_are_linear_and_skipped_with_no_sections() {
+        use std::fmt::Write as _;
+
+        let mut md = String::from("# Guide\n\n");
+        for i in 0..4_000 {
+            let _ = writeln!(md, "## Example\nParagraph {i}.\n");
+        }
+
+        let started = Instant::now();
+        let docs = extract_markdown(&md, "/guide", "guide", true);
+        assert_eq!(docs.len(), 4_000);
+        assert_eq!(docs[0].url, "/guide#example");
+        assert_eq!(docs[1].url, "/guide#example-1");
+        assert_eq!(docs[3_999].url, "/guide#example-3999");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "4,000 repeated headings took {:?}",
+            started.elapsed()
+        );
+
+        let no_sec = extract_markdown(&md, "/guide", "guide", false);
+        assert_eq!(no_sec.len(), 1);
+        assert_eq!(no_sec[0].url, "/guide");
+    }
+
+    #[test]
+    fn nested_unclosed_list_items_restore_skip_depth_on_nested_container_close() {
+        let html = r"<main><ul><li data-pagefind-ignore>draft<ul><li>inner</ul><li>published</ul><p>install guide</p></main>";
+        let docs = extract_html(html, "/nested-unclosed.html", "nested", true);
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].body, "published install guide");
+        assert!(!docs[0].body.contains("draft"));
+        assert!(!docs[0].body.contains("inner"));
+
+        // Multiple unclosed inner items + stray closing tag inside nested container also restore cleanly.
+        let deep = r"<main><ul><li data-pagefind-ignore>outer<ul><li>a<li>b</li></li></ul>tail<li>kept</ul></main>";
+        let docs2 = extract_html(deep, "/deep.html", "deep", true);
+        assert_eq!(docs2.len(), 1);
+        assert_eq!(docs2[0].body, "kept");
+    }
+
+    #[test]
+    fn full_whatwg_named_entities_decode_in_html_text_and_attributes() {
+        let html = r#"<main><h2 id="caf&eacute;">Caf&eacute; &amp; &unknown;</h2><p>Cr&egrave;me br&ucirc;l&eacute;e &unknown;</p><h2 id="a&notanentity;">Query &amp; Params</h2><p>Body</p></main>"#;
+        let docs = extract_html(html, "/menu.html", "menu", true);
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0].section, "Café & &unknown;");
+        assert_eq!(docs[0].url, "/menu.html#caf%C3%A9");
+        assert_eq!(docs[0].body, "Crème brûlée &unknown;");
+        // Attribute values follow HTML5 rules: semicolon-less legacy prefix `&not` followed by
+        // alphanumeric (`&notanentity;`) is NOT decoded inside an attribute value.
+        assert_eq!(docs[1].section, "Query & Params");
+        assert_eq!(docs[1].url, "/menu.html#a%26notanentity%3B");
+    }
+
+    #[test]
+    fn github_slug_preserves_unicode_combining_marks() {
+        // Decomposed Latin accent (`e` + U+0301) and Devanagari combining vowel signs.
+        let decomposed = "Cafe\u{0301}";
+        let devanagari = "हिन्दी गाइड";
+        let md = format!(
+            "# Guide\n\n## {decomposed}\nCoffee notes.\n\n## {devanagari}\nDevanagari guide.\n"
+        );
+        let docs = extract_markdown(&md, "/i18n", "i18n", true);
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0].url, format!("/i18n#{}", percent_encode_component("cafe\u{0301}")));
+        assert_eq!(docs[0].url, "/i18n#cafe%CC%81");
+        assert_eq!(docs[1].url, format!("/i18n#{}", percent_encode_component("हिन्दी-गाइड")));
     }
 }
