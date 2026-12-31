@@ -481,6 +481,45 @@ pub(crate) fn words_grouped_cjk(text: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// Whether `c` is a combining mark or halfwidth Kana voicing mark that can start a cut phrase
+/// fragment (e.g. `*\u{309a}くせい`, `*\u{301}abc東京`, `*ﾟﾝ`).
+#[inline]
+pub(crate) fn is_cut_mark(c: char) -> bool {
+    fold::is_mark(c) || matches!(c, '\u{FF9E}' | '\u{FF9F}')
+}
+
+/// Splits a cut-start fragment `cut` into `(first_fragment, rest, first_attached)`:
+/// - `first_fragment` is the mark-prefixed cut token (empty if `cut` starts with non-word punctuation);
+/// - `rest` is the remaining slice to tokenize with `words_with_cont`;
+/// - `first_attached` is `true` when no possessive tail was consumed after `first_fragment` (so the
+///   first token of `rest` carries `cont = true` whenever it starts directly at `rest[0]`).
+pub(crate) fn split_cut_start_marks(cut: &str) -> (&str, &str, bool) {
+    let marks_len =
+        cut.char_indices().find_map(|(i, c)| (!is_cut_mark(c)).then_some(i)).unwrap_or(cut.len());
+    let after_marks = &cut[marks_len..];
+    if after_marks.chars().next().is_some_and(is_cjk_start) {
+        let c1 = cjk_cluster_len(after_marks);
+        let first_end = marks_len + c1;
+        if after_marks[c1..].chars().next().is_some_and(is_cjk_start) {
+            // CJK run continues past the cut fragment (e.g. `*\u{309a}くせい`): the next bigram
+            // starts at the CJK base inside `first_fragment` and overlaps it.
+            (&cut[..first_end], after_marks, first_end > 0)
+        } else {
+            let tail = possessive_tail_len(&cut[first_end..]);
+            (&cut[..first_end], &cut[first_end + tail..], first_end > 0 && tail == 0)
+        }
+    } else {
+        let non_cjk_len = if cut[..marks_len].ends_with(['\u{FF9E}', '\u{FF9F}']) {
+            0
+        } else {
+            fold::word_len_non_cjk(after_marks)
+        };
+        let len = marks_len + non_cjk_len;
+        let tail = if len > 0 { possessive_tail_len(&cut[len..]) } else { 0 };
+        (&cut[..len], &cut[len + tail..], len > 0 && tail == 0)
+    }
+}
+
 /// Whether `text` contains a CJK character and tokenizes into 2 or more indexed tokens (e.g. a
 /// 3+ character CJK run like `"東京都"` or `"한국어"`).
 #[inline]

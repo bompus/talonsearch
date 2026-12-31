@@ -208,6 +208,53 @@ fn a_phrase_cut_before_a_mark_keeps_the_mark() {
 }
 
 #[test]
+fn cut_phrase_starting_with_mark_preserves_continuation_across_script_boundaries() {
+    let titles = [
+        "か\u{309a}くx",
+        "か\u{309a}く x",
+        "かくx",
+        "e\u{301}abc東京",
+        "e\u{301}abc 東京",
+        "हिन्दी東京",
+        "हिन्दी 東京",
+        "हिदी東京",
+        "ﾊﾟx",
+        "ﾊﾟ x",
+        "ﾊx",
+    ];
+    everywhere("cut_marks_cont", json!({ "language": "none" }), &titles, |engine| {
+        for (raw, want) in [
+            ("\u{309a}くx", &[1][..]),
+            ("\u{309a}く x", &[2][..]),
+            ("\u{301}abc東京", &[4][..]),
+            ("\u{301}abc 東京", &[5][..]),
+            ("\u{94d}दी東京", &[6][..]),
+            ("\u{94d}दी 東京", &[7][..]),
+            ("ﾟx", &[9][..]),
+            ("ﾟ x", &[10][..]),
+        ] {
+            let text_q = format!("\"*{raw}\"");
+            assert_eq!(found(engine, &text_q), want, "text {text_q}");
+
+            let query = QueryKind::Phrase {
+                terms: vec![raw.to_owned()],
+                slop: 0,
+                cjk_cont: Vec::new(),
+                open_start: true,
+                open_end: false,
+                field_mask: FieldMask::All,
+                highlight: false,
+            };
+            let asked = SearchRequest { query, ..SearchRequest::default() };
+            let mut ids: Vec<u64> =
+                engine.search(&asked).unwrap().hits.into_iter().map(|h| h.id).collect();
+            ids.sort_unstable();
+            assert_eq!(ids, want, "structured {raw}");
+        }
+    });
+}
+
+#[test]
 fn a_completion_has_the_accents_that_were_typed_if_a_document_has_them() {
     let titles = ["creme creme", "creme", "crème"];
     everywhere("complete", json!({}), &titles, |engine| {

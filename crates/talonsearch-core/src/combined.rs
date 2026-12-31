@@ -1,11 +1,10 @@
 //! The shape of a combined search: its limits, and what is no more than a simpler search.
 
 use crate::analyzer::{
-    as_typed, cjk_cluster_len, cjk_expanded_len, is_cjk, is_cjk_compound, is_cjk_start, lowercase,
-    words, words_with_cont,
+    as_typed, cjk_cluster_len, cjk_expanded_len, is_cjk, is_cjk_compound, is_cjk_start,
+    is_cut_mark, lowercase, split_cut_start_marks, words, words_with_cont,
 };
 use crate::doc::{FieldMask, QueryKind, SearchRequest, MAX_PHRASE_WORDS};
-use crate::fold::is_mark;
 use crate::keyed::KeyedSet;
 use crate::schema::IndexSchema;
 use std::io;
@@ -115,7 +114,11 @@ fn add_up(query: &QueryKind, depth: usize, in_none: bool, size: &mut Size) -> Re
                 return Ok(());
             }
             QueryKind::Phrase { terms, open_start, open_end, .. } => {
-                let words: usize = terms.iter().map(|t| cjk_expanded_len(t)).sum();
+                let words: usize = terms
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| phrase_term_expanded_len(t, i == 0 && *open_start))
+                    .sum();
                 size.words += words;
                 size.phrase_words += words;
                 let start = terms.first().filter(|_| *open_start).map_or(0, |t| cut_end(t));
@@ -644,20 +647,6 @@ fn normalize_query(
             field_mask,
             highlight,
         } => {
-            let is_cut_mark = |c: char| is_mark(c) || matches!(c, '\u{FF9E}' | '\u{FF9F}');
-            let cut_start_needs_expand = |term: &str| -> bool {
-                let marks_len = term
-                    .char_indices()
-                    .find_map(|(i, c)| (!is_cut_mark(c)).then_some(i))
-                    .unwrap_or(term.len());
-                let after = &term[marks_len..];
-                if after.chars().next().is_some_and(is_cjk_start) {
-                    let c1 = cjk_cluster_len(after);
-                    after[c1..].chars().next().is_some_and(is_cjk_start)
-                } else {
-                    false
-                }
-            };
             let any_expand = terms.iter().enumerate().any(|(i, t)| {
                 if i == 0 && *open_start && t.starts_with(is_cut_mark) {
                     cut_start_needs_expand(t)
@@ -674,17 +663,14 @@ fn normalize_query(
                 let base_cont = cjk_cont.get(i).copied().unwrap_or(false);
                 if i == 0 && *open_start && term.starts_with(is_cut_mark) {
                     if cut_start_needs_expand(term) {
-                        let marks_len = term
-                            .char_indices()
-                            .find_map(|(idx, c)| (!is_cut_mark(c)).then_some(idx))
-                            .unwrap_or(term.len());
-                        let after = &term[marks_len..];
-                        let c1 = cjk_cluster_len(after);
-                        new_terms.push(as_typed(&term[..marks_len + c1]));
+                        let (first, rest, first_attached) = split_cut_start_marks(term);
+                        new_terms.push(as_typed(first));
                         new_conts.push(base_cont);
-                        for (j, (w, c)) in words_with_cont(after).enumerate() {
+                        for (j, (w, c)) in words_with_cont(rest).enumerate() {
                             new_terms.push(as_typed(w));
-                            new_conts.push(c || j == 0);
+                            new_conts.push(
+                                c || (first_attached && j == 0 && w.as_ptr() == rest.as_ptr()),
+                            );
                         }
                     } else {
                         new_terms.push(term.clone());
@@ -1134,11 +1120,32 @@ fn has_user_cjk_compound(req: &SearchRequest) -> bool {
     req.exclude_terms.iter().any(|t| is_cjk_compound(t)) || query_has_cjk_compound(&req.query)
 }
 
+fn cut_start_needs_expand(term: &str) -> bool {
+    let (first, rest, _) = split_cut_start_marks(term);
+    !first.is_empty() && words_with_cont(rest).next().is_some()
+}
+
+fn phrase_term_expanded_len(term: &str, open_mark_start: bool) -> usize {
+    if open_mark_start && term.starts_with(is_cut_mark) {
+        let (first, rest, _) = split_cut_start_marks(term);
+        let extra = words_with_cont(rest).count();
+        if !first.is_empty() && extra > 0 {
+            return 1 + extra;
+        }
+    }
+    cjk_expanded_len(term)
+}
+
 fn query_has_cjk_compound(query: &QueryKind) -> bool {
     match query {
-        QueryKind::Terms { terms, .. } | QueryKind::Phrase { terms, .. } => {
-            terms.iter().any(|t| is_cjk_compound(t))
-        }
+        QueryKind::Terms { terms, .. } => terms.iter().any(|t| is_cjk_compound(t)),
+        QueryKind::Phrase { terms, open_start, .. } => terms.iter().enumerate().any(|(i, t)| {
+            if i == 0 && *open_start && t.starts_with(is_cut_mark) {
+                cut_start_needs_expand(t)
+            } else {
+                is_cjk_compound(t)
+            }
+        }),
         QueryKind::Prefix { prefix, .. } => is_cjk_compound(prefix),
         QueryKind::Infix { needle, .. } => is_cjk_compound(needle),
         QueryKind::InfixTerms { needles, .. } => needles.iter().any(|n| is_cjk_compound(n)),

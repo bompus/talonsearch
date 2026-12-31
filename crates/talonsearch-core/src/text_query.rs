@@ -4,12 +4,12 @@
 //! says which one and why. `strict_syntax` refuses a text with a note.
 
 use crate::analyzer::{
-    as_typed, cjk_cluster_len, is_cjk, is_cjk_compound, is_cjk_start, lowercase,
-    possessive_tail_len, typed_words, words_contiguous, words_grouped_cjk, words_with_cont,
+    as_typed, is_cjk, is_cjk_compound, is_cut_mark, lowercase, split_cut_start_marks, typed_words,
+    words_contiguous, words_grouped_cjk, words_with_cont,
 };
 use crate::combined::{combine, too_deep, Lists};
 use crate::doc::{FieldMask, QueryKind, MAX_QUERY_BYTES, MAX_QUERY_WORDS};
-use crate::fold::{in_word, is_mark, word_len, word_len_non_cjk};
+use crate::fold::{in_word, word_len};
 use crate::keyed::KeyedSet;
 use crate::mapping::closest;
 use std::borrow::Cow;
@@ -853,48 +853,24 @@ impl<'q> Reader<'q> {
                 // No word starts with a mark, but what is left of one after a cut can.
                 let mut terms: Vec<String> = Vec::new();
                 let mut conts: Vec<bool> = Vec::new();
-                let is_cut_mark = |c: char| is_mark(c) || matches!(c, '\u{FF9E}' | '\u{FF9F}');
-                let (rest, first_continues_cjk) = if open_start {
+                let (rest, first_attached) = if open_start {
                     let cut = &inner.trim_start()[1..];
                     if cut.starts_with(char::is_alphanumeric) && !cut.starts_with(is_cut_mark) {
                         (cut, false)
                     } else {
-                        let marks_len = cut
-                            .char_indices()
-                            .find_map(|(i, c)| (!is_cut_mark(c)).then_some(i))
-                            .unwrap_or(cut.len());
-                        let after_marks = &cut[marks_len..];
-                        if after_marks.chars().next().is_some_and(is_cjk_start) {
-                            let c1 = cjk_cluster_len(after_marks);
-                            let first_end = marks_len + c1;
-                            if first_end > 0 {
-                                terms.push(as_typed(&cut[..first_end]));
-                                conts.push(false);
-                            }
-                            if after_marks[c1..].chars().next().is_some_and(is_cjk_start) {
-                                // The CJK run continues past the cut fragment (e.g. `*\u{309a}くせい`):
-                                // the next bigram starts at the CJK base inside `first` and overlaps it.
-                                (after_marks, true)
-                            } else {
-                                let tail = possessive_tail_len(&cut[first_end..]);
-                                (&cut[first_end + tail..], false)
-                            }
-                        } else {
-                            let len = marks_len + word_len_non_cjk(after_marks);
-                            let tail = if len > 0 { possessive_tail_len(&cut[len..]) } else { 0 };
-                            if len > 0 {
-                                terms.push(as_typed(&cut[..len]));
-                                conts.push(false);
-                            }
-                            (&cut[len + tail..], false)
+                        let (first, rest, attached) = split_cut_start_marks(cut);
+                        if !first.is_empty() {
+                            terms.push(as_typed(first));
+                            conts.push(false);
                         }
+                        (rest, attached)
                     }
                 } else {
                     (inner, false)
                 };
                 for (i, (w, cont)) in words_with_cont(rest).enumerate() {
                     terms.push(as_typed(w));
-                    conts.push(cont || (first_continues_cjk && i == 0));
+                    conts.push(cont || (first_attached && i == 0 && w.as_ptr() == rest.as_ptr()));
                 }
                 let cjk_cont = if conts.iter().any(|&c| c) { conts } else { Vec::new() };
                 if terms.len() == 1 && open_start && open_end && lowercase(&terms[0]).len() < 2 {
