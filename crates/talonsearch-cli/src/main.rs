@@ -14,6 +14,7 @@ mod tables;
 
 use crate::config::{fail, Config, IndexConfig, Mode, Source};
 use crate::db::{Database, LiveIndex};
+use rustc_hash::FxHashMap;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -21,7 +22,7 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -505,6 +506,8 @@ fn report_json(idx: &IndexConfig, r: SyncReport) -> Value {
 }
 
 const IMPORT_RECORD_BYTES: usize = 1 << 30;
+const IMPORT_BATCH_DOCS: usize = 50_000;
+const JSON_IMPORT_PART_BYTES: usize = 32 * 1024 * 1024;
 
 /// Appends one physical line. A record of `limit` bytes and its CRLF leave one byte, so that one that goes on is refused.
 fn import_line(
@@ -521,62 +524,384 @@ fn import_line(
     Ok(read)
 }
 
-/// Keep one batch for the writer, but release the raw JSON as each part is mapped.
-fn json_docs(path: &Path, mapper: &DocMapper, part: usize) -> io::Result<Vec<DocInput>> {
-    let open_error = |e| fail(format!("cannot read {}: {e}", path.display()));
-    let mut file = fs::File::open(path).map_err(open_error)?;
-    let mut src = talonsearch_core::unpacked_file(path, &mut file).map_err(open_error)?;
-    let mut docs = Vec::new();
-    let mut raw = Vec::new();
-    let mut target = part;
-    loop {
-        let want = target + part.min(1024 * 1024) - raw.len();
-        let got = src.by_ref().take(want as u64).read_to_end(&mut raw)?;
-        let end = if got < want {
-            raw.len()
-        } else if let Some(at) = talonsearch_core::json_array_cut(&raw, part) {
-            raw[at] = b']';
-            at + 1
-        } else {
-            // One large document can exceed the target.
-            target *= 2;
-            continue;
-        };
-        match mapper.parse_docs(&raw[..end]) {
-            Ok(batch) => docs.extend(batch),
-            Err(mut error) => {
-                drop(src);
-                // Restore document and column numbers on the same file. Never replay a pipe.
-                if (end < raw.len() || !docs.is_empty())
-                    && file.metadata()?.is_file()
-                    && file.rewind().is_ok()
-                {
-                    drop(docs);
-                    raw.clear();
-                    talonsearch_core::unpacked_file(path, &mut file)?.read_to_end(&mut raw)?;
-                    if let Err(whole) = mapper.parse_docs(&raw) {
-                        error = whole;
-                    }
+struct BatchFlusher<'a, F> {
+    max_batch: usize,
+    pending: Vec<DocInput>,
+    on_batch: &'a mut F,
+}
+
+impl<'a, F: FnMut(Vec<DocInput>) -> io::Result<()>> BatchFlusher<'a, F> {
+    fn new(max_batch: usize, on_batch: &'a mut F) -> Self {
+        Self { max_batch: max_batch.max(1), pending: Vec::new(), on_batch }
+    }
+
+    fn push(&mut self, batch: Vec<DocInput>, is_last: bool) -> io::Result<()> {
+        if batch.is_empty() {
+            return if is_last { self.finish() } else { Ok(()) };
+        }
+        if self.pending.is_empty() && batch.len() <= self.max_batch {
+            return (self.on_batch)(batch);
+        }
+        if self.pending.len() + batch.len() < self.max_batch {
+            // Never hold an ordinary chunk across iterations; only carry tails of oversized chunks.
+            self.pending.extend(batch);
+            return self.finish();
+        }
+        let mut iter = std::mem::take(&mut self.pending).into_iter().chain(batch);
+        loop {
+            let chunk: Vec<DocInput> = iter.by_ref().take(self.max_batch).collect();
+            let len = chunk.len();
+            if len == self.max_batch || is_last {
+                if len > 0 {
+                    (self.on_batch)(chunk)?;
                 }
-                return Err(fail(format!("{}: {error}", path.display())));
+                if len < self.max_batch {
+                    break;
+                }
+            } else {
+                self.pending = chunk;
+                break;
             }
         }
-        if end == raw.len() {
-            return Ok(docs);
-        }
-        raw.drain(..end - 1);
-        raw[0] = b'[';
-        target = part.max(raw.len());
+        Ok(())
     }
+
+    fn finish(&mut self) -> io::Result<()> {
+        if !self.pending.is_empty() {
+            (self.on_batch)(std::mem::take(&mut self.pending))?;
+        }
+        Ok(())
+    }
+}
+
+fn next_json_chunk(
+    src: &mut dyn Read,
+    raw: &mut Vec<u8>,
+    part: usize,
+    target: &mut usize,
+) -> io::Result<usize> {
+    let lookahead = part.min(1024 * 1024);
+    loop {
+        let want = (*target).saturating_add(lookahead).saturating_sub(raw.len());
+        let got = src.take(want as u64).read_to_end(raw)?;
+        if got < want {
+            return Ok(raw.len());
+        }
+        if let Some(at) = talonsearch_core::json_array_cut(raw, part) {
+            raw[at] = b']';
+            return Ok(at + 1);
+        }
+        // One large document can exceed the target.
+        *target = target.saturating_mul(2);
+    }
+}
+
+fn advance_json_raw(raw: &mut Vec<u8>, end: usize, part: usize) -> usize {
+    let cap_target = part.saturating_add(part.min(1024 * 1024));
+    raw.drain(..end - 1);
+    raw[0] = b'[';
+    if raw.capacity() > cap_target.saturating_mul(2) && raw.len() <= part {
+        raw.shrink_to(cap_target);
+    }
+    part.max(raw.len())
+}
+
+fn json_parse_error(
+    path: &Path,
+    mapper: &DocMapper,
+    file: &mut fs::File,
+    raw: &mut Vec<u8>,
+    replay_whole: bool,
+    mut error: String,
+) -> io::Result<io::Error> {
+    // Restore document and column numbers on the same file. Never replay a pipe.
+    if replay_whole && file.metadata()?.is_file() && file.rewind().is_ok() {
+        raw.clear();
+        talonsearch_core::unpacked_file(path, file)?.read_to_end(raw)?;
+        if let Err(whole) = mapper.parse_docs(raw) {
+            error = whole;
+        }
+    }
+    Ok(fail(format!("{}: {error}", path.display())))
+}
+
+static NEXT_SPOOL: AtomicU64 = AtomicU64::new(0);
+
+/// Private temporary file storing validated JSON array chunks so the streaming pass reads from
+/// an immutable snapshot rather than re-reading an external file or pipe.
+struct SpoolFile {
+    file: Option<fs::File>,
+    #[cfg(not(unix))]
+    path: Option<PathBuf>,
+}
+
+impl SpoolFile {
+    fn create() -> io::Result<Self> {
+        let dir = std::env::temp_dir();
+        let pid = std::process::id();
+        loop {
+            let n = NEXT_SPOOL.fetch_add(1, Ordering::Relaxed);
+            let path = dir.join(format!(".talonsearch-import-{pid}-{n}.tmp"));
+            match backup::private().read(true).create_new(true).open(&path) {
+                Ok(file) => {
+                    #[cfg(unix)]
+                    let _ = fs::remove_file(&path);
+                    return Ok(Self {
+                        file: Some(file),
+                        #[cfg(not(unix))]
+                        path: Some(path),
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn write_chunk(&mut self, bytes: &[u8]) -> io::Result<()> {
+        let file = self.file.as_mut().ok_or_else(|| io::Error::other("spool closed"))?;
+        file.write_all(&(bytes.len() as u64).to_le_bytes())?;
+        file.write_all(bytes)
+    }
+
+    fn rewind(&mut self) -> io::Result<()> {
+        let file = self.file.as_mut().ok_or_else(|| io::Error::other("spool closed"))?;
+        file.flush()?;
+        file.rewind()
+    }
+
+    fn read_chunk(&mut self, buf: &mut Vec<u8>, cap_target: usize) -> io::Result<()> {
+        let file = self.file.as_mut().ok_or_else(|| io::Error::other("spool closed"))?;
+        let mut header = [0u8; 8];
+        file.read_exact(&mut header)?;
+        let len = usize::try_from(u64::from_le_bytes(header)).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "chunk exceeds address space")
+        })?;
+        buf.clear();
+        if buf.capacity() > cap_target.saturating_mul(2) && len <= cap_target {
+            buf.shrink_to(cap_target);
+        }
+        buf.resize(len, 0);
+        file.read_exact(buf)
+    }
+}
+
+impl Drop for SpoolFile {
+    fn drop(&mut self) {
+        self.file.take();
+        #[cfg(not(unix))]
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Tracks the last occurrence index of each document ID across a multi-chunk JSON array so
+/// `--replace` preserves whole-array last-copy semantics and report totals across chunk splits.
+enum LastSeen {
+    Numeric(FxHashMap<u64, usize>),
+    Text(FxHashMap<String, usize>),
+}
+
+impl LastSeen {
+    fn new(string_ids: bool) -> Self {
+        if string_ids {
+            Self::Text(FxHashMap::default())
+        } else {
+            Self::Numeric(FxHashMap::default())
+        }
+    }
+
+    fn record(&mut self, docs: Vec<DocInput>, next_idx: &mut usize) {
+        match self {
+            Self::Numeric(map) => {
+                for doc in docs {
+                    map.insert(doc.id, *next_idx);
+                    *next_idx += 1;
+                }
+            }
+            Self::Text(map) => {
+                for doc in docs {
+                    map.insert(doc.key, *next_idx);
+                    *next_idx += 1;
+                }
+            }
+        }
+    }
+
+    fn retain_last(&self, docs: Vec<DocInput>, next_idx: &mut usize) -> Vec<DocInput> {
+        let mut out = Vec::with_capacity(docs.len());
+        match self {
+            Self::Numeric(map) => {
+                for doc in docs {
+                    let idx = *next_idx;
+                    *next_idx += 1;
+                    if map.get(&doc.id) == Some(&idx) {
+                        out.push(doc);
+                    }
+                }
+            }
+            Self::Text(map) => {
+                for doc in docs {
+                    let idx = *next_idx;
+                    *next_idx += 1;
+                    if map.get(&doc.key) == Some(&idx) {
+                        out.push(doc);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+fn dedup_last_single(docs: Vec<DocInput>, string_ids: bool) -> Vec<DocInput> {
+    let mut last = LastSeen::new(string_ids);
+    match &mut last {
+        LastSeen::Numeric(map) => {
+            for (i, doc) in docs.iter().enumerate() {
+                map.insert(doc.id, i);
+            }
+        }
+        LastSeen::Text(map) => {
+            for (i, doc) in docs.iter().enumerate() {
+                map.insert(doc.key.clone(), i);
+            }
+        }
+    }
+    let mut idx = 0;
+    last.retain_last(docs, &mut idx)
+}
+
+/// Streams a JSON file's documents into `on_batch` in bounded chunks. Multi-chunk inputs are
+/// validated and spooled to a private temporary snapshot before emitting the first batch so late
+/// errors, malformed pipes, or concurrent source mutations never leave partial writes in the index.
+fn json_docs(
+    path: &Path,
+    mapper: &DocMapper,
+    part: usize,
+    dedup_last: bool,
+    on_batch: &mut impl FnMut(Vec<DocInput>) -> io::Result<()>,
+) -> io::Result<()> {
+    json_docs_with_limits(path, mapper, part, IMPORT_BATCH_DOCS, dedup_last, on_batch)
+}
+
+fn json_docs_with_limits(
+    path: &Path,
+    mapper: &DocMapper,
+    part: usize,
+    max_batch: usize,
+    dedup_last: bool,
+    on_batch: &mut impl FnMut(Vec<DocInput>) -> io::Result<()>,
+) -> io::Result<()> {
+    let part = part.max(1);
+    let cap_target = part.saturating_add(part.min(1024 * 1024));
+    let open_error = |e| fail(format!("cannot read {}: {e}", path.display()));
+    let mut file = fs::File::open(path).map_err(open_error)?;
+    let meta = file.metadata().map_err(open_error)?;
+    let is_regular = meta.is_file();
+    let file_len = meta.len();
+    let file_modified = meta.modified().ok();
+
+    let mut src = talonsearch_core::unpacked_file(path, &mut file).map_err(open_error)?;
+    let mut raw = Vec::new();
+    let mut target = part;
+    let end = next_json_chunk(&mut *src, &mut raw, part, &mut target)?;
+    let first = match mapper.parse_docs(&raw[..end]) {
+        Ok(batch) => batch,
+        Err(error) => {
+            drop(src);
+            let has_more = end < raw.len();
+            return Err(json_parse_error(path, mapper, &mut file, &mut raw, has_more, error)?);
+        }
+    };
+    let mut flusher = BatchFlusher::new(max_batch, on_batch);
+    if end == raw.len() {
+        drop(src);
+        drop(raw);
+        let first = if dedup_last && first.len() > max_batch {
+            dedup_last_single(first, mapper.has_string_ids())
+        } else {
+            first
+        };
+        return flusher.push(first, true);
+    }
+
+    // Validate all chunks and spool the validated JSON slices to a private temporary snapshot
+    // before calling `on_batch`, so failures or source rewrites never corrupt the index.
+    let mut spool = SpoolFile::create()?;
+    let mut last_seen = dedup_last.then(|| LastSeen::new(mapper.has_string_ids()));
+    let mut seen_idx = 0usize;
+    spool.write_chunk(&raw[..end])?;
+    if let Some(last) = last_seen.as_mut() {
+        last.record(first, &mut seen_idx);
+    } else {
+        drop(first);
+    }
+    let mut chunk_count = 1usize;
+    let mut chunk_end = end;
+    loop {
+        target = advance_json_raw(&mut raw, chunk_end, part);
+        chunk_end = next_json_chunk(&mut *src, &mut raw, part, &mut target)?;
+        match mapper.parse_docs(&raw[..chunk_end]) {
+            Ok(batch) => {
+                spool.write_chunk(&raw[..chunk_end])?;
+                if let Some(last) = last_seen.as_mut() {
+                    last.record(batch, &mut seen_idx);
+                }
+                chunk_count += 1;
+            }
+            Err(error) => {
+                drop(spool);
+                drop(src);
+                return Err(json_parse_error(path, mapper, &mut file, &mut raw, true, error)?);
+            }
+        }
+        if chunk_end == raw.len() {
+            break;
+        }
+    }
+    drop(src);
+    if is_regular {
+        let cur = file.metadata().map_err(open_error)?;
+        if cur.len() != file_len || cur.modified().ok() != file_modified {
+            return Err(fail(format!("{}: input changed while reading the list", path.display())));
+        }
+    }
+    drop(file);
+    spool.rewind()?;
+
+    let mut emit_idx = 0usize;
+    for chunk_i in 0..chunk_count {
+        spool.read_chunk(&mut raw, cap_target)?;
+        let batch = mapper
+            .parse_docs(&raw)
+            .map_err(|error| fail(format!("{}: {error}", path.display())))?;
+        let batch = match last_seen.as_ref() {
+            Some(last) => last.retain_last(batch, &mut emit_idx),
+            None => batch,
+        };
+        let is_last = chunk_i + 1 == chunk_count;
+        if is_last {
+            drop(raw);
+            drop(spool);
+            drop(last_seen);
+            flusher.push(batch, true)?;
+            return Ok(());
+        }
+        flusher.push(batch, false)?;
+    }
+    Ok(())
 }
 
 /// Feeds a file's documents to `on_batch` in batches.
 fn read_file(
     file: &str,
     mapper: &DocMapper,
+    json_part: usize,
+    dedup_json_ids: bool,
     mut on_batch: impl FnMut(Vec<DocInput>) -> io::Result<()>,
 ) -> io::Result<()> {
-    const BATCH: usize = 50_000;
     let name = file.to_ascii_lowercase();
     let ext = Path::new(name.strip_suffix(".zst").unwrap_or(&name)).extension();
     let ext = ext.and_then(|e| e.to_str()).unwrap_or("");
@@ -608,13 +933,13 @@ fn read_file(
                     )
                     .map_err(|e| fail(format!("{file} line {line}: {e}")))?;
                 batch.push(doc);
-                if batch.len() >= BATCH {
+                if batch.len() >= IMPORT_BATCH_DOCS {
                     on_batch(std::mem::take(&mut batch))?;
                 }
             }
         }
         "json" => {
-            batch = json_docs(Path::new(file), mapper, 32 * 1024 * 1024)?;
+            return json_docs(Path::new(file), mapper, json_part, dedup_json_ids, &mut on_batch);
         }
         "jsonl" | "ndjson" | "" => {
             let mut src = BufReader::new(open()?);
@@ -633,7 +958,7 @@ fn read_file(
                     .parse_docs(line.as_bytes())
                     .map_err(|e| fail(format!("{file} line {number}: {e}")))?;
                 batch.extend(docs);
-                if batch.len() >= BATCH {
+                if batch.len() >= IMPORT_BATCH_DOCS {
                     on_batch(std::mem::take(&mut batch))?;
                 }
             }
@@ -684,6 +1009,30 @@ fn cmd_index_site(args: &Args, words: &[String]) -> io::Result<()> {
     Ok(())
 }
 
+fn import_replace(
+    eng: &TalonEngine,
+    file: &str,
+    allow_empty: bool,
+    json_part: usize,
+) -> io::Result<SyncReport> {
+    let id = eng.sync_begin(talonsearch_core::FilterSpec::default())?;
+    let res = read_file(file, eng.mapper(), json_part, true, |b| eng.sync_put(&id, b).map(|_| ()))
+        .and_then(|()| eng.sync_commit(&id, allow_empty));
+    res.inspect_err(|_| {
+        let _ = eng.sync_abort(&id);
+    })
+}
+
+fn import_upsert(eng: &TalonEngine, file: &str, json_part: usize) -> io::Result<usize> {
+    let mut n = 0usize;
+    read_file(file, eng.mapper(), json_part, false, |b| {
+        n += eng.upsert(b)?;
+        Ok(())
+    })?;
+    eng.sync_wal()?;
+    Ok(n)
+}
+
 fn cmd_import(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
     let [name, file] = words else {
         return Err(fail("usage: talonsearch import <index> <file>"));
@@ -691,18 +1040,11 @@ fn cmd_import(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
     let idx = cfg.index(name)?;
     let eng = cfg.open(idx)?;
     if args.replace {
-        let id = eng.sync_begin(talonsearch_core::FilterSpec::default())?;
-        read_file(file, eng.mapper(), |b| eng.sync_put(&id, b).map(|_| ()))?;
-        let r = eng.sync_commit(&id, args.allow_empty)?;
+        let r = import_replace(&eng, file, args.allow_empty, JSON_IMPORT_PART_BYTES)?;
         print_json(&report_json(idx, r));
         return Ok(());
     }
-    let mut n = 0usize;
-    read_file(file, eng.mapper(), |b| {
-        n += eng.upsert(b)?;
-        Ok(())
-    })?;
-    eng.sync_wal()?;
+    let n = import_upsert(&eng, file, JSON_IMPORT_PART_BYTES)?;
     print_json(&json!({"index": idx.name, "written": n}));
     Ok(())
 }
@@ -1726,7 +2068,16 @@ mod tests {
             let prefix = format!("[{}{}", [row; 40].join(sep), sep);
             let valid = format!(r#"{prefix}{{"id":1,"title":"last"}}]"#);
             fs::write(&path, valid).unwrap();
-            let docs = json_docs(&path, &mapper, 64).unwrap();
+            let mut docs = Vec::new();
+            let mut batches = 0usize;
+            json_docs(&path, &mapper, 64, false, &mut |batch| {
+                assert_ne!(batch.len(), 0);
+                batches += 1;
+                docs.extend(batch);
+                Ok(())
+            })
+            .unwrap();
+            assert!(batches > 1, "expected multi-chunk streaming, got {batches} batch(es)");
             assert_eq!(docs.len(), 41);
             assert_eq!(docs[40].title, "last");
             for tail in [
@@ -1738,7 +2089,13 @@ mod tests {
             ] {
                 let bad = [prefix.as_bytes(), tail].concat();
                 fs::write(&path, &bad).unwrap();
-                let error = json_docs(&path, &mapper, 64).unwrap_err();
+                let mut emitted = 0usize;
+                let error = json_docs(&path, &mapper, 64, false, &mut |batch| {
+                    emitted += batch.len();
+                    Ok(())
+                })
+                .unwrap_err();
+                assert_eq!(emitted, 0, "bad array must not emit any batch");
                 assert_eq!(
                     error.to_string(),
                     format!("{}: {}", path.display(), mapper.parse_docs(&bad).unwrap_err())
@@ -1746,6 +2103,312 @@ mod tests {
             }
         }
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn json_streaming_handles_edge_shapes_batch_caps_and_exact_line_errors() {
+        let dir = std::env::temp_dir().join(format!("talon_json_stream_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mapper = DocMapper::new(&talonsearch_core::IndexSchema::default());
+
+        // Empty array and whitespace-padded array never emit empty batches.
+        let empty = dir.join("empty.json");
+        fs::write(&empty, "  [  \n  ]  ").unwrap();
+        let mut calls = 0usize;
+        json_docs(&empty, &mapper, 64, false, &mut |_| {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls, 0);
+
+        // Single object (non-array) and whitespace-padded single-element array.
+        let single = dir.join("single.json");
+        for raw in [r#"  {"id":7,"title":"solo"}  "#, r#"  [  {"id":7,"title":"solo"}  ]  "#] {
+            fs::write(&single, raw).unwrap();
+            let mut docs = Vec::new();
+            json_docs(&single, &mapper, 64, false, &mut |b| {
+                docs.extend(b);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(docs.len(), 1);
+            assert_eq!(docs[0].id, 7);
+        }
+
+        // Non-array invalid JSON returns an error without calling on_batch.
+        let bad_kind = dir.join("bad_kind.json");
+        fs::write(&bad_kind, "12345").unwrap();
+        assert!(json_docs(&bad_kind, &mapper, 64, false, &mut |_| Ok(())).is_err());
+
+        // Oversized chunks split by max_batch and carry tails across chunks without empty batches.
+        let capped = dir.join("capped.json");
+        let items: Vec<String> =
+            (1..=11).map(|i| format!(r#"{{"id":{i},"title":"item {i}"}}"#)).collect();
+        fs::write(&capped, format!("[{}]", items.join(","))).unwrap();
+        for part in [1024 * 1024, 150] {
+            let mut sizes = Vec::new();
+            let mut ids = Vec::new();
+            json_docs_with_limits(&capped, &mapper, part, 4, false, &mut |b| {
+                sizes.push(b.len());
+                ids.extend(b.into_iter().map(|d| d.id));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(sizes, vec![4, 4, 3], "part={part}");
+            assert_eq!(ids, (1..=11).collect::<Vec<u64>>());
+        }
+
+        // Multiline syntax error in chunk 2+ reports the exact line number in the whole file.
+        let multiline = dir.join("multiline_bad.json");
+        let bad_multiline = concat!(
+            "[\n",
+            "  {\"id\":1,\"title\":\"line two\"},\n",
+            "  {\"id\":2,\"title\":\"line three\"},\n",
+            "  {\"id\":3,\"title\":\"line four\"},\n",
+            "  {\"id\":4,\"title\":\"line five\"},\n",
+            "  {\"id\":5,\"title\": broken}\n",
+            "]\n",
+        );
+        fs::write(&multiline, bad_multiline).unwrap();
+        let mut emitted = 0usize;
+        let err = json_docs(&multiline, &mapper, 64, false, &mut |b| {
+            emitted += b.len();
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(emitted, 0);
+        assert!(err.to_string().contains("line 6"), "expected exact line 6, got: {err}");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "{}: {}",
+                multiline.display(),
+                mapper.parse_docs(bad_multiline.as_bytes()).unwrap_err()
+            )
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn json_replace_import_streams_multi_chunk_and_leaves_index_untouched_on_late_error() {
+        let dir = std::env::temp_dir().join(format!("talon_json_replace_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let eng =
+            TalonEngine::create_empty(&dir.join("idx"), talonsearch_core::IndexSchema::default())
+                .unwrap();
+
+        // Seed initial documents.
+        let seed_path = dir.join("seed.json");
+        let seed: Vec<String> =
+            (1..=10).map(|i| format!(r#"{{"id":{i},"title":"seed {i}"}}"#)).collect();
+        fs::write(&seed_path, format!("[{}]", seed.join(","))).unwrap();
+        let written = import_upsert(&eng, seed_path.to_str().unwrap(), 64).unwrap();
+        assert_eq!(written, 10);
+
+        // A multi-chunk array whose chunk 2+ has a syntax or schema error must leave the index
+        // completely unchanged for both upsert and --replace.
+        let bad_path = dir.join("bad_chunk2.json");
+        let bad_prefix: Vec<String> =
+            (1..=8).map(|i| format!(r#"{{"id":{i},"title":"corrupted {i}"}}"#)).collect();
+        for bad_tail in [r#",{"title":"missing id"}]"#, ",{\"id\":9,\"title\":\"oops\",}]"] {
+            fs::write(&bad_path, format!("[{}{bad_tail}", bad_prefix.join(","))).unwrap();
+            assert!(import_upsert(&eng, bad_path.to_str().unwrap(), 64).is_err());
+            assert!(import_replace(&eng, bad_path.to_str().unwrap(), false, 64).is_err());
+            assert_eq!(eng.sizes().documents, 10);
+            assert_eq!(eng.get_doc(1).unwrap().unwrap().title, "seed 1");
+            assert_eq!(eng.get_doc(10).unwrap().unwrap().title, "seed 10");
+        }
+
+        // Valid multi-chunk --replace updates kept docs and deletes removed docs.
+        let next_path = dir.join("next.json");
+        let next: Vec<String> =
+            (1..=6).map(|i| format!(r#"{{"id":{i},"title":"updated {i}"}}"#)).collect();
+        fs::write(&next_path, format!("[{}]", next.join(","))).unwrap();
+        let report = import_replace(&eng, next_path.to_str().unwrap(), false, 64).unwrap();
+        assert_eq!((report.written, report.deleted), (6, 4));
+        assert_eq!(eng.sizes().documents, 6);
+        assert_eq!(eng.get_doc(1).unwrap().unwrap().title, "updated 1");
+        assert!(eng.get_doc(10).unwrap().is_none());
+
+        // Empty array with --replace refuses without --allow-empty and clears with it.
+        let empty_path = dir.join("empty.json");
+        fs::write(&empty_path, "[]").unwrap();
+        assert!(import_replace(&eng, empty_path.to_str().unwrap(), false, 64).is_err());
+        assert_eq!(eng.sizes().documents, 6);
+        let cleared = import_replace(&eng, empty_path.to_str().unwrap(), true, 64).unwrap();
+        assert_eq!(cleared.deleted, 6);
+        assert_eq!(eng.sizes().documents, 0);
+
+        drop(eng);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn json_snapshot_survives_source_mutation_after_first_callback() {
+        let dir = std::env::temp_dir().join(format!("talon_json_mutate_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("items.json");
+        let items: Vec<String> =
+            (1..=12).map(|i| format!(r#"{{"id":{i},"title":"snapshot {i}"}}"#)).collect();
+        fs::write(&src_path, format!("[{}]", items.join(","))).unwrap();
+
+        let eng =
+            TalonEngine::create_empty(&dir.join("idx"), talonsearch_core::IndexSchema::default())
+                .unwrap();
+        let mut callbacks = 0usize;
+        json_docs(&src_path, eng.mapper(), 64, false, &mut |batch| {
+            callbacks += 1;
+            if callbacks == 1 {
+                // Overwrite/truncate the external source file after publishing begins.
+                fs::write(&src_path, b"[{\"id\":1,\"title\":\"corrupted\"}, broken").unwrap();
+            }
+            eng.upsert(batch)?;
+            Ok(())
+        })
+        .unwrap();
+        assert!(callbacks > 1, "expected multiple streaming callbacks");
+        assert_eq!(eng.sizes().documents, 12);
+        assert_eq!(eng.get_doc(1).unwrap().unwrap().title, "snapshot 1");
+        assert_eq!(eng.get_doc(12).unwrap().unwrap().title, "snapshot 12");
+
+        drop(eng);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn malformed_named_pipe_json_preserves_seed_in_upsert_and_replace() {
+        use std::os::fd::AsRawFd;
+
+        let dir = std::env::temp_dir().join(format!("talon_json_pipe_seed_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let eng =
+            TalonEngine::create_empty(&dir.join("idx"), talonsearch_core::IndexSchema::default())
+                .unwrap();
+        eng.upsert(vec![
+            DocInput { id: 1, title: "seed 1".into(), ..DocInput::default() },
+            DocInput { id: 2, title: "seed 2".into(), ..DocInput::default() },
+            DocInput { id: 3, title: "seed 3".into(), ..DocInput::default() },
+        ])
+        .unwrap();
+
+        for replace in [false, true] {
+            let (read, mut write) = std::io::pipe().unwrap();
+            write
+                .write_all(
+                    br#"[{"id":1,"title":"overwrite 1"},{"id":2,"title":"overwrite 2"},{"id":3,"title":"overwrite 3"},{}]"#,
+                )
+                .unwrap();
+            drop(write);
+            let pipe_path = dir.join(format!("bad_{replace}.json"));
+            std::os::unix::fs::symlink(format!("/proc/self/fd/{}", read.as_raw_fd()), &pipe_path)
+                .unwrap();
+            let err = if replace {
+                import_replace(&eng, pipe_path.to_str().unwrap(), false, 24).unwrap_err()
+            } else {
+                import_upsert(&eng, pipe_path.to_str().unwrap(), 24).unwrap_err()
+            };
+            assert!(err.to_string().contains("missing"), "{err}");
+            assert_eq!(eng.sizes().documents, 3);
+            assert_eq!(eng.get_doc(1).unwrap().unwrap().title, "seed 1");
+            assert_eq!(eng.get_doc(2).unwrap().unwrap().title, "seed 2");
+            assert_eq!(eng.get_doc(3).unwrap().unwrap().title, "seed 3");
+        }
+
+        drop(eng);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn json_replace_repeated_ids_match_single_chunk_report_across_chunks() {
+        let dir = std::env::temp_dir().join(format!("talon_json_dedup_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Numeric IDs: repeated ID 1 changes to "temporary" in chunk 1 and returns to "original"
+        // (matching seed) in a later chunk, alongside an unchanged doc, an added doc, and a delete.
+        let num_payload = concat!(
+            "[",
+            "{\"id\":1,\"title\":\"temporary\"},",
+            "{\"id\":2,\"title\":\"keep\"},",
+            "{\"id\":4,\"title\":\"added-v1\"},",
+            "{\"id\":1,\"title\":\"original\"},",
+            "{\"id\":4,\"title\":\"added-final\"}",
+            "]"
+        );
+        let num_path = dir.join("num.json");
+        fs::write(&num_path, num_payload).unwrap();
+
+        let mut reports = Vec::new();
+        for (label, part) in [("single", 1024 * 1024), ("multi", 48)] {
+            let eng = TalonEngine::create_empty(
+                &dir.join(format!("num_{label}")),
+                talonsearch_core::IndexSchema::default(),
+            )
+            .unwrap();
+            eng.upsert(vec![
+                DocInput { id: 1, title: "original".into(), ..DocInput::default() },
+                DocInput { id: 2, title: "keep".into(), ..DocInput::default() },
+                DocInput { id: 3, title: "stale".into(), ..DocInput::default() },
+            ])
+            .unwrap();
+            let r = import_replace(&eng, num_path.to_str().unwrap(), false, part).unwrap();
+            assert_eq!(eng.get_doc(1).unwrap().unwrap().title, "original");
+            assert_eq!(eng.get_doc(4).unwrap().unwrap().title, "added-final");
+            assert!(eng.get_doc(3).unwrap().is_none());
+            reports.push((r.written, r.unchanged, r.deleted));
+        }
+        assert_eq!(reports[0], (1, 2, 1));
+        assert_eq!(reports[1], reports[0]);
+
+        // Pure unchanged repeated-ID case with string IDs (`text_id`).
+        let text_schema: talonsearch_core::IndexSchema =
+            serde_json::from_value(serde_json::json!({
+                "fields": { "id": "text_id", "title": "title" }
+            }))
+            .unwrap();
+        let text_payload = concat!(
+            "[",
+            "{\"id\":\"sku-1\",\"title\":\"temporary\"},",
+            "{\"id\":\"sku-1\",\"title\":\"temp-2\"},",
+            "{\"id\":\"sku-1\",\"title\":\"original\"}",
+            "]"
+        );
+        let text_path = dir.join("text.json");
+        fs::write(&text_path, text_payload).unwrap();
+        let mut text_reports = Vec::new();
+        for (label, part) in [("single", 1024 * 1024), ("multi", 40)] {
+            let eng =
+                TalonEngine::create_empty(&dir.join(format!("text_{label}")), text_schema.clone())
+                    .unwrap();
+            let seed = eng.mapper().parse_docs(br#"[{"id":"sku-1","title":"original"}]"#).unwrap();
+            eng.upsert(seed).unwrap();
+            let r = import_replace(&eng, text_path.to_str().unwrap(), false, part).unwrap();
+            text_reports.push((r.written, r.unchanged, r.deleted));
+        }
+        assert_eq!(text_reports[0], (0, 1, 0));
+        assert_eq!(text_reports[1], text_reports[0]);
+
+        // Single-chunk array exceeding max_batch also deduplicates repeated IDs when dedup_last=true.
+        let mapper = DocMapper::new(&talonsearch_core::IndexSchema::default());
+        let mut seen = Vec::new();
+        json_docs_with_limits(&num_path, &mapper, 1024 * 1024, 2, true, &mut |b| {
+            seen.extend(b.into_iter().map(|d| (d.id, d.title)));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            seen,
+            vec![(2, "keep".to_owned()), (1, "original".to_owned()), (4, "added-final".to_owned()),]
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[cfg(target_os = "linux")]
@@ -1756,9 +2419,14 @@ mod tests {
         write.write_all(b"[{\"id\":1},{\"id\":2},{\"id\":3},{}]").unwrap();
         drop(write);
         let path = PathBuf::from(format!("/proc/self/fd/{}", read.as_raw_fd()));
-        let error =
-            json_docs(&path, &DocMapper::new(&talonsearch_core::IndexSchema::default()), 10)
-                .unwrap_err();
+        let error = json_docs(
+            &path,
+            &DocMapper::new(&talonsearch_core::IndexSchema::default()),
+            10,
+            false,
+            &mut |_| Ok(()),
+        )
+        .unwrap_err();
         assert!(error.to_string().contains("document 2"), "{error}");
     }
 
