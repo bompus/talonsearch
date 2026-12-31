@@ -631,21 +631,36 @@ fn cmd_import(args: &Args, cfg: &Config, words: &[String]) -> io::Result<()> {
     Ok(())
 }
 
+fn is_explicit_dir_arg(name: &str) -> bool {
+    name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || Path::new(name).is_absolute()
+}
+
 /// The folder of the index that `name` stands for: one in the config, or else a folder itself.
 /// When resolved from config, also returns the loaded `Config` so callers can check the built
 /// index against the current configured schema.
-fn index_dir_with_config(
+fn index_dir_with_config_in(
     args: &Args,
     config: &Path,
     name: &str,
+    base: &Path,
 ) -> io::Result<(PathBuf, Option<Config>)> {
-    let folder = PathBuf::from(name);
+    let folder = if Path::new(name).is_absolute() || base == Path::new(".") {
+        PathBuf::from(name)
+    } else {
+        base.join(name)
+    };
     let is_folder = folder.join("manifest.json").exists();
-    if is_folder && args.config.is_none() && !config.exists() {
+    let explicit_dir = is_explicit_dir_arg(name);
+    if is_folder && args.config.is_none() && (explicit_dir || fs::symlink_metadata(config).is_err())
+    {
         return Ok((folder, None));
     }
     let cfg = match Config::load(config) {
-        Err(_) if is_folder && args.config.is_none() => return Ok((folder, None)),
+        Err(_) if is_folder && args.config.is_none() && explicit_dir => return Ok((folder, None)),
         cfg => cfg?,
     };
     let idx = match cfg.index(name) {
@@ -656,6 +671,14 @@ fn index_dir_with_config(
         fail(format!("index `{name}` has not been built, so it has no documents"))
     })?;
     Ok((dir, Some(cfg)))
+}
+
+fn index_dir_with_config(
+    args: &Args,
+    config: &Path,
+    name: &str,
+) -> io::Result<(PathBuf, Option<Config>)> {
+    index_dir_with_config_in(args, config, name, Path::new("."))
 }
 
 /// The folder of the index that `name` stands for: one in the config, or else a folder itself.
@@ -741,6 +764,10 @@ fn cmd_export(args: &Args, config: &Path, words: &[String]) -> io::Result<()> {
 }
 
 fn cmd_bundle(args: &Args, config: &Path, words: &[String]) -> io::Result<()> {
+    cmd_bundle_in(args, config, words, Path::new("."))
+}
+
+fn cmd_bundle_in(args: &Args, config: &Path, words: &[String], base: &Path) -> io::Result<()> {
     let (name, file) = match (words, args.out.as_deref()) {
         ([name, file], None) => (name.as_str(), file.as_str()),
         ([name], Some(file)) => (name.as_str(), file),
@@ -756,7 +783,7 @@ fn cmd_bundle(args: &Args, config: &Path, words: &[String]) -> io::Result<()> {
             "`talonsearch bundle` writes a binary file and needs an output file path",
         ));
     }
-    let (dir, cfg) = index_dir_with_config(args, config, name)?;
+    let (dir, cfg) = index_dir_with_config_in(args, config, name, base)?;
     if let Some(cfg) = cfg {
         let idx = cfg.index(name)?;
         if idx.schema.fields.has_private() {
@@ -770,7 +797,12 @@ fn cmd_bundle(args: &Args, config: &Path, words: &[String]) -> io::Result<()> {
         let built = TalonEngine::settings_of(&dir).map_err(|e| at(idx, &e))?;
         cfg.refuse_changed_settings(idx, &built)?;
     }
-    let stats = talonsearch_core::bundle::write_bundle_file_from_dir(&dir, Path::new(file))?;
+    let out_path = if Path::new(file).is_absolute() || base == Path::new(".") {
+        PathBuf::from(file)
+    } else {
+        base.join(file)
+    };
+    let stats = talonsearch_core::bundle::write_bundle_file_from_dir(&dir, &out_path)?;
     print_json(&Bundled { documents: stats.documents, bytes: stats.bytes, file });
     Ok(())
 }
@@ -2057,6 +2089,76 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("fields"), "{err}");
         assert!(!drift_bundle.exists());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn cmd_bundle_propagates_config_load_error_for_bare_index_name_but_allows_explicit_dir_path() {
+        let root =
+            std::env::temp_dir().join(format!("talon_cli_bundle_cfg_err_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        assert!(!is_explicit_dir_arg("notes"));
+        assert!(is_explicit_dir_arg("./notes"));
+        assert!(is_explicit_dir_arg("sub/notes"));
+        assert!(is_explicit_dir_arg("/tmp/notes"));
+        assert!(is_explicit_dir_arg("."));
+        assert!(is_explicit_dir_arg(".."));
+
+        // Build `root/notes` with `data_dir: "."` while `secret` is still `text`.
+        let cfg_path = root.join("talonsearch.json");
+        fs::write(
+            &cfg_path,
+            br#"{
+                "data_dir": ".",
+                "indexes": {
+                    "notes": {
+                        "fields": { "title": "title", "secret": "text" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let cfg = Config::load(&cfg_path).unwrap();
+        let idx = cfg.index("notes").unwrap();
+        let eng = cfg.open(idx).unwrap();
+        let docs = eng
+            .mapper()
+            .parse_docs(br#"[{"id":1,"title":"Public note","secret":"classified_note_token"}]"#)
+            .unwrap();
+        eng.upsert_batch_live(docs).unwrap();
+        eng.compact(1).unwrap();
+        drop(eng);
+
+        // Now mark `secret` as `private` and add an unset env var in `http` so `Config::load`
+        // fails, without passing `--config`.
+        fs::write(
+            &cfg_path,
+            br#"{
+                "data_dir": ".",
+                "http": "${MISSING_HTTP_VAR}",
+                "indexes": {
+                    "notes": {
+                        "fields": { "title": "title", "secret": "private" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let args = Args::default();
+        let err =
+            cmd_bundle_in(&args, &cfg_path, &["notes".to_owned(), "site.tsb".to_owned()], &root)
+                .unwrap_err();
+        assert!(err.to_string().contains("MISSING_HTTP_VAR"), "{err}");
+        assert!(!root.join("site.tsb").exists());
+
+        // An explicit directory path (`./notes`) bypasses `talonsearch.json` and exports directly.
+        cmd_bundle_in(&args, &cfg_path, &["./notes".to_owned(), "explicit.tsb".to_owned()], &root)
+            .unwrap();
+        assert!(root.join("explicit.tsb").is_file());
 
         fs::remove_dir_all(&root).unwrap();
     }
