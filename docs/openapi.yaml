@@ -441,6 +441,8 @@ paths:
         - $ref: "#/components/parameters/NeedExactTotal"
         - $ref: "#/components/parameters/FacetsQuery"
         - $ref: "#/components/parameters/SortQuery"
+        - $ref: "#/components/parameters/GroupByQuery"
+        - $ref: "#/components/parameters/GroupLimitQuery"
         - $ref: "#/components/parameters/WeightsQuery"
         - $ref: "#/components/parameters/EnableProximityBoost"
         - $ref: "#/components/parameters/Highlight"
@@ -1308,6 +1310,21 @@ components:
       description: Comma-separated sort fields, prefixing `-` for descending (e.g. `-price,id`).
       schema:
         type: string
+    GroupByQuery:
+      name: group_by
+      in: query
+      description: Collapse matching hits by a `filter`, `number`, `date`, or `customer` field name.
+      schema:
+        type: string
+        minLength: 1
+    GroupLimitQuery:
+      name: group_limit
+      in: query
+      description: Maximum hits kept per group when `group_by` is set (1 to 10; default `1`). Rejected without `group_by`.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 10
     WeightsQuery:
       name: weights
       in: query
@@ -1740,6 +1757,9 @@ components:
           type: array
           items:
             type: string
+        group_by:
+          type: string
+          description: Field name passed to `group_by`, when present.
         limit:
           type: integer
           minimum: 0
@@ -2511,6 +2531,8 @@ components:
           items:
             $ref: "#/components/schemas/SortValue"
           description: Keyset cursor from the previous page's `next` (requires `sort` ending with `id`/`-id` and `offset == 0`).
+        group_by:
+          $ref: "#/components/schemas/GroupBySpec"
         enable_proximity_boost:
           type: boolean
           default: true
@@ -2562,6 +2584,26 @@ components:
         search_timeout_ms:
           type: [integer, "null"]
           minimum: 0
+
+    GroupBySpec:
+      description: |
+        Collapse matching hits by a `filter`, `number`, `date`, or `customer` field name, either as
+        shorthand `"field"` or `{ "field": "...", "limit": 1..10 }`. Cannot be combined with `after`.
+      oneOf:
+        - type: string
+          minLength: 1
+        - type: object
+          additionalProperties: false
+          required: [field]
+          properties:
+            field:
+              type: string
+              minLength: 1
+            limit:
+              type: integer
+              minimum: 1
+              maximum: 10
+              default: 1
 
     MultiIndexNames:
       type: array
@@ -2877,6 +2919,15 @@ components:
           $ref: "#/components/schemas/Document"
         explanation:
           $ref: "#/components/schemas/ScoreExplain"
+        group_hits:
+          type: array
+          description: Additional top-ranked hits in the same group when `group_by.limit > 1` (omitted when empty or when `group_by` is unset).
+          items:
+            $ref: "#/components/schemas/SearchHit"
+        group_total:
+          type: integer
+          minimum: 1
+          description: Total number of matching documents in this group (present only when `group_by` is set).
 
     MultiIndexSearchHit:
       allOf:
