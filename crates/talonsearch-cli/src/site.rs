@@ -1394,6 +1394,9 @@ impl SkipTag {
 }
 
 fn nested_container_tag(skipped: &str, tag: &str) -> Option<&'static str> {
+    if tag == "template" && skipped != "template" {
+        return Some("template");
+    }
     match skipped {
         "li" => match tag {
             "ul" => Some("ul"),
@@ -1663,14 +1666,14 @@ fn find_first_html_h1(regions: &[&str]) -> String {
                 HtmlToken::Tag(tag, _) => {
                     if !tag.is_end && (is_raw_text_tag(&tag.name) || is_rcdata_tag(&tag.name)) {
                         let raw = cursor.consume_until_close(&tag.name);
-                        if in_h1
-                            && tag.name == "textarea"
-                            && !skip.is_active()
-                            && !has_ignore_attr(tag.attrs)
-                        {
-                            push_word_sep(&mut text);
-                            text.push_str(&decode_html_entities(raw));
-                            push_word_sep(&mut text);
+                        if in_h1 && !skip.is_active() {
+                            if tag.name == "textarea" && !has_ignore_attr(tag.attrs) {
+                                push_word_sep(&mut text);
+                                text.push_str(&decode_html_entities(raw));
+                                push_word_sep(&mut text);
+                            } else if !is_inline_tag(&tag.name) {
+                                push_word_sep(&mut text);
+                            }
                         }
                         continue;
                     }
@@ -1682,6 +1685,9 @@ fn find_first_html_h1(regions: &[&str]) -> String {
                             || tag.name == "head"
                             || has_ignore_attr(tag.attrs))
                     {
+                        if in_h1 && !is_inline_tag(&tag.name) {
+                            push_word_sep(&mut text);
+                        }
                         skip.enter(&tag);
                         continue;
                     }
@@ -1798,22 +1804,37 @@ fn parse_html_region<F: FnMut(SiteDoc) -> io::Result<()>>(
             HtmlToken::Tag(tag, _) => {
                 if !tag.is_end && is_raw_text_tag(&tag.name) {
                     let _ = cursor.consume_until_close(&tag.name);
+                    if !skip.is_active() && !is_inline_tag(&tag.name) {
+                        if let Some(ref mut h) = heading {
+                            push_word_sep(&mut h.text);
+                        } else if code_depth == 0 {
+                            push_word_sep(&mut current.body);
+                        }
+                    }
                     continue;
                 }
                 if !tag.is_end && is_rcdata_tag(&tag.name) {
                     let raw = cursor.consume_until_close(&tag.name);
-                    if tag.name == "textarea" && !skip.is_active() && !has_ignore_attr(tag.attrs) {
-                        let decoded = decode_html_entities(raw);
-                        if let Some(ref mut h) = heading {
-                            push_word_sep(&mut h.text);
-                            h.text.push_str(&decoded);
-                            push_word_sep(&mut h.text);
-                        } else if code_depth > 0 {
-                            current.code.push_str(&decoded);
-                        } else {
-                            push_word_sep(&mut current.body);
-                            current.body.push_str(&decoded);
-                            push_word_sep(&mut current.body);
+                    if !skip.is_active() {
+                        if tag.name == "textarea" && !has_ignore_attr(tag.attrs) {
+                            let decoded = decode_html_entities(raw);
+                            if let Some(ref mut h) = heading {
+                                push_word_sep(&mut h.text);
+                                h.text.push_str(&decoded);
+                                push_word_sep(&mut h.text);
+                            } else if code_depth > 0 {
+                                current.code.push_str(&decoded);
+                            } else {
+                                push_word_sep(&mut current.body);
+                                current.body.push_str(&decoded);
+                                push_word_sep(&mut current.body);
+                            }
+                        } else if !is_inline_tag(&tag.name) {
+                            if let Some(ref mut h) = heading {
+                                push_word_sep(&mut h.text);
+                            } else if code_depth == 0 {
+                                push_word_sep(&mut current.body);
+                            }
                         }
                     }
                     continue;
@@ -1826,6 +1847,13 @@ fn parse_html_region<F: FnMut(SiteDoc) -> io::Result<()>>(
                         || tag.name == "head"
                         || has_ignore_attr(tag.attrs))
                 {
+                    if !is_inline_tag(&tag.name) {
+                        if let Some(ref mut h) = heading {
+                            push_word_sep(&mut h.text);
+                        } else if code_depth == 0 {
+                            push_word_sep(&mut current.body);
+                        }
+                    }
                     skip.enter(&tag);
                     continue;
                 }
@@ -1841,7 +1869,7 @@ fn parse_html_region<F: FnMut(SiteDoc) -> io::Result<()>>(
                     if !tag.is_end && !tag.self_closing && heading.is_none() {
                         let anchor = if split_sections && (level == 2 || level == 3) {
                             get_attr(tag.attrs, "id")
-                                .map(|id| id.trim().trim_start_matches('#').to_owned())
+                                .map(|id| id.trim().to_owned())
                                 .filter(|id| !id.is_empty())
                         } else {
                             None
@@ -2255,37 +2283,47 @@ impl MdHtmlFilter {
         let mut i = 0usize;
 
         // Continue an unfinished multiline HTML tag carried from an earlier line.
+        // Locate `>` first so text following `>` on the closing line is never charged against
+        // `MAX_PENDING_MD_TAG_BYTES`.
         if let Some(mut pending) = self.pending_tag.take() {
-            if line.trim().is_empty()
-                || pending.raw.len().saturating_add(line.len() + 1) > MAX_PENDING_MD_TAG_BYTES
-            {
-                // Blank line or size limit terminates a pending inline tag; flush literal text
-                // if outside a skipped subtree, then process the current line normally.
+            if line.trim().is_empty() {
                 if !self.skip.skips_text(&pending.raw) {
                     out.push_str(&pending.raw);
-                    if !line.trim().is_empty() {
-                        push_word_sep(&mut out);
-                    }
                 }
             } else {
                 match scan_tag_continuation(bytes, pending.in_quote, pending.before) {
                     TagScanStep::Closed(close_idx) => {
-                        pending.raw.push('\n');
-                        pending.raw.push_str(&line[..=close_idx]);
-                        if !self.apply_tag_str(&pending.raw, &mut out)
-                            && !self.skip.skips_text(&pending.raw)
+                        if pending.raw.len().saturating_add(close_idx + 2)
+                            <= MAX_PENDING_MD_TAG_BYTES
                         {
+                            pending.raw.push('\n');
+                            pending.raw.push_str(&line[..=close_idx]);
+                            if !self.apply_tag_str(&pending.raw, &mut out)
+                                && !self.skip.skips_text(&pending.raw)
+                            {
+                                out.push_str(&pending.raw);
+                            }
+                            i = close_idx + 1;
+                        } else if !self.skip.skips_text(&pending.raw) {
                             out.push_str(&pending.raw);
+                            push_word_sep(&mut out);
                         }
-                        i = close_idx + 1;
                     }
                     TagScanStep::Incomplete { in_quote, before } => {
-                        pending.raw.push('\n');
-                        pending.raw.push_str(line);
-                        pending.in_quote = in_quote;
-                        pending.before = before;
-                        self.pending_tag = Some(pending);
-                        return Cow::Owned(out);
+                        if pending.raw.len().saturating_add(line.len() + 1)
+                            <= MAX_PENDING_MD_TAG_BYTES
+                        {
+                            pending.raw.push('\n');
+                            pending.raw.push_str(line);
+                            pending.in_quote = in_quote;
+                            pending.before = before;
+                            self.pending_tag = Some(pending);
+                            return Cow::Owned(out);
+                        }
+                        if !self.skip.skips_text(&pending.raw) {
+                            out.push_str(&pending.raw);
+                            push_word_sep(&mut out);
+                        }
                     }
                     TagScanStep::Invalid => {
                         if !self.skip.skips_text(&pending.raw) {
@@ -2404,33 +2442,35 @@ impl MdHtmlFilter {
             let is_end = rest.get(1) == Some(&b'/');
             let name_start = i + 1 + usize::from(is_end);
             if bytes.get(name_start).is_some_and(u8::is_ascii_alphabetic) {
-                if let Some(tag_end) = find_tag_end_in(bytes, name_start, &mut trust_quotes) {
-                    if self.apply_tag_str(&line[i..tag_end], &mut out) {
-                        i = tag_end;
-                        continue;
-                    }
-                } else {
-                    // Check whether this starts a multiline HTML opening tag (such as
-                    // `<div\n  data-pagefind-ignore>`), carrying state to the next line.
-                    let mut name_end = name_start;
-                    while name_end < bytes.len() && !b" \t\n\r\x0c/>".contains(&bytes[name_end]) {
-                        name_end += 1;
-                    }
-                    let name = line[name_start..name_end].to_ascii_lowercase();
-                    let sep_ok = name_end == bytes.len()
-                        || bytes[name_end].is_ascii_whitespace()
-                        || bytes[name_end] == b'/';
-                    if sep_ok
-                        && is_valid_md_tag_name(&name)
-                        && bytes.len() - i <= MAX_PENDING_MD_TAG_BYTES
-                    {
-                        if let TagScanStep::Incomplete { in_quote, before } =
-                            scan_tag_continuation(&bytes[name_end..], None, bytes[name_end - 1])
-                        {
-                            self.pending_tag =
-                                Some(PendingMdTag { raw: line[i..].to_owned(), in_quote, before });
-                            break;
+                let mut name_end = name_start;
+                while name_end < bytes.len() && !b" \t\n\r\x0c/>".contains(&bytes[name_end]) {
+                    name_end += 1;
+                }
+                let name = line[name_start..name_end].to_ascii_lowercase();
+                let sep_ok = name_end == bytes.len() || b" \t\n\r\x0c/>".contains(&bytes[name_end]);
+                if sep_ok && is_valid_md_tag_name(&name) {
+                    // Use the quote-preserving tag scanner from the first line so a quoted `>`
+                    // (e.g. `<div title="a >\nb" data-pagefind-ignore>`) carries across lines
+                    // instead of closing prematurely.
+                    match scan_tag_continuation(&bytes[name_end..], None, bytes[name_end - 1]) {
+                        TagScanStep::Closed(off) => {
+                            let tag_end = name_end + off + 1;
+                            if self.apply_tag_str(&line[i..tag_end], &mut out) {
+                                i = tag_end;
+                                continue;
+                            }
                         }
+                        TagScanStep::Incomplete { in_quote, before } => {
+                            if bytes.len() - i <= MAX_PENDING_MD_TAG_BYTES {
+                                self.pending_tag = Some(PendingMdTag {
+                                    raw: line[i..].to_owned(),
+                                    in_quote,
+                                    before,
+                                });
+                                break;
+                            }
+                        }
+                        TagScanStep::Invalid => {}
                     }
                 }
             }
@@ -2500,10 +2540,25 @@ fn update_open_backtick(line: &str, open: &mut Option<usize>) {
     }
 }
 
+/// Strips leading blockquote `>` container prefixes (each preceded by up to 3 spaces, with an
+/// optional space after `>`), returning `(inner_line, blockquote_depth)`.
+fn strip_blockquote_prefix(mut line: &str) -> (&str, usize) {
+    let mut depth = 0usize;
+    loop {
+        let after_spaces = strip_up_to_3_spaces(line);
+        let Some(rest) = after_spaces.strip_prefix('>') else {
+            return (line, depth);
+        };
+        depth += 1;
+        line = rest.strip_prefix(' ').unwrap_or(rest);
+    }
+}
+
 fn flush_md_paragraph(
     para_lines: &mut String,
     para_open_ticks: &mut Option<usize>,
     md_html: &mut MdHtmlFilter,
+    link_defs: &HashSet<String>,
     body_out: Option<&mut String>,
 ) {
     *para_open_ticks = None;
@@ -2513,7 +2568,7 @@ fn flush_md_paragraph(
     let raw_para = std::mem::take(para_lines);
     let clean = md_html.process_line(&raw_para);
     if let Some(body) = body_out {
-        let prose = collapse_ws(&strip_inline_markdown(&clean));
+        let prose = collapse_ws(&strip_inline_markdown_with_refs(&clean, link_defs));
         if !prose.is_empty() {
             push_word_sep(body);
             body.push_str(&prose);
@@ -2521,11 +2576,12 @@ fn flush_md_paragraph(
     }
 }
 
-/// Lightweight scan for the first ATX `# ` heading in Markdown (skipping HTML comments, ignored
-/// HTML subtrees, fenced/indented code blocks, and multiline code spans) when YAML frontmatter
-/// has no `title:`.
-fn find_first_markdown_h1(body_md: &str) -> String {
-    let mut fence: Option<(u8, usize)> = None;
+/// Collects page-level Markdown link reference definition labels (`[label]: url`, normalized
+/// case-insensitively) outside fenced/indented code blocks and ignored HTML subtrees so
+/// `strip_inline_markdown_with_refs` only strips `[text][ref]` when `ref` is actually defined.
+fn collect_markdown_link_defs(body_md: &str) -> HashSet<String> {
+    let mut defs = HashSet::new();
+    let mut fence: Option<(u8, usize, usize)> = None;
     let mut in_indented_code = false;
     let mut md_html = MdHtmlFilter::default();
     let mut para_lines = String::new();
@@ -2533,38 +2589,149 @@ fn find_first_markdown_h1(body_md: &str) -> String {
 
     for raw_line in body_md.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if let Some((fch, flen)) = fence {
-            if is_closing_fence(line, fch, flen) {
+        let (content_line, bq_depth) = strip_blockquote_prefix(line);
+
+        if let Some((fch, flen, fence_bq)) = fence {
+            if bq_depth < fence_bq {
                 fence = None;
+            } else {
+                if is_closing_fence(content_line, fch, flen) {
+                    fence = None;
+                }
+                continue;
             }
-            continue;
         }
         if in_indented_code {
-            if line.trim().is_empty() || strip_indented_code_prefix(line).is_some() {
+            if content_line.trim().is_empty() || strip_indented_code_prefix(content_line).is_some()
+            {
                 continue;
             }
             in_indented_code = false;
         }
         if !md_html.is_skipping()
             && para_lines.is_empty()
-            && strip_indented_code_prefix(line).is_some()
+            && strip_indented_code_prefix(content_line).is_some()
         {
             in_indented_code = true;
             continue;
         }
-        if !md_html.is_skipping() && line.trim().is_empty() {
-            flush_md_paragraph(&mut para_lines, &mut para_open_ticks, &mut md_html, None);
+        if !md_html.is_skipping() && content_line.trim().is_empty() {
+            flush_md_paragraph(&mut para_lines, &mut para_open_ticks, &mut md_html, &defs, None);
+            continue;
+        }
+        if md_html.is_skipping() {
+            let clean_line = md_html.process_line(content_line);
+            if let Some((fch, flen)) = parse_opening_fence(&clean_line) {
+                fence = Some((fch, flen, bq_depth));
+            } else if let Some(label) = parse_link_reference_def(clean_line.trim()) {
+                defs.insert(label);
+            }
+            continue;
+        }
+        if let Some((fch, flen)) = parse_opening_fence(content_line) {
+            flush_md_paragraph(&mut para_lines, &mut para_open_ticks, &mut md_html, &defs, None);
+            if !md_html.is_skipping() {
+                fence = Some((fch, flen, bq_depth));
+                continue;
+            }
+            let _ = md_html.process_line(content_line);
+            continue;
+        }
+        if parse_atx_heading(content_line).is_some() {
+            flush_md_paragraph(&mut para_lines, &mut para_open_ticks, &mut md_html, &defs, None);
+            let _ = md_html.process_line(content_line);
+            continue;
+        }
+        let trimmed = content_line.trim();
+        if para_lines.is_empty() {
+            if let Some(label) = parse_link_reference_def(trimmed) {
+                defs.insert(label);
+                continue;
+            }
+            if is_horizontal_rule(trimmed) {
+                continue;
+            }
+        }
+        if para_open_ticks.is_none()
+            && (trimmed.starts_with('<') || strip_block_prefix(content_line).starts_with('<'))
+        {
+            flush_md_paragraph(&mut para_lines, &mut para_open_ticks, &mut md_html, &defs, None);
+            let clean_line = md_html.process_line(content_line);
+            if let Some((fch, flen)) = parse_opening_fence(&clean_line) {
+                fence = Some((fch, flen, bq_depth));
+            } else if let Some(label) = parse_link_reference_def(clean_line.trim()) {
+                defs.insert(label);
+            }
+            continue;
+        }
+        let stripped = strip_block_prefix(content_line);
+        if !para_lines.is_empty() {
+            para_lines.push(' ');
+        }
+        para_lines.push_str(stripped);
+        update_open_backtick(stripped, &mut para_open_ticks);
+    }
+
+    defs
+}
+
+/// Lightweight scan for the first ATX `# ` heading in Markdown (skipping HTML comments, ignored
+/// HTML subtrees, fenced/indented code blocks, and multiline code spans, and handling blockquoted
+/// headings/fences) when YAML frontmatter has no `title:`.
+fn find_first_markdown_h1(body_md: &str, link_defs: &HashSet<String>) -> String {
+    let mut fence: Option<(u8, usize, usize)> = None;
+    let mut in_indented_code = false;
+    let mut md_html = MdHtmlFilter::default();
+    let mut para_lines = String::new();
+    let mut para_open_ticks: Option<usize> = None;
+
+    for raw_line in body_md.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let (content_line, bq_depth) = strip_blockquote_prefix(line);
+
+        if let Some((fch, flen, fence_bq)) = fence {
+            if bq_depth < fence_bq {
+                fence = None;
+            } else {
+                if is_closing_fence(content_line, fch, flen) {
+                    fence = None;
+                }
+                continue;
+            }
+        }
+        if in_indented_code {
+            if content_line.trim().is_empty() || strip_indented_code_prefix(content_line).is_some()
+            {
+                continue;
+            }
+            in_indented_code = false;
+        }
+        if !md_html.is_skipping()
+            && para_lines.is_empty()
+            && strip_indented_code_prefix(content_line).is_some()
+        {
+            in_indented_code = true;
+            continue;
+        }
+        if !md_html.is_skipping() && content_line.trim().is_empty() {
+            flush_md_paragraph(
+                &mut para_lines,
+                &mut para_open_ticks,
+                &mut md_html,
+                link_defs,
+                None,
+            );
             continue;
         }
 
         if md_html.is_skipping() {
-            let clean_line = md_html.process_line(line);
-            if let Some(open) = parse_opening_fence(&clean_line) {
-                fence = Some(open);
+            let clean_line = md_html.process_line(content_line);
+            if let Some((fch, flen)) = parse_opening_fence(&clean_line) {
+                fence = Some((fch, flen, bq_depth));
                 continue;
             }
             if let Some((1, heading_raw)) = parse_atx_heading(&clean_line) {
-                let heading = collapse_ws(&strip_inline_markdown(heading_raw));
+                let heading = collapse_ws(&strip_inline_markdown_with_refs(heading_raw, link_defs));
                 if !heading.is_empty() {
                     return heading;
                 }
@@ -2572,23 +2739,35 @@ fn find_first_markdown_h1(body_md: &str) -> String {
             continue;
         }
 
-        if let Some(open) = parse_opening_fence(line) {
-            if para_open_ticks != Some(open.1) || open.0 != b'`' {
-                flush_md_paragraph(&mut para_lines, &mut para_open_ticks, &mut md_html, None);
-                if !md_html.is_skipping() {
-                    fence = Some(open);
-                    continue;
-                }
-                let _ = md_html.process_line(line);
+        // Interrupting blocks (fenced code blocks and ATX headings) always terminate a paragraph
+        // before inline backtick code spans are paired.
+        if let Some((fch, flen)) = parse_opening_fence(content_line) {
+            flush_md_paragraph(
+                &mut para_lines,
+                &mut para_open_ticks,
+                &mut md_html,
+                link_defs,
+                None,
+            );
+            if !md_html.is_skipping() {
+                fence = Some((fch, flen, bq_depth));
                 continue;
             }
+            let _ = md_html.process_line(content_line);
+            continue;
         }
 
-        if para_open_ticks.is_none() && parse_atx_heading(line).is_some() {
-            flush_md_paragraph(&mut para_lines, &mut para_open_ticks, &mut md_html, None);
-            let clean_line = md_html.process_line(line);
+        if parse_atx_heading(content_line).is_some() {
+            flush_md_paragraph(
+                &mut para_lines,
+                &mut para_open_ticks,
+                &mut md_html,
+                link_defs,
+                None,
+            );
+            let clean_line = md_html.process_line(content_line);
             if let Some((1, heading_raw)) = parse_atx_heading(&clean_line) {
-                let heading = collapse_ws(&strip_inline_markdown(heading_raw));
+                let heading = collapse_ws(&strip_inline_markdown_with_refs(heading_raw, link_defs));
                 if !heading.is_empty() {
                     return heading;
                 }
@@ -2596,23 +2775,30 @@ fn find_first_markdown_h1(body_md: &str) -> String {
             continue;
         }
 
-        let trimmed = line.trim();
-        if para_lines.is_empty() && (is_horizontal_rule(trimmed) || is_link_reference_def(trimmed))
+        let trimmed = content_line.trim();
+        if para_lines.is_empty()
+            && (is_horizontal_rule(trimmed) || parse_link_reference_def(trimmed).is_some())
         {
             continue;
         }
 
         if para_open_ticks.is_none()
-            && (trimmed.starts_with('<') || strip_block_prefix(line).starts_with('<'))
+            && (trimmed.starts_with('<') || strip_block_prefix(content_line).starts_with('<'))
         {
-            flush_md_paragraph(&mut para_lines, &mut para_open_ticks, &mut md_html, None);
-            let clean_line = md_html.process_line(line);
-            if let Some(open) = parse_opening_fence(&clean_line) {
-                fence = Some(open);
+            flush_md_paragraph(
+                &mut para_lines,
+                &mut para_open_ticks,
+                &mut md_html,
+                link_defs,
+                None,
+            );
+            let clean_line = md_html.process_line(content_line);
+            if let Some((fch, flen)) = parse_opening_fence(&clean_line) {
+                fence = Some((fch, flen, bq_depth));
                 continue;
             }
             if let Some((1, heading_raw)) = parse_atx_heading(&clean_line) {
-                let heading = collapse_ws(&strip_inline_markdown(heading_raw));
+                let heading = collapse_ws(&strip_inline_markdown_with_refs(heading_raw, link_defs));
                 if !heading.is_empty() {
                     return heading;
                 }
@@ -2620,7 +2806,7 @@ fn find_first_markdown_h1(body_md: &str) -> String {
             continue;
         }
 
-        let stripped = strip_block_prefix(line);
+        let stripped = strip_block_prefix(content_line);
         if !para_lines.is_empty() {
             para_lines.push(' ');
         }
@@ -2639,9 +2825,10 @@ fn stream_markdown_docs(
 ) -> io::Result<()> {
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let (fm_title, fm_description, body_md) = parse_frontmatter(raw);
+    let link_defs = collect_markdown_link_defs(body_md);
 
     let page_title = if fm_title.is_empty() {
-        let h1 = find_first_markdown_h1(body_md);
+        let h1 = find_first_markdown_h1(body_md, &link_defs);
         if h1.is_empty() {
             fallback_title.to_owned()
         } else {
@@ -2657,7 +2844,7 @@ fn stream_markdown_docs(
     let mut slugs = SlugAllocator::default();
 
     // Active fenced / indented code block state and buffered paragraph state.
-    let mut fence: Option<(u8, usize)> = None;
+    let mut fence: Option<(u8, usize, usize)> = None;
     let mut in_indented_code = false;
     let mut pending_code_blanks = 0usize;
     let mut md_html = MdHtmlFilter::default();
@@ -2666,26 +2853,31 @@ fn stream_markdown_docs(
 
     for raw_line in body_md.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let (content_line, bq_depth) = strip_blockquote_prefix(line);
 
-        if let Some((fch, flen)) = fence {
-            if is_closing_fence(line, fch, flen) {
+        if let Some((fch, flen, fence_bq)) = fence {
+            if bq_depth < fence_bq {
                 fence = None;
             } else {
-                if !current.code.is_empty() && !current.code.ends_with('\n') {
+                if is_closing_fence(content_line, fch, flen) {
+                    fence = None;
+                } else {
+                    if !current.code.is_empty() && !current.code.ends_with('\n') {
+                        current.code.push('\n');
+                    }
+                    current.code.push_str(content_line);
                     current.code.push('\n');
                 }
-                current.code.push_str(line);
-                current.code.push('\n');
+                continue;
             }
-            continue;
         }
 
         if in_indented_code {
-            if line.trim().is_empty() {
+            if content_line.trim().is_empty() {
                 pending_code_blanks += 1;
                 continue;
             }
-            if let Some(code_line) = strip_indented_code_prefix(line) {
+            if let Some(code_line) = strip_indented_code_prefix(content_line) {
                 for _ in 0..pending_code_blanks {
                     current.code.push('\n');
                 }
@@ -2704,7 +2896,7 @@ fn stream_markdown_docs(
         // Recognize indented code blocks (4 spaces / tab after a blank line or block boundary)
         // BEFORE HTML filtering so literal `<script>` examples are routed to `code` verbatim.
         if !md_html.is_skipping() && para_lines.is_empty() {
-            if let Some(code_line) = strip_indented_code_prefix(line) {
+            if let Some(code_line) = strip_indented_code_prefix(content_line) {
                 in_indented_code = true;
                 pending_code_blanks = 0;
                 push_code_sep(&mut current.code);
@@ -2714,71 +2906,71 @@ fn stream_markdown_docs(
             }
         }
 
-        if !md_html.is_skipping() && line.trim().is_empty() {
+        if !md_html.is_skipping() && content_line.trim().is_empty() {
             flush_md_paragraph(
                 &mut para_lines,
                 &mut para_open_ticks,
                 &mut md_html,
+                &link_defs,
                 Some(&mut current.body),
             );
             continue;
         }
 
-        // When not inside an active HTML skip/comment/raw-tag/pending-tag, accumulate normal
-        // paragraph lines so multiline backtick code spans (e.g. ``Use `the\n<script>` tag.``)
-        // resolve across line breaks before HTML filtering and inline Markdown stripping.
+        // Interrupting blocks (fenced code blocks and ATX headings) always terminate the active
+        // paragraph BEFORE inline backtick code spans are paired, while ordinary prose lines
+        // accumulate in `para_lines` so matched multiline code spans protect embedded HTML.
         let direct_clean = if md_html.is_skipping() {
-            Some(md_html.process_line(line))
-        } else if let Some((fch, flen)) = parse_opening_fence(line) {
-            if para_open_ticks != Some(flen) || fch != b'`' {
-                flush_md_paragraph(
-                    &mut para_lines,
-                    &mut para_open_ticks,
-                    &mut md_html,
-                    Some(&mut current.body),
-                );
-                if md_html.is_skipping() {
-                    Some(md_html.process_line(line))
-                } else {
-                    push_code_sep(&mut current.code);
-                    fence = Some((fch, flen));
-                    continue;
-                }
-            } else {
-                None
-            }
-        } else if para_open_ticks.is_none() && parse_atx_heading(line).is_some() {
+            Some(md_html.process_line(content_line))
+        } else if let Some((fch, flen)) = parse_opening_fence(content_line) {
             flush_md_paragraph(
                 &mut para_lines,
                 &mut para_open_ticks,
                 &mut md_html,
+                &link_defs,
                 Some(&mut current.body),
             );
-            Some(md_html.process_line(line))
+            if md_html.is_skipping() {
+                Some(md_html.process_line(content_line))
+            } else {
+                push_code_sep(&mut current.code);
+                fence = Some((fch, flen, bq_depth));
+                continue;
+            }
+        } else if parse_atx_heading(content_line).is_some() {
+            flush_md_paragraph(
+                &mut para_lines,
+                &mut para_open_ticks,
+                &mut md_html,
+                &link_defs,
+                Some(&mut current.body),
+            );
+            Some(md_html.process_line(content_line))
         } else {
-            let trimmed = line.trim();
+            let trimmed = content_line.trim();
             if para_lines.is_empty()
-                && (is_horizontal_rule(trimmed) || is_link_reference_def(trimmed))
+                && (is_horizontal_rule(trimmed) || parse_link_reference_def(trimmed).is_some())
             {
                 continue;
             }
             if para_open_ticks.is_none()
-                && (trimmed.starts_with('<') || strip_block_prefix(line).starts_with('<'))
+                && (trimmed.starts_with('<') || strip_block_prefix(content_line).starts_with('<'))
             {
                 flush_md_paragraph(
                     &mut para_lines,
                     &mut para_open_ticks,
                     &mut md_html,
+                    &link_defs,
                     Some(&mut current.body),
                 );
-                Some(md_html.process_line(line))
+                Some(md_html.process_line(content_line))
             } else {
                 None
             }
         };
 
         let Some(clean_line) = direct_clean else {
-            let stripped = strip_block_prefix(line);
+            let stripped = strip_block_prefix(content_line);
             if !para_lines.is_empty() {
                 para_lines.push(' ');
             }
@@ -2789,17 +2981,20 @@ fn stream_markdown_docs(
 
         if let Some((fch, flen)) = parse_opening_fence(&clean_line) {
             push_code_sep(&mut current.code);
-            fence = Some((fch, flen));
+            fence = Some((fch, flen, bq_depth));
             continue;
         }
 
         let trimmed = clean_line.trim();
-        if trimmed.is_empty() || is_horizontal_rule(trimmed) || is_link_reference_def(trimmed) {
+        if trimmed.is_empty()
+            || is_horizontal_rule(trimmed)
+            || parse_link_reference_def(trimmed).is_some()
+        {
             continue;
         }
 
         if let Some((level, heading_raw)) = parse_atx_heading(&clean_line) {
-            let heading = collapse_ws(&strip_inline_markdown(heading_raw));
+            let heading = collapse_ws(&strip_inline_markdown_with_refs(heading_raw, &link_defs));
             if heading.is_empty() {
                 continue;
             }
@@ -2829,7 +3024,7 @@ fn stream_markdown_docs(
         }
 
         let prose = strip_block_prefix(&clean_line);
-        let prose = collapse_ws(&strip_inline_markdown(prose));
+        let prose = collapse_ws(&strip_inline_markdown_with_refs(prose, &link_defs));
         if !prose.is_empty() {
             push_word_sep(&mut current.body);
             current.body.push_str(&prose);
@@ -2840,12 +3035,16 @@ fn stream_markdown_docs(
         &mut para_lines,
         &mut para_open_ticks,
         &mut md_html,
+        &link_defs,
         Some(&mut current.body),
     );
 
     let trailing = md_html.finish();
     if !trailing.is_empty() {
-        let prose = collapse_ws(&strip_inline_markdown(strip_block_prefix(&trailing)));
+        let prose = collapse_ws(&strip_inline_markdown_with_refs(
+            strip_block_prefix(&trailing),
+            &link_defs,
+        ));
         if !prose.is_empty() {
             push_word_sep(&mut current.body);
             current.body.push_str(&prose);
@@ -2949,6 +3148,96 @@ fn read_yaml_block_scalar(input: &str, mut pos: usize) -> (String, usize) {
     (collapse_ws(&combined), pos)
 }
 
+/// Returns `true` if a quoted YAML flow scalar starting with `"` or `'` already closes on `v`.
+fn yaml_quoted_scalar_is_closed(v: &str) -> bool {
+    if let Some(rest) = v.strip_prefix('"') {
+        let mut chars = rest.char_indices();
+        while let Some((idx, c)) = chars.next() {
+            if c == '\\' {
+                let _ = chars.next();
+            } else if c == '"' {
+                let tail = rest[idx + 1..].trim_start();
+                return tail.is_empty() || tail.starts_with('#');
+            }
+        }
+        return false;
+    }
+    if let Some(rest) = v.strip_prefix('\'') {
+        let mut chars = rest.char_indices().peekable();
+        while let Some((idx, c)) = chars.next() {
+            if c == '\'' {
+                if chars.peek().is_some_and(|&(_, next)| next == '\'') {
+                    let _ = chars.next();
+                } else {
+                    let tail = rest[idx + 1..].trim_start();
+                    return tail.is_empty() || tail.starts_with('#');
+                }
+            }
+        }
+        return false;
+    }
+    false
+}
+
+/// Returns `true` if a plain (unquoted) YAML line ends with a `# ...` comment.
+fn yaml_plain_has_comment(v: &str) -> bool {
+    if v.starts_with('#') {
+        return true;
+    }
+    let bytes = v.as_bytes();
+    (1..bytes.len()).any(|i| bytes[i] == b'#' && matches!(bytes[i - 1], b' ' | b'\t'))
+}
+
+/// Reads a single-line or wrapped (indented continuation) YAML plain or quoted scalar for `title`
+/// or `description`, stopping at the next top-level key or document delimiter (`---` / `...`).
+fn read_yaml_flow_scalar(first_val: &str, input: &str, mut pos: usize) -> (String, usize) {
+    let first_trimmed = first_val.trim();
+    let is_quoted = first_trimmed.starts_with('"') || first_trimmed.starts_with('\'');
+    if (is_quoted && yaml_quoted_scalar_is_closed(first_trimmed))
+        || (!is_quoted && yaml_plain_has_comment(first_trimmed))
+    {
+        return (collapse_ws(&unquote_yaml_scalar(first_trimmed)), pos);
+    }
+
+    let mut raw = first_trimmed.to_owned();
+    let mut scan_pos = pos;
+    while scan_pos <= input.len() {
+        let rest = &input[scan_pos..];
+        let (line_len, next_pos) = match rest.find('\n') {
+            Some(nl) => (nl, scan_pos + nl + 1),
+            None => (rest.len(), input.len() + 1),
+        };
+        let line = rest[..line_len].strip_suffix('\r').unwrap_or(&rest[..line_len]);
+        let trimmed_end = line.trim_end_matches([' ', '\t']);
+        if trimmed_end == "---" || trimmed_end == "..." {
+            break;
+        }
+        if line.trim().is_empty() {
+            scan_pos = next_pos;
+            continue;
+        }
+        if !line.starts_with([' ', '\t']) {
+            break;
+        }
+        let piece = line.trim();
+        if !raw.is_empty() {
+            raw.push(' ');
+        }
+        raw.push_str(piece);
+        pos = next_pos;
+        scan_pos = next_pos;
+        if is_quoted {
+            if yaml_quoted_scalar_is_closed(&raw) {
+                break;
+            }
+        } else if yaml_plain_has_comment(piece) {
+            break;
+        }
+    }
+
+    (collapse_ws(&unquote_yaml_scalar(&raw)), pos)
+}
+
 /// Strips optional YAML frontmatter (`--- ... ---`), returning `(title, description, rest)`.
 fn parse_frontmatter(input: &str) -> (String, String, &str) {
     let Some(first_nl) = input.find('\n') else {
@@ -2985,7 +3274,7 @@ fn parse_frontmatter(input: &str) -> (String, String, &str) {
                     let (value, advanced) = if is_yaml_block_indicator(v) {
                         read_yaml_block_scalar(input, next_pos)
                     } else {
-                        (collapse_ws(&unquote_yaml_scalar(v)), next_pos)
+                        read_yaml_flow_scalar(v, input, next_pos)
                     };
                     if key == "title" {
                         title = value;
@@ -3135,14 +3424,20 @@ fn is_horizontal_rule(trimmed: &str) -> bool {
     count >= 3
 }
 
-fn is_link_reference_def(trimmed: &str) -> bool {
+fn normalize_link_label(raw: &str) -> String {
+    collapse_ws(raw).to_lowercase()
+}
+
+fn parse_link_reference_def(trimmed: &str) -> Option<String> {
     if !trimmed.starts_with('[') {
-        return false;
+        return None;
     }
-    let Some(close) = trimmed.find("]:") else {
-        return false;
-    };
-    close > 1 && !trimmed[1..close].contains('[')
+    let close = trimmed.find("]:")?;
+    if close <= 1 || trimmed[1..close].contains('[') {
+        return None;
+    }
+    let label = normalize_link_label(&trimmed[1..close]);
+    (!label.is_empty()).then_some(label)
 }
 
 /// Maps each backtick run's start index to `(close_start, close_end)` of the immediately
@@ -3265,10 +3560,10 @@ fn match_delim_stack(
 }
 
 /// Precomputes matching `[`/`]`, `(`/`)`, backtick code spans, and matched emphasis/strikethrough
-/// delimiters (`*`, `**`, `_`, `__`, `~~`) in strictly O(N) time so [`strip_inline_markdown`]
-/// never backtracks quadratically and preserves literal unmatched `*`, intraword `foo__bar`, and
-/// unmatched `~~`.
-fn precompute_inline_pairs(chars: &[char]) -> InlinePairs {
+/// delimiters (`*`, `**`, `_`, `__`, `~~`) in strictly O(N) time so
+/// [`strip_inline_markdown_with_refs`] never backtracks quadratically and preserves literal
+/// unmatched `*`, intraword `foo__bar`, unmatched `~~`, and undefined `[a][b]` subscripts.
+fn precompute_inline_pairs(chars: &[char], link_defs: &HashSet<String>) -> InlinePairs {
     let raw_spans = precompute_backtick_spans(chars, '`');
     let mut close_bracket: HashMap<usize, usize> = HashMap::new();
     let mut close_paren: HashMap<usize, usize> = HashMap::new();
@@ -3348,7 +3643,7 @@ fn precompute_inline_pairs(chars: &[char]) -> InlinePairs {
                 }
             }
             '!' if i + 1 < chars.len() && chars[i + 1] == '[' => {
-                if let Some((close, after)) = link_tail_at(chars, i + 1, &pairs) {
+                if let Some((close, after)) = link_tail_at(chars, i + 1, &pairs, link_defs) {
                     skip_at.insert(close, after);
                     i += 2;
                 } else {
@@ -3356,7 +3651,7 @@ fn precompute_inline_pairs(chars: &[char]) -> InlinePairs {
                 }
             }
             '[' => {
-                if let Some((close, after)) = link_tail_at(chars, i, &pairs) {
+                if let Some((close, after)) = link_tail_at(chars, i, &pairs, link_defs) {
                     skip_at.insert(close, after);
                 }
                 i += 1;
@@ -3422,12 +3717,14 @@ fn precompute_inline_pairs(chars: &[char]) -> InlinePairs {
     pairs
 }
 
-/// Checks in O(1) whether `[` at `open_bracket` starts `[label](url)` or `[label][ref]`, returning
-/// `(close_bracket_idx, after_link_idx)`.
+/// Checks in O(1) whether `[` at `open_bracket` starts `[label](url)` or a defined reference link
+/// `[text][ref]` / `[label][]` (matching `link_defs` case-insensitively), returning
+/// `(close_bracket_idx, after_link_idx)`. Undefined `[row][col]` subscripts return `None`.
 fn link_tail_at(
     chars: &[char],
     open_bracket: usize,
     pairs: &InlinePairs,
+    link_defs: &HashSet<String>,
 ) -> Option<(usize, usize)> {
     let close = *pairs.close_bracket.get(&open_bracket)?;
     let next = close + 1;
@@ -3439,7 +3736,15 @@ fn link_tail_at(
         Some((close, end + 1))
     } else if chars[next] == '[' {
         let end = *pairs.close_bracket.get(&next)?;
-        Some((close, end + 1))
+        let label_slice =
+            if end == next + 1 { &chars[open_bracket + 1..close] } else { &chars[next + 1..end] };
+        let label_raw: String = label_slice.iter().collect();
+        let label = normalize_link_label(&label_raw);
+        if link_defs.contains(&label) {
+            Some((close, end + 1))
+        } else {
+            None
+        }
     } else {
         None
     }
@@ -3452,13 +3757,19 @@ fn flush_md_prose(prose: &mut String, out: &mut String) {
     }
 }
 
-/// Linear-time single-pass inline Markdown stripper (`[text](url)`, `![alt](url)`, `` `code` ``,
-/// `**bold**`, `*em*`, `_em_`, `__bold__`, `~~strike~~`, and backslash escapes) that preserves
-/// unmatched literal punctuation (`2 * 3`, `foo__bar`, `page_url`), keeps inline code spans
-/// literal, and never recurses or backtracks on unmatched brackets.
+#[cfg(test)]
 fn strip_inline_markdown(input: &str) -> String {
+    strip_inline_markdown_with_refs(input, &HashSet::new())
+}
+
+/// Linear-time single-pass inline Markdown stripper (`[text](url)`, defined `[text][ref]`,
+/// `![alt](url)`, `` `code` ``, `**bold**`, `*em*`, `_em_`, `__bold__`, `~~strike~~`, and
+/// backslash escapes) that preserves unmatched literal punctuation (`2 * 3`, `foo__bar`,
+/// `page_url`), keeps escaped punctuation (such as `\&copy;`) and inline code spans literal, and
+/// never recurses or backtracks on unmatched brackets.
+fn strip_inline_markdown_with_refs(input: &str, link_defs: &HashSet<String>) -> String {
     let chars: Vec<char> = input.chars().collect();
-    let pairs = precompute_inline_pairs(&chars);
+    let pairs = precompute_inline_pairs(&chars, link_defs);
     let mut skip_at: HashMap<usize, usize> = HashMap::new();
     let mut out = String::with_capacity(input.len());
     let mut prose = String::with_capacity(input.len());
@@ -3475,7 +3786,10 @@ fn strip_inline_markdown(input: &str) -> String {
         }
         match chars[i] {
             '\\' if i + 1 < chars.len() && chars[i + 1].is_ascii_punctuation() => {
-                prose.push(chars[i + 1]);
+                // Emit backslash-escaped punctuation directly to `out` (outside HTML entity
+                // decoding) so `\&copy;` stays literal `&copy;` while unescaped `&copy;` decodes.
+                flush_md_prose(&mut prose, &mut out);
+                out.push(chars[i + 1]);
                 i += 2;
             }
             '`' => {
@@ -3496,7 +3810,7 @@ fn strip_inline_markdown(input: &str) -> String {
                 }
             }
             '!' if i + 1 < chars.len() && chars[i + 1] == '[' => {
-                if let Some((close, after)) = link_tail_at(&chars, i + 1, &pairs) {
+                if let Some((close, after)) = link_tail_at(&chars, i + 1, &pairs, link_defs) {
                     skip_at.insert(close, after);
                     i += 2;
                 } else {
@@ -3505,7 +3819,7 @@ fn strip_inline_markdown(input: &str) -> String {
                 }
             }
             '[' => {
-                if let Some((close, after)) = link_tail_at(&chars, i, &pairs) {
+                if let Some((close, after)) = link_tail_at(&chars, i, &pairs, link_defs) {
                     skip_at.insert(close, after);
                     i += 1;
                 } else {
@@ -5617,5 +5931,146 @@ Visible
         let docs = extract_html(html, "/articles.html", "articles", true);
         assert_eq!(docs.len(), 1);
         assert_eq!(docs[0].body, "Install Upgrade");
+    }
+
+    #[test]
+    fn markdown_preserves_literal_array_subscripts_while_stripping_defined_ref_links() {
+        let md = "Access matrix[row][column] and read [manual][GUIDE] or [Docs][].\n\n[guide]: /docs\n[docs]: /reference\n";
+        let docs = extract_markdown(md, "/arrays", "arrays", true);
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].body, "Access matrix[row][column] and read manual or Docs.");
+    }
+
+    #[test]
+    fn html_skipped_blocks_and_br_preserve_word_boundaries_while_inline_spans_do_not() {
+        let nav_html = "<main>Install<nav>Menu</nav>Upgrade</main>";
+        let docs1 = extract_html(nav_html, "/nav.html", "nav", true);
+        assert_eq!(docs1[0].body, "Install Upgrade");
+
+        let br_h1 = "<main><h1>Install<br data-pagefind-ignore>Guide</h1><p>Body</p></main>";
+        let docs2 = extract_html(br_h1, "/br.html", "fallback", true);
+        assert_eq!(docs2[0].title, "Install Guide");
+        assert_eq!(docs2[0].body, "Install Guide Body");
+
+        let inline_span = "<main>foo<span data-pagefind-ignore>x</span>bar</main>";
+        let docs3 = extract_html(inline_span, "/span.html", "span", true);
+        assert_eq!(docs3[0].body, "foobar");
+    }
+
+    #[test]
+    fn markdown_multiline_tag_with_quoted_gt_on_first_line_matches_single_line() {
+        let single = "<div title=\"a > b\" data-pagefind-ignore>Draft</div>\n\nVisible.\n";
+        let multi = "<div title=\"a >\nb\" data-pagefind-ignore>Draft</div>\n\nVisible.\n";
+        let expected = extract_markdown(single, "/qgt", "qgt", true);
+        let actual = extract_markdown(multi, "/qgt", "qgt", true);
+        assert_eq!(actual, expected);
+        assert_eq!(actual.len(), 1);
+        assert_eq!(actual[0].body, "Visible.");
+        assert!(!actual[0].body.contains("Draft"));
+    }
+
+    #[test]
+    fn markdown_multiline_tag_limit_counts_only_tag_bytes_not_trailing_paragraph() {
+        for tail_len in [16_383usize, 16_384, 16_385] {
+            let tail = "x".repeat(tail_len);
+            let md =
+                format!("<div\n  data-pagefind-ignore>Draft</div> {tail}\n\n## After\nKept.\n");
+            let docs = extract_markdown(&md, "/cap", "cap", true);
+            assert_eq!(docs.len(), 2, "tail_len={tail_len}");
+            assert!(!docs[0].body.contains("Draft"), "tail_len={tail_len}");
+            assert_eq!(docs[0].body, tail, "tail_len={tail_len}");
+            assert_eq!(docs[1].section, "After");
+            assert_eq!(docs[1].body, "Kept.");
+        }
+
+        // An actually oversized unfinished opening tag aborts cleanly without swallowing the page.
+        let huge_attr = "a".repeat(MAX_PENDING_MD_TAG_BYTES + 64);
+        let oversized = format!("<div\n  data-x=\"{huge_attr}\n\n## After\nVisible.\n");
+        let docs = extract_markdown(&oversized, "/over", "over", true);
+        assert!(docs.iter().any(|d| d.section == "After" && d.body == "Visible."));
+    }
+
+    #[test]
+    fn markdown_unmatched_backtick_does_not_suppress_following_heading() {
+        let md = "The delimiter is `\n## Installation\nRun it.\n";
+        let docs = extract_markdown(md, "/tick", "tick", true);
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0].body, "The delimiter is `");
+        assert_eq!(docs[1].section, "Installation");
+        assert_eq!(docs[1].url, "/tick#installation");
+        assert_eq!(docs[1].body, "Run it.");
+
+        // H1 discovery also sees a heading right after an unmatched backtick.
+        let md_h1 = "The delimiter is `\n# Real Heading\nBody.\n";
+        let docs_h1 = extract_markdown(md_h1, "/tick-h1", "fallback", true);
+        assert_eq!(docs_h1[0].title, "Real Heading");
+    }
+
+    #[test]
+    fn markdown_blockquoted_fences_and_headings_parse_in_title_and_body() {
+        let md =
+            "> ```html\n> <script>\n> ```\n>\n> # Quoted Title\n>\n> ## Installation\n> Run it.\n";
+        let docs = extract_markdown(md, "/bq", "fallback", true);
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0].title, "Quoted Title");
+        assert!(docs[0].code.contains("<script>"));
+        assert_eq!(docs[1].section, "Installation");
+        assert_eq!(docs[1].url, "/bq#installation");
+        assert_eq!(docs[1].body, "Run it.");
+    }
+
+    #[test]
+    fn template_children_never_close_outer_ignored_element_in_html_or_markdown() {
+        let html = "<ul><li data-pagefind-ignore><template><li>Preview</li></template>Draft</li><li>Public</li></ul>";
+        let docs_html = extract_html(html, "/tmpl.html", "tmpl", true);
+        assert_eq!(docs_html.len(), 1);
+        assert_eq!(docs_html[0].body, "Public");
+        assert!(!docs_html[0].body.contains("Draft"));
+        assert!(!docs_html[0].body.contains("Preview"));
+
+        // Nested templates with unclosed inner items also stay isolated in embedded Markdown HTML.
+        let md = "<ul><li data-pagefind-ignore><template><template><li>Preview</template></template>Draft</li><li>Public</li></ul>\n";
+        let docs_md = extract_markdown(md, "/tmpl", "tmpl", true);
+        assert_eq!(docs_md.len(), 1);
+        assert_eq!(docs_md[0].body, "Public");
+        assert!(!docs_md[0].body.contains("Draft"));
+        assert!(!docs_md[0].body.contains("Preview"));
+    }
+
+    #[test]
+    fn html_heading_ids_starting_with_hash_are_percent_encoded_cleanly() {
+        let html = r##"<main><h2 id="#include">#include</h2><p>Headers.</p><h2 id="#">Hash</h2><p>Anchor.</p></main>"##;
+        let docs = extract_html(html, "/cpp.html", "cpp", true);
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0].url, "/cpp.html#%23include");
+        assert_eq!(docs[0].section, "#include");
+        assert_eq!(docs[1].url, "/cpp.html#%23");
+        assert_eq!(docs[1].section, "Hash");
+    }
+
+    #[test]
+    fn yaml_frontmatter_reads_wrapped_plain_and_quoted_titles_and_descriptions() {
+        let wrapped_plain = "---\ntitle: Getting Started\n  with TalonSearch\ndescription: Fast search\n  for static sites\n---\nBody.\n";
+        let single_plain = "---\ntitle: Getting Started with TalonSearch\ndescription: Fast search for static sites\n---\nBody.\n";
+        assert_eq!(
+            extract_markdown(wrapped_plain, "/wp", "wp", true),
+            extract_markdown(single_plain, "/wp", "wp", true)
+        );
+
+        let wrapped_quoted = "---\ntitle: \"Getting Started\n  with #1 Search\" # note\ndescription: 'Fast embedded\n  search ''v2''' # note\n---\nBody.\n";
+        let single_quoted = "---\ntitle: \"Getting Started with #1 Search\"\ndescription: 'Fast embedded search ''v2'''\n---\nBody.\n";
+        assert_eq!(
+            extract_markdown(wrapped_quoted, "/wq", "wq", true),
+            extract_markdown(single_quoted, "/wq", "wq", true)
+        );
+    }
+
+    #[test]
+    fn markdown_escaped_html_entities_stay_literal_while_unescaped_entities_decode() {
+        let md = "# Guide\n\n## Write \\&copy;\nUse \\&copy; for &copy; in docs.\n";
+        let docs = extract_markdown(md, "/ent", "ent", true);
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].section, "Write &copy;");
+        assert_eq!(docs[0].body, "Use &copy; for © in docs.");
     }
 }
