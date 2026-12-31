@@ -778,6 +778,16 @@ describe("talonsearch command", () => {
       init: ["--url", "--force"],
       check: [],
       import: ["--replace", "--allow-empty"],
+      "index-site": [
+        "--out",
+        "--base-url",
+        "--exclude",
+        "--language",
+        "--sections",
+        "--no-sections",
+        "--ndjson",
+        "--json",
+      ],
       export: ["--force"],
       sync: ["--rebuild", "--allow-empty"],
       serve: [],
@@ -794,6 +804,11 @@ describe("talonsearch command", () => {
     fs.writeFileSync(
       path.join(dir, "products.jsonl"),
       '{"id":1,"title":"mug","status":"active"}\n{"id":2,"title":"mug","status":"sold"}\n',
+    );
+    fs.mkdirSync(path.join(dir, "public"), { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, "public/index.html"),
+      "<title>Docs</title><main><p>Hello</p></main>",
     );
     const results: Record<string, unknown> = {};
     for (const [command, options] of Object.entries(own)) {
