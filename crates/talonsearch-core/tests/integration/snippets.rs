@@ -5422,6 +5422,9 @@ fn cjk_dead_mixed_prefix_last_term_preserves_and_with_typos_and_suggestions() {
         (1..=35).map(|id| doc(id, "general attendance", "", "attendance log")).collect();
     batch.push(doc(100, "東京", "", "東京のみの文書"));
     batch.push(doc(101, "東京attendance", "", "東京attendanceの記録"));
+    batch.push(doc(102, "attendance guide to 東京", "", "notes"));
+    batch.push(doc(103, "東京", "", "attendance"));
+    batch.push(doc(104, "東京 attendance", "", "notes"));
     engine.upsert_batch_live(batch).unwrap();
 
     for flush in [false, true] {
@@ -5449,7 +5452,8 @@ fn cjk_dead_mixed_prefix_last_term_preserves_and_with_typos_and_suggestions() {
             );
         }
 
-        // Valid corrected tail `東京atendance` still matches doc 101 while excluding Tokyo-only 100.
+        // Valid corrected tail `東京atendance` finds ONLY contiguous doc 101, rejecting reversed
+        // (102), cross-field (103), separated (104), and Tokyo-only (100) in ranked and ID search.
         let near_req = ParsedSearchRequest {
             query: "東京atendance".into(),
             default_operator: DefaultOperator::And,
@@ -5460,9 +5464,42 @@ fn cjk_dead_mixed_prefix_last_term_preserves_and_with_typos_and_suggestions() {
         }
         .into_search_request(engine.mapper())
         .unwrap();
-        let hits: Vec<u64> =
-            engine.search(&near_req).unwrap().hits.into_iter().map(|h| h.id).collect();
-        assert_eq!(hits, [101], "corrected tail flush={flush}");
+        let resp = engine.search(&near_req).unwrap();
+        let hits: Vec<u64> = resp.hits.iter().map(|h| h.id).collect();
+        assert_eq!(hits, [101], "corrected tail ranked flush={flush}");
+        assert_eq!(
+            resp.did_you_mean.as_deref(),
+            Some("東京attendance"),
+            "did_you_mean flush={flush}"
+        );
+
+        let mut from_ids = Vec::new();
+        let mut reader = engine.search_ids(&near_req, None).unwrap();
+        while reader.left() > 0 {
+            reader.read_numbers(&mut from_ids);
+        }
+        assert_eq!(from_ids, [101], "corrected tail ids flush={flush}");
+
+        let struct_near = SearchRequest {
+            query: QueryKind::Prefix {
+                prefix: "東京atendance".into(),
+                field_mask: FieldMask::All,
+                highlight: false,
+                prefer_exact: true,
+            },
+            allow_typos: true,
+            limit: 10,
+            ..SearchRequest::default()
+        };
+        let struct_hits: Vec<u64> =
+            engine.search(&struct_near).unwrap().hits.into_iter().map(|h| h.id).collect();
+        assert_eq!(struct_hits, [101], "structured corrected tail ranked flush={flush}");
+        let mut struct_ids = Vec::new();
+        let mut reader = engine.search_ids(&struct_near, None).unwrap();
+        while reader.left() > 0 {
+            reader.read_numbers(&mut struct_ids);
+        }
+        assert_eq!(struct_ids, [101], "structured corrected tail ids flush={flush}");
     }
 }
 
@@ -6443,5 +6480,195 @@ fn cjk_compound_prefer_exact_ranks_exact_above_rare_prefix_completion() {
         assert_eq!(hits.len(), 21, "multi flush={flush}");
         assert!(hits[0].id <= 20, "multi top hit must be exact Rust東 flush={flush}");
         assert_eq!(hits.last().map(|h| h.id), Some(21), "multi rare Rust東京 last flush={flush}");
+    }
+}
+
+#[test]
+fn cjk_mixed_prefix_tail_resolves_direct_synonyms_in_positional_slot() {
+    use talonsearch_core::{DefaultOperator, SeveralIndexes};
+
+    let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+        "synonyms": [["tower", "spire"]],
+        "fields": { "title": "title", "body": "text" }
+    }))
+    .unwrap();
+
+    let dir = temp_dir("cjk_mixed_prefix_tail_syn");
+    let engine = TalonEngine::create_empty(&dir.0, schema.clone()).unwrap();
+    let docs = serde_json::json!([
+        { "id": 1, "title": "東京spire", "body": "notes" },
+        { "id": 2, "title": "東京 spire", "body": "notes" },
+        { "id": 3, "title": "spire 東京", "body": "notes" },
+        { "id": 4, "title": "東京tower", "body": "notes" },
+    ]);
+    let parsed = engine.mapper().parse_docs(&serde_json::to_vec(&docs).unwrap()).unwrap();
+    engine.upsert_batch_live(parsed).unwrap();
+
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        let text_req = ParsedSearchRequest {
+            query: "東京tower".into(),
+            default_operator: DefaultOperator::And,
+            prefix_last_term: true,
+            limit: 10,
+            ..ParsedSearchRequest::default()
+        }
+        .into_search_request(engine.mapper())
+        .unwrap();
+        let struct_req = SearchRequest {
+            query: QueryKind::Prefix {
+                prefix: "東京tower".into(),
+                field_mask: FieldMask::All,
+                highlight: false,
+                prefer_exact: true,
+            },
+            limit: 10,
+            ..SearchRequest::default()
+        };
+        for (label, req) in [("text", &text_req), ("struct", &struct_req)] {
+            let mut from_search: Vec<u64> =
+                engine.search(req).unwrap().hits.into_iter().map(|h| h.id).collect();
+            from_search.sort_unstable();
+            assert_eq!(from_search, [1, 4], "{label} search flush={flush}");
+
+            let mut from_ids = Vec::new();
+            let mut reader = engine.search_ids(req, None).unwrap();
+            while reader.left() > 0 {
+                reader.read_numbers(&mut from_ids);
+            }
+            from_ids.sort_unstable();
+            assert_eq!(from_ids, [1, 4], "{label} ids flush={flush}");
+        }
+    }
+
+    // Multi-index (`SeveralIndexes`): `東京spire` in index A, `東京tower` in index B.
+    let dir_a = temp_dir("cjk_mixed_prefix_tail_syn_a");
+    let dir_b = temp_dir("cjk_mixed_prefix_tail_syn_b");
+    let a = TalonEngine::create_empty(&dir_a.0, schema.clone()).unwrap();
+    let b = TalonEngine::create_empty(&dir_b.0, schema).unwrap();
+    let docs_a = serde_json::json!([
+        { "id": 1, "title": "東京spire", "body": "notes" },
+        { "id": 2, "title": "東京 spire", "body": "notes" },
+    ]);
+    let docs_b = serde_json::json!([
+        { "id": 3, "title": "spire 東京", "body": "notes" },
+        { "id": 4, "title": "東京tower", "body": "notes" },
+    ]);
+    a.upsert_batch_live(a.mapper().parse_docs(&serde_json::to_vec(&docs_a).unwrap()).unwrap())
+        .unwrap();
+    b.upsert_batch_live(b.mapper().parse_docs(&serde_json::to_vec(&docs_b).unwrap()).unwrap())
+        .unwrap();
+
+    for flush in [false, true] {
+        if flush {
+            a.flush_l0(1).unwrap();
+            b.flush_l0(1).unwrap();
+        }
+        let multi = SeveralIndexes::new(vec![("a", &a), ("b", &b)]).unwrap();
+        let req = ParsedSearchRequest {
+            query: "東京tower".into(),
+            default_operator: DefaultOperator::And,
+            prefix_last_term: true,
+            limit: 10,
+            ..ParsedSearchRequest::default()
+        }
+        .into_search_request(a.mapper())
+        .unwrap();
+        let mut ids: Vec<u64> =
+            multi.search(&req).unwrap().hits.into_iter().map(|h| h.id).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 4], "multi 東京tower tail synonym flush={flush}");
+    }
+}
+
+#[test]
+fn cjk_bigram_ending_prefer_exact_prefix_ranks_complete_compound_ahead_of_extension() {
+    use talonsearch_core::{DefaultOperator, SeveralIndexes};
+
+    // Equal 3-token titles and identical bodies, with id=1 tie-break favoring `東京都市`.
+    let docs = [doc(1, "東京都市", "", "same body"), doc(2, "東京都 案内", "", "same body")];
+    in_memory_and_saved("cjk_bigram_exact_end_pref", &docs, |engine| {
+        for op in [DefaultOperator::And, DefaultOperator::Or] {
+            let req = ParsedSearchRequest {
+                query: "東京都".into(),
+                default_operator: op,
+                prefix_last_term: true,
+                limit: 1,
+                ..ParsedSearchRequest::default()
+            }
+            .into_search_request(engine.mapper())
+            .unwrap();
+            let top1 = engine.search(&req).unwrap().hits;
+            assert_eq!(top1.len(), 1);
+            assert_eq!(top1[0].id, 2, "text 東京都 ({op:?}) limit=1 must rank 東京都 案内 first");
+
+            let all = engine.search(&SearchRequest { limit: 10, ..req }).unwrap().hits;
+            let ids: Vec<u64> = all.iter().map(|h| h.id).collect();
+            assert_eq!(ids, [2, 1], "text 東京都 ({op:?}) order");
+        }
+
+        let struct_req = SearchRequest {
+            query: QueryKind::Prefix {
+                prefix: "東京都".into(),
+                field_mask: FieldMask::All,
+                highlight: false,
+                prefer_exact: true,
+            },
+            limit: 1,
+            ..SearchRequest::default()
+        };
+        let top1 = engine.search(&struct_req).unwrap().hits;
+        assert_eq!(top1.len(), 1);
+        assert_eq!(top1[0].id, 2, "structured 東京都 limit=1 must rank 東京都 案内 first");
+
+        let all = engine.search(&SearchRequest { limit: 10, ..struct_req }).unwrap().hits;
+        let ids: Vec<u64> = all.iter().map(|h| h.id).collect();
+        assert_eq!(ids, [2, 1], "structured 東京都 order");
+    });
+
+    // 2-character CJK bigram (`東京`) also ranks exact `東京 案内 地図` ahead of `東京駅 案内`.
+    let bigram_docs =
+        [doc(1, "東京駅 案内", "", "same body"), doc(2, "東京 案内 地図", "", "same body")];
+    in_memory_and_saved("cjk_two_char_exact_end_pref", &bigram_docs, |engine| {
+        let req = ParsedSearchRequest {
+            query: "東京".into(),
+            default_operator: DefaultOperator::And,
+            prefix_last_term: true,
+            limit: 10,
+            ..ParsedSearchRequest::default()
+        }
+        .into_search_request(engine.mapper())
+        .unwrap();
+        let ids: Vec<u64> = engine.search(&req).unwrap().hits.into_iter().map(|h| h.id).collect();
+        assert_eq!(ids, [2, 1], "2-char 東京 exact-end preference");
+    });
+
+    // Multi-index (`SeveralIndexes`): `東京都市` in index A, `東京都 案内` in index B.
+    let dir_a = temp_dir("cjk_bigram_exact_end_multi_a");
+    let dir_b = temp_dir("cjk_bigram_exact_end_multi_b");
+    let a = TalonEngine::create_empty(&dir_a.0, IndexSchema::default()).unwrap();
+    let b = TalonEngine::create_empty(&dir_b.0, IndexSchema::default()).unwrap();
+    a.upsert_batch_live(vec![doc(1, "東京都市", "", "same body")]).unwrap();
+    b.upsert_batch_live(vec![doc(2, "東京都 案内", "", "same body")]).unwrap();
+    for flush in [false, true] {
+        if flush {
+            a.flush_l0(1).unwrap();
+            b.flush_l0(1).unwrap();
+        }
+        let multi = SeveralIndexes::new(vec![("a", &a), ("b", &b)]).unwrap();
+        let req = SearchRequest {
+            query: QueryKind::Prefix {
+                prefix: "東京都".into(),
+                field_mask: FieldMask::All,
+                highlight: false,
+                prefer_exact: true,
+            },
+            limit: 10,
+            ..SearchRequest::default()
+        };
+        let ids: Vec<u64> = multi.search(&req).unwrap().hits.into_iter().map(|h| h.id).collect();
+        assert_eq!(ids, [2, 1], "multi 東京都 exact-end flush={flush}");
     }
 }

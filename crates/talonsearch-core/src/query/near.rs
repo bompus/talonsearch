@@ -2,14 +2,15 @@
 //! documents have as one, and takes one apart that they have as two.
 
 use super::correct::{as_documents_write_it, can_be_typo, near_words, Correction, MAX_WORD_BYTES};
-use super::{complete, no_hits, search_parts, Part};
-use crate::analyzer::{lowercase, Analyzer};
+use super::{complete, expand, no_hits, search_parts, Part};
+use crate::analyzer::{is_cjk_compound, is_cjk_start, lowercase, words_with_cont, Analyzer};
 use crate::clock::Ticks;
 use crate::doc::{FieldMask, FilterSpec, QueryKind, SearchRequest, SimilarWords};
 use crate::keyed::KeyedMap;
 use crate::schema::IndexSchema;
 use crate::segment::MmapSegment;
 use roaring::RoaringBitmap;
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::io;
@@ -123,6 +124,50 @@ fn accents_of(parts: &[Part<'_>], word: &str) -> Option<bool> {
         in_segments.chain(p.l0.accents_of(word)).reduce(|a, b| a | b)
     };
     parts.iter().filter_map(of_part).reduce(|a, b| a | b)
+}
+
+/// Walks positive CJK/mixed-script `Prefix { prefer_exact: true }` nodes whose non-CJK tail has
+/// zero exact/synonym/prefix matches, invoking `each` with the compound's tokens (head context
+/// tokens plus dead tail), its field mask, and surrounding `none` exclusions so spelling
+/// correction and `did_you_mean` can resolve dead tails without demoting the positional prefix.
+pub(super) fn dead_compound_prefix_tokens<'a>(
+    query: &'a QueryKind,
+    parts: &[Part<'_>],
+    schema: &IndexSchema,
+    filter: &FilterSpec,
+    beside: &mut Vec<&'a QueryKind>,
+    each: &mut impl FnMut(&[String], FieldMask, &[&'a QueryKind]),
+) {
+    match query {
+        QueryKind::Prefix { prefix, field_mask, prefer_exact: true, .. }
+            if is_cjk_compound(prefix) =>
+        {
+            let low = lowercase(prefix);
+            if schema.synonyms.has_compound_in_group(&low) {
+                return;
+            }
+            let toks: Vec<String> = words_with_cont(&low).map(|(t, _)| t.to_owned()).collect();
+            let Some(last) = toks.last() else {
+                return;
+            };
+            if last.chars().next().is_some_and(is_cjk_start) {
+                return;
+            }
+            if expand::has_prefix_match(parts, schema, last, *field_mask, filter) {
+                return;
+            }
+            each(&toks, *field_mask, beside);
+        }
+        QueryKind::Combined { all, any, none, prefer, .. } => {
+            let before = beside.len();
+            beside.extend(none);
+            for child in all.iter().chain(any).chain(prefer) {
+                dead_compound_prefix_tokens(child, parts, schema, filter, beside, each);
+            }
+            beside.truncate(before);
+        }
+        _ => {}
+    }
 }
 
 /// The words of a search that can find near ones: not those left out, in quotes or cut.
@@ -374,7 +419,18 @@ pub(super) fn find(
     let analyzer = Analyzer::new(schema.language);
     let all = parts.iter().map(|p| super::documents(p.segments, p.l0)).sum::<usize>() as u64;
     let rare = RARE.max(all / SHARE);
-    let typed = plain_words(&req.query);
+    let mut typed: Vec<Cow<'_, str>> =
+        plain_words(&req.query).into_iter().map(|w| Cow::Borrowed(w.as_str())).collect();
+    dead_compound_prefix_tokens(
+        &req.query,
+        parts,
+        schema,
+        &req.filter,
+        &mut Vec::new(),
+        &mut |toks, _, _| {
+            typed.extend(toks.iter().cloned().map(Cow::Owned));
+        },
+    );
     let words: Vec<String> = typed.iter().map(|w| lowercase(w)).collect();
     let excluded: Vec<String> = req.exclude_terms.iter().map(|w| analyzer.stem_owned(w)).collect();
     let word_stems: Vec<String> = words.iter().map(|w| analyzer.stem_owned(w)).collect();

@@ -23,8 +23,8 @@ use crate::doc::{FieldMask, FieldWeights, FilterSpec, QueryKind, SortBy};
 use crate::keyed::{KeyedMap, KeyedSet};
 use crate::memtable::{
     best_weighted_proximity_masked, bm25f_weighted_score, count_field_tfs, find_phrase,
-    has_pair_at_delta, FacetCounter, L0Counts, L0Exclude, L0Hit, L0Memtable, L0Part, L0Posting,
-    Page, Wanted,
+    find_phrase_exact_end, has_pair_at_delta, FacetCounter, L0Counts, L0Exclude, L0Hit, L0Memtable,
+    L0Part, L0Posting, Page, Wanted,
 };
 use crate::schema::IndexSchema;
 use crate::segment::{MmapSegment, SegmentTombstones};
@@ -425,6 +425,7 @@ enum Lists<'a, L> {
         same: Vec<usize>,
         slop: Option<u32>,
         cjk_cont: &'a [bool],
+        prefer_exact_end: bool,
         // Keep the original window bound and count every match for a cut phrase.
         cut_top: Option<f64>,
         near: Option<f32>,
@@ -741,7 +742,18 @@ impl<'a> Reader<'a> {
                 });
             }
             Node::Part {
-                lists: Lists::Every { lists, order, same, slop, cjk_cont, near, places, cut_top },
+                lists:
+                    Lists::Every {
+                        lists,
+                        order,
+                        same,
+                        slop,
+                        cjk_cont,
+                        prefer_exact_end,
+                        near,
+                        places,
+                        cut_top,
+                    },
                 weigh,
             } => {
                 let cut = if cut_top.is_some() { f64::MIN } else { cut };
@@ -755,6 +767,7 @@ impl<'a> Reader<'a> {
                             (order, same),
                             *slop,
                             cjk_cont,
+                            *prefer_exact_end,
                             places,
                             *weigh,
                             cut,
@@ -1060,6 +1073,7 @@ fn phrase<L: List>(
     (order, same): (&[usize], &[usize]),
     slop: u32,
     cjk_cont: &[bool],
+    prefer_exact_end: bool,
     places: &mut [Vec<u32>],
     weigh: Weigh,
     cut: f64,
@@ -1119,6 +1133,11 @@ fn phrase<L: List>(
         many = same.iter().map(|&i| places[i].as_slice()).collect();
         &many
     };
+    if prefer_exact_end && slop == 0 {
+        let (in_title, exact_end) = find_phrase_exact_end(found, cjk_cont, ticks)?;
+        let out = if in_title { score * 2.5 } else { score };
+        return Some(if exact_end { out } else { out * 0.01 });
+    }
     let (in_title, _) = find_phrase(found, slop, cjk_cont, ticks)?;
     Some(if in_title { score * 2.5 } else { score })
 }
@@ -1161,6 +1180,7 @@ fn open_cut_phrase<'a, L: List, W: Eq + Hash>(
             places,
             slop: Some(slop),
             cjk_cont: &part.cjk_cont,
+            prefer_exact_end: part.prefer_exact_end,
             cut_top: Some(top),
             near: None,
         };
@@ -1228,6 +1248,7 @@ fn open_on_disk<'a>(
                     same,
                     slop,
                     cjk_cont: &part.cjk_cont,
+                    prefer_exact_end: part.prefer_exact_end,
                     cut_top: None,
                     near: part.near,
                     places,
@@ -1320,6 +1341,7 @@ fn open_in_memory<'a>(table: &'a L0Part<'a>, part: &'a Part) -> Opened<'a, InMem
                 same,
                 slop,
                 cjk_cont: &part.cjk_cont,
+                prefer_exact_end: part.prefer_exact_end,
                 cut_top: None,
                 near: part.near,
                 places,

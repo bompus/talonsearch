@@ -3732,12 +3732,12 @@ fn match_phrase_with_slop(
         {
             continue;
         }
-        let start_pos = p0_enc >> 3;
+        let start_pos = p0_enc >> 4;
         let max_end_pos = start_pos.saturating_add(n - 1).saturating_add(max_slop);
         let mut prev_pos = start_pos;
         let mut ok = true;
         for &plist in &term_positions[1..] {
-            let min_target = ((prev_pos + 1) << 3) | field;
+            let min_target = ((prev_pos + 1) << 4) | field;
             let idx = plist.partition_point(|&v| v < min_target);
             if idx >= plist.len() {
                 ok = false;
@@ -3745,23 +3745,23 @@ fn match_phrase_with_slop(
             }
             let cand = plist[idx];
             if (cand & 3) == field {
-                let np = cand >> 3;
+                let np = cand >> 4;
                 if np > max_end_pos {
                     ok = false;
                     break;
                 }
                 prev_pos = np;
             } else {
-                // Other fields are interleaved in sorted `(pos << 3) | (cont << 2) | field` order;
+                // Other fields are interleaved in sorted `(pos << 4) | (cont_next << 3) | (cont_prev << 2) | field` order;
                 // scan ahead within the tiny `[prev_pos + 1 ..= max_end_pos]` window for `field`.
                 let mut found = None;
-                let max_enc = (max_end_pos << 3) | 7;
+                let max_enc = (max_end_pos << 4) | 15;
                 for &v in &plist[idx..] {
                     if v > max_enc {
                         break;
                     }
-                    if (v & 3) == field && (v >> 3) > prev_pos {
-                        found = Some(v >> 3);
+                    if (v & 3) == field && (v >> 4) > prev_pos {
+                        found = Some(v >> 4);
                         break;
                     }
                 }
@@ -3789,10 +3789,11 @@ fn match_phrase_with_slop(
     matched.then_some((in_title, first_body))
 }
 
-/// Single-pass exact consecutive phrase matcher over `(logical_pos << 3) | (cjk_cont << 2) | field_id`
-/// arrays. Term `0` matches regardless of its `cjk_cont` bit (so a phrase can match inside a longer
-/// CJK run), while every term `i > 0` must match `cjk_cont[i]` (default `false`) to distinguish
-/// contiguous overlapping CJK bigrams (`東京都`) from separated runs (`東京 京都`).
+/// Single-pass exact consecutive phrase matcher over
+/// `(logical_pos << 4) | (cont_next << 3) | (cont_prev << 2) | field_id` arrays.
+/// Term `0` matches regardless of its continuation bits (so a phrase can match inside a longer
+/// CJK run), while every term `i > 0` must match `cjk_cont[i]` (default `false`) on `cont_prev`
+/// to distinguish contiguous overlapping CJK bigrams (`東京都`) from separated runs (`東京 京都`).
 /// Returns `Some((matched_in_title, first_body_logical_pos))` if an exact phrase occurs in any field.
 #[inline]
 fn match_exact_phrase(term_positions: &[&[u32]], cjk_cont: &[bool]) -> Option<(bool, Option<u32>)> {
@@ -3807,7 +3808,7 @@ fn match_exact_phrase(term_positions: &[&[u32]], cjk_cont: &[bool]) -> Option<(b
             any = true;
             match p0 & 3 {
                 0 => in_title = true,
-                2 if first_body.is_none() => first_body = Some(p0 >> 3),
+                2 if first_body.is_none() => first_body = Some(p0 >> 4),
                 _ => {}
             }
             if in_title && first_body.is_some() {
@@ -3844,7 +3845,7 @@ fn match_exact_phrase(term_positions: &[&[u32]], cjk_cont: &[bool]) -> Option<(b
         {
             continue;
         }
-        let pos_d = pd >> 3;
+        let pos_d = pd >> 4;
         if pos_d < drive_off {
             continue;
         }
@@ -3858,9 +3859,8 @@ fn match_exact_phrase(term_positions: &[&[u32]], cjk_cont: &[bool]) -> Option<(b
             let hit = if offset == 0 {
                 contains_sorted_any_cont(pos_list, target_pos, field)
             } else {
-                let want = u32::from(cjk_cont.get(offset).copied().unwrap_or(false));
-                let target = (target_pos << 3) | (want << 2) | field;
-                contains_sorted(pos_list, target)
+                let want = cjk_cont.get(offset).copied().unwrap_or(false);
+                contains_sorted_with_cont(pos_list, target_pos, want, field)
             };
             if !hit {
                 ok = false;
@@ -3882,6 +3882,116 @@ fn match_exact_phrase(term_positions: &[&[u32]], cjk_cont: &[bool]) -> Option<(b
     matched.then_some((in_title, first_body))
 }
 
+/// Exact consecutive phrase matcher for CJK `prefer_exact` prefixes that also detects whether any
+/// occurrence ends the contiguous run (`cont_next == 0`, bit 3 clear) so complete compounds like
+/// `東京都 案内` rank ahead of extensions like `東京都市`.
+/// Returns `Some((in_title, exact_end))`.
+#[cold]
+#[inline(never)]
+pub(crate) fn find_phrase_exact_end(
+    term_positions: &[&[u32]],
+    cjk_cont: &[bool],
+    ticks: &Ticks<'_>,
+) -> Option<(bool, bool)> {
+    if term_positions.is_empty() {
+        return None;
+    }
+    if term_positions.len() == 1 {
+        let mut any = false;
+        let mut any_in_title = false;
+        let mut any_exact = false;
+        let mut exact_in_title = false;
+        for (n, &p0) in term_positions[0].iter().enumerate() {
+            if n & 1023 == 1023 {
+                ticks.look();
+            }
+            any = true;
+            let in_title = matches!(p0 & 3, 0);
+            let is_exact = (p0 & 8) == 0;
+            any_in_title |= in_title;
+            any_exact |= is_exact;
+            exact_in_title |= is_exact && in_title;
+            if exact_in_title {
+                break;
+            }
+        }
+        return any.then_some((if any_exact { exact_in_title } else { any_in_title }, any_exact));
+    }
+
+    let drive_idx = shortest(term_positions);
+    if term_positions[drive_idx].is_empty() {
+        return None;
+    }
+    let last_idx = term_positions.len() - 1;
+    let drive_off = drive_idx as u32;
+    let drive_want_cont =
+        (drive_idx > 0).then(|| cjk_cont.get(drive_idx).copied().unwrap_or(false));
+
+    let mut any_matched = false;
+    let mut any_in_title = false;
+    let mut any_exact = false;
+    let mut exact_in_title = false;
+
+    for (n, &pd) in term_positions[drive_idx].iter().enumerate() {
+        if n & 255 == 255 {
+            ticks.look();
+        }
+        if let Some(want) = drive_want_cont {
+            if (((pd >> 2) & 1) != 0) != want {
+                continue;
+            }
+        }
+        let field = pd & 3;
+        let pos_d = pd >> 4;
+        if pos_d < drive_off {
+            continue;
+        }
+        let base_pos = pos_d - drive_off;
+        let mut ok = true;
+        let mut is_exact_end = (pd & 8) == 0;
+        for (offset, pos_list) in term_positions.iter().enumerate() {
+            if offset == drive_idx {
+                continue;
+            }
+            let target_pos = base_pos + offset as u32;
+            if offset == last_idx {
+                let want = cjk_cont.get(offset).copied().unwrap_or(false);
+                if let Some(end_exact) =
+                    contains_sorted_exact_end(pos_list, target_pos, want, field)
+                {
+                    is_exact_end = end_exact;
+                } else {
+                    ok = false;
+                    break;
+                }
+            } else {
+                let hit = if offset == 0 {
+                    contains_sorted_any_cont(pos_list, target_pos, field)
+                } else {
+                    let want = cjk_cont.get(offset).copied().unwrap_or(false);
+                    contains_sorted_with_cont(pos_list, target_pos, want, field)
+                };
+                if !hit {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            any_matched = true;
+            let in_title = field == 0;
+            any_in_title |= in_title;
+            any_exact |= is_exact_end;
+            exact_in_title |= is_exact_end && in_title;
+            if exact_in_title {
+                break;
+            }
+        }
+    }
+
+    any_matched.then_some((if any_exact { exact_in_title } else { any_in_title }, any_exact))
+}
+
 /// The number of the first of the shortest lists.
 #[inline]
 fn shortest(lists: &[&[u32]]) -> usize {
@@ -3894,8 +4004,8 @@ fn shortest(lists: &[&[u32]]) -> usize {
     shortest
 }
 
-/// Fast membership check in a sorted position list (linear scan avoids binary-search branch
-/// misprediction on the ~95% of posting position lists with `<= 8` entries).
+/// Fast membership check in a sorted list (linear scan avoids binary-search branch
+/// misprediction on the ~95% of short lists with `<= 8` entries).
 #[inline]
 fn contains_sorted(slice: &[u32], target: u32) -> bool {
     if slice.len() <= 8 {
@@ -3910,11 +4020,12 @@ fn contains_sorted(slice: &[u32], target: u32) -> bool {
     }
 }
 
-/// Membership check for logical position `pos` and `field` with either `cjk_cont` bit (`0` or `1`).
+/// Membership check for logical position `pos`, `cont_prev == want`, and `field` regardless of
+/// `cont_next` (bit 3).
 #[inline]
-fn contains_sorted_any_cont(slice: &[u32], pos: u32, field: u32) -> bool {
-    let t0 = (pos << 3) | field;
-    let t1 = t0 | 4;
+fn contains_sorted_with_cont(slice: &[u32], pos: u32, want: bool, field: u32) -> bool {
+    let t0 = (pos << 4) | (u32::from(want) << 2) | field;
+    let t1 = t0 | 8;
     if slice.len() <= 8 {
         for &v in slice {
             if v == t0 || v == t1 {
@@ -3939,6 +4050,63 @@ fn contains_sorted_any_cont(slice: &[u32], pos: u32, field: u32) -> bool {
     }
 }
 
+/// Like `contains_sorted_with_cont`, returning `Some(true)` if an exact-end occurrence
+/// (`cont_next == 0`) exists at `(pos, want, field)`, `Some(false)` if only a continuing
+/// occurrence (`cont_next == 1`) exists, or `None` if absent.
+#[inline]
+fn contains_sorted_exact_end(slice: &[u32], pos: u32, want: bool, field: u32) -> Option<bool> {
+    let t0 = (pos << 4) | (u32::from(want) << 2) | field;
+    let t1 = t0 | 8;
+    let iter = if slice.len() <= 8 {
+        slice
+    } else {
+        let idx = slice.partition_point(|&v| v < t0);
+        &slice[idx..]
+    };
+    let mut found_cont = false;
+    for &v in iter {
+        if v == t0 {
+            return Some(true);
+        }
+        if v == t1 {
+            found_cont = true;
+        } else if v > t1 {
+            break;
+        }
+    }
+    found_cont.then_some(false)
+}
+
+/// Membership check for logical position `pos` and `field` with any `cont_prev`/`cont_next` bits.
+#[inline]
+fn contains_sorted_any_cont(slice: &[u32], pos: u32, field: u32) -> bool {
+    const CONT_MASK: u32 = 0b1100;
+    let t0 = (pos << 4) | field;
+    let t_max = t0 | CONT_MASK;
+    if slice.len() <= 8 {
+        for &v in slice {
+            if (v & !CONT_MASK) == t0 {
+                return true;
+            }
+            if v > t_max {
+                return false;
+            }
+        }
+        false
+    } else {
+        let idx = slice.partition_point(|&v| v < t0);
+        for &v in &slice[idx..] {
+            if (v & !CONT_MASK) == t0 {
+                return true;
+            }
+            if v > t_max {
+                return false;
+            }
+        }
+        false
+    }
+}
+
 /// Fast pairwise adjacency check (`pos_a + delta == pos_b` in the same field) used to prune
 /// non-adjacent phrase candidates before decompressing remaining terms' position blocks. A long list
 /// is left to `find_phrase`, which looks at the clock.
@@ -3954,7 +4122,7 @@ pub(crate) fn has_pair_at_delta(
     }
     for &pa in pos_a {
         let field = pa & 3;
-        let p = pa >> 3;
+        let p = pa >> 4;
         let target_p = if delta >= 0 {
             p.saturating_add(delta as u32)
         } else {
@@ -3965,7 +4133,7 @@ pub(crate) fn has_pair_at_delta(
             p - sub
         };
         let found = match cont_b {
-            Some(want) => contains_sorted(pos_b, (target_p << 3) | (u32::from(want) << 2) | field),
+            Some(want) => contains_sorted_with_cont(pos_b, target_p, want, field),
             None => contains_sorted_any_cont(pos_b, target_p, field),
         };
         if found {
@@ -4000,8 +4168,8 @@ fn best_weighted_proximity_2(a: &[u32], b: &[u32], allowed_fields: u8) -> Option
         }
         let mut min_span = u32::MAX;
         loop {
-            let va = a[ia] >> 3;
-            let vb = b[ib] >> 3;
+            let va = a[ia] >> 4;
+            let vb = b[ib] >> 4;
             let span = va.abs_diff(vb) + 1;
             if span < min_span {
                 min_span = span;
@@ -4118,7 +4286,7 @@ pub(crate) fn best_weighted_proximity_masked(
             let mut max_val = 0u32;
             let mut min_i = 0usize;
             for (i, &pl) in term_positions.iter().enumerate() {
-                let val = pl[ptrs[i]] >> 3;
+                let val = pl[ptrs[i]] >> 4;
                 if val < min_val {
                     min_val = val;
                     min_i = i;
@@ -4247,8 +4415,8 @@ mod tests {
             .iter()
             .map(|(s, _, at)| (of(&p.stems[*s as usize]), table.positions_of(at)))
             .collect();
-        assert_eq!(positions[0].1, [title, code, body, (2 << 3) | body]);
-        assert_eq!(positions[1].1, [(1 << 3) | title, (3 << 3) | body]);
+        assert_eq!(positions[0].1, [title, code, body, (2 << 4) | body]);
+        assert_eq!(positions[1].1, [(1 << 4) | title, (3 << 4) | body]);
         assert_eq!(positions[3].0, "a");
         assert_eq!(positions[3].1.len(), 70_000);
         assert_eq!(count_field_tfs(positions[0].1), (1, 1, 2, 0));
@@ -4745,6 +4913,7 @@ mod tests {
             &clock,
             &["alpha".to_owned(), "absentword".to_owned()],
             0,
+            &[],
             FieldMask::All,
             None,
             None,

@@ -18,6 +18,7 @@ use crate::schema::IndexSchema;
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
 use crate::synonyms::Synonyms;
 use rayon::prelude::*;
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::io;
@@ -117,12 +118,12 @@ pub(super) fn corrections(
         if let QueryKind::Combined { none, .. } = &req.query { none } else { &[] };
     let mut searched: Vec<Word<'_>> = Vec::new();
     let mut places: KeyedMap<String, usize> = KeyedMap::default();
-    let mut typed: Vec<&String> = Vec::new();
+    let mut typed: Vec<Cow<'_, str>> = Vec::new();
     plain_words(&req.query, false, &mut Vec::new(), &mut |words, fields, is_excluded, none| {
         // An exclusion in some fields or in one group forbids no word elsewhere: the documents it leaves out
         // do not count.
         if !is_excluded {
-            typed.extend(words);
+            typed.extend(words.iter().map(|w| Cow::Borrowed(w.as_str())));
             for word in words {
                 let (text, scope) = (lowercase(word), (fields, none[outermost.len()..].to_vec()));
                 let at = *places.entry(text.clone()).or_insert(searched.len());
@@ -134,6 +135,25 @@ pub(super) fn corrections(
             }
         }
     });
+    super::near::dead_compound_prefix_tokens(
+        &req.query,
+        parts,
+        schema,
+        &req.filter,
+        &mut Vec::new(),
+        &mut |words, fields, none| {
+            typed.extend(words.iter().cloned().map(Cow::Owned));
+            for word in words {
+                let (text, scope) = (lowercase(word), (fields, none[outermost.len()..].to_vec()));
+                let at = *places.entry(text.clone()).or_insert(searched.len());
+                if at == searched.len() {
+                    searched.push(Word { text, is_short: false, scopes: Vec::new() });
+                }
+                searched[at].is_short |= word.len() <= MAX_WORD_BYTES;
+                searched[at].add(vec![scope]);
+            }
+        },
+    );
     let scopes = searched.iter().flat_map(|w| &w.scopes);
     let in_groups: KeyedSet<&QueryKind> = scopes.flat_map(|(_, none)| none).copied().collect();
     let cost = searched.iter().map(|w| w.scopes.len()).max().unwrap_or(1) + in_groups.len();

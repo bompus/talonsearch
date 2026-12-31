@@ -641,10 +641,11 @@ impl Analyzer {
     }
 
     /// Cold non-ASCII token path hoisted out of the hot ASCII tokenizer loops so English/ASCII
-    /// indexing pays zero extra instructions or register pressure. `pos` is always even
-    /// (`logical_pos << 1`); returns `Some((next_i, next_pos))` when tokens were emitted,
-    /// consuming any physically-attached script-transition chain (e.g. `rust検索v2`) with
-    /// continuation bit `1` on attached tokens.
+    /// indexing pays zero extra instructions or register pressure. `pos` is `(logical_pos << 2)`;
+    /// bit 0 (`cont_prev`) marks tokens physically attached to the previous token, and bit 1
+    /// (`cont_next`) marks tokens physically followed by another attached token. Returns
+    /// `Some((next_i, next_pos))` when tokens were emitted, consuming any physically-attached
+    /// script-transition chain (e.g. `rust検索v2`).
     #[cold]
     #[inline(never)]
     fn tokenize_non_ascii<const POSSESSIVE: bool, F>(
@@ -662,8 +663,8 @@ impl Analyzer {
         if text[i..].chars().next().is_some_and(is_cjk_start) {
             if i > start {
                 let prefix = &text[start..i];
-                cb(&prefix.to_ascii_lowercase(), pos, None);
-                pos += 2;
+                cb(&prefix.to_ascii_lowercase(), pos | 2, None);
+                pos += 4;
                 cur = i;
                 attached = true;
             } else {
@@ -676,9 +677,10 @@ impl Analyzer {
                 return None;
             }
             let word = &text[start..start + word_len];
-            cb(&lowercase(word), pos, Some(word));
-            pos += 2;
             cur = start + word_len;
+            let cont_next = text[cur..].chars().next().is_some_and(char::is_alphanumeric);
+            cb(&lowercase(word), pos | (u32::from(cont_next) << 1), Some(word));
+            pos += 4;
             attached = true;
         }
 
@@ -694,10 +696,16 @@ impl Analyzer {
                     |_| {},
                     |from, to, continues| {
                         let tok = &text[from..to];
-                        let cont = continues || (first && attached);
+                        let cont_prev = continues || (first && attached);
+                        let cont_next =
+                            text[to..].chars().next().is_some_and(char::is_alphanumeric);
                         first = false;
-                        cb(&lowercase(tok), pos | u32::from(cont), Some(tok));
-                        pos += 2;
+                        cb(
+                            &lowercase(tok),
+                            pos | (u32::from(cont_next) << 1) | u32::from(cont_prev),
+                            Some(tok),
+                        );
+                        pos += 4;
                         true
                     },
                 );
@@ -710,9 +718,14 @@ impl Analyzer {
                 }
                 let word = &text[cur..cur + word_len];
                 let written = (!word.is_ascii()).then_some(word);
-                cb(&lowercase(word), pos | u32::from(attached), written);
-                pos += 2;
                 cur += word_len;
+                let cont_next = text[cur..].chars().next().is_some_and(char::is_alphanumeric);
+                cb(
+                    &lowercase(word),
+                    pos | (u32::from(cont_next) << 1) | u32::from(attached),
+                    written,
+                );
+                pos += 4;
                 attached = true;
             }
         }
@@ -730,12 +743,12 @@ impl Analyzer {
         F: FnMut(&str, u32, Option<&str>),
     {
         Self::tokenize_raw_lower_packed(text, |lower, packed, written| {
-            cb(lower, packed >> 1, written);
+            cb(lower, packed >> 2, written);
         });
     }
 
     /// Internal indexing fast-path tokenizer yielding lowercased surface tokens and packed
-    /// positions `(logical_pos << 1) | cjk_continuation_bit` without invoking the stemmer.
+    /// positions `(logical_pos << 2) | (cont_next << 1) | cont_prev` without invoking the stemmer.
     #[inline]
     pub(crate) fn tokenize_raw_lower_packed<F>(text: &str, mut cb: F)
     where
@@ -803,7 +816,7 @@ impl Analyzer {
                 }
                 cb(&long_buf, pos, None);
             }
-            pos += 2;
+            pos += 4;
         }
     }
 
@@ -874,7 +887,7 @@ impl Analyzer {
             if i < len && matches!(bytes[i], b'\'' | 0xE2) {
                 i += possessive_tail_cold(&text[i..]);
             }
-            pos += 2;
+            pos += 4;
         }
     }
 
@@ -1329,7 +1342,7 @@ mod tests {
             words(text).for_each(|word| hasher.update(analyzer.stem_owned(word).as_bytes()));
         }
         // When this fails, raise `WORD_RULES` and put the new pair here.
-        assert_eq!((WORD_RULES, hasher.finalize()), (9, 3_909_361_424));
+        assert_eq!((WORD_RULES, hasher.finalize()), (9, 270_192_304));
     }
 
     #[test]
@@ -1384,7 +1397,7 @@ mod tests {
                     );
                     let mut got = Vec::new();
                     Analyzer::tokenize_raw_lower_packed(&text, |word, pos, _| {
-                        let idx = (pos >> 1) as usize;
+                        let idx = (pos >> 2) as usize;
                         assert_eq!(idx, got.len(), "{text:?}");
                         assert_eq!((pos & 1) != 0, from_words[idx].1, "cont({text:?})");
                         got.push(word.to_owned());
@@ -1473,7 +1486,7 @@ mod tests {
 
             let mut from_raw = Vec::new();
             Analyzer::tokenize_raw_lower_packed(text, |w, pos, written| {
-                let idx = (pos >> 1) as usize;
+                let idx = (pos >> 2) as usize;
                 assert_eq!(idx, from_raw.len(), "{text:?}");
                 assert_eq!((pos & 1) != 0, from_words_cont[idx].1, "raw cont({text:?})");
                 if let Some(raw) = written {

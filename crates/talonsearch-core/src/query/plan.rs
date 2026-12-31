@@ -58,6 +58,9 @@ pub(super) struct Part {
     pub(super) slots: Vec<Meant>,
     /// Per-term CJK continuation flags for exact phrases.
     pub(super) cjk_cont: Vec<bool>,
+    /// When true on `Look::Phrase { slop: 0 }`, occurrences whose final token ends the contiguous
+    /// CJK run (`cont_next == 0`) keep full score while continuing extensions are discounted.
+    pub(super) prefer_exact_end: bool,
     /// For each segment the words that it has. Empty when the part matches nothing there.
     pub(super) segments: Arc<Vec<Vec<ScoredMeta>>>,
     /// The words and how much each counts, to look them up in memory.
@@ -130,7 +133,7 @@ type Patterns = KeyedMap<(Asked, FieldMask), Meant>;
 fn patterns_in(query: &QueryKind, out: &mut Vec<(Asked, FieldMask)>) {
     let fields = query.field_mask();
     match query {
-        QueryKind::Prefix { prefix, .. } => {
+        QueryKind::Prefix { prefix, prefer_exact, .. } => {
             let lower = lowercase(prefix);
             if is_cjk_compound(&lower) {
                 if let Some((last, _)) = words_with_cont(&lower).last() {
@@ -138,7 +141,7 @@ fn patterns_in(query: &QueryKind, out: &mut Vec<(Asked, FieldMask)>) {
                         out.push((Asked::Start(last.to_owned()), fields));
                     }
                 }
-            } else {
+            } else if !(*prefer_exact && is_cjk_bigram(&lower)) {
                 out.push((Asked::Start(lower), fields));
             }
         }
@@ -800,8 +803,13 @@ pub(super) fn stems_of_words(query: &QueryKind, schema: &IndexSchema, out: &mut 
         QueryKind::Prefix { prefix, prefer_exact: true, .. } => {
             let lower = lowercase(prefix);
             if is_cjk_compound(&lower) {
-                for (tok, _) in words_with_cont(&lower) {
-                    out.push(analyzer.stem_lower(tok).into_owned());
+                let toks: Vec<(&str, bool)> = words_with_cont(&lower).collect();
+                for (i, &(tok, _)) in toks.iter().enumerate() {
+                    if i + 1 == toks.len() && !is_cjk_bigram(tok) {
+                        out.extend(schema.synonyms.stems(tok, analyzer));
+                    } else {
+                        out.push(analyzer.stem_lower(tok).into_owned());
+                    }
                 }
             } else {
                 out.extend(schema.synonyms.stems(&lower, analyzer));
@@ -910,6 +918,7 @@ impl Planner<'_> {
             near: None,
             slots: Vec::new(),
             cjk_cont: Vec::new(),
+            prefer_exact_end: false,
             segments: Arc::default(),
             stems: Arc::default(),
             idfs: Arc::default(),
@@ -1136,10 +1145,86 @@ impl Planner<'_> {
         }
     }
 
+    /// Builds a `Meant` slot for spelling-corrected near words of `stem` (used inside positional
+    /// compound prefixes when `allow_typos` corrects a dead non-CJK tail).
+    #[cold]
+    #[inline(never)]
+    fn near_slot(&self, stem: &str, list: &[(String, f32)], scored: bool) -> Option<Meant> {
+        let mut stems: Vec<String> = list.iter().map(|(s, _)| s.clone()).collect();
+        if stems.is_empty() {
+            return None;
+        }
+        stems.push(stem.to_owned());
+        let (mut idfs, mut found, _) =
+            lookup_terms_across_segments(self.segments, self.l0, self.documents, &stems);
+        if let Some(counted) = self.counted {
+            idfs = counted.of(&stems);
+        } else if let Some(customer) = self.customer {
+            idfs = customer_idfs(self.segments, self.l0, self.clock, customer, &stems, |seg, i| {
+                found[seg][i]
+            });
+        }
+        stems.pop();
+        let most = idfs.pop().unwrap_or(f32::MAX);
+        let first = idfs[0];
+        for (idf, (_, factor)) in idfs.iter_mut().zip(list) {
+            *idf = idf.min(first).min(most) * factor;
+        }
+        for here in &mut found {
+            here.pop();
+        }
+        let mut any_hit = false;
+        let segments: Vec<Vec<ScoredMeta>> = found
+            .into_iter()
+            .map(|here| {
+                let mut metas: Vec<ScoredMeta> = here
+                    .into_iter()
+                    .zip(&idfs)
+                    .filter_map(|(m, &idf)| {
+                        m.map(|(t, meta)| ScoredMeta::with_global_idf(t, meta, idf))
+                    })
+                    .collect();
+                crate::sort::unstable_by(&mut metas, |a, b| a.tid.cmp(&b.tid));
+                any_hit |= !metas.is_empty();
+                metas
+            })
+            .collect();
+        let mut mem_stems = Vec::new();
+        let mut mem_idfs = Vec::new();
+        for (s, &idf) in stems.iter().zip(&idfs) {
+            if self.l0.term_df(s) > 0 {
+                any_hit = true;
+                mem_stems.push(s.clone());
+                mem_idfs.push(idf);
+            }
+        }
+        if !any_hit {
+            return None;
+        }
+        let words = if self.keep && scored {
+            Arc::new(
+                stems
+                    .into_iter()
+                    .zip(idfs)
+                    .map(|(stem, idf)| Searched { stem, idf, patterns: 0 })
+                    .collect(),
+            )
+        } else {
+            Arc::default()
+        };
+        Some(Meant {
+            segments: Arc::new(segments),
+            stems: Arc::new(mem_stems),
+            idfs: Arc::new(mem_idfs),
+            words,
+        })
+    }
+
     /// A trailing prefix term that still includes the exact stem (and synonyms) at full weight,
     /// discounting prefix-only stems below it when any exact stem exists in the index. For a CJK
-    /// or mixed-script compound, keeps positional order, continuation flags, and field co-location
-    /// while carrying exact-tail IDF preference onto the final open slot.
+    /// or mixed-script compound (or a 2-cluster CJK bigram), keeps positional order, continuation
+    /// flags, and field co-location while carrying exact-tail / exact-end preference onto the final
+    /// slot.
     fn prefer_exact_prefix(
         &self,
         prefix: &str,
@@ -1153,7 +1238,7 @@ impl Planner<'_> {
         if lower.is_empty() {
             return self.pattern(Asked::Start(lower), query, scored, patterns, out);
         }
-        if is_cjk_compound(&lower) {
+        if is_cjk_compound(&lower) || is_cjk_bigram(&lower) {
             return self.prefer_exact_cjk_compound_prefix(&lower, query, scored, patterns, out);
         }
         let meant = self.prefer_exact_slot(&lower, fields, scored, true, patterns);
@@ -1195,8 +1280,31 @@ impl Planner<'_> {
         if is_cjk_bigram(last_tok) {
             let stems: Vec<String> =
                 toks.iter().map(|&(t, _)| self.analyzer.stem_lower(t).into_owned()).collect();
-            let part = Part { cjk_cont, ..self.part(Look::Phrase { slop: 0 }, fields, scored) };
-            return self.words(part, stems, text_of(query), out);
+            let part = Part {
+                cjk_cont,
+                prefer_exact_end: scored,
+                ..self.part(Look::Phrase { slop: 0 }, fields, scored)
+            };
+            let exact_part = self.words(part, stems.clone(), text_of(query), out);
+            if toks.len() == 1 && scored {
+                let syn_stems: Vec<String> = self
+                    .schema
+                    .synonyms
+                    .stems(lower, self.analyzer)
+                    .into_iter()
+                    .filter(|s| s != &stems[0])
+                    .collect();
+                if !syn_stems.is_empty() {
+                    let syn_part = self.words(
+                        self.part(Look::Best, fields, scored),
+                        syn_stems,
+                        text_of(query),
+                        out,
+                    );
+                    return group(Vec::new(), vec![exact_part, syn_part], Vec::new(), Vec::new());
+                }
+            }
+            return exact_part;
         }
         let mut slots = Vec::with_capacity(toks.len());
         for &(tok, _) in &toks[..last_idx] {
@@ -1211,9 +1319,15 @@ impl Planner<'_> {
             let words = Arc::new(words.collect());
             slots.push(Meant { segments, stems, idfs, words });
         }
-        let last_slot = self.prefer_exact_slot(last_tok, fields, scored, false, patterns);
+        let mut last_slot = self.prefer_exact_slot(last_tok, fields, scored, true, patterns);
         if last_slot.segments.iter().all(Vec::is_empty) && last_slot.stems.is_empty() {
-            return Plan::Nothing;
+            let Some(near_list) = self.similar.and_then(|s| s.get(last_tok)) else {
+                return Plan::Nothing;
+            };
+            let Some(slot) = self.near_slot(last_tok, near_list, scored) else {
+                return Plan::Nothing;
+            };
+            last_slot = slot;
         }
         slots.push(last_slot);
         if self.keep && scored {

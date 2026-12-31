@@ -113,7 +113,7 @@ pub(super) fn build(
                 let len = if text.is_ascii() {
                     let count = count_ascii_tokens(text);
                     for at in 0..count {
-                        sum = sum.wrapping_add(checksum(place, at << 3 | field));
+                        sum = sum.wrapping_add(checksum(place, at << 4 | field));
                     }
                     count.min(u32::from(u16::MAX)) as u16
                 } else {

@@ -786,7 +786,7 @@ pub(super) fn demote_dead_prefer_exact_prefixes(
 ) -> Option<SearchRequest> {
     fn has_prefer_exact(query: &QueryKind) -> bool {
         match query {
-            QueryKind::Prefix { prefer_exact: true, .. } => true,
+            QueryKind::Prefix { prefix, prefer_exact: true, .. } => !is_cjk_compound(prefix),
             QueryKind::Combined { all, any, prefer, .. } => {
                 all.iter().chain(any).chain(prefer).any(has_prefer_exact)
             }
@@ -816,56 +816,6 @@ pub(super) fn demote_dead_prefer_exact_prefixes(
             }
         }
     }
-    #[cold]
-    #[inline(never)]
-    fn cjk_compound_prefix_is_live(
-        parts: &[Part<'_>],
-        schema: &IndexSchema,
-        prefix: &str,
-        field_mask: FieldMask,
-        filter: &FilterSpec,
-    ) -> bool {
-        let probe_matches = |query: QueryKind| -> bool {
-            let probe = SearchRequest {
-                query,
-                filter: filter.clone(),
-                limit: 1,
-                offset: 0,
-                need_exact_total: false,
-                enable_proximity_boost: false,
-                allow_typos: false,
-                suggest_spelling: false,
-                ..SearchRequest::default()
-            };
-            if probe.check_size().is_err() {
-                return true;
-            }
-            search_parts(parts, schema, &probe, false, false)
-                .map_or(true, |resp| !resp.hits.is_empty())
-        };
-        let probe_prefix = QueryKind::Prefix {
-            prefix: prefix.to_owned(),
-            field_mask,
-            highlight: false,
-            prefer_exact: true,
-        };
-        if probe_matches(probe_prefix) {
-            return true;
-        }
-        // Keep the prefix intact if demoting to `Terms` would match separated/reordered tokens and
-        // broaden a zero-hit compound prefix under `suggest_spelling` / `allow_typos`.
-        let bigrams: Vec<String> =
-            crate::analyzer::words(prefix).map(crate::analyzer::as_typed).collect();
-        if bigrams.is_empty() {
-            return false;
-        }
-        probe_matches(QueryKind::Terms {
-            terms: bigrams,
-            require_all: true,
-            field_mask,
-            highlight: false,
-        })
-    }
     fn rewrite(
         query: &mut QueryKind,
         parts: &[Part<'_>],
@@ -874,20 +824,18 @@ pub(super) fn demote_dead_prefer_exact_prefixes(
     ) -> bool {
         match query {
             QueryKind::Prefix { prefix, field_mask, highlight, prefer_exact: true } => {
-                let compound = is_cjk_compound(prefix);
-                let live = if compound {
-                    let low = lowercase(prefix);
-                    schema.synonyms.has_compound_in_group(&low)
-                        || cjk_compound_prefix_is_live(parts, schema, prefix, *field_mask, filter)
-                } else {
-                    expand::has_prefix_match(parts, schema, prefix, *field_mask, filter)
-                };
-                if live {
+                // Keep CJK/mixed-script compound prefixes intact so spelling alternatives apply
+                // inside the positional compound plan without losing order, adjacency, or field
+                // co-location.
+                if is_cjk_compound(prefix) {
+                    return false;
+                }
+                if expand::has_prefix_match(parts, schema, prefix, *field_mask, filter) {
                     false
                 } else {
                     *query = QueryKind::Terms {
                         terms: vec![std::mem::take(prefix)],
-                        require_all: compound,
+                        require_all: false,
                         field_mask: *field_mask,
                         highlight: *highlight,
                     };
