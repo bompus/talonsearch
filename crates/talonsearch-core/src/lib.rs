@@ -145,6 +145,8 @@ pub use crate::doc::{
 };
 pub use crate::export::StoredDocs;
 pub use crate::fields::FieldList;
+pub use crate::fold::is_combining_mark;
+pub use crate::html::{decode_attr_entities, decode_entities as decode_html_entities};
 pub use crate::ids_request::IdsRequest;
 pub use crate::ingest::{ArrivingBatch, SyncReport, UpdateReport};
 pub use crate::json::{

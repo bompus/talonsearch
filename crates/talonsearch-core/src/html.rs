@@ -52,6 +52,60 @@ pub(crate) fn to_text(html: &str) -> Cow<'_, str> {
     Cow::Owned(page.out)
 }
 
+/// Decodes HTML named and numeric character references in text content using the full WHATWG
+/// entity table, leaving unknown references literal.
+pub fn decode_entities(text: &str) -> Cow<'_, str> {
+    decode_entities_inner(text, false)
+}
+
+/// Decodes HTML named and numeric character references in an attribute value using the full
+/// WHATWG entity table (honoring HTML5 attribute rules for semicolon-less legacy names).
+pub fn decode_attr_entities(text: &str) -> Cow<'_, str> {
+    decode_entities_inner(text, true)
+}
+
+fn decode_entities_inner(text: &str, in_attribute: bool) -> Cow<'_, str> {
+    if memchr(b'&', text.as_bytes()).is_none() {
+        return Cow::Borrowed(text);
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    while let Some(n) = memchr(b'&', &bytes[at..]) {
+        out.push_str(&text[at..at + n]);
+        at += n;
+        let rest = &text[at + 1..];
+        let decoded = match rest.strip_prefix('#') {
+            Some(number) => numbered(number).map(|(c, len)| (Sign::One(c), len + 1)),
+            None => named(rest).filter(|(_, len)| {
+                if !in_attribute || rest.as_bytes().get(*len - 1) == Some(&b';') {
+                    return true;
+                }
+                !rest.as_bytes().get(*len).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'=')
+            }),
+        };
+        if let Some((sign, len)) = decoded {
+            match sign {
+                Sign::Many(s) => out.push_str(s),
+                Sign::One(c) if in_attribute => out.push(c),
+                Sign::One(c) => match c {
+                    '\u{ad}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{2060}' | '\u{feff}' => {}
+                    '\u{a0}' => out.push(' '),
+                    '\n' | '\r' | '\t' => out.push(c),
+                    c if c.is_control() => out.push(' '),
+                    c => out.push(c),
+                },
+            }
+            at += 1 + len;
+        } else {
+            out.push('&');
+            at += 1;
+        }
+    }
+    out.push_str(&text[at..]);
+    Cow::Owned(out)
+}
+
 struct Page<'a> {
     html: &'a str,
     out: String,
