@@ -8,7 +8,12 @@ import {
   searchBody,
   syncFilter,
 } from "./batch.ts";
-import { readIndexConfig } from "./config.ts";
+import {
+  assertBundleConfigMatches,
+  customerFieldName,
+  readIndexConfig,
+  readRequireCustomerFilter,
+} from "./config.ts";
 import { readIds } from "./ids.ts";
 import { NO_ROOM, writeJson } from "./json-bytes.ts";
 import {
@@ -326,6 +331,10 @@ export class TalonNativeIndexBase<
   private readonly idField: string;
   /** The field that keeps customers apart. */
   private readonly customer: string | undefined;
+  /** Schema from `talonsearch.json` when opened via `fromConfig`, checked before `writeBundle`. */
+  protected configuredSchema: IndexSchema | undefined;
+  /** Index name from `talonsearch.json` when opened via `fromConfig`. */
+  protected configuredName: string | undefined;
 
   constructor(backend: NativeBackend, handle: unknown) {
     this.backend = backend;
@@ -652,6 +661,13 @@ export class TalonNativeIndexBase<
 
   /** Writes a single-file read-only browser bundle (`.tsb`) to `filePath`. */
   writeBundle(filePath: string): { documents: number; bytes: number } {
+    if (this.configuredSchema !== undefined) {
+      assertBundleConfigMatches(
+        this.configuredName,
+        this.configuredSchema,
+        () => this.stats().schema,
+      );
+    }
     const r = this.exec({ op: "write_bundle", path: filePath });
     return { documents: r.documents ?? 0, bytes: r.bytes ?? 0 };
   }
@@ -863,9 +879,14 @@ export function nativeIndexClass(
             );
           }
         }
+        index.configuredSchema = schema;
+        index.configuredName = name;
         return index;
       }
-      return TalonNativeIndex.openOrCreate<D, Id>(dir, { schema, libPath });
+      const index = TalonNativeIndex.openOrCreate<D, Id>(dir, { schema, libPath });
+      index.configuredSchema = schema;
+      index.configuredName = name;
+      return index;
     }
 
     static buildAndOpen<D extends object = DocInput, Id extends DocId = number>(
@@ -942,41 +963,4 @@ export function nativeIndexClass(
   }
 
   return TalonNativeIndex;
-}
-
-function readRequireCustomerFilter(schema: Record<string, unknown>): boolean {
-  if (!Object.hasOwn(schema, "require_customer_filter")) {
-    return false;
-  }
-  const value = schema["require_customer_filter"];
-  if (typeof value !== "boolean") {
-    throw new TypeError(
-      `\`require_customer_filter\` must be a boolean, got ${value === null ? "null" : typeof value}`,
-    );
-  }
-  return value;
-}
-
-function customerFieldName(fields: unknown): string | undefined {
-  if (typeof fields !== "object" || fields === null || Array.isArray(fields)) {
-    return undefined;
-  }
-  let found: string | undefined;
-  for (const [name, spec] of Object.entries(fields)) {
-    const words =
-      typeof spec === "string"
-        ? spec
-        : typeof spec === "object" &&
-            spec !== null &&
-            typeof (spec as { is?: unknown }).is === "string"
-          ? (spec as { is: string }).is
-          : undefined;
-    if (words?.trim().split(/\s+/).includes("customer")) {
-      if (found !== undefined) {
-        throw new Error(`\`fields\` has two of \`customer\`: \`${found}\` and \`${name}\``);
-      }
-      found = name;
-    }
-  }
-  return found;
 }
