@@ -880,11 +880,21 @@ fn search_args<'a>(
     })?;
     // A live reader works whether or not a server has the index open.
     let eng = TalonEngine::open_read_only_live(&dir)?;
-    if idx.schema.require_customer_filter && !eng.schema().require_customer_filter {
-        return Err(fail(format!(
-            "index '{}' was created without `require_customer_filter`; rebuild it to change it",
-            dir.display()
-        )));
+    if idx.schema.require_customer_filter {
+        if !eng.schema().require_customer_filter {
+            return Err(fail(format!(
+                "index '{}' was created without `require_customer_filter`; rebuild it to change it",
+                dir.display()
+            )));
+        }
+        if idx.schema.fields.customer() != eng.schema().fields.customer() {
+            let stored = eng.schema().fields.customer().unwrap_or("none");
+            let wanted = idx.schema.fields.customer().unwrap_or("none");
+            return Err(fail(format!(
+                "index '{}' was created with customer field `{stored}`, not `{wanted}`; rebuild it to change it",
+                dir.display()
+            )));
+        }
     }
     let Some(file) = &args.request else { return Ok((eng, query, None)) };
     let mut body = Vec::new();

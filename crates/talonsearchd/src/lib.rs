@@ -1028,7 +1028,14 @@ fn dispatch_heterogeneous_msearch(
     let deadline = Some(reg.deadline());
     let mut reqs = Vec::with_capacity(raw_reqs.len());
     for (idx, (item, slot)) in raw_reqs.into_iter().zip(item_slots).enumerate() {
-        match item.search.into_search_request(&resolved[slot].2) {
+        match item.search.into_search_request(&resolved[slot].2).and_then(|r| {
+            resolved[slot]
+                .1
+                .schema()
+                .check_customer_filter(&r.filter)
+                .map_err(|e| e.to_string())?;
+            Ok(r)
+        }) {
             Ok(r) => reqs.push((slot, SearchRequest { deadline: deadline.clone(), ..r })),
             Err(msg) => {
                 write_json_err(

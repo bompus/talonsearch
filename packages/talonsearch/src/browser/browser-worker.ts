@@ -140,23 +140,43 @@ class Index {
     });
     this.#docs = docs;
     const keptSchema = parseSchemaObject(about.schema);
+    const keptStrict = keptSchema.require_customer_filter === true;
+    const keptCustomer = customerFieldName(keptSchema.fields);
     if (schema === undefined) {
       this.#schema = about.schema;
-    } else if (keptSchema.require_customer_filter === true) {
+    } else {
       const given = parseSchemaObject(schema);
-      if (given.require_customer_filter === false) {
+      if (keptStrict) {
+        if (given.require_customer_filter === false) {
+          docs.close();
+          throw failure(
+            "schema_changed",
+            `the kept index \`${name}\` was created with \`require_customer_filter\`; delete it to turn it off`,
+          );
+        }
+        if (Object.hasOwn(given, "fields")) {
+          const givenCustomer = customerFieldName(given.fields);
+          if (givenCustomer !== keptCustomer) {
+            docs.close();
+            throw failure(
+              "schema_changed",
+              `the kept index \`${name}\` was created with customer field \`${keptCustomer ?? "none"}\`, not \`${givenCustomer ?? "none"}\`; delete and recreate it to change it`,
+            );
+          }
+        }
+        this.#schema =
+          given.require_customer_filter === true
+            ? schema
+            : JSON.stringify({ ...given, require_customer_filter: true });
+      } else if (given.require_customer_filter === true) {
         docs.close();
         throw failure(
           "schema_changed",
-          `the kept index \`${name}\` was created with \`require_customer_filter\`; delete it to turn it off`,
+          `the kept index \`${name}\` was created without \`require_customer_filter\`; delete and recreate it to turn it on`,
         );
+      } else {
+        this.#schema = schema;
       }
-      this.#schema =
-        given.require_customer_filter === true
-          ? schema
-          : JSON.stringify({ ...given, require_customer_filter: true });
-    } else {
-      this.#schema = schema;
     }
     await this.#ensureModuleForSchema(this.#schema);
     this.#others = new BroadcastChannel(`talonsearch:${name}`);
@@ -359,15 +379,28 @@ class Index {
         await kept.add(command, last);
       }
       if (last !== about.last || schema !== undefined) {
-        if (
-          schema !== undefined &&
-          parseSchemaObject(about.schema).require_customer_filter === true &&
-          parseSchemaObject(schema).require_customer_filter !== true
-        ) {
-          throw failure(
-            "schema_changed",
-            `the kept index \`${this.#name}\` was created with \`require_customer_filter\`; delete it to turn it off`,
-          );
+        if (schema !== undefined) {
+          const keptAbout = parseSchemaObject(about.schema);
+          const nextSchema = parseSchemaObject(schema);
+          const keptStrict = keptAbout.require_customer_filter === true;
+          const nextStrict = nextSchema.require_customer_filter === true;
+          if (keptStrict !== nextStrict) {
+            throw failure(
+              "schema_changed",
+              keptStrict
+                ? `the kept index \`${this.#name}\` was created with \`require_customer_filter\`; delete it to turn it off`
+                : `the kept index \`${this.#name}\` was created without \`require_customer_filter\`; delete and recreate it to turn it on`,
+            );
+          }
+          if (
+            keptStrict &&
+            customerFieldName(keptAbout.fields) !== customerFieldName(nextSchema.fields)
+          ) {
+            throw failure(
+              "schema_changed",
+              `the kept index \`${this.#name}\` changed its \`customer\` field; delete and recreate it to change it`,
+            );
+          }
         }
         kept.setAbout({ ...about, last, schema: schema ?? about.schema });
       }
@@ -602,6 +635,27 @@ function parseSchemaObject(raw: string | undefined): Record<string, unknown> {
   } catch {
     return {};
   }
+}
+
+function customerFieldName(fields: unknown): string | undefined {
+  if (typeof fields !== "object" || fields === null || Array.isArray(fields)) {
+    return undefined;
+  }
+  let found: string | undefined;
+  for (const [name, spec] of Object.entries(fields)) {
+    const words =
+      typeof spec === "string"
+        ? spec
+        : typeof spec === "object" &&
+            spec !== null &&
+            typeof (spec as { is?: unknown }).is === "string"
+          ? (spec as { is: string }).is
+          : undefined;
+    if (words?.trim().split(/\s+/).includes("customer")) {
+      found = name;
+    }
+  }
+  return found;
 }
 
 function goneError(name: string): Error {

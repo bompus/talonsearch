@@ -1,10 +1,12 @@
 package talonsearch
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 )
 
@@ -47,6 +49,54 @@ func readIndexConfig(name, configPath string) (string, json.RawMessage, error) {
 	return filepath.Join(dir, name), schema, nil
 }
 
+func customerFieldName(fields Fields) (string, error) {
+	var found string
+	for _, f := range fields {
+		if slices.Contains(strings.Fields(f.Is), "customer") {
+			if found != "" {
+				return "", fmt.Errorf("`fields` has two of `customer`: `%s` and `%s`", found, f.Name)
+			}
+			found = f.Name
+		}
+	}
+	return found, nil
+}
+
+func parseReadOnlyCustomerConfig(schemaRaw json.RawMessage) (bool, string, error) {
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(schemaRaw, &rawMap); err != nil {
+		return false, "", err
+	}
+	rawFlag, ok := rawMap["require_customer_filter"]
+	if !ok {
+		return false, "", nil
+	}
+	trimmed := bytes.TrimSpace(rawFlag)
+	var requireCustomer bool
+	switch {
+	case bytes.Equal(trimmed, []byte("true")):
+		requireCustomer = true
+	case bytes.Equal(trimmed, []byte("false")):
+		return false, "", nil
+	default:
+		return false, "", fmt.Errorf("`require_customer_filter` must be a boolean, got %s", string(trimmed))
+	}
+	var cfgFields Fields
+	if rawFields, hasFields := rawMap["fields"]; hasFields && !bytes.Equal(bytes.TrimSpace(rawFields), []byte("null")) {
+		if err := json.Unmarshal(rawFields, &cfgFields); err != nil {
+			return false, "", err
+		}
+	}
+	configuredCustomer, err := customerFieldName(cfgFields)
+	if err != nil {
+		return false, "", err
+	}
+	if configuredCustomer == "" {
+		return false, "", fmt.Errorf("`require_customer_filter` requires a `customer` field in `fields`")
+	}
+	return requireCustomer, configuredCustomer, nil
+}
+
 // OpenFromConfig opens an index described in a talonsearch.json, creating it if absent.
 func OpenFromConfig(name, configPath string) (*TalonNativeIndex, error) {
 	dir, schema, err := readIndexConfig(name, configPath)
@@ -62,17 +112,15 @@ func OpenReadOnlyFromConfig(name, configPath string) (*TalonNativeIndex, error) 
 	if err != nil {
 		return nil, err
 	}
-	var cfgSchema struct {
-		RequireCustomerFilter bool `json:"require_customer_filter"`
-	}
-	if err := json.Unmarshal(schemaRaw, &cfgSchema); err != nil {
+	requireCustomer, configuredCustomer, err := parseReadOnlyCustomerConfig(schemaRaw)
+	if err != nil {
 		return nil, err
 	}
 	idx, err := OpenReadOnlyLive(dir, nil)
 	if err != nil {
 		return nil, err
 	}
-	if cfgSchema.RequireCustomerFilter {
+	if requireCustomer {
 		stats, err := idx.Stats()
 		if err != nil {
 			idx.Close()
@@ -81,6 +129,19 @@ func OpenReadOnlyFromConfig(name, configPath string) (*TalonNativeIndex, error) 
 		if !stats.Schema.RequireCustomerFilter {
 			idx.Close()
 			return nil, fmt.Errorf("index '%s' was created without `require_customer_filter`; rebuild it to change it", dir)
+		}
+		storedCustomer, err := customerFieldName(stats.Schema.Fields)
+		if err != nil {
+			idx.Close()
+			return nil, err
+		}
+		if storedCustomer != configuredCustomer {
+			idx.Close()
+			storedLabel := storedCustomer
+			if storedLabel == "" {
+				storedLabel = "none"
+			}
+			return nil, fmt.Errorf("index '%s' was created with customer field `%s`, not `%s`; rebuild it to change it", dir, storedLabel, configuredCustomer)
 		}
 	}
 	return idx, nil

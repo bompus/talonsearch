@@ -203,6 +203,108 @@ class TalonPythonClientTest(unittest.TestCase):
                         [1],
                     )
 
+            # Swapped customer/filter field roles must be rejected until rebuilt.
+            config.write_text(
+                json.dumps(
+                    {
+                        "data_dir": "swap_data",
+                        "indexes": {
+                            "items": {
+                                "fields": {
+                                    "name": "title",
+                                    "region": "customer",
+                                    "shop": "filter",
+                                },
+                                "require_customer_filter": True,
+                            }
+                        },
+                    }
+                )
+            )
+            with TalonNativeIndex.from_config("items", config=config) as idx:
+                idx.upsert({"id": 1, "name": "Mug", "region": 1, "shop": "7"})
+            config.write_text(
+                json.dumps(
+                    {
+                        "data_dir": "swap_data",
+                        "indexes": {
+                            "items": {
+                                "fields": {
+                                    "name": "title",
+                                    "shop": "customer",
+                                    "region": "filter",
+                                },
+                                "require_customer_filter": True,
+                            }
+                        },
+                    }
+                )
+            )
+            with self.assertRaisesRegex(RuntimeError, "customer field `region`, not `shop`"):
+                TalonNativeIndex.from_config("items", config=config, read_only=True)
+            shutil.rmtree(Path(tmp) / "swap_data" / "items")
+            with TalonNativeIndex.from_config("items", config=config) as idx:
+                idx.upsert(
+                    [
+                        {"id": 1, "name": "Mug", "shop": 7, "region": "west"},
+                        {"id": 2, "name": "Mug", "shop": 8, "region": "west"},
+                    ]
+                )
+                with TalonNativeIndex.from_config(
+                    "items", config=config, read_only=True
+                ) as reader:
+                    self.assertEqual(
+                        [h["id"] for h in reader.search("mug", filter={"shop": 7})["hits"]],
+                        [1],
+                    )
+
+            # Malformed require_customer_filter values must fail strictly; bool and omitted succeed.
+            for bad in ("true", "false", 1, None):
+                config.write_text(
+                    json.dumps(
+                        {
+                            "data_dir": "swap_data",
+                            "indexes": {
+                                "items": {
+                                    "fields": {
+                                        "name": "title",
+                                        "shop": "customer",
+                                        "region": "filter",
+                                    },
+                                    "require_customer_filter": bad,
+                                }
+                            },
+                        }
+                    )
+                )
+                with self.assertRaisesRegex(ValueError, "must be a boolean"):
+                    TalonNativeIndex.from_config("items", config=config, read_only=True)
+            for extra in ({"require_customer_filter": False}, {}):
+                config.write_text(
+                    json.dumps(
+                        {
+                            "data_dir": "swap_data",
+                            "indexes": {
+                                "items": {
+                                    "fields": {
+                                        "name": "title",
+                                        "shop": "customer",
+                                        "region": "filter",
+                                    },
+                                    **extra,
+                                }
+                            },
+                        }
+                    )
+                )
+                with TalonNativeIndex.from_config(
+                    "items", config=config, read_only=True
+                ) as reader:
+                    self.assertEqual(
+                        [h["id"] for h in reader.search("mug", filter={"shop": 7})["hits"]],
+                        [1],
+                    )
+
             config.write_text('{"data_dir": "${TALON_TEST_DIR}", "indexes": {"products": {}}}')
             for env in ({}, {"TALON_TEST_DIR": ""}):
                 with (

@@ -825,19 +825,31 @@ export function nativeIndexClass(
       const { dir, schema } = readIndexConfig(name, opts?.config);
       const libPath = opts?.libPath;
       if (opts?.readOnly) {
+        const requireCustomer = readRequireCustomerFilter(schema as Record<string, unknown>);
+        const configuredCustomer = requireCustomer ? customerFieldName(schema.fields) : undefined;
+        if (requireCustomer && !configuredCustomer) {
+          throw new Error("`require_customer_filter` requires a `customer` field in `fields`");
+        }
         const index = TalonNativeIndex.openReadOnlyLive<D, Id>(dir, { libPath });
-        if (schema.require_customer_filter) {
-          let strict: boolean;
+        if (requireCustomer) {
+          let stored: IndexSchema;
           try {
-            strict = Boolean(index.stats().schema.require_customer_filter);
+            stored = index.stats().schema;
           } catch (e) {
             index.close();
             throw e;
           }
-          if (!strict) {
+          if (stored.require_customer_filter !== true) {
             index.close();
             throw new Error(
               `index '${dir}' was created without \`require_customer_filter\`; rebuild it to change it`,
+            );
+          }
+          const storedCustomer = customerFieldName(stored.fields);
+          if (storedCustomer !== configuredCustomer) {
+            index.close();
+            throw new Error(
+              `index '${dir}' was created with customer field \`${storedCustomer ?? "none"}\`, not \`${configuredCustomer}\`; rebuild it to change it`,
             );
           }
         }
@@ -920,4 +932,41 @@ export function nativeIndexClass(
   }
 
   return TalonNativeIndex;
+}
+
+function readRequireCustomerFilter(schema: Record<string, unknown>): boolean {
+  if (!Object.hasOwn(schema, "require_customer_filter")) {
+    return false;
+  }
+  const value = schema["require_customer_filter"];
+  if (typeof value !== "boolean") {
+    throw new TypeError(
+      `\`require_customer_filter\` must be a boolean, got ${value === null ? "null" : typeof value}`,
+    );
+  }
+  return value;
+}
+
+function customerFieldName(fields: unknown): string | undefined {
+  if (typeof fields !== "object" || fields === null || Array.isArray(fields)) {
+    return undefined;
+  }
+  let found: string | undefined;
+  for (const [name, spec] of Object.entries(fields)) {
+    const words =
+      typeof spec === "string"
+        ? spec
+        : typeof spec === "object" &&
+            spec !== null &&
+            typeof (spec as { is?: unknown }).is === "string"
+          ? (spec as { is: string }).is
+          : undefined;
+    if (words?.trim().split(/\s+/).includes("customer")) {
+      if (found !== undefined) {
+        throw new Error(`\`fields\` has two of \`customer\`: \`${found}\` and \`${name}\``);
+      }
+      found = name;
+    }
+  }
+  return found;
 }

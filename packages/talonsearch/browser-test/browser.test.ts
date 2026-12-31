@@ -794,6 +794,51 @@ describe.each(wanted)("%s", (name) => {
     expect(out.noSchemaScoped).toEqual([2]);
   });
 
+  test("refuses upgrading a permissive kept browser index to require_customer_filter in place until deleted and recreated", async () => {
+    const page = await tab();
+    const out = await page.evaluate(async () => {
+      const fields = { title: "title", shop: "customer" } as const;
+      const permissive = await window.T.openOrCreate("perm_to_strict", {
+        schema: { fields },
+      });
+      await permissive.upsert([
+        { id: 1, title: "enamel mug", shop: 7 },
+        { id: 2, title: "ceramic mug", shop: 8 },
+      ]);
+
+      // Attempting to enable require_customer_filter in place must fail with schema_changed.
+      const upgradeErr = await window.T.openOrCreate("perm_to_strict", {
+        schema: { fields, require_customer_filter: true },
+      }).then(
+        () => "ok",
+        (e: unknown) => {
+          const err = e as Error & { code?: string };
+          return `${err.code}: ${err.message}`;
+        },
+      );
+      permissive.close();
+
+      // Deleting and recreating with require_customer_filter: true succeeds and enforces filtering.
+      await window.T.deleteIndex("perm_to_strict");
+      const strict = await window.T.openOrCreate("perm_to_strict", {
+        schema: { fields, require_customer_filter: true },
+      });
+      await strict.upsert([
+        { id: 1, title: "enamel mug", shop: 7 },
+        { id: 2, title: "ceramic mug", shop: 8 },
+      ]);
+      const unscoped = await strict.search("mug").then(() => "ok", String);
+      const scoped = (await strict.search("mug", { filter: { shop: 7 } })).hits.map((h) => h.id);
+      strict.close();
+      await window.T.deleteIndex("perm_to_strict");
+      return { upgradeErr, unscoped, scoped };
+    });
+    expect(out.upgradeErr).toContain("schema_changed");
+    expect(out.upgradeErr).toContain("delete and recreate");
+    expect(out.unscoped).toContain("require_customer_filter");
+    expect(out.scoped).toEqual([1]);
+  });
+
   test("complete checks past high-frequency non-completing stems in WASM", async () => {
     const page = await tab();
     const completions = await page.evaluate(async () => {

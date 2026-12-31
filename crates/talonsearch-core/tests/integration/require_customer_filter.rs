@@ -381,7 +381,8 @@ fn public_execute_search_multi_enforces_require_customer_filter() {
         TalonEngine::build_from_docs_with_schema(&docs, &idx_dir, schema.clone(), 1).unwrap();
     drop(eng);
     let seg = Arc::new(MmapSegment::open(&idx_dir.join("seg_1")).unwrap());
-    let (l0, _, _) = L0Memtable::open_with_mode(None, true, 0, &schema, [6.0, 3.0, 40.0]).unwrap();
+    let (l0, _, _) =
+        L0Memtable::open_with_mode(None, true, 0, &schema, [6.0, 6.0, 3.0, 40.0]).unwrap();
     let tombstones = [SegmentTombstones::empty()];
 
     let unscoped = SearchRequest {

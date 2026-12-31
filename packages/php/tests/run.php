@@ -722,6 +722,45 @@ try {
             $strictReader->close();
             $strictShops->close();
 
+            // Swapped customer/filter field roles must fail on readOnly open until rebuilt.
+            $swapCfg = $tmpDir . '/swap.json';
+            file_put_contents($swapCfg, '{"data_dir": "swap_data", "indexes": {"items": {"fields": {"name": "title", "region": "customer", "shop": "filter"}, "require_customer_filter": true}}}');
+            $regionItems = TalonNativeIndex::fromConfig('items', $swapCfg);
+            $regionItems->upsert(['id' => 1, 'name' => 'Mug', 'region' => 1, 'shop' => '7']);
+            $regionItems->close();
+            file_put_contents($swapCfg, '{"data_dir": "swap_data", "indexes": {"items": {"fields": {"name": "title", "shop": "customer", "region": "filter"}, "require_customer_filter": true}}}');
+            try {
+                TalonNativeIndex::fromConfig('items', $swapCfg, true);
+                assertTrue(false, 'fromConfig readOnly must reject swapped customer field');
+            } catch (RuntimeException $e) {
+                assertTrue(str_contains($e->getMessage(), 'customer field `region`, not `shop`'), $e->getMessage());
+            }
+            $rmTree($tmpDir . '/swap_data/items');
+            $shopItems = TalonNativeIndex::fromConfig('items', $swapCfg);
+            $shopItems->upsert([['id' => 1, 'name' => 'Mug', 'shop' => 7, 'region' => 'west'], ['id' => 2, 'name' => 'Mug', 'shop' => 8, 'region' => 'west']]);
+            $shopReader = TalonNativeIndex::fromConfig('items', $swapCfg, true);
+            $shopHits = $shopReader->search('mug', ['filter' => ['shop' => 7]])['hits'];
+            assertTrue(count($shopHits) === 1 && $shopHits[0]['id'] === 1, 'swapped rebuild readOnly scoped search');
+            $shopReader->close();
+
+            // Malformed require_customer_filter values must fail strictly; bool and omitted succeed.
+            foreach (['"true"', '"false"', '1', 'null'] as $bad) {
+                file_put_contents($swapCfg, '{"data_dir": "swap_data", "indexes": {"items": {"fields": {"name": "title", "shop": "customer", "region": "filter"}, "require_customer_filter": ' . $bad . '}}}');
+                try {
+                    TalonNativeIndex::fromConfig('items', $swapCfg, true);
+                    assertTrue(false, 'malformed require_customer_filter must fail: ' . $bad);
+                } catch (InvalidArgumentException $e) {
+                    assertTrue(str_contains($e->getMessage(), 'must be a boolean'), $e->getMessage());
+                }
+            }
+            foreach ([', "require_customer_filter": false', ''] as $suffix) {
+                file_put_contents($swapCfg, '{"data_dir": "swap_data", "indexes": {"items": {"fields": {"name": "title", "shop": "customer", "region": "filter"}' . $suffix . '}}}');
+                $okReader = TalonNativeIndex::fromConfig('items', $swapCfg, true);
+                assertTrue(count($okReader->search('mug', ['filter' => ['shop' => 7]])['hits']) === 1, 'valid require_customer_filter config');
+                $okReader->close();
+            }
+            $shopItems->close();
+
             $refusalOf = static function (callable $call): string {
                 try {
                     $call();

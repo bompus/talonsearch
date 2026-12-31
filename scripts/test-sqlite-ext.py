@@ -1382,6 +1382,27 @@ def main() -> int:
             """SELECT rowid FROM strict WHERE strict MATCH 'mug' AND filter = '{"shop":[7,8]}' ORDER BY rowid"""
         ).fetchall() == [(1,), (2,)]
         assert con4.execute("SELECT rowid FROM strict WHERE shop = 7 LIMIT 0").fetchall() == []
+
+        # Join against another table supplying the customer column: xBestIndex must reject
+        # join orders where shop equality is unusable so rowid + customer join works.
+        con4.execute("CREATE TABLE allowed_shops(id INTEGER PRIMARY KEY)")
+        con4.execute("INSERT INTO allowed_shops VALUES (7)")
+        assert con4.execute(
+            "SELECT s.title FROM strict s JOIN allowed_shops a ON s.shop = a.id WHERE s.rowid = 1"
+        ).fetchall() == [("enamel mug",)]
+        assert con4.execute(
+            "SELECT s.title FROM strict s JOIN allowed_shops a ON s.shop = a.id WHERE s.rowid = 2"
+        ).fetchall() == []
+        assert con4.execute(
+            "SELECT s.rowid, s.title FROM strict s JOIN allowed_shops a ON s.shop = a.id ORDER BY s.rowid"
+        ).fetchall() == [(1, "enamel mug")]
+        # Standalone unscoped rowid lookup still fails.
+        try:
+            con4.execute("SELECT title FROM strict WHERE rowid = 1").fetchall()
+        except sqlite3.Error as e:
+            assert "require_customer_filter" in str(e), e
+        else:
+            raise AssertionError("standalone unscoped rowid lookup should fail")
         con4.close()
 
     print(f"SQLite extension tests passed ({ver})")

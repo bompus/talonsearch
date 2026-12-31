@@ -771,6 +771,8 @@ unsafe extern "C" fn x_best_index(vtab: *mut sqlite3_vtab, info: *mut sqlite3_in
         let mut has_query = false;
         let mut has_rowid = false;
         let mut has_sort_by = false;
+        let mut has_usable_customer_scope = false;
+        let mut has_unusable_customer_scope = false;
         let mut all_where_omitted = true;
         let mut limit_idx: Option<c_int> = None;
         let mut offset_idx: Option<c_int> = None;
@@ -790,6 +792,12 @@ unsafe extern "C" fn x_best_index(vtab: *mut sqlite3_vtab, info: *mut sqlite3_in
                 continue;
             }
             if c.usable == 0 {
+                let is_customer_scope = c.op == SQLITE_INDEX_CONSTRAINT_EQ
+                    && (matches!(
+                        vt.column(c.iColumn),
+                        Some((_, Column { kind: Kind::Customer, .. }))
+                    ) || vt.hidden(c.iColumn) == Some(COL_FILTER));
+                has_unusable_customer_scope |= is_customer_scope;
                 all_where_omitted = false;
                 continue;
             }
@@ -847,11 +855,19 @@ unsafe extern "C" fn x_best_index(vtab: *mut sqlite3_vtab, info: *mut sqlite3_in
             has_query |= matches!(tag.0, TAG_QUERY | TAG_QUERY_IN);
             has_rowid |= tag.0 == TAG_ROWID;
             has_sort_by |= tag.0 == TAG_SORT_BY;
+            has_usable_customer_scope |= matches!(tag.0, TAG_CUSTOMER | TAG_FILTER_JSON);
             argc += 1;
             let omit = tag.0 != TAG_CUSTOMER || exact[i as usize].1;
             all_where_omitted &= omit;
             (usage.argvIndex, usage.omit) = (argc, u8::from(omit));
             plan.push(tag);
+        }
+
+        if vt.engine.schema().require_customer_filter
+            && has_unusable_customer_scope
+            && !has_usable_customer_scope
+        {
+            return SQLITE_CONSTRAINT;
         }
 
         if has_rowid && !has_query {

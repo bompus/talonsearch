@@ -419,6 +419,82 @@ func TestOpenReadOnlyFromConfigRequireCustomerFilter(t *testing.T) {
 	if err != nil || len(res.Hits) != 1 || res.Hits[0].ID != 1 {
 		t.Fatalf("scoped search got %+v err=%v", res, err)
 	}
+
+	// Swapped customer/filter field roles must be rejected on read-only open until rebuilt.
+	swapCfgPath := filepath.Join(dir, "swap.json")
+	regionCfg := `{"data_dir": "swap_data", "indexes": {"items": {"fields": {"name": "title", "region": "customer", "shop": "filter"}, "require_customer_filter": true}}}`
+	if err := os.WriteFile(swapCfgPath, []byte(regionCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	regionWriter, err := OpenFromConfig("items", swapCfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := regionWriter.Upsert(map[string]any{"id": 1, "name": "Mug", "region": 1, "shop": "7"}); err != nil {
+		regionWriter.Close()
+		t.Fatal(err)
+	}
+	regionWriter.Close()
+
+	shopCfg := `{"data_dir": "swap_data", "indexes": {"items": {"fields": {"name": "title", "shop": "customer", "region": "filter"}, "require_customer_filter": true}}}`
+	if err := os.WriteFile(swapCfgPath, []byte(shopCfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := OpenReadOnlyFromConfig("items", swapCfgPath); err == nil {
+		r.Close()
+		t.Fatal("expected OpenReadOnlyFromConfig to reject swapped customer field")
+	} else if !strings.Contains(err.Error(), "customer field `region`, not `shop`") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	if err := os.RemoveAll(filepath.Join(dir, "swap_data", "items")); err != nil {
+		t.Fatal(err)
+	}
+	shopWriter, err := OpenFromConfig("items", swapCfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shopWriter.Close()
+	if _, err := shopWriter.Upsert([]map[string]any{
+		{"id": 1, "name": "Mug", "shop": 7, "region": "west"},
+		{"id": 2, "name": "Mug", "shop": 8, "region": "west"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	shopReader, err := OpenReadOnlyFromConfig("items", swapCfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer shopReader.Close()
+	res, err = shopReader.Search("mug", &SearchOptions{Filter: Filter{"shop": 7}})
+	if err != nil || len(res.Hits) != 1 || res.Hits[0].ID != 1 {
+		t.Fatalf("rebuilt scoped search got %+v err=%v", res, err)
+	}
+
+	// Malformed require_customer_filter values must fail strictly; bool and omitted succeed.
+	for _, bad := range []string{`"true"`, `"false"`, `1`, `null`} {
+		raw := `{"data_dir": "swap_data", "indexes": {"items": {"fields": {"name": "title", "shop": "customer", "region": "filter"}, "require_customer_filter": ` + bad + `}}}`
+		if err := os.WriteFile(swapCfgPath, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if r, err := OpenReadOnlyFromConfig("items", swapCfgPath); err == nil {
+			r.Close()
+			t.Fatalf("expected malformed require_customer_filter=%s to fail", bad)
+		} else if !strings.Contains(err.Error(), "must be a boolean") {
+			t.Fatalf("malformed %s unexpected error: %v", bad, err)
+		}
+	}
+	for _, suffix := range []string{`, "require_customer_filter": false`, ``} {
+		raw := `{"data_dir": "swap_data", "indexes": {"items": {"fields": {"name": "title", "shop": "customer", "region": "filter"}` + suffix + `}}}`
+		if err := os.WriteFile(swapCfgPath, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		okReader, err := OpenReadOnlyFromConfig("items", swapCfgPath)
+		if err != nil {
+			t.Fatalf("valid config (%s) failed: %v", suffix, err)
+		}
+		okReader.Close()
+	}
 }
 
 func TestOpenFromConfigDropsNoSetting(t *testing.T) {

@@ -230,6 +230,103 @@ describe("mapped documents, update and sync", () => {
       expect(() => reader.search("mug")).toThrow("require_customer_filter");
       expect(reader.search("mug", { filter: { shop: 7 } }).hits.map((h) => h.id)).toEqual([1]);
     }
+
+    // Swapped customer/filter field roles must also be rejected on readOnly open until rebuilt.
+    const swappedDir = path.join(tmpDir, "swapped_cfg");
+    fs.mkdirSync(swappedDir, { recursive: true });
+    const swappedConfig = path.join(swappedDir, "talonsearch.json");
+    const regionCfg = {
+      data_dir: "embedded",
+      indexes: {
+        items: {
+          fields: { name: "title", region: "customer", shop: "filter" },
+          require_customer_filter: true,
+        },
+      },
+    };
+    fs.writeFileSync(swappedConfig, JSON.stringify(regionCfg));
+    {
+      using writer = TalonNativeIndex.fromConfig<{
+        id: number;
+        name: string;
+        region: number;
+        shop: string;
+      }>("items", { config: swappedConfig });
+      writer.upsert({ id: 1, name: "Mug", region: 1, shop: "7" });
+    }
+    const shopCfg = {
+      data_dir: "embedded",
+      indexes: {
+        items: {
+          fields: { name: "title", shop: "customer", region: "filter" },
+          require_customer_filter: true,
+        },
+      },
+    };
+    fs.writeFileSync(swappedConfig, JSON.stringify(shopCfg));
+    expect(() =>
+      TalonNativeIndex.fromConfig("items", { config: swappedConfig, readOnly: true }),
+    ).toThrow("customer field `region`, not `shop`");
+
+    // Rebuild with configured roles: readOnly open succeeds and enforces `shop`.
+    fs.rmSync(path.join(swappedDir, "embedded", "items"), { recursive: true, force: true });
+    {
+      using writer = TalonNativeIndex.fromConfig<{
+        id: number;
+        name: string;
+        shop: number;
+        region: string;
+      }>("items", { config: swappedConfig });
+      writer.upsert([
+        { id: 1, name: "Mug", shop: 7, region: "west" },
+        { id: 2, name: "Mug", shop: 8, region: "west" },
+      ]);
+      using reader = TalonNativeIndex.fromConfig("items", {
+        config: swappedConfig,
+        readOnly: true,
+      });
+      expect(() => reader.search("mug")).toThrow("`shop`");
+      expect(reader.search("mug", { filter: { shop: 7 } }).hits.map((h) => h.id)).toEqual([1]);
+    }
+
+    // Malformed non-boolean require_customer_filter values must fail strictly on readOnly open.
+    for (const bad of ["true", "false", 1, null]) {
+      fs.writeFileSync(
+        swappedConfig,
+        JSON.stringify({
+          data_dir: "embedded",
+          indexes: {
+            items: {
+              fields: { name: "title", shop: "customer", region: "filter" },
+              require_customer_filter: bad,
+            },
+          },
+        }),
+      );
+      expect(() =>
+        TalonNativeIndex.fromConfig("items", { config: swappedConfig, readOnly: true }),
+      ).toThrow("must be a boolean");
+    }
+    // Explicit false and omitted require_customer_filter are accepted.
+    for (const extra of [{ require_customer_filter: false }, {}]) {
+      fs.writeFileSync(
+        swappedConfig,
+        JSON.stringify({
+          data_dir: "embedded",
+          indexes: {
+            items: {
+              fields: { name: "title", shop: "customer", region: "filter" },
+              ...extra,
+            },
+          },
+        }),
+      );
+      using reader = TalonNativeIndex.fromConfig("items", {
+        config: swappedConfig,
+        readOnly: true,
+      });
+      expect(reader.search("mug", { filter: { shop: 7 } }).hits.map((h) => h.id)).toEqual([1]);
+    }
   });
 
   test("TALONSEARCH_LIB_PATH must name a library that exists", () => {

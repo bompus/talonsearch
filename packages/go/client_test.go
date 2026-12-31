@@ -671,3 +671,25 @@ func TestSchemaRequireCustomerFilterJSON(t *testing.T) {
 		t.Fatalf("unexpected require_customer_filter when false: %s", plain)
 	}
 }
+
+func TestParseReadOnlyCustomerConfigStrictBooleans(t *testing.T) {
+	for _, bad := range []string{`"true"`, `"false"`, `1`, `null`} {
+		raw := json.RawMessage(`{"fields":{"title":"title","shop":"customer"},"require_customer_filter":` + bad + `}`)
+		if _, _, err := parseReadOnlyCustomerConfig(raw); err == nil || !strings.Contains(err.Error(), "must be a boolean") {
+			t.Fatalf("bad=%s: expected boolean error, got %v", bad, err)
+		}
+	}
+	req, field, err := parseReadOnlyCustomerConfig(json.RawMessage(`{"fields":{"title":"title","shop":"customer"},"require_customer_filter":true}`))
+	if err != nil || !req || field != "shop" {
+		t.Fatalf("true: got req=%v field=%q err=%v", req, field, err)
+	}
+	for _, raw := range []string{
+		`{"fields":{"title":"title","shop":"customer"},"require_customer_filter":false}`,
+		`{"fields":{"title":"title","shop":"customer"}}`,
+	} {
+		req, field, err := parseReadOnlyCustomerConfig(json.RawMessage(raw))
+		if err != nil || req || field != "" {
+			t.Fatalf("%s: got req=%v field=%q err=%v", raw, req, field, err)
+		}
+	}
+}

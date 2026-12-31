@@ -1226,5 +1226,49 @@ describe("rebuild", () => {
     const ids = run(dir, ["ids", "shops", "--request", reqFile]);
     expect(ids.code).toBe(0);
     expect(ids.out.trim()).toBe("1");
+
+    // Swapped customer/filter field roles in config must also be rejected until rebuilt.
+    const swapDir = project("strict_cli_swap", {
+      indexes: {
+        items: {
+          fields: { name: "title", region: "customer", shop: "filter" },
+          require_customer_filter: true,
+        },
+      },
+    });
+    fs.writeFileSync(
+      path.join(swapDir, "items.jsonl"),
+      '{"id":1,"name":"enamel mug","region":1,"shop":"7"}\n',
+    );
+    expect(run(swapDir, ["import", "items", "items.jsonl"]).code).toBe(0);
+    fs.writeFileSync(
+      path.join(swapDir, "talonsearch.json"),
+      JSON.stringify({
+        indexes: {
+          items: {
+            fields: { name: "title", shop: "customer", region: "filter" },
+            require_customer_filter: true,
+          },
+        },
+      }),
+    );
+    const swapReq = path.join(swapDir, "req.json");
+    fs.writeFileSync(swapReq, '{"q":"mug","filter":{"shop":7}}');
+    for (const cmd of [
+      ["search", "items", "--request", swapReq],
+      ["ids", "items", "--request", swapReq],
+    ]) {
+      const r = run(swapDir, cmd);
+      expect(r.code).not.toBe(0);
+      expect(r.err).toContain("customer field `region`, not `shop`");
+    }
+    fs.rmSync(path.join(swapDir, "talonsearch-data", "items"), { recursive: true, force: true });
+    fs.writeFileSync(
+      path.join(swapDir, "items.jsonl"),
+      '{"id":1,"name":"enamel mug","shop":7,"region":"west"}\n{"id":2,"name":"ceramic mug","shop":8,"region":"west"}\n',
+    );
+    expect(run(swapDir, ["import", "items", "items.jsonl"]).code).toBe(0);
+    expect(run(swapDir, ["search", "items", "--request", swapReq]).json.hits).toHaveLength(1);
+    expect(run(swapDir, ["ids", "items", "--request", swapReq]).out.trim()).toBe("1");
   });
 });

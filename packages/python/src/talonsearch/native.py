@@ -189,6 +189,32 @@ def _read_answer(raw: str) -> dict[str, Any]:
     return decoded
 
 
+def _read_require_customer_filter(schema: Mapping[str, Any]) -> bool:
+    if "require_customer_filter" not in schema:
+        return False
+    val = schema["require_customer_filter"]
+    if not isinstance(val, bool):
+        raise ValueError(f"`require_customer_filter` must be a boolean, got {type(val).__name__}")
+    return val
+
+
+def _customer_field_name(fields: Any) -> str | None:
+    if not isinstance(fields, Mapping):
+        return None
+    found: str | None = None
+    for name, spec in fields.items():
+        words = (
+            spec
+            if isinstance(spec, str)
+            else (spec.get("is") if isinstance(spec, Mapping) else None)
+        )
+        if isinstance(words, str) and "customer" in words.split():
+            if found is not None:
+                raise ValueError(f"`fields` has two of `customer`: `{found}` and `{name}`")
+            found = str(name)
+    return found
+
+
 class TalonNativeIndex:
     """In-process & zero-IPC shared-memory (`open_read_only_live`) index via `libtalonsearch_ffi`."""
 
@@ -276,17 +302,32 @@ class TalonNativeIndex:
         index_dir = Path(config).parent / data_dir / name
         schema = {k: v for k, v in indexes[name].items() if k != "source"}
         if read_only:
+            require_customer = _read_require_customer_filter(schema)
+            configured_customer = (
+                _customer_field_name(schema.get("fields")) if require_customer else None
+            )
+            if require_customer and configured_customer is None:
+                raise ValueError(
+                    "`require_customer_filter` requires a `customer` field in `fields`"
+                )
             idx = cls.open_read_only_live(index_dir, lib_path=lib_path)
-            if schema.get("require_customer_filter") is True:
+            if require_customer:
                 try:
-                    strict = bool((idx.stats().get("schema") or {}).get("require_customer_filter"))
+                    stored_schema = idx.stats().get("schema") or {}
                 except Exception:
                     idx.close()
                     raise
-                if not strict:
+                if stored_schema.get("require_customer_filter") is not True:
                     idx.close()
                     raise RuntimeError(
                         f"index '{index_dir}' was created without `require_customer_filter`; rebuild it to change it"
+                    )
+                stored_customer = _customer_field_name(stored_schema.get("fields"))
+                if stored_customer != configured_customer:
+                    idx.close()
+                    raise RuntimeError(
+                        f"index '{index_dir}' was created with customer field `{stored_customer or 'none'}`, "
+                        f"not `{configured_customer}`; rebuild it to change it"
                     )
             return idx
         return cls.open_or_create(index_dir, schema=schema, lib_path=lib_path)

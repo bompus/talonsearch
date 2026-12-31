@@ -164,24 +164,78 @@ final class TalonNativeIndex
         $dir = ($absolute ? $dataDir : dirname($config) . '/' . $dataDir) . '/' . $name;
         unset($schema['source']);
         if ($readOnly) {
+            $requireCustomer = self::readRequireCustomerFilter($schema);
+            $configuredCustomer = $requireCustomer ? self::customerFieldName($schema['fields'] ?? null) : null;
+            if ($requireCustomer && $configuredCustomer === null) {
+                throw new InvalidArgumentException(
+                    '`require_customer_filter` requires a `customer` field in `fields`',
+                );
+            }
             $index = self::openReadOnlyLive($dir, $libPath);
-            if (($schema['require_customer_filter'] ?? false) === true) {
+            if ($requireCustomer) {
                 try {
-                    $strict = (bool) ($index->stats()['schema']['require_customer_filter'] ?? false);
+                    $storedSchema = $index->stats()['schema'] ?? [];
                 } catch (\Throwable $e) {
                     $index->close();
                     throw $e;
                 }
-                if (!$strict) {
+                if (($storedSchema['require_customer_filter'] ?? false) !== true) {
                     $index->close();
                     throw new RuntimeException(
                         "index '{$dir}' was created without `require_customer_filter`; rebuild it to change it",
+                    );
+                }
+                $storedCustomer = self::customerFieldName($storedSchema['fields'] ?? null);
+                if ($storedCustomer !== $configuredCustomer) {
+                    $index->close();
+                    $storedLabel = $storedCustomer ?? 'none';
+                    throw new RuntimeException(
+                        "index '{$dir}' was created with customer field `{$storedLabel}`, not `{$configuredCustomer}`; rebuild it to change it",
                     );
                 }
             }
             return $index;
         }
         return self::openOrCreate($dir, $schema, $libPath);
+    }
+
+    /**
+     * @param array<string, mixed> $schema
+     */
+    private static function readRequireCustomerFilter(array $schema): bool
+    {
+        if (!array_key_exists('require_customer_filter', $schema)) {
+            return false;
+        }
+        $value = $schema['require_customer_filter'];
+        if (!is_bool($value)) {
+            throw new InvalidArgumentException(
+                '`require_customer_filter` must be a boolean, got ' . get_debug_type($value),
+            );
+        }
+        return $value;
+    }
+
+    private static function customerFieldName(mixed $fields): ?string
+    {
+        if (!is_array($fields)) {
+            return null;
+        }
+        $found = null;
+        foreach ($fields as $name => $spec) {
+            $words = is_string($spec)
+                ? $spec
+                : (is_array($spec) && is_string($spec['is'] ?? null) ? $spec['is'] : null);
+            if ($words !== null && in_array('customer', preg_split('/\s+/', trim($words)) ?: [], true)) {
+                if ($found !== null) {
+                    throw new InvalidArgumentException(
+                        "`fields` has two of `customer`: `{$found}` and `{$name}`",
+                    );
+                }
+                $found = (string) $name;
+            }
+        }
+        return $found;
     }
 
     /**
