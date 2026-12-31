@@ -39,6 +39,8 @@ tags:
     description: Cross-index search (`POST /search`), heterogeneous multi-index batch search (`POST /msearch`), and completion (`POST /complete`).
   - name: Indexes
     description: Index lifecycle and statistics.
+  - name: Aliases
+    description: Persistent named index aliases for atomic zero-downtime swaps.
   - name: Search
     description: Full-text search, batch search, prefix completion, and matching-ID streaming.
   - name: Documents
@@ -290,9 +292,10 @@ paths:
       operationId: deleteIndex
       summary: Unload and delete an index
       description: |
-        Unloads the index and removes its directory on disk. Refused with `403` (`read_only`) in
-        `--read-only-live` mode or for database-managed indexes, and `503` (`index_busy`) while the
-        index is upgrading or locked by another writer.
+        Unloads the physical index and removes its directory on disk. Refused with `403`
+        (`read_only`) in `--read-only-live` mode or for database-managed indexes, `409` (`is_alias`
+        if `{name}` is an alias, or `index_has_aliases` while any alias points to `{name}`), and
+        `503` (`index_busy`) while the index is upgrading or locked by another writer.
       tags: [Indexes]
       responses:
         "200":
@@ -307,10 +310,94 @@ paths:
           $ref: "#/components/responses/NotFound"
         "405":
           $ref: "#/components/responses/MethodNotAllowed"
+        "409":
+          $ref: "#/components/responses/Conflict"
         "500":
           $ref: "#/components/responses/InternalError"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
+
+  /aliases:
+    get:
+      operationId: listAliases
+      summary: List all index aliases
+      description: Returns a map of every persisted alias name to its target physical index name.
+      tags: [Aliases]
+      responses:
+        "200":
+          description: Map of alias names to target physical index names.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AliasesResponse"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+
+  /aliases/{name}:
+    parameters:
+      - $ref: "#/components/parameters/AliasName"
+    put:
+      operationId: setAlias
+      summary: Create or atomically repoint an index alias
+      description: |
+        Atomically creates or repoints alias `{name}` to an existing physical index and persists the
+        mapping to `aliases.json`. Refused with `400` (`chained_alias`, `invalid_alias_name`,
+        `invalid_index_name`, `invalid_body`), `403` (`read_only`) in `--read-only-live` mode, `404`
+        (`index_not_found`) if the target does not exist, `409` (`alias_conflict`) if a physical
+        index has the same name, `500` (`index_damaged`, `alias_persist_failed`), or `503`
+        (`index_upgrading`, `index_outdated`, `index_unavailable`).
+      tags: [Aliases]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SetAliasRequest"
+      responses:
+        "200":
+          description: Alias created or repointed.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AliasResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "500":
+          $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/ServiceUnavailable"
+    delete:
+      operationId: deleteAlias
+      summary: Delete an index alias
+      description: |
+        Removes alias `{name}` without deleting its target physical index. Refused with `403`
+        (`read_only`) in `--read-only-live` mode or `404` (`alias_not_found`) if missing.
+      tags: [Aliases]
+      responses:
+        "200":
+          description: Alias deleted.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OkResponse"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "405":
+          $ref: "#/components/responses/MethodNotAllowed"
+        "500":
+          $ref: "#/components/responses/InternalError"
 
   /indexes/{name}/stats:
     parameters:
@@ -1140,7 +1227,17 @@ components:
       name: name
       in: path
       required: true
-      description: Index name (1–64 ASCII letters, digits, `-`, or `_`).
+      description: Index or alias name (1–64 ASCII letters, digits, `-`, or `_`). `POST`/`DELETE /indexes/{name}` operate on physical indexes only; all sub-routes resolve aliases transparently.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 64
+        pattern: "^[A-Za-z0-9_-]{1,64}$"
+    AliasName:
+      name: name
+      in: path
+      required: true
+      description: Alias name (1–64 ASCII letters, digits, `-`, or `_`).
       schema:
         type: string
         minLength: 1
@@ -2964,13 +3061,54 @@ components:
     BeginSyncResponse:
       type: object
       additionalProperties: false
-      required: [ok, sync_id]
+      required: [ok, sync_id, index]
       properties:
         ok:
           type: boolean
           const: true
         sync_id:
           type: string
+        index:
+          type: string
+          description: Canonical physical index name pinned to this sync session.
+
+    AliasesResponse:
+      type: object
+      additionalProperties: false
+      required: [aliases]
+      properties:
+        aliases:
+          type: object
+          additionalProperties:
+            type: string
+
+    SetAliasRequest:
+      type: object
+      additionalProperties: false
+      required: [index]
+      properties:
+        index:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: "^[A-Za-z0-9_-]{1,64}$"
+          description: Existing physical index name to point the alias to (cannot be another alias).
+
+    AliasResponse:
+      type: object
+      additionalProperties: false
+      required: [ok, alias, index, previous]
+      properties:
+        ok:
+          type: boolean
+          const: true
+        alias:
+          type: string
+        index:
+          type: string
+        previous:
+          type: ["string", "null"]
+          description: Previous target physical index name, or `null` when newly created.
 
     CommitSyncRequest:
       type: object

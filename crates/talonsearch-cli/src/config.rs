@@ -512,6 +512,9 @@ impl Config {
         self.is_outdated(idx, lock)?;
         let dir = self.dir_of(idx);
         let fresh = !dir.join("manifest.json").exists();
+        if fresh {
+            talonsearchd::check_alias_collision(&self.data_dir, &idx.name)?;
+        }
         let eng = if fresh {
             TalonEngine::create_empty(&dir, idx.schema.clone())
         } else {

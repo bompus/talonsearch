@@ -1272,3 +1272,22 @@ describe("rebuild", () => {
     expect(run(swapDir, ["ids", "items", "--request", swapReq]).out.trim()).toBe("1");
   });
 });
+
+test("serve refuses a configured index whose name collides with a persisted alias", () => {
+  const dir = project("alias-collision", {
+    http: "127.0.0.1:0",
+    indexes: { products_v2: {}, products: {} },
+  });
+  fs.writeFileSync(path.join(dir, "a.jsonl"), '{"id":1,"title":"mug"}\n');
+  expect(run(dir, ["import", "products_v2", "a.jsonl"]).code).toBe(0);
+  const data = path.join(dir, "talonsearch-data");
+  const aliasesPath = path.join(data, "aliases.json");
+  const persisted = JSON.stringify({ products: "products_v2" });
+  fs.writeFileSync(aliasesPath, persisted);
+
+  const served = run(dir, ["serve"]);
+  expect(served.code).not.toBe(0);
+  expect(served.err).toContain("collides with persisted alias 'products' -> 'products_v2'");
+  expect(fs.existsSync(path.join(data, "products"))).toBe(false);
+  expect(fs.readFileSync(aliasesPath, "utf8")).toBe(persisted);
+});

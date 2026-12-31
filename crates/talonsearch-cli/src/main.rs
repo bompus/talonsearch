@@ -1163,6 +1163,12 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
         ));
     }
     fs::create_dir_all(&cfg.data_dir)?;
+    for idx in &cfg.indexes {
+        if only_follows && idx.source.is_none() {
+            continue;
+        }
+        talonsearchd::check_alias_collision(&cfg.data_dir, &idx.name).map_err(|e| at(idx, &e))?;
+    }
     let mut managed: Vec<ManagedIndex> = Vec::new();
     let mut live: BTreeMap<String, Vec<LiveIndex>> = BTreeMap::new();
     let mut to_upgrade: BTreeMap<String, Vec<ToUpgrade>> = BTreeMap::new();
