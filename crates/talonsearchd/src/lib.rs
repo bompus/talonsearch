@@ -290,6 +290,54 @@ fn has_physical_dir(data_dir: &Path, name: &str) -> bool {
     is_valid_index_name(name) && data_dir.join(name).join("manifest.json").exists()
 }
 
+/// Case-insensitive ASCII check for whether any physical index directory matching `name` exists
+/// on disk, so alias/index collision guards behave identically across case-sensitive and
+/// case-insensitive filesystems.
+fn has_physical_dir_ci(data_dir: &Path, name: &str) -> bool {
+    if !is_valid_index_name(name) {
+        return false;
+    }
+    if data_dir.join(name).join("manifest.json").exists() {
+        return true;
+    }
+    let Ok(entries) = fs::read_dir(data_dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(entry_name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if entry_name.eq_ignore_ascii_case(name) && path.join("manifest.json").exists() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Finds an alias entry matching `name` case-insensitively (ASCII).
+fn find_alias_ci<'a>(
+    aliases: &'a BTreeMap<String, String>,
+    name: &str,
+) -> Option<(&'a str, &'a str)> {
+    aliases
+        .iter()
+        .find(|(alias, _)| alias.eq_ignore_ascii_case(name))
+        .map(|(alias, target)| (alias.as_str(), target.as_str()))
+}
+
+#[cfg(test)]
+type AliasLoadHook = Box<dyn FnMut() -> std::io::Result<()>>;
+
+#[cfg(test)]
+thread_local! {
+    static ON_ALIAS_LOAD: std::cell::RefCell<Option<AliasLoadHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 /// Opens a physical index in `--read-only-live` mode while capturing its on-disk incarnation
 /// identity so later catalog refreshes detect delete-and-recreate reuse at the same path.
 fn open_read_only_served(path: &Path) -> std::io::Result<Arc<Served>> {
@@ -304,16 +352,17 @@ fn open_read_only_served(path: &Path) -> std::io::Result<Arc<Served>> {
     Ok(Served::with_identity(Arc::new(eng), None, identity))
 }
 
-/// Fails with `AlreadyExists` if `name` is already used by a persisted alias in `data_dir/aliases.json`.
-/// Used by CLI entry points (`talonsearch serve`, `import`, `sync`) before creating a fresh physical
-/// index directory so a configured physical index can never silently take over a persisted alias.
+/// Fails with `AlreadyExists` if `name` collides (case-insensitively in ASCII) with a persisted
+/// alias in `data_dir/aliases.json`. Used by CLI entry points (`talonsearch serve`, `import`,
+/// `sync`, `restore`) before creating or installing a physical index directory so a configured
+/// physical index can never silently take over a persisted alias.
 pub fn check_alias_collision(data_dir: &Path, name: &str) -> std::io::Result<()> {
     let aliases = read_raw_aliases(data_dir)?;
-    if let Some(target) = aliases.get(name) {
+    if let Some((alias, target)) = find_alias_ci(&aliases, name) {
         return Err(std::io::Error::new(
             ErrorKind::AlreadyExists,
             format!(
-                "index '{name}' collides with persisted alias '{name}' -> '{target}' in '{}'; delete the alias (`DELETE /aliases/{name}`) or rename the index",
+                "index '{name}' collides with persisted alias '{alias}' -> '{target}' in '{}'; delete the alias (`DELETE /aliases/{alias}`) or rename the index",
                 data_dir.join(ALIASES_FILE).display()
             ),
         ));
@@ -346,13 +395,37 @@ fn load_aliases(
     reject_collisions: bool,
 ) -> std::io::Result<BTreeMap<String, String>> {
     let parsed = read_raw_aliases(data_dir)?;
-    let is_physical = |name: &str| {
-        indexes.contains_key(name)
-            || damaged.contains_key(name)
-            || outdated.contains_key(name)
-            || unavailable.contains_key(name)
-            || has_physical_dir(data_dir, name)
-    };
+    #[cfg(test)]
+    ON_ALIAS_LOAD.with(|cell| {
+        if let Some(hook) = cell.borrow_mut().as_mut() {
+            hook()
+        } else {
+            Ok(())
+        }
+    })?;
+    let mut physical_lower: FxHashSet<String> = indexes
+        .keys()
+        .chain(damaged.keys())
+        .chain(outdated.keys())
+        .chain(unavailable.keys())
+        .map(|k| k.to_ascii_lowercase())
+        .collect();
+    if let Ok(entries) = fs::read_dir(data_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if is_valid_index_name(name) && path.join("manifest.json").exists() {
+                physical_lower.insert(name.to_ascii_lowercase());
+            }
+        }
+    }
+    let parsed_lower: FxHashSet<String> = parsed.keys().map(|k| k.to_ascii_lowercase()).collect();
+    let mut seen_alias_lower: FxHashSet<String> = FxHashSet::default();
     let mut aliases = BTreeMap::new();
     for (alias, target) in &parsed {
         if !is_valid_index_name(alias) || !is_valid_index_name(target) {
@@ -361,7 +434,8 @@ fn load_aliases(
             );
             continue;
         }
-        if is_physical(alias) {
+        let alias_lower = alias.to_ascii_lowercase();
+        if physical_lower.contains(&alias_lower) {
             let msg = format!(
                 "persisted alias '{alias}' -> '{target}' collides with physical index '{alias}'; remove the conflicting alias or rename the physical index"
             );
@@ -371,17 +445,32 @@ fn load_aliases(
             talonsearch_core::log!("talonsearchd: {msg}");
             continue;
         }
-        if parsed.contains_key(target) {
+        if !seen_alias_lower.insert(alias_lower) {
+            let msg = format!(
+                "persisted alias '{alias}' collides case-insensitively with another alias in {ALIASES_FILE}"
+            );
+            if reject_collisions {
+                return Err(std::io::Error::new(ErrorKind::AlreadyExists, msg));
+            }
+            talonsearch_core::log!("talonsearchd: {msg}");
+            continue;
+        }
+        if parsed_lower.contains(&target.to_ascii_lowercase()) {
             talonsearch_core::log!(
                 "talonsearchd: skipping chained alias '{alias}' -> '{target}': target is also an alias"
             );
             continue;
         }
-        if !is_physical(target) {
+        if reject_collisions
+            && !indexes.contains_key(target)
+            && !damaged.contains_key(target)
+            && !outdated.contains_key(target)
+            && !unavailable.contains_key(target)
+            && !has_physical_dir(data_dir, target)
+        {
             talonsearch_core::log!(
-                "talonsearchd: skipping alias '{alias}' -> '{target}': target index does not exist"
+                "talonsearchd: persisted alias '{alias}' -> '{target}' has no physical target index on disk; retaining mapping"
             );
-            continue;
         }
         aliases.insert(alias.clone(), target.clone());
     }
@@ -564,6 +653,7 @@ impl IndexRegistry {
                 Err(fs::TryLockError::Error(e)) => return Err(e),
             }
         };
+        let stamp_before = read_only_live.then(|| LiveStamp::read(&data_dir));
         let mut map: FxHashMap<String, Arc<Served>> = FxHashMap::default();
         let mut damaged = FxHashMap::default();
         let mut outdated = BTreeMap::new();
@@ -635,7 +725,7 @@ impl IndexRegistry {
             }
         }
         let aliases = load_aliases(&data_dir, &map, &damaged, &outdated, &unavailable, true)?;
-        let live_stamp = read_only_live.then(|| LiveStamp::read(&data_dir));
+        let live_stamp = stamp_before.filter(|before| *before == LiveStamp::read(&data_dir));
         Ok(Self {
             data_dir,
             allow_local_import,
@@ -818,6 +908,22 @@ impl IndexRegistry {
         }
     }
 
+    /// Case-insensitive ASCII variant of [`Self::is_unavailable_on_disk`] for name-collision checks.
+    fn is_unavailable_on_disk_ci(&self, name: &str) -> bool {
+        let mut unavailable = self.unavailable.lock();
+        let matching: Vec<String> =
+            unavailable.keys().filter(|k| k.eq_ignore_ascii_case(name)).cloned().collect();
+        let mut still_present = false;
+        for key in matching {
+            if has_physical_dir(&self.data_dir, &key) {
+                still_present = true;
+            } else {
+                unavailable.remove(&key);
+            }
+        }
+        still_present
+    }
+
     fn sync_aliases_dir(&self) -> std::io::Result<()> {
         #[cfg(test)]
         if self.fail_alias_sync_dir.load(Ordering::Relaxed) {
@@ -893,8 +999,9 @@ impl IndexRegistry {
         }
 
         let _guard = self.mutate_lock.lock();
-        let stamp = LiveStamp::read(&self.data_dir);
+        let stamp_before = LiveStamp::read(&self.data_dir);
         let Ok(entries) = fs::read_dir(&self.data_dir) else {
+            *self.live_stamp.lock() = None;
             return;
         };
         let mut disk_names: FxHashSet<String> = FxHashSet::default();
@@ -965,15 +1072,29 @@ impl IndexRegistry {
             }
         }
 
-        match load_aliases(&self.data_dir, &next.indexes, &damaged, &outdated, &unavailable, false)
-        {
-            Ok(loaded) => next.aliases = loaded,
-            Err(e) => talonsearch_core::log!("talonsearchd: failed to reload {ALIASES_FILE}: {e}"),
-        }
+        let aliases_loaded = match load_aliases(
+            &self.data_dir,
+            &next.indexes,
+            &damaged,
+            &outdated,
+            &unavailable,
+            false,
+        ) {
+            Ok(loaded) => {
+                next.aliases = loaded;
+                true
+            }
+            Err(e) => {
+                talonsearch_core::log!("talonsearchd: failed to reload {ALIASES_FILE}: {e}");
+                false
+            }
+        };
         drop((damaged, outdated, unavailable));
         *self.pending_dirs.lock() = pending;
         self.catalog.store(Arc::new(next));
-        *self.live_stamp.lock() = Some(stamp);
+        let next_stamp = (aliases_loaded && LiveStamp::read(&self.data_dir) == stamp_before)
+            .then_some(stamp_before);
+        *self.live_stamp.lock() = next_stamp;
     }
 
     /// The answer when `get` has found nothing.
@@ -1121,19 +1242,20 @@ impl IndexRegistry {
         }
         let _guard = self.mutate_lock.lock();
         let cur = self.catalog.load();
-        if cur.aliases.contains_key(name) {
+        if let Some((alias, _)) = find_alias_ci(&cur.aliases, name) {
             return Err((
                 "409 Conflict",
                 "alias_exists",
                 format!(
-                    "cannot create index '{name}': an alias with that name already exists; DELETE /aliases/{name} first"
+                    "cannot create index '{name}': alias '{alias}' already exists; DELETE /aliases/{alias} first"
                 ),
             ));
         }
-        if cur.indexes.contains_key(name)
-            || self.outdated.lock().contains_key(name)
-            || self.is_unavailable_on_disk(name)
-            || has_physical_dir(&self.data_dir, name)
+        if cur.indexes.keys().any(|k| k.eq_ignore_ascii_case(name))
+            || self.outdated.lock().keys().any(|k| k.eq_ignore_ascii_case(name))
+            || self.damaged.lock().keys().any(|k| k.eq_ignore_ascii_case(name))
+            || self.is_unavailable_on_disk_ci(name)
+            || has_physical_dir_ci(&self.data_dir, name)
         {
             return Err((
                 "409 Conflict",
@@ -1195,11 +1317,11 @@ impl IndexRegistry {
         }
         let _guard = self.mutate_lock.lock();
         let cur = self.catalog.load();
-        if cur.indexes.contains_key(alias)
-            || self.outdated.lock().contains_key(alias)
-            || self.damaged.lock().contains_key(alias)
-            || self.is_unavailable_on_disk(alias)
-            || has_physical_dir(&self.data_dir, alias)
+        if cur.indexes.keys().any(|k| k.eq_ignore_ascii_case(alias))
+            || self.outdated.lock().keys().any(|k| k.eq_ignore_ascii_case(alias))
+            || self.damaged.lock().keys().any(|k| k.eq_ignore_ascii_case(alias))
+            || self.is_unavailable_on_disk_ci(alias)
+            || has_physical_dir_ci(&self.data_dir, alias)
         {
             return Err((
                 "409 Conflict",
@@ -1207,7 +1329,18 @@ impl IndexRegistry {
                 format!("cannot create alias '{alias}': an index with that name already exists"),
             ));
         }
-        if cur.aliases.contains_key(target) {
+        if let Some((existing, _)) = find_alias_ci(&cur.aliases, alias) {
+            if existing != alias {
+                return Err((
+                    "409 Conflict",
+                    "alias_conflict",
+                    format!(
+                        "cannot create alias '{alias}': alias '{existing}' already exists with different casing"
+                    ),
+                ));
+            }
+        }
+        if find_alias_ci(&cur.aliases, target).is_some() {
             return Err((
                 "400 Bad Request",
                 "chained_alias",
@@ -1305,18 +1438,20 @@ impl IndexRegistry {
         }
         let _guard = self.mutate_lock.lock();
         let cur = self.catalog.load();
-        if cur.aliases.contains_key(name) {
+        if let Some((alias, _)) = find_alias_ci(&cur.aliases, name) {
             return Err(DeleteError::Conflict(
                 "is_alias",
                 format!(
-                    "'{name}' is an alias, not a physical index; use DELETE /aliases/{name} to remove the alias"
+                    "'{alias}' is an alias, not a physical index; use DELETE /aliases/{alias} to remove the alias"
                 ),
             ));
         }
         let referencing: Vec<&str> = cur
             .aliases
             .iter()
-            .filter_map(|(alias, target)| (target == name).then_some(alias.as_str()))
+            .filter_map(|(alias, target)| {
+                target.eq_ignore_ascii_case(name).then_some(alias.as_str())
+            })
             .collect();
         if !referencing.is_empty() {
             return Err(DeleteError::Conflict(
@@ -7228,6 +7363,239 @@ mod tests {
         assert_eq!(del_st, "200");
         assert_eq!(http_call(&reg, "GET", "/indexes/v2/stats", "", b"").1["documents"], 0);
         drop(reg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persisted_alias_survives_unrelated_alias_mutation_while_target_is_set_aside() {
+        let dir =
+            std::env::temp_dir().join(format!("talon_alias_set_aside_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let open = || {
+            IndexRegistry::open(
+                dir.clone(),
+                false,
+                false,
+                Vec::new(),
+                None,
+                SlowLog::new(None, false),
+            )
+            .unwrap()
+        };
+        let reg = open();
+        assert_eq!(http_call(&reg, "POST", "/indexes/products", "", b"{}").0, "201");
+        assert_eq!(http_call(&reg, "POST", "/indexes/other_idx", "", b"{}").0, "201");
+        assert_eq!(
+            http_call(
+                &reg,
+                "POST",
+                "/indexes/products/documents",
+                "",
+                br#"[{"id":1,"title":"kettle"}]"#,
+            )
+            .0,
+            "200"
+        );
+        assert_eq!(
+            http_call(&reg, "PUT", "/aliases/live", "", br#"{"index":"products"}"#).0,
+            "200"
+        );
+        drop(reg);
+
+        // Simulate an interrupted CLI rebuild/restore that temporarily moved `products` aside.
+        fs::rename(dir.join("products"), dir.join(".products.previous")).unwrap();
+
+        let reg = open();
+        // `live` still occupies its name (blocks index creation) and searches report target missing.
+        assert_eq!(http_call(&reg, "POST", "/indexes/live", "", b"{}").0, "409");
+        assert_eq!(
+            http_call(&reg, "POST", "/indexes/live/search", "", br#"{"q":"kettle"}"#).0,
+            "404"
+        );
+        // Unrelated alias PUT/DELETE must preserve `live -> products` in `aliases.json`.
+        assert_eq!(
+            http_call(&reg, "PUT", "/aliases/other", "", br#"{"index":"other_idx"}"#).0,
+            "200"
+        );
+        assert_eq!(http_call(&reg, "DELETE", "/aliases/other", "", b"").0, "200");
+        drop(reg);
+
+        // Recover `products` and reopen: `live -> products` must still work!
+        fs::rename(dir.join(".products.previous"), dir.join("products")).unwrap();
+        let reg = open();
+        assert_eq!(
+            http_call(&reg, "GET", "/aliases", "", b""),
+            ("200".into(), serde_json::json!({"aliases": {"live": "products"}}))
+        );
+        let (st, found) = http_call(&reg, "POST", "/indexes/live/search", "", br#"{"q":"kettle"}"#);
+        assert_eq!((st.as_str(), found["hits"][0]["id"].as_u64()), ("200", Some(1)));
+
+        // Explicitly deleting a dangling alias is still allowed.
+        drop(reg);
+        fs::rename(dir.join("products"), dir.join(".products.previous")).unwrap();
+        let reg = open();
+        assert_eq!(http_call(&reg, "DELETE", "/aliases/live", "", b"").0, "200");
+        assert_eq!(
+            http_call(&reg, "GET", "/aliases", "", b""),
+            ("200".into(), serde_json::json!({"aliases": {}}))
+        );
+        drop(reg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn case_insensitive_alias_and_index_collisions_are_rejected() {
+        let dir = std::env::temp_dir().join(format!("talon_alias_case_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let open = || {
+            IndexRegistry::open(
+                dir.clone(),
+                false,
+                false,
+                Vec::new(),
+                None,
+                SlowLog::new(None, false),
+            )
+        };
+        let reg = open().unwrap();
+        assert_eq!(http_call(&reg, "POST", "/indexes/v1", "", b"{}").0, "201");
+        assert_eq!(http_call(&reg, "POST", "/indexes/v2", "", b"{}").0, "201");
+        assert_eq!(http_call(&reg, "PUT", "/aliases/live", "", br#"{"index":"v1"}"#).0, "200");
+
+        // Creating physical `LIVE` while alias `live` exists is rejected with 409.
+        let (st, v) = http_call(&reg, "POST", "/indexes/LIVE", "", b"{}");
+        assert_eq!((st.as_str(), v["code"].as_str()), ("409", Some("alias_exists")));
+        assert!(!dir.join("LIVE").exists());
+
+        // Setting alias `V1` while physical `v1` exists is rejected with 409.
+        let (st, v) = http_call(&reg, "PUT", "/aliases/V1", "", br#"{"index":"v2"}"#);
+        assert_eq!((st.as_str(), v["code"].as_str()), ("409", Some("alias_conflict")));
+
+        // Setting differently-cased alias `LIVE` while `live` exists is rejected with 409.
+        let (st, v) = http_call(&reg, "PUT", "/aliases/LIVE", "", br#"{"index":"v2"}"#);
+        assert_eq!((st.as_str(), v["code"].as_str()), ("409", Some("alias_conflict")));
+
+        // Creating physical `V1` while physical `v1` exists is rejected with 409.
+        let (st, v) = http_call(&reg, "POST", "/indexes/V1", "", b"{}");
+        assert_eq!((st.as_str(), v["code"].as_str()), ("409", Some("index_exists")));
+
+        // Chaining onto `LIVE` (case-insensitive alias target) is rejected with 400.
+        let (st, v) = http_call(&reg, "PUT", "/aliases/other", "", br#"{"index":"LIVE"}"#);
+        assert_eq!((st.as_str(), v["code"].as_str()), ("400", Some("chained_alias")));
+
+        // CLI preflight helper also rejects `LIVE` case-insensitively.
+        let err = check_alias_collision(&dir, "LIVE").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists, "{err}");
+
+        // Startup refuses a physical directory `LIVE` colliding with persisted alias `live`.
+        drop(reg);
+        let stray = TalonEngine::create_empty(&dir.join("LIVE"), IndexSchema::default()).unwrap();
+        drop(stray);
+        let Err(err) = open() else {
+            panic!("expected startup to reject case-insensitive alias/index collision");
+        };
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists, "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_live_converges_after_startup_swap_race_and_one_time_reload_failure() {
+        struct ClearAliasLoadHook;
+        impl Drop for ClearAliasLoadHook {
+            fn drop(&mut self) {
+                ON_ALIAS_LOAD.with(|cell| *cell.borrow_mut() = None);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("talon_alias_race_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let open = |ro| {
+            IndexRegistry::open(dir.clone(), false, ro, Vec::new(), None, SlowLog::new(None, false))
+                .unwrap()
+        };
+        let writer = Arc::new(open(false));
+        assert_eq!(http_call(&writer, "POST", "/indexes/v1", "", b"{}").0, "201");
+        assert_eq!(http_call(&writer, "POST", "/indexes/v2", "", b"{}").0, "201");
+        assert_eq!(
+            http_call(&writer, "POST", "/indexes/v1/documents", "", br#"[{"id":1,"title":"cup"}]"#)
+                .0,
+            "200"
+        );
+        assert_eq!(
+            http_call(&writer, "POST", "/indexes/v2/documents", "", br#"[{"id":2,"title":"cup"}]"#)
+                .0,
+            "200"
+        );
+        assert_eq!(http_call(&writer, "PUT", "/aliases/live", "", br#"{"index":"v1"}"#).0, "200");
+
+        // 1. Startup swap race: writer repoints `live -> v2` right after `reader` reads `v1`
+        // during `IndexRegistry::open`. No further writer mutations occur afterward.
+        let _clear = ClearAliasLoadHook;
+        let writer_for_hook = Arc::clone(&writer);
+        let mut swapped = false;
+        ON_ALIAS_LOAD.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move || {
+                if !swapped {
+                    swapped = true;
+                    assert_eq!(
+                        http_call(
+                            &writer_for_hook,
+                            "PUT",
+                            "/aliases/live",
+                            "",
+                            br#"{"index":"v2"}"#
+                        )
+                        .0,
+                        "200"
+                    );
+                }
+                Ok(())
+            }));
+        });
+        let reader = open(true);
+        ON_ALIAS_LOAD.with(|cell| *cell.borrow_mut() = None);
+        // The very first request to `reader` must observe `live -> v2` without another mutation.
+        assert_eq!(
+            http_call(&reader, "GET", "/aliases", "", b""),
+            ("200".into(), serde_json::json!({"aliases": {"live": "v2"}}))
+        );
+        assert_eq!(
+            http_call(&reader, "POST", "/indexes/live/search", "", br#"{"q":"cup"}"#).1["hits"][0]
+                ["id"],
+            2
+        );
+
+        // 2. One-time reload failure: writer repoints `live -> v1`, first refresh fails to load
+        // `aliases.json`, and the next request must retry and converge with no further mutation.
+        assert_eq!(http_call(&writer, "PUT", "/aliases/live", "", br#"{"index":"v1"}"#).0, "200");
+        let mut failed_once = false;
+        ON_ALIAS_LOAD.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move || {
+                if !failed_once {
+                    failed_once = true;
+                    return Err(std::io::Error::other("injected one-time alias reload failure"));
+                }
+                Ok(())
+            }));
+        });
+        // First request hits the one-time reload error and keeps previous catalog (`v2`) for this
+        // reply without marking the new stamp observed.
+        assert_eq!(
+            http_call(&reader, "GET", "/aliases", "", b""),
+            ("200".into(), serde_json::json!({"aliases": {"live": "v2"}}))
+        );
+        // Next request retries immediately and converges to `v1` without any new writer mutation.
+        assert_eq!(
+            http_call(&reader, "GET", "/aliases", "", b""),
+            ("200".into(), serde_json::json!({"aliases": {"live": "v1"}}))
+        );
+        assert_eq!(
+            http_call(&reader, "POST", "/indexes/live/search", "", br#"{"q":"cup"}"#).1["hits"][0]
+                ["id"],
+            1
+        );
+
+        drop((reader, writer));
         let _ = fs::remove_dir_all(&dir);
     }
 }
