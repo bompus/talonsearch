@@ -430,3 +430,114 @@ fn public_execute_search_multi_enforces_require_customer_filter() {
     assert_eq!(r2.hits.len(), 1);
     assert_eq!(r2.hits[0].id, 1);
 }
+
+#[test]
+fn strict_customer_filter_accepts_fully_scoped_disjunctions_and_refuses_unscoped_branches() {
+    let dir = TempDir::of("req_cust", "or_filters", false);
+    let eng = TalonEngine::create_empty(&dir.0.join("idx"), strict_schema()).unwrap();
+    let docs = eng
+        .mapper()
+        .parse_docs(
+            br#"[
+                {"id": 1, "title": "enamel mug", "brand": "Acme", "shop": 1},
+                {"id": 2, "title": "ceramic mug", "brand": "Beta", "shop": 2},
+                {"id": 3, "title": "steel mug", "brand": "Acme", "shop": 3}
+            ]"#,
+        )
+        .unwrap();
+    eng.upsert_batch_live(docs).unwrap();
+
+    let make_req = |filter: FilterSpec| SearchRequest {
+        query: QueryKind::Terms {
+            terms: vec!["mug".into()],
+            require_all: false,
+            field_mask: FieldMask::default(),
+            highlight: false,
+        },
+        filter,
+        ..SearchRequest::default()
+    };
+
+    // 1. Disjunction where every branch sets `shop` passes search, IDs, and completion.
+    let both_shops =
+        eng.mapper().read_filter(json!({ "any": [{ "shop": 1 }, { "shop": 2 }] })).unwrap();
+    let hits = eng.search(&make_req(both_shops.clone())).unwrap();
+    assert_eq!(hits.total_hits, 2);
+    let mut ids: Vec<u64> = hits.hits.iter().map(|h| h.id).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![1, 2]);
+    assert_eq!(eng.search_ids(&make_req(both_shops.clone()), None).unwrap().total(), 2);
+    let completions = eng
+        .complete(&CompleteRequest { filter: both_shops, ..CompleteRequest::new("enam") })
+        .unwrap();
+    assert_eq!(completions.completions, vec!["enamel"]);
+
+    // 2. Mixed per-branch ACLs (`any: [{shop: 1, brand: "Acme"}, {shop: 2, brand: "Beta"}]`)
+    //    and nested conjunctions (`all: [{brand: "Acme"}, {any: [{shop: 1}, {shop: 2}]}]`) pass.
+    let mixed_acl = eng
+        .mapper()
+        .read_filter(json!({
+            "any": [
+                { "shop": 1, "brand": "Acme" },
+                { "shop": 2, "brand": "Beta" }
+            ]
+        }))
+        .unwrap();
+    assert_eq!(eng.search(&make_req(mixed_acl.clone())).unwrap().total_hits, 2);
+    assert_eq!(eng.search_ids(&make_req(mixed_acl.clone()), None).unwrap().total(), 2);
+    assert_eq!(
+        eng.complete(&CompleteRequest { filter: mixed_acl, ..CompleteRequest::new("ceram") })
+            .unwrap()
+            .completions,
+        vec!["ceramic"]
+    );
+
+    let nested_all = eng
+        .mapper()
+        .read_filter(json!({
+            "all": [
+                { "brand": "Acme" },
+                { "any": [{ "shop": 1 }, { "shop": 2 }] }
+            ]
+        }))
+        .unwrap();
+    assert_eq!(eng.search_ids(&make_req(nested_all), None).unwrap().total(), 1);
+
+    // 3. Disjunction with an unscoped branch (`{brand: "Acme"}` without `shop`) is refused
+    //    across search, IDs, and completion.
+    let partially_unscoped =
+        eng.mapper().read_filter(json!({ "any": [{ "shop": 1 }, { "brand": "Acme" }] })).unwrap();
+    assert_required_err(
+        "partial search",
+        eng.search(&make_req(partially_unscoped.clone())).unwrap_err(),
+    );
+    assert_required_err(
+        "partial search_ids",
+        eng.search_ids(&make_req(partially_unscoped.clone()), None).unwrap_err(),
+    );
+    assert_required_err(
+        "partial complete",
+        eng.complete(&CompleteRequest {
+            filter: partially_unscoped,
+            ..CompleteRequest::new("enam")
+        })
+        .unwrap_err(),
+    );
+
+    // 4. Empty Rust disjunction (`push_any_group(vec![])`) with no customer scope is refused.
+    let mut empty_group = FilterSpec::default();
+    empty_group.push_any_group(Vec::new());
+    assert_required_err(
+        "empty group search",
+        eng.search(&make_req(empty_group.clone())).unwrap_err(),
+    );
+    assert_required_err(
+        "empty group search_ids",
+        eng.search_ids(&make_req(empty_group.clone()), None).unwrap_err(),
+    );
+    assert_required_err(
+        "empty group complete",
+        eng.complete(&CompleteRequest { filter: empty_group, ..CompleteRequest::new("enam") })
+            .unwrap_err(),
+    );
+}

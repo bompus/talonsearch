@@ -158,7 +158,7 @@ impl IndexSchema {
         if !self.require_customer_filter {
             return Ok(());
         }
-        if filter.tenant_id.is_some() || filter.tenant_ids.is_some() {
+        if filter.has_customer_filter() {
             return Ok(());
         }
         let customer = self.fields.customer().unwrap_or("customer");

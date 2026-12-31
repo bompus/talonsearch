@@ -497,3 +497,75 @@ test("nested changing customer getters and hidden members cannot drop customer i
     filter: { any: [{ category: "outdoor", tenant_id: 7 }] },
   });
 });
+
+test("array toJSON serializers, getter-backed toJSON, and structured msearch filter: null", async () => {
+  // 1. Array with custom toJSON ([7, 8] -> [7]) never widens sync or search to shop 8.
+  const narrowedArray = () => Object.assign([7, 8], { toJSON: () => [7] });
+  const syncIdx = TalonNativeIndex.openOrCreate(path.join(dir, "sync-array-tojson"), {
+    schema: {
+      fields: { title: "title", category: "filter", tenant_id: "customer" },
+    },
+  });
+  try {
+    syncIdx.upsert([
+      { id: 1, title: "Alpha", category: "outdoor", tenant_id: 7 },
+      { id: 2, title: "Beta", category: "outdoor", tenant_id: 8 },
+    ]);
+    const report = syncIdx.sync([], {
+      filter: { tenant_id: narrowedArray() } as unknown as Filter,
+      allowEmpty: true,
+    });
+    expect(report.deleted).toBe(1);
+    expect(syncIdx.getDoc(1)).toBeNull();
+    expect(syncIdx.getDoc(2)?.title).toBe("Beta");
+  } finally {
+    syncIdx.close();
+  }
+
+  // 2. Getter-backed toJSON on customer is read ONCE and uses its first customer value across
+  //    native fast search, native JSON search, and HTTP search.
+  const makeGetterToJson = () => {
+    let lookups = 0;
+    const holder = {};
+    Object.defineProperty(holder, "toJSON", {
+      enumerable: true,
+      get() {
+        const tenant = ++lookups === 1 ? 7 : 8;
+        return () => tenant;
+      },
+    });
+    return {
+      filter: { tenant_id: holder } as unknown as Filter,
+      get lookups() {
+        return lookups;
+      },
+    };
+  };
+  for (const limit of [20, 257]) {
+    const g = makeGetterToJson();
+    expect(index.search("backpack", { filter: g.filter, limit }).hits.map((h) => h.id)).toEqual([
+      1,
+    ]);
+    expect(g.lookups).toBe(1);
+  }
+  const sent: unknown[] = [];
+  const client = new TalonHttpClient({
+    fetch: ((_url: string, init: RequestInit) => {
+      sent.push(JSON.parse(init.body as string));
+      return Promise.resolve(Response.json({ hits: [], total_hits: 0 }));
+    }) as unknown as typeof fetch,
+  });
+  const hg = makeGetterToJson();
+  await client.search("docs", "backpack", { filter: hg.filter });
+  expect(hg.lookups).toBe(1);
+  expect(sent[0]).toEqual({ q: "backpack", filter: { tenant_id: 7 } });
+
+  // 3. Structured match_all with explicit `filter: null` is refused individually AND in native
+  //    msearch, while omitting `filter` succeeds.
+  const matchAll = { kind: "match_all" } as const;
+  expect(index.searchStructured({ query: matchAll }).hits).toHaveLength(2);
+  expect(index.msearch([{ query: matchAll }]).results[0]?.hits).toHaveLength(2);
+  const nullFilterReq = { query: matchAll, filter: null } as unknown as { query: typeof matchAll };
+  expect(() => index.searchStructured(nullFilterReq)).toThrow();
+  expect(() => index.msearch([nullFilterReq])).toThrow();
+});

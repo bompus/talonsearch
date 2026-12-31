@@ -1416,6 +1416,68 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
       expect(directCalls).toBe(0);
       expect(fetchCalls).toBe(0);
       expect(logSpy).not.toHaveBeenCalled();
+
+      // Array with custom toJSON in authorize() keeps its serialized shop restriction ([7], not [7, 8]).
+      const authArraySeen: unknown[] = [];
+      const authArrayHandler = createTalonHandler(
+        {
+          search(_q: string, opts?: { filter?: unknown }) {
+            authArraySeen.push(opts?.filter);
+            return { hits: [], total_hits: 0, total_hits_exact: true, took_ms: 0 };
+          },
+        },
+        {
+          authorize: () => ({
+            shop: Object.assign([7, 8], { toJSON: () => [7] }),
+          }),
+        },
+      );
+      expect(
+        (
+          await authArrayHandler(
+            new Request("http://localhost/search", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ q: "x" }),
+            }),
+          )
+        ).status,
+      ).toBe(200);
+      expect(authArraySeen[0]).toEqual({ shop: [7] });
+
+      // Listing `any` in filterFields on a route whose index treats `any` as a combinator still
+      // rejects unlisted nested caller fields AND refuses facets on fields protected inside `any`.
+      let allowlistedCombinatorCalls = 0;
+      const allowlistedCombinatorHandler = createTalonHandler(
+        {
+          search() {
+            allowlistedCombinatorCalls++;
+            return { hits: [], total_hits: 0, total_hits_exact: true, took_ms: 0 };
+          },
+        },
+        {
+          filterFields: ["any"],
+          facetFields: ["visibility"],
+          authorize: () => ({ any: [{ visibility: "public" }] }),
+        },
+      );
+      const unlistedNestedRes = await allowlistedCombinatorHandler(
+        new Request("http://localhost/search", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ q: "x", filter: { any: [{ secret: "x" }] } }),
+        }),
+      );
+      expect(unlistedNestedRes.status).toBe(400);
+      const protectedFacetRes = await allowlistedCombinatorHandler(
+        new Request("http://localhost/search", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ q: "x", facets: ["visibility"] }),
+        }),
+      );
+      expect(protectedFacetRes.status).toBe(400);
+      expect(allowlistedCombinatorCalls).toBe(0);
     } finally {
       logSpy.mockRestore();
     }
