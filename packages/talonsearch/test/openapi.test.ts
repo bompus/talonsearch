@@ -242,10 +242,23 @@ describe("docs/openapi.yaml", () => {
     expect(indexPart?.properties?.index?.minLength).toBe(1);
 
     const idsOk = resolvePointer(spec, "#/components/responses/MatchingIdsOk") as {
+      headers: Record<string, unknown>;
       content: Record<string, unknown>;
     };
     expect(idsOk.content).toHaveProperty("application/json");
     expect(idsOk.content).toHaveProperty("application/octet-stream");
+    expect(idsOk.headers).toHaveProperty("X-TalonSearch-Id-Type");
+
+    const idsReq = resolvePointer(spec, "#/components/schemas/IdsRequestBody") as {
+      properties: Record<string, { default?: unknown }>;
+    };
+    expect(idsReq.properties["include_scores"]?.default).toBe(false);
+    expect(idsReq.properties).toHaveProperty("typed_words_first");
+
+    const idsResp = resolvePointer(spec, "#/components/schemas/MatchingIdsResponse") as {
+      properties: Record<string, unknown>;
+    };
+    expect(idsResp.properties).toHaveProperty("scores");
   });
 
   test("enforces structured schema invariants (discriminator, facets, q/query, unique indexes, combined)", () => {

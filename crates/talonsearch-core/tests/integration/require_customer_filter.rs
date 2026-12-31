@@ -167,6 +167,10 @@ fn engine_reads_enforce_customer_filter_while_full_sync_stays_allowed() {
         assert_required_err(&format!("search_now {label}"), search_now(req).unwrap_err());
         assert_required_err(&format!("search_ids {label}"), eng.search_ids(req, None).unwrap_err());
         assert_required_err(
+            &format!("search_ids_scored {label}"),
+            eng.search_ids_scored(req, None).unwrap_err(),
+        );
+        assert_required_err(
             &format!("first_hits {label}"),
             eng.first_hits(req.clone(), Some(10)).unwrap_err(),
         );

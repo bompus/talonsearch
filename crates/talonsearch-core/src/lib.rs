@@ -2575,6 +2575,7 @@ impl EngineCore {
         req: &SearchRequest,
         limit: Option<u64>,
     ) -> std::io::Result<MatchingIds> {
+        self.schema.check_customer_filter(&req.filter)?;
         let priv_eng = if req.include_private { self.private_engine()? } else { None };
         let target: &Self = priv_eng.as_deref().map_or(self, |p| p);
         whole(|| {

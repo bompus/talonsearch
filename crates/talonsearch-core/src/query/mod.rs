@@ -859,6 +859,7 @@ fn rank_scored_ids(
 ) -> io::Result<(Vec<InternalHit>, u64, Vec<SimilarWords>)> {
     let part = Part::new(None, segments, tombstones, l0, clock);
     whole(|| {
+        schema.check_customer_filter(&req.filter)?;
         typed::check(schema, req)?;
         part.check_filter(req)?;
         let parts = [part];

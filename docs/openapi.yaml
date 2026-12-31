@@ -540,17 +540,21 @@ paths:
       operationId: searchIdsGet
       summary: Fetch all matching document IDs via query string
       description: |
-        Returns all (or up to `limit`) document IDs matching a search without ranking or scoring,
-        for joining against an external database.
+        Returns all (or up to `limit`) document IDs matching a search, either unranked (default) or
+        ranked by descending BM25F relevance with a parallel `scores` array when
+        `include_scores=true`, for joining against an external database.
 
         - Supports content negotiation via `Accept`: `application/json` (default) or
-          `application/octet-stream` (packed little-endian binary for numeric IDs; text-ID indexes
-          always return `application/json`). Responses include `Vary: Accept`.
+          `application/octet-stream` (packed little-endian binary for unranked numeric IDs;
+          text-ID indexes and `include_scores=true` responses always return `application/json`).
+          Responses include `Vary: Accept`, and JSON responses for numeric-ID indexes include
+          `X-TalonSearch-Id-Type: number`.
+        - `typed_words_first` is accepted only when `include_scores=true`.
         - Large responses (> 64 KiB) stream incrementally (chunked JSON or fixed `Content-Length`
           binary). At most 64 concurrent large ID streams are allowed (`503` `server_busy` beyond
           that); each stream has a 5-minute read deadline.
         - Any query parameter outside the built-in options is treated as an equality filter on a
-          filterable schema field.
+          filterable schema field (including the primary `id` / `text_id` field).
       tags: [Search]
       parameters:
         - $ref: "#/components/parameters/QueryQ"
@@ -566,6 +570,8 @@ paths:
         - $ref: "#/components/parameters/DefaultOperatorParam"
         - $ref: "#/components/parameters/PrefixLastTerm"
         - $ref: "#/components/parameters/IncludePrivate"
+        - $ref: "#/components/parameters/IncludeScores"
+        - $ref: "#/components/parameters/TypedWordsFirst"
         - $ref: "#/components/parameters/SearchTimeoutMs"
         - $ref: "#/components/parameters/AcceptIds"
       responses:
@@ -587,10 +593,12 @@ paths:
       operationId: searchIdsPost
       summary: Fetch all matching document IDs via JSON body
       description: |
-        Returns all (or up to `limit`) document IDs matching a text or structured search. Only
-        match-determining options and `limit` are accepted; ranking, highlight, sort, offset, and
-        facet options are rejected with `400` (`invalid_query`). Supports both `application/json`
-        and packed `application/octet-stream` responses via the `Accept` header.
+        Returns all (or up to `limit`) document IDs matching a text or structured search. Set
+        `include_scores: true` (and optionally `typed_words_first`) to return IDs ranked by
+        descending BM25F relevance with a parallel `scores` array (always streamed as
+        `application/json`). Other highlight, sort, offset, and facet options are rejected with
+        `400` (`invalid_query`). Supports both `application/json` and packed
+        `application/octet-stream` (unranked numeric IDs only) responses via the `Accept` header.
       tags: [Search]
       parameters:
         - $ref: "#/components/parameters/AcceptIds"
@@ -1310,6 +1318,12 @@ components:
       description: Opt in to searching, completing, spelling, and returning `private` / `private html` schema fields (default `false`).
       schema:
         type: boolean
+    IncludeScores:
+      name: include_scores
+      in: query
+      description: Return matching IDs ranked by descending BM25F relevance together with a parallel `scores` array, always as `application/json` (default `false`).
+      schema:
+        type: boolean
     SearchTimeoutMs:
       name: search_timeout_ms
       in: query
@@ -1321,8 +1335,9 @@ components:
       name: Accept
       in: header
       description: |
-        Set to `application/octet-stream` to receive packed little-endian binary IDs for numeric-ID
-        indexes; defaults to `application/json`. Text-ID indexes always return `application/json`.
+        Set to `application/octet-stream` to receive packed little-endian binary IDs for unranked
+        numeric-ID indexes; defaults to `application/json`. Text-ID indexes and
+        `include_scores: true` responses always return `application/json`.
       schema:
         type: string
         enum:
@@ -1349,14 +1364,19 @@ components:
   responses:
     MatchingIdsOk:
       description: |
-        Matching document IDs in JSON or packed binary format depending on the `Accept` header and
-        index ID type.
+        Matching document IDs in JSON or packed binary format depending on the `Accept` header,
+        index ID type, and `include_scores`.
       headers:
         Vary:
           description: Always `Accept` because one URL serves both JSON and packed binary representations.
           schema:
             type: string
             const: Accept
+        X-TalonSearch-Id-Type:
+          description: Present with value `number` on JSON responses from numeric-ID indexes so clients can distinguish numeric from text IDs without inspecting the body.
+          schema:
+            type: string
+            const: number
       content:
         application/json:
           schema:
@@ -1366,7 +1386,7 @@ components:
             type: string
             format: binary
             description: |
-              Packed little-endian binary format (numeric-ID indexes only):
+              Packed little-endian binary format (unranked numeric-ID indexes only; ignored when `include_scores` is `true`):
               1. 8-byte unsigned little-endian integer `L`: byte length of the JSON header (multiple of 8).
               2. `L` bytes of UTF-8 JSON (`{"total_hits":N}` with optional `"similar_words":[...]`), right-padded with ASCII spaces to a multiple of 8 bytes.
               3. Zero or more 8-byte unsigned little-endian document IDs (`u64`).
@@ -1970,9 +1990,10 @@ components:
     FilterObject:
       type: object
       description: |
-        Map of filterable or `customer` schema field names to a scalar value, an array of values
-        (OR semantics), or a `FieldFilterCondition` object (not supported on `customer` fields).
-        All field entries must hold (AND semantics).
+        Map of filterable, `customer`, or primary `id` / `text_id` schema field names to a scalar
+        value, an array of values (OR semantics), or a `FieldFilterCondition` object (`customer`
+        fields accept only a scalar or array; primary `id` / `text_id` fields accept a scalar, an
+        array, or `{ "not": value | [values...] }`). All field entries must hold (AND semantics).
       additionalProperties:
         oneOf:
           - $ref: "#/components/schemas/FieldFilterScalar"
@@ -2611,6 +2632,13 @@ components:
         include_private:
           type: boolean
           default: false
+        include_scores:
+          type: boolean
+          default: false
+          description: Return matching IDs ranked by descending BM25F relevance alongside a parallel `scores` array (always returns `application/json`).
+        typed_words_first:
+          type: [boolean, "null"]
+          description: Rank exact surface-form matches above stemmed forms when `include_scores` is `true` (rejected when `include_scores` is `false` or omitted; requires `typed_words_first` on the index when `true`).
         limit:
           type: [integer, "null"]
           minimum: 0
@@ -2631,7 +2659,12 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/DocId"
-          description: Numeric IDs in ascending order, or text IDs in unspecified order.
+          description: Numeric IDs in ascending order (or text IDs in unspecified order) when unranked, or matching IDs in descending BM25F relevance order when `include_scores` is `true`.
+        scores:
+          type: array
+          items:
+            type: number
+          description: Parallel BM25F relevance scores in descending order, present only when `include_scores` is `true`.
         similar_words:
           type: array
           items:
