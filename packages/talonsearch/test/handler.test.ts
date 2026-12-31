@@ -1480,8 +1480,14 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
       expect(allowlistedCombinatorCalls).toBe(0);
 
       // Scalar array on `any`/`all` returned by authorize() on a real index without `any`/`all`
-      // schema fields triggers `each item in filter ...` and must return 500 with an authorize log.
-      for (const badAuth of [{ any: ["public"] }, { all: [1] }]) {
+      // schema fields triggers `each item in filter ...` (or `filter has more than 64 branches`
+      // when > 64 scalars) and must return 500 with an authorize log.
+      for (const badAuth of [
+        { any: ["public"] },
+        { all: [1] },
+        { any: Array.from({ length: 65 }, () => "public") },
+        { all: Array.from({ length: 65 }, (_, i) => i + 1) },
+      ]) {
         logSpy.mockClear();
         const badCombinatorHandler = createTalonHandler(index, {
           authorize: () => badAuth,
@@ -1501,6 +1507,27 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
         });
         expect(logSpy).toHaveBeenCalledTimes(1);
         expect(String(logSpy.mock.calls[0]?.[0])).toContain("authorize()");
+      }
+
+      // Valid 30-branch authorize() policy combined with a 35-branch caller filter exceeds the
+      // combined 64-branch limit, so it must return 400 with zero authorize() logs.
+      const thirtyBranches = Array.from({ length: 30 }, () => ({ status: "active" }));
+      const thirtyFiveBranches = Array.from({ length: 35 }, () => ({ status: "active" }));
+      for (const policy of [{ any: thirtyBranches }, { all: thirtyBranches }]) {
+        logSpy.mockClear();
+        const combinedBudgetHandler = createTalonHandler(index, {
+          filterFields: ["status"],
+          authorize: () => policy,
+        });
+        const res = await combinedBudgetHandler(
+          new Request("http://localhost/search", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ q: "leave", filter: { any: thirtyFiveBranches } }),
+          }),
+        );
+        expect(res.status).toBe(400);
+        expect(logSpy).not.toHaveBeenCalled();
       }
 
       // On a require_customer_filter index where `shop` comes from the caller (not authorize()),

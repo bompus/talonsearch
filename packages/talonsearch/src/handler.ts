@@ -398,8 +398,12 @@ async function decide(
     const decided = [...decidedSet];
     const authOnlyKeys: string[] = [];
     const sharedAuthKeys: string[] = [];
+    const callerHasCombinator = survivingCallerKeys.has("any") || survivingCallerKeys.has("all");
     for (const key of decided) {
-      if (!survivingCallerKeys.has(key)) {
+      if (
+        !survivingCallerKeys.has(key) &&
+        !(callerHasCombinator && (key === "any" || key === "all"))
+      ) {
         authOnlyKeys.push(key);
       } else {
         sharedAuthKeys.push(key);
@@ -460,7 +464,8 @@ function refusedField(err: unknown, decided: string[]): string | undefined {
     if (
       said.startsWith(`filter ${name} `) ||
       said.startsWith(`each item in filter ${name} `) ||
-      said.startsWith(`${name} must be `)
+      said.startsWith(`${name} must be `) ||
+      ((key === "any" || key === "all") && said.startsWith("filter has more than "))
     ) {
       return badValue(key);
     }
