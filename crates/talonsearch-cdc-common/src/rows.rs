@@ -645,6 +645,16 @@ impl RowLayout {
     pub const fn id_index(&self) -> usize {
         self.id
     }
+
+    /// Positions of all filter columns (`soft_delete` and `source.where` predicates).
+    pub fn filter_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.soft_delete.into_iter().chain(self.predicates.iter().map(|(i, _)| *i))
+    }
+
+    /// Positions of all mapped columns (ID and indexed fields).
+    pub fn mapped_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.cols.iter().map(|(i, _)| *i)
+    }
 }
 
 impl RowReader {

@@ -61,9 +61,18 @@ pub struct BinlogCheckpoint {
 /// A mapped table: where its rows go and how to read them.
 #[derive(Debug, Clone)]
 struct ResolvedTable {
+    label: String,
     engine_idx: usize,
     reader: Arc<RowReader>,
     layout: RowLayout,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowFilterStatus {
+    Included,
+    Excluded,
+    /// At least one filter column (`soft_delete` or `source.where`) was omitted from `present_bm`.
+    Incomplete,
 }
 
 /// Returns `true` when MySQL/MariaDB `CHARACTER_SET_NAME` is supported for live `source.where`
@@ -698,31 +707,78 @@ impl MysqlCdcProcessor {
                 self.resolve_table_map(&tm)?;
             }
             BinlogEvent::WriteRows { table_id, rows } => {
+                let has_filter =
+                    self.resolved.get(&table_id).is_some_and(|t| t.reader.has_row_filter());
+                if has_filter {
+                    for row in &rows {
+                        match self.check_row_filter(table_id, row) {
+                            Some((_, RowFilterStatus::Incomplete)) => {
+                                return Err(self.incomplete_row_image_error(table_id, "INSERT"));
+                            }
+                            Some((_, RowFilterStatus::Included))
+                                if self.has_omitted_mapped_column(table_id, row) =>
+                            {
+                                return Err(self.incomplete_row_image_error(table_id, "INSERT"));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 self.note_rows(table_id, rows.iter());
                 for row in &rows {
-                    if let Some((engine_idx, excluded)) = self.check_row_excluded(table_id, row) {
-                        if !excluded {
-                            if let Some(doc) = self.row_to_doc(table_id, row)? {
-                                self.targets.write(engine_idx, DocOp::Upsert(doc))?;
-                                self.stats.inserts += 1;
-                            }
+                    if let Some((engine_idx, RowFilterStatus::Included)) =
+                        self.check_row_filter(table_id, row)
+                    {
+                        if let Some(doc) = self.row_to_doc(table_id, row)? {
+                            self.targets.write(engine_idx, DocOp::Upsert(doc))?;
+                            self.stats.inserts += 1;
                         }
                     }
                 }
                 self.reached(header.next_position, true)?;
             }
             BinlogEvent::UpdateRows { table_id, rows } => {
+                let has_filter =
+                    self.resolved.get(&table_id).is_some_and(|t| t.reader.has_row_filter());
+                if has_filter {
+                    for (before, after) in &rows {
+                        let Some((_, after_status)) = self.check_row_filter(table_id, after) else {
+                            continue;
+                        };
+                        if after_status == RowFilterStatus::Incomplete
+                            || (after_status == RowFilterStatus::Included
+                                && self.has_omitted_mapped_column(table_id, after))
+                        {
+                            return Err(
+                                self.incomplete_row_image_error(table_id, "UPDATE after-image")
+                            );
+                        }
+                        if matches!(
+                            self.check_row_filter(table_id, before),
+                            Some((_, RowFilterStatus::Incomplete))
+                        ) || self.resolved.get(&table_id).is_some_and(|t| {
+                            matches!(
+                                before.get(t.layout.id_index()),
+                                None | Some(RowValue::Omitted)
+                            )
+                        }) {
+                            return Err(
+                                self.incomplete_row_image_error(table_id, "UPDATE before-image")
+                            );
+                        }
+                    }
+                }
                 self.note_rows(table_id, rows.iter().flat_map(|(before, after)| [before, after]));
                 for (before, after) in &rows {
-                    let Some((engine_idx, after_excluded)) =
-                        self.check_row_excluded(table_id, after)
+                    let Some((engine_idx, after_status)) = self.check_row_filter(table_id, after)
                     else {
                         continue;
                     };
-                    let has_filter =
-                        self.resolved.get(&table_id).is_some_and(|t| t.reader.has_row_filter());
-                    let before_excluded =
-                        self.check_row_excluded(table_id, before).is_some_and(|(_, d)| d);
+                    let after_excluded = after_status == RowFilterStatus::Excluded;
+                    let before_excluded = matches!(
+                        self.check_row_filter(table_id, before),
+                        Some((_, RowFilterStatus::Excluded))
+                    );
                     let old_id = if before_excluded {
                         None
                     } else if has_filter {
@@ -773,7 +829,13 @@ impl MysqlCdcProcessor {
             BinlogEvent::DeleteRows { table_id, rows } => {
                 self.note_rows(table_id, rows.iter());
                 for row in &rows {
-                    if let Some((_, true)) = self.check_row_excluded(table_id, row) {
+                    // Only skip DELETE when every filter column was present in `present_bm` and
+                    // conclusively evaluated to excluded. When a filter column was omitted (e.g.,
+                    // key-only DELETE from `binlog_row_image=MINIMAL`), document-ID uniqueness
+                    // makes emitting `DocOp::Delete(id)` safe and prevents stale documents.
+                    if let Some((_, RowFilterStatus::Excluded)) =
+                        self.check_row_filter(table_id, row)
+                    {
                         continue;
                     }
                     match self.extract_engine_and_id(table_id, row) {
@@ -787,7 +849,7 @@ impl MysqlCdcProcessor {
                                 t.reader.has_row_filter()
                                     && !matches!(
                                         row.get(t.layout.id_index()),
-                                        None | Some(RowValue::Null)
+                                        None | Some(RowValue::Null | RowValue::Omitted)
                                     )
                             }) =>
                         {
@@ -1082,14 +1144,46 @@ impl MysqlCdcProcessor {
             })
             .collect();
         let layout = reader.layout(&format!("table {key}"), &have, true)?;
-        self.resolved
-            .insert(tm.table_id, ResolvedTable { engine_idx, reader: Arc::clone(reader), layout });
+        self.resolved.insert(
+            tm.table_id,
+            ResolvedTable { label: key, engine_idx, reader: Arc::clone(reader), layout },
+        );
         Ok(())
     }
 
-    fn check_row_excluded(&self, table_id: u64, row: &[RowValue]) -> Option<(usize, bool)> {
+    fn check_row_filter(
+        &self,
+        table_id: u64,
+        row: &[RowValue],
+    ) -> Option<(usize, RowFilterStatus)> {
         let t = self.resolved.get(&table_id)?;
-        Some((t.engine_idx, t.reader.is_excluded(&t.layout, |i| cell(row, i))))
+        if t.layout.filter_indices().any(|i| matches!(row.get(i), None | Some(RowValue::Omitted))) {
+            return Some((t.engine_idx, RowFilterStatus::Incomplete));
+        }
+        if t.reader.is_excluded(&t.layout, |i| cell(row, i)) {
+            Some((t.engine_idx, RowFilterStatus::Excluded))
+        } else {
+            Some((t.engine_idx, RowFilterStatus::Included))
+        }
+    }
+
+    fn has_omitted_mapped_column(&self, table_id: u64, row: &[RowValue]) -> bool {
+        self.resolved.get(&table_id).is_some_and(|t| {
+            t.layout.mapped_indices().any(|i| matches!(row.get(i), None | Some(RowValue::Omitted)))
+        })
+    }
+
+    fn incomplete_row_image_error(&self, table_id: u64, op: &str) -> io::Error {
+        let label = self
+            .resolved
+            .get(&table_id)
+            .map_or_else(|| format!("table_id={table_id}"), |t| t.label.clone());
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{label}: MySQL binlog {op} omitted required columns (binlog_row_image must be FULL for all writer sessions)"
+            ),
+        )
     }
 
     fn extract_engine_and_id(
@@ -2550,5 +2644,138 @@ mod tests {
                 "must not classify as missing table: {non_missing}"
             );
         }
+    }
+
+    #[test]
+    fn minimal_row_image_delete_removes_doc_and_partial_update_is_refused() {
+        use crate::binlog::{EVENT_DELETE_ROWS_V2, EVENT_UPDATE_ROWS_V2};
+
+        let dir =
+            std::env::temp_dir().join(format!("talon_mysql_minimal_img_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let schema: IndexSchema =
+            serde_json::from_str(r#"{"fields": {"title": "title", "tenant_id": "customer"}}"#)
+                .unwrap();
+        let engine = Arc::new(TalonEngine::create_empty(&dir, schema).unwrap());
+        let pred = RowPredicate::from_json(&serde_json::json!({"published": true})).unwrap();
+        let map = TableMapping {
+            schema: "app".into(),
+            table: "items".into(),
+            soft_delete_col: None,
+            row_predicate: Some(pred),
+        };
+        let mut proc =
+            MysqlCdcProcessor::new_multi(vec![(map, Arc::clone(&engine))], None).unwrap();
+        proc.apply_raw_event(&rotate_frame("mysql-bin.000001", 4, 0)).unwrap();
+        proc.apply_raw_event(&fde_crc32_frame()).unwrap();
+        let cols = ["id", "title", "status", "tenant_id", "published"];
+        proc.apply_raw_event(&table_map_frame(90, "app", "items", &cols, 200)).unwrap();
+
+        // Seed matching docs 1 and 2 via full-image INSERT.
+        proc.apply_raw_event(&write_rows_frame(
+            90,
+            &[encode_row(1, "Keep One", "active", 7, 1), encode_row(2, "Keep Two", "active", 7, 1)],
+            320,
+        ))
+        .unwrap();
+        assert_eq!(engine.get_doc(1).unwrap().unwrap().title, "Keep One");
+        assert_eq!(engine.get_doc(2).unwrap().unwrap().title, "Keep Two");
+        assert_eq!(proc.checkpoint().pos, 320);
+
+        // Build a key-only DELETE_ROWS_V2 for id=1 (`present_bm = 0b00001`: ONLY column 0 `id`
+        // is present; `published` is omitted from `present_bm`, NOT SQL NULL).
+        let delete_frame = |present_bm: u8, row_bytes: &[u8], next_pos: u32| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&90u64.to_le_bytes()[..6]);
+            p.extend_from_slice(&0u16.to_le_bytes()); // flags
+            p.extend_from_slice(&2u16.to_le_bytes()); // extra_data_len = 2 (no extra data)
+            p.push(5); // col_count = 5
+            p.push(present_bm);
+            p.extend_from_slice(row_bytes);
+            make_frame(EVENT_DELETE_ROWS_V2, 1_700_000_001, next_pos, &p, true)
+        };
+        let mut key_only_row = vec![0u8]; // 1-byte null_bm (1 present col, not null)
+        key_only_row.extend_from_slice(&1u32.to_le_bytes()); // id = 1
+        proc.apply_raw_event(&delete_frame(0b00001, &key_only_row, 400)).unwrap();
+        assert!(
+            engine.get_doc(1).unwrap().is_none(),
+            "key-only DELETE omitting predicate column must delete previously matching doc"
+        );
+        assert_eq!(proc.stats.deletes, 1);
+
+        // By contrast, a full-image DELETE whose present `published` column is 0 (excluded)
+        // skips emitting a delete.
+        let excluded_full_row = encode_row(2, "Excluded Row", "active", 7, 0);
+        proc.apply_raw_event(&delete_frame(0b11111, &excluded_full_row, 460)).unwrap();
+        assert_eq!(
+            engine.get_doc(2).unwrap().unwrap().title,
+            "Keep Two",
+            "full-image DELETE with conclusively excluded predicate column must skip delete"
+        );
+        assert_eq!(proc.stats.deletes, 1);
+        assert_eq!(proc.checkpoint().pos, 460);
+
+        // Helper for partial UPDATE_ROWS_V2 with explicit before/after present bitmaps.
+        let partial_update_frame = |bm_before: u8,
+                                    bm_after: u8,
+                                    before_bytes: &[u8],
+                                    after_bytes: &[u8],
+                                    next_pos: u32| {
+            let mut p = Vec::new();
+            p.extend_from_slice(&90u64.to_le_bytes()[..6]);
+            p.extend_from_slice(&0u16.to_le_bytes());
+            p.extend_from_slice(&2u16.to_le_bytes());
+            p.push(5); // col_count
+            p.push(bm_before);
+            p.push(bm_after);
+            p.extend_from_slice(before_bytes);
+            p.extend_from_slice(after_bytes);
+            make_frame(EVENT_UPDATE_ROWS_V2, 1_700_000_001, next_pos, &p, true)
+        };
+
+        // Case (b1): Partial UPDATE omitting `published` in after-image (`bm_after = 0b00011`,
+        // only id + title) MUST fail cleanly without advancing checkpoint or mutating doc 2.
+        let full_before = encode_row(2, "Keep Two", "active", 7, 1);
+        let mut partial_after = vec![0u8]; // 1-byte null_bm (2 present cols)
+        partial_after.extend_from_slice(&2u32.to_le_bytes());
+        let new_title = b"Partial Title";
+        partial_after.push(new_title.len() as u8);
+        partial_after.extend_from_slice(new_title);
+        let err_after = proc
+            .apply_raw_event(&partial_update_frame(
+                0b11111,
+                0b00011,
+                &full_before,
+                &partial_after,
+                520,
+            ))
+            .unwrap_err();
+        assert_eq!(err_after.kind(), io::ErrorKind::InvalidData);
+        assert!(err_after.to_string().contains("binlog_row_image"), "{err_after}");
+        assert_eq!(proc.checkpoint().pos, 460, "failed partial UPDATE must not advance checkpoint");
+        assert_eq!(engine.get_doc(2).unwrap().unwrap().title, "Keep Two");
+
+        // Case (b2): Partial UPDATE omitting `published` in before-image (`bm_before = 0b00001`,
+        // key-only before + full excluded after) MUST fail cleanly rather than treating omitted
+        // before-image as excluded and leaving doc 2 stale.
+        let mut key_only_before = vec![0u8];
+        key_only_before.extend_from_slice(&2u32.to_le_bytes());
+        let excluded_after = encode_row(2, "Keep Two", "active", 7, 0);
+        let err_before = proc
+            .apply_raw_event(&partial_update_frame(
+                0b00001,
+                0b11111,
+                &key_only_before,
+                &excluded_after,
+                580,
+            ))
+            .unwrap_err();
+        assert_eq!(err_before.kind(), io::ErrorKind::InvalidData);
+        assert!(err_before.to_string().contains("binlog_row_image"), "{err_before}");
+        assert_eq!(proc.checkpoint().pos, 460, "failed partial UPDATE must not advance checkpoint");
+        assert_eq!(engine.get_doc(2).unwrap().unwrap().title, "Keep Two");
+
+        drop((proc, engine));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -86,6 +86,9 @@ pub enum ChecksumAlg {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum RowValue {
+    /// Column was absent from the binlog event's `present_bm` (for example, from a writer session
+    /// still using `binlog_row_image=MINIMAL`), distinct from an explicit SQL `NULL`.
+    Omitted,
     Null,
     Int(i64),
     Uint(u64),
@@ -97,7 +100,7 @@ pub enum RowValue {
 impl RowValue {
     pub fn as_text(&self) -> Option<std::borrow::Cow<'_, str>> {
         match self {
-            Self::Null => None,
+            Self::Omitted | Self::Null => None,
             Self::Int(v) => Some(std::borrow::Cow::Owned(v.to_string())),
             Self::Uint(v) => Some(std::borrow::Cow::Owned(v.to_string())),
             Self::Float(v) => Some(std::borrow::Cow::Owned(v.to_string())),
@@ -948,7 +951,7 @@ fn decode_single_row(
     let mut p_idx = 0usize;
     for i in 0..col_count {
         if !bitmap_is_set(present_bm, i) {
-            vals.push(RowValue::Null);
+            vals.push(RowValue::Omitted);
             continue;
         }
         let is_null = bitmap_is_set(null_bm, p_idx);
