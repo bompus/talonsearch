@@ -1125,14 +1125,6 @@ mod system {
         with_heap(None, |heap| {
             let freed = leave_holes(heap);
             mi_on_thread_idle();
-            // Give-back may lag the idle call under load; poll until the deadline.
-            let start = std::time::Instant::now();
-            while count_resident(&freed) >= freed.len() / 3
-                && start.elapsed() < std::time::Duration::from_secs(30)
-            {
-                thread::sleep(std::time::Duration::from_millis(1));
-                thread::yield_now();
-            }
             assert!(
                 count_resident(&freed) < freed.len() / 3,
                 "{} of {} still resident",
@@ -1161,7 +1153,12 @@ mod system {
                 thread::yield_now();
             }
             mi_on_thread_idle_end();
-            assert!(count_resident(&freed) < freed.len() / 3);
+            assert!(
+                count_resident(&freed) < freed.len() / 3,
+                "{} of {} still resident",
+                count_resident(&freed),
+                freed.len()
+            );
         });
     }
 }
