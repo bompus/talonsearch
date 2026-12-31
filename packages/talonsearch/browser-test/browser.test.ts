@@ -839,6 +839,66 @@ describe.each(wanted)("%s", (name) => {
     expect(out.scoped).toEqual([1]);
   });
 
+  test("stores strict require_customer_filter kept indexes at IndexedDB version 2 to block older v1 workers", async () => {
+    const page = await tab();
+    const out = await page.evaluate(async () => {
+      const fields = { title: "title", shop: "customer" } as const;
+      const openVersion = (dbName: string, version?: number) =>
+        new Promise<{ ok: true; version: number } | { ok: false; name: string }>((resolve) => {
+          const req =
+            version === undefined ? indexedDB.open(dbName) : indexedDB.open(dbName, version);
+          req.onsuccess = () => {
+            const db = req.result;
+            const v = db.version;
+            db.close();
+            resolve({ ok: true, version: v });
+          };
+          req.onerror = () => {
+            resolve({ ok: false, name: req.error?.name ?? "Error" });
+          };
+        });
+
+      const strict = await window.T.openOrCreate("strict_v2", {
+        schema: { fields, require_customer_filter: true },
+      });
+      await strict.upsert([
+        { id: 1, title: "enamel mug", shop: 7 },
+        { id: 2, title: "ceramic mug", shop: 8 },
+      ]);
+      strict.close();
+
+      // 1. Strict kept index is stored at IndexedDB version 2.
+      const strictActual = await openVersion("talonsearch:strict_v2");
+      // 2. Older v1 worker calling indexedDB.open(dbName, 1) fails with VersionError without modifying anything.
+      const olderWorker = await openVersion("talonsearch:strict_v2", 1);
+
+      // 3. Reopening with the current worker still rejects an unscoped search and allows a scoped search.
+      const reopened = await window.T.openOrCreate("strict_v2");
+      const unscoped = await reopened.search("mug").then(() => "ok", String);
+      const scoped = (await reopened.search("mug", { filter: { shop: 7 } })).hits.map((h) => h.id);
+      reopened.close();
+      await window.T.deleteIndex("strict_v2");
+
+      // 4. Existing permissive kept index remains at IndexedDB version 1 and opens normally.
+      const permissive = await window.T.openOrCreate("perm_v1", { schema: { fields } });
+      await permissive.upsert({ id: 1, title: "enamel mug", shop: 7 });
+      permissive.close();
+      const permActual = await openVersion("talonsearch:perm_v1");
+      const permReopened = await window.T.openOrCreate("perm_v1");
+      const permHits = (await permReopened.search("mug")).hits.map((h) => h.id);
+      permReopened.close();
+      await window.T.deleteIndex("perm_v1");
+
+      return { strictActual, olderWorker, unscoped, scoped, permActual, permHits };
+    });
+    expect(out.strictActual).toEqual({ ok: true, version: 2 });
+    expect(out.olderWorker).toEqual({ ok: false, name: "VersionError" });
+    expect(out.unscoped).toContain("require_customer_filter");
+    expect(out.scoped).toEqual([1]);
+    expect(out.permActual).toEqual({ ok: true, version: 1 });
+    expect(out.permHits).toEqual([1]);
+  });
+
   test("complete checks past high-frequency non-completing stems in WASM", async () => {
     const page = await tab();
     const completions = await page.evaluate(async () => {

@@ -123,6 +123,7 @@ export class Kept {
 
 export class KeptDocs {
   readonly #name: string;
+  readonly #version: number;
   #db: IDBDatabase;
   /** The `id` of `About`. */
   readonly #id: string;
@@ -132,6 +133,7 @@ export class KeptDocs {
 
   private constructor(name: string, db: IDBDatabase, id: string, onGone: () => void) {
     this.#name = name;
+    this.#version = db.version;
     this.#id = id;
     this.#onGone = onGone;
     this.#db = this.#watch(db);
@@ -142,8 +144,9 @@ export class KeptDocs {
     name: string,
     schema: string,
     onGone: () => void,
+    strict = false,
   ): Promise<{ docs: KeptDocs; about: About }> {
-    const db = await openDatabase(name, (transaction) => {
+    const create = (transaction: IDBTransaction) => {
       const about: About = {
         id: `${Date.now()}-${Math.random()}`,
         schema,
@@ -152,7 +155,8 @@ export class KeptDocs {
       };
       transaction.db.createObjectStore("entries");
       transaction.db.createObjectStore("about").put(about, "index");
-    });
+    };
+    const db = await openKeptDatabase(name, strict, create);
     const about = await new Kept(db.transaction(STORES)).about();
     return { docs: new KeptDocs(name, db, about.id, onGone), about };
   }
@@ -169,7 +173,7 @@ export class KeptDocs {
       // A browser can close the connection by itself, for example while the page sleeps.
       this.#db.close();
       this.#db = this.#watch(
-        await openDatabase(this.#name, () => {
+        await openDatabase(this.#name, this.#version, () => {
           throw new Gone();
         }),
       );
@@ -215,18 +219,76 @@ export class KeptDocs {
 }
 
 const STORES = ["about", "entries"];
+const PLAIN_VERSION = 1;
+const STRICT_VERSION = 2;
+
+class NeedsStrictCreate extends Error {}
+class ExistingPlain extends Error {}
+
+function isVersionError(e: unknown): boolean {
+  return e instanceof DOMException && e.name === "VersionError";
+}
+
+/**
+ * Strict (`require_customer_filter: true`) indexes use IndexedDB version 2 so an older v1 worker
+ * fails immediately with `VersionError` instead of opening and downgrading `about.schema`.
+ * Existing permissive indexes remain at version 1 and are never upgraded in place.
+ */
+async function openKeptDatabase(
+  name: string,
+  strict: boolean,
+  create: (transaction: IDBTransaction) => void,
+): Promise<IDBDatabase> {
+  if (!strict) {
+    try {
+      return await openDatabase(name, PLAIN_VERSION, (tx) => create(tx));
+    } catch (e) {
+      if (!isVersionError(e)) {
+        throw e;
+      }
+      return openDatabase(name, STRICT_VERSION, () => {
+        throw new Gone();
+      });
+    }
+  }
+  try {
+    return await openDatabase(name, PLAIN_VERSION, () => {
+      throw new NeedsStrictCreate();
+    });
+  } catch (e) {
+    if (!(e instanceof NeedsStrictCreate) && !isVersionError(e)) {
+      throw e;
+    }
+  }
+  try {
+    return await openDatabase(name, STRICT_VERSION, (tx, oldVersion) => {
+      if (oldVersion !== 0) {
+        throw new ExistingPlain();
+      }
+      create(tx);
+    });
+  } catch (e) {
+    if (e instanceof ExistingPlain) {
+      return openDatabase(name, PLAIN_VERSION, () => {
+        throw new Gone();
+      });
+    }
+    throw e;
+  }
+}
 
 function openDatabase(
   name: string,
-  create: (transaction: IDBTransaction) => void,
+  version: number,
+  upgrade: (transaction: IDBTransaction, oldVersion: number) => void,
 ): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.open(databaseName(name), 1);
+    const request = indexedDB.open(databaseName(name), version);
     let refused: unknown;
-    request.onupgradeneeded = () => {
+    request.onupgradeneeded = (event) => {
       const transaction = request.transaction!;
       try {
-        create(transaction);
+        upgrade(transaction, event.oldVersion);
       } catch (e) {
         refused = e;
         transaction.abort();

@@ -133,9 +133,15 @@ class Index {
     if (typeof indexedDB === "undefined") {
       throw failure("storage_unavailable", "this browser has no IndexedDB here");
     }
-    const { docs, about } = await KeptDocs.open(name, this.#schema, () => {
-      this.#end(goneError(name));
-    }).catch((e: unknown) => {
+    const requestedStrict = parseSchemaObject(schema).require_customer_filter === true;
+    const { docs, about } = await KeptDocs.open(
+      name,
+      this.#schema,
+      () => {
+        this.#end(goneError(name));
+      },
+      requestedStrict,
+    ).catch((e: unknown) => {
       throw storageError(e, name);
     });
     this.#docs = docs;

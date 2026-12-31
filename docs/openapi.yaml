@@ -128,9 +128,9 @@ paths:
       description: |
         Searches 1 to 64 distinct loaded indexes together and merges hits into a single ranked
         response where each hit includes its `index` name. All named indexes must share identical
-        `fields`, `language`, and `synonyms` schemas, and matching `typed_words_first` unless the
-        request explicitly sets `"typed_words_first": false`. Query-string parameters are not
-        accepted; pass all parameters in the JSON body.
+        `fields`, `language`, `synonyms`, and `require_customer_filter` settings, and matching
+        `typed_words_first` unless the request explicitly sets `"typed_words_first": false`.
+        Query-string parameters are not accepted; pass all parameters in the JSON body.
       tags: [Multi-Index]
       requestBody:
         required: true
@@ -1764,6 +1764,10 @@ components:
           type: boolean
           default: false
           description: When `true`, rank documents containing the exact typed surface form ahead of stemmed variants.
+        require_customer_filter:
+          type: boolean
+          default: false
+          description: When `true`, every search, `searchIds`, and `complete` (including multi-index searches) must filter by the index's `customer` field. Requires a `customer` field in `fields`. Full-index syncs remain allowed; direct stored-document reads by ID remain unscoped.
 
     CreateIndexRequest:
       type: object
@@ -2393,8 +2397,9 @@ components:
         type: string
       description: |
         1 to 64 distinct names of loaded indexes to query together. All named indexes must share
-        identical `fields`, `language`, and `synonyms` schemas. For `POST /search`, they must also
-        share `typed_words_first` unless the search explicitly sets `"typed_words_first": false`.
+        identical `fields`, `language`, `synonyms`, and `require_customer_filter` settings. For
+        `POST /search`, they must also share `typed_words_first` unless the search explicitly sets
+        `"typed_words_first": false`.
 
     SearchRequestBody:
       allOf:
