@@ -433,6 +433,46 @@ pub fn is_index_file(name: &str) -> bool {
         || is_tombstone_name(whole)
 }
 
+/// Returns `true` when `dir` is a genuine TalonSearch index directory (valid `EngineManifest`
+/// in `manifest.json`, `state.shm` with TalonSearch's magic header, or `writer.lock` accompanied
+/// by a valid TalonSearch `schema.json` / `l0.wal` / active exclusive writer lock), avoiding
+/// false positives on unrelated PWA `manifest.json` or JSON Schema `schema.json` files.
+pub fn is_index_dir(dir: &Path) -> bool {
+    if let Ok(raw) = own_file::read_regular(&dir.join("manifest.json")) {
+        if EngineManifest::read(dir, &raw).is_ok()
+            && serde_json::from_slice::<serde_json::Value>(&raw)
+                .ok()
+                .and_then(|v| {
+                    v.as_object()
+                        .map(|o| o.contains_key("segments") && o.contains_key("next_seg_id"))
+                })
+                .unwrap_or(false)
+        {
+            return true;
+        }
+    }
+    if shm::has_magic(&dir.join("state.shm")) {
+        return true;
+    }
+    let lock_path = dir.join("writer.lock");
+    if fs::symlink_metadata(&lock_path).is_ok_and(|m| m.is_file()) {
+        if dir.join("l0.wal").exists() || dir.join(PRIVATE_SYNC_FILE).exists() {
+            return true;
+        }
+        if own_file::read_regular(&dir.join("schema.json"))
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<IndexSchema>(&raw).ok())
+            .is_some()
+        {
+            return true;
+        }
+        if File::open(&lock_path).is_ok_and(|f| f.try_lock_shared().is_err()) {
+            return true;
+        }
+    }
+    false
+}
+
 /// File inside `private/` recording the primary `(generation, wal_offset)` that the companion index
 /// has been synced up to. Any mismatch on reopen triggers a clean rebuild of `private/` from primary.
 pub(crate) const PRIVATE_SYNC_FILE: &str = "primary.sync";

@@ -9,6 +9,22 @@ use std::sync::atomic::{fence, AtomicBool, AtomicU64, Ordering};
 const SHM_MAGIC: u64 = 0x544C_5348_4D31_0001;
 const SHM_SIZE: usize = 64;
 
+/// Returns `true` when `path` is a regular file starting with TalonSearch's 8-byte `SHM_MAGIC`.
+pub(crate) fn has_magic(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 8 {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = [0u8; 8];
+    file.read_exact(&mut buf).is_ok() && u64::from_le_bytes(buf) == SHM_MAGIC
+}
+
 const OFF_GENERATION: usize = 8;
 const OFF_WAL_OFFSET: usize = 16;
 const OFF_WRITER_STATE: usize = 24;

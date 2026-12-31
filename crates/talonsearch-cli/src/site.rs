@@ -4132,9 +4132,11 @@ fn parse_markdown_blocks(body_md: &str) -> ParsedMarkdown {
             }
             RawMdBlock::Heading { level, text } => {
                 if md_html.is_active() {
-                    let out = md_html.process_line_parts(&text, true, &link_defs);
-                    emit_md_html_output(out, true, &mut blocks);
-                    md_html.abort_pending_tag(&mut blocks);
+                    let mut out = md_html.process_line_parts(&text, false, &link_defs);
+                    if let Some(literal) = md_html.take_aborted_pending_literal() {
+                        out.prose.push_str(&literal);
+                    }
+                    emit_md_html_output(out, false, &mut blocks);
                 } else {
                     let out = md_html.process_line_parts(&text, false, &link_defs);
                     let mut heading_text = out.prose;
@@ -5257,37 +5259,17 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
     a == b || a.starts_with(b) || b.starts_with(a)
 }
 
-fn is_existing_index_dir(dir: &Path) -> bool {
-    dir.join("manifest.json").exists()
-        || dir.join("writer.lock").exists()
-        || dir.join("state.shm").exists()
-        || dir.join("schema.json").exists()
-}
-
-/// Returns `true` for any filename owned by TalonSearch's daemon, CLI operations, or core index
-/// storage (metadata, locks, staging/recovery directories, backup/restore/rebuild work dirs, and
-/// CDC checkpoints/markers).
+/// Returns `true` for any filename owned by TalonSearch's daemon or CLI operations (alias
+/// metadata, locks, staging/recovery directories, backup/restore/rebuild work dirs, and CDC
+/// checkpoints/markers). Core index files (`manifest.json`, `schema.json`, `state.shm`, `l0.wal*`,
+/// `writer.lock`, segments, `private/`) are refused when targeting inside a genuine TalonSearch
+/// index directory via [`talonsearch_core::is_index_dir`], avoiding false positives on unrelated
+/// PWA `manifest.json` or project `schema.json` files.
 fn is_reserved_destination_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     if matches!(
         lower.as_str(),
-        ".lock"
-            | "aliases.json"
-            | "aliases.json.tmp"
-            | "aliases.lock"
-            | "aliases.coord.lock"
-            | "manifest.json"
-            | "manifest.json.tmp"
-            | "schema.json"
-            | "schema.json.tmp"
-            | "state.shm"
-            | "writer.lock"
-            | "l0.wal"
-            | "l0.wal.tmp"
-            | "l0.wal.locked.tmp"
-            | "l0.wal.again.tmp"
-            | "primary.sync"
-            | "primary.sync.tmp"
+        ".lock" | "aliases.json" | "aliases.json.tmp" | "aliases.lock" | "aliases.coord.lock"
     ) {
         return true;
     }
@@ -5334,7 +5316,7 @@ fn refuse_reserved_destination(path: &Path) -> io::Result<()> {
     let Some(name) = abs.file_name().and_then(|s| s.to_str()) else {
         return Ok(());
     };
-    let index_managed = abs.parent().is_some_and(is_existing_index_dir)
+    let index_managed = abs.parent().is_some_and(talonsearch_core::is_index_dir)
         && (talonsearch_core::is_index_file(name)
             || talonsearch_core::is_index_file(&name.to_ascii_lowercase()));
     if is_reserved_destination_name(name) || index_managed {
@@ -5404,7 +5386,7 @@ fn refuse_missing_ancestor_collisions(path: &Path) -> io::Result<()> {
                     ),
                 ));
             }
-            if is_existing_index_dir(cur) {
+            if talonsearch_core::is_index_dir(cur) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!(
@@ -8241,7 +8223,7 @@ Visible
             data.join(".products.next"),
             data.join(".aliases-coord.lock"),
             data.join(".talonsearchd.lock"),
-            data.join("state.shm"),
+            data.join("aliases.lock"),
         ] {
             let err = run(&SiteOptions {
                 site_dir: site.clone(),
@@ -8558,6 +8540,74 @@ Visible
         let res = eng.search_parsed("@code first_alpha_fn", 10).unwrap();
         assert_eq!(res.total_hits, 1);
         drop(eng);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn skipped_html_heading_respects_markdown_code_spans_and_excludes_draft() {
+        let md =
+            "<div hidden>\n\n## Example `</div>` draft\n\n</div>\n\n## Visible\nPublic copy.\n";
+        let docs = extract_markdown(md, "/skip-hdr", "skip-hdr", true);
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].section, "Visible");
+        assert_eq!(docs[0].url, "/skip-hdr#visible");
+        assert_eq!(docs[0].body, "Public copy.");
+        assert!(!docs[0].title.contains("draft"));
+        assert!(!docs[0].section.contains("draft"));
+        assert!(!docs[0].body.contains("draft"));
+        assert!(!docs[0].code.contains("draft"));
+    }
+
+    #[test]
+    fn allows_exports_under_pwa_manifest_json_and_project_schema_json() {
+        let root = temp_dir("pwa_and_schema");
+        let public = root.join("public");
+        fs::create_dir_all(&public).unwrap();
+        fs::write(
+            public.join("manifest.json"),
+            r#"{"name":"My Site","short_name":"Site","display":"standalone"}"#,
+        )
+        .unwrap();
+        fs::write(public.join("index.html"), "<title>Home</title><p>Hello PWA</p>").unwrap();
+
+        // Exporting NDJSON into a PWA `public/` directory containing a web app `manifest.json`
+        // must succeed because `public/` is not a TalonSearch index directory.
+        let pwa_ndjson = public.join("search.ndjson");
+        run(&SiteOptions {
+            site_dir: public.clone(),
+            out_dir: None,
+            base_url: None,
+            exclude: vec![],
+            language: StemmerMode::English,
+            sections: true,
+            ndjson: Some(pwa_ndjson.display().to_string()),
+            json: false,
+        })
+        .unwrap();
+        assert!(pwa_ndjson.exists());
+        assert!(fs::read_to_string(&pwa_ndjson).unwrap().contains("Hello PWA"));
+
+        // Building an index under a project directory containing an ordinary `schema.json`
+        // must also succeed.
+        fs::write(
+            root.join("schema.json"),
+            r#"{"$schema":"https://json-schema.org/draft/2020-12/schema","type":"object"}"#,
+        )
+        .unwrap();
+        let site_index = root.join("site-index");
+        run(&SiteOptions {
+            site_dir: public,
+            out_dir: Some(site_index.clone()),
+            base_url: None,
+            exclude: vec![],
+            language: StemmerMode::English,
+            sections: true,
+            ndjson: None,
+            json: false,
+        })
+        .unwrap();
+        assert!(talonsearch_core::is_index_dir(&site_index));
+
         let _ = fs::remove_dir_all(&root);
     }
 }
