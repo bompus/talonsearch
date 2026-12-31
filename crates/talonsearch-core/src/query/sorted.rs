@@ -44,6 +44,14 @@ impl Only {
     pub(super) const fn in_memory(&self) -> L0Exclude<'_> {
         L0Exclude::AllBut(&self.slots)
     }
+
+    /// Total number of candidate documents allowed by this `Only` subset.
+    pub(super) fn len(&self) -> usize {
+        self.segments
+            .iter()
+            .map(|bm| bm.len() as usize)
+            .fold(self.slots.len(), usize::saturating_add)
+    }
 }
 
 /// A hit with the values that it is sorted by, and the number of its index.

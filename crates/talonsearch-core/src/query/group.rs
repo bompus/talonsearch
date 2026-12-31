@@ -1651,10 +1651,12 @@ mod tests {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let eng = TalonEngine::create_empty(&dir, schema_cap()).unwrap();
+        let eng = TalonEngine::create_empty(&dir.join("a"), schema_cap()).unwrap();
         // Segment has > `MOST_GROUP_CANDIDATES` total docs so `SegmentScores::if_smaller_capped`
         // declines whole-segment arrays, while 100 matching docs carry 80 distinct `pfx*` terms
         // and 40+40 distinct `ia*`/`ib*` infix-AND terms (> `GROUPED_READER_BATCH` = 16 and > 64).
+        // All matching docs share `priority: 1` so `sort: ["priority"]` triggers relevance
+        // tie-breaking, and ids 91..=100 have repeated title terms so they lead their groups.
         let filler_docs = (MOST_GROUP_CANDIDATES + 100) as u64;
         let matching_docs = 100u64;
         let mut docs = Vec::with_capacity((filler_docs + matching_docs) as usize);
@@ -1662,11 +1664,12 @@ mod tests {
             let pfx = format!("pfx{:02}", i % 80);
             let ia = format!("xzia{:02}q", i % 40);
             let ib = format!("wzib{:02}r", i % 40);
+            let title = if i >= 90 { format!("{pfx} {pfx} {pfx} {ia}") } else { ia.clone() };
             docs.push(json!({
                 "id": i + 1,
                 "page_url": format!("/grp/{}", i % 10),
-                "priority": i + 1,
-                "title": format!("{pfx} {ia}"),
+                "priority": 1,
+                "title": title,
                 "body": format!("{pfx} {ia} {ib}")
             }));
         }
@@ -1768,6 +1771,194 @@ mod tests {
             crate::query::scorers::open_readers_high_water(),
             batch
         );
+
+        // 5. Single-index tied `sort: ["priority"]` wide prefix (with `explain: true` so both
+        //    tie-breaking and explanation rescoring exercise `rank_only_budgeted`).
+        let tied_sort_req = parse(json!({
+            "query": { "kind": "prefix", "prefix": "pfx", "prefer_exact": false },
+            "sort": ["priority"],
+            "explain": true,
+            "group_by": { "field": "page_url", "limit": 2 },
+            "limit": 20
+        }));
+        crate::query::scorers::reset_open_readers_high_water();
+        crate::query::scorers::reset_segment_scores_high_water();
+        let resp = eng.search(&tied_sort_req).unwrap();
+        assert_eq!(resp.total_hits, 10);
+        assert!(resp.groups.as_deref().unwrap().iter().all(|g| g.group_total == 10));
+        // Repeated title matches (`id` 91..=100) must be promoted to lead each tied group.
+        assert!(
+            resp.hits.iter().all(|h| (91..=100).contains(&h.id)),
+            "expected ids 91..=100 as leads, got {:?}",
+            resp.hits.iter().map(|h| h.id).collect::<Vec<_>>()
+        );
+        assert_eq!(crate::query::scorers::segment_scores_high_water(), 0);
+        assert!(
+            crate::query::scorers::open_readers_high_water() <= batch,
+            "single-index tied sorted prefix opened {} readers > batch {}",
+            crate::query::scorers::open_readers_high_water(),
+            batch
+        );
+
+        // 6. Multi-index tied `sort: ["priority"]` wide prefix (with `explain: true`): second
+        //    index also carries > 64 `pfx*` terms on a large segment and stronger title matches
+        //    for `/grp/0..=9` so multi-index `by_relevance` tie-breaking promotes index `b` leads.
+        let eng_b = TalonEngine::create_empty(&dir.join("b"), schema_cap()).unwrap();
+        let mut docs_b = Vec::with_capacity((filler_docs + 80) as usize);
+        for i in 0..80u64 {
+            let pfx = format!("pfx{i:02}");
+            let title =
+                if i < 10 { format!("{pfx} {pfx} {pfx} {pfx} {pfx} {pfx}") } else { String::new() };
+            docs_b.push(json!({
+                "id": 50_000 + i + 1,
+                "page_url": format!("/grp/{}", i % 10),
+                "priority": 1,
+                "title": title,
+                "body": pfx
+            }));
+        }
+        for i in 0..filler_docs {
+            let id = 60_000 + i + 1;
+            docs_b.push(json!({
+                "id": id,
+                "page_url": format!("/filler_b/{}", i % 10),
+                "priority": id,
+                "title": "filler",
+                "body": "filler"
+            }));
+        }
+        let raw_b = serde_json::to_vec(&docs_b).unwrap();
+        eng_b.upsert(eng_b.mapper().parse_docs(&raw_b).unwrap()).unwrap();
+        eng_b.flush_l0(1).unwrap();
+        assert!(eng_b.snap.load().segments()[0].meta.doc_count as usize > MOST_GROUP_CANDIDATES);
+
+        let multi = SeveralIndexes::new(vec![("a", &eng), ("b", &eng_b)]).unwrap();
+        crate::query::scorers::reset_open_readers_high_water();
+        crate::query::scorers::reset_segment_scores_high_water();
+        let resp = multi.search(&tied_sort_req).unwrap();
+        assert_eq!(resp.total_hits, 10);
+        assert!(resp.groups.as_deref().unwrap().iter().all(|g| g.group_total == 18));
+        // Index `b` ids 50_001..=50_010 have 6x title matches and must lead all 10 groups.
+        assert!(
+            resp.hits
+                .iter()
+                .all(|h| h.index.as_deref() == Some("b") && (50_001..=50_010).contains(&h.id)),
+            "expected index b leads 50001..=50010, got {:?}",
+            resp.hits.iter().map(|h| (&h.index, h.id)).collect::<Vec<_>>()
+        );
+        assert_eq!(crate::query::scorers::segment_scores_high_water(), 0);
+        assert!(
+            crate::query::scorers::open_readers_high_water() <= batch,
+            "multi-index tied sorted prefix opened {} readers > batch {}",
+            crate::query::scorers::open_readers_high_water(),
+            batch
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn warm_roaring_selective_grouped_ties_never_build_sort_runs() {
+        let dir = std::env::temp_dir().join(format!(
+            "talon_group_warm_no_sort_runs_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let schema: IndexSchema = serde_json::from_value(json!({
+            "fields": {
+                "id": "id",
+                "title": "title",
+                "body": "text",
+                "customer": "customer"
+            }
+        }))
+        .unwrap();
+
+        // Two indexes, each with 600 distinct customers per segment; only 4 docs per index match
+        // `"rare_tied"` (all with identical scores so multi-index `merge_best` invokes
+        // `canonical_key_with`).
+        for (name, id_base) in [("warm_a", 1u64), ("warm_b", 10_001u64)] {
+            let eng = TalonEngine::create_empty(&dir.join(name), schema.clone()).unwrap();
+            let docs: Vec<Value> = (0..600u64)
+                .map(|i| {
+                    let customer = if i < 4 { (i % 2) + 1 } else { 1_000 + i };
+                    let text = if i < 4 { "rare_tied" } else { "filler" };
+                    json!({
+                        "id": id_base + i,
+                        "customer": customer,
+                        "title": text,
+                        "body": text
+                    })
+                })
+                .collect();
+            let raw = serde_json::to_vec(&docs).unwrap();
+            eng.upsert(eng.mapper().parse_docs(&raw).unwrap()).unwrap();
+            eng.flush_l0(1).unwrap();
+        }
+
+        let eng_a = TalonEngine::open(&dir.join("warm_a")).unwrap();
+        let eng_b = TalonEngine::open(&dir.join("warm_b")).unwrap();
+        let multi = SeveralIndexes::new(vec![("a", &eng_a), ("b", &eng_b)]).unwrap();
+
+        // Pre-warm `roaring_lazy` on each index via a single-index customer-filtered search (which
+        // loads `roaring.bin` without running multi-index tie-breaking or initializing `sort_runs`).
+        let warmup = serde_json::from_value::<SearchBody>(json!({
+            "q": "filler",
+            "filter": { "customer": 1_010 },
+            "limit": 5
+        }))
+        .unwrap()
+        .into_search_request(eng_a.mapper())
+        .unwrap();
+        assert_eq!(eng_a.search(&warmup).unwrap().total_hits, 1);
+        assert_eq!(eng_b.search(&warmup).unwrap().total_hits, 1);
+        for eng in [&eng_a, &eng_b] {
+            for seg in eng.snap.load().segments() {
+                assert!(seg.roaring_if_loaded().is_some(), "roaring_lazy should be warm");
+                assert!(!seg.sort_runs_initialized(), "sort_runs must start uninitialized");
+            }
+        }
+
+        // Tied selective grouped search across the pre-warmed indexes: must return exact canonical
+        // tie order AND leave `sort_runs` uninitialized (`None`) on every segment.
+        let req = serde_json::from_value::<SearchBody>(json!({
+            "q": "rare_tied",
+            "group_by": { "field": "customer", "limit": 4 },
+            "limit": 10
+        }))
+        .unwrap()
+        .into_search_request(eng_a.mapper())
+        .unwrap();
+        let resp = multi.search(&req).unwrap();
+        assert_eq!(resp.total_hits, 2);
+        let groups = resp.groups.as_deref().unwrap();
+        assert_eq!(groups.len(), 2);
+        // Customer 1 ranks ahead of customer 2 by canonical key `(tenant, place, ext_id)`;
+        // within customer 1, id 1 (idx a) < id 3 (idx a) < id 10001 (idx b) < id 10003 (idx b).
+        assert_eq!(resp.hits[0].index.as_deref(), Some("a"));
+        assert_eq!(resp.hits[0].id, 1);
+        assert_eq!(groups[0].group_total, 4);
+        assert_eq!(
+            groups[0].group_hits.iter().map(|h| (h.index.as_deref(), h.id)).collect::<Vec<_>>(),
+            vec![(Some("a"), 3), (Some("b"), 10_001), (Some("b"), 10_003)]
+        );
+        assert_eq!(resp.hits[1].index.as_deref(), Some("a"));
+        assert_eq!(resp.hits[1].id, 2);
+        assert_eq!(groups[1].group_total, 4);
+        assert_eq!(
+            groups[1].group_hits.iter().map(|h| (h.index.as_deref(), h.id)).collect::<Vec<_>>(),
+            vec![(Some("a"), 4), (Some("b"), 10_002), (Some("b"), 10_004)]
+        );
+        for eng in [&eng_a, &eng_b] {
+            for seg in eng.snap.load().segments() {
+                assert!(
+                    !seg.sort_runs_initialized(),
+                    "selective grouped tie on warm roaring must not build SortRuns"
+                );
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

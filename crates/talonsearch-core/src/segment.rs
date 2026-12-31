@@ -4068,21 +4068,22 @@ impl MmapSegment {
     }
 
     /// Where a document goes among those with equal scores. The documents from there up to the number that
-    /// comes with it differ only in their ID. When `allow_cold_roaring` is `false`, cold segments
-    /// use cached runs or stored documents without decoding `roaring.bin`.
+    /// comes with it differ only in their ID. When `allow_build_runs` is `false`, segments reuse
+    /// already-initialized `sort_runs` or read stored documents directly without building `SortRuns`
+    /// or decoding cold `roaring.bin`.
     pub(crate) fn canonical_key_with(
         &self,
         internal_doc: u32,
-        allow_cold_roaring: bool,
+        allow_build_runs: bool,
     ) -> (CanonicalKey, u32) {
         let docs = self.meta.doc_count;
         let runs = match (self.sort_runs.get(), self.roaring_lazy.get()) {
             (Some(runs), _) => runs.as_ref(),
+            (None, _) if !allow_build_runs => None,
             (None, Some(maps)) => {
                 let new = || SortRuns::new(maps, self.own_order(), docs);
                 self.sort_runs.get_or_init(new).as_ref()
             }
-            (None, None) if !allow_cold_roaring => None,
             (None, None) if self.keys_unpacked.fetch_add(1, Ordering::Relaxed) < KEYS_UNPACKED => {
                 None
             }
@@ -4136,6 +4137,12 @@ impl MmapSegment {
     #[inline]
     pub(crate) fn has_sort_runs(&self) -> bool {
         matches!(self.sort_runs.get(), Some(Some(_)))
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn sort_runs_initialized(&self) -> bool {
+        self.sort_runs.get().is_some()
     }
 
     /// Returns the `tenant_id` of `internal_doc` without allocating per-customer lookup tables:
