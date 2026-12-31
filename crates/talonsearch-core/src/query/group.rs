@@ -92,46 +92,123 @@ impl Seen<'_> {
     }
 }
 
+/// Request-wide cap on retained `(start, end, tenant_id)` runs across all segments (~768 KiB in
+/// release, ~12 KiB in unit tests).
 #[cfg(not(target_family = "wasm"))]
-enum CustomerRuns {
+const MAX_CUSTOMER_RUNS: usize = if cfg!(test) { 1_024 } else { 65_536 };
+/// Segments with at most this many distinct customers build `Runs` immediately on first hit.
+#[cfg(not(target_family = "wasm"))]
+const SMALL_CUSTOMER_SEG: usize = 64;
+/// Higher-cardinality segments only upgrade to `Runs` (while within `remaining_customer_runs`)
+/// after this many matched hits land in the segment, so selective queries never allocate
+/// O(`tenants.len()`) tables.
+#[cfg(not(target_family = "wasm"))]
+const BUILD_CUSTOMER_RUNS_AFTER: u32 = 32;
+
+#[cfg(all(test, not(target_family = "wasm")))]
+thread_local! {
+    static LAST_CUSTOMER_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(not(target_family = "wasm"))]
+enum CustomerLookup {
+    Unloaded,
     One(u32),
+    /// Sparse hits in a high-cardinality segment: resolve directly until enough hits arrive.
+    Sparse(u32),
+    /// Exceeded the request-wide run budget (or segment already caches `SortRuns`); resolve directly.
+    Direct,
     /// Contiguous `(start, end_inclusive, tenant_id)` runs sorted by `start`.
     Runs(Vec<(u32, u32, u32)>),
 }
 
 #[cfg(not(target_family = "wasm"))]
-impl CustomerRuns {
-    fn build(seg: &MmapSegment, ticks: &Ticks<'_>) -> Self {
-        let tenants = &seg.roaring().tenants;
-        if tenants.is_empty() {
-            return Self::One(0);
-        }
-        if tenants.len() == 1 {
-            let (&t, _) = tenants.iter().next().unwrap();
-            return Self::One(t);
+impl CustomerLookup {
+    fn try_build_runs(
+        tenants: &KeyedMap<u32, roaring::RoaringBitmap>,
+        remaining_runs: &mut usize,
+        ticks: &Ticks<'_>,
+    ) -> Option<Vec<(u32, u32, u32)>> {
+        let budget = *remaining_runs;
+        if tenants.len() > budget {
+            return None;
         }
         let mut runs = Vec::with_capacity(tenants.len());
         for (&tenant, bm) in tenants {
             let mut it = bm.iter();
             while let Some(range) = it.next_range() {
                 ticks.tick(1);
+                if runs.len() >= budget {
+                    return None;
+                }
                 runs.push((*range.start(), *range.end(), tenant));
             }
         }
         runs.sort_unstable_by_key(|&(start, _, _)| start);
-        Self::Runs(runs)
+        *remaining_runs = budget.saturating_sub(runs.len());
+        Some(runs)
     }
 
     #[inline]
-    fn get(&self, doc: u32) -> u32 {
+    fn find_in_runs(runs: &[(u32, u32, u32)], doc: u32) -> u32 {
+        let idx = runs.partition_point(|&(start, _, _)| start <= doc);
+        idx.checked_sub(1)
+            .and_then(|i| runs.get(i))
+            .filter(|&&(_, end, _)| doc <= end)
+            .map_or(0, |&(_, _, t)| t)
+    }
+
+    fn resolve(
+        &mut self,
+        seg: &MmapSegment,
+        doc: u32,
+        remaining_runs: &mut usize,
+        ticks: &Ticks<'_>,
+    ) -> u32 {
         match self {
             Self::One(t) => *t,
-            Self::Runs(runs) => {
-                let idx = runs.partition_point(|&(start, _, _)| start <= doc);
-                idx.checked_sub(1)
-                    .and_then(|i| runs.get(i))
-                    .filter(|&&(_, end, _)| doc <= end)
-                    .map_or(0, |&(_, _, t)| t)
+            Self::Runs(runs) => Self::find_in_runs(runs, doc),
+            Self::Direct => seg.customer_of_internal_id(doc, ticks),
+            Self::Sparse(hits) => {
+                *hits += 1;
+                if *hits >= BUILD_CUSTOMER_RUNS_AFTER {
+                    let tenants = &seg.roaring().tenants;
+                    if let Some(runs) = Self::try_build_runs(tenants, remaining_runs, ticks) {
+                        let tenant = Self::find_in_runs(&runs, doc);
+                        *self = Self::Runs(runs);
+                        return tenant;
+                    }
+                    *self = Self::Direct;
+                }
+                seg.customer_of_internal_id(doc, ticks)
+            }
+            Self::Unloaded => {
+                if seg.has_sort_runs() {
+                    *self = Self::Direct;
+                    return seg.customer_of_internal_id(doc, ticks);
+                }
+                let tenants = &seg.roaring().tenants;
+                if tenants.is_empty() {
+                    *self = Self::One(0);
+                    return 0;
+                }
+                if tenants.len() == 1 {
+                    let (&t, _) = tenants.iter().next().unwrap();
+                    *self = Self::One(t);
+                    return t;
+                }
+                if tenants.len() <= SMALL_CUSTOMER_SEG {
+                    if let Some(runs) = Self::try_build_runs(tenants, remaining_runs, ticks) {
+                        let tenant = Self::find_in_runs(&runs, doc);
+                        *self = Self::Runs(runs);
+                        return tenant;
+                    }
+                    *self = Self::Direct;
+                    return seg.customer_of_internal_id(doc, ticks);
+                }
+                *self =
+                    if tenants.len() > *remaining_runs { Self::Direct } else { Self::Sparse(1) };
+                seg.customer_of_internal_id(doc, ticks)
             }
         }
     }
@@ -151,13 +228,15 @@ struct GroupResolver<'a> {
     #[cfg(not(target_family = "wasm"))]
     own_readers: Vec<Vec<OwnSlot<'a>>>,
     #[cfg(not(target_family = "wasm"))]
-    customer_runs: Vec<Vec<Option<CustomerRuns>>>,
+    customer_lookups: Vec<Vec<CustomerLookup>>,
+    #[cfg(not(target_family = "wasm"))]
+    remaining_customer_runs: usize,
 }
 
 impl<'a> GroupResolver<'a> {
     fn new(parts: &'a [Part<'a>], field: &'a GroupField, ticks: Ticks<'a>) -> Self {
         #[cfg(not(target_family = "wasm"))]
-        let (own_readers, customer_runs) = match field {
+        let (own_readers, customer_lookups) = match field {
             GroupField::Own(_, _) => (
                 parts
                     .iter()
@@ -167,7 +246,10 @@ impl<'a> GroupResolver<'a> {
             ),
             GroupField::Customer(_) => (
                 Vec::new(),
-                parts.iter().map(|p| (0..p.segments.len()).map(|_| None).collect()).collect(),
+                parts
+                    .iter()
+                    .map(|p| (0..p.segments.len()).map(|_| CustomerLookup::Unloaded).collect())
+                    .collect(),
             ),
         };
         Self {
@@ -177,7 +259,9 @@ impl<'a> GroupResolver<'a> {
             #[cfg(not(target_family = "wasm"))]
             own_readers,
             #[cfg(not(target_family = "wasm"))]
-            customer_runs,
+            customer_lookups,
+            #[cfg(not(target_family = "wasm"))]
+            remaining_customer_runs: MAX_CUSTOMER_RUNS,
         }
     }
 
@@ -226,10 +310,14 @@ impl<'a> GroupResolver<'a> {
         #[cfg(not(target_family = "wasm"))]
         match self.field {
             GroupField::Customer(_) => {
-                let runs = self.customer_runs[part_idx][hit.seg_idx].get_or_insert_with(|| {
-                    CustomerRuns::build(&self.parts[part_idx].segments[hit.seg_idx], &self.ticks)
-                });
-                state.push_customer(part_idx, hit, runs.get(hit.internal_doc));
+                let seg = &self.parts[part_idx].segments[hit.seg_idx];
+                let tenant = self.customer_lookups[part_idx][hit.seg_idx].resolve(
+                    seg,
+                    hit.internal_doc,
+                    &mut self.remaining_customer_runs,
+                    &self.ticks,
+                );
+                state.push_customer(part_idx, hit, tenant);
                 Ok(())
             }
             GroupField::Own(name, kind) => {
@@ -434,6 +522,9 @@ impl<'a> Collapser<'a> {
     }
 
     pub(super) fn finish(self) -> Collapsed {
+        #[cfg(all(test, not(target_family = "wasm")))]
+        LAST_CUSTOMER_RUNS
+            .set(MAX_CUSTOMER_RUNS.saturating_sub(self.resolver.remaining_customer_runs));
         Collapsed { hits: self.state.groups, total_groups: self.state.total_groups as u64 }
     }
 }
@@ -831,6 +922,99 @@ mod tests {
         let err = eng.first_hits_in(state, base_req, Some(0)).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("paged hit iterators"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn customer_group_lookup_bounds_retained_runs_for_sparse_and_dense_queries() {
+        let dir = std::env::temp_dir().join(format!(
+            "talon_group_cust_runs_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let schema: IndexSchema = serde_json::from_value(json!({
+            "fields": {
+                "id": "id",
+                "title": "title",
+                "body": "text",
+                "customer": "customer"
+            }
+        }))
+        .unwrap();
+
+        // 4 flushed segments, each with 600 distinct customers (2,400 total > MAX_CUSTOMER_RUNS=1024).
+        let eng = TalonEngine::create_empty(&dir.join("high"), schema.clone()).unwrap();
+        for seg in 0..4u64 {
+            let docs: Vec<Value> = (0..600u64)
+                .map(|i| {
+                    let id = seg * 1_000 + i + 1;
+                    let customer = if i == 0 { 42 } else { 10_000 + seg * 1_000 + i };
+                    let text = if i == 0 { "needle common" } else { "common" };
+                    json!({ "id": id, "customer": customer, "title": text, "body": text })
+                })
+                .collect();
+            let raw = serde_json::to_vec(&docs).unwrap();
+            eng.upsert(eng.mapper().parse_docs(&raw).unwrap()).unwrap();
+            eng.flush_l0(1).unwrap();
+        }
+        let parse = |e: &TalonEngine, body: Value| {
+            serde_json::from_value::<SearchBody>(body)
+                .unwrap()
+                .into_search_request(e.mapper())
+                .unwrap()
+        };
+
+        // Selective query (1 hit per segment out of 600 customers/segment): 0 runs retained!
+        let sparse_req = parse(
+            &eng,
+            json!({ "q": "needle", "group_by": { "field": "customer", "limit": 5 }, "limit": 10 }),
+        );
+        let sparse = eng.search(&sparse_req).unwrap();
+        assert_eq!(sparse.total_hits, 1);
+        assert_eq!(sparse.groups.as_deref().unwrap()[0].group_total, 4);
+        assert_eq!(sparse.groups.as_deref().unwrap()[0].group_hits.len(), 3);
+        assert_eq!(
+            super::LAST_CUSTOMER_RUNS.get(),
+            0,
+            "selective query must not retain per-customer runs for nonmatching customers"
+        );
+
+        // Dense query (all 2,400 docs across 2,397 distinct customers): retained runs strictly
+        // capped at MAX_CUSTOMER_RUNS across all segments while results remain exact.
+        let dense_req = parse(
+            &eng,
+            json!({ "q": "common", "group_by": { "field": "customer", "limit": 2 }, "limit": 10 }),
+        );
+        let dense = eng.search(&dense_req).unwrap();
+        assert_eq!(dense.total_hits, 2_397);
+        assert!(
+            super::LAST_CUSTOMER_RUNS.get() <= super::MAX_CUSTOMER_RUNS,
+            "retained runs {} exceeded cap {}",
+            super::LAST_CUSTOMER_RUNS.get(),
+            super::MAX_CUSTOMER_RUNS
+        );
+
+        // Dense small-tenant segment (16 customers, 320 docs): uses compact Runs table (<= 16 runs).
+        let eng_small = TalonEngine::create_empty(&dir.join("small"), schema).unwrap();
+        let small_docs: Vec<Value> = (1..=320u64)
+            .map(|id| {
+                json!({ "id": id, "customer": (id % 16) + 1, "title": "common", "body": "common" })
+            })
+            .collect();
+        let raw = serde_json::to_vec(&small_docs).unwrap();
+        eng_small.upsert(eng_small.mapper().parse_docs(&raw).unwrap()).unwrap();
+        eng_small.flush_l0(1).unwrap();
+        let small_req = parse(
+            &eng_small,
+            json!({ "q": "common", "group_by": { "field": "customer", "limit": 2 }, "limit": 20 }),
+        );
+        let small = eng_small.search(&small_req).unwrap();
+        assert_eq!(small.total_hits, 16);
+        assert_eq!(small.groups.as_deref().unwrap()[0].group_total, 20);
+        assert!(super::LAST_CUSTOMER_RUNS.get() <= 16);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

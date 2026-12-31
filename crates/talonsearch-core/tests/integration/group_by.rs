@@ -711,3 +711,60 @@ fn group_by_long_l0_text_keys_respect_memory_budget() {
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     assert!(talonsearch_core::is_search_too_large(&err), "unexpected error: {err}");
 }
+
+/// Selective and dense `group_by` on a `customer` field across multiple high-cardinality segments
+/// returns exact distinct-customer totals and group membership without allocating O(tenants)
+/// lookup tables for nonmatching customers.
+#[test]
+fn group_by_customer_sparse_and_dense_across_high_cardinality_segments() {
+    let dir = TempDir::of("group_by", "customer_high_card", false);
+    let engine = TalonEngine::create_empty(&dir.0, schema_docs()).unwrap();
+
+    // 4 flushed segments, each with 400 distinct customers (1,600 total), plus 2 rare matches per
+    // segment (8 matched docs across 4 distinct customers: 1001..=1004).
+    for seg in 0..4u64 {
+        let mut docs = Vec::with_capacity(400);
+        for i in 0..400u64 {
+            let id = seg * 1_000 + i + 1;
+            let customer = if i < 2 { 1001 + (seg + i) % 4 } else { 10_000 + seg * 1_000 + i };
+            let title = if i < 2 { "rare_target common" } else { "common" };
+            docs.push(json!({
+                "id": id,
+                "customer": customer,
+                "priority": id,
+                "title": title,
+                "body": title
+            }));
+        }
+        seed_docs(&engine, Value::Array(docs));
+        engine.flush_l0(1).unwrap();
+    }
+
+    // Selective query: only 2 matches per segment out of 400 distinct customers per segment.
+    let sparse = search_json(
+        &engine,
+        json!({
+            "q": "rare_target",
+            "group_by": { "field": "customer", "limit": 3 },
+            "limit": 10
+        }),
+    );
+    assert_eq!(sparse["total_hits"], 4);
+    assert_eq!(sparse["hits"].as_array().unwrap().len(), 4);
+    for hit in sparse["hits"].as_array().unwrap() {
+        assert_eq!(hit["group_total"], 2);
+        assert_eq!(hit["group_hits"].as_array().unwrap().len(), 1);
+    }
+
+    // Dense query across all 1,600 docs (1,596 distinct customers: 4 shared + 4 * 398 unique).
+    let dense = search_json(
+        &engine,
+        json!({
+            "q": "common",
+            "group_by": { "field": "customer", "limit": 2 },
+            "limit": 10
+        }),
+    );
+    assert_eq!(dense["total_hits"], 1_596);
+    assert_eq!(dense["hits"].as_array().unwrap().len(), 10);
+}
