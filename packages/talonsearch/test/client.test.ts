@@ -805,14 +805,45 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
       previous: "articles",
     });
     expect((await httpUds.search("live", "lantern")).hits[0]?.id).toBe(99);
-    // Sync started through an alias stays pinned to the canonical physical index across a swap.
-    const syncRows = async function* () {
-      yield { id: 99, title: "Lantern Guide", body: "Solar lantern." };
-      await http.setAlias("live", "articles");
-      yield { id: 100, title: "Camp Stove", body: "Portable stove." };
-    };
-    const syncReport = await http.sync("live", syncRows());
-    expect(syncReport).toEqual({ written: 1, unchanged: 1, deleted: 0 });
+    // Sync started through an alias stays on `/indexes/<alias>/...` for begin, batch, and commit
+    // (compatible with reverse proxies scoped to the alias) while remaining pinned to the
+    // originating physical index across a mid-sync alias swap.
+    const proxyPaths: string[] = [];
+    const proxy = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        proxyPaths.push(`${req.method} ${url.pathname}`);
+        if (!url.pathname.startsWith("/indexes/live/sync")) {
+          return new Response(
+            JSON.stringify({ ok: false, code: "forbidden", error: "alias-only proxy" }),
+            { status: 403, headers: { "content-type": "application/json" } },
+          );
+        }
+        return fetch(`http://127.0.0.1:${httpPort}${url.pathname}${url.search}`, {
+          method: req.method,
+          headers: req.headers,
+          body: req.method === "GET" || req.method === "HEAD" ? undefined : await req.arrayBuffer(),
+        });
+      },
+    });
+    try {
+      const proxied = new TalonHttpClient({ baseUrl: `http://127.0.0.1:${proxy.port}` });
+      const syncRows = async function* () {
+        yield { id: 99, title: "Lantern Guide", body: "Solar lantern." };
+        await http.setAlias("live", "articles");
+        yield { id: 100, title: "Camp Stove", body: "Portable stove." };
+      };
+      const syncReport = await proxied.sync("live", syncRows());
+      expect(syncReport).toEqual({ written: 1, unchanged: 1, deleted: 0 });
+      expect(proxyPaths.length).toBeGreaterThanOrEqual(3);
+      for (const entry of proxyPaths) {
+        expect(entry).toMatch(/^(POST|DELETE) \/indexes\/live\/sync(\/|$)/);
+      }
+    } finally {
+      await proxy.stop(true);
+    }
     expect((await http.stats("articles_v2")).documents).toBe(2);
     expect(await http.getDoc("articles", 100)).toBeNull();
     expect((await http.deleteAlias("live")).ok).toBe(true);

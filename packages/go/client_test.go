@@ -10,6 +10,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	neturl "net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +19,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -327,8 +330,32 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 	if aliasRes, err := uds.Search(ctx, "live", "lantern", nil); err != nil || len(aliasRes.Hits) != 1 || aliasRes.Hits[0].ID != 99 {
 		t.Fatalf("Search via alias v2 unexpected: %+v err=%v", aliasRes, err)
 	}
-	// Sync started via alias stays pinned to canonical physical index across a swap.
-	sess, err := tcp.BeginSync(ctx, "live", nil)
+	// Sync started via alias stays exclusively on `/indexes/<alias>/...` (alias-scoped reverse
+	// proxy) while remaining pinned to the originating physical index across a mid-sync swap.
+	upstream, err := neturl.Parse(url)
+	if err != nil {
+		t.Fatalf("parse url: %v", err)
+	}
+	rp := httputil.NewSingleHostReverseProxy(upstream)
+	var proxyMu sync.Mutex
+	var proxyPaths []string
+	proxySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyMu.Lock()
+		proxyPaths = append(proxyPaths, r.Method+" "+r.URL.Path)
+		proxyMu.Unlock()
+		if !strings.HasPrefix(r.URL.Path, "/indexes/live/sync") {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = w.Write([]byte(`{"ok":false,"code":"forbidden","error":"alias-only proxy"}`))
+			return
+		}
+		rp.ServeHTTP(w, r)
+	}))
+	defer proxySrv.Close()
+	proxied := NewTalonHttpClient(proxySrv.URL)
+	defer proxied.Close()
+
+	sess, err := proxied.BeginSync(ctx, "live", nil)
 	if err != nil {
 		t.Fatalf("BeginSync via alias failed: %v", err)
 	}
@@ -343,6 +370,17 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 	}
 	if rep, err := sess.Commit(ctx, false); err != nil || rep.Written != 1 || rep.Unchanged != 1 || rep.Deleted != 0 {
 		t.Fatalf("Sync Commit after alias swap unexpected: %+v err=%v", rep, err)
+	}
+	proxyMu.Lock()
+	gotPaths := append([]string(nil), proxyPaths...)
+	proxyMu.Unlock()
+	if len(gotPaths) != 4 {
+		t.Fatalf("expected 4 alias-scoped sync requests, got %v", gotPaths)
+	}
+	for _, entry := range gotPaths {
+		if !strings.HasPrefix(entry, "POST /indexes/live/sync") {
+			t.Fatalf("expected alias-only sync route, got %q", entry)
+		}
 	}
 	if doc100, err := tcp.GetDoc(ctx, "articles", 100); err != nil || doc100 != nil {
 		t.Fatalf("expected articles untouched by v2 sync, got %+v err=%v", doc100, err)

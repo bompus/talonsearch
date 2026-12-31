@@ -812,15 +812,92 @@ try {
     $swapped = $http->setAlias('live', 'articles_v2');
     assertTrue($swapped === ['ok' => true, 'alias' => 'live', 'index' => 'articles_v2', 'previous' => 'articles'], 'setAlias swap');
     assertTrue($uds->search('live', 'lantern')['hits'][0]['id'] === 99, 'search through alias v2');
-    $swapMidSync = static function () use ($http): Generator {
-        yield ['id' => 99, 'title' => 'Solar Lantern'];
-        $http->setAlias('live', 'articles');
-        yield ['id' => 100, 'title' => 'Camp Stove'];
-    };
-    assertTrue(
-        $http->sync('live', $swapMidSync()) === ['written' => 1, 'unchanged' => 1, 'deleted' => 0],
-        'sync stays pinned to canonical index across alias swap',
+    // Alias-only reverse proxy: verify PHP keeps begin, batch, and commit on `/indexes/live/sync...`
+    // while the server keeps the sync session pinned to `articles_v2` across a mid-sync alias swap.
+    $probeSock = stream_socket_server('tcp://127.0.0.1:0', $errno, $errstr);
+    assertTrue($probeSock !== false, "allocate proxy port: {$errstr}");
+    $proxyAddr = stream_socket_get_name($probeSock, false);
+    fclose($probeSock);
+    assertTrue(is_string($proxyAddr) && $proxyAddr !== '', 'proxy address');
+    $proxyLog = $tmpDir . '/proxy_paths.log';
+    $proxyRouter = $tmpDir . '/proxy_router.php';
+    file_put_contents($proxyRouter, <<<'PHP'
+<?php
+$log = getenv('PROXY_LOG');
+$upstream = getenv('PROXY_UPSTREAM');
+$method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
+$uri = $_SERVER['REQUEST_URI'] ?? '/';
+file_put_contents($log, $method . ' ' . $uri . "\n", FILE_APPEND);
+if (!str_starts_with($uri, '/indexes/live/sync')) {
+    http_response_code(403);
+    header('Content-Type: application/json');
+    echo '{"ok":false,"code":"forbidden","error":"alias-only proxy"}';
+    return;
+}
+$body = file_get_contents('php://input');
+$ch = curl_init($upstream . $uri);
+curl_setopt($ch, CURLOPT_CUSTOMREQUEST, $method);
+curl_setopt($ch, CURLOPT_RETURNTRANSFER, true);
+if ($body !== false && $body !== '') {
+    curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
+    curl_setopt($ch, CURLOPT_HTTPHEADER, ['Content-Type: application/json']);
+}
+$resp = curl_exec($ch);
+$status = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+curl_close($ch);
+http_response_code($status ?: 502);
+header('Content-Type: application/json');
+echo $resp === false ? '{"ok":false,"code":"proxy_error","error":"upstream failed"}' : $resp;
+PHP);
+    $proxyEnv = array_merge($_ENV, getenv(), ['PROXY_LOG' => $proxyLog, 'PROXY_UPSTREAM' => $url]);
+    $proxyProc = proc_open(
+        [PHP_BINARY, '-S', $proxyAddr, $proxyRouter],
+        [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+        $proxyPipes,
+        null,
+        $proxyEnv,
     );
+    assertTrue(is_resource($proxyProc), 'spawn PHP alias proxy');
+    try {
+        $ready = false;
+        for ($i = 0; $i < 100; $i++) {
+            $conn = @fsockopen('127.0.0.1', (int) explode(':', $proxyAddr)[1], $e1, $e2, 0.05);
+            if (is_resource($conn)) {
+                fclose($conn);
+                $ready = true;
+                break;
+            }
+            usleep(20_000);
+        }
+        assertTrue($ready, 'PHP alias proxy ready');
+        $proxied = new TalonHttpClient('http://' . $proxyAddr);
+        $swapMidSync = static function () use ($http): Generator {
+            yield ['id' => 99, 'title' => 'Solar Lantern'];
+            $http->setAlias('live', 'articles');
+            yield ['id' => 100, 'title' => 'Camp Stove'];
+        };
+        assertTrue(
+            $proxied->sync('live', $swapMidSync()) === ['written' => 1, 'unchanged' => 1, 'deleted' => 0],
+            'sync stays on alias URL and pinned to canonical index across alias swap',
+        );
+        $proxied->close();
+        $proxyPaths = file($proxyLog, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: [];
+        assertTrue(count($proxyPaths) >= 3, 'PHP alias proxy saw begin/batch/commit');
+        foreach ($proxyPaths as $entry) {
+            assertTrue(
+                preg_match('~^(POST|DELETE) /indexes/live/sync(/|$)~', $entry) === 1,
+                "expected alias-only sync route, got {$entry}",
+            );
+        }
+    } finally {
+        proc_terminate($proxyProc);
+        foreach ($proxyPipes as $p) {
+            if (is_resource($p)) {
+                fclose($p);
+            }
+        }
+        proc_close($proxyProc);
+    }
     assertTrue($http->stats('articles_v2')['documents'] === 2 && $http->getDoc('articles', 100) === null, 'sync landed on v2 only');
     assertTrue(($http->deleteAlias('live')['ok'] ?? false) === true, 'deleteAlias');
     assertTrue($http->listAliases() === [], 'listAliases empty after delete');

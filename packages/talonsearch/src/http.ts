@@ -594,14 +594,10 @@ export class TalonHttpClient {
     opts: SyncOptions<L> = {},
   ): Promise<SyncReport> {
     const base = `/indexes/${encodeURIComponent(index)}/sync`;
-    const { sync_id, index: target } = await this.requestJson<{ sync_id: string; index?: string }>(
-      "POST",
-      base,
-      {
-        filter: syncFilter(opts),
-      },
-    );
-    const route = `/indexes/${encodeURIComponent(target ?? index)}/sync/${sync_id}`;
+    const { sync_id } = await this.requestJson<{ sync_id: string; index?: string }>("POST", base, {
+      filter: syncFilter(opts),
+    });
+    const route = `${base}/${sync_id}`;
     try {
       await sendBatches(docs, (batch) => this.requestRaw("POST", route, batch));
       const { written, unchanged, deleted } = await this.requestJson<SyncReport>(

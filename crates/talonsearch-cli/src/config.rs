@@ -404,6 +404,7 @@ impl Config {
                 if !names_in(&dir)?.is_empty() {
                     return Err(self.two(idx));
                 }
+                talonsearchd::check_alias_collision(&self.data_dir, &idx.name)?;
                 if dir.exists() {
                     fs::remove_dir(&dir)?;
                 }
@@ -927,6 +928,23 @@ mod tests {
             assert!(!cfg.dir_of(prod).exists());
             assert_eq!(fs::read_to_string(&aliases_path).unwrap(), persisted);
         }
+
+        // 3. `Config::recover` and `Config::built` also refuse to restore `.products.previous`
+        // over a published alias, leaving `products/` absent while preserving both `.previous`
+        // and `aliases.json`.
+        let prev = cfg.previous_of(prod);
+        let _ = fs::remove_dir_all(&prev);
+        drop(TalonEngine::create_empty(&prev, prod.schema.clone()).unwrap());
+        let err = cfg.recover(prod).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+        assert!(!cfg.dir_of(prod).exists());
+        assert!(prev.join("manifest.json").exists());
+        assert_eq!(fs::read_to_string(&aliases_path).unwrap(), persisted);
+        let err = cfg.built(prod).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+        assert!(!cfg.dir_of(prod).exists());
+        assert!(prev.join("manifest.json").exists());
+        assert_eq!(fs::read_to_string(&aliases_path).unwrap(), persisted);
 
         fs::remove_dir_all(&root).unwrap();
     }

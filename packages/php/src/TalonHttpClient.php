@@ -323,8 +323,7 @@ final class TalonHttpClient
     {
         $body = json_encode(['filter' => (object) $filter], JSON_THROW_ON_ERROR);
         $started = $this->requestJson('POST', self::route($index, 'sync'), $body);
-        $target = is_string($started['index'] ?? null) && $started['index'] !== '' ? $started['index'] : $index;
-        $route = self::route($target, 'sync/' . $started['sync_id']);
+        $route = self::route($index, 'sync/' . $started['sync_id']);
         try {
             foreach (JsonBatches::of($docs) as $json) {
                 $this->requestJson('POST', $route, $json);
