@@ -782,17 +782,19 @@ pub(super) fn resolve_filter_cached(
         seg.put_cached_filter(filter.clone(), entry.clone());
         return Some(entry);
     }
-    let bm = build_filter_bitmap(seg, filter, ticks)?;
-    let entry = if bm.is_empty() {
-        CachedFilter::Empty
-    } else if let (Some(lo), Some(hi)) = (bm.min(), bm.max()) {
-        if u64::from(hi - lo) + 1 == bm.len() {
-            CachedFilter::Range(lo, hi)
-        } else {
-            CachedFilter::Bitmap(Arc::new(bm.into_owned()))
+    let entry = match build_filter_bitmap(seg, filter, ticks) {
+        None => {
+            let last = seg.meta.doc_count.checked_sub(1)?;
+            CachedFilter::Range(0, last)
         }
-    } else {
-        CachedFilter::Empty
+        Some(bm) if bm.is_empty() => CachedFilter::Empty,
+        Some(bm) => match (bm.min(), bm.max()) {
+            (Some(lo), Some(hi)) if u64::from(hi - lo) + 1 == bm.len() => {
+                CachedFilter::Range(lo, hi)
+            }
+            (Some(_), Some(_)) => CachedFilter::Bitmap(Arc::new(bm.into_owned())),
+            _ => CachedFilter::Empty,
+        },
     };
     seg.put_cached_filter(filter.clone(), entry.clone());
     Some(entry)
@@ -1753,12 +1755,42 @@ mod tests {
 
         // Unscoped OR with full-segment cached Range short-circuits immediately.
         let mut or_full = FilterSpec::default();
-        or_full.push_any_group(vec![b_all, b_bitmap]);
+        or_full.push_any_group(vec![b_all.clone(), b_bitmap]);
         BRANCH_EVALS.set(0);
         own::segment::reset_looks();
         let res = build_filter_bitmap(seg, &or_full, &ticks);
         assert!(res.is_none(), "full-segment cached Range should resolve as match-all");
         assert_eq!(BRANCH_EVALS.get(), 1);
+        assert_eq!(own::segment::looks(), 0);
+
+        // Warm only the second branch (full-segment Range), put an uncached own-field branch
+        // first, and call `resolve_filter_cached` twice on the enclosing OR. The enclosing OR must
+        // be cached as `Range(0, 999)` so the second call adds 0 branch evaluations and 0 scans.
+        let b_uncached =
+            engine.mapper().read_filter(serde_json::json!({ "n": { "min": 25 } })).unwrap();
+        assert!(seg.get_cached_filter(&b_uncached).is_none());
+        let mut or_second_warm = FilterSpec::default();
+        or_second_warm.push_any_group(vec![b_uncached, b_all]);
+        BRANCH_EVALS.set(0);
+        own::segment::reset_looks();
+        assert!(matches!(
+            resolve_filter_cached(seg, &or_second_warm, &ticks),
+            Some(CachedFilter::Range(0, 999))
+        ));
+        assert_eq!(BRANCH_EVALS.get(), 2);
+        assert!(own::segment::looks() > 0);
+
+        BRANCH_EVALS.set(0);
+        own::segment::reset_looks();
+        assert!(matches!(
+            resolve_filter_cached(seg, &or_second_warm, &ticks),
+            Some(CachedFilter::Range(0, 999))
+        ));
+        assert_eq!(
+            BRANCH_EVALS.get(),
+            0,
+            "second resolve_filter_cached call must hit cache with zero branch evaluations"
+        );
         assert_eq!(own::segment::looks(), 0);
 
         drop((snap, engine));
