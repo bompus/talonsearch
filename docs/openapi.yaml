@@ -730,7 +730,13 @@ paths:
     delete:
       operationId: deleteDocuments
       summary: Batch delete documents by ID
-      description: 'Accepts `{ "ids": [...] }` or a bare JSON array of document IDs.'
+      description: |
+        Accepts `{ "ids": [...] }` or a bare JSON array of document IDs.
+
+        `count` in the response is the number of ID references accepted in the request (including
+        missing and repeated IDs), not the number of live documents removed: deleting one existing
+        ID and then retrying the same request returns `count: 1` on both calls while removing the
+        document once.
       tags: [Documents]
       requestBody:
         required: true
@@ -740,7 +746,7 @@ paths:
               $ref: "#/components/schemas/IdsBatchRequest"
       responses:
         "200":
-          description: Number of documents deleted.
+          description: Number of ID references accepted in the delete batch (including missing and repeated IDs).
           content:
             application/json:
               schema:
