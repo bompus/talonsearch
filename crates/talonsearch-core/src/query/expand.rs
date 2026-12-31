@@ -826,21 +826,29 @@ pub(super) fn has_prefix_match(
         {
             return true;
         }
-        let prepared_filter =
-            (!part_filter.is_empty()).then(|| super::filter::PreparedFilter::new(&part_filter));
+        let filter_empty = part_filter.is_empty();
+        let filter_flags = if filter_empty {
+            super::filter::FilterFlags::PLAIN
+        } else {
+            super::filter::FilterFlags::of(&part_filter)
+        };
         for (seg, ts) in part.segments.iter().zip(part.tombstones) {
             if u64::from(seg.meta.doc_count) <= ts.len() {
                 continue;
             }
-            let cf = match prepared_filter {
-                None => None,
-                Some(pf) => {
-                    let resolved = super::filter::resolve_prepared_filter_cached(seg, pf, &ticks);
-                    if matches!(resolved, Some(CachedFilter::Empty)) {
-                        continue;
-                    }
-                    resolved
+            let cf = if filter_empty {
+                None
+            } else {
+                let resolved = super::filter::resolve_filter_with_flags(
+                    seg,
+                    &part_filter,
+                    filter_flags,
+                    &ticks,
+                );
+                if matches!(resolved, Some(CachedFilter::Empty)) {
+                    continue;
                 }
+                resolved
             };
             for stem in &exact_stems {
                 if seg.dict().lookup_term(stem).is_some_and(|(tid, meta)| {

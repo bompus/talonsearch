@@ -43,22 +43,32 @@ pub(super) fn doc_range(docs: std::ops::Range<u32>) -> RoaringBitmap {
     all
 }
 
-/// Borrowed `FilterSpec` with once-per-query sortedness and cacheability flags for `id_filter`
-/// slices so multi-segment L1 queries never rescan `ids.is_sorted()` on every disjoint segment.
+/// Once-per-query sortedness and cacheability flags for `id_filter` slices so multi-segment L1
+/// queries never rescan `ids.is_sorted()` on every disjoint segment.
 #[derive(Clone, Copy)]
-pub(super) struct PreparedFilter<'a> {
-    filter: &'a FilterSpec,
+pub(super) struct FilterFlags {
     ids_sorted: bool,
     cacheable: bool,
 }
 
-impl<'a> PreparedFilter<'a> {
-    pub(super) fn new(filter: &'a FilterSpec) -> Self {
+impl FilterFlags {
+    pub(super) const PLAIN: Self = Self { ids_sorted: true, cacheable: true };
+
+    #[inline]
+    pub(super) fn of(filter: &FilterSpec) -> Self {
+        if filter.id_filter.is_none() && filter.any.is_none() {
+            return Self::PLAIN;
+        }
+        Self::of_slow(filter)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn of_slow(filter: &FilterSpec) -> Self {
         if !filter.has_ids() {
-            return Self { filter, ids_sorted: true, cacheable: true };
+            return Self::PLAIN;
         }
         Self {
-            filter,
             ids_sorted: filter.ids_are_sorted(),
             cacheable: filter.id_filter_len() <= FILTER_CACHE_MAX_ID_ENTRIES,
         }
@@ -1077,25 +1087,34 @@ pub(super) fn resolve_filter_cached(
     if filter.is_empty() {
         return None;
     }
-    resolve_prepared_filter_cached(seg, PreparedFilter::new(filter), ticks)
+    resolve_filter_with_flags(seg, filter, FilterFlags::of(filter), ticks)
 }
 
-/// Same as [`resolve_filter_cached`] using a once-per-query [`PreparedFilter`].
-pub(super) fn resolve_prepared_filter_cached(
+/// Same as [`resolve_filter_cached`] using once-per-query [`FilterFlags`].
+/// Caller must have already verified `!filter.is_empty()`.
+#[inline]
+pub(super) fn resolve_filter_with_flags(
     seg: &MmapSegment,
-    prepared: PreparedFilter<'_>,
+    filter: &FilterSpec,
+    flags: FilterFlags,
     ticks: &Ticks<'_>,
 ) -> Option<CachedFilter> {
-    let filter = prepared.filter;
-    if filter.is_empty() {
-        return None;
-    }
-    if prepared.cacheable {
+    if flags.cacheable {
         if let Some(hit) = seg.get_cached_filter(filter) {
             return Some(hit);
         }
     }
-    if let Some(excl) = build_pure_exclusion_bitmap(seg, filter, prepared.ids_sorted, ticks) {
+    resolve_filter_uncached(seg, filter, flags, ticks)
+}
+
+#[inline(never)]
+fn resolve_filter_uncached(
+    seg: &MmapSegment,
+    filter: &FilterSpec,
+    flags: FilterFlags,
+    ticks: &Ticks<'_>,
+) -> Option<CachedFilter> {
+    if let Some(excl) = build_pure_exclusion_bitmap(seg, filter, flags.ids_sorted, ticks) {
         if excl.is_empty() {
             return None;
         }
@@ -1104,12 +1123,12 @@ pub(super) fn resolve_prepared_filter_cached(
         } else {
             CachedFilter::Exclude(Arc::new(excl))
         };
-        if prepared.cacheable {
+        if flags.cacheable {
             seg.put_cached_filter(filter.clone(), entry.clone());
         }
         return Some(entry);
     }
-    let entry = match build_filter_bitmap(seg, filter, prepared.ids_sorted, ticks) {
+    let entry = match build_filter_bitmap(seg, filter, flags.ids_sorted, ticks) {
         None => {
             let last = seg.meta.doc_count.checked_sub(1)?;
             CachedFilter::Range(0, last)
@@ -1123,7 +1142,7 @@ pub(super) fn resolve_prepared_filter_cached(
             _ => CachedFilter::Empty,
         },
     };
-    if prepared.cacheable {
+    if flags.cacheable {
         seg.put_cached_filter(filter.clone(), entry.clone());
     }
     Some(entry)

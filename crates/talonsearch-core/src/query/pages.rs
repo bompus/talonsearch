@@ -2,7 +2,7 @@
 //! each page.
 
 use super::cursor::InternalHit;
-use super::filter::{resolve_prepared_filter_cached, top_k_by_ext_id, PreparedFilter};
+use super::filter::{resolve_filter_with_flags, top_k_by_ext_id, FilterFlags};
 use super::near::{self, Found};
 use super::plan::has_score;
 use super::sorted::{read_scores, scored, unsorted};
@@ -461,9 +461,15 @@ impl ById {
                 sources.push((seg_idx, first, source));
             }
         };
-        let prepared_filter = PreparedFilter::new(&req.filter);
+        let filter_empty = req.filter.is_empty();
+        let filter_flags =
+            if filter_empty { FilterFlags::PLAIN } else { FilterFlags::of(&req.filter) };
         for (i, (seg, dead)) in snap.segments.iter().zip(&snap.tombstones).enumerate() {
-            let filter = resolve_prepared_filter_cached(seg, prepared_filter, ticks);
+            let filter = if filter_empty {
+                None
+            } else {
+                resolve_filter_with_flags(seg, &req.filter, filter_flags, ticks)
+            };
             let few = seg.meta.doc_count / 8;
             let live = |d: &u32| !dead.contains(*d) && is_after(seg.external_id(*d));
             let sorted = |docs: &mut dyn Iterator<Item = u32>, most: usize| {

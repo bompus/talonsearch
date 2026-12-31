@@ -346,6 +346,8 @@ impl PlaceSet {
 
 /// Pre-resolved local slots for a `FilterSpec::id_filter` against one `L0Part`.
 enum ResolvedIds {
+    /// No ID restriction applies in this table (e.g. empty `exclude_ids` or none live here).
+    All,
     /// Positive `ids` matched zero live slots in this table.
     Empty,
     /// Positive `ids` matched these sorted unique live slots (non-empty).
@@ -358,6 +360,7 @@ impl ResolvedIds {
     #[inline]
     fn allows(&self, place: u32) -> bool {
         match self {
+            Self::All => true,
             Self::Empty => false,
             Self::Include { places, lookup } => match lookup {
                 Some(bits) => bits.contains(place),
@@ -372,7 +375,7 @@ impl ResolvedIds {
         match self {
             Self::Empty => Some(&[]),
             Self::Include { places, .. } => Some(places),
-            Self::Exclude(_) => None,
+            Self::All | Self::Exclude(_) => None,
         }
     }
 }
@@ -397,20 +400,16 @@ fn resolve_id_places(part: &L0Part<'_>, ids: &[u64], ticks: &Ticks<'_>) -> Vec<u
 }
 
 #[inline(never)]
-fn resolve_ids(
-    part: &L0Part<'_>,
-    idf: &crate::doc::IdFilter,
-    ticks: &Ticks<'_>,
-) -> Option<Box<ResolvedIds>> {
+fn resolve_ids(part: &L0Part<'_>, idf: &crate::doc::IdFilter, ticks: &Ticks<'_>) -> ResolvedIds {
     #[cfg(test)]
     ID_FILTER_RESOLVES.with(|c| c.set(c.get() + 1));
     if let Some(ref ids) = idf.ids {
         if ids.is_empty() || part.seen_live == 0 {
-            return Some(Box::new(ResolvedIds::Empty));
+            return ResolvedIds::Empty;
         }
         let mut places = resolve_id_places(part, ids, ticks);
         if places.is_empty() {
-            return Some(Box::new(ResolvedIds::Empty));
+            return ResolvedIds::Empty;
         }
         if let Some(ref ex_ids) = idf.exclude_ids {
             if !ex_ids.is_empty() {
@@ -424,36 +423,36 @@ fn resolve_ids(
                         !excl.contains(p)
                     });
                     if places.is_empty() {
-                        return Some(Box::new(ResolvedIds::Empty));
+                        return ResolvedIds::Empty;
                     }
                 }
             }
         }
         let lookup = PlaceBits::from_sorted(&places, ticks);
-        return Some(Box::new(ResolvedIds::Include { places, lookup }));
+        return ResolvedIds::Include { places, lookup };
     }
     if let Some(ref ex_ids) = idf.exclude_ids {
         if !ex_ids.is_empty() && part.seen_live > 0 {
             let ex_places = resolve_id_places(part, ex_ids, ticks);
             if !ex_places.is_empty() {
-                return Some(Box::new(ResolvedIds::Exclude(PlaceSet::from_sorted(
-                    ex_places, ticks,
-                ))));
+                return ResolvedIds::Exclude(PlaceSet::from_sorted(ex_places, ticks));
             }
         }
     }
-    None
+    ResolvedIds::All
 }
 
 /// A filter as one table reads it.
 pub(crate) struct TableFilter<'a> {
     /// `None` when it allows every document.
     filter: Option<&'a FilterSpec>,
-    /// Whether it has conditions that neither `allows`, `ids`, nor `own` has.
+    /// Whether it has built-in conditions beyond `tenant_id` (including `id_filter`).
     has_more: bool,
+    /// Whether it has built-in conditions beyond `tenant_id` and `id_filter`.
+    has_built_in: bool,
     /// Pre-resolved `filter.id_filter` for this `L0Part`, populated lazily on first use so
     /// searches with no matching posting candidates perform zero ID lookups.
-    ids: std::cell::OnceCell<Option<Box<ResolvedIds>>>,
+    ids: std::cell::OnceCell<Box<ResolvedIds>>,
     own: Vec<(usize, Check)>,
     #[expect(
         clippy::box_collection,
@@ -471,6 +470,7 @@ impl<'a> TableFilter<'a> {
             return Self {
                 filter: None,
                 has_more: false,
+                has_built_in: false,
                 ids: std::cell::OnceCell::new(),
                 own: Vec::new(),
                 any: None,
@@ -484,11 +484,13 @@ impl<'a> TableFilter<'a> {
         } else {
             None
         };
-        let has_more = !filter.has_only_customer_ids_and_own_local();
+        let has_more = !filter.has_only_customer_and_own_local();
+        let has_built_in = !filter.has_only_customer_ids_and_own_local();
         let steps = filter.steps();
         Self {
             filter: Some(filter),
             has_more,
+            has_built_in,
             ids: std::cell::OnceCell::new(),
             own,
             any,
@@ -502,16 +504,13 @@ impl<'a> TableFilter<'a> {
     #[inline]
     pub(crate) fn included_places(&self, part: &L0Part<'_>) -> Option<&[u32]> {
         let idf = self.filter?.id_filter.as_deref()?;
-        self.ids
-            .get_or_init(|| resolve_ids(part, idf, self.ticks))
-            .as_deref()
-            .and_then(ResolvedIds::included_places)
+        self.ids.get_or_init(|| Box::new(resolve_ids(part, idf, self.ticks))).included_places()
     }
 
     /// Whether a top-level positive `ids` filter already resolved to zero live slots in this table.
     #[inline]
     fn is_resolved_empty(&self) -> bool {
-        matches!(self.ids.get(), Some(Some(resolved)) if matches!(**resolved, ResolvedIds::Empty))
+        matches!(self.ids.get(), Some(resolved) if matches!(**resolved, ResolvedIds::Empty))
     }
 
     /// Whether it allows the document at a place in the table it was made for.
@@ -532,12 +531,7 @@ impl<'a> TableFilter<'a> {
         if self.steps > 1 {
             self.ticks.tick(self.steps);
         }
-        if let Some(idf) = filter.id_filter.as_deref() {
-            if !self.allows_id(part, idf, place) {
-                return false;
-            }
-        }
-        (!self.has_more || filter.matches_built_in_without_ids(&part.docs[place as usize].doc))
+        (!self.has_more || self.passes_more(filter, part, place))
             && part.own.passes(place, &self.own)
             && self
                 .any
@@ -546,11 +540,14 @@ impl<'a> TableFilter<'a> {
     }
 
     #[inline(never)]
-    fn allows_id(&self, part: &L0Part<'_>, idf: &crate::doc::IdFilter, place: u32) -> bool {
-        self.ids
-            .get_or_init(|| resolve_ids(part, idf, self.ticks))
-            .as_deref()
-            .is_none_or(|ids| ids.allows(place))
+    fn passes_more(&self, filter: &FilterSpec, part: &L0Part<'_>, place: u32) -> bool {
+        if let Some(idf) = filter.id_filter.as_deref() {
+            if !self.ids.get_or_init(|| Box::new(resolve_ids(part, idf, self.ticks))).allows(place)
+            {
+                return false;
+            }
+        }
+        !self.has_built_in || filter.matches_built_in_without_ids(&part.docs[place as usize].doc)
     }
 }
 
