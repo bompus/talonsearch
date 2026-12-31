@@ -39,5 +39,6 @@ const sqlite: Arm = {
       ? undefined
       : ask<Found>("search", [searches[kind], kind === "filtered"]),
   count: (kind) => ask("count", [searches[kind], kind === "filtered"]),
+  payload: () => ask<Uint8Array>("payload"),
 };
 measureIn(sqlite);

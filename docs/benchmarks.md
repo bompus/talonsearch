@@ -107,7 +107,7 @@ TalonSearch first, then alphabetical. The last column is at 1 million documents.
 
 <!-- engines:end -->
 
-**Runs in the browser** means the engine itself, in a web page and without a server, going by what each project publishes on 2026-12-28. We have not timed them there yet.
+**Runs in the browser** means the engine itself, in a web page and without a server, going by what each project publishes on 2026-12-28. SQLite FTS5 is timed in a browser in [In the browser, measured](comparison.md#in-the-browser-measured), together with the browser libraries MiniSearch and Orama.
 
 - **SQLite** has [an official WebAssembly build](https://sqlite.org/wasm), with FTS5.
 - **PostgreSQL** runs as [PGlite](https://pglite.dev), a build by another project, which also has `pg_trgm` and, as [an extension](https://www.npmjs.com/package/@electric-sql/pglite-pg_textsearch), TigerData's pg_textsearch. ParadeDB and PGroonga are not among [its extensions](https://pglite.dev/extensions/).

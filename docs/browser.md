@@ -191,10 +191,22 @@ How long a page needs at the next visit until all kept documents can be found, a
 |    50,000 |         0.46 |        0.58 |       0.47 |            198 |           230 |          230 |
 |   100,000 |         0.86 |        1.07 |       0.94 |            331 |           361 |          382 |
 
-- **Download:** English and `none` indexes automatically load `talonsearch-en.wasm` (`655 KiB` Brotli-11 / `873 KiB` gzip / `2.31 MiB` raw); other stemming languages load `talonsearch.wasm` (`735 KiB` Brotli-11 / `984 KiB` gzip / `2.78 MiB` raw), which also serves as an automatic fallback if only `talonsearch.wasm` is hosted. Compiles in under 10 ms.
+- **Download:** English and `none` indexes automatically load `talonsearch-en.wasm` (`758 KiB` Brotli-11 / `1043 KiB` gzip / `2.75 MiB` raw); other stemming languages load `talonsearch.wasm` (`839 KiB` Brotli-11 / `1159 KiB` gzip / `3.23 MiB` raw), which also serves as an automatic fallback if only `talonsearch.wasm` is hosted. Compiles in under 10 ms (measured 3.2 ms cold in Chromium on 2026-12-31).
 - **Searches** take under 1 ms each at all these sizes, with the way to the worker and back.
 - **The first visit** takes about as long as the next ones, and the download of your documents on top.
 - **More documents:** 500,000 worked in one run, but the next visit took about 5 s and 1 GB of memory. So we suggest 100,000 at most.
 - **Phones** are slower and give a page less memory. We have not measured any yet, so try yours first.
 
 The documents are those of [the benchmarks](benchmarks.md), about 640 bytes each. Medians of 9 visits (memory: 6), each in a browser that was started again, on a fast desktop computer with Linux: Chromium 161, Firefox 162 and WebKit 27.2, on 2026-12-28. Other programs were running. `bun bench/browser/run.ts --engines talonsearch --docs 1000,10000,50000,100000` does the same, and [bench/results/browser.json](../bench/results/browser.json) has every run.
+
+### Static sites: the package and the pre-built bundle, measured
+
+At 10,000 of the same documents in Chromium on 2026-12-31, medians as in [the comparison](comparison.md#in-the-browser-measured):
+
+| Measure                        | Package | Pre-built bundle |
+| ------------------------------ | ------: | ---------------: |
+| Download total ↓ (KiB, Brotli) |     983 |             1948 |
+| Next-visit open ↓ (ms)         |     107 |               29 |
+| Memory ↓ (MiB)                 |   106.3 |             53.9 |
+
+The bundle downloads more — the `.tsb` is 1162 KiB against 196 KiB of documents, on the same 787 KiB of runtime either way — and never re-indexes in the page. Its searches take 0.02 to 0.04 ms across six query kinds, against 0.03 to 0.10 ms for the package. The full five-engine table, with ranges and match counts, is in [the comparison](comparison.md#in-the-browser-measured); [bench/results/browser-compare.json](../bench/results/browser-compare.json) has every run, and `bun bench/browser/run.ts --engines talonsearch,talonsearch-bundle,minisearch,orama,sqlite --browsers chromium --docs 10000 --rounds 3` (after the builds in its header) does the same.

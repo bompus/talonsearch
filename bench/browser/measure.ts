@@ -7,6 +7,8 @@ export interface Filled {
   start: number;
   /** Milliseconds until all documents can be found and are kept. */
   fill: number;
+  /** The downloadable index payload, base64, where the engine has one. */
+  payload?: string;
 }
 
 export interface Visit {
@@ -36,6 +38,15 @@ async function median(
 const once = (work: () => Promise<unknown>) =>
   median({ time: 0, iterations: 1, warmup: false }, work);
 
+/** Playwright returns text faithfully, so bytes travel as base64. */
+function base64(bytes: Uint8Array): string {
+  let text = "";
+  for (let at = 0; at < bytes.length; at += 0x8000) {
+    text += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+  }
+  return btoa(text);
+}
+
 export function measureIn(arm: Arm): void {
   const measures: Measures = {
     async fill() {
@@ -44,7 +55,9 @@ export function measureIn(arm: Arm): void {
         await arm.create();
         await arm.search("word");
       });
-      return { start, fill: await once(() => arm.fill(docs)) };
+      const fill = await once(() => arm.fill(docs));
+      const payload = arm.payload ? base64(await arm.payload()) : undefined;
+      return { start, fill, payload };
     },
     async visit(withSearches) {
       const reopen = await once(async () => {

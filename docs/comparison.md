@@ -83,6 +83,72 @@ Every table lists **TalonSearch** first, then the other 11 engines in alphabetic
 | TigerData pg_textsearch | 1.6.1 (PG 19.0)        | Postgres ext (C)      | Any PostgreSQL driver                | PostgreSQL    |
 | Typesense               | 30.2                   | C++ daemon            | Many languages                       | GPLv3         |
 
+## In the browser, measured
+
+Five engines that run in a page without a server, on the same documents and the same six searches. TalonSearch appears twice: as the package, which downloads the documents and indexes them in the page, and as a pre-built `.tsb` bundle, which a deploy-time build makes from the same index (`talonsearch index-site --out`, then `talonsearch bundle`) and the page only opens.
+
+The documents are the [benchmarks](benchmarks.md) corpus (Protocol v2, seed 20261220): 10,000 documents, 662,415 words in titles and bodies, 6,341,284 bytes as one JSON array. Title, code and body are searched; tenant, status and year can filter. The searches return 20 hits: `overtime`; `nurse AND staffing`; `family OR leave`; the phrase `"paid family leave"`; `handbook` filtered to tenant 7, `active`, year 2023 or later; and the typo `reimbursment` at distance 1. TalonSearch is 0.1.1. The runner is [bench/browser/run.ts](../bench/browser/run.ts) in Playwright Chromium 161.0.8219.4 on 2026-12-31, on a fast Linux desktop with other programs running: 3 rounds with the engines rotated and a fresh browser profile each round. A search time is the median of the 3 rounds, each round an in-page Tinybench median (5 warmup, 5 timed runs). Open is the median of 9 next-visit opens, each in a fresh browser (files may come from its cache). Memory is the median of 6 samples of the browser processes' shared memory growth, read on Linux. TalonSearch and SQLite search in a web worker, MiniSearch and Orama on the main thread, as each is normally used. Every run is in [bench/results/browser-compare.json](../bench/results/browser-compare.json); the range tables after the search table give the least and most of each median.
+
+Download size is what a first visitor receives, Brotli-compressed. Runtime is the engine files the page loads. Payload is the index download: the documents JSON for the TalonSearch package, the `.tsb` bundle, the serialized index for MiniSearch and Orama, and the serialized database for SQLite (rebuilt in memory from the same rows, because an OPFS SAH pool database cannot be serialized in place). MiniSearch, Orama and SQLite could instead download the documents and build on the first visit; their build times are the Fill column below.
+
+| Engine                        | Runtime ↓ (KiB) | Payload ↓ (KiB) | Total ↓ (KiB) |
+| ----------------------------- | --------------: | --------------: | ------------: |
+| **TalonSearch**               |             787 |             196 |           983 |
+| **TalonSearch bundle (.tsb)** |             787 |            1162 |          1948 |
+| MiniSearch 7.3.0              |              12 |             506 |           518 |
+| Orama 3.1.18                  |              26 |            1146 |          1171 |
+| SQLite FTS5 (WASM 3.55.0)     |             426 |            1081 |          1507 |
+
+Open is the next visit, until a first search answers. Fill is the first visit, until the documents can be found and are kept; the bundle has none, because it was built before the page loaded. Memory is the browser processes' extra shared memory with the index open and searched.
+
+| Engine                        | Open ↓ (ms) | Fill ↓ (ms) | Memory ↓ (MiB) |
+| ----------------------------- | ----------: | ----------: | -------------: |
+| **TalonSearch**               |         107 |         119 |          106.3 |
+| **TalonSearch bundle (.tsb)** |          29 |           — |           53.9 |
+| SQLite FTS5 (WASM 3.55.0)     |          52 |         170 |           56.1 |
+| MiniSearch 7.3.0              |          84 |         289 |          120.9 |
+| Orama 3.1.18                  |         266 |         600 |          312.2 |
+
+Search medians, one search at a time, including the way to a worker and back where there is one. `—` is a search kind the engine does not offer: MiniSearch and Orama have no phrase search in these arms, SQLite FTS5 has no typo tolerance.
+
+| Engine                        | Word ↓ (ms) | Both words ↓ (ms) | Either word ↓ (ms) | Phrase ↓ (ms) | Filtered ↓ (ms) | Typo ↓ (ms) |
+| ----------------------------- | ----------: | ----------------: | -----------------: | ------------: | --------------: | ----------: |
+| **TalonSearch**               |        0.03 |              0.05 |               0.10 |          0.06 |            0.03 |        0.07 |
+| **TalonSearch bundle (.tsb)** |        0.02 |              0.03 |               0.04 |          0.04 |            0.02 |        0.02 |
+| MiniSearch 7.3.0              |        0.26 |              0.31 |               0.98 |             — |            0.37 |        0.32 |
+| Orama 3.1.18                  |        0.36 |              1.08 |               1.27 |             — |            0.50 |        0.65 |
+| SQLite FTS5 (WASM 3.55.0)     |        0.44 |              0.38 |               1.00 |          0.80 |            0.50 |           — |
+
+Total matches per search, every engine counted the same way. All five agree everywhere except Orama's both-words search: Orama also matches the exact word `staff` for `staffing` (39 documents), so its count and its time there cover more matches. Which 20 documents rank first differs by engine and is not compared.
+
+| Engine                        | Word | Both words | Either word | Phrase | Filtered | Typo |
+| ----------------------------- | ---: | ---------: | ----------: | -----: | -------: | ---: |
+| **TalonSearch**               | 1188 |        613 |        2339 |   1144 |       50 | 1220 |
+| **TalonSearch bundle (.tsb)** | 1188 |        613 |        2339 |   1144 |       50 | 1220 |
+| MiniSearch 7.3.0              | 1188 |        613 |        2339 |      — |       50 | 1220 |
+| Orama 3.1.18                  | 1188 |        652 |        2339 |      — |       50 | 1220 |
+| SQLite FTS5 (WASM 3.55.0)     | 1188 |        613 |        2339 |   1144 |       50 |    — |
+
+Ranges for the tables above: least to most of the 9 opens, 3 fills and 6 memory samples, and of the 3 search medians.
+
+| Engine                        | Open (ms)      | Fill (ms)  | Memory (MiB)   |
+| ----------------------------- | -------------- | ---------- | -------------- |
+| **TalonSearch**               | 105.1 to 110.5 | 115 to 121 | 104.6 to 108.5 |
+| **TalonSearch bundle (.tsb)** | 28.1 to 31.0   | —          | 51.7 to 55.2   |
+| MiniSearch 7.3.0              | 77.8 to 86.7   | 287 to 290 | 118.8 to 121.2 |
+| Orama 3.1.18                  | 261.1 to 275.8 | 598 to 620 | 310.4 to 313.4 |
+| SQLite FTS5 (WASM 3.55.0)     | 45.1 to 56.5   | 154 to 170 | 54.2 to 57.4   |
+
+| Engine                        | Word (ms)      | Both words (ms) | Either word (ms) | Phrase (ms)    | Filtered (ms)  | Typo (ms)      |
+| ----------------------------- | -------------- | --------------- | ---------------- | -------------- | -------------- | -------------- |
+| **TalonSearch**               | 0.030 to 0.035 | 0.050 to 0.050  | 0.100 to 0.105   | 0.055 to 0.060 | 0.030 to 0.030 | 0.070 to 0.070 |
+| **TalonSearch bundle (.tsb)** | 0.020 to 0.020 | 0.030 to 0.035  | 0.035 to 0.045   | 0.045 to 0.045 | 0.020 to 0.020 | 0.015 to 0.020 |
+| MiniSearch 7.3.0              | 0.260 to 0.260 | 0.305 to 0.310  | 0.980 to 0.990   | —              | 0.370 to 0.375 | 0.320 to 0.330 |
+| Orama 3.1.18                  | 0.355 to 0.360 | 1.080 to 1.085  | 1.265 to 1.285   | —              | 0.500 to 0.500 | 0.648 to 0.650 |
+| SQLite FTS5 (WASM 3.55.0)     | 0.430 to 0.502 | 0.375 to 0.410  | 0.880 to 1.010   | 0.695 to 0.800 | 0.390 to 0.515 | —              |
+
+The other engines above cannot be timed here. Apache Solr, Elasticsearch, Manticore Search RT, Meilisearch, ParadeDB pg_search, PGroonga, Sphinx Search and Typesense each need a server process, or PostgreSQL, and have no build that runs in a page. PostgreSQL 19 Core and TigerData pg_textsearch run in a page only as PGlite, a complete PostgreSQL compiled to WebAssembly; that times a whole database server, not a search library, so it is not in these tables. Groonga, the engine inside PGroonga, has an experimental WebAssembly build, but PGroonga itself still requires PostgreSQL.
+
 ## When to pick something else
 
 TalonSearch is built for fast, low-memory lexical search on one machine (up to 10,000,000+ documents), inside an app, in the browser, on Android, or synced from PostgreSQL or MySQL. Pick another engine when you need:

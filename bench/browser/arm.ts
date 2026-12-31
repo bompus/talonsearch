@@ -40,6 +40,8 @@ export interface Arm {
   /** The best 20, or nothing when the engine has no such search. */
   search(kind: Search): Promise<Found> | undefined;
   count(kind: Search): Promise<number>;
+  /** The index as a static site would download it: documents, bundle, or serialized index. */
+  payload?(): Promise<Uint8Array>;
 }
 
 function wait<T>(request: IDBRequest<T>): Promise<T> {

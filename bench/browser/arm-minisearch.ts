@@ -42,5 +42,8 @@ const minisearch: Arm = {
     return Promise.resolve({ ids, total: found.length });
   },
   count: (kind) => Promise.resolve(find(kind).length),
+  async payload() {
+    return new TextEncoder().encode(JSON.stringify(index));
+  },
 };
 measureIn(minisearch);

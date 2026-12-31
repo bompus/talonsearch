@@ -20,12 +20,18 @@ const searches: Record<Search, [string, SimpleSearchOptions]> = {
   typo: [`${SEARCHES.typo}~1`, {}],
 };
 let index: Awaited<ReturnType<typeof open>>;
+/** The documents download, as the page fetched them. */
+let downloaded: Uint8Array;
 const talonsearch: Arm = {
   async create() {
     index = await open();
   },
   async fill(docs) {
+    downloaded = new TextEncoder().encode(JSON.stringify(docs));
     await index.upsert(docs);
+  },
+  async payload() {
+    return downloaded;
   },
   async reopen() {
     index = await open();

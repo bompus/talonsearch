@@ -59,5 +59,8 @@ const orama: Arm = {
   },
   search: (kind) => (searches[kind] ? find(kind) : undefined),
   count: async (kind) => (await find(kind)).total,
+  async payload() {
+    return new TextEncoder().encode(JSON.stringify(save(index)));
+  },
 };
 measureIn(orama);
