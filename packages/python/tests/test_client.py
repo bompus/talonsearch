@@ -950,6 +950,50 @@ class TalonPythonClientTest(unittest.TestCase):
                             self.assertEqual(live_health.stats().get("writer_health"), expected_health)
                             self.assertEqual(http.stats("articles").get("writer_health"), expected_health)
 
+                    # Atomic index aliases
+                    self.assertEqual(http.list_aliases(), {})
+                    http.create_index("articles_v2")
+                    http.upsert("articles_v2", {"id": 99, "title": "Solar Lantern"})
+                    created = http.set_alias("live", "articles")
+                    self.assertEqual(
+                        created,
+                        {"ok": True, "alias": "live", "index": "articles", "previous": None},
+                    )
+                    self.assertEqual(http.list_aliases(), {"live": "articles"})
+                    self.assertEqual(http.search("live", "family")["hits"][0]["id"], 1)
+                    with self.assertRaises(TalonHttpError) as ctx:
+                        http.delete_index("articles")
+                    self.assertEqual((ctx.exception.status, ctx.exception.code), (409, "index_has_aliases"))
+                    with self.assertRaises(TalonHttpError) as ctx:
+                        http.delete_index("live")
+                    self.assertEqual((ctx.exception.status, ctx.exception.code), (409, "is_alias"))
+                    swapped = http.set_alias("live", "articles_v2")
+                    self.assertEqual(
+                        swapped,
+                        {
+                            "ok": True,
+                            "alias": "live",
+                            "index": "articles_v2",
+                            "previous": "articles",
+                        },
+                    )
+                    self.assertEqual(http.search("live", "lantern")["hits"][0]["id"], 99)
+
+                    def swap_mid_sync():
+                        yield {"id": 99, "title": "Solar Lantern"}
+                        http.set_alias("live", "articles")
+                        yield {"id": 100, "title": "Camp Stove"}
+
+                    self.assertEqual(
+                        http.sync("live", swap_mid_sync()),
+                        {"written": 1, "unchanged": 1, "deleted": 0},
+                    )
+                    self.assertEqual(http.stats("articles_v2")["documents"], 2)
+                    self.assertIsNone(http.get_doc("articles", 100))
+                    self.assertEqual(http.delete_alias("live"), {"ok": True})
+                    self.assertEqual(http.list_aliases(), {})
+                    http.delete_index("articles_v2")
+
                     http.delete_index("articles")
                     self.assertEqual(http.list_indexes(), [])
             finally:

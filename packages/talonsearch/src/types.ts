@@ -618,6 +618,15 @@ export interface IndexStatsResponse {
   writer_health?: WriterHealth;
 }
 
+/** Response from `PUT /aliases/:name`. */
+export interface AliasResponse {
+  ok: boolean;
+  alias: string;
+  index: string;
+  /** Target index the alias pointed to before this call, or `null` if newly created. */
+  previous: string | null;
+}
+
 /** Stats returned by `TalonNativeIndex.stats()`. */
 export interface NativeStatsResponse {
   schema: IndexSchema;

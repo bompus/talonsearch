@@ -808,6 +808,52 @@ describe("talonsearch client transports + hybrid state.shm sync", () => {
     ).rejects.toMatchObject({ status: 404, code: "index_not_found" });
     await http.deleteIndex("catalog");
 
+    // 10. Atomic index aliases (listAliases, setAlias, swap, deleteAlias, collision guards)
+    expect(await http.listAliases()).toEqual({});
+    await http.createIndex("articles_v2", {
+      schema: { fields: { title: "title", body: "text" } },
+    });
+    await http.upsert("articles_v2", { id: 99, title: "Lantern Guide", body: "Solar lantern." });
+    const createdAlias = await http.setAlias("live", "articles");
+    expect(createdAlias).toEqual({
+      ok: true,
+      alias: "live",
+      index: "articles",
+      previous: null,
+    });
+    expect(await httpUds.listAliases()).toEqual({ live: "articles" });
+    expect((await http.search("live", "family")).hits[0]?.id).toBe(1);
+    expect((await http.stats("live")).name).toBe("articles");
+    await expect(http.deleteIndex("articles")).rejects.toMatchObject({
+      status: 409,
+      code: "index_has_aliases",
+    });
+    await expect(http.deleteIndex("live")).rejects.toMatchObject({
+      status: 409,
+      code: "is_alias",
+    });
+    const swappedAlias = await http.setAlias("live", "articles_v2");
+    expect(swappedAlias).toEqual({
+      ok: true,
+      alias: "live",
+      index: "articles_v2",
+      previous: "articles",
+    });
+    expect((await httpUds.search("live", "lantern")).hits[0]?.id).toBe(99);
+    // Sync started through an alias stays pinned to the canonical physical index across a swap.
+    const syncRows = async function* () {
+      yield { id: 99, title: "Lantern Guide", body: "Solar lantern." };
+      await http.setAlias("live", "articles");
+      yield { id: 100, title: "Camp Stove", body: "Portable stove." };
+    };
+    const syncReport = await http.sync("live", syncRows());
+    expect(syncReport).toEqual({ written: 1, unchanged: 1, deleted: 0 });
+    expect((await http.stats("articles_v2")).documents).toBe(2);
+    expect(await http.getDoc("articles", 100)).toBeNull();
+    expect((await http.deleteAlias("live")).ok).toBe(true);
+    expect(await http.listAliases()).toEqual({});
+    await http.deleteIndex("articles_v2");
+
     // 10. Delete index cleanly
     const delIdx = await http.deleteIndex("articles");
     expect(delIdx.ok).toBe(true);

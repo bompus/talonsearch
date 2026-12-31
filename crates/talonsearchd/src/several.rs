@@ -5,13 +5,16 @@
 
 use crate::{
     mapper_for, method_not_allowed, parse_complete_body, parse_http_search_body, refuse,
-    spelling_hint, write_found, write_json_err, write_unanswered, HttpReply, IndexRegistry,
+    spelling_hint, write_found, write_json_err, write_unanswered, HttpReply, InFlight,
+    IndexRegistry,
 };
+use rustc_hash::FxHashMap;
 use serde::de::{Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use std::collections::BTreeSet;
 use std::fmt;
+use std::sync::Arc;
 use std::time::Instant;
 use talonsearch_core::{CompleteRequest, SearchRequest, SeveralIndexes, MAX_INDEXES};
 
@@ -149,21 +152,33 @@ pub(crate) fn dispatch(
         }
     };
     // All of them, or no answer: one that left out an index would look like a whole one.
-    let map = reg.indexes.load();
-    let mut found = Vec::with_capacity(names.len());
+    reg.refresh_read_only_live(None);
+    let cat = reg.catalog.load();
+    let mut guards = Vec::with_capacity(names.len());
+    let mut seen_targets: FxHashMap<&str, &str> = FxHashMap::default();
     for name in &names {
-        let Some(index) = map.get(name) else {
-            return reg.write_missing(out, name, "");
+        let resolved = cat.resolve_name(name);
+        let Some(index) = cat.indexes.get(resolved) else {
+            return reg.write_missing(out, resolved, "");
         };
         if index.is_filling() {
             let msg = format!(
-                "index '{name}' has not been filled from its database yet; try again later"
+                "index '{resolved}' has not been filled from its database yet; try again later"
             );
             write_json_err(out, "index_filling", &msg);
             return ("503 Service Unavailable", None);
         }
-        found.push((name.as_str(), &*index.engine));
+        if let Some(prev) = seen_targets.insert(resolved, name.as_str()) {
+            if prev != name.as_str() {
+                let msg =
+                    format!("indexes '{prev}' and '{name}' both resolve to index '{resolved}'");
+                write_json_err(out, "invalid_query", &msg);
+                return refuse(reg);
+            }
+        }
+        guards.push((name.as_str(), InFlight::enter(Arc::clone(index))));
     }
+    let found: Vec<_> = guards.iter().map(|(name, guard)| (*name, &*guard.engine)).collect();
     let answered = SeveralIndexes::new(found).and_then(|indexes| {
         let mapper = &mapper_for(indexes.mapper(), js_numbers);
         if path == "/complete" {

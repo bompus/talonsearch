@@ -10,6 +10,7 @@ import {
   checkSearchOptions,
 } from "./options.ts";
 import type {
+  AliasResponse,
   AnyDoc,
   CompleteOptions,
   DocId,
@@ -506,6 +507,18 @@ export class TalonHttpClient {
     return this.requestJson("DELETE", `/indexes/${encodeURIComponent(name)}`);
   }
 
+  async listAliases(): Promise<Record<string, string>> {
+    return (await this.requestJson<{ aliases: Record<string, string> }>("GET", "/aliases")).aliases;
+  }
+
+  async setAlias(alias: string, index: string): Promise<AliasResponse> {
+    return this.requestJson("PUT", `/aliases/${encodeURIComponent(alias)}`, { index });
+  }
+
+  async deleteAlias(alias: string): Promise<{ ok: boolean }> {
+    return this.requestJson("DELETE", `/aliases/${encodeURIComponent(alias)}`);
+  }
+
   /** Binds this client to one index, so calls read `products.upsert(rows)`. */
   index<D extends object = DocInput, Id extends DocId = number, L extends FieldList = FieldList>(
     name: string,
@@ -581,10 +594,14 @@ export class TalonHttpClient {
     opts: SyncOptions<L> = {},
   ): Promise<SyncReport> {
     const base = `/indexes/${encodeURIComponent(index)}/sync`;
-    const { sync_id } = await this.requestJson<{ sync_id: string }>("POST", base, {
-      filter: syncFilter(opts),
-    });
-    const route = `${base}/${sync_id}`;
+    const { sync_id, index: target } = await this.requestJson<{ sync_id: string; index?: string }>(
+      "POST",
+      base,
+      {
+        filter: syncFilter(opts),
+      },
+    );
+    const route = `/indexes/${encodeURIComponent(target ?? index)}/sync/${sync_id}`;
     try {
       await sendBatches(docs, (batch) => this.requestRaw("POST", route, batch));
       const { written, unchanged, deleted } = await this.requestJson<SyncReport>(

@@ -806,6 +806,43 @@ try {
         }
     }
 
+    // Atomic index aliases
+    assertTrue($http->listAliases() === [], 'listAliases empty');
+    $http->createIndex('articles_v2');
+    $http->upsert('articles_v2', ['id' => 99, 'title' => 'Solar Lantern']);
+    $created = $http->setAlias('live', 'articles');
+    assertTrue($created === ['ok' => true, 'alias' => 'live', 'index' => 'articles', 'previous' => null], 'setAlias create');
+    assertTrue($uds->listAliases() === ['live' => 'articles'], 'listAliases after create');
+    assertTrue($uds->search('live', 'family')['hits'][0]['id'] === 1, 'search through alias v1');
+    try {
+        $http->deleteIndex('articles');
+        assertTrue(false, 'deleteIndex while aliased should fail');
+    } catch (TalonHttpException $e) {
+        assertTrue($e->status === 409 && $e->errorCode === 'index_has_aliases', "deleteIndex aliased: {$e->getMessage()}");
+    }
+    try {
+        $http->deleteIndex('live');
+        assertTrue(false, 'deleteIndex on alias should fail');
+    } catch (TalonHttpException $e) {
+        assertTrue($e->status === 409 && $e->errorCode === 'is_alias', "deleteIndex on alias: {$e->getMessage()}");
+    }
+    $swapped = $http->setAlias('live', 'articles_v2');
+    assertTrue($swapped === ['ok' => true, 'alias' => 'live', 'index' => 'articles_v2', 'previous' => 'articles'], 'setAlias swap');
+    assertTrue($uds->search('live', 'lantern')['hits'][0]['id'] === 99, 'search through alias v2');
+    $swapMidSync = static function () use ($http): Generator {
+        yield ['id' => 99, 'title' => 'Solar Lantern'];
+        $http->setAlias('live', 'articles');
+        yield ['id' => 100, 'title' => 'Camp Stove'];
+    };
+    assertTrue(
+        $http->sync('live', $swapMidSync()) === ['written' => 1, 'unchanged' => 1, 'deleted' => 0],
+        'sync stays pinned to canonical index across alias swap',
+    );
+    assertTrue($http->stats('articles_v2')['documents'] === 2 && $http->getDoc('articles', 100) === null, 'sync landed on v2 only');
+    assertTrue(($http->deleteAlias('live')['ok'] ?? false) === true, 'deleteAlias');
+    assertTrue($http->listAliases() === [], 'listAliases empty after delete');
+    $http->deleteIndex('articles_v2');
+
     $http->deleteIndex('articles');
     assertTrue($http->listIndexes() === [], 'deleteIndex');
     $http->close();

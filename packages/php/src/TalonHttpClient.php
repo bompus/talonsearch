@@ -87,6 +87,29 @@ final class TalonHttpClient
         return $this->requestJson('DELETE', '/indexes/' . rawurlencode($name));
     }
 
+    /** @return array<string, string> */
+    public function listAliases(): array
+    {
+        /** @var array<string, string> */
+        return $this->requestJson('GET', '/aliases')['aliases'] ?? [];
+    }
+
+    /** @return array<string, mixed> */
+    public function setAlias(string $alias, string $index): array
+    {
+        return $this->requestJson(
+            'PUT',
+            '/aliases/' . rawurlencode($alias),
+            json_encode(['index' => $index], JSON_THROW_ON_ERROR),
+        );
+    }
+
+    /** @return array<string, mixed> */
+    public function deleteAlias(string $alias): array
+    {
+        return $this->requestJson('DELETE', '/aliases/' . rawurlencode($alias));
+    }
+
     /** @return array<string, mixed> */
     public function stats(string $name): array
     {
@@ -299,7 +322,9 @@ final class TalonHttpClient
     public function sync(string $index, iterable $docs, array $filter = [], bool $allowEmpty = false): array
     {
         $body = json_encode(['filter' => (object) $filter], JSON_THROW_ON_ERROR);
-        $route = self::route($index, 'sync/' . $this->requestJson('POST', self::route($index, 'sync'), $body)['sync_id']);
+        $started = $this->requestJson('POST', self::route($index, 'sync'), $body);
+        $target = is_string($started['index'] ?? null) && $started['index'] !== '' ? $started['index'] : $index;
+        $route = self::route($target, 'sync/' . $started['sync_id']);
         try {
             foreach (JsonBatches::of($docs) as $json) {
                 $this->requestJson('POST', $route, $json);
