@@ -2540,18 +2540,156 @@ fn update_open_backtick(line: &str, open: &mut Option<usize>) {
     }
 }
 
-/// Strips leading blockquote `>` container prefixes (each preceded by up to 3 spaces, with an
-/// optional space after `>`), returning `(inner_line, blockquote_depth)`.
-fn strip_blockquote_prefix(mut line: &str) -> (&str, usize) {
+/// Active fenced code block state, carrying the opener's container context (blockquote depth and
+/// list-item continuation indentation) across lines in all Markdown passes.
+#[derive(Clone, Copy)]
+struct ActiveFence {
+    ch: u8,
+    len: usize,
+    blockquote_depth: usize,
+    list_indent: usize,
+}
+
+/// Strips up to `max_depth` leading blockquote `>` container prefixes (each preceded by up to 3
+/// spaces, with an optional space after `>`), returning `(inner_line, stripped_count)`.
+fn strip_exact_blockquotes(mut line: &str, max_depth: usize) -> (&str, usize) {
     let mut depth = 0usize;
-    loop {
+    while depth < max_depth {
         let after_spaces = strip_up_to_3_spaces(line);
         let Some(rest) = after_spaces.strip_prefix('>') else {
-            return (line, depth);
+            break;
         };
         depth += 1;
         line = rest.strip_prefix(' ').unwrap_or(rest);
     }
+    (line, depth)
+}
+
+/// Strips all leading blockquote `>` container prefixes, returning `(inner_line, blockquote_depth)`.
+fn strip_blockquote_prefix(line: &str) -> (&str, usize) {
+    strip_exact_blockquotes(line, usize::MAX)
+}
+
+/// Strips a single list-item marker (`- `, `* `, `+ `, or `1. ` / `1) `) preceded by up to 3
+/// spaces, returning `(after_marker, continuation_indent_columns)`.
+fn strip_list_item_prefix(line: &str) -> Option<(&str, usize)> {
+    let bytes = line.as_bytes();
+    let lead = bytes.iter().take(3).take_while(|&&b| b == b' ').count();
+    let rest = &line[lead..];
+    let rbytes = rest.as_bytes();
+    if rbytes.is_empty() {
+        return None;
+    }
+
+    let marker_len = if matches!(rbytes[0], b'-' | b'*' | b'+') {
+        1
+    } else {
+        let digits = rbytes.iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0 && digits <= 9 && rbytes.get(digits).is_some_and(|&b| b == b'.' || b == b')')
+        {
+            digits + 1
+        } else {
+            return None;
+        }
+    };
+
+    let after_marker = &rest[marker_len..];
+    let abytes = after_marker.as_bytes();
+    if !abytes.first().is_some_and(|&b| b == b' ' || b == b'\t') {
+        return None;
+    }
+    let spaces = abytes.iter().take_while(|&&b| b == b' ').count();
+    let (consumed, indent_spaces) = if abytes[0] == b'\t' {
+        (1, 1)
+    } else if spaces >= 5 {
+        // CommonMark § 5.2: >=5 spaces after marker starts indented code; marker consumes 1 space.
+        (1, 1)
+    } else {
+        (spaces, spaces)
+    };
+    Some((&after_marker[consumed..], lead + marker_len + indent_spaces))
+}
+
+/// Strips up to `max_cols` columns of leading indentation (spaces or tabs) from a line inside a
+/// list-item fenced code block.
+fn strip_up_to_indent(line: &str, max_cols: usize) -> &str {
+    if max_cols == 0 {
+        return line;
+    }
+    let bytes = line.as_bytes();
+    let mut col = 0usize;
+    let mut idx = 0usize;
+    while idx < bytes.len() && col < max_cols {
+        match bytes[idx] {
+            b' ' => {
+                col += 1;
+                idx += 1;
+            }
+            b'\t' => {
+                let next_tab = (col / 4 + 1) * 4;
+                if next_tab > max_cols {
+                    break;
+                }
+                col = next_tab;
+                idx += 1;
+            }
+            _ => break,
+        }
+    }
+    &line[idx..]
+}
+
+/// Parses a fenced code block opener either directly on `line` or immediately following a list
+/// item marker (such as `- \`\`\`sh` or `1. \`\`\`rust`), returning `(fence_char, fence_len,
+/// list_continuation_indent)`.
+fn parse_opening_fence_with_list(line: &str) -> Option<(u8, usize, usize)> {
+    if let Some((fch, flen)) = parse_opening_fence(line) {
+        return Some((fch, flen, 0));
+    }
+    if let Some((after_marker, indent)) = strip_list_item_prefix(line) {
+        if let Some((fch, flen)) = parse_opening_fence(after_marker) {
+            return Some((fch, flen, indent));
+        }
+    }
+    None
+}
+
+/// Returns `true` if `trimmed` begins a block-level HTML construct (comment, declaration, CDATA,
+/// or a non-inline HTML tag) that should bypass the paragraph buffer and run directly through
+/// [`MdHtmlFilter`]. Inline HTML tags (`<em>`, `<a>`, `<span>`, `<code>`, etc.) stay in the
+/// paragraph buffer so multiline backtick code spans pair across lines before HTML filtering.
+fn starts_block_html_line(trimmed: &str) -> bool {
+    let bytes = trimmed.as_bytes();
+    if !bytes.starts_with(b"<") {
+        return false;
+    }
+    if bytes.starts_with(b"<!--")
+        || bytes.starts_with(b"<![CDATA[")
+        || matches!(bytes.get(1), Some(b'!' | b'?'))
+    {
+        return true;
+    }
+    let is_end = bytes.get(1) == Some(&b'/');
+    let name_start = 1 + usize::from(is_end);
+    if !bytes.get(name_start).is_some_and(u8::is_ascii_alphabetic) {
+        return false;
+    }
+    let mut name_end = name_start;
+    while name_end < bytes.len() && !b" \t\n\r\x0c/>".contains(&bytes[name_end]) {
+        name_end += 1;
+    }
+    let sep_ok = name_end == bytes.len() || b" \t\n\r\x0c/>".contains(&bytes[name_end]);
+    if !sep_ok {
+        return false;
+    }
+    let name = trimmed[name_start..name_end].to_ascii_lowercase();
+    if is_inline_tag(&name) || !is_valid_md_tag_name(&name) {
+        return false;
+    }
+    if is_known_html_tag(&name) {
+        return true;
+    }
+    is_end || name_end == bytes.len() || !trimmed[name_end..].trim_start().starts_with('>')
 }
 
 fn flush_md_paragraph(
@@ -2581,7 +2719,7 @@ fn flush_md_paragraph(
 /// `strip_inline_markdown_with_refs` only strips `[text][ref]` when `ref` is actually defined.
 fn collect_markdown_link_defs(body_md: &str) -> HashSet<String> {
     let mut defs = HashSet::new();
-    let mut fence: Option<(u8, usize, usize)> = None;
+    let mut fence: Option<ActiveFence> = None;
     let mut in_indented_code = false;
     let mut md_html = MdHtmlFilter::default();
     let mut para_lines = String::new();
@@ -2589,18 +2727,21 @@ fn collect_markdown_link_defs(body_md: &str) -> HashSet<String> {
 
     for raw_line in body_md.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let (content_line, bq_depth) = strip_blockquote_prefix(line);
 
-        if let Some((fch, flen, fence_bq)) = fence {
-            if bq_depth < fence_bq {
+        if let Some(active) = fence {
+            let (after_bq, matched_bq) = strip_exact_blockquotes(line, active.blockquote_depth);
+            if matched_bq < active.blockquote_depth {
                 fence = None;
             } else {
-                if is_closing_fence(content_line, fch, flen) {
+                let inner = strip_up_to_indent(after_bq, active.list_indent);
+                if is_closing_fence(inner, active.ch, active.len) {
                     fence = None;
                 }
                 continue;
             }
         }
+
+        let (content_line, bq_depth) = strip_blockquote_prefix(line);
         if in_indented_code {
             if content_line.trim().is_empty() || strip_indented_code_prefix(content_line).is_some()
             {
@@ -2621,17 +2762,17 @@ fn collect_markdown_link_defs(body_md: &str) -> HashSet<String> {
         }
         if md_html.is_skipping() {
             let clean_line = md_html.process_line(content_line);
-            if let Some((fch, flen)) = parse_opening_fence(&clean_line) {
-                fence = Some((fch, flen, bq_depth));
+            if let Some((ch, len, list_indent)) = parse_opening_fence_with_list(&clean_line) {
+                fence = Some(ActiveFence { ch, len, blockquote_depth: bq_depth, list_indent });
             } else if let Some(label) = parse_link_reference_def(clean_line.trim()) {
                 defs.insert(label);
             }
             continue;
         }
-        if let Some((fch, flen)) = parse_opening_fence(content_line) {
+        if let Some((ch, len, list_indent)) = parse_opening_fence_with_list(content_line) {
             flush_md_paragraph(&mut para_lines, &mut para_open_ticks, &mut md_html, &defs, None);
             if !md_html.is_skipping() {
-                fence = Some((fch, flen, bq_depth));
+                fence = Some(ActiveFence { ch, len, blockquote_depth: bq_depth, list_indent });
                 continue;
             }
             let _ = md_html.process_line(content_line);
@@ -2653,12 +2794,13 @@ fn collect_markdown_link_defs(body_md: &str) -> HashSet<String> {
             }
         }
         if para_open_ticks.is_none()
-            && (trimmed.starts_with('<') || strip_block_prefix(content_line).starts_with('<'))
+            && (starts_block_html_line(trimmed)
+                || starts_block_html_line(strip_block_prefix(content_line)))
         {
             flush_md_paragraph(&mut para_lines, &mut para_open_ticks, &mut md_html, &defs, None);
             let clean_line = md_html.process_line(content_line);
-            if let Some((fch, flen)) = parse_opening_fence(&clean_line) {
-                fence = Some((fch, flen, bq_depth));
+            if let Some((ch, len, list_indent)) = parse_opening_fence_with_list(&clean_line) {
+                fence = Some(ActiveFence { ch, len, blockquote_depth: bq_depth, list_indent });
             } else if let Some(label) = parse_link_reference_def(clean_line.trim()) {
                 defs.insert(label);
             }
@@ -2679,7 +2821,7 @@ fn collect_markdown_link_defs(body_md: &str) -> HashSet<String> {
 /// HTML subtrees, fenced/indented code blocks, and multiline code spans, and handling blockquoted
 /// headings/fences) when YAML frontmatter has no `title:`.
 fn find_first_markdown_h1(body_md: &str, link_defs: &HashSet<String>) -> String {
-    let mut fence: Option<(u8, usize, usize)> = None;
+    let mut fence: Option<ActiveFence> = None;
     let mut in_indented_code = false;
     let mut md_html = MdHtmlFilter::default();
     let mut para_lines = String::new();
@@ -2687,18 +2829,21 @@ fn find_first_markdown_h1(body_md: &str, link_defs: &HashSet<String>) -> String 
 
     for raw_line in body_md.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let (content_line, bq_depth) = strip_blockquote_prefix(line);
 
-        if let Some((fch, flen, fence_bq)) = fence {
-            if bq_depth < fence_bq {
+        if let Some(active) = fence {
+            let (after_bq, matched_bq) = strip_exact_blockquotes(line, active.blockquote_depth);
+            if matched_bq < active.blockquote_depth {
                 fence = None;
             } else {
-                if is_closing_fence(content_line, fch, flen) {
+                let inner = strip_up_to_indent(after_bq, active.list_indent);
+                if is_closing_fence(inner, active.ch, active.len) {
                     fence = None;
                 }
                 continue;
             }
         }
+
+        let (content_line, bq_depth) = strip_blockquote_prefix(line);
         if in_indented_code {
             if content_line.trim().is_empty() || strip_indented_code_prefix(content_line).is_some()
             {
@@ -2726,8 +2871,8 @@ fn find_first_markdown_h1(body_md: &str, link_defs: &HashSet<String>) -> String 
 
         if md_html.is_skipping() {
             let clean_line = md_html.process_line(content_line);
-            if let Some((fch, flen)) = parse_opening_fence(&clean_line) {
-                fence = Some((fch, flen, bq_depth));
+            if let Some((ch, len, list_indent)) = parse_opening_fence_with_list(&clean_line) {
+                fence = Some(ActiveFence { ch, len, blockquote_depth: bq_depth, list_indent });
                 continue;
             }
             if let Some((1, heading_raw)) = parse_atx_heading(&clean_line) {
@@ -2741,7 +2886,7 @@ fn find_first_markdown_h1(body_md: &str, link_defs: &HashSet<String>) -> String 
 
         // Interrupting blocks (fenced code blocks and ATX headings) always terminate a paragraph
         // before inline backtick code spans are paired.
-        if let Some((fch, flen)) = parse_opening_fence(content_line) {
+        if let Some((ch, len, list_indent)) = parse_opening_fence_with_list(content_line) {
             flush_md_paragraph(
                 &mut para_lines,
                 &mut para_open_ticks,
@@ -2750,7 +2895,7 @@ fn find_first_markdown_h1(body_md: &str, link_defs: &HashSet<String>) -> String 
                 None,
             );
             if !md_html.is_skipping() {
-                fence = Some((fch, flen, bq_depth));
+                fence = Some(ActiveFence { ch, len, blockquote_depth: bq_depth, list_indent });
                 continue;
             }
             let _ = md_html.process_line(content_line);
@@ -2783,7 +2928,8 @@ fn find_first_markdown_h1(body_md: &str, link_defs: &HashSet<String>) -> String 
         }
 
         if para_open_ticks.is_none()
-            && (trimmed.starts_with('<') || strip_block_prefix(content_line).starts_with('<'))
+            && (starts_block_html_line(trimmed)
+                || starts_block_html_line(strip_block_prefix(content_line)))
         {
             flush_md_paragraph(
                 &mut para_lines,
@@ -2793,8 +2939,8 @@ fn find_first_markdown_h1(body_md: &str, link_defs: &HashSet<String>) -> String 
                 None,
             );
             let clean_line = md_html.process_line(content_line);
-            if let Some((fch, flen)) = parse_opening_fence(&clean_line) {
-                fence = Some((fch, flen, bq_depth));
+            if let Some((ch, len, list_indent)) = parse_opening_fence_with_list(&clean_line) {
+                fence = Some(ActiveFence { ch, len, blockquote_depth: bq_depth, list_indent });
                 continue;
             }
             if let Some((1, heading_raw)) = parse_atx_heading(&clean_line) {
@@ -2844,7 +2990,7 @@ fn stream_markdown_docs(
     let mut slugs = SlugAllocator::default();
 
     // Active fenced / indented code block state and buffered paragraph state.
-    let mut fence: Option<(u8, usize, usize)> = None;
+    let mut fence: Option<ActiveFence> = None;
     let mut in_indented_code = false;
     let mut pending_code_blanks = 0usize;
     let mut md_html = MdHtmlFilter::default();
@@ -2853,24 +2999,27 @@ fn stream_markdown_docs(
 
     for raw_line in body_md.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let (content_line, bq_depth) = strip_blockquote_prefix(line);
 
-        if let Some((fch, flen, fence_bq)) = fence {
-            if bq_depth < fence_bq {
+        if let Some(active) = fence {
+            let (after_bq, matched_bq) = strip_exact_blockquotes(line, active.blockquote_depth);
+            if matched_bq < active.blockquote_depth {
                 fence = None;
             } else {
-                if is_closing_fence(content_line, fch, flen) {
+                let inner = strip_up_to_indent(after_bq, active.list_indent);
+                if is_closing_fence(inner, active.ch, active.len) {
                     fence = None;
                 } else {
                     if !current.code.is_empty() && !current.code.ends_with('\n') {
                         current.code.push('\n');
                     }
-                    current.code.push_str(content_line);
+                    current.code.push_str(inner);
                     current.code.push('\n');
                 }
                 continue;
             }
         }
+
+        let (content_line, bq_depth) = strip_blockquote_prefix(line);
 
         if in_indented_code {
             if content_line.trim().is_empty() {
@@ -2919,10 +3068,11 @@ fn stream_markdown_docs(
 
         // Interrupting blocks (fenced code blocks and ATX headings) always terminate the active
         // paragraph BEFORE inline backtick code spans are paired, while ordinary prose lines
-        // accumulate in `para_lines` so matched multiline code spans protect embedded HTML.
+        // (including inline HTML like `<em>Example:</em> use \`the`) accumulate in `para_lines`
+        // so matched multiline code spans protect embedded HTML.
         let direct_clean = if md_html.is_skipping() {
             Some(md_html.process_line(content_line))
-        } else if let Some((fch, flen)) = parse_opening_fence(content_line) {
+        } else if let Some((ch, len, list_indent)) = parse_opening_fence_with_list(content_line) {
             flush_md_paragraph(
                 &mut para_lines,
                 &mut para_open_ticks,
@@ -2934,7 +3084,7 @@ fn stream_markdown_docs(
                 Some(md_html.process_line(content_line))
             } else {
                 push_code_sep(&mut current.code);
-                fence = Some((fch, flen, bq_depth));
+                fence = Some(ActiveFence { ch, len, blockquote_depth: bq_depth, list_indent });
                 continue;
             }
         } else if parse_atx_heading(content_line).is_some() {
@@ -2954,7 +3104,8 @@ fn stream_markdown_docs(
                 continue;
             }
             if para_open_ticks.is_none()
-                && (trimmed.starts_with('<') || strip_block_prefix(content_line).starts_with('<'))
+                && (starts_block_html_line(trimmed)
+                    || starts_block_html_line(strip_block_prefix(content_line)))
             {
                 flush_md_paragraph(
                     &mut para_lines,
@@ -2979,9 +3130,9 @@ fn stream_markdown_docs(
             continue;
         };
 
-        if let Some((fch, flen)) = parse_opening_fence(&clean_line) {
+        if let Some((ch, len, list_indent)) = parse_opening_fence_with_list(&clean_line) {
             push_code_sep(&mut current.code);
-            fence = Some((fch, flen, bq_depth));
+            fence = Some(ActiveFence { ch, len, blockquote_depth: bq_depth, list_indent });
             continue;
         }
 
@@ -3428,8 +3579,41 @@ fn normalize_link_label(raw: &str) -> String {
     collapse_ws(raw).to_lowercase()
 }
 
+/// Validates a CommonMark link reference title (`"..."`, `'...'`, or `(...)`) with only optional
+/// trailing whitespace after the closing delimiter.
+fn is_valid_link_title_tail(tail: &str) -> bool {
+    let bytes = tail.as_bytes();
+    let Some(&open) = bytes.first() else {
+        return true;
+    };
+    let close = match open {
+        b'"' => b'"',
+        b'\'' => b'\'',
+        b'(' => b')',
+        _ => return false,
+    };
+    let mut i = 1usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if open == b'(' && b == b'(' {
+            return false;
+        }
+        if b == close {
+            return tail[i + 1..].trim().is_empty();
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Parses a CommonMark link reference definition (`[label]: <dest> ["title"]`), rejecting GFM
+/// footnote definitions (`[^note]: ...`) and arbitrary prose notices (`[Warning]: Never ...`).
 fn parse_link_reference_def(trimmed: &str) -> Option<String> {
-    if !trimmed.starts_with('[') {
+    if !trimmed.starts_with('[') || trimmed.starts_with("[^") {
         return None;
     }
     let close = trimmed.find("]:")?;
@@ -3437,7 +3621,66 @@ fn parse_link_reference_def(trimmed: &str) -> Option<String> {
         return None;
     }
     let label = normalize_link_label(&trimmed[1..close]);
-    (!label.is_empty()).then_some(label)
+    if label.is_empty() {
+        return None;
+    }
+
+    let after_colon = trimmed[close + 2..].trim_start();
+    if after_colon.is_empty() {
+        return None;
+    }
+
+    let bytes = after_colon.as_bytes();
+    let after_dest = if bytes[0] == b'<' {
+        let mut i = 1usize;
+        let mut closed = None;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if i + 1 < bytes.len() => i += 2,
+                b'<' | 0..=0x1f | 0x7f => return None,
+                b'>' => {
+                    closed = Some(i + 1);
+                    break;
+                }
+                _ => i += 1,
+            }
+        }
+        &after_colon[closed?..]
+    } else {
+        let mut i = 0usize;
+        let mut parens = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b' ' | b'\t' => break,
+                0..=0x1f | 0x7f => return None,
+                b'\\' if i + 1 < bytes.len() => i += 2,
+                b'(' => {
+                    parens += 1;
+                    i += 1;
+                }
+                b')' => {
+                    if parens == 0 {
+                        return None;
+                    }
+                    parens -= 1;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        if i == 0 || parens != 0 {
+            return None;
+        }
+        &after_colon[i..]
+    };
+
+    if after_dest.trim().is_empty() {
+        return Some(label);
+    }
+    if !after_dest.starts_with([' ', '\t']) {
+        return None;
+    }
+    is_valid_link_title_tail(after_dest.trim_start()).then_some(label)
 }
 
 /// Maps each backtick run's start index to `(close_start, close_end)` of the immediately
@@ -4052,8 +4295,28 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
     a == b || a.starts_with(b) || b.starts_with(a)
 }
 
+/// Refuses creating or publishing a new index at `out` when an interrupted rebuild or restore left
+/// the previous index set aside at `previous_dir(out)/manifest.json`, matching
+/// `talonsearch-core`'s `refuse_set_aside`.
+fn refuse_set_aside_index(out: &Path) -> io::Result<()> {
+    let previous = talonsearch_core::previous_dir(out)?;
+    if previous.join("manifest.json").exists() {
+        let name = out.file_name().unwrap_or_default().display();
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!(
+                "a rebuild or restore of '{}' was stopped halfway, or is still running, and the index is in '{}'; to put it back, type `talonsearch search {name} word` where talonsearch.json is, or to begin a new one, delete that directory",
+                out.display(),
+                previous.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Validates normalized `--out` and `--ndjson` destinations before anything is created or written.
-/// Both targets must be new (non-existent), free of symlink path components, and non-overlapping.
+/// Both targets must be new (non-existent), free of symlink path components and interrupted-rebuild
+/// set-aside directories, and non-overlapping.
 fn validate_output_destinations(out_dir: Option<&Path>, ndjson: Option<&Path>) -> io::Result<()> {
     if let Some(out) = out_dir {
         refuse_symlink_components(out, out)?;
@@ -4067,6 +4330,7 @@ fn validate_output_destinations(out_dir: Option<&Path>, ndjson: Option<&Path>) -
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
+        refuse_set_aside_index(out)?;
     }
 
     if let Some(path) = ndjson.filter(|p| *p != Path::new("-")) {
@@ -4128,6 +4392,7 @@ impl FreshIndex {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
+        refuse_set_aside_index(&out)?;
 
         let parent =
             out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_owned();
@@ -4201,7 +4466,8 @@ impl FreshIndex {
         eng.compact(1)?;
         drop(eng);
 
-        // Refuse to clobber a competing destination created while we were building.
+        // Refuse to clobber a competing destination or hide an interrupted-rebuild set-aside index
+        // created while we were building.
         match fs::symlink_metadata(&self.out) {
             Ok(_) => {
                 return Err(fail(format!(
@@ -4212,6 +4478,7 @@ impl FreshIndex {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
+        refuse_set_aside_index(&self.out)?;
 
         fs::rename(&self.staging, &self.out).map_err(|e| match e.kind() {
             io::ErrorKind::AlreadyExists | io::ErrorKind::DirectoryNotEmpty => fail(format!(
@@ -6072,5 +6339,115 @@ Visible
         assert_eq!(docs.len(), 1);
         assert_eq!(docs[0].section, "Write &copy;");
         assert_eq!(docs[0].body, "Use &copy; for © in docs.");
+    }
+
+    #[test]
+    fn refuses_index_out_when_interrupted_rebuild_set_aside_exists() {
+        let root = temp_dir("set_aside_recovery");
+        let site = root.join("site");
+        fs::create_dir_all(&site).unwrap();
+        fs::write(site.join("index.html"), "<title>New</title><p>Replacement</p>").unwrap();
+
+        // Create an original index at `idx`, then move it to `previous_dir(&idx)` to simulate an
+        // interrupted rebuild/restore where `idx` is absent and `.idx.previous/manifest.json` holds
+        // the original index.
+        let idx = root.join("idx");
+        let orig = TalonEngine::create_empty(&idx, site_schema(StemmerMode::English)).unwrap();
+        let mut doc = Map::new();
+        doc.insert("id".to_owned(), Value::String("/orig".to_owned()));
+        doc.insert("title".to_owned(), Value::String("Original".to_owned()));
+        doc.insert("section".to_owned(), Value::String(String::new()));
+        doc.insert("code".to_owned(), Value::String(String::new()));
+        doc.insert("body".to_owned(), Value::String("original recoverable body".to_owned()));
+        doc.insert("url".to_owned(), Value::String("/orig".to_owned()));
+        doc.insert("page_url".to_owned(), Value::String("/orig".to_owned()));
+        let mapped = orig.mapper().read_doc(&doc).unwrap();
+        orig.upsert_batch_live(vec![mapped]).unwrap();
+        orig.compact(1).unwrap();
+        drop(orig);
+
+        let prev = talonsearch_core::previous_dir(&idx).unwrap();
+        fs::rename(&idx, &prev).unwrap();
+        assert!(!idx.exists());
+        assert!(prev.join("manifest.json").exists());
+
+        // `run` must refuse `--out idx` during validation without creating `idx` or harming `prev`.
+        let err = run(&SiteOptions {
+            site_dir: site.clone(),
+            out_dir: Some(idx.clone()),
+            base_url: None,
+            exclude: vec![],
+            language: StemmerMode::English,
+            sections: true,
+            ndjson: None,
+            json: false,
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!idx.exists());
+        assert!(prev.join("manifest.json").exists());
+
+        // Also verify `FreshIndex::commit` re-checks set-aside right before publication.
+        let idx2 = root.join("idx2");
+        let staged = FreshIndex::create(&idx2, StemmerMode::English).unwrap();
+        let prev2 = talonsearch_core::previous_dir(&idx2).unwrap();
+        fs::create_dir_all(&prev2).unwrap();
+        fs::write(prev2.join("manifest.json"), "{}").unwrap();
+        let err2 = staged.commit().unwrap_err();
+        assert_eq!(err2.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!idx2.exists());
+
+        // Restoring the original index from `prev` still recovers the original document intact.
+        fs::rename(&prev, &idx).unwrap();
+        let recovered = TalonEngine::open(&idx).unwrap();
+        assert_eq!(recovered.sizes().documents, 1);
+        drop(recovered);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn literal_blockquote_inside_code_fence_does_not_close_enclosing_fence() {
+        let md = "# Guide\n\n```markdown\n> ```\n> # Not Heading\n```\n\n## Next\nVisible.\n";
+        let docs = extract_markdown(md, "/fence-bq", "fallback", true);
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0].title, "Guide");
+        assert!(docs[0].code.contains("> ```"));
+        assert!(docs[0].code.contains("> # Not Heading"));
+        assert_eq!(docs[1].section, "Next");
+        assert_eq!(docs[1].body, "Visible.");
+    }
+
+    #[test]
+    fn list_item_fenced_code_block_closes_cleanly_before_next_section() {
+        let md = "# Guide\n\n- ```sh\n  echo hello\n  ```\n\n## Deployment\nShip it.\n";
+        let docs = extract_markdown(md, "/list-fence", "fallback", true);
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0].title, "Guide");
+        assert_eq!(docs[0].code, "echo hello");
+        assert_eq!(docs[1].section, "Deployment");
+        assert_eq!(docs[1].url, "/list-fence#deployment");
+        assert_eq!(docs[1].body, "Ship it.");
+    }
+
+    #[test]
+    fn inline_html_at_paragraph_start_preserves_multiline_code_spans() {
+        let md = "<em>Example:</em> use `the\nliteral <script>` tag.\n\n# Real Title\n\n## After\nVisible.\n";
+        let docs = extract_markdown(md, "/inline-html", "fallback", true);
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0].title, "Real Title");
+        assert_eq!(docs[0].body, "Example: use the literal <script> tag.");
+        assert_eq!(docs[1].section, "After");
+        assert_eq!(docs[1].body, "Visible.");
+    }
+
+    #[test]
+    fn bracketed_notices_and_footnotes_stay_searchable_while_link_defs_define_refs() {
+        let md = "[Warning]: Never disconnect the power.\n\n[^power]: Disconnect the power first.\n\nSee [docs][manual].\n\n[manual]: /guide \"Guide\"\n";
+        let docs = extract_markdown(md, "/notices", "notices", true);
+        assert_eq!(docs.len(), 1);
+        assert!(docs[0].body.contains("[Warning]: Never disconnect the power."));
+        assert!(docs[0].body.contains("[^power]: Disconnect the power first."));
+        assert!(docs[0].body.contains("See docs."));
+        assert!(!docs[0].body.contains("/guide"));
     }
 }
