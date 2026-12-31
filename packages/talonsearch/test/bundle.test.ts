@@ -334,4 +334,39 @@ describe("TalonNativeIndex.writeBundle with fromConfig", () => {
     expect(reader.writeBundle(harmlessOut).documents).toBe(1);
     expect(fs.existsSync(harmlessOut)).toBe(true);
   });
+
+  test("preserves exact declaration order for integer-named and string-named fields", () => {
+    for (const [label, initialFieldsJson, reversedFieldsJson] of [
+      ["string_before_int", '{"summary":"text","2025":"text"}', '{"2025":"text","summary":"text"}'],
+      ["int_before_string", '{"2025":"text","summary":"text"}', '{"summary":"text","2025":"text"}'],
+    ] as const) {
+      const dir = path.join(tmpDir, `int_key_${label}`);
+      fs.mkdirSync(dir, { recursive: true });
+      const config = path.join(dir, "talonsearch.json");
+
+      // Write literal JSON so JS object key enumeration never reorders `"2025"` before `"summary"`.
+      fs.writeFileSync(
+        config,
+        `{"data_dir":"embedded","indexes":{"docs":{"fields":${initialFieldsJson}}}}`,
+      );
+
+      using writer = TalonNativeIndex.fromConfig("docs", { config });
+      writer.upsert({ id: 1, summary: "Annual report", "2025": "Highlights" } as never);
+      using reader = TalonNativeIndex.fromConfig("docs", { config, readOnly: true });
+
+      const unchangedOut = path.join(dir, "unchanged.tsb");
+      expect(reader.writeBundle(unchangedOut).documents).toBe(1);
+      expect(fs.existsSync(unchangedOut)).toBe(true);
+
+      // Reversing `"2025"` and `"summary"` in config must be rejected without creating a file.
+      fs.writeFileSync(
+        config,
+        `{"data_dir":"embedded","indexes":{"docs":{"fields":${reversedFieldsJson}}}}`,
+      );
+      const reversedOut = path.join(dir, "reversed.tsb");
+      expect(() => reader.writeBundle(reversedOut)).toThrow(/fields/);
+      expect(() => writer.writeBundle(reversedOut)).toThrow(/fields/);
+      expect(fs.existsSync(reversedOut)).toBe(false);
+    }
+  });
 });

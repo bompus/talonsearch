@@ -2,12 +2,13 @@ import { readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import type { IndexSchema } from "./types.ts";
 
-/** Reads one index's directory and schema from the `talonsearch.json` the `talonsearch` command uses. */
+/** Reads one index's directory, parsed schema, and order-preserving raw schema JSON from `talonsearch.json`. */
 export function readIndexConfig(
   name: string,
   configPath = "talonsearch.json",
-): { dir: string; schema: IndexSchema } {
-  const config = JSON.parse(readFileSync(configPath, "utf8")) as {
+): { dir: string; schema: IndexSchema; schemaJson: string } {
+  const raw = readFileSync(configPath, "utf8");
+  const config = JSON.parse(raw) as {
     data_dir?: string;
     indexes?: Record<string, IndexSchema & { source?: unknown }>;
   };
@@ -27,7 +28,8 @@ export function readIndexConfig(
     }
     dataDir = value;
   }
-  return { dir: path.resolve(path.dirname(configPath), dataDir, name), schema };
+  const schemaJson = extractIndexSchemaJson(raw, name);
+  return { dir: path.resolve(path.dirname(configPath), dataDir, name), schema, schemaJson };
 }
 
 export function readRequireCustomerFilter(schema: Record<string, unknown>): boolean {
@@ -67,179 +69,144 @@ export function customerFieldName(fields: unknown): string | undefined {
   return found;
 }
 
-type SearchGroup = "title" | "heading" | "code" | "text";
-type OwnKind = "filter" | "numeric";
-
-interface NormalizedRole {
-  words: string[];
-  weight: number | undefined;
-  isId: boolean;
-  isPrivate: boolean;
-  group: SearchGroup | null;
-  kind: OwnKind | null;
-}
-
-interface NormalizedFields {
-  list: [string, NormalizedRole][];
-  byName: Map<string, NormalizedRole>;
-}
-
-const SEARCH_GROUPS: readonly SearchGroup[] = ["title", "code", "text", "heading"];
-
-function fieldSpecParts(spec: unknown): NormalizedRole | null {
-  let rawWords: string;
-  let weight: number | undefined;
-  if (typeof spec === "string") {
-    rawWords = spec;
-  } else if (typeof spec === "object" && spec !== null && !Array.isArray(spec)) {
-    const obj = spec as { is?: unknown; weight?: unknown };
-    if (typeof obj.is !== "string") {
-      return null;
-    }
-    rawWords = obj.is;
-    weight =
-      obj.weight === undefined
-        ? undefined
-        : typeof obj.weight === "number"
-          ? Math.fround(obj.weight)
-          : Number.NaN;
-    if (weight !== undefined && Number.isNaN(weight)) {
-      return null;
-    }
-  } else {
-    return null;
-  }
-  const unique = new Set(rawWords.trim().split(/\s+/).filter(Boolean));
-  const isId = unique.has("id") || unique.has("text_id");
-  const isPrivate = unique.has("private");
-  let group: SearchGroup | null = null;
-  if (unique.has("title")) {
-    group = "title";
-  } else if (unique.has("heading")) {
-    group = "heading";
-  } else if (unique.has("code")) {
-    group = "code";
-  } else if (unique.has("text") || (unique.has("html") && !isPrivate)) {
-    group = "text";
-  }
-  let kind: OwnKind | null = null;
-  if (unique.has("filter")) {
-    kind = "filter";
-  } else if (unique.has("number") || unique.has("date")) {
-    kind = "numeric";
-  }
-  // Matches Rust `Role::words()`: `html` implies `text` unless another group is set.
-  if (unique.has("html")) {
-    unique.delete("text");
-  }
-  return { words: [...unique].sort(), weight, isId, isPrivate, group, kind };
-}
-
-function normalizeFields(fields: unknown): NormalizedFields | null {
-  if (fields === undefined) {
-    // Matches Rust `FieldList::default()`: `{ id: "id", title: "title", body: "text" }`.
-    return normalizeFields({ id: "id", title: "title", body: "text" });
-  }
-  if (typeof fields !== "object" || fields === null || Array.isArray(fields)) {
-    return null;
-  }
-  const list: [string, NormalizedRole][] = [];
-  const byName = new Map<string, NormalizedRole>();
-  let hasId = false;
-  for (const [name, spec] of Object.entries(fields)) {
-    const parts = fieldSpecParts(spec);
-    if (!parts) {
-      return null;
-    }
-    if (parts.isId) {
-      hasId = true;
-    }
-    list.push([name, parts]);
-    byName.set(name, parts);
-  }
-  // Matches Rust `FieldList::of`: unconditionally insert implicit numeric `id` at position 0
-  // whenever no field has `id` or `text_id` (including empty `{}`).
-  if (!hasId) {
-    if (byName.has("id")) {
-      return null;
-    }
-    const implicitId: NormalizedRole = {
-      words: ["id"],
-      weight: undefined,
-      isId: true,
-      isPrivate: false,
-      group: null,
-      kind: null,
-    };
-    list.unshift(["id", implicitId]);
-    byName.set("id", implicitId);
-  }
-  return { list, byName };
-}
-
-function hasPrivateField(fields: unknown): boolean {
-  if (typeof fields !== "object" || fields === null || Array.isArray(fields)) {
-    return false;
-  }
-  for (const spec of Object.values(fields)) {
-    const parts = fieldSpecParts(spec);
-    if (parts?.isPrivate) {
-      return true;
+function skipJsonWs(raw: string, pos: number): number {
+  let i = pos;
+  while (i < raw.length) {
+    const c = raw.charCodeAt(i);
+    if (c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0d) {
+      i += 1;
+    } else {
+      break;
     }
   }
-  return false;
+  return i;
 }
 
-function sameNames(a: string[], b: string[]): boolean {
-  return a.length === b.length && a.every((name, i) => name === b[i]);
-}
-
-function diskNames(fields: NormalizedFields): [string | null, string | null] {
-  let firstFilter: string | null = null;
-  let firstNumeric: string | null = null;
-  for (const [name, role] of fields.list) {
-    if (role.kind === "filter" && firstFilter === null) {
-      firstFilter = name;
-    } else if (role.kind === "numeric" && firstNumeric === null) {
-      firstNumeric = name;
+function scanJsonStringEnd(raw: string, start: number): number {
+  let i = start + 1;
+  while (i < raw.length) {
+    const c = raw.charCodeAt(i);
+    if (c === 0x5c) {
+      i += 2;
+      continue;
     }
+    if (c === 0x22) {
+      return i + 1;
+    }
+    i += 1;
   }
-  return [firstFilter, firstNumeric];
+  throw new Error("unterminated JSON string");
 }
 
-/** Matches Rust `FieldList::eq` (role equality + order within searchable groups, private fields, and disk order). */
-function fieldsMatch(configured: unknown, stored: unknown): boolean {
-  const cfg = normalizeFields(configured);
-  const st = normalizeFields(stored);
-  if (!cfg || !st || cfg.list.length !== st.list.length) {
-    return false;
+function scanJsonValueEnd(raw: string, start: number): number {
+  const first = raw.charCodeAt(start);
+  if (first === 0x22) {
+    return scanJsonStringEnd(raw, start);
   }
-  for (const [name, cfgRole] of cfg.list) {
-    const stRole = st.byName.get(name);
+  if (first === 0x7b || first === 0x5b) {
+    let depth = 0;
+    let i = start;
+    while (i < raw.length) {
+      const c = raw.charCodeAt(i);
+      if (c === 0x22) {
+        i = scanJsonStringEnd(raw, i);
+        continue;
+      }
+      if (c === 0x7b || c === 0x5b) {
+        depth += 1;
+      } else if (c === 0x7d || c === 0x5d) {
+        depth -= 1;
+        if (depth === 0) {
+          return i + 1;
+        }
+      }
+      i += 1;
+    }
+    throw new Error("unterminated JSON container");
+  }
+  let i = start;
+  while (i < raw.length) {
+    const c = raw.charCodeAt(i);
     if (
-      !stRole ||
-      cfgRole.weight !== stRole.weight ||
-      cfgRole.words.length !== stRole.words.length ||
-      cfgRole.words.some((w, i) => w !== stRole.words[i])
+      c === 0x2c ||
+      c === 0x7d ||
+      c === 0x5d ||
+      c === 0x20 ||
+      c === 0x09 ||
+      c === 0x0a ||
+      c === 0x0d
     ) {
-      return false;
+      break;
+    }
+    i += 1;
+  }
+  return i;
+}
+
+interface RawJsonMember {
+  key: string;
+  memberSlice: string;
+  valueStart: number;
+}
+
+function readObjectMembers(raw: string, objStart: number): RawJsonMember[] {
+  let i = skipJsonWs(raw, objStart);
+  if (raw.charCodeAt(i) !== 0x7b) {
+    throw new Error("expected JSON object");
+  }
+  i = skipJsonWs(raw, i + 1);
+  const members: RawJsonMember[] = [];
+  if (raw.charCodeAt(i) === 0x7d) {
+    return members;
+  }
+  while (i < raw.length) {
+    const keyStart = skipJsonWs(raw, i);
+    const keyEnd = scanJsonStringEnd(raw, keyStart);
+    const key = JSON.parse(raw.slice(keyStart, keyEnd)) as string;
+    const colon = skipJsonWs(raw, keyEnd);
+    const valueStart = skipJsonWs(raw, colon + 1);
+    const valueEnd = scanJsonValueEnd(raw, valueStart);
+    members.push({ key, memberSlice: raw.slice(keyStart, valueEnd), valueStart });
+    const next = skipJsonWs(raw, valueEnd);
+    if (raw.charCodeAt(next) === 0x2c) {
+      i = next + 1;
+    } else {
+      break;
     }
   }
-  for (const group of SEARCH_GROUPS) {
-    const cfgGroup = cfg.list.filter(([, r]) => r.group === group).map(([n]) => n);
-    const stGroup = st.list.filter(([, r]) => r.group === group).map(([n]) => n);
-    if (!sameNames(cfgGroup, stGroup)) {
-      return false;
+  return members;
+}
+
+/**
+ * Extracts `indexes[name]` as raw JSON with only `source` omitted, preserving exact key
+ * declaration order (including integer keys like `"2025"` before/after non-numeric keys) so Rust
+ * parses `FieldList` identically to `talonsearch` CLI.
+ */
+function extractIndexSchemaJson(raw: string, name: string): string {
+  const top = readObjectMembers(raw, 0);
+  let indexesStart: number | undefined;
+  for (const m of top) {
+    if (m.key === "indexes") {
+      indexesStart = m.valueStart;
     }
   }
-  const cfgPrivate = cfg.list.filter(([, r]) => r.isPrivate).map(([n]) => n);
-  const stPrivate = st.list.filter(([, r]) => r.isPrivate).map(([n]) => n);
-  if (!sameNames(cfgPrivate, stPrivate)) {
-    return false;
+  if (indexesStart === undefined) {
+    throw new Error(`no index "${name}" in config`);
   }
-  const [cfgFilter, cfgNumeric] = diskNames(cfg);
-  const [stFilter, stNumeric] = diskNames(st);
-  return cfgFilter === stFilter && cfgNumeric === stNumeric;
+  const indexMembers = readObjectMembers(raw, indexesStart);
+  let entryStart: number | undefined;
+  for (const m of indexMembers) {
+    if (m.key === name) {
+      entryStart = m.valueStart;
+    }
+  }
+  if (entryStart === undefined) {
+    throw new Error(`no index "${name}" in config`);
+  }
+  const kept = readObjectMembers(raw, entryStart)
+    .filter((m) => m.key !== "source")
+    .map((m) => m.memberSlice);
+  return `{${kept.join(",")}}`;
 }
 
 export function canonicalDirPath(dir: string): string {
@@ -257,34 +224,16 @@ export interface ConfigSource {
   dir: string;
 }
 
-export function assertLiveBundleConfigMatches(
-  source: ConfigSource,
-  stored: () => IndexSchema,
-): void {
-  const { dir, schema } = readIndexConfig(source.name, source.configPath);
-  const label = `index \`${source.name}\``;
+/**
+ * Reloads `source.configPath` and verifies `source.name` still points at the opened index
+ * directory, returning its raw order-preserving schema JSON for Rust `FieldList::eq` validation.
+ */
+export function readLiveBundleSchemaJson(source: ConfigSource): string {
+  const { dir, schemaJson } = readIndexConfig(source.name, source.configPath);
   if (canonicalDirPath(dir) !== source.dir) {
     throw new Error(
-      `cannot create a browser bundle from ${label} because its configured directory changed; reopen it first`,
+      `cannot create a browser bundle from index \`${source.name}\` because its configured directory changed; reopen it first`,
     );
   }
-  if (hasPrivateField(schema.fields)) {
-    throw new Error(
-      `cannot create a browser bundle from ${label} because its config declares \`private\` fields`,
-    );
-  }
-  const currentStored = stored();
-  if (!fieldsMatch(schema.fields, currentStored.fields)) {
-    throw new Error(
-      `cannot create a browser bundle from ${label} because its configured \`fields\` differ from the built index; rebuild it first`,
-    );
-  }
-  if (
-    readRequireCustomerFilter(schema as Record<string, unknown>) !==
-    (currentStored.require_customer_filter === true)
-  ) {
-    throw new Error(
-      `cannot create a browser bundle from ${label} because its configured \`require_customer_filter\` differs from the built index; rebuild it first`,
-    );
-  }
+  return schemaJson;
 }

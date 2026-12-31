@@ -12,11 +12,11 @@ import {
   syncFilter,
 } from "./batch.ts";
 import {
-  assertLiveBundleConfigMatches,
   canonicalDirPath,
   type ConfigSource,
   customerFieldName,
   readIndexConfig,
+  readLiveBundleSchemaJson,
   readRequireCustomerFilter,
 } from "./config.ts";
 import { readIds } from "./ids.ts";
@@ -681,10 +681,13 @@ export class TalonNativeIndexBase<
 
   /** Writes a single-file read-only browser bundle (`.tsb`) to `filePath`. */
   writeBundle(filePath: string): { documents: number; bytes: number } {
-    if (this.configSource !== undefined) {
-      assertLiveBundleConfigMatches(this.configSource, () => this.stats().schema);
-    }
-    const r = this.exec({ op: "write_bundle", path: filePath });
+    const expectedSchemaJson =
+      this.configSource !== undefined ? readLiveBundleSchemaJson(this.configSource) : undefined;
+    const r = this.exec(
+      expectedSchemaJson !== undefined
+        ? { op: "write_bundle", path: filePath, expected_schema_json: expectedSchemaJson }
+        : { op: "write_bundle", path: filePath },
+    );
     return { documents: r.documents ?? 0, bytes: r.bytes ?? 0 };
   }
 
@@ -865,7 +868,7 @@ export function nativeIndexClass(
     ): TalonNativeIndex<D, Id> {
       checkIndexOptions("fromConfig", opts, ["config", "readOnly", "libPath"]);
       const configPath = path.resolve(opts?.config ?? "talonsearch.json");
-      const { dir, schema } = readIndexConfig(name, configPath);
+      const { dir, schema, schemaJson } = readIndexConfig(name, configPath);
       const libPath = opts?.libPath;
       if (opts?.readOnly) {
         const requireCustomer = readRequireCustomerFilter(schema as Record<string, unknown>);
@@ -899,7 +902,10 @@ export function nativeIndexClass(
         index.configSource = { name, configPath, dir: canonicalDirPath(dir) };
         return index;
       }
-      const index = TalonNativeIndex.openOrCreate<D, Id>(dir, { schema, libPath });
+      assertPath(dir, "openOrCreate: indexDir");
+      const index = TalonNativeIndex.openWith<D, Id>(libPath, `talon_open_or_create(${dir})`, (b) =>
+        b.openOrCreate(dir, schemaJson),
+      );
       index.configSource = { name, configPath, dir: canonicalDirPath(dir) };
       return index;
     }

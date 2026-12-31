@@ -103,6 +103,9 @@ enum Command {
     WriteBundle {
         #[cfg_attr(target_family = "wasm", expect(dead_code, reason = "unused on wasm"))]
         path: String,
+        #[cfg_attr(target_family = "wasm", expect(dead_code, reason = "unused on wasm"))]
+        #[serde(default)]
+        expected_schema_json: Option<String>,
     },
     Stats {},
 }
@@ -438,7 +441,27 @@ fn execute(engine: &TalonEngine, mapper: &DocMapper, cmd: Command) -> Answer {
             Err(e) => Answer::failed(&e),
         },
         #[cfg(not(target_family = "wasm"))]
-        Command::WriteBundle { path } => {
+        Command::WriteBundle { path, expected_schema_json } => {
+            if let Some(raw_schema) = expected_schema_json {
+                let expected: IndexSchema = match crate::read_asked(raw_schema.as_bytes()) {
+                    Ok(schema) => schema,
+                    Err(e) => return Answer::err_code("invalid_request", e),
+                };
+                if expected.fields.has_private() {
+                    return Answer::err_code(
+                        "invalid_request",
+                        "cannot create a browser bundle because its config declares `private` fields",
+                    );
+                }
+                if let Some(changed) = engine.schema().differs_in(&expected) {
+                    return Answer::err_code(
+                        "invalid_request",
+                        format!(
+                            "cannot create a browser bundle because its configured `{changed}` differs from the built index; rebuild it first"
+                        ),
+                    );
+                }
+            }
             match engine.write_bundle_file(std::path::Path::new(&path)) {
                 Ok(stats) => Answer {
                     documents: Some(stats.documents),
