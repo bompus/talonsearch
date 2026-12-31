@@ -784,6 +784,83 @@ pub(crate) fn clear_comparison_stale_file(data_dir: &Path, name: &str) -> io::Re
     }
 }
 
+/// Marker prefix identifying a `.{name}.where-filtered` file created by TalonSearch.
+const WHERE_FILTERED_HEADER: &str = "talonsearch-where-filtered-v1\n";
+
+/// Persists that an index was synced with a `source.where` predicate (together with its
+/// `rows_id`), surviving `forget_old_positions` and MySQL checkpoint deletion so:
+/// 1. Removing `source.where` (filtered -> unfiltered) establishes a fresh replication/binlog
+///    boundary instead of replaying historical rows under an unfiltered configuration.
+/// 2. A previously synced filtered MySQL table renamed away while offline remains recognized as
+///    absent even after a sibling table's `READ_AGAIN` deletes the group checkpoint.
+pub(crate) fn where_filtered_file(data_dir: &Path, name: &str) -> PathBuf {
+    data_dir.join(format!(".{name}.where-filtered"))
+}
+
+enum WhereFilteredFile {
+    None,
+    Ours(String),
+    Foreign,
+}
+
+fn look_at_where_filtered_file(data_dir: &Path, name: &str) -> io::Result<WhereFilteredFile> {
+    let path = where_filtered_file(data_dir, name);
+    let meta = match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(WhereFilteredFile::None),
+        Err(e) => return Err(e),
+        Ok(m) => m,
+    };
+    if !meta.file_type().is_file() || meta.len() > 1024 {
+        return Ok(WhereFilteredFile::Foreign);
+    }
+    let bytes = fs::read(&path)?;
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Ok(WhereFilteredFile::Foreign);
+    };
+    let Some(rows_id) = text.strip_prefix(WHERE_FILTERED_HEADER).and_then(|s| s.strip_suffix('\n'))
+    else {
+        return Ok(WhereFilteredFile::Foreign);
+    };
+    if rows_id.is_empty() || rows_id.contains(['\n', '\r']) {
+        return Ok(WhereFilteredFile::Foreign);
+    }
+    Ok(WhereFilteredFile::Ours(rows_id.to_owned()))
+}
+
+fn has_where_filtered_marker(data_dir: &Path, name: &str) -> bool {
+    matches!(look_at_where_filtered_file(data_dir, name), Ok(WhereFilteredFile::Ours(_)))
+}
+
+fn has_where_filtered_marker_for(data_dir: &Path, name: &str, rows_id: &str) -> bool {
+    matches!(look_at_where_filtered_file(data_dir, name), Ok(WhereFilteredFile::Ours(saved)) if saved == rows_id)
+}
+
+fn mark_where_filtered_file(data_dir: &Path, name: &str, rows_id: &str) -> io::Result<()> {
+    let path = where_filtered_file(data_dir, name);
+    match look_at_where_filtered_file(data_dir, name)? {
+        WhereFilteredFile::Ours(saved) if saved == rows_id => return Ok(()),
+        WhereFilteredFile::Foreign => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("refusing to overwrite foreign file at {}", path.display()),
+            ));
+        }
+        WhereFilteredFile::None | WhereFilteredFile::Ours(_) => {}
+    }
+    let body = format!("{WHERE_FILTERED_HEADER}{rows_id}\n");
+    write_atomic_file(&path, body.as_bytes())
+}
+
+fn clear_where_filtered_file(data_dir: &Path, name: &str) -> io::Result<()> {
+    match look_at_where_filtered_file(data_dir, name)? {
+        WhereFilteredFile::Ours(_) => {
+            fs::remove_file(where_filtered_file(data_dir, name))?;
+            sync_dir(data_dir)
+        }
+        WhereFilteredFile::None | WhereFilteredFile::Foreign => Ok(()),
+    }
+}
+
 /// Whether an index has a file with the name of `fill_file`, and whether that is one.
 enum FillFile {
     None,
@@ -854,14 +931,15 @@ fn position(group: &str, l: &LiveIndex) -> String {
     format!("{} {:016x}", l.rows_id, xxh64(way.as_bytes()))
 }
 
-/// Hashes PostgreSQL `pg_attribute` + `pg_enum` + `pg_class.relfilenode` + immediate single-column
-/// ownership unique index OIDs (`owner_index_oids`) for a table's `source.where` columns so
-/// dropping/re-adding a predicate column, rewriting its type/typmod/heap
-/// (`ALTER COLUMN ... TYPE ... USING ...`), renaming an enum value, or dropping and recreating the
-/// unique ID index under the same table OID is detected on both live catalog polls and follower
-/// restarts.
+/// Hashes PostgreSQL `pg_attribute` + `pg_enum` + `pg_attrdef` generation expression +
+/// `pg_class.relfilenode` + immediate single-column ownership unique index OIDs
+/// (`owner_index_oids`) for a table's `source.where` columns so dropping/re-adding a predicate
+/// column, rewriting its type/typmod/heap (`ALTER COLUMN ... TYPE ... USING ...`), changing a
+/// virtual/stored generated column expression, renaming an enum value, or dropping and recreating
+/// the unique ID index under the same table OID is detected on both live catalog polls and
+/// follower restarts.
 pub(crate) fn pg_where_col_sig(
-    cols: &[(String, i16, u32, i32, String)],
+    cols: &[(String, i16, u32, i32, String, String)],
     relfilenodes: &str,
     owner_index_oids: &str,
 ) -> String {
@@ -872,12 +950,13 @@ pub(crate) fn pg_where_col_sig(
             .then(a.2.cmp(&b.2))
             .then(a.3.cmp(&b.3))
             .then(a.4.cmp(&b.4))
+            .then(a.5.cmp(&b.5))
     });
     let mut buf = String::new();
-    for (name, attnum, atttypid, atttypmod, enum_labels) in &sorted {
+    for (name, attnum, atttypid, atttypmod, enum_labels, gen_expr) in &sorted {
         let _ = std::fmt::Write::write_fmt(
             &mut buf,
-            format_args!("{name}:{attnum}:{atttypid}:{atttypmod}:{enum_labels}\n"),
+            format_args!("{name}:{attnum}:{atttypid}:{atttypmod}:{enum_labels}:{gen_expr}\n"),
         );
     }
     let _ = std::fmt::Write::write_fmt(&mut buf, format_args!("files:{relfilenodes}\n"));
@@ -889,7 +968,7 @@ pub(crate) fn pg_where_col_sig(
 pub(crate) fn pg_where_col_sig_checked(
     table_label: &str,
     requested: &[String],
-    found: &[(String, i16, u32, i32, String)],
+    found: &[(String, i16, u32, i32, String, String)],
     relfilenodes: &str,
     owner_index_oids: &str,
 ) -> io::Result<String> {
@@ -952,11 +1031,11 @@ fn has_saved_oid(data_dir: &Path, group: &str, l: &LiveIndex, oid: Option<u32>) 
     })
 }
 
-/// `true` when a filtered index (`source.where` present) needs a fill (whether because `where` was
-/// newly added or changed and `forget_old_positions` removed its prior marker, or on PostgreSQL
-/// because its saved `where` column signature no longer matches `where_sig`). Resuming an older
-/// group checkpoint into a newly filled filtered index could replay pre-DDL or pre-predicate row
-/// changes, so the group must establish a fresh replication boundary.
+/// `true` when an index requires a fresh replication/binlog boundary:
+/// - `source.where` is present and the index needs a fill (newly added/changed predicate, empty
+///   engine, or PostgreSQL `where` signature mismatch), OR
+/// - `source.where` was removed from a previously filtered index (`.{name}.where-filtered` marker
+///   still exists), so historical events from before the unfiltered fill are never replayed.
 fn needs_fresh_where_boundary(
     data_dir: &Path,
     group: &str,
@@ -964,14 +1043,29 @@ fn needs_fresh_where_boundary(
     oid: Option<u32>,
     where_sig: Option<&str>,
 ) -> bool {
-    l.source.where_.is_some() && needs_fill(data_dir, group, l, oid, where_sig)
+    if l.source.where_.is_some() {
+        needs_fill(data_dir, group, l, oid, where_sig)
+    } else {
+        has_where_filtered_marker(data_dir, &l.name)
+    }
+}
+
+/// `true` when a filtered index has already completed at least one sync/reconciliation under its
+/// current `rows_id`, independently of whether the group's MySQL checkpoint still exists.
+fn was_previously_synced_filtered(data_dir: &Path, group: &str, l: &LiveIndex) -> bool {
+    l.source.where_.is_some()
+        && l.source.follow.is_none()
+        && (is_up_to_date(data_dir, group, l, None, None)
+            || has_copy(l)
+            || has_where_filtered_marker_for(data_dir, &l.name, &l.rows_id))
 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct MysqlStartPlan {
     resume: bool,
     /// Indices into `live` whose previously synced filtered table is currently absent on disk
-    /// (for example, renamed away while the follower was stopped).
+    /// (for example, renamed away while the follower was stopped or kept absent across a sibling
+    /// table's `READ_AGAIN` refill).
     absent_filtered: Vec<usize>,
     reason: Option<&'static str>,
 }
@@ -979,34 +1073,37 @@ struct MysqlStartPlan {
 /// Decides whether a MySQL/MariaDB follower group may resume its saved binlog checkpoint or must
 /// establish a fresh current binlog boundary (clearing any absent renamed-away filtered tables and
 /// refilling present siblings).
+///
+/// `allow_absent` is `true` when `.mysql-<key>.server` already identifies this exact server, so a
+/// previously synced filtered table that was renamed away remains recognized as absent even if a
+/// sibling table's `READ_AGAIN` DDL or an interrupted refill deleted `.mysql-<key>.checkpoint`.
 fn plan_mysql_start(
     ckpt_exists: bool,
+    allow_absent: bool,
     data_dir: &Path,
     group: &str,
     live: &[LiveIndex],
     mut table_exists: impl FnMut(&LiveIndex) -> io::Result<bool>,
 ) -> io::Result<MysqlStartPlan> {
-    if !ckpt_exists {
-        return Ok(MysqlStartPlan { resume: false, absent_filtered: Vec::new(), reason: None });
-    }
     let mut absent_filtered = Vec::new();
-    for (idx, l) in live.iter().enumerate() {
-        if l.source.where_.is_some()
-            && l.source.follow.is_none()
-            && (is_up_to_date(data_dir, group, l, None, None) || has_copy(l))
-            && !table_exists(l)?
-        {
-            absent_filtered.push(idx);
+    if allow_absent {
+        for (idx, l) in live.iter().enumerate() {
+            if was_previously_synced_filtered(data_dir, group, l) && !table_exists(l)? {
+                absent_filtered.push(idx);
+            }
         }
     }
     if !absent_filtered.is_empty() {
         return Ok(MysqlStartPlan {
             resume: false,
             absent_filtered,
-            reason: Some(
+            reason: ckpt_exists.then_some(
                 "a filtered table is absent and must be cleared from a fresh binlog boundary",
             ),
         });
+    }
+    if !ckpt_exists {
+        return Ok(MysqlStartPlan { resume: false, absent_filtered: Vec::new(), reason: None });
     }
     if live.iter().any(|l| needs_fresh_where_boundary(data_dir, group, l, None, None)) {
         return Ok(MysqlStartPlan {
@@ -1016,6 +1113,15 @@ fn plan_mysql_start(
         });
     }
     Ok(MysqlStartPlan { resume: true, absent_filtered: Vec::new(), reason: None })
+}
+
+/// Removes an existing MySQL checkpoint file before writing replacement per-index fill markers so
+/// a crash or error mid-refill never leaves the old checkpoint resumable on restart.
+fn remove_mysql_checkpoint_if_exists(ckpt: &Path, data_dir: &Path) -> io::Result<()> {
+    match fs::remove_file(ckpt) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        done => done.and_then(|()| sync_dir(data_dir)),
+    }
 }
 
 /// Clears a previously synced filtered index whose MySQL/MariaDB source table was moved away or
@@ -1122,6 +1228,11 @@ pub(crate) fn save_position(
     oid: Option<u32>,
     where_sig: Option<&str>,
 ) -> io::Result<()> {
+    if l.source.where_.is_some() {
+        mark_where_filtered_file(data_dir, &l.name, &l.rows_id)?;
+    } else {
+        clear_where_filtered_file(data_dir, &l.name)?;
+    }
     let suffix = match (oid, where_sig) {
         (Some(oid), Some(sig)) => format!(" {oid} {sig}"),
         (Some(oid), None) => format!(" {oid}"),
@@ -1375,12 +1486,12 @@ fn follow(
             .map_err(|e| io::Error::new(e.kind(), format!("index `{}`: {e}", l.name)))?;
     }
     let key = key_of(group);
-    let mysql_ckpt = data_dir.join(format!(".mysql-{key}.checkpoint"));
-    let mysql_has_ckpt = matches!(db, Database::Mysql(_)) && mysql_ckpt.exists();
+    let mysql_server_known =
+        matches!(db, Database::Mysql(_)) && data_dir.join(format!(".mysql-{key}.server")).exists();
     for l in &mapped {
         let mut problems = db.unsupported_mysql_where_columns(&l.source)?;
         let allow_absent_mysql =
-            mysql_has_ckpt && (is_up_to_date(data_dir, group, l, None, None) || has_copy(l));
+            mysql_server_known && was_previously_synced_filtered(data_dir, group, l);
         if let Some(problem) =
             db.non_unique_where_id(&l.source, l.engine()?.mapper().id_name(), allow_absent_mysql)?
         {
@@ -1661,20 +1772,22 @@ fn follow(
             let server_file = data_dir.join(format!(".mysql-{key}.server"));
             let server = mysql::server_identity(&cfg)?;
             cfg.expect_server = Some(server.clone());
+            let server_matches = fs::read_to_string(&server_file).is_ok_and(|s| s == server);
             // Two servers' binlogs have unrelated positions, even when they hold the same rows.
-            if ckpt.exists() && !fs::read_to_string(&server_file).is_ok_and(|s| s == server) {
+            if ckpt.exists() && !server_matches {
                 talonsearch_core::log!(
                     "talonsearch: reading the tables again, because another server took over"
                 );
-                fs::remove_file(&ckpt)?;
+                remove_mysql_checkpoint_if_exists(&ckpt, data_dir)?;
             }
             let db = Database::Mysql(cfg.clone());
             db.require_all_changes()?;
-            let plan = plan_mysql_start(ckpt.exists(), data_dir, group, live, |l| {
-                let Some(table_name) = &l.source.table else { return Ok(true) };
-                let (schema, table) = db.table_parts(table_name)?;
-                db.mysql_table_exists(&schema, &table)
-            })?;
+            let plan =
+                plan_mysql_start(ckpt.exists(), server_matches, data_dir, group, live, |l| {
+                    let Some(table_name) = &l.source.table else { return Ok(true) };
+                    let (schema, table) = db.table_parts(table_name)?;
+                    db.mysql_table_exists(&schema, &table)
+                })?;
             if let Some(why) = plan.reason {
                 talonsearch_core::log!("talonsearch: reading the tables again, because {why}");
             }
@@ -1683,6 +1796,9 @@ fn follow(
                 for l in live {
                     l.invalidate_cursor();
                 }
+                // Remove any stale checkpoint BEFORE writing replacement per-index fill markers
+                // so a crash or error mid-refill never leaves the old checkpoint resumable again.
+                remove_mysql_checkpoint_if_exists(&ckpt, data_dir)?;
             }
             // Read the position before the rows, so changes made meanwhile are replayed.
             let start = if resume { None } else { Some(mysql::visible_position(&cfg)?) };
@@ -2231,8 +2347,8 @@ mod tests {
             "table items",
             &req,
             &[
-                ("published".into(), 3, 16, -1, String::new()),
-                ("price".into(), 4, 1700, typmod_6_2, String::new()),
+                ("published".into(), 3, 16, -1, String::new(), String::new()),
+                ("price".into(), 4, 1700, typmod_6_2, String::new(), "v:(price_cents > 0)".into()),
             ],
             "16384=50001",
             "16385",
@@ -2242,8 +2358,8 @@ mod tests {
             "table items",
             &req,
             &[
-                ("published".into(), 5, 16, -1, String::new()),
-                ("price".into(), 4, 1700, typmod_6_2, String::new()),
+                ("published".into(), 5, 16, -1, String::new(), String::new()),
+                ("price".into(), 4, 1700, typmod_6_2, String::new(), "v:(price_cents > 0)".into()),
             ],
             "16384=50001",
             "16385",
@@ -2253,8 +2369,8 @@ mod tests {
             "table items",
             &req,
             &[
-                ("published".into(), 3, 25, -1, String::new()),
-                ("price".into(), 4, 1700, typmod_6_2, String::new()),
+                ("published".into(), 3, 25, -1, String::new(), String::new()),
+                ("price".into(), 4, 1700, typmod_6_2, String::new(), "v:(price_cents > 0)".into()),
             ],
             "16384=50001",
             "16385",
@@ -2264,8 +2380,8 @@ mod tests {
             "table items",
             &req,
             &[
-                ("published".into(), 3, 16, -1, String::new()),
-                ("price".into(), 4, 1700, typmod_6_1, String::new()),
+                ("published".into(), 3, 16, -1, String::new(), String::new()),
+                ("price".into(), 4, 1700, typmod_6_1, String::new(), "v:(price_cents > 0)".into()),
             ],
             "16384=50001",
             "16385",
@@ -2275,8 +2391,8 @@ mod tests {
             "table items",
             &req,
             &[
-                ("published".into(), 3, 16, -1, String::new()),
-                ("price".into(), 4, 1700, typmod_6_2, String::new()),
+                ("published".into(), 3, 16, -1, String::new(), String::new()),
+                ("price".into(), 4, 1700, typmod_6_2, String::new(), "v:(price_cents > 0)".into()),
             ],
             "16384=50002",
             "16385",
@@ -2286,18 +2402,36 @@ mod tests {
             "table items",
             &req,
             &[
-                ("published".into(), 3, 16, -1, String::new()),
-                ("price".into(), 4, 1700, typmod_6_2, String::new()),
+                ("published".into(), 3, 16, -1, String::new(), String::new()),
+                ("price".into(), 4, 1700, typmod_6_2, String::new(), "v:(price_cents > 0)".into()),
             ],
             "16384=50001",
             "16399",
+        )
+        .unwrap();
+        let sig_after_gen_expr_change = pg_where_col_sig_checked(
+            "table items",
+            &req,
+            &[
+                ("published".into(), 3, 16, -1, String::new(), String::new()),
+                (
+                    "price".into(),
+                    4,
+                    1700,
+                    typmod_6_2,
+                    String::new(),
+                    "v:(price_cents >= 100)".into(),
+                ),
+            ],
+            "16384=50001",
+            "16385",
         )
         .unwrap();
         let enum_req = vec!["status".to_owned()];
         let sig_enum_before = pg_where_col_sig_checked(
             "table items",
             &enum_req,
-            &[("status".into(), 5, 20_001, -1, "100=active,101=pending".into())],
+            &[("status".into(), 5, 20_001, -1, "100=active,101=pending".into(), String::new())],
             "16384=50001",
             "16385",
         )
@@ -2305,7 +2439,7 @@ mod tests {
         let sig_enum_renamed = pg_where_col_sig_checked(
             "table items",
             &enum_req,
-            &[("status".into(), 5, 20_001, -1, "100=live,101=pending".into())],
+            &[("status".into(), 5, 20_001, -1, "100=live,101=pending".into(), String::new())],
             "16384=50001",
             "16385",
         )
@@ -2315,13 +2449,14 @@ mod tests {
         assert_ne!(sig_before, sig_after_typmod_change);
         assert_ne!(sig_before, sig_after_rewrite);
         assert_ne!(sig_before, sig_after_owner_idx_change);
+        assert_ne!(sig_before, sig_after_gen_expr_change);
         assert_ne!(sig_enum_before, sig_enum_renamed);
 
         // Missing requested column fails `pg_where_col_sig_checked` rather than hashing a subset.
         let missing_err = pg_where_col_sig_checked(
             "table items",
             &req,
-            &[("published".into(), 3, 16, -1, String::new())],
+            &[("published".into(), 3, 16, -1, String::new(), String::new())],
             "16384=50001",
             "16385",
         )
@@ -2332,6 +2467,7 @@ mod tests {
         // Save pre-stop fill marker and checkpoint, then simulate stop -> insert excluded row 99
         // under old `attnum` -> DROP+ADD `published` -> restart.
         save_position(&dir, group, &live, Some(table_oid), Some(&sig_before)).unwrap();
+        assert!(has_where_filtered_marker(&dir, "items"));
         let ckpt = position_file(&dir, group);
         write_atomic_file(&ckpt, b"0/1000").unwrap();
         let saved = fs::read(fill_file(&dir, "items")).unwrap();
@@ -2349,20 +2485,46 @@ mod tests {
         ));
         assert!(has_saved_oid(&dir, group, &live, Some(table_oid)));
 
-        // New `attnum`, `atttypid`, `atttypmod`, `relfilenode`, or ownership unique index OID all
-        // require a fresh replication boundary so `follow()` drops `resume`, creates a fresh slot
-        // (draining pre-DDL WAL so row 99 inserted before DDL is never replayed), and refills.
+        // New `attnum`, `atttypid`, `atttypmod`, `relfilenode`, ownership unique index OID, or
+        // virtual/stored generated column expression all require a fresh replication boundary so
+        // `follow()` drops `resume`, creates a fresh slot (draining pre-DDL WAL), and refills.
         for changed in [
             &sig_after_drop_add,
             &sig_after_type_change,
             &sig_after_typmod_change,
             &sig_after_rewrite,
             &sig_after_owner_idx_change,
+            &sig_after_gen_expr_change,
         ] {
             assert!(needs_fill(&dir, group, &live, Some(table_oid), Some(changed)));
             assert!(needs_fresh_where_boundary(&dir, group, &live, Some(table_oid), Some(changed)));
             assert!(has_saved_oid(&dir, group, &live, Some(table_oid)));
         }
+
+        // Live catalog poll detects a changed PG 18 virtual generated predicate expression too.
+        let gen_live_err =
+            check_pg_where_sig_result("table items", &sig_before, Ok(sig_after_gen_expr_change))
+                .unwrap_err()
+                .to_string();
+        assert!(gen_live_err.contains(START_OVER), "{gen_live_err}");
+
+        // Removing `source.where` (filtered -> unfiltered) also requires a fresh replication
+        // boundary on PostgreSQL so historical WAL rows are never replayed over the unfiltered
+        // copy, and clears the `.where-filtered` marker once reconciliation saves position.
+        let unfiltered_src: Source = serde_json::from_value(json!({
+            "url": "postgres://u@127.0.0.1:5432/shop",
+            "table": "items",
+        }))
+        .unwrap();
+        let mut unfiltered_live = live.clone();
+        unfiltered_live.rows_id = db.rows_id(&unfiltered_src);
+        unfiltered_live.source = unfiltered_src;
+        assert!(needs_fresh_where_boundary(&dir, group, &unfiltered_live, Some(table_oid), None));
+        save_position(&dir, group, &unfiltered_live, Some(table_oid), None).unwrap();
+        assert!(!has_where_filtered_marker(&dir, "items"));
+        assert!(!needs_fresh_where_boundary(&dir, group, &unfiltered_live, Some(table_oid), None));
+        // Restore `.where-filtered` and `.fill` for remaining assertions below.
+        save_position(&dir, group, &live, Some(table_oid), Some(&sig_before)).unwrap();
 
         // Adding or changing `source.where` after `forget_old_positions` removes the old fill
         // marker ALSO requires a fresh replication boundary instead of replaying an older group
@@ -2596,7 +2758,8 @@ mod tests {
 
         // When all present and unchanged, populated + sibling resume cleanly.
         let present_only = vec![populated.clone(), sibling.clone()];
-        let steady = plan_mysql_start(true, &dir, group, &present_only, |_| Ok(true)).unwrap();
+        let steady =
+            plan_mysql_start(true, true, &dir, group, &present_only, |_| Ok(true)).unwrap();
         assert_eq!(
             steady,
             MysqlStartPlan { resume: true, absent_filtered: Vec::new(), reason: None }
@@ -2608,7 +2771,7 @@ mod tests {
         // minimal-metadata TABLE_MAP events.
         let all = vec![populated.clone(), empty.clone(), sibling.clone()];
         let offline_rename =
-            plan_mysql_start(true, &dir, group, &all, |l| Ok(l.name == "orders")).unwrap();
+            plan_mysql_start(true, true, &dir, group, &all, |l| Ok(l.name == "orders")).unwrap();
         assert!(!offline_rename.resume);
         assert_eq!(offline_rename.absent_filtered, vec![0, 1]);
         assert!(offline_rename.reason.is_some());
@@ -2621,25 +2784,122 @@ mod tests {
         assert!(is_up_to_date(&dir, group, &all[0], None, None));
         assert!(is_up_to_date(&dir, group, &all[1], None, None));
 
+        // Case 1b: Sibling `orders` later hits `READ_AGAIN` DDL which removes the MySQL checkpoint
+        // (`ckpt_exists == false`), while `.mysql-<key>.server` still matches (`allow_absent ==
+        // true`). Previously reconciled absent filtered tables MUST still be recognized as absent
+        // (and pass startup preflight via `was_previously_synced_filtered`) so `orders` refills
+        // cleanly and keeps receiving live inserts while `items_pop` / `items_empty` stay empty.
+        assert!(was_previously_synced_filtered(&dir, group, &all[0]));
+        assert!(was_previously_synced_filtered(&dir, group, &all[1]));
+        let after_sibling_read_again =
+            plan_mysql_start(false, true, &dir, group, &all, |l| Ok(l.name == "orders")).unwrap();
+        assert!(!after_sibling_read_again.resume);
+        assert_eq!(after_sibling_read_again.absent_filtered, vec![0, 1]);
+
+        // A never-synced missing filtered table must NOT be treated as previously reconciled.
+        let typo_src: Source = serde_json::from_value(json!({
+            "url": "mysql://u@127.0.0.1:3306/app",
+            "table": "never_existed",
+            "where": {"published": true},
+        }))
+        .unwrap();
+        let db = Database::connect_info(&typo_src.resolved_url().unwrap()).unwrap();
+        let typo_engine =
+            Arc::new(TalonEngine::create_empty(&dir.join("never_existed"), schema).unwrap());
+        let typo = LiveIndex {
+            name: "never_existed".into(),
+            rows_id: db.rows_id(&typo_src),
+            source: typo_src,
+            engine: Arc::new(OnceLock::from(typo_engine)),
+            publication: String::new(),
+            stale: Arc::new(AtomicBool::new(false)),
+            stream_stale: Arc::new(AtomicBool::new(false)),
+            comparison_stale: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(!was_previously_synced_filtered(&dir, group, &typo));
+        let never_synced_plan =
+            plan_mysql_start(false, true, &dir, group, &[typo], |_| Ok(false)).unwrap();
+        assert_eq!(never_synced_plan.absent_filtered, Vec::<usize>::new());
+
         // Case 2: Changing `source.where` on a present MySQL filtered table removes its `.fill`
         // marker via `forget_old_positions` and MUST invalidate checkpoint resume (`resume == false`)
         // so old binlog events are never replayed through the newly configured predicate.
+        let ckpt = dir.join(format!(".mysql-{}.checkpoint", key_of(group)));
+        write_atomic_file(&ckpt, br#"{"file":"mysql-bin.000001","pos":120}"#).unwrap();
         let new_src: Source = serde_json::from_value(json!({
             "url": "mysql://u@127.0.0.1:3306/app",
             "table": "orders",
             "where": {"active": false},
         }))
         .unwrap();
-        let db = Database::connect_info(&new_src.resolved_url().unwrap()).unwrap();
         let mut changed_sibling = sibling.clone();
         changed_sibling.rows_id = db.rows_id(&new_src);
         changed_sibling.source = new_src;
         fs::remove_file(fill_file(&dir, "orders")).unwrap();
-        let after_pred_change =
-            plan_mysql_start(true, &dir, group, &[changed_sibling], |_| Ok(true)).unwrap();
+        let after_pred_change = plan_mysql_start(
+            ckpt.exists(),
+            true,
+            &dir,
+            group,
+            std::slice::from_ref(&changed_sibling),
+            |_| Ok(true),
+        )
+        .unwrap();
         assert!(!after_pred_change.resume);
         assert_eq!(after_pred_change.absent_filtered, Vec::<usize>::new());
         assert!(after_pred_change.reason.is_some());
+
+        // Case 2b: Removing the stale checkpoint BEFORE writing replacement per-index fill markers
+        // ensures a crash mid-refill (after `orders` saves its new `.fill`, before the new group
+        // checkpoint is written) still selects a fresh boundary on restart instead of resuming the
+        // old checkpoint.
+        remove_mysql_checkpoint_if_exists(&ckpt, &dir).unwrap();
+        assert!(!ckpt.exists());
+        changed_sibling.engine().unwrap().mark_complete(&changed_sibling.rows_id).unwrap();
+        save_position(&dir, group, &changed_sibling, None, None).unwrap();
+        let after_mid_refill_crash = plan_mysql_start(
+            ckpt.exists(),
+            true,
+            &dir,
+            group,
+            std::slice::from_ref(&changed_sibling),
+            |_| Ok(true),
+        )
+        .unwrap();
+        assert!(!after_mid_refill_crash.resume);
+
+        // Case 3: Removing `source.where` (filtered -> unfiltered) on MySQL must also force a
+        // fresh binlog boundary even when a checkpoint exists, until the unfiltered copy saves
+        // position and clears `.orders.where-filtered`.
+        write_atomic_file(&ckpt, br#"{"file":"mysql-bin.000002","pos":240}"#).unwrap();
+        let unfiltered_src: Source = serde_json::from_value(json!({
+            "url": "mysql://u@127.0.0.1:3306/app",
+            "table": "orders",
+        }))
+        .unwrap();
+        let mut unfiltered_orders = sibling.clone();
+        unfiltered_orders.rows_id = db.rows_id(&unfiltered_src);
+        unfiltered_orders.source = unfiltered_src;
+        fs::remove_file(fill_file(&dir, "orders")).unwrap();
+        assert!(has_where_filtered_marker(&dir, "orders"));
+        let after_removing_where = plan_mysql_start(
+            ckpt.exists(),
+            true,
+            &dir,
+            group,
+            std::slice::from_ref(&unfiltered_orders),
+            |_| Ok(true),
+        )
+        .unwrap();
+        assert!(!after_removing_where.resume);
+        assert!(after_removing_where.reason.is_some());
+        unfiltered_orders.engine().unwrap().mark_complete(&unfiltered_orders.rows_id).unwrap();
+        save_position(&dir, group, &unfiltered_orders, None, None).unwrap();
+        assert!(!has_where_filtered_marker(&dir, "orders"));
+        let after_unfiltered_fill =
+            plan_mysql_start(ckpt.exists(), true, &dir, group, &[unfiltered_orders], |_| Ok(true))
+                .unwrap();
+        assert!(after_unfiltered_fill.resume);
 
         let _ = fs::remove_dir_all(&dir);
     }

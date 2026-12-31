@@ -209,8 +209,8 @@ pub(crate) fn read(sql: &str, escapes: Escapes) -> Ddl {
 }
 
 /// Returns the target table of an `ALTER [ONLINE|IGNORE] TABLE [IF EXISTS] <name>`,
-/// `DROP [ONLINE|OFFLINE] INDEX ... ON <name>`, or `CREATE ... INDEX ... ON <name>` statement,
-/// or `None` for any other statement.
+/// `DROP [ONLINE|OFFLINE] INDEX ... ON <name>`, or
+/// `CREATE [OR REPLACE] ... INDEX ... ON <name>` statement, or `None` for any other statement.
 pub(crate) fn altered_table(sql: &str, escapes: Escapes) -> Option<Name> {
     let mut r = Reader(sql, escapes);
     if r.skip(&["ALTER"]) {
@@ -234,6 +234,9 @@ pub(crate) fn altered_table(sql: &str, escapes: Escapes) -> Option<Name> {
         return r.table();
     }
     if r.skip(&["CREATE"]) {
+        if r.skip(&["OR"]) && !r.skip(&["REPLACE"]) {
+            return None;
+        }
         while r.skip(&["UNIQUE", "FULLTEXT", "SPATIAL", "ONLINE", "OFFLINE"]) {}
         if !r.skip(&["INDEX"]) {
             return None;
@@ -456,12 +459,17 @@ mod tests {
         assert_eq!(t("TRUNCATE"), None);
         assert!(truncate_target("DROP TABLE a").is_none());
 
-        // `altered_table` recognizes ALTER TABLE, DROP INDEX ... ON <table>, and CREATE ... INDEX ... ON <table>.
+        // `altered_table` recognizes ALTER TABLE, DROP INDEX ... ON <table>, and
+        // CREATE [OR REPLACE] ... INDEX ... ON <table> (including MariaDB syntax).
         for (sql, want) in [
             ("ALTER TABLE items ADD COLUMN x INT", Some("app.items")),
             ("DROP INDEX idx_items_id ON items", Some("app.items")),
             ("DROP INDEX IF EXISTS `idx_id` ON `shop`.`items`", Some("shop.items")),
             ("CREATE UNIQUE INDEX idx_id ON items (id)", Some("app.items")),
+            ("CREATE OR REPLACE INDEX idx_id ON items (id)", Some("app.items")),
+            ("CREATE OR REPLACE UNIQUE INDEX `idx_id` ON `shop`.`items` (id)", Some("shop.items")),
+            ("CREATE OR REPLACE FULLTEXT INDEX idx_ft ON shop.items (title)", Some("shop.items")),
+            ("CREATE OR REPLACE SPATIAL INDEX idx_sp ON `items` (geo)", Some("app.items")),
             ("DROP TABLE items", None),
         ] {
             assert_eq!(altered_table(sql, ALL).map(|n| n.key("app")).as_deref(), want, "{sql}");

@@ -105,10 +105,40 @@ pub fn is_virtual_generated_extra(extra: &str) -> bool {
     extra.to_ascii_lowercase().contains("virtual generated")
 }
 
+/// Returns `true` when the MySQL/MariaDB server version string (`SELECT VERSION()` / handshake
+/// banner) is affected by InnoDB omitting foreign-key cascade/set-null row changes from the binlog
+/// (all MariaDB versions and MySQL < 9.6, plus unparseable versions conservatively).
+pub fn mysql_version_omits_fk_binlog_events(version: &str) -> bool {
+    if version.to_ascii_lowercase().contains("mariadb") {
+        return true;
+    }
+    let mut nums = version.split(|c: char| !c.is_ascii_digit()).filter(|s| !s.is_empty());
+    let (Some(major), Some(minor)) = (
+        nums.next().and_then(|s| s.parse::<u32>().ok()),
+        nums.next().and_then(|s| s.parse::<u32>().ok()),
+    ) else {
+        return true;
+    };
+    (major, minor) < (9, 6)
+}
+
 /// Returns `true` when a MySQL/MariaDB foreign-key `DELETE_RULE` or `UPDATE_RULE` can mutate a
 /// child table's `source.where` predicate column without emitting a binlog row event on the child.
 pub fn is_mutating_fk_rule(rule: &str) -> bool {
     matches!(rule.trim().to_ascii_uppercase().as_str(), "SET NULL" | "CASCADE" | "SET DEFAULT")
+}
+
+pub fn unsupported_where_fk_delete_cascade_error(
+    label: &str,
+    col: &str,
+    constraint: &str,
+) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "{label}: foreign key `{constraint}` on `{col}` has ON DELETE CASCADE, which MariaDB and MySQL < 9.6 can apply without emitting a binlog row event; remove the cascading delete or set `every` to poll instead"
+        ),
+    )
 }
 
 pub fn unsupported_where_fk_action_error(
@@ -258,6 +288,10 @@ pub struct MysqlCdcProcessor {
     prepared: FxHashSet<String>,
     /// Tables that were dropped since their columns were read.
     gone: FxHashSet<String>,
+    /// Filtered tables that were absent/moved away or altered and must trigger `READ_AGAIN`
+    /// (full startup ownership and predicate revalidation) if recreated or seen again, even after
+    /// `set_table_metadata` loads column metadata.
+    needs_revalidation: FxHashSet<String>,
     resolved: FxHashMap<u64, ResolvedTable>,
     /// The columns of a table that queries follow.
     /// Each column with its character set.
@@ -309,6 +343,7 @@ impl MysqlCdcProcessor {
             virtual_cols: FxHashMap::default(),
             prepared: FxHashSet::default(),
             gone: FxHashSet::default(),
+            needs_revalidation: FxHashSet::default(),
             resolved: FxHashMap::default(),
             followed: FxHashMap::default(),
             after_reading: None,
@@ -716,12 +751,20 @@ impl MysqlCdcProcessor {
     }
 
     /// Marks a table as absent/moved away before streaming begins (for example, after an offline
-    /// `RENAME TABLE` cleared a filtered index) so a subsequent `TABLE_MAP` for a recreated table
-    /// triggers `READ_AGAIN` and full re-introspection.
+    /// `RENAME TABLE` cleared a filtered index) so a subsequent startup introspection or
+    /// `TABLE_MAP` for a recreated table triggers `READ_AGAIN` and full ownership revalidation,
+    /// even if `set_table_metadata` is called in between.
     pub fn mark_gone(&mut self, schema: &str, table: &str) {
         let key = format!("{schema}.{table}");
         self.evict_table_metadata(&key);
-        self.gone.insert(key);
+        self.gone.insert(key.clone());
+        self.needs_revalidation.insert(key);
+    }
+
+    /// `true` when `key` (`schema.table`) was marked absent/moved away and must trigger
+    /// `READ_AGAIN` if discovered during startup introspection or binlog replay.
+    pub(crate) fn needs_revalidation(&self, key: &str) -> bool {
+        self.needs_revalidation.contains(key)
     }
 
     /// The binlog has no rows for what these statements do to a table.
@@ -853,10 +896,10 @@ impl MysqlCdcProcessor {
         if !self.targets.is_followed(&key) {
             return Ok(());
         }
-        // A dropped/recreated or altered filtered table must re-introspect INFORMATION_SCHEMA even
-        // when the binlog carries `binlog_row_metadata=FULL` column names, because the recreated
-        // table may have different column types or charsets.
-        if self.gone.contains(&key)
+        // A dropped/recreated or altered filtered table must re-introspect and revalidate
+        // ownership via `READ_AGAIN` even when `set_table_metadata` loaded recreated columns or
+        // the binlog carries `binlog_row_metadata=FULL` column names.
+        if (self.gone.contains(&key) || self.needs_revalidation.contains(&key))
             && self.targets.table(&key).is_some_and(|(reader, _)| reader.row_predicate().is_some())
         {
             return Err(read_again(&format!("{key} was dropped and made again")));
@@ -2334,7 +2377,24 @@ mod tests {
         .unwrap();
         assert_eq!(other_engine.get_doc(2).unwrap().unwrap().title, "Sibling Row");
 
-        // Recreating `items` (even with FULL binlog metadata) must trigger READ_AGAIN.
+        // Recreating `items` MUST still trigger READ_AGAIN even if `set_table_metadata` loaded
+        // column metadata for the recreated table (e.g., if recreated without a unique index while
+        // a sibling table was filling) and even with FULL binlog metadata.
+        proc.set_table_metadata(
+            "app",
+            "items",
+            cols.iter().map(|c| (*c).to_owned()).collect(),
+            vec![
+                "int".into(),
+                "varchar(255)".into(),
+                "varchar(32)".into(),
+                "int".into(),
+                "tinyint(1)".into(),
+            ],
+            vec![false; 5],
+            vec![None; 5],
+        );
+        assert!(proc.needs_revalidation("app.items"));
         let err =
             proc.apply_raw_event(&table_map_frame(82, "app", "items", &cols, 320)).unwrap_err();
         assert!(err.to_string().contains(READ_AGAIN), "unexpected error: {err}");
@@ -2344,12 +2404,26 @@ mod tests {
     }
 
     #[test]
-    fn fk_mutating_rule_classifier() {
+    fn fk_mutating_rule_and_version_classifiers() {
         for rule in ["SET NULL", "CASCADE", "SET DEFAULT", "set null", "cascade"] {
             assert!(is_mutating_fk_rule(rule), "expected mutating for {rule}");
         }
         for rule in ["RESTRICT", "NO ACTION", ""] {
             assert!(!is_mutating_fk_rule(rule), "expected safe for {rule}");
+        }
+        for affected in
+            ["8.0.36", "8.4.3", "9.5.0", "10.11.6-MariaDB", "11.4.2-MariaDB-ubu2404", "unknown"]
+        {
+            assert!(
+                mysql_version_omits_fk_binlog_events(affected),
+                "expected affected server for {affected}"
+            );
+        }
+        for unaffected in ["9.6.0", "9.6.1-commercial", "10.0.0"] {
+            assert!(
+                !mysql_version_omits_fk_binlog_events(unaffected),
+                "expected MySQL >= 9.6 not affected for {unaffected}"
+            );
         }
         let err = unsupported_where_fk_action_error(
             "app.items",
@@ -2360,5 +2434,10 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         assert!(err.to_string().contains("ON DELETE SET NULL"));
         assert!(err.to_string().contains("every"));
+        let casc = unsupported_where_fk_delete_cascade_error("app.items", "category_id", "fk_cat");
+        assert_eq!(casc.kind(), io::ErrorKind::InvalidInput);
+        assert!(casc.to_string().contains("ON DELETE CASCADE"));
+        assert!(casc.to_string().contains("category_id"));
+        assert!(casc.to_string().contains("every"));
     }
 }

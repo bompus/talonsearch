@@ -6,9 +6,11 @@
 use crate::binlog::{MAX_COLUMNS, MYSQL_TYPE_BIT};
 use crate::{
     is_mutating_fk_rule, is_supported_where_charset, is_virtual_generated_extra, mysql_kind,
-    mysql_kind_by_name, unsupported_where_charset_error, unsupported_where_column_type,
+    mysql_kind_by_name, mysql_version_omits_fk_binlog_events, read_again,
+    unsupported_where_charset_error, unsupported_where_column_type,
     unsupported_where_column_type_error, unsupported_where_fk_action_error,
-    unsupported_where_virtual_generated_error, BinlogCheckpoint, MysqlCdcProcessor,
+    unsupported_where_fk_delete_cascade_error, unsupported_where_virtual_generated_error,
+    BinlogCheckpoint, MysqlCdcProcessor,
 };
 use ring::digest;
 use std::collections::{HashMap, HashSet};
@@ -1006,6 +1008,11 @@ fn introspect_table_columns(
                 let mut charsets = Vec::new();
                 let mut virtual_cols = Vec::new();
                 let label = format!("{schema}.{table}");
+                if processor.needs_revalidation(&label) {
+                    return Err(read_again(&format!(
+                        "{label} was recreated and must be revalidated"
+                    )));
+                }
                 let reader = processor.targets.table(&label).map(|(reader, _)| reader.clone());
                 for r in rows {
                     let cname = r.first().and_then(Clone::clone).unwrap_or_default();
@@ -1071,17 +1078,26 @@ fn introspect_table_columns(
                            AND kcu.REFERENCED_TABLE_NAME IS NOT NULL"
                     );
                     let (_, fk_rows) = conn.query_text(&fk_sql)?;
+                    let omits_fk_events =
+                        mysql_version_omits_fk_binlog_events(&conn.server_version);
                     for r in fk_rows {
                         let col = r.first().and_then(|o| o.as_deref()).unwrap_or("");
-                        if !pred.columns().any(|c| c.eq_ignore_ascii_case(col)) {
-                            continue;
-                        }
                         let constraint =
                             r.get(1).and_then(|o| o.as_deref()).unwrap_or("foreign key");
                         let del_rule = r.get(2).and_then(|o| o.as_deref()).unwrap_or("");
                         let upd_rule = r.get(3).and_then(|o| o.as_deref()).unwrap_or("");
+                        if omits_fk_events && del_rule.trim().eq_ignore_ascii_case("CASCADE") {
+                            return Err(unsupported_where_fk_delete_cascade_error(
+                                &label, col, constraint,
+                            ));
+                        }
+                        if !pred.columns().any(|c| c.eq_ignore_ascii_case(col)) {
+                            continue;
+                        }
                         let mut actions = Vec::new();
-                        if is_mutating_fk_rule(del_rule) {
+                        if is_mutating_fk_rule(del_rule)
+                            && (omits_fk_events || !del_rule.trim().eq_ignore_ascii_case("CASCADE"))
+                        {
                             actions.push(format!("ON DELETE {del_rule}"));
                         }
                         if is_mutating_fk_rule(upd_rule) {

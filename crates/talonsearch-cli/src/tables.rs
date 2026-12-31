@@ -56,19 +56,36 @@ pub(crate) fn pg_where_id_uniqueness_sql(schema: &str, table: &str, id_col: &str
 pub(crate) fn mysql_where_fk_problems_from_rows(
     label: &str,
     where_cols: &[&str],
+    server_version: &str,
     rows: &[db::Row],
 ) -> Vec<String> {
+    let omits_fk_events =
+        talonsearch_mysql_cdc::mysql_version_omits_fk_binlog_events(server_version);
+    let mut seen_cascades = std::collections::BTreeSet::new();
     let mut problems = Vec::new();
     for row in rows {
         let Some(col) = row.first().and_then(|v| v.as_deref()) else { continue };
-        if !where_cols.iter().any(|c| c.eq_ignore_ascii_case(col)) {
-            continue;
-        }
         let constraint = row.get(1).and_then(|v| v.as_deref()).unwrap_or("foreign key");
         let del_rule = row.get(2).and_then(|v| v.as_deref()).unwrap_or("");
         let upd_rule = row.get(3).and_then(|v| v.as_deref()).unwrap_or("");
+        if omits_fk_events && del_rule.trim().eq_ignore_ascii_case("CASCADE") {
+            if seen_cascades.insert(constraint.to_ascii_lowercase()) {
+                problems.push(
+                    talonsearch_mysql_cdc::unsupported_where_fk_delete_cascade_error(
+                        label, col, constraint,
+                    )
+                    .to_string(),
+                );
+            }
+            continue;
+        }
+        if !where_cols.iter().any(|c| c.eq_ignore_ascii_case(col)) {
+            continue;
+        }
         let mut actions = Vec::new();
-        if talonsearch_mysql_cdc::is_mutating_fk_rule(del_rule) {
+        if talonsearch_mysql_cdc::is_mutating_fk_rule(del_rule)
+            && (omits_fk_events || !del_rule.trim().eq_ignore_ascii_case("CASCADE"))
+        {
             actions.push(format!("ON DELETE {del_rule}"));
         }
         if talonsearch_mysql_cdc::is_mutating_fk_rule(upd_rule) {
@@ -605,8 +622,13 @@ impl Database {
              COALESCE((SELECT string_agg(e.oid::text || '=' || e.enumlabel, ',' ORDER BY e.enumsortorder) \
                        FROM pg_enum e WHERE e.enumtypid IN (a.atttypid, t.typbasetype, t.typelem)), ''), \
              files.nodes, \
-             owner_idx.oids \
-             FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid CROSS JOIN files CROSS JOIN owner_idx \
+             owner_idx.oids, \
+             CASE WHEN COALESCE(to_jsonb(a) ->> 'attgenerated', '') <> '' \
+                  THEN (to_jsonb(a) ->> 'attgenerated') || ':' || COALESCE(pg_get_expr(d.adbin, d.adrelid), '') \
+                  ELSE '' END \
+             FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid \
+             LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
+             CROSS JOIN files CROSS JOIN owner_idx \
              WHERE a.attrelid = {table_oid} AND a.attnum > 0 AND NOT a.attisdropped \
              AND a.attname IN ({}) ORDER BY a.attname",
             db::quote_literal(id_col),
@@ -637,7 +659,8 @@ impl Database {
                     .unwrap_or_default()
                     .clone_into(&mut owner_index_oids);
             }
-            cols.push((name.to_owned(), attnum, typid, typmod, enum_labels));
+            let gen_expr = row.get(7).and_then(|v| v.as_deref()).unwrap_or_default().to_owned();
+            cols.push((name.to_owned(), attnum, typid, typmod, enum_labels, gen_expr));
         }
         db::pg_where_col_sig_checked(
             table_label,
@@ -857,8 +880,23 @@ impl Database {
             db::quote_literal(&schema),
             db::quote_literal(&table)
         );
-        let label = format!("{schema}.{table}");
-        problems.extend(mysql_where_fk_problems_from_rows(&label, &all_cols, &self.rows(&fk_sql)?));
+        let fk_rows = self.rows(&fk_sql)?;
+        if !fk_rows.is_empty() {
+            let server_version = self
+                .rows("SELECT VERSION()")?
+                .into_iter()
+                .flatten()
+                .flatten()
+                .next()
+                .unwrap_or_default();
+            let label = format!("{schema}.{table}");
+            problems.extend(mysql_where_fk_problems_from_rows(
+                &label,
+                &all_cols,
+                &server_version,
+                &fk_rows,
+            ));
+        }
         Ok(problems)
     }
 
@@ -1493,43 +1531,67 @@ mod tests {
             "declaratively partitioned tables must stay accepted: {pg_uniq_sql}"
         );
 
-        // Live MySQL/MariaDB FK action validation rejects SET NULL / CASCADE / SET DEFAULT on
-        // `source.where` columns (including `exists`), while allowing RESTRICT / NO ACTION and
-        // unrelated columns. Polled `every` sources do not invoke `unsupported_mysql_where_columns`.
+        // Live MySQL/MariaDB FK action validation rejects:
+        // - ON DELETE CASCADE on ANY column of the filtered table on MariaDB / MySQL < 9.6
+        //   (even a non-predicate column like `category_id`)
+        // - Value-rewriting actions (SET NULL / SET DEFAULT / ON UPDATE CASCADE) on `where` cols
+        // while allowing RESTRICT / NO ACTION, unrelated non-cascading columns, and MySQL >= 9.6
+        // ON DELETE CASCADE. Polled `every` sources do not invoke `unsupported_mysql_where_columns`.
+        let fk_rows = [
+            vec![
+                Some("parent_id".into()),
+                Some("fk_parent".into()),
+                Some("SET NULL".into()),
+                Some("NO ACTION".into()),
+            ],
+            vec![
+                Some("tenant_id".into()),
+                Some("fk_tenant".into()),
+                Some("RESTRICT".into()),
+                Some("CASCADE".into()),
+            ],
+            vec![
+                Some("tenant_id".into()),
+                Some("fk_safe".into()),
+                Some("RESTRICT".into()),
+                Some("NO ACTION".into()),
+            ],
+            vec![
+                Some("category_id".into()),
+                Some("fk_category".into()),
+                Some("CASCADE".into()),
+                Some("NO ACTION".into()),
+            ],
+            vec![
+                Some("other_col".into()),
+                Some("fk_other_upd".into()),
+                Some("RESTRICT".into()),
+                Some("CASCADE".into()),
+            ],
+        ];
         let fk_problems = mysql_where_fk_problems_from_rows(
             "app.items",
             &["parent_id", "tenant_id"],
-            &[
-                vec![
-                    Some("parent_id".into()),
-                    Some("fk_parent".into()),
-                    Some("SET NULL".into()),
-                    Some("NO ACTION".into()),
-                ],
-                vec![
-                    Some("tenant_id".into()),
-                    Some("fk_tenant".into()),
-                    Some("RESTRICT".into()),
-                    Some("CASCADE".into()),
-                ],
-                vec![
-                    Some("tenant_id".into()),
-                    Some("fk_safe".into()),
-                    Some("RESTRICT".into()),
-                    Some("NO ACTION".into()),
-                ],
-                vec![
-                    Some("other_col".into()),
-                    Some("fk_other".into()),
-                    Some("CASCADE".into()),
-                    Some("CASCADE".into()),
-                ],
-            ],
+            "11.4.2-MariaDB",
+            &fk_rows,
         );
-        assert_eq!(fk_problems.len(), 2, "{fk_problems:?}");
+        assert_eq!(fk_problems.len(), 3, "{fk_problems:?}");
         assert!(fk_problems[0].contains("ON DELETE SET NULL"), "{}", fk_problems[0]);
         assert!(fk_problems[0].contains("every"), "{}", fk_problems[0]);
         assert!(fk_problems[1].contains("ON UPDATE CASCADE"), "{}", fk_problems[1]);
+        assert!(fk_problems[2].contains("ON DELETE CASCADE"), "{}", fk_problems[2]);
+        assert!(fk_problems[2].contains("category_id"), "{}", fk_problems[2]);
+        assert!(fk_problems[2].contains("every"), "{}", fk_problems[2]);
+
+        // On MySQL >= 9.6, non-predicate ON DELETE CASCADE is binlogged so only the predicate
+        // value-rewriting constraints remain rejected.
+        let fk_problems_96 = mysql_where_fk_problems_from_rows(
+            "app.items",
+            &["parent_id", "tenant_id"],
+            "9.6.0",
+            &fk_rows,
+        );
+        assert_eq!(fk_problems_96.len(), 2, "{fk_problems_96:?}");
         assert!(
             where_id_uniqueness_problem_for_table("app.items", "id", false, false, true).is_none(),
             "absent renamed-away MySQL table with resumable checkpoint must proceed so apply_ddl clears it"
