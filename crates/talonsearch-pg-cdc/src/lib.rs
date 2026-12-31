@@ -423,14 +423,15 @@ impl CdcProcessor {
         let had_unread = self.targets.is_unread();
         let seen = &self.unread_xids;
         self.targets.read_followed(&mut wire::Rows { source, seen, limit: self.limit.as_mut() })?;
-        if self.targets.is_unread() || !had_unread {
-            return Ok(());
-        }
-        self.unread_xids.clear();
-        let at = std::mem::take(&mut self.after_reading);
-        self.arrived(at)?;
         let synced = self.targets.take_synced();
-        self.publish_health(&synced);
+        if !self.targets.is_unread() && had_unread {
+            self.unread_xids.clear();
+            let at = std::mem::take(&mut self.after_reading);
+            self.arrived(at)?;
+            self.publish_health(&synced);
+        } else if synced.iter().any(|&s| s) {
+            self.publish_health(&synced);
+        }
         Ok(())
     }
 
@@ -610,12 +611,8 @@ impl CdcProcessor {
                     self.unread_xids.push(self.xid);
                 }
                 self.arrived(end_lsn)?;
-                if deferred {
-                    self.publish_health(&[]);
-                } else {
-                    let synced = self.targets.take_synced();
-                    self.publish_health(&synced);
-                }
+                let synced = self.targets.take_synced();
+                self.publish_health(&synced);
             }
             PgOutputMsg::Truncate { rel_ids } => {
                 self.stats.truncates += 1;
@@ -1561,5 +1558,155 @@ mod tests {
 
         drop((proc, engine));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn periodic_comparison_and_sibling_write_during_owed_comparison_publish_per_engine() {
+        use talonsearch_cdc_common::followed::{Dialect, FollowedTable};
+
+        let root =
+            std::env::temp_dir().join(format!("talon_pg_sibling_sync_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let eng_b =
+            Arc::new(TalonEngine::create_empty(&root.join("b"), IndexSchema::default()).unwrap());
+        let eng_a =
+            Arc::new(TalonEngine::create_empty(&root.join("a"), IndexSchema::default()).unwrap());
+        let r_b = TalonEngine::open_read_only_live(&root.join("b")).unwrap();
+        let r_a = TalonEngine::open_read_only_live(&root.join("a")).unwrap();
+
+        let map_b =
+            TableMapping { schema: "public".into(), table: "b".into(), ..TableMapping::default() };
+        let mut proc = CdcProcessor::new_multi(vec![(map_b, Arc::clone(&eng_b))], None).unwrap();
+        let (cmp_done_tx, cmp_done_rx) = std::sync::mpsc::channel();
+        proc.follow_query(FollowedQuery {
+            engine: Arc::clone(&eng_a),
+            query: "SELECT id, title FROM a".into(),
+            dialect: Dialect::Postgres,
+            tables: vec![FollowedTable {
+                schema: "public".into(),
+                table: "a".into(),
+                column: "id".into(),
+            }],
+            compare: Arc::new(move |_| {
+                let _ = cmp_done_tx.send(());
+                Ok(true)
+            }),
+            compare_every: Duration::from_secs(3600),
+            compare_in: Duration::ZERO,
+        });
+
+        let col = |name: &str| pgoutput::ColumnDef {
+            flags: u8::from(name == "id"),
+            name: name.into(),
+            type_oid: if name == "id" { 20 } else { 25 },
+            type_mod: -1,
+        };
+        for (rel_id, name) in [(1, "b"), (2, "a")] {
+            proc.apply_message(PgOutputMsg::Relation {
+                rel_id,
+                namespace: "public".into(),
+                name: name.into(),
+                replica_identity: b'd',
+                columns: vec![col("id"), col("title")],
+            })
+            .unwrap();
+        }
+
+        let seeded_b = 1_700_000_000_100u64;
+        let seeded_a = 1_700_000_000_200u64;
+        eng_b.set_writer_health(WriterHealthState::Ready, 100, seeded_b, 0x500);
+        eng_a.set_writer_health(WriterHealthState::Ready, 100, seeded_a, 0x500);
+        proc.record_checkpoint(0x500).unwrap();
+
+        // (a) Periodic comparison on A drains synced immediately so a later commit on B preserves A's last_sync_ms.
+        let dummy_cfg = wire::PgReplConfig {
+            host: "127.0.0.1".into(),
+            port: 1,
+            user: "u".into(),
+            password: None,
+            database: "d".into(),
+            slot: "s".into(),
+            publication: "p".into(),
+            ssl_mode: talonsearch_cdc_common::SslMode::Disable,
+            ssl_root_cert: None,
+            expect_server: None,
+            kept: None,
+        };
+        let rows = wire::RowSource::for_test(dummy_cfg);
+        proc.read_followed(&rows).unwrap();
+        cmp_done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while r_a.writer_health().unwrap().last_sync_ms == seeded_a && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            proc.read_followed(&rows).unwrap();
+        }
+        let a_after_cmp = r_a.writer_health().unwrap().last_sync_ms;
+        assert!(a_after_cmp > seeded_a, "periodic comparison must advance A's last_sync_ms");
+        assert_eq!(r_b.writer_health().unwrap().last_sync_ms, seeded_b);
+
+        // Sleep briefly so a later commit timestamp would be distinguishable if A were re-stamped.
+        std::thread::sleep(Duration::from_millis(15));
+        proc.apply_message(PgOutputMsg::Begin { final_lsn: 0x600, commit_ts_us: 0, xid: 1 })
+            .unwrap();
+        proc.apply_message(PgOutputMsg::Insert {
+            rel_id: 1,
+            tuple: vec![TupleValue::Text("1".into()), TupleValue::Text("one".into())],
+        })
+        .unwrap();
+        proc.apply_message(PgOutputMsg::Commit {
+            flags: 0,
+            commit_lsn: 0x600,
+            end_lsn: 0x640,
+            commit_ts_us: 0,
+        })
+        .unwrap();
+        assert_eq!(
+            r_a.writer_health().unwrap().last_sync_ms,
+            a_after_cmp,
+            "sibling commit on B must NOT re-timestamp A after A's periodic comparison"
+        );
+        let b_after_write1 = r_b.writer_health().unwrap().last_sync_ms;
+        assert!(b_after_write1 > seeded_b);
+        assert_eq!(r_b.writer_health().unwrap().source_lsn, 0x640);
+
+        // (b) Mapped write on B during an owed comparison on A advances B's last_sync_ms immediately
+        // while keeping the shared cursor at 0x640.
+        std::thread::sleep(Duration::from_millis(15));
+        proc.apply_message(PgOutputMsg::Begin { final_lsn: 0x700, commit_ts_us: 0, xid: 2 })
+            .unwrap();
+        proc.apply_message(PgOutputMsg::Truncate { rel_ids: vec![2] }).unwrap();
+        proc.apply_message(PgOutputMsg::Insert {
+            rel_id: 1,
+            tuple: vec![TupleValue::Text("2".into()), TupleValue::Text("two".into())],
+        })
+        .unwrap();
+        proc.apply_message(PgOutputMsg::Commit {
+            flags: 0,
+            commit_lsn: 0x700,
+            end_lsn: 0x740,
+            commit_ts_us: 0,
+        })
+        .unwrap();
+        let b_during = r_b.writer_health().unwrap();
+        let a_during = r_a.writer_health().unwrap();
+        assert!(
+            b_during.last_sync_ms > b_after_write1,
+            "mapped write on B during owed comparison on A must advance B's last_sync_ms immediately"
+        );
+        assert_eq!(
+            a_during.last_sync_ms, a_after_cmp,
+            "owed comparison on A must not advance A's last_sync_ms before completion"
+        );
+        assert_eq!(
+            b_during.source_lsn, 0x640,
+            "shared cursor must stay deferred while A is unread"
+        );
+        assert_eq!(
+            a_during.source_lsn, 0x640,
+            "shared cursor must stay deferred while A is unread"
+        );
+
+        drop((proc, r_a, r_b, eng_a, eng_b));
+        let _ = fs::remove_dir_all(&root);
     }
 }

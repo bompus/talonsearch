@@ -955,6 +955,11 @@ impl ReadRows for Rows<'_> {
 }
 
 impl RowSource {
+    #[cfg(test)]
+    pub(crate) fn for_test(cfg: PgReplConfig) -> Self {
+        Self { cfg, session: Mutex::new(None), visible: AtomicU32::new(0) }
+    }
+
     fn session(&self) -> MutexGuard<'_, Option<(PgStream, Instant)>> {
         self.session.lock().unwrap_or_else(PoisonError::into_inner)
     }

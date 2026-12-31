@@ -1610,14 +1610,20 @@ mod tests {
             assert!(!fill_marker.exists(), "stale marker `{stale}` survived rebuild");
         }
 
-        // An unrelated foreign file sharing the `.fill` name is not removed.
+        // Unrelated foreign files sharing the `.fill` or `.compare-stale` names are not removed.
+        let compare_stale_marker = db::compare_stale_file(&cfg.data_dir, &idx.name);
         fs::write(&fill_marker, "someone else's note").unwrap();
+        fs::write(&compare_stale_marker, "someone else's compare note").unwrap();
         rebuild(&cfg, idx, false, |eng| {
             eng.upsert(vec![DocInput { id: 3, title: "again".into(), ..DocInput::default() }])
                 .map(|_| SyncReport { written: 1, ..SyncReport::default() })
         })
         .unwrap();
         assert_eq!(fs::read_to_string(&fill_marker).unwrap(), "someone else's note");
+        assert_eq!(
+            fs::read_to_string(&compare_stale_marker).unwrap(),
+            "someone else's compare note"
+        );
 
         fs::remove_dir_all(&root).unwrap();
     }

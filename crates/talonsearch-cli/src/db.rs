@@ -590,31 +590,77 @@ pub(crate) fn fill_file(data_dir: &Path, name: &str) -> PathBuf {
     data_dir.join(format!(".{name}.fill"))
 }
 
+/// Marker prefix identifying a `.{name}.compare-stale` file created by TalonSearch.
+const COMPARE_STALE_HEADER: &str = "talonsearch-compare-stale-v1\n";
+
 /// Persists an unresolved followed-query comparison failure across `serve` restarts for the same source.
 pub(crate) fn compare_stale_file(data_dir: &Path, name: &str) -> PathBuf {
     data_dir.join(format!(".{name}.compare-stale"))
 }
 
+/// Whether an index has a file with the name of `compare_stale_file`, and whether TalonSearch owns it.
+enum CompareStaleFile {
+    None,
+    Ours(String),
+    Foreign,
+}
+
+fn look_at_compare_stale_file(data_dir: &Path, name: &str) -> io::Result<CompareStaleFile> {
+    let path = compare_stale_file(data_dir, name);
+    let meta = match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(CompareStaleFile::None),
+        Err(e) => return Err(e),
+        Ok(m) => m,
+    };
+    if !meta.file_type().is_file() || meta.len() > 1024 {
+        return Ok(CompareStaleFile::Foreign);
+    }
+    let bytes = fs::read(&path)?;
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Ok(CompareStaleFile::Foreign);
+    };
+    let Some(rows_id) = text.strip_prefix(COMPARE_STALE_HEADER).and_then(|s| s.strip_suffix('\n'))
+    else {
+        return Ok(CompareStaleFile::Foreign);
+    };
+    if rows_id.is_empty() || rows_id.contains(['\n', '\r']) {
+        return Ok(CompareStaleFile::Foreign);
+    }
+    Ok(CompareStaleFile::Ours(rows_id.to_owned()))
+}
+
 /// Returns whether a prior followed-query comparison failed for `rows_id` and has not yet succeeded.
 pub(crate) fn has_comparison_stale(data_dir: &Path, name: &str, rows_id: &str) -> bool {
-    fs::read_to_string(compare_stale_file(data_dir, name))
-        .is_ok_and(|saved| saved.trim() == rows_id)
+    matches!(look_at_compare_stale_file(data_dir, name), Ok(CompareStaleFile::Ours(saved)) if saved == rows_id)
 }
 
 /// Records an unresolved followed-query comparison failure for `rows_id`.
+/// Refuses to overwrite a foreign file or symlink at the marker path.
 pub(crate) fn mark_comparison_stale_file(
     data_dir: &Path,
     name: &str,
     rows_id: &str,
 ) -> io::Result<()> {
-    write_atomic_file(&compare_stale_file(data_dir, name), rows_id.as_bytes())
+    let path = compare_stale_file(data_dir, name);
+    if matches!(look_at_compare_stale_file(data_dir, name)?, CompareStaleFile::Foreign) {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("refusing to overwrite foreign file at {}", path.display()),
+        ));
+    }
+    let body = format!("{COMPARE_STALE_HEADER}{rows_id}\n");
+    write_atomic_file(&path, body.as_bytes())
 }
 
-/// Clears any persisted followed-query comparison failure marker for `name`.
+/// Clears any persisted followed-query comparison failure marker owned by TalonSearch.
+/// Foreign files and symlinks at the marker path are left untouched.
 pub(crate) fn clear_comparison_stale_file(data_dir: &Path, name: &str) -> io::Result<()> {
-    match fs::remove_file(compare_stale_file(data_dir, name)) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        res => res.and_then(|()| sync_dir(data_dir)),
+    match look_at_compare_stale_file(data_dir, name)? {
+        CompareStaleFile::Ours(_) => {
+            fs::remove_file(compare_stale_file(data_dir, name))?;
+            sync_dir(data_dir)
+        }
+        CompareStaleFile::None | CompareStaleFile::Foreign => Ok(()),
     }
 }
 
@@ -1499,6 +1545,58 @@ mod tests {
         assert_eq!(stale.source_lsn, 0);
 
         drop((l, eng));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compare_stale_marker_preserves_foreign_files_and_symlinks() {
+        let dir =
+            std::env::temp_dir().join(format!("talon_db_cmp_stale_owner_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // A foreign note at `.articles.compare-stale` is never treated as ours, never overwritten, and survives forget_position.
+        let marker = compare_stale_file(&dir, "articles");
+        fs::write(&marker, b"user note: keep this file\n").unwrap();
+        assert!(!has_comparison_stale(&dir, "articles", "rows_a"));
+        let err = mark_comparison_stale_file(&dir, "articles", "rows_a")
+            .expect_err("must refuse to overwrite foreign file");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&marker).unwrap(), b"user note: keep this file\n");
+
+        clear_comparison_stale_file(&dir, "articles").unwrap();
+        assert_eq!(fs::read(&marker).unwrap(), b"user note: keep this file\n");
+        forget_position(&dir, "articles").unwrap();
+        assert_eq!(fs::read(&marker).unwrap(), b"user note: keep this file\n");
+        fs::remove_file(&marker).unwrap();
+
+        // An application-owned marker works normally and is removed by clear_comparison_stale_file / forget_position.
+        mark_comparison_stale_file(&dir, "articles", "rows_a").unwrap();
+        assert!(has_comparison_stale(&dir, "articles", "rows_a"));
+        assert!(!has_comparison_stale(&dir, "articles", "rows_other"));
+        forget_position(&dir, "articles").unwrap();
+        assert!(!marker.exists());
+
+        // A symlink pointing to a valid-looking file is also treated as foreign and left untouched.
+        #[cfg(unix)]
+        {
+            let target = dir.join("elsewhere.txt");
+            fs::write(&target, format!("{COMPARE_STALE_HEADER}rows_a\n")).unwrap();
+            std::os::unix::fs::symlink(&target, &marker).unwrap();
+            assert!(!has_comparison_stale(&dir, "articles", "rows_a"));
+            assert_eq!(
+                mark_comparison_stale_file(&dir, "articles", "rows_a").unwrap_err().kind(),
+                io::ErrorKind::AlreadyExists
+            );
+            clear_comparison_stale_file(&dir, "articles").unwrap();
+            forget_position(&dir, "articles").unwrap();
+            assert!(fs::symlink_metadata(&marker).unwrap().file_type().is_symlink());
+            assert_eq!(
+                fs::read_to_string(&target).unwrap(),
+                format!("{COMPARE_STALE_HEADER}rows_a\n")
+            );
+        }
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

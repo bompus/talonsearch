@@ -268,13 +268,16 @@ impl MysqlCdcProcessor {
     pub(crate) fn read_followed(&mut self, db: &mut dyn ReadRows) -> io::Result<()> {
         let had_unread = self.targets.is_unread();
         self.targets.read_followed(db)?;
-        if self.targets.is_unread() || !had_unread {
-            return Ok(());
-        }
-        if let Some(at) = self.after_reading.take() {
-            self.arrived(at, true)?;
-        } else {
-            let synced = self.targets.take_synced();
+        let synced = self.targets.take_synced();
+        if !self.targets.is_unread() && had_unread {
+            if let Some(at) = self.after_reading.take() {
+                self.note_checkpoint(at);
+                if self.last_save.is_none_or(|at| at.elapsed() >= SAVE_EVERY) {
+                    self.save_checkpoint()?;
+                }
+            }
+            self.publish_health(&synced);
+        } else if synced.iter().any(|&s| s) {
             self.publish_health(&synced);
         }
         Ok(())
@@ -443,9 +446,9 @@ impl MysqlCdcProcessor {
                     self.apply_xa(xa);
                 } else if let Some(table) = ddl::truncate_target(trimmed) {
                     self.stats.truncates += 1;
-                    self.apply_truncate(&table?.key(&schema))?;
+                    self.apply_truncate(&table?.key(&schema), header.next_position)?;
                 } else {
-                    self.apply_ddl(&schema, &ddl::read(trimmed, escapes))?;
+                    self.apply_ddl(&schema, &ddl::read(trimmed, escapes), header.next_position)?;
                 }
             }
             BinlogEvent::Xid { .. } | BinlogEvent::XaPrepare { one_phase: true, .. } => {
@@ -541,7 +544,7 @@ impl MysqlCdcProcessor {
     }
 
     /// The binlog has no rows for what these statements do to a table.
-    fn apply_ddl(&mut self, schema: &str, ddl: &Ddl) -> io::Result<()> {
+    fn apply_ddl(&mut self, schema: &str, ddl: &Ddl, next_position: u32) -> io::Result<()> {
         let is_followed = |key: &String| self.targets.is_followed(key);
         // Before anything is emptied, so that searches keep the old rows until the new ones are read.
         if let Some(key) = ddl.replaced.iter().map(|n| n.key(schema)).find(is_followed) {
@@ -553,6 +556,7 @@ impl MysqlCdcProcessor {
             let of_db = self.targets.mappings().iter().filter(|m| m.schema == *db);
             gone.extend(of_db.map(|m| format!("{}.{}", m.schema, m.table)));
         }
+        let mut cleared = false;
         for key in gone {
             if self.targets.note_all_of(&key) {
                 return Err(read_again(&format!("{key} was dropped, and a query needs it")));
@@ -560,16 +564,34 @@ impl MysqlCdcProcessor {
             let Some((_, engine_idx)) = self.targets.table(&key) else { continue };
             self.targets.clear(engine_idx)?;
             self.gone.insert(key);
+            cleared = true;
+        }
+        if cleared {
+            self.publish_ddl_clear(next_position)?;
         }
         Ok(())
     }
 
-    fn apply_truncate(&mut self, key: &str) -> io::Result<()> {
+    fn apply_truncate(&mut self, key: &str, next_position: u32) -> io::Result<()> {
         self.targets.note_all_of(key);
         let Some((_, engine_idx)) = self.targets.table(key) else {
             return Ok(());
         };
-        self.targets.clear(engine_idx)
+        self.targets.clear(engine_idx)?;
+        self.publish_ddl_clear(next_position)
+    }
+
+    /// Drains and publishes health for engines cleared by a standalone DDL event (`TRUNCATE`/`DROP`),
+    /// advancing the binlog cursor only when idle and no followed query owes a read.
+    fn publish_ddl_clear(&mut self, next_position: u32) -> io::Result<()> {
+        if self.targets.is_idle() && next_position > 0 && !self.current_file.is_empty() {
+            return self.reached(next_position, true);
+        }
+        let synced = self.targets.take_synced();
+        if synced.iter().any(|&s| s) {
+            self.publish_health(&synced);
+        }
+        Ok(())
     }
 
     fn commit_tx(&mut self, next_position: u32) -> io::Result<()> {
@@ -591,6 +613,12 @@ impl MysqlCdcProcessor {
         };
         if self.targets.is_unread() {
             self.after_reading = Some(at);
+            if allow_sync {
+                let synced = self.targets.take_synced();
+                if synced.iter().any(|&s| s) {
+                    self.publish_health(&synced);
+                }
+            }
             return Ok(());
         }
         self.arrived(at, allow_sync)
@@ -1386,6 +1414,181 @@ mod tests {
         );
 
         drop((proc, r0, r1, eng0, eng1));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn periodic_comparison_sibling_write_and_ddl_clear_publish_immediately() {
+        struct NoRows;
+        impl ReadRows for NoRows {
+            fn wait_until_visible(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn rows(
+                &mut self,
+                _: &str,
+                _: &mut talonsearch_cdc_common::followed::OnRow<'_>,
+            ) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let root =
+            std::env::temp_dir().join(format!("talon_mysql_sibling_ddl_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let eng_b =
+            Arc::new(TalonEngine::create_empty(&root.join("b"), IndexSchema::default()).unwrap());
+        let eng_a =
+            Arc::new(TalonEngine::create_empty(&root.join("a"), IndexSchema::default()).unwrap());
+        let r_b = TalonEngine::open_read_only_live(&root.join("b")).unwrap();
+        let r_a = TalonEngine::open_read_only_live(&root.join("a")).unwrap();
+
+        let map_b =
+            TableMapping { schema: "app".into(), table: "b".into(), ..TableMapping::default() };
+        let mut proc =
+            MysqlCdcProcessor::new_multi(vec![(map_b, Arc::clone(&eng_b))], None).unwrap();
+        let (cmp_done_tx, cmp_done_rx) = std::sync::mpsc::channel();
+        proc.follow_query(FollowedQuery {
+            engine: Arc::clone(&eng_a),
+            query: "SELECT id, title FROM app.a".into(),
+            dialect: talonsearch_cdc_common::followed::Dialect::MySql,
+            tables: vec![talonsearch_cdc_common::followed::FollowedTable {
+                schema: "app".into(),
+                table: "a".into(),
+                column: "id".into(),
+            }],
+            compare: Arc::new(move |_| {
+                let _ = cmp_done_tx.send(());
+                Ok(true)
+            }),
+            compare_every: Duration::from_secs(3600),
+            compare_in: Duration::ZERO,
+        });
+
+        let cols = &["id", "title", "body", "tenant_id", "del"];
+        proc.record_checkpoint(BinlogCheckpoint {
+            file: "mysql-bin.000007".into(),
+            pos: 0x0100,
+            ..BinlogCheckpoint::default()
+        })
+        .unwrap();
+        proc.apply_raw_event(&rotate_frame("mysql-bin.000007", 4, 0)).unwrap();
+        proc.apply_raw_event(&fde_crc32_frame()).unwrap();
+        proc.apply_raw_event(&table_map_frame(1, "app", "b", cols, 0x0120)).unwrap();
+
+        let seeded_b = 1_700_000_000_100u64;
+        let seeded_a = 1_700_000_000_200u64;
+        let init_cursor = (7u64 << 32) | 0x0100;
+        eng_b.set_writer_health(WriterHealthState::Ready, 100, seeded_b, init_cursor);
+        eng_a.set_writer_health(WriterHealthState::Ready, 100, seeded_a, init_cursor);
+
+        // (a) Periodic comparison on A drains synced immediately so a later commit on B preserves A's last_sync_ms.
+        proc.read_followed(&mut NoRows).unwrap();
+        cmp_done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while r_a.writer_health().unwrap().last_sync_ms == seeded_a && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            proc.read_followed(&mut NoRows).unwrap();
+        }
+        let a_after_cmp = r_a.writer_health().unwrap().last_sync_ms;
+        assert!(a_after_cmp > seeded_a, "periodic comparison must advance A's last_sync_ms");
+        assert_eq!(r_b.writer_health().unwrap().last_sync_ms, seeded_b);
+
+        std::thread::sleep(Duration::from_millis(15));
+        proc.apply_raw_event(&query_frame("app", "BEGIN", 0x0140)).unwrap();
+        proc.apply_raw_event(&write_rows_frame(1, &[encode_row(1, "one", "b", 1, 0)], 0x0160))
+            .unwrap();
+        proc.apply_raw_event(&xid_frame(1, 0x0200)).unwrap();
+        assert_eq!(
+            r_a.writer_health().unwrap().last_sync_ms,
+            a_after_cmp,
+            "sibling commit on B must NOT re-timestamp A after A's periodic comparison"
+        );
+        let b_after_write1 = r_b.writer_health().unwrap().last_sync_ms;
+        assert!(b_after_write1 > seeded_b);
+        assert_eq!(r_b.writer_health().unwrap().source_lsn, (7u64 << 32) | 0x0200);
+
+        // (b) Standalone DDL TRUNCATE on mapped B publishes B's last_sync_ms immediately; subsequent heartbeat & unrelated XID preserve it.
+        std::thread::sleep(Duration::from_millis(15));
+        proc.apply_raw_event(&query_frame("app", "TRUNCATE TABLE b", 0x0240)).unwrap();
+        let b_after_trunc = r_b.writer_health().unwrap();
+        assert!(
+            b_after_trunc.last_sync_ms > b_after_write1,
+            "TRUNCATE must advance B's last_sync_ms"
+        );
+        assert_eq!(b_after_trunc.source_lsn, (7u64 << 32) | 0x0240);
+        assert_eq!(r_a.writer_health().unwrap().last_sync_ms, a_after_cmp);
+
+        std::thread::sleep(Duration::from_millis(15));
+        let hb_hdr = EventHeader {
+            timestamp: 0,
+            event_type: crate::binlog::EVENT_HEARTBEAT,
+            server_id: 1,
+            event_length: 19,
+            next_position: 0x0260,
+            flags: 0,
+        };
+        proc.apply_event(&hb_hdr, BinlogEvent::Heartbeat).unwrap();
+        proc.apply_raw_event(&xid_frame(2, 0x0280)).unwrap();
+        assert_eq!(
+            r_b.writer_health().unwrap().last_sync_ms,
+            b_after_trunc.last_sync_ms,
+            "heartbeat and unrelated XID after TRUNCATE must preserve B's last_sync_ms"
+        );
+        assert_eq!(r_b.writer_health().unwrap().source_lsn, (7u64 << 32) | 0x0280);
+
+        // (c) Mapped write on B during an owed comparison on A advances B's last_sync_ms immediately
+        // while keeping the shared cursor unchanged at 0x0280.
+        std::thread::sleep(Duration::from_millis(15));
+        proc.apply_raw_event(&query_frame("app", "TRUNCATE TABLE a", 0x02a0)).unwrap();
+        proc.apply_raw_event(&query_frame("app", "BEGIN", 0x02c0)).unwrap();
+        proc.apply_raw_event(&write_rows_frame(1, &[encode_row(2, "two", "b", 1, 0)], 0x02e0))
+            .unwrap();
+        proc.apply_raw_event(&xid_frame(3, 0x0300)).unwrap();
+        let b_during = r_b.writer_health().unwrap();
+        let a_during = r_a.writer_health().unwrap();
+        assert!(
+            b_during.last_sync_ms > b_after_trunc.last_sync_ms,
+            "mapped write on B during owed comparison on A must advance B's last_sync_ms immediately"
+        );
+        assert_eq!(
+            a_during.last_sync_ms, a_after_cmp,
+            "owed comparison on A must not advance A's last_sync_ms before completion"
+        );
+        assert_eq!(
+            b_during.source_lsn,
+            (7u64 << 32) | 0x0280,
+            "shared cursor must stay deferred while A is unread"
+        );
+        assert_eq!(
+            a_during.source_lsn,
+            (7u64 << 32) | 0x0280,
+            "shared cursor must stay deferred while A is unread"
+        );
+
+        // (d) Standalone DROP TABLE on mapped B during an owed comparison on A publishes B's clear immediately
+        // without advancing the deferred cursor, and a subsequent unrelated XID preserves B's last_sync_ms.
+        std::thread::sleep(Duration::from_millis(15));
+        proc.apply_raw_event(&query_frame("app", "DROP TABLE b", 0x0320)).unwrap();
+        let b_after_drop = r_b.writer_health().unwrap();
+        assert!(
+            b_after_drop.last_sync_ms > b_during.last_sync_ms,
+            "DROP TABLE must advance B's last_sync_ms immediately"
+        );
+        assert_eq!(
+            b_after_drop.source_lsn,
+            (7u64 << 32) | 0x0280,
+            "DROP TABLE during owed comparison must keep shared cursor deferred"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+        proc.apply_raw_event(&xid_frame(4, 0x0340)).unwrap();
+        assert_eq!(
+            r_b.writer_health().unwrap().last_sync_ms,
+            b_after_drop.last_sync_ms,
+            "unrelated XID after DROP TABLE must preserve B's last_sync_ms"
+        );
+
+        drop((proc, r_a, r_b, eng_a, eng_b));
         let _ = fs::remove_dir_all(&root);
     }
 }
