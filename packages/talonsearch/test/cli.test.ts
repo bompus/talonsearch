@@ -1291,3 +1291,36 @@ test("serve refuses a configured index whose name collides with a persisted alia
   expect(fs.existsSync(path.join(data, "products"))).toBe(false);
   expect(fs.readFileSync(aliasesPath, "utf8")).toBe(persisted);
 });
+
+test("sync --rebuild and restore refuse an index name colliding with a persisted alias", () => {
+  const dir = project("alias-rebuild-restore-collision", {
+    indexes: {
+      products_v2: {},
+      products: {
+        source: { url: "postgres://127.0.0.1:1/db", table: "products" },
+      },
+    },
+  });
+  fs.writeFileSync(path.join(dir, "a.jsonl"), '{"id":1,"title":"mug"}\n');
+  expect(run(dir, ["import", "products", "a.jsonl"]).code).toBe(0);
+  expect(run(dir, ["backup", path.join(dir, "saved"), "products"]).code).toBe(0);
+  const data = path.join(dir, "talonsearch-data");
+  fs.rmSync(path.join(data, "products"), { recursive: true, force: true });
+  expect(run(dir, ["import", "products_v2", "a.jsonl"]).code).toBe(0);
+
+  const aliasesPath = path.join(data, "aliases.json");
+  const persisted = JSON.stringify({ products: "products_v2" });
+  fs.writeFileSync(aliasesPath, persisted);
+
+  const rebuilt = run(dir, ["sync", "products", "--rebuild"]);
+  expect(rebuilt.code).not.toBe(0);
+  expect(rebuilt.err).toContain("collides with persisted alias 'products' -> 'products_v2'");
+  expect(fs.existsSync(path.join(data, "products"))).toBe(false);
+  expect(fs.readFileSync(aliasesPath, "utf8")).toBe(persisted);
+
+  const restored = run(dir, ["restore", "products", path.join(dir, "saved"), "--force"]);
+  expect(restored.code).not.toBe(0);
+  expect(restored.err).toContain("collides with persisted alias 'products' -> 'products_v2'");
+  expect(fs.existsSync(path.join(data, "products"))).toBe(false);
+  expect(fs.readFileSync(aliasesPath, "utf8")).toBe(persisted);
+});

@@ -717,6 +717,7 @@ pub(crate) fn restore(
     at: Option<&str>,
     force: bool,
 ) -> io::Result<Backup> {
+    talonsearchd::check_alias_collision(&cfg.data_dir, &idx.name)?;
     let _index = cfg.lock(idx)?;
     let _store = store.lock_for_restore()?;
     let mut times = store.times(&idx.name)?;

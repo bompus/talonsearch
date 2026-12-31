@@ -446,6 +446,7 @@ impl Config {
     ) -> io::Result<()> {
         let (dir, prev, next) = (self.dir_of(idx), self.previous_of(idx), self.next_of(idx));
         stop_point(0);
+        talonsearchd::check_alias_collision(&self.data_dir, &idx.name)?;
         for d in [&dir, &prev] {
             refuse_foreign(d)?;
         }
@@ -854,6 +855,79 @@ mod tests {
             assert_eq!(cfg.open(idx).unwrap().sizes().documents, 1, "{case}");
             assert_eq!(TalonEngine::open(&new).unwrap().sizes().documents, 2, "{case}");
         }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn rebuild_and_restore_refuse_persisted_alias_collision_early_and_at_swap_in() {
+        let root =
+            std::env::temp_dir().join(format!("talon_alias_cli_guard_{}", std::process::id()));
+        let doc = |id| DocInput { id, title: "mug".into(), ..DocInput::default() };
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let cfg = Config::parse(
+            br#"{"data_dir": "data", "indexes": {"products": {}, "PRODUCTS": {}, "products_v2": {}}}"#,
+            &root,
+        )
+        .unwrap();
+        let prod = cfg.index("products").unwrap();
+        let prod_upper = cfg.index("PRODUCTS").unwrap();
+        let v2 = cfg.index("products_v2").unwrap();
+        let store = backup::Store::new(root.join("saved").to_str().unwrap()).unwrap();
+
+        // Create a valid backup for `products` and populate `products_v2`, then remove `products`
+        // and turn `products` into a persisted alias -> `products_v2`.
+        cfg.open(prod).unwrap().upsert(vec![doc(1)]).unwrap();
+        backup::take(&cfg, prod, &store, None).unwrap();
+        fs::remove_dir_all(cfg.dir_of(prod)).unwrap();
+        cfg.open(v2).unwrap().upsert(vec![doc(2)]).unwrap();
+
+        let aliases_path = cfg.data_dir.join("aliases.json");
+        let persisted = r#"{"products":"products_v2"}"#;
+        fs::write(&aliases_path, persisted).unwrap();
+
+        // 1. Early rejection in `rebuild` (exact and case-insensitive) and `restore`.
+        for idx in [prod, prod_upper] {
+            let err = crate::rebuild(&cfg, idx, false, |_| {
+                panic!("rebuild fill should not run when colliding with an alias");
+            })
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+            assert!(!cfg.dir_of(idx).exists());
+            assert_eq!(fs::read_to_string(&aliases_path).unwrap(), persisted);
+        }
+        let err = backup::restore(&cfg, prod, &store, None, true).map(|_| ()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+        assert!(!cfg.dir_of(prod).exists());
+        assert_eq!(fs::read_to_string(&aliases_path).unwrap(), persisted);
+
+        // 2. Concurrent alias creation right before `swap_in` is also refused for both `rebuild`
+        // and `restore`, leaving the destination directory absent and the alias intact.
+        for is_restore in [false, true] {
+            let _ = fs::remove_file(&aliases_path);
+            let _ = fs::remove_dir_all(cfg.data_dir.join(".products.rebuild"));
+            let _ = fs::remove_dir_all(cfg.data_dir.join(".products.restore"));
+            let aliases_copy = aliases_path.clone();
+            AT_STOP.set(Box::new(move |at| {
+                if at == 0 {
+                    fs::write(&aliases_copy, persisted).unwrap();
+                }
+            }));
+            let res = if is_restore {
+                backup::restore(&cfg, prod, &store, None, true).map(|_| ())
+            } else {
+                let written = SyncReport { written: 1, ..SyncReport::default() };
+                crate::rebuild(&cfg, prod, false, |eng| eng.upsert(vec![doc(3)]).map(|_| written))
+                    .map(|_| ())
+            };
+            AT_STOP.set(Box::new(|_| ()));
+            let err = res.expect_err("swap_in must refuse concurrent alias collision");
+            assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+            assert!(!cfg.dir_of(prod).exists());
+            assert_eq!(fs::read_to_string(&aliases_path).unwrap(), persisted);
+        }
+
         fs::remove_dir_all(&root).unwrap();
     }
 

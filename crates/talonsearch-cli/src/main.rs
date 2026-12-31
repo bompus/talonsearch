@@ -791,6 +791,7 @@ fn rebuild(
     allow_empty: bool,
     fill: impl FnOnce(&TalonEngine) -> io::Result<SyncReport>,
 ) -> io::Result<SyncReport> {
+    talonsearchd::check_alias_collision(&cfg.data_dir, &idx.name)?;
     let dir = cfg.dir_of(idx);
     let _lock = cfg.lock(idx)?;
     cfg.recover(idx)?;
