@@ -547,7 +547,11 @@ impl Config {
         Ok(true)
     }
 
-    fn refuse_changed_settings(&self, idx: &IndexConfig, built: &IndexSchema) -> io::Result<()> {
+    pub(crate) fn refuse_changed_settings(
+        &self,
+        idx: &IndexConfig,
+        built: &IndexSchema,
+    ) -> io::Result<()> {
         let Some(changed) = built.differs_in(&idx.schema) else { return Ok(()) };
         let dir = self.dir_of(idx);
         let fix = if idx.source.is_some() {
