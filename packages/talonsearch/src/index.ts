@@ -1,6 +1,7 @@
 export { TalonHttpClient, TalonHttpError, TalonIndex, type HttpClientOptions } from "./http.ts";
 export { MAX_SAFE_DOC_ID } from "./types.ts";
 export type {
+  AliasResponse,
   AnyDoc,
   BrowserStatsResponse,
   CompleteOptions,

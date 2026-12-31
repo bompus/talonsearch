@@ -568,6 +568,14 @@ type StatsResponse struct {
 	SegmentCount int `json:"segment_count"`
 }
 
+// AliasResponse is returned by PUT /aliases/:name.
+type AliasResponse struct {
+	OK       bool    `json:"ok"`
+	Alias    string  `json:"alias"`
+	Index    string  `json:"index"`
+	Previous *string `json:"previous"`
+}
+
 // CreateIndexOptions configures POST /indexes/:name.
 type CreateIndexOptions struct {
 	Schema    *Schema `json:"schema,omitempty"`
@@ -734,6 +742,31 @@ func (c *TalonHttpClient) DeleteIndex(ctx context.Context, name string) error {
 	return c.doJSON(ctx, http.MethodDelete, "/indexes/"+url.PathEscape(name), nil, nil)
 }
 
+func (c *TalonHttpClient) ListAliases(ctx context.Context) (map[string]string, error) {
+	var out struct {
+		Aliases map[string]string `json:"aliases"`
+	}
+	if err := c.doJSON(ctx, http.MethodGet, "/aliases", nil, &out); err != nil {
+		return nil, err
+	}
+	if out.Aliases == nil {
+		out.Aliases = map[string]string{}
+	}
+	return out.Aliases, nil
+}
+
+func (c *TalonHttpClient) SetAlias(ctx context.Context, alias, index string) (*AliasResponse, error) {
+	var out AliasResponse
+	if err := c.doJSON(ctx, http.MethodPut, "/aliases/"+url.PathEscape(alias), map[string]string{"index": index}, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+func (c *TalonHttpClient) DeleteAlias(ctx context.Context, alias string) error {
+	return c.doJSON(ctx, http.MethodDelete, "/aliases/"+url.PathEscape(alias), nil, nil)
+}
+
 func (c *TalonHttpClient) Stats(ctx context.Context, name string) (*StatsResponse, error) {
 	var out StatsResponse
 	if err := c.doJSON(ctx, http.MethodGet, "/indexes/"+url.PathEscape(name)+"/stats", nil, &out); err != nil {
@@ -894,6 +927,7 @@ func checkSyncFilter(filter Filter) error {
 func (c *TalonHttpClient) BeginSync(ctx context.Context, index string, filter Filter) (*SyncSession, error) {
 	var out struct {
 		SyncID string `json:"sync_id"`
+		Index  string `json:"index"`
 	}
 	body := map[string]any{}
 	if filter != nil {
@@ -905,7 +939,11 @@ func (c *TalonHttpClient) BeginSync(ctx context.Context, index string, filter Fi
 	if err := c.doJSON(ctx, http.MethodPost, indexRoute(index, "sync"), body, &out); err != nil {
 		return nil, err
 	}
-	return &SyncSession{client: c, route: indexRoute(index, "sync/"+out.SyncID)}, nil
+	target := out.Index
+	if target == "" {
+		target = index
+	}
+	return &SyncSession{client: c, route: indexRoute(target, "sync/"+out.SyncID)}, nil
 }
 
 // Put adds documents to the sync. After an error, send the same documents again or call Abort:

@@ -199,8 +199,8 @@ pub(crate) fn prometheus(reg: &IndexRegistry) -> String {
         &one(reg.refused.load(Ordering::Relaxed)),
     );
 
-    let map = reg.indexes.load();
-    let mut indexes: Vec<_> = map.iter().collect();
+    let cat = reg.catalog.load();
+    let mut indexes: Vec<_> = cat.indexes.iter().collect();
     indexes.sort_unstable_by_key(|(name, _)| *name);
     // Without those that cannot be read now, whose last numbers would look like new ones.
     let sizes: Vec<_> = indexes

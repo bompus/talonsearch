@@ -290,6 +290,73 @@ func TestClientTCPAndUnixSocket(t *testing.T) {
 		t.Fatalf("expected 409 TalonHttpError, got %v", err)
 	}
 
+	// Atomic index aliases
+	aliases, err := tcp.ListAliases(ctx)
+	if err != nil || len(aliases) != 0 {
+		t.Fatalf("ListAliases expected empty, got %v err=%v", aliases, err)
+	}
+	if _, err := tcp.CreateIndex(ctx, "articles_v2", nil); err != nil {
+		t.Fatalf("CreateIndex articles_v2 failed: %v", err)
+	}
+	if _, err := tcp.Upsert(ctx, "articles_v2", Doc{ID: 99, Title: "Solar Lantern"}); err != nil {
+		t.Fatalf("Upsert articles_v2 failed: %v", err)
+	}
+	created, err := tcp.SetAlias(ctx, "live", "articles")
+	if err != nil || !created.OK || created.Alias != "live" || created.Index != "articles" || created.Previous != nil {
+		t.Fatalf("SetAlias create unexpected: %+v err=%v", created, err)
+	}
+	aliases, err = uds.ListAliases(ctx)
+	if err != nil || aliases["live"] != "articles" || len(aliases) != 1 {
+		t.Fatalf("ListAliases unexpected: %v err=%v", aliases, err)
+	}
+	if aliasRes, err := uds.Search(ctx, "live", "family", nil); err != nil || len(aliasRes.Hits) != 1 || aliasRes.Hits[0].ID != 1 {
+		t.Fatalf("Search via alias v1 unexpected: %+v err=%v", aliasRes, err)
+	}
+	err = tcp.DeleteIndex(ctx, "articles")
+	if !errors.As(err, &he) || he.Status != http.StatusConflict || he.Code != "index_has_aliases" {
+		t.Fatalf("DeleteIndex while aliased expected 409 index_has_aliases, got %v", err)
+	}
+	err = tcp.DeleteIndex(ctx, "live")
+	if !errors.As(err, &he) || he.Status != http.StatusConflict || he.Code != "is_alias" {
+		t.Fatalf("DeleteIndex on alias expected 409 is_alias, got %v", err)
+	}
+	swapped, err := tcp.SetAlias(ctx, "live", "articles_v2")
+	if err != nil || !swapped.OK || swapped.Index != "articles_v2" || swapped.Previous == nil || *swapped.Previous != "articles" {
+		t.Fatalf("SetAlias swap unexpected: %+v err=%v", swapped, err)
+	}
+	if aliasRes, err := uds.Search(ctx, "live", "lantern", nil); err != nil || len(aliasRes.Hits) != 1 || aliasRes.Hits[0].ID != 99 {
+		t.Fatalf("Search via alias v2 unexpected: %+v err=%v", aliasRes, err)
+	}
+	// Sync started via alias stays pinned to canonical physical index across a swap.
+	sess, err := tcp.BeginSync(ctx, "live", nil)
+	if err != nil {
+		t.Fatalf("BeginSync via alias failed: %v", err)
+	}
+	if err := sess.Put(ctx, []Doc{{ID: 99, Title: "Solar Lantern"}}); err != nil {
+		t.Fatalf("Sync Put 1 failed: %v", err)
+	}
+	if _, err := tcp.SetAlias(ctx, "live", "articles"); err != nil {
+		t.Fatalf("SetAlias mid-sync failed: %v", err)
+	}
+	if err := sess.Put(ctx, []Doc{{ID: 100, Title: "Camp Stove"}}); err != nil {
+		t.Fatalf("Sync Put 2 after alias swap failed: %v", err)
+	}
+	if rep, err := sess.Commit(ctx, false); err != nil || rep.Written != 1 || rep.Unchanged != 1 || rep.Deleted != 0 {
+		t.Fatalf("Sync Commit after alias swap unexpected: %+v err=%v", rep, err)
+	}
+	if doc100, err := tcp.GetDoc(ctx, "articles", 100); err != nil || doc100 != nil {
+		t.Fatalf("expected articles untouched by v2 sync, got %+v err=%v", doc100, err)
+	}
+	if err := tcp.DeleteAlias(ctx, "live"); err != nil {
+		t.Fatalf("DeleteAlias failed: %v", err)
+	}
+	if aliases, err := tcp.ListAliases(ctx); err != nil || len(aliases) != 0 {
+		t.Fatalf("ListAliases after delete expected empty, got %v err=%v", aliases, err)
+	}
+	if err := tcp.DeleteIndex(ctx, "articles_v2"); err != nil {
+		t.Fatalf("DeleteIndex articles_v2 failed: %v", err)
+	}
+
 	if err := tcp.DeleteIndex(ctx, "articles"); err != nil {
 		t.Fatalf("DeleteIndex failed: %v", err)
 	}

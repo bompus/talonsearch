@@ -38,6 +38,9 @@ fn print_help() {
            GET    /indexes\n  \
            POST   /indexes/:name\n  \
            DELETE /indexes/:name\n  \
+           GET    /aliases\n  \
+           PUT    /aliases/:name\n  \
+           DELETE /aliases/:name\n  \
            GET    /indexes/:name/stats\n  \
            GET    /indexes/:name/search?q=<query>&limit=20\n  \
            POST   /indexes/:name/search\n  \

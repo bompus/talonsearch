@@ -121,6 +121,17 @@ class TalonHttpClient:
     def delete_index(self, name: str) -> dict[str, Any]:
         return self._request_json("DELETE", f"/indexes/{urllib.parse.quote(name, safe='')}")
 
+    def list_aliases(self) -> dict[str, str]:
+        return self._request_json("GET", "/aliases")["aliases"]
+
+    def set_alias(self, alias: str, index: str) -> dict[str, Any]:
+        return self._request_json(
+            "PUT", f"/aliases/{urllib.parse.quote(alias, safe='')}", {"index": index}
+        )
+
+    def delete_alias(self, alias: str) -> dict[str, Any]:
+        return self._request_json("DELETE", f"/aliases/{urllib.parse.quote(alias, safe='')}")
+
     def stats(self, name: str) -> dict[str, Any]:
         return self._request_json("GET", f"/indexes/{urllib.parse.quote(name, safe='')}/stats")
 
@@ -378,8 +389,9 @@ class TalonHttpClient:
         ``{"written": n, "unchanged": n, "deleted": n}``.
         """
         body = {} if filter is None else {"filter": filter}
-        sync_id = self._request_json("POST", self._index_route(index, "sync"), body)["sync_id"]
-        route = self._index_route(index, f"sync/{sync_id}")
+        started = self._request_json("POST", self._index_route(index, "sync"), body)
+        target = started.get("index") or index
+        route = self._index_route(target, f"sync/{started['sync_id']}")
         try:
             for batch in json_batches(docs):
                 self._request_raw("POST", route, batch)
