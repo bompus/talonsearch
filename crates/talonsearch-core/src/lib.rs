@@ -3715,7 +3715,7 @@ mod tests {
     }
 
     #[test]
-    fn a_segment_keeps_a_dictionary_learned_from_enough_documents_until_a_merge() {
+    fn a_segment_keeps_a_dictionary_learned_from_enough_documents_through_a_merge() {
         let dir = std::env::temp_dir().join(format!("talon_keep_dict_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let docs = |ids: std::ops::Range<u64>, about: &str| -> Vec<DocInput> {
@@ -3741,7 +3741,11 @@ mod tests {
         let kept = dict(2);
         eng.compact(2).unwrap();
         assert_eq!(eng.segment_count(), 1);
-        assert_ne!(dict(0), kept, "a merge learns one");
+        assert_eq!(
+            dict(0),
+            kept,
+            "a merge keeps the newest dictionary, so blocks packed with it are copied"
+        );
         assert_eq!(eng.get_doc(3_007).unwrap(), docs(3_007..3_008, "A recipe with beans").pop());
         drop(eng);
         let _ = fs::remove_dir_all(&dir);

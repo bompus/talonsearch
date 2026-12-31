@@ -1,14 +1,17 @@
 //! Merges segments from their word lists, without splitting the texts of the documents again.
 //!
-//! The result has the files, byte for byte, that a build from the texts has. What the lists do not
-//! say comes from the texts when a document is packed: how many words each field has, and which of
-//! the spellings of a word its documents have, when some documents of a segment go elsewhere.
+//! The result has the files, byte for byte, that a build from the texts has, except `docstore.bin`
+//! and `docstore.dict` when an older dictionary is taken over: a block whose documents stay
+//! together from one segment is then copied as it is, compressed with that dictionary, instead of
+//! being packed again. What the lists do not say comes from the texts when a document is packed:
+//! how many words each field has, and which of the spellings of a word its documents have, when
+//! some documents of a segment go elsewhere.
 
 use super::packed_lists::ListsTogether;
 use super::{
     learn_dict, partition_count, read_for_merge, write_segment, ArenaStrMap, ChunkDocs, Counts,
-    DocPacker, FormsOfTerms, Lists, MergeKey, MmapSegment, OlderDict, OwnValues, SegmentMeta,
-    SegmentTombstones, WordRef, WordTable, DOC_STORE_BLOCK_SIZE,
+    DocPacker, FormsOfTerms, Lists, MergeKey, MmapSegment, OlderDict, OneByOne, OwnValues,
+    SegmentMeta, SegmentTombstones, WordRef, WordTable, DOC_STORE_BLOCK_SIZE,
 };
 use crate::analyzer::{count_ascii_tokens, has_accents, Analyzer};
 use crate::block_zstd::PackDict;
@@ -64,6 +67,9 @@ pub(super) fn build(
     let texts = super::texts_of(sources);
     let read = |places| read_for_merge(&texts, dead, &keys[places]);
     let block_size = DOC_STORE_BLOCK_SIZE;
+    // An older dictionary is taken over as it is, not learned again: blocks packed with it can then
+    // be copied from their segments instead of being packed again (see `copied_block`).
+    let older_dict = older_dict.map(|d| OlderDict { path: d.path, is_enough: true });
     let (words, dict) = pool.join(
         || {
             let words: io::Result<Vec<_>> =
@@ -91,15 +97,35 @@ pub(super) fn build(
     let found = |metas: &Vec<TermMeta>| metas.iter().map(|_| AtomicU8::new(0)).collect();
     let found = metas.iter().map(found).collect();
     let lists = SegmentLists { parts, metas, found, spellings: &spellings, sum: &in_lists };
+    // Of each source segment, whether its blocks were packed with this segment's dictionary and
+    // stored names, so a block that stays together can be copied from it as it is.
+    let can_copy: Vec<bool> = sources
+        .iter()
+        .map(|source| {
+            source.docstore_dict_bytes() == dict.as_slice()
+                && source.docstore_idx.names.as_ref() == names.as_ref()
+        })
+        .collect();
     let dict = (!dict.is_empty()).then(|| PackDict::new(&dict));
     let pack = |&(start, end): &(usize, usize)| {
+        // The compressed block to copy for each block of this range, when its documents stay
+        // together from one segment that was packed with this segment's dictionary and names.
+        let copies: Vec<Option<&[u8]>> = keys[start..end]
+            .chunks(block_size)
+            .map(|chunk| copied_block(chunk, sources, &can_copy, block_size))
+            .collect();
         let mut packer =
             DocPacker::new(end - start, schema, dict.as_ref(), &names, own.is_none(), None);
         let mut lens = Vec::with_capacity(end - start);
         let mut sum = 0u64;
         let mut with_accents: KeyedSet<String> = KeyedSet::default();
-        for (place, doc) in (start as u32..).zip(read(start..end)) {
+        for (local, (place, doc)) in (start as u32..).zip(read(start..end)).enumerate() {
             let doc = doc?;
+            if local % block_size == 0 {
+                if let Some(Some(bytes)) = copies.get(local / block_size) {
+                    packer.set_verbatim_block(bytes);
+                }
+            }
             let fields = [&*doc.title, &*doc.code, &*doc.body, &*doc.heading];
             if spellings.left.load(Ordering::Relaxed) > 0 {
                 spellings.find_in(fields);
@@ -159,6 +185,36 @@ pub(super) fn build(
         return Ok(None);
     }
     Ok(Some(meta))
+}
+
+/// The compressed block of `chunk` in its source segment, when the chunk is a whole block there:
+/// a full block of one segment's documents, in their order, with none left out, from a segment
+/// packed with this segment's dictionary and stored names (`can_copy`). `None` when the block is
+/// packed again instead of copied.
+fn copied_block<'s>(
+    chunk: &[MergeKey],
+    sources: &'s [Arc<MmapSegment>],
+    can_copy: &[bool],
+    block_size: usize,
+) -> Option<&'s [u8]> {
+    let first = chunk.first()?;
+    if chunk.len() != block_size || first.doc as usize % block_size != 0 {
+        return None;
+    }
+    let source = sources.get(first.source as usize)?;
+    if !can_copy[first.source as usize] || source.docstore_block_size() != block_size {
+        return None;
+    }
+    let stays_together = chunk
+        .iter()
+        .enumerate()
+        .all(|(i, key)| key.source == first.source && key.doc == first.doc + i as u32);
+    if !stays_together {
+        return None;
+    }
+    let packed = source.packed_block(first.doc as usize / block_size)?;
+    // Blocks packed one by one have their own framing and checksums; pack those again.
+    OneByOne::of(packed, Some(block_size)).is_none().then_some(packed)
 }
 
 /// Of one word of a document, given by its position as the lists have it. Each word is in one list, so

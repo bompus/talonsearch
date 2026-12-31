@@ -2797,6 +2797,10 @@ struct DocPacker<'c, 'a> {
     batch: Vec<DocInputBorrowed<'a>>,
     raw: Vec<u8>,
     scratch: Vec<u8>,
+    /// Compressed bytes of the next full block, copied from a segment whose dictionary and stored
+    /// names are this segment's, in place of packing the batch again. Set by a merge that keeps the
+    /// block's documents together.
+    verbatim: Option<Vec<u8>>,
 }
 
 impl<'c, 'a> DocPacker<'c, 'a> {
@@ -2835,7 +2839,15 @@ impl<'c, 'a> DocPacker<'c, 'a> {
             batch: Vec::with_capacity(block_size),
             raw: Vec::with_capacity(block_size * 512),
             scratch: Vec::with_capacity(block_size * 512),
+            verbatim: None,
         }
+    }
+
+    /// Takes these compressed bytes as the next full block, instead of packing its documents.
+    /// The caller has checked that they hold exactly those documents, in order, packed with this
+    /// segment's dictionary and stored names.
+    fn set_verbatim_block(&mut self, bytes: &[u8]) {
+        self.verbatim = Some(bytes.to_vec());
     }
 
     fn add(&mut self, doc: DocInputBorrowed<'a>) -> io::Result<()> {
@@ -2869,14 +2881,20 @@ impl<'c, 'a> DocPacker<'c, 'a> {
         // Only the last chunk of a segment can end with a smaller block.
         if self.batch.len() == self.block_size || docs.doc_ids.len() == self.count {
             let off = docs.docstore.len();
-            encode_doc_block_borrowed_into(
-                &mut self.packer,
-                &self.batch,
-                &docs.names,
-                &mut self.raw,
-                &mut self.scratch,
-                &mut docs.docstore.bytes,
-            )?;
+            // A verbatim block holds a full block only; a shorter last block is packed again.
+            let verbatim =
+                (self.batch.len() == self.block_size).then(|| self.verbatim.take()).flatten();
+            match verbatim {
+                Some(bytes) => docs.docstore.bytes.extend_from_slice(&bytes),
+                None => encode_doc_block_borrowed_into(
+                    &mut self.packer,
+                    &self.batch,
+                    &docs.names,
+                    &mut self.raw,
+                    &mut self.scratch,
+                    &mut docs.docstore.bytes,
+                )?,
+            }
             let packed = docs.docstore.len() - off;
             docs.docstore_blocks.push((off, u32::try_from(packed).map_err(|_| too_much_text())?));
             self.batch.clear();
@@ -5014,6 +5032,11 @@ impl StoredSegment {
         size.min((self.meta.doc_count as usize).saturating_sub(block_idx * size))
     }
 
+    /// The bytes of `docstore.dict`, or none when the segment has none.
+    fn docstore_dict_bytes(&self) -> &[u8] {
+        self.docstore_dict_file.as_ref().map_or(&[], |file| file.raw())
+    }
+
     pub(crate) fn packed_block(&self, block_idx: usize) -> Option<&[u8]> {
         let (off, len) = self.docstore_idx.get(block_idx)?;
         let block = self.docstore.raw().get(usize::try_from(off).ok()?..)?.get(..len as usize)?;
@@ -5155,9 +5178,10 @@ impl StoredSegment {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_segment_from_docs, build_segments_from_jsonl, compact_segments_into_waves,
-        merge_lists, read_merge_keys, ArenaStrMap, MergeKey, MmapSegment, OneByOne,
-        SegmentTombstones, DOC_DECODE_CACHE, KEPT_ROOM,
+        build_segment_from_docs, build_segment_from_docs_with_older_dict,
+        build_segments_from_jsonl, compact_segments_into_waves, merge_lists, read_merge_keys,
+        ArenaStrMap, MergeKey, MmapSegment, OlderDict, OneByOne, SegmentTombstones,
+        DOC_DECODE_CACHE, KEPT_ROOM,
     };
     use crate::checked::whole;
     use crate::clock::{Clock, Deadline, Ticks};
@@ -5574,6 +5598,88 @@ mod tests {
                 std::fs::write(&path, bytes).unwrap();
             }
             assert_same_files(&built, &merge_again(&sources), file);
+        }
+    }
+
+    #[test]
+    fn a_merge_copies_blocks_packed_with_the_older_dictionary() {
+        let schema = IndexSchema::default();
+        let dir = new_dir("copyblock");
+        let docs = |from: u64, count: u64| -> Vec<DocInput> {
+            (from..from + count)
+                .map(|id| DocInput {
+                    id,
+                    title: format!("title number {id}"),
+                    body: format!("the body of document {id} has some words to pack into blocks"),
+                    ..DocInput::default()
+                })
+                .collect()
+        };
+        let (a_docs, b_docs) = (docs(1, 80), docs(81, 40));
+        let path_a = dir.join("seg_1");
+        build_segment_from_docs(&a_docs, &path_a, &schema, 1).unwrap();
+        let path_b = dir.join("seg_2");
+        build_segment_from_docs_with_older_dict(
+            &b_docs,
+            None,
+            &path_b,
+            &schema,
+            1,
+            Some(OlderDict { path: &path_a.join("docstore.dict"), is_enough: true }),
+        )
+        .unwrap();
+        let segments: Vec<_> = [&path_a, &path_b]
+            .into_iter()
+            .map(|path| Arc::new(MmapSegment::open(path).unwrap()))
+            .collect();
+        let dead: Vec<_> =
+            segments.iter().map(|_| SegmentTombstones::from_bitmap(RoaringBitmap::new())).collect();
+        let texts = super::texts_of(&segments);
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let mut keys = Vec::new();
+        for (at, segment) in segments.iter().enumerate() {
+            keys.extend(
+                read_merge_keys(
+                    &pool,
+                    &schema,
+                    &texts,
+                    at,
+                    Some(&dead[at]),
+                    0..segment.docstore_block_count(),
+                    None,
+                )
+                .unwrap(),
+            );
+        }
+        keys.sort_unstable_by_key(|k| k.order);
+        let merged_dir = dir.join("merged");
+        std::fs::create_dir_all(&merged_dir).unwrap();
+        let meta = merge_lists::build(
+            &segments,
+            &dead,
+            &keys,
+            None,
+            (0, 0)..(2, 0),
+            &merged_dir,
+            &schema,
+            &pool,
+            2,
+            Some(OlderDict { path: &path_a.join("docstore.dict"), is_enough: false }),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(meta.doc_count, 120);
+        let merged = MmapSegment::open(&merged_dir).unwrap();
+        // Blocks whose documents stayed together are the sources' blocks, byte for byte.
+        assert_eq!(merged.packed_block(0), segments[0].packed_block(0));
+        assert_eq!(merged.packed_block(10), segments[1].packed_block(0));
+        for (at, doc) in a_docs.iter().chain(&b_docs).enumerate() {
+            let got = merged.get_doc_by_internal_id(at as u32).unwrap();
+            assert_eq!(
+                (got.id, got.title.as_ref(), got.body.as_ref()),
+                (doc.id, doc.title.as_str(), doc.body.as_str()),
+                "document {at}"
+            );
         }
     }
 
