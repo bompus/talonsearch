@@ -902,7 +902,13 @@ impl SearchRequest {
                 excluded_words += 1;
             }
         }
-        let check_parts = matches!(self.query, QueryKind::Combined { .. }) || compound_excludes > 0;
+        let has_compound_infix = matches!(
+            &self.query,
+            QueryKind::InfixTerms { needles, .. } if needles.iter().any(|n| is_cjk_compound(n))
+        );
+        let check_parts = matches!(self.query, QueryKind::Combined { .. })
+            || compound_excludes > 0
+            || has_compound_infix;
         if check_parts && size.parts > combined::MAX_PARTS {
             return Err(format!(
                 "invalid search: it has {} parts; the most is {}. A phrase, a pattern or a list of words is one part, and an end of a phrase cut with `*` to three letters or fewer is several",
