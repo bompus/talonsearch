@@ -1155,7 +1155,7 @@ fn check_cut_phrase(stemmer: StemmerMode, seed: u64, letters: [&str; 8]) {
     let known: FxHashSet<&str> =
         texts.iter().flatten().flat_map(|t| t.split([' ', '\x1f'])).collect();
     let (mut more, mut found_any) = (0, 0);
-    for n in 0..1_500 {
+    for n in 0..2_000 {
         // A piece of a text, cut anywhere.
         let from = &texts[random.below(texts.len())][random.below(2)];
         let chars: Vec<char> = from.chars().collect();

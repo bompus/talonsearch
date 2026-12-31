@@ -14,9 +14,24 @@ static WORDS: LazyLock<KeyedState> = LazyLock::new(KeyedState::default);
 const FEW: usize = 32;
 
 /// Groups of words that a search takes for each other. Made with `into` from the lists of words.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 #[serde(into = "Vec<Vec<String>>")]
-pub struct Synonyms(Option<Arc<Table>>);
+pub struct Synonyms {
+    table: Option<Arc<Table>>,
+    /// Lowercase words whose 1-hop synonyms were already expanded during query normalization;
+    /// skipped by `groups_with` so downstream planning never chains a second hop while leaving
+    /// unrelated synonym groups intact.
+    #[serde(skip)]
+    skip: Option<Arc<KeyedSet<String>>>,
+}
+
+impl PartialEq for Synonyms {
+    fn eq(&self, other: &Self) -> bool {
+        self.table == other.table
+    }
+}
+
+impl Eq for Synonyms {}
 
 #[derive(Debug, PartialEq, Eq)]
 struct Table {
@@ -31,6 +46,8 @@ struct Table {
     lookup: Vec<(u64, usize)>,
     /// Whether any synonym group contains a multi-bigram CJK compound (such as `"한국어"`).
     has_cjk_compound: bool,
+    /// Per-group flag indicating whether group `n` contains at least one multi-bigram CJK compound.
+    group_has_cjk_compound: Vec<bool>,
 }
 
 impl Table {
@@ -68,7 +85,7 @@ impl<'de> Deserialize<'de> for Synonyms {
 impl Synonyms {
     fn build(groups: Vec<Vec<impl AsRef<str>>>) -> Self {
         if groups.is_empty() {
-            return Self(None);
+            return Self::default();
         }
         let count = groups.iter().map(Vec::len).sum::<usize>();
         let bytes = groups.iter().flatten().map(|s| s.as_ref().len()).sum();
@@ -79,6 +96,7 @@ impl Synonyms {
             original: Vec::new(),
             lookup: Vec::with_capacity(count),
             has_cjk_compound: false,
+            group_has_cjk_compound: vec![false; groups.len()],
         };
         for (n, group) in groups.into_iter().enumerate() {
             table.groups.push(table.words.len());
@@ -89,8 +107,9 @@ impl Synonyms {
                     table.text.push_str(word);
                 } else {
                     let folded = lowercase(word);
-                    if !table.has_cjk_compound && is_cjk_compound(&folded) {
+                    if is_cjk_compound(&folded) {
                         table.has_cjk_compound = true;
+                        table.group_has_cjk_compound[n] = true;
                     }
                     table.text.push_str(&folded);
                     if &table.text[start..] != word {
@@ -105,7 +124,7 @@ impl Synonyms {
         table.words.push(table.text.len());
         crate::sort::unstable(&mut table.lookup);
         table.lookup.dedup();
-        Self(Some(Arc::new(table)))
+        Self { table: Some(Arc::new(table)), skip: None }
     }
 }
 
@@ -117,12 +136,12 @@ impl From<Synonyms> for Vec<Vec<String>> {
 
 impl Synonyms {
     pub fn is_empty(&self) -> bool {
-        self.0.is_none()
+        self.table.is_none()
     }
 
     /// The groups as they are in the settings.
     pub fn groups(&self) -> Vec<Vec<String>> {
-        let Some(t) = self.0.as_deref() else { return Vec::new() };
+        let Some(t) = self.table.as_deref() else { return Vec::new() };
         let mut original = t.original.iter().peekable();
         t.groups
             .windows(2)
@@ -138,9 +157,16 @@ impl Synonyms {
             .collect()
     }
 
+    /// Returns a cheap clone sharing the synonym table that skips lookup for `skip` words
+    /// (already expanded during query normalization), leaving all other synonym groups active.
+    pub(crate) fn without_words(&self, skip: KeyedSet<String>) -> Self {
+        Self { table: self.table.clone(), skip: (!skip.is_empty()).then(|| Arc::new(skip)) }
+    }
+
     /// The words of each group that has `word`, which is in lowercase and is one of them.
     fn groups_with<'a>(&'a self, word: &'a str) -> impl Iterator<Item = &'a str> {
-        self.0.iter().flat_map(move |table| {
+        let suppressed = self.skip.as_deref().is_some_and(|s| s.contains(word));
+        self.table.iter().filter(move |_| !suppressed).flat_map(move |table| {
             let hash = hash_of(&WORDS, word.as_bytes());
             let start = table.lookup.partition_point(|&(h, _)| h < hash);
             table.lookup[start..]
@@ -154,7 +180,24 @@ impl Synonyms {
     /// Whether any configured synonym group contains a multi-bigram CJK compound.
     #[inline]
     pub(crate) fn has_cjk_compounds(&self) -> bool {
-        self.0.as_deref().is_some_and(|t| t.has_cjk_compound)
+        self.table.as_deref().is_some_and(|t| t.has_cjk_compound)
+    }
+
+    /// Whether `word` (in lowercase) belongs to at least one synonym group containing a
+    /// multi-bigram CJK compound, checked in O(1) for groups without CJK compounds.
+    pub(crate) fn has_compound_in_group(&self, word: &str) -> bool {
+        let Some(table) = self.table.as_deref().filter(|t| t.has_cjk_compound) else {
+            return false;
+        };
+        if self.skip.as_deref().is_some_and(|s| s.contains(word)) {
+            return false;
+        }
+        let hash = hash_of(&WORDS, word.as_bytes());
+        let start = table.lookup.partition_point(|&(h, _)| h < hash);
+        table.lookup[start..]
+            .iter()
+            .take_while(|&&(h, _)| h == hash)
+            .any(|&(_, n)| table.group_has_cjk_compound[n] && table.group(n).any(|w| w == word))
     }
 
     /// Whether `word`, which is in lowercase, has another word beside it in a group.

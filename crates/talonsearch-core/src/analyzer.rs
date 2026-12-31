@@ -356,11 +356,13 @@ fn is_ascii_possessive_at(bytes: &[u8], at: usize) -> bool {
         && bytes.get(at + 2).is_none_or(|b| !b.is_ascii_alphanumeric())
 }
 
-/// The words of `text` as written, paired with whether each token continues the same contiguous
-/// CJK run as the preceding token (an overlapping CJK bigram).
+/// The words of `text` as written, paired with whether each token is physically attached to the
+/// preceding token with no space or separator (either an overlapping CJK bigram or a direct
+/// script transition such as `rust検索` or `検索v2`).
 pub(crate) fn words_with_cont(text: &str) -> impl Iterator<Item = (&str, bool)> {
     let mut rest = text;
     let mut in_cjk = false;
+    let mut prev_end = usize::MAX;
     std::iter::from_fn(move || {
         if in_cjk {
             let len1 = cjk_cluster_len(rest);
@@ -371,6 +373,8 @@ pub(crate) fn words_with_cont(text: &str) -> impl Iterator<Item = (&str, bool)> 
             } else {
                 let end = len1 + len2;
                 let tail = possessive_tail_len(&rest[end..]);
+                let abs_end = text.len() - rest.len() + end;
+                prev_end = if tail > 0 { usize::MAX } else { abs_end };
                 rest = &rest[end + tail..];
                 in_cjk = false;
             }
@@ -382,16 +386,26 @@ pub(crate) fn words_with_cont(text: &str) -> impl Iterator<Item = (&str, bool)> 
         let end = len.map_or(bytes.len(), |len| start + len);
         if bytes.get(end).is_none_or(u8::is_ascii) {
             let word = &rest[start..end];
+            let tok_start = text.len() - rest.len() + start;
+            let attached = tok_start == prev_end;
             let tail = if word.is_empty() { 0 } else { possessive_tail_len(&rest[end..]) };
+            prev_end = if word.is_empty() || tail > 0 {
+                usize::MAX
+            } else {
+                text.len() - rest.len() + end
+            };
             rest = &rest[end + tail..];
-            return (!word.is_empty()).then_some((word, false));
+            return (!word.is_empty()).then_some((word, attached));
         }
         // Non-ASCII byte reached: skip leading non-alphanumeric chars (no word starts with a mark).
         let s = rest[start..].trim_start_matches(|c: char| !c.is_alphanumeric());
         let Some(first) = s.chars().next() else {
             rest = "";
+            prev_end = usize::MAX;
             return None;
         };
+        let tok_start = text.len() - s.len();
+        let attached = tok_start == prev_end;
         if is_cjk(first) {
             let len1 = cjk_cluster_len(s);
             if s[len1..].chars().next().is_some_and(is_cjk_start) {
@@ -403,20 +417,23 @@ pub(crate) fn words_with_cont(text: &str) -> impl Iterator<Item = (&str, bool)> 
                 } else {
                     let after = len1 + len2;
                     let tail = possessive_tail_len(&s[after..]);
+                    prev_end = if tail > 0 { usize::MAX } else { tok_start + after };
                     rest = &s[after + tail..];
                 }
-                return Some((bigram, false));
+                return Some((bigram, attached));
             }
             let word = &s[..len1];
             let tail = possessive_tail_len(&s[len1..]);
+            prev_end = if tail > 0 { usize::MAX } else { tok_start + len1 };
             rest = &s[len1 + tail..];
-            return Some((word, false));
+            return Some((word, attached));
         }
         let word_end = fold::word_len_non_cjk(s);
         let word = &s[..word_end];
         let tail = if word.is_empty() { 0 } else { possessive_tail_len(&s[word_end..]) };
+        prev_end = if word.is_empty() || tail > 0 { usize::MAX } else { tok_start + word_end };
         rest = &s[word_end + tail..];
-        (!word.is_empty()).then_some((word, false))
+        (!word.is_empty()).then_some((word, attached))
     })
 }
 
@@ -625,7 +642,9 @@ impl Analyzer {
 
     /// Cold non-ASCII token path hoisted out of the hot ASCII tokenizer loops so English/ASCII
     /// indexing pays zero extra instructions or register pressure. `pos` is always even
-    /// (`logical_pos << 1`); returns `Some((next_i, next_pos))` when tokens were emitted.
+    /// (`logical_pos << 1`); returns `Some((next_i, next_pos))` when tokens were emitted,
+    /// consuming any physically-attached script-transition chain (e.g. `rust検索v2`) with
+    /// continuation bit `1` on attached tokens.
     #[cold]
     #[inline(never)]
     fn tokenize_non_ascii<const POSSESSIVE: bool, F>(
@@ -638,35 +657,68 @@ impl Analyzer {
     where
         F: FnMut(&str, u32, Option<&str>),
     {
+        let mut cur;
+        let mut attached;
         if text[i..].chars().next().is_some_and(is_cjk_start) {
             if i > start {
+                let prefix = &text[start..i];
+                cb(&prefix.to_ascii_lowercase(), pos, None);
+                pos += 2;
+                cur = i;
+                attached = true;
+            } else {
+                cur = start;
+                attached = false;
+            }
+        } else {
+            let word_len = fold::word_len_non_cjk(&text[start..]);
+            if start + word_len <= i {
                 return None;
             }
-            let (consumed, _) = for_each_cjk_run_span(
-                text,
-                start,
-                |_| {},
-                |from, to, continues| {
-                    let tok = &text[from..to];
-                    cb(&lowercase(tok), pos | u32::from(continues), Some(tok));
-                    pos += 2;
-                    true
-                },
-            );
-            let end = start + consumed;
-            let next_i = if POSSESSIVE { end + possessive_tail_len(&text[end..]) } else { end };
-            return Some((next_i, pos));
-        }
-        let word_len = fold::word_len_non_cjk(&text[start..]);
-        if start + word_len > i {
             let word = &text[start..start + word_len];
             cb(&lowercase(word), pos, Some(word));
             pos += 2;
-            let end = start + word_len;
-            let next_i = if POSSESSIVE { end + possessive_tail_len(&text[end..]) } else { end };
-            return Some((next_i, pos));
+            cur = start + word_len;
+            attached = true;
         }
-        None
+
+        while let Some(c) = text[cur..].chars().next() {
+            if !c.is_alphanumeric() {
+                break;
+            }
+            if is_cjk(c) {
+                let mut first = true;
+                let (consumed, _) = for_each_cjk_run_span(
+                    text,
+                    cur,
+                    |_| {},
+                    |from, to, continues| {
+                        let tok = &text[from..to];
+                        let cont = continues || (first && attached);
+                        first = false;
+                        cb(&lowercase(tok), pos | u32::from(cont), Some(tok));
+                        pos += 2;
+                        true
+                    },
+                );
+                cur += consumed;
+                attached = true;
+            } else {
+                let word_len = fold::word_len_non_cjk(&text[cur..]);
+                if word_len == 0 {
+                    break;
+                }
+                let word = &text[cur..cur + word_len];
+                let written = (!word.is_ascii()).then_some(word);
+                cb(&lowercase(word), pos | u32::from(attached), written);
+                pos += 2;
+                cur += word_len;
+                attached = true;
+            }
+        }
+
+        let next_i = if POSSESSIVE { cur + possessive_tail_len(&text[cur..]) } else { cur };
+        Some((next_i, pos))
     }
 
     /// Zero-allocation single-pass ASCII fast-path tokenizer yielding lowercased surface tokens
@@ -1164,6 +1216,7 @@ pub(crate) fn for_each_token_span(
             }
         };
         let mut rest = text;
+        let mut prev_end = usize::MAX;
         while let Some(c) = rest.chars().next() {
             let start = text.len() - rest.len();
             check(start);
@@ -1171,10 +1224,14 @@ pub(crate) fn for_each_token_span(
                 rest = &rest[c.len_utf8()..];
                 continue;
             }
+            let attached = start == prev_end;
             if is_cjk(c) {
+                let mut first = true;
                 let (consumed, keep_going) =
                     for_each_cjk_run_span(text, start, &mut check, |from, to, continues| {
-                        let go = cb((tok_idx << 1) | usize::from(continues), from, to);
+                        let cont = continues || (first && attached);
+                        first = false;
+                        let go = cb((tok_idx << 1) | usize::from(cont), from, to);
                         tok_idx += 1;
                         go
                     });
@@ -1182,15 +1239,17 @@ pub(crate) fn for_each_token_span(
                     return;
                 }
                 let tail = possessive_tail_len(&rest[consumed..]);
+                prev_end = if tail > 0 { usize::MAX } else { start + consumed };
                 rest = &rest[consumed + tail..];
                 continue;
             }
             let len = fold::word_len_non_cjk_with(rest, |at| check(start + at));
-            if !cb(tok_idx << 1, start, start + len) {
+            if !cb((tok_idx << 1) | usize::from(attached), start, start + len) {
                 return;
             }
             tok_idx += 1;
             let tail = possessive_tail_len(&rest[len..]);
+            prev_end = if tail > 0 { usize::MAX } else { start + len };
             rest = &rest[len + tail..];
         }
     }

@@ -4259,3 +4259,409 @@ fn mixed_script_cjk_synonyms_work_bidirectionally_and_keep_spaced_queries_distin
         assert_eq!(ids("Rust 検索", DefaultOperator::Or), [1, 3], "spaced OR flush={flush}");
     }
 }
+
+#[test]
+fn cjk_complete_concurrent_with_live_upserts_does_not_deadlock() {
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use talonsearch_core::CompleteRequest;
+
+    let dir = temp_dir("cjk_complete_concurrent");
+    let engine = Arc::new(TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap());
+    engine.upsert_batch_live(vec![doc(1, "東京タワー", "", "東京タワー案内")]).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writer_engine = Arc::clone(&engine);
+    let writer_stop = Arc::clone(&stop);
+    let writer = std::thread::spawn(move || {
+        let mut id = 2u64;
+        while !writer_stop.load(Ordering::Relaxed) && id < 250 {
+            writer_engine.upsert_batch_live(vec![doc(id, "東京駅", "", "東京駅ホーム")]).unwrap();
+            id += 1;
+        }
+    });
+
+    for _ in 0..120 {
+        let got = engine.complete(&CompleteRequest::new("東京")).unwrap().completions;
+        assert!(!got.is_empty(), "expected CJK completions during concurrent writes");
+    }
+    stop.store(true, Ordering::Relaxed);
+    writer.join().expect("writer thread completed without deadlock");
+}
+
+#[test]
+fn cjk_complete_ranks_dominant_completion_across_segments_and_long_runs() {
+    use talonsearch_core::CompleteRequest;
+
+    // 1. Multi-segment in both orders: 256 `東京駅` in one segment vs 500 `東京大学` in the other.
+    for station_first in [true, false] {
+        let dir = temp_dir(&format!("cjk_complete_order_{station_first}"));
+        let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+        let stations: Vec<DocInput> = (1..=256).map(|id| doc(id, "東京駅", "", "東京駅")).collect();
+        let universities: Vec<DocInput> =
+            (1001..=1500).map(|id| doc(id, "東京大学", "", "東京大学")).collect();
+        if station_first {
+            engine.upsert_batch_live(stations).unwrap();
+            engine.flush_l0(1).unwrap();
+            engine.upsert_batch_live(universities).unwrap();
+            engine.flush_l0(2).unwrap();
+        } else {
+            engine.upsert_batch_live(universities).unwrap();
+            engine.flush_l0(1).unwrap();
+            engine.upsert_batch_live(stations).unwrap();
+            engine.flush_l0(2).unwrap();
+        }
+        let got = engine.complete(&CompleteRequest::new("東京")).unwrap().completions;
+        assert_eq!(
+            got.first().map(String::as_str),
+            Some("東京大学"),
+            "station_first={station_first}: {got:?}"
+        );
+    }
+
+    // 2. Single segment / L0 with 255, 256, and 257 earlier `東京駅` docs followed by 500 `東京大学`.
+    for earlier in [255u64, 256, 257] {
+        let dir = temp_dir(&format!("cjk_complete_single_{earlier}"));
+        let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+        let mut batch: Vec<DocInput> =
+            (1..=earlier).map(|id| doc(id, "東京駅", "", "東京駅")).collect();
+        batch.extend((1001..=1500).map(|id| doc(id, "東京大学", "", "東京大学")));
+        engine.upsert_batch_live(batch).unwrap();
+        for flush in [false, true] {
+            if flush {
+                engine.flush_l0(1).unwrap();
+            }
+            let got = engine.complete(&CompleteRequest::new("東京")).unwrap().completions;
+            assert_eq!(
+                got.first().map(String::as_str),
+                Some("東京大学"),
+                "earlier={earlier} flush={flush}: {got:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn unrelated_cjk_synonym_group_keeps_large_ascii_synonyms_linear_and_working() {
+    let dir = temp_dir("cjk_unrelated_large_ascii_syns");
+    let big_group: Vec<String> = (0..1_000).map(|i| format!("synword{i}")).collect();
+    let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+        "synonyms": [
+            ["韓国語", "korean"],
+            big_group,
+        ],
+        "fields": { "title": "title", "body": "text" }
+    }))
+    .unwrap();
+    let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();
+    let docs = serde_json::json!([
+        { "id": 1, "title": "synword999 guide", "body": "body" },
+        { "id": 2, "title": "korean lesson", "body": "body" },
+        { "id": 3, "title": "韓国語入門", "body": "body" },
+    ]);
+    let parsed = engine.mapper().parse_docs(&serde_json::to_vec(&docs).unwrap()).unwrap();
+    engine.upsert_batch_live(parsed).unwrap();
+
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        let ascii_req =
+            ParsedSearchRequest { query: "synword0".into(), ..ParsedSearchRequest::default() }
+                .into_search_request(engine.mapper())
+                .unwrap();
+        let ascii_hits: Vec<u64> =
+            engine.search(&ascii_req).unwrap().hits.into_iter().map(|h| h.id).collect();
+        assert_eq!(ascii_hits, [1], "large ASCII group flush={flush}");
+
+        let cjk_req =
+            ParsedSearchRequest { query: "韓国語".into(), ..ParsedSearchRequest::default() }
+                .into_search_request(engine.mapper())
+                .unwrap();
+        let mut cjk_hits: Vec<u64> =
+            engine.search(&cjk_req).unwrap().hits.into_iter().map(|h| h.id).collect();
+        cjk_hits.sort_unstable();
+        assert_eq!(cjk_hits, [2, 3], "CJK group flush={flush}");
+    }
+}
+
+#[test]
+fn cjk_fuzzy_compound_distinguishes_byte_edit_distances_in_l0_and_segments() {
+    let dir = temp_dir("cjk_fuzzy_compound_dist");
+    let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+    // UTF-8 byte distances from `大阪布` (`布` = E5 B8 83):
+    // - `大阪布`: 0 bytes
+    // - `大阪市` (`市` = E5 B8 82): 1 byte
+    // - `大阪府` (`府` = E5 BA 9C): 2 bytes
+    // - `大阪都` (`都` = E9 83 BD): 3 bytes
+    engine
+        .upsert_batch_live(vec![
+            doc(1, "大阪布ガイド", "", "大阪布"),
+            doc(2, "大阪市ガイド", "", "大阪市"),
+            doc(3, "大阪府ガイド", "", "大阪府"),
+            doc(4, "大阪都ガイド", "", "大阪都"),
+            doc(5, "大阪 市", "", "大阪 市"),
+            doc(6, "numbers", "", "only 1 2"),
+        ])
+        .unwrap();
+
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        let check = |req: &SearchRequest, expected: &[u64], label: &str| {
+            let mut from_search: Vec<u64> =
+                engine.search(req).unwrap().hits.into_iter().map(|h| h.id).collect();
+            from_search.sort_unstable();
+            let mut from_ids = Vec::new();
+            let mut reader = engine.search_ids(req, None).unwrap();
+            while reader.left() > 0 {
+                reader.read_numbers(&mut from_ids);
+            }
+            from_ids.sort_unstable();
+            assert_eq!(from_search, expected, "search {label} flush={flush}");
+            assert_eq!(from_ids, expected, "search_ids {label} flush={flush}");
+        };
+
+        let text_d1 =
+            ParsedSearchRequest { query: "大阪布~1".into(), ..ParsedSearchRequest::default() }
+                .into_search_request(engine.mapper())
+                .unwrap();
+        check(&text_d1, &[1, 2], "text ~1");
+
+        let text_d2 =
+            ParsedSearchRequest { query: "大阪布~2".into(), ..ParsedSearchRequest::default() }
+                .into_search_request(engine.mapper())
+                .unwrap();
+        check(&text_d2, &[1, 2, 3], "text ~2");
+
+        for (dist, expected) in [(0u8, &[1u64][..]), (1, &[1, 2][..]), (2, &[1, 2, 3][..])] {
+            let req = SearchRequest {
+                query: QueryKind::Fuzzy {
+                    term: "大阪布".into(),
+                    max_dist: dist,
+                    field_mask: FieldMask::All,
+                    highlight: true,
+                },
+                ..SearchRequest::default()
+            };
+            check(&req, expected, &format!("structured max_dist={dist}"));
+        }
+    }
+}
+
+#[test]
+fn mixed_script_wildcards_require_physical_adjacency_in_l0_and_segments() {
+    let dir = temp_dir("cjk_mixed_script_wildcards");
+    let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+    engine
+        .upsert_batch_live(vec![
+            doc(1, "rust検索エンジン", "", "rust検索エンジン"),
+            doc(2, "myrust検索ツール", "", "myrust検索ツール"),
+            doc(3, "rust 検索", "", "rust 検索"),
+            doc(4, "rust / 検索", "", "rust / 検索"),
+            doc(5, "rust-検索", "", "rust-検索"),
+        ])
+        .unwrap();
+
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        let check = |req: &SearchRequest, expected: &[u64], label: &str| {
+            let mut from_search: Vec<u64> =
+                engine.search(req).unwrap().hits.into_iter().map(|h| h.id).collect();
+            from_search.sort_unstable();
+            let mut from_ids = Vec::new();
+            let mut reader = engine.search_ids(req, None).unwrap();
+            while reader.left() > 0 {
+                reader.read_numbers(&mut from_ids);
+            }
+            from_ids.sort_unstable();
+            assert_eq!(from_search, expected, "search {label} flush={flush}");
+            assert_eq!(from_ids, expected, "search_ids {label} flush={flush}");
+        };
+
+        let text_prefix =
+            ParsedSearchRequest { query: "rust検索*".into(), ..ParsedSearchRequest::default() }
+                .into_search_request(engine.mapper())
+                .unwrap();
+        check(&text_prefix, &[1], "text rust検索*");
+
+        let struct_prefix = SearchRequest {
+            query: QueryKind::Prefix {
+                prefix: "rust検索".into(),
+                prefer_exact: false,
+                field_mask: FieldMask::All,
+                highlight: true,
+            },
+            ..SearchRequest::default()
+        };
+        check(&struct_prefix, &[1], "structured Prefix");
+
+        let text_infix =
+            ParsedSearchRequest { query: "*rust検索*".into(), ..ParsedSearchRequest::default() }
+                .into_search_request(engine.mapper())
+                .unwrap();
+        check(&text_infix, &[1, 2], "text *rust検索*");
+
+        let struct_infix = SearchRequest {
+            query: QueryKind::Infix {
+                needle: "rust検索".into(),
+                field_mask: FieldMask::All,
+                highlight: true,
+            },
+            ..SearchRequest::default()
+        };
+        check(&struct_infix, &[1, 2], "structured Infix");
+
+        let struct_infix_terms = SearchRequest {
+            query: QueryKind::InfixTerms {
+                needles: vec!["rust検索".into()],
+                require_all: true,
+                field_mask: FieldMask::All,
+                highlight: true,
+            },
+            ..SearchRequest::default()
+        };
+        check(&struct_infix_terms, &[1, 2], "structured InfixTerms");
+    }
+}
+
+#[test]
+fn cjk_prefix_last_term_preserves_trailing_latin_prefix_in_l0_and_segments() {
+    use talonsearch_core::DefaultOperator;
+
+    let dir = temp_dir("cjk_prefix_last_term_mixed");
+    let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+    engine
+        .upsert_batch_live(vec![
+            doc(1, "東京tower", "", "東京tower展望台"),
+            doc(2, "東京タワー", "", "東京の景色"),
+            doc(3, "tower guide", "", "tower notes"),
+        ])
+        .unwrap();
+
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        let and_req = ParsedSearchRequest {
+            query: "東京tow".into(),
+            default_operator: DefaultOperator::And,
+            prefix_last_term: true,
+            ..ParsedSearchRequest::default()
+        }
+        .into_search_request(engine.mapper())
+        .unwrap();
+        let explicit_req = ParsedSearchRequest {
+            query: "東京tow*".into(),
+            default_operator: DefaultOperator::And,
+            ..ParsedSearchRequest::default()
+        }
+        .into_search_request(engine.mapper())
+        .unwrap();
+        let and_ids: Vec<u64> =
+            engine.search(&and_req).unwrap().hits.into_iter().map(|h| h.id).collect();
+        let explicit_ids: Vec<u64> =
+            engine.search(&explicit_req).unwrap().hits.into_iter().map(|h| h.id).collect();
+        assert_eq!(and_ids, [1], "東京tow prefix_last_term AND flush={flush}");
+        assert_eq!(and_ids, explicit_ids, "agrees with 東京tow* flush={flush}");
+
+        let or_req = ParsedSearchRequest {
+            query: "東京tow".into(),
+            default_operator: DefaultOperator::Or,
+            prefix_last_term: true,
+            ..ParsedSearchRequest::default()
+        }
+        .into_search_request(engine.mapper())
+        .unwrap();
+        let or_hits: Vec<u64> =
+            engine.search(&or_req).unwrap().hits.into_iter().map(|h| h.id).collect();
+        assert_eq!(or_hits.first().copied(), Some(1), "東京tow OR rank #1 flush={flush}");
+        let mut or_sorted = or_hits;
+        or_sorted.sort_unstable();
+        assert_eq!(or_sorted, [1, 2, 3], "東京tow OR hits flush={flush}");
+    }
+}
+
+#[test]
+fn cjk_synonym_does_not_second_hop_when_typo_correction_fires() {
+    use talonsearch_core::DefaultOperator;
+
+    let dir = temp_dir("cjk_synonym_typo_no_second_hop");
+    let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+        "synonyms": [
+            ["韓国語", "korean"],
+            ["korean", "hangul"],
+        ],
+        "fields": { "title": "title", "body": "text" }
+    }))
+    .unwrap();
+    let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();
+    let mut raw_docs = vec![
+        serde_json::json!({ "id": 1, "title": "韓国語 attendance", "body": "attendance record" }),
+        serde_json::json!({ "id": 2, "title": "korean attendance", "body": "attendance record" }),
+        serde_json::json!({ "id": 3, "title": "hangul attendance", "body": "attendance record" }),
+    ];
+    for id in 4..=40u64 {
+        raw_docs.push(serde_json::json!({
+            "id": id,
+            "title": "general attendance",
+            "body": "attendance log",
+        }));
+    }
+    let parsed = engine.mapper().parse_docs(&serde_json::to_vec(&raw_docs).unwrap()).unwrap();
+    engine.upsert_batch_live(parsed).unwrap();
+
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        let req = ParsedSearchRequest {
+            query: "韓国語 atendance".into(),
+            default_operator: DefaultOperator::And,
+            allow_typos: true,
+            ..ParsedSearchRequest::default()
+        }
+        .into_search_request(engine.mapper())
+        .unwrap();
+
+        let resp = engine.search(&req).unwrap();
+        assert!(
+            resp.similar_words.iter().any(|s| s.word == "atendance"),
+            "expected typo correction for atendance flush={flush}: {:?}",
+            resp.similar_words
+        );
+        let mut from_search: Vec<u64> = resp.hits.into_iter().map(|h| h.id).collect();
+        from_search.sort_unstable();
+        assert_eq!(from_search, [1, 2], "search must exclude second-hop hangul flush={flush}");
+
+        let mut from_ids = Vec::new();
+        let mut reader = engine.search_ids(&req, None).unwrap();
+        while reader.left() > 0 {
+            reader.read_numbers(&mut from_ids);
+        }
+        from_ids.sort_unstable();
+        assert_eq!(from_ids, [1, 2], "search_ids must exclude second-hop hangul flush={flush}");
+
+        let mut from_scored_ids = Vec::new();
+        let mut scored_reader = engine.search_ids_scored(&req, None).unwrap();
+        while scored_reader.left() > 0 {
+            scored_reader.read_numbers(&mut from_scored_ids);
+        }
+        from_scored_ids.sort_unstable();
+        assert_eq!(
+            from_scored_ids,
+            [1, 2],
+            "search_ids_scored must exclude second-hop hangul flush={flush}"
+        );
+
+        let (paged_hits, _) = engine.first_hits(req, Some(10)).unwrap();
+        let mut from_pages: Vec<u64> = paged_hits.into_iter().map(|h| h.id).collect();
+        from_pages.sort_unstable();
+        assert_eq!(from_pages, [1, 2], "first_hits must exclude second-hop hangul flush={flush}");
+    }
+}

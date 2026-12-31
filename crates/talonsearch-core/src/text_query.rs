@@ -4,8 +4,8 @@
 //! says which one and why. `strict_syntax` refuses a text with a note.
 
 use crate::analyzer::{
-    as_typed, cjk_cluster_len, is_cjk_compound, is_cjk_start, lowercase, possessive_tail_len,
-    typed_words, words_contiguous, words_with_cont,
+    as_typed, cjk_cluster_len, is_cjk, is_cjk_compound, is_cjk_start, lowercase,
+    possessive_tail_len, typed_words, words_contiguous, words_grouped_cjk, words_with_cont,
 };
 use crate::combined::{combine, too_deep, Lists};
 use crate::doc::{FieldMask, QueryKind, MAX_QUERY_BYTES, MAX_QUERY_WORDS};
@@ -703,21 +703,26 @@ impl<'q> Reader<'q> {
         let fields = if excluded { FieldMask::All } else { self.list().fields };
         if let (Sign::Words(token), false, Some(end)) = (sign, excluded, prefix_end) {
             let mut found: Vec<&'q str> = typed_words(token).collect();
-            if let Some(last) = found.pop_if(|w| is_trailing_prefix(w, end)) {
-                self.use_field();
-                if !found.is_empty() {
-                    self.words.extend(found.iter().copied());
-                    let words = found.into_iter().map(as_typed).collect();
-                    self.put(Item::Words { fields, words, group: false });
+            if let Some(last) = found.pop() {
+                if let Some((head, tail)) = split_trailing_prefix(last, end) {
+                    self.use_field();
+                    if !head.is_empty() {
+                        found.push(head);
+                    }
+                    if !found.is_empty() {
+                        self.words.extend(found.iter().copied());
+                        let words = found.into_iter().map(as_typed).collect();
+                        self.put(Item::Words { fields, words, group: false });
+                    }
+                    let tree = QueryKind::Prefix {
+                        prefix: as_typed(tail),
+                        field_mask: fields,
+                        highlight: false,
+                        prefer_exact: true,
+                    };
+                    self.put(Item::Other { tree, required: false });
+                    return;
                 }
-                let tree = QueryKind::Prefix {
-                    prefix: as_typed(last),
-                    field_mask: fields,
-                    highlight: false,
-                    prefer_exact: true,
-                };
-                self.put(Item::Other { tree, required: false });
-                return;
             }
         }
         match sign {
@@ -1040,13 +1045,26 @@ fn plain_words(text: &str) -> Option<Vec<&str>> {
     is_plain.then_some(found)
 }
 
-/// Whether `word` touches the end of the search text (`text_end`) and has at least 2 folded
-/// characters (and is not a multi-bigram CJK compound, which already matches longer CJK runs via
-/// overlapping bigrams), making it eligible for `prefix_last_term`.
-fn is_trailing_prefix(word: &str, text_end: usize) -> bool {
-    word.as_ptr().addr() + word.len() == text_end
-        && !is_cjk_compound(word)
-        && lowercase(word).chars().nth(1).is_some()
+/// Splits a trailing word touching `text_end` into `(head, prefix_tail)` when eligible for
+/// `prefix_last_term`. Plain non-CJK words of at least 2 folded characters return `("", word)`.
+/// Mixed-script compounds ending in a non-CJK tail of at least 2 folded characters (such as
+/// `東京tow`) return `("東京", "tow")`, while pure multi-bigram CJK compounds return `None`
+/// because overlapping bigrams already match longer CJK runs.
+fn split_trailing_prefix(word: &str, text_end: usize) -> Option<(&str, &str)> {
+    if word.as_ptr().addr() + word.len() != text_end {
+        return None;
+    }
+    if !is_cjk_compound(word) {
+        return lowercase(word).chars().nth(1).is_some().then_some(("", word));
+    }
+    let tail = words_grouped_cjk(word).last()?;
+    if tail.as_ptr().addr() + tail.len() != text_end {
+        return None;
+    }
+    if tail.chars().next().is_some_and(is_cjk) {
+        return None;
+    }
+    lowercase(tail).chars().nth(1).is_some().then(|| (&word[..word.len() - tail.len()], tail))
 }
 
 pub(crate) fn read<'q>(text: &'q str, names: &dyn FieldNames) -> Read<'q> {
@@ -1079,32 +1097,38 @@ fn read_by<'q>(
     let text_end = text.as_ptr().addr() + text.len();
     // Most texts are words alone or one pattern, and the lists would take longer than a small search.
     if let Some(mut words) = direct.then(|| plain_words(text)).flatten() {
-        if let Some(last) =
-            prefix_last_term.then(|| words.pop_if(|w| is_trailing_prefix(w, text_end))).flatten()
-        {
-            let prefix = QueryKind::Prefix {
-                prefix: as_typed(last),
-                field_mask: FieldMask::All,
-                highlight: false,
-                prefer_exact: true,
-            };
-            let tree = if words.is_empty() {
-                prefix
-            } else {
-                let terms = words.iter().map(|w| as_typed(w)).collect();
-                let before = QueryKind::Terms {
-                    terms,
-                    require_all: default_and,
+        if prefix_last_term {
+            if let Some((head, tail)) =
+                words.last().copied().and_then(|w| split_trailing_prefix(w, text_end))
+            {
+                words.pop();
+                if !head.is_empty() {
+                    words.push(head);
+                }
+                let prefix = QueryKind::Prefix {
+                    prefix: as_typed(tail),
                     field_mask: FieldMask::All,
                     highlight: false,
+                    prefer_exact: true,
                 };
-                if default_and {
-                    combine(Lists { all: vec![before, prefix], ..Lists::default() })
+                let tree = if words.is_empty() {
+                    prefix
                 } else {
-                    combine(Lists { any: vec![before, prefix], ..Lists::default() })
-                }
-            };
-            return Read { words, ..Read::without(tree, None) };
+                    let terms = words.iter().map(|w| as_typed(w)).collect();
+                    let before = QueryKind::Terms {
+                        terms,
+                        require_all: default_and,
+                        field_mask: FieldMask::All,
+                        highlight: false,
+                    };
+                    if default_and {
+                        combine(Lists { all: vec![before, prefix], ..Lists::default() })
+                    } else {
+                        combine(Lists { any: vec![before, prefix], ..Lists::default() })
+                    }
+                };
+                return Read { words, ..Read::without(tree, None) };
+            }
         }
         let terms = words.iter().map(|w| as_typed(w)).collect();
         let (require_all, field_mask) = (default_and, FieldMask::All);
