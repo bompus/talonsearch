@@ -1291,10 +1291,12 @@ fn get_attr(attrs: &str, wanted: &str) -> Option<String> {
 fn has_ignore_attr(attrs: &str) -> bool {
     let mut ignored = false;
     let _ = scan_attrs(attrs, |name, val| {
-        if (name.eq_ignore_ascii_case("data-pagefind-ignore")
+        let ignore_marker = (name.eq_ignore_ascii_case("data-pagefind-ignore")
             || name.eq_ignore_ascii_case("data-talonsearch-ignore"))
-            && !val.is_some_and(|v| v.trim().eq_ignore_ascii_case("false"))
-        {
+            && !val.is_some_and(|v| v.trim().eq_ignore_ascii_case("false"));
+        let hidden_marker = name.eq_ignore_ascii_case("hidden")
+            && !val.is_some_and(|v| v.trim().eq_ignore_ascii_case("until-found"));
+        if ignore_marker || hidden_marker {
             ignored = true;
         }
     });
@@ -2180,6 +2182,159 @@ fn is_valid_md_tag_name(name: &str) -> bool {
         && (is_known_html_tag(name) || (name.contains('-') && !name.ends_with('-')))
 }
 
+/// Parses a valid CommonMark inline link tail `( [ws] dest [ws title] [ws] )` starting at
+/// `open_paren` (`bytes[open_paren] == b'('`), returning the byte index immediately after the
+/// closing `)` if valid. Used by [`MdHtmlFilter`] so HTML-like text inside link destinations or
+/// titles (such as `[guide](/guide "The <script> element")`) stays opaque to HTML filtering.
+fn parse_inline_link_tail(bytes: &[u8], open_paren: usize) -> Option<usize> {
+    let mut i = open_paren + 1;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b')') {
+        return Some(i + 1);
+    }
+
+    // Destination: either `<...>` or bare non-whitespace with balanced parentheses.
+    let dest_start = i;
+    if bytes.get(i) == Some(&b'<') {
+        i += 1;
+        let mut closed = false;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if i + 1 < bytes.len() => i += 2,
+                b'<' | 0..=0x1f | 0x7f => return None,
+                b'>' => {
+                    i += 1;
+                    closed = true;
+                    break;
+                }
+                _ => i += 1,
+            }
+        }
+        if !closed {
+            return None;
+        }
+    } else {
+        let mut parens = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b' ' | b'\t' => break,
+                0..=0x1f | 0x7f => return None,
+                b'\\' if i + 1 < bytes.len() => i += 2,
+                b'(' => {
+                    parens += 1;
+                    i += 1;
+                }
+                b')' => {
+                    if parens == 0 {
+                        break;
+                    }
+                    parens -= 1;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        if i == dest_start || parens != 0 {
+            return None;
+        }
+    }
+
+    let ws_start = i;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    if bytes.get(i) == Some(&b')') {
+        return Some(i + 1);
+    }
+    if i == ws_start {
+        return None;
+    }
+
+    // Optional link title: `"..."`, `'...'`, or `(...)`.
+    let open_title = *bytes.get(i)?;
+    let close_title = match open_title {
+        b'"' => b'"',
+        b'\'' => b'\'',
+        b'(' => b')',
+        _ => return None,
+    };
+    i += 1;
+    let mut title_closed = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if open_title == b'(' && b == b'(' {
+            return None;
+        }
+        if b == close_title {
+            i += 1;
+            title_closed = true;
+            break;
+        }
+        i += 1;
+    }
+    if !title_closed {
+        return None;
+    }
+
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    (bytes.get(i) == Some(&b')')).then_some(i + 1)
+}
+
+/// Precomputes valid inline Markdown link tails `](...)` outside backtick code spans and escapes,
+/// mapping the byte index of `(` right after `]` to the byte index after `)` in linear time.
+fn precompute_inline_link_tails(
+    bytes: &[u8],
+    backtick_spans: &HashMap<usize, (usize, usize)>,
+) -> HashMap<usize, usize> {
+    let mut tails = HashMap::new();
+    let Some(last_rparen) = bytes.iter().rposition(|&b| b == b')') else {
+        return tails;
+    };
+    let mut bracket_stack: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() => {
+                i += 2;
+            }
+            b'`' => {
+                if let Some(&(_, after)) = backtick_spans.get(&i) {
+                    i = after;
+                } else {
+                    while i < bytes.len() && bytes[i] == b'`' {
+                        i += 1;
+                    }
+                }
+            }
+            b'[' => {
+                bracket_stack.push(i);
+                i += 1;
+            }
+            b']' => {
+                let matched_open = bracket_stack.pop().is_some();
+                if matched_open && i + 1 < last_rparen && bytes.get(i + 1) == Some(&b'(') {
+                    if let Some(tail_end) = parse_inline_link_tail(bytes, i + 1) {
+                        tails.insert(i + 1, tail_end);
+                        i = tail_end;
+                        continue;
+                    }
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    tails
+}
+
 /// Stateful linear-time filter for embedded HTML inside Markdown prose lines (outside fenced code
 /// blocks and inline backtick code spans). Strips comments (`<!-- ... -->`), raw-text/RCDATA
 /// blocks (`<script>`, `<style>`, `<title>`, `<textarea>`), multiline HTML opening tags,
@@ -2275,6 +2430,11 @@ impl MdHtmlFilter {
         let bytes = line.as_bytes();
         let spans = if bytes.contains(&b'`') {
             precompute_backtick_spans(bytes, b'`')
+        } else {
+            HashMap::new()
+        };
+        let link_tails = if bytes.contains(&b']') && bytes.contains(&b'(') {
+            precompute_inline_link_tails(bytes, &spans)
         } else {
             HashMap::new()
         };
@@ -2393,12 +2553,26 @@ impl MdHtmlFilter {
                 i = end;
                 continue;
             }
+            if !self.skip.is_active() && bytes[i] == b'(' {
+                if let Some(&tail_end) = link_tails.get(&i) {
+                    out.push_str(&line[i..tail_end]);
+                    i = tail_end;
+                    continue;
+                }
+                out.push('(');
+                i += 1;
+                continue;
+            }
             if bytes[i] != b'<' {
                 let start = i;
                 let next = if self.skip.is_active() {
                     bytes[start..].iter().position(|&b| b == b'<')
-                } else {
+                } else if link_tails.is_empty() {
                     bytes[start..].iter().position(|&b| b == b'<' || b == b'`' || b == b'\\')
+                } else {
+                    bytes[start..]
+                        .iter()
+                        .position(|&b| b == b'<' || b == b'`' || b == b'\\' || b == b'(')
                 };
                 i = next.map_or(bytes.len(), |off| start + off);
                 let chunk = &line[start..i];
@@ -2654,6 +2828,17 @@ fn parse_opening_fence_with_list(line: &str) -> Option<(u8, usize, usize)> {
     None
 }
 
+/// Parses an ATX heading either directly on `line` or immediately following a list-item marker
+/// (such as `- ## Installation` or `1. # Title`), matching CommonMark § 5.2 where a list item can
+/// begin directly with an ATX heading.
+fn parse_atx_heading_with_list(line: &str) -> Option<(u8, &str)> {
+    if let Some(h) = parse_atx_heading(line) {
+        return Some(h);
+    }
+    let (after_marker, _) = strip_list_item_prefix(line)?;
+    parse_atx_heading(after_marker)
+}
+
 /// Returns `true` if `trimmed` begins a block-level HTML construct (comment, declaration, CDATA,
 /// or a non-inline HTML tag) that should bypass the paragraph buffer and run directly through
 /// [`MdHtmlFilter`]. Inline HTML tags (`<em>`, `<a>`, `<span>`, `<code>`, etc.) stay in the
@@ -2778,7 +2963,7 @@ fn collect_markdown_link_defs(body_md: &str) -> HashSet<String> {
             let _ = md_html.process_line(content_line);
             continue;
         }
-        if parse_atx_heading(content_line).is_some() {
+        if parse_atx_heading_with_list(content_line).is_some() {
             flush_md_paragraph(&mut para_lines, &mut para_open_ticks, &mut md_html, &defs, None);
             let _ = md_html.process_line(content_line);
             continue;
@@ -2875,7 +3060,7 @@ fn find_first_markdown_h1(body_md: &str, link_defs: &HashSet<String>) -> String 
                 fence = Some(ActiveFence { ch, len, blockquote_depth: bq_depth, list_indent });
                 continue;
             }
-            if let Some((1, heading_raw)) = parse_atx_heading(&clean_line) {
+            if let Some((1, heading_raw)) = parse_atx_heading_with_list(&clean_line) {
                 let heading = collapse_ws(&strip_inline_markdown_with_refs(heading_raw, link_defs));
                 if !heading.is_empty() {
                     return heading;
@@ -2902,7 +3087,7 @@ fn find_first_markdown_h1(body_md: &str, link_defs: &HashSet<String>) -> String 
             continue;
         }
 
-        if parse_atx_heading(content_line).is_some() {
+        if parse_atx_heading_with_list(content_line).is_some() {
             flush_md_paragraph(
                 &mut para_lines,
                 &mut para_open_ticks,
@@ -2911,7 +3096,7 @@ fn find_first_markdown_h1(body_md: &str, link_defs: &HashSet<String>) -> String 
                 None,
             );
             let clean_line = md_html.process_line(content_line);
-            if let Some((1, heading_raw)) = parse_atx_heading(&clean_line) {
+            if let Some((1, heading_raw)) = parse_atx_heading_with_list(&clean_line) {
                 let heading = collapse_ws(&strip_inline_markdown_with_refs(heading_raw, link_defs));
                 if !heading.is_empty() {
                     return heading;
@@ -2943,7 +3128,7 @@ fn find_first_markdown_h1(body_md: &str, link_defs: &HashSet<String>) -> String 
                 fence = Some(ActiveFence { ch, len, blockquote_depth: bq_depth, list_indent });
                 continue;
             }
-            if let Some((1, heading_raw)) = parse_atx_heading(&clean_line) {
+            if let Some((1, heading_raw)) = parse_atx_heading_with_list(&clean_line) {
                 let heading = collapse_ws(&strip_inline_markdown_with_refs(heading_raw, link_defs));
                 if !heading.is_empty() {
                     return heading;
@@ -3087,7 +3272,7 @@ fn stream_markdown_docs(
                 fence = Some(ActiveFence { ch, len, blockquote_depth: bq_depth, list_indent });
                 continue;
             }
-        } else if parse_atx_heading(content_line).is_some() {
+        } else if parse_atx_heading_with_list(content_line).is_some() {
             flush_md_paragraph(
                 &mut para_lines,
                 &mut para_open_ticks,
@@ -3144,7 +3329,7 @@ fn stream_markdown_docs(
             continue;
         }
 
-        if let Some((level, heading_raw)) = parse_atx_heading(&clean_line) {
+        if let Some((level, heading_raw)) = parse_atx_heading_with_list(&clean_line) {
             let heading = collapse_ws(&strip_inline_markdown_with_refs(heading_raw, &link_defs));
             if heading.is_empty() {
                 continue;
@@ -6449,5 +6634,55 @@ Visible
         assert!(docs[0].body.contains("[^power]: Disconnect the power first."));
         assert!(docs[0].body.contains("See docs."));
         assert!(!docs[0].body.contains("/guide"));
+    }
+
+    #[test]
+    fn html_hidden_attribute_skips_hidden_main_and_hidden_subtrees() {
+        let html =
+            "<main hidden>Old guide</main><main><h1>Installation</h1><p hidden>Draft</p>Run setup.</main>";
+        let docs = extract_html(html, "/install.html", "fallback", true);
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].title, "Installation");
+        assert_eq!(docs[0].body, "Installation Run setup.");
+        assert!(!docs[0].body.contains("Old guide"));
+        assert!(!docs[0].body.contains("Draft"));
+
+        // `hidden="until-found"` stays searchable per HTML5 find-in-page rules, while `hidden` in
+        // embedded Markdown HTML is also skipped.
+        let until_found =
+            "<main><div hidden=\"until-found\">Findable</div><div hidden>Hidden</div></main>";
+        let docs2 = extract_html(until_found, "/uf.html", "uf", true);
+        assert_eq!(docs2[0].body, "Findable");
+
+        let md = "<div hidden>Secret note</div>\n\nVisible copy.\n";
+        let docs_md = extract_markdown(md, "/md-hidden", "md", true);
+        assert_eq!(docs_md[0].body, "Visible copy.");
+    }
+
+    #[test]
+    fn markdown_inline_link_titles_and_destinations_are_opaque_to_html_filtering() {
+        let md = "See [<em>guide</em>](/guide \"The <script> element\") and <script>bad()</script> [spec](</a b> 'A <style> note') or [api](/api (Use <div> here)).\n\n## Install\nRun it.\n";
+        let docs = extract_markdown(md, "/links", "links", true);
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0].body, "See guide and spec or api.");
+        assert!(!docs[0].body.contains("bad"));
+        assert_eq!(docs[1].section, "Install");
+        assert_eq!(docs[1].url, "/links#install");
+        assert_eq!(docs[1].body, "Run it.");
+    }
+
+    #[test]
+    fn markdown_headings_on_list_markers_extract_title_and_preserve_slug_order() {
+        let md = "- # Title\n\n- ## Installation\nFirst steps.\n\n## Installation\nSecond steps.\n";
+        let docs = extract_markdown(md, "/list-headings", "fallback", true);
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0].title, "Title");
+        assert_eq!(docs[0].section, "Installation");
+        assert_eq!(docs[0].url, "/list-headings#installation");
+        assert_eq!(docs[0].body, "First steps.");
+        assert_eq!(docs[1].title, "Title");
+        assert_eq!(docs[1].section, "Installation");
+        assert_eq!(docs[1].url, "/list-headings#installation-1");
+        assert_eq!(docs[1].body, "Second steps.");
     }
 }
