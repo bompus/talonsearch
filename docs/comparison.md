@@ -2,7 +2,7 @@
 
 This page compares TalonSearch against the 11 other search engines from the [benchmarks](benchmarks.md) on deployment modes, search features, database sync, scale, and licensing.
 
-Every table lists **TalonSearch** first, then the other 11 engines in alphabetical order. Capabilities and versions reflect each project's published documentation as of 2026-12-29.
+Every table lists **TalonSearch** first, then the other 11 engines in alphabetical order. Capabilities and versions reflect each project's published documentation as of 2026-12-29, except the grouping, filter, geo and CJK rows added on 2026-12-31, which were checked against each project's documentation that day (TalonSearch against its code). A cell that says "Unverified" was not checked in that pass.
 
 ## Where it runs
 
@@ -29,7 +29,7 @@ Every table lists **TalonSearch** first, then the other 11 engines in alphabetic
 
 | Engine                  | Typo tolerance    | Ranked substrings      | Phrases with word forms | Vector / CJK        |
 | ----------------------- | ----------------- | ---------------------- | ----------------------- | ------------------- |
-| **TalonSearch**         | **Yes**           | **Yes**                | **Yes**                 | **No / No**         |
+| **TalonSearch**         | **Yes**           | **Yes**                | **Yes**                 | **No / Bigrams**    |
 | Apache Solr             | Yes               | Equal score            | Yes                     | Yes / Yes           |
 | Elasticsearch           | Yes               | Equal score            | Yes                     | Yes / Yes           |
 | Manticore Search RT     | With Buddy helper | Yes                    | Yes                     | Yes / Yes           |
@@ -44,7 +44,31 @@ Every table lists **TalonSearch** first, then the other 11 engines in alphabetic
 
 - **Ranked substrings:** Elasticsearch and Solr match wildcard substrings with a constant score; PostgreSQL, ParadeDB, PGroonga, TigerData, Meilisearch (`CONTAINS`), and SQLite FTS5 return unranked matches. TalonSearch, Manticore, Sphinx, and Typesense score and rank substring matches.
 - **Phrases with word forms:** Typesense does not match phrases when stemming is turned on ([typesense#2672](https://github.com/typesense/typesense/issues/2672)). Meilisearch uses prefix/typo similarity rather than a Snowball stemmer (`nurses` matches `nurse` but not `nursing`).
-- **Vector and CJK:** PostgreSQL-based engines pair with `pgvector` for semantic search and extensions such as `pg_jieba` or `zhparser` for CJK word splitting (`ParadeDB` includes a CJK tokenizer; `PGroonga` tokenizes CJK natively). SQLite FTS5 handles CJK via its `trigram` tokenizer and vectors via extensions such as `sqlite-vec`.
+- **Vector and CJK:** TalonSearch has no vector search; it tokenizes contiguous Chinese, Japanese and Korean runs into overlapping two-character bigrams, so a sub-term such as `検索` or `東京` finds compounds such as `検索エンジン` and `東京タワー`, without splitting CJK text into words. PostgreSQL-based engines pair with `pgvector` for semantic search and extensions such as `pg_jieba` or `zhparser` for CJK word splitting (`ParadeDB` includes a CJK tokenizer; `PGroonga` tokenizes CJK natively). SQLite FTS5 handles CJK via its `trigram` tokenizer and vectors via extensions such as `sqlite-vec`.
+
+## Grouping, disjunctive filters, ID filters and geo
+
+Checked on 2026-12-31 against each project's published documentation (TalonSearch against its code and [searching](searching.md)). "Unverified" means the project's documentation was not read for that cell in this pass, not that the feature is absent.
+
+| Engine                  | Grouped hits     | OR of filter branches      | Filter by document ID     | Geo radius filter | Geo distance sort |
+| ----------------------- | ---------------- | -------------------------- | ------------------------- | ----------------- | ----------------- |
+| **TalonSearch**         | **Yes**          | **Yes**                    | **Yes**                   | **No**            | **No**            |
+| Apache Solr             | Unverified       | Unverified                 | Unverified                | Unverified        | Unverified        |
+| Elasticsearch           | Yes (`collapse`) | Yes (bool `should`)        | Unverified                | Yes               | Yes               |
+| Manticore Search RT     | Unverified       | Unverified                 | Unverified                | Unverified        | Unverified        |
+| Meilisearch             | Unverified       | Unverified                 | Unverified                | Yes               | Yes               |
+| ParadeDB pg_search      | Unverified       | Unverified                 | Unverified                | Unverified        | Unverified        |
+| PGroonga                | Unverified       | Unverified                 | Unverified                | Unverified        | Unverified        |
+| PostgreSQL 19 Core      | Unverified       | Unverified                 | Unverified                | Unverified        | Unverified        |
+| Sphinx Search           | Unverified       | Unverified                 | Unverified                | Unverified        | Unverified        |
+| SQLite FTS5             | Unverified       | Unverified                 | Unverified                | Unverified        | Unverified        |
+| TigerData pg_textsearch | Unverified       | Unverified                 | Unverified                | Unverified        | Unverified        |
+| Typesense               | Yes (`group_by`) | Yes (`\|\|` across fields) | Yes (`filter_by` on `id`) | Yes               | Yes               |
+
+- **Grouped hits:** TalonSearch `group_by` collapses matches by any `filter`, `number`, `date` or `customer` field and reports the exact number of distinct groups. Elasticsearch `collapse` keeps the top hit per key, with optional inner hits, but its total hit count is the uncollapsed number of documents; the number of distinct groups is not given. Typesense `group_by` with `group_limit` returns hits in nested groups.
+- **OR of filter branches:** TalonSearch filters take `any` (OR) and nested `all` (AND) groups in one search. Elasticsearch bool queries combine `filter` (AND) and `should` (OR) clauses. Typesense `filter_by` joins conditions on different fields with `||`.
+- **Filter by document ID:** TalonSearch accepts the primary `id` in a filter, including a `not` list, without duplicating IDs into a second field. Typesense filters on its `id` field through `filter_by`.
+- **Geo:** Elasticsearch matches geo points within a `geo_distance` and sorts by `_geo_distance`. Typesense filters and sorts on `geopoint` fields by distance. Meilisearch filters with `_geoRadius` and sorts with `_geoPoint`. TalonSearch has no geo field type: store coordinates as numbers and filter them as ranges instead.
 
 ## Sync, scale, and multi-tenant
 
@@ -155,7 +179,8 @@ TalonSearch is built for fast, low-memory lexical search on one machine (up to 1
 
 - **One index sharded across multiple servers, or automatic failover for API-written data:** Elasticsearch, Apache Solr, Typesense, or Manticore Search.
 - **Vector or hybrid semantic search:** Elasticsearch, Apache Solr, Meilisearch, Typesense, Manticore Search, or PostgreSQL with `pgvector` + ParadeDB or TigerData.
-- **Chinese, Japanese, or Korean word splitting:** Meilisearch, PGroonga, Elasticsearch, Apache Solr, Typesense, ParadeDB, or SQLite FTS5 with its `trigram` tokenizer.
+- **Chinese, Japanese, or Korean word splitting:** Meilisearch, PGroonga, Elasticsearch, Apache Solr, Typesense, ParadeDB, or SQLite FTS5 with its `trigram` tokenizer. TalonSearch finds CJK sub-terms as overlapping character bigrams; pick a segmenting engine when word boundaries matter.
+- **Geo radius filtering or sorting by distance:** Elasticsearch, Typesense, or Meilisearch. TalonSearch has no geo field type.
 - **Zero extra processes in a PostgreSQL-only stack:** ParadeDB `pg_search`, TigerData `pg_textsearch`, PGroonga, or PostgreSQL Core `tsvector`.
 
 For measured build time, disk usage, server memory, and query speed across all 12 engines at 200K, 1M, and 10M documents, see [Benchmarks](benchmarks.md).

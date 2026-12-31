@@ -105,6 +105,29 @@ async function run(): Promise<void> {
           limit: 20,
         }),
       ),
+      // Features added after v0.1.0; the older library has no row for them.
+      group_by_ms: measureP50Ms(() =>
+        native.search("handbook", { group_by: { field: "status", limit: 1 } }),
+      ),
+      disjunctive_any_ms: measureP50Ms(() =>
+        native.search("handbook", {
+          filter: { any: [{ status: "active", year: { min: 2024 } }, { status: "draft" }] },
+          need_exact_total: true,
+        }),
+      ),
+      disjunctive_all_ms: measureP50Ms(() =>
+        native.search("handbook", {
+          filter: { tenant_id: 7, all: [{ status: "active" }, { year: { min: 2023 } }] },
+          need_exact_total: true,
+        }),
+      ),
+      id_filter_ms: measureP50Ms(() =>
+        native.search("handbook", {
+          filter: { id: Array.from({ length: 1000 }, (_, i) => i * 37 + 1) },
+          need_exact_total: true,
+        }),
+      ),
+      scored_ids_ms: measureP50Ms(() => native.searchIds("handbook", { include_scores: true })),
     };
     native.close();
     const search = (filter: { status?: string; year?: { min: number } }) =>
@@ -117,6 +140,44 @@ async function run(): Promise<void> {
       year: measureFilters(FILTERS.year, search),
     };
     plain.close();
+
+    // CJK character bigrams (added after v0.1.0): a small index of CJK compounds, searched by a
+    // sub-term inside a compound and by bigrams crossing it. The Protocol v2 corpus is English,
+    // so it has no CJK row of its own.
+    const CJK_TITLES = [
+      "東京タワー案内",
+      "検索エンジン入門",
+      "서울특별시청",
+      "日本語形態素解析",
+      "中文搜索引擎",
+      "Rust検索エンジンv2",
+      "한국어검색엔진",
+      "東京スカイツリー",
+    ] as const;
+    const CJK_DOCS = 20_000;
+    const cjkJsonl = path.join(tmp, "cjk.jsonl");
+    fs.writeFileSync(
+      cjkJsonl,
+      `${Array.from({ length: CJK_DOCS }, (_, i) => {
+        const title = CJK_TITLES[i % CJK_TITLES.length]!;
+        return JSON.stringify({ id: i + 1, title, body: `${title} の説明文です` });
+      }).join("\n")}\n`,
+    );
+    const cjkDir = path.join(tmp, "cjk");
+    const tCjk = performance.now();
+    const cjk = TalonNativeIndex.buildAndOpen(cjkJsonl, cjkDir, {
+      schema: { fields: { title: "title", body: "text" } },
+      threads,
+    });
+    const cjkBuildSec = Number(((performance.now() - tCjk) / 1000).toFixed(3));
+    const cjkResult = {
+      docs: CJK_DOCS,
+      buildSec: cjkBuildSec,
+      diskMB: Number((dirSizeBytes(cjkDir) / 1048576).toFixed(2)),
+      bigram_ms: measureP50Ms(() => cjk.search("検索")),
+      inside_ms: measureP50Ms(() => cjk.search("京タワー")),
+    };
+    cjk.close();
 
     // Start daemon against built index and measure HTTP/UDS and Hybrid read_only_live
     const httpUnix = path.join(tmp, "http.sock");
@@ -155,6 +216,7 @@ async function run(): Promise<void> {
       diskMB,
       nativeQueries,
       withoutCustomer,
+      cjk: cjkResult,
       transportP50Ms,
     };
 

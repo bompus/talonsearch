@@ -225,8 +225,80 @@ bun run bench:charts  # regenerate all dual-theme SVGs
 
 In this run, a common word takes 0.001 ms in process, a Boolean OR 0.011 ms, a phrase 0.015 ms and 20 highlighted snippets 0.037 ms. A common word over a Unix socket takes 0.009 ms.
 
+## Since v0.1.0: before and after
+
+Measured on 2026-12-31 on the same machine, both sides built with `bun run build:native` and timed with `bun run bench:quick` at 50,000 documents (Protocol v2, seed `20261220`): v0.1.0 is tag `b1421774b530`; "current" is `main` at `cf3bd5e47ba6` plus the new-feature rows in [bench/run.ts](../bench/run.ts). Times are medians, one search at a time; at this size most changes are inside run-to-run noise, so read the instruction counts under the table as the precise signal. The twelve-engine charts above are the separate 2026-12-22 to 2026-12-29 run and are not re-measured here; `bun run bench:charts` regenerates them unchanged.
+
+Build time went from 0.075 s to 0.071 s, and the index on disk from 8.84 MiB to 9.80 MiB (+10.9% at 50,000 documents).
+
+| Search (median, in process)    | v0.1.0 ↓ (ms) | Current ↓ (ms) | Change |
+| ------------------------------ | ------------: | -------------: | -----: |
+| Common word                    |         0.001 |          0.001 |  -8.3% |
+| Word forms                     |         0.002 |          0.002 |  -5.6% |
+| Either word                    |         0.011 |          0.011 |  -0.9% |
+| Phrase                         |         0.015 |          0.015 |  -1.4% |
+| Part of a word                 |         0.002 |          0.002 |  +0.0% |
+| Rare word                      |         0.001 |          0.001 |  +0.0% |
+| Filtered, mean of 20 customers |         0.003 |          0.003 |  -6.9% |
+| Filtered, slowest customer     |         0.004 |          0.004 |  -5.3% |
+| With a typo                    |         0.003 |          0.003 |  +4.0% |
+| With snippets                  |         0.037 |          0.038 |  +0.3% |
+| Status filter, mean            |         0.003 |          0.003 |  +0.0% |
+| Status and year, mean          |         0.003 |          0.003 |  -7.4% |
+| Year filter, mean              |         0.008 |          0.008 |  -1.3% |
+
+Processor instructions per search (`bun bench/count.ts` against the v0.1.0 library, 100,000 documents; least of 300 runs per row, one core). Every row is within the harness limit of +0.5%.
+
+| Search                |         v0.1.0 |        Current |  Change |
+| --------------------- | -------------: | -------------: | ------: |
+| One word              |        138,200 |        131,600 |  -4.78% |
+| One rare word         |         57,594 |         57,353 |  -0.42% |
+| Two words             |        366,647 |        364,386 |  -0.62% |
+| Either of two words   |        528,781 |        525,215 |  -0.67% |
+| Phrase                |        727,756 |        715,276 |  -1.71% |
+| Part of a word        |        200,493 |        200,895 |  +0.20% |
+| Typo                  |        250,322 |        250,632 |  +0.12% |
+| Newest first          |        621,444 |        622,452 |  +0.16% |
+| With documents        |        485,665 |        480,153 |  -1.13% |
+| With highlights       |        940,431 |        939,346 |  -0.12% |
+| Customer filter       |        129,887 |        129,561 |  -0.25% |
+| Customer filter, most |        140,688 |        140,511 |  -0.13% |
+| Status                |         67,671 |         67,755 |  +0.12% |
+| Status, most          |         71,671 |         71,756 |  +0.12% |
+| Status and year       |         64,181 |         64,246 |  +0.10% |
+| Status and year, most |         73,786 |         73,851 |  +0.09% |
+| Year                  |         85,091 |         71,728 | -15.70% |
+| Year, most            |         97,058 |         83,714 | -13.75% |
+| Write                 |    709,194,835 |    703,960,567 |  -0.74% |
+| Merge                 | 11,517,544,041 | 10,135,376,924 | -12.00% |
+
+Most memory in one process, in MiB (same harness; the gate fails above +5% and 4 MiB).
+
+| Work         | v0.1.0 | Current | Change |
+| ------------ | -----: | ------: | -----: |
+| Import       |  153.1 |   156.4 | +2.18% |
+| Own fields   |  129.7 |   129.4 | -0.16% |
+| One ID       |   80.9 |    81.3 | +0.51% |
+| One ID, own  |   63.5 |    65.4 | +3.04% |
+| Searches     |   58.8 |    60.0 | +1.98% |
+| Merge of all |  120.1 |   123.8 | +3.14% |
+
+Features that v0.1.0 did not have have no row there; their current times at 50,000 documents are (CJK rows at 20,000 documents of CJK text, from the small index in [bench/run.ts](../bench/run.ts)):
+
+| Feature                            | Current ↓ (ms) | v0.1.0 |
+| ---------------------------------- | -------------: | ------ |
+| Grouped results (`group_by`)       |           0.85 | —      |
+| Filter: `any` branches             |          0.028 | —      |
+| Filter: nested `all`               |          0.003 | —      |
+| Filter by document ID              |          0.081 | —      |
+| Matching IDs with scores           |           0.61 | —      |
+| CJK sub-term (`検索`)              |          0.001 | —      |
+| CJK inside a compound (`京タワー`) |           0.13 | —      |
+
+The pre-built `.tsb` browser bundle is timed in [the browser comparison](comparison.md#in-the-browser-measured). `talonsearch index-site` has no row here: the harness has no Markdown-site corpus, and `pulldown-cmark` is not a dependency of this repository, so no like-for-like run exists yet.
+
 ## Notes & limits
 
 - **Storage & execution details:** See [docs/architecture.md](architecture.md) for the `segment-v2.2` / `dict.zst` layout, disk breakdown, and memory architecture.
 - **Q3 ranking note:** TalonSearch's Q3 Boolean OR latency includes its default `3×` title-weighted proximity boost via exact title-first Block-Max WAND.
-- **Limits:** Synthetic English corpora do not replace domain-specific relevance testing or CJK tokenization (28 Snowball stemmers are built in). Contiguous-range ACL pushdown depends on [the order on disk](fields.md#the-words): the customer, the first `filter`, and the first `number` or `date`. Other filters read the values of their field.
+- **Limits:** Synthetic English corpora do not replace domain-specific relevance testing. CJK text is matched as overlapping character bigrams, not split into words (28 Snowball stemmers are built in for other languages). Contiguous-range ACL pushdown depends on [the order on disk](fields.md#the-words): the customer, the first `filter`, and the first `number` or `date`. Other filters read the values of their field.

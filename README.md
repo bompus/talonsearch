@@ -55,7 +55,7 @@ console.log(found.hits[0]?.doc?.name); // Enamel mug
 
 - One index split across several machines, or automatic failover for data your app writes straight to TalonSearch. Elasticsearch and Typesense do that. (Fed from a database, [each server keeps its own copy](docs/several-servers.md).)
 - Vector or semantic search.
-- Chinese, Japanese or Korean text, which it does not split into words.
+- Chinese, Japanese or Korean word splitting. CJK runs are matched as overlapping character bigrams instead, so sub-terms of a compound are found.
 
 > **Compare TalonSearch across 12 search engines:**
 > [12-Engine Benchmarks (1M & 10M docs)](docs/benchmarks.md) · [12-Engine Feature Comparison](docs/comparison.md) · [Full Documentation on docs.bompus.com](https://docs.bompus.com/talonsearch/)
@@ -238,6 +238,8 @@ One list says what each field of your documents is: a `title`, `heading`, `code`
 - `AND`, exclusions, exact and loose phrases, prefixes, substrings, typo matching, typing mistakes (`allow_typos`), and "Did you mean"
 - Word forms in 28 languages, and synonyms
 - Filters, counts and sorting by any of your fields: texts, numbers, dates, yes/no values, and lists of them
+- Grouped results (`group_by`), disjunctive `any`/`all` filter branches, and filtering by document ID
+- Chinese, Japanese and Korean text matched as overlapping character bigrams
 - Highlighted titles and snippets, and score explanations
 
 [Searching](docs/searching.md) has the details and the [query syntax](docs/searching.md#query-syntax).
