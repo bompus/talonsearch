@@ -2,10 +2,11 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import {
   assertDocId,
+  captureSearchFilter,
   fieldWith,
-  filterJson,
   MAX_BATCH_DOCS,
   searchBody,
+  snapshotOptions,
   syncFilter,
 } from "./batch.ts";
 import { readIndexConfig } from "./config.ts";
@@ -364,6 +365,7 @@ export class TalonNativeIndexBase<
   protected static execSeveral<D extends object, Id extends DocId>(
     indexes: Record<string, TalonNativeIndexBase<D, Id>>,
     command: { op: string; filter?: object | null | undefined },
+    call = "search",
   ): FfiResponse {
     const named = Object.entries(indexes);
     const [first] = named;
@@ -372,7 +374,7 @@ export class TalonNativeIndexBase<
       throw new RangeError(`a search takes 1 to ${MAX_INDEXES} indexes; this one names ${count}`);
     }
     const names = named.map(([name]) => name);
-    const text = cstr(JSON.stringify({ ...searchBody(command), indexes: names }));
+    const text = cstr(JSON.stringify({ ...searchBody(command, call), indexes: names }));
     // Last, because the caller's `toJSON` or a getter in the request can close an index.
     const { backend } = first[1];
     const handles = named.map(([name, index]) => {
@@ -405,13 +407,14 @@ export class TalonNativeIndexBase<
   /** The answer without JSON, or nothing when this search needs it. */
   private searchFast(
     query: string,
-    opts: SimpleSearchOptions<L>,
+    snap: Record<string, unknown>,
+    captured: { filter: Record<string, unknown>; unset: string[] } | undefined,
   ): SearchResponse<D, Id> | undefined {
     if (this.hasTextIds) {
       return undefined;
     }
-    for (const name in opts) {
-      const v = (opts as Record<string, unknown>)[name];
+    for (const name in snap) {
+      const v = snap[name];
       if (name === "typed_words_first" && v === false) {
         continue;
       }
@@ -425,7 +428,7 @@ export class TalonNativeIndexBase<
       limit = 20,
       need_exact_total: exact = false,
       enable_proximity_boost: near = true,
-    } = opts;
+    } = snap as SimpleSearchOptions<L>;
     if (!Number.isInteger(limit) || limit < 1 || limit > FAST_MAX_LIMIT) {
       return undefined;
     }
@@ -435,27 +438,28 @@ export class TalonNativeIndexBase<
     let flags =
       (exact ? FLAG_EXACT_TOTAL : 0) |
       (near ? FLAG_PROXIMITY_BOOST : 0) |
-      (opts.typed_words_first === false ? FLAG_TYPED_WORDS_OFF : 0);
-    const filters = Object.entries(opts.filter ?? {});
+      (snap["typed_words_first"] === false ? FLAG_TYPED_WORDS_OFF : 0);
     let customer = 0;
     let filter: string | null = null;
-    const [name, only] = filters[0] ?? [];
-    if (filters.length === 1 && name === this.customer && isU32(only)) {
-      customer = only;
-      flags |= FLAG_HAS_CUSTOMER;
-    } else if (filters.length > 0) {
-      const { json, unset } = filterJson(filters);
-      if (unset.length > 0) {
+    if (captured) {
+      const filters = Object.entries(captured.filter);
+      const [name, only] = filters[0] ?? [];
+      if (captured.unset.length > 0) {
         // Only the JSON command can name fields whose values were left out.
         return this.exec({
           op: "search",
           q: query,
-          ...opts,
-          filter: JSON.parse(json) as object,
-          unset_filters: unset,
+          ...snap,
+          filter: captured.filter,
+          unset_filters: captured.unset,
         }).search as SearchResponse<D, Id>;
       }
-      filter = json;
+      if (filters.length === 1 && name === this.customer && isU32(only)) {
+        customer = only;
+        flags |= FLAG_HAS_CUSTOMER;
+      } else if (filters.length > 0) {
+        filter = JSON.stringify(captured.filter);
+      }
     }
     // A `toJSON` of the caller can have closed the index.
     if (!this.fastSearch) {
@@ -464,8 +468,37 @@ export class TalonNativeIndexBase<
     return this.fastResponse(this.fastSearch(query, limit, flags, customer, filter));
   }
 
-  private searchJson(request: object): SearchResponse<D, Id> {
-    return this.exec({ op: "search", ...searchBody(request) }).search as SearchResponse<D, Id>;
+  private runPreparedSearch(
+    query: string,
+    snap: Record<string, unknown>,
+    captured: { filter: Record<string, unknown>; unset: string[] } | undefined,
+  ): SearchResponse<D, Id> {
+    if (!this.handle) {
+      throw new Error("TalonNativeIndex handle is closed");
+    }
+    if (query.includes("\0")) {
+      throw new RangeError("query must not contain NUL bytes");
+    }
+    const found = this.searchFast(query, snap, captured);
+    if (found) {
+      return found;
+    }
+    // `null` is the same as none.
+    const body = Object.create(null) as Record<string, unknown>;
+    body["op"] = "search";
+    body["q"] = query;
+    for (const [k, v] of Object.entries(snap)) {
+      if (v !== null && k !== "signal" && k !== "filter") {
+        body[k] = v;
+      }
+    }
+    if (captured) {
+      body["filter"] = captured.filter;
+      if (captured.unset.length > 0) {
+        body["unset_filters"] = captured.unset;
+      }
+    }
+    return this.exec(body).search as SearchResponse<D, Id>;
   }
 
   search(query: string, opts: SimpleSearchOptions<L> = {}): SearchResponse<D, Id> {
@@ -476,29 +509,54 @@ export class TalonNativeIndexBase<
       throw new RangeError("query must not contain NUL bytes");
     }
     checkSearchOptions(opts);
-    const found = this.searchFast(query, opts);
-    if (found) {
-      return found;
-    }
-    // `null` is the same as none.
-    const given = Object.entries(opts).filter(([, value]) => value !== null);
-    return this.searchJson({ q: query, ...Object.fromEntries(given) });
+    const snap = snapshotOptions(opts);
+    const rawFilter = snap["filter"];
+    const captured =
+      rawFilter !== undefined && rawFilter !== null
+        ? captureSearchFilter("search", rawFilter)
+        : undefined;
+    return this.runPreparedSearch(query, snap, captured);
   }
 
   searchStructured(request: SearchRequest<L>): SearchResponse<D, Id> {
     checkRequest(request);
-    return this.searchJson(request);
+    return this.exec({ op: "search", ...searchBody(request, "search") }).search as SearchResponse<
+      D,
+      Id
+    >;
   }
 
   msearch(requests: MultiSearchItem<L>[]): { results: SearchResponse<D, Id>[] } {
-    // Before the spread below, which leaves out what a class inherits.
-    requests.forEach(checkRequest);
-    const results = requests.map((item) => {
-      if ("q" in item) {
-        const { q, ...opts } = item;
-        return this.search(q, opts);
+    // Validate and capture every item before running any search, reading each filter once.
+    const prepared = requests.map((item) => {
+      checkRequest(item);
+      const snap = snapshotOptions(item);
+      const rawFilter = snap["filter"];
+      const captured =
+        rawFilter !== undefined && rawFilter !== null
+          ? captureSearchFilter("search", rawFilter)
+          : undefined;
+      return { snap, captured };
+    });
+    const results = prepared.map(({ snap, captured }) => {
+      if ("q" in snap && typeof snap["q"] === "string") {
+        const { q, ...opts } = snap;
+        return this.runPreparedSearch(q, opts, captured);
       }
-      return this.searchStructured(item);
+      const body = Object.create(null) as Record<string, unknown>;
+      body["op"] = "search";
+      for (const [k, v] of Object.entries(snap)) {
+        if (k !== "signal" && k !== "filter") {
+          body[k] = v;
+        }
+      }
+      if (captured) {
+        body["filter"] = captured.filter;
+        if (captured.unset.length > 0) {
+          body["unset_filters"] = captured.unset;
+        }
+      }
+      return this.exec(body).search as SearchResponse<D, Id>;
     });
     return { results };
   }
@@ -510,7 +568,7 @@ export class TalonNativeIndexBase<
   searchIds(query: string | IdsQuery, opts: IdsOptions<L> = {}): MatchingIds<Id> {
     checkIdsOptions(opts);
     const search = typeof query === "string" ? { q: query } : { query };
-    const command = cstr(JSON.stringify({ ...search, ...searchBody(opts) }));
+    const command = cstr(JSON.stringify({ ...search, ...searchBody(opts, "searchIds") }));
     // Last, because a `toJSON` of the caller can close the index.
     if (!this.handle) {
       throw new Error("TalonNativeIndex handle is closed");
@@ -524,7 +582,9 @@ export class TalonNativeIndexBase<
    */
   complete(query: string, opts: CompleteOptions<L> = {}): string[] {
     checkCompleteOptions(opts);
-    return this.exec({ op: "complete", q: query, ...searchBody(opts) }).completions ?? [];
+    return (
+      this.exec({ op: "complete", q: query, ...searchBody(opts, "complete") }).completions ?? []
+    );
   }
 
   /** Runs a command for one document or many, in batches. `head` is its JSON up to the documents. */
@@ -919,8 +979,8 @@ export function nativeIndexClass(
     ): IndexesSearchResponse<D, Id> {
       checkSearchOptions(opts);
       const search = typeof query === "string" ? { q: query } : { query };
-      const command = { op: "search", ...search, ...opts };
-      return this.execSeveral(indexes, command).search as IndexesSearchResponse<D, Id>;
+      const command = { op: "search", ...search, ...snapshotOptions(opts) };
+      return this.execSeveral(indexes, command, "search").search as IndexesSearchResponse<D, Id>;
     }
 
     static completeIndexes<D extends object = DocInput, Id extends DocId = number>(
@@ -929,8 +989,8 @@ export function nativeIndexClass(
       opts: CompleteOptions = {},
     ): string[] {
       checkCompleteOptions(opts);
-      const command = { op: "complete", q: query, ...opts };
-      return this.execSeveral(indexes, command).completions ?? [];
+      const command = { op: "complete", q: query, ...snapshotOptions(opts) };
+      return this.execSeveral(indexes, command, "complete").completions ?? [];
     }
   }
 

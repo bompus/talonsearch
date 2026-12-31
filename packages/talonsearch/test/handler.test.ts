@@ -1239,5 +1239,185 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
       any: deepCaller.any,
       all: [{ any: [{ owner: 42 }] }],
     });
+
+    // Root policy + invalid nested caller value on the same key returns 400 with no auth fault log.
+    const logSpy = spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const rootPolicyHandler = createTalonHandler(overlapBackend, {
+        filterFields: ["shop"],
+        authorize: () => ({ shop: 7 }),
+      });
+      const nestedBadCaller = await rootPolicyHandler(
+        new Request("http://localhost/search", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ q: "x", filter: { any: [{ shop: "invalid" }] } }),
+        }),
+      );
+      expect(nestedBadCaller.status).toBe(400);
+      expect(logSpy).not.toHaveBeenCalled();
+
+      // Bad root policy + valid nested caller value still fails closed as 500 with auth log.
+      const badRootPolicyHandler = createTalonHandler(overlapBackend, {
+        filterFields: ["shop"],
+        authorize: () => ({ shop: "invalid" }),
+      });
+      const nestedValidCaller = await badRootPolicyHandler(
+        new Request("http://localhost/search", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ q: "x", filter: { any: [{ shop: 7 }] } }),
+        }),
+      );
+      expect(nestedValidCaller.status).toBe(500);
+      expect(logSpy).toHaveBeenCalledTimes(1);
+
+      // Oversized authorization policy (65 branches or depth > 4) returns generic 500 with auth log,
+      // while a 65-branch caller filter returns 400, and an ordinary schema-field array of 70 values passes.
+      logSpy.mockClear();
+      const oversizedPolicyHandler = createTalonHandler(mockBackend, {
+        filterFields: ["kind"],
+        authorize: () => ({
+          any: Array.from({ length: 65 }, (_, i) => ({ owner: i })),
+        }),
+      });
+      const oversizedRes = await oversizedPolicyHandler(
+        new Request("http://localhost/search", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ q: "x" }),
+        }),
+      );
+      expect(oversizedRes.status).toBe(500);
+      expect(logSpy).toHaveBeenCalledTimes(1);
+
+      logSpy.mockClear();
+      const tooDeepPolicyHandler = createTalonHandler(mockBackend, {
+        filterFields: ["kind"],
+        authorize: () => ({
+          any: [{ any: [{ any: [{ any: [{ any: [{ owner: 1 }] }] }] }] }],
+        }),
+      });
+      expect(
+        (
+          await tooDeepPolicyHandler(
+            new Request("http://localhost/search", {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ q: "x" }),
+            }),
+          )
+        ).status,
+      ).toBe(500);
+      expect(logSpy).toHaveBeenCalledTimes(1);
+
+      // Ordinary schema field literally named `any` (not exposed in filterFields) with >64 scalar values.
+      logSpy.mockClear();
+      const scalarAnySeen: unknown[] = [];
+      const scalarAnyValues = Array.from({ length: 70 }, (_, i) => `v${i}`);
+      const scalarAnyHandler = createTalonHandler(
+        {
+          search(_q: string, opts?: { filter?: unknown }) {
+            scalarAnySeen.push(opts?.filter);
+            return { hits: [], total_hits: 0, total_hits_exact: true, took_ms: 0 };
+          },
+        },
+        {
+          filterFields: ["kind"],
+          authorize: () => ({ any: scalarAnyValues }),
+        },
+      );
+      const scalarAnyRes = await scalarAnyHandler(
+        new Request("http://localhost/search", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ q: "x" }),
+        }),
+      );
+      expect(scalarAnyRes.status).toBe(200);
+      expect(scalarAnySeen[0]).toEqual({ any: scalarAnyValues });
+
+      // Changing getter in authorize() branch is read once and keeps its validated customer value.
+      let authReads = 0;
+      const authGetterSeen: unknown[] = [];
+      const authGetterHandler = createTalonHandler(
+        {
+          search(_q: string, opts?: { filter?: unknown }) {
+            authGetterSeen.push(opts?.filter);
+            return { hits: [], total_hits: 0, total_hits_exact: true, took_ms: 0 };
+          },
+        },
+        {
+          filterFields: ["kind"],
+          authorize: () => ({
+            any: [
+              {
+                kind: "draft",
+                get shop() {
+                  return ++authReads === 1 ? 7 : undefined;
+                },
+              },
+            ],
+          }),
+        },
+      );
+      const authGetterRes = await authGetterHandler(
+        new Request("http://localhost/search", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ q: "x" }),
+        }),
+      );
+      expect(authGetterRes.status).toBe(200);
+      expect(authReads).toBe(1);
+      expect(authGetterSeen[0]).toEqual({ any: [{ kind: "draft", shop: 7 }] });
+
+      // Invalid nested caller values like `{ any: [{ kind: null }] }` return 400 on BOTH direct and
+      // HTTP-backed handlers with zero backend/fetch calls and zero internal-error logs.
+      logSpy.mockClear();
+      let directCalls = 0;
+      let fetchCalls = 0;
+      const directNullHandler = createTalonHandler(
+        {
+          search() {
+            directCalls++;
+            return { hits: [], total_hits: 0, total_hits_exact: true, took_ms: 0 };
+          },
+        },
+        { filterFields: ["kind", "price"] },
+      );
+      const httpNullClient = new TalonHttpClient({
+        fetch: (() => {
+          fetchCalls++;
+          return Promise.reject(new Error("fetch must not be called"));
+        }) as unknown as typeof fetch,
+      });
+      const httpNullHandler = createTalonHandler(
+        { client: httpNullClient, index: "docs" },
+        { filterFields: ["kind", "price"] },
+      );
+      for (const badFilter of [
+        { any: [{ kind: null }] },
+        { all: [{ kind: null }] },
+        { any: [{ kind: [null] }] },
+        { any: [{ price: { min: null } }] },
+        { any: [{ price: {} }] },
+      ]) {
+        const reqInit = {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ q: "x", filter: badFilter }),
+        };
+        const dRes = await directNullHandler(new Request("http://localhost/search", reqInit));
+        const hRes = await httpNullHandler(new Request("http://localhost/search", reqInit));
+        expect(dRes.status).toBe(400);
+        expect(hRes.status).toBe(400);
+      }
+      expect(directCalls).toBe(0);
+      expect(fetchCalls).toBe(0);
+      expect(logSpy).not.toHaveBeenCalled();
+    } finally {
+      logSpy.mockRestore();
+    }
   });
 });

@@ -1,4 +1,4 @@
-import { checkSyncOptions, isPlainObject } from "./options.ts";
+import { checkPlain, checkSyncOptions, isPlainObject } from "./options.ts";
 import type { AnyDoc, DocId, FieldList } from "./types.ts";
 
 export const MAX_BATCH_DOCS = 20_000;
@@ -137,8 +137,8 @@ async function* jsonBatches(
 }
 
 /**
- * `true` when a filter value, or anything inside it, has no value once it is JSON: that drops
- * undefined, functions and symbols, and writes null for NaN and the infinities.
+ * `true` when a parsed filter value, or anything inside it, has no value once it is JSON: that
+ * drops undefined, functions and symbols, and writes null for NaN and the infinities.
  */
 export function lacksValue(v: unknown): boolean {
   // JSON refuses a bigint by itself.
@@ -169,34 +169,242 @@ export function fieldWith(fields: FieldList, ...words: string[]): string | undef
 
 export const noFilterValue = (name: string): string => `filter \`${name}\` has no value`;
 
+const MAX_CAPTURE_DEPTH = 64;
+
+const isRawJson = (v: object): boolean => {
+  const fn = (JSON as { isRawJSON?: (x: unknown) => boolean }).isRawJSON;
+  return typeof fn === "function" && fn(v);
+};
+
+const isBoxedPrimitive = (v: object): v is { valueOf(): number | string | boolean } =>
+  v instanceof Number || v instanceof String || v instanceof Boolean;
+
+type CapturedValue = { kind: "value"; value: unknown } | { kind: "unset" };
+
+/** Reads each own enumerable property of `opts` once into a plain snapshot so getters never double-read. */
+export function snapshotOptions(opts: object | undefined): Record<string, unknown> {
+  const out = Object.create(null) as Record<string, unknown>;
+  if (!opts) {
+    return out;
+  }
+  for (const key of Object.keys(opts)) {
+    out[key] = (opts as Record<string, unknown>)[key];
+  }
+  return out;
+}
+
+function captureSearchValue(
+  val: unknown,
+  key: string,
+  fieldName: string,
+  depth: number,
+  call: string,
+  allowToJson: boolean,
+): CapturedValue {
+  if (depth > MAX_CAPTURE_DEPTH) {
+    throw new TypeError(`${call}: \`filter\` is too deeply nested`);
+  }
+  if (typeof val === "function" || typeof val === "symbol") {
+    throw new TypeError(noFilterValue(fieldName));
+  }
+  if (val === undefined) {
+    if (depth === 0) {
+      return { kind: "unset" };
+    }
+    throw new TypeError(noFilterValue(fieldName));
+  }
+  if (
+    val === null ||
+    typeof val === "string" ||
+    typeof val === "boolean" ||
+    typeof val === "number" ||
+    typeof val === "bigint"
+  ) {
+    return { kind: "value", value: val };
+  }
+  if (Array.isArray(val)) {
+    const arr: unknown[] = new Array(val.length);
+    for (let i = 0; i < val.length; i++) {
+      const captured = captureSearchValue(val[i], String(i), fieldName, depth + 1, call, true);
+      if (captured.kind === "unset") {
+        throw new TypeError(noFilterValue(fieldName));
+      }
+      arr[i] = captured.value;
+    }
+    return { kind: "value", value: arr };
+  }
+  if (typeof val === "object") {
+    if (isRawJson(val)) {
+      const one = JSON.stringify({ [key]: val });
+      if (JSON.stringify(JSON.parse(one)) !== one) {
+        throw new TypeError(noFilterValue(fieldName));
+      }
+      return { kind: "value", value: (JSON.parse(one) as Record<string, unknown>)[key] };
+    }
+    if (allowToJson && typeof (val as { toJSON?: unknown }).toJSON === "function") {
+      const plain = isPlainObject(val);
+      if (plain) {
+        checkPlain(call, val, "`filter`");
+        if (Object.keys(val).length !== 1) {
+          throw new TypeError(noFilterValue(fieldName));
+        }
+      }
+      const serialized = (val as { toJSON(k: string): unknown }).toJSON(key);
+      if (!plain && typeof serialized === "object" && serialized !== null) {
+        checkPlain(call, val, "`filter`");
+      }
+      return captureSearchValue(serialized, key, fieldName, depth, call, false);
+    }
+    if (isBoxedPrimitive(val)) {
+      return captureSearchValue(val.valueOf(), key, fieldName, depth, call, false);
+    }
+    checkPlain(call, val, "`filter`");
+    const keys = Object.keys(val);
+    const copy = Object.create(null) as Record<string, unknown>;
+    for (const childKey of keys) {
+      const childVal = (val as Record<string, unknown>)[childKey];
+      const captured = captureSearchValue(childVal, childKey, fieldName, depth + 1, call, true);
+      if (captured.kind === "unset") {
+        throw new TypeError(noFilterValue(childKey));
+      }
+      copy[childKey] = captured.value;
+    }
+    return { kind: "value", value: copy };
+  }
+  throw new TypeError(noFilterValue(fieldName));
+}
+
 /**
- * A filter as JSON, and the names that JSON left out. Each value becomes JSON once, and under its name, which a
- * `toJSON` is told.
+ * Captures every filter member once into a plain object graph (no getters, no `toJSON`, no
+ * non-enumerable properties) and records top-level keys that resolved to `undefined` in `unset`.
  */
-export function filterJson(entries: [string, unknown][]): { json: string; unset: string[] } {
-  const parts: string[] = [];
+export function captureSearchFilter(
+  call: string,
+  filter: unknown,
+): { filter: Record<string, unknown>; unset: string[] } {
+  checkPlain(call, filter, "`filter`");
+  const out = Object.create(null) as Record<string, unknown>;
   const unset: string[] = [];
-  for (const [name, value] of entries) {
-    if (typeof value === "function" || typeof value === "symbol") {
-      throw new TypeError(noFilterValue(name));
-    }
-    if (Array.isArray(value) && value.some(lacksValue)) {
-      throw new TypeError(noFilterValue(name));
-    }
-    if (typeof value === "object" && value !== null && !Array.isArray(value) && lacksValue(value)) {
-      throw new TypeError(noFilterValue(name));
-    }
-    const one = JSON.stringify({ [name]: value });
-    if (typeof value === "object" && value !== null && JSON.stringify(JSON.parse(one)) !== one) {
-      throw new TypeError(noFilterValue(name));
-    }
-    if (one === "{}") {
+  for (const name of Object.keys(filter as Record<string, unknown>)) {
+    const raw = (filter as Record<string, unknown>)[name];
+    const captured = captureSearchValue(raw, name, name, 0, call, true);
+    if (captured.kind === "unset") {
       unset.push(name);
     } else {
-      parts.push(one.slice(1, -1));
+      out[name] = captured.value;
     }
   }
-  return { json: `{${parts.join(",")}}`, unset };
+  return { filter: out, unset };
+}
+
+function captureStrictValue(
+  val: unknown,
+  key: string,
+  topKey: string,
+  depth: number,
+  onNoValue: (k: string) => Error,
+  onBadObject: (k: string, plainWithHidden: boolean) => Error,
+): unknown {
+  if (depth > MAX_CAPTURE_DEPTH) {
+    throw onBadObject(topKey, false);
+  }
+  if (typeof val === "string" || typeof val === "boolean") {
+    return val;
+  }
+  if (typeof val === "bigint") {
+    throw onBadObject(topKey, false);
+  }
+  if (typeof val === "number") {
+    if (!Number.isFinite(val)) {
+      throw onNoValue(topKey);
+    }
+    return val;
+  }
+  if (val === undefined || val === null || typeof val === "function" || typeof val === "symbol") {
+    throw onNoValue(topKey);
+  }
+  if (Array.isArray(val)) {
+    const arr: unknown[] = new Array(val.length);
+    for (let i = 0; i < val.length; i++) {
+      arr[i] = captureStrictValue(val[i], String(i), topKey, depth + 1, onNoValue, onBadObject);
+    }
+    return arr;
+  }
+  if (val instanceof Date) {
+    if (Number.isNaN(val.getTime())) {
+      throw onNoValue(topKey);
+    }
+    return val.toISOString();
+  }
+  if (typeof val === "object") {
+    if (!isPlainObject(val)) {
+      throw onBadObject(topKey, false);
+    }
+    if (Object.getOwnPropertyNames(val).length !== Object.keys(val).length) {
+      throw onBadObject(topKey, true);
+    }
+    const keys = Object.keys(val);
+    if (keys.length === 0) {
+      throw onNoValue(topKey);
+    }
+    const copy = Object.create(null) as Record<string, unknown>;
+    for (const childKey of keys) {
+      const childVal = (val as Record<string, unknown>)[childKey];
+      copy[childKey] = captureStrictValue(
+        childVal,
+        childKey,
+        topKey,
+        depth + 1,
+        onNoValue,
+        onBadObject,
+      );
+    }
+    return copy;
+  }
+  throw onNoValue(topKey);
+}
+
+/**
+ * Captures an `authorize()` filter override once into a plain object graph so getters and
+ * non-enumerable members cannot drift between validation, field collection, merging, and dispatch.
+ */
+export function captureAuthorizeFilter(
+  override: AnyDoc,
+  onNoValue: (key: string) => Error,
+  onBadValue: (key: string) => Error,
+): AnyDoc {
+  const out = Object.create(null) as AnyDoc;
+  // Also properties a loop would skip: a hidden filter member must fail closed.
+  for (const key of Object.getOwnPropertyNames(override)) {
+    if (!Object.prototype.propertyIsEnumerable.call(override, key)) {
+      throw onBadValue(key);
+    }
+    const raw = override[key];
+    const captured = captureStrictValue(raw, key, key, 0, onNoValue, (k) => onBadValue(k));
+    try {
+      JSON.stringify(captured);
+    } catch {
+      throw onBadValue(key);
+    }
+    out[key] = captured;
+  }
+  return out;
+}
+
+/**
+ * A filter as JSON, and the names that JSON left out. Each value is captured once, and under its
+ * name, which a `toJSON` is told.
+ */
+export function filterJson(
+  entries: [string, unknown][],
+  call = "search",
+): { json: string; unset: string[] } {
+  const obj = Object.create(null) as Record<string, unknown>;
+  for (const [name, value] of entries) {
+    obj[name] = value;
+  }
+  const { filter, unset } = captureSearchFilter(call, obj);
+  return { json: JSON.stringify(filter), unset };
 }
 
 /**
@@ -206,36 +414,54 @@ export function filterJson(entries: [string, unknown][]): { json: string; unset:
  */
 export function searchBody<T extends { filter?: object | null; signal?: unknown }>(
   request: T,
+  call = "search",
 ): Omit<T, "signal"> & { unset_filters?: string[] } {
-  const { signal, ...rest } = request;
-  if (!rest.filter) {
-    return rest;
+  const snap = snapshotOptions(request);
+  delete snap["signal"];
+  const rawFilter = snap["filter"];
+  if (rawFilter === undefined || rawFilter === null) {
+    return snap as Omit<T, "signal">;
   }
-  const { json, unset } = filterJson(Object.entries(rest.filter));
-  const read = { ...rest, filter: JSON.parse(json) as object };
-  return unset.length > 0 ? { ...read, unset_filters: unset } : read;
+  const { filter, unset } = captureSearchFilter(call, rawFilter);
+  snap["filter"] = filter;
+  if (unset.length > 0) {
+    snap["unset_filters"] = unset;
+  }
+  return snap as Omit<T, "signal"> & { unset_filters?: string[] };
 }
 
 /**
- * The filter of a sync. JSON drops undefined fields, so a missing customer would widen the sync to
- * every customer and delete their documents.
+ * The filter of a sync, captured once into a plain object so changing getters or non-enumerable
+ * members cannot widen a sync after validation and delete another customer's documents.
  */
 export function syncFilter(opts: object): object {
   checkSyncOptions(opts);
   if (!("filter" in opts)) {
     return {};
   }
-  const filter: unknown = opts.filter;
-  const [key] = Object.entries(filter ?? {}).find(([, v]) => lacksValue(v)) ?? [];
-  if (key !== undefined && isPlainObject(filter)) {
-    throw new TypeError(
-      `sync: ${noFilterValue(key)}; leave the key out to cover every value of it`,
-    );
-  }
-  if (typeof filter !== "object" || lacksValue(filter)) {
+  const rawFilter: unknown = (opts as { filter?: unknown }).filter;
+  if (rawFilter === undefined || rawFilter === null || typeof rawFilter !== "object") {
     throw new TypeError("sync: `filter` has no value; leave it out to cover the whole index");
   }
-  return filter as object;
+  checkPlain("sync", rawFilter, "`filter`");
+  const keys = Object.keys(rawFilter);
+  if (keys.length === 0) {
+    throw new TypeError("sync: `filter` has no value; leave it out to cover the whole index");
+  }
+  const out = Object.create(null) as Record<string, unknown>;
+  const noVal = (k: string) =>
+    new TypeError(`sync: ${noFilterValue(k)}; leave the key out to cover every value of it`);
+  const badObj = (k: string, plainWithHidden: boolean) =>
+    plainWithHidden
+      ? new TypeError(
+          "sync: `filter` must be a plain object, such as { ... }, with enumerable members",
+        )
+      : noVal(k);
+  for (const key of keys) {
+    const raw = (rawFilter as Record<string, unknown>)[key];
+    out[key] = captureStrictValue(raw, key, key, 0, noVal, badObj);
+  }
+  return out;
 }
 
 /** Rejects numbers JavaScript cannot hold exactly; string IDs pass through. */

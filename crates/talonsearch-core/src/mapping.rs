@@ -295,9 +295,9 @@ fn starts_with(text: &[u8], name: &[u8]) -> bool {
 }
 
 /// Maximum nesting depth of `any` / `all` filter combinators.
-const MAX_FILTER_DEPTH: usize = 4;
+pub(crate) const MAX_FILTER_DEPTH: usize = 4;
 /// Maximum total branch count across all `any` / `all` groups in one filter.
-const MAX_FILTER_BRANCHES: usize = 64;
+pub(crate) const MAX_FILTER_BRANCHES: usize = 64;
 
 impl DocMapper {
     /// For documents of no index yet. With text IDs it makes up a key, so the numbers it gives them are not

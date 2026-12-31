@@ -39,6 +39,9 @@ impl Matched {
 /// The searches to run for one that counts own fields: the one for the hits, and one for the documents to
 /// count when they are not those of the first.
 pub(super) fn searches(req: &SearchRequest) -> (Cow<'_, SearchRequest>, Option<SearchRequest>) {
+    if req.facets.is_empty() {
+        return (Cow::Borrowed(req), None);
+    }
     let is_counted = |filter: &OwnFilter| req.facets.iter().any(|c| c.field() == filter.field());
     if !req.filter.has_own_matching(&is_counted) {
         return (Cow::Borrowed(req), None);

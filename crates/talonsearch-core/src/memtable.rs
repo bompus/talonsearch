@@ -280,7 +280,11 @@ pub(crate) struct TableFilter<'a> {
     /// Whether it has conditions that neither `allows` nor `own` has.
     has_more: bool,
     own: Vec<(usize, Check)>,
-    any: Vec<Vec<TableFilter<'a>>>,
+    #[expect(
+        clippy::box_collection,
+        reason = "keeps TableFilter compact on the common non-OR search path"
+    )]
+    any: Option<Box<Vec<Vec<TableFilter<'a>>>>>,
     /// Of asking whether it allows one.
     steps: u32,
     ticks: &'a Ticks<'a>,
@@ -288,17 +292,25 @@ pub(crate) struct TableFilter<'a> {
 
 impl<'a> TableFilter<'a> {
     pub(crate) fn new(table: &L0Inner, filter: &'a FilterSpec, ticks: &'a Ticks<'a>) -> Self {
+        if filter.is_empty() {
+            return Self {
+                filter: None,
+                has_more: false,
+                own: Vec::new(),
+                any: None,
+                steps: 1,
+                ticks,
+            };
+        }
         let own = if filter.own.is_empty() { Vec::new() } else { table.own.checks(filter, ticks) };
-        let any = filter
-            .any_groups()
-            .iter()
-            .map(|group| {
-                group.iter().map(|branch| TableFilter::new(table, branch, ticks)).collect()
-            })
-            .collect();
+        let any = if filter.has_any() {
+            Some(Box::new(build_any_table_filters(table, filter.any_groups(), ticks)))
+        } else {
+            None
+        };
         let has_more = !filter.has_only_customer_and_own_local();
         let steps = filter.steps();
-        Self { filter: (!filter.is_empty()).then_some(filter), has_more, own, any, steps, ticks }
+        Self { filter: Some(filter), has_more, own, any, steps, ticks }
     }
 
     /// Whether it allows the document at a place in the table it was made for.
@@ -321,8 +333,28 @@ impl<'a> TableFilter<'a> {
         }
         (!self.has_more || filter.matches_built_in(&table.docs[place as usize].doc))
             && table.own.passes(place, &self.own)
-            && self.any.iter().all(|group| group.iter().any(|branch| branch.allows(table, place)))
+            && self
+                .any
+                .as_deref()
+                .is_none_or(|groups| passes_any_table_filters(groups, table, place))
     }
+}
+
+#[inline(never)]
+fn build_any_table_filters<'a>(
+    table: &L0Inner,
+    groups: &'a [Vec<FilterSpec>],
+    ticks: &'a Ticks<'a>,
+) -> Vec<Vec<TableFilter<'a>>> {
+    groups
+        .iter()
+        .map(|group| group.iter().map(|branch| TableFilter::new(table, branch, ticks)).collect())
+        .collect()
+}
+
+#[inline(never)]
+fn passes_any_table_filters(groups: &[Vec<TableFilter<'_>>], table: &L0Inner, place: u32) -> bool {
+    groups.iter().all(|group| group.iter().any(|branch| branch.allows(table, place)))
 }
 
 /// The different words of a table, each with its stem.
@@ -1700,16 +1732,18 @@ impl L0Memtable {
         ids
     }
 
-    /// Those of `slots`, which a search found, whose own fields pass `filter`.
+    /// Those of `slots`, which a search found, whose documents pass `filter`.
     pub(crate) fn passing(&self, slots: &[u32], filter: &FilterSpec, clock: &Clock) -> Vec<u32> {
         let (ticks, steps) = (Ticks::new(clock), filter.steps());
         let parts = self.read();
-        let checks: Vec<_> =
-            parts.iter().map(|part| (part, part.own.checks(filter, &ticks))).collect();
+        let filters: Vec<_> =
+            parts.iter().map(|part| (part, TableFilter::new(part, filter, &ticks))).collect();
         let passes = |&slot: &u32| {
-            ticks.tick(steps);
-            let at = checks.iter().rev().find(|(part, _)| part.base <= slot);
-            at.is_some_and(|(part, checks)| part.own.passes(slot - part.base, checks))
+            if steps <= 1 {
+                ticks.tick(1);
+            }
+            let at = filters.iter().rev().find(|(part, _)| part.base <= slot);
+            at.is_some_and(|(part, tf)| tf.allows(part, slot - part.base))
         };
         slots.iter().copied().filter(passes).collect()
     }

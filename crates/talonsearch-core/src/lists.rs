@@ -3,7 +3,7 @@
 
 use crate::doc::FilterSpec;
 use crate::json::{changed_number, more_digits, Any};
-use crate::mapping::{kind_of, DocMapper, DocRef};
+use crate::mapping::{kind_of, DocMapper, DocRef, MAX_FILTER_BRANCHES, MAX_FILTER_DEPTH};
 use crate::own::{merge_filters, settle_filters, MAX_OWN_FIELDS};
 use serde::de::{DeserializeSeed, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserializer;
@@ -69,6 +69,7 @@ impl DocMapper {
     }
 }
 
+#[derive(Debug)]
 enum Why {
     Json(serde_json::Error),
     /// The JSON is right, and a value in it is not. Says so without its place.
@@ -83,6 +84,10 @@ struct Found {
     ids: Vec<DocRef>,
     /// Why a value cannot be taken.
     wrong: Option<String>,
+    /// Total branches read across `any`/`all` combinators in this filter tree.
+    branches: usize,
+    #[cfg(test)]
+    max_part_len: usize,
 }
 
 /// What a value is.
@@ -90,8 +95,8 @@ struct Found {
 enum At<'a> {
     /// The body that starts a sync.
     Sync,
-    /// Its filter.
-    Filter,
+    /// A filter object: `None` at root, `Some(combinator)` inside an `any`/`all` branch, with nesting depth.
+    Filter(Option<&'a str>, usize),
     /// What the filter wants of a field.
     Field(&'a str),
     /// The same under a name such as `not`.
@@ -102,18 +107,65 @@ enum At<'a> {
     IdList,
     /// A value in a list, or next to one.
     Single(&'a str),
-    /// An `any` / `all` combinator array of nested filter objects.
-    CombinatorList(&'a str),
-    /// A nested filter object inside an `any` / `all` combinator.
-    CombinatorFilter,
-    /// Any JSON value inside a combinator branch (preserving duplicate-field detection).
-    CombinatorValue,
+    /// An `any` / `all` combinator array of nested filter objects at nesting `depth`.
+    CombinatorList(&'a str, usize),
 }
 
 struct Reader<'a, const CAREFUL: bool> {
     mapper: &'a DocMapper,
     at: At<'a>,
     found: &'a mut Found,
+}
+
+/// Reads one branch inside an `any`/`all` array into its own branch-local filter accumulator so long
+/// field value lists inside combinators stay bounded to `PART` temporary JSON values.
+struct CombinatorBranch<'a, const CAREFUL: bool> {
+    mapper: &'a DocMapper,
+    found: &'a mut Found,
+    name: &'a str,
+    depth: usize,
+    out: &'a mut Vec<FilterSpec>,
+}
+
+impl<'de, const CAREFUL: bool> DeserializeSeed<'de> for CombinatorBranch<'_, CAREFUL> {
+    type Value = ();
+
+    fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<(), D::Error> {
+        if self.found.branches >= MAX_FILTER_BRANCHES {
+            self.found.wrong = Some(format!(
+                "filter has more than {MAX_FILTER_BRANCHES} branches across `any`/`all`"
+            ));
+            return Err(Error::custom("a wrong value"));
+        }
+        self.found.branches += 1;
+        let parent_filter = std::mem::take(&mut self.found.filter);
+        let res = Reader::<CAREFUL> {
+            mapper: self.mapper,
+            at: At::Filter(Some(self.name), self.depth),
+            found: self.found,
+        }
+        .deserialize(d);
+        let branch_chunked = std::mem::replace(&mut self.found.filter, parent_filter);
+        let branch_tail = res?;
+        let mut branch = self.mapper.read_filter(branch_tail).map_err(|why| {
+            self.found.wrong = Some(why);
+            Error::custom("a wrong value")
+        })?;
+        branch.append(branch_chunked);
+        branch.settle().map_err(|why| {
+            self.found.wrong = Some(why);
+            Error::custom("a wrong value")
+        })?;
+        if branch.is_empty() {
+            self.found.wrong = Some(format!(
+                "each item in filter `{}` must have at least one filter condition",
+                self.name
+            ));
+            return Err(Error::custom("a wrong value"));
+        }
+        self.out.push(branch);
+        Ok(())
+    }
 }
 
 impl<const CAREFUL: bool> Reader<'_, CAREFUL> {
@@ -140,6 +192,14 @@ impl<const CAREFUL: bool> Reader<'_, CAREFUL> {
             At::Ids | At::IdList => {
                 Err(self.wrong(format!("expected an array of IDs, got {}", kind_of(&value))))
             }
+            At::CombinatorList(name, _) => {
+                Err(self
+                    .wrong(format!("filter `{name}` must be a non-empty array of filter objects")))
+            }
+            At::Filter(Some(name), _) => Err(self.wrong(format!(
+                "each item in filter `{name}` must be a filter object, not {}",
+                kind_of(&value)
+            ))),
             _ => Ok(value),
         }
     }
@@ -191,10 +251,12 @@ impl<'de, const CAREFUL: bool> Visitor<'de> for Reader<'_, CAREFUL> {
     fn visit_seq<A: SeqAccess<'de>>(mut self, mut items: A) -> Result<Value, A::Error> {
         match self.at {
             At::Sync => Err(A::Error::custom("expected an object, got an array")),
-            At::Filter => {
+            At::Filter(None, _) => {
                 let why = self.mapper.read_filter(Value::Array(Vec::new())).err();
                 Err(self.wrong(why.unwrap_or_default()))
             }
+            At::Filter(Some(name), _) => Err(self
+                .wrong(format!("each item in filter `{name}` must be a filter object, not array"))),
             At::Single(name) => Err(self.wrong(format!("`{name}` cannot have a list here"))),
             At::Ids | At::IdList => {
                 while let Some(id) = items.next_element_seed(self.child(At::Single("ids")))? {
@@ -205,29 +267,46 @@ impl<'de, const CAREFUL: bool> Visitor<'de> for Reader<'_, CAREFUL> {
                 }
                 Ok(Value::Null)
             }
-            At::CombinatorList(name) => {
-                let mut part = Vec::new();
-                while let Some(value) = items.next_element_seed(self.child(At::CombinatorFilter))? {
-                    if part.len() >= 64 {
-                        return Err(self.wrong(format!(
-                            "filter has more than 64 branches across `any`/`all` (in `{name}`)"
-                        )));
+            At::CombinatorList(name, depth) => {
+                let mut group = Vec::new();
+                while items
+                    .next_element_seed(CombinatorBranch::<CAREFUL> {
+                        mapper: self.mapper,
+                        found: self.found,
+                        name,
+                        depth: depth + 1,
+                        out: &mut group,
+                    })?
+                    .is_some()
+                {}
+                if group.is_empty() {
+                    return Err(self.wrong(format!(
+                        "filter `{name}` must be a non-empty array of filter objects"
+                    )));
+                }
+                if name == "any" {
+                    self.found.filter.push_any_group(group);
+                } else {
+                    for branch in group {
+                        if branch.has_only_own_local() && branch.own.is_empty() {
+                            if let Some(groups) = branch.any {
+                                self.found.filter.extend_any_groups(*groups);
+                            }
+                        } else {
+                            self.found.filter.push_any_group(vec![branch]);
+                        }
                     }
-                    part.push(value);
                 }
-                Ok(Value::Array(part))
-            }
-            At::CombinatorFilter | At::CombinatorValue => {
-                let mut part = Vec::new();
-                while let Some(value) = items.next_element_seed(self.child(At::CombinatorValue))? {
-                    part.push(value);
-                }
-                Ok(Value::Array(part))
+                Ok(Value::Null)
             }
             At::Field(name) | At::Named(name, _) => {
                 let mut part = Vec::new();
                 while let Some(value) = items.next_element_seed(self.child(At::Single(name)))? {
                     if part.len() == PART {
+                        #[cfg(test)]
+                        {
+                            self.found.max_part_len = self.found.max_part_len.max(part.len());
+                        }
                         let list = Value::Array(std::mem::take(&mut part));
                         let list = match self.at {
                             At::Named(_, key) => Map::from_iter([(key.to_owned(), list)]).into(),
@@ -236,6 +315,10 @@ impl<'de, const CAREFUL: bool> Visitor<'de> for Reader<'_, CAREFUL> {
                         self.take_part(name, list)?;
                     }
                     part.push(value);
+                }
+                #[cfg(test)]
+                {
+                    self.found.max_part_len = self.found.max_part_len.max(part.len());
                 }
                 Ok(Value::Array(part))
             }
@@ -261,7 +344,7 @@ impl<'de, const CAREFUL: bool> Visitor<'de> for Reader<'_, CAREFUL> {
                     if filter.is_some() {
                         return Err(twice(&name));
                     }
-                    filter = Some(fields.next_value_seed(self.child(At::Filter))?);
+                    filter = Some(fields.next_value_seed(self.child(At::Filter(None, 0)))?);
                 }
                 Ok(filter.unwrap_or_else(|| Map::new().into()))
             }
@@ -284,62 +367,57 @@ impl<'de, const CAREFUL: bool> Visitor<'de> for Reader<'_, CAREFUL> {
                 Ok(Value::Null)
             }
             At::IdList => Err(self.wrong("expected an array of IDs, got an object".to_owned())),
-            At::CombinatorList(_) | At::CombinatorValue => {
-                let mut out = Map::new();
-                while let Some(key) = fields.next_key::<String>()? {
-                    if out.contains_key(&key) {
-                        return Err(twice(&key));
-                    }
-                    let value = fields.next_value_seed(self.child(At::CombinatorValue))?;
-                    out.insert(key, value);
-                }
-                Ok(Value::Object(out))
-            }
-            At::CombinatorFilter => {
-                let mut out = Map::new();
-                while let Some(key) = fields.next_key::<String>()? {
-                    if out.contains_key(&key) {
-                        return Err(twice(&key));
-                    }
-                    let at = if (key == "any" || key == "all") && !self.mapper.has_filter(&key) {
-                        At::CombinatorList(&key)
-                    } else {
-                        At::CombinatorValue
-                    };
-                    let value = fields.next_value_seed(self.child(at))?;
-                    out.insert(key, value);
-                }
-                Ok(Value::Object(out))
+            At::CombinatorList(name, _) => {
+                Err(self
+                    .wrong(format!("filter `{name}` must be a non-empty array of filter objects")))
             }
             At::Named(name, _) | At::Single(name) => {
                 Err(self.wrong(format!("`{name}` cannot have an object here")))
             }
-            At::Filter | At::Field(_) => {
+            At::Filter(_, depth) => {
+                let mut out = Map::new();
+                let (mut seen_any, mut seen_all) = (false, false);
+                while let Some(key) = fields.next_key::<String>()? {
+                    let is_combinator =
+                        (key == "any" || key == "all") && !self.mapper.has_filter(&key);
+                    if is_combinator {
+                        let seen = if key == "any" { &mut seen_any } else { &mut seen_all };
+                        if *seen {
+                            return Err(twice(&key));
+                        }
+                        *seen = true;
+                        if depth >= MAX_FILTER_DEPTH {
+                            return Err(self.wrong(format!(
+                                "filter `{key}` nesting exceeds the limit of {MAX_FILTER_DEPTH} levels"
+                            )));
+                        }
+                        fields.next_value_seed(self.child(At::CombinatorList(&key, depth)))?;
+                        continue;
+                    }
+                    if out.contains_key(&key) {
+                        return Err(twice(&key));
+                    }
+                    let value = fields.next_value_seed(self.child(At::Field(&key)))?;
+                    out.insert(key, value);
+                    // So many are wrong, and need not all be in memory for the error.
+                    if out.len() > FIELDS {
+                        let read = self.mapper.read_filter(Value::Object(std::mem::take(&mut out)));
+                        read.map_err(|why| self.wrong(why))?;
+                    }
+                }
+                Ok(Value::Object(out))
+            }
+            At::Field(name) => {
                 let mut out = Map::new();
                 while let Some(key) = fields.next_key::<String>()? {
                     if out.contains_key(&key) {
                         return Err(twice(&key));
                     }
-                    let at = match self.at {
-                        At::Field(name) => At::Named(name, &key),
-                        _ if (key == "any" || key == "all") && !self.mapper.has_filter(&key) => {
-                            At::CombinatorList(&key)
-                        }
-                        _ => At::Field(&key),
-                    };
-                    let value = fields.next_value_seed(self.child(at))?;
+                    let value = fields.next_value_seed(self.child(At::Named(name, &key)))?;
                     out.insert(key, value);
                     // So many are wrong, and need not all be in memory for the error.
-                    match self.at {
-                        At::Field(name) if out.len() > NAMES => {
-                            self.take_part(name, std::mem::take(&mut out).into())?;
-                        }
-                        At::Filter if out.len() > FIELDS => {
-                            let read =
-                                self.mapper.read_filter(Value::Object(std::mem::take(&mut out)));
-                            read.map_err(|why| self.wrong(why))?;
-                        }
-                        _ => {}
+                    if out.len() > NAMES {
+                        self.take_part(name, std::mem::take(&mut out).into())?;
                     }
                 }
                 Ok(Value::Object(out))
@@ -371,7 +449,15 @@ impl FilterSpec {
     /// it needs. A filter can be kept for as long as a sync takes.
     fn settle(&mut self) -> Result<(), String> {
         self.tenant_ids.iter_mut().for_each(settle);
-        settle_filters(&mut self.own)
+        settle_filters(&mut self.own)?;
+        if let Some(groups) = self.any.as_deref_mut() {
+            for group in groups {
+                for branch in group {
+                    branch.settle()?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -395,4 +481,77 @@ pub(crate) fn settle<T: Ord>(list: &mut Vec<T>) {
     list.sort_unstable();
     list.dedup();
     list.shrink_to_fit();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::IndexSchema;
+
+    fn mapper() -> DocMapper {
+        let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+            "fields": { "shop": "customer", "kind": "filter", "title": "title" }
+        }))
+        .unwrap();
+        DocMapper::new(&schema)
+    }
+
+    #[test]
+    fn nested_sync_filter_streams_long_lists_in_bounded_chunks() {
+        let m = mapper();
+        // More than two 4096-item chunks, with duplicates and descending order to verify settling.
+        let ids: Vec<u32> = (1..=9_000u32).rev().chain(1..=500u32).collect();
+        let flat_body = serde_json::to_vec(&serde_json::json!({
+            "filter": { "shop": ids }
+        }))
+        .unwrap();
+        let nested_body = serde_json::to_vec(&serde_json::json!({
+            "filter": { "any": [{ "shop": ids }] }
+        }))
+        .unwrap();
+
+        let flat = m.read_sync_body(&flat_body).unwrap();
+        let mut found = Found::default();
+        let tail = m.read_lists(&nested_body, At::Sync, &mut found).unwrap();
+        assert!(
+            found.max_part_len <= PART,
+            "nested list exceeded chunk bound: {} > {PART}",
+            found.max_part_len
+        );
+        assert_eq!(found.max_part_len, PART, "test list must span at least one full chunk");
+        let mut nested = m.read_filter(tail).unwrap();
+        nested.append(found.filter);
+        nested.settle().unwrap();
+
+        assert_eq!(nested.any_groups().len(), 1);
+        assert_eq!(nested.any_groups()[0].len(), 1);
+        assert_eq!(nested.any_groups()[0][0].tenant_ids, flat.tenant_ids);
+        assert_eq!(nested.any_groups()[0][0].tenant_ids.as_ref().unwrap().len(), 9_000);
+    }
+
+    #[test]
+    fn nested_sync_filter_enforces_shared_branch_and_depth_budgets() {
+        let m = mapper();
+        // 32 + 33 = 65 branches across two nested combinators exceeds the shared 64-branch budget.
+        let b1: Vec<_> = (1..=32).map(|i| serde_json::json!({ "shop": i })).collect();
+        let b2: Vec<_> = (33..=65).map(|i| serde_json::json!({ "shop": i })).collect();
+        let over_budget = serde_json::to_vec(&serde_json::json!({
+            "filter": { "any": b1, "all": b2 }
+        }))
+        .unwrap();
+        let err = m.read_sync_body(&over_budget).unwrap_err();
+        assert!(err.contains("more than 64 branches"), "unexpected error: {err}");
+
+        // Depth 5 exceeds MAX_FILTER_DEPTH = 4.
+        let too_deep = serde_json::to_vec(&serde_json::json!({
+            "filter": { "any": [{ "any": [{ "any": [{ "any": [{ "any": [{ "shop": 1 }] }] }] }] }] }
+        }))
+        .unwrap();
+        let err = m.read_sync_body(&too_deep).unwrap_err();
+        assert!(err.contains("nesting exceeds the limit of 4 levels"), "unexpected error: {err}");
+
+        // Duplicate `any` key in a sync filter is still rejected.
+        let dup = br#"{"filter":{"any":[{"shop":1}],"any":[{"shop":2}]}}"#;
+        assert!(m.read_sync_body(dup).is_err());
+    }
 }
