@@ -7,7 +7,9 @@
 
 use super::cursor::InternalHit;
 use super::Part;
-use crate::clock::{group_cap_error, Ticks, MOST_GROUP_CANDIDATES};
+use crate::clock::{
+    group_cap_error, group_key_bytes_error, Ticks, MAX_GROUP_KEY_BYTES, MOST_GROUP_CANDIDATES,
+};
 use crate::doc::{GroupBy, GroupField, HitGroup, SearchHit, MAX_GROUP_LIMIT};
 use crate::invalid_input;
 use crate::keyed::KeyedMap;
@@ -72,13 +74,22 @@ pub(super) fn check_schema(
     Ok(())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum GroupKey<'a> {
-    Text(Cow<'a, [u8]>),
-    Number(u64),
-    Customer(u32),
-    /// Missing/null own value: unique per document across indexes so never collapsed together.
-    Missing(usize, u64),
+enum Seen<'a> {
+    Text(KeyedMap<Cow<'a, [u8]>, usize>),
+    Number(KeyedMap<u64, usize>),
+    Customer(KeyedMap<u32, usize>),
+}
+
+impl Seen<'_> {
+    fn for_field(field: &GroupField) -> Self {
+        match field {
+            GroupField::Customer(_) => Self::Customer(KeyedMap::default()),
+            GroupField::Own(_, FieldKind::Text) => Self::Text(KeyedMap::default()),
+            GroupField::Own(_, FieldKind::Number | FieldKind::Date) => {
+                Self::Number(KeyedMap::default())
+            }
+        }
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -170,14 +181,47 @@ impl<'a> GroupResolver<'a> {
         }
     }
 
-    fn key_of(&mut self, part_idx: usize, hit: &InternalHit) -> GroupKey<'a> {
+    /// Resolves `hit`'s group key without allocating for repeated L0 text keys or segment keys,
+    /// passing the resolved value into `seen` / `groups` under the `MAX_GROUP_KEY_BYTES` budget.
+    fn resolve_and_insert(
+        &mut self,
+        part_idx: usize,
+        hit: InternalHit,
+        state: &mut CollapseState<'a>,
+    ) -> io::Result<()> {
         self.ticks.tick(1);
         if hit.seg_idx == usize::MAX {
-            return self.key_in_memory(part_idx, hit);
+            let tables = self.parts[part_idx].l0.read();
+            let Some((table, place)) = tables.at(hit.internal_doc) else {
+                state.push_missing(part_idx, hit);
+                return Ok(());
+            };
+            return match self.field {
+                GroupField::Customer(_) => {
+                    state.push_customer(part_idx, hit, table.docs[place].doc.tenant_id);
+                    Ok(())
+                }
+                GroupField::Own(name, kind) => {
+                    match table.own.first_value((name.as_str(), *kind), place) {
+                        Some(OwnFirst::Text(text)) => {
+                            state.push_l0_text(part_idx, hit, text.as_bytes())
+                        }
+                        Some(OwnFirst::Number(n)) => {
+                            state.push_number(part_idx, hit, (n + 0.0).to_bits());
+                            Ok(())
+                        }
+                        None => {
+                            state.push_missing(part_idx, hit);
+                            Ok(())
+                        }
+                    }
+                }
+            };
         }
         #[cfg(target_family = "wasm")]
         {
-            GroupKey::Missing(part_idx, hit.ext_id)
+            state.push_missing(part_idx, hit);
+            Ok(())
         }
         #[cfg(not(target_family = "wasm"))]
         match self.field {
@@ -185,7 +229,8 @@ impl<'a> GroupResolver<'a> {
                 let runs = self.customer_runs[part_idx][hit.seg_idx].get_or_insert_with(|| {
                     CustomerRuns::build(&self.parts[part_idx].segments[hit.seg_idx], &self.ticks)
                 });
-                GroupKey::Customer(runs.get(hit.internal_doc))
+                state.push_customer(part_idx, hit, runs.get(hit.internal_doc));
+                Ok(())
             }
             GroupField::Own(name, kind) => {
                 let slot = &mut self.own_readers[part_idx][hit.seg_idx];
@@ -199,35 +244,152 @@ impl<'a> GroupResolver<'a> {
                     };
                 }
                 let OwnSlot::Ready(reader) = slot else {
-                    return GroupKey::Missing(part_idx, hit.ext_id);
+                    state.push_missing(part_idx, hit);
+                    return Ok(());
                 };
                 match reader.first(hit.internal_doc) {
                     Some(v) if *kind == FieldKind::Text => {
-                        GroupKey::Text(Cow::Borrowed(reader.text(v as usize)))
+                        state.push_borrowed_text(part_idx, hit, reader.text(v as usize))
                     }
-                    Some(v) => GroupKey::Number((v + 0.0).to_bits()),
-                    None => GroupKey::Missing(part_idx, hit.ext_id),
+                    Some(v) => {
+                        state.push_number(part_idx, hit, (v + 0.0).to_bits());
+                        Ok(())
+                    }
+                    None => {
+                        state.push_missing(part_idx, hit);
+                        Ok(())
+                    }
                 }
             }
         }
     }
+}
 
-    fn key_in_memory(&self, part_idx: usize, hit: &InternalHit) -> GroupKey<'a> {
-        let tables = self.parts[part_idx].l0.read();
-        let Some((table, place)) = tables.at(hit.internal_doc) else {
-            return GroupKey::Missing(part_idx, hit.ext_id);
-        };
-        match self.field {
-            GroupField::Customer(_) => GroupKey::Customer(table.docs[place].doc.tenant_id),
-            GroupField::Own(name, kind) => match table
-                .own
-                .first_value((name.as_str(), *kind), place)
-            {
-                Some(OwnFirst::Text(text)) => GroupKey::Text(Cow::Owned(text.as_bytes().to_vec())),
-                Some(OwnFirst::Number(n)) => GroupKey::Number((n + 0.0).to_bits()),
-                None => GroupKey::Missing(part_idx, hit.ext_id),
-            },
+struct CollapseState<'a> {
+    seen: Seen<'a>,
+    groups: Vec<GroupedHit>,
+    total_groups: usize,
+    offset: usize,
+    end: usize,
+    max_extras: usize,
+    key_bytes: usize,
+}
+
+impl<'a> CollapseState<'a> {
+    #[inline]
+    fn record_existing(&mut self, slot: usize, part_idx: usize, hit: InternalHit) {
+        if slot != usize::MAX {
+            let g = &mut self.groups[slot];
+            g.group_total += 1;
+            if g.extras.len() < self.max_extras {
+                g.extras.push((part_idx, hit));
+            }
         }
+    }
+
+    #[inline]
+    fn allocate_group(&mut self, part_idx: usize, hit: InternalHit) -> usize {
+        let group_num = self.total_groups;
+        self.total_groups += 1;
+        if group_num >= self.offset && group_num < self.end {
+            let slot = self.groups.len();
+            self.groups.push(GroupedHit {
+                index: part_idx,
+                lead: hit,
+                extras: Vec::new(),
+                group_total: 1,
+            });
+            slot
+        } else {
+            usize::MAX
+        }
+    }
+
+    /// Missing/null own values each form their own singleton group and never enter `seen`.
+    #[inline]
+    fn push_missing(&mut self, part_idx: usize, hit: InternalHit) {
+        let _ = self.allocate_group(part_idx, hit);
+    }
+
+    #[inline]
+    fn push_number(&mut self, part_idx: usize, hit: InternalHit, key: u64) {
+        let Seen::Number(map) = &mut self.seen else {
+            self.push_missing(part_idx, hit);
+            return;
+        };
+        if let Some(&slot) = map.get(&key) {
+            self.record_existing(slot, part_idx, hit);
+        } else {
+            let slot = self.allocate_group(part_idx, hit);
+            let Seen::Number(map) = &mut self.seen else { unreachable!() };
+            map.insert(key, slot);
+        }
+    }
+
+    #[inline]
+    fn push_customer(&mut self, part_idx: usize, hit: InternalHit, key: u32) {
+        let Seen::Customer(map) = &mut self.seen else {
+            self.push_missing(part_idx, hit);
+            return;
+        };
+        if let Some(&slot) = map.get(&key) {
+            self.record_existing(slot, part_idx, hit);
+        } else {
+            let slot = self.allocate_group(part_idx, hit);
+            let Seen::Customer(map) = &mut self.seen else { unreachable!() };
+            map.insert(key, slot);
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[inline]
+    fn push_borrowed_text(
+        &mut self,
+        part_idx: usize,
+        hit: InternalHit,
+        bytes: &'a [u8],
+    ) -> io::Result<()> {
+        let Seen::Text(map) = &mut self.seen else {
+            self.push_missing(part_idx, hit);
+            return Ok(());
+        };
+        if let Some(&slot) = map.get(bytes) {
+            self.record_existing(slot, part_idx, hit);
+            return Ok(());
+        }
+        let next_bytes = self.key_bytes.saturating_add(bytes.len());
+        if next_bytes > MAX_GROUP_KEY_BYTES {
+            return Err(group_key_bytes_error(MAX_GROUP_KEY_BYTES));
+        }
+        self.key_bytes = next_bytes;
+        let slot = self.allocate_group(part_idx, hit);
+        let Seen::Text(map) = &mut self.seen else { unreachable!() };
+        map.insert(Cow::Borrowed(bytes), slot);
+        Ok(())
+    }
+
+    /// Borrows `bytes` from the L0 read guard for the lookup so repeated L0 text keys allocate
+    /// zero bytes, and checks `MAX_GROUP_KEY_BYTES` before copying any new distinct key.
+    #[inline]
+    fn push_l0_text(&mut self, part_idx: usize, hit: InternalHit, bytes: &[u8]) -> io::Result<()> {
+        let Seen::Text(map) = &mut self.seen else {
+            self.push_missing(part_idx, hit);
+            return Ok(());
+        };
+        if let Some(&slot) = map.get(bytes) {
+            self.record_existing(slot, part_idx, hit);
+            return Ok(());
+        }
+        let next_bytes = self.key_bytes.saturating_add(bytes.len());
+        if next_bytes > MAX_GROUP_KEY_BYTES {
+            return Err(group_key_bytes_error(MAX_GROUP_KEY_BYTES));
+        }
+        self.key_bytes = next_bytes;
+        let owned = Cow::Owned(bytes.to_vec());
+        let slot = self.allocate_group(part_idx, hit);
+        let Seen::Text(map) = &mut self.seen else { unreachable!() };
+        map.insert(owned, slot);
+        Ok(())
     }
 }
 
@@ -235,11 +397,7 @@ impl<'a> GroupResolver<'a> {
 /// counts and the requested page without buffering all matched hits first.
 pub(super) struct Collapser<'a> {
     resolver: GroupResolver<'a>,
-    seen: KeyedMap<GroupKey<'a>, usize>,
-    groups: Vec<GroupedHit>,
-    offset: usize,
-    end: usize,
-    max_extras: usize,
+    state: CollapseState<'a>,
     pushed: usize,
 }
 
@@ -254,11 +412,15 @@ impl<'a> Collapser<'a> {
         let ticks = Ticks::new(clock.expect("Collapser requires at least one part"));
         Self {
             resolver: GroupResolver::new(parts, &group_by.field, ticks),
-            seen: KeyedMap::default(),
-            groups: Vec::with_capacity(limit.min(1024)),
-            offset,
-            end: offset.saturating_add(limit),
-            max_extras: group_by.limit.saturating_sub(1),
+            state: CollapseState {
+                seen: Seen::for_field(&group_by.field),
+                groups: Vec::with_capacity(limit.min(1024)),
+                total_groups: 0,
+                offset,
+                end: offset.saturating_add(limit),
+                max_extras: group_by.limit.saturating_sub(1),
+                key_bytes: 0,
+            },
             pushed: 0,
         }
     }
@@ -268,35 +430,11 @@ impl<'a> Collapser<'a> {
         if self.pushed > MOST_GROUP_CANDIDATES {
             return Err(group_cap_error(MOST_GROUP_CANDIDATES));
         }
-        let key = self.resolver.key_of(part_idx, &hit);
-        if let Some(&slot) = self.seen.get(&key) {
-            if slot != usize::MAX {
-                let g = &mut self.groups[slot];
-                g.group_total += 1;
-                if g.extras.len() < self.max_extras {
-                    g.extras.push((part_idx, hit));
-                }
-            }
-        } else {
-            let group_num = self.seen.len();
-            if group_num >= self.offset && group_num < self.end {
-                let slot = self.groups.len();
-                self.seen.insert(key, slot);
-                self.groups.push(GroupedHit {
-                    index: part_idx,
-                    lead: hit,
-                    extras: Vec::new(),
-                    group_total: 1,
-                });
-            } else {
-                self.seen.insert(key, usize::MAX);
-            }
-        }
-        Ok(())
+        self.resolver.resolve_and_insert(part_idx, hit, &mut self.state)
     }
 
     pub(super) fn finish(self) -> Collapsed {
-        Collapsed { hits: self.groups, total_groups: self.seen.len() as u64 }
+        Collapsed { hits: self.state.groups, total_groups: self.state.total_groups as u64 }
     }
 }
 

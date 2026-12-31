@@ -23,9 +23,13 @@ fn schema_docs() -> IndexSchema {
     .unwrap()
 }
 
-fn search_json(engine: &TalonEngine, body: Value) -> Value {
+fn parse_req(engine: &TalonEngine, body: Value) -> talonsearch_core::SearchRequest {
     let parsed: SearchBody = serde_json::from_value(body).unwrap();
-    let req = parsed.into_search_request(engine.mapper()).unwrap();
+    parsed.into_search_request(engine.mapper()).unwrap()
+}
+
+fn search_json(engine: &TalonEngine, body: Value) -> Value {
+    let req = parse_req(engine, body);
     let resp = engine.search(&req).unwrap();
     serde_json::to_value(Mapped { mapper: Arc::clone(engine.mapper()), inner: resp }).unwrap()
 }
@@ -622,4 +626,88 @@ fn group_by_and_sort_large_equal_tie_promotes_last_doc() {
     assert_eq!(grouped["total_hits"], 50);
     assert_eq!(grouped["hits"][0]["id"], n);
     assert_eq!(grouped["hits"][0]["group_total"], (n / 50) as u64);
+}
+
+/// Long L0 text group keys stay bounded in working memory: repeated long keys allocate once and
+/// succeed, while distinct long keys exceeding the byte budget across single-index or multi-index
+/// grouped searches return a controlled `InvalidInput` error (`is_search_too_large`).
+#[test]
+fn group_by_long_l0_text_keys_respect_memory_budget() {
+    let pad = "x".repeat(3_900);
+
+    // 1. Repeated long L0 text keys (4,300 docs sharing 2 distinct 3.9 KiB keys = ~7.8 KiB)
+    // succeed cleanly without exceeding the key-byte budget.
+    let dir_rep = TempDir::of("group_by", "long_keys_repeated", false);
+    let eng_rep = TalonEngine::create_empty(&dir_rep.0, schema_docs()).unwrap();
+    let rep_docs: Vec<Value> = (1..=4_300u64)
+        .map(|id| {
+            json!({
+                "id": id,
+                "page_url": format!("/{pad}/{}", id % 2),
+                "title": "needle",
+                "body": "needle"
+            })
+        })
+        .collect();
+    seed_docs(&eng_rep, Value::Array(rep_docs));
+    let rep_res =
+        search_json(&eng_rep, json!({ "q": "needle", "group_by": "page_url", "limit": 1 }));
+    assert_eq!(rep_res["total_hits"], 2);
+    assert_eq!(rep_res["hits"][0]["group_total"], 2_150);
+
+    // 2. Single-index distinct long L0 text keys (~4,400 * 3.9 KiB > 16 MiB) return InvalidInput
+    // and leave the index usable for subsequent narrower queries.
+    let dir_one = TempDir::of("group_by", "long_keys_single", false);
+    let eng_one = TalonEngine::create_empty(&dir_one.0, schema_docs()).unwrap();
+    let one_docs: Vec<Value> = (1..=4_400u64)
+        .map(|id| {
+            json!({
+                "id": id,
+                "page_url": format!("/{pad}/{id:06}"),
+                "priority": if id <= 5 { 1 } else { 2 },
+                "title": "needle",
+                "body": "needle"
+            })
+        })
+        .collect();
+    seed_docs(&eng_one, Value::Array(one_docs));
+    let over_req =
+        parse_req(&eng_one, json!({ "q": "needle", "group_by": "page_url", "limit": 1 }));
+    let err = eng_one.search(&over_req).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(talonsearch_core::is_search_too_large(&err), "unexpected error: {err}");
+
+    let narrow = search_json(
+        &eng_one,
+        json!({ "q": "needle", "filter": { "priority": 1 }, "group_by": "page_url", "limit": 1 }),
+    );
+    assert_eq!(narrow["total_hits"], 5);
+
+    // 3. Multi-index distinct long L0 text keys: each index alone is under 16 MiB (~9 MiB),
+    // combined exceeds 16 MiB and returns InvalidInput across `SeveralIndexes`.
+    let dir_a = TempDir::of("group_by", "long_keys_multi_a", false);
+    let dir_b = TempDir::of("group_by", "long_keys_multi_b", false);
+    let eng_a = TalonEngine::create_empty(&dir_a.0, schema_docs()).unwrap();
+    let eng_b = TalonEngine::create_empty(&dir_b.0, schema_docs()).unwrap();
+    for (eng, base) in [(&eng_a, 0u64), (&eng_b, 10_000u64)] {
+        let docs: Vec<Value> = (1..=2_300u64)
+            .map(|i| {
+                let id = base + i;
+                json!({
+                    "id": id,
+                    "page_url": format!("/{pad}/{id:06}"),
+                    "title": "needle",
+                    "body": "needle"
+                })
+            })
+            .collect();
+        seed_docs(eng, Value::Array(docs));
+    }
+    let single_ok = parse_req(&eng_a, json!({ "q": "needle", "group_by": "page_url", "limit": 1 }));
+    assert_eq!(eng_a.search(&single_ok).unwrap().total_hits, 2_300);
+
+    let both = SeveralIndexes::new(vec![("a", &eng_a), ("b", &eng_b)]).unwrap();
+    let err = both.search(&single_ok).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+    assert!(talonsearch_core::is_search_too_large(&err), "unexpected error: {err}");
 }
