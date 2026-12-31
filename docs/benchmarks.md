@@ -67,7 +67,7 @@ At 10 million documents, as a server:
 
 ## How this was measured
 
-All charts, and the tables on this page, are generated from `bench/results/compare-10m.json` and `bench/results/scaling-10m.json` with `bun run bench:charts`; the version-delta chart under "Since v0.1.0" comes from `bench/results/version-delta.json` the same way. `bun bench/render-charts.ts --check` fails when one no longer matches its file. The figures in the text come from the same files.
+All charts, and the tables on this page, are generated from `bench/results/compare-10m.json` and `bench/results/scaling-10m.json` with `bun run bench:charts`. `bun bench/render-charts.ts --check` fails when one no longer matches its file. The figures in the text come from the same files.
 
 Sizes are in MiB (1,048,576 bytes) and GiB (1,024 MiB). The documents come from [bench/corpus.ts](../bench/corpus.ts), seed `20261220`, about 638 bytes each: 607 MiB of JSON at 1 million, 5.9 GiB at 10 million.
 
@@ -228,13 +228,6 @@ In this run, a common word takes 0.001 ms in process, a Boolean OR 0.011 ms, a p
 ## Since v0.1.0: before and after
 
 Measured on 2026-12-31 on the same machine, both sides built with `bun run build:native` and timed with `bun run bench:quick` at 50,000 documents (Protocol v2, seed `20261220`): v0.1.0 is tag `b1421774b530`; "current" is `main` at `cf3bd5e47ba6` plus the new-feature rows in [bench/run.ts](../bench/run.ts). Times are medians, one search at a time; at this size most changes are inside run-to-run noise, so read the instruction counts under the table as the precise signal. The twelve-engine charts above are the separate 2026-12-22 to 2026-12-29 run and are not re-measured here; `bun run bench:charts` regenerates them unchanged.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="version-delta-dark.svg">
-  <img alt="Percent-change charts from v0.1.0 to current: timed searches mostly within noise at 50,000 documents, instruction counts near zero with the year filter and merge lower, peak memory within a few percent, build time lower and index size higher, and newer features with current values only and no baseline" src="version-delta-light.svg" width="100%">
-</picture>
-
-The chart is generated from [bench/results/version-delta.json](../bench/results/version-delta.json) by `bun run bench:charts`, one panel per family (timed searches, instructions, memory, build time and index size), so instruction counts are never read as a proxy for the others. A future release re-measures both builds, updates that file (its `regeneration` steps list the commands), and re-runs the same command; `bun bench/render-charts.ts --check` fails until the SVGs match it. Features with no v0.1.0 baseline appear with current values only.
 
 Build time went from 0.075 s to 0.071 s, and the index on disk from 8.84 MiB to 9.80 MiB (+10.9% at 50,000 documents).
 
